@@ -429,6 +429,29 @@ assert_eq "filter 18 is reject too" "ethernet filter 18 reject * $NEW" "$(grep '
 assert_absent "reject-log never typed" "reject-log" "$T/ssh-input.log"
 assert_eq "slot holds the new MAC" "$NEW" "$(slot)"
 
+echo "== 20b. A reject-nolog pair is followed and rewritten as reject-nolog"
+reset_fixture
+host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
+dhcp 192.168.1.68 "$NEW"
+printf '%s' "$NEW" >"$T/state/pending"
+router_config "$OLD" reject-nolog
+run
+assert_eq "exit 0" 0 "$rc"
+assert_eq "saved config has the new MAC with reject-nolog" "ethernet filter 17 reject-nolog $NEW *" "$(saved_17)"
+assert_eq "filter 18 is reject-nolog too" "ethernet filter 18 reject-nolog * $NEW" "$(grep '^ethernet filter 18 ' "$T/router-saved" | sed -e 's/[[:space:]]*$//' -e 's/\*:\*:\*:\*:\*:\*/*/g')"
+assert_absent "reject-log never typed" "reject-log" "$T/ssh-input.log"
+assert_eq "slot holds the new MAC" "$NEW" "$(slot)"
+
+echo "== 20c. Hourly check accepts a reject-nolog pair on the slot"
+reset_fixture
+host 192.168.1.68 "$PI_ANN" Mac15,12 "$OLD"
+router_config "$OLD" reject-nolog
+echo 0 >"$T/state/last-verify"
+run
+assert_eq "exit 0" 0 "$rc"
+assert_contains "router filters agree" "router filters 17/18 agree" "$T/out"
+assert_absent "no filter line typed" "ethernet filter 17" "$T/ssh-input.log"
+
 echo "== 21. A reject-log pair keeps reject-log on rotation"
 reset_fixture
 host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
