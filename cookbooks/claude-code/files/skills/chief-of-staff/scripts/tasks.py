@@ -20,6 +20,8 @@ import tempfile
 import uuid
 from urllib.parse import urlsplit
 
+import placement
+
 
 TRANSITIONS = {
     "queued": {"needs-user", "cancelled"},
@@ -52,13 +54,16 @@ def now():
 def root_dir():
     return Path(os.environ.get(
         "COS_STATE_DIR", "~/.local/state/chief-of-staff"
-    )).expanduser().resolve()
+    )).expanduser().absolute()
 
 
 @contextlib.contextmanager
 def locked(root):
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (root / ".lock").open("a", encoding="utf-8") as lock:
+    placement.directory(root, create=True)
+    fd = os.open(root / '.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as lock:
+        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+            raise ValueError('ledger lock must be a regular file')
         os.chmod(lock.name, 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
@@ -149,7 +154,11 @@ def parser():
     ls.add_argument("--all", action="store_true", help="Include terminal tasks")
     sweep = sub.add_parser("closable", help="Read-only list of settled owned/orphan worker panes")
     sweep.add_argument("--owner", required=True, type=nonempty)
-    sweep.add_argument("--herdr-session", required=True, type=nonempty)
+    sweep_route = sweep.add_mutually_exclusive_group(required=True)
+    sweep_route.add_argument("--herdr-session", type=nonempty)
+    sweep_route.add_argument("--hc-session", type=nonempty)
+    sweep.add_argument("--machine", type=nonempty)
+    sweep.add_argument("--containers", action="store_true", help="Read-only retained group preview")
     sweep.add_argument("--adopt", action="store_true", help="Persist proven missing terminal identities")
     inbox = sub.add_parser("inbox", help="Read-only: unread worker inbox messages of the current attempt")
     ack = sub.add_parser("inbox-ack", help="Move one inbox message to inbox/read/ after acting on it")
@@ -165,12 +174,20 @@ def parser():
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
     for name in ("show", "attempt", "bind", "update", "reported", "extend", "receive", "observe",
-                 "check", "handoff", "criteria", "helper", "helper-open", "settle", "launch-command"):
+                 "check", "handoff", "criteria", "helper", "helper-open", "worker-open", "settle", "launch-command"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
         cmd.add_argument("--owner", type=nonempty)
-        if name == "helper-open":
-            cmd.add_argument("--herdr-session", required=True, type=nonempty)
+        if name in {"helper-open", "worker-open"}:
+            route = cmd.add_mutually_exclusive_group(required=True)
+            route.add_argument("--herdr-session", type=nonempty)
+            route.add_argument("--hc-session", type=nonempty)
+            cmd.add_argument("--machine", type=nonempty)
+            cmd.add_argument("--launch-file", type=Path)
+            if name == "helper-open":
+                cmd.add_argument("--ordinal", type=positive)
+                cmd.add_argument("--kind", choices=("claude", "codex", "shell"), default="shell")
+                cmd.add_argument("--agent-name", type=nonempty)
         elif name == "settle":
             cmd.add_argument("--session-id", type=nonempty)
             cmd.add_argument("--evidence", action="append", required=True, type=nonempty)
@@ -785,6 +802,12 @@ def same_worker(references):
 
 def closable(args, root):
     """Fail closed; no close operation is performed by this command."""
+    if args.containers:
+        if args.adopt:
+            raise ValueError('container preview cannot adopt or mutate records')
+        return placement.containers(root, args)
+    if not args.herdr_session or args.machine:
+        raise ValueError('the legacy pane sweep requires a local Herdr session')
     socket, separator, caller = args.owner.rpartition("#")
     pane_pattern = r"w[^:#\s]+:p[^:#\s]+"
     if not separator or not socket.startswith("/") or not re.fullmatch(pane_pattern, caller):
@@ -847,6 +870,8 @@ def closable(args, root):
                 or not attempt.get("effort") or attempt.get("observed_effort") != attempt["effort"]):
             continue
         pane = panes.get(pane_id, {})
+        if record.get('placement') and not placement.settlement_location(root, record, pane):
+            continue
         terminal_id = (next((r.get("terminal_id") for _, _, r in references
                              if r.get("terminal_id")), None) or pane.get("terminal_id"))
         if (not terminal_id or pane.get("terminal_id") != terminal_id
@@ -1119,13 +1144,14 @@ def run(args, root):
             argv[1:1] = ["--resume", session] if attempt["kind"] == "claude" else ["resume", session]
         argv += [args.prompt, *attempt.get("launch_options", [])]
         env = ["/usr/bin/env"]
-        for key in plan["env_unset"]:
+        env_unset = list(dict.fromkeys([*plan["env_unset"], *sorted(placement.CONTROLLER_ENV)]))
+        for key in env_unset:
             env += ["-u", key]
-        env_set = dict(plan["env_set"])
+        env_set = {key:value for key,value in plan["env_set"].items() if key not in placement.CONTROLLER_ENV}
         if attempt.get("route") == "hc":
             env_set["PATH"] = os.environ["PATH"]
         env += [key + "=" + value for key, value in env_set.items()]
-        return {"argv": argv, "env_set": env_set, "env_unset": plan["env_unset"],
+        return {"argv": argv, "env_set": env_set, "env_unset": env_unset,
                 "command": shlex.join(env + argv), "cwd": task["cwd"]}
     if args.command in {"handoff", "criteria"}:
         if not args.owner:
@@ -1168,25 +1194,11 @@ def run(args, root):
             raise ValueError("settled needs-user worker requires a recorded native session UUID")
         task["worker_settled"] = True
         event(task, "Worker settled; no outstanding background work: " + args.note, args.evidence)
-    elif args.command == "helper-open":
+    elif args.command in {"helper-open", "worker-open"}:
         if not args.owner or task["state"] not in {"starting", "running"} or not task["attempts"]:
-            raise ValueError("helper-open requires an owned active attempt")
-        attempt = task["attempts"][-1]
-        if attempt.get("route", "herdr") not in {"herdr", "herdr1"} or not attempt.get("pane"):
-            raise ValueError("helper-open requires a local Herdr worker pane")
-        prefix = ["herdr", "--session", args.herdr_session]
-        status = subprocess.check_output(prefix + ["status", "server"], text=True, timeout=10)
-        if "socket: " + task["owner"].rpartition("#")[0] not in status.splitlines():
-            raise ValueError("helper session must match the task owner socket")
-        created = json.loads(subprocess.check_output(prefix + [
-            "pane", "split", "--pane", attempt["pane"], "--direction", "right",
-            "--cwd", task["cwd"], "--no-focus"], text=True, timeout=10))
-        pane = created["result"]["pane"]
-        helper = {"pane": pane["pane_id"], "terminal_id": pane["terminal_id"],
-                  "kind": "shell", "agent": None, "creation_receipt": created}
-        attempt.setdefault("helpers", []).append(helper)
-        event(task, "Created helper " + helper["pane"])
-        result["helper"] = helper
+            raise ValueError("worker/helper-open requires an owned active attempt")
+        result.update(placement.open_allocation(root, task, args, save_task))
+        event(task, "Allocated " + result['placement']['role'] + " " + result['placement']['pane'])
     elif args.command == "helper":
         if not args.owner:
             raise ValueError("helper registration requires the controller owner")
@@ -1201,6 +1213,9 @@ def run(args, root):
         helper = next((h for h in helpers if h["pane"] == args.pane), None)
         if not helper or not helper.get("creation_receipt") or helper["terminal_id"] != args.terminal_id:
             raise ValueError("helper must come from this attempt's helper-open creation receipt")
+        if helper.get('placement'):
+            placement.validate_binding(root, task, helper, args.pane, args.terminal_id,
+                                       kind=args.kind, name=args.agent_name)
         helper.update(kind=args.kind, agent=args.agent_name)
         event(task, "Registered helper " + args.pane)
     elif args.command == "attempt":
@@ -1251,6 +1266,7 @@ def run(args, root):
             # Goes into the brief; every inbox message must carry it.
             "nonce": secrets.token_hex(8),
             "reuse": args.reuse_agent,
+            "notification_mode": "inbox-only",
             "launch_options": options,
         }
         if args.reuse_agent:
@@ -1278,6 +1294,10 @@ def run(args, root):
         if task["state"] not in {"starting", "running", "reviewing"}:
             raise ValueError("bind requires a live attempt")
         attempt = task["attempts"][-1]
+        if attempt.get('placement'):
+            if args.rebind:
+                raise ValueError('placement bindings are immutable; reconcile and reserve a new attempt')
+            placement.validate_binding(root, task, attempt, args.pane, args.terminal_id)
         if (attempt.get("route", "herdr") != "agent") != bool(args.pane):
             raise ValueError("bind the identity returned by the selected route")
         if (args.model or args.effort) and strict:
@@ -1497,7 +1517,7 @@ def main(argv=None):
         root = root_dir()
         # Readers never create or chmod the lock file and never write the ledger.
         readers = {"linear-audit", "project-get", "inbox", "prs"}
-        if args.command in readers and not (root / ".lock").exists():
+        if (args.command in readers or (args.command == 'closable' and not args.adopt)) and not (root / ".lock").exists():
             result = run(args, root)
         elif args.command in readers or (args.command == "closable" and not args.adopt):
             # Even chmod/open-for-write of .lock is forbidden for a read-only sweep.
