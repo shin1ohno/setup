@@ -240,6 +240,7 @@ gate('G13-foreground-program','Herdr.anchor_ok',"Path(foreground[0].get('argv', 
 gate('G13-hc-foreground-program','Hc.anchor_ok',"Path(item.get('foreground', {}).get('program') or item.get('foreground', {}).get('argv', [''])[0]).name not in {'sh', 'bash', 'zsh', 'fish', 'nu'}",'test_preview_hidden_hc_and_foreground_are_refused')
 gate('G13-unretired-member','containers',"if member.get('state')!='retired':\n    ledger_reconciled(root,member)",'test_preview_refuses_moved_or_unsettled_members','pass')
 gate('G05-zero-effect','discard_empty_intent',"not before or (before != current and not group.get('pre_dispatch_refused'))",'test_partial_rejected_create_never_retries')
+gate('G05-session-fingerprint','inventory_fingerprint',"group is not None and group.get('pre_create_inventory_scope') == 'intent-v1'",'test_rejected_intent_recovery_ignores_unrelated_session_changes')
 
 gate('G32-unlabeled-controller','authorize_helper_caller',"(attempt.get('placement') or {}).get('workspace_id') is not None",'test_delegated_legacy_requires_controller_attestation','True')
 gate('G13-member-anywhere','containers',"any(item.get('terminal_id',item.get('address'))==member['terminal_id'] and item.get('state')!='finished' for item in native_members)",'test_preview_refuses_moved_or_unsettled_members')

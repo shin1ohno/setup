@@ -1506,7 +1506,18 @@ def recover_group(root, registry, group, backend):
     save_registry(root, registry)
 
 
-def inventory_fingerprint(inventory):
+def inventory_fingerprint(inventory, group=None):
+    if group is not None and group.get('pre_create_inventory_scope') == 'intent-v1':
+        historical={old.get('workspace_id') for old in group.get('history',[])}
+        spaces={wid:space for wid,space in inventory['spaces'].items()
+                if wid == group.get('workspace_id') or (wid not in historical and
+                    any(space['native'].get(key) == group['name'] for key in ('label','name')))}
+        anchor=group['anchor']
+        terminals={address:item for address,item in inventory.get('terminals',{}).items()
+                   if address == anchor.get('pane') or item.get('name') == anchor['agent_name']
+                   or (group.get('workspace_id') is not None and
+                       item.get('labels',{}).get('herdr.space') == group['workspace_id'])}
+        inventory=dict(spaces=spaces,terminals=terminals)
     identities={address:{key:item.get(key) for key in ('address','created_ms','pid','argv','cwd','state','labels','parent','notify','die_with_parent')}
                 for address,item in inventory.get('terminals',{}).items()}
     topology={wid:dict(tabs=space['tabs'],panes=[{key:item.get(key) for key in ('workspace_id','tab_id','pane_id','terminal_id')}
@@ -1522,7 +1533,7 @@ def discard_empty_intent(root, registry, group, backend):
     if path.exists() or path.is_symlink():
         return False
     before=group.get('pre_create_inventory_sha256')
-    current=inventory_fingerprint(backend.inventory())
+    current=inventory_fingerprint(backend.inventory(),group)
     if not before or (before != current and not group.get('pre_dispatch_refused')):
         return False
     rejected=copy.deepcopy(group);rejected['state']='rejected';rejected['verified_inventory_sha256']=current
@@ -1572,7 +1583,8 @@ def new_group(root, registry, key, task, backend, previous=None):
         if existing_id not in historical_ids and (existing.get('label') == group['name'] or existing.get('name') == group['name']
                 or (group['workspace_id'] and existing.get('id') == group['workspace_id'])):
             raise ValueError('foreign display label/space ID collision; never adopt')
-    group['pre_create_inventory_sha256']=inventory_fingerprint(inventory)
+    group['pre_create_inventory_scope']='intent-v1'
+    group['pre_create_inventory_sha256']=inventory_fingerprint(inventory,group)
     registry['groups'][key] = group
     save_registry(root, registry)
     path = Path(root) / 'worker-spaces' / key / ('g'+str(generation)) / 'anchor.json'

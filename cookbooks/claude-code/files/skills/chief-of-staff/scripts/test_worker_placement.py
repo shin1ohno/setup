@@ -1796,6 +1796,77 @@ for line in sys.stdin:
             self.assertTrue(self.open(second['placement']['task_id'],route)['already_open'])
             self.assertTrue(list((self.root/'worker-spaces').glob('**/rejected-*.json')))
 
+    def test_rejected_intent_recovery_ignores_unrelated_session_changes(self):
+        import placement
+        for route in ['herdr1','hc']:
+            with self.subTest(route=route):
+                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+                world=self.world(route);first=self.task(route);original=world.native
+                pending=False
+                def refused(argv,**kwargs):
+                    nonlocal pending
+                    if (argv[0]=='herdr' and argv[3:5]==['workspace','create']) or (argv[0]=='hc' and argv[1]=='run'):
+                        world.calls.append(copy.deepcopy(argv));pending=True
+                        raise placement.NativeRejected('server refused creation')
+                    if pending:
+                        pending=False
+                        raise OSError('inventory transport failed after refusal')
+                    return original(argv,**kwargs)
+                with patch.object(placement,'native',refused):
+                    with self.assertRaises(placement.NativeRejected):self.open(first,route)
+                group=next(iter(placement.read_registry(self.root)['groups'].values()))
+                self.assertTrue(group['creation_rejected'])
+                self.assertEqual(group['state'],'ambiguous')
+                if route=='herdr1':
+                    original(['herdr','--session','fixture','workspace','create','--cwd','/owner',
+                              '--label','unrelated-owner-tab','--no-focus'])
+                else:
+                    world.terminals['t999']=world.terminal('t999',{},name='unrelated-owner-tab')
+                    world.doc['spaces'][0]['tabs'].append(dict(id='unrelated-tab',name='Owner',
+                        root=dict(id='unrelated-pane',type='block',content=dict(terminal='t999'))))
+                try:result=self.open(self.task(route),route)
+                except ValueError as error:self.fail('unrelated changes poisoned rejected intent: '+str(error))
+                self.assertIn('placement',result)
+                self.assertTrue(list((self.root/'worker-spaces').glob('**/rejected-*.json')))
+
+    def test_legacy_rejected_intent_keeps_full_inventory_proof(self):
+        import placement
+        for route in ['herdr1','hc']:
+            with self.subTest(route=route):
+                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+                world=self.world(route);original=world.native
+                backend=(placement.Herdr if route=='herdr1' else placement.Hc)(self.owner,'fixture',None,world.proof)
+                before=placement.inventory_fingerprint(backend.inventory())
+                def refused(argv,**kwargs):
+                    if (argv[0]=='herdr' and argv[3:5]==['workspace','create']) or (argv[0]=='hc' and argv[1]=='run'):
+                        raise placement.NativeRejected('server refused creation')
+                    return original(argv,**kwargs)
+                with patch.object(placement,'native',refused), patch.object(placement,'discard_empty_intent',side_effect=OSError('inventory unavailable')):
+                    with self.assertRaises(placement.NativeRejected):self.open(self.task(route),route)
+                registry=placement.read_registry(self.root);group=next(iter(registry['groups'].values()))
+                group.pop('pre_create_inventory_scope');group['pre_create_inventory_sha256']=before
+                placement.save_registry(self.root,registry)
+                self.assertIn('placement',self.open(self.task(route),route))
+
+    def test_rejected_intent_keeps_partial_native_objects_on_both_routes(self):
+        import placement
+        for route in ['herdr1','hc']:
+            with self.subTest(route=route):
+                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+                world=self.world(route);original=world.native;first=self.task(route)
+                def partial(argv,**kwargs):
+                    result=original(argv,**kwargs)
+                    if (argv[0]=='herdr' and argv[3:5]==['workspace','create']) or (argv[0]=='hc' and argv[1]=='run'):
+                        raise placement.NativeRejected('server failed after partial creation')
+                    return result
+                with patch.object(placement,'native',partial):
+                    for _ in range(2):
+                        with self.assertRaises(ValueError):self.open(first,route)
+                        registry=placement.read_registry(self.root)
+                        self.assertEqual(len(registry['groups']),1)
+                        self.assertEqual(next(iter(registry['groups'].values()))['state'],'ambiguous')
+                self.assertEqual(len(self.creates(world)),1)
+
     def test_preview_refuses_moved_or_unsettled_members(self):
         import placement
         for route in ['herdr1','hc']:
@@ -1931,10 +2002,17 @@ for line in sys.stdin:
         world=self.world();task=self.task()
         def refused(backend):
             world.panes[0]['terminal_id']='replacement-controller'
+            group=next(iter(placement.read_registry(self.root)['groups'].values()))
+            world.spaces.append(dict(workspace_id='w999',label=group['name']))
+            world.tabs['w999']=[dict(tab_id='w999:t1')]
+            world.panes.append(dict(workspace_id='w999',tab_id='w999:t1',pane_id='w999:p1',terminal_id='foreign'))
             raise ValueError('caller changed before dispatch')
         with patch.object(placement.Herdr,'before_mutation',refused):
             with self.assertRaises(ValueError):self.open(task)
         self.assertEqual(self.creates(world),[])
+        self.assertEqual(placement.read_registry(self.root)['groups'],{})
+        world.spaces=[space for space in world.spaces if space['workspace_id']!='w999']
+        del world.tabs['w999'];world.panes=[pane for pane in world.panes if pane['workspace_id']!='w999']
         try:result=self.open(self.task())
         except ValueError as error:self.fail('pre-dispatch refusal poisoned target: '+str(error))
         self.assertIn('placement',result)
