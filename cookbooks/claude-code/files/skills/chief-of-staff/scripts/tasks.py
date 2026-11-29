@@ -20,7 +20,15 @@ import tempfile
 import uuid
 from urllib.parse import urlsplit
 
-import placement
+try:
+    import placement
+except ModuleNotFoundError as error:
+    if error.name != 'placement':
+        raise
+    spec=importlib.util.spec_from_file_location('placement',Path(__file__).with_name('placement.py'))
+    placement=importlib.util.module_from_spec(spec)
+    sys.modules['placement']=placement
+    spec.loader.exec_module(placement)
 
 
 TRANSITIONS = {
@@ -160,6 +168,15 @@ def parser():
     sweep.add_argument("--machine", type=nonempty)
     sweep.add_argument("--containers", action="store_true", help="Read-only retained group preview")
     sweep.add_argument("--adopt", action="store_true", help="Persist proven missing terminal identities")
+    reconcile=sub.add_parser('group-reconcile',help='Record explicit reconciliation of a displaced owned generation')
+    reconcile.add_argument('--owner',required=True,type=nonempty)
+    route=reconcile.add_mutually_exclusive_group(required=True)
+    route.add_argument('--herdr-session',type=nonempty)
+    route.add_argument('--hc-session',type=nonempty)
+    reconcile.add_argument('--machine',type=nonempty)
+    reconcile.add_argument('--group-key',required=True,type=nonempty)
+    reconcile.add_argument('--generation',required=True,type=positive)
+    reconcile.add_argument('--evidence',required=True,type=Path)
     inbox = sub.add_parser("inbox", help="Read-only: unread worker inbox messages of the current attempt")
     ack = sub.add_parser("inbox-ack", help="Move one inbox message to inbox/read/ after acting on it")
     pr = sub.add_parser("pr", help="Record a GitHub pull request URL on the task (no network)")
@@ -174,20 +191,29 @@ def parser():
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
     for name in ("show", "attempt", "bind", "update", "reported", "extend", "receive", "observe",
-                 "check", "handoff", "criteria", "helper", "helper-open", "worker-open", "settle", "launch-command"):
+                 "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "placement-prune", "settle", "launch-command"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
         cmd.add_argument("--owner", type=nonempty)
-        if name in {"helper-open", "worker-open"}:
+        if name in {'helper','helper-open','helper-delegate'}:
+            cmd.add_argument('--attempt',dest='attempt_number',type=positive,required=name=='helper-delegate')
+            cmd.add_argument('--nonce',type=nonempty,required=name=='helper-delegate')
+            cmd.add_argument('--caller-proof',choices=('resolve','visual'),default='resolve')
+        if name in {"helper-open", "helper-delegate", "worker-open"}:
             route = cmd.add_mutually_exclusive_group(required=True)
             route.add_argument("--herdr-session", type=nonempty)
             route.add_argument("--hc-session", type=nonempty)
             cmd.add_argument("--machine", type=nonempty)
             cmd.add_argument("--launch-file", type=Path)
-            if name == "helper-open":
+            cmd.add_argument('--remote-cwd',type=nonempty,
+                             help='Explicit per-allocation cwd on the approved saved Herdr machine')
+            if name in {"helper-open","helper-delegate"}:
                 cmd.add_argument("--ordinal", type=positive)
                 cmd.add_argument("--kind", choices=("claude", "codex", "shell"), default="shell")
                 cmd.add_argument("--agent-name", type=nonempty)
+        elif name == 'placement-prune':
+            cmd.add_argument('--hc-session',required=True,type=nonempty)
+            cmd.add_argument('--ordinal',type=positive)
         elif name == "settle":
             cmd.add_argument("--session-id", type=nonempty)
             cmd.add_argument("--evidence", action="append", required=True, type=nonempty)
@@ -1064,6 +1090,8 @@ def run(args, root):
         return linear_audit(root, args.owner)
     if args.command == "closable":
         return closable(args, root)
+    if args.command == 'group-reconcile':
+        return placement.reconcile_container(root,args)
     if args.command == "prs":
         return list_prs(root, args.owner)
     if args.command == "journal":
@@ -1200,6 +1228,15 @@ def run(args, root):
             raise ValueError("settled needs-user worker requires a recorded native session UUID")
         task["worker_settled"] = True
         event(task, "Worker settled; no outstanding background work: " + args.note, args.evidence)
+        task['history'][-1]['settlement']=dict(attempt=attempt['number'],native_session=session,no_background_work=True)
+    elif args.command == 'placement-prune':
+        result.update(placement.prune_placement(root,task,args,model_matches))
+        event(task,'Pruned only the finished allocation leaf; retained anchor')
+    elif args.command == 'helper-delegate':
+        if not args.owner:
+            raise ValueError('helper-delegate requires its verified controller owner')
+        result['authority']=placement.issue_helper_authority(root,task,args)
+        event(task,'Controller issued immutable helper allocation authority')
     elif args.command in {"helper-open", "worker-open"}:
         if not args.owner or task["state"] not in {"starting", "running"} or not task["attempts"]:
             raise ValueError("worker/helper-open requires an owned active attempt")
@@ -1211,6 +1248,7 @@ def run(args, root):
         if not task.get("attempts") or task["state"] in TERMINAL:
             raise ValueError("helper requires an unfinished attempt")
         attempt = task["attempts"][-1]
+        helper_backend,helper_authorization=placement.authorize_helper_caller(root,task,args,'helper')
         if args.kind != "shell" and not args.agent_name:
             raise ValueError("agent helpers require their live agent name")
         if args.pane == task["owner"].rpartition("#")[2] or args.pane == attempt.get("pane"):
@@ -1219,10 +1257,15 @@ def run(args, root):
         helper = next((h for h in helpers if h["pane"] == args.pane), None)
         if not helper or not helper.get("creation_receipt") or helper["terminal_id"] != args.terminal_id:
             raise ValueError("helper must come from this attempt's helper-open creation receipt")
+        if helper_authorization:
+            helper_authorization.recheck()
+            helper['helper_audit']=helper_authorization.audit()
         if helper.get('placement'):
             placement.validate_binding(root, task, helper, args.pane, args.terminal_id,
-                                       kind=args.kind, name=args.agent_name)
+                                       kind=args.kind, name=args.agent_name,backend=helper_backend)
         helper.update(kind=args.kind, agent=args.agent_name)
+        if helper.get('placement'):
+            placement.record_helper_observation(root,helper)
         event(task, "Registered helper " + args.pane)
     elif args.command == "attempt":
         if task["state"] not in {"queued", "retry", "needs-user"}:
@@ -1273,6 +1316,7 @@ def run(args, root):
             "nonce": secrets.token_hex(8),
             "reuse": args.reuse_agent,
             "notification_mode": "inbox-only",
+            "creator_owner": task['owner'], "owner_epoch": placement.owner_epoch(task),
             "launch_options": options,
         }
         if args.reuse_agent:
@@ -1524,7 +1568,7 @@ def main(argv=None):
         root = root_dir()
         # Readers never create or chmod the lock file and never write the ledger.
         readers = {"linear-audit", "project-get", "inbox", "prs"}
-        if (args.command in readers or (args.command == 'closable' and not args.adopt)) and not (root / ".lock").exists():
+        if (args.command in readers or (args.command == 'closable' and args.containers and not args.adopt)) and not (root / ".lock").exists():
             result = run(args, root)
         elif args.command in readers or (args.command == "closable" and not args.adopt):
             # Even chmod/open-for-write of .lock is forbidden for a read-only sweep.

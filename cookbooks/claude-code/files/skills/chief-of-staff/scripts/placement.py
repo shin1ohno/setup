@@ -4,7 +4,8 @@ import copy
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import pwd
 import re
 import secrets
 import selectors
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 
 LIMIT = 2 * 1024 * 1024
 DOC_LIMIT = 1024 * 1024
@@ -149,6 +151,504 @@ def caller_proof(owner):
     if not proof.get('verified') or found != owner:
         raise ValueError('placement requires the verified controller owner')
     return proof
+
+
+def owner_epoch(task):
+    handoffs = [entry['handoff'] for entry in task.get('history', []) if 'handoff' in entry]
+    return hashlib.sha256(compact(dict(owner=task['owner'], handoffs=handoffs)).encode()).hexdigest()
+
+
+def _helper_resolver(action):
+    path = Path(pwd.getpwuid(os.getuid()).pw_dir) / '.agents/skills/herdr/caller-context.py'
+    return native([sys.executable, str(path), action])
+
+
+def resolve_helper_caller(mode):
+    if 'COS_CALLER_CONTEXT' in os.environ:
+        raise ValueError('helper authentication rejects a substituted proof provider')
+    proof = _helper_resolver('verify' if mode == 'visual' else 'resolve')
+    if not isinstance(proof, dict) or proof.get('verified') is not True:
+        raise ValueError('managed helper did not verify the actual caller')
+    if mode == 'visual' and proof.get('method') != 'session-visual-challenge':
+        raise ValueError('visual proof must be consumed by the managed verifier')
+    if mode == 'resolve' and proof.get('method') not in {
+            'foreground-ancestry','foreground-resume-session','hc-foreground-ancestry'}:
+        raise ValueError('helper caller used an unsupported managed proof method')
+    return proof
+
+
+def proof_owner(proof):
+    return proof.get('owner') or (str(proof.get('socket', ''))+'#'+str(proof.get('pane_id', '')))
+
+
+def target_native(target, *args, raw=False):
+    if target['route'] == 'hc':
+        if 'HC_SOCKET' in os.environ:
+            raise ValueError('HC_SOCKET override is forbidden')
+        return native(['hc', *args], env=dict(os.environ, HC_SESSION=target['session']), raw=raw)
+    prefix = ['herdr', '--machine', target['machine_id']] if target['machine_id'] else ['herdr', '--session', target['session']]
+    return native([*prefix, *args], raw=raw)
+
+
+def process_facts(argv):
+    argv=list(argv or [])
+    original=hashlib.sha256(compact(argv).encode()).hexdigest()
+    if argv and Path(argv[0]).name == 'env':
+        argv=argv[1:]
+        while argv:
+            if argv[0] in {'-u','--unset'}:
+                argv=argv[2:]
+            elif '=' in argv[0] and not argv[0].startswith('-'):
+                argv=argv[1:]
+            else:
+                break
+    program=Path(argv[0]).name if argv else None
+    session=None
+    for index,value in enumerate(argv[:-1]):
+        if value in {'resume','--resume','--session-id'} and re.fullmatch(r'[0-9a-f-]{36}',argv[index+1]):
+            session=argv[index+1]
+    return dict(argv_sha256=original,program=program,native_session=session)
+
+
+def native_identity(target, pane):
+    """Identity and process facts only; never store terminal text or environments."""
+    if target['route'] == 'hc':
+        core = target_native(target, 'server', 'status', '--json')['core']['id']
+        if core != target['socket_or_core']:
+            raise ValueError('authority target core changed')
+        item = target_native(target, 'get', '--json', pane)
+        if item.get('address') != pane or item.get('state') != 'live':
+            raise ValueError('authority terminal is absent/finished')
+        if target_native(target, 'server', 'status', '--json')['core']['id'] != core:
+            raise ValueError('core changed during native identity read')
+        labels = item.get('labels', {})
+        foreground = item.get('foreground') or {}
+        return dict(route='hc', core_id=core, pane=pane, terminal_id=pane,
+            created_ms=item.get('created_ms'), name=item.get('name'), launch=process_facts(item.get('argv')),
+            pid=item.get('pid'), foreground_pid=foreground.get('pid'),
+            foreground=process_facts(foreground.get('argv')), cwd=foreground.get('cwd') or item.get('cwd'),
+            workspace_id=labels.get('herdr.space'), tab_id=labels.get('herdr.tab'),
+            labels={key:value for key,value in labels.items() if key in
+                {'herdr.space','herdr.tab','cos.owner','cos.allocation','cos.role'}})
+    if not target['machine_id']:
+        status = target_native(target, 'status', 'server', raw=True)
+        if ('socket: '+target['socket_or_core']) not in status.splitlines():
+            raise ValueError('authority target socket changed')
+    raw_pane = pane.rpartition('#')[2] if pane.startswith('machine:') else pane
+    item = target_native(target, 'pane', 'get', raw_pane)['result']['pane']
+    agent = target_native(target, 'agent', 'get', raw_pane)['result']['agent']
+    process = target_native(target, 'pane', 'process-info', '--pane', raw_pane)['result']['process_info']
+    foreground = process.get('foreground_processes')
+    if (not isinstance(foreground, list) or len(foreground) != 1 or not foreground[0].get('pid')
+            or item.get('pane_id') != raw_pane or not item.get('terminal_id')
+            or agent.get('terminal_id') != item.get('terminal_id') or agent.get('agent') != item.get('agent')):
+        raise ValueError('incomplete or conflicting native agent/process identity')
+    return dict(route='herdr1', pane=pane, native_pane=raw_pane, terminal_id=item['terminal_id'],
+        name=agent.get('name'), kind=agent.get('agent'), workspace_id=item.get('workspace_id'),
+        tab_id=item.get('tab_id'), pid=process.get('shell_pid'), foreground_pid=foreground[0]['pid'],
+        foreground=process_facts(foreground[0].get('argv')), cwd=foreground[0].get('cwd') or item.get('cwd'))
+
+
+def snapshot_identity(snapshot):
+    return {key:value for key,value in snapshot.items() if key != 'cwd'}
+
+
+def controller_identity(target, owner):
+    endpoint, _, pane = owner.rpartition('#')
+    if ((target['route'] == 'hc' and endpoint != 'hc:'+target['session'])
+            or (target['route'] == 'herdr1' and not target['machine_id'] and endpoint != target['socket_or_core'])):
+        raise ValueError('controller owner is not on the authority endpoint')
+    if target['machine_id']:
+        raise ValueError('remote delegation has no local controller attestation route')
+    return dict(native_identity(target, pane), owner=owner)
+
+
+def same_controller(expected, actual):
+    if snapshot_identity(expected) != snapshot_identity(actual):
+        raise ValueError('controller identity/process was replaced')
+
+
+def current_attempt(task, args, required=True):
+    if not task.get('attempts'):
+        raise ValueError('helper authority requires a reserved attempt')
+    attempt = task['attempts'][-1]
+    if task['state'] not in {'starting', 'running'}:
+        raise ValueError('delegation requires an active task')
+    if attempt.get('ended_at'):
+        raise ValueError('delegation ends with its attempt')
+    if task.get('worker_settled'):
+        raise ValueError('a settled worker has no helper authority')
+    number, nonce = getattr(args, 'attempt_number', None), getattr(args, 'nonce', None)
+    if required or number is not None or nonce is not None:
+        if number != attempt['number']:
+            raise ValueError('helper caller named a stale attempt')
+        if nonce != attempt.get('nonce'):
+            raise ValueError('helper caller named a stale nonce')
+    return attempt
+
+
+def verify_attempt_worker(root, task, worker, target, proof=None, expected=None, allow_recovery=False):
+    """Validate this task's worker receipt and the freshly observed native worker."""
+    attempt = task['attempts'][-1]
+    if not attempt.get('pane'):
+        raise ValueError('delegation requires a bound worker')
+    member = attempt.get('placement')
+    if member is not None:
+        if (member.get('task_id') != task['id'] or member.get('attempt') != attempt['number']
+                or member.get('role') != 'worker'):
+            raise ValueError('receipt is not this task/attempt worker')
+        if member.get('target') != target or member.get('pane') != attempt['pane']:
+            raise ValueError('worker binding/target differs from its receipt')
+        # Construct only a read adapter; no caller/controller proof is manufactured.
+        backend = receipt_adapter(target)
+        validate_record(root, backend, member)
+        group = history_group(read_registry(root), member['group_key'], member['generation'])
+        if (group['creator_owner'] != member['creator_owner'] or group['target'] != target
+                or group['key'] != group_key(group['creator_owner'], target)):
+            raise ValueError('worker controller/group provenance changed')
+        matches = [m for m in group['members'] if m.get('allocation_id') == member['allocation_id']]
+        if (len(matches) != 1 or any(matches[0].get(key) != member.get(key) for key in
+                ('task_id','attempt','role','creator_owner','target','generation','pane','terminal_id',
+                 'creation_receipt','creation_sha256'))):
+            raise ValueError('worker is not the original group member')
+        for field in ('pane','terminal_id','workspace_id','tab_id'):
+            if worker.get(field) != member.get(field):
+                raise ValueError('native worker location/terminal changed: '+field)
+        if target['route'] == 'hc':
+            if worker.get('core_id') != member.get('core_id') or worker.get('created_ms') != member.get('created_ms'):
+                raise ValueError('hc worker creation identity changed')
+            for key,value in member['labels'].items():
+                if worker.get('labels', {}).get(key) != value:
+                    raise ValueError('hc worker label changed: '+key)
+            raw = check_receipt(member)
+            if not allow_recovery and (worker.get('launch',{}).get('argv_sha256') != process_facts(raw.get('argv'))['argv_sha256']
+                    or worker.get('pid') != member.get('pid')):
+                raise ValueError('hc worker recovered/replaced its native program')
+    else:
+        for field in ('terminal_id','created_ms','core_id'):
+            if attempt.get(field) is not None and attempt[field] != worker.get(field):
+                raise ValueError('legacy historical identity conflicts: '+field)
+    if worker.get('name') != attempt.get('agent'):
+        raise ValueError('native worker name changed')
+    if target['route'] == 'herdr1' and worker.get('kind') != attempt['kind']:
+        raise ValueError('native worker kind changed')
+    if worker.get('foreground',{}).get('program') != attempt['kind']:
+        raise ValueError('native foreground is not the reserved worker harness')
+    if proof is not None:
+        if target['route'] == 'hc':
+            if (proof.get('method') != 'hc-foreground-ancestry' or proof.get('server') != target['session']
+                    or proof.get('terminal_id') != worker['pane']
+                    or proof.get('owner') != 'hc:'+target['session']+'#'+worker['pane']):
+                raise ValueError('managed hc proof is for another route/namespace/worker')
+        elif (proof.get('session') != target['session'] or proof.get('socket') != target['socket_or_core']
+                or proof.get('pane_id') != worker.get('native_pane')):
+            raise ValueError('managed Herdr proof is for another worker/endpoint')
+    if expected is not None and snapshot_identity(expected) != snapshot_identity(worker):
+        raise ValueError('worker native/process identity changed during authorization')
+    return worker
+
+
+def receipt_adapter(target):
+    """Pure receipt decoder; never supplies authority to a native operation."""
+    backend = Herdr.__new__(Herdr) if target['route'] == 'herdr1' else Hc.__new__(Hc)
+    backend.target = target
+    if isinstance(backend, Herdr):
+        backend.machine = target['machine_id']
+    return backend
+
+
+def read_reference(root, reference, expected):
+    if not isinstance(reference, dict) or reference.get('path') != str(expected):
+        raise ValueError('authority reference is not the expected contained regular file')
+    path = Path(reference['path'])
+    if not path.is_relative_to(Path(root).absolute()):
+        raise ValueError('foreign authority path')
+    raw = read_bytes(path)
+    if hashlib.sha256(raw).hexdigest() != reference.get('sha256'):
+        raise ValueError('authority receipt hash changed')
+    return json.loads(raw)
+
+
+def helper_authority(root, task):
+    attempt = task['attempts'][-1]
+    member = attempt.get('placement')
+    if member is not None:
+        # Damaged placed records never downgrade into legacy attestations.
+        validate_record(root, receipt_adapter(member['target']), member)
+    explicit = attempt.get('helper_authority')
+    if explicit:
+        expected = Path(root) / task['id'] / ('helper-authority-'+str(attempt['number'])) / (explicit['id']+'.json')
+        body = read_reference(root, explicit, expected)
+        source, reference = 'attestation', explicit
+    elif member is not None:
+        expected = Path(root) / task['id'] / ('placement-'+str(attempt['number'])) / (member['allocation_id']+'-authority.json')
+        reference = member.get('controller_authority')
+        body = read_reference(root, reference, expected)
+        source = 'placement'
+        if (attempt.get('creator_owner') != task['owner'] or attempt.get('owner_epoch') != owner_epoch(task)
+                or member.get('creator_owner') != task['owner']):
+            raise ValueError('implicit helper authority does not survive handoff')
+    else:
+        raise ValueError('legacy worker needs a current controller helper-delegate attestation')
+    if (body.get('version') != 1 or body.get('purpose') not in {'helper-allocation','worker-allocation'}
+            or body.get('task_id') != task['id'] or body.get('attempt') != attempt['number']
+            or body.get('nonce') != attempt['nonce'] or body.get('issuer_owner') != task['owner']
+            or body.get('owner_epoch') != owner_epoch(task)
+            or body.get('group_key') != group_key(task['owner'], body['target'])
+            or body.get('controller', {}).get('owner') != task['owner']):
+        raise ValueError('helper authority task/attempt/nonce/owner/epoch/target binding changed')
+    if source == 'attestation':
+        if body.get('allowed_operations') != ['helper-open','helper']:
+            raise ValueError('attestation has invalid helper-only operations')
+        if member is not None and body.get('worker_receipt') != {
+                'path':member['creation_receipt'], 'sha256':member['creation_sha256']}:
+            raise ValueError('attestation refers to another worker creation receipt')
+    return source, reference, body
+
+
+def requested_target(task, args, authority=None):
+    attempt = task['attempts'][-1]
+    route = 'hc' if getattr(args, 'hc_session', None) else 'herdr1'
+    session = args.hc_session if route == 'hc' else args.herdr_session
+    machine = getattr(args, 'machine', None)
+    if authority:
+        target = authority['target']
+    elif attempt.get('placement') is not None:
+        target = attempt['placement']['target']
+    elif route == 'hc':
+        if 'HC_SOCKET' in os.environ:
+            raise ValueError('HC_SOCKET override is forbidden')
+        status = native(['hc','server','status','--json'], env=dict(os.environ, HC_SESSION=session))
+        target = dict(route=route,session=session,socket_or_core=status['core']['id'],machine_id=None)
+    else:
+        target = dict(route=route,session=session,socket_or_core=task['owner'].rpartition('#')[0],machine_id=machine)
+    if (route != target['route'] or session != target['session'] or machine != target['machine_id']):
+        raise ValueError('requested helper target differs from recorded authority')
+    if ('herdr1' if attempt.get('route','herdr') == 'herdr' else attempt['route']) != route:
+        raise ValueError('helper target route differs from its worker')
+    return target
+
+
+class HelperAuthorization:
+    """Separate actual caller evidence from controller identity and authority."""
+    def __init__(self, root, task, args, action, caller, controller, worker, target,
+                 source, reference=None, body=None, delegated=False):
+        self.root, self.args, self.action = root, args, action
+        self.task_id, self.attempt = task['id'], task['attempts'][-1]['number']
+        self.nonce, self.owner, self.epoch = task['attempts'][-1]['nonce'], task['owner'], owner_epoch(task)
+        self.caller, self.controller, self.worker_native, self.target = caller, controller, worker, target
+        member=task['attempts'][-1].get('placement') if worker is not None else None
+        self.worker_receipt=(dict(path=member['creation_receipt'],sha256=member['creation_sha256'],
+            allocation_id=member['allocation_id'],group_key=member['group_key'],generation=member['generation'])
+            if member else None)
+        self.authority_source, self.reference, self.body = source, reference, body
+        self.delegated, self.native_calls = delegated, 0
+
+    def recheck(self):
+        task = json.loads(read_bytes(Path(self.root)/self.task_id/'task.json'))
+        attempt = task['attempts'][-1]
+        if (task['owner'] != self.owner or owner_epoch(task) != self.epoch
+                or attempt['number'] != self.attempt or attempt['nonce'] != self.nonce):
+            raise ValueError('helper authority changed before native mutation')
+        current_attempt(task, self.args, required=self.delegated)
+        if self.delegated:
+            source, reference, body = helper_authority(self.root, task)
+            if source != self.authority_source or reference != self.reference or body != self.body:
+                raise ValueError('active helper authority was replaced')
+        controller = controller_identity(self.target, self.owner)
+        same_controller(self.controller, controller)
+        if self.worker_native is not None:
+            worker = native_identity(self.target, attempt['pane'])
+            verify_attempt_worker(self.root, task, worker, self.target,
+                                  expected=self.worker_native,allow_recovery=self.authority_source=='attestation')
+        return task
+
+    def audit(self):
+        identity = secrets.token_hex(16)
+        path = Path(self.root)/self.task_id/('helper-audits-'+str(self.attempt))/(identity+'.json')
+        body = dict(version=1, purpose='helper-caller-audit', task_id=self.task_id,
+            attempt=self.attempt, action=self.action, caller=self.caller,
+            controller=self.controller, worker=self.worker_native, worker_receipt=self.worker_receipt, target=self.target,
+            authority_source=self.authority_source, authority_reference=self.reference,
+            owner_epoch=self.epoch)
+        write_json(path, body, exclusive=True)
+        return dict(path=str(path),sha256=hashlib.sha256(read_bytes(path)).hexdigest())
+
+
+def authorize_helper_caller(root, task, args, action):
+    if action not in {'helper-open','helper'}:
+        raise ValueError('worker delegation is limited to helper allocation and registration')
+    if getattr(args,'owner',None) != task['owner']:
+        raise ValueError('helper owner must be the current supervising controller')
+    if not task.get('attempts'):
+        raise ValueError('helper needs a current attempt')
+    attempt = task['attempts'][-1]
+    if getattr(args,'attempt_number',None) is not None or getattr(args,'nonce',None) is not None:
+        current_attempt(task,args,required=False)
+    if action == 'helper' and not getattr(args,'herdr_session',None) and not getattr(args,'hc_session',None):
+        from types import SimpleNamespace
+        recorded = (attempt.get('placement') or {}).get('target')
+        if attempt.get('helper_authority'):
+            _,_,body = helper_authority(root,task)
+            recorded = body['target']
+        if recorded is None:
+            proof = resolve_helper_caller(getattr(args,'caller_proof','resolve'))
+            if proof_owner(proof) != task['owner']:
+                raise ValueError('legacy worker registration needs a current controller attestation')
+            values = vars(args).copy()
+            values.update(herdr_session=proof.get('session') if proof.get('method') != 'hc-foreground-ancestry' else None,
+                          hc_session=proof.get('server') if proof.get('method') == 'hc-foreground-ancestry' else None,
+                          machine=None)
+            return adapter(task['owner'],SimpleNamespace(**values),proof=proof),None
+        values = vars(args).copy()
+        values.update(herdr_session=recorded['session'] if recorded['route']=='herdr1' else None,
+                      hc_session=recorded['session'] if recorded['route']=='hc' else None,
+                      machine=recorded['machine_id'])
+        args = SimpleNamespace(**values)
+    source = reference = body = None
+    # Read recorded authority before the resolver where it exists, so native
+    # observations straddle the allocator-owned proof invocation.
+    if attempt.get('placement') is not None or attempt.get('helper_authority'):
+        try:
+            source, reference, body = helper_authority(root, task)
+        except ValueError:
+            # Controllers retain their original helper path; workers cannot
+            # use a damaged/missing authority. The proof below selects the path.
+            source = 'unusable'
+    target = requested_target(task, args, body)
+    if target['route']=='hc' and '/' in (attempt.get('pane') or ''):
+        raise ValueError('remote hc helper allocation is outside the local allocator contract')
+    if getattr(args, 'caller_proof', 'resolve') == 'visual' and target['route'] == 'hc':
+        raise ValueError('hc helper authentication does not accept visual proof')
+    controller_before = worker_before = None
+    if not target['machine_id']:
+        controller_before = controller_identity(target, task['owner'])
+        if attempt.get('pane'):
+            worker_before = native_identity(target, attempt['pane'])
+    proof = resolve_helper_caller(getattr(args, 'caller_proof', 'resolve'))
+    if proof_owner(proof) == task['owner']:
+        current_attempt(task, args, required=False)
+        backend = adapter(task['owner'], args, proof=proof)
+        if target['machine_id']:
+            # Controller-only saved-machine allocation keeps the original
+            # target/caller path; no worker proof is forwarded.
+            return backend, None
+        after = controller_identity(target, task['owner'])
+        same_controller(controller_before, after)
+        context = HelperAuthorization(root,task,args,action,proof,after,None,target,'controller')
+        backend.authorization = context
+        return backend, context
+    current_attempt(task, args, required=True)
+    if getattr(args, 'ordinal', None) is None and action == 'helper-open':
+        raise ValueError('a worker must supply an explicit helper ordinal')
+    if target['machine_id'] or '/' in (attempt.get('pane') or ''):
+        raise ValueError('remote worker proof forwarding is not authorized')
+    if source in {None,'unusable'}:
+        # Re-run validation to expose the exact missing/damaged receipt.
+        source, reference, body = helper_authority(root, task)
+    if source == 'attestation':
+        if snapshot_identity(body['worker']) != snapshot_identity(worker_before):
+            raise ValueError('worker differs from current controller attestation')
+    process_epoch=attempt.get('helper_native_epoch')
+    if source == 'placement' and process_epoch is not None:
+        if (process_epoch.get('owner_epoch') != owner_epoch(task)
+                or process_epoch.get('worker_receipt_sha256') != attempt['placement']['creation_sha256']
+                or process_epoch.get('worker') != snapshot_identity(worker_before)):
+            raise ValueError('implicit helper process authority was replaced; controller attestation required')
+    verify_attempt_worker(root, task, worker_before, target, proof,allow_recovery=source=='attestation')
+    after = native_identity(target, attempt['pane'])
+    verify_attempt_worker(root, task, after, target, proof, worker_before,allow_recovery=source=='attestation')
+    controller_after = controller_identity(target, task['owner'])
+    same_controller(controller_before, controller_after)
+    same_controller(body['controller'], controller_after)
+    if controller_after.get('workspace_id') == (attempt.get('placement') or {}).get('workspace_id'):
+        raise ValueError('controller is inside the worker group')
+    context = HelperAuthorization(root,task,args,action,proof,controller_after,after,target,
+                                   source,reference,body,delegated=True)
+    context.recheck()
+    return delegated_adapter(context), context
+
+
+def issue_helper_authority(root, task, args):
+    if args.owner != task['owner']:
+        raise ValueError('only the current controller may attest a worker')
+    attempt = current_attempt(task, args)
+    if not attempt.get('pane'):
+        raise ValueError('controller attestation requires a bound worker')
+    target = requested_target(task, args)
+    if target['machine_id'] or '/' in attempt['pane']:
+        raise ValueError('this build does not issue remote proof attestations')
+    if getattr(args, 'caller_proof', 'resolve') == 'visual' and target['route'] == 'hc':
+        raise ValueError('hc attestation does not accept visual proof')
+    controller_before = controller_identity(target, task['owner'])
+    worker_before = native_identity(target, attempt['pane'])
+    proof = resolve_helper_caller(getattr(args, 'caller_proof', 'resolve'))
+    if proof_owner(proof) != task['owner']:
+        raise ValueError('only the verified controller may issue helper-delegate authority')
+    adapter(task['owner'], args, proof=proof)
+    verify_attempt_worker(root, task, worker_before, target,allow_recovery=True)
+    worker_after = native_identity(target, attempt['pane'])
+    verify_attempt_worker(root,task,worker_after,target,expected=worker_before,allow_recovery=True)
+    controller_after = controller_identity(target,task['owner'])
+    same_controller(controller_before,controller_after)
+    identity = secrets.token_hex(16)
+    body = dict(version=1,purpose='helper-allocation',id=identity,issued_at=datetime.now(timezone.utc).isoformat(),
+        task_id=task['id'],attempt=attempt['number'],nonce=attempt['nonce'],issuer_owner=task['owner'],
+        issuer_method=proof.get('method'),controller=controller_after,worker=worker_after,target=target,
+        owner_epoch=owner_epoch(task),group_key=group_key(task['owner'],target),
+        allowed_operations=['helper-open','helper'],scope=task.get('scope'),
+        brief=str(Path(root)/task['id']/('brief-'+str(attempt['number'])+'.md')),
+        historical={key:attempt.get(key) for key in ('terminal_id','core_id','created_ms','native_session','observed_session')},
+        recipes={})
+    body['historical_presence']={key:attempt.get(key) is not None for key in body['historical']}
+    known_session=attempt.get('native_session') or attempt.get('observed_session')
+    if known_session:
+        live_session=worker_after.get('foreground',{}).get('native_session') or worker_after.get('launch',{}).get('native_session')
+        if live_session != known_session:
+            raise ValueError('recorded conversation UUID cannot be corroborated by native process evidence; controller allocation remains available')
+    member = attempt.get('placement')
+    if member:
+        body['worker_receipt'] = dict(path=member['creation_receipt'],sha256=member['creation_sha256'])
+    path = getattr(args,'launch_file',None)
+    if path:
+        if not args.ordinal or args.kind == 'shell' or not args.agent_name:
+            raise ValueError('agent recipe approval requires ordinal, explicit kind and agent name')
+        path = Path(path)
+        if not path.is_absolute() or not path.is_relative_to(Path(root)/task['id']):
+            raise ValueError('controller-prepared recipe must be inside this task directory')
+        raw = read_bytes(path)
+        recipe = json.loads(raw)
+        if (not isinstance(recipe.get('argv'),list) or not recipe['argv']
+                or recipe.get('cwd') != task['cwd'] or not isinstance(recipe.get('env_set'),dict)
+                or not isinstance(recipe.get('env_unset'),list)
+                or not any(Path(arg).name == args.kind for arg in recipe['argv'])):
+            raise ValueError('controller-prepared helper recipe is invalid')
+        body['recipes'][str(args.ordinal)] = dict(path=str(path),sha256=hashlib.sha256(raw).hexdigest(),
+            kind=args.kind,agent_name=args.agent_name)
+    body['worker_sha256']=hashlib.sha256(compact(worker_after).encode()).hexdigest()
+    body['controller_sha256']=hashlib.sha256(compact(controller_after).encode()).hexdigest()
+    output = Path(root)/task['id']/('helper-authority-'+str(attempt['number']))/(identity+'.json')
+    write_json(output,body,exclusive=True)
+    reference = dict(id=identity,path=str(output),sha256=hashlib.sha256(read_bytes(output)).hexdigest())
+    attempt['helper_authority'] = reference
+    return reference
+
+
+def delegated_adapter(context):
+    if not isinstance(context, HelperAuthorization) or not context.delegated:
+        raise ValueError('only helper authorization constructs a delegated context')
+    target = context.target
+    backend = receipt_adapter(target)
+    backend.owner = context.owner
+    backend.proof = context.caller
+    backend.controller = context.controller.get('native_pane',context.controller['pane'])
+    backend.authorization = context
+    backend.controller_cwd = context.controller.get('cwd')
+    if isinstance(backend, Herdr):
+        backend.prefix = ['herdr','--session',target['session']]
+    else:
+        backend.env = dict(os.environ,HC_SESSION=target['session'])
+    return backend
 
 
 class Connect:
@@ -304,6 +804,9 @@ class Herdr:
                 raise ValueError('duplicate native workspace')
             tabs = self.call('tab', 'list', '--workspace', wid)['result']['tabs']
             items = self.call('pane', 'list', '--workspace', wid)['result']['panes']
+            tab_ids=[tab['tab_id'] for tab in tabs]
+            if len(tab_ids)!=len(set(tab_ids)) or {pane.get('tab_id') for pane in items}!=set(tab_ids):
+                raise ValueError('incomplete/ambiguous workspace tab/pane inventory')
             spaces[wid] = dict(native=workspace, tabs=tabs, panes=items)
             for item in items:
                 if item['pane_id'] in panes:
@@ -315,6 +818,7 @@ class Herdr:
         return dict(spaces=spaces, panes=panes)
 
     def create_group(self, group, cwd):
+        self.before_mutation()
         return self.call('workspace', 'create', '--cwd', cwd, '--label', group['name'], '--no-focus')
 
     def create_member(self, group, member, cwd, recipe):
@@ -322,13 +826,20 @@ class Herdr:
                 '--label', member['label'], '--no-focus']
         for key, value in (recipe or {}).get('env_set', {}).items():
             args += ['--env', key+'='+value]
+        self.before_mutation()
         return self.call(*args)
+
+    def before_mutation(self):
+        context = getattr(self,'authorization',None)
+        if context:
+            context.recheck()
+            context.native_calls += 1
 
     def identities(self, response, member):
         data = response['result']
         pane = data['root_pane']
         pid = pane['pane_id']
-        return dict(workspace_id=data.get('workspace', {}).get('workspace_id') or pid.split(':')[0],
+        return dict(workspace_id=data['workspace']['workspace_id'] if 'workspace' in data else pane['workspace_id'],
                     tab_id=data['tab']['tab_id'], pane=('machine:'+self.machine+'#'+pid if self.machine else pid),
                     native_pane=pid, terminal_id=pane['terminal_id'], created_ms=None)
 
@@ -337,12 +848,18 @@ class Herdr:
         item = inventory['panes'].get(old)
         if item is not None and item.get('terminal_id') == member.get('terminal_id'):
             return item
+        if member.get('role')=='anchor':
+            anchors=[p for p in inventory['panes'].values() if p.get('terminal_id')==member.get('terminal_id')]
+            if len(anchors)==1: return anchors[0]
+            if len(anchors)>1: raise ValueError('ambiguous anchor terminal identity')
         found = [p for p in inventory['panes'].values() if p.get('terminal_id') == member.get('terminal_id')
-                 and p.get('name') == member.get('agent_name') and p.get('agent') == member.get('kind')]
+                 and p.get('name') == member.get('observed_agent_name',member.get('agent_name'))
+                 and p.get('agent') == member.get('observed_kind',member.get('kind'))]
         if len(found) == 1:
             return found[0]
-        if item is not None or found or any(p.get('name') == member.get('agent_name')
-                and p.get('agent') == member.get('kind') for p in inventory['panes'].values()):
+        if item is not None or found or any(p.get('terminal_id')==member.get('terminal_id') or
+                (p.get('name') == member.get('observed_agent_name',member.get('agent_name'))
+                and p.get('agent') == member.get('observed_kind',member.get('kind'))) for p in inventory['panes'].values()):
             raise ValueError('replaced or ambiguous terminal identity')
         return None
 
@@ -411,7 +928,13 @@ class Hc:
                 continue
             if address in terminals:
                 raise ValueError('duplicate native terminal')
-            terminals[address] = terminal
+            detail = self.call('get', '--json', address)
+            if (detail.get('address') != address or type(detail.get('created_ms')) is not int
+                    or not isinstance(detail.get('labels'), dict) or detail.get('state') != terminal.get('state')):
+                raise ValueError('incomplete or changed hc native terminal inventory')
+            terminals[address] = detail
+        if self.controller not in terminals:
+            raise ValueError('verified controller is absent from complete terminal inventory')
         with self.connect() as connection:
             self.attest_connection(connection)
             doc = connection.request('doc.get', {'name': 'herdr-app'})
@@ -442,8 +965,15 @@ class Hc:
                 command += ['-u', key]
             command += [key+'='+value for key, value in recipe['env_set'].items()]
             args += ['--', *command, *recipe['argv']]
+        self.before_mutation()
         response = self.call(*args)
         return response
+
+    def before_mutation(self):
+        context = getattr(self,'authorization',None)
+        if context:
+            context.recheck()
+            context.native_calls += 1
 
     def labels(self, group, member):
         labels = {'herdr.space': group['workspace_id'], 'herdr.tab': member['tab_id'], 'cos.owner': group['key']}
@@ -457,7 +987,7 @@ class Hc:
         return self.run(group, member, cwd, recipe)
 
     def identities(self, response, member):
-        return dict(workspace_id=member['workspace_id'], tab_id=member['tab_id'],
+        return dict(workspace_id=response['labels']['herdr.space'], tab_id=response['labels']['herdr.tab'],
                     pane=response['address'], terminal_id=response['address'],
                     core_id=self.target['socket_or_core'], created_ms=response['created_ms'],
                     pid=response.get('pid'), labels=member['labels'], parent=response.get('parent'))
@@ -480,7 +1010,7 @@ class Hc:
         item = inventory['terminals'].get(member.get('pane'))
         if item is None or item.get('state') == 'finished':
             return None
-        self.verify_terminal(member)
+        item = self.verify_terminal(member)
         location = inventory['panes'].get(member['pane'])
         return dict(item, pane_id=member['pane'], terminal_id=member['pane'],
                     workspace_id=location.get('workspace_id') if location else None,
@@ -543,6 +1073,7 @@ class Hc:
                 current = connection.request('doc.get', {'name': 'herdr-app'})
                 candidate = self.intent(current['value'], group, member)
                 try:
+                    self.before_mutation()
                     result = connection.request('doc.set', dict(name='herdr-app',
                         version=current['version'], value=candidate))
                     actual = connection.request('doc.get', {'name': 'herdr-app'})
@@ -550,8 +1081,7 @@ class Hc:
                         raise ValueError('publication readback differs from intent')
                     return result
                 except Conflict:
-                    if attempt == 2:
-                        raise ValueError('third document conflict; publication is ambiguous')
+                    continue
                 except TimeoutError:
                     # Read-only reconciliation may use a new bounded connection, never another run/set.
                     with self.connect() as readback:
@@ -560,16 +1090,64 @@ class Hc:
                     if self.intent(actual['value'], group, member) == actual['value']:
                         return dict(version=actual['version'], reconciled=True)
                     raise ValueError('publication timeout; intent is ambiguous')
+            raise ValueError('third document conflict; publication is ambiguous')
+
+    def prune_finished(self, group, member):
+        if member.get('role') == 'anchor':
+            raise ValueError('anchors are retained and never retired')
+        terminal=self.verify_terminal(member)
+        if terminal.get('state') != 'finished':
+            raise ValueError('only an exactly identified finished terminal can be pruned')
+        def intent(raw):
+            value=document_shape(raw)
+            found=[(s,t) for s in value['spaces'] for t in s['tabs']
+                   if any(address==member['pane'] for _,address in leaves(t['root']))]
+            if not found:
+                return value
+            if len(found)!=1:
+                raise ValueError('ambiguous finished terminal layout')
+            space,tab=found[0]
+            if space['id']!=member['workspace_id'] or tab['id']!=member['tab_id']:
+                raise ValueError('moved allocations are excluded from automatic retirement')
+            _,address=owned_tab(tab)
+            if address!=member['pane'] or len(space['tabs'])<2:
+                raise ValueError('pruning must retain the recorded anchor tab')
+            space['tabs']=[item for item in space['tabs'] if item['id']!=member['tab_id']]
+            return value
+        with self.connect() as connection:
+            for turn in range(3):
+                self.attest_connection(connection)
+                current=connection.request('doc.get',{'name':'herdr-app'})
+                candidate=intent(current['value'])
+                if candidate==current['value']:
+                    return dict(version=current['version'],already_pruned=True)
+                if self.verify_terminal(member).get('state')!='finished':
+                    raise ValueError('finished terminal identity changed before pruning')
+                try:
+                    result=connection.request('doc.set',dict(name='herdr-app',version=current['version'],value=candidate))
+                    actual=connection.request('doc.get',{'name':'herdr-app'})
+                    if intent(actual['value'])!=actual['value']:
+                        raise ValueError('prune readback still contains the allocation')
+                    return result
+                except Conflict:
+                    if turn==2: raise ValueError('third prune conflict')
+                except TimeoutError:
+                    with self.connect() as readback:
+                        self.attest_connection(readback)
+                        actual=readback.request('doc.get',{'name':'herdr-app'})
+                    if intent(actual['value'])==actual['value']:
+                        return dict(version=actual['version'],reconciled=True)
+                    raise ValueError('prune publication remains ambiguous')
 
 
-def adapter(owner, args):
-    proof = caller_proof(owner)
+def adapter(owner, args, proof=None):
+    proof = caller_proof(owner) if proof is None else proof
     if args.hc_session:
         return Hc(owner, args.hc_session, getattr(args, 'machine', None), proof)
     return Herdr(owner, args.herdr_session, getattr(args, 'machine', None), proof)
 
 
-def sanitized(recipe, task, attempt, root, hc=False):
+def sanitized(recipe, task, attempt, root, hc=False, controller_path=None):
     result = copy.deepcopy(recipe)
     env_set, env_unset = result.get('env_set', {}), result.get('env_unset', [])
     if (not isinstance(env_set, dict) or not isinstance(env_unset, list)
@@ -582,15 +1160,43 @@ def sanitized(recipe, task, attempt, root, hc=False):
                          if key not in CONTROLLER_ENV and not key.startswith('COS_')}
     result['env_unset'] = list(dict.fromkeys([*env_unset, *sorted(CONTROLLER_ENV)]))
     if hc:
-        result['env_set']['PATH'] = os.environ['PATH']
+        result['env_set']['PATH'] = controller_path or os.environ['PATH']
     result['env_set'].update(COS_WORKER_TASK_ID=task['id'], COS_WORKER_ATTEMPT=str(attempt['number']),
                              COS_STATE_DIR=str(Path(root).absolute()))
     return result
 
 
-def launch_recipe(root, task, attempt, args, helper=False):
+def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
     path = getattr(args, 'launch_file', None)
     hc = bool(args.hc_session)
+    if helper and hc:
+        kind,name = args.kind,args.agent_name
+        if kind == 'shell':
+            if path:
+                raise ValueError('plain shell helpers do not take an agent launch file')
+            return None
+        if not path or not name:
+            raise ValueError('hc agent helper requires its prepared launch file and agent name')
+        path=Path(path)
+        if not path.is_absolute() or not path.is_relative_to(Path(root)/task['id']):
+            raise ValueError('helper launch file must be inside the task directory')
+        raw=read_bytes(path)
+        if authorization and authorization.delegated:
+            approval=(authorization.body.get('recipes') or {}).get(str(args.ordinal))
+            if (not approval or approval.get('path') != str(path)
+                    or approval.get('sha256') != hashlib.sha256(raw).hexdigest()
+                    or approval.get('kind') != kind or approval.get('agent_name') != name):
+                raise ValueError('hc helper recipe/kind/name is not currently controller-approved')
+        recipe=json.loads(raw)
+        if (recipe.get('cwd') != task['cwd'] or not isinstance(recipe.get('argv'),list)
+                or not recipe['argv'] or not all(isinstance(arg,str) and '\0' not in arg for arg in recipe['argv'])
+                or not any(Path(arg).name == kind for arg in recipe['argv'])
+                or (kind == 'codex' and '--no-daemon' not in recipe['argv'])):
+            raise ValueError('invalid native hc helper launch recipe')
+        controller_path=(recipe.get('env_set') or {}).get('PATH') if authorization and authorization.delegated else None
+        if authorization and authorization.delegated and not controller_path:
+            raise ValueError('approved hc recipe needs the controller PATH')
+        return sanitized(recipe,task,attempt,root,True,controller_path)
     if path:
         path = Path(path)
         task_dir = Path(root) / task['id']
@@ -667,13 +1273,13 @@ def validate_record(root, backend, record):
     if path != expected:
         raise ValueError('receipt path belongs to another allocation')
     response = check_receipt(record)
+    if isinstance(backend, Hc):
+        if response.get('labels') != record.get('labels') or response.get('notify') is not False:
+            raise ValueError('creation receipt labels/notify disagree')
     identity = backend.identities(response, record)
     for field in ('workspace_id', 'tab_id', 'pane', 'terminal_id', 'created_ms'):
         if identity.get(field) != record.get(field):
             raise ValueError('creation receipt belongs to another allocation')
-    if isinstance(backend, Hc):
-        if response.get('labels') != record.get('labels') or response.get('notify') is not False:
-            raise ValueError('creation receipt labels/notify disagree')
     return response
 
 
@@ -705,7 +1311,12 @@ def reconcile_group(root, registry, group, backend, inventory):
         raise ValueError('controller space is forbidden')
     if group['state'] in {'creating', 'ambiguous'}:
         raise ValueError('unresolved creation/publication intent; reconcile before allocation')
-    anchor = backend.locate(group['anchor'], inventory)
+    try:
+        anchor = backend.locate(group['anchor'], inventory)
+    except ValueError as error:
+        group['state']='displaced';group['drift']=dict(allocation_id='anchor',reason=str(error))
+        save_registry(root,registry)
+        raise
     if group['workspace_id'] not in inventory['spaces']:
         live = [backend.locate(m, inventory) for m in [group['anchor'], *group['members']] if m.get('pane')]
         group['state'] = 'displaced' if any(live) else 'missing'
@@ -735,7 +1346,13 @@ def reconcile_group(root, registry, group, backend, inventory):
                 raise ValueError('ambiguous member creation intent')
             continue
         validate_record(root, backend, member)
-        item = backend.locate(member, inventory)
+        try:
+            item = backend.locate(member, inventory)
+        except ValueError as error:
+            group['state']='displaced'
+            group['drift']=dict(allocation_id=member['allocation_id'],pane=None,reason=str(error))
+            save_registry(root,registry)
+            raise
         if item is not None and (item.get('workspace_id') != member['workspace_id']
                 or item.get('tab_id') != member['tab_id'] or item.get('pane_id') != member.get('native_pane', member['pane'])):
             group['state'] = 'displaced'
@@ -754,6 +1371,13 @@ def creation_path(root, member):
     return Path(root) / member['task_id'] / ('placement-'+str(member['attempt'])) / (member['allocation_id']+'.json')
 
 
+def created_identity(backend,response,member):
+    identity=backend.identities(response,member)
+    if member['role']!='anchor' and identity['workspace_id']!=member['workspace_id']:
+        raise ValueError('native creation returned a different workspace; preserve receipt and stop')
+    return identity
+
+
 def recover_creation(root, backend, member):
     """Only a saved native response can resolve a lost registry/ledger save."""
     path = creation_path(root, member)
@@ -762,7 +1386,7 @@ def recover_creation(root, backend, member):
     raw = read_bytes(path)
     response = json.loads(raw)
     member.update(creation_receipt=str(path), creation_sha256=hashlib.sha256(raw).hexdigest())
-    member.update(backend.identities(response, member))
+    member.update(created_identity(backend,response,member))
     validate_record(root, backend, member)
 
 
@@ -794,7 +1418,7 @@ def new_group(root, registry, key, task, backend, previous=None):
     generation = previous['generation']+1 if previous else 1
     group = dict(key=key, creator_owner=task['owner'], supervisor_owner=task['owner'],
         target=backend.target, generation=generation, state='creating', name='cos-workers-'+key[:12],
-        cwd=backend.proof.get('cwd') or os.getcwd(), workspace_id=None, members=[],
+        cwd=getattr(backend,'anchor_cwd',None) or getattr(backend,'controller_cwd',None) or backend.proof.get('cwd') or os.getcwd(), workspace_id=None, members=[],
         history=previous.get('history', []) + [{k:v for k,v in previous.items() if k != 'history'}] if previous else [])
     anchor = dict(role='anchor', allocation_id='anchor', creator_owner=task['owner'], target=backend.target,
                   group_key=key, generation=generation, label='Workers', kind='shell',
@@ -807,9 +1431,21 @@ def new_group(root, registry, key, task, backend, previous=None):
         anchor['labels'] = backend.labels(group, anchor)
         anchor['expected_parent'] = backend.controller
     inventory = backend.inventory()
+    if isinstance(backend, Hc) and any(terminal['labels'].get('herdr.space') == group['workspace_id']
+                                      for terminal in inventory['terminals'].values()):
+        raise ValueError('foreign native space label collision; never adopt')
+    historical_ids=set()
+    if previous:
+        for old in [*previous.get('history',[]),previous]:
+            if old['target']!=backend.target or old['creator_owner']!=task['owner']:
+                raise ValueError('historical generation belongs to a different owner/target')
+            validate_record(root,backend,old['anchor'])
+            check_receipt(old)
+            historical_ids.add(old['workspace_id'])
     for space in inventory['spaces'].values():
         existing = space['native']
-        if (existing.get('label') == group['name'] or existing.get('name') == group['name']
+        existing_id=existing.get('workspace_id',existing.get('id'))
+        if existing_id not in historical_ids and (existing.get('label') == group['name'] or existing.get('name') == group['name']
                 or (group['workspace_id'] and existing.get('id') == group['workspace_id'])):
             raise ValueError('foreign display label/space ID collision; never adopt')
     registry['groups'][key] = group
@@ -841,14 +1477,56 @@ def new_group(root, registry, key, task, backend, previous=None):
         raise
 
 
+def record_controller_authority(root,task,member,backend):
+    if backend.target['machine_id']:
+        return
+    attempt=task['attempts'][-1]
+    controller=controller_identity(backend.target,task['owner'])
+    body=dict(version=1,purpose='worker-allocation',task_id=task['id'],attempt=attempt['number'],
+        nonce=attempt['nonce'],issuer_owner=task['owner'],owner_epoch=owner_epoch(task),
+        group_key=member['group_key'],target=backend.target,controller=controller,
+        issuer_method=backend.proof.get('method'),scope=task.get('scope'))
+    path=Path(root)/task['id']/('placement-'+str(attempt['number']))/(member['allocation_id']+'-authority.json')
+    if path.exists():
+        reference=member.get('controller_authority')
+        previous=read_reference(root,reference,path)
+        if any(previous.get(key)!=body.get(key) for key in
+                ('task_id','attempt','nonce','issuer_owner','owner_epoch','group_key','target')):
+            raise ValueError('worker allocation authority changed')
+        same_controller(previous['controller'],controller)
+        return
+    write_json(path,body,exclusive=True)
+    member['controller_authority']=dict(path=str(path),sha256=hashlib.sha256(read_bytes(path)).hexdigest())
+
+
 def open_allocation(root, task, args, save_task):
     attempt = task['attempts'][-1]
     helper = args.command == 'helper-open'
-    backend = adapter(task['owner'], args)
+    authorization=None
+    if helper:
+        backend,authorization=authorize_helper_caller(root,task,args,'helper-open')
+    else:
+        backend = adapter(task['owner'], args)
     route = 'herdr1' if attempt.get('route', 'herdr') == 'herdr' else attempt['route']
     if route != backend.target['route']:
         raise ValueError('allocation route differs from reserved attempt')
-    recipe = launch_recipe(root, task, attempt, args, helper)
+    recipe = launch_recipe(root, task, attempt, args, helper, authorization)
+    allocation_cwd=task['cwd']
+    remote_cwd=getattr(args,'remote_cwd',None)
+    if backend.target['machine_id']:
+        if not remote_cwd:
+            raise ValueError('saved-machine allocation requires explicit --remote-cwd')
+        remote=PurePosixPath(remote_cwd)
+        if not remote.is_absolute() or str(remote)!=remote_cwd or '..' in remote.parts or str(remote)=='/':
+            raise ValueError('remote cwd must be a normalized absolute POSIX directory')
+        allocation_cwd=remote_cwd
+        backend.anchor_cwd=str(remote.parent)
+        if recipe:
+            recipe['env_set']={key:value for key,value in recipe['env_set'].items() if not key.startswith('COS_')}
+            recipe['env_unset']=list(dict.fromkeys([*recipe['env_unset'],
+                'COS_WORKER_TASK_ID','COS_WORKER_ATTEMPT','COS_CONTROLLER_PANE','COS_CONTROLLER_SESSION','COS_STATE_DIR']))
+    elif remote_cwd:
+        raise ValueError('--remote-cwd is only for saved-machine placement')
     registry = read_registry(root)
     for old in registry['groups'].values():
         if (old['creator_owner'] == task['owner'] and old['target']['route'] == backend.target['route']
@@ -864,18 +1542,33 @@ def open_allocation(root, task, args, save_task):
             pending = [h for h in helpers if h.get('placement', {}).get('state') in {'reserved', 'creating', 'started'}]
             ordinal = pending[-1]['ordinal'] if pending else attempt.get('next_helper_ordinal', 1)
         record = next((h for h in helpers if h.get('ordinal') == ordinal), None)
+        requested=dict(kind=args.kind,agent_name=args.agent_name,recipe=None)
+        if args.launch_file:
+            requested['recipe']=dict(path=str(args.launch_file),sha256=hashlib.sha256(read_bytes(args.launch_file)).hexdigest())
+        if record is not None and record.get('helper_request') != requested:
+            raise ValueError('existing helper ordinal has a different kind/name/recipe')
         if record is None:
             if ordinal != attempt.get('next_helper_ordinal', 1):
                 raise ValueError('helper ordinal must be the next reserved ordinal')
-            record = dict(ordinal=ordinal, kind=getattr(args, 'kind', None) or 'shell', agent=getattr(args, 'agent_name', None))
+            record = dict(ordinal=ordinal, kind=getattr(args, 'kind', None) or 'shell',
+                          agent=getattr(args, 'agent_name', None),helper_request=requested)
             helpers.append(record)
             attempt['next_helper_ordinal'] = ordinal+1
+        if authorization:
+            authorization.recheck()
+            record['helper_audit']=authorization.audit()
+            if authorization.delegated and authorization.authority_source=='placement' and not attempt.get('helper_native_epoch'):
+                attempt['helper_native_epoch']=dict(owner_epoch=owner_epoch(task),
+                    worker_receipt_sha256=attempt['placement']['creation_sha256'],
+                    worker=snapshot_identity(authorization.worker_native))
     else:
         record = attempt
     member = record.get('placement')
     if member and member.get('generation') is not None:
         if member['target'] != backend.target:
             raise ValueError('allocation target differs from immutable placement')
+        if member.get('cwd') != allocation_cwd:
+            raise ValueError('allocation cwd differs from immutable placement')
         group = history_group(registry, member['group_key'], member['generation'])
         if member.get('state') in {'creating', 'started'}:
             recover_creation(root, backend, member)
@@ -911,21 +1604,29 @@ def open_allocation(root, task, args, save_task):
         member = dict(allocation_id=secrets.token_hex(16), group_key=key, generation=None,
             role='helper' if helper else 'worker', task_id=task['id'], attempt=attempt['number'],
             creator_owner=task['owner'], target=backend.target, state='reserved',
-            cwd=task['cwd'],
+            cwd=allocation_cwd,
             label=task['id']+'-'+str(attempt['number'])+('-helper'+str(record['ordinal']) if helper else '-worker'),
             agent_name=(record.get('agent') or ('cos-h-'+secrets.token_hex(8))) if helper else attempt['agent'],
             kind=record['kind'])
         record['placement'] = member
+        if helper:
+            member['creation_audit']=record.get('helper_audit')
+        else:
+            record_controller_authority(root,task,member,backend)
         save_task(root, task)
     group = registry['groups'].get(key)
     if group:
         if group['creator_owner'] != task['owner']:
             raise ValueError('foreign creator cannot own this group')
-        recover_group(root, registry, group, backend)
-        inventory = backend.inventory()
-        state = reconcile_group(root, registry, group, backend, inventory)
-        if state == 'missing':
+        if group['state']=='displaced' and group.get('reconciliation'):
+            validate_reconciliation(root,group,backend)
             group = new_group(root, registry, key, task, backend, group)
+        else:
+            recover_group(root, registry, group, backend)
+            inventory = backend.inventory()
+            state = reconcile_group(root, registry, group, backend, inventory)
+            if state == 'missing':
+                group = new_group(root, registry, key, task, backend, group)
     else:
         group = new_group(root, registry, key, task, backend)
     member.update(generation=group['generation'], workspace_id=group['workspace_id'])
@@ -941,14 +1642,15 @@ def open_allocation(root, task, args, save_task):
                 or any(t['id'] == member['tab_id'] for s in current['document']['spaces'] for t in s['tabs'])):
             raise ValueError('reserved tab ID collides with a foreign object')
     member['state'] = 'creating'
+    group['state'] = 'ready'
     group['members'].append(member)
     save_task(root, task)
     save_registry(root, registry)
     path = Path(root) / task['id'] / ('placement-'+str(attempt['number'])) / (member['allocation_id']+'.json')
     try:
-        response = backend.create_member(group, member, task['cwd'], recipe)
+        response = backend.create_member(group, member, allocation_cwd, recipe)
         member['creation_receipt'], member['creation_sha256'] = receipt(path, response)
-        member.update(backend.identities(response, member))
+        member.update(created_identity(backend,response,member))
         member['state'] = 'started'
         record.update(creation_receipt=member['creation_receipt']) if helper else None
         if isinstance(backend, Hc):
@@ -1021,18 +1723,25 @@ def containers(root, args):
                 retained='conditional_container_close_unavailable')
 
 
-def validate_binding(root, task, record, pane, terminal_id, kind=None, name=None):
+def validate_binding(root, task, record, pane, terminal_id, kind=None, name=None, backend=None):
     from types import SimpleNamespace
     member = record['placement']
+    if (member.get('task_id')!=task['id'] or member.get('attempt')!=task['attempts'][-1]['number']
+            or member.get('role')!=('helper' if kind is not None else 'worker')):
+        raise ValueError('binding is not this task/attempt returned worker/helper allocation')
     target = member['target']
     args = SimpleNamespace(hc_session=target['session'] if target['route'] == 'hc' else None,
                            herdr_session=target['session'] if target['route'] == 'herdr1' else None,
                            machine=target['machine_id'])
-    backend = adapter(task['owner'], args)
+    backend = adapter(task['owner'], args) if backend is None else backend
     if backend.target != target or pane != member.get('pane') or terminal_id != member.get('terminal_id'):
         raise ValueError('binding differs from allocation receipt/target')
     validate_record(root, backend, member)
     group = history_group(read_registry(root), member['group_key'], member['generation'])
+    matches=[item for item in group['members'] if item.get('allocation_id')==member['allocation_id']]
+    if len(matches)!=1 or any(matches[0].get(key)!=member.get(key) for key in
+            ('task_id','attempt','role','creation_receipt','creation_sha256')):
+        raise ValueError('binding has no matching returned allocation receipt')
     inventory = backend.inventory()
     if member['workspace_id'] in controller_spaces(root, backend, inventory):
         raise ValueError('cannot bind a controller space')
@@ -1047,6 +1756,139 @@ def validate_binding(root, task, record, pane, terminal_id, kind=None, name=None
                 raise ValueError('helper live kind/name/terminal differs')
         elif item.get('name') != name or member['kind'] != kind:
             raise ValueError('hc helper live name/kind differs')
+
+
+def record_helper_observation(root,helper):
+    member=helper['placement']
+    registry=read_registry(root)
+    group=history_group(registry,member['group_key'],member['generation'])
+    matches=[item for item in group['members'] if item['allocation_id']==member['allocation_id']]
+    if len(matches)!=1: raise ValueError('helper registration lost its allocation membership')
+    matches[0].update(observed_kind=helper['kind'],observed_agent_name=helper.get('agent'))
+    save_registry(root,registry)
+
+
+def ledger_reconciled(root,member):
+    task=json.loads(read_bytes(Path(root)/member['task_id']/'task.json'))
+    matches=[a for a in task['attempts'] if a['number']==member['attempt']]
+    if len(matches)!=1: raise ValueError('displaced member has no unique ledger attempt')
+    attempt=matches[0]
+    records=[attempt] if member['role']=='worker' else attempt.get('helpers',[])
+    matches=[r for r in records if (r.get('placement') or {}).get('allocation_id')==member['allocation_id']]
+    if len(matches)!=1 or any(matches[0]['placement'].get(key)!=member.get(key) for key in
+            ('pane','terminal_id','creator_owner','creation_receipt','creation_sha256')):
+        raise ValueError('displaced member ledger/receipt association changed')
+    current=task['attempts'][-1]['number']==member['attempt']
+    received=(current and bool(task.get('envelope_receipt'))) or any(
+        event.get('attempt')==member['attempt'] and event.get('envelope_receipt') for event in task.get('history',[]))
+    settled=(current and task.get('worker_settled') and re.fullmatch(r'[0-9a-f-]{36}',
+        attempt.get('native_session') or attempt.get('observed_session') or '')) or any(
+        event.get('settlement',{}).get('attempt')==member['attempt']
+        and event['settlement'].get('no_background_work') is True
+        and re.fullmatch(r'[0-9a-f-]{36}',event['settlement'].get('native_session') or '') for event in task.get('history',[]))
+    if not received and not settled:
+        raise ValueError('displaced active attempt needs received envelope or explicit native-UUID settlement')
+
+
+def displaced_inventory(root,group,backend,inventory):
+    known={member.get('terminal_id') for member in [group['anchor'],*group['members']]}
+    space=inventory['spaces'].get(group['workspace_id'])
+    if space:
+        if any(item.get('terminal_id') not in known for item in space['panes']):
+            raise ValueError('unreceipted occupant in displaced group')
+        if isinstance(backend,Hc):
+            for tab in space['tabs']:owned_tab(tab)
+    if isinstance(backend,Hc) and any(item.get('state')=='live'
+            and item.get('labels',{}).get('herdr.space')==group['workspace_id']
+            and item.get('address') not in known for item in inventory['terminals'].values()):
+        raise ValueError('unreceipted displaced terminal outside document')
+    observed=[]
+    for member in [group['anchor'],*group['members']]:
+        validate_record(root,backend,member)
+        if member['role']!='anchor':
+            ledger_reconciled(root,member)
+        if isinstance(backend,Herdr):
+            found=[p for p in inventory['panes'].values() if p.get('terminal_id')==member['terminal_id']]
+            if len(found)>1: raise ValueError('ambiguous displaced native terminal')
+            if not found:
+                if member.get('native_pane') in inventory['panes'] or any(
+                        p.get('name')==member.get('observed_agent_name',member.get('agent_name')) for p in inventory['panes'].values()):
+                    raise ValueError('displaced terminal/name was replaced')
+                observed.append(dict(allocation_id=member['allocation_id'],state='absent'));continue
+            item=found[0]
+            process=backend.call('pane','process-info','--pane',item['pane_id'])['result']['process_info']
+            foreground=process.get('foreground_processes')
+            if not isinstance(foreground,list) or len(foreground)!=1 or not foreground[0].get('pid'):
+                raise ValueError('incomplete displaced foreground identity')
+            if member['role']!='anchor':
+                if item.get('agent'):
+                    agent=backend.call('agent','get',item['pane_id'])['result']['agent']
+                    if (agent.get('terminal_id')!=member['terminal_id']
+                            or agent.get('agent')!=member.get('observed_kind',member['kind'])
+                            or agent.get('name')!=member.get('observed_agent_name',member.get('agent_name'))
+                            or agent.get('agent_status') not in {'idle','done'}):
+                        raise ValueError('displaced native agent is unsettled or replaced')
+                elif foreground[0]['pid']!=process.get('shell_pid'):
+                    raise ValueError('displaced foreground is not a settled shell')
+            observed.append(dict(allocation_id=member['allocation_id'],state='live',pane=item['pane_id'],
+                terminal_id=item['terminal_id'],workspace_id=item['workspace_id'],tab_id=item.get('tab_id'),
+                foreground_pid=foreground[0]['pid'],foreground=process_facts(foreground[0].get('argv'))))
+        else:
+            item=inventory['terminals'].get(member['pane'])
+            if item is None:
+                observed.append(dict(allocation_id=member['allocation_id'],state='absent'));continue
+            if (member.get('core_id')!=backend.target['socket_or_core']
+                    or item.get('address')!=member['pane'] or item.get('created_ms')!=member['created_ms']):
+                raise ValueError('displaced hc creation identity was replaced')
+            if item['state']=='live' and member['role']!='anchor':
+                status=(item.get('status') or {}).get('state')
+                plain_shell=(not item.get('reported') and item.get('status') is None
+                    and (item.get('foreground') or {}).get('pid')==item.get('pid')
+                    and process_facts(item.get('argv'))['program'] in {'sh','bash','zsh','fish','nu'})
+                if item.get('name')!=member['agent_name'] or (status not in {'idle','done'} and not plain_shell):
+                    raise ValueError('displaced hc program is unsettled/replaced')
+            location=inventory['panes'].get(member['pane'],{})
+            observed.append(dict(allocation_id=member['allocation_id'],state=item['state'],pane=member['pane'],
+                created_ms=item['created_ms'],core_id=member['core_id'],workspace_id=location.get('workspace_id'),tab_id=location.get('tab_id')))
+    return observed
+
+
+def reconcile_container(root,args):
+    backend=adapter(args.owner,args)
+    registry=read_registry(root)
+    group=registry['groups'].get(args.group_key)
+    if not group or group['creator_owner']!=args.owner or args.group_key!=group['key'] or group['key']!=group_key(args.owner,backend.target):
+        raise ValueError('only the verified creator/controller can reconcile this group')
+    if group['target']!=backend.target or group['generation']!=args.generation or group['state']!='displaced':
+        raise ValueError('reconciliation requires this exact displaced target/generation')
+    evidence=Path(args.evidence)
+    if not evidence.is_absolute() or not evidence.is_relative_to(Path(root)):
+        raise ValueError('reconciliation evidence must be a contained absolute regular artifact')
+    digest=hashlib.sha256(read_bytes(evidence)).hexdigest()
+    check_receipt(group)
+    observed=displaced_inventory(root,group,backend,backend.inventory())
+    identity=secrets.token_hex(16)
+    body=dict(version=1,purpose='displaced-generation-reconciliation',owner=args.owner,
+        target=backend.target,group_key=args.group_key,generation=args.generation,
+        evidence=dict(path=str(evidence),sha256=digest),observed=observed)
+    path=Path(root)/'worker-spaces'/args.group_key/('g'+str(args.generation))/('reconciled-'+identity+'.json')
+    write_json(path,body,exclusive=True)
+    group['reconciliation']=dict(id=identity,path=str(path),sha256=hashlib.sha256(read_bytes(path)).hexdigest())
+    save_registry(root,registry)
+    return dict(reconciled=True,group_key=args.group_key,generation=args.generation,receipt=group['reconciliation'],observed=observed)
+
+
+def validate_reconciliation(root,group,backend):
+    reference=group['reconciliation']
+    expected=Path(root)/'worker-spaces'/group['key']/('g'+str(group['generation']))/('reconciled-'+reference['id']+'.json')
+    body=read_reference(root,reference,expected)
+    if (body.get('owner')!=backend.owner or body.get('target')!=backend.target
+            or body.get('group_key')!=group['key'] or body.get('generation')!=group['generation']):
+        raise ValueError('reconciliation receipt owner/target/generation differs')
+    evidence=body['evidence']
+    if hashlib.sha256(read_bytes(evidence['path'])).hexdigest()!=evidence['sha256']:
+        raise ValueError('reconciliation evidence changed')
+    displaced_inventory(root,group,backend,backend.inventory())
 
 
 def settlement_location(root, record, pane):
@@ -1085,3 +1927,52 @@ def transfer_supervision(root, task, successor):
             changed = True
     if changed:
         save_registry(root, registry)
+
+
+def prune_placement(root,task,args,model_matches=lambda requested,observed:requested==observed):
+    from types import SimpleNamespace
+    if task['state'] not in {'reviewing','needs-user','accepted','cancelled'}:
+        raise ValueError('individual pruning requires completion/settlement evidence')
+    attempt=task['attempts'][-1]
+    if task['state']=='reviewing' and (not task.get('envelope_receipt')
+            or not model_matches(attempt.get('requested_model'),attempt.get('observed_model'))
+            or attempt.get('observed_effort') != attempt.get('effort')):
+        raise ValueError('reviewing worker needs envelope and matching observation before retirement')
+    if task['state']=='needs-user' and (not task.get('worker_settled')
+            or not re.fullmatch(r'[0-9a-f-]{36}',attempt.get('native_session') or attempt.get('observed_session') or '')):
+        raise ValueError('needs-user retirement requires explicit settlement and native UUID')
+    record=attempt
+    if args.ordinal:
+        matches=[h for h in attempt.get('helpers',[]) if h.get('ordinal')==args.ordinal]
+        if len(matches)!=1: raise ValueError('no uniquely recorded helper ordinal')
+        record=matches[0]
+    member=record.get('placement')
+    if not member or member['target']['route']!='hc' or member['role']=='anchor':
+        raise ValueError('prune only a receipted hc worker/helper allocation')
+    target=member['target']
+    selectors=SimpleNamespace(hc_session=args.hc_session,herdr_session=None,machine=None)
+    backend=adapter(task['owner'],selectors)
+    if backend.target!=target: raise ValueError('prune target differs from original allocation')
+    validate_record(root,backend,member)
+    registry=read_registry(root)
+    group=history_group(registry,member['group_key'],member['generation'])
+    inventory=backend.inventory()
+    if member['workspace_id'] in controller_spaces(root,backend,inventory):
+        raise ValueError('controller group cannot be pruned')
+    anchor=backend.locate(group['anchor'],inventory)
+    if anchor is None: raise ValueError('retained anchor is absent')
+    backend.anchor_ok(group['anchor'],anchor)
+    publication=backend.prune_finished(group,member)
+    path=Path(root)/task['id']/('placement-retired-'+str(attempt['number']))/(member['allocation_id']+'.json')
+    if not path.exists():
+        write_json(path,dict(allocation_id=member['allocation_id'],target=target,pane=member['pane'],
+            created_ms=member['created_ms'],publication=publication),exclusive=True)
+    stored=json.loads(read_bytes(path))
+    if stored.get('allocation_id')!=member['allocation_id'] or stored.get('target')!=target:
+        raise ValueError('retirement receipt belongs to a different allocation')
+    record['placement_retired']=dict(path=str(path),sha256=hashlib.sha256(read_bytes(path)).hexdigest())
+    for item in group['members']:
+        if item['allocation_id']==member['allocation_id']: item['state']='retired'
+    if all(item.get('state')=='retired' for item in group['members']): group['state']='retained'
+    save_registry(root,registry)
+    return dict(publication=publication,retained_anchor=group['anchor']['pane'],receipt=record['placement_retired'])

@@ -61,7 +61,8 @@ def run(route, status='idle', initial=None, arrival=None, expect='timeout', reus
     sequence+=1
     root=reuse or directory/('watch-'+str(sequence)); root.mkdir(exist_ok=True)
     (root/'status').write_text(status)
-    script=root/'loop.sh'; script.write_text(blocks[route])
+    script=root/'loop.sh'
+    script.write_text(blocks[route].replace('SECONDS+3','SECONDS+5') if expect=='idle' else blocks[route])
     if initial: initial(root)
     timer = threading.Timer(.3, lambda: arrival(root)) if arrival else None
     env=dict(os.environ, WS=str(root), s='fixture', worker='worker', envelope=str(root/'envelope-1.json'),

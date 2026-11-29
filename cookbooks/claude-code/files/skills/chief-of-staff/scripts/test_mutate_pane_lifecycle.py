@@ -9,12 +9,17 @@ Never operates on a real ledger or Herdr server.
 import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import difflib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
+from threading import Lock
 
 # (review gate, function, expression to disable, focused regression test)
 GATES = [
@@ -50,8 +55,8 @@ GATES = [
     ('M26', 'run', 'attempt.get("route") == "hc"', 'test_hc_path_resume_guards_and_unknown_profile'),
     ('X12-terminal-missing', 'closable', 'not terminal_id', 'full discovery'),
     ('X15-needsuser-reset', 'run', 'args.state == "needs-user"', 'full discovery'),
-    ('X18-helperopen-socket', 'run', '"socket: " + task["owner"].rpartition("#")[0] not in status.splitlines()', 'full discovery'),
-    ('X19-helperopen-state', 'run', 'task["state"] not in {"starting", "running"}', 'full discovery'),
+    ('X18-helperopen-socket', 'placement:native_identity', '("socket: " + target["socket_or_core"]) not in status.splitlines()', 'full discovery'),
+    ('X19-helperopen-state', 'placement:current_attempt', 'task["state"] not in {"starting", "running"}', 'full discovery'),
     ('X22-settle-state', 'run', 'task["state"] not in {"needs-user", "cancelled"}', 'full discovery'),
     ('X23-launch-harness', 'run', 'plan.get("harness") != attempt["kind"]', 'full discovery'),
     ('X24-launch-ready', 'run', 'not plan.get("launch_ready")', 'full discovery'),
@@ -65,6 +70,7 @@ GATES = [
 
 def mutated(source, gate):
     name, function, expression, _ = gate
+    function=function.rsplit(':',1)[-1]
     tree = ast.parse(source)
     target = ast.dump(ast.parse(expression, mode='eval').body, include_attributes=False)
     count = 0
@@ -104,30 +110,54 @@ def mutated(source, gate):
 def main():
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--output', required=True, type=Path)
+    cli.add_argument('--jobs', type=int, choices=range(1,4), default=1)
     args=cli.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     source=Path(__file__).with_name('tasks.py').read_text()
     skill=Path(__file__).resolve().parents[1]
-    def execute(name, code, test=None):
+    repo=skill.parents[4]
+    def execute(name, code, test=None, module='tasks.py'):
         directory=args.output/name
-        shutil.copytree(skill, directory/'chief-of-staff', ignore=shutil.ignore_patterns('__pycache__'))
-        scripts=directory/'chief-of-staff'/'scripts'
-        (scripts/'tasks.py').write_text(code)
-        env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1',COS_STATE_DIR=str(directory/'unused-state'))
-        command=[sys.executable,'-m','unittest','discover','-s',str(scripts),'-p','test_*.py']
-        result=subprocess.run(command,cwd=directory,env=env,text=True,capture_output=True,timeout=1500)
-        output=result.stdout+result.stderr
-        (args.output/(name+'.txt')).write_text(output)
+        copied=directory/'repo'
+        shutil.copytree(repo,copied,ignore=shutil.ignore_patterns('.git','__pycache__'))
+        scripts=copied/'cookbooks/claude-code/files/skills/chief-of-staff/scripts'
+        (scripts/module).write_text(code)
+        original=Path(__file__).with_name(module).read_text()
+        (directory/'mutation.diff').write_text(''.join(difflib.unified_diff(original.splitlines(True),code.splitlines(True),fromfile=module,tofile=name)))
+        private_tmp=Path(tempfile.mkdtemp(prefix='l',dir=os.environ.get('TMPDIR')))
+        state=directory/'unused-state';state.mkdir(mode=0o700)
+        env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1',TMPDIR=str(private_tmp),COS_STATE_DIR=str(state))
+        command=[sys.executable,'-m','unittest','discover','-v','-s',str(scripts),'-p','test_*.py']
+        log=args.output/(name+'.txt')
+        execution=dict(source_root=str(copied),TMPDIR=str(private_tmp),COS_STATE_DIR=str(state),
+                       PYTHONDONTWRITEBYTECODE='1',started_at=datetime.now(timezone.utc).isoformat())
+        metadata=directory/'execution.json'
+        metadata.write_text(json.dumps(execution,indent=2)+'\n');metadata.chmod(0o600)
+        with log.open('w') as stream:
+            result=subprocess.run(command,cwd=directory,env=env,text=True,stdout=stream,
+                                  stderr=subprocess.STDOUT,timeout=1500)
+        execution.update(ended_at=datetime.now(timezone.utc).isoformat(),exit_code=result.returncode)
+        metadata.write_text(json.dumps(execution,indent=2)+'\n')
+        output=log.read_text()
         return result.returncode, output
     code, output=execute('baseline',source)
     if code: raise RuntimeError('baseline failed; mutations cannot be interpreted')
+    progress=Lock()
     def check(gate):
-        code, output=execute(gate[0],mutated(source,gate),gate[3])
-        killed=code!=0 and 'FAILED (' in output and not any(
-            text in output for text in ('ImportError:', 'SyntaxError:', 'ModuleNotFoundError:', 'FileNotFoundError:'))
-        return dict(gate=gate[0],suite='unittest discover -p test_*.py',killed=killed,exit_code=code)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results=list(pool.map(check,GATES))
+        with progress: print(gate[0], 'START',flush=True)
+        module='placement.py' if gate[1].startswith('placement:') else 'tasks.py'
+        original=Path(__file__).with_name(module).read_text()
+        code, output=execute(gate[0],mutated(original,gate),gate[3],module)
+        assertions=re.findall(r'^FAIL: (\w+)',output,re.M)
+        killed=code!=0 and bool(assertions) and 'AssertionError:' in output and not any(
+            text in output for text in ('ImportError:', 'SyntaxError:', 'ModuleNotFoundError:', 'FileNotFoundError:', 'TimeoutExpired:'))
+        return dict(gate=gate[0],suite='unittest discover -p test_*.py',killed=killed,exit_code=code,assertions=assertions)
+    results=[]
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for result in pool.map(check,GATES):
+            results.append(result)
+            (args.output/'summary.json').write_text(json.dumps(results,indent=2)+'\n')
+            with progress: print(result['gate'], 'KILLED' if result['killed'] else 'SURVIVED/INVALID',flush=True)
     (args.output/'summary.json').write_text(json.dumps(results,indent=2)+'\n')
     for result in results: print(result['gate'], 'KILLED' if result['killed'] else 'SURVIVED/INVALID')
     return 0 if all(result['killed'] for result in results) else 1

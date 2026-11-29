@@ -149,13 +149,14 @@ expect_silent "only another attempt's envelope exists"
 
 # A receiving PTY contains an unfinished Japanese owner message. All hook
 # paths, repeated Stops and old inherited targets must preserve exactly its bytes.
-python3 - "$HOOK" "$RUBY" "$D" <<'PTY'
-import json, os, pathlib, pty, select, socket, subprocess, sys, threading, tty
-hook, ruby, directory = sys.argv[1:]
+python3 - "$HOOK" "$RUBY" "$D" "$HERE/../skills/chief-of-staff/references/dispatch.md" <<'PTY'
+import json, os, pathlib, pty, re, select, shlex, socket, subprocess, sys, threading, tty
+hook, ruby, directory, document = sys.argv[1:]
 root = pathlib.Path(directory) / 'pty-state'
 task = '0123456789abcdef'
 task_dir = root / task
-task_dir.mkdir(parents=True)
+task_dir.mkdir(parents=True,mode=0o700)
+(task_dir/'task.json').write_text('{}')
 evidence = task_dir / 'evidence.txt'
 evidence.write_text('fixture')
 envelope = dict(task_id=task, attempt=2, status='done', summary='fixture',
@@ -184,6 +185,21 @@ try:
             FAKE_LOG=directory+'/pty-calls', COS_TEST_PTY_PORT=str(listener.getsockname()[1]))
         if inherited:
             env.update(COS_CONTROLLER_PANE='w1:p1', COS_CONTROLLER_SESSION='old-controller')
+        if inherited:
+            report=re.search(r'# worker-report: inbox-only\n(.*?)\n\n',pathlib.Path(document).read_text(),re.S).group(1)
+            for kind in ['done','step','question']:
+                command=report.replace('[--step <i>/<n>]','--step 1/2' if kind=='step' else '').replace('[--on <who>]','')
+                for token,value in {'<inbox helper>':str(pathlib.Path(document).parents[1]/'scripts/inbox.py'),
+                        '<task directory>':str(task_dir),'<id>':task,'<n>':'2','<attempt nonce>':'a'*16,
+                        'done|failed|blocked|question|wait|step|note':kind,
+                        '<one or two sentences; name the report or question file>':'fixture report',
+                        '[--on <who>]':'','[--step <i>/<n>]':'--step 1/2' if kind=='step' else ''}.items():
+                    command=command.replace(token,shlex.quote(value) if token in {'<inbox helper>','<task directory>'} else value)
+                result=subprocess.run(['/bin/bash','-c',command],env=env,capture_output=True,timeout=5)
+                assert result.returncode==0,(command,result.stderr)
+            reports=[json.loads(file.read_text()) for file in (task_dir/'inbox').glob('*.json')]
+            assert sorted(report['kind'] for report in reports)==['done','question','step'],reports
+            assert all(report['nonce']=='a'*16 and report['attempt']==2 for report in reports)
         for _ in range(3):
             result = subprocess.run([ruby, hook], input=json.dumps(dict(hook_event_name='Stop',
                 last_assistant_message='worker untrusted text')).encode(), env=env,

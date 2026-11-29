@@ -1,10 +1,13 @@
 """Execute the documented remote blocks against local, isolated host-shaped fakes."""
 import json
+import copy
 import os
 from pathlib import Path
+import pickle
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -27,12 +30,24 @@ class RemoteDispatchTest(unittest.TestCase):
         self.blocks = dict(re.findall(r'```bash\n# remote-phase: (\w+)\n(.*?)```', DOC.read_text(), re.S))
         self.env = dict(os.environ, PATH=str(self.bin) + ':' + os.environ['PATH'],
                         CALLS=str(self.calls), FAIL_AT='', TASK_STATE='accepted',
+                        FIXTURE_ROOT=str(self.root),
                         COS_STATE_DIR=str(self.root / 'ledger'))
         self.ledger = self.root / 'ledger.py'
         self.ledger.write_text('''import os,sys,json
 with open(os.environ['CALLS'],'a') as f: f.write('ledger '+ ' '.join(sys.argv[1:])+'\\n')
-if os.environ.get('FAIL_AT') == 'bind' and sys.argv[1]=='bind': sys.exit(1)
-print(json.dumps({'task':{'state':os.environ.get('TASK_STATE')},'check':{'id':'check-id'}}))
+from pathlib import Path
+root=Path(os.environ['FIXTURE_ROOT']); command=sys.argv[1]
+placement=dict(native_pane='w11:p12',pane='machine:mini-id#w11:p12',terminal_id='term12',
+ workspace_id='w11',tab_id='w11:t12',target=dict(machine_id='mini-id'))
+if os.environ.get('FAIL_AT') == 'bind' and command=='bind': sys.exit(1)
+if command=='worker-open':
+ if (root/'ambiguous').exists():sys.exit(1)
+ if os.environ.get('FAIL_AT')=='worker-open':
+  (root/'ambiguous').touch();sys.exit(1)
+ already=(root/'allocated').exists();(root/'allocated').touch()
+ print(json.dumps(dict(placement=placement,already_open=already)));sys.exit()
+print(json.dumps({'task':{'state':os.environ.get('TASK_STATE'),'envelope_receipt':{'path':'received'},
+ 'attempts':[dict(number=1,placement=placement,kind='claude',agent='canary')]},'check':{'id':'check-id'}}))
 ''')
         self.fake('herdr', '''#!/usr/bin/env python3
 import json,os,sys
@@ -40,8 +55,13 @@ args=sys.argv[1:]
 with open(os.environ['CALLS'],'a') as f:f.write('herdr '+' '.join(args)+'\\n')
 cmd=' '.join(args[2:4])
 if os.environ.get('FAIL_AT')==cmd:sys.exit(1)
-if cmd=='workspace create': print(json.dumps({'result':{'root_pane':{'pane_id':'w1:p1'},'workspace':{'workspace_id':'w1'}}}))
-elif cmd=='agent wait':sys.exit(1)
+if cmd=='agent wait':sys.exit(1)
+elif cmd in {'pane get','agent get'}:
+ item=dict(pane_id='w11:p12',terminal_id='term12',workspace_id='w11',tab_id='w11:t12',
+  agent='claude',name='canary',agent_status='idle')
+ if os.environ.get('BAD_NATIVE'):item[os.environ['BAD_NATIVE']]='foreign'
+ print(json.dumps({'result':{'pane' if cmd=='pane get' else 'agent':item}}))
+elif cmd=='pane list':print(json.dumps({'result':{'panes':[dict(pane_id='anchor',terminal_id='anchor')]}}))
 else:print('{}')
 ''')
         self.fake('ssh', '''#!/usr/bin/env python3
@@ -64,7 +84,7 @@ except OSError:sys.exit(1)
         self.values = dict(ledger=str(self.ledger), owner='socket#controller', machine='mini-id',
                            host='fixture', task='0123456789abcdef', attempt='1', worker='canary',
                            local_dir=str(self.local), remote_dir=str(self.remote),
-                           session_id='ff08475d-0627-4047-89fd-86a87f58e8dc')
+                           remote_session='remote',session_id='ff08475d-0627-4047-89fd-86a87f58e8dc')
         self.write_vars()
         (self.local / 'brief-1.md').write_text('fixture')
 
@@ -84,6 +104,8 @@ except OSError:sys.exit(1)
             block = block.replace('15s ssh', '0.2s ssh')
         result = subprocess.run(['bash', '-c', block], env=self.env, text=True,
                                 capture_output=True, timeout=8)
+        if self.env.get('ACTUAL_SCRIPTS'):
+            self.assertNotIn('workspace create',self.calls.read_text())
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
         return result
 
@@ -118,15 +140,15 @@ except OSError:sys.exit(1)
 
     def test_create_failure_stops_before_bind_and_refuses_retry(self):
         self.run_block('directory')
-        self.env['FAIL_AT'] = 'workspace create'
+        self.env['FAIL_AT'] = 'worker-open'
         self.run_block('workspace', ok=False)
         self.env['FAIL_AT'] = ''
         self.run_block('workspace', ok=False)
-        self.assertEqual(self.calls.read_text().count('workspace create'), 1)
+        self.assertEqual(self.calls.read_text().count('ledger worker-open'), 2)
         self.assertNotIn('ledger bind', self.calls.read_text())
 
-    def test_recorded_create_without_intent_refuses_any_side_effect(self):
-        (self.local / 'create-1.json').write_text('{}')
+    def test_missing_configuration_refuses_any_side_effect(self):
+        self.values.pop('remote_session');self.write_vars()
         self.run_block('workspace', ok=False)
         self.assertEqual(self.calls.read_text(), '')
 
@@ -138,8 +160,10 @@ except OSError:sys.exit(1)
 
     def test_successful_workspace_is_not_created_twice(self):
         self.workspace()
-        self.run_block('workspace', ok=False)
-        self.assertEqual(self.calls.read_text().count('workspace create'), 1)
+        self.run_block('workspace')
+        self.assertEqual(self.calls.read_text().count('ledger bind'), 1)
+        self.assertEqual(self.calls.read_text().count('pane run'), 1)
+        self.assertNotIn('workspace create',self.calls.read_text())
 
     def test_separate_shell_missing_config_fails(self):
         self.env.pop('dispatch_vars')
@@ -150,9 +174,9 @@ except OSError:sys.exit(1)
         self.workspace()
         self.env['TASK_STATE'] = 'reviewing'
         self.run_block('cleanup', ok=False)
-        self.assertNotIn('workspace close', self.calls.read_text())
+        self.assertNotIn('pane close', self.calls.read_text())
         self.env['TASK_STATE'] = 'accepted'
-        self.env['FAIL_AT'] = 'workspace close'
+        self.env['FAIL_AT'] = 'pane close'
         self.run_block('cleanup', ok=False)
         self.assertNotIn('rm -rf', self.calls.read_text())
         self.env['FAIL_AT'] = ''
@@ -162,6 +186,82 @@ except OSError:sys.exit(1)
         (self.remote / '.cos-owner').write_text((self.local / 'remote-1.token').read_text())
         self.run_block('cleanup')
         self.assertFalse(self.remote.exists())
+        self.assertNotIn('workspace close',self.calls.read_text())
+        self.assertNotIn('tab close',self.calls.read_text())
+
+    def test_cleanup_each_native_identity_gate_retains_group(self):
+        self.workspace()
+        for field in ['pane_id','terminal_id','workspace_id','tab_id','agent','agent_status','name']:
+            self.env['BAD_NATIVE']=field
+            self.run_block('cleanup',ok=False)
+            self.assertNotIn('pane close',self.calls.read_text(),field)
+            self.assertTrue(self.remote.exists())
+        self.env.pop('BAD_NATIVE')
+        self.run_block('cleanup')
+        self.assertNotIn('workspace close',self.calls.read_text())
+
+    def test_document_allocator_reuses_saved_target_and_controller_helpers(self):
+        import tasks
+        from test_worker_placement import NativeWorld
+        state=self.root/'actual-state';state.mkdir(mode=0o700)
+        world=NativeWorld();world_file=self.root/'world.pickle'
+        controller=copy.deepcopy(world.proof)
+        def reserve():
+            task=tasks.run(tasks.parser().parse_args(['new','--owner',world.owner,'--topic','remote',
+                '--cwd',str(self.root),'--scope','fixture','--acceptance','fixture',
+                '--linear-waiver','fixture']),state)['task']
+            tasks.run(tasks.parser().parse_args(['attempt',task['id'],'--owner',world.owner,
+                '--kind','claude','--model','haiku','--effort','low','--profile','common','--reason','fixture']),state)
+            return tasks.read_task(state,task['id'])
+        scripts=Path(__file__).resolve().parent
+        self.ledger.write_text('''import sys,os,json,pickle
+from pathlib import Path
+sys.path.insert(0,os.environ['ACTUAL_SCRIPTS'])
+import tasks,placement
+from test_worker_placement import NativeWorld
+path=Path(os.environ['WORLD_FILE']);world=pickle.loads(path.read_bytes())
+placement.native=world.native
+placement._helper_resolver=lambda action:world.proof
+try:
+ result=tasks.run(tasks.parser().parse_args(sys.argv[1:]),Path(os.environ['COS_STATE_DIR']))
+ print(json.dumps(result))
+except (ValueError,KeyError,TypeError,OSError) as error:
+ print(str(error),file=sys.stderr);sys.exit(1)
+finally:path.write_bytes(pickle.dumps(world))
+''')
+        self.env.update(ACTUAL_SCRIPTS=str(scripts),WORLD_FILE=str(world_file),COS_STATE_DIR=str(state))
+        for index in range(2):
+            task=reserve();identity=task['id'];self.local=state/identity
+            self.remote=self.root/('cos-'+identity+'-1')
+            self.values.update(task=identity,local_dir=str(self.local),remote_dir=str(self.remote),
+                owner=world.owner,machine='machine-id',worker=task['attempts'][-1]['agent'])
+            self.write_vars();(self.local/'brief-1.md').write_text('fixture')
+            world_file.write_bytes(pickle.dumps(world))
+            self.workspace();self.run_block('workspace')
+            world=pickle.loads(world_file.read_bytes())
+            self.assertTrue(json.loads((self.local/'open-1.json').read_text())['already_open'])
+        creates=[c for c in world.calls if 'create' in c]
+        self.assertEqual(sum(c[3:5]==['workspace','create'] for c in creates),1)
+        self.assertEqual(sum(c[3:5]==['tab','create'] for c in creates),2)
+        self.assertTrue(all(c[1:3]==['--machine','machine-id'] for c in world.calls if c[0]=='herdr' and c[1]!='machine'))
+        group=next(iter(json.loads((state/'worker-spaces.json').read_text())['groups'].values()))
+        self.assertEqual(group['cwd'],str(self.root))
+        attempt=tasks.read_task(state,identity)['attempts'][-1]
+        argv=[sys.executable,str(self.ledger),'helper-open',identity,'--owner',world.owner,
+              '--herdr-session','remote','--machine','machine-id','--remote-cwd',str(self.remote),
+              '--ordinal','1','--attempt','1','--nonce',attempt['nonce']]
+        result=subprocess.run(argv,env=self.env,text=True,capture_output=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stderr)
+        helper=json.loads(result.stdout)['helper']['placement']
+        self.assertEqual(helper['group_key'],group['key'])
+        world=pickle.loads(world_file.read_bytes());before=len(world.calls)
+        world.proof=dict(verified=True,method='foreground-ancestry',socket='/remote/socket',session='remote',pane_id=attempt['placement']['native_pane'])
+        world_file.write_bytes(pickle.dumps(world));argv[argv.index('--ordinal')+1]='2'
+        result=subprocess.run(argv,env=self.env,text=True,capture_output=True,timeout=15)
+        self.assertNotEqual(result.returncode,0)
+        after=pickle.loads(world_file.read_bytes())
+        self.assertFalse(any('create' in c for c in after.calls[before:]))
+        self.assertFalse(any(c[0]=='herdr' and '--session' in c for c in after.calls))
 
     def test_transfer_does_not_overwrite_landing_file(self):
         (self.local / 'report-1.txt').write_text('keep')

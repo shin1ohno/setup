@@ -47,6 +47,7 @@ def main():
         directory = args.output / name
         directory.mkdir()
         (directory / 'tasks.py').write_text(code)
+        (directory / 'placement.py').write_text(Path(__file__).with_name('placement.py').read_text())
         (directory / 'test_linear.py').write_text(tests)
         temp = directory / 'tmp'; temp.mkdir()
         env = dict(os.environ, TMPDIR=str(temp), PYTHONDONTWRITEBYTECODE='1',

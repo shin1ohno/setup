@@ -125,6 +125,14 @@ new workers never type into controller input. Individual settled retirement
 remains separate from the read-only `closable --containers` preview: the build
 never bulk-closes a group or retires its anchor.
 
+Helpers may be delegated only to the verified current worker of that exact
+task/attempt/nonce, within its brief's scope and budget. The owner key identifies
+the controller, not caller proof. Legacy workers need a controller-issued
+helper-delegate attestation. Handoff, replacement, settlement and a new attempt
+invalidate old authority; no remote proof forwarding is added. A missing proof
+or native identity becomes an inbox request. See dispatch.md for fixed-provider
+and allocator-consumed visual proof, explicit ordinals and approved hc recipes.
+
 Pass a new worker's first prompt as an argument at `agent start`, then confirm
 with `herdr agent wait ... --until working --until blocked --timeout 30000`.
 Codex uses the start step in dispatch.md ("Launch example"), which also restores

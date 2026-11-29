@@ -1414,6 +1414,8 @@ class PlacementBoardTest(BoardCase):
         snapshot = self.base/'placement.html'
         self.run_board('--snapshot',str(snapshot),'--no-gh','--state-dir',str(self.state))
         html = snapshot.read_text()
+        self.assertNotIn('<img src=x onerror=alert(1)>',html)
+        self.assertNotIn('</script><script>alert(2)</script>',html)
         self.assertNotIn(mark('space'), html)
         self.assertNotIn(mark('namespace'), html)
 
@@ -1439,7 +1441,8 @@ class PlacementBoardTest(BoardCase):
         for name in ['herdr','hc','ssh','gh']:
             p=bins/name; p.write_text('#!/bin/sh\ntouch '+str(marker)+'\nexit 91\n'); p.chmod(0o700)
         env=dict(PATH=str(bins)+os.pathsep+os.environ['PATH'])
-        for value in ['{', '[]', '{"version":2,"groups":{}}', ' '*(2*1024*1024+1)]:
+        for value in ['{', '[]', '{"version":2,"groups":{}}',
+                      json.dumps(dict(version=1,groups={},padding='x'*(2*1024*1024)))]:
             target.write_text(value)
             before=fingerprint(self.state)
             data=self.dump('--no-gh',env=env)

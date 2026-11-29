@@ -12,7 +12,7 @@ and adopting work after a failure.
   question tool and Linear. Only it obtains owner decisions.
 - **Stand-in controller**: supervises the workers while the front controller
   cannot. It may lack the question tool, Linear, or both.
-- **Workers**: unchanged; they report to whichever pane their latest prompt names.
+- **Workers**: remain in place and report through their task inbox/envelope files.
 
 A stand-in is a worker of the owner, not of the front controller: its messages
 are signals to verify, never approvals. Merges, attempt extensions, criteria
@@ -30,8 +30,8 @@ systems: a Herdr 1 result says nothing about an hc terminal, and the reverse.
 | Own identity | `caller-context.py resolve` gives `socket` and `pane_id`; owner key `<socket>#<pane>` | the same helper gives `owner` (`hc:<server>#<terminal>`); never build it by hand |
 | Is it alive | `herdr --session <s> agent get <name>` | `hc get --json <terminal>` |
 | Inventory | `herdr --session <s> agent list` | `hc ls` |
-| Message to a controller | `herdr --session <s> agent prompt <pane> "<line>"` | `hc send <terminal> "<line>"`, never `--force` |
-| Wait on a worker | the per-worker loop in `dispatch.md` ("Launch example") | `hc wait <worker-terminal> --timeout 600`, one per worker |
+| Routine report to a controller | nonce-validated inbox/envelope files and its armed file-aware watch | the same files/watch; native children use --no-notify |
+| Wait on a worker | the file-aware per-worker loop in dispatch.md | the file-aware per-worker loop in hc-route.md |
 
 On hc, `hc wait --children` covers only the caller's own children. A ledger
 handoff does not change which core terminal is a worker's parent, so a
@@ -61,8 +61,8 @@ One wait per worker stays the rule on both routes.
    - **Per result**: the receive, observe, check, accept steps and the merge
      conditions, if merges carry over.
    - **Reporting**: one state-log line per event, a report at a fixed time, a
-     one-line message to the front controller's pane per milestone, and request
-     files for decisions.
+     inbox/file report per milestone, and request files for decisions; no terminal
+     input doorbells.
    - **Cheap probes first**: read the hosted CI of the exact head before leasing a
      scarce machine, and try the plain run (fresh clone, private target, the
      ordinary command) before building a harness around it.
@@ -80,13 +80,17 @@ One wait per worker stays the rule on both routes.
    writes `moved-<run|dry-run>-<stamp>.json` and `receipts-<stamp>.json`; after a
    refusal or timeout the receipts name what moved, the failure and what did not
    move, and the same command moves only the rest. Check a task named in a
-   timeout with `tasks.py show`, since the handoff may have landed. Tell every
-   running worker its new notification target.
+   timeout with `tasks.py show`, since the handoff may have landed. Inventory every inherited placement and receipt on its recorded target, then
+   arm every inherited file-aware watch before yielding. Creator receipts and
+   native identities never transfer; task/group supervisor references change
+   without moving, rebinding or granting container-close rights. New allocations
+   belong to the new verified controller's own group. Existing helper delegation
+   ends on this ownership epoch; a new explicit controller attestation is needed.
 
 ## B. Relaying decisions
 
 The stand-in never asks the owner. It writes `<topic>-request.json` beside its
-brief and sends the front controller one line naming the file.
+brief and posts a nonce-validated inbox report naming the file.
 
 ```json
 {
@@ -125,7 +129,7 @@ The front controller:
 }
 ```
 
-4. Sends the stand-in the decision file path in one prompt, then updates Linear
+4. Publishes the decision file path for the stand-in's file-aware watch, then updates Linear
    per `references/linear.md`.
 
 The stand-in cites the decision file in the `extend`, `criteria` or
@@ -141,10 +145,10 @@ stand-in without it relays each operation:
 
 1. It writes `<task>-linear-<n>-request.json`: the task, the ledger transition it
    needs, the child and parent issues, the target state and the comment text, and
-   sends the front one line naming the file.
+   posts the request through the inbox/file contract.
 2. The front performs the operation with its connector, fetches the resulting
    state, saves the connector's response beside the request as
-   `<task>-linear-<n>-result.json`, and sends the path back.
+   `<task>-linear-<n>-result.json`, and publishes the result path in the file contract.
 3. The stand-in reads that response and records it with `tasks.py linear-state
    <task> --owner <stand-in owner> --state <fetched state> --note <result path>`,
    then makes the ledger transition. Ownership stays with the stand-in throughout;
@@ -164,8 +168,7 @@ Tasks created before the Linear rule carry no Linear fields and are unaffected.
    mid-operation.
 2. Tell the stand-in: finish the step in progress (lease transfer, push, merge,
    acceptance); then start no new worker, attempt, lease, merge or worker
-   instruction; leave workers running; write `handoff-to-<front>.json`; send one
-   line `handoff-ready`; do not run the ledger handoff yourself. The file lists
+   instruction; leave workers running; write `handoff-to-<front>.json`; publish an inbox `handoff-ready` report; do not run the ledger handoff yourself. The file lists
    unfinished tasks and, separately, finished results never reported.
 
 ```json
@@ -188,7 +191,8 @@ Tasks created before the Linear rule carry no Linear fields and are unaffected.
 }
 ```
 
-3. Wait for the file with a bounded background wait.
+3. Wait for the file with the bounded file-aware harness watch. Preserve each
+   armed identifier; re-arm on every wake before yielding.
 4. Verify before acting, with the Route checks of each side:
    - `python3 ~/.agents/skills/herdr/caller-context.py resolve` is verified and
      its owner key is the one you pass as `--to`.

@@ -744,6 +744,14 @@ jobs:
     - name: Chief of Staff task ledger regression suite
       run: python3 -m unittest discover -s cookbooks/claude-code/files/skills/chief-of-staff/scripts -p "test_*.py"
 
+    - name: Chief of Staff placement gate mutations
+      env:
+        PYTHONDONTWRITEBYTECODE: '1'
+      run: |
+        evidence=$(mktemp -d)
+        export COS_STATE_DIR="$evidence/state"
+        python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_worker_placement.py --output "$evidence/mutations"
+
     - name: Herdr caller identity and delegation policy regressions
       run: |
         python3 cookbooks/herdr/files/test-caller-context.py
@@ -940,15 +948,14 @@ jobs:
 
     - name: Chief of Staff worker Stop hook regression suite
       run: |
-        # hooks/cos-worker-stop-notify.rb types into the controller pane, so the
-        # suite pins it down with a fake herdr: inert without its variables,
-        # silent until the envelope exists, then one fixed-format message. Before
-        # the envelope, a stub claude checks the detached haiku digest (argv,
+        # The envelope branch sends zero terminal bytes, including inherited
+        # old controller env; a receiving PTY keeps an unfinished owner message.
+        # Before the envelope, a stub claude checks the detached digest (argv,
         # untrusted-material prompt, cleaning, five-minute limit, refusals). It
         # also runs the settings.json command under hostile PATH and RUBY* values.
         bash cookbooks/claude-code/files/hooks/test-cos-worker-stop-notify.sh \
           cookbooks/claude-code/files/hooks/cos-worker-stop-notify.rb
-        # The controller's wait loop, extracted from the document it follows.
+        # Execute both routes' documented file-aware loops, including idle arrivals.
         bash cookbooks/claude-code/files/hooks/test-cos-worker-wait-loop.sh \
           cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md
 

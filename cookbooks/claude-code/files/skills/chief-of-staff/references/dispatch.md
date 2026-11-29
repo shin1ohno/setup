@@ -116,7 +116,7 @@ an unspecified legacy route is not automatically equivalent to either one.
 `attempt` reserves the next attempt and a unique Herdr name before any terminal mutation.
 When the user explicitly requests a new agent or separate pane, create the task
 with `new --fresh-worker`. Its attempt and bind operations reject reuse. Use a
-new pane returned by a fresh split, even if an old worker is idle.
+new recorded allocation and separate tab, even if an old worker is idle.
 Unless the user requests a new agent or separate pane, for a correction to the same settled worker, pass `--reuse-agent` with the same
 kind/model/effort/route: this consumes an attempt but retains its live name and
 launch plan. Pass the recorded `--route`, omit `--plan`, and skip `prepare`.
@@ -129,8 +129,8 @@ brief to a private task-local file under the returned task directory using a
 file-write tool. It is the controller handoff record. For envelope-v1 tasks the worker must
 write the full answer and test evidence as task-local or checkout artifacts,
 then return only the bounded envelope. `bind` records the returned pane before
-`agent start`; if an interrupted split has no recorded ID, inspect topology
-and refuse to guess or blindly create another pane.
+`agent start`; an interrupted allocation uses its saved intent/receipt readback
+and never guesses an ID or blindly creates another process.
 
 Follow [linear.md](linear.md) at each state change: Todo at creation, In Progress
 at reservation/start/retry, In Review on envelope/PR review, a question comment
@@ -501,8 +501,8 @@ After `receive` and `observe`, on entry to `needs-user`, and at `accepted` or
 open until it settles. Bind new Herdr 1 workers with `--terminal-id` from the
 creation response, as well as `--pane`. Create helpers through the ledger so
 their identity comes from a creation response, not a worker's arbitrary pane
-claim. `helper-open` splits the recorded worker pane, stores the returned
-shell pane and terminal ID, and returns them. After starting an authorized agent
+claim. `helper-open` uses the same group resolver and creates a separate tab,
+recording its shell/native identity and receipt before any command runs. After starting an authorized agent
 in that new helper, update its kind/name with `helper`:
 
 ```bash
@@ -548,9 +548,44 @@ re-run the sweep and `pane get`, check the terminal ID and idle/done state, then
 the controller runs `herdr --session "$s" pane close "$pane"`. On uncertain
 state or changed ownership, skip. Do not close the controller itself.
 
+`closable --containers` is a read-only eligibility preview. It reads every
+native tab/pane, rejects every live agent (including idle/done), every controller,
+foreign/unreceipted object, unknown foreground, moved identity and incomplete
+discovery. Only an unchanged recorded shell anchor after individual retirement
+is an empty positive candidate. The result says
+`retained: conditional_container_close_unavailable`; it never closes the group.
+
+A moved/occupied group stops new allocations. After receipt-bound reconciliation
+of each surviving active attempt with `receive` or explicit `settle` and native
+UUID, the verified creator may run:
+
+```text
+python3 <skill>/scripts/tasks.py group-reconcile --owner <verified-owner> --herdr-session <s> \
+  --group-key <full-key> --generation <n> --evidence <absolute-task-artifact>
+```
+
+Use `--hc-session` on hc or the approved immutable `--machine` with its recorded
+remote session on Herdr. This records current native locations/evidence and
+changes no terminal or immutable binding. A later new allocation can create the
+next generation while retaining the old displaced history. Reopening an old
+active allocation never restarts it. Unknown/replaced/incomplete identities stay
+blocked. Evidence and the same-target native identities are rechecked at rollover.
+
+The controller may issue `helper-delegate TASK --owner OWNER --attempt A --nonce N`
+with the task's route selector for a legacy worker or after handoff/process
+replacement. This only writes an immutable identity/authorization receipt; it
+creates no layout or process. It binds the current owner/handoff epoch, nonce,
+worker native identity and controller target. A damaged placed receipt cannot
+fall back to legacy. For a delegated hc agent helper, the controller additionally
+records `--ordinal N --kind KIND --agent-name NAME --launch-file ABS`; the worker
+uses that exact prepared file/kind/name. No extra wall-clock expiry is added;
+ended/settled attempts, a changed nonce/authority/process or any handoff invalidate
+the old grant. Local workers prove themselves through the fixed managed helper;
+remote worker proof forwarding is outside this build.
+
 For a later correction, reserve `attempt --reuse-agent` with the same
 kind/model/effort/profile/route; omit `--plan` and `--launch-options` to inherit
-their recorded snapshot. Create a new pane, bind it with its terminal ID, and
+their recorded snapshot. Use worker-open for a new allocation/tab, bind its returned terminal identity, and
 use the recorded profile plan to launch. Set `skill`, `task`, `owner`, `s`,
 `pane`, and `prompt` (the new correction) first:
 
@@ -663,16 +698,27 @@ entry again; skip what the journal or the last report already covered. Then read
 
 Write a real brief, replacing the fields below; include the user's words where
 wording matters. Do not send the controller's entire private conversation.
-Every worker brief must include: "Create helper panes only through
-`tasks.py helper-open <task-id> --owner <controller-owner> --herdr-session <session>`.
-After starting an authorized agent in the returned pane, record it using
-`tasks.py helper <task-id> --owner <controller-owner> --pane <returned-pane>
---terminal-id <returned-terminal-id> --kind <claude|codex> --agent-name <live-name>`.
-Raw shells are already recorded by helper-open; for hc record the
-terminal identity and notify the controller for manual hc lifecycle checks.
-The sweep skips shells without evidence of a settled agent; the controller
-checks their actual process state before manual cleanup. Never leave
-unrecorded helper panes."
+Include this helper passage with the actual task/route values:
+
+Create helpers only within this brief's authorized scope and budget. Read the
+attempt's helper slots with `tasks.py show TASK --owner CONTROLLER_OWNER`, then
+run `tasks.py helper-open TASK --owner CONTROLLER_OWNER --attempt ATTEMPT --nonce NONCE --ordinal HELPER_ORDINAL --herdr-session SESSION`
+for Herdr, or use `--hc-session NAMESPACE` for hc. The allocator proves your own
+live worker identity; CONTROLLER_OWNER identifies your controller, not you. For
+a legacy worker lacking helper authority, post an inbox request for controller
+attestation and wait for that authority before opening a helper. If managed proof
+fails, report its error through the inbox.
+
+For a Herdr Codex visual challenge, run the managed helper's `prepare`, display
+its marker in commentary, then invoke helper-open with `--caller-proof visual`;
+the allocator runs `verify`. Keep and reuse the returned ordinal for a retry.
+Use only the returned allocation; shells are already recorded. Start only an
+authorized agent, then register it with `tasks.py helper TASK --owner CONTROLLER_OWNER --attempt ATTEMPT --nonce NONCE --pane RETURNED_PANE --terminal-id RETURNED_TERMINAL --kind KIND --agent-name LIVE_NAME`.
+Prepare a fresh visual challenge and use `--caller-proof visual` for registration
+too if resolve is unavailable. For hc agent helpers, use the controller-authorized
+launch file and do not start another process when `process_created` is true. This
+delegation grants no broader scope, model choice or cleanup rights.
+
 Every brief states the envelope limits and the spec-conflict rule in the
 template below. `receive` rejects an envelope over a limit, so a brief that
 omits them invites a rejected report (one brief left out the 12-artifact limit
@@ -724,6 +770,7 @@ answer, when you wait for someone or something, and at milestones. Post each
 report with the inbox helper, using the task directory, task ID, attempt and
 nonce above:
 
+# worker-report: inbox-only
 python3 <inbox helper> post --task-dir <task directory> --task-id <id> --attempt <n> \
   --nonce <attempt nonce> --kind done|failed|blocked|question|wait|step|note \
   --text "<one or two sentences; name the report or question file>" [--on <who>] [--step <i>/<n>]
@@ -756,21 +803,29 @@ Stay within File ownership and Test budget, apart from what Pre-approved
 extensions allows. To widen either, post a `question` naming the file or
 budget and the reason, and do not widen it until the controller answers.
 
-Close what you open: close every pane you created yourself for this task
-(helper shells, test or log panes) as soon as you no longer need it, after
-reading anything you still need from it. Create Herdr helpers only with
-`tasks.py helper-open <task-id> --owner <controller-owner-key> --herdr-session <session>`;
-it saves the creation receipt. After launching an authorized agent, record it with
-`tasks.py helper <task-id> --owner <controller-owner-key> --pane <returned-pane>
---terminal-id <returned-terminal-id> --kind <claude|codex|shell>`; agent helpers
-also require `--agent-name <live-name>`. Never register an existing unrelated
-pane as a helper. For hc, save the creation response and terminal ID in a task
-artifact and notify the controller for manual cleanup; do not use the Herdr 1
-helper-open/helper commands for hc terminals. Never leave unrecorded helpers.
-Close only settled panes you created, never
-the controller pane and never your own worker pane (the controller closes that
-after envelope/observe, on needs-user, or at accepted/cancelled; a later
-correction resumes the same session in a new pane).
+Create helpers only within this brief's authorized scope and budget. Read the
+attempt's helper slots with `tasks.py show TASK --owner CONTROLLER_OWNER`, then
+run `tasks.py helper-open TASK --owner CONTROLLER_OWNER --attempt ATTEMPT --nonce NONCE --ordinal HELPER_ORDINAL --herdr-session SESSION`
+for Herdr, or use `--hc-session NAMESPACE` for hc. The allocator proves your own
+live worker identity; CONTROLLER_OWNER identifies your controller, not you. For
+a legacy worker lacking helper authority, post an inbox request for controller
+attestation and wait for that authority before opening a helper. If managed proof
+fails, report its error through the inbox.
+
+For a Herdr Codex visual challenge, run the managed helper's `prepare`, display
+its marker in commentary, then invoke helper-open with `--caller-proof visual`;
+the allocator runs `verify`. Keep and reuse the returned ordinal for a retry.
+Use only the returned allocation; shells are already recorded. Start only an
+authorized agent, then register it with `tasks.py helper TASK --owner CONTROLLER_OWNER --attempt ATTEMPT --nonce NONCE --pane RETURNED_PANE --terminal-id RETURNED_TERMINAL --kind KIND --agent-name LIVE_NAME`.
+Prepare a fresh visual challenge and use `--caller-proof visual` for registration
+too if resolve is unavailable. For hc agent helpers, use the controller-authorized
+launch file and do not start another process when `process_created` is true. This
+delegation grants no broader scope, model choice or cleanup rights.
+
+Retire only individual helpers this brief explicitly authorizes you to close,
+after checking settlement and no background work. Otherwise report them for the
+controller's lifecycle checks. Never close an anchor, controller or your own
+worker, never bulk-close a workspace/tab, and never move/rebind a bound worker.
 
 Complete the authorized work and perform the relevant checks. Distinguish facts
 from assumptions; report concrete blockers rather than answering permission
@@ -1208,11 +1263,11 @@ Every block starts a fresh Bash shell and sources the **controller-authored**
 file privately inside the local task directory with shell-quoted assignments:
 `ledger` (local tasks.py), `owner`, `machine`, `host`, `task`, `attempt`, `worker`
 (from the reservation), `local_dir` (the local task directory returned by new),
-`remote_dir`, `session_id` (a fresh UUID for this Claude launch), and, for tests,
+`remote_dir`, `remote_session` (the saved machine profile's pinned session), `session_id` (a fresh UUID for this Claude launch), and, for tests,
 `COS_STATE_DIR`. Export these variables. `remote_dir` must end in
 `/cos-$task-$attempt` under the trusted parent. No spaces/metacharacters are
 allowed in this example's remote paths. Each later block reloads `pane` and
-`workspace` from this attempt's saved creation response as needed; shell state
+`workspace` from this attempt's saved allocator response as needed; shell state
 never carries between tool calls. Local `timeout`, `jq`, `scp` and Python 3
 are prerequisites; probe them first. These examples run on the Linux controller.
 
@@ -1269,24 +1324,27 @@ implementation/document tasks still need their worker-floor route additions.
 # remote-phase: workspace
 set -euo pipefail
 source "${dispatch_vars:?}"
-: "${local_dir:?}" "${attempt:?}" "${remote_dir:?}" "${machine:?}" "${host:?}" "${worker:?}" "${ledger:?}" "${task:?}" "${owner:?}"
-# Refuse both a recorded workspace and an ambiguous earlier create.
-[ ! -e "$local_dir/create-$attempt.json" ]
-[ ! -L "$local_dir/create-$attempt.json" ]
-python3 -c 'import sys; open(sys.argv[1],"x").close()' "$local_dir/create-$attempt.intent"
-herdr --machine "$machine" agent list > "$local_dir/agents-before-$attempt.json"
+: "${local_dir:?}" "${attempt:?}" "${remote_dir:?}" "${remote_session:?}" "${machine:?}" "${host:?}" "${worker:?}" "${ledger:?}" "${task:?}" "${owner:?}"
 scp "$local_dir/brief-$attempt.md" "$host:$remote_dir/brief-$attempt.md"
-herdr --machine "$machine" workspace create --cwd "$remote_dir" --label "$worker" --no-focus > "$local_dir/create-$attempt.json"
-pane=$(jq -er '.result.root_pane.pane_id | select(type == "string" and length > 0)' "$local_dir/create-$attempt.json")
-workspace=$(jq -er '.result.workspace.workspace_id | select(type == "string" and length > 0)' "$local_dir/create-$attempt.json")
-python3 "$ledger" bind "$task" --owner "$owner" --pane "machine:$machine#$pane" > "$local_dir/bind-$attempt.json"
+python3 "$ledger" worker-open "$task" --owner "$owner" --herdr-session "$remote_session" --machine "$machine" --remote-cwd "$remote_dir" > "$local_dir/open-$attempt.json"
+# A verified repeated open returns its recorded allocation without typing again.
+if jq -e '.already_open == true' "$local_dir/open-$attempt.json" >/dev/null; then exit 0; fi
+pane=$(jq -er '.placement.native_pane | select(type == "string" and length > 0)' "$local_dir/open-$attempt.json")
+terminal=$(jq -er '.placement.terminal_id | select(type == "string" and length > 0)' "$local_dir/open-$attempt.json")
+qualified=$(jq -er '.placement.pane | select(type == "string" and length > 0)' "$local_dir/open-$attempt.json")
+python3 "$ledger" bind "$task" --owner "$owner" --pane "$qualified" --terminal-id "$terminal" > "$local_dir/bind-$attempt.json"
 herdr --machine "$machine" pane run "$pane" 'unset CLAUDE_CODE_EFFORT_LEVEL COS_WORKER_TASK_ID COS_WORKER_ATTEMPT COS_CONTROLLER_PANE COS_CONTROLLER_SESSION COS_STATE_DIR'
 herdr --machine "$machine" pane process-info --pane "$pane" > "$local_dir/shell-$attempt.json"
 ```
 
-Read the shell evidence: its foreground must be the interactive shell. Re-probe
-until ready. Any create error is ambiguous: inspect topology, never retry create
-blindly or erase its intent file. The common Claude/Codex start step in "Launch
+The allocator verifies the local controller and saved machine/session before
+using only `--machine` on target operations. It creates or reuses this
+controller/target's worker workspace, retains its shell anchor in the immutable
+trusted parent of `remote_dir`, and gives this attempt its own tab at exactly
+`remote_dir`. It records native identities, receipts and ambiguous intents
+locally; never substitute a local route or create a per-task workspace after an
+error. Read the shell evidence: its foreground must be the interactive shell.
+Re-probe until ready. The common Claude/Codex start step in "Launch
 example" applies remotely by replacing **every** `--session "$s"` with
 `--machine "$machine"`. Keep its harness-specific argv, including Codex update
 suppression. This Claude canary concurrently observes the newly created raw pane
@@ -1297,7 +1355,7 @@ because a short first turn can finish before start returns ready.
 set -euo pipefail
 source "${dispatch_vars:?}"
 : "${local_dir:?}" "${attempt:?}" "${machine:?}" "${worker:?}" "${remote_dir:?}" "${session_id:?}"
-pane=$(jq -er '.result.root_pane.pane_id | select(type == "string" and length > 0)' "$local_dir/create-$attempt.json")
+pane=$(jq -er '.placement.native_pane | select(type == "string" and length > 0)' "$local_dir/open-$attempt.json")
 python3 -c 'import sys; open(sys.argv[1],"x").close()' "$local_dir/launch-$attempt.intent"
 launch_prompt="Read $remote_dir/brief-$attempt.md and execute that brief exactly."
 herdr --machine "$machine" agent start "$worker" --kind claude --pane "$pane" -- --model haiku --effort low --session-id "$session_id" "$launch_prompt" > "$local_dir/start-$attempt.json" 2> "$local_dir/start-$attempt.err" &
@@ -1393,7 +1451,8 @@ python3 "$ledger" observe "$task" --owner "$owner" --transcript "$local_dir/$ses
 ```
 
 `--remote-cwd` is an explicit assertion by the controller, not host authentication.
-It requires a machine-qualified herdr1 binding and a normalized absolute POSIX
+It requires a machine-qualified herdr1 binding or an hc binding of the form
+`<machine>/<terminal>` (for example `dgyk09tw31/t57`), and a normalized absolute POSIX
 path, and compares the transcript's starting cwd **exactly**, without resolving
 it on the local filesystem. Session ID, first prompt, attempt time, model/effort
 and all other transcript checks remain in force. A mismatch refuses observation
@@ -1432,16 +1491,13 @@ python3 "$ledger" update "$task" --owner "$owner" --state accepted --check "$che
 Retain the remote artifact directory until acceptance; the settled-pane lifecycle
 above still applies. The local `closable` command deliberately skips remote
 panes: inspect ownership and live state on the selected machine instead.
-The following legacy teardown block is for a recorded workspace that still
-exists after pane cleanup. If closing its last pane already removed that
-workspace, prove absence with a successful complete remote workspace inventory
-and omit the workspace-close line; a failed socket request is not absence.
-Never run workspace close while any contained agent is working or unrecorded.
-The block checks the ledger's actual accepted state, closes only the recorded
-workspace, and only then removes the directory whose creation token matches.
-Any failure stops before subsequent actions. A close timeout needs reconciliation,
-not blind repetition. Compare pre-existing agents by pane/terminal/name (their
-status may legitimately advance), and save absence probes afterwards.
+The allocation's workspace and anchor are retained. For this single-worker
+canary, require accepted ledger state, its exact allocation and received result,
+then compare the current native pane and agent identity, placement and settled
+status. Inspect helpers separately under their own receipts; this block refuses
+an attempt with helpers. Stop on drift or ambiguous close. Never close a
+workspace or tab as a shortcut. Only after this pane is retired may the
+controller remove the marker-matched per-attempt directory.
 
 ```bash
 # remote-phase: cleanup
@@ -1450,15 +1506,33 @@ source "${dispatch_vars:?}"
 : "${ledger:?}" "${task:?}" "${owner:?}" "${attempt:?}" "${local_dir:?}" "${remote_dir:?}" "${machine:?}" "${host:?}"
 [[ "$task" =~ ^[a-f0-9]{16}$ && "$attempt" =~ ^[1-9][0-9]*$ ]]
 [[ "$remote_dir" =~ ^/[a-zA-Z0-9_./-]+$ && "$remote_dir" != *..* && "$remote_dir" == */cos-"$task"-"$attempt" ]]
-workspace=$(jq -er '.result.workspace.workspace_id | select(type == "string" and length > 0)' "$local_dir/create-$attempt.json")
 token=$(cat "$local_dir/remote-$attempt.token")
 [[ "$token" =~ ^[a-f0-9]{32}$ ]]
-python3 "$ledger" show "$task" > "$local_dir/pre-cleanup-$attempt.json"
-jq -e '.task.state == "accepted"' "$local_dir/pre-cleanup-$attempt.json"
-herdr --machine "$machine" workspace close "$workspace" > "$local_dir/close-$attempt.json"
+python3 "$ledger" show "$task" --owner "$owner" > "$local_dir/pre-cleanup-$attempt.json"
+jq -e --arg machine "$machine" --argjson attempt "$attempt" '
+  .task.state == "accepted" and .task.envelope_receipt != null and
+  .task.attempts[-1].number == $attempt and
+  .task.attempts[-1].placement.target.machine_id == $machine and
+  (.task.attempts[-1].helpers // [] | length) == 0 and
+  .task.attempts[-1].placement_drift == null' "$local_dir/pre-cleanup-$attempt.json" >/dev/null
+allocation=$(jq -ec '.placement' "$local_dir/open-$attempt.json")
+jq -e --argjson allocation "$allocation" '.task.attempts[-1].placement == $allocation' "$local_dir/pre-cleanup-$attempt.json" >/dev/null
+pane=$(jq -er '.placement.native_pane' "$local_dir/open-$attempt.json")
+herdr --machine "$machine" pane get "$pane" > "$local_dir/pre-close-pane-$attempt.json"
+herdr --machine "$machine" agent get "$pane" > "$local_dir/pre-close-agent-$attempt.json"
+jq -e --slurpfile ledger "$local_dir/pre-cleanup-$attempt.json" '
+  .result.pane as $p | $ledger[0].task.attempts[-1] as $a |
+  $p.pane_id == $a.placement.native_pane and $p.terminal_id == $a.placement.terminal_id and
+  $p.workspace_id == $a.placement.workspace_id and $p.tab_id == $a.placement.tab_id and
+  $p.agent == $a.kind and ($p.agent_status == "idle" or $p.agent_status == "done")' "$local_dir/pre-close-pane-$attempt.json" >/dev/null
+jq -e --slurpfile ledger "$local_dir/pre-cleanup-$attempt.json" '
+  .result.agent as $p | $ledger[0].task.attempts[-1] as $a |
+  $p.name == $a.agent and $p.terminal_id == $a.placement.terminal_id and
+  $p.agent == $a.kind and ($p.agent_status == "idle" or $p.agent_status == "done")' "$local_dir/pre-close-agent-$attempt.json" >/dev/null
+herdr --machine "$machine" pane close "$pane" > "$local_dir/close-$attempt.json"
+herdr --machine "$machine" pane list --workspace "$(jq -er '.placement.workspace_id' "$local_dir/open-$attempt.json")" > "$local_dir/panes-after-$attempt.json"
+jq -e --arg pane "$pane" 'all(.result.panes[]; .pane_id != $pane)' "$local_dir/panes-after-$attempt.json" >/dev/null
 timeout --kill-after=2s 15s ssh -n "$host" "test ! -L '$remote_dir' && test -f '$remote_dir/.cos-owner' && test ! -L '$remote_dir/.cos-owner' && test \"\$(cat '$remote_dir/.cos-owner')\" = '$token' && rm -rf -- '$remote_dir' && test ! -e '$remote_dir'"
-herdr --machine "$machine" agent list > "$local_dir/agents-after-$attempt.json"
-herdr --machine "$machine" pane list > "$local_dir/panes-after-$attempt.json"
 ```
 
 ### Local state pruning
