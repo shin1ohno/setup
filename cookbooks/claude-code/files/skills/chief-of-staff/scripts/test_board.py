@@ -526,12 +526,28 @@ class WaitOnTest(BoardCase):
         on = task_id(1)
         if dependency_state:
             fixture.task(1, "dependency", dependency_state, topic="Replace the OCR host check")
+        record = waiting_on or {"task": on, "since": at(9), "note": "Rerun p15-check after the fix merges",
+                                "evidence": ["/tmp/decision.json"]}
         fixture.task(2, "waiter", state,
-                     history=[{"at": at(10), "state": "needs-user", "note": "Owner decision: rerun after the OCR fix"}],
-                     waiting_on=waiting_on or {"task": on, "since": at(9), "note": "Rerun p15-check after the fix merges",
-                                               "evidence": ["/tmp/decision.json"]})
+                     history=[{"at": at(10), "state": "needs-user", "note": "Owner decision: rerun after the OCR fix"},
+                              {"at": at(9), "state": "needs-user", "note": "Waiting on task " + on,
+                               "waiting_on": record}],
+                     waiting_on=record)
         data = self.dump("--no-gh", root=root)
         return on, data, self.rows(data)[task_id(2)]
+
+    def test_a_wait_cycle_goes_back_to_the_owner(self):
+        root = self.base / "wait-cycle"
+        fixture = Fixture(root)
+        question = [{"at": at(10), "state": "needs-user", "note": "Owner decision recorded"}]
+        fixture.task(1, "self", "needs-user", history=question, waiting_on={"task": task_id(1), "note": "self"})
+        fixture.task(2, "a", "needs-user", history=question, waiting_on={"task": task_id(3), "note": "a"})
+        fixture.task(3, "b", "needs-user", history=question, waiting_on={"task": task_id(2), "note": "b"})
+        data = self.dump("--no-gh", root=root)
+        rows = self.rows(data)
+        for n in (1, 2, 3):
+            self.assertEqual(rows[task_id(n)]["section"], "needs_you", n)
+            self.assertIn("is a wait cycle: Owner decision recorded", rows[task_id(n)]["need"])
 
     def test_live_dependency_is_waiting_on_that_task(self):
         for dependency_state in ("running", "needs-user", "queued"):

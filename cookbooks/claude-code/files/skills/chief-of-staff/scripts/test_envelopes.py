@@ -498,6 +498,38 @@ class EnvelopeTest(unittest.TestCase):
                     "--effort", "medium", "--reason", "fixture")
         self.assertNotIn("envelope_deferred", self.call("show", self.task)["task"])
 
+    def test_deferral_ends_with_a_criteria_change_or_rebind(self):
+        self.deferred_task()
+        self.mutate("receive", "--file", str(self.deferred_envelope()),
+                    "--deferred-by-owner", "Owner deferral")
+        task = self.mutate("criteria", "--note", "Owner changed the goal",
+                           "--acceptance", "unit gate", "--acceptance", "real CLI gate")["task"]
+        self.assertNotIn("envelope_deferred", task)
+        self.assertEqual(task["history"][-1]["criteria_change"]["previous"]["envelope_deferred"]["reason"],
+                         "Owner deferral")
+        self.deferred_task()
+        self.mutate("receive", "--file", str(self.deferred_envelope()),
+                    "--deferred-by-owner", "Owner deferral")
+        path = self.directory / "task.json"
+        task = json.loads(path.read_text())
+        task["attempts"][-1].update(route="herdr1", pane="old-pane")
+        path.write_text(json.dumps(task))
+        task = self.mutate("bind", "--pane", "replacement", "--rebind",
+                           "--evidence", "replacement observed")["task"]
+        self.assertNotIn("envelope_deferred", task)
+        record = next(h for h in task["history"] if "rebind" in h)
+        self.assertEqual(record["previous_envelope_deferred"]["reason"], "Owner deferral")
+
+    def test_owner_waiver_still_applies_to_a_deferred_envelope(self):
+        self.deferred_task()
+        self.mutate("receive", "--file", str(self.deferred_envelope()),
+                    "--deferred-by-owner", "Owner deferral")
+        check = self.check(0)["check"]["id"]
+        task = self.accept("--check", check, "--waived-by-owner", "Owner accepts without the CLI check")["task"]
+        self.assertEqual(task["state"], "accepted")
+        self.assertEqual(task["history"][-1]["owner_waiver"]["reason"], "Owner accepts without the CLI check")
+        self.assertNotIn("controller_verified", task["history"][-1])
+
 
 if __name__ == "__main__":
     unittest.main()

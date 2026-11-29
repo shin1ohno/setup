@@ -373,6 +373,20 @@ module Board
 
     other = ledger[w["task"]]
     state = other.is_a?(Hash) && other["state"].is_a?(String) ? other["state"] : "missing"
+    # A chain that leads back here (a hand-edited or stale record) never
+    # resolves, so every task on it goes back to the owner.
+    seen = [task["id"]]
+    cursor = w["task"]
+    while cursor.is_a?(String)
+      if seen.include?(cursor)
+        state = "a wait cycle" if cursor == task["id"]
+        break
+      end
+      seen << cursor
+      next_task = ledger[cursor]
+      link = next_task.is_a?(Hash) && NEEDS.include?(next_task["state"]) && next_task["waiting_on"]
+      cursor = link.is_a?(Hash) ? link["task"] : nil
+    end
     { id: w["task"], state: state, topic: other.is_a?(Hash) ? str(other["topic"], 200) : nil,
       note: str(w["note"], 400),
       # Accepted hands the task back to the controller; a cancelled, missing
@@ -410,7 +424,8 @@ module Board
     if NEEDS.include?(state) && depends&.dig(:waits)
       need = nil
     elsif NEEDS.include?(state)
-      entry = history.reverse.find { |h| h["state"] == "needs-user" }
+      # The owner's question, not a later wait-on record of the same period.
+      entry = history.reverse.find { |h| h["state"] == "needs-user" && !h.key?("waiting_on") }
       need = str(entry && entry["note"], 400) || "the controller is waiting for your answer"
       need = "dependency task #{depends[:id]} is #{depends[:state]}: #{need}" if depends
     elsif !IDLE.include?(state)

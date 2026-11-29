@@ -1570,13 +1570,16 @@ def run(args, root):
             raise ValueError("wait-on target task does not exist: " + args.on) from None
         if other["state"] in TERMINAL:
             raise ValueError("wait-on target is already " + other["state"])
-        cursor = other
-        for _ in range(8):
+        cursor, seen = other, {other["id"]}
+        while True:
             following = cursor.get("waiting_on")
             if not isinstance(following, dict) or not isinstance(following.get("task"), str):
                 break
             if following["task"] == task["id"]:
                 raise ValueError("wait-on would create a cycle through " + cursor["id"])
+            if following["task"] in seen:
+                break
+            seen.add(following["task"])
             try:
                 cursor = read_task(root, following["task"])
             except (OSError, ValueError):
