@@ -2,6 +2,9 @@
 
 **Status**: Accepted（2026-11-09、所有者の Rust 移行計画承認。S1 は基盤のみ）
 
+Rust の ccs が bearer token を disk に保存する設計と、その adversarial review は
+[ADR 0016](0016-session-search-token-cache.md) に記録する。
+
 ## Context
 
 ADR 0014 の commit pin と main 祖先検査を維持し、Rust の成果物を各ホストで
