@@ -177,9 +177,8 @@ if restore_journald
     RuntimeMaxUse=#{runtime_max}
   CONF
 
-  # The drop-in goes in BEFORE journald starts, so the first start already
-  # vacuums any pre-mask journal (up to 430 MB on CT 104) down to the cap.
-  # A later value change restarts journald only when it is running; journald
+  # The drop-in goes in BEFORE journald starts, so the daemon starts with the
+  # cap. A later value change restarts journald only when it is running; journald
   # keeps the services' stdout streams across a restart (fd store in PID 1).
   # The body has no single quote, so the single-quoted printf argument
   # carries it verbatim.
@@ -190,7 +189,10 @@ if restore_journald
       printf '%s' '#{dropin_body}' > #{JOURNALD_DROPIN}.tmp
       chmod 0644 #{JOURNALD_DROPIN}.tmp
       mv #{JOURNALD_DROPIN}.tmp #{JOURNALD_DROPIN}
-      if systemctl is-active --quiet systemd-journald.service; then systemctl restart systemd-journald.service; fi
+      if systemctl is-active --quiet systemd-journald.service; then
+        systemctl restart systemd-journald.service
+        journalctl --vacuum-size=#{max_use}
+      fi
     BASH
     user node[:setup][:system_user]
     not_if { File.exist?(JOURNALD_DROPIN) && File.read(JOURNALD_DROPIN) == dropin_body }
@@ -205,9 +207,22 @@ if restore_journald
   end
 
   # Sockets first so PID 1 and new processes can connect, then the daemon,
-  # then the flush of /run/log/journal into /var/log/journal.
+  # then the flush of /run/log/journal into /var/log/journal. The vacuum then
+  # deletes archived pre-mask journal files beyond the cap (CT 104 still holds
+  # 430 MB from May; its elastic-agent cursor already points past them), so
+  # the cap holds from the first run instead of from the first rotation.
+  # Last, restart elastic-agent when it runs: its journald input spawned
+  # `journalctl --follow` while the CT had no journal, and a fresh journalctl
+  # is the sure way to read the journal that now exists. This runs once per
+  # restore, because the guard skips the resource while journald is active.
   execute "start journald and flush it to /var/log/journal" do
-    command "systemctl start systemd-journald.socket systemd-journald-dev-log.socket systemd-journald.service && systemctl start systemd-journal-flush.service"
+    command <<~BASH
+      set -e
+      systemctl start systemd-journald.socket systemd-journald-dev-log.socket systemd-journald.service
+      systemctl start systemd-journal-flush.service
+      journalctl --vacuum-size=#{max_use}
+      if systemctl is-active --quiet elastic-agent.service; then systemctl restart elastic-agent.service; fi
+    BASH
     user node[:setup][:system_user]
     not_if "systemctl is-active --quiet systemd-journald.service && systemctl is-active --quiet systemd-journal-flush.service"
   end
