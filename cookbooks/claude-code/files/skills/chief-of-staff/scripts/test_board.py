@@ -517,6 +517,74 @@ class SectionTest(BoardCase):
         self.assertEqual(row["section"], "working")
 
 
+class WaitOnTest(BoardCase):
+    """A needs-user task that records wait-on leaves Needs you while its dependency lives."""
+
+    def waiter(self, dependency_state, waiting_on=None, state="needs-user"):
+        root = self.base / ("wait-" + str(dependency_state))
+        fixture = Fixture(root)
+        on = task_id(1)
+        if dependency_state:
+            fixture.task(1, "dependency", dependency_state, topic="Replace the OCR host check")
+        record = waiting_on or {"task": on, "since": at(9), "note": "Rerun p15-check after the fix merges",
+                                "evidence": ["/tmp/decision.json"]}
+        fixture.task(2, "waiter", state,
+                     history=[{"at": at(10), "state": "needs-user", "note": "Owner decision: rerun after the OCR fix"},
+                              {"at": at(9), "state": "needs-user", "note": "Waiting on task " + on,
+                               "waiting_on": record}],
+                     waiting_on=record)
+        data = self.dump("--no-gh", root=root)
+        return on, data, self.rows(data)[task_id(2)]
+
+    def test_a_wait_cycle_goes_back_to_the_owner(self):
+        root = self.base / "wait-cycle"
+        fixture = Fixture(root)
+        question = [{"at": at(10), "state": "needs-user", "note": "Owner decision recorded"}]
+        fixture.task(1, "self", "needs-user", history=question, waiting_on={"task": task_id(1), "note": "self"})
+        fixture.task(2, "a", "needs-user", history=question, waiting_on={"task": task_id(3), "note": "a"})
+        fixture.task(3, "b", "needs-user", history=question, waiting_on={"task": task_id(2), "note": "b"})
+        data = self.dump("--no-gh", root=root)
+        rows = self.rows(data)
+        for n in (1, 2, 3):
+            self.assertEqual(rows[task_id(n)]["section"], "needs_you", n)
+            self.assertIn("is a wait cycle: Owner decision recorded", rows[task_id(n)]["need"])
+
+    def test_live_dependency_is_waiting_on_that_task(self):
+        for dependency_state in ("running", "needs-user", "queued"):
+            on, data, row = self.waiter(dependency_state)
+            self.assertEqual(row["section"], "working", dependency_state)
+            self.assertEqual(row["phase"], "waiting")
+            self.assertEqual(row["waiting_on"], "task " + on)
+            self.assertIsNone(row["need"])
+            self.assertEqual(row["now"]["kind"], "waiting")
+            self.assertEqual(row["now"]["text"], "Rerun p15-check after the fix merges (Replace the OCR host check)")
+            self.assertIn({"label": "Waiting on", "value": f"task {on} ({dependency_state})"}, row["facts"])
+            self.assertNotIn(task_id(2), [r["id"] for r in data["needs_you"]])
+
+    def test_accepted_dependency_returns_the_task_to_the_controller(self):
+        on, data, row = self.waiter("accepted")
+        self.assertEqual(row["section"], "working")
+        self.assertEqual(row["waiting_on"], "controller")
+        self.assertIn(on, row["now"]["text"])
+        self.assertEqual(data["needs_you"], [])
+
+    def test_dead_or_malformed_dependency_needs_the_owner(self):
+        for dependency_state in ("cancelled", None):
+            on, data, row = self.waiter(dependency_state)
+            expected = "cancelled" if dependency_state else "missing"
+            self.assertEqual(row["section"], "needs_you", dependency_state)
+            self.assertTrue(row["need"].startswith(f"dependency task {on} is {expected}: Owner decision"))
+        for waiting_on in ({"task": "../escape"}, {"task": 7}, ["not", "a", "dict"]):
+            _, _, row = self.waiter("running", waiting_on=waiting_on)
+            self.assertEqual(row["section"], "needs_you", waiting_on)
+            self.assertEqual(row["need"], "Owner decision: rerun after the OCR fix")
+
+    def test_waiting_on_outside_needs_user_is_ignored(self):
+        _, _, row = self.waiter("running", state="running")
+        self.assertNotEqual(row["waiting_on"], "task " + task_id(1))
+        self.assertNotIn("Waiting on", [f["label"] for f in row["facts"]])
+
+
 class MalformedTest(BoardCase):
     def test_broken_files_leave_the_rest_served(self):
         bad = add_malformed(self.state)

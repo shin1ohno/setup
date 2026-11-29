@@ -165,7 +165,8 @@ def parser():
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
     for name in ("show", "attempt", "bind", "update", "reported", "extend", "receive", "observe",
-                 "check", "handoff", "criteria", "helper", "helper-open", "settle", "launch-command"):
+                 "check", "handoff", "criteria", "helper", "helper-open", "settle", "launch-command",
+                 "wait-on"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
         cmd.add_argument("--owner", type=nonempty)
@@ -215,6 +216,14 @@ def parser():
             cmd.add_argument("--effort", type=nonempty)
         elif name == "receive":
             cmd.add_argument("--file", required=True, type=Path)
+            cmd.add_argument("--deferred-by-owner", type=nonempty,
+                             help="Owner decision deferring a done envelope's unverified "
+                                  "criteria to a later controller check")
+        elif name == "wait-on":
+            cmd.add_argument("--on", required=True, type=nonempty,
+                             help="ID of the task this needs-user task waits for")
+            cmd.add_argument("--note", required=True, type=nonempty)
+            cmd.add_argument("--evidence", action="append", required=True, type=nonempty)
         elif name == "observe":
             cmd.add_argument("--transcript", required=True, type=Path,
                              help="Agent route: agent-<session>.jsonl; herdr route: the "
@@ -229,6 +238,8 @@ def parser():
                              help="Saved output of the controller's independent check")
             cmd.add_argument("--exit-status", required=True, type=int)
             cmd.add_argument("--note", required=True, type=nonempty)
+            cmd.add_argument("--covers", action="append", type=nonempty, default=[],
+                             help="Exact text of an owner-deferred criterion this check verifies")
         elif name == "update":
             cmd.add_argument("--supervision-paused", action="store_true")
             cmd.add_argument("--waived-by-owner", type=nonempty,
@@ -701,8 +712,22 @@ def require_passing_check(attempt, check_id, receipt):
         raise ValueError("pass --check with the ID printed by the latest `check` call")
 
 
-def read_envelope(path, task, root):
-    """Validate structure and evidence locations; never claim artifact quality."""
+def clear_wait(task):
+    """A wait-on record belongs to one needs-user period; any transition ends it."""
+    return task.pop("waiting_on", None)
+
+
+def record_cleared_wait(task, cleared):
+    if cleared:
+        task["history"][-1]["cleared_wait"] = cleared
+
+
+def read_envelope(path, task, root, allow_deferred=False):
+    """Validate structure and evidence locations; never claim artifact quality.
+
+    allow_deferred admits a done envelope whose non-passing criteria are all
+    unverified; the caller records them as owner-deferred to a controller check.
+    """
     roots = [Path(task["cwd"]).resolve(), task_path(root, task["id"]).parent.resolve()]
     data = envelope_bytes(path, roots)
     digest = hashlib.sha256(data).hexdigest()
@@ -751,7 +776,12 @@ def read_envelope(path, task, root):
         hint = f"; first mismatch: {bad[:80]!r}" if bad is not None else ""
         raise ValueError("criteria changed or duplicated" + hint)
     if envelope["status"] == "done" and any(c["status"] != "pass" for c in criteria):
-        raise ValueError("done with a failed or unverified criterion is not complete")
+        if not allow_deferred:
+            raise ValueError("done with a failed or unverified criterion is not complete")
+        if any(c["status"] == "fail" for c in criteria):
+            raise ValueError("a failed criterion cannot be deferred; the envelope must be failed or blocked")
+    elif allow_deferred:
+        raise ValueError("an owner deferral applies only to a done envelope with unverified criteria")
     questions = envelope["open_questions"]
     if not isinstance(questions, list) or len(questions) > 8 or any(not isinstance(q, str) or len(q.encode("utf-8")) > 600 for q in questions):
         raise ValueError("invalid open questions")
@@ -1146,11 +1176,14 @@ def run(args, root):
                 task["state"] = "retry"
             previous["envelope_receipt"] = task.pop("envelope_receipt", None)
             previous["envelope_sha256"] = task.pop("envelope_sha256", None)
+            previous["envelope_deferred"] = task.pop("envelope_deferred", None)
+            cleared = clear_wait(task)
             task["acceptance"] = args.acceptance
             event(task, "Owner criteria change: " + args.note)
             task["history"][-1]["criteria_change"] = {
                 "previous": previous, "acceptance": args.acceptance,
                 "attempt": len(task["attempts"])}
+            record_cleared_wait(task, cleared)
     elif args.command == "settle":
         if not args.owner or task["state"] not in {"needs-user", "cancelled"} or not task["attempts"]:
             raise ValueError("settle requires an owned needs-user/cancelled attempt")
@@ -1270,9 +1303,12 @@ def run(args, root):
         task.pop("worker_settled", None)
         task.pop("envelope_receipt", None)
         task.pop("envelope_sha256", None)
+        task.pop("envelope_deferred", None)
+        cleared = clear_wait(task)
         task["attempts"].append(attempt)
         task["state"] = "starting"
         event(task, args.reason)
+        record_cleared_wait(task, cleared)
         result["attempt"] = attempt
     elif args.command == "bind":
         if task["state"] not in {"starting", "running", "reviewing"}:
@@ -1319,6 +1355,7 @@ def run(args, root):
             task["history"][-1]["previous_envelope"] = task.pop("envelope", None)
             task["history"][-1]["previous_envelope_sha256"] = task.pop("envelope_sha256", None)
             task["history"][-1]["previous_envelope_receipt"] = task.pop("envelope_receipt", None)
+            task["history"][-1]["previous_envelope_deferred"] = task.pop("envelope_deferred", None)
             invalidated = attempt.setdefault("invalidated_envelope_sha256", [])
             invalidated.extend(h["envelope_sha256"] for h in task["history"]
                                if h.get("attempt") == attempt["number"] and h.get("envelope_sha256")
@@ -1388,37 +1425,63 @@ def run(args, root):
     elif args.command == "receive":
         if task["state"] not in {"running", "reviewing"}:
             raise ValueError("receive requires a running or reviewing attempt")
+        if args.deferred_by_owner and not args.owner:
+            raise ValueError("--deferred-by-owner requires --owner")
         try:
-            envelope, digest = read_envelope(args.file, task, root)
+            envelope, digest = read_envelope(args.file, task, root,
+                                             allow_deferred=bool(args.deferred_by_owner))
         except (ValueError, OSError, KeyError, TypeError) as error:
             event(task, "Receive refused: " + str(error), [str(args.file)])
             task["history"][-1]["previous_envelope"] = task.pop("envelope", None)
             task["history"][-1]["previous_envelope_receipt"] = task.pop("envelope_receipt", None)
             task["history"][-1]["previous_envelope_sha256"] = task.pop("envelope_sha256", None)
+            task["history"][-1]["previous_envelope_deferred"] = task.pop("envelope_deferred", None)
             task["history"][-1]["previous_checks"] = task["attempts"][-1].pop("checks", [])
             save_task(root, task)
             raise
         task["envelope"] = envelope
         task["envelope_sha256"] = digest
         task["envelope_receipt"] = uuid.uuid4().hex
+        previous_deferred = task.pop("envelope_deferred", None)
+        if args.deferred_by_owner:
+            task["envelope_deferred"] = {
+                "criteria": [c["criterion"] for c in envelope["criteria"] if c["status"] == "unverified"],
+                "owner": args.owner, "reason": args.deferred_by_owner,
+                "receipt": task["envelope_receipt"]}
         task["state"] = "reviewing"
-        event(task, "Received bounded envelope", [str(args.file)])
+        event(task, "Received bounded envelope" +
+              (" with owner-deferred criteria" if args.deferred_by_owner else ""), [str(args.file)])
         task["history"][-1].update(
             envelope_sha256=digest, envelope_receipt=task["envelope_receipt"],
             attempt=len(task["attempts"]),
             previous_checks=task["attempts"][-1].pop("checks", []))
+        if previous_deferred:
+            task["history"][-1]["previous_envelope_deferred"] = previous_deferred
+        if args.deferred_by_owner:
+            task["history"][-1]["envelope_deferred"] = dict(task["envelope_deferred"])
         save_task(root, task)
         return {"task_id": task["id"], "state": task["state"], "envelope": envelope}
     elif args.command == "check":
         if task["state"] not in {"running", "reviewing"}:
             raise ValueError("check requires a running or reviewing attempt")
         attempt = task["attempts"][-1]
+        if args.covers:
+            deferred = task.get("envelope_deferred")
+            if not deferred or deferred.get("receipt") != task.get("envelope_receipt"):
+                raise ValueError("--covers requires a received envelope with owner-deferred criteria")
+            if len(set(args.covers)) != len(args.covers):
+                raise ValueError("--covers names a criterion twice")
+            stray = next((c for c in args.covers if c not in deferred["criteria"]), None)
+            if stray is not None:
+                raise ValueError("--covers names a criterion that is not owner-deferred: " + repr(stray[:80]))
         path, digest = check_file(args.file, task, root)
         record = {
             "id": uuid.uuid4().hex[:12], "at": now(), "file": path, "sha256": digest,
             "exit_status": args.exit_status, "passed": args.exit_status == 0,
             "note": args.note, "envelope_receipt": task.get("envelope_receipt"),
         }
+        if args.covers:
+            record["covers"] = list(args.covers)
         attempt.setdefault("checks", []).append(record)
         event(task, "Recorded check " + record["id"] + " exit " + str(args.exit_status) +
               ": " + args.note, [path])
@@ -1455,15 +1518,29 @@ def run(args, root):
             if (args.waived_by_owner and envelope.get("status") == "done"
                     and all(c["status"] == "pass" for c in envelope.get("criteria", []))):
                 raise ValueError("a complete passing envelope does not need an owner waiver")
+        verified = []
         if strict and args.state == "accepted":
-            if not args.waived_by_owner and (envelope.get("status") != "done" or not all(
-                    c["status"] == "pass" for c in envelope.get("criteria", []))):
-                raise ValueError("acceptance requires a complete passing envelope and independent review")
             attempt = task["attempts"][-1]
+            deferred = task.get("envelope_deferred")
+            if (not args.waived_by_owner and deferred
+                    and deferred.get("receipt") == task.get("envelope_receipt")):
+                # Owner-deferred criteria pass only through the cited latest check.
+                require_passing_check(attempt, args.check, task.get("envelope_receipt"))
+                covered = set(attempt["checks"][-1].get("covers", []))
+                missing = next((c for c in deferred["criteria"] if c not in covered), None)
+                if missing is not None:
+                    raise ValueError("the latest check does not cover the owner-deferred criterion " +
+                                     repr(missing[:80]))
+                verified = list(deferred["criteria"])
+            if not args.waived_by_owner and (envelope.get("status") != "done" or not all(
+                    c["status"] == "pass" or (c["status"] == "unverified" and c["criterion"] in verified)
+                    for c in envelope.get("criteria", []))):
+                raise ValueError("acceptance requires a complete passing envelope and independent review")
             if (not model_matches(attempt.get("requested_model"), attempt.get("observed_model"))
                     or attempt.get("observed_effort") != attempt.get("effort")):
                 raise ValueError("effective model/effort has not been observed to match the request")
             require_passing_check(attempt, args.check, task.get("envelope_receipt"))
+        cleared = clear_wait(task)
         task["state"] = args.state
         if args.state == "retry" and len(task["attempts"]) >= task["max_attempts"]:
             task["state"] = "needs-user"
@@ -1471,10 +1548,46 @@ def run(args, root):
         if task["state"] in TERMINAL or task["state"] == "needs-user":
             task["report_pending"] = True
         event(task, args.note, args.evidence)
+        record_cleared_wait(task, cleared)
+        if verified:
+            task["history"][-1]["controller_verified"] = {
+                "criteria": verified, "check": args.check,
+                "deferral": dict(task["envelope_deferred"])}
         if args.waived_by_owner:
             task["history"][-1]["owner_waiver"] = {
                 "owner": args.owner, "reason": args.waived_by_owner,
                 "acceptance": task["acceptance"], "envelope": task.get("envelope")}
+    elif args.command == "wait-on":
+        if not args.owner:
+            raise ValueError("wait-on requires --owner")
+        if task["state"] != "needs-user":
+            raise ValueError("wait-on applies only to a needs-user task")
+        if args.on == task["id"]:
+            raise ValueError("a task cannot wait on itself")
+        try:
+            other = read_task(root, args.on)
+        except FileNotFoundError:
+            raise ValueError("wait-on target task does not exist: " + args.on) from None
+        if other["state"] in TERMINAL:
+            raise ValueError("wait-on target is already " + other["state"])
+        cursor, seen = other, {other["id"]}
+        while True:
+            following = cursor.get("waiting_on")
+            if not isinstance(following, dict) or not isinstance(following.get("task"), str):
+                break
+            if following["task"] == task["id"]:
+                raise ValueError("wait-on would create a cycle through " + cursor["id"])
+            if following["task"] in seen:
+                break
+            seen.add(following["task"])
+            try:
+                cursor = read_task(root, following["task"])
+            except (OSError, ValueError):
+                break
+        task["waiting_on"] = {"task": args.on, "since": now(), "note": args.note,
+                              "evidence": list(args.evidence)}
+        event(task, "Waiting on task " + args.on + ": " + args.note, args.evidence)
+        task["history"][-1]["waiting_on"] = dict(task["waiting_on"])
     elif args.command == "reported":
         task["last_report"] = {"at": now(), "note": args.note}
         task["report_pending"] = False
