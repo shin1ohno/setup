@@ -73,29 +73,71 @@ hooks that go through `~/.claude/hooks/ruby-shim` still work.
 
 ## Waiting and messages
 
-A worker's `hc send` back to the controller can fail with exit 127 when the
-worker was started without the controller's PATH, so a missing message is not
-evidence that the worker is still running. The controller keeps one background
-`hc wait --children any --timeout 600` (seconds) running so the harness wakes it,
-re-checks the terminals, the envelope file and the task inbox (`tasks.py inbox`)
-on each wake, then re-arms it. A
-timeout means "look now", not failure; the ten-minute stall diagnosis in
-`SKILL.md` still applies.
+New attempts use `notification_mode: inbox-only`. Workers post nonce-validated
+inbox/checklist files and atomically publish their envelope. Neither the brief
+nor the Stop hook sends controller input. Remove `COS_CONTROLLER_PANE` and
+`COS_CONTROLLER_SESSION` from inherited environments and from profile env_set
+before applying env_unset. Every native child uses `--no-notify`; leave unrelated
+global notification settings alone.
 
-The worker posts its report to the task inbox and then rings the doorbell with
-`hc send <controller-terminal> "[task <id> attempt <n>] inbox"` (dispatch.md,
-"Worker inbox and doorbell"), never `--force`, which can answer a dialog. The
-worker Stop hook's envelope-ready message works only through `herdr agent
-prompt`, so a controller on this route
-never passes the `COS_CONTROLLER_*` pair. A Claude worker still gets
-`COS_WORKER_TASK_ID`, `COS_WORKER_ATTEMPT` and `COS_STATE_DIR` (dispatch.md),
-which arm the state hook and the digest. The controller then has the wait, the
-worker's inbox and doorbell, and the worker's `state-<n>.json` /
-`digest-<n>.json`.
+Arm one file-aware watch for each active worker and each inherited worker on
+its verified namespace, including workers whose parent is the previous
+controller. Set `s`, `worker` (address), and `envelope` first. Run this exact loop
+through the harness's background-job facility and record its armed identifier.
+If the harness cannot wake on job completion, use bounded foreground waits and
+record that limitation. A children-only wait can miss a file posted while idle.
 
-`hc send` wraps its text in `<hc from=...>` tags, so a slash command such as
-`/context` sent with `hc send` reaches the model as an ordinary message. Type
-slash commands with `hc keys` instead.
+```bash
+# watch-route: hc
+end=$((SECONDS+600)); why=timeout; idle=0; next_idle=0
+reports_ready() {
+  [ -f "$envelope" ] && [ ! -L "$envelope" ] && { why=envelope; return 0; }
+  if find "${envelope%/*}/inbox" -maxdepth 1 -type f -name '*.json' 2>/dev/null | sed 's#.*/##' \
+    | grep -Eq '^[1-9][0-9]{0,2}-[0-9]+-[0-9a-f]{8,}\.json$'; then why=inbox; return 0; fi
+  return 1
+}
+while [ $SECONDS -lt $end ]; do
+  reports_ready && break
+  st=$(HC_SESSION="$s" hc get --json "$worker" 2>&1); rc=$?
+  if [ "$rc" != 0 ]; then
+    case "$(printf '%s' "$st" | jq -r '.error.kind // empty' 2>/dev/null)" in
+      not_found|finished) why=gone ;; *) why=transport ;;
+    esac
+    break
+  fi
+  state=$(printf '%s' "$st" | jq -er '.state' 2>/dev/null) || { why=transport; break; }
+  [ "$state" = finished ] && { why=gone; break; }
+  [ "$state" = live ] || { why=transport; break; }
+  status=$(printf '%s' "$st" | jq -r '.status.state // "unknown"' 2>/dev/null)
+  case "$status" in
+    blocked) why=blocked; break ;;
+    error) why=error; break ;;
+    idle) if [ "$SECONDS" -ge "$next_idle" ]; then idle=$((idle+1)); next_idle=$((SECONDS+30)); fi ;;
+    *) idle=0; next_idle=0 ;;
+  esac
+  [ "$idle" -ge 3 ] && { why=idle; break; }
+  before=$SECONDS
+  result=$(HC_SESSION="$s" hc wait --json "$worker" --timeout 15 2>&1); rc=$?
+  reports_ready && break
+  case "$rc" in
+    0|124) ;; 3|11) why=gone; break ;; 9) why=blocked; break ;; *) why=transport; break ;;
+  esac
+  [ "$SECONDS" -gt "$before" ] || sleep 1
+done
+echo "reason=$why"
+```
+
+Use the reason table in dispatch.md. `reason=error` requires reading the worker's
+state/digest and native error before any retry. A valid file wake is a cue to
+revalidate the nonce/envelope and current terminal identity, then act on the
+untrusted report. Acknowledge messages on a later turn after relay and re-arm
+before yielding. A blocked worker remains under a bounded watch until the
+owner answers; never answer its dialog through terminal input.
+
+Dispatch is complete only after allocation, started/observed execution and an
+armed watcher. The controller must not end its turn with an unwatched active
+worker. Files remain durable when its harness is absent; no independent daemon
+promises autonomous wake then. Handoff arms successor watches before yielding.
 
 ## Cleanup
 
