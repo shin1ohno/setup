@@ -28,6 +28,12 @@ An exploratory conversation ("考えてみてください", "どう思う？") c
 
 When research precedes planning, run both in parallel: launch background research, **immediately** draft in plan mode, fold results in as they land, then present. Waiting for results before planning is a violation.
 
+## Execution-Host Probe Before Approval
+
+When a plan names the host that runs a step, run every side-effect path that step needs once on that host before asking for approval: commit signing (`echo t | gpg --batch --pinentry-mode error --clearsign`), push auth, and each CLI subcommand and flag it calls (`<tool> <sub> --help | grep -- <flag>`). Write the results into the plan; a version check is not this probe.
+
+Detail: see `~/.claude/docs/planning-detail.md#execution-host-probe`.
+
 ## Requested-Partition Fidelity — mirror the asked-for breakdown into the deliverable
 
 Partitions the request enumerates (outcomes, viewpoints, segments, axes, comparison targets) become the deliverable's section headings **1:1**; an evidence-less partition keeps its section and says 「証拠なし」/「データ未取得」. Merging or dropping one is a scope decision → AskUserQuestion before starting. For a workflow or sub-agent, put the partitions into the `schema` keys. This is AGENTS.md 増分更新の棚卸し applied to the first version.

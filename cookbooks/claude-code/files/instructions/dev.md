@@ -116,7 +116,7 @@ Detail: see `~/.claude/docs/debugging-detail.md#noisy-non-failure-pattern`.
 
 NOT evidence: clean compile/run, `Ok(())`, your own code's "success" line, a previous good run, passing tests, green CI whose exercising step is gated on `workflow_dispatch` inputs (grep its `if:`; if gated, dispatch it and read that step's conclusion and stdout). ARE evidence: receiving-end state (file, DB record, zone status, queue length), tests on the changed path with real inputs, receiving-system logs, a status query showing the expected state.
 
-A new check (jq filter, lint, verify script) is not evidence until you have read its input's header or one real sample and seen a negative control fail for the intended reason, not an environment error. A CI-status poll counts a check as finished only on `status == "COMPLETED"`: gh reports a queued check's `conclusion` as `""`, not null, so `.conclusion // .status` calls it done — run the filter once against a queued check before backgrounding it.
+A new check (jq filter, lint, verify script) is not evidence until you have read its input's header or one real sample and seen a negative control fail for the intended reason, not an environment error. A CI-status poll counts a check as finished only on `status == "COMPLETED"`: gh reports a queued check's `conclusion` as `""`, not null, so `.conclusion // .status` calls it done — run the filter once against a queued check before backgrounding it. Build a check's test fixtures from the code that writes the real input (its serializer) or from one real sample's field list, and tell fields apart by name and type, not by a value's shape ("two dots = JWT"); a check that has passed only on hand-made fixtures is unverified until it has run once on a real input.
 
 Detail: see `~/.claude/docs/debugging-detail.md#do-not-report-success-without-state-evidence`.
 
@@ -486,6 +486,13 @@ An exploratory conversation ("考えてみてください", "どう思う？") c
 ## Research-to-Plan Pipeline
 
 When research precedes planning, run both in parallel: launch background research, **immediately** draft in plan mode, fold results in as they land, then present. Waiting for results before planning is a violation.
+
+<!-- section id=planning-execution-host-probe file=rules/planning.md order=0045 harness=neutral lazy=n -->
+## Execution-Host Probe Before Approval
+
+When a plan names the host that runs a step, run every side-effect path that step needs once on that host before asking for approval: commit signing (`echo t | gpg --batch --pinentry-mode error --clearsign`), push auth, and each CLI subcommand and flag it calls (`<tool> <sub> --help | grep -- <flag>`). Write the results into the plan; a version check is not this probe.
+
+Detail: see `~/.claude/docs/planning-detail.md#execution-host-probe`.
 
 <!-- section id=planning-parallel-stream file=rules/planning.md order=0060 harness=claude lazy=n -->
 ## Parallel-Stream Decomposition — Default Plan Shape
