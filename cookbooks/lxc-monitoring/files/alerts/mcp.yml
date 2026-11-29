@@ -67,3 +67,28 @@ groups:
             The LXC backend service is not responding on its bind port. Either the docker
             container is restarting, the cookbook's `ensure ... running` execute hasn't
             converged yet, or the host LXC is down.
+
+      # Hydra is probed separately (prometheus.yml mcp-blackbox-hydra-ready)
+      # because its readiness depends on RDS over the WAN, so this alert also
+      # fires during a home WAN outage while Hydra itself is healthy.
+      # Severity stays warning: the 2026-11-28 WAN outage already fired the
+      # critical McpExternalEdgeUnreachable and McpUnusable rules, and the
+      # self-heal observer's Prometheus family (when enabled) ingests only
+      # critical, so this rule adds no second self-heal issue on top of the
+      # Kibana Uptime monitor "Hydra public OIDC ready" (same URL by name).
+      - alert: McpHydraNotReady
+        expr: probe_success{job="mcp-blackbox-hydra-ready"} == 0
+        for: 2m
+        labels:
+          severity: warning
+          component: mcp-auth
+        annotations:
+          summary: "Hydra {{ $labels.instance }} is not ready (cannot issue tokens)"
+          description: |
+            Hydra's /health/ready did not return 200 within 5s from the monitoring LXC.
+            It checks the database ping (AWS RDS over the home WAN) and pending migrations,
+            so token issuance is failing even if :4444 still accepts TCP.
+            If McpExternalEdgeUnreachable fires at the same time, suspect home WAN egress
+            first (see the 2026-11-28 22:02-22:15 JST outage); otherwise check hydra.service
+            and the RDS endpoint.
+            Runbook: ssh root@192.168.1.10 'pct exec 106 -- curl -sS http://127.0.0.1:4445/health/ready'

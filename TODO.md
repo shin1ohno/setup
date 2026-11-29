@@ -1,5 +1,26 @@
 # TODO
 
+## McpAuthFailing and McpInitializeFailing can never fire: their metrics are not emitted (Medium)
+
+- **Failure class**: `cookbooks/lxc-monitoring/files/alerts/mcp.yml` selects
+  `mcp_probe_auth_success` and `mcp_probe_initialize_success`, but the prober
+  (`cookbooks/mcp-probe/files/probe.py` `write_textfile`) writes only
+  `mcp_probe_phase_success`, `mcp_probe_phase_latency_seconds`,
+  `mcp_probe_e2e_success` and `mcp_probe_last_run_timestamp_seconds`. On CT 111
+  Prometheus has no `mcp_probe_auth_success` series at
+  2026-11-28T13:10:00Z, and `ALERTS{alertname="McpAuthFailing"}` has 0 series
+  for the 2026-11-28 22:02-22:15 JST WAN outage, while `McpUnusable` fired.
+  The per-phase rules are dead; only the e2e rule works.
+- **Why**: found while moving the Hydra probe to `/health/ready` (PR for
+  `mcp-blackbox-hydra-ready`); out of that PR's scope.
+- **First step**: rewrite both rules as
+  `mcp_probe_phase_success{phase="auth"} == 0` and
+  `mcp_probe_phase_success{phase="initialize"} == 0` (the label values
+  probe.py:342 and :357 write), with a `promtool test rules` case each. Close when both
+  rules are loaded on CT 111 and `promtool test rules` shows each one firing.
+  Also fix the "External edges OK" stat in `mcp-fleet-health.json`, whose green
+  threshold is 4 for 3 targets.
+
 ## Memory proxy allow-list has no freshness signal; an old list can stay in force (Medium)
 
 - **Failure class**: `lxc-es-memory` regenerates

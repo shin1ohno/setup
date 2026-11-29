@@ -320,6 +320,8 @@ scrape_configs:
   # (LXC docker-compose down) without involving the EC2 / Tailscale
   # stack. When external is red and internal is green, the network
   # path is broken; when both are red, the backend itself crashed.
+  # That reading holds only for backends with no WAN dependency, so
+  # Hydra is NOT in this job; see mcp-blackbox-hydra-ready below.
   - job_name: mcp-blackbox-internal
     metrics_path: /probe
     params:
@@ -328,11 +330,47 @@ scrape_configs:
       - targets:
           # cognee (.70:8767) + memory (.72:8766) removed in #616 decommission
           # (CT 105/107 retired, migrated to lxc-es-memory/ES).
+          # Hydra (.71:4444) moved to mcp-blackbox-hydra-ready.
           - 192.168.1.73:8080
           - 192.168.1.74:8888
-          - 192.168.1.71:4444
         labels:
           probe_class: backend
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115
+
+  # Hydra (CT 106) readiness over the LAN. A TCP connect to :4444 is not
+  # enough: on 2026-11-28 22:02-22:15 JST the home WAN egress was down,
+  # Hydra kept accepting TCP, but token issuance and /health/ready timed
+  # out because its DB is AWS RDS reached over the WAN
+  # (cookbooks/lxc-hydra/default.rb, DSN=...AURORA_ENDPOINT). The
+  # tcp_connect probe stayed green and hid that no token could be issued.
+  #
+  # /health/ready answers 200 {"status":"ok"} only when Hydra's ready
+  # checkers (database ping + no pending migrations) pass, and 503
+  # otherwise (ory/hydra v2.3.0 driver/registry_sql.go HealthHandler,
+  # ory/x healthx Ready). A hung DB ping runs into the 5s module timeout.
+  #
+  # Own job, not part of mcp-blackbox-internal, because the
+  # external-vs-internal reading above does not apply: with the WAN down
+  # this probe AND mcp-blackbox-external are both red while Hydra itself
+  # is fine. Read it as:
+  #   hydra-ready red + mcp-blackbox-external red -> suspect home WAN
+  #     egress first (RDS unreachable), then Hydra itself.
+  #   hydra-ready red alone -> Hydra process, RDS, or migrations.
+  - job_name: mcp-blackbox-hydra-ready
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+          - http://192.168.1.71:4444/health/ready
+        labels:
+          probe_class: backend-ready
     relabel_configs:
       - source_labels: [__address__]
         target_label: __param_target

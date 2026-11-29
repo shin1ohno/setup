@@ -88,7 +88,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "description": "LAN-side TCP probes to each MCP backend. When this is green but External is red, the EC2 nginx or Tailscale subnet route is the broken hop.",
+      "description": "LAN-side TCP probes to each MCP backend (job mcp-blackbox-internal). When this is green but External is red, the EC2 nginx or Tailscale subnet route is the broken hop. Hydra is not counted here: its /health/ready probe (job mcp-blackbox-hydra-ready, shown in the probe table) depends on RDS over the WAN, so it goes red together with External during a WAN outage.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "thresholds" },
@@ -98,7 +98,7 @@
             "steps": [
               { "color": "red",    "value": null },
               { "color": "yellow", "value": 1 },
-              { "color": "green",  "value": 5 }
+              { "color": "green",  "value": 2 }
             ]
           },
           "unit": "none"
