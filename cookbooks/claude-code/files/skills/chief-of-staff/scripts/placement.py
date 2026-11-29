@@ -323,7 +323,7 @@ def verify_attempt_worker(root, task, worker, target, proof=None, expected=None,
         matches = [m for m in group['members'] if m.get('allocation_id') == member['allocation_id']]
         if (len(matches) != 1 or any(matches[0].get(key) != member.get(key) for key in
                 ('task_id','attempt','role','creator_owner','target','generation','pane','terminal_id',
-                 'creation_receipt','creation_sha256'))):
+                 'creation_receipt','creation_sha256','native_receipt','native_sha256'))):
             raise ValueError('worker is not the original group member')
         for field in ('pane','terminal_id','workspace_id','tab_id'):
             if worker.get(field) != member.get(field):
@@ -334,7 +334,7 @@ def verify_attempt_worker(root, task, worker, target, proof=None, expected=None,
             for key,value in member['labels'].items():
                 if worker.get('labels', {}).get(key) != value:
                     raise ValueError('hc worker label changed: '+key)
-            raw = check_receipt(member)
+            raw = backend.creation_facts(check_receipt(member),member)
             if not allow_recovery and (worker.get('launch',{}).get('argv_sha256') != process_facts(raw.get('argv'))['argv_sha256']
                     or worker.get('pid') != member.get('pid')):
                 raise ValueError('hc worker recovered/replaced its native program')
@@ -1004,7 +1004,47 @@ class Hc:
     def create_member(self, group, member, cwd, recipe):
         return self.run(group, member, cwd, recipe)
 
+    def capture_identity(self, response, member):
+        address=response.get('address')
+        if not isinstance(address,str) or not re.fullmatch(r't[0-9a-z]+',address):
+            raise ValueError('native run returned an invalid local address')
+        path=Path(member['creation_receipt']).with_suffix('.native.json')
+        if not member.get('native_receipt'):
+            if path.exists():
+                raw=read_bytes(path)
+                member.update(native_receipt=str(path),native_sha256=hashlib.sha256(raw).hexdigest())
+            else:
+                self.check_core()
+                item=self.call('get','--json',address)
+                if type(item.get('created_ms')) is not int or not item.get('pid'):
+                    raise ValueError('native creation readback lacks process/creation identity')
+                probe=dict(member,pane=address,created_ms=item['created_ms'],parent=member['expected_parent'],
+                           core_id=self.target['socket_or_core'])
+                item=self.verify_terminal(probe)
+                deadline=time.monotonic()+2
+                while member.get('role')=='anchor' and not (item.get('foreground') or {}).get('pid'):
+                    if time.monotonic()>=deadline:
+                        raise ValueError('incomplete anchor foreground readback')
+                    time.sleep(.05)
+                    item=self.verify_terminal(probe)
+                member['native_receipt'],member['native_sha256']=receipt(path,item)
+        return self.identities(response,member)
+
+    def creation_facts(self, response, member):
+        path=Path(member['creation_receipt']).with_suffix('.native.json')
+        if member.get('native_receipt')!=str(path):
+            raise ValueError('native readback receipt belongs to another allocation')
+        item=check_receipt(dict(creation_receipt=str(path),creation_sha256=member.get('native_sha256')))
+        if (response.get('address')!=item.get('address') or response.get('name')!=item.get('name')
+                or response.get('cwd')!=item.get('cwd') or response.get('state')!='live'):
+            raise ValueError('run acknowledgement and native readback disagree')
+        for field in ('created_ms','labels','notify','parent','argv','pid','die_with_parent'):
+            if field in response and response[field]!=item.get(field):
+                raise ValueError('detailed run acknowledgement and native readback disagree')
+        return item
+
     def identities(self, response, member):
+        response=self.creation_facts(response,member)
         return dict(workspace_id=response['labels']['herdr.space'], tab_id=response['labels']['herdr.tab'],
                     pane=response['address'], terminal_id=response['address'],
                     core_id=self.target['socket_or_core'], created_ms=response['created_ms'],
@@ -1038,7 +1078,7 @@ class Hc:
     def anchor_ok(self, anchor, item, check_agent=True):
         if check_agent and (item.get('reported') or item.get('status') is not None):
             raise ValueError('live_agent')
-        response = check_receipt(anchor)
+        response = self.creation_facts(check_receipt(anchor),anchor)
         if (item.get('state') != 'live' or item.get('argv') != response.get('argv')
                 or not item.get('argv') or Path(item['argv'][0]).name not in {'sh', 'bash', 'zsh', 'fish', 'nu'}
                 or not item.get('pid') or item.get('foreground', {}).get('pid') != item.get('pid')
@@ -1293,7 +1333,8 @@ def validate_record(root, backend, record):
         raise ValueError('receipt path belongs to another allocation')
     response = check_receipt(record)
     if isinstance(backend, Hc):
-        if response.get('labels') != record.get('labels') or response.get('notify') is not False:
+        facts=backend.creation_facts(response,record)
+        if facts.get('labels') != record.get('labels') or facts.get('notify') is not False:
             raise ValueError('creation receipt labels/notify disagree')
     identity = backend.identities(response, record)
     for field in ('workspace_id', 'tab_id', 'pane', 'terminal_id', 'created_ms'):
@@ -1391,7 +1432,7 @@ def creation_path(root, member):
 
 
 def created_identity(backend,response,member):
-    identity=backend.identities(response,member)
+    identity=(backend.capture_identity(response,member) if isinstance(backend,Hc) else backend.identities(response,member))
     if member['role']!='anchor' and identity['workspace_id']!=member['workspace_id']:
         raise ValueError('native creation returned a different workspace; preserve receipt and stop')
     return identity
@@ -1409,6 +1450,38 @@ def recover_creation(root, backend, member):
     validate_record(root, backend, member)
 
 
+def recorded_publication_state(group, member):
+    saved=[m.get('publication_state') for m in group['members'] if m['allocation_id']==member['allocation_id']]
+    if len(saved)!=1:
+        raise ValueError('no unique registered publication state')
+    return saved[0]
+
+
+def publish_created(root, registry, group, member, backend):
+    if isinstance(backend,Hc):
+        member['publication_state']='started'
+        save_registry(root,registry)
+    result=backend.publish(group,member)
+    if isinstance(backend,Hc):
+        member['publication_state']='done'
+        save_registry(root,registry)
+    return result
+
+
+def reconcile_publication(root, registry, group, member, backend, inventory):
+    actual=inventory['document']
+    if backend.intent(actual,group,member)!=actual:
+        if member.get('publication_state')!='not-started':
+            raise ValueError('publication remains ambiguous; never repeat a possible document mutation')
+        if group['workspace_id'] in controller_spaces(root,backend,inventory):
+            raise ValueError('controller space is forbidden')
+        member['publication_receipt']=publish_created(root,registry,group,member,backend)
+        inventory=backend.inventory()
+        if backend.intent(inventory['document'],group,member)!=inventory['document']:
+            raise ValueError('publication native readback differs')
+    return inventory
+
+
 def recover_group(root, registry, group, backend):
     if group['state'] not in {'creating', 'ambiguous'}:
         return
@@ -1422,9 +1495,7 @@ def recover_group(root, registry, group, backend):
                  creation_sha256=anchor['creation_sha256'])
     current = backend.inventory()
     if isinstance(backend, Hc):
-        actual = current['document']
-        if backend.intent(actual, group, anchor) != actual:
-            raise ValueError('anchor publication remains ambiguous; stop without another run/set')
+        current=reconcile_publication(root,registry,group,anchor,backend,current)
     if group['workspace_id'] in controller_spaces(root, backend, current):
         raise ValueError('controller space is forbidden')
     item = backend.locate(anchor, current)
@@ -1482,6 +1553,7 @@ def new_group(root, registry, key, task, backend, previous=None):
                       doc_pane='cos-pane-'+secrets.token_hex(16))
         anchor['labels'] = backend.labels(group, anchor)
         anchor['expected_parent'] = backend.controller
+        anchor['publication_state']='not-started'
     inventory = backend.inventory()
     if isinstance(backend, Hc) and any(terminal['labels'].get('herdr.space') == group['workspace_id']
                                       for terminal in inventory['terminals'].values()):
@@ -1507,13 +1579,13 @@ def new_group(root, registry, key, task, backend, previous=None):
     try:
         response = backend.create_group(group, group['cwd'])
         anchor['creation_receipt'], anchor['creation_sha256'] = receipt(path, response)
-        anchor.update(backend.identities(response, anchor))
+        anchor.update(created_identity(backend,response,anchor))
         group.update(workspace_id=anchor['workspace_id'], creation_receipt=anchor['creation_receipt'],
                      creation_sha256=anchor['creation_sha256'])
         save_registry(root, registry)
         if isinstance(backend, Hc):
             backend.verify_terminal(anchor)
-            anchor['publication_receipt'] = backend.publish(group, anchor)
+            anchor['publication_receipt'] = publish_created(root,registry,group,anchor,backend)
         current = backend.inventory()
         if group['workspace_id'] in controller_spaces(root, backend, current):
             raise ValueError('controller space is forbidden')
@@ -1630,15 +1702,15 @@ def open_allocation(root, task, args, save_task):
             raise ValueError('allocation cwd differs from immutable placement')
         group = history_group(registry, member['group_key'], member['generation'])
         if member.get('state') in {'creating', 'started'}:
+            if isinstance(backend,Hc):
+                member['publication_state']=recorded_publication_state(group,member)
             recover_creation(root, backend, member)
             group['members'] = [member if m['allocation_id'] == member['allocation_id'] else m for m in group['members']]
             record['watch_required'] = isinstance(backend, Hc)
             save_task(root, task)
             save_registry(root, registry)
             if isinstance(backend, Hc):
-                actual = backend.inventory()['document']
-                if backend.intent(actual, group, member) != actual:
-                    raise ValueError('worker publication remains ambiguous; watcher required, never restart')
+                inventory=reconcile_publication(root,registry,group,member,backend,backend.inventory())
             member['state'] = 'ready'
             save_task(root, task)
             save_registry(root, registry)
@@ -1695,6 +1767,7 @@ def open_allocation(root, task, args, save_task):
         member.update(tab_id='cos-tab-'+member['allocation_id'], doc_pane='cos-pane-'+member['allocation_id'])
         member['labels'] = backend.labels(group, member)
         member['expected_parent'] = backend.controller
+        member['publication_state']='not-started'
         member['expected_argv'] = (['/usr/bin/env', *[arg for key in recipe['env_unset'] for arg in ['-u', key]],
             *[key+'='+value for key,value in recipe['env_set'].items()], *recipe['argv']] if recipe else None)
         # Collision checks precede run, including foreign labeled terminals outside the document.
@@ -1718,7 +1791,7 @@ def open_allocation(root, task, args, save_task):
             record.update(pane=member['pane'], terminal_id=member['terminal_id'], watch_required=True)
         save_task(root, task)
         save_registry(root, registry)
-        member['publication_receipt'] = backend.publish(group, member)
+        member['publication_receipt'] = publish_created(root,registry,group,member,backend)
         validate_record(root, backend, member)
         item = backend.locate(member, backend.inventory())
         if item is None or item.get('workspace_id') != member['workspace_id'] or item.get('tab_id') != member['tab_id']:
@@ -1809,7 +1882,7 @@ def validate_binding(root, task, record, pane, terminal_id, kind=None, name=None
     group = history_group(read_registry(root), member['group_key'], member['generation'])
     matches=[item for item in group['members'] if item.get('allocation_id')==member['allocation_id']]
     if len(matches)!=1 or any(matches[0].get(key)!=member.get(key) for key in
-            ('task_id','attempt','role','creation_receipt','creation_sha256')):
+            ('task_id','attempt','role','creation_receipt','creation_sha256','native_receipt','native_sha256')):
         raise ValueError('binding has no matching returned allocation receipt')
     inventory = backend.inventory()
     if member['workspace_id'] in controller_spaces(root, backend, inventory):
@@ -1845,7 +1918,7 @@ def ledger_reconciled(root,member):
     records=[attempt] if member['role']=='worker' else attempt.get('helpers',[])
     matches=[r for r in records if (r.get('placement') or {}).get('allocation_id')==member['allocation_id']]
     if len(matches)!=1 or any(matches[0]['placement'].get(key)!=member.get(key) for key in
-            ('pane','terminal_id','creator_owner','creation_receipt','creation_sha256')):
+            ('pane','terminal_id','creator_owner','creation_receipt','creation_sha256','native_receipt','native_sha256')):
         raise ValueError('displaced member ledger/receipt association changed')
     current=task['attempts'][-1]['number']==member['attempt']
     received=(current and bool(task.get('envelope_receipt'))) or any(
@@ -1963,7 +2036,7 @@ def validate_reconciliation(root,group,backend):
 def settlement_location(root, record, pane):
     member = record['placement']
     try:
-        check_receipt(member)
+        validate_record(root,receipt_adapter(member['target']),member)
         group = history_group(read_registry(root), member['group_key'], member['generation'])
         return (group['state'] == 'ready' and not record.get('placement_drift')
                 and pane.get('pane_id') == member.get('native_pane', member['pane'])
@@ -1982,14 +2055,14 @@ def transfer_supervision(root, task, successor):
             member = record.get('placement')
             if not member:
                 continue
-            check_receipt(member)
+            validate_record(root,receipt_adapter(member['target']),member)
             group = history_group(registry, member['group_key'], member['generation'])
             if group['key'] != group_key(group['creator_owner'], group['target']) or member['target'] != group['target']:
                 raise ValueError('handoff placement target/creator differs')
             found = [m for m in group['members'] if m['allocation_id'] == member['allocation_id']
                      and m['task_id'] == task['id'] and m['attempt'] == attempt['number']]
             if len(found) != 1 or any(found[0].get(k) != member.get(k) for k in
-                    ('creator_owner', 'target', 'pane', 'terminal_id', 'creation_receipt', 'creation_sha256')):
+                    ('creator_owner', 'target', 'pane', 'terminal_id', 'creation_receipt', 'creation_sha256', 'native_receipt', 'native_sha256')):
                 raise ValueError('handoff has no matching immutable allocation')
             found[0]['supervisor_owner'] = successor
             group['supervisor_owner'] = successor

@@ -98,7 +98,7 @@ for label,expr in [('state',"task['state'] not in {'starting', 'running'}"),('en
     gate('G26-'+label,'current_attempt',expr,'test_helper_current_attempt_each_condition' if label in {'state','end','settled'} else 'test_helper_stale_attempt_nonce_and_no_legacy_downgrade')
 for label,expr in [('task',"member.get('task_id') != task['id']"),('attempt',"member.get('attempt') != attempt['number']"),
                   ('role',"member.get('role') != 'worker'"),('provenance',"group['creator_owner'] != member['creator_owner']"),
-                  ('membership',"len(matches) != 1 or any(matches[0].get(key) != member.get(key) for key in ('task_id','attempt','role','creator_owner','target','generation','pane','terminal_id','creation_receipt','creation_sha256'))")]:
+                  ('membership',"len(matches) != 1 or any(matches[0].get(key) != member.get(key) for key in ('task_id','attempt','role','creator_owner','target','generation','pane','terminal_id','creation_receipt','creation_sha256','native_receipt','native_sha256'))")]:
     gate('G27-'+label,'verify_attempt_worker',expr,'test_worker_receipt_task_attempt_role_and_group_association')
 gate('G28-audit-receipt','HelperAuthorization.audit','self.worker_receipt','test_delegated_placed_worker_and_controller_share_group','None')
 gate('G26-preflight-order','authorize_helper_caller',"if getattr(args,'attempt_number',None) is not None or getattr(args,'nonce',None) is not None:\n    current_attempt(task,args,required=False)",'test_helper_stale_attempt_nonce_and_no_legacy_downgrade','pass')
@@ -233,7 +233,7 @@ gate('G10-bypass-receipt','validate_binding','validate_record(root, backend, mem
 text_gate('G10-call-bind-rebind',C+'references/dispatch.md','python3 "$ledger" bind "$task" --owner "$owner" --pane "$qualified" --terminal-id "$terminal"','python3 "$ledger" bind "$task" --rebind --evidence mutation --owner "$owner" --pane "$qualified" --terminal-id "$terminal"','test_remote_dispatch.RemoteDispatchTest.test_document_allocator_reuses_saved_target_and_controller_helpers')
 gate('G18-retry-native-run','Hc.run','response = self.call(*args)','test_native_lost_response_never_retries_run',"try:\n            response = self.call(*args)\n        except ValueError:\n            response = self.call(*args)")
 text_gate('G21-rewrite-pane',C+'scripts/placement.py',"group['supervisor_owner'] = successor","group['supervisor_owner'] = successor; found[0]['pane'] = 'rewritten-pane'",'test_worker_placement.PlacementTest.test_handoff_never_rewrites_panes_or_uses_focus')
-text_gate('G21-owner-from-focus',C+'scripts/placement.py',"group['supervisor_owner'] = successor", "group['supervisor_owner'] = task['owner'].rpartition('#')[0]+'#'+native(['herdr','--session',group['target']['session'],'pane','get','--current'])['result']['pane']['pane_id']",'test_worker_placement.PlacementTest.test_handoff_never_rewrites_panes_or_uses_focus')
+text_gate('G21-owner-from-focus',C+'scripts/placement.py',"group['supervisor_owner'] = successor", "_space=next(s for s in native(['herdr','--session',group['target']['session'],'workspace','list'])['result']['workspaces'] if s.get('focused')); _pane=next(p for p in native(['herdr','--session',group['target']['session'],'pane','list','--workspace',_space['workspace_id']])['result']['panes'] if p.get('focused')); group['supervisor_owner'] = task['owner'].rpartition('#')[0]+'#'+_pane['pane_id']",'test_worker_placement.PlacementTest.test_handoff_never_rewrites_panes_or_uses_focus')
 gate('G13-hidden-hc','containers',"if hidden:\n    raise ValueError('foreign/unreceipted terminal outside document')",'test_preview_hidden_hc_and_foreground_are_refused','pass')
 gate('G13-foreground-pid','Herdr.anchor_ok',"foreground[0].get('pid') != process['shell_pid']",'test_preview_hidden_hc_and_foreground_are_refused')
 gate('G13-foreground-program','Herdr.anchor_ok',"Path(foreground[0].get('argv', [''])[0]).name not in {'sh', 'bash', 'zsh', 'fish', 'nu'}",'test_preview_hidden_hc_and_foreground_are_refused')
@@ -249,6 +249,30 @@ gate('D3-root-alias','root_dir',"Path(os.environ.get('COS_STATE_DIR', '~/.local/
 gate('G05-unacknowledged','discard_empty_intent',"not group.get('creation_rejected')",'test_empty_timeout_remains_ambiguous')
 gate('G05-pre-dispatch','discard_empty_intent',"group.get('pre_dispatch_refused')",'test_pre_dispatch_refusal_does_not_poison_target')
 gate('G05-acknowledged','native',"NativeRejected if acknowledged else ValueError",'test_native_rejection_requires_acknowledgement','ValueError')
+
+for label,expression in [('address',"response.get('address')!=item.get('address')"),
+                         ('name',"response.get('name')!=item.get('name')"),
+                         ('cwd',"response.get('cwd')!=item.get('cwd')"),
+                         ('state',"response.get('state')!='live'")]:
+    gate('G16-run-readback-'+label,'Hc.creation_facts',expression,'test_hc_run_and_native_receipts_are_independently_checked')
+gate('G16-run-detail','Hc.creation_facts',"field in response and response[field]!=item.get(field)",'test_hc_run_and_native_receipts_are_independently_checked')
+gate('G16-native-receipt-path','Hc.creation_facts',"member.get('native_receipt')!=str(path)",'test_hc_run_and_native_receipts_are_independently_checked')
+text_gate('G16-native-receipt-hash',C+'scripts/placement.py',"item=check_receipt(dict(creation_receipt=str(path),creation_sha256=member.get('native_sha256')))","item=json.loads(read_bytes(path))",P+'test_hc_run_and_native_receipts_are_independently_checked')
+gate('G16-native-creation-complete','Hc.capture_identity',"type(item.get('created_ms')) is not int or not item.get('pid')",'test_hc_capture_refuses_missing_creation_and_process_identity')
+
+
+gate('G16-run-local-address','Hc.capture_identity',"not isinstance(address,str) or not re.fullmatch(r't[0-9a-z]+',address)",'test_hc_capture_refuses_nonlocal_or_missing_run_address')
+gate('G18-publication-known','reconcile_publication',"member.get('publication_state')!='not-started'",'test_hc_unknown_publication_is_never_retried')
+text_gate('G18-publication-checkpoint',C+'scripts/placement.py',"member['publication_state']='started'\n        save_registry(root,registry)","member['publication_state']='started'",P+'test_hc_publication_checkpoint_precedes_native_write')
+gate('G18-publication-controller','reconcile_publication',"group['workspace_id'] in controller_spaces(root,backend,inventory)",'test_hc_known_publication_rechecks_controller_and_result')
+gate('G18-publication-readback','reconcile_publication',"backend.intent(inventory['document'],group,member)!=inventory['document']",'test_hc_known_publication_rechecks_controller_and_result')
+
+
+gate('G16-anchor-readiness','Hc.capture_identity',"member.get('role')=='anchor' and not (item.get('foreground') or {}).get('pid')",'test_hc_anchor_waits_for_native_foreground_readback')
+gate('G16-anchor-deadline','Hc.capture_identity',"time.monotonic()>=deadline",'test_hc_anchor_readback_deadline_is_bounded')
+gate('G18-registry-publication-state','open_allocation',"member['publication_state']=recorded_publication_state(group,member)",'test_hc_recovery_uses_publication_journal_over_stale_task','pass')
+gate('G18-unique-publication-state','recorded_publication_state',"len(saved)!=1",'test_hc_publication_journal_requires_unique_member')
+
 
 def mutate(source,row):
     if row['function']=='text':

@@ -65,11 +65,11 @@ class NativeWorld:
             if args == ['status', 'server']:
                 return 'socket: /fixture/socket\n'
             if args == ['workspace', 'list']:
-                return {'result': {'workspaces': copy.deepcopy(self.spaces)}}
+                return {'result': {'workspaces': [dict(copy.deepcopy(s),focused=s['workspace_id']==self.focus[0]) for s in self.spaces]}}
             if args[:2] == ['tab', 'list']:
                 return {'result': {'tabs': copy.deepcopy(self.tabs[args[-1]])}}
             if args[:2] == ['pane', 'list']:
-                return {'result': {'panes': copy.deepcopy([p for p in self.panes if p['workspace_id'] == args[-1]])}}
+                return {'result': {'panes': [dict(copy.deepcopy(p),focused=p['pane_id']==self.focus[2]) for p in self.panes if p['workspace_id']==args[-1]]}}
             if args[:2] == ['pane', 'process-info']:
                 pane = next(p for p in self.panes if p['pane_id'] == args[-1])
                 shell = pane.get('shell', not pane.get('agent'))
@@ -109,7 +109,7 @@ class NativeWorld:
                 self.focus=(found['workspace_id'],found['tab_id'],found['pane_id']) if found else ('selected',args[-1],args[-1])
                 return {'result':{}}
             if args[:2] in (['agent', 'get'], ['pane', 'get']):
-                pane = next(p for p in self.panes if p['pane_id'] == (self.focus[2] if args[-1]=='--current' else args[-1]) or p.get('name') == args[-1])
+                pane = next(p for p in self.panes if p['pane_id'] == args[-1] or p.get('name') == args[-1])
                 return {'result': {'agent' if args[0] == 'agent' else 'pane': copy.deepcopy(pane)}}
         if argv[0] == 'hc':
             assert env['HC_SESSION'] == 'fixture'
@@ -138,7 +138,7 @@ class NativeWorld:
                     self.input += b'parent note'
                 if self.fail_after == 'run':
                     raise ValueError('native response lost after creation')
-                return copy.deepcopy(terminal)
+                return {key:copy.deepcopy(terminal[key]) for key in ('address','name','cwd','state')}
         raise AssertionError('unsupported native command: '+repr(argv))
 
     def rpc(self, method, params):
@@ -1479,8 +1479,9 @@ class PlacementTest(unittest.TestCase):
                             # Obtain an exactly identified shell first, then invalidate
                             # authority immediately before the document write.
                             raw=backend.create_group(group,str(self.root));anchor=group['anchor']
-                            anchor.update(backend.identities(raw,anchor));anchor.update(expected_parent='t1',kind='shell')
+                            anchor.update(expected_parent='t1',kind='shell')
                             anchor['creation_receipt'],anchor['creation_sha256']=placement.receipt(self.root/task/'boundary-anchor.json',raw)
+                            anchor.update(backend.capture_identity(raw,anchor))
                             member=anchor
                         if replacement=='controller':
                             if route=='herdr1':world.panes[0]['terminal_id']='replacement'
@@ -1854,13 +1855,14 @@ for line in sys.stdin:
         import placement
         world=self.world();task=self.task();self.open(task);record=tasks.read_task(self.root,task)
         before=placement.read_registry(self.root);successor='/fixture/socket#w1:p9'
+        calls=copy.deepcopy(world.calls)
         placement.transfer_supervision(self.root,record,successor)
         after=placement.read_registry(self.root)
         for key,g in after['groups'].items():
             self.assertEqual(g['supervisor_owner'],successor)
             for old,new in zip(before['groups'][key]['members'],g['members']):
                 self.assertEqual({k:v for k,v in new.items() if k!='supervisor_owner'},old)
-        self.assertFalse(any('--current' in call for call in world.calls))
+        self.assertEqual(world.calls,calls)
         self.assertEqual(tasks.read_task(self.root,task),record)
 
     def test_preview_hidden_hc_and_foreground_are_refused(self):
@@ -1957,6 +1959,191 @@ for line in sys.stdin:
         with patch.object(placement,'native',different):
             with self.assertRaises(ValueError):backend.inventory()
         self.assertEqual(self.creates(world),[])
+
+    def terse_hc(self):
+        world=self.world('hc');original=world.native
+        def native(argv,**kwargs):
+            value=original(argv,**kwargs)
+            if argv[:2]==['hc','run']:
+                return {key:value[key] for key in ('address','name','cwd','state')}
+            return value
+        import placement
+        patch.object(placement,'native',native).start()
+        return world,native
+
+    def test_hc_terse_run_uses_durable_native_readback(self):
+        import placement
+        world,_=self.terse_hc();task=self.task('hc')
+        try:opened=self.open(task,'hc')
+        except (ValueError,KeyError,TypeError) as error:self.fail('terse native run failed: '+str(error))
+        member=opened['placement'];raw=placement.check_receipt(member)
+        self.assertNotIn('labels',raw)
+        self.assertEqual(json.loads(Path(member['native_receipt']).read_text())['labels'],member['labels'])
+        self.assertEqual(self.open(task,'hc')['placement'],member)
+        self.assertEqual(sum(call[:2]==['hc','run'] for call in world.calls),2)
+
+    def test_hc_lost_readback_keeps_run_receipt_and_never_repeats_run(self):
+        import placement
+        world,native=self.terse_hc();task=self.task('hc');lost=False
+        def failing(argv,**kwargs):
+            nonlocal lost
+            if argv[:2]==['hc','get'] and argv[-1]!='t1' and not lost:
+                lost=True
+                paths=list((self.root/'worker-spaces').glob('*/g1/anchor.json'))
+                self.assertEqual(len(paths),1)
+                self.assertEqual(json.loads(paths[0].read_text())['address'],argv[-1])
+                raise TimeoutError('native get response lost')
+            return native(argv,**kwargs)
+        with patch.object(placement,'native',failing):
+            with self.assertRaises(TimeoutError):self.open(task,'hc')
+        self.assertEqual(sum(call[:2]==['hc','run'] for call in world.calls),1)
+        self.assertIn('placement',self.open(task,'hc'))
+        self.assertEqual(sum(call[:2]==['hc','run'] for call in world.calls),2)
+
+    def test_hc_run_and_native_receipts_are_independently_checked(self):
+        import placement,hashlib
+        world,_=self.terse_hc();member=self.open(self.task('hc'),'hc')['placement']
+        backend=placement.Hc(self.owner,'fixture',None,world.proof)
+        run_path=Path(member['creation_receipt']);original=run_path.read_bytes()
+        for field,value in [('address','t999'),('name','other'),('cwd','/other'),('state','finished'),('pid',999)]:
+            changed=json.loads(original);changed[field]=value;run_path.write_text(json.dumps(changed))
+            altered=dict(member,creation_sha256=hashlib.sha256(run_path.read_bytes()).hexdigest())
+            with self.assertRaises(ValueError,msg=field):placement.validate_record(self.root,backend,altered)
+        run_path.write_bytes(original)
+        with self.assertRaises(ValueError):placement.validate_record(self.root,backend,dict(member,native_receipt='/foreign.json'))
+        native_path=Path(member['native_receipt']);native_path.write_bytes(native_path.read_bytes()+b' ')
+        with self.assertRaises(ValueError):placement.validate_record(self.root,backend,member)
+
+    def test_hc_capture_refuses_missing_creation_and_process_identity(self):
+        import placement
+        world,native=self.terse_hc();member=self.open(self.task('hc'),'hc')['placement']
+        backend=placement.Hc(self.owner,'fixture',None,world.proof)
+        response=placement.check_receipt(member);Path(member['native_receipt']).unlink()
+        for field,value in [('created_ms',None),('pid',0)]:
+            incoming={k:v for k,v in member.items() if k not in {'native_receipt','native_sha256'}}
+            def incomplete(argv,**kwargs):
+                result=native(argv,**kwargs)
+                if argv[:2]==['hc','get'] and argv[-1]==member['pane']:result[field]=value
+                return result
+            with patch.object(placement,'native',incomplete):
+                with self.assertRaises(ValueError,msg=field):backend.capture_identity(response,incoming)
+
+    def test_hc_unknown_publication_is_never_retried(self):
+        import placement
+        world,native=self.terse_hc();task=self.task('hc');lost=False
+        def failing(argv,**kwargs):
+            nonlocal lost
+            if argv[:2]==['hc','get'] and argv[-1]!='t1' and not lost:
+                lost=True;raise TimeoutError('readback lost before publication')
+            return native(argv,**kwargs)
+        with patch.object(placement,'native',failing):
+            with self.assertRaises(TimeoutError):self.open(task,'hc')
+        registry=placement.read_registry(self.root)
+        next(iter(registry['groups'].values()))['anchor']['publication_state']='started'
+        placement.save_registry(self.root,registry)
+        before=sum(c[:2]==['rpc','doc.set'] for c in world.calls)
+        with self.assertRaises(ValueError):self.open(task,'hc')
+        self.assertEqual(sum(c[:2]==['hc','run'] for c in world.calls),1)
+        self.assertEqual(sum(c[:2]==['rpc','doc.set'] for c in world.calls),before)
+
+    def test_hc_publication_checkpoint_precedes_native_write(self):
+        import placement
+        world,_=self.terse_hc();original=world.rpc;checked=0
+        def rpc(method,params):
+            nonlocal checked
+            if method=='doc.set':
+                checked+=1
+                group=next(iter(placement.read_registry(self.root)['groups'].values()))
+                latest=group['members'][-1] if group['members'] else group['anchor']
+                self.assertEqual(latest.get('publication_state'),'started')
+            return original(method,params)
+        world.rpc=rpc
+        self.open(self.task('hc'),'hc')
+        self.assertEqual(checked,2)
+
+    def test_hc_capture_refuses_nonlocal_or_missing_run_address(self):
+        import placement
+        world,native=self.terse_hc();member=self.open(self.task('hc'),'hc')['placement']
+        backend=placement.Hc(self.owner,'fixture',None,world.proof)
+        raw=placement.check_receipt(member);native_path=Path(member['native_receipt'])
+        for address in [None,'machine/t1','--all']:
+            native_path.unlink(missing_ok=True)
+            incoming={k:v for k,v in member.items() if k not in {'native_receipt','native_sha256'}}
+            def invalid(argv,**kwargs):
+                if argv[:2]==['hc','get'] and argv[-1]==address:
+                    return dict(world.terminals[member['pane']],address=address)
+                return native(argv,**kwargs)
+            with patch.object(placement,'native',invalid):
+                with self.assertRaises(ValueError,msg=address):backend.capture_identity(dict(raw,address=address),incoming)
+
+    def test_hc_known_publication_rechecks_controller_and_result(self):
+        import placement
+        for controller_present in [False,True]:
+            patch.stopall();self.root=Path(self.tmp.name)/('publication-'+str(controller_present));self.root.mkdir()
+            world,_=self.terse_hc();member=self.open(self.task('hc'),'hc')['placement']
+            registry=placement.read_registry(self.root);group=registry['groups'][member['group_key']]
+            world.doc['spaces']=[s for s in world.doc['spaces'] if s['id']!=group['workspace_id']]
+            group['anchor']['publication_state']='not-started'
+            backend=placement.Hc(self.owner,'fixture',None,world.proof)
+            if controller_present:world.terminals['t1']['labels']['herdr.space']=group['workspace_id']
+            else:backend.publish=lambda *args:None
+            inventory=backend.inventory()
+            with self.assertRaises(ValueError,msg=controller_present):
+                placement.reconcile_publication(self.root,registry,group,group['anchor'],backend,inventory)
+
+    def test_hc_anchor_waits_for_native_foreground_readback(self):
+        import placement
+        world,native=self.terse_hc();reads=0
+        def warming(argv,**kwargs):
+            nonlocal reads
+            item=native(argv,**kwargs)
+            if argv[:2]==['hc','get'] and item.get('labels',{}).get('cos.role')=='anchor':
+                reads+=1
+                if reads<=2:item.pop('foreground',None)
+            return item
+        with patch.object(placement,'native',warming):self.open(self.task('hc'),'hc')
+        anchor=next(iter(placement.read_registry(self.root)['groups'].values()))['anchor']
+        facts=json.loads(Path(anchor['native_receipt']).read_text())
+        self.assertEqual((facts.get('foreground') or {}).get('pid'),anchor['pid'])
+        self.assertEqual(sum(c[:2]==['hc','run'] for c in world.calls),2)
+
+    def test_hc_anchor_readback_deadline_is_bounded(self):
+        import placement
+        world,native=self.terse_hc();member=self.open(self.task('hc'),'hc')['placement']
+        backend=placement.Hc(self.owner,'fixture',None,world.proof);raw=placement.check_receipt(member)
+        Path(member['native_receipt']).unlink()
+        incoming={k:v for k,v in member.items() if k not in {'native_receipt','native_sha256'}}
+        incoming['role']='anchor'
+        def missing(argv,**kwargs):
+            item=native(argv,**kwargs)
+            if argv[:2]==['hc','get'] and argv[-1]==member['pane']:item.pop('foreground',None)
+            return item
+        with patch.object(placement,'native',missing),patch.object(placement.time,'monotonic',side_effect=[0,3]),\
+             patch.object(placement.time,'sleep',side_effect=lambda *_:self.fail('unbounded readback wait')):
+            with self.assertRaises(ValueError):backend.capture_identity(raw,incoming)
+
+    def test_hc_recovery_uses_publication_journal_over_stale_task(self):
+        import placement
+        class Crash(BaseException):pass
+        world,_=self.terse_hc();task=self.task('hc');original=placement.Hc.publish
+        def crash(backend,group,member):
+            if member['role']=='worker':raise Crash('exit after publication checkpoint')
+            return original(backend,group,member)
+        with patch.object(placement.Hc,'publish',crash):
+            with self.assertRaises(Crash):self.open(task,'hc')
+        record=tasks.read_task(self.root,task)['attempts'][-1]['placement']
+        self.assertEqual(record['publication_state'],'not-started')
+        group=next(iter(placement.read_registry(self.root)['groups'].values()))
+        self.assertEqual(group['members'][0]['publication_state'],'started')
+        sets=sum(c[:2]==['rpc','doc.set'] for c in world.calls)
+        with self.assertRaises(ValueError):self.open(task,'hc')
+        self.assertEqual(sum(c[:2]==['rpc','doc.set'] for c in world.calls),sets)
+        self.assertEqual(sum(c[:2]==['hc','run'] for c in world.calls),2)
+
+    def test_hc_publication_journal_requires_unique_member(self):
+        import placement
+        member=dict(allocation_id='allocation',publication_state='not-started')
+        with self.assertRaises(ValueError):placement.recorded_publication_state(dict(members=[member,dict(member)]),member)
 
 
 if __name__ == '__main__':
