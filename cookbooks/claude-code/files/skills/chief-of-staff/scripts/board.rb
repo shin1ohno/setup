@@ -66,7 +66,7 @@ module Board
 
   LIMITS = {
     task: 4 * 1024 * 1024, state: 512 * 1024, inbox: 8192, checklist: 64 * 1024,
-    digest: 16 * 1024, prompt: 16 * 1024, events: 64 * 1024
+    digest: 16 * 1024, prompt: 16 * 1024, events: 64 * 1024, placement: 2 * 1024 * 1024
   }.freeze
 
   # The same cleaning as inbox.py clean(): escapes, controls (line breaks fold to
@@ -364,7 +364,7 @@ module Board
       (owner && on.include?(owner))
   end
 
-  def task_row(dir, task, now, prs)
+  def task_row(dir, task, now, prs, registry = {})
     id = task["id"]
     attempts = task["attempts"]
     number = attempts.size
@@ -605,6 +605,8 @@ module Board
              end
     facts << { label: "Ledger", value: "#{state}, attempt #{number} of #{task['max_attempts'].is_a?(Integer) ? task['max_attempts'] : '?'}" }
     facts << { label: "Controller", value: owner || "(no controller key)" }
+    placement = placement_fact(attempt, registry)
+    facts << { label: "Placement", value: placement }
     facts << { label: "Task", value: id }
     facts << { label: "Checklist", value: checklist_error } if checklist_error
 
@@ -624,13 +626,43 @@ module Board
       now: now_line, started_at: iso(started), activity_at: iso(activity_at), trace: trace,
       updated_at: iso(updated), working: working ? true : false,
       recent: section != "idle" || (updated && (now - updated) < IDLE_WINDOW) ? true : false,
-      prs: pr_list, tasks: tasks, last_report: last_report, timeline: timeline, facts: facts
+      prs: pr_list, tasks: tasks, last_report: last_report, timeline: timeline, facts: facts,
+      placement: placement
     }
+  end
+
+  def placement_fact(attempt, registry)
+    placement = attempt["placement"]
+    return "legacy placement; #{str(attempt['route'], 20) || '?'}; #{attempt['notification_mode'] == 'inbox-only' ? 'inbox-only' : 'legacy-doorbell'}" unless placement.is_a?(Hash)
+
+    key = placement["group_key"]
+    group = key.is_a?(String) && registry[key]
+    target = placement["target"].is_a?(Hash) ? placement["target"] : {}
+    state = if !group.is_a?(Hash) then "missing registry"
+            elsif group["target"] != target then "stale target"
+            elsif attempt["placement_drift"].is_a?(Hash) then "drift"
+            elsif group["generation"] != placement["generation"] then "historical generation"
+            else str(group["state"], 40) || "unknown"
+            end
+    target_text = %w[route session socket_or_core machine_id].filter_map { |field| str(target[field], 160) }.join(" / ")
+    location = %w[workspace_id tab_id pane].filter_map { |field| str(placement[field], 160) }.join(" / ")
+    [target_text, location, state].reject(&:empty?).join("; ")
   end
 
   def board(root, prs, now: Time.now.utc)
     rows = []
     errors = []
+    registry = {}
+    begin
+      saved = read_json(File.join(root, "worker-spaces.json"), LIMITS[:placement])
+      if saved
+        raise Unreadable, "worker-spaces.json has an invalid schema" unless saved.is_a?(Hash) && saved["version"] == 1 && saved["groups"].is_a?(Hash)
+
+        registry = saved["groups"]
+      end
+    rescue Unreadable => e
+      errors << { task: "worker-spaces", reason: e.message }
+    end
     entries(root).sort.each do |name|
       next unless TASK_ID.match?(name)
 
@@ -645,7 +677,7 @@ module Board
         raise Unreadable, "task.json id does not match its directory" unless task["id"] == name
 
         task["attempts"] = [] unless task["attempts"].is_a?(Array)
-        rows << task_row(dir, task, now, prs)
+        rows << task_row(dir, task, now, prs, registry)
       rescue Unreadable => e
         errors << { task: name, reason: e.message }
       rescue StandardError => e
@@ -668,7 +700,7 @@ module Board
                  waiting: live.count { |r| r[:phase] == "waiting" },
                  needs: needs.count { |r| r[:owner] == owner }, idle: idle.size }
       { owner: owner, label: owner || "(no controller key)", tag: controller_tag(owner),
-        repos: repos.first(8), counts: counts,
+        repos: repos.first(8), counts: counts, placements: mine.map { |r| r[:placement] }.uniq,
         rows: live.sort_by { |r| [-start.call(r), r[:id]] } + idle.sort_by { |r| [-recency.call(r), r[:id]] } }
     end
     groups = groups.sort_by { |g| [g[:rows].any? { |r| r[:section] != "idle" } ? 0 : 1, g[:owner] ? 0 : 1, g[:label]] }
@@ -1404,6 +1436,10 @@ module Board
           countSpan(idle.length, "finished", null));
         add(head, gtag, group.repos.length ? el("span", "repos", group.repos.join(", ")) : null, gkey, counts,
             el("span", "fold", isFolded ? "Show" : "Hide"));
+        if (group.placements && group.placements.length) {
+          gkey.setAttribute("title", group.label + "\\n" + group.placements.join("\\n"));
+          add(head, el("span", "repos", group.placements.join("; ")));
+        }
         sec.appendChild(add(el("h2"), head));
         if (isFolded) return sec;
         var list = el("div", "rows");

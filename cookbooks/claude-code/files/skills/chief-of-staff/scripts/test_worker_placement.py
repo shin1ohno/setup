@@ -246,13 +246,17 @@ class PlacementTest(unittest.TestCase):
         self.open(self.task())
         group = next(iter(placement.read_registry(self.root)['groups'].values()))
         anchor = next(p for p in world.panes if p['pane_id'] == group['anchor']['pane'])
+        registry = (self.root / 'worker-spaces.json').read_bytes()
         for field, bad in [('terminal_id', 'replacement'), ('agent', 'codex'), ('shell', False),
                            ('tab_id', 'moved')]:
             old = copy.deepcopy(anchor)
+            (self.root / 'worker-spaces.json').write_bytes(registry)
             anchor[field] = bad
             with self.assertRaises(ValueError):
                 self.open(self.task())
             anchor.clear(); anchor.update(old)
+        (self.root / 'worker-spaces.json').write_bytes(registry)
+        self.open(self.task())  # The anchor test cannot pass by always refusing reuse.
         Path(group['creation_receipt']).write_text('{}')
         before = self.creates(world)
         with self.assertRaises(ValueError):
@@ -402,6 +406,76 @@ class PlacementTest(unittest.TestCase):
         self.assertEqual(len([c for c in world.calls if c[:2] == ['rpc', 'doc.set']]), 3)
         self.assertEqual(len(world.terminals), 2)
         self.assertFalse(any('kill' in c or 'rm' in c for c in world.calls))
+
+    def test_saved_creation_receipt_recovers_a_failed_ledger_save(self):
+        import placement
+        world = self.world()
+        task = self.task()
+        original = tasks.save_task
+        injected = []
+        def saving(root, record):
+            member = record['attempts'][-1].get('placement', {})
+            if member.get('state') == 'started' and not injected:
+                injected.append(True)
+                raise OSError('injected ledger save failure after native creation')
+            return original(root, record)
+        with patch.object(tasks, 'save_task', saving):
+            with self.assertRaises(OSError):
+                self.open(task)
+        before = self.creates(world)
+        recovered = self.open(task)
+        self.assertTrue(recovered['already_open'])
+        self.assertEqual(self.creates(world), before)
+        self.assertEqual(recovered['placement']['state'], 'ready')
+        placement.check_receipt(recovered['placement'])
+
+    def test_saved_anchor_receipt_recovers_without_second_workspace(self):
+        import placement
+        world = self.world()
+        task = self.task()
+        original = placement.save_registry
+        def saving(root, registry):
+            group = next(iter(registry['groups'].values()))
+            if group.get('creation_receipt'):
+                raise OSError('injected post-create registry save failure')
+            return original(root, registry)
+        with patch.object(placement, 'save_registry', saving):
+            with self.assertRaises(OSError):
+                self.open(task)
+        self.assertEqual(sum(c[3:5] == ['workspace', 'create'] for c in world.calls), 1)
+        opened = self.open(task)
+        self.assertFalse(opened['already_open'])
+        self.assertEqual(sum(c[3:5] == ['workspace', 'create'] for c in world.calls), 1)
+        self.assertEqual(sum(c[3:5] == ['tab', 'create'] for c in world.calls), 1)
+
+    def test_foreign_label_and_missing_receipt_cannot_be_adopted(self):
+        import placement
+        world = self.world()
+        target = dict(route='herdr1', session='fixture', socket_or_core='/fixture/socket', machine_id=None)
+        key = placement.group_key(self.owner, target)
+        world.spaces.append(dict(workspace_id='w9', label='cos-workers-'+key[:12]))
+        world.tabs['w9'] = []
+        with self.assertRaises(ValueError):
+            self.open(self.task())
+        self.assertEqual(self.creates(world), [])
+        world.spaces.pop(); del world.tabs['w9']
+        first = self.open(self.task())
+        Path(first['placement']['creation_receipt']).unlink()
+        before = self.creates(world)
+        with self.assertRaises(ValueError):
+            self.open(first['placement']['task_id'])
+        self.assertEqual(self.creates(world), before)
+
+    def test_hc_foreign_tree_refuses_before_another_native_run(self):
+        world = self.world('hc')
+        first = self.open(self.task('hc'), 'hc')
+        before = self.creates(world)
+        world.doc['spaces'][1]['tabs'].append(dict(id='foreign-tab', name='foreign',
+            root=dict(id='foreign-root', type='block', content={'mod':'foreign'})))
+        with self.assertRaises(ValueError):
+            self.open(self.task('hc'), 'hc')
+        self.assertEqual(self.creates(world), before)
+        self.assertEqual(first['placement']['workspace_id'], world.doc['spaces'][1]['id'])
 
     def test_worker_open_parser_preserves_native_target(self):
         choices = tasks.parser()._subparsers._group_actions[0].choices

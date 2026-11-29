@@ -49,6 +49,8 @@ def directory(path, create=False):
 
 def read_bytes(path, limit=LIMIT):
     path = Path(path)
+    if '..' in path.parts:
+        raise ValueError('record path cannot traverse parents')
     directory(path.parent)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -198,8 +200,7 @@ class Connect:
                         chunk = os.read(key.fd, 65536)
                         if not chunk:
                             raise ValueError('document transport closed; stop mutations')
-                        self.total += len(chunk)
-                        if self.total > LIMIT:
+                        if len(self.buffer) + len(chunk) > LIMIT:
                             raise ValueError('document response exceeds 2 MiB')
                         self.buffer += chunk
         raise TimeoutError('document connection exceeded ten seconds')
@@ -340,12 +341,13 @@ class Herdr:
                  and p.get('name') == member.get('agent_name') and p.get('agent') == member.get('kind')]
         if len(found) == 1:
             return found[0]
-        if item is not None or found:
+        if item is not None or found or any(p.get('name') == member.get('agent_name')
+                and p.get('agent') == member.get('kind') for p in inventory['panes'].values()):
             raise ValueError('replaced or ambiguous terminal identity')
         return None
 
-    def anchor_ok(self, anchor, item):
-        if item.get('agent'):
+    def anchor_ok(self, anchor, item, check_agent=True):
+        if check_agent and item.get('agent'):
             raise ValueError('live_agent')
         if (item.get('terminal_id') != anchor.get('terminal_id')
                 or item.get('pane_id') != anchor.get('native_pane')
@@ -428,8 +430,7 @@ class Hc:
 
     def run(self, group, member, cwd, recipe):
         self.check_core()
-        labels = {'herdr.space': group['workspace_id'], 'herdr.tab': member['tab_id'], 'cos.owner': group['key']}
-        labels.update({'cos.role': 'anchor'} if member['role'] == 'anchor' else {'cos.allocation': member['allocation_id']})
+        labels = self.labels(group, member)
         member['labels'] = labels
         args = ['run', '--json', '--bg', '--name', member['agent_name'], '--cwd', cwd,
                 '--parent', self.controller, '--outlive-parent', '--no-notify']
@@ -444,6 +445,11 @@ class Hc:
         response = self.call(*args)
         return response
 
+    def labels(self, group, member):
+        labels = {'herdr.space': group['workspace_id'], 'herdr.tab': member['tab_id'], 'cos.owner': group['key']}
+        labels.update({'cos.role': 'anchor'} if member['role'] == 'anchor' else {'cos.allocation': member['allocation_id']})
+        return labels
+
     def create_group(self, group, cwd):
         return self.run(group, group['anchor'], cwd, None)
 
@@ -454,15 +460,19 @@ class Hc:
         return dict(workspace_id=member['workspace_id'], tab_id=member['tab_id'],
                     pane=response['address'], terminal_id=response['address'],
                     core_id=self.target['socket_or_core'], created_ms=response['created_ms'],
-                    pid=response.get('pid'), labels=member['labels'])
+                    pid=response.get('pid'), labels=member['labels'], parent=response.get('parent'))
 
     def verify_terminal(self, member):
         self.check_core()
         item = self.call('get', '--json', member['pane'])
         if (item.get('address') != member['pane'] or item.get('created_ms') != member['created_ms']
-                or item.get('labels') != member['labels'] or item.get('notify') is not False
+                or any(item.get('labels', {}).get(key) != value for key, value in member['labels'].items())
+                or item.get('notify') is not False
                 or member.get('core_id') != self.target['socket_or_core']
-                or item.get('parent') != self.controller or item.get('die_with_parent') is not False):
+                or item.get('parent') != member.get('parent') or item.get('parent') != member.get('expected_parent')
+                or item.get('name') != member.get('agent_name') or item.get('cwd') != member.get('cwd')
+                or (member.get('expected_argv') is not None and item.get('argv') != member['expected_argv'])
+                or item.get('die_with_parent') is not False):
             raise ValueError('hc native identity/labels/notification differs from receipt')
         return item
 
@@ -477,8 +487,8 @@ class Hc:
                     tab_id=location.get('tab_id') if location else None,
                     doc_pane=location.get('doc_pane') if location else None)
 
-    def anchor_ok(self, anchor, item):
-        if item.get('reported') or item.get('status') is not None:
+    def anchor_ok(self, anchor, item, check_agent=True):
+        if check_agent and (item.get('reported') or item.get('status') is not None):
             raise ValueError('live_agent')
         response = check_receipt(anchor)
         if (item.get('state') != 'live' or item.get('argv') != response.get('argv')
@@ -609,6 +619,21 @@ def launch_recipe(root, task, attempt, args, helper=False):
         elif (recipe.get('source') != 'legacy-native' or not recipe.get('fallback_reason')
                 or any(recipe.get(field) != attempt.get(field) for field in ('kind', 'model', 'effort', 'profile'))):
             raise ValueError('legacy native launch requires its recorded fallback and model/profile/effort')
+        else:
+            argv = recipe['argv']
+            executable = Path(argv[0]).name
+            def flag_value(names, value):
+                return any(arg in names and index+1 < len(argv) and argv[index+1] == value
+                           for index, arg in enumerate(argv))
+            if (executable != attempt['kind'] or not flag_value({'-m', '--model'}, attempt['model'])
+                    or (attempt['kind'] == 'claude' and not flag_value({'--effort'}, attempt['effort']))
+                    or (attempt['kind'] == 'codex' and not flag_value({'-c', '--config'}, 'model_reasoning_effort='+attempt['effort']))):
+                raise ValueError('legacy argv must explicitly match the reserved harness/model/effort')
+            if attempt.get('reuse'):
+                session = attempt.get('resume_session')
+                expected = ['--resume', session] if attempt['kind'] == 'claude' else ['resume', session]
+                if not session or argv[1:3] != expected:
+                    raise ValueError('legacy resume must preserve the recorded native session')
         if hc and attempt['kind'] == 'codex' and '--no-daemon' not in recipe['argv']:
             raise ValueError('hc Codex requires --no-daemon')
         return sanitized(recipe, task, attempt, root, hc)
@@ -635,6 +660,12 @@ def validate_record(root, backend, record):
     path = Path(record.get('creation_receipt') or '/')
     if not path.is_relative_to(Path(root).absolute()):
         raise ValueError('foreign receipt path')
+    if record.get('role') == 'anchor':
+        expected = Path(root) / 'worker-spaces' / record['group_key'] / ('g'+str(record['generation'])) / 'anchor.json'
+    else:
+        expected = Path(root) / record['task_id'] / ('placement-'+str(record['attempt'])) / (record['allocation_id']+'.json')
+    if path != expected:
+        raise ValueError('receipt path belongs to another allocation')
     response = check_receipt(record)
     identity = backend.identities(response, record)
     for field in ('workspace_id', 'tab_id', 'pane', 'terminal_id', 'created_ms'):
@@ -668,6 +699,8 @@ def reconcile_group(root, registry, group, backend, inventory):
         raise ValueError('group full-key/target identity differs')
     validate_record(root, backend, group['anchor'])
     check_receipt(group)
+    if group['workspace_id'] != group['anchor']['workspace_id']:
+        raise ValueError('group workspace differs from anchor receipt')
     if group['workspace_id'] in controller_spaces(root, backend, inventory):
         raise ValueError('controller space is forbidden')
     if group['state'] in {'creating', 'ambiguous'}:
@@ -684,6 +717,12 @@ def reconcile_group(root, registry, group, backend, inventory):
         group['state'] = 'displaced'
         save_registry(root, registry)
         raise ValueError('anchor is missing or replaced')
+    if isinstance(backend, Hc):
+        known = {m.get('pane'): m for m in [group['anchor'], *group['members']] if m.get('pane')}
+        for tab in inventory['spaces'][group['workspace_id']]['tabs']:
+            _, address = owned_tab(tab)
+            if address not in known or known[address]['tab_id'] != tab['id']:
+                raise ValueError('foreign/unreceipted tab in owned space')
     try:
         backend.anchor_ok(group['anchor'], anchor)
     except ValueError:
@@ -709,6 +748,48 @@ def reconcile_group(root, registry, group, backend, inventory):
     return 'ready'
 
 
+def creation_path(root, member):
+    if member['role'] == 'anchor':
+        return Path(root) / 'worker-spaces' / member['group_key'] / ('g'+str(member['generation'])) / 'anchor.json'
+    return Path(root) / member['task_id'] / ('placement-'+str(member['attempt'])) / (member['allocation_id']+'.json')
+
+
+def recover_creation(root, backend, member):
+    """Only a saved native response can resolve a lost registry/ledger save."""
+    path = creation_path(root, member)
+    if not path.exists():
+        raise ValueError('ambiguous native creation without a saved response; never create again')
+    raw = read_bytes(path)
+    response = json.loads(raw)
+    member.update(creation_receipt=str(path), creation_sha256=hashlib.sha256(raw).hexdigest())
+    member.update(backend.identities(response, member))
+    validate_record(root, backend, member)
+
+
+def recover_group(root, registry, group, backend):
+    if group['state'] not in {'creating', 'ambiguous'}:
+        return
+    if group['target'] != backend.target or group['key'] != group_key(group['creator_owner'], group['target']):
+        raise ValueError('ambiguous group target differs')
+    anchor = group['anchor']
+    recover_creation(root, backend, anchor)
+    group.update(workspace_id=anchor['workspace_id'], creation_receipt=anchor['creation_receipt'],
+                 creation_sha256=anchor['creation_sha256'])
+    current = backend.inventory()
+    if isinstance(backend, Hc):
+        actual = current['document']
+        if backend.intent(actual, group, anchor) != actual:
+            raise ValueError('anchor publication remains ambiguous; stop without another run/set')
+    if group['workspace_id'] in controller_spaces(root, backend, current):
+        raise ValueError('controller space is forbidden')
+    item = backend.locate(anchor, current)
+    if item is None:
+        raise ValueError('saved anchor response has no live native identity')
+    backend.anchor_ok(anchor, item)
+    group['state'] = 'ready'
+    save_registry(root, registry)
+
+
 def new_group(root, registry, key, task, backend, previous=None):
     generation = previous['generation']+1 if previous else 1
     group = dict(key=key, creator_owner=task['owner'], supervisor_owner=task['owner'],
@@ -716,12 +797,15 @@ def new_group(root, registry, key, task, backend, previous=None):
         cwd=backend.proof.get('cwd') or os.getcwd(), workspace_id=None, members=[],
         history=previous.get('history', []) + [{k:v for k,v in previous.items() if k != 'history'}] if previous else [])
     anchor = dict(role='anchor', allocation_id='anchor', creator_owner=task['owner'], target=backend.target,
-                  label='Workers', kind='shell', agent_name='cos-anchor-'+secrets.token_hex(8))
+                  group_key=key, generation=generation, label='Workers', kind='shell',
+                  agent_name='cos-anchor-'+secrets.token_hex(8), cwd=group['cwd'])
     group['anchor'] = anchor
     if isinstance(backend, Hc):
         group['workspace_id'] = 'cos-workers-'+key+'-g'+str(generation)
         anchor.update(workspace_id=group['workspace_id'], tab_id='cos-anchor-'+secrets.token_hex(16),
                       doc_pane='cos-pane-'+secrets.token_hex(16))
+        anchor['labels'] = backend.labels(group, anchor)
+        anchor['expected_parent'] = backend.controller
     inventory = backend.inventory()
     for space in inventory['spaces'].values():
         existing = space['native']
@@ -789,10 +873,23 @@ def open_allocation(root, task, args, save_task):
     else:
         record = attempt
     member = record.get('placement')
-    if member:
+    if member and member.get('generation') is not None:
         if member['target'] != backend.target:
             raise ValueError('allocation target differs from immutable placement')
         group = history_group(registry, member['group_key'], member['generation'])
+        if member.get('state') in {'creating', 'started'}:
+            recover_creation(root, backend, member)
+            group['members'] = [member if m['allocation_id'] == member['allocation_id'] else m for m in group['members']]
+            record['watch_required'] = isinstance(backend, Hc)
+            save_task(root, task)
+            save_registry(root, registry)
+            if isinstance(backend, Hc):
+                actual = backend.inventory()['document']
+                if backend.intent(actual, group, member) != actual:
+                    raise ValueError('worker publication remains ambiguous; watcher required, never restart')
+            member['state'] = 'ready'
+            save_task(root, task)
+            save_registry(root, registry)
         if member.get('pane'):
             validate_record(root, backend, member)
             try:
@@ -810,10 +907,11 @@ def open_allocation(root, task, args, save_task):
             return dict(placement=member, helper=record if helper else None, already_open=True, process_created=False)
         if member.get('state') != 'reserved':
             raise ValueError('ambiguous allocation intent; never duplicate native creation')
-    else:
+    elif member is None:
         member = dict(allocation_id=secrets.token_hex(16), group_key=key, generation=None,
             role='helper' if helper else 'worker', task_id=task['id'], attempt=attempt['number'],
             creator_owner=task['owner'], target=backend.target, state='reserved',
+            cwd=task['cwd'],
             label=task['id']+'-'+str(attempt['number'])+('-helper'+str(record['ordinal']) if helper else '-worker'),
             agent_name=(record.get('agent') or ('cos-h-'+secrets.token_hex(8))) if helper else attempt['agent'],
             kind=record['kind'])
@@ -823,6 +921,8 @@ def open_allocation(root, task, args, save_task):
     if group:
         if group['creator_owner'] != task['owner']:
             raise ValueError('foreign creator cannot own this group')
+        recover_group(root, registry, group, backend)
+        inventory = backend.inventory()
         state = reconcile_group(root, registry, group, backend, inventory)
         if state == 'missing':
             group = new_group(root, registry, key, task, backend, group)
@@ -831,6 +931,10 @@ def open_allocation(root, task, args, save_task):
     member.update(generation=group['generation'], workspace_id=group['workspace_id'])
     if isinstance(backend, Hc):
         member.update(tab_id='cos-tab-'+member['allocation_id'], doc_pane='cos-pane-'+member['allocation_id'])
+        member['labels'] = backend.labels(group, member)
+        member['expected_parent'] = backend.controller
+        member['expected_argv'] = (['/usr/bin/env', *[arg for key in recipe['env_unset'] for arg in ['-u', key]],
+            *[key+'='+value for key,value in recipe['env_set'].items()], *recipe['argv']] if recipe else None)
         # Collision checks precede run, including foreign labeled terminals outside the document.
         current = backend.inventory()
         if (any(t.get('labels', {}).get('herdr.tab') == member['tab_id'] for t in current['terminals'].values())
@@ -898,7 +1002,7 @@ def containers(root, args):
             anchor = backend.locate(group['anchor'], inventory)
             if anchor is None:
                 raise ValueError('missing anchor')
-            backend.anchor_ok(group['anchor'], anchor)
+            backend.anchor_ok(group['anchor'], anchor, check_agent=False)
             if (len(items) != 1 or len(space['tabs']) != 1
                     or items[0].get('terminal_id') != group['anchor']['terminal_id']):
                 raise ValueError('foreign/unreceipted/live non-anchor occupant')
@@ -957,3 +1061,27 @@ def settlement_location(root, record, pane):
                 and pane.get('terminal_id') == member['terminal_id'])
     except (ValueError, OSError, KeyError, TypeError):
         return False
+
+
+def transfer_supervision(root, task, successor):
+    registry = read_registry(root)
+    changed = False
+    for attempt in task.get('attempts', []):
+        for record in [attempt, *attempt.get('helpers', [])]:
+            member = record.get('placement')
+            if not member:
+                continue
+            check_receipt(member)
+            group = history_group(registry, member['group_key'], member['generation'])
+            if group['key'] != group_key(group['creator_owner'], group['target']) or member['target'] != group['target']:
+                raise ValueError('handoff placement target/creator differs')
+            found = [m for m in group['members'] if m['allocation_id'] == member['allocation_id']
+                     and m['task_id'] == task['id'] and m['attempt'] == attempt['number']]
+            if len(found) != 1 or any(found[0].get(k) != member.get(k) for k in
+                    ('creator_owner', 'target', 'pane', 'terminal_id', 'creation_receipt', 'creation_sha256')):
+                raise ValueError('handoff has no matching immutable allocation')
+            found[0]['supervisor_owner'] = successor
+            group['supervisor_owner'] = successor
+            changed = True
+    if changed:
+        save_registry(root, registry)

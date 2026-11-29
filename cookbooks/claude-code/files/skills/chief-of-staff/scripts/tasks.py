@@ -1163,6 +1163,7 @@ def run(args, root):
             raise ValueError("mutation requires this task's verified controller owner")
         if args.command == "handoff":
             old_owner = task["owner"]
+            placement.transfer_supervision(root, task, args.to)
             task["owner"] = args.to
             event(task, "Owner handoff: " + args.note)
             task["history"][-1]["handoff"] = {"from": old_owner, "to": args.to}

@@ -84,10 +84,22 @@ def summary(root, task):
     attempts = task.get("attempts") or []
     last = attempts[-1] if attempts else {}
     number = last.get("number")
+    watches = []
+    for role, record in [('worker', last), *[('helper', h) for h in last.get('helpers', [])]]:
+        placement = record.get('placement') or {}
+        pane = record.get('pane') or placement.get('pane')
+        if pane:
+            watches.append(dict(task_id=task['id'], attempt=number, role=role, pane=pane,
+                agent=record.get('agent'), target=placement.get('target'),
+                allocation_id=placement.get('allocation_id'), creator_owner=placement.get('creator_owner'),
+                creation_receipt=placement.get('creation_receipt'), creation_sha256=placement.get('creation_sha256'),
+                requires_identity_inventory=True, armed=False))
     return {"id": task["id"], "state": task["state"], "topic": task.get("topic", "")[:160],
             "attempt": number, "max_attempts": task.get("max_attempts"),
             "pane": last.get("pane"), "agent": last.get("agent"),
-            "envelope": str(root / task["id"] / f"envelope-{number}.json") if number else None}
+            "envelope": str(root / task["id"] / f"envelope-{number}.json") if number else None,
+            "placement": last.get('placement'), "watches": watches,
+            "supervision": "Verify every recorded target and receipt, arm each inherited file-aware watch before yielding; creator receipts and group-close rights do not transfer."}
 
 
 def parse(argv):
@@ -139,8 +151,10 @@ def takeover(args):
                 try:
                     result = ledger(args.timeout, "handoff", item["id"], "--owner", args.source,
                                     "--to", args.target, "--note", args.note)
+                    inherited = summary(root, result['task'])
                     receipts.append({"id": item["id"], "owner": result["task"]["owner"],
-                                     "at": result["task"]["history"][-1]["at"]})
+                                     "at": result["task"]["history"][-1]["at"],
+                                     "placement": inherited['placement'], "watches": inherited['watches']})
                 except (Refused, KeyError, TypeError, IndexError) as error:
                     # A timed-out handoff may still have landed; the ledger history is the truth.
                     failure = {"id": item["id"], "error": str(error),
@@ -158,6 +172,7 @@ def takeover(args):
     report = {"dry_run": args.dry_run, "from": args.source, "to": args.target,
               "selected": len(moving), "moved": len(receipts), "states": states,
               "failure": failure, "moved_file": str(moved_file),
+              "watches_to_arm": [watch for item in moving for watch in item['watches']],
               "receipts_file": str(receipts_file) if receipts_file else None}
     if failure:
         raise Refused(json.dumps(report, ensure_ascii=False))
