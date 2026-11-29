@@ -25,6 +25,12 @@
 # answer, a host with the same model is only reported, never written; a pass
 # that sees no AirPlay host at all fails instead of looking like "Mac away".
 #
+# Transient failures (the slot read, a scan with no AirPlay host after one
+# rescan) fail the run but are mailed only once TRANSIENT_ALERT_RUNS runs in a
+# row ended that way: each of the first four failure mails (2026-10-13 to
+# 11-28) was a single run that the next run did not repeat. The AWS CLI
+# retries its own calls (standard retry mode) before a run counts as failed.
+#
 # Secrets: the router key lives in the runtime directory for one run. The
 # admin password is held in a shell variable and written to the ssh coprocess
 # by the printf builtin, and only after the router has printed "Password:".
@@ -57,9 +63,13 @@ MAX_MOVES_PER_DAY="${MAX_MOVES_PER_DAY:-3}"
 VERIFY_INTERVAL="${VERIFY_INTERVAL:-3600}"
 UNSEEN_ALERT_SECS="${UNSEEN_ALERT_SECS:-86400}"
 NOTIFY_REPEAT_SECS="${NOTIFY_REPEAT_SECS:-21600}"
+TRANSIENT_ALERT_RUNS="${TRANSIENT_ALERT_RUNS:-3}"
+RESCAN_DELAY="${RESCAN_DELAY:-30}"
 DRY_RUN="${DRY_RUN:-0}"
 export AWS_REGION="${AWS_REGION:-ap-northeast-1}"
 export AWS_PAGER=""
+export AWS_RETRY_MODE="${AWS_RETRY_MODE:-standard}"
+export AWS_MAX_ATTEMPTS="${AWS_MAX_ATTEMPTS:-5}"
 
 MAC_RE='^([0-9a-f]{2}:){5}[0-9a-f]{2}$'
 USER_PROMPT='> ?$'
@@ -158,6 +168,25 @@ $1
 ログ: pro-dev で journalctl -u mac-block-tracker.service" || log "notify failed"
   fi
   exit 1
+}
+
+# A failure that usually clears by itself (an AWS API or LAN blip). The run
+# still exits 1, so the unit shows failed in the journal, but the mail waits
+# until TRANSIENT_ALERT_RUNS runs in a row have failed this way. The mailed
+# text carries no run count, so notify_once still holds repeats to one per
+# NOTIFY_REPEAT_SECS while the failure lasts.
+fail_transient() {
+  local f="$STATE_DIR/transient-streak" n
+  n=$(cat "$f" 2>/dev/null || echo 0)
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  n=$((n + 1))
+  printf '%s\n' "$n" >"$f"
+  if ((n < TRANSIENT_ALERT_RUNS)); then
+    log "FAIL (run $n of $TRANSIENT_ALERT_RUNS in a row; not mailed yet): $1"
+    HANDLED=1
+    exit 1
+  fi
+  fail "$1（$TRANSIENT_ALERT_RUNS 回以上連続）"
 }
 
 WORK=""
@@ -366,13 +395,23 @@ else
   OWN_WORK=1
 fi
 
-slot=$(ssm_get "$SLOT_PARAM") || fail "SSM $SLOT_PARAM を読めませんでした"
+slot=$(ssm_get "$SLOT_PARAM") || fail_transient "SSM $SLOT_PARAM を読めませんでした"
 valid_mac "$slot" || fail "SSM $SLOT_PARAM の値が MAC ではありません: '$slot'（home-monitor の plan も precondition で止まります）"
 
 self=$(readlink -f "$0")
-scan=$(scan_targets | xargs -P "$SCAN_PARALLEL" -n 1 "$self" --probe)
+scan_all() { scan_targets | xargs -P "$SCAN_PARALLEL" -n 1 "$self" --probe; }
+scan=$(scan_all)
 hosts=$(grep -c . <<<"$scan" || true)
-((hosts > 0)) || fail "mDNS に応答した AirPlay 端末が 0 台でした（LAN か dig の不具合。ann の Mac が不在なだけなら HomePod などは応答します）"
+# Each host gets one 1-second query, so a short LAN blip can empty a whole
+# pass; look once more before calling it a failure.
+if ((hosts == 0)); then
+  log "no AirPlay host answered; scanning again in ${RESCAN_DELAY}s"
+  sleep "$RESCAN_DELAY"
+  scan=$(scan_all)
+  hosts=$(grep -c . <<<"$scan" || true)
+fi
+((hosts > 0)) || fail_transient "mDNS に応答した AirPlay 端末が 0 台でした（${RESCAN_DELAY} 秒後の再スキャンでも 0 台。LAN か dig の不具合。ann の Mac が不在なだけなら HomePod などは応答します）"
+rm -f "$STATE_DIR/transient-streak"
 
 mapfile -t hits < <(awk -F'\t' -v pi="$TRACKER_PI" '$2 == pi { print $1 }' <<<"$scan")
 
@@ -393,8 +432,12 @@ done
 if ((${#candidates[@]} == 0)); then
   last_seen=$(cat "$STATE_DIR/last-seen" 2>/dev/null || now)
   [[ -f "$STATE_DIR/last-seen" ]] || now >"$STATE_DIR/last-seen"
+  # The body names when the Mac was last seen, not how long ago: notify_once
+  # dedups on the text, and an hour count changed it every hour, so the mail
+  # went out every hour instead of every NOTIFY_REPEAT_SECS (observed for the
+  # month-long absence that reached 778 hours on 2026-11-28).
   if (( $(now) - last_seen > UNSEEN_ALERT_SECS )) && [[ "$DRY_RUN" != 1 ]]; then
-    notify_once unseen "mac-block-tracker: ann's Mac not seen" "ann の Mac（pi $TRACKER_PI）を $(( ($(now) - last_seen) / 3600 )) 時間見ていません。電源が切れているだけなら問題ありません。AirPlay 受信を切った場合、MAC が変わっても追従できません。" \
+    notify_once unseen "mac-block-tracker: ann's Mac not seen" "ann の Mac（pi $TRACKER_PI）を $(date -d "@$last_seen" '+%Y-%m-%d %H:%M %Z') から見ていません。電源が切れているだけなら問題ありません。AirPlay 受信を切った場合、MAC が変わっても追従できません。" \
       || log "notify failed"
   fi
   # The pi did not answer. A host with the same model and a private MAC is
