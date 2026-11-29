@@ -19,7 +19,7 @@ as-of 2026-09-06。数値はすべて実測で、母数と窓を添えてある�
 | `logs-wlx-default` | 2026-08-29T15:46Z → 現在 | 218,011 | 30,529 | `logs-wlx-7d` | **7〜8 日** |
 | `metrics-prometheus.collector-default` | 2026-08-05T05:33Z → 現在 | 763,996,910 | 24,582,009 | `metrics` | 30〜60 日（実測 31.9 日） |
 | `metrics-system.network-default` | 2026-07-11T01:53Z → 現在 | 16,666,960 | 293,756 | `metrics` | 30〜60 日（実測 57 日） |
-| `logs-system.journal-default` | 2026-05-02T17:27Z → 現在 | 8,204,982 | 28,435 | `logs` | **無期限** |
+| `logs-system.journal-default` | 2026-11-08T02:29Z → 現在（2026-11-29 実測。書き込み元は `pro` だけ） | 610,476 | 29,332（直近 7 日） | `home-monitoring-14d` | **14 日 + rollover 待ち（実測 21 日）** |
 | `synthetics-tcp-default` | 2026-05-10T08:37Z → 現在 | 1,203,047 | 11,520 | `synthetics-…tcp…_policy` | ~395 日 |
 | `synthetics-http-default` | 2026-05-10T08:37Z → 現在 | 1,299,456 | 10,080 | `synthetics-…http…_policy` | ~395 日 |
 | `traces-apm-default` | 2026-07-30T07:43Z → 現在 | 445,102 | 14,538 | `traces-apm.traces-default_policy` | ~40 日 |
@@ -220,7 +220,7 @@ SWCTL（L2MS 配下スイッチ）1,384 件。`sw_event` 全量: `detect down` 4
 
 **穴 1: WLX313 (.155) の syslog がゼロ** — positive control 済み（同形クエリで `.5` は 168,235 件、`.253` は 1,879,799 件）。機器自体は生存（フリーテキスト `"192.168.1.155"` が `logs-*`/`metrics-*`/`synthetics-*` 横断で 31 件、全て ITM RTX の `[DHCPD] Extends 192.168.1.155: ac:44:f2:5a:d7:20` = 6 時間ごとのリース更新）。Vector の VRL が送信元 IP を `.253/.254/.5/.6` の 4 つにしかマップせず、それ以外を `abort` する。**ITM 拠点の Wi-Fi 事象は ES では一切追えない。**
 
-**穴 2: LXC 全台の journald が 2026-05-16 で停止** — `logs-system.journal-default` のホスト別最終出現は `pro` のみ現在（3,558,169 件）、`pro-dev`/`monitoring`/`cognee`/`memory`/`consent`/`weave`/`roon-mcp`/`pro-router`/`es-0..2` が 2026-05-16、`kibana` 2026-05-31、`nrt-subnet-router` 2026-05-10、`praeco` 2026-05-18。filebeat は 9 台で稼働継続中なので journald input だけが落ちている。**unbound / Vector / Prometheus / Grafana / Docker のサービスログは ES に一切入らない。**
+**穴 2: LXC の journald ログが ES に無い**（2026-11-29 再確認） — 直近 7 日の `logs-system.journal-default` は `pro`（PVE ホスト）の 205,327 件だけで、elastic-agent が入った LXC 17 台はどれも 0 件（同じ 17 台から `metrics-system.cpu` は届いている＝陽性対照）。原因は setup の `cookbooks/lxc-mask-unsupported-units`（#365、2026-05-16）が各 LXC の `systemd-journald` を mask したこと。elastic-agent の journald input は動いていて Healthy を返すが、CT 内に journal が無いので読むものが無い。PVE ホストの journald は CT の出力を拾わない（`pve-container@.service` は `StandardOutput=null`、`journalctl --machine=<vmid>` は失敗する）。CT 内のサービスの stdout / stderr は `/dev/null` に捨てられている。CT ごとに `node[:lxc_journald][:enabled]` で journald を戻せる（canary は CT 103 housekeeping）。戻るまで **unbound / Vector / Prometheus / Grafana / Docker のサービスログは ES に一切入らない**（Docker コンテナの出力は json-file ドライバで CT 内に残るので `docker logs` で読む。ドライバは CT 109 で確認）。
 
 **穴 3: nginx access / error が 2026-05-10T13:51Z で停止**（ILM 無期限なのでデータは残るが供給が止まっている）。
 
