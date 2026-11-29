@@ -42,7 +42,26 @@ PW='s3cret?admin-pw'
 BIN=$T/bin
 mkdir -p "$BIN"
 
-printf '#!/bin/bash\nexit 0\n' >"$BIN/sleep"
+# sleep returns at once; when the scenario staged a later LAN state in
+# $FIX/mdns-after-sleep, it appears now (the rescan after a 0-host pass)
+cat >"$BIN/sleep" <<'EOF'
+#!/bin/bash
+if [[ -d "$FIX/mdns-after-sleep" ]]; then
+  cp "$FIX/mdns-after-sleep/"* "$FIX/mdns/" 2>/dev/null
+  rm -rf "$FIX/mdns-after-sleep"
+fi
+exit 0
+EOF
+
+# date +%s runs FAKE_NOW_OFFSET seconds ahead, so a scenario can let hours pass
+cat >"$BIN/date" <<'EOF'
+#!/bin/bash
+if [[ "$*" == "+%s" ]]; then
+  echo $(( $(/bin/date +%s) + ${FAKE_NOW_OFFSET:-0} ))
+else
+  exec /bin/date "$@"
+fi
+EOF
 
 cat >"$BIN/dig" <<'EOF'
 #!/bin/bash
@@ -90,9 +109,13 @@ case "$1 $2" in
     printf '%s' "$value" >"$FIX/ssm/${name//\//_}" ;;
   "sts get-caller-identity") echo 123456789012 ;;
   "sns publish")
-    subject=""; while (($#)); do [[ "$1" == --subject ]] && subject=$2; shift; done
+    subject=""; message=""
+    while (($#)); do
+      case "$1" in --subject) subject=$2 ;; --message) message=$2 ;; esac; shift
+    done
     [[ -n "${SNS_DOWN:-}" ]] && exit 1
-    echo "$subject" >>"$T/sns.log" ;;
+    echo "$subject" >>"$T/sns.log"
+    printf '%s\n' "$message" >>"$T/sns-body.log" ;;
   *) echo "unexpected aws call: $*" >&2; exit 1 ;;
 esac
 EOF
@@ -363,12 +386,22 @@ assert_no_file "no ssh" "$T/ssh-calls.log"
 assert_eq "slot unchanged" "$OLD" "$(slot)"
 assert_eq "own work directory removed" "" "$(ls -A "$T/tmp")"
 
-echo "== 14. Nobody answers mDNS: a failure, not 'Mac away'"
+echo "== 14. Nobody answers mDNS: a failure, not 'Mac away'; mailed on the 3rd run in a row"
 reset_fixture
 rm -f "$FIX/mdns/"*
 run
 assert_eq "exit 1" 1 "$rc"
 assert_contains "names the scan" "0 台" "$T/out"
+assert_contains "scanned again before failing" "scanning again" "$T/out"
+assert_no_file "1st run: not mailed" "$T/sns.log"
+run
+assert_eq "2nd run: exit 1" 1 "$rc"
+assert_no_file "2nd run: not mailed" "$T/sns.log"
+run
+assert_eq "3rd run: exit 1" 1 "$rc"
+assert_eq "3rd run: one failure mail" 1 "$(grep -c failed "$T/sns.log")"
+run
+assert_eq "4th run: the same failure is not mailed again" 1 "$(grep -c failed "$T/sns.log")"
 
 echo "== 15. Daily move limit"
 reset_fixture
@@ -399,9 +432,9 @@ assert_contains "names the slot" "MAC ではありません" "$T/out"
 echo "== 18. SNS down: the failure is mailed once SNS is back"
 reset_fixture
 rm -f "$FIX/mdns/"*
-run SNS_DOWN=1
+run SNS_DOWN=1 TRANSIENT_ALERT_RUNS=1
 assert_eq "exit 1" 1 "$rc"
-run
+run TRANSIENT_ALERT_RUNS=1
 assert_eq "mailed after recovery" 1 "$(grep -c failed "$T/sns.log")"
 
 echo "== 19. DRY_RUN: no router, no SSM write, no mail"
@@ -500,6 +533,56 @@ sed -i 's/^ethernet filter 18 reject-log \*:\*:\*:\*:\*:\*  *[0-9a-f:]* /etherne
 run
 assert_eq "exit 1" 1 "$rc"
 assert_absent "no filter line typed" "ethernet filter 17" "$T/ssh-input.log"
+
+echo "== 26. Slot read fails: mailed only on the 3rd run in a row; a good run resets the count"
+reset_fixture
+host 192.168.1.68 "$PI_ANN" Mac15,12 "$OLD"
+mv "$FIX/ssm/_home-monitor_mac-blocks_ann_slot" "$T/slot.bak"
+run
+assert_eq "1st run: exit 1" 1 "$rc"
+assert_contains "names the slot read" "を読めませんでした" "$T/out"
+assert_contains "AWS CLI retries in standard mode" "AWS_RETRY_MODE" "$SCRIPT"
+run
+assert_no_file "2nd run: not mailed" "$T/sns.log"
+mv "$T/slot.bak" "$FIX/ssm/_home-monitor_mac-blocks_ann_slot"
+run
+assert_eq "recovered run: exit 0" 0 "$rc"
+assert_eq "streak cleared" "" "$(cat "$T/state/transient-streak" 2>/dev/null)"
+mv "$FIX/ssm/_home-monitor_mac-blocks_ann_slot" "$T/slot.bak"
+run; run
+assert_no_file "two more failures after a good run: still not mailed" "$T/sns.log"
+run
+assert_eq "3rd failure in a row: exit 1" 1 "$rc"
+assert_eq "3rd failure in a row: one failure mail" 1 "$(grep -c failed "$T/sns.log")"
+assert_contains "mail names the slot read" "を読めませんでした" "$T/sns-body.log"
+
+echo "== 27. Nobody answers, then the rescan does: a normal pass"
+reset_fixture
+rm -f "$FIX/mdns/"*
+mkdir -p "$FIX/mdns-after-sleep"
+printf '%s' "d1e4d961-adad-4961-a725-d4aaa3b2b68f" >"$FIX/mdns-after-sleep/192.168.1.61.pi"
+printf '%s' AudioAccessory5,1 >"$FIX/mdns-after-sleep/192.168.1.61.model"
+printf '%s' "$PI_ANN" >"$FIX/mdns-after-sleep/192.168.1.68.pi"
+printf '%s' Mac15,12 >"$FIX/mdns-after-sleep/192.168.1.68.model"
+printf '%s' "$OLD" >"$FIX/neigh/192.168.1.68"
+run
+assert_eq "exit 0" 0 "$rc"
+assert_contains "scanned again" "scanning again" "$T/out"
+assert_contains "found the Mac on the rescan" "unchanged" "$T/out"
+assert_no_file "no mail" "$T/sns.log"
+
+echo "== 28. Mac unseen for days: the mail text does not change by the hour"
+reset_fixture
+echo $(( $(date +%s) - 90000 )) >"$T/state/last-seen"
+run
+assert_eq "exit 0" 0 "$rc"
+assert_eq "first unseen mail" 1 "$(grep -c "not seen" "$T/sns.log")"
+assert_absent "no hour count in the text" "時間見ていません" "$T/sns-body.log"
+assert_contains "names when it was last seen" "から見ていません" "$T/sns-body.log"
+run FAKE_NOW_OFFSET=3600
+assert_eq "an hour later: not mailed again" 1 "$(grep -c "not seen" "$T/sns.log")"
+run FAKE_NOW_OFFSET=21700
+assert_eq "after NOTIFY_REPEAT_SECS: mailed again" 2 "$(grep -c "not seen" "$T/sns.log")"
 
 echo
 echo "passed=$pass failed=$fail"
