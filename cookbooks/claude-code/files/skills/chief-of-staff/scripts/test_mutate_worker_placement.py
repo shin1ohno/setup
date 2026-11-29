@@ -228,6 +228,28 @@ gate('R01-remote-hc-observe','run','remote_hc_binding(attempt)','test_hc_remote_
 GATES[-1]['test']='test_tasks.RemoteHcObserveTest.test_hc_remote_branch_and_exact_start_cwd'
 
 
+gate('G01-controller-socket','Herdr.inventory',"not self.machine and ('socket: '+self.target['socket_or_core']) not in status.splitlines()",'test_herdr_inventory_rechecks_controller_socket')
+gate('G10-bypass-receipt','validate_binding','validate_record(root, backend, member)','test_binding_checks_actual_receipt_and_rebind_is_refused','None')
+text_gate('G10-call-bind-rebind',C+'references/dispatch.md','python3 "$ledger" bind "$task" --owner "$owner" --pane "$qualified" --terminal-id "$terminal"','python3 "$ledger" bind "$task" --rebind --evidence mutation --owner "$owner" --pane "$qualified" --terminal-id "$terminal"','test_remote_dispatch.RemoteDispatchTest.test_document_allocator_reuses_saved_target_and_controller_helpers')
+gate('G18-retry-native-run','Hc.run','response = self.call(*args)','test_native_lost_response_never_retries_run',"try:\n            response = self.call(*args)\n        except ValueError:\n            response = self.call(*args)")
+text_gate('G21-rewrite-pane',C+'scripts/placement.py',"group['supervisor_owner'] = successor","group['supervisor_owner'] = successor; found[0]['pane'] = 'rewritten-pane'",'test_worker_placement.PlacementTest.test_handoff_never_rewrites_panes_or_uses_focus')
+text_gate('G21-owner-from-focus',C+'scripts/placement.py',"group['supervisor_owner'] = successor", "group['supervisor_owner'] = task['owner'].rpartition('#')[0]+'#'+native(['herdr','--session',group['target']['session'],'pane','get','--current'])['result']['pane']['pane_id']",'test_worker_placement.PlacementTest.test_handoff_never_rewrites_panes_or_uses_focus')
+gate('G13-hidden-hc','containers',"if hidden:\n    raise ValueError('foreign/unreceipted terminal outside document')",'test_preview_hidden_hc_and_foreground_are_refused','pass')
+gate('G13-foreground-pid','Herdr.anchor_ok',"foreground[0].get('pid') != process['shell_pid']",'test_preview_hidden_hc_and_foreground_are_refused')
+gate('G13-foreground-program','Herdr.anchor_ok',"Path(foreground[0].get('argv', [''])[0]).name not in {'sh', 'bash', 'zsh', 'fish', 'nu'}",'test_preview_hidden_hc_and_foreground_are_refused')
+gate('G13-hc-foreground-program','Hc.anchor_ok',"Path(item.get('foreground', {}).get('program') or item.get('foreground', {}).get('argv', [''])[0]).name not in {'sh', 'bash', 'zsh', 'fish', 'nu'}",'test_preview_hidden_hc_and_foreground_are_refused')
+gate('G13-unretired-member','containers',"if member.get('state')!='retired':\n    ledger_reconciled(root,member)",'test_preview_refuses_moved_or_unsettled_members','pass')
+gate('G05-zero-effect','discard_empty_intent',"not before or (before != current and not group.get('pre_dispatch_refused'))",'test_partial_rejected_create_never_retries')
+
+gate('G32-unlabeled-controller','authorize_helper_caller',"(attempt.get('placement') or {}).get('workspace_id') is not None",'test_delegated_legacy_requires_controller_attestation','True')
+gate('G13-member-anywhere','containers',"any(item.get('terminal_id',item.get('address'))==member['terminal_id'] and item.get('state')!='finished' for item in native_members)",'test_preview_refuses_moved_or_unsettled_members')
+gate('G13-hc-foreground-pid','Hc.anchor_ok',"item.get('foreground', {}).get('pid') != item.get('pid')",'test_preview_hidden_hc_and_foreground_are_refused')
+gate('D3-root-alias','root_dir',"Path(os.environ.get('COS_STATE_DIR', '~/.local/state/chief-of-staff')).expanduser().resolve()",'test_symlinked_cos_state_dir_remains_compatible',"Path(os.environ.get('COS_STATE_DIR', '~/.local/state/chief-of-staff')).expanduser().absolute()",'tasks.py')
+
+gate('G05-unacknowledged','discard_empty_intent',"not group.get('creation_rejected')",'test_empty_timeout_remains_ambiguous')
+gate('G05-pre-dispatch','discard_empty_intent',"group.get('pre_dispatch_refused')",'test_pre_dispatch_refusal_does_not_poison_target')
+gate('G05-acknowledged','native',"NativeRejected if acknowledged else ValueError",'test_native_rejection_requires_acknowledgement','ValueError')
+
 def mutate(source,row):
     if row['function']=='text':
         if source.count(row['old'])!=1:raise ValueError(row['id']+': expected one production text match')

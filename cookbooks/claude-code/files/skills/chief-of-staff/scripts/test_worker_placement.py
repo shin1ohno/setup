@@ -41,8 +41,7 @@ class NativeWorld:
         self.tabs = {'w1': [dict(tab_id='w1:t1')]}
         self.panes = [dict(workspace_id='w1', tab_id='w1:t1', pane_id='w1:p1',
                            terminal_id='controller', agent='codex', agent_status='working')]
-        self.terminals = {'t1': self.terminal('t1', {'herdr.space': 'owner',
-                                                    'herdr.tab': 'owner-tab'}, status={'state': 'working'})}
+        self.terminals = {'t1': self.terminal('t1', {}, status={'state': 'working'})}
         self.doc = dict(unknown={'order': [3, 1, 2]}, selection='owner', spaces=[dict(
             id='owner', name='Owner', folder='/owner', extension=42,
             tabs=[dict(id='owner-tab', name='Owner', root=dict(id='owner-tab', type='row',
@@ -110,7 +109,7 @@ class NativeWorld:
                 self.focus=(found['workspace_id'],found['tab_id'],found['pane_id']) if found else ('selected',args[-1],args[-1])
                 return {'result':{}}
             if args[:2] in (['agent', 'get'], ['pane', 'get']):
-                pane = next(p for p in self.panes if p['pane_id'] == args[-1] or p.get('name') == args[-1])
+                pane = next(p for p in self.panes if p['pane_id'] == (self.focus[2] if args[-1]=='--current' else args[-1]) or p.get('name') == args[-1])
                 return {'result': {'agent' if args[0] == 'agent' else 'pane': copy.deepcopy(pane)}}
         if argv[0] == 'hc':
             assert env['HC_SESSION'] == 'fixture'
@@ -472,6 +471,7 @@ class PlacementTest(unittest.TestCase):
                 self.root.mkdir(mode=0o700)
                 world = self.world(route)
                 first = self.open(self.task(route), route)['placement']
+                self.settled_fixture(first)
                 if route == 'herdr1':
                     world.panes = [p for p in world.panes if p['pane_id'] != first['pane']]
                     world.tabs[first['workspace_id']] = [t for t in world.tabs[first['workspace_id']] if t['tab_id'] != first['tab_id']]
@@ -1283,6 +1283,7 @@ class PlacementTest(unittest.TestCase):
     def test_preview_foreign_controller_foreground_and_incomplete_inventory(self):
         import placement
         world=self.world();first=self.open(self.task())['placement'];wid=first['workspace_id']
+        self.settled_fixture(first)
         world.panes=[p for p in world.panes if p['pane_id']!=first['pane']]
         world.tabs[wid]=[t for t in world.tabs[wid] if t['tab_id']!=first['tab_id']]
         self.assertEqual(len(self.preview()['candidates']),1)
@@ -1768,6 +1769,191 @@ for line in sys.stdin:
         registry.write_bytes(b' ' * (2*1024*1024+1))
         with self.assertRaises(ValueError):
             placement.read_registry(self.root)
+
+
+    def settled_fixture(self, member):
+        task=tasks.read_task(self.root,member['task_id']);task['state']='cancelled';tasks.save_task(self.root,task)
+        tasks.run(tasks.parser().parse_args(['settle',task['id'],'--owner',self.owner,
+            '--session-id','ff08475d-0627-4047-89fd-86a87f58e8dc','--note','fixture retired',
+            '--evidence','fixture confirms no background work']),self.root)
+
+    def test_zero_effect_group_failure_allows_subsequent_open(self):
+        import placement
+        for route in ['herdr1','hc']:
+            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+            world=self.world(route);first=self.task(route);original=world.native
+            def failed(argv,**kwargs):
+                if (argv[0]=='herdr' and argv[3:5]==['workspace','create']) or (argv[0]=='hc' and argv[1]=='run'):
+                    world.calls.append(copy.deepcopy(argv));world.terminals['t1']['status_ms']=999;raise placement.NativeRejected('native command failed: server refused')
+                return original(argv,**kwargs)
+            with patch.object(placement,'native',failed):
+                with self.assertRaises(ValueError):self.open(first,route)
+            self.assertEqual(len(world.spaces),1);self.assertEqual(len(world.terminals),1)
+            try:second=self.open(self.task(route),route)
+            except ValueError as error:self.fail('zero-effect create failure poisoned target: '+str(error))
+            self.assertIn('placement',second)
+            self.assertTrue(self.open(second['placement']['task_id'],route)['already_open'])
+            self.assertTrue(list((self.root/'worker-spaces').glob('**/rejected-*.json')))
+
+    def test_preview_refuses_moved_or_unsettled_members(self):
+        import placement
+        for route in ['herdr1','hc']:
+            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+            world=self.world(route);member=self.open(self.task(route),route)['placement'];wid=member['workspace_id']
+            if route=='herdr1':
+                worker=next(p for p in world.panes if p['terminal_id']==member['terminal_id'])
+                world.tabs[wid]=[t for t in world.tabs[wid] if t['tab_id']!=member['tab_id']]
+                worker.update(workspace_id='w1',tab_id='w1:t1',pane_id='w1:p77',agent='codex',agent_status='working')
+            else:
+                world.doc['spaces'][1]['tabs']=world.doc['spaces'][1]['tabs'][:1]
+                world.doc['spaces'][0]['tabs'].append(dict(id='moved',root=dict(id='moved',content=dict(terminal=member['pane']))))
+                world.terminals[member['pane']]['labels']={'herdr.space':'owner','herdr.tab':'moved'}
+            self.assertEqual(self.preview(route)['candidates'],[])
+            self.settled_fixture(member)
+            self.assertEqual(self.preview(route)['candidates'],[])
+            if route=='herdr1':world.panes.remove(worker)
+            else:
+                del world.terminals[member['pane']];world.doc['spaces'][0]['tabs'].pop()
+            task=tasks.read_task(self.root,member['task_id']);task.pop('worker_settled',None);task['history']=[];tasks.save_task(self.root,task)
+            self.assertEqual(self.preview(route)['candidates'],[])
+            self.settled_fixture(member)
+            self.assertEqual(len(self.preview(route)['candidates']),1)
+
+    def test_symlinked_cos_state_dir_remains_compatible(self):
+        real=self.root/'real';real.mkdir();alias=self.root/'alias';alias.symlink_to(real,target_is_directory=True)
+        env=dict(os.environ,COS_STATE_DIR=str(alias),PYTHONDONTWRITEBYTECODE='1')
+        argv=[sys.executable,str(Path(tasks.__file__)),'new','--owner','fixture#controller','--topic','symlink',
+              '--cwd',str(self.root),'--scope','fixture','--acceptance','fixture','--linear-waiver','fixture']
+        result=subprocess.run(argv,env=env,capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        task=json.loads(result.stdout)['task']['id']
+        self.assertTrue((real/task/'task.json').is_file())
+        with patch.dict(os.environ,env):self.assertEqual(tasks.root_dir(),real.resolve())
+
+
+    def test_binding_checks_actual_receipt_and_rebind_is_refused(self):
+        import placement
+        world=self.world();task=self.task();member=self.open(task)['placement']
+        argv=['bind',task,'--owner',self.owner,'--pane',member['pane'],'--terminal-id',member['terminal_id']]
+        tasks.run(tasks.parser().parse_args(argv),self.root)
+        with self.assertRaises(ValueError):tasks.run(tasks.parser().parse_args([*argv,'--rebind','--evidence','fixture']),self.root)
+        helper=self.helper_call(task,credentials=False)['helper'];record=tasks.read_task(self.root,task)
+        h=helper['placement']
+        placement.validate_binding(self.root,record,helper,h['pane'],h['terminal_id'],kind='shell')
+        Path(h['creation_receipt']).write_text('{"tampered":true}')
+        with self.assertRaises(ValueError):placement.validate_binding(self.root,record,helper,h['pane'],h['terminal_id'],kind='shell')
+
+    def test_native_lost_response_never_retries_run(self):
+        world=self.world('hc');task=self.task('hc');world.fail_after='run'
+        for _ in range(2):
+            with self.assertRaises(ValueError):self.open(task,'hc')
+        self.assertEqual(sum(c[:2]==['hc','run'] for c in world.calls),1)
+        self.assertEqual(len(world.terminals),2)
+
+    def test_handoff_never_rewrites_panes_or_uses_focus(self):
+        import placement
+        world=self.world();task=self.task();self.open(task);record=tasks.read_task(self.root,task)
+        before=placement.read_registry(self.root);successor='/fixture/socket#w1:p9'
+        placement.transfer_supervision(self.root,record,successor)
+        after=placement.read_registry(self.root)
+        for key,g in after['groups'].items():
+            self.assertEqual(g['supervisor_owner'],successor)
+            for old,new in zip(before['groups'][key]['members'],g['members']):
+                self.assertEqual({k:v for k,v in new.items() if k!='supervisor_owner'},old)
+        self.assertFalse(any('--current' in call for call in world.calls))
+        self.assertEqual(tasks.read_task(self.root,task),record)
+
+    def test_preview_hidden_hc_and_foreground_are_refused(self):
+        import placement
+        for route in ['herdr1','hc']:
+            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+            world=self.world(route);member=self.open(self.task(route),route)['placement'];self.settled_fixture(member)
+            wid=member['workspace_id']
+            if route=='herdr1':
+                world.panes=[p for p in world.panes if p['pane_id']!=member['pane']]
+                world.tabs[wid]=world.tabs[wid][:1]
+            else:
+                del world.terminals[member['pane']];world.doc['spaces'][1]['tabs']=world.doc['spaces'][1]['tabs'][:1]
+                world.terminals['t999']=world.terminal('t999',{'herdr.space':wid,'herdr.tab':'hidden'})
+                self.assertEqual(self.preview(route)['candidates'],[])
+                del world.terminals['t999']
+            self.assertEqual(len(self.preview(route)['candidates']),1)
+            if route=='herdr1':
+                native=world.native
+                for pid,program in [(2,'/bin/zsh'),(1,'/usr/bin/vim')]:
+                    def changed(argv,**kwargs):
+                        result=native(argv,**kwargs)
+                        if argv[3:5]==['pane','process-info']:
+                            result['result']['process_info']['foreground_processes']=[dict(pid=pid,argv=[program])]
+                        return result
+                    with patch.object(placement,'native',changed):self.assertEqual(self.preview(route)['candidates'],[])
+            else:
+                anchor=world.terminals[world.doc['spaces'][1]['tabs'][0]['root']['children'][0]['content']['terminal']]
+                original=copy.deepcopy(anchor['foreground'])
+                for foreground in [dict(pid=anchor['pid']+1,program='zsh'),dict(pid=anchor['pid'],program='vim')]:
+                    anchor['foreground']=foreground;self.assertEqual(self.preview(route)['candidates'],[])
+                anchor['foreground']=original
+            self.assertEqual(len(self.preview(route)['candidates']),1)
+
+
+    def test_empty_timeout_remains_ambiguous(self):
+        import placement
+        world=self.world('hc');task=self.task('hc');original=world.native
+        def timeout(argv,**kwargs):
+            if argv[:2]==['hc','run']:
+                world.calls.append(copy.deepcopy(argv));raise TimeoutError('response may still arrive')
+            return original(argv,**kwargs)
+        with patch.object(placement,'native',timeout):
+            for _ in range(2):
+                with self.assertRaises((ValueError,TimeoutError)):self.open(task,'hc')
+        self.assertEqual(sum(c[:2]==['hc','run'] for c in world.calls),1)
+
+    def test_partial_rejected_create_never_retries(self):
+        import placement
+        world=self.world('hc');task=self.task('hc');original=world.native
+        def rejected(argv,**kwargs):
+            result=original(argv,**kwargs)
+            if argv[:2]==['hc','run']:raise placement.NativeRejected('server failed after reserving a terminal')
+            return result
+        with patch.object(placement,'native',rejected):
+            for _ in range(2):
+                with self.assertRaises(ValueError):self.open(task,'hc')
+        self.assertEqual(sum(c[:2]==['hc','run'] for c in world.calls),1)
+
+
+    def test_pre_dispatch_refusal_does_not_poison_target(self):
+        import placement
+        world=self.world();task=self.task()
+        def refused(backend):
+            world.panes[0]['terminal_id']='replacement-controller'
+            raise ValueError('caller changed before dispatch')
+        with patch.object(placement.Herdr,'before_mutation',refused):
+            with self.assertRaises(ValueError):self.open(task)
+        self.assertEqual(self.creates(world),[])
+        try:result=self.open(self.task())
+        except ValueError as error:self.fail('pre-dispatch refusal poisoned target: '+str(error))
+        self.assertIn('placement',result)
+
+    def test_native_rejection_requires_acknowledgement(self):
+        import placement
+        cases=[({'error':{'code':'workspace_create_failed'}},True),({'error':{'kind':'invalid_params'}},True),
+               ({'error':{'code':'transport_timeout'}},False),({'error':None},False)]
+        for value,acknowledged in cases:
+            code='import sys;sys.stderr.write('+repr(json.dumps(value))+');sys.exit(1)'
+            with self.assertRaises(ValueError) as caught:placement.native([sys.executable,'-c',code])
+            self.assertEqual(isinstance(caught.exception,placement.NativeRejected),acknowledged)
+
+
+    def test_herdr_inventory_rechecks_controller_socket(self):
+        import placement
+        world=self.world();backend=placement.Herdr(self.owner,'fixture',None,world.proof)
+        backend.inventory();original=world.native
+        def different(argv,**kwargs):
+            if argv[3:]==['status','server']:return 'socket: /different\n'
+            return original(argv,**kwargs)
+        with patch.object(placement,'native',different):
+            with self.assertRaises(ValueError):backend.inventory()
+        self.assertEqual(self.creates(world),[])
 
 
 if __name__ == '__main__':

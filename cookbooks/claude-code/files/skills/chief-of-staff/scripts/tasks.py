@@ -62,7 +62,7 @@ def now():
 def root_dir():
     return Path(os.environ.get(
         "COS_STATE_DIR", "~/.local/state/chief-of-staff"
-    )).expanduser().absolute()
+    )).expanduser().resolve()
 
 
 @contextlib.contextmanager

@@ -25,6 +25,13 @@ class Conflict(ValueError):
     """A document version changed; reapply the same intent to a fresh value."""
 
 
+class NativeRejected(ValueError):
+    """An acknowledged rejection or pre-dispatch refusal, not a lost response."""
+    def __init__(self,message,pre_dispatch=False):
+        super().__init__(message)
+        self.pre_dispatch=pre_dispatch
+
+
 def compact(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
@@ -139,7 +146,14 @@ def native(argv, env=None, raw=False):
     if len(data) > LIMIT:
         raise ValueError('native response exceeds 2 MiB')
     if result.returncode:
-        raise ValueError('native command failed: '+error.decode(errors='replace'))
+        message=error.decode(errors='replace')
+        try: failure=json.loads(message).get('error',{})
+        except (ValueError,AttributeError): failure={}
+        if not isinstance(failure,dict):failure={}
+        code=failure.get('code','') if isinstance(failure,dict) else ''
+        acknowledged=(isinstance(code,str) and bool(code) and not any(word in code for word in ('transport','timeout','connection')))
+        acknowledged=acknowledged or failure.get('kind') in {'invalid_params','invalid_request','not_found','spawn_failed','blocked','conflict'}
+        raise (NativeRejected if acknowledged else ValueError)('native command failed: '+message)
     return data.decode() if raw else json.loads(data)
 
 
@@ -561,7 +575,7 @@ def authorize_helper_caller(root, task, args, action):
     controller_after = controller_identity(target, task['owner'])
     same_controller(controller_before, controller_after)
     same_controller(body['controller'], controller_after)
-    if controller_after.get('workspace_id') == (attempt.get('placement') or {}).get('workspace_id'):
+    if (attempt.get('placement') or {}).get('workspace_id') is not None and controller_after.get('workspace_id') == (attempt.get('placement') or {}).get('workspace_id'):
         raise ValueError('controller is inside the worker group')
     context = HelperAuthorization(root,task,args,action,proof,controller_after,after,target,
                                    source,reference,body,delegated=True)
@@ -818,7 +832,8 @@ class Herdr:
         return dict(spaces=spaces, panes=panes)
 
     def create_group(self, group, cwd):
-        self.before_mutation()
+        try:self.before_mutation()
+        except ValueError as error:raise NativeRejected(str(error),pre_dispatch=True) from error
         return self.call('workspace', 'create', '--cwd', cwd, '--label', group['name'], '--no-focus')
 
     def create_member(self, group, member, cwd, recipe):
@@ -965,7 +980,10 @@ class Hc:
                 command += ['-u', key]
             command += [key+'='+value for key, value in recipe['env_set'].items()]
             args += ['--', *command, *recipe['argv']]
-        self.before_mutation()
+        try:self.before_mutation()
+        except ValueError as error:
+            if member['role']=='anchor':raise NativeRejected(str(error),pre_dispatch=True) from error
+            raise
         response = self.call(*args)
         return response
 
@@ -1024,6 +1042,7 @@ class Hc:
         if (item.get('state') != 'live' or item.get('argv') != response.get('argv')
                 or not item.get('argv') or Path(item['argv'][0]).name not in {'sh', 'bash', 'zsh', 'fish', 'nu'}
                 or not item.get('pid') or item.get('foreground', {}).get('pid') != item.get('pid')
+                or Path(item.get('foreground', {}).get('program') or item.get('foreground', {}).get('argv', [''])[0]).name not in {'sh', 'bash', 'zsh', 'fish', 'nu'}
                 or item.get('workspace_id') != anchor['workspace_id'] or item.get('tab_id') != anchor['tab_id']):
             raise ValueError('anchor shell/foreground/location changed')
 
@@ -1395,6 +1414,8 @@ def recover_group(root, registry, group, backend):
         return
     if group['target'] != backend.target or group['key'] != group_key(group['creator_owner'], group['target']):
         raise ValueError('ambiguous group target differs')
+    if discard_empty_intent(root, registry, group, backend):
+        return False
     anchor = group['anchor']
     recover_creation(root, backend, anchor)
     group.update(workspace_id=anchor['workspace_id'], creation_receipt=anchor['creation_receipt'],
@@ -1412,6 +1433,37 @@ def recover_group(root, registry, group, backend):
     backend.anchor_ok(anchor, item)
     group['state'] = 'ready'
     save_registry(root, registry)
+
+
+def inventory_fingerprint(inventory):
+    identities={address:{key:item.get(key) for key in ('address','created_ms','pid','argv','cwd','state','labels','parent','notify','die_with_parent')}
+                for address,item in inventory.get('terminals',{}).items()}
+    topology={wid:dict(tabs=space['tabs'],panes=[{key:item.get(key) for key in ('workspace_id','tab_id','pane_id','terminal_id')}
+                                              for item in space['panes']]) for wid,space in inventory['spaces'].items()}
+    return hashlib.sha256(compact(dict(terminals=identities,spaces=topology)).encode()).hexdigest()
+
+
+def discard_empty_intent(root, registry, group, backend):
+    """Retain a rejected intent only when complete inventory proves no native change."""
+    if not group.get('creation_rejected'):
+        return False
+    path=creation_path(root,group['anchor'])
+    if path.exists() or path.is_symlink():
+        return False
+    before=group.get('pre_create_inventory_sha256')
+    current=inventory_fingerprint(backend.inventory())
+    if not before or (before != current and not group.get('pre_dispatch_refused')):
+        return False
+    rejected=copy.deepcopy(group);rejected['state']='rejected';rejected['verified_inventory_sha256']=current
+    write_json(path.parent/('rejected-'+secrets.token_hex(16)+'.json'),rejected,exclusive=True)
+    history=group.get('history',[])
+    if history:
+        previous=copy.deepcopy(history[-1]);previous['history']=copy.deepcopy(history[:-1])
+        registry['groups'][group['key']]=previous
+    else:
+        del registry['groups'][group['key']]
+    save_registry(root,registry)
+    return True
 
 
 def new_group(root, registry, key, task, backend, previous=None):
@@ -1448,6 +1500,7 @@ def new_group(root, registry, key, task, backend, previous=None):
         if existing_id not in historical_ids and (existing.get('label') == group['name'] or existing.get('name') == group['name']
                 or (group['workspace_id'] and existing.get('id') == group['workspace_id'])):
             raise ValueError('foreign display label/space ID collision; never adopt')
+    group['pre_create_inventory_sha256']=inventory_fingerprint(inventory)
     registry['groups'][key] = group
     save_registry(root, registry)
     path = Path(root) / 'worker-spaces' / key / ('g'+str(generation)) / 'anchor.json'
@@ -1471,9 +1524,15 @@ def new_group(root, registry, key, task, backend, previous=None):
         group['state'] = 'ready'
         save_registry(root, registry)
         return group
-    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         group['state'] = 'ambiguous'
+        group['creation_rejected']=isinstance(error,NativeRejected)
+        group['pre_dispatch_refused']=isinstance(error,NativeRejected) and error.pre_dispatch
         save_registry(root, registry)
+        try:
+            discard_empty_intent(root,registry,group,backend)
+        except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError):
+            pass
         raise
 
 
@@ -1622,11 +1681,13 @@ def open_allocation(root, task, args, save_task):
             validate_reconciliation(root,group,backend)
             group = new_group(root, registry, key, task, backend, group)
         else:
-            recover_group(root, registry, group, backend)
-            inventory = backend.inventory()
-            state = reconcile_group(root, registry, group, backend, inventory)
-            if state == 'missing':
-                group = new_group(root, registry, key, task, backend, group)
+            if recover_group(root, registry, group, backend) is False:
+                group = new_group(root, registry, key, task, backend, registry['groups'].get(group['key']))
+            else:
+                inventory = backend.inventory()
+                state = reconcile_group(root, registry, group, backend, inventory)
+                if state == 'missing':
+                    group = new_group(root, registry, key, task, backend, group)
     else:
         group = new_group(root, registry, key, task, backend)
     member.update(generation=group['generation'], workspace_id=group['workspace_id'])
@@ -1715,6 +1776,14 @@ def containers(root, args):
                     and t.get('address') != group['anchor']['pane']]
                 if hidden:
                     raise ValueError('foreign/unreceipted terminal outside document')
+            for member in group['members']:
+                validate_record(root,backend,member)
+                native_members=inventory['terminals'].values() if isinstance(backend,Hc) else inventory['panes'].values()
+                if any(item.get('terminal_id',item.get('address'))==member['terminal_id']
+                       and item.get('state')!='finished' for item in native_members):
+                    raise ValueError('live/unretired member remains outside or inside group')
+                if member.get('state')!='retired':
+                    ledger_reconciled(root,member)
             candidates.append(dict(group_key=key, workspace_id=group['workspace_id'],
                 generation=group['generation'], retained='conditional_container_close_unavailable'))
         except (ValueError, KeyError, TypeError) as error:
