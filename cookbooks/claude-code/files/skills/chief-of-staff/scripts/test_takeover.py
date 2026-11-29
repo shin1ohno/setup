@@ -249,9 +249,10 @@ class TakeoverTest(unittest.TestCase):
         key = placement.group_key(OLD, target)
         members=[]
         for role, pane, allocation in [('worker','w9:p2','1'*32),('helper','w9:p4','2'*32)]:
-            raw = self.state/self.open/('receipt-'+role+'.json')
+            raw = self.state/self.open/'placement-1'/(allocation+'.json')
+            raw.parent.mkdir(exist_ok=True)
             raw.write_text(json.dumps(dict(result=dict(tab=dict(tab_id='w9:t2'),
-                root_pane=dict(pane_id=pane,terminal_id='term-'+role)))))
+                root_pane=dict(pane_id=pane,workspace_id='w9',terminal_id='term-'+role)))))
             member = dict(role=role, task_id=self.open, attempt=1, group_key=key, generation=1,
                 allocation_id=allocation, creator_owner=OLD, target=target, pane=pane,
                 workspace_id='w9', tab_id='w9:t2', terminal_id='term-'+role,
@@ -263,7 +264,7 @@ class TakeoverTest(unittest.TestCase):
         path.write_text(json.dumps(task))
         placement.write_json(self.state/'worker-spaces.json',dict(version=1,groups={key:dict(
             key=key, creator_owner=OLD,supervisor_owner=OLD,target=target,generation=1,members=members)}))
-        before={str(p):p.read_bytes() for p in self.state.glob('*/receipt-*.json')}
+        before={str(p):p.read_bytes() for p in self.state.glob('*/placement-1/*.json')}
         registry_before=(self.state/'worker-spaces.json').read_bytes()
         report,_=self.takeover('--dry-run')
         self.assertEqual((self.state/'worker-spaces.json').read_bytes(),registry_before)
@@ -278,7 +279,7 @@ class TakeoverTest(unittest.TestCase):
         self.assertEqual(group['creator_owner'],OLD)
         self.assertEqual(group['supervisor_owner'],NEW)
         self.assertTrue(all(m['creator_owner']==OLD and m['supervisor_owner']==NEW for m in group['members']))
-        self.assertEqual({str(p):p.read_bytes() for p in self.state.glob('*/receipt-*.json')},before)
+        self.assertEqual({str(p):p.read_bytes() for p in self.state.glob('*/placement-1/*.json')},before)
         moved=json.loads(Path(report['receipts_file']).read_text())['moved']
         own=next(item for item in moved if item['id']==self.open)
         self.assertEqual(own['placement'],members[0])
