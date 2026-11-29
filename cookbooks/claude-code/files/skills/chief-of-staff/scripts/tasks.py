@@ -240,7 +240,7 @@ def parser():
                              help="herdr route: the exact prompt the worker was launched with")
             cmd.add_argument("--remote-cwd", type=nonempty,
                              help="Exact absolute POSIX cwd in a fetched remote transcript; "
-                                  "requires a machine-qualified herdr1 pane")
+                                  "requires a machine-qualified herdr1 pane or hc terminal")
         elif name == "check":
             cmd.add_argument("--file", required=True, type=Path,
                              help="Saved output of the controller's independent check")
@@ -602,6 +602,11 @@ def agent_pairs(path, session):
 def transcript_cwd_matches(value, cwd, remote_cwd):
     # Remote paths belong to another filesystem: never resolve them locally.
     return value == remote_cwd if remote_cwd is not None else inside(value, cwd)
+
+
+def remote_hc_binding(attempt):
+    return attempt.get('route') == 'hc' and re.fullmatch(
+        r'[a-z0-9][a-z0-9_-]{0,31}/t[0-9a-z]+', attempt.get('pane') or '')
 
 
 def claude_pairs(path, cwd, since, prompt, remote_cwd=None):
@@ -1366,9 +1371,10 @@ def run(args, root):
             if (not remote.is_absolute() or ".." in remote.parts
                     or str(remote) != args.remote_cwd or str(remote) == "/"):
                 raise ValueError("remote cwd must be a normalized absolute POSIX directory")
-            if (attempt.get("route") != "herdr1"
-                    or not re.fullmatch(r"machine:[^#\s]+#[^#\s]+", attempt.get("pane") or "")):
-                raise ValueError("remote cwd requires a machine-qualified herdr1 pane")
+            if not ((attempt.get("route") == "herdr1"
+                    and re.fullmatch(r"machine:[^#\s]+#[^#\s]+", attempt.get("pane") or ""))
+                    or remote_hc_binding(attempt)):
+                raise ValueError("remote cwd requires a machine-qualified herdr1 pane or hc terminal")
         if (attempt.get("route") == "agent") == bool(args.launch_prompt):
             raise ValueError("--launch-prompt is required on the herdr route and only there")
         if attempt.get("route") == "agent":
