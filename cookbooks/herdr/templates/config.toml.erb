@@ -91,8 +91,8 @@ delay_seconds = 1
 default_shell = "<%= @zsh_path %>"
 
 [advanced]
-# tmux: set -g history-limit 50000  (NOTE: herdr counts BYTES, not lines) → ~20 MB
-scrollback_limit_bytes = 20971520
+# Per-pane scrollback budget in bytes (50 MiB).
+scrollback_limit_bytes = 52428800
 
 [session]
 # NOT the tmux-continuum equivalent (corrected 2026-08-05). herdr restores

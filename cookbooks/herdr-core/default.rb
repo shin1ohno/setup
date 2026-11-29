@@ -32,6 +32,24 @@ target = "#{os}-#{arch}"
 sha = checksums.fetch(target)
 url = "https://releases.herdr.dev/core/#{herdr_core_version}/herdr-core-#{target}.tar.gz"
 
+node.reverse_merge!(herdr_core: { manage_history: false })
+
+if node[:herdr_core][:manage_history]
+  config_dir = "#{node[:setup][:home]}/.config/herdr-core"
+  directory config_dir do
+    owner node[:setup][:user]
+    group node[:setup][:group]
+    mode "755"
+  end
+
+  template "#{config_dir}/config.toml" do
+    owner node[:setup][:user]
+    group node[:setup][:group]
+    mode "644"
+    source "templates/config.toml.erb"
+  end
+end
+
 bin_dir = "#{node[:setup][:home]}/.local/bin"
 herdr_core_path = "#{bin_dir}/herdr-core"
 hc_path = "#{bin_dir}/hc"
