@@ -390,6 +390,114 @@ class EnvelopeTest(unittest.TestCase):
                     "--effort", "medium", "--reason", "fixture")
         self.assertNotIn("envelope", self.call("show", self.task)["task"])
 
+    def deferred_task(self):
+        """A task with one passing and one owner-deferred criterion, attempt running."""
+        result = self.call("new", "--owner", self.owner, "--topic", "Deferred fixture",
+                           "--cwd", str(self.root), "--scope", "fixture only",
+                           "--acceptance", "unit gate", "--acceptance", "real CLI gate")
+        self.task = result["task"]["id"]
+        self.directory = Path(result["directory"])
+        self.evidence = self.directory / "check.txt"
+        self.evidence.write_text("synthetic test evidence; no real worker")
+        self.start()
+
+    def deferred_envelope(self, second="unverified", **updates):
+        criteria = [dict(criterion="unit gate", status="pass", evidence=str(self.evidence)),
+                    dict(criterion="real CLI gate", status=second, evidence=str(self.evidence))]
+        return self.envelope(criteria=criteria, **updates)
+
+    def covering_check(self, status, *covers, ok=True):
+        log = self.directory / ("covering-" + str(status) + ".log")
+        log.write_text("synthetic controller check of deferred criteria, exit " + str(status))
+        args = ["check", "--file", str(log), "--exit-status", str(status), "--note", "deferred check"]
+        for criterion in covers:
+            args += ["--covers", criterion]
+        return self.mutate(*args, ok=ok)
+
+    def test_owner_deferral_is_received_only_for_unverified_done_criteria(self):
+        self.deferred_task()
+        reason = "Owner: real CLI gate is checked by the controller after stream U merges"
+        error = self.mutate("receive", "--file", str(self.deferred_envelope()), ok=False)["error"]
+        self.assertIn("not complete", error)
+        error = self.mutate("receive", "--file", str(self.deferred_envelope(second="fail")),
+                            "--deferred-by-owner", reason, ok=False)["error"]
+        self.assertIn("cannot be deferred", error)
+        for path in (self.deferred_envelope(second="pass"),
+                     self.deferred_envelope(status="blocked")):
+            error = self.mutate("receive", "--file", str(path), "--deferred-by-owner", reason,
+                                ok=False)["error"]
+            self.assertIn("applies only", error)
+        self.call("receive", self.task, "--owner", "wrong", "--file", str(self.deferred_envelope()),
+                  "--deferred-by-owner", reason, ok=False)
+        blank = subprocess.run([sys.executable, str(SCRIPT), "receive", self.task, "--owner", self.owner,
+                                "--file", str(self.deferred_envelope()), "--deferred-by-owner", "  "],
+                               env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(blank.returncode, 0)
+        task = self.mutate("receive", "--file", str(self.deferred_envelope()),
+                           "--deferred-by-owner", reason)
+        self.assertEqual(task["state"], "reviewing")
+        task = self.call("show", self.task)["task"]
+        deferred = task["envelope_deferred"]
+        self.assertEqual(deferred["criteria"], ["real CLI gate"])
+        self.assertEqual(deferred["reason"], reason)
+        self.assertEqual(deferred["owner"], self.owner)
+        self.assertEqual(deferred["receipt"], task["envelope_receipt"])
+        self.assertEqual(task["history"][-1]["envelope_deferred"], deferred)
+
+    def test_deferred_criterion_is_accepted_only_through_the_latest_covering_check(self):
+        self.deferred_task()
+        self.mutate("receive", "--file", str(self.deferred_envelope()),
+                    "--deferred-by-owner", "Owner deferral")
+        self.accept(ok=False)
+        plain = self.check(0)["check"]["id"]
+        self.assertIn("does not cover", self.accept("--check", plain, ok=False)["error"])
+        self.covering_check(0, "unit gate", ok=False)
+        self.covering_check(0, "no such criterion", ok=False)
+        self.covering_check(0, "real CLI gate", "real CLI gate", ok=False)
+        failed = self.covering_check(1, "real CLI gate")["check"]["id"]
+        self.accept("--check", failed, ok=False)
+        covering = self.covering_check(0, "real CLI gate")["check"]["id"]
+        later = self.check(0)["check"]["id"]
+        self.accept("--check", covering, ok=False)
+        self.assertIn("does not cover", self.accept("--check", later, ok=False)["error"])
+        covering = self.covering_check(0, "real CLI gate")["check"]
+        self.assertEqual(covering["covers"], ["real CLI gate"])
+        task = self.accept("--check", covering["id"])["task"]
+        self.assertEqual(task["state"], "accepted")
+        record = task["history"][-1]
+        self.assertEqual(record["controller_verified"]["criteria"], ["real CLI gate"])
+        self.assertEqual(record["controller_verified"]["check"], covering["id"])
+        self.assertEqual(record["controller_verified"]["deferral"]["reason"], "Owner deferral")
+        self.assertNotIn("owner_waiver", record)
+
+    def test_covers_requires_an_owner_deferred_receipt(self):
+        self.start()
+        error = self.covering_check(0, "fixture check", ok=False)["error"]
+        self.assertIn("owner-deferred", error)
+        self.mutate("receive", "--file", str(self.envelope()))
+        self.covering_check(0, "fixture check", ok=False)
+
+    def test_deferral_ends_with_its_receipt(self):
+        self.deferred_task()
+        self.mutate("receive", "--file", str(self.deferred_envelope()),
+                    "--deferred-by-owner", "Owner deferral")
+        self.mutate("receive", "--file", str(self.deferred_envelope(second="pass")))
+        task = self.call("show", self.task)["task"]
+        self.assertNotIn("envelope_deferred", task)
+        self.assertEqual(task["history"][-1]["previous_envelope_deferred"]["reason"], "Owner deferral")
+        self.mutate("receive", "--file", str(self.deferred_envelope()),
+                    "--deferred-by-owner", "Owner deferral")
+        self.mutate("receive", "--file", str(self.deferred_envelope(attempt=9)), ok=False)
+        task = self.call("show", self.task)["task"]
+        self.assertNotIn("envelope_deferred", task)
+        self.assertEqual(task["history"][-1]["previous_envelope_deferred"]["reason"], "Owner deferral")
+        self.mutate("receive", "--file", str(self.deferred_envelope()),
+                    "--deferred-by-owner", "Owner deferral")
+        self.mutate("update", "--state", "retry", "--note", "fixture", "--evidence", "fixture")
+        self.mutate("attempt", "--profile", "dev", "--kind", "codex", "--model", "fixture-model",
+                    "--effort", "medium", "--reason", "fixture")
+        self.assertNotIn("envelope_deferred", self.call("show", self.task)["task"])
+
 
 if __name__ == "__main__":
     unittest.main()

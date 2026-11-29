@@ -156,6 +156,16 @@ once its blocker is resolved, within the existing budget. Explicit user budget
 extensions use `extend <task-id> --max-attempts <N> --note <user-instruction>`.
 Use `update --state cancelled` for cancellation. Use `update --state needs-user`
 for an actual external/authorization blocker or stopped supervision.
+When the owner has already decided and a `needs-user` task only waits for
+another ledger task (for example a split prerequisite fix), record it with
+`wait-on <task-id> --owner <controller> --on <other-task-id> --note <what resumes>
+--evidence <owner decision file>`. The Agent Board then shows the task as waiting
+on that task instead of under Needs you; an accepted dependency shows it as
+waiting on the controller, and a cancelled or missing one returns it to Needs you.
+`wait-on` refuses a task that is not `needs-user`, a terminal or missing target,
+the task itself and a cycle. The next `update`, `attempt` or `criteria` clears
+the record (history keeps it as `cleared_wait`), so resume as usual once the
+dependency is accepted.
 To resume monitoring the same worker, use `update --state running` (or
 `starting`/`reviewing` matching the observed state) with new live evidence;
 do not create another attempt just because the controller was interrupted.
@@ -212,6 +222,21 @@ independent check remain required for envelope-v1. It cannot waive failed checks
 Every successful receive archives and clears earlier checks and issues a new receipt;
 checks record that receipt. Acceptance, with or without a waiver, requires a passing
 check recorded after the current envelope was received, even for identical content.
+
+When the owner deferred some criteria to a controller check that can only run
+later (for example after another stream merges), the worker still files them as
+`unverified` in a `done` envelope. Receive it with
+`receive --file <envelope> --deferred-by-owner <owner-reason>`; the reason follows
+the same rule as a waiver reason. Receive refuses the flag when a criterion is
+`fail`, when nothing is `unverified`, or when the status is not `done`. Once the
+deferred check can run, record it with one `--covers <exact criterion text>` per
+deferred criterion: `check --file <output> --exit-status 0 --note ... --covers ...`.
+`--covers` accepts only criteria deferred under the current receipt.
+`update --state accepted --check <id>` then counts a deferred criterion as passed
+only when that latest passing check covers it. Every other criterion must pass, and
+observed model/effort must match as usual. History records `controller_verified`
+with the criteria, the check and the deferral. A new receive, refused receive,
+rebind, `attempt` or `criteria` ends the deferral.
 A pre-receipt legacy check must be repeated after receiving the envelope again.
 All handoffs, criteria changes and waivers require `--owner`, including legacy tasks.
 `receive` refusals record their reason and file path in history without consuming
