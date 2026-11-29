@@ -1016,6 +1016,15 @@ jobs:
         bash cookbooks/claude-code/files/hooks/test-commit-hooks.sh \
           cookbooks/claude-code/files/hooks
 
+    - name: Loop-repo shared-tree hook regression suite
+      run: |
+        # hooks/warn-loop-repo-shared-tree.rb resolves each git mutation's
+        # directory through hooks/git-command.rb, so -C through a variable the
+        # command assigns and the committing wrapper bin/bump-* warn, while
+        # worktree paths, non-mutations and git text inside data stay silent.
+        bash cookbooks/claude-code/files/hooks/test-warn-loop-repo-shared-tree.sh \
+          cookbooks/claude-code/files/hooks
+
     - name: Format-on-edit hook regression suite
       run: |
         # hooks/format-on-edit.rb (PostToolUse Edit|Write) runs rustfmt /

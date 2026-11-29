@@ -1,12 +1,18 @@
 # Plan-Phase Rules — Examples & Origin Notes
 
-Load when a `~/.claude/rules/planning.md` pointer matches the current task (UX / IA / frontend plan structure, CI-watch failures, partition fidelity, parallel decomposition, added-layer justification).
+Load when a `~/.claude/rules/planning.md` pointer matches the current task (UX / IA / frontend plan structure, CI-watch failures, partition fidelity, an execution-host probe, parallel decomposition, added-layer justification).
 
 ## autonomous-execution-boundary
 
 **`gh pr checks --watch` 504 / "no checks reported"**: these are transient GitHub graphql / API errors in the early race, so re-launch the same `gh pr checks <n> --watch` once. `mergeStateStatus` of `DIRTY` / `CONFLICTING` means GitHub will never run checks on the PR — stop polling, rebase onto the base branch, force-push, re-watch. A mid-flight sibling merge touching the same files is the common cause. Origin: 2026-07 setup #696 — "no checks reported" ×2 was a conflict from #695 merging mid-flight, not a race.
 
 **Long foreground run**: the "hasn't heard from you in a while" reminder is a hard trigger — the reply after it must carry progress, not a silent resumption. Origin: 2026-09-22 home-monitor — the reminder fired 4+ times in one session across ARP/ES probing, four PR cycles and a provider fix-and-release.
+
+## execution-host-probe
+
+A plan that names where a step runs carries an assumption about that host: that it can sign a commit, push, and run the CLI subcommands and flags the step calls. A version check does not test any of these. Run each path once on the named host while planning (signing with `echo t | gpg --batch --pinentry-mode error --clearsign`, a flag with `<tool> <sub> --help | grep -- <flag>`) and write the outcome into the plan, so a host that cannot do the step is found before approval rather than mid-execution.
+
+Origin: 2026-11-29 ccs S4 — the approved plan ran `bin/bump-session-search` on mini because mini's gh had `gh attestation`. Only the gh version had been probed; at run time mini could not sign the bump commit (`gpg: signing failed: No pinentry`, pinentry-tty), which cost an extra owner decision and a plan amendment. The same run found that pro-dev's apt gh 2.46.0 lacks `gh pr checks --json`.
 
 ## requested-partition-fidelity
 

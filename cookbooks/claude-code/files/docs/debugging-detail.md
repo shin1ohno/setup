@@ -20,6 +20,8 @@ Origin: 2026-08-02 setup #793 — a PR body claimed `test-macos` gated a darwin 
 
 Sample before check: before trusting a check you just wrote, read the header of its input or one real output sample, then run a negative control (an input the check must reject) and confirm it fails for the intended reason. A control that fails because of an unset variable, a wrong argument or a missing file proves nothing about the check. Origins (SH1-110): a jq filter on Codex `agent_message` returned nothing because Codex 0.166.0 rollouts carry assistant text as `response_item`; `bin/instruction-usage` was first called with wrong arguments; `verify-ac.rb` exited 1 because `BASE_GIT` was unset, and its negative control failed for that same wrong reason.
 
+Fixtures from the real shape: a check tested only on hand-made inputs proves only that it handles what its author imagined. Take the fields from the code that writes the real input (its serializer) or from one real sample, and tell fields apart by name and type rather than by what a value looks like. Origin: 2026-11-29 ccs S4 — a token-claims script, tested on fake token files, treated any string with two dots as a JWT and crashed on the first real `token.json`, whose `endpoint` field holds a URL; the real field list was in `crates/ccs/src/token.rs` `Token::json()` all along. Earlier: 2026-10-03 setup #1061 passed 74/74 against an ssh stand-in that echoed the typed `*`, while the real RTX stores `*:*:*:*:*:*`.
+
 ## adapter-layers-host-shaped-input
 
 Unit tests on the wrapped logic say nothing about the wrapper: the logic can be correct while every call site passes it the wrong shape. Name the missing adapter tier as a plan gap before implementation, not as a review finding after it.

@@ -36,6 +36,8 @@ Secondary summaries include meeting notes, a review deck, an AI-written digest p
 
 Origin: 2026-05-19 — a Slack agent's wrong ATPU/ARPU definition was propagated into a dashboard. 2026-09-10〜12 — a review deck's "main metrics flat" was significantly negative in the post analysis (the conclusion inverted), and a sibling document's "0 for 3" was 0 for 5 and reached a chapter's central claim unchecked.
 
+Expected values and cited precedent: a check's expected value is a fact about the system checked, so it comes from the code or design line that implements it, not from a plan or a note. A sub-agent's "this follows document X's style" is a claim about X, so read X before keeping the change. Origin: 2026-11-29 ccs S4 — the gate expected the access token's `scp` to hold `sessions:ingest` and `sessions:read`, but the server maps client id to scopes itself (`SESSION_SCOPE_POLICY`) and the real `scp` is empty by design; the same day a /writing editor sub-agent kept 13 bold labels as "ADR 0015 house style", while ADR 0015 bolds only its Status line.
+
 ## event-mechanism-check
 
 Origin: 2026-05-19 — S3→S5 was framed as user conversion, but the S5 reward is auto-granted.
