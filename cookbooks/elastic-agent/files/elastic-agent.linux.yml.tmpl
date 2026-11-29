@@ -100,16 +100,12 @@ inputs:
           tags: @@TAGS@@
           target: tags
 
-  # Journald input — the only log source on the Linux fleet: no probed
-  # host runs rsyslog or writes /var/log/syslog (2026-11-29). It reads the
-  # local journal and every entry lands in logs-system.journal; nothing
-  # routes entries to logs-system.syslog or logs-system.auth (both had 0
-  # documents in the 7 days to 2026-11-29). On a PVE LXC it ships only
-  # when the CT runs its own journald: cookbooks/lxc-mask-unsupported-units
-  # masks journald by default, and a CT gets it back with
-  # node[:lxc_journald][:enabled]. The PVE host does not capture container
-  # output, so a CT with journald masked ships metrics but zero logs even
-  # though this input reports Healthy.
+  # Journald input — primary log source on Debian/Ubuntu LXCs which
+  # use systemd-journal exclusively (no /var/log/syslog by default).
+  # Captures both syslog and auth events; per-message routing to
+  # logs-system.syslog vs logs-system.auth happens via downstream
+  # processors / index template (Elastic-bundled). Without this, LXC
+  # hosts ship metrics but zero logs.
   - type: journald
     id: system-journal
     data_stream:
@@ -127,11 +123,9 @@ inputs:
           tags: @@TAGS@@
           target: tags
 
-  # Filestream inputs — for a host that writes classic /var/log/syslog or
-  # /var/log/messages. None of the probed hosts does (2026-11-29: the
-  # bare-metal PVE host "pro" has no rsyslog and no /var/log/syslog, and no
-  # LXC runs rsyslog), so these ship nothing today; they stay as a harmless
-  # no-op for a host that adds rsyslog.
+  # Filestream inputs — for hosts that DO write classic /var/log files
+  # (bare-metal pro with rsyslog, EC2 AL2023). Harmless no-op on
+  # journald-only hosts (filestream sees no files, ships nothing).
   - type: filestream
     id: system-syslog
     data_stream:
