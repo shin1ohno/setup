@@ -158,7 +158,7 @@ RTX830     ac:44:f2:64:d2:84  192.168.1.254   ITM
 |---|---|
 | Vector の `filter_re` が IPv4 専用（HND ログの 99.5% が未パース） | 未修正 |
 | WLX313（ITM）が syslog を送っていない | 未修正の観測穴 |
-| LXC 全台の journald が 2026-05-16 で停止（unbound / Vector のサービスログが ES に無い） | 未修正。原因**未特定**（Fleet の integration policy から journald input が外れた可能性が高いが**未確認**） |
+| LXC の journald ログが ES に無い（unbound / Vector のサービスログが ES に無い） | 原因特定済み（2026-11-29）: `cookbooks/lxc-mask-unsupported-units`（#365、2026-05-16）が各 LXC の journald を mask した。PVE ホストは CT の出力を拾わないので、サービスの出力は `/dev/null` に捨てられている。elastic-agent の journald input は Healthy のまま読むものが無い。`node[:lxc_journald][:enabled]` で CT ごとに戻す。CT 103 で canary 中で、他の CT は未修正 |
 | `logs-nginx.access-default` が 2026-05-10 で供給停止（2 本目の backing index は 0 docs のまま 4 か月） | 復活か廃止か未決 |
 | `metrics-*` がスナップショット対象外（リンクフラップの唯一の 30 日ソースがバックアップされていない） | 未対応 |
 | v6 QUIC 戻りの IN(11) reject 6〜8% | 受容中。恒久対策は plan mode + adversarial review 必須 |

@@ -1,17 +1,21 @@
 # frozen_string_literal: true
 #
-# Mask systemd units that are structurally non-functional in a privileged
-# PVE LXC. These are units whose ExecStart depends on operations the LXC
-# cgroup/namespace boundary forbids (mounting filesystems, allocating
-# kernel hugepages, loading udev rules, opening real getty TTYs, running
-# the journal daemon — host journald already serves the container, etc.).
+# Mask systemd units that are structurally non-functional in a PVE LXC
+# (privileged or unprivileged). These are units whose ExecStart depends on
+# operations the LXC cgroup/namespace boundary forbids (mounting filesystems,
+# allocating kernel hugepages, loading udev rules, opening real getty TTYs,
+# etc.).
 #
 # Unlike hardening-related failures (handled by lxc-systemd-hardening-fix),
 # these units cannot be made to start by editing their service file. Masking
 # removes them from `systemctl --failed` and lets `is-system-running`
 # return `running` instead of `degraded`.
 #
-# Why masking is safe on a privileged LXC:
+# journald is the exception: it is NOT structurally unsupported and is masked
+# here only by default, for historical reasons (#365). See the journald
+# section below for how a CT gets it back.
+#
+# Why masking is safe in an LXC:
 #   - mount units (dev-*.mount, run-lock.mount, tmp.mount): the LXC has its
 #     own /run and /tmp tmpfs already populated by the container runtime; the
 #     systemd-managed mount units cannot mount over them. NOTE: /run/lock is
@@ -19,13 +23,33 @@
 #     systemd-tmpfiles-setup.service (which therefore must NOT be masked; see
 #     the unmask step below).
 #   - getty: LXC has no real TTY; `pct enter` and SSH bypass them entirely
-#   - journald: host journald captures container output (`journalctl
-#     --machine=<vmid>` on the PVE host); in-LXC journald is redundant
 #   - networkd: LXC inherits its veth from the host; in-LXC networkd would
 #     conflict with the host-side network config
 #   - sysctl, udev, systemd-tmpfiles-setup-dev*: host owns /dev + sysctl for
 #     LXC guests. Only the -dev tmpfiles variants are masked — the plain
 #     systemd-tmpfiles-setup.service must run (it creates /run/lock et al.).
+#
+# journald (masked by default, restorable per CT):
+#   #365 masked it on the belief that the PVE host's journald captures
+#   container output. It does not: pve-container@.service runs lxc-start with
+#   StandardOutput=null, and `journalctl --machine=<vmid>` on the host fails
+#   (both verified 2026-11-29). With journald masked, every service's stdout
+#   and stderr in the CT goes to /dev/null, and elastic-agent's journald input
+#   (cookbooks/elastic-agent) has had nothing to read since 2026-05-16: the
+#   last 7 days of logs-system.journal held 0 documents from any agent LXC.
+#   journald runs normally in an unprivileged CT (CT 116 apm-server, which
+#   never includes this cookbook, has run it since 2026-06).
+#
+#   A CT restores it by setting `node[:lxc_journald][:enabled] = true` in its
+#   pve/lxc-<name>.rb before lxc_entry. The cookbook then keeps the journald
+#   units off the mask list, unmasks them, installs a size-cap drop-in
+#   (/etc/systemd/journald.conf.d/50-lxc-size-cap.conf, values in
+#   node[:lxc_journald]) and starts journald.
+#   A privileged CT (uid_map `0 0 4294967295`, i.e. CT 100 roon) keeps
+#   journald masked even when the attribute is set. Removing the attribute
+#   rolls the CT back: the next converge masks and stops journald again and
+#   deletes the drop-in. Services that were already running when journald
+#   started keep their stdout on /dev/null until they restart.
 #
 # Unused-by-design units also masked:
 #   - postfix.service: every LXC in the fleet (Roon, monitoring,
@@ -54,8 +78,6 @@ UNITS_TO_MASK = %w(
   console-getty.service
   container-getty@1.service
   container-getty@2.service
-  systemd-journal-flush.service
-  systemd-journald.service
   systemd-network-generator.service
   systemd-networkd.service
   systemd-sysctl.service
@@ -63,11 +85,44 @@ UNITS_TO_MASK = %w(
   systemd-tmpfiles-setup-dev-early.service
   systemd-tmpfiles-setup-dev.service
   systemd-udev-load-credentials.service
-  systemd-journald-dev-log.socket
-  systemd-journald.socket
   systemd-networkd.socket
   postfix.service
 ).freeze
+
+# --- journald: masked by default, restored per CT ---------------------------
+# Defaults only (reverse_merge!): a pve/lxc-<name>.rb that sets
+# node[:lxc_journald] before lxc_entry wins. The cap is sized from each CT's
+# free root-fs space (smallest: 2.2 GB free on the 4 GB CTs) and the pre-mask
+# journal growth (1.5-32 MB/day, upper bound), both read on 2026-11-29: 128 MB
+# keeps about 4 days on the noisiest CT (104) and months on the quiet ones.
+node.reverse_merge!(
+  lxc_journald: {
+    enabled: false,
+    system_max_use: "128M",   # hard cap of /var/log/journal
+    system_keep_free: "512M", # journald stops growing when the fs has less free
+    runtime_max_use: "32M",   # /run/log/journal before the flush to /var
+  },
+)
+
+JOURNALD_UNITS = %w(
+  systemd-journald.socket
+  systemd-journald-dev-log.socket
+  systemd-journald.service
+  systemd-journal-flush.service
+).freeze
+JOURNALD_DROPIN = "/etc/systemd/journald.conf.d/50-lxc-size-cap.conf"
+
+# A privileged CT maps container root to host root (`0 0 4294967295`). CT 100
+# (roon) is the only one; it stays out of the restore even if the attribute is
+# set by mistake, because nothing about journald there has been verified.
+uid_map = File.exist?("/proc/self/uid_map") ? File.read("/proc/self/uid_map").split : []
+privileged_ct = uid_map == %w(0 0 4294967295)
+restore_journald = node[:lxc_journald][:enabled] == true && !privileged_ct
+if node[:lxc_journald][:enabled] == true && privileged_ct
+  MItamae.logger.warn("lxc-mask-unsupported-units: node[:lxc_journald][:enabled] is set on a privileged CT; journald stays masked")
+end
+
+units_to_mask = restore_journald ? UNITS_TO_MASK : UNITS_TO_MASK + JOURNALD_UNITS
 
 # Postfix is an installed Debian package, not a built-in systemd unit.
 # Debian's postfix package writes its unit file directly to
@@ -100,11 +155,69 @@ execute "remove orphan postfix.service unit file (left by apt purge)" do
   only_if "test -f /etc/systemd/system/postfix.service && ! test -L /etc/systemd/system/postfix.service"
 end
 
-UNITS_TO_MASK.each do |unit|
-  execute "mask #{unit} (structurally non-functional in privileged LXC)" do
+units_to_mask.each do |unit|
+  execute "mask #{unit} (non-functional or unused in LXC)" do
     command "systemctl mask --now #{unit}"
     user node[:setup][:system_user]
     not_if "systemctl is-enabled #{unit} 2>/dev/null | grep -qx 'masked'"
+  end
+end
+
+if restore_journald
+  max_use = node[:lxc_journald][:system_max_use]
+  keep_free = node[:lxc_journald][:system_keep_free]
+  runtime_max = node[:lxc_journald][:runtime_max_use]
+  dropin_body = <<~CONF
+    # Managed by shin1ohno/setup cookbooks/lxc-mask-unsupported-units.
+    # Size cap for the journald restored by node[:lxc_journald][:enabled].
+    [Journal]
+    Storage=persistent
+    SystemMaxUse=#{max_use}
+    SystemKeepFree=#{keep_free}
+    RuntimeMaxUse=#{runtime_max}
+  CONF
+
+  # The drop-in goes in BEFORE journald starts, so the first start already
+  # vacuums any pre-mask journal (up to 430 MB on CT 104) down to the cap.
+  # A later value change restarts journald only when it is running; journald
+  # keeps the services' stdout streams across a restart (fd store in PID 1).
+  # The body has no single quote, so the single-quoted printf argument
+  # carries it verbatim.
+  execute "install journald size cap #{JOURNALD_DROPIN}" do
+    command <<~BASH
+      set -e
+      install -d -m 0755 /etc/systemd/journald.conf.d
+      printf '%s' '#{dropin_body}' > #{JOURNALD_DROPIN}.tmp
+      chmod 0644 #{JOURNALD_DROPIN}.tmp
+      mv #{JOURNALD_DROPIN}.tmp #{JOURNALD_DROPIN}
+      if systemctl is-active --quiet systemd-journald.service; then systemctl restart systemd-journald.service; fi
+    BASH
+    user node[:setup][:system_user]
+    not_if { File.exist?(JOURNALD_DROPIN) && File.read(JOURNALD_DROPIN) == dropin_body }
+  end
+
+  # `systemctl unmask` reloads the manager itself. All four units are static,
+  # so after unmask `is-enabled` prints `static`, never `masked`.
+  execute "unmask journald units (node[:lxc_journald][:enabled])" do
+    command "systemctl unmask #{JOURNALD_UNITS.join(' ')}"
+    user node[:setup][:system_user]
+    only_if "systemctl is-enabled #{JOURNALD_UNITS.join(' ')} 2>/dev/null | grep -qx 'masked'"
+  end
+
+  # Sockets first so PID 1 and new processes can connect, then the daemon,
+  # then the flush of /run/log/journal into /var/log/journal.
+  execute "start journald and flush it to /var/log/journal" do
+    command "systemctl start systemd-journald.socket systemd-journald-dev-log.socket systemd-journald.service && systemctl start systemd-journal-flush.service"
+    user node[:setup][:system_user]
+    not_if "systemctl is-active --quiet systemd-journald.service && systemctl is-active --quiet systemd-journal-flush.service"
+  end
+else
+  # Rollback path: the mask loop above has already stopped journald; remove the
+  # cap so a masked CT carries no journald config this cookbook once wrote.
+  execute "remove journald size cap #{JOURNALD_DROPIN} (journald masked)" do
+    command "rm -f #{JOURNALD_DROPIN}"
+    user node[:setup][:system_user]
+    only_if { File.exist?(JOURNALD_DROPIN) }
   end
 end
 

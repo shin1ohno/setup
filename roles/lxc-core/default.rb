@@ -13,10 +13,13 @@
 #   orchestrator on the monitoring LXC uses to SSH-push `mitamae local
 #   <role>` runs. Replaces the deprecated Phase 1 per-host systemd timer.
 # - lxc-mask-unsupported-units: masks Debian systemd units that LXC
-#   guests structurally cannot run (mount, getty, journald, networkd,
-#   sysctl, tmpfiles, udev). The cookbook self-guards via
-#   `systemd-detect-virt --container` so it no-ops on the bare-metal
-#   PVE host.
+#   guests structurally cannot run (mount, getty, networkd, sysctl,
+#   tmpfiles, udev). It also masks journald by default, which an LXC CAN
+#   run; nothing else captures the CT's service output, so a masked CT
+#   sends it to /dev/null. A CT gets journald back with
+#   node[:lxc_journald][:enabled] (see that cookbook). The cookbook
+#   self-guards via `systemd-detect-virt --container` so it no-ops on the
+#   bare-metal PVE host.
 # - apt-no-keep-downloads: stops /var/cache/apt/archives growing without
 #   bound (0.9-3.1 GB per LXC when measured, ~23% of the disk on the 4 GB
 #   CTs) and reclaims what is already there. Belongs to ALL hosts, not one:

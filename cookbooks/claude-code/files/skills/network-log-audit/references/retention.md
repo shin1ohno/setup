@@ -21,9 +21,9 @@ as-of 2026-09-06。数値はすべて実測で、母数と窓を添えてある�
 | `synthetics-http-default` | 2026-05-10T08:37:01Z | 118.81 d | `synthetics-…http…_policy` | 365d |
 | `synthetics-tcp-default` | 2026-05-10T08:37:01Z | 118.81 d | `synthetics-…tcp…_policy` | 365d |
 | `logs-elastic_agent.heartbeat-default` | 2026-05-10T08:28:46Z | 118.81 d | `logs` | **なし** |
-| `logs-system.journal-default` | 2026-05-02T17:27:10Z | 126.44 d | `logs` | **なし** |
+| `logs-system.journal-default` | 2026-11-08T02:29:07Z（2026-11-29 再測） | 21 d | `home-monitoring-14d` | 14d |
 
-`delete.min_age` の起点は index 作成時刻ではなく **rollover 時刻**。実効保持 = rollover 周期 + min_age。**`logs` ポリシーには delete フェーズが無く、7 日で消えるのは `logs-rtx-7d` / `logs-wlx-7d` を当てた 2 本だけ。**
+`delete.min_age` の起点は index 作成時刻ではなく **rollover 時刻**。実効保持 = rollover 周期 + min_age。**`logs` ポリシーには delete フェーズが無く、7 日で消えるのは `logs-rtx-7d` / `logs-wlx-7d` を当てた 2 本だけ。** `logs-system.journal-default` はその後 `home-monitoring-14d`（hot で rollover、14d で delete）に変わった（2026-11-29 に `_data_stream` で確認）。
 
 **削れ方は連続ではなく 1 日 1 ステップ** — バッキングインデックス 1 本（約 24 時間分）が一括消滅する。ILM poll は `10m` 刻みなので削除時刻は毎日約 +10 分ずつ後ろへずれる。
 
