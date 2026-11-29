@@ -234,7 +234,9 @@ later attempt can be observed and the task can only end `cancelled`.
 
 At each ledger state change, synchronize and fetch the Linear issue, then record
 its logical state with `linear-state` per [references/linear.md](references/linear.md).
-On `needs-user`, keep its state and comment with the question. At every report
+On `needs-user`, keep its state and comment with the question. When the owner's
+answer only waits for another ledger task, record `wait-on` (dispatch.md) so the
+task leaves Needs you. At every report
 and handoff run `linear-audit`; carry mappings and issue IDs through handoff.
 
 Before a session ends, run `tasks.py linear-audit` and hand over every open parent ticket or
@@ -269,7 +271,9 @@ install cron, native scheduled jobs, or an always-on service implicitly.
 
 Receive only the bounded envelope described in dispatch.md. Workers write their
 full outputs as artifact files from the start. Use `tasks.py receive` before
-review; `done` with a failed or unverified criterion is rejected.
+review; `done` with a failed or unverified criterion is rejected unless the owner
+deferred the unverified ones to a later controller check (`--deferred-by-owner`,
+then a `check --covers`; see dispatch.md).
 Inspect the cited primary evidence, not the full worker transcript. Open a full
 artifact in the controller only for a failing or unverified criterion. Delegate
 long reads to an authorized read-only reviewer returning a bounded verdict and

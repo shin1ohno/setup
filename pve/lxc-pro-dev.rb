@@ -38,6 +38,7 @@ node.reverse_merge!(
     tailscale_ssm_key: "/tailscale/pro-dev-auth-key",
   },
   codex_cli: { remote_control: true },
+  herdr_core: { manage_history: true },
 )
 
 include_cookbook "lxc-dev-workstation"

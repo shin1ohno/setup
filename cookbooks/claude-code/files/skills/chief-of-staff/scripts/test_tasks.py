@@ -335,6 +335,61 @@ class TasksTest(unittest.TestCase):
         self.assertEqual(list(elsewhere.iterdir()), [])
 
 
+    def other_task(self, topic):
+        return self.call("new", "--owner", "/socket#w1:p1", "--topic", topic,
+                         "--cwd", self.tmp.name, "--scope", "Local edits only",
+                         "--acceptance", "Actual test passes")["task"]["id"]
+
+    def wait_on(self, task, on, ok=True, owner="/socket#w1:p1"):
+        args = ["wait-on", task, "--on", on, "--note", "Owner decided; resume after the fix merges",
+                "--evidence", "decision.json"]
+        if owner:
+            args += ["--owner", owner]
+        return self.call(*args, ok=ok)
+
+    def needs_user(self, task):
+        self.call("update", task, "--state", "needs-user", "--note", "Owner decision pending")
+
+    def test_wait_on_records_a_dependency_of_a_needs_user_task(self):
+        other = self.other_task("Dependency")
+        self.assertIn("needs-user", self.wait_on(self.task, other, ok=False)["error"])
+        self.needs_user(self.task)
+        self.assertIn("itself", self.wait_on(self.task, self.task, ok=False)["error"])
+        self.assertIn("does not exist", self.wait_on(self.task, "0123456789abcdef", ok=False)["error"])
+        self.wait_on(self.task, "not-a-task", ok=False)
+        self.wait_on(self.task, other, ok=False, owner=None)
+        self.wait_on(self.task, other, ok=False, owner="/socket#w9:p9")
+        done = self.other_task("Finished elsewhere")
+        self.call("update", done, "--state", "cancelled", "--note", "Dropped")
+        self.assertIn("already cancelled", self.wait_on(self.task, done, ok=False)["error"])
+        task = self.wait_on(self.task, other)["task"]
+        self.assertEqual(task["state"], "needs-user")
+        self.assertEqual(task["waiting_on"]["task"], other)
+        self.assertEqual(task["waiting_on"]["evidence"], ["decision.json"])
+        self.assertEqual(task["history"][-1]["waiting_on"], task["waiting_on"])
+        self.needs_user(other)
+        self.assertIn("cycle", self.wait_on(other, self.task, ok=False)["error"])
+        third = self.other_task("Chain")
+        self.needs_user(third)
+        self.wait_on(other, third)
+        self.assertIn("cycle", self.wait_on(third, self.task, ok=False)["error"])
+
+    def test_wait_on_ends_at_the_next_transition(self):
+        other = self.other_task("Dependency")
+        self.needs_user(self.task)
+        self.wait_on(self.task, other)
+        task = self.call("attempt", self.task, "--profile", "dev", "--kind", "codex",
+                         "--model", "default", "--reason", "Dependency merged")["task"]
+        self.assertNotIn("waiting_on", task)
+        self.assertEqual(task["history"][-1]["cleared_wait"]["task"], other)
+        third = self.other_task("Cancelled while waiting")
+        self.needs_user(third)
+        self.wait_on(third, other)
+        task = self.call("update", third, "--state", "cancelled", "--note", "Dropped")["task"]
+        self.assertNotIn("waiting_on", task)
+        self.assertEqual(task["history"][-1]["cleared_wait"]["task"], other)
+
+
 class RemoteHcObserveTest(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)

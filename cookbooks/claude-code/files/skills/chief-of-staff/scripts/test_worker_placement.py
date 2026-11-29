@@ -1223,8 +1223,8 @@ class PlacementTest(unittest.TestCase):
                     with patch.object(placement,'native',native):
                         with self.assertRaises(ValueError):backend.anchor_ok(anchor,item)
             else:
-                with self.assertRaises(ValueError):backend.anchor_ok(anchor,dict(item,foreground={'pid':999}))
-                with self.assertRaises(ValueError):backend.anchor_ok(anchor,dict(item,pid=0,foreground={'pid':0}))
+                with self.assertRaises(ValueError):backend.anchor_ok(anchor,dict(item,foreground=dict(item['foreground'],pid=999)))
+                with self.assertRaises(ValueError):backend.anchor_ok(anchor,dict(item,pid=0,foreground=dict(item['foreground'],pid=0)))
                 with self.assertRaises(ValueError):backend.anchor_ok(anchor,dict(item,argv=[item['argv'][0],'-f']))
             patch.stopall()
 
@@ -1918,6 +1918,9 @@ for line in sys.stdin:
         with patch.object(placement,'native',rejected):
             for _ in range(2):
                 with self.assertRaises(ValueError):self.open(task,'hc')
+                registry=placement.read_registry(self.root)
+                self.assertEqual(len(registry['groups']),1)
+                self.assertEqual(next(iter(registry['groups'].values()))['state'],'ambiguous')
         self.assertEqual(sum(c[:2]==['hc','run'] for c in world.calls),1)
 
 

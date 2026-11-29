@@ -364,7 +364,37 @@ module Board
       (owner && on.include?(owner))
   end
 
-  def task_row(dir, task, now, prs, registry = {})
+  # A needs-user task whose owner decision only waits for another task
+  # (tasks.py wait-on). nil when the task records no usable dependency.
+  def dependency(task, ledger)
+    w = task["waiting_on"]
+    return nil unless NEEDS.include?(task["state"]) && w.is_a?(Hash) && w["task"].is_a?(String) &&
+                      TASK_ID.match?(w["task"])
+
+    other = ledger[w["task"]]
+    state = other.is_a?(Hash) && other["state"].is_a?(String) ? other["state"] : "missing"
+    # A chain that leads back here (a hand-edited or stale record) never
+    # resolves, so every task on it goes back to the owner.
+    seen = [task["id"]]
+    cursor = w["task"]
+    while cursor.is_a?(String)
+      if seen.include?(cursor)
+        state = "a wait cycle" if cursor == task["id"]
+        break
+      end
+      seen << cursor
+      next_task = ledger[cursor]
+      link = next_task.is_a?(Hash) && NEEDS.include?(next_task["state"]) && next_task["waiting_on"]
+      cursor = link.is_a?(Hash) ? link["task"] : nil
+    end
+    { id: w["task"], state: state, topic: other.is_a?(Hash) ? str(other["topic"], 200) : nil,
+      note: str(w["note"], 400),
+      # Accepted hands the task back to the controller; a cancelled, missing
+      # or unreadable dependency returns the decision to the owner.
+      waits: (WORKING + NEEDS + ["accepted"]).include?(state) }
+  end
+
+  def task_row(dir, task, now, prs, registry = {}, ledger = {})
     id = task["id"]
     attempts = task["attempts"]
     number = attempts.size
@@ -390,9 +420,14 @@ module Board
 
     # --- section and what the owner must decide
     need = nil
-    if NEEDS.include?(state)
-      entry = history.reverse.find { |h| h["state"] == "needs-user" }
+    depends = dependency(task, ledger)
+    if NEEDS.include?(state) && depends&.dig(:waits)
+      need = nil
+    elsif NEEDS.include?(state)
+      # The owner's question, not a later wait-on record of the same period.
+      entry = history.reverse.find { |h| h["state"] == "needs-user" && !h.key?("waiting_on") }
       need = str(entry && entry["note"], 400) || "the controller is waiting for your answer"
+      need = "dependency task #{depends[:id]} is #{depends[:state]}: #{need}" if depends
     elsif !IDLE.include?(state)
       if status == "blocked" && state_file["blocked"].is_a?(Hash)
         b = state_file["blocked"]
@@ -432,7 +467,12 @@ module Board
     end
     waiting = nil
     if section == "working"
-      if last_message && last_message[:kind] == "wait"
+      if depends && depends[:state] == "accepted"
+        waiting = { on: "controller", text: "Dependency task #{depends[:id]} was accepted; the controller resumes this task." }
+      elsif depends
+        text = depends[:note] || "Waiting for task #{depends[:id]}."
+        waiting = { on: "task #{depends[:id]}", text: depends[:topic] ? "#{text} (#{depends[:topic]})" : text }
+      elsif last_message && last_message[:kind] == "wait"
         waiting = { on: last_message[:on] || "someone", text: last_message[:text] }
       elsif last_message && %w[done failed blocked].include?(last_message[:kind]) || finished_step
         waiting = { on: "controller", text: last_message[:text] }
@@ -604,6 +644,7 @@ module Board
                { label: "Status", value: "no state file" }
              end
     facts << { label: "Ledger", value: "#{state}, attempt #{number} of #{task['max_attempts'].is_a?(Integer) ? task['max_attempts'] : '?'}" }
+    facts << { label: "Waiting on", value: "task #{depends[:id]} (#{depends[:state]})" } if depends
     facts << { label: "Controller", value: owner || "(no controller key)" }
     placement = placement_fact(attempt, registry)
     facts << { label: "Placement", value: placement }
@@ -663,6 +704,9 @@ module Board
     rescue Unreadable => e
       errors << { task: "worker-spaces", reason: e.message }
     end
+    record_error = ->(name, e) { errors << { task: name, reason: e.is_a?(Unreadable) ? e.message : "#{e.class}: #{str(e.message, 200)}" } }
+    # Two passes: a row may name another task it waits for (wait-on).
+    loaded = []
     entries(root).sort.each do |name|
       next unless TASK_ID.match?(name)
 
@@ -677,12 +721,16 @@ module Board
         raise Unreadable, "task.json id does not match its directory" unless task["id"] == name
 
         task["attempts"] = [] unless task["attempts"].is_a?(Array)
-        rows << task_row(dir, task, now, prs, registry)
-      rescue Unreadable => e
-        errors << { task: name, reason: e.message }
+        loaded << [name, dir, task]
       rescue StandardError => e
-        errors << { task: name, reason: "#{e.class}: #{str(e.message, 200)}" }
+        record_error.call(name, e)
       end
+    end
+    ledger = loaded.to_h { |name, _, task| [name, task] }
+    loaded.each do |name, dir, task|
+      rows << task_row(dir, task, now, prs, registry, ledger)
+    rescue StandardError => e
+      record_error.call(name, e)
     end
     recency = ->(r) { time(r[:updated_at])&.to_f || 0 }
     start = ->(r) { time(r[:started_at])&.to_f || 0 }
