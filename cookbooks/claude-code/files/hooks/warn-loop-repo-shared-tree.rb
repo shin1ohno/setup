@@ -9,11 +9,19 @@
 # a worktree checkout (under .claude/worktrees/ or a *-wt directory), emit a
 # reminder to work in a worktree instead of the shared tree. See
 # rules/git-commit.md "Re-check after any long-running background operation".
+# A wrapper that commits by itself (setup's bin/bump-*) counts as a commit in
+# the repo the wrapper lives in.
 #
 # WARN-ONLY: it never blocks and never raises — any failure prints nothing and
 # exits 0. It only *reminds*; it does not deny the tool call.
 
 require "json"
+
+MUTATIONS = %w[add commit checkout cherry-pick stash].freeze
+MUTATION_WORD = /\bgit\b[^\n;|&]*\b(?:add|commit|checkout|cherry-pick|stash)\b/.freeze
+# Wrappers that run `git commit` themselves, which the git parser cannot see:
+# setup's bin/bump-session-search commits in the repo it lives in.
+WRAPPER = %r{(?:\A|[\s;&|(])((?:[^\s;&|()'"<>]*/)?bin/bump-[A-Za-z0-9_-]+)(?=[\s;&|)]|\z)}.freeze
 
 # Emit a non-blocking PreToolUse reminder (additionalContext), then exit 0.
 def emit(msg)
@@ -25,23 +33,35 @@ def emit(msg)
   )
 end
 
-begin
-  data    = JSON.parse($stdin.read)
-  command = data.dig("tool_input", "command").to_s
-  exit 0 if command.empty?
+# Worktree checkouts are the DESIRED state — never warn on them.
+def worktree_path?(path)
+  path.include?("/.claude/worktrees/") || path.match?(%r{(^|/)[^/]*-wt(/|$)})
+end
 
-  # React only to a git mutation subcommand (add/commit/checkout/cherry-pick/stash).
-  exit 0 unless command =~ /\bgit\b/
-  exit 0 unless command =~ /\bgit\b[^\n;|&]*\b(?:add|commit|checkout|cherry-pick|stash)\b/
+# Directories the command's git mutations run in, from the parser the commit
+# hooks share (hooks/git-command.rb). It follows `cd`, every -C and the
+# variables the command assigns, so `d=/repo; git -C $d commit` resolves to
+# /repo, and it ignores git text inside data (`echo "git commit"`). Returns
+# [dirs, unresolved]; unresolved is true when some mutation's directory is not
+# knowable (`git -C "$UNSET" add`, a call inside a nested command string).
+def parsed_targets(command, cwd)
+  require_relative "git-command"
+  dirs = []
+  unresolved = false
+  GitCommand.parse(command, cwd: cwd).invocations.each do |inv|
+    next unless MUTATIONS.include?(inv.subcommand)
 
-  # Resolve target repo paths. A compound command can address several repos
-  # (`git -C /a add … && git -C /b commit …`, or `cd /a && git add …`), and the
-  # old first-`-C`-only resolution mislabelled the warning with the cwd repo
-  # when the real target was elsewhere — which trained the reader to dismiss it
-  # (2026-07-08: 11 dismissals on "name mismatch", then HEAD switched twice).
-  # Collect EVERY `git -C <path>` and every `cd <path>`; drop unresolvable
-  # shell-variable paths ("$VAR"); fall back to cwd when nothing resolvable
-  # remains (covers both plain `git add …` and `git -C "$VAR" …`).
+    found = inv.dir ? [inv.dir] : inv.dir_candidates
+    unresolved = true if found.empty?
+    dirs.concat(found)
+  end
+  [dirs, unresolved]
+end
+
+# The resolution used before the parser, kept for when the parser cannot load
+# or raises: every `git -C <path>` and every `cd <path>`, paths holding `$` or a
+# backtick dropped, the cwd when nothing resolvable remains.
+def regex_targets(command, cwd)
   targets = []
   command.scan(/\bgit\b[^\n;|&]*?\s-C[=\s]+(?:"([^"]+)"|'([^']+)'|(\S+))/) do |dq, sq, bare|
     targets << (dq || sq || bare)
@@ -50,14 +70,37 @@ begin
     targets << (dq || sq || bare)
   end
   targets = targets.compact.reject { |p| p.include?("$") || p.include?("`") }
-  targets << (data["cwd"] || Dir.pwd).to_s if targets.empty?
-  targets = targets.map { |p| File.expand_path(p.to_s) }
+  targets.empty? ? [cwd] : targets
+end
 
-  # Worktree checkouts are the DESIRED state — never warn on them.
-  targets = targets.reject do |t|
-    t.include?("/.claude/worktrees/") || t =~ %r{(^|/)[^/]*-wt(/|$)}
+# Loop roots the command text names as a path outside any worktree, in the
+# absolute or the ~/ form. Used only for a mutation whose directory the parser
+# could not resolve.
+def named_roots(command, roots)
+  home = Dir.home
+  roots.select do |root|
+    forms = [root]
+    forms << "~#{root.delete_prefix(home)}" if root.start_with?("#{home}/")
+    forms.any? do |form|
+      command.scan(/#{Regexp.escape(form)}([^\s'";|&()]*)/).any? do |(rest)|
+        (rest.empty? || rest.start_with?("/")) && !worktree_path?(root + rest)
+      end
+    end
   end
-  exit 0 if targets.empty?
+end
+
+begin
+  data    = JSON.parse($stdin.read)
+  command = data.dig("tool_input", "command").to_s
+  exit 0 if command.empty?
+
+  cwd = (data["cwd"] || Dir.pwd).to_s
+
+  # Cheap pre-filter: a git mutation word, or a wrapper that commits for you.
+  # Only commands that pass it load the parser.
+  wrapper_paths = command.scan(WRAPPER).flatten
+  mutation_word = command.match?(MUTATION_WORD)
+  exit 0 if wrapper_paths.empty? && !mutation_word
 
   # Load the loop-repo registry: {"repos": [<path>, ...]} or a bare [<path>, ...].
   # A host-local sibling (<registry>.local.json beside it, unmanaged) is unioned
@@ -75,6 +118,27 @@ begin
     []
   end
   exit 0 if roots.empty?
+
+  # A compound command can address several repos (`git -C /a add … && git -C /b
+  # commit …`, `cd /a && git add …`); every target counts. Naming the wrong repo
+  # trained readers to dismiss this warning (2026-07-08: 11 dismissals on "name
+  # mismatch", then HEAD switched twice), so a target is never guessed from the
+  # cwd while the command names a loop repo.
+  targets = wrapper_paths.map { |path| File.expand_path(path, cwd) }
+  if mutation_word
+    begin
+      dirs, unresolved = parsed_targets(command, cwd)
+    rescue StandardError, ScriptError
+      dirs = regex_targets(command, cwd)
+      unresolved = false
+    end
+    targets.concat(dirs)
+    if unresolved
+      named = named_roots(command, roots)
+      targets.concat(named.empty? ? [cwd] : named)
+    end
+  end
+  targets = targets.map { |t| File.expand_path(t, cwd) }.reject { |t| worktree_path?(t) }
 
   loop_root = targets.filter_map { |t| roots.find { |root| t == root || t.start_with?("#{root}/") } }.first
   exit 0 if loop_root.nil?
