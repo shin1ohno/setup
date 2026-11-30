@@ -495,6 +495,54 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(second.get('quota_episode'), first['quota_episode'])
         self.assertIn(first['id'], second['lineage']['members'])
 
+    def test_rerun_spends_whole_lineage_budget(self):
+        first = tasks.run(self.args(), self.root)['task']
+        first['attempts'] = [{'number': 1, 'kind': 'codex'}, {'number': 2, 'kind': 'codex'},
+                             {'number': 3, 'kind': 'claude'}]
+        tasks.save_task(self.root, first)
+        second = tasks.run(self.args('--predecessor-task', first['id']), self.root)['task']
+        second['quota_policy'] = 'legacy'
+        tasks.save_task(self.root, second)
+        args = tasks.parser().parse_args(['attempt', second['id'], '--owner', 'controller',
+                                          '--kind', 'claude', '--model', 'sonnet', '--reason', 'fixture',
+                                          '--effort', 'medium', '--profile', 'dev'])
+        with self.assertRaisesRegex(ValueError, 'budget exhausted over request lineage'):
+            tasks.run(args, self.root)
+
+    def test_lineage_budget_extension_uses_owner_decision_file(self):
+        first = tasks.run(self.args(), self.root)['task']
+        first['attempts'] = [{'number': 1, 'kind': 'codex'}, {'number': 2, 'kind': 'codex'},
+                             {'number': 3, 'kind': 'claude'}]
+        tasks.save_task(self.root, first)
+        second = tasks.run(self.args('--predecessor-task', first['id']), self.root)['task']
+        second['quota_policy'] = 'legacy'
+        tasks.save_task(self.root, second)
+        digest = tasks.lineage_snapshot(self.root, second)['digest']
+        request = {'kind': 'attempt extension', 'task': second['id'], 'current_max_attempts': 3,
+                   'requested_max_attempts': 4, 'lineage_digest': digest,
+                   'question': 'Allow one extra attempt?', 'approved_answer': 'Yes'}
+        request_path = self.root / second['id'] / 'extension-request.json'
+        request_path.write_text(json.dumps(request))
+        decision = {'kind': 'owner decision via question tool', 'task': second['id'],
+                    'request': str(request_path), 'request_sha256': hashlib.sha256(request_path.read_bytes()).hexdigest(),
+                    'question': request['question'], 'answer': 'Yes', 'asked_by': 'controller',
+                    'granted': {'max_attempts': 4, 'lineage_digest': digest}}
+        decision_path = self.root / second['id'] / 'extension-decision.json'
+        decision_path.write_text(json.dumps(decision))
+        def extend(hash_value):
+            args = tasks.parser().parse_args(['extend', second['id'], '--owner', 'controller', '--note', 'fixture',
+                      '--max-attempts', '4', '--decision-file', str(decision_path),
+                      '--decision-sha256', hash_value, '--decision-key', '/answer'])
+            return tasks.run(args, self.root)
+        with self.assertRaises(ValueError): extend('0' * 64)
+        self.assertEqual(extend(hashlib.sha256(decision_path.read_bytes()).hexdigest())['task']['max_attempts'], 4)
+        args = tasks.parser().parse_args(['attempt', second['id'], '--owner', 'controller',
+                    '--kind', 'claude', '--model', 'sonnet', '--reason', 'fixture', '--effort', 'medium', '--profile', 'dev'])
+        self.assertEqual(tasks.run(args, self.root)['attempt']['number'], 1)
+        third = tasks.run(self.args('--predecessor-task', second['id']), self.root)['task']
+        self.assertEqual(third['max_attempts'], 4)
+        self.assertEqual(third['lineage']['spent_attempts'], 4)
+
 
 if __name__ == '__main__':
     unittest.main()

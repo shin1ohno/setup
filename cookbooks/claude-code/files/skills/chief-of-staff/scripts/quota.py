@@ -536,3 +536,43 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
                 prior = True
     return {'spent_attempts': len(reserved), 'no_prior_execution': not prior and not missing,
             'history_incomplete': missing, 'members': sorted(known)}
+
+
+def extension_decision(path, digest, pointer, task_id, current_max, requested_max, lineage_digest):
+    """Require the recorded owner answer for a lineage-wide budget extension."""
+    if not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest):
+        raise ValueError('invalid extension decision digest')
+    raw = agy.read_regular(path, limit=1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError('extension decision digest changed')
+    try:
+        document = json.loads(raw)
+        if not isinstance(document, dict) or document.get('kind') != 'owner decision via question tool':
+            raise ValueError('extension requires a recorded owner decision')
+        request_path = document['request']
+        if not isinstance(request_path, str) or not Path(request_path).is_absolute():
+            raise ValueError('extension question request path must be absolute')
+        request_raw = agy.read_regular(request_path, limit=1024 * 1024)
+        if document.get('request_sha256') != hashlib.sha256(request_raw).hexdigest():
+            raise ValueError('extension question request digest changed')
+        request = json.loads(request_raw)
+    except (KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError('invalid extension decision or request') from error
+    if not isinstance(request, dict) or request.get('kind') != 'attempt extension':
+        raise ValueError('extension question request is invalid')
+    if (document.get('task') != task_id or request.get('task') != task_id
+            or request.get('current_max_attempts') != current_max
+            or request.get('requested_max_attempts') != requested_max
+            or request.get('lineage_digest') != lineage_digest):
+        raise ValueError('extension question scope has changed')
+    if (not isinstance(document.get('question'), str) or not document['question'].strip()
+            or document.get('question') != request.get('question')
+            or not isinstance(document.get('asked_by'), str) or not document['asked_by'].strip()
+            or not isinstance(document.get('answer'), str) or not document['answer'].strip()
+            or document.get('answer') != request.get('approved_answer')
+            or _pointer(document, pointer) != document['answer']):
+        raise ValueError('extension answer does not match the owner question')
+    granted = document.get('granted')
+    if not isinstance(granted, dict) or granted.get('max_attempts') != requested_max or granted.get('lineage_digest') != lineage_digest:
+        raise ValueError('extension grant does not match lineage and budget')
+    return {'path': str(path), 'sha256': digest, 'pointer': pointer, 'lineage_digest': lineage_digest}

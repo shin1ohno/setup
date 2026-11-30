@@ -1,4 +1,6 @@
 from test_quota import legacy_new_args
+import tasks as task_api
+import hashlib
 """Exercise ledger guarantees through the same CLI used by both harnesses."""
 
 import json
@@ -95,7 +97,23 @@ class TasksTest(unittest.TestCase):
         self.assertEqual(result["task"]["state"], "needs-user")
         self.call("attempt", self.task, "--profile", "dev", "--kind", "claude", "--model", "default",
                   "--reason", "Fourth attempt", ok=False)
-        self.call("extend", self.task, "--max-attempts", "4", "--note", "User: try once more")
+        root = Path(self.env['COS_STATE_DIR'])
+        current = task_api.read_task(root, self.task)
+        lineage_digest = task_api.lineage_snapshot(root, current)['digest']
+        request = {'kind': 'attempt extension', 'task': self.task, 'current_max_attempts': 3,
+                   'requested_max_attempts': 4, 'lineage_digest': lineage_digest,
+                   'question': 'Allow one extra attempt?', 'approved_answer': 'Yes'}
+        request_path = root / self.task / 'extension-request.json'
+        request_path.write_text(json.dumps(request))
+        decision = {'kind': 'owner decision via question tool', 'task': self.task,
+                    'request': str(request_path), 'request_sha256': hashlib.sha256(request_path.read_bytes()).hexdigest(),
+                    'question': request['question'], 'answer': 'Yes', 'asked_by': 'fixture-controller',
+                    'granted': {'max_attempts': 4, 'lineage_digest': lineage_digest}}
+        decision_path = root / self.task / 'extension-decision.json'
+        decision_path.write_text(json.dumps(decision))
+        self.call("extend", self.task, "--max-attempts", "4", "--note", "User: try once more",
+                  "--decision-file", str(decision_path), "--decision-sha256", hashlib.sha256(decision_path.read_bytes()).hexdigest(),
+                  "--decision-key", "/answer")
         self.attempt("claude")
         self.assertEqual(self.call("show", self.task)["task"]["acceptance"],
                          ["Actual test passes"])

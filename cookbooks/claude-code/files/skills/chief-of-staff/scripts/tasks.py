@@ -324,6 +324,9 @@ def parser():
             cmd.add_argument("--note", required=True, type=nonempty)
             if name == "extend":
                 cmd.add_argument("--max-attempts", required=True, type=positive)
+                cmd.add_argument("--decision-file", required=True, type=Path)
+                cmd.add_argument("--decision-sha256", required=True, type=nonempty)
+                cmd.add_argument("--decision-key", required=True, type=nonempty)
     return cli
 
 
@@ -1132,6 +1135,28 @@ def linear_audit(root, owner):
     return {"tasks": lag, "parents": overdue, "waivers": waiver_records(tasks, owner)}
 
 
+def lineage_snapshot(root, task):
+    origin = task.get('origin')
+    if not origin:
+        members = [task]
+    else:
+        recorded = set(task.get('lineage', {}).get('members', []))
+        members = [item for item in ledger_tasks(root)
+                   if ((item.get('origin') or {}).get('request_key') == origin.get('request_key')
+                       and (item.get('origin') or {}).get('action_id') == origin.get('action_id'))
+                   or item.get('id') in recorded]
+        ids = {item['id'] for item in members}
+        if task['id'] not in ids or not recorded.issubset(ids):
+            raise ValueError('lineage history is missing')
+        if any(item.get('origin') and item['origin'].get('source_sha256') != origin.get('source_sha256')
+               for item in members):
+            raise ValueError('lineage source mismatch')
+    facts = sorted([{'task': item['id'], 'attempts': len(item.get('attempts', [])),
+                     'budget': item.get('max_attempts', 3)} for item in members], key=lambda row: row['task'])
+    digest = hashlib.sha256(json.dumps(facts, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return {'members': facts, 'digest': digest, 'spent': sum(row['attempts'] for row in facts)}
+
+
 def require_agy_contract(task):
     if task.get('contract') != 'envelope-v1' or task.get('quota_policy') != 'auto-v1':
         raise ValueError('agy requires envelope-v1 and auto-v1')
@@ -1178,8 +1203,8 @@ def run(args, root):
         origin = quota.owner_request(origin_path, args.owner, args.action_id)
         receipt = origin['receipt']
         candidates = ledger_tasks(root)
-        same = [item for item in candidates if item.get('origin', {}).get('request_key') == receipt['request_key']
-                and item.get('origin', {}).get('action_id') == args.action_id]
+        same = [item for item in candidates if (item.get('origin') or {}).get('request_key') == receipt['request_key']
+                and (item.get('origin') or {}).get('action_id') == args.action_id]
         if any(item.get('origin', {}).get('source_sha256') != receipt['source_sha256'] for item in same):
             raise ValueError('lineage request source changed')
         held = [item for item in same if (item.get('policy_hold') or {}).get('state') == 'active']
@@ -1237,6 +1262,11 @@ def run(args, root):
         }
         if active_episodes:
             task['quota_episode'] = active_episodes[0]
+        prior_extensions = [item['budget_extension'] for item in predecessors if item.get('budget_extension')]
+        if prior_extensions:
+            inherited = max(prior_extensions, key=lambda item: item['max_attempts'])
+            task['budget_extension'] = dict(inherited)
+            task['max_attempts'] = max(task['max_attempts'], inherited['max_attempts'])
         if args.linear_child:
             attach_linear(root, task, args.linear_child, args.linear_parent)
         event(task, "Task created")
@@ -1462,8 +1492,9 @@ def run(args, root):
     elif args.command == "attempt":
         if task["state"] not in {"queued", "retry", "needs-user"}:
             raise ValueError("reconcile the existing attempt before reserving another")
-        if len(task["attempts"]) >= task["max_attempts"]:
-            raise ValueError("attempt budget exhausted; explicit user extension required")
+        lineage = lineage_snapshot(root, task)
+        if lineage['spent'] >= task["max_attempts"]:
+            raise ValueError("attempt budget exhausted over request lineage; explicit user extension required")
         if task.get('quota_policy') == 'auto-v1':
             raise ValueError('auto-v1 requires a registered quota selection')
         if args.default_plan:
@@ -1813,7 +1844,7 @@ def run(args, root):
             require_passing_check(attempt, args.check, task.get("envelope_receipt"))
         cleared = clear_wait(task)
         task["state"] = args.state
-        if args.state == "retry" and len(task["attempts"]) >= task["max_attempts"]:
+        if args.state == "retry" and lineage_snapshot(root, task)['spent'] >= task["max_attempts"]:
             task["state"] = "needs-user"
             task["worker_settled"] = False
         if task["state"] in TERMINAL or task["state"] == "needs-user":
@@ -1868,6 +1899,10 @@ def run(args, root):
             raise ValueError("cannot extend a completed task")
         if args.max_attempts <= task["max_attempts"]:
             raise ValueError("extension must increase the existing budget")
+        snapshot = lineage_snapshot(root, task)
+        decision = quota.extension_decision(args.decision_file, args.decision_sha256, args.decision_key,
+                                            task['id'], task['max_attempts'], args.max_attempts, snapshot['digest'])
+        task['budget_extension'] = {**decision, 'max_attempts': args.max_attempts}
         task["max_attempts"] = args.max_attempts
         event(task, "User budget extension: " + args.note)
     save_task(root, task)

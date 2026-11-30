@@ -12,6 +12,10 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('budget_lineage', 'tasks.py', "lineage['spent'] >= task[\"max_attempts\"]", "len(task['attempts']) >= task[\"max_attempts\"]", 'test_quota.NewTaskOriginTest.test_rerun_spends_whole_lineage_budget'),
+    ('budget_extension_hash', 'quota.py', "if hashlib.sha256(raw).hexdigest() != digest:\n        raise ValueError('extension decision digest changed')", "if False:\n        raise ValueError('extension decision digest changed')", 'test_quota.NewTaskOriginTest.test_lineage_budget_extension_uses_owner_decision_file'),
+    ('budget_extension_inheritance', 'tasks.py', "task['max_attempts'] = max(task['max_attempts'], inherited['max_attempts'])", 'pass', 'test_quota.NewTaskOriginTest.test_lineage_budget_extension_uses_owner_decision_file'),
+
     ('new_budget_limit', 'tasks.py', 'if args.max_attempts > 3:', 'if False:', 'test_quota.NewTaskOriginTest.test_new_freezes_real_receipt_and_enforces_three_attempt_budget'),
     ('new_duplicate_hold', 'tasks.py', 'if held:', 'if False:', 'test_quota.NewTaskOriginTest.test_duplicate_active_hold_refuses_and_continuation_is_same_task'),
     ('new_lineage_spent', 'tasks.py', "sum(len(item.get('attempts', [])) for item in predecessors)", '0', 'test_quota.NewTaskOriginTest.test_rerun_inherits_attempts_exclusions_and_episode'),
@@ -33,7 +37,7 @@ MUTATIONS = [
     ('decision_controller', 'quota.py', "doc['asked_by'] != expected.get('asked_by')", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
 
     ('decision_kind', 'quota.py', "doc.get('kind') != 'owner decision via question tool'", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
-    ('decision_hash', 'quota.py', 'hashlib.sha256(raw).hexdigest() != digest', 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
+    ('decision_hash', 'quota.py', "if hashlib.sha256(raw).hexdigest() != digest:\n        raise ValueError('decision digest changed')", "if False:\n        raise ValueError('decision digest changed')", 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
     ('decision_pointer', 'quota.py', "_pointer(doc, pointer) != doc['answer']", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
     ('decision_answer', 'quota.py', "choices[choice] != doc['answer']", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
     ('decision_scope', 'quota.py', "actual != {k: expected[k] for k in required}", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
