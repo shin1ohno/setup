@@ -248,8 +248,9 @@ class StatusTransportTest(unittest.TestCase):
                 children.append(child)
                 return child
             with patch.object(quota.subprocess, 'Popen', side_effect=fake_popen), \
-                 patch.object(quota.selectors.DefaultSelector, 'select', return_value=[]):
+                 patch.object(quota.selectors.DefaultSelector, 'select', return_value=[]) as select_mock:
                 result, raw = quota.codex_status_rpc(root, home)
+            self.assertLessEqual(select_mock.call_args.args[0], 13)
             self.assertEqual(result['reason'], 'rpc_timeout_or_closed')
             self.assertIsNone(raw)
             self.assertIsNotNone(children[0].returncode)

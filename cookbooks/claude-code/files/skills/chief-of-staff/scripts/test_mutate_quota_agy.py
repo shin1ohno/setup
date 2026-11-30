@@ -12,10 +12,13 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('rpc_total_deadline', 'quota.py', 'deadline = time.monotonic() + 15', 'deadline = time.monotonic() + 30', 'test_quota.StatusTransportTest.test_timeout_terminates_and_reaps_owned_process_group'),
+    ('rpc_cleanup_reserve', 'quota.py', 'selector.select(max(0, deadline - 2 - time.monotonic()))', 'selector.select(max(0, deadline - time.monotonic()))', 'test_quota.StatusTransportTest.test_timeout_terminates_and_reaps_owned_process_group'),
+
     ('rpc_method', 'quota.py', "'method': 'account/rateLimits/read'", "'method': 'turn/start'", 'test_quota.StatusTransportTest.test_fixed_rpc_uses_neutral_cwd_and_returns_observed_bytes'),
     ('rpc_command', 'quota.py', "['codex', 'app-server', '--stdio']", "['codex', 'exec', '--stdio']", 'test_quota.StatusTransportTest.test_fixed_rpc_uses_neutral_cwd_and_returns_observed_bytes'),
     ('rpc_unexpected_method', 'quota.py', "message.get('method') not in {'configWarning', 'remoteControl/status/changed'} or 'id' in message", 'False', 'test_quota.StatusTransportTest.test_unexpected_server_method_cannot_authorize_status'),
-    ('rpc_ancestor_mode', 'quota.py', 'if info.st_mode & 0o022:', 'if False:', 'test_quota.StatusTransportTest.test_status_rpc_rejects_group_writable_ancestor'),
+    ('rpc_ancestor_mode', 'quota.py', 'if info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX):', 'if False:', 'test_quota.StatusTransportTest.test_status_rpc_rejects_group_writable_ancestor'),
 
     ('coverage_unverified', 'quota.py', "return 'coverage_unverified' if started else 'coverage_pending'", "return 'coverage_clear' if started else 'coverage_pending'", 'test_quota.CoverageTest.test_codex_and_agy_completed_records_never_create_complete_coverage'),
     ('coverage_manifest', 'quota.py', 'not started or not manifest_complete or not settled', 'not started', 'test_quota.CoverageTest.test_claude_coverage_requires_settled_complete_manifest'),

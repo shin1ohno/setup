@@ -221,7 +221,7 @@ def _private_parent(path):
         info = component.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid()):
             raise ValueError('evidence ancestor must be a trusted directory')
-        if info.st_mode & 0o022:
+        if info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX):
             raise ValueError('evidence ancestor must not be group/world writable')
     if path.stat().st_uid != os.getuid() or stat.S_IMODE(path.stat().st_mode) & 0o077:
         raise ValueError('evidence root must be owner-only')
