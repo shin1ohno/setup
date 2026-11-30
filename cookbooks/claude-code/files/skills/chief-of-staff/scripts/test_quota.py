@@ -917,5 +917,81 @@ class ExclusionAuditTest(unittest.TestCase):
             self.assertNotIn('envelope_receipt', saved)
 
 
+class ClaudePolicyScanTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.session = '63203c83-4313-414d-a39a-981ab955448c'
+        self.cwd = str(self.root / 'repo')
+        self.main = self.root / (self.session + '.jsonl')
+        self.child = self.root / self.session / 'subagents' / 'agent-child-1.jsonl'
+        self.child.parent.mkdir(parents=True)
+        common = {'sessionId': self.session, 'cwd': self.cwd, 'timestamp': '2026-11-29T06:08:24Z'}
+        self.main_rows = [dict(common, type='user', message={'role': 'user', 'content': 'request'}),
+                          dict(common, type='attachment', attachment={'origin': {'senderTaskId': 'child-1'}})]
+        child_common = dict(common, agentId='child-1', isSidechain=True)
+        self.child_rows = [dict(child_common, type='assistant', uuid='assistant-id',
+                                message={'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 'tool-id',
+                                'name': 'Bash', 'input': {'command': 'cat ./secret'}}]}),
+                           dict(child_common, type='user', sourceToolAssistantUUID='assistant-id',
+                                toolDenialKind='permission-rule', message={'role': 'user', 'content': [
+                                {'type': 'tool_result', 'tool_use_id': 'tool-id', 'is_error': True}]})]
+        self.write()
+
+    def write(self):
+        self.main.write_text(''.join(json.dumps(row) + '\n' for row in self.main_rows))
+        self.child.write_text(''.join(json.dumps(row) + '\n' for row in self.child_rows))
+
+    def scan(self, settled=True):
+        return quota.scan_claude(self.main, self.session, self.cwd, '2026-11-29T06:08:23Z', settled=settled)
+
+    def test_child_only_denial_is_linked_and_not_a_clean_scan(self):
+        result = self.scan()
+        self.assertEqual(result['coverage'], 'coverage_unverified')
+        self.assertEqual(result['events'][0]['classification'], 'policy_rejected')
+        self.assertEqual(result['events'][0]['operation_status'], 'resolved')
+        self.assertEqual(result['events'][0]['operation']['operation_ref'], 'tool-id')
+        self.assertEqual(len(result['manifest']), 2)
+
+    def test_clean_coverage_requires_stopped_and_stable_complete_children(self):
+        self.child_rows.pop()
+        self.write()
+        self.assertEqual(self.scan()['coverage'], 'coverage_clear')
+        self.assertEqual(self.scan(settled=False)['coverage'], 'coverage_pending')
+        self.main_rows.pop()
+        self.write()
+        self.assertEqual(self.scan()['coverage'], 'coverage_unverified')
+        with patch.object(quota, '_claude_children', side_effect=[[], [self.child]]):
+            with self.assertRaisesRegex(ValueError, 'membership changed'):
+                self.scan()
+
+    def test_nested_child_with_native_parent_link_can_use_distinct_cwd(self):
+        self.child_rows.pop()
+        self.child_rows.append({'type': 'attachment', 'sessionId': self.session, 'cwd': self.cwd,
+                                'timestamp': '2026-11-29T06:08:24Z', 'agentId': 'child-1',
+                                'isSidechain': True, 'origin': {'senderTaskId': 'child-2'}})
+        self.write()
+        nested = self.child.parent / 'nested' / 'agent-child-2.jsonl'
+        nested.parent.mkdir()
+        row = {'type': 'user', 'sessionId': self.session, 'cwd': '/work/other',
+               'timestamp': '2026-11-29T06:08:24Z', 'agentId': 'child-2',
+               'isSidechain': True, 'message': {'role': 'user', 'content': 'fixture'}}
+        nested.write_text(json.dumps(row) + '\n')
+        self.assertEqual(self.scan()['coverage'], 'coverage_clear')
+        self.child_rows.pop()
+        self.write()
+        self.assertEqual(self.scan()['coverage'], 'coverage_unverified')
+
+    def test_foreign_child_and_unresolved_denial_cannot_clear(self):
+        self.child_rows[1]['sourceToolAssistantUUID'] = 'unknown'
+        self.write()
+        self.assertEqual(self.scan()['events'][0]['operation_status'], 'unresolved')
+        self.child_rows[0]['sessionId'] = 'foreign'
+        self.write()
+        with self.assertRaisesRegex(ValueError, 'another session'):
+            self.scan()
+
+
 if __name__ == '__main__':
     unittest.main()

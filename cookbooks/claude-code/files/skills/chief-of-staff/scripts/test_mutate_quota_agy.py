@@ -12,6 +12,13 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('claude_child_membership', 'quota.py', '_claude_children(child_root) != children', 'False', 'test_quota.ClaudePolicyScanTest.test_clean_coverage_requires_stopped_and_stable_complete_children'),
+    ('claude_child_link', 'quota.py', "item['child_id'] not in parent_links", 'False', 'test_quota.ClaudePolicyScanTest.test_clean_coverage_requires_stopped_and_stable_complete_children'),
+    ('claude_nested_link', 'quota.py', 'parent is None or parent in parent_links', 'parent is None', 'test_quota.ClaudePolicyScanTest.test_nested_child_with_native_parent_link_can_use_distinct_cwd'),
+    ('claude_child_session', 'quota.py', "row.get('sessionId') not in (None, session)", 'False', 'test_quota.ClaudePolicyScanTest.test_foreign_child_and_unresolved_denial_cannot_clear'),
+    ('claude_tool_link', 'quota.py', "assistant = assistants.get(row.get('sourceToolAssistantUUID'))", 'assistant = None', 'test_quota.ClaudePolicyScanTest.test_child_only_denial_is_linked_and_not_a_clean_scan'),
+    ('claude_stopped', 'quota.py', "'coverage_pending' if not settled else", "'coverage_pending' if False else", 'test_quota.ClaudePolicyScanTest.test_clean_coverage_requires_stopped_and_stable_complete_children'),
+
     ('violation_release_exclusions', 'tasks.py', "hold['state'] = 'released'", "hold['state'] = 'released'\n        task['denied_operations'] = []", 'test_quota.NewTaskOriginTest.test_violation_release_keeps_exclusions_and_never_reuses_worker'),
     ('violation_release_record', 'tasks.py', "hold['state'] = 'released'", "hold['state'] = 'released'\n        task['exclusion_violations'] = []", 'test_quota.NewTaskOriginTest.test_violation_release_keeps_exclusions_and_never_reuses_worker'),
     ('violation_reuse', 'tasks.py', "if args.reuse_agent and previous and (previous.get('reuse_forbidden') or any(", "if args.reuse_agent and previous and (False or any(", 'test_quota.NewTaskOriginTest.test_violation_release_keeps_exclusions_and_never_reuses_worker'),

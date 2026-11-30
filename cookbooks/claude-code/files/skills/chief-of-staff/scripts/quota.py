@@ -132,7 +132,11 @@ def claude_policy(record):
     if not isinstance(record, dict) or record.get('type') != 'user':
         return 'not_policy_event'
     message = record.get('message')
-    if not isinstance(message, dict) or not isinstance(message.get('content'), list):
+    if not isinstance(message, dict):
+        return 'coverage_unverified'
+    if isinstance(message.get('content'), str):
+        return 'not_policy_event'
+    if not isinstance(message.get('content'), list):
         return 'coverage_unverified'
     results = [item for item in message['content'] if isinstance(item, dict)
                and item.get('type') == 'tool_result']
@@ -973,3 +977,160 @@ def violation_decision(path, digest, pointer, expected, exclusions):
         raise ValueError('violation decision names an excluded operation')
     return {'choice': choice, 'source': {'path': str(path), 'sha256': digest, 'pointer': pointer},
             'violation_id': doc['violation_id'], 'exclusions_digest': exclusion_digest(exclusions)}
+
+
+def _open_native_stream(path):
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('native stream path must be absolute')
+    directory = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for component in path.parts[1:-1]:
+            child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    finally:
+        os.close(directory)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError('native stream must be regular')
+    return fd
+
+
+def _claude_children(directory):
+    directory = Path(directory)
+    if directory.is_symlink():
+        raise ValueError('Claude subagent root cannot be a symlink')
+    if not directory.exists():
+        return []
+    if not directory.is_dir():
+        raise ValueError('Claude subagent root is invalid')
+    files = []
+    def failed(error):
+        raise error
+    for current, dirs, names in os.walk(directory, followlinks=False, onerror=failed):
+        for name in dirs:
+            if (Path(current) / name).is_symlink():
+                raise ValueError('Claude subagent directory cannot be a symlink')
+        for name in names:
+            if name.endswith('.jsonl'):
+                path = Path(current) / name
+                if path.is_symlink():
+                    raise ValueError('Claude subagent file cannot be a symlink')
+                files.append(path)
+    return sorted(files)
+
+
+def scan_claude(main, session, cwd, since, *, settled):
+    """Scan a bound Claude parent and recursive child manifest for policy events."""
+    main = Path(main)
+    if not agy.UUID.fullmatch(session) or main.name != session + '.jsonl':
+        raise ValueError('Claude session path does not match native identity')
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or os.path.normpath(cwd) != cwd:
+        raise ValueError('Claude execution cwd must be canonical')
+    start = agy.timestamp(since)
+    child_root = main.parent / session / 'subagents'
+    children = _claude_children(child_root)
+    manifest = []
+    records = []
+    links = []
+    assistants = {}
+    identified = set()
+    identified_cwd = set()
+    for path in [main, *children]:
+        fd = _open_native_stream(path)
+        try:
+            before = os.fstat(fd)
+            digest = hashlib.sha256()
+            child = path != main
+            child_id = path.stem.removeprefix('agent-') if child and path.name.startswith('agent-') else None
+            if child and not child_id:
+                raise ValueError('Claude child filename lacks agent identity')
+            with os.fdopen(fd, 'rb', closefd=False) as stream:
+                number = 0
+                while True:
+                    line = stream.readline(16 * 1024 * 1024 + 1)
+                    if not line:
+                        break
+                    number += 1
+                    if len(line) > 16 * 1024 * 1024 or not line.endswith(b'\n'):
+                        raise ValueError('Claude record is oversized or incomplete')
+                    digest.update(line)
+                    try:
+                        row = json.loads(line)
+                    except (ValueError, UnicodeDecodeError) as error:
+                        raise ValueError('Claude record is malformed') from error
+                    if not isinstance(row, dict):
+                        raise ValueError('Claude record is not an object')
+                    if row.get('sessionId') == session and (not child or row.get('agentId') == child_id):
+                        identified.add(str(path))
+                    if isinstance(row.get('cwd'), str) and os.path.isabs(row['cwd']) and os.path.normpath(row['cwd']) == row['cwd']:
+                        identified_cwd.add(str(path))
+                    if row.get('sessionId') not in (None, session):
+                        raise ValueError('Claude record belongs to another session')
+                    if child and (row.get('agentId') not in (None, child_id) or row.get('isSidechain') is False):
+                        raise ValueError('Claude child identity differs from its path')
+                    native_cwd = row.get('cwd')
+                    if native_cwd is not None and native_cwd != cwd:
+                        if not child or not isinstance(native_cwd, str) or not os.path.isabs(native_cwd) or os.path.normpath(native_cwd) != native_cwd:
+                            raise ValueError('Claude cwd is invalid for its native session')
+                    origin = row.get('origin') or (row.get('attachment') or {}).get('origin') or {}
+                    if isinstance(origin, dict) and isinstance(origin.get('senderTaskId'), str):
+                        links.append((child_id, origin['senderTaskId']))
+                    if row.get('type') == 'assistant' and isinstance(row.get('uuid'), str):
+                        assistants[row['uuid']] = row
+                    if row.get('type') == 'user':
+                        if row.get('timestamp') is not None and agy.timestamp(row['timestamp']) < start:
+                            continue
+                        records.append((row, path, number, hashlib.sha256(line).hexdigest(), child_id))
+            after = os.fstat(fd)
+            if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+                raise ValueError('Claude native source changed during scan')
+            manifest.append({'path': str(path), 'size': before.st_size, 'inode': before.st_ino,
+                             'mtime_ns': before.st_mtime_ns, 'sha256': digest.hexdigest(), 'child_id': child_id})
+        finally:
+            os.close(fd)
+    if _claude_children(child_root) != children:
+        raise ValueError('Claude child membership changed during scan')
+    for record in manifest:
+        current = os.stat(record['path'], follow_symlinks=False)
+        if (current.st_ino, current.st_size, current.st_mtime_ns) != (record['inode'], record['size'], record['mtime_ns']):
+            raise ValueError('Claude manifest changed after scan')
+    events = []
+    parent_links = set()
+    changed = True
+    while changed:
+        linked = {target for parent, target in links if parent is None or parent in parent_links}
+        changed = not linked.issubset(parent_links)
+        parent_links.update(linked)
+    incomplete = (any(item['path'] not in identified or item['path'] not in identified_cwd for item in manifest)
+                  or any(item['child_id'] not in parent_links for item in manifest if item['child_id']))
+    for row, path, number, line_hash, child_id in records:
+        classification = claude_policy(row)
+        if classification in {'not_policy_event'}:
+            continue
+        source = {'path': str(path), 'line': number, 'sha256': line_hash}
+        entry = {'classification': classification, 'source': source, 'child_id': child_id,
+                 'operation': None, 'operation_status': 'unresolved'}
+        assistant = assistants.get(row.get('sourceToolAssistantUUID'))
+        message = (assistant or {}).get('message') or {}
+        blocks = message.get('content') if isinstance(message, dict) else None
+        content = (row.get('message') or {}).get('content') or []
+        ids = {item['tool_use_id'] for item in content if isinstance(item, dict) and item.get('type') == 'tool_result'
+               and isinstance(item.get('tool_use_id'), str) and item['tool_use_id']}
+        uses = [item for item in (blocks if isinstance(blocks, list) else []) if isinstance(item, dict)
+                and item.get('type') == 'tool_use' and item.get('id') in ids]
+        if classification == 'policy_rejected' and len(uses) == 1:
+            use = uses[0]
+            tool_input = use.get('input') if isinstance(use.get('input'), dict) else {}
+            if use.get('name') == 'Bash' and isinstance(tool_input.get('command'), str):
+                entry['operation'] = {'category': 'command', 'operation_ref': use.get('id'),
+                                      'detail': normalize_command(tool_input['command'], row.get('cwd') or cwd)}
+                entry['operation']['digest'] = hashlib.sha256(json.dumps(entry['operation'], sort_keys=True).encode()).hexdigest()
+                entry['operation_status'] = 'resolved'
+        events.append(entry)
+    coverage = 'coverage_pending' if not settled else 'coverage_unverified' if incomplete else coverage_for(
+        'claude', started=True, manifest_complete=True, settled=True,
+        events=[item['classification'] for item in events])
+    return {'coverage': coverage, 'manifest': manifest, 'events': events, 'session': session, 'cwd': cwd}
