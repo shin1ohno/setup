@@ -12,6 +12,16 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('lineage_ledger_shape', 'quota.py', "(task.get('origin') or task).get('request_key')", "task.get('request_key')", 'test_quota.LineageExecutionTest.test_index_recognizes_task_ledger_origin_shape'),
+    ('agy_failed_check_override', 'quota.py', "if failed_check:\n        model = 'gemini-4-hydrogen-high'", "if False:\n        model = 'gemini-4-hydrogen-high'", 'test_quota.NativeQuotaTest.test_agy_cells_and_universal_failed_check_override'),
+    ('lineage_start_digest', 'tasks.py', "json.dumps({'members': facts, 'execution': execution},", "json.dumps({'members': facts},", 'test_quota.NewTaskOriginTest.test_lineage_digest_changes_on_start_without_an_extra_attempt'),
+    ('unanswered_delivery_reset', 'quota.py', "if harness == episode.get('harness') and (reset_elapsed or inspected_clear):", "if harness == episode.get('harness') and (reset_elapsed or inspected_clear) and episode.get('state') != 'question_delivery_pending':", 'test_quota.LineageGateTest.test_unanswered_episode_blocks_all_until_same_harness_reset'),
+    ('review_separation', 'quota.py', "if item != review_author]", 'if True]', 'test_quota.NativeQuotaTest.test_owner_candidate_order_and_review_author_separation'),
+    ('lineage_index_member', 'quota.py', "if entry['task_id'] not in known:", 'if False:', 'test_quota.LineageExecutionTest.test_pruned_index_member_never_proves_zero_execution'),
+    ('agy_record_limit', 'agy.py', 'if len(line) > limit:', 'if False:', 'test_observe_agy.NativeEvidenceTest.test_transcript_limit_applies_per_record_and_hash_covers_all_bytes'),
+    ('rpc_process_drift', 'quota.py', 'if final_proof != process_proof:', 'if False:', 'test_quota.StatusTransportTest.test_rpc_executable_identity_drift_rejects_response'),
+    ('proposal_authority', 'quota.py', "{'authority': 'proposal_only', 'result': result}", "{'authority': 'registered', 'result': result}", 'test_quota.QuotaProposalCliTest.test_probe_and_selection_are_explicitly_non_authoritative'),
+    ('proposal_duplicates', 'quota.py', "len(set(data['candidates'])) != len(data['candidates'])", 'False', 'test_quota.QuotaProposalCliTest.test_probe_and_selection_are_explicitly_non_authoritative'),
     ('native_release_contract', 'quota.py', "if not choice or doc.get('choice') != choice:", 'if False:', 'test_quota.ClaudePolicyScanTest.test_native_release_cannot_switch_contract'),
     ('native_release_preserve', 'tasks.py', "hold['state'] = 'released'", "hold['state'] = 'released'\n        task['denied_operations'] = []", 'test_quota.ClaudePolicyScanTest.test_owner_release_preserves_exclusion_and_new_denial_reholds'),
     ('native_release_fence', 'tasks.py', "released.get(quota.native_policy_key(attempt, item)) == 'released'", 'False', 'test_quota.ClaudePolicyScanTest.test_owner_release_preserves_exclusion_and_new_denial_reholds'),
