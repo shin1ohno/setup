@@ -173,6 +173,30 @@ class NativeWorld:
 
 
 class PlacementTest(unittest.TestCase):
+    def test_attribution_finds_detached_cmdline_and_ppid_descendants(self):
+        import placement
+        directory = self.root / 'synthetic-attribution-target'
+        nonce = 'attest-' + os.urandom(12).hex()
+        parent_start = Path('/proc/self/stat').read_text().rsplit(') ', 1)[1].split()[19]
+        def child(argument):
+            process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', argument],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       start_new_session=True)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.terminate)
+            return process
+        by_path = child(str(directory))
+        by_nonce = child(nonce)
+        by_parent = child('unrelated-argument')
+        independent = placement.attributed_process_scan(directory, nonce, 2147483647, '1')
+        self.assertIn(by_path.pid, independent['attributed_live_pids'])
+        self.assertIn(by_nonce.pid, independent['attributed_live_pids'])
+        self.assertNotIn(by_parent.pid, independent['attributed_live_pids'])
+        descendant = placement.attributed_process_scan('/no-such-fixture-directory', 'nonce-not-present', os.getpid(), parent_start)
+        self.assertIn(by_parent.pid, descendant['attributed_live_pids'])
+        wrong_start = placement.attributed_process_scan('/no-such-fixture-directory', 'nonce-not-present', os.getpid(), '1')
+        self.assertNotIn(by_parent.pid, wrong_start['attributed_live_pids'])
+
     def test_ambiguous_native_start_never_retries_or_falls_back(self):
         import placement
         world = self.world('herdr1')
@@ -235,6 +259,7 @@ class PlacementTest(unittest.TestCase):
         worker = {'process': None, 'inject_hold': False, 'wrong_argv': False, 'wrong_pid': False}
         expected = ['claude', '--model', 'opus', '--effort', 'high', '--append-system-prompt-file',
                     str(self.home / '.agents/profiles/dev.claude.md'), 'fixture prompt']
+        expected_name = [None]
         original = world.native
         def native(argv, **kwargs):
             args = argv[3:] if argv and argv[0] == 'herdr' else []
@@ -250,6 +275,10 @@ class PlacementTest(unittest.TestCase):
                     tasks.save_task(self.root, changed)
                     worker['inject_hold'] = False
                 return '$ '
+            if args[:2] == ['agent', 'read']:
+                world.calls.append(copy.deepcopy(argv))
+                self.assertEqual(args[2], expected_name[0])
+                return 'Rate limit reached; try again later.\n'
             if args[:2] == ['agent', 'start']:
                 world.calls.append(copy.deepcopy(argv))
                 self.assertEqual(args[args.index('--') + 1:], expected[1:])
@@ -289,6 +318,7 @@ class PlacementTest(unittest.TestCase):
                 self.fail('valid native start was refused: ' + str(error))
             self.assertEqual(result['native_start']['state'], 'started')
             saved = tasks.read_task(self.root, task)
+            expected_name[0] = saved['attempts'][-1]['agent']
             self.assertTrue(placement.verify_started_attempt(self.root, saved, saved['attempts'][-1]))
             start_file = Path(saved['attempts'][-1]['native_start']['receipt'])
             start_bytes = start_file.read_bytes()
@@ -340,9 +370,111 @@ class PlacementTest(unittest.TestCase):
             child.terminate()
             child.wait()
             world.panes[-1]['agent_status'] = 'done'
+            detached = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', str(self.root / task)],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        start_new_session=True)
+            self.addCleanup(detached.wait)
+            self.addCleanup(detached.terminate)
+            with self.assertRaisesRegex(ValueError, 'attributed worker processes remain'):
+                tasks.run(settle, self.root)
+            detached.terminate()
+            detached.wait()
             settled = tasks.run(settle, self.root)['task']
             self.assertTrue(settled['worker_settled'])
+            settlement = settled['history'][-1]['settlement']
+            self.assertEqual(settlement['evidence_class'], placement.SETTLEMENT_EVIDENCE_CLASS)
+            self.assertEqual(settlement['attributed_live_pids'], [])
+            self.assertGreater(settlement['scan_counts']['stat_readable'], 0)
             self.assertTrue(placement.verify_lineage_settled(self.root, settled))
+            missing_class = copy.deepcopy(settled)
+            missing_class['history'][-1]['settlement'].pop('evidence_class')
+            self.assertFalse(placement.verify_lineage_settled(self.root, missing_class))
+            inspection = placement.capture_interruption_screen(self.root, settled, settled['attempts'][-1])
+            self.assertEqual(Path(inspection['path']).read_text(), 'Rate limit reached; try again later.\n')
+            self.assertEqual(inspection['matched'], 'rate limit')
+            self.assertEqual(inspection['attempt'], 1)
+            self.assertEqual(inspection['terminal_id'], opened['terminal_id'])
+            self.assertEqual(hashlib.sha256(Path(inspection['path']).read_bytes()).hexdigest(), inspection['sha256'])
+            settled['interruption_inspections'] = [inspection]
+            evidence = {'source': 'controller_screen', 'path': inspection['path'], 'sha256': inspection['sha256']}
+            verified = placement.verify_quota_interruption(self.root, settled, settled['attempts'][-1], evidence)
+            self.assertTrue(verified['screen_confirmed'])
+            self.assertFalse(verified['front_available'])
+            foreign = copy.deepcopy(settled)
+            foreign['interruption_inspections'][0]['attempt'] = 2
+            with self.assertRaisesRegex(ValueError, 'another attempt'):
+                placement.verify_quota_interruption(self.root, foreign, foreign['attempts'][-1], evidence)
+            with self.assertRaisesRegex(ValueError, 'not registered'):
+                placement.verify_quota_interruption(self.root, settled, settled['attempts'][-1],
+                                                     {**evidence, 'sha256': '0' * 64})
+            screen = Path(inspection['path'])
+            screen.write_text('Rate limit forged\n')
+            with self.assertRaisesRegex(ValueError, 'digest changed'):
+                placement.verify_quota_interruption(self.root, settled, settled['attempts'][-1], evidence)
+
+            # Synthetic Codex-shaped RPCs exercise real receipt and process checks;
+            # the only process started by this test remains inert Python.
+            from datetime import datetime, timedelta, timezone
+            codex = copy.deepcopy(settled)
+            attempt = codex['attempts'][-1]
+            attempt['kind'] = 'codex'
+            executable = str(Path(sys.executable).resolve())
+            executable_sha = hashlib.sha256(Path(executable).read_bytes()).hexdigest()
+            plan = {'codex_home': str(self.home / 'codex-profile'), 'native_executable': executable,
+                    'native_executable_sha256': executable_sha}
+            plan_file = self.root / task / 'synthetic-codex-plan.json'
+            plan_file.write_text(json.dumps(plan))
+            attempt['plan'], attempt['launch_plan'] = str(plan_file), plan
+            plan_sha = hashlib.sha256(plan_file.read_bytes()).hexdigest()
+            started = datetime.fromisoformat(attempt['native_start']['intent_at'])
+            stopped_at = started + timedelta(microseconds=1)
+            observed_at = stopped_at + timedelta(microseconds=1)
+            def rpc(name, account, stamp):
+                path = self.root / task / name
+                body = {'id': 2, 'result': {'accountId': account, 'ordinaryUsageAllowed': False,
+                    'rateLimits': {'limitId': 'codex', 'spendControlReached': False,
+                                   'primary': {'usedPercent': 100, 'resetsAt': int(time.time()) + 3600}}}}
+                path.write_text(json.dumps(body))
+                path.chmod(0o600)
+                return {'source': 'fixed_rpc', 'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+                        'host': __import__('socket').gethostname(), 'codex_home': plan['codex_home'],
+                        'account_sha256': hashlib.sha256(account.encode()).hexdigest(), 'plan_sha256': plan_sha,
+                        'native_executable': executable, 'native_executable_sha256': executable_sha,
+                        'owner_epoch': placement.owner_epoch(codex), 'observed_at': stamp.isoformat(),
+                        'process_proof': {'pid': os.getpid(), 'start_identity': 'fixture', 'executable_sha256': executable_sha}}
+            later = rpc('later-rpc.json', 'same-account', observed_at)
+            later['interruption_context'] = {'task': task, 'attempt': 1, 'nonce': attempt['nonce'],
+                'terminal_id': opened['terminal_id'], 'native_end': inspection['native_end'],
+                'stopped_at': stopped_at.isoformat()}
+            codex['quota_rpc_history'] = [later]
+            check_rpc = lambda item: placement.verify_quota_interruption(self.root, codex, attempt, item)
+            self.assertEqual(check_rpc(later)['account_continuity'],
+                             'not proven (no pre-start receipt); same prepared home')
+            earlier = rpc('earlier-rpc.json', 'same-account', started - timedelta(seconds=1))
+            codex['quota_rpc_history'] = [earlier, later]
+            self.assertEqual(check_rpc(later)['account_continuity'], 'matching pre-start account hash; same prepared home')
+            mismatch = rpc('mismatch-rpc.json', 'different-account', started - timedelta(seconds=1))
+            codex['quota_rpc_history'] = [mismatch, later]
+            with self.assertRaisesRegex(ValueError, 'differs from pre-start'):
+                check_rpc(later)
+            for field in ('codex_home', 'native_executable_sha256'):
+                altered = dict(later, **{field: 'foreign'})
+                codex['quota_rpc_history'] = [altered]
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'identity changed'):
+                    check_rpc(altered)
+            # Exercise the ledger screen adapter with the same fake native receiver.
+            attempt['native_session'] = '63203c83-4313-414d-a39a-981ab955448c'
+            codex['quota_rpc_history'] = []
+            tasks.save_task(self.root, codex)
+            command = tasks.parser().parse_args(['interruption-inspect', task, '--owner', self.owner])
+            captured = tasks.run(command, self.root)['inspection']
+            command = tasks.parser().parse_args(['quota-interrupt', task, '--owner', self.owner,
+                '--screen-ref', captured['path'], '--screen-sha256', captured['sha256'], '--remainder', 'finish fixture'])
+            episode = tasks.run(command, self.root)['quota_episode']
+            self.assertEqual(episode['state'], 'question_delivery_pending')
+            self.assertFalse(episode['front_available'])
+            self.assertEqual(episode['quota_status'], 'unknown')
+            self.assertEqual(episode['terminal_id'], opened['terminal_id'])
 
     def test_auto_hc_does_not_create_before_native_start_verifier_exists(self):
         world = self.world('hc')

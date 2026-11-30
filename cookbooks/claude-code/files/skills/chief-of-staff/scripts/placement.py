@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 LIMIT = 2 * 1024 * 1024
 DOC_LIMIT = 1024 * 1024
 CONTROLLER_ENV = {'COS_CONTROLLER_PANE', 'COS_CONTROLLER_SESSION'}
+SETTLEMENT_EVIDENCE_CLASS = 'group/session empty and attribution scan clean; detached unattributable descendants not observable (cooperative policy residual)'
 
 
 def validate_install_tree(installs_root, executable):
@@ -2695,6 +2696,12 @@ def read_started_receipt(root, task, attempt):
             or type(start.get('intent_boot_ticks')) is not int or start['intent_boot_ticks'] <= 0
             or not re.fullmatch(r'[a-f0-9]{64}', str(start.get('intent_token_sha256') or ''))):
         raise ValueError('native start is not a verified local Herdr worker')
+    try:
+        intent_at = datetime.fromisoformat(start['intent_at'])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError('native start intent time is invalid') from error
+    if intent_at.tzinfo is None:
+        raise ValueError('native start intent time lacks timezone')
     path = Path(start.get('receipt') or '')
     expected_path = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / (member['allocation_id'] + '.start.json')
     if path != expected_path:
@@ -2715,6 +2722,7 @@ def read_started_receipt(root, task, attempt):
               'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
               'intent_token_sha256': start.get('intent_token_sha256'),
               'intent_boot_ticks': start.get('intent_boot_ticks'),
+              'intent_at': start.get('intent_at'),
               'selection_source_sha256': selection_hash,
               'recipe_sha256': binding.get('recipe_sha256'),
               'shell_proof_sha256': hashlib.sha256(compact(member.get('unused_shell')).encode()).hexdigest()}
@@ -2726,6 +2734,7 @@ def read_started_receipt(root, task, attempt):
                and item.get('nonce') == attempt['nonce'] and item.get('allocation_id') == member['allocation_id']
                and item.get('intent_token_sha256') == start.get('intent_token_sha256')
                and item.get('intent_boot_ticks') == start.get('intent_boot_ticks')
+               and item.get('intent_at') == start.get('intent_at')
                and item.get('selection_source_sha256') == wanted['selection_source_sha256']
                and item.get('recipe_sha256') == wanted['recipe_sha256']
                and item.get('shell_proof_sha256') == wanted['shell_proof_sha256']]
@@ -2801,6 +2810,79 @@ def process_group_is_empty(group, session, allowed_pids=()):
     return not occupied
 
 
+def attributed_process_scan(task_directory, nonce, worker_pid, worker_start):
+    """Inventory readable Linux processes and attribute only observable matches."""
+    directory = str(task_directory)
+    if (not Path(directory).is_absolute() or not isinstance(nonce, str) or not nonce
+            or type(worker_pid) is not int or worker_pid <= 0 or not str(worker_start).isdigit()):
+        raise ValueError('attribution scan identity is invalid')
+    counts = {'seen': 0, 'stat_readable': 0, 'cmdline_readable': 0, 'unreadable': 0, 'vanished': 0}
+    processes = {}
+    for name in os.listdir('/proc'):
+        if not name.isdigit():
+            continue
+        counts['seen'] += 1
+        try:
+            raw = (Path('/proc') / name / 'stat').read_text().rsplit(') ', 1)
+            if len(raw) != 2 or len(raw[1].split()) <= 19:
+                raise ValueError('malformed stat')
+            fields = raw[1].split()
+            parent, start = int(fields[1]), fields[19]
+            counts['stat_readable'] += 1
+        except FileNotFoundError:
+            counts['vanished'] += 1
+            continue
+        except (PermissionError, ProcessLookupError, ValueError, OSError):
+            counts['unreadable'] += 1
+            continue
+        try:
+            command = (Path('/proc') / name / 'cmdline').read_bytes()
+            counts['cmdline_readable'] += 1
+        except FileNotFoundError:
+            counts['vanished'] += 1
+            continue
+        except (PermissionError, ProcessLookupError, OSError):
+            counts['unreadable'] += 1
+            command = b''
+        processes[int(name)] = {'parent': parent, 'start': start, 'state': fields[0], 'cmdline': command}
+    if os.getpid() not in processes:
+        raise ValueError('attribution scan failed its positive control')
+    worker = processes.get(worker_pid)
+    worker_valid = bool(worker and worker['start'] == str(worker_start))
+    attributed = []
+    for pid, process in processes.items():
+        if process['state'] in {'Z', 'X'}:
+            continue
+        command = process['cmdline']
+        matched = directory.encode() in command or nonce.encode() in command
+        parent, visited = process['parent'], set()
+        while not matched and worker_valid and parent in processes and parent not in visited:
+            if parent == worker_pid:
+                matched = True
+                break
+            visited.add(parent)
+            parent = processes[parent]['parent']
+        if matched:
+            attributed.append(pid)
+    return {'evidence_class': SETTLEMENT_EVIDENCE_CLASS, 'attributed_live_pids': sorted(attributed), 'counts': counts}
+
+
+def same_stopped_proof(first, second):
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return False
+    for value in (first, second):
+        scan = value.get('attribution_scan') or {}
+        counts = scan.get('counts')
+        if (scan.get('evidence_class') != SETTLEMENT_EVIDENCE_CLASS or scan.get('attributed_live_pids') != []
+                or not isinstance(counts, dict)
+                or set(counts) != {'seen', 'stat_readable', 'cmdline_readable', 'unreadable', 'vanished'}
+                or any(type(value) is not int or value < 0 for value in counts.values())
+                or counts['seen'] < 1 or counts['stat_readable'] < 1 or counts['cmdline_readable'] < 1):
+            return False
+    return {k: v for k, v in first.items() if k != 'attribution_scan'} == {
+        k: v for k, v in second.items() if k != 'attribution_scan'}
+
+
 def verify_stopped_attempt(root, task, attempt):
     """Check a started worker's receipt, current shell and empty process group."""
     from types import SimpleNamespace
@@ -2831,9 +2913,160 @@ def verify_stopped_attempt(root, task, attempt):
     if capture_unused_shell(backend, member) != shell or not process_group_is_empty(
             process['process_group'], process['session'], {shell['pid']}):
         raise ValueError('stopped worker changed during settlement verification')
+    scan = attributed_process_scan(Path(root) / task['id'], attempt['nonce'], process['pid'], process['start_identity'])
+    if scan['attributed_live_pids']:
+        raise ValueError('attributed worker processes remain: ' + ', '.join(map(str, scan['attributed_live_pids'])))
     return {'start_receipt_sha256': attempt['native_start']['receipt_sha256'], 'shell': shell,
             'process_group': process['process_group'], 'session': process['session'],
-            'coverage': 'process-group/session only; detached descendants are not observable'}
+            'attribution_scan': scan}
+
+
+def capture_interruption_screen(root, task, attempt):
+    """Read the bound native terminal; callers cannot supply screen bytes."""
+    from types import SimpleNamespace
+    member = attempt.get('placement') or {}
+    target = member.get('target') or {}
+    if (target.get('machine_id') or target.get('route') not in {'herdr1', 'hc'}
+            or not isinstance(member.get('terminal_id'), str) or not member['terminal_id']):
+        raise ValueError('interruption inspection requires a local native target')
+    stopped = verify_stopped_attempt(root, task, attempt)
+    stopped_at = datetime.now(timezone.utc).isoformat()
+    session = target.get('session')
+    args = SimpleNamespace(hc_session=session if target['route'] == 'hc' else None,
+                           herdr_session=session if target['route'] == 'herdr1' else None, machine=None)
+    backend = adapter(task['owner'], args)
+    if backend.target != target:
+        raise ValueError('interruption inspection target changed')
+    validate_binding(root, task, attempt, member.get('pane'), member.get('terminal_id'), backend=backend)
+    if target['route'] == 'herdr1':
+        raw = backend.call('agent', 'read', attempt['agent'], '--source', 'recent-unwrapped', '--lines', '40', raw=True)
+    else:
+        raw = native(['hc', 'read', '--json', member['terminal_id']], env=backend.env, raw=True)
+    if not isinstance(raw, str):
+        raise ValueError('native interruption screen is not text')
+    data = raw.encode('utf-8')
+    matched = next((token for token in ('usage limit', 'rate limit', 'quota exceeded', 'limit reached')
+                    if token in raw.lower()), None)
+    if not matched:
+        raise ValueError('native screen has no recognized quota or limit text')
+    if not same_stopped_proof(verify_stopped_attempt(root, task, attempt), stopped):
+        raise ValueError('worker stop proof changed during inspection')
+    observed = datetime.now(timezone.utc).isoformat()
+    directory_path = Path(root) / task['id']
+    path = directory_path / ('interruption-screen-' + secrets.token_hex(16) + '.txt')
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'wb') as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    record = {'schema': 'native-interruption-screen-v1', 'task': task['id'], 'attempt': attempt['number'],
+              'nonce': attempt['nonce'], 'owner': task['owner'], 'owner_epoch': owner_epoch(task),
+              'terminal_id': member.get('terminal_id'), 'pane': member.get('pane'), 'target': target,
+              'path': str(path), 'sha256': hashlib.sha256(data).hexdigest(), 'matched': matched,
+              'stopped_at': stopped_at, 'observed_at': observed, 'native_end': stopped}
+    receipt_path = path.with_suffix('.json')
+    record['receipt'], record['receipt_sha256'] = receipt(receipt_path, record)
+    return record
+
+
+def verify_quota_interruption(root, task, attempt, evidence):
+    """Verify registered post-stop native evidence against the frozen attempt."""
+    if evidence.get('source') == 'fixed_rpc':
+        import tasks
+        if attempt.get('kind') != 'codex':
+            raise ValueError('post-stop RPC requires a Codex attempt')
+        if sum(item == evidence for item in task.get('quota_rpc_history', [])) != 1:
+            raise ValueError('post-stop quota status is not registered')
+        context = evidence.get('interruption_context') or {}
+        member = attempt.get('placement') or {}
+        plan = attempt.get('launch_plan') or {}
+        plan_path = Path(attempt.get('plan') or '')
+        if not plan_path.is_absolute() or not plan_path.is_relative_to(Path(root) / task['id']):
+            raise ValueError('post-stop quota plan is foreign')
+        plan_raw = read_bytes(plan_path, limit=1024 * 1024)
+        if (hashlib.sha256(plan_raw).hexdigest() != evidence.get('plan_sha256')
+                or json.loads(plan_raw) != plan
+                or evidence.get('codex_home') != plan.get('codex_home')
+                or evidence.get('native_executable') != plan.get('native_executable')
+                or evidence.get('native_executable_sha256') != plan.get('native_executable_sha256')):
+            raise ValueError('post-stop quota prepared home, plan or binary identity changed')
+        expected = {'task': task['id'], 'attempt': attempt['number'], 'nonce': attempt['nonce'],
+                    'terminal_id': member.get('terminal_id')}
+        if (any(context.get(key) != value for key, value in expected.items())
+                or not member.get('terminal_id') or evidence.get('owner_epoch') != owner_epoch(task)
+                or not same_stopped_proof(verify_stopped_attempt(root, task, attempt), context.get('native_end'))):
+            raise ValueError('post-stop quota status scope or stop proof changed')
+        stopped = datetime.fromisoformat(context['stopped_at'].replace('Z', '+00:00'))
+        observed = datetime.fromisoformat(evidence['observed_at'].replace('Z', '+00:00'))
+        started = datetime.fromisoformat(attempt['native_start']['intent_at'].replace('Z', '+00:00'))
+        if any(value.tzinfo is None for value in (started, stopped, observed)) or not started <= stopped <= observed:
+            raise ValueError('post-stop quota status ordering changed')
+        tasks.registered_codex_signal(root, task, evidence, codex_home=plan['codex_home'],
+                                      executable=plan['native_executable'], at=int(observed.timestamp()))
+        earlier = []
+        for item in task.get('quota_rpc_history', []):
+            if item.get('plan_sha256') != evidence['plan_sha256'] or item == evidence:
+                continue
+            try:
+                at = datetime.fromisoformat(item['observed_at'].replace('Z', '+00:00'))
+            except (KeyError, TypeError, ValueError):
+                raise ValueError('pre-start quota account receipt has invalid time')
+            if at.tzinfo is None:
+                raise ValueError('pre-start quota account receipt lacks timezone')
+            if at <= started:
+                tasks.registered_codex_signal(root, task, item, codex_home=plan['codex_home'],
+                                              executable=plan['native_executable'], at=int(at.timestamp()))
+                earlier.append((at, item))
+        continuity = 'not proven (no pre-start receipt); same prepared home'
+        if earlier:
+            prior = max(earlier, key=lambda pair: pair[0])[1]
+            if prior.get('account_sha256') != evidence.get('account_sha256'):
+                raise ValueError('post-stop quota account differs from pre-start receipt')
+            continuity = 'matching pre-start account hash; same prepared home'
+        return {'stopped': True, 'attempt': attempt['number'], 'nonce': attempt['nonce'],
+                'session': attempt.get('native_session') or attempt.get('observed_session'),
+                'host': __import__('socket').gethostname(), 'receipt_sha256': evidence['sha256'],
+                'started_at': started.isoformat(), 'stopped_at': context['stopped_at'],
+                'observed_at': evidence['observed_at'], 'account_continuity': continuity,
+                'front_available': False, 'front_owner': task['owner']}
+    if evidence.get('source') != 'controller_screen':
+        raise ValueError('native interruption source verification is unavailable')
+    matches = [item for item in task.get('interruption_inspections', [])
+               if item.get('path') == evidence.get('path') and item.get('sha256') == evidence.get('sha256')]
+    if len(matches) != 1:
+        raise ValueError('native interruption inspection is not registered')
+    record = matches[0]
+    member = attempt.get('placement') or {}
+    expected = {'schema': 'native-interruption-screen-v1', 'task': task['id'], 'attempt': attempt['number'],
+                'nonce': attempt['nonce'], 'owner': task['owner'], 'owner_epoch': owner_epoch(task),
+                'terminal_id': member.get('terminal_id'), 'pane': member.get('pane'), 'target': member.get('target')}
+    if any(record.get(key) != value for key, value in expected.items()):
+        raise ValueError('native interruption inspection belongs to another attempt or terminal')
+    path, receipt_path = Path(record.get('path') or ''), Path(record.get('receipt') or '')
+    directory_path = Path(root) / task['id']
+    if path.parent != directory_path or receipt_path != path.with_suffix('.json'):
+        raise ValueError('native interruption inspection path is foreign')
+    raw, saved = read_bytes(path), read_bytes(receipt_path)
+    if (hashlib.sha256(raw).hexdigest() != record.get('sha256')
+            or hashlib.sha256(saved).hexdigest() != record.get('receipt_sha256')):
+        raise ValueError('native interruption inspection digest changed')
+    document = json.loads(saved)
+    if document != {key: value for key, value in record.items() if key not in {'receipt', 'receipt_sha256'}}:
+        raise ValueError('native interruption inspection receipt changed')
+    matched = record.get('matched')
+    if matched not in {'usage limit', 'rate limit', 'quota exceeded', 'limit reached'} or matched not in raw.decode('utf-8').lower():
+        raise ValueError('native interruption screen match changed')
+    if not same_stopped_proof(verify_stopped_attempt(root, task, attempt), record.get('native_end')):
+        raise ValueError('native interruption stop proof changed')
+    stopped = datetime.fromisoformat(record['stopped_at'])
+    observed = datetime.fromisoformat(record['observed_at'])
+    if stopped.tzinfo is None or observed.tzinfo is None or stopped > observed:
+        raise ValueError('native interruption inspection ordering changed')
+    return {'screen_confirmed': True, 'stopped': True, 'attempt': attempt['number'], 'nonce': attempt['nonce'],
+            'session': attempt.get('native_session') or attempt.get('observed_session'),
+            'host': __import__('socket').gethostname(), 'receipt_sha256': record['sha256'],
+            'started_at': attempt['created_at'], 'stopped_at': record['stopped_at'], 'observed_at': record['observed_at'],
+            'front_available': False, 'front_owner': task['owner']}
 
 
 def verify_lineage_settled(root, task):
@@ -2846,9 +3079,12 @@ def verify_lineage_settled(root, task):
         if attempt.get('native_started'):
             evidence = [item.get('settlement') for item in task.get('history', [])
                         if (item.get('settlement') or {}).get('attempt') == attempt.get('number')]
-            if not evidence or evidence[-1].get('no_background_work') is not True:
+            if (not evidence or evidence[-1].get('no_background_work') is not True
+                    or evidence[-1].get('evidence_class') != SETTLEMENT_EVIDENCE_CLASS
+                    or evidence[-1].get('attributed_live_pids') != []
+                    or evidence[-1].get('scan_counts') != (evidence[-1].get('native_end') or {}).get('attribution_scan', {}).get('counts')):
                 return False
-            if evidence[-1].get('native_end') != verify_stopped_attempt(root, task, attempt):
+            if not same_stopped_proof(evidence[-1].get('native_end'), verify_stopped_attempt(root, task, attempt)):
                 return False
         elif attempt.get('placement'):
             return False
@@ -2921,16 +3157,19 @@ def start_worker(root, task, args, save_task):
     ticks = int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf('SC_CLK_TCK'))
     token = secrets.token_hex(32)
     token_hash = hashlib.sha256(token.encode()).hexdigest()
+    intent_at = datetime.now(timezone.utc).isoformat()
     selection_hash = (task.get('quota_selection') or {}).get('source', {}).get('sha256')
     shell_hash = hashlib.sha256(compact(shell).encode()).hexdigest()
     intent = {'kind': 'start_intent', 'task_id': task['id'], 'attempt': attempt['number'],
               'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
               'intent_token_sha256': token_hash, 'intent_boot_ticks': ticks,
+              'intent_at': intent_at,
               'selection_source_sha256': selection_hash, 'recipe_sha256': binding['recipe_sha256'],
               'shell_proof_sha256': shell_hash}
     task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'], intent,
                                                                expected_head=task['lineage']['index_head'])
     attempt['native_start'] = {'state': 'intent', 'intent_token_sha256': token_hash, 'intent_boot_ticks': ticks,
+                               'intent_at': intent_at,
                                'selection_source_sha256': selection_hash}
     tasks.advance_selection(root, task, pending_start=token)
     save_task(root, task)
@@ -2953,6 +3192,7 @@ def start_worker(root, task, args, save_task):
         doc = {'schema': 'native-start-v1', 'task': task['id'], 'attempt': attempt['number'],
                'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
                'intent_token_sha256': token_hash, 'intent_boot_ticks': ticks,
+               'intent_at': intent_at,
                'selection_source_sha256': selection_hash, 'recipe_sha256': binding['recipe_sha256'],
                'shell_proof_sha256': shell_hash, 'response': response, 'process': process}
         path = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / (member['allocation_id'] + '.start.json')

@@ -581,6 +581,8 @@ Reviewing requires envelope receipt and observed matching model/effort.
 Cancelled/accepted do not require fresh observation. needs-user requires an
 explicit settled record and a native session UUID, not model observation:
 
+The settlement evidence class is exactly: "group/session empty and attribution scan clean; detached unattributable descendants not observable (cooperative policy residual)".
+
 ```bash
 python3 "$skill/scripts/tasks.py" settle "$task" --owner "$owner" \
   --session-id "$session_id" --note 'No unfinished work or background waits remain' \

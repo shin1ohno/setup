@@ -1410,7 +1410,7 @@ class NewTaskOriginTest(unittest.TestCase):
                 tasks.run(args, self.root)
             args.rollout_sha256 = digest
             episode = tasks.run(args, self.root)['quota_episode']
-        self.assertEqual(episode['state'], 'post_start_owner_pending')
+        self.assertEqual(episode['state'], 'question_delivery_pending')
         self.assertEqual(episode['trigger_source'], 'native_rollout')
         self.assertEqual(episode['trigger_line'], 3)
         self.assertEqual(episode['quota_status'], 'exhausted')
@@ -1891,6 +1891,9 @@ class NewTaskOriginTest(unittest.TestCase):
         request_path.write_text('synthetic frozen question')
         episode = {'state': 'question_delivery_pending', 'task': task['id'], 'harness': 'codex',
                    'generation': 1, 'owner_epoch': epoch, 'lineage_digest': digest,
+                   'attempt': 1, 'terminal_id': 'fixture-terminal',
+                   'observed_at': (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
+                   'created_at': (datetime.now(timezone.utc) - timedelta(seconds=4)).isoformat(),
                    'remainder_digest': 'a' * 64, 'exclusions_digest': exclusion_digest,
                    'request_path': str(request_path), 'request_sha256': hashlib.sha256(request_path.read_bytes()).hexdigest(),
                    'question': 'Wait or authorize remainder?', 'asked_by': 'front',
@@ -1901,8 +1904,9 @@ class NewTaskOriginTest(unittest.TestCase):
         tasks.save_task(self.root, task)
         doc = {'kind': 'owner decision via question tool', 'task': task['id'], 'request': str(request_path),
                'verified_by_front': 'verified fixture', 'question': episode['question'], 'answer': 'Wait',
-               'asked_by': 'front', 'at': '2026-11-30T10:00:00Z', 'choice': 'wait_same',
-               'episode': {'harness': 'codex', 'generation': 1, 'owner_epoch': epoch},
+               'asked_by': 'front', 'at': (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), 'choice': 'wait_same',
+               'episode': {'harness': 'codex', 'generation': 1, 'owner_epoch': epoch,
+                           'attempt': 1, 'terminal_id': 'fixture-terminal'},
                'lineage': {'digest': digest}, 'granted': {'remainder_digest': 'a' * 64, 'exclusions_digest': exclusion_digest}}
         path = self.root / task['id'] / 'decision.json'
         path.write_text(json.dumps(doc))
@@ -1931,6 +1935,16 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'scope'):
             resolve()
         doc['episode']['generation'] = 1
+        doc['episode']['terminal_id'] = 'foreign-terminal'
+        path.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, 'attempt or terminal'):
+            resolve()
+        doc['episode']['terminal_id'] = 'fixture-terminal'
+        doc['at'] = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+        path.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, 'follow the interruption'):
+            resolve()
+        doc['at'] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
         doc['choice'] = 'authorize_claude_remainder'
         path.write_text(json.dumps(doc))
         with self.assertRaisesRegex(ValueError, 'choice'):
@@ -1939,6 +1953,8 @@ class NewTaskOriginTest(unittest.TestCase):
         path.write_text(json.dumps(doc))
         current = resolve()['task']
         self.assertEqual(current['quota_episode']['state'], 'quota_reset_wait')
+        self.assertTrue(current['quota_episode']['front_available'])
+        self.assertEqual(current['quota_episode']['front_evidence_class'], 'controller-attested decision file')
         self.assertNotIn('owner_grant', current['quota_episode'])
         with self.assertRaisesRegex(ValueError, 'already been consumed'):
             resolve()
@@ -2167,7 +2183,7 @@ class NewTaskOriginTest(unittest.TestCase):
         tasks.save_task(self.root, current)
         interrupt = tasks.parser().parse_args(['quota-interrupt', task['id'], '--owner', 'controller',
             '--receipt-sha256', saved['sha256'], '--remainder', 'finish the allowed work'])
-        with self.assertRaisesRegex(ValueError, 'binding verification is unavailable'):
+        with self.assertRaisesRegex(ValueError, 'quota plan is foreign'):
             tasks.run(interrupt, self.root)
         proof = {'stopped': True, 'attempt': 1, 'nonce': 'nonce-fixture', 'receipt_sha256': saved['sha256'],
                  'session': 'session-fixture', 'host': socket.gethostname(), 'stopped_at': saved['observed_at'],
@@ -2246,7 +2262,7 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(episode['quota_status'], 'unknown')
         self.assertEqual(episode['reason'], 'native_quota_interruption_unverified')
         self.assertIsNone(episode['reset'])
-        self.assertEqual(episode['state'], 'post_start_owner_pending')
+        self.assertEqual(episode['state'], 'question_delivery_pending')
         self.assertEqual(episode['coverage'], 'coverage_unverified')
         inspection = self.root / task['id'] / 'clearance.fixture'
         inspection.write_text('synthetic bound inspection')

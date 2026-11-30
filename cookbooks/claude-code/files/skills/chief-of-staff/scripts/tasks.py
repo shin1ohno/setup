@@ -220,7 +220,7 @@ def parser():
     journal = sub.add_parser("journal", help="Append one line to today's controller journal")
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
-    for name in ("show", "attempt", "bind", "update", "reported", "extend", "workspace", "quota", "quota-interrupt", "quota-clear", "quota-resolve", "continuation-plan", "policy-question", "policy-release", "policy-scan", "policy-dialog", "receive", "observe",
+    for name in ("show", "attempt", "bind", "update", "reported", "extend", "workspace", "quota", "interruption-inspect", "quota-interrupt", "quota-clear", "quota-resolve", "continuation-plan", "policy-question", "policy-release", "policy-scan", "policy-dialog", "receive", "observe",
                  "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "worker-start", "helper-start", "placement-prune", "settle", "launch-command", "wait-on"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
@@ -247,6 +247,7 @@ def parser():
             cmd.add_argument('--hc-session',required=True,type=nonempty)
             cmd.add_argument('--ordinal',type=positive)
         elif name == "settle":
+            cmd.description = placement.SETTLEMENT_EVIDENCE_CLASS
             cmd.add_argument("--session-id", type=nonempty)
             cmd.add_argument("--evidence", action="append", required=True, type=nonempty)
             cmd.add_argument("--note", required=True, type=nonempty)
@@ -1469,7 +1470,7 @@ def registered_codex_signal(root, task, receipt, *, codex_home, executable, at):
         observed = datetime.fromisoformat(receipt['observed_at'].replace('Z', '+00:00'))
         if observed.tzinfo is None:
             raise ValueError('missing observation timezone')
-        timestamp = observed.timestamp()
+        timestamp = int(observed.timestamp())
         data = json.loads(raw)
         native = data['result']
         account = native['accountId']
@@ -2347,6 +2348,18 @@ def run(args, root):
             raise ValueError('prepared Codex executable is absent')
         if quota.executable_digest(executable, deadline=deadline - 2) != expected_digest:
             raise ValueError('prepared Codex executable digest changed')
+        interruption_context = None
+        current_attempt = (task.get('attempts') or [None])[-1]
+        if current_attempt and current_attempt.get('native_started') and current_attempt.get('kind') == 'codex' and task.get('worker_settled'):
+            settlements = [item for item in task.get('history', []) if isinstance(item.get('settlement'), dict)
+                           and item['settlement'].get('attempt') == current_attempt['number']
+                           and item['settlement'].get('no_background_work') is True
+                           and isinstance(item['settlement'].get('native_end'), dict)]
+            if settlements:
+                member = current_attempt.get('placement') or {}
+                interruption_context = {'task': task['id'], 'attempt': current_attempt['number'],
+                    'nonce': current_attempt['nonce'], 'terminal_id': member.get('terminal_id'),
+                    'native_end': settlements[-1]['settlement']['native_end'], 'stopped_at': settlements[-1]['at']}
         status, raw = quota.codex_status_rpc(directory, prepared_home, executable, expected_digest, deadline=deadline)
         evidence = None
         if raw is not None:
@@ -2376,7 +2389,9 @@ def run(args, root):
                         'native_executable': executable, 'native_executable_sha256': expected_digest,
                         'plan_sha256': args.plan_sha256, 'owner_epoch': placement.owner_epoch(task),
                         'process_proof': proof,
-                        'observed_at': now(), 'signal': signal}
+                        'observed_at': datetime.now(timezone.utc).isoformat(), 'signal': signal}
+            if interruption_context:
+                evidence['interruption_context'] = interruption_context
             task.setdefault('quota_rpc_history', []).append(evidence)
         result['quota'] = {'transport': status, 'evidence': evidence}
         if evidence and evidence['signal'].get('status') == 'exhausted':
@@ -2388,6 +2403,15 @@ def run(args, root):
                 result['quota']['prestart_skip'] = {'authority': 'none',
                                                     'reason': 'prestart_proof_unavailable'}
         event(task, 'Acquired fixed Codex quota status')
+    elif args.command == 'interruption-inspect':
+        if not args.owner or task.get('quota_policy') != 'auto-v1' or not task.get('attempts'):
+            raise ValueError('interruption inspection requires an owned auto-v1 attempt')
+        attempt = task['attempts'][-1]
+        if attempt.get('kind') not in {'codex', 'agy'}:
+            raise ValueError('interruption inspection requires a Codex or agy worker')
+        result['inspection'] = placement.capture_interruption_screen(root, task, attempt)
+        task.setdefault('interruption_inspections', []).append(result['inspection'])
+        event(task, 'Recorded bound native interruption screen', [result['inspection']['path']])
     elif args.command == 'quota-interrupt':
         if task.get('quota_policy') != 'auto-v1' or not task.get('attempts'):
             raise ValueError('quota interruption requires a started auto-v1 attempt')
@@ -2467,7 +2491,7 @@ def run(args, root):
             observed, bound = observed_time.timestamp(), bound_time.timestamp()
         except (ValueError, TypeError, KeyError) as error:
             raise ValueError('quota interruption timing is invalid') from error
-        if not bound <= observed <= at or at >= observed + 60:
+        if not bound <= observed <= datetime.now(timezone.utc).timestamp() or at >= observed + 60:
             raise ValueError('quota interruption requires fresh bound native evidence')
         if is_screen:
             signal = quota.unknown('native_quota_interruption_unverified')
@@ -2490,6 +2514,7 @@ def run(args, root):
         generation = max(generations + [current.get('generation', 0)]) + 1
         request = {'kind': 'quota-interruption-question-v1', 'task': task['id'], 'attempt': attempt['number'],
                    'nonce': attempt['nonce'], 'generation': generation, 'lineage_digest': snapshot['digest'],
+                   'terminal_id': (attempt.get('placement') or {}).get('terminal_id'),
                    'owner_epoch': placement.owner_epoch(task), 'remainder_digest': remainder_digest,
                    'exclusions_digest': quota.exclusion_digest(exclusions), 'hold_generation': hold.get('generation'),
                    'trigger_sha256': trigger_sha256, 'trigger_source': receipt['source'], 'trigger_path': receipt['path'],
@@ -2512,8 +2537,10 @@ def run(args, root):
                 os.fsync(stream.fileno())
         if current:
             task.setdefault('quota_episode_history', []).append(dict(current))
-        episode = {'state': 'post_start_owner_pending' if proof['front_available'] else 'question_delivery_pending',
+        episode = {'state': 'question_delivery_pending',
                    'task': task['id'], 'harness': harness, 'attempt': attempt['number'], 'nonce': attempt['nonce'],
+                   'terminal_id': (attempt.get('placement') or {}).get('terminal_id'),
+                   'created_at': datetime.now(timezone.utc).isoformat(),
                    'generation': generation, 'owner_epoch': request['owner_epoch'], 'lineage_digest': snapshot['digest'],
                    'remainder_digest': remainder_digest, 'exclusions_digest': request['exclusions_digest'],
                    'hold_generation': request['hold_generation'],
@@ -2521,10 +2548,11 @@ def run(args, root):
                    'trigger_line': receipt.get('line'),
                    'native_session': native_session, 'host': proof['host'], 'observed_at': observed_time.isoformat(),
                    'quota_status': signal['status'], 'reason': signal['reason'],
+                   'account_continuity': proof.get('account_continuity'),
                    'reset': signal['reset'], 'coverage': 'coverage_unverified',
                    'request_path': str(request_path), 'request_sha256': hashlib.sha256(raw).hexdigest(),
                    'question': question['question'], 'answer_by_choice': question['answer_by_choice'],
-                   'asked_by': proof['front_owner']}
+                   'asked_by': proof['front_owner'], 'front_available': False}
         task['quota_episode'] = episode
         task.pop('quota_selection', None)
         task['state'] = 'needs-user'
@@ -2786,6 +2814,8 @@ def run(args, root):
             raise ValueError('quota question request changed')
         expected = {'task': task['id'], 'harness': episode['harness'], 'generation': episode['generation'],
                     'owner_epoch': episode['owner_epoch'], 'lineage_digest': episode['lineage_digest'],
+                    'attempt': episode['attempt'], 'terminal_id': episode.get('terminal_id'),
+                    'observed_at': episode['created_at'],
                     'remainder_digest': episode['remainder_digest'], 'exclusions_digest': episode['exclusions_digest'],
                     'request': str(request_path), 'question': episode['question'], 'asked_by': episode['asked_by'],
                     'answer_by_choice': episode['answer_by_choice']}
@@ -2794,6 +2824,9 @@ def run(args, root):
                for item in episode.get('decisions', [])):
             raise ValueError('quota decision has already been consumed')
         episode.setdefault('decisions', []).append(decision)
+        episode['front_available'] = True
+        episode['front_evidence_class'] = 'controller-attested decision file'
+        episode['front_evidence'] = decision['source']
         if decision['choice'] == 'wait_same':
             episode['state'] = 'quota_reset_wait'
             episode.pop('owner_grant', None)
@@ -2863,10 +2896,16 @@ def run(args, root):
             session = attempt.get("observed_session")
         if task["state"] == "needs-user" and not re.fullmatch(UUID, session or ""):
             raise ValueError("settled needs-user worker requires a recorded native session UUID")
+        if not placement.same_stopped_proof(native_end, native_end):
+            raise ValueError('settlement requires clean native process attribution evidence')
         task["worker_settled"] = True
-        event(task, "Worker settled; no outstanding background work: " + args.note, args.evidence)
+        event(task, "Worker settlement evidence: " + args.note, args.evidence)
+        task['history'][-1]['at'] = datetime.now(timezone.utc).isoformat()
         task['history'][-1]['settlement']=dict(attempt=attempt['number'],native_session=session,
-                                               no_background_work=True, native_end=native_end)
+                                               no_background_work=True, native_end=native_end,
+                                               evidence_class=placement.SETTLEMENT_EVIDENCE_CLASS,
+                                               attributed_live_pids=(native_end or {}).get('attribution_scan', {}).get('attributed_live_pids'),
+                                               scan_counts=(native_end or {}).get('attribution_scan', {}).get('counts'))
     elif args.command == 'placement-prune':
         result.update(placement.prune_placement(root,task,args,model_matches))
         event(task,'Pruned only the finished allocation leaf; retained anchor')

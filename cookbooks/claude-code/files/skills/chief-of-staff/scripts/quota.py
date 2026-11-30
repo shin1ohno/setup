@@ -670,6 +670,16 @@ def read_quota_decision(path, digest, pointer, expected):
               'exclusions_digest': doc['granted'].get('exclusions_digest'), 'owner_epoch': episode.get('owner_epoch')}
     if actual != {k: expected[k] for k in required}:
         raise ValueError('decision scope does not match the active episode')
+    for key in ('attempt', 'terminal_id'):
+        if key in expected and (expected[key] is None or episode.get(key) != expected[key]):
+            raise ValueError('decision attempt or terminal differs from the interruption')
+    if 'observed_at' in expected:
+        try:
+            observed = datetime.fromisoformat(expected['observed_at'].replace('Z', '+00:00'))
+        except (ValueError, AttributeError) as error:
+            raise ValueError('interruption timestamp is invalid') from error
+        if observed.tzinfo is None or at <= observed or at > datetime.now(timezone.utc):
+            raise ValueError('decision must follow the interruption inspection')
     choice = doc.get('choice')
     if choice not in {'wait_same', 'authorize_claude_remainder', 'stop', 'defer'}:
         raise ValueError('unsupported quota decision choice')
@@ -677,7 +687,7 @@ def read_quota_decision(path, digest, pointer, expected):
     if (not isinstance(choices, dict) or not isinstance(choices.get(choice), str)
             or (choice not in {'stop', 'defer'} and choices[choice] != doc['answer'])):
         raise ValueError('decision choice does not match the frozen question answer')
-    return {'choice': choice, 'source': {'path': str(path), 'sha256': digest, 'pointer': pointer},
+    return {'choice': choice, 'source': {'path': str(path), 'sha256': digest, 'pointer': pointer}, 'at': doc['at'],
             'scope': actual}
 
 

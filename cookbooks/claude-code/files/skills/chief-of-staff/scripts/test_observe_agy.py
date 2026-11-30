@@ -333,7 +333,7 @@ class NativeEvidenceTest(unittest.TestCase):
         args = tasks.parser().parse_args(['settle', task['id'], '--owner', 'controller', '--note', 'stopped',
                                           '--evidence', 'fixture', '--session-id', SESSION])
         with patch.object(tasks.Path, 'home', return_value=self.root), \
-             patch.object(tasks.placement, 'verify_agy_settlement', return_value={'receipt': 'fixture'}, create=True):
+             patch.object(tasks.placement, 'verify_agy_settlement', return_value={'receipt': 'fixture', 'attribution_scan': {'evidence_class': tasks.placement.SETTLEMENT_EVIDENCE_CLASS, 'attributed_live_pids': [], 'counts': {'seen': 1, 'stat_readable': 1, 'cmdline_readable': 1, 'unreadable': 0, 'vanished': 0}}}, create=True):
             tasks.run(args, root)
         saved = tasks.read_task(root, task['id'])['attempts'][0]
         self.assertEqual(saved['identity_verified']['session'], SESSION)
@@ -344,7 +344,7 @@ class NativeEvidenceTest(unittest.TestCase):
         metadata.write_text(json.dumps(self.cache))
         tasks.save_task(root, task)
         with patch.object(tasks.Path, 'home', return_value=self.root), \
-             patch.object(tasks.placement, 'verify_agy_settlement', return_value={'receipt': 'fixture'}, create=True):
+             patch.object(tasks.placement, 'verify_agy_settlement', return_value={'receipt': 'fixture', 'attribution_scan': {'evidence_class': tasks.placement.SETTLEMENT_EVIDENCE_CLASS, 'attributed_live_pids': [], 'counts': {'seen': 1, 'stat_readable': 1, 'cmdline_readable': 1, 'unreadable': 0, 'vanished': 0}}}, create=True):
             with self.assertRaisesRegex(ValueError, 'cache session mismatch'):
                 tasks.run(args, root)
         self.assertNotIn('native_session', tasks.read_task(root, task['id'])['attempts'][0])
