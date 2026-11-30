@@ -647,7 +647,8 @@ def owner_request(receipt_path, controller_owner, action_id):
 
 def lineage_execution(tasks, request_key, action_id, index, *, child=None, parent=None, predecessor=None):
     """Summarize durable lineage execution; unknown history never proves no prior work."""
-    if not isinstance(index, dict) or index.get('request_key') != request_key or index.get('action_id') != action_id:
+    if (not isinstance(index, dict) or index.get('schema') != 'lineage-execution-v1'
+            or index.get('request_key') != request_key or index.get('action_id') != action_id):
         raise ValueError('lineage execution index is missing or foreign')
     entries = index.get('entries')
     if not isinstance(entries, list) or not isinstance(tasks, list):
@@ -703,7 +704,7 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
         else:
             raise ValueError('unknown lineage execution event')
     for task_id, task in known.items():
-        if index.get('schema') == 'lineage-execution-v1' and task_id not in member_ids:
+        if task_id not in member_ids:
             missing = True
         for attempt in task.get('attempts', []):
             if (task_id, attempt.get('number')) not in reserved:

@@ -565,24 +565,29 @@ class OwnerRequestTest(unittest.TestCase):
 
 class LineageExecutionTest(unittest.TestCase):
     def index(self, entries=()):
-        return {'request_key': 'request-1', 'action_id': 'action-1', 'entries': list(entries)}
+        return {'schema': 'lineage-execution-v1', 'request_key': 'request-1', 'action_id': 'action-1', 'entries': list(entries)}
+
+    def member(self, task_id):
+        return {'task_id': task_id, 'request_key': 'request-1', 'action_id': 'action-1',
+                'kind': 'member', 'origin_receipt_sha256': 'a' * 64}
 
     def test_prior_execution_and_budget_survive_rerun(self):
-        tasks_ = [{'id': 'first', 'request_key': 'request-1', 'action_id': 'action-1',
+        tasks_ = [{'id': 'first', 'origin': {'request_key': 'request-1', 'action_id': 'action-1', 'receipt_sha256': 'a' * 64},
                    'attempts': [{'number': 1, 'native_started': True}]},
-                  {'id': 'second', 'request_key': 'request-1', 'action_id': 'action-1', 'attempts': []}]
+                  {'id': 'second', 'origin': {'request_key': 'request-1', 'action_id': 'action-1', 'receipt_sha256': 'a' * 64}, 'attempts': []}]
         entry = {'task_id': 'first', 'request_key': 'request-1', 'action_id': 'action-1', 'kind': 'reserve', 'attempt': 1}
-        result = quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index([entry]))
+        entries = [self.member('first'), self.member('second'), entry]
+        result = quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index(entries))
         self.assertEqual(result['spent_attempts'], 1)
         self.assertFalse(result['no_prior_execution'])
         tasks_[0]['attempts'][0].pop('native_started')
-        self.assertTrue(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index([entry]))['no_prior_execution'])
+        self.assertTrue(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index(entries))['no_prior_execution'])
         tasks_[0]['attempts'][0]['placement'] = {'state': 'creating'}
-        self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index([entry]))['no_prior_execution'])
+        self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index(entries))['no_prior_execution'])
         tasks_[0]['attempts'][0].pop('placement')
         for kind in ('start', 'helper_start', 'ambiguous_start'):
             event = dict(entry, kind=kind)
-            self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index([entry, event]))['no_prior_execution'])
+            self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index(entries + [event]))['no_prior_execution'])
         self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index())['no_prior_execution'])
 
     def test_pruned_index_member_never_proves_zero_execution(self):
@@ -595,11 +600,11 @@ class LineageExecutionTest(unittest.TestCase):
         self.assertEqual(result['spent_attempts'], 1)
 
     def test_index_recognizes_task_ledger_origin_shape(self):
-        task = {'id': 'one', 'origin': {'request_key': 'request-1', 'action_id': 'action-1'},
+        task = {'id': 'one', 'origin': {'request_key': 'request-1', 'action_id': 'action-1', 'receipt_sha256': 'a' * 64},
                 'attempts': [{'number': 1, 'native_started': True}]}
         entry = {'task_id': 'one', 'request_key': 'request-1', 'action_id': 'action-1',
                  'kind': 'reserve', 'attempt': 1}
-        result = quota.lineage_execution([task], 'request-1', 'action-1', self.index([entry]))
+        result = quota.lineage_execution([task], 'request-1', 'action-1', self.index([self.member('one'), entry]))
         self.assertEqual(result['members'], ['one'])
         self.assertFalse(result['no_prior_execution'])
         self.assertFalse(result['history_incomplete'])
@@ -615,6 +620,9 @@ class LineageExecutionTest(unittest.TestCase):
         self.assertFalse(quota.lineage_execution([task], 'request-1', 'action-1', index)['no_prior_execution'])
         index['entries'] = [dict(member, origin_receipt_sha256='b' * 64)]
         self.assertFalse(quota.lineage_execution([task], 'request-1', 'action-1', index)['no_prior_execution'])
+        index.pop('schema')
+        with self.assertRaisesRegex(ValueError, 'index is missing or foreign'):
+            quota.lineage_execution([task], 'request-1', 'action-1', index)
 
     def test_pre_cutover_rerun_requires_validated_predecessor(self):
         old = {'id': 'old', 'pre_cutover': True, 'linear': {'child': 'SH1-123', 'parent': 'SH1-1'},
@@ -638,12 +646,12 @@ class LineageExecutionTest(unittest.TestCase):
 
     def test_uncertain_allocations_never_prove_no_prior_execution(self):
         base = {'task_id': 'one', 'request_key': 'request-1', 'action_id': 'action-1', 'kind': 'allocated_shell'}
-        members = [{'id': 'one', 'request_key': 'request-1', 'action_id': 'action-1', 'attempts': []}]
-        self.assertFalse(quota.lineage_execution(members, 'request-1', 'action-1', self.index([base]))['no_prior_execution'])
+        members = [{'id': 'one', 'origin': {'request_key': 'request-1', 'action_id': 'action-1', 'receipt_sha256': 'a' * 64}, 'attempts': []}]
+        self.assertFalse(quota.lineage_execution(members, 'request-1', 'action-1', self.index([self.member('one'), base]))['no_prior_execution'])
         base['unused_verified'] = True
-        self.assertTrue(quota.lineage_execution(members, 'request-1', 'action-1', self.index([base]))['no_prior_execution'])
+        self.assertTrue(quota.lineage_execution(members, 'request-1', 'action-1', self.index([self.member('one'), base]))['no_prior_execution'])
         base['kind'] = 'pruned_task'
-        self.assertFalse(quota.lineage_execution(members, 'request-1', 'action-1', self.index([base]))['no_prior_execution'])
+        self.assertFalse(quota.lineage_execution(members, 'request-1', 'action-1', self.index([self.member('one'), base]))['no_prior_execution'])
 
 
 class NewTaskOriginTest(unittest.TestCase):
