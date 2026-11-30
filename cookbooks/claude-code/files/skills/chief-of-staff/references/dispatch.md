@@ -19,11 +19,35 @@ Claude's current `--help` describes supported model aliases; account availabilit
 is confirmed by actual startup, not by an alias appearing in help. Do not pin
 obsolete model versions in this skill or claim one provider is universally best.
 Inspect startup/response errors as well: an installed CLI can still be out of
-quota or unauthenticated. Record the observed unavailable harness and any stated
-reset time, route feasible work to the other harness, and do not try several
-models against the same account-wide limit. Recheck once the stated reset has
+quota or unauthenticated. A generic error or a dialog is not quota evidence and
+does not authorize a provider switch. Check the task's policy hold and native
+coverage before any fallback. Recheck once the stated reset has
 passed or the user reports restored access. Do not purchase credits or alter
 authentication to complete a retry without the necessary authorization.
+
+For `auto-v1`, first resolve the work row, required tools, author separation,
+data boundary, route and legitimate cwd. Walk feasible candidates in fixed order:
+Codex preference or `either` uses Codex → Claude → agy; Claude preference uses
+Claude → Codex → agy; explicit agy preference uses agy → Codex → Claude. For
+review, remove the author's harness. A known native exhaustion can be skipped;
+unknown quota starts the first feasible candidate as `preferred_unknown`, never
+as proven available. Runtime trust, authentication, profile or worktree
+integrity failures stop selection rather than changing provider. Codex fallback
+in a row with no Codex cell uses the operations row's model only when the task
+has its own legitimate repository and required tools.
+
+Use a dedicated attached worktree for repository writes; shared repository
+reads retain a before/after scope receipt. A new clone absent from configured
+main/profile trust reports `codex_trust_converge_required` and requires
+convergence, without runtime trust repair or fallback. agy is local `herdr1`
+only and its native default is not profile-isolated. No generation prompt is a
+quota probe. A post-start Codex or agy interruption retains its native coverage
+gap and asks one composed owner question: wait on the same harness or authorize
+only the frozen Claude remainder. Without an answer, resume the same harness
+only after the known reset or a bound read-only clearance, subject to all gates.
+An active policy hold and excluded operations remain separate from quota; a
+quota answer alone never releases either. Attempt budgets and unresolved
+episodes follow the entire request/action lineage, including reruns.
 
 Leave permission/sandbox settings at the user's configured policy. Never add
 `--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`,
@@ -42,15 +66,24 @@ uploaded. Store enough context to resume, but never copy secrets into briefs.
 python3 <skill-dir>/scripts/tasks.py new --owner <socket#controller-pane> \
   --topic <topic> --cwd <absolute-dir> --scope <authorized-scope> \
   --acceptance <criterion> [--acceptance <criterion> ...] \
+  --quota-policy auto-v1 --owner-request-ref <absolute-owner-request-receipt> \
+  --action-id <action-id> --workspace-mode <repository_read|repository_write|no_repository> \
   --linear-child <child-identifier> --linear-parent <parent-identifier>
 # Prepare the launch plan; see "Worker profiles and launch plans".
 python3 <setup-checkout>/bin/worker-profile prepare --harness codex --route <hc|herdr1> --profile <profile> ...
-# When using the validated plan, record its path on the reserved attempt.
+# Register a frozen selection and native evidence with tasks.py quota before
+# reserving the selected auto-v1 attempt; attach the task-owned worktree first.
 python3 <skill-dir>/scripts/tasks.py attempt <task-id> --owner <verified-owner> \
   --kind codex --model <verified-model> --effort <verified-effort> --profile <profile> \
-  --route <hc|herdr1> --plan <absolute-launch-plan.json> --reason <routing-or-repair-reason>
+  --route herdr1 --plan <absolute-launch-plan.json> --reason <routing-or-repair-reason>
+python3 <skill-dir>/scripts/tasks.py launch-command <task-id> --owner <verified-owner> \
+  --prompt <exact-first-prompt> > <task-local-launch-json>
+python3 <skill-dir>/scripts/tasks.py worker-open <task-id> --owner <verified-owner> \
+  --herdr-session <verified-session> --launch-file <task-local-launch-json>
 python3 <skill-dir>/scripts/tasks.py bind <task-id> --owner <verified-owner> --pane <returned-pane-id>
-# Launch through the verified route.
+# Binding the allocated shell is pending only. The managed start journals intent,
+# rechecks the lease and reads back the native process before it can be running.
+python3 <skill-dir>/scripts/tasks.py worker-start <task-id> --owner <verified-owner>
 python3 <skill-dir>/scripts/tasks.py update <task-id> --owner <verified-owner> --state running \
   --note <observed-start> --evidence <observed-working-transition>
 # After the worker's first turn, record its effective model/effort from its own log.
@@ -446,7 +479,7 @@ digest, or the tail when they are absent, then act:
 | Tail shows | Next step |
 | --- | --- |
 | An API error: an HTTP 4xx, or `403 Attention Required! \| Cloudflare` | Transient or not, a resume repeated it (2026-11-14, two Claude sessions) and a fresh session worked. Start a fresh worker with a new attempt, never a resume of this session. A second failure on the fresh worker goes to the owner |
-| A rate or usage limit dialog, such as `Approaching rate limits. Switch to ... for lower credit usage?` | It is the harness's own dialog. Report it to the owner with the exact text. The controller never answers it and never switches model or provider to evade it |
+| A rate or usage limit dialog, such as `Approaching rate limits. Switch to ... for lower credit usage?` | Report the exact text and never answer the dialog. Screen text alone does not establish quota exhaustion or authorize fallback; follow the bound native evidence and post-start owner-question gates |
 | Anything else (a finished reply with no envelope, a crash text, an empty tail) | Ask the worker once with `agent prompt` to write its envelope, after confirming the text is not a dialog. No reply on the next check means a fresh attempt through the ledger |
 
 Both harnesses use this start step: `agent start` with a first prompt can
@@ -963,19 +996,24 @@ table, approved by the owner on 2026-11-04 and revised for the Codex implementat
 availability: validate the installed catalog on every host (`claude --help`,
 `codex debug models`) and never pin an obsolete Codex model.
 
-| Work type | Default harness | Claude | Codex |
-| --- | --- | --- | --- |
-| CoS itself | Claude | opus / high | none |
-| Implementation, well specified | Codex | sonnet / medium | gpt-6.1-sol / high |
-| Implementation, ambiguous, multi-file or migration | Codex | opus / high (xhigh over 30 min) | plan stage gpt-6.1-sol / xhigh, then build stage gpt-6.1-terra / medium; a fix after a failed check or review gpt-6.1-terra / high |
-| Implementation, exacting | Codex | opus / high (xhigh over 30 min) | gpt-6.1-sol / max |
-| Small edits, extraction | either | haiku / medium | gpt-6-luna / low, raise up to high |
-| Review, security | the harness the author did not use | opus / high | gpt-6.1-sol / high |
-| Research, many sources | Claude | readers haiku / medium; synthesis opus / high | none |
-| Documents, PRDs | Claude | opus / high | none |
-| Operations, infrastructure changes | either | opus / high | gpt-6.1-sol / high |
-| Daily admin (mail, calendar) | Claude | haiku / medium | none |
-| Checkable output (tests, verifier) | either | the row's model at low; re-run failures at high | same |
+| Work type | Default harness | Claude | Codex | agy |
+| --- | --- | --- | --- | --- |
+| CoS itself | Claude | opus / high | none | none |
+| Implementation, well specified | Codex | sonnet / medium | gpt-6.1-sol / high | gemini-4-hydrogen-medium / medium |
+| Implementation, ambiguous, multi-file or migration | Codex | opus / high (xhigh over 30 min) | plan stage gpt-6.1-sol / xhigh, then build stage gpt-6.1-terra / medium; a fix after a failed check or review gpt-6.1-terra / high | plan gemini-4-neon-xhigh / xhigh; build gemini-4-hydrogen-medium / medium; failed-check fix gemini-4-hydrogen-high / high |
+| Implementation, exacting | Codex | opus / high (xhigh over 30 min) | gpt-6.1-sol / max | gemini-4-neon-xhigh / xhigh |
+| Small edits, extraction | either | haiku / medium | gpt-6-luna / low, raise up to high | gemini-4-hydrogen-medium / medium |
+| Review, security | the harness the author did not use | opus / high | gpt-6.1-sol / high | gemini-4-neon-high / high |
+| Research, many sources | Claude | readers haiku / medium; synthesis opus / high | none | readers gemini-4-hydrogen-medium / medium; synthesis gemini-4-neon-high / high |
+| Documents, PRDs | Claude | opus / high | none | gemini-4-neon-high / high |
+| Operations, infrastructure changes | either | opus / high | gpt-6.1-sol / high | gemini-4-hydrogen-high / high |
+| Daily admin (mail, calendar) | Claude | haiku / medium | none | gemini-4-hydrogen-medium / medium |
+| Checkable output (tests, verifier) | either | the row's model at low; re-run failures at high | same | gemini-4-hydrogen-low / low; failed check gemini-4-hydrogen-high / high |
+
+For a worker fix after a failed check or review, agy uses
+`gemini-4-hydrogen-high` / `high` regardless of the ordinary row. agy is not
+used for CoS itself. Its supported models are exactly the five IDs in this
+table; its default profile is not isolated.
 
 Classify an implementation task top-down; the first row that fits wins, so the
 same task gets the same row every time:
