@@ -1666,6 +1666,8 @@ def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
         return sanitized(recipe, task, attempt, root, hc)
     if attempt.get('kind') == 'agy':
         raise ValueError('agy worker-open requires its task-contained launch file')
+    if task.get('quota_policy') == 'auto-v1':
+        raise ValueError('auto-v1 allocation requires its task-contained launch file')
     if hc:
         if helper:
             return None
@@ -2133,6 +2135,14 @@ def open_allocation(root, task, args, save_task):
     if route != backend.target['route']:
         raise ValueError('allocation route differs from reserved attempt')
     recipe = launch_recipe(root, task, attempt, args, helper, authorization)
+    launch_binding = None
+    if task.get('quota_policy') == 'auto-v1':
+        raw = read_bytes(args.launch_file, limit=1024 * 1024)
+        if (launch_recipe(root, task, attempt, args, helper, authorization) != recipe
+                or read_bytes(args.launch_file, limit=1024 * 1024) != raw):
+            raise ValueError('allocation launch file changed during verification')
+        launch_binding = {'path': str(args.launch_file), 'sha256': hashlib.sha256(raw).hexdigest(),
+                          'recipe_sha256': hashlib.sha256(compact(recipe).encode()).hexdigest()}
     allocation_cwd=task['cwd']
     remote_cwd=getattr(args,'remote_cwd',None)
     if backend.target['machine_id']:
@@ -2186,6 +2196,8 @@ def open_allocation(root, task, args, save_task):
     else:
         record = attempt
     member = record.get('placement')
+    if member and task.get('quota_policy') == 'auto-v1' and member.get('launch_binding') != launch_binding:
+        raise ValueError('allocation launch binding differs from its immutable recipe')
     if member and member.get('generation') is not None:
         if member['target'] != backend.target:
             raise ValueError('allocation target differs from immutable placement')
@@ -2235,6 +2247,8 @@ def open_allocation(root, task, args, save_task):
             label=task['id']+'-'+str(attempt['number'])+('-helper'+str(record['ordinal']) if helper else '-worker'),
             agent_name=(record.get('agent') or ('cos-h-'+secrets.token_hex(8))) if helper else attempt['agent'],
             kind=record['kind'])
+        if launch_binding:
+            member['launch_binding'] = launch_binding
         record['placement'] = member
         if helper:
             member['creation_audit']=record.get('helper_audit')

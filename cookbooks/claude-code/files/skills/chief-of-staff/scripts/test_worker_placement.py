@@ -171,6 +171,46 @@ class NativeWorld:
 
 
 class PlacementTest(unittest.TestCase):
+    def test_auto_allocation_records_frozen_launch_and_unused_shell(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.task('herdr1')
+        record = tasks.read_task(self.root, task)
+        record['quota_policy'] = 'auto-v1'
+        tasks.save_task(self.root, record)
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+        launch_file = self.root / task / 'launch.json'
+        launch_file.write_text(json.dumps(launch))
+        shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(shell.stdin.close)
+        self.addCleanup(shell.wait)
+        self.addCleanup(shell.terminate)
+        original = world.native
+        def native(argv, **kwargs):
+            result = original(argv, **kwargs)
+            if 'process-info' in argv and len(world.panes) >= 3 and argv[-1] == world.panes[-1]['pane_id']:
+                result['result']['process_info'] = {'shell_pid': shell.pid, 'foreground_processes': [
+                    {'pid': shell.pid, 'argv': ['/bin/sh', '-c', 'read value']}]}
+            return result
+        args = tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                                         '--herdr-session', 'fixture', '--launch-file', str(launch_file)])
+        with patch.object(placement, 'native', native), patch.object(
+                placement, 'verify_auto_dispatch', return_value=True, create=True):
+            allocated = tasks.run(args, self.root)['placement']
+            self.assertIn('unused_shell', allocated)
+            self.assertIn('launch_binding', allocated)
+            self.assertEqual(allocated['unused_shell']['pid'], shell.pid)
+            self.assertEqual(allocated['launch_binding']['path'], str(launch_file))
+            saved = tasks.read_task(self.root, task)['attempts'][-1]['placement']
+            self.assertEqual(saved['unused_shell'], allocated['unused_shell'])
+            before = self.creates(world)
+            launch_file.write_text(json.dumps(launch, indent=2))
+            with self.assertRaisesRegex(ValueError, 'immutable recipe'):
+                tasks.run(args, self.root)
+            self.assertEqual(self.creates(world), before)
+
     def test_new_policy_hold_after_inventory_blocks_native_creation(self):
         import placement
         world = self.world('herdr1')
