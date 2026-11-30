@@ -572,7 +572,7 @@ class LineageExecutionTest(unittest.TestCase):
                 'kind': 'member', 'origin_receipt_sha256': 'a' * 64}
 
     def test_prior_execution_and_budget_survive_rerun(self):
-        tasks_ = [{'id': 'first', 'origin': {'request_key': 'request-1', 'action_id': 'action-1', 'receipt_sha256': 'a' * 64},
+        tasks_ = [{'id': 'first', 'quota_policy': 'auto-v1', 'origin': {'request_key': 'request-1', 'action_id': 'action-1', 'receipt_sha256': 'a' * 64},
                    'attempts': [{'number': 1, 'native_started': True}]},
                   {'id': 'second', 'origin': {'request_key': 'request-1', 'action_id': 'action-1', 'receipt_sha256': 'a' * 64}, 'attempts': []}]
         entry = {'task_id': 'first', 'request_key': 'request-1', 'action_id': 'action-1', 'kind': 'reserve', 'attempt': 1}
@@ -588,6 +588,9 @@ class LineageExecutionTest(unittest.TestCase):
         tasks_[0]['attempts'][0]['session'] = 'native-session'
         self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index(entries))['no_prior_execution'])
         tasks_[0]['attempts'][0].pop('session')
+        tasks_[0]['quota_policy'] = 'legacy'
+        self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index(entries))['no_prior_execution'])
+        tasks_[0]['quota_policy'] = 'auto-v1'
         for kind in ('start', 'helper_start', 'ambiguous_start'):
             event = dict(entry, kind=kind)
             self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index(entries + [event]))['no_prior_execution'])
@@ -603,7 +606,7 @@ class LineageExecutionTest(unittest.TestCase):
         self.assertEqual(result['spent_attempts'], 1)
 
     def test_index_recognizes_task_ledger_origin_shape(self):
-        task = {'id': 'one', 'origin': {'request_key': 'request-1', 'action_id': 'action-1', 'receipt_sha256': 'a' * 64},
+        task = {'id': 'one', 'quota_policy': 'auto-v1', 'origin': {'request_key': 'request-1', 'action_id': 'action-1', 'receipt_sha256': 'a' * 64},
                 'attempts': [{'number': 1, 'native_started': True}]}
         entry = {'task_id': 'one', 'request_key': 'request-1', 'action_id': 'action-1',
                  'kind': 'reserve', 'attempt': 1}
@@ -705,6 +708,9 @@ class NewTaskOriginTest(unittest.TestCase):
         args = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',
             '--model', 'sonnet', '--effort', 'medium', '--reason', 'fixture', '--profile', 'dev'])
         task = tasks.run(args, self.root)['task']
+        # Synthetic managed reservation; production auto-v1 reservation awaits the S4 allocator.
+        task['quota_policy'] = 'auto-v1'
+        tasks.save_task(self.root, task)
         index = tasks.read_lineage_index(self.root, task['origin'])
         self.assertEqual([entry['kind'] for entry in index['entries']], ['member', 'reserve'])
         self.assertEqual(index['entries'][-1]['nonce'], task['attempts'][-1]['nonce'])

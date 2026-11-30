@@ -713,6 +713,8 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
         for attempt in task.get('attempts', []):
             if (task_id, attempt.get('number')) not in reserved:
                 missing = True
+            if task.get('quota_policy') != 'auto-v1':
+                missing = True
             if attempt.get('native_started') or attempt.get('start_unknown'):
                 prior = True
             if any(attempt.get(field) for field in ('placement', 'pane', 'terminal_id', 'helpers',
