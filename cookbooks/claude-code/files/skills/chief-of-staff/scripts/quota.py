@@ -710,6 +710,8 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
                 missing = True
             if attempt.get('native_started') or attempt.get('start_unknown'):
                 prior = True
+            if any(attempt.get(field) for field in ('placement', 'pane', 'terminal_id', 'helpers')):
+                missing = True
     return {'spent_attempts': len(reserved), 'no_prior_execution': not prior and not missing,
             'history_incomplete': missing, 'members': sorted(known)}
 

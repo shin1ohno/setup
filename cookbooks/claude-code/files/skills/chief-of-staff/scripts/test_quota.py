@@ -577,6 +577,9 @@ class LineageExecutionTest(unittest.TestCase):
         self.assertFalse(result['no_prior_execution'])
         tasks_[0]['attempts'][0].pop('native_started')
         self.assertTrue(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index([entry]))['no_prior_execution'])
+        tasks_[0]['attempts'][0]['placement'] = {'state': 'creating'}
+        self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index([entry]))['no_prior_execution'])
+        tasks_[0]['attempts'][0].pop('placement')
         for kind in ('start', 'helper_start', 'ambiguous_start'):
             event = dict(entry, kind=kind)
             self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index([entry, event]))['no_prior_execution'])
