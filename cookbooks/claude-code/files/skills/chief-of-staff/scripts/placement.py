@@ -168,6 +168,113 @@ def workspace_facts(cwd, owner_home, base_commit, *, require_clean=True, deadlin
     return facts
 
 
+def read_scope_snapshot(cwd):
+    """Capture Git status and untracked identities without modifying the checkout."""
+    cwd = Path(cwd)
+    if not cwd.is_absolute() or cwd.resolve(strict=True) != cwd:
+        raise ValueError('read-only scope cwd is not canonical')
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0')
+    for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'):
+        env.pop(key, None)
+    def git(*args):
+        try:
+            return subprocess.run(['git', '-C', str(cwd), *args], env=env, check=True,
+                                  capture_output=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError('read-only scope Git status is unavailable') from error
+    root_raw = git('rev-parse', '--show-toplevel').rstrip(b'\n')
+    root = Path(os.fsdecode(root_raw))
+    if not root.is_absolute() or root.resolve(strict=True) != root or not cwd.is_relative_to(root):
+        raise ValueError('read-only scope repository identity changed')
+    def status():
+        raw = git('status', '--porcelain=v1', '-z', '--untracked-files=all')
+        records = raw.split(b'\0')
+        if records[-1] != b'':
+            raise ValueError('read-only scope status is incomplete')
+        entries, index = {}, 0
+        while index < len(records) - 1:
+            entry = records[index]
+            if len(entry) < 4 or entry[2:3] != b' ':
+                raise ValueError('read-only scope status is malformed')
+            code, name = entry[:2], os.fsdecode(entry[3:])
+            if not name or name in entries:
+                raise ValueError('read-only scope status has ambiguous paths')
+            entries[name] = os.fsdecode(code)
+            index += 1
+            if b'R' in code or b'C' in code:
+                if index >= len(records) - 1:
+                    raise ValueError('read-only scope rename is incomplete')
+                prior = os.fsdecode(records[index])
+                if not prior or prior in entries:
+                    raise ValueError('read-only scope rename is ambiguous')
+                entries[prior] = 'rename-source'
+                index += 1
+        return raw, entries
+    before, entries = status()
+    untracked = {}
+    for name, code in entries.items():
+        if code != '??':
+            continue
+        path = root / name
+        if not path.is_relative_to(root) or '..' in Path(name).parts:
+            raise ValueError('untracked path leaves read-only scope')
+        info = path.lstat()
+        identity = {'device': info.st_dev, 'inode': info.st_ino, 'mode': info.st_mode,
+                    'size': info.st_size, 'mtime_ns': info.st_mtime_ns}
+        if stat.S_ISREG(info.st_mode):
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                opened = os.fstat(descriptor)
+                if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != (
+                        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns):
+                    raise ValueError('untracked scope entry was replaced')
+                digest = hashlib.sha256()
+                while chunk := os.read(descriptor, 1024 * 1024):
+                    digest.update(chunk)
+                ended = os.fstat(descriptor)
+                if (ended.st_dev, ended.st_ino, ended.st_size, ended.st_mtime_ns) != (
+                        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns):
+                    raise ValueError('untracked scope entry changed while hashing')
+                identity['sha256'] = digest.hexdigest()
+            finally:
+                os.close(descriptor)
+        elif stat.S_ISLNK(info.st_mode):
+            identity['link'] = os.readlink(path)
+        else:
+            raise ValueError('untracked scope entry is not a file or symlink')
+        current = path.lstat()
+        if (current.st_dev, current.st_ino, current.st_mode, current.st_size, current.st_mtime_ns) != (
+                info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns):
+            raise ValueError('untracked scope entry changed while reading')
+        untracked[name] = identity
+    unstaged = git('diff', '--binary', '--no-ext-diff', '--no-color')
+    staged = git('diff', '--cached', '--binary', '--no-ext-diff', '--no-color')
+    after, _ = status()
+    if before != after:
+        raise ValueError('read-only scope status changed during capture')
+    return {'root': str(root), 'cwd': str(cwd), 'entries': entries, 'untracked': untracked,
+            'status_sha256': hashlib.sha256(before).hexdigest(),
+            'unstaged_sha256': hashlib.sha256(unstaged).hexdigest(),
+            'staged_sha256': hashlib.sha256(staged).hexdigest()}
+
+
+def compare_read_scope(before, after):
+    if not isinstance(before, dict) or not isinstance(after, dict) or before.get('root') != after.get('root') \
+            or before.get('cwd') != after.get('cwd'):
+        raise ValueError('read-only scope snapshots are foreign')
+    if before == after:
+        return {'status': 'scope_clean', 'changed_paths': []}
+    old, new = before.get('entries') or {}, after.get('entries') or {}
+    changed = {name for name in set(old) | set(new) if old.get(name) != new.get(name)}
+    old_untracked, new_untracked = before.get('untracked') or {}, after.get('untracked') or {}
+    changed.update(name for name in set(old_untracked) | set(new_untracked)
+                   if old_untracked.get(name) != new_untracked.get(name))
+    if any(before.get(key) != after.get(key) for key in ('unstaged_sha256', 'staged_sha256')):
+        changed.update(old)
+        changed.update(new)
+    return {'status': 'scope_changed_unattributed', 'changed_paths': sorted(changed)}
+
+
 def verify_workspace_binding(root, task, owner_home, *, deadline=None):
     """Re-read the owner receipt and real branch/worktree facts before dispatch."""
     saved = task.get('workspace_receipt') or {}

@@ -931,6 +931,47 @@ class LineageExecutionTest(unittest.TestCase):
 
 
 class NewTaskOriginTest(unittest.TestCase):
+    def test_read_scope_captures_git_and_untracked_changes_without_attribution(self):
+        repo = self.root / 'read-scope'
+        repo.mkdir()
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        tracked = repo / 'tracked.txt'
+        tracked.write_text('original')
+        subprocess.run(['git', '-C', str(repo), 'add', 'tracked.txt'], check=True)
+        subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Fixture', '-c',
+                        'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+                        'commit', '-qm', 'fixture'], check=True)
+        untracked = repo / 'owner.txt'
+        untracked.write_text('before')
+        before = tasks.placement.read_scope_snapshot(repo)
+        self.assertEqual(tasks.placement.compare_read_scope(before, tasks.placement.read_scope_snapshot(repo))['status'], 'scope_clean')
+        original_stat = untracked.stat()
+        untracked.write_text('after!')
+        os.utime(untracked, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        changed_same_metadata = tasks.placement.compare_read_scope(before, tasks.placement.read_scope_snapshot(repo))
+        self.assertEqual(changed_same_metadata['changed_paths'], ['owner.txt'])
+        tracked.write_text('changed externally')
+        untracked.write_text('changed externally')
+        after = tasks.placement.read_scope_snapshot(repo)
+        result = tasks.placement.compare_read_scope(before, after)
+        self.assertEqual(result['status'], 'scope_changed_unattributed')
+        self.assertEqual(result['changed_paths'], ['owner.txt', 'tracked.txt'])
+        self.assertEqual(tracked.read_text(), 'changed externally')
+        self.assertEqual(untracked.read_text(), 'changed externally')
+        task = tasks.run(self.args('--quota-policy', 'legacy', '--legacy-reason', 'fixture'), self.root)['task']
+        task.update(contract='legacy', cwd=str(repo), state='reviewing')
+        task['attempts'] = [{'number': 1, 'pane': 'fixture', 'kind': 'claude', 'execution_context': {
+            'execution_cwd': str(repo), 'workspace_mode': 'repository_read', 'read_scope_before': before}}]
+        tasks.save_task(self.root, task)
+        accept = tasks.parser().parse_args(['update', task['id'], '--owner', 'controller', '--state', 'accepted',
+                                           '--note', 'fixture', '--evidence', 'fixture'])
+        with self.assertRaisesRegex(ValueError, 'scope_changed_unattributed'):
+            tasks.run(accept, self.root)
+        saved = tasks.read_task(self.root, task['id'])
+        self.assertEqual(saved['state'], 'reviewing')
+        self.assertEqual(saved['attempts'][-1]['read_scope_result'], result)
+        self.assertEqual(tracked.read_text(), 'changed externally')
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

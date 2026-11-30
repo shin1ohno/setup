@@ -2660,6 +2660,9 @@ def run(args, root):
                 raise ValueError("plan route must match the attempt route")
             if launch.get("harness") != args.kind or not launch.get("launch_ready"):
                 raise ValueError("attempt requires a ready plan for the requested harness")
+        read_scope = None
+        if task.get('workspace_mode') == 'repository_read':
+            read_scope = placement.read_scope_snapshot(task['cwd'])
         attempt = {
             "number": len(task["attempts"]) + 1,
             "agent": "cos-" + task["id"] + "-" + str(len(task["attempts"]) + 1),
@@ -2677,7 +2680,8 @@ def run(args, root):
             "execution_context": {"execution_cwd": task['cwd'], "source_cwd": task.get('source_cwd', task['cwd']),
                                   "workspace_mode": task.get('workspace_mode'), "codex_trust": codex_trust,
                                   "workspace_receipt_sha256": (task.get('workspace_receipt') or {}).get('sha256'),
-                                  "artifact_roots": [str(task_path(root, task['id']).parent), task['cwd']]},
+                                  "artifact_roots": [str(task_path(root, task['id']).parent), task['cwd']],
+                                  "read_scope_before": read_scope},
         }
         if agy_plan:
             attempt['default_plan'], attempt['default_launch_plan'] = agy_plan
@@ -3032,6 +3036,20 @@ def run(args, root):
                     or attempt.get("observed_effort") != attempt.get("effort")):
                 raise ValueError("effective model/effort has not been observed to match the request")
             require_passing_check(attempt, args.check, task.get("envelope_receipt"))
+        if args.state == 'accepted' and task.get('attempts'):
+            attempt = task['attempts'][-1]
+            context = attempt.get('execution_context') or {}
+            if context.get('workspace_mode') == 'repository_read':
+                before = context.get('read_scope_before')
+                if not isinstance(before, dict):
+                    raise ValueError('read-only scope baseline is unavailable')
+                after = placement.read_scope_snapshot(attempt_execution_cwd(task, attempt))
+                scope = placement.compare_read_scope(before, after)
+                attempt['read_scope_result'] = scope
+                if scope['status'] != 'scope_clean':
+                    event(task, 'Read-only scope changed without attribution', scope['changed_paths'])
+                    save_task(root, task)
+                    raise ValueError('scope_changed_unattributed: ' + ', '.join(scope['changed_paths']))
         cleared = clear_wait(task)
         task["state"] = args.state
         if args.state == "retry" and lineage_snapshot(root, task)['spent'] >= task["max_attempts"]:
