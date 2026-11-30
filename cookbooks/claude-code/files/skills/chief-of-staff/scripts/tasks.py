@@ -1653,6 +1653,10 @@ def run(args, root):
         verifier = getattr(placement, 'verify_auto_helper_scope', None)
         if verifier is None or verifier(root, task, args) is not True:
             raise ValueError('auto-v1 helper decision verification is unavailable')
+    if task.get('denied_operations') and args.command in {'worker-open', 'helper-open', 'helper-delegate', 'helper'}:
+        verifier = getattr(placement, 'verify_continuation_dispatch', None)
+        if verifier is None or verifier(root, task, args) is not True:
+            raise ValueError('continuation dispatch requires current exclusion and scope verification')
     if ((getattr(args, 'kind', None) == 'agy') or
             (task.get('attempts') and task['attempts'][-1].get('kind') == 'agy')) and args.command in {
                 'attempt', 'launch-command', 'bind', 'worker-open', 'helper-open',

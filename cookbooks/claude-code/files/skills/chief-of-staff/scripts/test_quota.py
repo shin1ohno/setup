@@ -1145,6 +1145,11 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'current exclusion and scope verification'):
             tasks.run(args, self.root)
         self.assertNotIn('turn_launch_request', tasks.read_task(self.root, task['id'])['attempts'][0])
+        open_args = tasks.parser().parse_args(['worker-open', task['id'], '--owner', 'controller', '--herdr-session', 'fixture'])
+        with patch.object(tasks.placement, 'open_allocation', return_value={'placement': {'role': 'worker', 'pane': 'fixture'}}) as allocation:
+            with self.assertRaisesRegex(ValueError, 'continuation dispatch requires'):
+                tasks.run(open_args, self.root)
+            allocation.assert_not_called()
         with patch.object(tasks.placement, 'verify_continuation_launch', return_value=True, create=True):
             self.assertEqual(tasks.run(args, self.root)['argv'][-1], 'disjoint')
 
