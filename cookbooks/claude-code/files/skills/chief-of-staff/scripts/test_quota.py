@@ -2012,6 +2012,10 @@ class ClaudePolicyScanTest(unittest.TestCase):
         self.write()
         self.assertEqual(scan()['coverage'], 'coverage_unverified')
         self.assertEqual(scan()['quota_observations'], [])
+        row['error'] = 'other'
+        self.write()
+        self.assertEqual(scan()['coverage'], 'coverage_clear')
+        self.assertEqual(scan()['quota_observations'], [])
 
     def test_untimestamped_denial_requires_current_linked_tool_ancestry(self):
         self.child_rows[1].pop('timestamp')

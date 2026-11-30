@@ -1437,6 +1437,9 @@ def scan_claude(main, session, cwd, since, *, settled, exclusions=None, decision
                   or any(item['child_id'] not in parent_links for item in manifest if item['child_id']))
     quota_observations = []
     for row, path, number, line_hash, child_id in quota_rows:
+        signal = claude_quota(row, decision_at)
+        if signal['status'] not in {'exhausted', 'adapter_block'}:
+            continue
         native_cwd = row.get('cwd')
         if (row.get('sessionId') != session or not isinstance(native_cwd, str)
                 or not os.path.isabs(native_cwd) or os.path.normpath(native_cwd) != native_cwd
@@ -1453,10 +1456,8 @@ def scan_claude(main, session, cwd, since, *, settled, exclusions=None, decision
         if observed.timestamp() > decision_at:
             incomplete = True
             continue
-        signal = claude_quota(row, decision_at)
-        if signal['status'] in {'exhausted', 'adapter_block'}:
-            quota_observations.append({'signal': signal, 'source': {'path': str(path), 'line': number,
-                                        'sha256': line_hash}, 'session': session, 'observed_at': row['timestamp']})
+        quota_observations.append({'signal': signal, 'source': {'path': str(path), 'line': number,
+                                    'sha256': line_hash}, 'session': session, 'observed_at': row['timestamp']})
     for row, path, number, line_hash, child_id in records:
         classification = claude_policy(row)
         if classification in {'not_policy_event'}:
