@@ -383,6 +383,10 @@ class PlacementTest(unittest.TestCase):
         import placement
         patch.object(Path, 'home', return_value=self.home).start()
         self.addCleanup(patch.stopall)
+        fixture_bin = self.home / 'bin'
+        fixture_bin.mkdir()
+        (fixture_bin / 'claude').symlink_to(Path(sys.executable).resolve())
+        patch.dict(os.environ, {'PATH': str(fixture_bin) + os.pathsep + os.environ['PATH']}).start()
         setup = self.managed / 'setup'
         setup.mkdir()
         subprocess.run(['git', 'init', '-q', str(setup)], check=True)

@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shlex
+import shutil
 import socket as socket_module
 import stat
 import subprocess
@@ -1535,7 +1536,16 @@ def selection_inputs(root, task, document, at, *, allow_reserved=False, pending_
             valid = True
         if valid is not True:
             raise ValueError('selection candidate profile, trust or identity verification failed')
-        verified_plans[name] = {'path': reference['path'], 'sha256': reference['sha256'], 'plan': plan}
+        if name == 'claude':
+            executable = shutil.which('claude')
+            if not executable:
+                raise ValueError('Claude native executable is unavailable')
+            executable = str(Path(executable).resolve(strict=True))
+            executable_sha256 = agy.executable_digest(executable)
+        else:
+            executable, executable_sha256 = plan['native_executable'], plan['native_executable_sha256']
+        verified_plans[name] = {'path': reference['path'], 'sha256': reference['sha256'], 'plan': plan,
+                                'native_executable': executable, 'native_executable_sha256': executable_sha256}
         signals[name] = quota.unknown('no_verified_native_quota')
     if 'codex' in candidates:
         codex = verified_plans['codex']

@@ -60,6 +60,7 @@ class ProfileTest(unittest.TestCase):
         mise.parent.chmod(0o700)
         mise.write_text('#!/bin/sh\nprintf "%s\\n" ' + shlex.quote(str(launcher)) + '\n')
         mise.chmod(0o700)
+        (mise.parent / 'claude').symlink_to(Path(sys.executable).resolve())
 
     def test_recipe_config_inherits_real_generated_permission_values(self):
         # Evaluate the real recipe with a capture-only resource DSL. Its real
@@ -352,7 +353,8 @@ puts JSON.generate(capture.configs)
             '--owner-epoch', placement.owner_epoch(task), '--origin-receipt-sha256', task['origin']['receipt_sha256'])
         self.assertEqual(output.returncode, 0, output.stderr)
         plan = json.loads((directory / 'launch-plan.json').read_bytes())
-        with patch.object(Path, 'home', return_value=self.home):
+        with patch.object(Path, 'home', return_value=self.home), \
+             patch.dict(os.environ, {'PATH': str(self.home / '.local/bin') + os.pathsep + os.environ['PATH']}):
             self.assertTrue(placement.verify_claude_plan(state, task, plan))
             raw = (directory / 'launch-plan.json').read_bytes()
             request = {'schema': 'quota-selection-request-v1', 'task_id': task['id'],
@@ -446,7 +448,8 @@ puts JSON.generate(capture.configs)
             return status, raw
         output = io.StringIO()
         with patch.object(Path, 'home', return_value=self.home), \
-             patch.dict(os.environ, {'COS_STATE_DIR': str(state)}), \
+             patch.dict(os.environ, {'COS_STATE_DIR': str(state),
+                                     'PATH': str(self.home / '.local/bin') + os.pathsep + os.environ['PATH']}), \
              patch.object(quota, 'codex_status_rpc', side_effect=fake_rpc) as rpc, \
              contextlib.redirect_stdout(output):
             self.assertTrue(placement.verify_quota_plan(state, task, plan, digest))
@@ -524,6 +527,13 @@ puts JSON.generate(capture.configs)
             self.assertEqual(reserved['quota_selection']['reservation'],
                              {'attempt': 1, 'nonce': reserved['attempts'][-1]['nonce']})
             self.assertTrue(placement.verify_auto_dispatch(state, reserved, reserved['attempts'][-1], reserve))
+            claude_link = self.home / '.local/bin/claude'
+            claude_link.unlink()
+            claude_link.symlink_to(Path('/bin/sh').resolve())
+            with self.assertRaisesRegex(ValueError, 'no longer matches current scope'):
+                placement.verify_auto_dispatch(state, reserved, reserved['attempts'][-1], reserve)
+            claude_link.unlink()
+            claude_link.symlink_to(Path(sys.executable).resolve())
             wrong_model = json.loads(json.dumps(reserved))
             wrong_model['attempts'][-1]['model'] = 'wrong'
             with self.assertRaisesRegex(ValueError, 'differs from registered selection'):
