@@ -1183,9 +1183,21 @@ def lineage_snapshot(root, task):
         index_head = index['heads'][-1]
     facts = sorted([{'task': item['id'], 'attempts': len(item.get('attempts', [])),
                      'budget': item.get('max_attempts', 3)} for item in members], key=lambda row: row['task'])
+    def placement_identity(placement_record):
+        if not isinstance(placement_record, dict):
+            return None
+        identity = {key: placement_record.get(key) for key in ('allocation_id', 'generation', 'role', 'target',
+                    'cwd', 'creation_sha256', 'native_sha256')}
+        state = placement_record.get('state')
+        identity['start_state'] = 'reserved' if state == 'reserved' else 'started_or_unknown'
+        return identity
+    def member_identity(member):
+        identity = {key: member.get(key) for key in ('number', 'ordinal', 'nonce', 'kind', 'native_started',
+                    'start_unknown', 'native_session', 'creation_sha256', 'pane', 'terminal_id')}
+        identity['placement'] = placement_identity(member.get('placement'))
+        return identity
     execution = [{'task': item['id'], 'attempts': [
-        {key: attempt.get(key) for key in ('number', 'nonce', 'kind', 'native_started', 'start_unknown',
-                                            'native_session', 'creation_sha256', 'placement', 'helpers')}
+        {**member_identity(attempt), 'helpers': [member_identity(helper) for helper in attempt.get('helpers', [])]}
         for attempt in item.get('attempts', [])]} for item in sorted(members, key=lambda row: row['id'])]
     digest = hashlib.sha256(json.dumps({'members': facts, 'execution': execution, 'index_head': index_head},
                                        sort_keys=True, separators=(',', ':')).encode()).hexdigest()

@@ -862,6 +862,20 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(before['spent'], after['spent'])
         self.assertNotEqual(before['digest'], after['digest'])
 
+    def test_lineage_digest_keeps_same_start_identity_after_settlement(self):
+        task = tasks.run(self.args(), self.root)['task']
+        task['attempts'] = [{'number': 1, 'kind': 'codex', 'nonce': 'fixture',
+                             'placement': {'allocation_id': 'allocation', 'state': 'ready',
+                                           'creation_sha256': 'a' * 64}}]
+        tasks.save_task(self.root, task)
+        before = tasks.lineage_snapshot(self.root, task)['digest']
+        task['attempts'][0]['placement']['state'] = 'retired'
+        tasks.save_task(self.root, task)
+        self.assertEqual(before, tasks.lineage_snapshot(self.root, task)['digest'])
+        task['attempts'][0]['placement']['allocation_id'] = 'different'
+        tasks.save_task(self.root, task)
+        self.assertNotEqual(before, tasks.lineage_snapshot(self.root, task)['digest'])
+
     def test_legacy_reroute_refuses_uncorroborated_and_remote_coverage(self):
         task = tasks.run(self.args(), self.root)['task']
         task['quota_policy'] = 'legacy'
