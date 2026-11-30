@@ -74,6 +74,31 @@ class CodexFrozenSessionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'exactly one'):
             self.identify(started_at=future.isoformat(), deadline=(future + timedelta(seconds=1)).isoformat())
 
+    def test_resume_requires_bound_original_and_new_nonce_turn(self):
+        path = self.write()
+        previous = self.identify()
+        nonce = 'fedcba9876543210'
+        turn = 'Read next brief\nAttempt nonce: ' + nonce
+        started = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        def resume():
+            return quota.codex_resume_identity(previous, '/work', self.prompt, turn, nonce, started)
+        with self.assertRaisesRegex(ValueError, 'new turn'):
+            resume()
+        row = {'type': 'event_msg', 'timestamp': datetime.now(timezone.utc).isoformat(),
+               'payload': {'type': 'item_completed', 'item': {'type': 'UserMessage',
+                           'content': [{'type': 'input_text', 'text': turn}]}}}
+        with path.open('a') as stream:
+            stream.write(json.dumps(row) + '\n')
+        self.assertEqual(resume()['session'], previous['session'])
+        with self.assertRaisesRegex(ValueError, 'inode changed'):
+            quota.codex_resume_identity({**previous, 'inode': 0}, '/work', self.prompt, turn, nonce, started)
+        with self.assertRaisesRegex(ValueError, 'original session'):
+            quota.codex_resume_identity(previous, '/work', 'other first prompt', turn, nonce, started)
+        with self.assertRaisesRegex(ValueError, 'nonce'):
+            quota.codex_resume_identity(previous, '/work', self.prompt, 'wrong', nonce, started)
+        with self.assertRaisesRegex(ValueError, 'new turn'):
+            quota.codex_resume_identity(previous, '/wrong', self.prompt, turn, nonce, started)
+
 
 class ClaudeFrozenSessionTest(unittest.TestCase):
     def setUp(self):

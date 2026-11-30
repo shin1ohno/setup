@@ -3141,7 +3141,7 @@ def policy_original_prompt(task, attempt):
     return original['prompt']
 
 
-def policy_session_identity(task, attempt, deadline):
+def policy_session_identity(root, task, attempt, deadline):
     import quota
     plan = attempt.get('launch_plan') or {}
     cwd = (attempt.get('execution_context') or {}).get('execution_cwd')
@@ -3158,6 +3158,18 @@ def policy_session_identity(task, attempt, deadline):
     if attempt.get('kind') == 'codex' and not attempt.get('reuse'):
         return quota.codex_session_identity(plan.get('codex_home') or '', cwd, prompt,
                                              attempt.get('nonce'), start, deadline)
+    if attempt.get('kind') == 'codex' and attempt.get('reuse'):
+        prior = [item for item in task.get('attempts', []) if item.get('number', 0) < attempt['number']
+                 and item.get('kind') == 'codex' and item.get('agent') == attempt.get('agent')
+                 and item.get('observed_session') == attempt.get('resume_session')]
+        if not prior:
+            raise ValueError('Codex resume requires an earlier observed native binding')
+        previous = prior[-1]
+        binding = previous.get('native_binding')
+        if not isinstance(binding, dict) or verify_policy_binding(root, task, previous, binding) is not True:
+            raise ValueError('Codex resume requires an earlier verified native binding')
+        return quota.codex_resume_identity(binding, cwd, prompt,
+            (attempt.get('turn_launch_request') or {}).get('prompt'), attempt.get('nonce'), start)
     raise ValueError('native policy session discovery is unavailable for this attempt')
 
 
@@ -3187,7 +3199,7 @@ def verify_policy_binding(root, task, attempt, binding):
         read_hc_started_receipt(root, task, attempt)
     else:
         read_started_receipt(root, task, attempt)
-    identity = policy_session_identity(task, attempt, document['deadline'])
+    identity = policy_session_identity(root, task, attempt, document['deadline'])
     for key in ('path', 'native_root', 'session', 'cwd', 'device', 'inode', 'started_at', 'evidence_class'):
         if identity.get(key) != document.get(key):
             raise ValueError('native policy transcript identity changed')
@@ -3221,7 +3233,7 @@ def register_policy_binding(root, task, attempt, asserted_path):
             raise ValueError('transcript is only an assertion on the registered source')
         return existing
     deadline = datetime.now(timezone.utc).isoformat()
-    identity = policy_session_identity(task, attempt, deadline)
+    identity = policy_session_identity(root, task, attempt, deadline)
     if str(asserted_path) != identity['path']:
         raise ValueError('transcript is only an assertion on the derived source')
     if verify_started_attempt(root, task, attempt) is not True:

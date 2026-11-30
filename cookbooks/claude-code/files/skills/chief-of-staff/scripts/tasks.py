@@ -1852,6 +1852,15 @@ def validate_claude_session_reservation(root, task, plan, reuse, previous):
     return session
 
 
+def validate_codex_resume_reservation(root, task, previous):
+    binding = (previous or {}).get('native_binding') or {}
+    session = (previous or {}).get('observed_session')
+    if (not session or binding.get('session') != session
+            or placement.verify_policy_binding(root, task, previous, binding) is not True):
+        raise ValueError('Codex resume requires its earlier verified native session binding')
+    return session
+
+
 def freeze_launch_request(task, attempt, prompt):
     if not isinstance(prompt, str) or not prompt or len(prompt.encode()) > 1024 * 1024:
         raise ValueError('launch request must be nonempty and bounded')
@@ -3142,6 +3151,8 @@ def run(args, root):
         if task.get('quota_policy') == 'auto-v1' and args.kind == 'claude':
             frozen = previous.get('launch_plan') if args.reuse_agent and previous else (launch if args.plan else None)
             validate_claude_session_reservation(root, task, frozen, args.reuse_agent, previous)
+        if task.get('quota_policy') == 'auto-v1' and args.kind == 'codex' and args.reuse_agent:
+            validate_codex_resume_reservation(root, task, previous)
         read_scope = None
         if task.get('workspace_mode') == 'repository_read':
             read_scope = placement.read_scope_snapshot(task['cwd'])

@@ -12,6 +12,10 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('codex_resume_bound_reservation', 'tasks.py', "if (not session or binding.get('session') != session\n            or placement.verify_policy_binding(root, task, previous, binding) is not True):", "if False:", 'test_worker_placement.PlacementTest.test_codex_frozen_prompt_carries_brief_and_exact_nonce_line'),
+    ('codex_resume_prior_inode', 'quota.py', "if (before.st_dev, before.st_ino) != (previous.get('device'), previous.get('inode')):", 'if False:', 'test_quota.CodexFrozenSessionTest.test_resume_requires_bound_original_and_new_nonce_turn'),
+    ('codex_resume_original_prompt', 'quota.py', 'or first != original_prompt or not new_turn):', 'or not new_turn):', 'test_quota.CodexFrozenSessionTest.test_resume_requires_bound_original_and_new_nonce_turn'),
+    ('codex_resume_new_turn', 'quota.py', 'or first != original_prompt or not new_turn):', 'or first != original_prompt):', 'test_quota.CodexFrozenSessionTest.test_resume_requires_bound_original_and_new_nonce_turn'),
     ('native_observe_streams_claude', 'tasks.py', 'for record in stream_native_log(path) if stream else read_log(path):', 'for record in read_log(path):', 'test_quota.ClaudeFrozenSessionTest.test_managed_observation_streams_without_the_legacy_file_cap'),
     ('policy_binding_derived_path', 'placement.py', "if str(asserted_path) != identity['path']:\n        raise ValueError('transcript is only an assertion on the derived source')", "if False:\n        raise ValueError('transcript is only an assertion on the derived source')", 'test_worker_placement.PlacementTest.test_auto_worker_start_journals_intent_and_reads_native_process'),
     ('policy_binding_receipt_hash', 'placement.py', "if hashlib.sha256(raw).hexdigest() != binding.get('receipt_sha256'):\n        raise ValueError('native policy binding receipt changed')", "if False:\n        raise ValueError('native policy binding receipt changed')", 'test_worker_placement.PlacementTest.test_auto_worker_start_journals_intent_and_reads_native_process'),

@@ -1675,6 +1675,77 @@ def codex_session_identity(codex_home, cwd, first_prompt, nonce, started_at, dea
     return matches[0]
 
 
+def codex_resume_identity(previous, cwd, original_prompt, turn_prompt, nonce, started_at):
+    """Require the bound rollout's original prompt and a new resumed user turn."""
+    if (not isinstance(previous, dict) or not isinstance(turn_prompt, str)
+            or not isinstance(nonce, str) or not re.fullmatch(r'[a-f0-9]{16}', nonce)
+            or ('Attempt nonce: ' + nonce) not in turn_prompt.split('\n')):
+        raise ValueError('Codex resume lacks its bound source or nonce')
+    start = agy.timestamp(started_at)
+    path = Path(previous.get('path') or '')
+    native_root = Path(previous.get('native_root') or '')
+    session = previous.get('session')
+    if (not native_root.is_absolute() or not path.is_absolute() or not path.is_relative_to(native_root)
+            or not isinstance(session, str) or not agy.UUID.fullmatch(session)
+            or not path.name.endswith('-' + session + '.jsonl')):
+        raise ValueError('Codex resumed source identity is invalid')
+    fd = _open_native_stream(path)
+    try:
+        before = os.fstat(fd)
+        if (before.st_dev, before.st_ino) != (previous.get('device'), previous.get('inode')):
+            raise ValueError('Codex resumed source inode changed')
+        digest = hashlib.sha256()
+        first = None
+        new_turn = False
+        meta = None
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            for number in range(1, 2**63):
+                line = stream.readline(16 * 1024 * 1024 + 1)
+                if not line:
+                    break
+                if len(line) > 16 * 1024 * 1024 or not line.endswith(b'\n'):
+                    raise ValueError('Codex resumed record is oversized or incomplete')
+                digest.update(line)
+                try:
+                    row = json.loads(line)
+                except (ValueError, UnicodeDecodeError) as error:
+                    raise ValueError('invalid Codex resumed record') from error
+                if not isinstance(row, dict):
+                    raise ValueError('invalid Codex resumed record')
+                payload = row.get('payload')
+                if number == 1 and row.get('type') == 'session_meta':
+                    meta = payload
+                item = payload.get('item') if isinstance(payload, dict) else None
+                if (row.get('type') != 'event_msg' or not isinstance(payload, dict)
+                        or payload.get('type') != 'item_completed' or not isinstance(item, dict)
+                        or item.get('type') != 'UserMessage'):
+                    continue
+                content = item.get('content')
+                if isinstance(content, str):
+                    text = content
+                elif isinstance(content, list) and all(isinstance(part, dict) and part.get('type') in {'text', 'input_text'} and isinstance(part.get('text'), str) for part in content):
+                    text = ''.join(part['text'] for part in content)
+                else:
+                    text = ''
+                if first is None:
+                    first = text
+                if text == turn_prompt and row.get('timestamp') is not None and agy.timestamp(row['timestamp']) > start:
+                    new_turn = True
+        after = os.fstat(fd)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+            raise ValueError('Codex resumed source changed during discovery')
+        if (not isinstance(meta, dict) or meta.get('id') != session or meta.get('cwd') != cwd
+                or first != original_prompt or not new_turn):
+            raise ValueError('Codex resumed transcript does not prove the original session and new turn')
+        return {'path': str(path), 'native_root': str(native_root), 'session': session, 'cwd': cwd,
+                'size': before.st_size, 'device': before.st_dev, 'inode': before.st_ino,
+                'sha256': digest.hexdigest(), 'started_at': started_at,
+                'evidence_class': 'cooperative uniqueness (nonce in frozen prompt); not a native process-to-session receipt',
+                'residual': 'a same-user process could copy the prompt'}
+    finally:
+        os.close(fd)
+
+
 def _claude_children(directory):
     directory = Path(directory)
     if directory.is_symlink():

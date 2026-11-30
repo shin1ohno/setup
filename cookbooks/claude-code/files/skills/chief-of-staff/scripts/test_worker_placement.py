@@ -213,6 +213,8 @@ class PlacementTest(unittest.TestCase):
             tasks.managed_codex_prompt(self.root, task, attempt, frozen + '\nAttempt nonce: 0123456789abcdef')
         with self.assertRaisesRegex(ValueError, 'brief'):
             tasks.managed_codex_prompt(self.root, task, attempt, 'unrelated')
+        with self.assertRaisesRegex(ValueError, 'earlier verified'):
+            tasks.validate_codex_resume_reservation(self.root, task, {'observed_session': str(uuid.uuid4())})
 
     def test_attribution_finds_detached_cmdline_and_ppid_descendants(self):
         import placement
