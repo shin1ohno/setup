@@ -60,7 +60,15 @@ class TakeoverTest(unittest.TestCase):
         caller = Path(self.tmp.name) / "caller-context.py"
         caller.write_text(FAKE_CALLER, encoding="utf-8")
         self.state = Path(self.tmp.name) / "state"
-        self.env = dict(os.environ, COS_STATE_DIR=str(self.state),
+        home = Path(self.tmp.name) / 'home'
+        self.repo = home / 'ManagedProjects' / 'repo'
+        self.repo.mkdir(parents=True)
+        subprocess.run(['git', 'init', '-q', str(self.repo)], check=True)
+        trust = '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(self.repo))
+        for path in (home / '.codex/config.toml', home / '.agents/codex-homes/dev/config.toml'):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(trust)
+        self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=str(self.state),
                         COS_CALLER_CONTEXT=str(caller),
                         FAKE_CALLER=json.dumps({"verified": True, "socket": "/socket",
                                                 "pane_id": "w7:p1"}))
@@ -82,13 +90,15 @@ class TakeoverTest(unittest.TestCase):
             args += ("--contract", "legacy",
                      "--linear-waiver", "Owner waived Linear for synthetic fixture")
             args += tuple(legacy_new_args(self.state, args[args.index('--owner') + 1]))
+        if args[0] == 'attempt' and '--route' not in args and args[args.index('--kind') + 1] == 'codex':
+            args += ('--route', 'herdr1')
         result = subprocess.run([sys.executable, str(SCRIPTS / "tasks.py"), *args], env=self.env,
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
         return json.loads(result.stdout if ok else result.stderr)
 
     def new_task(self, topic):
-        return self.ledger("new", "--owner", OLD, "--topic", topic, "--cwd", self.tmp.name,
+        return self.ledger("new", "--owner", OLD, "--topic", topic, "--cwd", str(self.repo),
                            "--scope", "Local edits only", "--acceptance", "Actual test passes")["task"]["id"]
 
     def accepted_task(self, topic):
