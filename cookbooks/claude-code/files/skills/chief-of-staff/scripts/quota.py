@@ -247,6 +247,8 @@ def codex_status_rpc(evidence_root, codex_home):
     with tempfile.TemporaryDirectory(prefix='codex-status-', dir=root) as cwd:
         try:
             env = dict(os.environ, CODEX_HOME=str(home))
+            env.pop('OPENAI_API_KEY', None)
+            env.pop('CODEX_API_KEY', None)
             process = subprocess.Popen(['codex', 'app-server', '--stdio'], cwd=cwd, env=env,
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                        start_new_session=True)

@@ -206,14 +206,17 @@ class StatusTransportTest(unittest.TestCase):
                        "print(json.dumps({'id':1,'result':{}}),flush=True); "
                        "print(json.dumps({'id':2,'result':{'ordinaryUsageAllowed':True}}),flush=True)")
             def fake_popen(argv, **kwargs):
-                seen.append((argv, kwargs['cwd'], kwargs['env']['CODEX_HOME']))
+                seen.append((argv, kwargs['cwd'], kwargs['env']['CODEX_HOME'], dict(kwargs['env'])))
                 return real_popen([sys.executable, '-c', program], **kwargs)
-            with patch.object(quota.subprocess, 'Popen', side_effect=fake_popen):
+            with patch.dict(os.environ, {'OPENAI_API_KEY': 'fixture', 'CODEX_API_KEY': 'fixture'}), \
+                 patch.object(quota.subprocess, 'Popen', side_effect=fake_popen):
                 result, raw = quota.codex_status_rpc(root, home)
             self.assertEqual(result['status'], 'received')
             self.assertEqual(json.loads(raw)['id'], 2)
             self.assertEqual(seen[0][0], ['codex', 'app-server', '--stdio'])
             self.assertEqual(seen[0][2], str(home))
+            self.assertNotIn('OPENAI_API_KEY', seen[0][3])
+            self.assertNotIn('CODEX_API_KEY', seen[0][3])
             self.assertTrue(Path(seen[0][1]).is_relative_to(root))
             self.assertNotEqual(Path(seen[0][1]), root)
             self.assertFalse(Path(seen[0][1]).exists())

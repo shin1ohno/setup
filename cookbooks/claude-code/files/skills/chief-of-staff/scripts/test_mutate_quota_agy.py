@@ -12,6 +12,9 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('rpc_openai_key', 'quota.py', "env.pop('OPENAI_API_KEY', None)", 'pass', 'test_quota.StatusTransportTest.test_fixed_rpc_uses_neutral_cwd_and_returns_observed_bytes'),
+    ('rpc_codex_key', 'quota.py', "env.pop('CODEX_API_KEY', None)", 'pass', 'test_quota.StatusTransportTest.test_fixed_rpc_uses_neutral_cwd_and_returns_observed_bytes'),
+
     ('rpc_total_deadline', 'quota.py', 'deadline = time.monotonic() + 15', 'deadline = time.monotonic() + 30', 'test_quota.StatusTransportTest.test_timeout_terminates_and_reaps_owned_process_group'),
     ('rpc_cleanup_reserve', 'quota.py', 'selector.select(max(0, deadline - 2 - time.monotonic()))', 'selector.select(max(0, deadline - time.monotonic()))', 'test_quota.StatusTransportTest.test_timeout_terminates_and_reaps_owned_process_group'),
 
