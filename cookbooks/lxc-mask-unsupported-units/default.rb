@@ -11,9 +11,9 @@
 # removes them from `systemctl --failed` and lets `is-system-running`
 # return `running` instead of `degraded`.
 #
-# journald is the exception: it is NOT structurally unsupported and is masked
-# here only by default, for historical reasons (#365). See the journald
-# section below for how a CT gets it back.
+# journald is the exception: it is NOT structurally unsupported. #365 masked
+# it on every CT; it is now restored by default and privileged CTs stay masked.
+# See the journald section below.
 #
 # Why masking is safe in an LXC:
 #   - mount units (dev-*.mount, run-lock.mount, tmp.mount): the LXC has its
@@ -29,7 +29,7 @@
 #     LXC guests. Only the -dev tmpfiles variants are masked — the plain
 #     systemd-tmpfiles-setup.service must run (it creates /run/lock et al.).
 #
-# journald (masked by default, restorable per CT):
+# journald (restored by default; privileged CTs stay masked):
 #   #365 masked it on the belief that the PVE host's journald captures
 #   container output. It does not: pve-container@.service runs lxc-start with
 #   StandardOutput=null, and `journalctl --machine=<vmid>` on the host fails
@@ -40,16 +40,18 @@
 #   journald runs normally in an unprivileged CT (CT 116 apm-server, which
 #   never includes this cookbook, has run it since 2026-06).
 #
-#   A CT restores it by setting `node[:lxc_journald][:enabled] = true` in its
-#   pve/lxc-<name>.rb before lxc_entry. The cookbook then keeps the journald
-#   units off the mask list, unmasks them, installs a size-cap drop-in
-#   (/etc/systemd/journald.conf.d/50-lxc-size-cap.conf, values in
-#   node[:lxc_journald]) and starts journald.
+#   `node[:lxc_journald][:enabled]` defaults to true (canary CT 103 ran it
+#   for 24 h from 2026-11-29 with every entry reaching ES). The cookbook then
+#   keeps the journald units off the mask list, unmasks them, installs a
+#   size-cap drop-in (/etc/systemd/journald.conf.d/50-lxc-size-cap.conf,
+#   values in node[:lxc_journald]) and starts journald.
 #   A privileged CT (uid_map `0 0 4294967295`, i.e. CT 100 roon) keeps
-#   journald masked even when the attribute is set. Removing the attribute
-#   rolls the CT back: the next converge masks and stops journald again and
-#   deletes the drop-in. Services that were already running when journald
-#   started keep their stdout on /dev/null until they restart.
+#   journald masked regardless of the attribute. A CT opts out by setting
+#   `node.reverse_merge!(lxc_journald: { enabled: false })` in its
+#   pve/lxc-<name>.rb before lxc_entry: the next converge masks and stops
+#   journald again and deletes the drop-in. Services that were already
+#   running when journald started keep their stdout on /dev/null until they
+#   restart; the owner restarts them per CT, this cookbook does not.
 #
 # Unused-by-design units also masked:
 #   - postfix.service: every LXC in the fleet (Roon, monitoring,
@@ -89,15 +91,16 @@ UNITS_TO_MASK = %w(
   postfix.service
 ).freeze
 
-# --- journald: masked by default, restored per CT ---------------------------
+# --- journald: restored by default; privileged CTs stay masked -------------
 # Defaults only (reverse_merge!): a pve/lxc-<name>.rb that sets
-# node[:lxc_journald] before lxc_entry wins. The cap is sized from each CT's
-# free root-fs space (smallest: 2.2 GB free on the 4 GB CTs) and the pre-mask
-# journal growth (1.5-32 MB/day, upper bound), both read on 2026-11-29: 128 MB
-# keeps about 4 days on the noisiest CT (104) and months on the quiet ones.
+# node[:lxc_journald] before lxc_entry wins (an opt-out, or a larger cap).
+# The cap is sized from each CT's free root-fs space (smallest: 2.2 GB free on
+# the 4 GB CTs) and the pre-mask journal growth (1.5-32 MB/day, upper bound),
+# both read on 2026-11-29: 128 MB keeps months on the quiet CTs; the noisiest
+# CT (104) overrides it to 512M in pve/lxc-pro-dev.rb.
 node.reverse_merge!(
   lxc_journald: {
-    enabled: false,
+    enabled: true,
     system_max_use: "128M",   # hard cap of /var/log/journal
     system_keep_free: "512M", # journald stops growing when the fs has less free
     runtime_max_use: "32M",   # /run/log/journal before the flush to /var
@@ -113,13 +116,14 @@ JOURNALD_UNITS = %w(
 JOURNALD_DROPIN = "/etc/systemd/journald.conf.d/50-lxc-size-cap.conf"
 
 # A privileged CT maps container root to host root (`0 0 4294967295`). CT 100
-# (roon) is the only one; it stays out of the restore even if the attribute is
-# set by mistake, because nothing about journald there has been verified.
+# (roon) is the only one; it stays out of the restore although the attribute
+# defaults to true, because nothing about journald there has been verified.
+# This is the expected state on every converge there, so it logs at info.
 uid_map = File.exist?("/proc/self/uid_map") ? File.read("/proc/self/uid_map").split : []
 privileged_ct = uid_map == %w(0 0 4294967295)
 restore_journald = node[:lxc_journald][:enabled] == true && !privileged_ct
 if node[:lxc_journald][:enabled] == true && privileged_ct
-  MItamae.logger.warn("lxc-mask-unsupported-units: node[:lxc_journald][:enabled] is set on a privileged CT; journald stays masked")
+  MItamae.logger.info("lxc-mask-unsupported-units: privileged CT; journald stays masked despite node[:lxc_journald][:enabled]")
 end
 
 units_to_mask = restore_journald ? UNITS_TO_MASK : UNITS_TO_MASK + JOURNALD_UNITS
