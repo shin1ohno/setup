@@ -1498,7 +1498,7 @@ class NewTaskOriginTest(unittest.TestCase):
              patch.object(tasks.placement, 'verify_quota_plan', return_value=True, create=True), contextlib.redirect_stdout(quota_output):
             self.assertEqual(tasks.main(argv), 0)
         self.assertEqual(len(called), 1)
-        self.assertEqual(json.loads(quota_output.getvalue())['quota']['prestart_skip']['authority'], 'proposal_only')
+        self.assertEqual(json.loads(quota_output.getvalue())['quota'].get('prestart_skip', {}).get('authority'), 'proposal_only')
         saved = tasks.read_task(self.root, task['id'])['quota_rpc_history'][0]
         self.assertEqual(saved['signal']['status'], 'exhausted')
         self.assertEqual(Path(saved['path']).read_bytes(), raw)
