@@ -456,6 +456,15 @@ class LineageExecutionTest(unittest.TestCase):
             self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index([entry, event]))['no_prior_execution'])
         self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index())['no_prior_execution'])
 
+    def test_pruned_index_member_never_proves_zero_execution(self):
+        entries = [{'task_id': 'missing', 'request_key': 'request-1', 'action_id': 'action-1',
+                    'kind': 'reserve', 'attempt': 1}]
+        current = [{'id': 'current', 'request_key': 'request-1', 'action_id': 'action-1', 'attempts': []}]
+        result = quota.lineage_execution(current, 'request-1', 'action-1', self.index(entries))
+        self.assertTrue(result['history_incomplete'])
+        self.assertFalse(result['no_prior_execution'])
+        self.assertEqual(result['spent_attempts'], 1)
+
     def test_pre_cutover_rerun_requires_validated_predecessor(self):
         old = {'id': 'old', 'pre_cutover': True, 'linear': {'child': 'SH1-123', 'parent': 'SH1-1'},
                'attempts': [{'number': 1, 'kind': 'codex'}]}
@@ -475,11 +484,12 @@ class LineageExecutionTest(unittest.TestCase):
 
     def test_uncertain_allocations_never_prove_no_prior_execution(self):
         base = {'task_id': 'one', 'request_key': 'request-1', 'action_id': 'action-1', 'kind': 'allocated_shell'}
-        self.assertFalse(quota.lineage_execution([], 'request-1', 'action-1', self.index([base]))['no_prior_execution'])
+        members = [{'id': 'one', 'request_key': 'request-1', 'action_id': 'action-1', 'attempts': []}]
+        self.assertFalse(quota.lineage_execution(members, 'request-1', 'action-1', self.index([base]))['no_prior_execution'])
         base['unused_verified'] = True
-        self.assertTrue(quota.lineage_execution([], 'request-1', 'action-1', self.index([base]))['no_prior_execution'])
+        self.assertTrue(quota.lineage_execution(members, 'request-1', 'action-1', self.index([base]))['no_prior_execution'])
         base['kind'] = 'pruned_task'
-        self.assertFalse(quota.lineage_execution([], 'request-1', 'action-1', self.index([base]))['no_prior_execution'])
+        self.assertFalse(quota.lineage_execution(members, 'request-1', 'action-1', self.index([base]))['no_prior_execution'])
 
 
 class NewTaskOriginTest(unittest.TestCase):

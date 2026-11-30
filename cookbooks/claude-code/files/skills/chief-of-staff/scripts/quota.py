@@ -533,6 +533,8 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
             raise ValueError('lineage execution entry is malformed')
         if entry.get('request_key') != request_key or entry.get('action_id') != action_id:
             raise ValueError('foreign entry in lineage execution index')
+        if entry['task_id'] not in known:
+            missing = True
         kind = entry.get('kind')
         if kind == 'reserve':
             number = entry.get('attempt')
