@@ -755,6 +755,14 @@ class NewTaskOriginTest(unittest.TestCase):
                     {'kind': 'reserve', 'task_id': task['id'], 'attempt': 1},
                     expected_head=task['lineage']['index_head'])
 
+    def test_zero_execution_refuses_index_change_during_reconciliation(self):
+        task = tasks.run(self.args(), self.root)['task']
+        current = tasks.read_lineage_index(self.root, task['origin'])
+        changed = dict(current, heads=[*current['heads'][:-1], 'f' * 64])
+        with patch.object(tasks, 'read_lineage_index', side_effect=[current, changed]):
+            with self.assertRaisesRegex(ValueError, 'changed during reconciliation'):
+                tasks.lineage_zero_execution(self.root, task)
+
     def test_new_action_refuses_a_journal_with_missing_task_history(self):
         task = tasks.run(self.args(), self.root)['task']
         index_path = tasks.lineage_index_path(self.root, task['origin'])

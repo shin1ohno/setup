@@ -1316,6 +1316,8 @@ def lineage_zero_execution(root, task):
         raise ValueError('zero-execution proof requires a frozen request origin')
     snapshot = lineage_snapshot(root, task)
     index = read_lineage_index(root, origin)
+    if index['heads'][-1] != snapshot['index_head']:
+        raise ValueError('lineage execution index changed during reconciliation')
     all_tasks = ledger_tasks(root)
     predecessor_id = origin.get('predecessor')
     predecessor = next((item for item in all_tasks if item.get('id') == predecessor_id), None)
