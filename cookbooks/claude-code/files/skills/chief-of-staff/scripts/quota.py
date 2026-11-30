@@ -239,7 +239,8 @@ def interruption_question(harness, *, reset, exclusions, remainder, unverified, 
         'wait_same': '同じ harness の回復を待つ',
         'authorize_claude_remainder': '除外を守る残作業を Claude に許可する',
         'stop': '停止する', 'defer': '保留する',
-    }, 'authority': 'question_intent_only'}
+    }, 'options': ['wait_same', 'authorize_claude_remainder'], 'recommended': 'wait_same',
+            'free_text_resolutions': ['stop', 'defer'], 'authority': 'question_intent_only'}
 
 
 def claude_policy(record):
@@ -545,7 +546,8 @@ def read_quota_decision(path, digest, pointer, expected):
     if choice not in {'wait_same', 'authorize_claude_remainder', 'stop', 'defer'}:
         raise ValueError('unsupported quota decision choice')
     choices = expected.get('answer_by_choice')
-    if not isinstance(choices, dict) or not isinstance(choices.get(choice), str) or choices[choice] != doc['answer']:
+    if (not isinstance(choices, dict) or not isinstance(choices.get(choice), str)
+            or (choice not in {'stop', 'defer'} and choices[choice] != doc['answer'])):
         raise ValueError('decision choice does not match the frozen question answer')
     return {'choice': choice, 'source': {'path': str(path), 'sha256': digest, 'pointer': pointer},
             'scope': actual}

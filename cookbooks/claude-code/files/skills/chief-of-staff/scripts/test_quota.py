@@ -440,6 +440,9 @@ class QuotaDecisionTest(unittest.TestCase):
                                                remainder='残った検証', unverified=True, hold_generation=2)
         self.assertEqual(question['authority'], 'question_intent_only')
         self.assertEqual(set(question['answer_by_choice']), {'wait_same', 'authorize_claude_remainder', 'stop', 'defer'})
+        self.assertEqual(question['options'], ['wait_same', 'authorize_claude_remainder'])
+        self.assertEqual(question['recommended'], 'wait_same')
+        self.assertEqual(question['free_text_resolutions'], ['stop', 'defer'])
         for text in ('未検証', '不明', 'excluded', '残った検証', '推奨・既定', 'generation: 2'):
             self.assertIn(text, question['question'])
         confirmed = quota.interruption_question('codex', reset=100, exclusions=[], remainder='remaining',
@@ -465,7 +468,7 @@ class QuotaDecisionTest(unittest.TestCase):
                 'owner_epoch': 'c' * 64, 'lineage_digest': 'b' * 64, 'remainder_digest': 'a' * 64,
                 'exclusions_digest': 'e' * 64, 'request': 'synthetic-request.json', 'question': 'Wait or authorize remainder?',
                 'asked_by': 'controller', 'answer_by_choice': {'wait_same': 'Wait on the same harness',
-                   'authorize_claude_remainder': 'Authorize Claude remainder'}}
+                   'authorize_claude_remainder': 'Authorize Claude remainder', 'stop': 'Stop', 'defer': 'Defer'}}
 
     def check(self, root, doc, expected=None, pointer='/answer', digest=None):
         path = root / 'decision.json'
@@ -481,6 +484,8 @@ class QuotaDecisionTest(unittest.TestCase):
             foreign_request = dict(self.decision(), request='other-request.json')
             with self.assertRaisesRegex(ValueError, 'question or front controller'):
                 self.check(root, foreign_request)
+            deferred = dict(self.decision(), choice='defer', answer='今日はここで保留')
+            self.assertEqual(self.check(root, deferred)['choice'], 'defer')
             for field in ('task', 'harness', 'generation', 'owner_epoch', 'lineage_digest',
                           'remainder_digest', 'exclusions_digest'):
                 expected = self.expected()
