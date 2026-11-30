@@ -14,6 +14,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import uuid
 
 import agy
 
@@ -1498,6 +1499,69 @@ def _open_native_stream(path):
         os.close(fd)
         raise ValueError('native stream must be regular and owned by the execution user')
     return fd
+
+
+def claude_session_identity(config_home, cwd, session, first_prompt, started_at, *, resume=False):
+    """Read the transcript selected by the frozen Claude session, not by a caller."""
+    config = Path(config_home)
+    if (not config.is_absolute() or os.path.normpath(str(config)) != str(config)
+            or not isinstance(cwd, str) or not os.path.isabs(cwd) or os.path.normpath(cwd) != cwd
+            or not isinstance(first_prompt, str) or not first_prompt):
+        raise ValueError('invalid Claude session scope')
+    try:
+        if str(uuid.UUID(session)) != session or uuid.UUID(session).version != 4:
+            raise ValueError('invalid Claude session UUID')
+    except (ValueError, TypeError, AttributeError) as error:
+        raise ValueError('invalid Claude session UUID') from error
+    start = agy.timestamp(started_at)
+    path = config / 'projects' / re.sub(r'[^A-Za-z0-9-]', '-', cwd) / (session + '.jsonl')
+    fd = _open_native_stream(path)
+    try:
+        before = os.fstat(fd)
+        digest = hashlib.sha256()
+        first = None
+        identified = False
+        identified_cwd = False
+        new_entry = False
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            while True:
+                line = stream.readline(16 * 1024 * 1024 + 1)
+                if not line:
+                    break
+                if len(line) > 16 * 1024 * 1024 or not line.endswith(b'\n'):
+                    raise ValueError('Claude transcript record is oversized or incomplete')
+                digest.update(line)
+                try:
+                    row = json.loads(line)
+                except (ValueError, UnicodeDecodeError) as error:
+                    raise ValueError('invalid Claude transcript record') from error
+                if not isinstance(row, dict) or row.get('sessionId') not in (None, session):
+                    raise ValueError('Claude transcript session differs from frozen UUID')
+                if row.get('cwd') not in (None, cwd):
+                    raise ValueError('Claude transcript cwd differs from frozen cwd')
+                identified |= row.get('sessionId') == session
+                identified_cwd |= row.get('cwd') == cwd
+                if row.get('type') == 'user' and first is None and row.get('isMeta') is not True and row.get('isSidechain') is not True:
+                    message = row.get('message')
+                    content = message.get('content') if isinstance(message, dict) else None
+                    if isinstance(content, str):
+                        first = content
+                    elif isinstance(content, list) and all(isinstance(part, dict) and part.get('type') in {'text', 'input_text'} and isinstance(part.get('text'), str) for part in content):
+                        first = ''.join(part['text'] for part in content)
+                    else:
+                        raise ValueError('Claude first user prompt is not text')
+                if row.get('timestamp') is not None and agy.timestamp(row['timestamp']) > start:
+                    new_entry = True
+        after = os.fstat(fd)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+            raise ValueError('Claude transcript changed during identification')
+        if not identified or not identified_cwd or first != first_prompt or (resume and not new_entry):
+            raise ValueError('Claude transcript does not prove the frozen session and turn')
+        return {'path': str(path), 'native_root': str(config / 'projects'), 'session': session,
+                'cwd': cwd, 'size': before.st_size, 'device': before.st_dev, 'inode': before.st_ino,
+                'sha256': digest.hexdigest(), 'started_at': started_at}
+    finally:
+        os.close(fd)
 
 
 def _claude_children(directory):

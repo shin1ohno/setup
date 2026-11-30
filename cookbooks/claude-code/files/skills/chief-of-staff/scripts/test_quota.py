@@ -21,6 +21,47 @@ import tasks
 import quota
 
 
+class ClaudeFrozenSessionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config = Path(self.tmp.name) / 'config'
+        self.cwd = '/fixture/project'
+        self.session = str(uuid.uuid4())
+        self.path = self.config / 'projects' / '-fixture-project' / (self.session + '.jsonl')
+        self.path.parent.mkdir(parents=True)
+        self.start = '2026-01-01T00:00:00+00:00'
+        self.row = {'type': 'user', 'sessionId': self.session, 'cwd': self.cwd,
+                    'timestamp': '2026-01-01T00:00:01+00:00', 'message': {'content': 'exact prompt'}}
+
+    def write(self, *rows):
+        self.path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+
+    def identify(self, **options):
+        return quota.claude_session_identity(self.config, self.cwd, self.session,
+                                             'exact prompt', self.start, **options)
+
+    def test_fresh_and_resume_bind_the_derived_file(self):
+        self.write(self.row)
+        self.assertEqual(self.identify()['path'], str(self.path))
+        self.assertEqual(self.identify(resume=True)['session'], self.session)
+
+    def test_missing_file_and_mismatched_uuid_are_refused(self):
+        with self.assertRaises(FileNotFoundError):
+            self.identify()
+        self.write({**self.row, 'sessionId': str(uuid.uuid4())}, self.row)
+        with self.assertRaisesRegex(ValueError, 'session differs'):
+            self.identify()
+
+    def test_resume_needs_a_new_entry_and_exact_original_prompt(self):
+        self.write({**self.row, 'timestamp': '2025-12-31T23:59:59+00:00'})
+        with self.assertRaisesRegex(ValueError, 'does not prove'):
+            self.identify(resume=True)
+        self.write({**self.row, 'message': {'content': 'exact prompt '}})
+        with self.assertRaisesRegex(ValueError, 'does not prove'):
+            self.identify()
+
+
 def legacy_new_args(root, owner):
     """Create an inert, uniquely scoped controller receipt for existing fixtures."""
     root = Path(root)

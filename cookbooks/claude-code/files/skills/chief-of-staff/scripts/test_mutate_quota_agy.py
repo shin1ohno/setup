@@ -12,6 +12,9 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('claude_bound_uuid', 'quota.py', "if not isinstance(row, dict) or row.get('sessionId') not in (None, session):", 'if not isinstance(row, dict):', 'test_quota.ClaudeFrozenSessionTest.test_missing_file_and_mismatched_uuid_are_refused'),
+    ('claude_bound_original_prompt', 'quota.py', 'first != first_prompt or (resume and not new_entry)', 'False or (resume and not new_entry)', 'test_quota.ClaudeFrozenSessionTest.test_resume_needs_a_new_entry_and_exact_original_prompt'),
+    ('claude_resume_new_entry', 'quota.py', '(resume and not new_entry)', 'False', 'test_quota.ClaudeFrozenSessionTest.test_resume_needs_a_new_entry_and_exact_original_prompt'),
     ('hc_start_intent_before_run', 'placement.py', 'hc_intent_record(root, task, attempt, member, hc_token, ticks, datetime.now(timezone.utc).isoformat())', 'pass', 'test_worker_placement.PlacementTest.test_auto_hc_does_not_create_before_native_start_verifier_exists'),
     ('hc_lost_response_unknown', 'placement.py', "if hc_token and (attempt.get('native_start') or {}).get('state') != 'started':\n            attempt['start_unknown'] = True", "if hc_token and (attempt.get('native_start') or {}).get('state') != 'started':\n            attempt['start_unknown'] = False", 'test_worker_placement.PlacementTest.test_hc_start_response_loss_is_unknown_and_never_retried'),
     ('hc_creation_parent', 'placement.py', "document.get('intent_sha256') != intent.get('sha256')", 'False', 'test_worker_placement.PlacementTest.test_auto_hc_does_not_create_before_native_start_verifier_exists'),
