@@ -2447,6 +2447,21 @@ def validate_binding(root, task, record, pane, terminal_id, kind=None, name=None
             raise ValueError('hc helper live name/kind differs')
 
 
+def verify_allocated_shell(root, task, attempt, pane, terminal_id):
+    from types import SimpleNamespace
+    member = attempt.get('placement') or {}
+    target = member.get('target') or {}
+    if target.get('route') != 'herdr1' or target.get('machine_id'):
+        raise ValueError('unused shell binding requires local Herdr1 placement')
+    args = SimpleNamespace(hc_session=None, herdr_session=target.get('session'), machine=None)
+    backend = adapter(task['owner'], args)
+    validate_binding(root, task, attempt, pane, terminal_id, backend=backend)
+    current = capture_unused_shell(backend, member)
+    if current != member.get('unused_shell'):
+        raise ValueError('allocated shell identity differs from its receipt')
+    return current
+
+
 def record_helper_observation(root,helper):
     member=helper['placement']
     registry=read_registry(root)

@@ -222,7 +222,7 @@ class AgyDispatchTest(unittest.TestCase):
                 tasks.run(args, root)
             task['attempts'][0]['route'] = 'herdr1'
             tasks.save_task(root, task)
-            with self.assertRaisesRegex(ValueError, 'verified managed native start'):
+            with self.assertRaisesRegex(ValueError, 'receipted allocation'):
                 tasks.run(args, root)
             self.assertIsNone(tasks.read_task(root, task['id'])['attempts'][0]['pane'])
 

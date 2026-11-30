@@ -2708,13 +2708,20 @@ def run(args, root):
         if task["state"] not in {"starting", "running", "reviewing"}:
             raise ValueError("bind requires a live attempt")
         attempt = task["attempts"][-1]
-        if attempt.get('kind') == 'agy':
-            verifier = getattr(placement, 'verify_agy_started', None)
-            if not attempt.get('placement') or verifier is None or not verifier(root, task, attempt):
-                raise ValueError('agy bind requires a verified managed native start')
-        if attempt.get('placement'):
-            if args.rebind:
-                raise ValueError('placement bindings are immutable; reconcile and reserve a new attempt')
+        managed = task.get('quota_policy') == 'auto-v1' or attempt.get('kind') == 'agy'
+        pending_shell = managed and attempt.get('route') == 'herdr1' and not attempt.get('native_started')
+        if managed and not attempt.get('placement'):
+            raise ValueError('managed bind requires a receipted allocation')
+        if attempt.get('placement') and args.rebind:
+            raise ValueError('placement bindings are immutable; reconcile and reserve a new attempt')
+        if pending_shell:
+            placement.verify_allocated_shell(root, task, attempt, args.pane, args.terminal_id)
+            attempt['binding_state'] = 'allocated_not_started'
+        elif managed:
+            verifier = getattr(placement, 'verify_started_attempt', None)
+            if verifier is None or verifier(root, task, attempt) is not True:
+                raise ValueError('managed bind requires a verified native start')
+        if attempt.get('placement') and not pending_shell:
             placement.validate_binding(root, task, attempt, args.pane, args.terminal_id)
         if (attempt.get("route", "herdr") != "agent") != bool(args.pane):
             raise ValueError("bind the identity returned by the selected route")
@@ -2775,6 +2782,8 @@ def run(args, root):
         if task["state"] not in {"starting", "running", "reviewing"}:
             raise ValueError("observe requires a live attempt")
         attempt = task["attempts"][-1]
+        if task.get('quota_policy') == 'auto-v1' and attempt.get('binding_state') == 'allocated_not_started':
+            raise ValueError('allocated shell has not started a native worker')
         if attempt.get('kind') == 'agy':
             attempt['observed_model'] = attempt['observed_effort'] = None
             attempt.pop('observed_agy_proof', None)
@@ -2952,6 +2961,9 @@ def run(args, root):
               ": " + args.note, [path])
         result["check"] = record
     elif args.command == "update":
+        if (task.get('quota_policy') == 'auto-v1' and args.state in {'running', 'reviewing', 'accepted'}
+                and (task.get('attempts') or [{}])[-1].get('binding_state') == 'allocated_not_started'):
+            raise ValueError('allocated shell has not started a native worker')
         if args.state == 'accepted' and task.get('denied_operations') and task.get('attempts'):
             audit = audit_attempt(root, task, task['attempts'][-1])
             if audit != 'verified':

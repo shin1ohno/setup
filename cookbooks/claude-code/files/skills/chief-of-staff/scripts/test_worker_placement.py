@@ -198,6 +198,10 @@ class PlacementTest(unittest.TestCase):
                                          '--herdr-session', 'fixture', '--launch-file', str(launch_file)])
         with patch.object(placement, 'native', native), patch.object(
                 placement, 'verify_auto_dispatch', return_value=True, create=True):
+            raw_bind = tasks.parser().parse_args(['bind', task, '--owner', self.owner,
+                                                  '--pane', 'w1:p9', '--terminal-id', 'foreign'])
+            with self.assertRaisesRegex(ValueError, 'receipted allocation'):
+                tasks.run(raw_bind, self.root)
             allocated = tasks.run(args, self.root)['placement']
             self.assertIn('unused_shell', allocated)
             self.assertIn('launch_binding', allocated)
@@ -205,6 +209,21 @@ class PlacementTest(unittest.TestCase):
             self.assertEqual(allocated['launch_binding']['path'], str(launch_file))
             saved = tasks.read_task(self.root, task)['attempts'][-1]['placement']
             self.assertEqual(saved['unused_shell'], allocated['unused_shell'])
+            bind = tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', allocated['pane'],
+                                              '--terminal-id', allocated['terminal_id']])
+            bound = tasks.run(bind, self.root)['task']
+            self.assertEqual(bound['state'], 'starting')
+            self.assertEqual(bound['attempts'][-1]['binding_state'], 'allocated_not_started')
+            changed = copy.deepcopy(bound)
+            changed['attempts'][-1]['placement']['unused_shell']['pid'] += 1
+            tasks.save_task(self.root, changed)
+            with self.assertRaisesRegex(ValueError, 'shell identity differs'):
+                tasks.run(bind, self.root)
+            tasks.save_task(self.root, bound)
+            running = tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'running',
+                                                '--note', 'fixture', '--evidence', 'fixture'])
+            with self.assertRaisesRegex(ValueError, 'has not started'):
+                tasks.run(running, self.root)
             before = self.creates(world)
             launch_file.write_text(json.dumps(launch, indent=2))
             with self.assertRaisesRegex(ValueError, 'immutable recipe'):
