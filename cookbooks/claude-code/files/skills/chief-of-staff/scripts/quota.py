@@ -1448,7 +1448,8 @@ def scan_claude(main, session, cwd, since, *, settled, exclusions=None, decision
         changed = not linked.issubset(parent_links)
         parent_links.update(linked)
     incomplete = (any(item['path'] not in identified or item['path'] not in identified_cwd for item in manifest)
-                  or any(item['child_id'] not in parent_links for item in manifest if item['child_id']))
+                  or any(item['child_id'] not in parent_links for item in manifest if item['child_id'])
+                  or bool(parent_links - {item['child_id'] for item in manifest if item['child_id']}))
     quota_observations = []
     for row, path, number, line_hash, child_id in quota_rows:
         signal = claude_quota(row, decision_at)

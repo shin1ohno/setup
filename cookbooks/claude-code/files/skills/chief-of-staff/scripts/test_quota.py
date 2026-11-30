@@ -2174,6 +2174,13 @@ class ClaudePolicyScanTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'membership changed'):
                 self.scan()
 
+    def test_linked_missing_child_cannot_produce_clear_coverage(self):
+        self.child.unlink()
+        result = self.scan()
+        self.assertEqual(result['coverage'], 'coverage_unverified')
+        self.assertFalse(result['manifest_complete'])
+        self.assertEqual(result['events'], [])
+
     def test_manifest_rejects_a_different_device_with_the_same_inode(self):
         real_stat = os.stat
         def changed(path, *args, **kwargs):
