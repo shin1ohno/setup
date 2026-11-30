@@ -15,14 +15,26 @@ class LinearTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.directory = Path(self.tmp.name)
-        self.root = self.directory / 'state'
-        self.root.mkdir()
+        home = Path(self.tmp.name) / 'home'
+        self.directory = home / 'ManagedProjects' / 'repo'
+        self.directory.mkdir(parents=True)
+        subprocess.run(['git', 'init', '-q', str(self.directory)], check=True)
+        trust = '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(self.directory))
+        for path in (home / '.codex/config.toml', home / '.agents/codex-homes/dev/config.toml'):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(trust)
+        home_patch = patch.dict(os.environ, {'HOME': str(home)})
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
+        self.root = Path(self.tmp.name) / 'state'
+        self.root.mkdir(mode=0o700)
         self.owner = '/socket#controller'
 
     def run_cli(self, *args):
         if args[0] == 'new':
             args += tuple(legacy_new_args(self.root, args[args.index('--owner') + 1]))
+        if args[0] == 'attempt' and '--route' not in args and args[args.index('--kind') + 1] == 'codex':
+            args += ('--route', 'herdr1')
         with tasks.locked(self.root):
             return tasks.run(tasks.parser().parse_args(args), self.root)
 
