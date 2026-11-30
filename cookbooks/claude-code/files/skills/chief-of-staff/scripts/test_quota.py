@@ -1142,6 +1142,23 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(episode['state'], 'post_start_owner_pending')
         self.assertEqual(episode['coverage'], 'coverage_unverified')
 
+    def test_controller_inspected_codex_screen_does_not_claim_exhaustion(self):
+        task = tasks.run(self.args(), self.root)['task']
+        task.update(state='running', attempts=[{'number': 1, 'kind': 'codex', 'nonce': 'fixture', 'route': 'hc'}])
+        tasks.save_task(self.root, task)
+        screen = self.root / task['id'] / 'screen-inspection.fixture'
+        screen.write_text('synthetic controller-inspection fixture')
+        digest = hashlib.sha256(screen.read_bytes()).hexdigest()
+        args = tasks.parser().parse_args(['quota-interrupt', task['id'], '--owner', 'controller',
+            '--screen-ref', str(screen), '--screen-sha256', digest, '--remainder', 'finish the allowed work'])
+        timestamp = tasks.datetime.now(tasks.timezone.utc).replace(microsecond=0).isoformat()
+        proof = {'attempt': 1, 'nonce': 'fixture', 'receipt_sha256': digest, 'front_owner': 'front',
+                 'front_available': True, 'screen_confirmed': True, 'started_at': timestamp, 'observed_at': timestamp}
+        with patch.object(tasks.placement, 'verify_quota_interruption', return_value=proof, create=True):
+            episode = tasks.run(args, self.root)['quota_episode']
+        self.assertEqual((episode['harness'], episode['quota_status'], episode['reset']), ('codex', 'unknown', None))
+        self.assertIn('未検証', episode['question'])
+
 
 class ExclusionAuditTest(unittest.TestCase):
     def test_equivalent_static_commands_match_across_spelling_and_wrapper(self):
