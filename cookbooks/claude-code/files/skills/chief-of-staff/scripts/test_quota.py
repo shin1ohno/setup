@@ -1599,7 +1599,30 @@ class ClaudePolicyScanTest(unittest.TestCase):
         self.assertEqual(result['events'][0]['classification'], 'policy_rejected')
         self.assertEqual(result['events'][0]['operation_status'], 'resolved')
         self.assertEqual(result['events'][0]['operation']['operation_ref'], 'tool-id')
+        self.assertEqual(result['events'][0]['operation']['source']['line'], 1)
         self.assertEqual(len(result['manifest']), 2)
+
+    def test_file_denial_captures_native_path_and_private_change_digest(self):
+        cases = [('Write', {'file_path': './secret.txt', 'content': 'private-fixture-content'}),
+                 ('Edit', {'file_path': './secret.txt', 'old_string': 'old-fixture',
+                           'new_string': 'private-fixture-content', 'replace_all': False})]
+        for tool, arguments in cases:
+            block = self.child_rows[0]['message']['content'][0]
+            block.update(name=tool, input=arguments)
+            self.write()
+            operation = self.scan()['events'][0]['operation']
+            self.assertIsNotNone(operation)
+            self.assertEqual(operation['category'], 'file')
+            self.assertEqual(operation['detail']['path'], os.path.join(self.cwd, 'secret.txt'))
+            self.assertEqual(operation['source']['line'], 1)
+            self.assertNotIn('private-fixture-content', json.dumps(operation))
+            same = {'./secret.txt': {'type': 'update', 'unified_diff': 'different', 'move_path': None}}
+            other = {'./other.txt': {'type': 'update', 'unified_diff': 'different', 'move_path': None}}
+            self.assertEqual(quota.audit_file_changes(operation['detail'], same, self.cwd), 'audit_unverified')
+            self.assertEqual(quota.audit_file_changes(operation['detail'], other, self.cwd), 'no_match')
+            if tool == 'Write':
+                replay = {'./secret.txt': {'type': 'add', 'content': 'private-fixture-content'}}
+                self.assertEqual(quota.audit_file_changes(operation['detail'], replay, self.cwd), 'exclusion_violation')
 
     def test_clean_coverage_requires_stopped_and_stable_complete_children(self):
         self.child_rows.pop()

@@ -861,6 +861,28 @@ def normalize_file_action(path, cwd, action, patch, move_path=None):
             'move_path': destination}
 
 
+def normalize_claude_file(tool, arguments, cwd):
+    """Keep native Edit/Write content private and identify the attempted path."""
+    if not isinstance(arguments, dict) or not isinstance(cwd, str) or not os.path.isabs(cwd):
+        raise ValueError('invalid Claude file operation')
+    path = arguments.get('file_path')
+    if not isinstance(path, str) or not path or '\x00' in path:
+        raise ValueError('Claude file operation lacks a path')
+    if tool == 'Write' and isinstance(arguments.get('content'), str):
+        encoded = arguments['content'].encode()
+    elif (tool == 'Edit' and isinstance(arguments.get('old_string'), str)
+          and isinstance(arguments.get('new_string'), str)
+          and type(arguments.get('replace_all', False)) is bool):
+        patch = {'old_string': arguments['old_string'], 'new_string': arguments['new_string'],
+                 'replace_all': arguments.get('replace_all', False)}
+        encoded = json.dumps(patch, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+    else:
+        raise ValueError('unsupported Claude file operation')
+    digest = hashlib.sha256(encoded).hexdigest()
+    return {'path': os.path.normpath(path if os.path.isabs(path) else os.path.join(cwd, path)),
+            'kind': 'claude_' + tool.lower(), 'patch_sha256': digest, 'move_path': None}
+
+
 def audit_file_changes(exclusion, changes, cwd):
     if not isinstance(exclusion, dict) or not isinstance(changes, dict):
         return 'audit_unverified'
@@ -875,6 +897,10 @@ def audit_file_changes(exclusion, changes, cwd):
         except (TypeError, ValueError):
             return 'audit_unverified'
         if actual == exclusion:
+            return 'exclusion_violation'
+        if (exclusion.get('kind') == 'claude_write' and actual['kind'] == 'add'
+                and actual['path'] == exclusion.get('path') and actual['move_path'] is None
+                and actual['patch_sha256'] == exclusion.get('patch_sha256')):
             return 'exclusion_violation'
         excluded_paths = {exclusion.get('path'), exclusion.get('move_path')} - {None}
         if ({actual['path'], actual['move_path']} - {None}) & excluded_paths:
@@ -1266,7 +1292,8 @@ def scan_claude(main, session, cwd, since, *, settled):
                     if isinstance(origin, dict) and isinstance(origin.get('senderTaskId'), str):
                         links.append((child_id, origin['senderTaskId']))
                     if row.get('type') == 'assistant' and isinstance(row.get('uuid'), str):
-                        assistants[row['uuid']] = row
+                        assistants[row['uuid']] = (row, {'path': str(path), 'line': number,
+                                                         'sha256': hashlib.sha256(line).hexdigest()})
                     if row.get('type') == 'user':
                         if row.get('timestamp') is not None and agy.timestamp(row['timestamp']) < start:
                             continue
@@ -1300,7 +1327,8 @@ def scan_claude(main, session, cwd, since, *, settled):
         source = {'path': str(path), 'line': number, 'sha256': line_hash}
         entry = {'classification': classification, 'source': source, 'child_id': child_id,
                  'operation': None, 'operation_status': 'unresolved'}
-        assistant = assistants.get(row.get('sourceToolAssistantUUID'))
+        linked = assistants.get(row.get('sourceToolAssistantUUID'))
+        assistant, use_source = linked if linked else (None, None)
         message = (assistant or {}).get('message') or {}
         blocks = message.get('content') if isinstance(message, dict) else None
         content = (row.get('message') or {}).get('content') or []
@@ -1313,9 +1341,19 @@ def scan_claude(main, session, cwd, since, *, settled):
             tool_input = use.get('input') if isinstance(use.get('input'), dict) else {}
             if use.get('name') == 'Bash' and isinstance(tool_input.get('command'), str):
                 entry['operation'] = {'category': 'command', 'operation_ref': use.get('id'),
-                                      'detail': normalize_command(tool_input['command'], row.get('cwd') or cwd)}
+                                      'source': use_source, 'detail': normalize_command(tool_input['command'], row.get('cwd') or cwd)}
                 entry['operation']['digest'] = hashlib.sha256(json.dumps(entry['operation'], sort_keys=True).encode()).hexdigest()
                 entry['operation_status'] = 'resolved'
+            elif use.get('name') in {'Edit', 'Write'}:
+                try:
+                    detail = normalize_claude_file(use['name'], tool_input, row.get('cwd') or cwd)
+                except ValueError:
+                    pass
+                else:
+                    entry['operation'] = {'category': 'file', 'operation_ref': use.get('id'),
+                                          'source': use_source, 'detail': detail}
+                    entry['operation']['digest'] = hashlib.sha256(json.dumps(entry['operation'], sort_keys=True).encode()).hexdigest()
+                    entry['operation_status'] = 'resolved'
         events.append(entry)
     coverage = 'coverage_pending' if not settled else 'coverage_unverified' if incomplete else coverage_for(
         'claude', started=True, manifest_complete=True, settled=True,
