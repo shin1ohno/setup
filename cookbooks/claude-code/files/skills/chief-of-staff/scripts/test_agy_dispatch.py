@@ -56,7 +56,7 @@ class AgyDispatchTest(unittest.TestCase):
             root = Path(directory)
             task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'starting',
                     'contract': 'envelope-v1', 'quota_policy': 'auto-v1', 'history': [],
-                    'attempts': [{'number': 1, 'kind': 'agy', 'route': 'hc'}]}
+                    'attempts': [{'number': 1, 'kind': 'agy', 'route': 'hc', 'pane': None}]}
             tasks.save_task(root, task)
             args = tasks.parser().parse_args(['bind', task['id'], '--owner', 'controller', '--pane', 'w1:p1'])
             with self.assertRaisesRegex(ValueError, 'local herdr1'):
@@ -65,7 +65,7 @@ class AgyDispatchTest(unittest.TestCase):
             tasks.save_task(root, task)
             with self.assertRaisesRegex(ValueError, 'verified managed native start'):
                 tasks.run(args, root)
-            self.assertNotIn('pane', tasks.read_task(root, task['id'])['attempts'][0])
+            self.assertIsNone(tasks.read_task(root, task['id'])['attempts'][0]['pane'])
 
 
 if __name__ == '__main__':
