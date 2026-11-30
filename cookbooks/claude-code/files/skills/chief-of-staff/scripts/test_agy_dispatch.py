@@ -136,7 +136,7 @@ class AgyDispatchTest(unittest.TestCase):
             tasks.save_task(root, task)
             unchecked = tasks.parser().parse_args(['launch-command', task['id'], '--owner', 'controller',
                                                    '--prompt', 'hello'])
-            with self.assertRaisesRegex(ValueError, 'current quota selection verification is unavailable'):
+            with self.assertRaisesRegex(ValueError, 'registered selection source is missing or foreign'):
                 tasks.run(unchecked, root)
             self.assertNotIn('turn_launch_request', tasks.read_task(root, task['id'])['attempts'][0])
             with patch.object(placement, 'verify_auto_dispatch', return_value=True, create=True):

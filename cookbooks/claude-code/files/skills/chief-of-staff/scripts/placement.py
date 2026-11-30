@@ -527,6 +527,22 @@ def verify_claude_plan(root, task, plan):
             and read_bytes(deployed) == rendered)
 
 
+def verify_auto_dispatch(root, task, attempt, args):
+    """Recompute the registered lease and bind it to this reserved attempt."""
+    import tasks
+    document, verified = tasks.verify_current_selection(root, task, allow_reserved=True)
+    reservation = (task.get('quota_selection') or {}).get('reservation') or {}
+    if reservation != {'attempt': attempt.get('number'), 'nonce': attempt.get('nonce')}:
+        raise ValueError('quota selection is not bound to this attempt and nonce')
+    outcome = verified['decision']['outcome']
+    reference = document['plans'].get(attempt.get('kind')) or {}
+    frozen_path = attempt.get('default_plan') if attempt.get('kind') == 'agy' else attempt.get('plan')
+    if (outcome.get('selected') != attempt.get('kind') or reference.get('path') != frozen_path
+            or attempt.get('route') != document.get('route') or attempt.get('profile') != document.get('profile')):
+        raise ValueError('reserved worker differs from registered selection')
+    return True
+
+
 class Conflict(ValueError):
     """A document version changed; reapply the same intent to a fresh value."""
 

@@ -1218,6 +1218,7 @@ def lineage_snapshot(root, task):
                    if ((item.get('origin') or {}).get('request_key') == origin.get('request_key')
                        and (item.get('origin') or {}).get('action_id') == origin.get('action_id'))
                    or item.get('id') in recorded]
+        members = [task if item.get('id') == task['id'] else item for item in members]
         ids = {item['id'] for item in members}
         if task['id'] not in ids or not recorded.issubset(ids):
             raise ValueError('lineage history is missing')
@@ -1368,7 +1369,7 @@ def lineage_zero_execution(root, task):
     index = read_lineage_index(root, origin)
     if index['heads'][-1] != snapshot['index_head']:
         raise ValueError('lineage execution index changed during reconciliation')
-    all_tasks = ledger_tasks(root)
+    all_tasks = [task if item.get('id') == task['id'] else item for item in ledger_tasks(root)]
     predecessor_id = origin.get('predecessor')
     predecessor = next((item for item in all_tasks if item.get('id') == predecessor_id), None)
     if predecessor_id and predecessor is None:
@@ -1447,7 +1448,7 @@ def prestart_codex_skip_proposal(root, task, receipt, *, codex_home, executable,
             'expires_at': min(int(observed + 60), signal['reset'])}
 
 
-def selection_inputs(root, task, document, at):
+def selection_inputs(root, task, document, at, *, allow_reserved=False):
     """Independently inspect the proposed row, plans and registered native signals."""
     if task.get('quota_policy') != 'auto-v1' or type(at) is not int:
         raise ValueError('selection inputs require auto-v1 and an integer decision time')
@@ -1461,7 +1462,7 @@ def selection_inputs(root, task, document, at):
         if verifier is None or verifier(root, task, proposal) is not True:
             raise ValueError('required tool availability is unverified')
     snapshot = lineage_snapshot(root, task)
-    if snapshot['spent'] >= task['max_attempts']:
+    if snapshot['spent'] > task['max_attempts'] or (snapshot['spent'] == task['max_attempts'] and not allow_reserved):
         raise ValueError('attempt budget exhausted over request lineage')
     candidates = []
     for name in proposal['candidates']:
@@ -1527,6 +1528,37 @@ def selection_inputs(root, task, document, at):
     decision = quota.selection_proposal(context, candidates, signals, at)
     return {'authority': 'proposal_only', 'context': context, 'decision': decision,
             'signals': signals, 'excluded': proposal['excluded']}
+
+
+def verify_current_selection(root, task, *, allow_reserved=False):
+    """Recompute a registered, unexpired selection from its actual source and native receipts."""
+    saved = task.get('quota_selection') or {}
+    source = saved.get('source') or {}
+    path = Path(source.get('path') or '')
+    directory = task_path(root, task['id']).parent
+    if not path.is_absolute() or not path.is_relative_to(directory):
+        raise ValueError('registered selection source is missing or foreign')
+    raw = agy.read_regular(path, limit=1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != source.get('sha256'):
+        raise ValueError('registered selection source changed')
+    try:
+        document = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise ValueError('registered selection source is invalid') from error
+    at = int(datetime.now(timezone.utc).timestamp())
+    old = saved.get('decision') or {}
+    if (type(old.get('issued_at')) is not int or type(old.get('expires_at')) is not int
+            or not old['issued_at'] <= at < old['expires_at'] or old['expires_at'] > old['issued_at'] + 60):
+        raise ValueError('quota selection lease expired or is invalid')
+    current = selection_inputs(root, task, document, at, allow_reserved=allow_reserved)
+    decision = current['decision']
+    if (old['expires_at'] > decision['expires_at'] or any(old.get(key) != decision.get(key) for key in
+            ('authority', 'context_sha256', 'signals_sha256', 'candidates', 'outcome'))
+            or current['context'] != saved.get('context') or current['signals'] != saved.get('signals')):
+        raise ValueError('quota selection no longer matches current scope or native evidence')
+    if old.get('outcome', {}).get('status') != 'selected':
+        raise ValueError('quota selection does not authorize a worker')
+    return document, current
 
 
 def audit_attempt(root, task, attempt):
@@ -2719,8 +2751,21 @@ def run(args, root):
                 previous.get(field) and previous.get(field) == worker.get(field)
                 for worker in violating for field in ('agent', 'pane', 'terminal_id', 'native_session'))):
             raise ValueError('a violating worker cannot be reused')
+        selection_document = None
         if task.get('quota_policy') == 'auto-v1':
-            raise ValueError('auto-v1 requires a registered quota selection')
+            if not task.get('quota_selection'):
+                raise ValueError('auto-v1 requires a registered quota selection')
+            selection_document, selected = verify_current_selection(root, task)
+            outcome = selected['decision']['outcome']
+            reference = selection_document['plans'].get(args.kind) or {}
+            requested_path = args.default_plan if args.kind == 'agy' else args.plan
+            cell = selected['context']['row']['cells'].get(args.kind)
+            if args.kind == 'codex' and cell is None:
+                cell = selected['context']['row'].get('codex_quota_fallback')
+            if (outcome.get('selected') != args.kind or args.route != selection_document['route']
+                    or args.profile != selection_document['profile'] or requested_path != reference.get('path')
+                    or not isinstance(cell, dict) or args.model != cell.get('model') or args.effort != cell.get('effort')):
+                raise ValueError('attempt differs from its registered quota selection')
         for member in lineage['members']:
             prior_task = task if member['task'] == task['id'] else read_task(root, member['task'])
             if (prior_task['id'] != task['id'] and prior_task.get('attempts')
@@ -2832,6 +2877,20 @@ def run(args, root):
                 expected_head=task.get('lineage', {}).get('index_head'))
         task["attempts"].append(attempt)
         task["state"] = "starting"
+        if selection_document is not None:
+            previous_selection = task['quota_selection']
+            updated = selection_inputs(root, task, selection_document,
+                int(datetime.now(timezone.utc).timestamp()), allow_reserved=True)
+            if (updated['decision']['outcome'] != previous_selection['decision']['outcome']
+                    or updated['signals'] != previous_selection['signals']):
+                raise ValueError('quota selection changed while reserving the attempt')
+            task.setdefault('quota_selection_history', []).append(json.loads(json.dumps(previous_selection)))
+            updated['decision']['issued_at'] = previous_selection['decision']['issued_at']
+            updated['decision']['expires_at'] = min(updated['decision']['expires_at'],
+                                                     previous_selection['decision']['expires_at'])
+            task['quota_selection'] = {'source': previous_selection['source'], 'context': updated['context'],
+                'decision': updated['decision'], 'signals': updated['signals'], 'excluded': updated['excluded'],
+                'reservation': {'attempt': attempt['number'], 'nonce': attempt['nonce']}}
         event(task, args.reason)
         record_cleared_wait(task, cleared)
         result["attempt"] = attempt

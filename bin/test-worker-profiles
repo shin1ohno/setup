@@ -507,6 +507,33 @@ puts JSON.generate(capture.configs)
             request_file.write_bytes(raw_request := json.dumps(request).encode())
             self.assertEqual(hashlib.sha256(raw_request).hexdigest(), request_sha)
             selected_task = tasks.read_task(state, task['id'])
+            wrong = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',
+                '--model', 'wrong', '--effort', 'medium', '--profile', 'dev', '--route', 'hc',
+                '--plan', str(claude_file), '--reason', 'fixture'])
+            with self.assertRaisesRegex(ValueError, 'differs from its registered quota selection'):
+                tasks.run(wrong, state)
+            self.assertEqual(tasks.read_task(state, task['id'])['attempts'], [])
+            reserve = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',
+                '--model', 'sonnet', '--effort', 'medium', '--profile', 'dev', '--route', 'hc',
+                '--plan', str(claude_file), '--reason', 'fixture'])
+            reserved = tasks.run(reserve, state)['task']
+            self.assertEqual(reserved['attempts'][-1]['kind'], 'claude')
+            self.assertEqual(reserved['quota_selection']['reservation'],
+                             {'attempt': 1, 'nonce': reserved['attempts'][-1]['nonce']})
+            self.assertTrue(placement.verify_auto_dispatch(state, reserved, reserved['attempts'][-1], reserve))
+            foreign = json.loads(json.dumps(reserved))
+            foreign['quota_selection']['reservation']['nonce'] = 'foreign'
+            with self.assertRaisesRegex(ValueError, 'attempt and nonce'):
+                placement.verify_auto_dispatch(state, foreign, foreign['attempts'][-1], reserve)
+            request_file.write_bytes(raw_request + b' ')
+            with self.assertRaisesRegex(ValueError, 'selection source changed'):
+                placement.verify_auto_dispatch(state, reserved, reserved['attempts'][-1], reserve)
+            request_file.write_bytes(raw_request)
+            expired = json.loads(json.dumps(reserved))
+            expired['quota_selection']['decision']['expires_at'] = 0
+            with self.assertRaisesRegex(ValueError, 'lease expired'):
+                tasks.verify_current_selection(state, expired, allow_reserved=True)
+            selected_task = reserved
             original_codex = codex_file.read_bytes()
             codex_file.write_bytes(original_codex + b' ')
             with self.assertRaisesRegex(ValueError, 'candidate plan changed'):
