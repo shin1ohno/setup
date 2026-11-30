@@ -77,6 +77,31 @@ class AgyContractTest(unittest.TestCase):
 
 
 class NativeQuotaTest(unittest.TestCase):
+    def test_selection_proposal_expires_and_binds_context_and_native_signals(self):
+        context = {'task': 'fixture', 'owner_epoch': 'epoch', 'lineage': 'lineage'}
+        candidates = ['codex', 'claude']
+        signals = {'codex': {'status': 'unknown', 'reason': 'no_positive'}}
+        proposal = quota.selection_proposal(context, candidates, signals, 100)
+        self.assertEqual(proposal['outcome']['launch_basis'], 'preferred_unknown')
+        self.assertEqual(proposal['expires_at'], 160)
+        self.assertTrue(quota.proposal_still_matches(proposal, context, candidates, signals, 159))
+        self.assertFalse(quota.proposal_still_matches(proposal, context, candidates, signals, 160))
+        self.assertFalse(quota.proposal_still_matches(dict(proposal, expires_at=161), context, candidates, signals, 101))
+        self.assertFalse(quota.proposal_still_matches(proposal, dict(context, owner_epoch='other'), candidates, signals, 101))
+        self.assertFalse(quota.proposal_still_matches(proposal, context, candidates,
+            {'codex': {'status': 'unknown', 'reason': 'changed'}}, 101))
+        positive = {'codex': {'status': 'available', 'observed_at': 90, 'valid_until': 125}}
+        proposal = quota.selection_proposal(context, candidates, positive, 100)
+        self.assertEqual(proposal['outcome']['launch_basis'], 'positive')
+        self.assertEqual(proposal['expires_at'], 125)
+        self.assertFalse(quota.proposal_still_matches(dict(proposal, expires_at=150), context, candidates, positive, 101))
+        self.assertFalse(quota.proposal_still_matches(proposal, context, candidates, positive, 125))
+        self.assertEqual(quota.selection_proposal(context, candidates, positive, 150)['outcome']['launch_basis'], 'preferred_unknown')
+        negative = {'codex': {'status': 'exhausted', 'reset': 110}}
+        proposal = quota.selection_proposal(context, candidates, negative, 100)
+        self.assertEqual(proposal['outcome']['selected'], 'claude')
+        self.assertEqual(proposal['expires_at'], 110)
+        self.assertFalse(quota.proposal_still_matches(proposal, context, candidates, negative, 110))
     def test_agy_cells_and_universal_failed_check_override(self):
         expected = [
             ('Implementation, well specified', None, 'gemini-4-hydrogen-medium'),

@@ -173,6 +173,48 @@ def select(candidates, signals, now):
     return {'status': 'needs_owner', 'selected': None, 'skipped': skipped}
 
 
+def selection_proposal(context, candidates, signals, now):
+    """Build a short-lived proposal; callers must still prove every input."""
+    if (not isinstance(context, dict) or not isinstance(candidates, list) or not candidates
+            or len(set(candidates)) != len(candidates) or any(item not in {'codex', 'claude', 'agy'} for item in candidates)
+            or not isinstance(signals, dict) or type(now) is not int):
+        raise ValueError('invalid selection proposal context')
+    fresh = {}
+    expiry = now + 60
+    for name in candidates:
+        signal = signals.get(name, unknown('not_probed'))
+        if not isinstance(signal, dict):
+            raise ValueError('invalid proposed quota signal')
+        signal = dict(signal)
+        if signal.get('status') == 'available':
+            observed, valid = signal.get('observed_at'), signal.get('valid_until')
+            if (type(observed) is not int or type(valid) is not int or observed > now
+                    or now >= min(observed + 60, valid)):
+                signal = unknown('positive_quota_expired_or_unbound')
+            else:
+                expiry = min(expiry, observed + 60, valid)
+        if signal.get('status') == 'exhausted' and type(signal.get('reset')) is int and signal['reset'] > now:
+            expiry = min(expiry, signal['reset'])
+        fresh[name] = signal
+    outcome = select(candidates, fresh, now)
+    context_bytes = json.dumps(context, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
+    signal_bytes = json.dumps(fresh, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
+    return {'authority': 'proposal_only', 'context_sha256': hashlib.sha256(context_bytes).hexdigest(),
+            'signals_sha256': hashlib.sha256(signal_bytes).hexdigest(), 'candidates': list(candidates),
+            'outcome': outcome, 'issued_at': now, 'expires_at': expiry}
+
+
+def proposal_still_matches(proposal, context, candidates, signals, now):
+    if (not isinstance(proposal, dict) or type(proposal.get('issued_at')) is not int
+            or type(proposal.get('expires_at')) is not int
+            or proposal['expires_at'] > proposal['issued_at'] + 60
+            or not proposal['issued_at'] <= now < proposal['expires_at']):
+        return False
+    current = selection_proposal(context, candidates, signals, now)
+    return proposal['expires_at'] <= current['expires_at'] and all(proposal.get(key) == current[key] for key in
+               ('authority', 'context_sha256', 'signals_sha256', 'candidates', 'outcome'))
+
+
 def claude_policy(record):
     """Classify a bound user tool-result; coverage is a separate operation."""
     if not isinstance(record, dict) or record.get('type') != 'user':
