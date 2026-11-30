@@ -182,7 +182,7 @@ def read_scope_snapshot(cwd):
                                   capture_output=True, timeout=10).stdout
         except (OSError, subprocess.SubprocessError) as error:
             raise ValueError('read-only scope Git status is unavailable') from error
-    root_raw = git('rev-parse', '--show-toplevel').rstrip(b'\n')
+    root_raw = git('rev-parse', '--show-toplevel').removesuffix(b'\n')
     root = Path(os.fsdecode(root_raw))
     if not root.is_absolute() or root.resolve(strict=True) != root or not cwd.is_relative_to(root):
         raise ValueError('read-only scope repository identity changed')
