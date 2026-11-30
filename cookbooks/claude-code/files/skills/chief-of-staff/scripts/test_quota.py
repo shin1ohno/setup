@@ -135,5 +135,42 @@ class NativePolicyTest(unittest.TestCase):
         self.assertEqual(quota.claude_policy(self.row(toolDenialKind='new-enum')), 'policy_unclassified')
 
 
+class LineageGateTest(unittest.TestCase):
+    def test_violation_blocks_every_harness_and_ordinary_hold_pins_only_its_harness(self):
+        task = {'policy_hold': {'state': 'active', 'harness': 'codex', 'source': 'exclusion_violation'}}
+        for harness in ('codex', 'claude', 'agy'):
+            self.assertEqual(quota.dispatch_gate(task, harness, 100), 'exclusion_violation_needs_owner')
+        task['policy_hold']['source'] = 'native_policy'
+        self.assertIsNone(quota.dispatch_gate(task, 'codex', 100))
+        self.assertEqual(quota.dispatch_gate(task, 'claude', 100), 'policy_hold')
+
+    def test_unanswered_episode_blocks_all_until_same_harness_reset(self):
+        task = {'quota_episode': {'state': 'post_start_owner_pending', 'harness': 'codex', 'reset': 101}}
+        for harness in ('codex', 'claude', 'agy'):
+            self.assertEqual(quota.dispatch_gate(task, harness, 100), 'quota_episode_pending')
+        self.assertIsNone(quota.dispatch_gate(task, 'codex', 101))
+        self.assertEqual(quota.dispatch_gate(task, 'claude', 101), 'quota_episode_pending')
+        task['quota_episode']['reset'] = None
+        self.assertEqual(quota.dispatch_gate(task, 'codex', 200), 'quota_episode_pending')
+        task['quota_episode']['inspection_cleared'] = True
+        self.assertIsNone(quota.dispatch_gate(task, 'codex', 200))
+        task['quota_episode']['state'] = 'question_delivery_pending'
+        self.assertEqual(quota.dispatch_gate(task, 'codex', 200), 'quota_episode_pending')
+
+    def test_only_explicit_scoped_grant_allows_claude_remainder(self):
+        task = {'quota_episode': {'state': 'claude_remainder_pending', 'harness': 'codex'}}
+        self.assertEqual(quota.dispatch_gate(task, 'claude', 100), 'quota_episode_pending')
+        task['quota_episode'].update(generation=1, lineage_digest='lineage')
+        task['quota_episode']['owner_grant'] = {'resolution': 'authorize_claude_remainder',
+            'episode_generation': 1, 'decision_sha256': 'a' * 64, 'lineage_digest': 'lineage'}
+        self.assertIsNone(quota.dispatch_gate(task, 'claude', 100))
+        self.assertEqual(quota.dispatch_gate(task, 'codex', 100), 'quota_episode_pending')
+        task['quota_episode']['owner_grant']['episode_generation'] = 2
+        self.assertEqual(quota.dispatch_gate(task, 'claude', 100), 'quota_episode_pending')
+        task['quota_episode']['owner_grant']['episode_generation'] = 1
+        task['policy_hold'] = {'state': 'active', 'harness': 'codex', 'source': 'native_policy'}
+        self.assertEqual(quota.dispatch_gate(task, 'claude', 100), 'policy_hold')
+
+
 if __name__ == '__main__':
     unittest.main()

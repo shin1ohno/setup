@@ -12,6 +12,11 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('violation_stop', 'quota.py', "hold.get('source') == 'exclusion_violation'", 'False', 'test_quota.LineageGateTest.test_violation_blocks_every_harness_and_ordinary_hold_pins_only_its_harness'),
+    ('episode_reset', 'quota.py', "harness == episode.get('harness') and (reset_elapsed or inspected_clear)", "harness == episode.get('harness')", 'test_quota.LineageGateTest.test_unanswered_episode_blocks_all_until_same_harness_reset'),
+    ('episode_no_switch', 'quota.py', "harness == episode.get('harness') and (reset_elapsed or inspected_clear)", '(reset_elapsed or inspected_clear)', 'test_quota.LineageGateTest.test_unanswered_episode_blocks_all_until_same_harness_reset'),
+    ('grant_generation', 'quota.py', "and grant.get('episode_generation') == episode.get('generation')", 'and True', 'test_quota.LineageGateTest.test_only_explicit_scoped_grant_allows_claude_remainder'),
+
     ('policy_kind', 'quota.py', "if denial in known_denials:\n        return 'policy_rejected'", "if False:\n        return 'policy_rejected'", 'test_quota.NativePolicyTest.test_real_shaped_child_denial_and_nonpolicy_controls'),
     ('invalid_input', 'quota.py', "if denial in benign_denials or source in {'invalid_input', 'user_abort'}:", "if denial in benign_denials or source in {'user_abort'}:", 'test_quota.NativePolicyTest.test_real_shaped_child_denial_and_nonpolicy_controls'),
     ('hook_denial', 'quota.py', "source == 'hook' and reason == 'hook:PreToolUse'", 'False', 'test_quota.NativePolicyTest.test_real_shaped_child_denial_and_nonpolicy_controls'),

@@ -158,3 +158,34 @@ def claude_policy(record):
     if source is not None or reason is not None:
         return 'policy_unclassified'
     return 'not_policy_event'
+
+
+def dispatch_gate(task, harness, now):
+    """Apply task-local holds and unresolved post-start episodes before selection."""
+    hold = task.get('policy_hold')
+    if hold and hold.get('state') == 'active':
+        if hold.get('source') == 'exclusion_violation':
+            return 'exclusion_violation_needs_owner'
+        if hold.get('harness') != harness:
+            return 'policy_hold'
+    episode = task.get('quota_episode')
+    if not episode or episode.get('state') in {'completed', 'cancelled'}:
+        return None
+    if episode.get('state') == 'claude_remainder_pending':
+        grant = episode.get('owner_grant') or {}
+        if (harness == 'claude' and grant.get('resolution') == 'authorize_claude_remainder'
+                and grant.get('episode_generation') == episode.get('generation')
+                and isinstance(grant.get('decision_sha256'), str)
+                and len(grant['decision_sha256']) == 64
+                and grant.get('lineage_digest') == episode.get('lineage_digest')
+                and isinstance(episode.get('lineage_digest'), str)):
+            return None
+        return 'quota_episode_pending'
+    if episode.get('state') in {'post_start_owner_pending', 'question_delivery_pending', 'quota_reset_wait'}:
+        reset = episode.get('reset')
+        reset_elapsed = type(reset) is int and reset <= now
+        inspected_clear = episode.get('inspection_cleared') is True
+        if (harness == episode.get('harness') and (reset_elapsed or inspected_clear)
+                and episode.get('state') != 'question_delivery_pending'):
+            return None
+    return 'quota_episode_pending'
