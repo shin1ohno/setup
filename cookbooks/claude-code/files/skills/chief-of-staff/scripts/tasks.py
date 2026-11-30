@@ -1413,19 +1413,10 @@ def run(args, root):
     if ((getattr(args, 'kind', None) == 'agy')
             or (task.get('attempts') and task['attempts'][-1].get('kind') == 'agy')):
         require_agy_contract(task)
-        if args.command in {'attempt', 'launch-command', 'bind', 'worker-open', 'helper-open',
-                            'helper-delegate', 'helper', 'worker-start', 'helper-start'}:
-            route = args.route if args.command == 'attempt' else (task.get('attempts') or [{}])[-1].get('route')
-            if route != 'herdr1' or getattr(args, 'machine', None) or getattr(args, 'remote_cwd', None):
-                raise ValueError('agy requires local herdr1 at every dispatch ingress')
     strict = task.get("contract") == "envelope-v1"
     if (args.owner and args.owner != task["owner"]) or (strict and args.command != "show" and not args.owner):
         raise ValueError("mutation requires this task's verified controller owner")
-    if args.command in {'worker-open', 'helper-open', 'helper-delegate'} and getattr(args, 'machine', None):
-        harness = (task.get('attempts') or [{}])[-1].get('kind')
-        if harness == 'codex' or task.get('quota_policy') == 'auto-v1':
-            raise ValueError('remote Codex and auto-v1 worker allocation are disabled')
-    if args.command in {'attempt', 'launch-command', 'worker-open', 'helper-open', 'helper-delegate',
+    if args.command in {'attempt', 'launch-command', 'bind', 'worker-open', 'helper-open', 'helper-delegate',
                         'helper', 'worker-start', 'helper-start'}:
         harness = getattr(args, 'kind', None) or (task.get('attempts') or [{}])[-1].get('kind')
         if harness == 'shell':
@@ -1433,6 +1424,23 @@ def run(args, root):
         stop = quota.dispatch_gate(task, harness, int(datetime.now(timezone.utc).timestamp()))
         if stop:
             raise ValueError(stop)
+    if ((getattr(args, 'kind', None) == 'agy') or
+            (task.get('attempts') and task['attempts'][-1].get('kind') == 'agy')) and args.command in {
+                'attempt', 'launch-command', 'bind', 'worker-open', 'helper-open',
+                'helper-delegate', 'helper', 'worker-start', 'helper-start'}:
+        route = args.route if args.command == 'attempt' else (task.get('attempts') or [{}])[-1].get('route')
+        if route != 'herdr1' or getattr(args, 'machine', None) or getattr(args, 'remote_cwd', None):
+            raise ValueError('agy requires local herdr1 at every dispatch ingress')
+    if task.get('quota_policy') == 'auto-v1' and args.command in {
+            'attempt', 'launch-command', 'bind', 'worker-open', 'helper-open', 'helper-delegate',
+            'helper', 'worker-start', 'helper-start'}:
+        route = args.route if args.command == 'attempt' else (task.get('attempts') or [{}])[-1].get('route')
+        if route not in {'hc', 'herdr1'}:
+            raise ValueError('auto-v1 requires a supported local worker route')
+    if args.command in {'worker-open', 'helper-open', 'helper-delegate'} and getattr(args, 'machine', None):
+        harness = (task.get('attempts') or [{}])[-1].get('kind')
+        if harness == 'codex' or task.get('quota_policy') == 'auto-v1':
+            raise ValueError('remote Codex and auto-v1 worker allocation are disabled')
     if args.command == "show":
         return {"task": task}
     if args.command == "inbox":

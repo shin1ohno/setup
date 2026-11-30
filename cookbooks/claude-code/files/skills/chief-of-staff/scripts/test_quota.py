@@ -747,7 +747,7 @@ class NewTaskOriginTest(unittest.TestCase):
         task['state'] = 'starting'
         for policy, kind in [('legacy', 'codex'), ('auto-v1', 'claude')]:
             task['quota_policy'] = policy
-            task['attempts'] = [{'number': 1, 'kind': kind, 'route': 'herdr'}]
+            task['attempts'] = [{'number': 1, 'kind': kind, 'route': 'herdr1' if policy == 'auto-v1' else 'herdr'}]
             tasks.save_task(self.root, task)
             args = tasks.parser().parse_args(['worker-open', task['id'], '--owner', 'controller',
                 '--herdr-session', 'fixture', '--machine', 'remote'])
@@ -757,6 +757,14 @@ class NewTaskOriginTest(unittest.TestCase):
                     tasks.run(args, self.root)
                 allocation.assert_not_called()
             self.assertNotIn('placement', tasks.read_task(self.root, task['id'])['attempts'][0])
+
+    def test_auto_v1_agent_route_is_not_dispatched(self):
+        task = tasks.run(self.args(), self.root)['task']
+        args = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',
+            '--model', 'sonnet', '--effort', 'medium', '--reason', 'fixture', '--profile', 'dev', '--route', 'agent'])
+        with self.assertRaisesRegex(ValueError, 'supported local worker route'):
+            tasks.run(args, self.root)
+        self.assertEqual(tasks.read_task(self.root, task['id'])['attempts'], [])
 
     def test_lineage_budget_extension_uses_owner_decision_file(self):
         first = tasks.run(self.args(), self.root)['task']
@@ -915,7 +923,7 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(result['policy_hold']['state'], 'released')
         self.assertTrue(result['attempts'][0]['reuse_forbidden'])
         args = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'codex',
-                 '--model', 'model', '--effort', 'high', '--reason', 'fixture', '--profile', 'dev', '--reuse-agent'])
+                 '--model', 'model', '--effort', 'high', '--reason', 'fixture', '--profile', 'dev', '--route', 'herdr1', '--reuse-agent'])
         with self.assertRaisesRegex(ValueError, 'violating worker cannot be reused'):
             tasks.run(args, self.root)
         result['violating_workers'] = []
