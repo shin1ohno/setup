@@ -727,6 +727,46 @@ class ExclusionAuditTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'audit_unverified'):
                 tasks.run(args, root)
 
+    def test_codex_stream_binds_session_interval_and_detects_native_item(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'rollout.jsonl'
+            session = '63203c83-4313-414d-a39a-981ab955448c'
+            since = '2026-11-29T06:08:23Z'
+            excluded = {'category': 'command', 'digest': 'a' * 64,
+                        'detail': quota.normalize_command(['cat', './secret'], '/work/a')}
+            item = {'type': 'CommandExecution', 'id': 'new-call', 'status': 'failed',
+                    'command': ['cat', '/work/a/secret'], 'cwd': '/work/a'}
+            rows = [{'type': 'session_meta', 'timestamp': since, 'payload': {'id': session, 'cwd': '/work/a'}},
+                    {'type': 'event_msg', 'timestamp': '2026-11-29T06:08:22Z', 'payload': {'type': 'item_completed', 'item': item}},
+                    {'type': 'event_msg', 'timestamp': '2026-11-29T06:08:24Z', 'payload': {'type': 'item_completed', 'item': item}}]
+            def write(): path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            write()
+            result = quota.audit_codex_stream(path, session, '/work/a', since, [excluded])
+            self.assertEqual(len(result['findings']), 1)
+            self.assertEqual(result['findings'][0]['status'], 'exclusion_violation')
+            self.assertEqual(result['findings'][0]['source']['line'], 3)
+            rows[0]['payload']['id'] = 'foreign'
+            write()
+            with self.assertRaises(ValueError): quota.audit_codex_stream(path, session, '/work/a', since, [excluded])
+            rows[0]['payload']['id'] = session
+            rows[0]['payload']['cwd'] = '/foreign'
+            write()
+            with self.assertRaises(ValueError): quota.audit_codex_stream(path, session, '/work/a', since, [excluded])
+
+    def test_codex_stream_does_not_ignore_unmodeled_tool_calls(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'rollout.jsonl'
+            session = '63203c83-4313-414d-a39a-981ab955448c'
+            since = '2026-11-29T06:08:23Z'
+            excluded = {'category': 'command', 'digest': 'a' * 64,
+                        'detail': quota.normalize_command(['cat', './secret'], '/work/a')}
+            rows = [{'type': 'session_meta', 'timestamp': since, 'payload': {'id': session, 'cwd': '/work/a'}},
+                    {'type': 'response_item', 'timestamp': '2026-11-29T06:08:24Z',
+                     'payload': {'type': 'custom_tool_call', 'name': 'exec', 'call_id': 'fixture', 'input': 'opaque'}}]
+            path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            result = quota.audit_codex_stream(path, session, '/work/a', since, [excluded])
+            self.assertEqual([finding['status'] for finding in result['findings']], ['audit_unverified'])
+
 
 if __name__ == '__main__':
     unittest.main()

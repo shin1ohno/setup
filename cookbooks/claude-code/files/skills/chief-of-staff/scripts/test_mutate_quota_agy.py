@@ -12,6 +12,11 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('stream_session', 'quota.py', "payload.get('id') != session", 'False', 'test_quota.ExclusionAuditTest.test_codex_stream_binds_session_interval_and_detects_native_item'),
+    ('stream_cwd', 'quota.py', "payload.get('cwd') != cwd", 'False', 'test_quota.ExclusionAuditTest.test_codex_stream_binds_session_interval_and_detects_native_item'),
+    ('stream_interval', 'quota.py', "if agy.timestamp(record.get('timestamp')) <= reserved:\n                        continue\n                else:", "if False:\n                        continue\n                else:", 'test_quota.ExclusionAuditTest.test_codex_stream_binds_session_interval_and_detects_native_item'),
+    ('stream_opaque', 'quota.py', "findings.append({'status': 'audit_unverified', 'matches': [],\n                                         'source': {'path': str(path), 'line': number,\n                                                    'sha256': hashlib.sha256(line).hexdigest()}})", 'pass', 'test_quota.ExclusionAuditTest.test_codex_stream_does_not_ignore_unmodeled_tool_calls'),
+
     ('audit_hold_source', 'quota.py', "'state': 'active', 'source': 'exclusion_violation'", "'state': 'active', 'source': 'native_policy'", 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),
     ('audit_needs_user', 'quota.py', "task['state'] = 'needs-user'", 'pass', 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),
     ('audit_clear_selection', 'quota.py', "task.pop('quota_selection', None)", 'pass', 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),

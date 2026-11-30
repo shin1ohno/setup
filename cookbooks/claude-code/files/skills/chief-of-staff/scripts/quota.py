@@ -802,3 +802,90 @@ def apply_audit(task, attempt, finding, source):
     task.setdefault('exclusion_audit', []).append({'status': status, 'source': dict(source),
                                                    'attempt': attempt['number']})
     return {'status': status, 'new_violations': len(new) if status == 'exclusion_violation' else 0}
+
+
+def audit_codex_stream(path, session, cwd, since, exclusions):
+    """Read a bound Codex rollout without truncating its interval or exposing arguments."""
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts or not agy.UUID.fullmatch(session):
+        raise ValueError('invalid Codex audit source identity')
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or os.path.normpath(cwd) != cwd:
+        raise ValueError('invalid frozen Codex cwd')
+    reserved = agy.timestamp(since)
+    directory = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for component in path.parts[1:-1]:
+            child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    finally:
+        os.close(directory)
+    findings, digest, seen_meta = [], hashlib.sha256(), False
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError('Codex audit source is not regular')
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            number = 0
+            while True:
+                line = stream.readline(16 * 1024 * 1024 + 1)
+                if not line:
+                    break
+                number += 1
+                if len(line) > 16 * 1024 * 1024 or not line.endswith(b'\n'):
+                    raise ValueError('Codex audit record is oversized or incomplete')
+                digest.update(line)
+                try:
+                    record = json.loads(line)
+                except (ValueError, UnicodeDecodeError) as error:
+                    raise ValueError('Codex audit record is malformed') from error
+                if not isinstance(record, dict) or not isinstance(record.get('payload'), dict):
+                    raise ValueError('Codex audit record schema is invalid')
+                payload = record['payload']
+                if record.get('type') == 'session_meta':
+                    if seen_meta or payload.get('id') != session or payload.get('cwd') != cwd:
+                        raise ValueError('Codex audit session or cwd differs from its attempt')
+                    seen_meta = True
+                    continue
+                if not seen_meta:
+                    raise ValueError('Codex audit lacks native session metadata')
+                item = None
+                if record.get('type') == 'response_item' and payload.get('type') in {'function_call', 'custom_tool_call'}:
+                    if agy.timestamp(record.get('timestamp')) <= reserved:
+                        continue
+                    if payload.get('name') in {'exec_command', 'functions.exec_command'}:
+                        try:
+                            args = json.loads(payload.get('arguments', ''))
+                            item = {'type': 'CommandExecution', 'id': payload.get('call_id'),
+                                    'command': args['cmd'], 'cwd': args.get('cwd') or cwd,
+                                    'status': payload.get('status')}
+                        except (TypeError, ValueError, KeyError):
+                            item = None
+                    if item is None and exclusions:
+                        findings.append({'status': 'audit_unverified', 'matches': [],
+                                         'source': {'path': str(path), 'line': number,
+                                                    'sha256': hashlib.sha256(line).hexdigest()}})
+                        continue
+                elif record.get('type') == 'event_msg' and payload.get('type') == 'item_completed':
+                    item = payload.get('item')
+                    if not isinstance(item, dict) or item.get('type') not in {'CommandExecution', 'FileChange'}:
+                        continue
+                    if agy.timestamp(record.get('timestamp')) <= reserved:
+                        continue
+                else:
+                    continue
+                outcome = audit_codex_item(item, exclusions, cwd)
+                if outcome['status'] != 'no_match':
+                    findings.append({'status': outcome['status'], 'matches': outcome['matches'],
+                                     'source': {'path': str(path), 'line': number,
+                                                'sha256': hashlib.sha256(line).hexdigest()}})
+        after = os.fstat(fd)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+            raise ValueError('Codex audit source changed during scan')
+        if not seen_meta:
+            raise ValueError('Codex audit lacks native session metadata')
+        return {'path': str(path), 'sha256': digest.hexdigest(), 'session': session,
+                'cwd': cwd, 'findings': findings}
+    finally:
+        os.close(fd)
