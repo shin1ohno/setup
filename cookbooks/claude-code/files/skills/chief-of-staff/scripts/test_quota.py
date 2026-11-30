@@ -686,6 +686,10 @@ class NewTaskOriginTest(unittest.TestCase):
         execution = quota.lineage_execution([task], 'request-1', 'action-1', index)
         self.assertTrue(execution['no_prior_execution'])
         self.assertEqual(execution['spent_attempts'], 1)
+        before = tasks.lineage_snapshot(self.root, task)['digest']
+        tasks.append_lineage_index(self.root, task['origin'],
+            {'kind': 'ambiguous_start', 'task_id': task['id'], 'attempt': 1}, expected_head=task['lineage']['index_head'])
+        self.assertNotEqual(before, tasks.lineage_snapshot(self.root, task)['digest'])
         path = tasks.lineage_index_path(self.root, task['origin'])
         lines = path.read_bytes().splitlines(keepends=True)
         path.write_bytes(lines[0])

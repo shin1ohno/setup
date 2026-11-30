@@ -1174,15 +1174,22 @@ def lineage_snapshot(root, task):
         if any(item.get('origin') and item['origin'].get('source_sha256') != origin.get('source_sha256')
                for item in members):
             raise ValueError('lineage source mismatch')
+    index_head = None
+    if origin:
+        index = read_lineage_index(root, origin)
+        for item in members:
+            if item.get('origin') and (item.get('lineage') or {}).get('index_head') not in index['heads']:
+                raise ValueError('lineage execution index lost a task checkpoint')
+        index_head = index['heads'][-1]
     facts = sorted([{'task': item['id'], 'attempts': len(item.get('attempts', [])),
                      'budget': item.get('max_attempts', 3)} for item in members], key=lambda row: row['task'])
     execution = [{'task': item['id'], 'attempts': [
         {key: attempt.get(key) for key in ('number', 'nonce', 'kind', 'native_started', 'start_unknown',
                                             'native_session', 'creation_sha256', 'placement', 'helpers')}
         for attempt in item.get('attempts', [])]} for item in sorted(members, key=lambda row: row['id'])]
-    digest = hashlib.sha256(json.dumps({'members': facts, 'execution': execution},
+    digest = hashlib.sha256(json.dumps({'members': facts, 'execution': execution, 'index_head': index_head},
                                        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    return {'members': facts, 'digest': digest, 'spent': sum(row['attempts'] for row in facts)}
+    return {'members': facts, 'digest': digest, 'index_head': index_head, 'spent': sum(row['attempts'] for row in facts)}
 
 
 def lineage_index_path(root, origin):
