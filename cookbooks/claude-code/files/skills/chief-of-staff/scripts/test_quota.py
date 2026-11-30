@@ -616,7 +616,7 @@ class LineageExecutionTest(unittest.TestCase):
         self.assertFalse(result['history_incomplete'])
 
     def test_durable_index_requires_every_frozen_member_receipt(self):
-        task = {'id': 'one', 'origin': {'request_key': 'request-1', 'action_id': 'action-1',
+        task = {'id': 'one', 'quota_policy': 'auto-v1', 'origin': {'request_key': 'request-1', 'action_id': 'action-1',
                                         'receipt_sha256': 'a' * 64}, 'attempts': []}
         member = {'task_id': 'one', 'request_key': 'request-1', 'action_id': 'action-1',
                   'kind': 'member', 'origin_receipt_sha256': 'a' * 64}
