@@ -298,7 +298,20 @@ class PlacementTest(unittest.TestCase):
             worker['wrong_argv'] = True
             with self.assertRaisesRegex(ValueError, 'argv differs'):
                 placement.verify_started_attempt(self.root, saved, saved['attempts'][-1])
+            saved['attempts'][-1]['observed_model'] = 'opus'
+            saved['attempts'][-1]['observed_effort'] = 'high'
+            tasks.save_task(self.root, saved)
+            transcript = self.root / task / 'unread-transcript.jsonl'
+            transcript.write_text('{}\n')
+            observe = tasks.parser().parse_args(['observe', task, '--owner', self.owner,
+                '--transcript', str(transcript), '--launch-prompt', 'fixture prompt'])
+            with self.assertRaisesRegex(ValueError, 'argv differs'):
+                tasks.run(observe, self.root)
+            invalid = tasks.read_task(self.root, task)
+            self.assertIsNone(invalid['attempts'][-1]['observed_model'])
+            self.assertNotIn('quota_selection', invalid)
             worker['wrong_argv'] = False
+            tasks.save_task(self.root, saved)
             worker['wrong_pid'] = True
             with self.assertRaisesRegex(ValueError, 'executable differs'):
                 placement.verify_started_attempt(self.root, saved, saved['attempts'][-1])

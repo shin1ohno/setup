@@ -615,6 +615,26 @@ puts JSON.generate(capture.configs)
                 events = tasks.read_lineage_index(state, bound['origin'])['entries']
                 self.assertEqual([event['kind'] for event in events],
                                  ['member', 'reserve', 'allocation_intent', 'allocated_shell', 'start_intent', 'start'])
+                stale = json.loads(json.dumps(bound))
+                stale['quota_selection']['decision']['expires_at'] = int(time.time()) - 1
+                tasks.save_task(state, stale)
+                foreign_request = task_dir / 'selection-copy.json'
+                foreign_request.write_bytes(raw_request)
+                foreign_renewal = tasks.parser().parse_args(['quota', task['id'], '--owner', owner,
+                    '--selection-file', str(foreign_request), '--selection-sha256', request_sha])
+                with self.assertRaisesRegex(ValueError, 'renewal cannot change the active request'):
+                    tasks.run(foreign_renewal, state)
+                with self.assertRaisesRegex(ValueError, 'lease expired'):
+                    placement.verify_auto_dispatch(state, stale, stale['attempts'][-1], reserve)
+                output.seek(0)
+                output.truncate()
+                self.assertEqual(tasks.main(['quota', task['id'], '--owner', owner,
+                    '--selection-file', str(request_file), '--selection-sha256', request_sha]), 0)
+                bound = tasks.read_task(state, task['id'])
+                self.assertIn('reservation', bound['quota_selection'])
+                self.assertEqual(bound['quota_selection']['reservation'],
+                                 {'attempt': 1, 'nonce': bound['attempts'][-1]['nonce']})
+                self.assertTrue(placement.verify_auto_dispatch(state, bound, bound['attempts'][-1], reserve))
             selected_task = bound
             original_codex = codex_file.read_bytes()
             codex_file.write_bytes(original_codex + b' ')

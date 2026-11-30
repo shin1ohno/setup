@@ -1751,6 +1751,20 @@ def audit_attempt(root, task, attempt):
         return 'audit_unverified'
 
 
+def require_observation_start(root, task, attempt, verifier):
+    try:
+        proof = verifier(root, task, attempt) if verifier else None
+        if not proof:
+            raise ValueError('native start proof is unavailable for observation')
+        return proof
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        attempt['observed_model'] = attempt['observed_effort'] = None
+        attempt.pop('observed_agy_proof', None)
+        task.pop('quota_selection', None)
+        save_task(root, task)
+        raise
+
+
 def require_agy_contract(task):
     if task.get('contract') != 'envelope-v1' or task.get('quota_policy') != 'auto-v1':
         raise ValueError('agy requires envelope-v1 and auto-v1')
@@ -2262,10 +2276,22 @@ def run(args, root):
                 document = json.loads(raw)
             except (ValueError, UnicodeDecodeError) as error:
                 raise ValueError('selection request is invalid JSON') from error
-            at = int(datetime.now(timezone.utc).timestamp())
-            proposal = selection_inputs(root, task, document, at)
-            outcome = proposal['decision']['outcome']
             previous = task.get('quota_selection')
+            reservation = (previous or {}).get('reservation') or {}
+            attempt = (task.get('attempts') or [None])[-1]
+            continuing = bool(attempt and reservation == {'attempt': attempt.get('number'), 'nonce': attempt.get('nonce')})
+            if continuing:
+                if previous.get('source') != {'path': str(args.selection_file), 'sha256': args.selection_sha256}:
+                    raise ValueError('selection renewal cannot change the active request')
+                if attempt.get('native_started'):
+                    if placement.verify_started_attempt(root, task, attempt) is not True:
+                        raise ValueError('selection renewal requires the verified active worker')
+                elif attempt.get('placement'):
+                    member = attempt['placement']
+                    placement.verify_allocated_shell(root, task, attempt, member.get('pane'), member.get('terminal_id'))
+            at = int(datetime.now(timezone.utc).timestamp())
+            proposal = selection_inputs(root, task, document, at, allow_reserved=continuing)
+            outcome = proposal['decision']['outcome']
             if (previous and previous.get('decision', {}).get('outcome', {}).get('selected') != outcome.get('selected')
                     and task.get('attempts')):
                 verifier = getattr(placement, 'verify_lineage_settled', None)
@@ -2277,6 +2303,8 @@ def run(args, root):
                 task['quota_selection'] = {'source': {'path': str(args.selection_file), 'sha256': args.selection_sha256},
                                            'context': proposal['context'], 'decision': proposal['decision'],
                                            'signals': proposal['signals'], 'excluded': proposal['excluded']}
+                if continuing and outcome.get('selected') == attempt.get('kind'):
+                    task['quota_selection']['reservation'] = reservation
             else:
                 task.pop('quota_selection', None)
             event(task, 'Registered recomputed quota selection')
@@ -3110,8 +3138,7 @@ def run(args, root):
             raise ValueError('allocated shell has not started a native worker')
         if task.get('quota_policy') == 'auto-v1' and attempt.get('kind') != 'agy':
             verifier = getattr(placement, 'verify_started_attempt', None)
-            if verifier is None or verifier(root, task, attempt) is not True:
-                raise ValueError('native start proof is unavailable for observation')
+            require_observation_start(root, task, attempt, verifier)
         if attempt.get('kind') == 'agy':
             attempt['observed_model'] = attempt['observed_effort'] = None
             attempt.pop('observed_agy_proof', None)
@@ -3128,7 +3155,7 @@ def run(args, root):
             turn = attempt['turn_launch_request']['prompt']
             if args.launch_prompt is not None and args.launch_prompt != turn:
                 raise ValueError('launch-prompt does not match frozen turn')
-            before = placement.verify_agy_started(root, task, attempt)
+            before = require_observation_start(root, task, attempt, placement.verify_agy_started)
             metadata = args.transcript.parent.parent.parent.parent.parent / 'cache' / 'conversation_metadata.json'
             identity = agy.native_identity(args.transcript, metadata,
                 attempt['execution_context']['execution_cwd'], original, turn,
@@ -3139,8 +3166,10 @@ def run(args, root):
                    for h in task['history'] if 'rebind' in h):
                 raise ValueError('native session was invalidated by rebind')
             observed = agy.completed(identity, attempt['created_at'], attempt['model'], attempt['effort'])
-            after = placement.verify_agy_started(root, task, attempt)
+            after = require_observation_start(root, task, attempt, placement.verify_agy_started)
             if before != after:
+                task.pop('quota_selection', None)
+                save_task(root, task)
                 raise ValueError('agy native process changed during observation')
             attempt.update(observed_model=observed['model'], observed_effort=observed['effort'],
                            observed_source=str(args.transcript), observed_session=identity['session'])
@@ -3187,6 +3216,8 @@ def run(args, root):
                 save_task(root, task)
                 raise
         pair, refusal = single_pair(pairs)
+        if task.get('quota_policy') == 'auto-v1' and attempt.get('kind') != 'agy':
+            require_observation_start(root, task, attempt, getattr(placement, 'verify_started_attempt', None))
         if attempt.get("resume_session") and attempt["resume_session"] != session:
             refusal = "resumed worker must retain the recorded session identity"
         if any(h.get("previous_observation", {}).get("observed_session") == session
