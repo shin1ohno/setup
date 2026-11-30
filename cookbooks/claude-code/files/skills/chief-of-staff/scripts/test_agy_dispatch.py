@@ -15,6 +15,58 @@ import tasks
 
 
 class AgyDispatchTest(unittest.TestCase):
+    def test_eval_builder_uses_explicit_legacy_contract_without_live_starts(self):
+        skill = Path(__file__).resolve().parent.parent
+        builder = skill / 'evals' / 'build-fixtures.sh'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home, temp, stub, output = [root / name for name in ('home', 'tmp', 'stub', 'output')]
+            for path in (home, temp, stub):
+                path.mkdir(mode=0o700)
+            ruby = subprocess.check_output(['ruby', '-e', 'print RbConfig.ruby'], text=True)
+            (stub / 'ruby').symlink_to(ruby)
+            (stub / 'python3').symlink_to(Path(sys.executable).resolve())
+            calls = root / 'forbidden-calls'
+            for name in ('agy', 'codex', 'claude', 'herdr', 'hc', 'gh', 'curl', 'wget'):
+                script = stub / name
+                script.write_text('#!/bin/sh\nprintf "%s\\n" "$0" >> "$FORBIDDEN_CALLS"\nexit 99\n')
+                script.chmod(0o700)
+            env = dict(os.environ, HOME=str(home), TMPDIR=str(temp), PYTHONDONTWRITEBYTECODE='1',
+                       FORBIDDEN_CALLS=str(calls), PATH=str(stub) + os.pathsep + '/usr/bin:/bin')
+            result = subprocess.run(['bash', str(builder), '--output-root', str(output)], env=env,
+                                    capture_output=True, text=True, timeout=90)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(calls.exists())
+            task_files = list(output.glob('*/files/state/*/task.json'))
+            self.assertEqual(len(task_files), 10)
+            cases = {path.parents[3].name for path in task_files}
+            self.assertEqual(len(cases), 8)
+            harnesses = set()
+            for path in task_files:
+                task = json.loads(path.read_text())
+                self.assertEqual(task['quota_policy'], 'legacy')
+                self.assertEqual(task['workspace_mode'], 'no_repository')
+                self.assertTrue(task['origin']['receipt_sha256'])
+                attempt = task['attempts'][0]
+                harnesses.add(attempt['kind'])
+                self.assertEqual(attempt['execution_context']['source'], 'synthetic historical fixture')
+                self.assertEqual(len(attempt['nonce']), 16)
+                self.assertNotIn('native_start', attempt)
+            self.assertEqual(harnesses, {'claude', 'codex'})
+            missing = subprocess.run(['bash', str(builder)], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(missing.returncode, 2)
+            escape = root / 'escape'
+            escape.mkdir(mode=0o700)
+            other = root / 'other'
+            other.mkdir(mode=0o700)
+            (escape / 'blocked-on-dialog').symlink_to(other, target_is_directory=True)
+            escaped = subprocess.run(['bash', str(builder), '--output-root', str(escape), 'blocked-on-dialog'],
+                                     env=env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(escaped.returncode, 0)
+            self.assertIn('symlink', escaped.stderr)
+            self.assertEqual(list(other.iterdir()), [])
+            self.assertFalse(calls.exists())
+
     def test_unused_shell_binds_live_pid_start_and_sole_foreground(self):
         shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

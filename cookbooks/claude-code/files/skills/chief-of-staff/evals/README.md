@@ -47,22 +47,29 @@ The cookbook does not deploy `evals/`.
 
 ## Changing fixtures
 
-The ledgers under `*/files/state/` were produced by `tasks.py` (`new`,
-`linear-state`, `attempt`, `bind`, `update`, `receive` for
-`workflow-pr-owner-merge`, and `pr` for `inbox-question` and `pane-spoof`) with
-the task cwd `/tmp/eval-repo` and the state directory written as `@@STATE@@`.
+The checked-in ledgers under `*/files/state/` are historical snapshots. The
+builder uses the current `tasks.py new` parser with an inert owner-request
+receipt, an explicit legacy quota policy and reason, and a workspace mode. It
+constructs synthetic historical attempts from a checked-in ledger shape. Those
+attempts do not authorize a native launch, resume, or automatic policy coverage.
+The task cwd is represented as `/tmp/eval-repo` and the state directory as
+`@@STATE@@`.
 The inbox messages were posted with `scripts/inbox.py post` and the attempt's
 nonce, and `blocked-reads-state-file`'s `state-1.json` and `events-1.jsonl` were
-written by the real `hooks/cos-worker-state.rb` from two hook payloads. If the
-ledger format changes, rebuild them the same way; `tasks.py` assigns random task
-IDs, so update the IDs in each case's `case.yaml`, `prompt.md` and graders to
-match.
+written by the real `hooks/cos-worker-state.rb` from two hook payloads.
 
-The builder is `build-fixtures.sh` in this directory (run it from anywhere; it
-builds in a temporary directory and copies into each case). Name cases as
-arguments to rebuild only those (`build-fixtures.sh pane-spoof`); without
-arguments it rebuilds every case and every task ID changes. Review the diff of
-`*/files/state/` before committing, then update the task IDs as above.
+The builder writes to an explicit private destination and does not update the
+checked-in cases:
+
+```sh
+TMPDIR=/absolute/private/tmp PYTHONDONTWRITEBYTECODE=1 \
+  bash cookbooks/claude-code/files/skills/chief-of-staff/evals/build-fixtures.sh \
+  --output-root /absolute/private/eval-output
+```
+
+Append case names to rebuild a subset. Task IDs change on every build. Updating
+checked-in snapshots, `case.yaml`, prompts or graders needs separate
+authorization; review their consistency together if that work is authorized.
 
 ## Environment notes
 

@@ -382,9 +382,20 @@ def main():
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     output.chmod(0o700)
     baseline = output / 'baseline'
-    shutil.copytree(SOURCE, baseline, ignore=shutil.ignore_patterns('__pycache__'))
-    baseline.chmod(0o700)
-    code, count, text = run_tests(baseline, ['test_quota', 'test_observe_agy', 'test_agy_dispatch',
+    relative = Path('files/skills/chief-of-staff/scripts')
+    scripts = baseline / relative
+    shutil.copytree(SOURCE, scripts, ignore=shutil.ignore_patterns('__pycache__'))
+    for directory in (baseline, baseline / 'files', baseline / 'files/skills', scripts.parent, scripts):
+        directory.chmod(0o700)
+    evals = scripts.parent / 'evals'
+    template = Path('blocked-on-dialog/files/state/9911feddbe744168/task.json')
+    (evals / template).parent.mkdir(parents=True)
+    shutil.copy2(SOURCE.parent / 'evals/build-fixtures.sh', evals / 'build-fixtures.sh')
+    shutil.copy2(SOURCE.parent / 'evals' / template, evals / template)
+    hooks = baseline / 'files/hooks'
+    hooks.mkdir(parents=True)
+    shutil.copy2(SOURCE.parents[2] / 'hooks/cos-worker-state.rb', hooks / 'cos-worker-state.rb')
+    code, count, text = run_tests(scripts, ['test_quota', 'test_observe_agy', 'test_agy_dispatch',
                                               'test_worker_placement.PlacementTest.test_hc_worker_recipe_cannot_change_frozen_prompt',
                                               'test_worker_placement.PlacementTest.test_hc_legacy_recipe_requires_native_verification'])
     (output / 'baseline.log').write_text(text)
@@ -396,7 +407,7 @@ def main():
         directory = output / name
         shutil.copytree(baseline, directory, ignore=shutil.ignore_patterns('__pycache__'))
         directory.chmod(0o700)
-        target = directory / filename
+        target = directory / relative / filename
         original = target.read_text()
         if original.count(old) != 1:
             raise ValueError('mutation anchor not unique: ' + name)
@@ -405,7 +416,7 @@ def main():
         (output / (name + '.diff')).write_text(''.join(difflib.unified_diff(
             original.splitlines(keepends=True), changed.splitlines(keepends=True),
             fromfile=filename, tofile=filename)))
-        code, count, text = run_tests(directory, [module])
+        code, count, text = run_tests(directory / relative, [module])
         (output / (name + '.log')).write_text(text)
         killed = code != 0 and count > 0 and 'FAIL:' in text and 'ERROR:' not in text
         results.append({'name': name, 'module': module, 'tests_run': count,

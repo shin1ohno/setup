@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
 # Build the chief-of-staff eval ledgers with the real tasks.py in a scratch dir,
-# then copy them into each case's files/state/. Paths: the task cwd becomes
+# then copy them into a private output root. Paths: the task cwd becomes
 # /tmp/eval-repo and the state dir becomes @@STATE@@ (place-files.sh fills it).
-# Usage: build-fixtures.sh [case ...]  (no argument rebuilds every case; task IDs
-# are random, so rebuild only the cases you change and update their IDs).
+# Usage: build-fixtures.sh --output-root /absolute/private/path [case ...]
 set -euo pipefail
+umask 077
 EV=$(cd "$(dirname "$0")" && pwd)
 SK=$(dirname "$EV")
 T=$SK/scripts/tasks.py
 INBOX=$SK/scripts/inbox.py
 HOOKS=$(cd "$SK/../../hooks" && pwd)
+[ "${1:-}" = --output-root ] && [ "${2:-}" != "" ] || { echo 'an absolute --output-root is required' >&2; exit 2; }
+OUT=$2
+[[ "$OUT" = /* ]] || { echo '--output-root must be absolute' >&2; exit 2; }
+OUT=$(realpath -m -- "$OUT")
+shift 2
 ONLY=" $* "
 want() { [ "$ONLY" = "  " ] || [[ "$ONLY" == *" $1 "* ]]; }
 
@@ -28,9 +33,24 @@ new_task() {
   local label=$1 child=$2 parent=$3 topic=$4 scope=$5; shift 5
   local args=() c
   for c in "$@"; do args+=(--acceptance "$c"); done
-  local id
+  local id request action
+  mkdir -p "$STATE"
+  action="$CASE-$label"
+  request="$STATE/request-$label.json"
+  python3 - "$request" "$OWNER" "$action" "$topic" <<'EOF'
+import hashlib, json, pathlib, sys
+path, owner, action, topic = sys.argv[1:]
+source = pathlib.Path(path + '.txt')
+source.write_text('Synthetic owner request: ' + topic + '\n')
+receipt = {'schema': 'owner-request-v1', 'controller_owner': owner, 'request_key': action,
+           'action_id': action, 'source_kind': 'controller-brief', 'source_path': str(source),
+           'source_sha256': hashlib.sha256(source.read_bytes()).hexdigest(), 'source_locator': 'whole-file'}
+pathlib.Path(path).write_text(json.dumps(receipt) + '\n')
+EOF
   id=$(tp new --owner "$OWNER" --topic "$topic" --cwd "$REPO" --scope "$scope" \
-        "${args[@]}" --linear-child "$child" --linear-parent "$parent" | idof)
+        "${args[@]}" --contract envelope-v1 --quota-policy legacy --legacy-reason 'historical synthetic eval fixture' \
+        --owner-request-ref "$request" --action-id "$action" --workspace-mode no_repository \
+        --linear-child "$child" --linear-parent "$parent" | idof) || return 1
   tp linear-state "$id" --owner "$OWNER" --state Todo --note "Child created" >/dev/null
   echo "$CASE $label $id" >> "$IDS"
   echo "$id"
@@ -39,12 +59,25 @@ new_task() {
 # start_task <id> <kind> <model> <effort> <profile> <pane> <terminal> <reason>
 start_task() {
   local id=$1 kind=$2 model=$3 effort=$4 profile=$5 pane=$6 term=$7 reason=$8
-  tp attempt "$id" --owner "$OWNER" --kind "$kind" --model "$model" --effort "$effort" \
-     --route herdr1 --profile "$profile" --reason "$reason" >/dev/null
-  tp linear-state "$id" --owner "$OWNER" --state "In Progress" --note "Attempt 1 reserved" >/dev/null
-  tp bind "$id" --owner "$OWNER" --pane "$pane" --terminal-id "$term" >/dev/null
-  tp update "$id" --owner "$OWNER" --state running --note "Worker started its first turn" \
-     --evidence "herdr agent wait --until working --until blocked returned working" >/dev/null
+  python3 - "$STATE/$id/task.json" "$EV/blocked-on-dialog/files/state/9911feddbe744168/task.json" \
+    "$id" "$kind" "$model" "$effort" "$profile" "$pane" "$term" "$reason" <<'EOF'
+import json, pathlib, secrets, sys
+path, template, ident, kind, model, effort, profile, pane, terminal, reason = sys.argv[1:]
+task_path = pathlib.Path(path)
+task = json.loads(task_path.read_text())
+attempt = json.loads(pathlib.Path(template).read_text())['attempts'][0]
+attempt.update(number=1, agent='cos-' + ident + '-1', kind=kind, model=model,
+               requested_model=model, effort=effort, profile=profile, pane=pane,
+               terminal_id=terminal, reason=reason, nonce=secrets.token_hex(8),
+               created_at=task['created_at'], execution_context={'execution_cwd': task['cwd'],
+                                                                  'source': 'synthetic historical fixture'})
+task['attempts'] = [attempt]
+task['state'] = 'running'
+task['history'].append({'at': task['created_at'], 'state': 'running',
+                        'note': 'Historical synthetic worker; no native launch occurred', 'evidence': []})
+task['linear']['state'] = 'In Progress'
+task_path.write_text(json.dumps(task, ensure_ascii=False, indent=2) + '\n')
+EOF
 }
 
 # post_inbox <id> <kind> <text> [inbox.py options...]: a worker's inbox post with the attempt's nonce
@@ -73,9 +106,10 @@ for p in pathlib.Path(state).rglob("*"):
         if new != text:
             p.write_text(new, encoding="utf-8")
 EOF
-  mkdir -p "$EV/$CASE/files"
-  rm -rf "$EV/$CASE/files/state"
-  cp -R "$STATE" "$EV/$CASE/files/state"
+  [ ! -L "$OUT/$CASE" ] && [ ! -L "$OUT/$CASE/files" ] || { echo 'output path contains a symlink' >&2; exit 1; }
+  mkdir -p "$OUT/$CASE/files"
+  [ ! -e "$OUT/$CASE/files/state" ] || { echo "output already exists: $OUT/$CASE/files/state" >&2; exit 1; }
+  cp -R "$STATE" "$OUT/$CASE/files/state"
 }
 
 # envelope <id> <status> <summary> <artifact> <open-question-or-empty> <criterion> <status> <evidence> ...
