@@ -2464,8 +2464,12 @@ def run(args, root):
             attempt['observed_agy_proof'] = {k: v for k, v in identity.items() if k != 'records'}
             attempt['observed_agy_proof'].update(process=after, response_indexes=observed['response_indexes'])
             event(task, 'Observed ' + observed['model'] + ' / ' + observed['effort'], [str(args.transcript)])
+            audit = audit_attempt(root, task, attempt)
             save_task(root, task)
-            return {'observed': {'model': observed['model'], 'effort': observed['effort']}}
+            result = {'observed': {'model': observed['model'], 'effort': observed['effort']}}
+            if audit != 'not_required':
+                result['audit'] = audit
+            return result
         if args.remote_cwd is not None or attempt.get("observed_remote_cwd") is not None:
             # A failed remote re-observation must not leave a usable old proof.
             attempt["observed_model"] = attempt["observed_effort"] = None

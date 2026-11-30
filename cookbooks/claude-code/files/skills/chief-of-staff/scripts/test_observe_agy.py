@@ -149,6 +149,26 @@ class NativeEvidenceTest(unittest.TestCase):
         self.assertIsNone(current['observed_effort'])
         self.assertEqual(current['original_launch_request']['prompt'], 'hello')
 
+    def test_unsupported_agy_audit_is_pending_after_observation(self):
+        root = self.root / 'ledger-audit'
+        root.mkdir()
+        task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'running',
+                'contract': 'envelope-v1', 'quota_policy': 'auto-v1', 'history': [],
+                'denied_operations': [{'category': 'command', 'digest': 'a' * 64}],
+                'attempts': [{'number': 1, 'kind': 'agy', 'route': 'herdr1', 'created_at': SINCE,
+                              'model': 'gemini-4-hydrogen-high', 'effort': 'high',
+                              'original_launch_request': {'prompt': 'hello'}, 'turn_launch_request': {'prompt': 'hello'},
+                              'execution_context': {'execution_cwd': str(self.cwd)}}]}
+        tasks.save_task(root, task)
+        args = tasks.parser().parse_args(['observe', task['id'], '--owner', 'controller', '--transcript', str(self.transcript)])
+        with patch.object(tasks.placement, 'verify_agy_started', return_value={'pid': 1}, create=True):
+            result = tasks.run(args, root)
+        self.assertIn('audit', result)
+        self.assertEqual(result['audit'], 'audit_unverified')
+        saved = tasks.read_task(root, task['id'])
+        self.assertTrue(saved['audit_pending'])
+        self.assertNotIn('policy_hold', saved)
+
     def test_observe_requires_native_uuid_and_matching_cache_identity(self):
         invalid = self.transcript.parent.parent.parent.parent / 'BAD-UUID' / '.system_generated' / 'logs'
         invalid.mkdir(parents=True)
