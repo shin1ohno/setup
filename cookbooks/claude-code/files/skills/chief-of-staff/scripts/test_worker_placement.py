@@ -171,6 +171,36 @@ class NativeWorld:
 
 
 class PlacementTest(unittest.TestCase):
+    def test_new_policy_hold_after_inventory_blocks_native_creation(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.task('herdr1')
+        before = self.creates(world)
+        original = placement.Herdr.create_group
+        def hold(backend, group, cwd):
+            record = tasks.read_task(self.root, task)
+            record['policy_hold'] = {'state': 'active', 'source': 'exclusion_violation', 'harness': 'codex'}
+            tasks.save_task(self.root, record)
+            return original(backend, group, cwd)
+        with patch.object(placement.Herdr, 'create_group', hold):
+            with self.assertRaisesRegex(ValueError, 'exclusion_violation_needs_owner'):
+                self.open(task)
+        self.assertEqual(self.creates(world), before)
+
+    def test_trust_drift_after_inventory_blocks_native_creation(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.task('herdr1')
+        before = self.creates(world)
+        original = placement.Herdr.create_group
+        def drift(backend, group, cwd):
+            (self.home / '.agents/codex-homes/dev/config.toml').write_text('')
+            return original(backend, group, cwd)
+        with patch.object(placement.Herdr, 'create_group', drift):
+            with self.assertRaisesRegex(ValueError, 'codex_trust_converge_required'):
+                self.open(task)
+        self.assertEqual(self.creates(world), before)
+
     def test_hc_legacy_recipe_requires_native_verification(self):
         world = self.world('hc')
         task = self.task('hc')

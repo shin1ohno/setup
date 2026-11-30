@@ -1180,6 +1180,9 @@ class Herdr:
         return self.call(*args)
 
     def before_mutation(self):
+        recheck = getattr(self, 'dispatch_recheck', None)
+        if recheck:
+            recheck()
         context = getattr(self,'authorization',None)
         if context:
             context.recheck()
@@ -1323,6 +1326,9 @@ class Hc:
         return response
 
     def before_mutation(self):
+        recheck = getattr(self, 'dispatch_recheck', None)
+        if recheck:
+            recheck()
         context = getattr(self,'authorization',None)
         if context:
             context.recheck()
@@ -1983,6 +1989,47 @@ def record_controller_authority(root,task,member,backend):
     member['controller_authority']=dict(path=str(path),sha256=hashlib.sha256(read_bytes(path)).hexdigest())
 
 
+def recheck_dispatch(root, original, attempt, args):
+    """Re-read current ledger authority immediately before a native mutation."""
+    import quota
+    current = json.loads(read_bytes(Path(root) / original['id'] / 'task.json'))
+    if current.get('owner') != original.get('owner') or owner_epoch(current) != owner_epoch(original):
+        raise ValueError('dispatch owner or epoch changed')
+    attempts = current.get('attempts') or []
+    if (not attempts or attempts[-1].get('number') != attempt.get('number')
+            or attempts[-1].get('nonce') != attempt.get('nonce')):
+        raise ValueError('dispatch attempt or nonce changed')
+    actual = attempts[-1]
+    kind = getattr(args, 'kind', None) or actual.get('kind')
+    if kind == 'shell':
+        kind = actual.get('kind')
+    stop = quota.dispatch_gate(current, kind, int(datetime.now(timezone.utc).timestamp()))
+    if stop:
+        raise ValueError(stop)
+    context = actual.get('execution_context') or {}
+    if context.get('execution_cwd') != current.get('cwd'):
+        raise ValueError('active attempt execution cwd changed')
+    if current.get('workspace_mode') == 'repository_write':
+        verify_workspace_binding(root, current, Path.home())
+    if kind == 'codex':
+        profile = actual.get('profile')
+        if profile not in {'common', 'dev', 'cos', 'writing'}:
+            raise ValueError('Codex dispatch requires a recorded profile')
+        config = Path.home() / '.agents/codex-homes' / profile / 'config.toml'
+        trust = codex_trust_evidence(Path(current['cwd']), Path.home(), config)
+        if actual.get('kind') == 'codex' and trust != context.get('codex_trust'):
+            raise ValueError('Codex trust or repository facts changed since reservation')
+    if current.get('quota_policy') == 'auto-v1':
+        verifier = globals().get('verify_auto_dispatch')
+        if verifier is None or verifier(root, current, actual, args) is not True:
+            raise ValueError('current quota selection verification is unavailable')
+    if current.get('denied_operations'):
+        verifier = globals().get('verify_continuation_dispatch')
+        if verifier is None or verifier(root, current, args) is not True:
+            raise ValueError('continuation dispatch requires current exclusion and scope verification')
+    return True
+
+
 def open_allocation(root, task, args, save_task):
     attempt = task['attempts'][-1]
     helper = args.command == 'helper-open'
@@ -1991,6 +2038,7 @@ def open_allocation(root, task, args, save_task):
         backend,authorization=authorize_helper_caller(root,task,args,'helper-open')
     else:
         backend = adapter(task['owner'], args)
+    backend.dispatch_recheck = lambda: recheck_dispatch(root, task, attempt, args)
     route = 'herdr1' if attempt.get('route', 'herdr') == 'herdr' else attempt['route']
     if route != backend.target['route']:
         raise ValueError('allocation route differs from reserved attempt')
