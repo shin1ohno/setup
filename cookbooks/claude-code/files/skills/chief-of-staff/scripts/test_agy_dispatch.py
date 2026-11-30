@@ -78,6 +78,12 @@ class AgyDispatchTest(unittest.TestCase):
                                           '--effort', 'medium', '--reason', 'test', '--route', 'herdr1',
                                           '--profile', 'dev', '--default-plan', '/tmp/plan'])
         self.assertEqual((args.kind, args.route, args.default_plan), ('agy', 'herdr1', '/tmp/plan'))
+        for command, suffix in [('helper-open', ['--herdr-session', 'fixture']),
+                                ('helper-delegate', ['--herdr-session', 'fixture', '--attempt', '1', '--nonce', 'x']),
+                                ('helper', ['--pane', 'p1', '--terminal-id', 't1'])]:
+            helper = tasks.parser().parse_args([command, '0011223344556677', '--owner', 'controller',
+                                                '--kind', 'agy', *suffix])
+            self.assertEqual(helper.kind, 'agy')
 
     def test_launch_freezes_original_and_turn_prompt(self):
         with tempfile.TemporaryDirectory() as directory:

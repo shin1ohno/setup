@@ -238,7 +238,7 @@ def parser():
                              help='Explicit per-allocation cwd on the approved saved Herdr machine')
             if name in {"helper-open","helper-delegate"}:
                 cmd.add_argument("--ordinal", type=positive)
-                cmd.add_argument("--kind", choices=("claude", "codex", "shell"), default="shell")
+                cmd.add_argument("--kind", choices=("claude", "codex", "agy", "shell"), default="shell")
                 cmd.add_argument("--agent-name", type=nonempty)
         elif name == 'placement-prune':
             cmd.add_argument('--hc-session',required=True,type=nonempty)
@@ -252,7 +252,7 @@ def parser():
         elif name == "helper":
             cmd.add_argument("--pane", required=True, type=nonempty)
             cmd.add_argument("--terminal-id", required=True, type=nonempty)
-            cmd.add_argument("--kind", choices=("claude", "codex", "shell"), required=True)
+            cmd.add_argument("--kind", choices=("claude", "codex", "agy", "shell"), required=True)
             cmd.add_argument("--agent-name", type=nonempty)
         elif name in {"handoff", "criteria"}:
             cmd.add_argument("--note", required=True, type=nonempty)
