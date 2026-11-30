@@ -138,7 +138,8 @@ def agy_cell(work_type, *, stage=None, failed_check=False):
         'Checkable output (tests, verifier)': 'gemini-4-hydrogen-low',
     }
     stages = {
-        'Implementation, ambiguous, multi-file or migration': {'plan': 'gemini-4-neon-xhigh', 'build': 'gemini-4-hydrogen-medium'},
+        'Implementation, ambiguous, multi-file or migration': {'plan': 'gemini-4-neon-xhigh', 'build': 'gemini-4-hydrogen-medium',
+                                                                'failed-check fix': 'gemini-4-hydrogen-high'},
         'Research, many sources': {'readers': 'gemini-4-hydrogen-medium', 'synthesis': 'gemini-4-neon-high'},
     }
     if work_type in stages:

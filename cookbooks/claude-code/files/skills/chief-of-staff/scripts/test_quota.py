@@ -82,6 +82,7 @@ class NativeQuotaTest(unittest.TestCase):
             ('Implementation, well specified', None, 'gemini-4-hydrogen-medium'),
             ('Implementation, ambiguous, multi-file or migration', 'plan', 'gemini-4-neon-xhigh'),
             ('Implementation, ambiguous, multi-file or migration', 'build', 'gemini-4-hydrogen-medium'),
+            ('Implementation, ambiguous, multi-file or migration', 'failed-check fix', 'gemini-4-hydrogen-high'),
             ('Implementation, exacting', None, 'gemini-4-neon-xhigh'),
             ('Small edits, extraction', None, 'gemini-4-hydrogen-medium'),
             ('Review, security', None, 'gemini-4-neon-high'),
