@@ -345,6 +345,24 @@ class StatusTransportTest(unittest.TestCase):
             self.assertEqual(result['reason'], 'rpc_unexpected_method')
             self.assertIsNone(raw)
 
+    def test_unknown_or_boolean_response_id_cannot_authorize_status(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / 'home'
+            home.mkdir(mode=0o700)
+            real_popen = subprocess.Popen
+            for foreign_id in (99, True, None):
+                program = ("import json,sys; list(sys.stdin); "
+                           f"print(json.dumps({{'id': {foreign_id!r}, 'result': {{}}}}),flush=True); "
+                           "print(json.dumps({'id':2,'result':{}}),flush=True)")
+                def fake_popen(argv, **kwargs):
+                    return real_popen([sys.executable, '-c', program], **kwargs)
+                with patch.object(quota.subprocess, 'Popen', side_effect=fake_popen), \
+                     patch.object(quota, 'verify_codex_rpc_process', return_value={'pid': 1}):
+                    result, raw = quota.codex_status_rpc(root, home, '/fixture/codex', 'a' * 64)
+                self.assertEqual(result['reason'], 'rpc_invalid_response_id')
+                self.assertIsNone(raw)
+
     def test_timeout_terminates_and_reaps_owned_process_group(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -342,6 +342,9 @@ def codex_status_rpc(evidence_root, codex_home, executable, executable_sha256, *
                                 result = unknown('rpc_unexpected_method')
                                 break
                             continue
+                        if type(message.get('id')) is not int or message['id'] not in {1, 2}:
+                            result = unknown('rpc_invalid_response_id')
+                            break
                         if message.get('id') == 1:
                             if initialized or not isinstance(message.get('result'), dict):
                                 result = unknown('rpc_invalid_initialize')
