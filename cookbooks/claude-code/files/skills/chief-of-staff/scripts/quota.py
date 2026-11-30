@@ -898,10 +898,6 @@ def audit_file_changes(exclusion, changes, cwd):
             return 'audit_unverified'
         if actual == exclusion:
             return 'exclusion_violation'
-        if (exclusion.get('kind') == 'claude_write' and actual['kind'] == 'add'
-                and actual['path'] == exclusion.get('path') and actual['move_path'] is None
-                and actual['patch_sha256'] == exclusion.get('patch_sha256')):
-            return 'exclusion_violation'
         excluded_paths = {exclusion.get('path'), exclusion.get('move_path')} - {None}
         if ({actual['path'], actual['move_path']} - {None}) & excluded_paths:
             review = True

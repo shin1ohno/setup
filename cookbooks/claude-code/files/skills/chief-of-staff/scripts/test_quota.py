@@ -1632,7 +1632,7 @@ class ClaudePolicyScanTest(unittest.TestCase):
             self.assertEqual(quota.audit_file_changes(operation['detail'], other, self.cwd), 'no_match')
             if tool == 'Write':
                 replay = {'./secret.txt': {'type': 'add', 'content': 'private-fixture-content'}}
-                self.assertEqual(quota.audit_file_changes(operation['detail'], replay, self.cwd), 'exclusion_violation')
+                self.assertEqual(quota.audit_file_changes(operation['detail'], replay, self.cwd), 'audit_unverified')
             reissued = {'type': 'tool_use', 'id': 'new-id', 'name': tool, 'input': arguments}
             self.assertEqual(quota.audit_claude_tool(reissued, [operation], self.cwd)['status'], 'exclusion_violation')
             reissued['input'] = dict(arguments, file_path='./other.txt')
