@@ -137,6 +137,8 @@ class NativeEvidenceTest(unittest.TestCase):
         with patch.object(agy.os, 'stat', side_effect=replaced):
             with self.assertRaisesRegex(ValueError, 'path changed'):
                 agy.read_json_lines(self.transcript)
+            with self.assertRaisesRegex(ValueError, 'path changed'):
+                agy.read_regular(self.transcript)
         self.transcript.unlink()
         self.transcript.symlink_to(self.metadata)
         with self.assertRaises(OSError):
