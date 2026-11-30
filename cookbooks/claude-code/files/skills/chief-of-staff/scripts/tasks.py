@@ -1376,6 +1376,30 @@ def registered_codex_signal(root, task, receipt, *, codex_home, executable, at):
     return signal
 
 
+def prestart_codex_skip_proposal(root, task, receipt, *, codex_home, executable, at):
+    """Propose a pre-start skip only from the registered signal and whole lineage.
+
+    This is not dispatch authority: prepared plan, candidate eligibility and the
+    selection lease must still be verified at every native start boundary.
+    """
+    if task.get('quota_policy') != 'auto-v1':
+        raise ValueError('pre-start selection requires auto-v1')
+    signal = registered_codex_signal(root, task, receipt, codex_home=codex_home,
+                                     executable=executable, at=at)
+    if signal.get('status') != 'exhausted':
+        raise ValueError('pre-start skip requires registered native exhaustion')
+    observed = datetime.fromisoformat(receipt['observed_at'].replace('Z', '+00:00')).timestamp()
+    if at >= observed + 60:
+        raise ValueError('pre-start skip requires a fresh registered status')
+    execution = lineage_zero_execution(root, task)
+    if not execution['no_prior_execution'] or execution['history_incomplete']:
+        raise ValueError('pre-start skip requires complete zero-execution lineage')
+    return {'authority': 'proposal_only', 'harness': 'codex', 'signal': signal,
+            'receipt_sha256': receipt['sha256'], 'lineage_digest': execution['lineage_digest'],
+            'index_head': execution['index_head'], 'members': execution['members'],
+            'expires_at': min(int(observed + 60), signal['reset'])}
+
+
 def audit_attempt(root, task, attempt):
     """Recheck a bound alternate interval; incomplete evidence cannot grant acceptance."""
     exclusions = task.get('denied_operations') or []

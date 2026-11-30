@@ -1468,6 +1468,24 @@ class NewTaskOriginTest(unittest.TestCase):
             return tasks.registered_codex_signal(self.root, current, saved if receipt is None else receipt,
                 codex_home=overrides.get('codex_home', prepared), executable=executable, at=at)
         self.assertEqual(recheck()['status'], 'exhausted')
+        proposal = tasks.prestart_codex_skip_proposal(self.root, current, saved,
+                    codex_home=prepared, executable=executable, at=at)
+        self.assertEqual(proposal['authority'], 'proposal_only')
+        self.assertEqual(proposal['signal']['status'], 'exhausted')
+        self.assertEqual(proposal['members'], [task['id']])
+        with self.assertRaisesRegex(ValueError, 'fresh registered status'):
+            tasks.prestart_codex_skip_proposal(self.root, current, saved,
+                codex_home=prepared, executable=executable, at=at + 61)
+        index_path = tasks.lineage_index_path(self.root, current['origin'])
+        before = index_path.read_bytes()
+        try:
+            tasks.append_lineage_index(self.root, current['origin'],
+                {'kind': 'start', 'task_id': task['id'], 'attempt': 1})
+            with self.assertRaisesRegex(ValueError, 'zero-execution lineage'):
+                tasks.prestart_codex_skip_proposal(self.root, current, saved,
+                    codex_home=prepared, executable=executable, at=at)
+        finally:
+            index_path.write_bytes(before)
         with self.assertRaisesRegex(ValueError, 'not registered'):
             recheck(dict(saved, sha256='0' * 64))
         with self.assertRaisesRegex(ValueError, 'scope changed'):
