@@ -1189,7 +1189,20 @@ def lineage_snapshot(root, task):
         for attempt in item.get('attempts', [])]} for item in sorted(members, key=lambda row: row['id'])]
     digest = hashlib.sha256(json.dumps({'members': facts, 'execution': execution, 'index_head': index_head},
                                        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    return {'members': facts, 'digest': digest, 'index_head': index_head, 'spent': sum(row['attempts'] for row in facts)}
+    spent = set()
+    for item in members:
+        for attempt in item.get('attempts', []):
+            number = attempt.get('number')
+            if type(number) is not int or number < 1 or (item['id'], number) in spent:
+                raise ValueError('lineage has an invalid or duplicate attempt number')
+            spent.add((item['id'], number))
+    if origin:
+        for item in index['entries']:
+            if item.get('kind') == 'reserve':
+                if not isinstance(item.get('task_id'), str) or type(item.get('attempt')) is not int or item['attempt'] < 1:
+                    raise ValueError('lineage execution index has an invalid reservation')
+                spent.add((item['task_id'], item['attempt']))
+    return {'members': facts, 'digest': digest, 'index_head': index_head, 'spent': len(spent)}
 
 
 def lineage_index_path(root, origin):
