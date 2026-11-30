@@ -1,6 +1,9 @@
 """Conservative quota classifiers; records are evidence, never tool instructions."""
 
 import json
+import hashlib
+from datetime import datetime
+import re
 import math
 import os
 from pathlib import Path
@@ -10,6 +13,8 @@ import stat
 import subprocess
 import tempfile
 import time
+
+import agy
 
 
 def unknown(reason):
@@ -326,3 +331,80 @@ def codex_status_rpc(evidence_root, codex_home):
                 if process.stdout is not None:
                     process.stdout.close()
     return result, raw
+
+
+def _pointer(document, pointer):
+    if not isinstance(pointer, str) or not pointer.startswith('/'):
+        raise ValueError('decision source requires a JSON pointer')
+    result = document
+    for component in pointer[1:].split('/'):
+        if re.search(r'~(?![01])', component):
+            raise ValueError('invalid JSON pointer escape')
+        component = component.replace('~1', '/').replace('~0', '~')
+        if isinstance(result, dict):
+            if component not in result:
+                raise ValueError('decision source pointer is absent')
+            result = result[component]
+        elif isinstance(result, list) and re.fullmatch(r'0|[1-9][0-9]*', component):
+            index = int(component)
+            if index >= len(result):
+                raise ValueError('decision source index is absent')
+            result = result[index]
+        else:
+            raise ValueError('decision source pointer is invalid')
+    return result
+
+
+def read_quota_decision(path, digest, pointer, expected):
+    """Validate a recorded front-controller question-tool answer and its scope."""
+    if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise ValueError('invalid decision digest')
+    raw = agy.read_regular(path, limit=1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError('decision digest changed')
+    try:
+        doc = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise ValueError('invalid decision JSON') from error
+    if not isinstance(doc, dict) or doc.get('kind') != 'owner decision via question tool':
+        raise ValueError('decision requires a question-tool record')
+    for field in ('task', 'request', 'verified_by_front', 'question', 'answer', 'asked_by', 'at'):
+        if not isinstance(doc.get(field), str) or not doc[field].strip():
+            raise ValueError('decision is missing ' + field)
+    if not isinstance(doc.get('granted'), dict):
+        raise ValueError('decision must record the granted scope')
+    try:
+        at = datetime.fromisoformat(doc['at'].replace('Z', '+00:00'))
+    except ValueError as error:
+        raise ValueError('decision timestamp is invalid') from error
+    if at.tzinfo is None or at.utcoffset() is None:
+        raise ValueError('decision timestamp lacks timezone')
+    if _pointer(doc, pointer) != doc['answer']:
+        raise ValueError('decision pointer does not identify the recorded answer')
+    episode = doc.get('episode')
+    lineage = doc.get('lineage')
+    if not isinstance(episode, dict) or not isinstance(lineage, dict):
+        raise ValueError('decision episode or lineage is missing')
+    required = ('task', 'harness', 'generation', 'lineage_digest', 'remainder_digest',
+                'exclusions_digest', 'owner_epoch')
+    if not isinstance(expected, dict) or any(k not in expected or expected[k] is None for k in required):
+        raise ValueError('expected decision scope is incomplete')
+    if (not re.fullmatch(r'[0-9a-f]{16}', str(expected['task']))
+            or expected['harness'] not in {'codex', 'agy'}
+            or any(type(expected[k]) is not int or expected[k] < 1 for k in ('generation', 'owner_epoch'))
+            or any(not isinstance(expected[k], str) or not re.fullmatch(r'[0-9a-f]{64}', expected[k])
+                   for k in ('lineage_digest', 'remainder_digest', 'exclusions_digest'))):
+        raise ValueError('expected decision scope has invalid types')
+    actual = {'task': doc['task'], 'harness': episode.get('harness'), 'generation': episode.get('generation'),
+              'lineage_digest': lineage.get('digest'), 'remainder_digest': doc['granted'].get('remainder_digest'),
+              'exclusions_digest': doc['granted'].get('exclusions_digest'), 'owner_epoch': episode.get('owner_epoch')}
+    if actual != {k: expected[k] for k in required}:
+        raise ValueError('decision scope does not match the active episode')
+    choice = doc.get('choice')
+    if choice not in {'wait_same', 'authorize_claude_remainder', 'stop', 'defer'}:
+        raise ValueError('unsupported quota decision choice')
+    choices = expected.get('answer_by_choice')
+    if not isinstance(choices, dict) or not isinstance(choices.get(choice), str) or choices[choice] != doc['answer']:
+        raise ValueError('decision choice does not match the frozen question answer')
+    return {'choice': choice, 'source': {'path': str(path), 'sha256': digest, 'pointer': pointer},
+            'scope': actual}

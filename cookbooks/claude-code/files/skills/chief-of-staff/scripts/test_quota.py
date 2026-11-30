@@ -1,6 +1,7 @@
 """Quota policy ingress regressions; S3 extends these native adapters."""
 import unittest
 import json
+import hashlib
 import os
 import subprocess
 import sys
@@ -271,6 +272,49 @@ class StatusTransportTest(unittest.TestCase):
             child.mkdir(mode=0o700)
             with self.assertRaisesRegex(ValueError, 'group/world writable'):
                 quota.codex_status_rpc(child, child)
+
+
+class QuotaDecisionTest(unittest.TestCase):
+    def decision(self):
+        return {'kind': 'owner decision via question tool', 'task': '0011223344556677',
+                'request': 'synthetic-request.json', 'verified_by_front': 'verified fixture',
+                'question': 'Wait or authorize remainder?', 'answer': 'Wait on the same harness',
+                'granted': {'remainder_digest': 'a' * 64, 'exclusions_digest': 'e' * 64},
+                'asked_by': 'controller', 'at': '2026-11-30T10:00:00Z',
+                'episode': {'harness': 'codex', 'generation': 1, 'owner_epoch': 3},
+                'lineage': {'digest': 'b' * 64}, 'choice': 'wait_same'}
+
+    def expected(self):
+        return {'task': '0011223344556677', 'harness': 'codex', 'generation': 1,
+                'owner_epoch': 3, 'lineage_digest': 'b' * 64, 'remainder_digest': 'a' * 64,
+                'exclusions_digest': 'e' * 64, 'answer_by_choice': {'wait_same': 'Wait on the same harness',
+                   'authorize_claude_remainder': 'Authorize Claude remainder'}}
+
+    def check(self, root, doc, expected=None, pointer='/answer', digest=None):
+        path = root / 'decision.json'
+        raw = json.dumps(doc).encode()
+        path.write_bytes(raw)
+        return quota.read_quota_decision(path, digest or hashlib.sha256(raw).hexdigest(), pointer,
+                                         self.expected() if expected is None else expected)
+
+    def test_decision_binds_question_answer_episode_lineage_and_scope(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.assertEqual(self.check(root, self.decision())['choice'], 'wait_same')
+            for field in ('task', 'harness', 'generation', 'owner_epoch', 'lineage_digest',
+                          'remainder_digest', 'exclusions_digest'):
+                expected = self.expected()
+                expected[field] = {'task': 'ffeeddccbbaa9988', 'harness': 'agy', 'generation': 2,
+                                   'owner_epoch': 4, 'lineage_digest': 'c' * 64,
+                                   'remainder_digest': 'c' * 64, 'exclusions_digest': 'c' * 64}[field]
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    self.check(root, self.decision(), expected)
+            with self.assertRaises(ValueError): self.check(root, self.decision(), pointer='/question')
+            with self.assertRaises(ValueError): self.check(root, self.decision(), digest='0' * 64)
+            changed = self.decision(); changed['choice'] = 'authorize_claude_remainder'
+            with self.assertRaises(ValueError): self.check(root, changed)
+            changed = self.decision(); changed['kind'] = 'controller note'
+            with self.assertRaises(ValueError): self.check(root, changed)
 
 
 if __name__ == '__main__':

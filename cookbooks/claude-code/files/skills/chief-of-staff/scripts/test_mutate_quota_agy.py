@@ -12,6 +12,12 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('decision_kind', 'quota.py', "doc.get('kind') != 'owner decision via question tool'", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
+    ('decision_hash', 'quota.py', 'hashlib.sha256(raw).hexdigest() != digest', 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
+    ('decision_pointer', 'quota.py', "_pointer(doc, pointer) != doc['answer']", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
+    ('decision_answer', 'quota.py', "choices[choice] != doc['answer']", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
+    ('decision_scope', 'quota.py', "actual != {k: expected[k] for k in required}", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
+
     ('rpc_openai_key', 'quota.py', "env.pop('OPENAI_API_KEY', None)", 'pass', 'test_quota.StatusTransportTest.test_fixed_rpc_uses_neutral_cwd_and_returns_observed_bytes'),
     ('rpc_codex_key', 'quota.py', "env.pop('CODEX_API_KEY', None)", 'pass', 'test_quota.StatusTransportTest.test_fixed_rpc_uses_neutral_cwd_and_returns_observed_bytes'),
 
