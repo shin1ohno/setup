@@ -1141,6 +1141,17 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertIsNone(episode['reset'])
         self.assertEqual(episode['state'], 'post_start_owner_pending')
         self.assertEqual(episode['coverage'], 'coverage_unverified')
+        inspection = self.root / task['id'] / 'clearance.fixture'
+        inspection.write_text('synthetic bound inspection')
+        clear_args = tasks.parser().parse_args(['quota-clear', task['id'], '--owner', 'controller',
+            '--inspection-file', str(inspection), '--inspection-sha256', hashlib.sha256(inspection.read_bytes()).hexdigest()])
+        with self.assertRaisesRegex(ValueError, 'bound native inspection'):
+            tasks.run(clear_args, self.root)
+        with patch.object(tasks.placement, 'verify_quota_clearance', return_value=True, create=True):
+            cleared = tasks.run(clear_args, self.root)['task']
+        self.assertIsNone(quota.dispatch_gate(cleared, 'agy', 100))
+        self.assertEqual(quota.dispatch_gate(cleared, 'claude', 100), 'quota_episode_pending')
+        self.assertEqual(cleared['quota_episode']['clearance_receipts'][0]['status'], 'unknown')
 
     def test_controller_inspected_codex_screen_does_not_claim_exhaustion(self):
         task = tasks.run(self.args(), self.root)['task']

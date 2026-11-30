@@ -219,7 +219,7 @@ def parser():
     journal = sub.add_parser("journal", help="Append one line to today's controller journal")
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
-    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota", "quota-interrupt", "quota-resolve", "policy-question", "policy-release", "policy-scan", "receive", "observe",
+    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota", "quota-interrupt", "quota-clear", "quota-resolve", "policy-question", "policy-release", "policy-scan", "receive", "observe",
                  "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "placement-prune", "settle", "launch-command", "wait-on"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
@@ -331,6 +331,9 @@ def parser():
             source.add_argument('--screen-ref', type=Path)
             cmd.add_argument('--screen-sha256', type=nonempty)
             cmd.add_argument('--remainder', required=True, type=nonempty)
+        elif name == 'quota-clear':
+            cmd.add_argument('--inspection-file', required=True, type=Path)
+            cmd.add_argument('--inspection-sha256', required=True, type=nonempty)
         elif name == "policy-scan":
             cmd.add_argument("--transcript", type=Path)
         elif name == "policy-question":
@@ -1891,6 +1894,27 @@ def run(args, root):
         else:
             task['state'] = 'retry'
         event(task, 'Owner resolved policy hold: ' + decision['choice'], [str(args.decision_file)])
+    elif args.command == 'quota-clear':
+        episode = task.get('quota_episode') or {}
+        if (episode.get('state') not in {'post_start_owner_pending', 'question_delivery_pending', 'quota_reset_wait'}
+                or episode.get('task') != task['id'] or episode.get('owner_epoch') != placement.owner_epoch(task)
+                or episode.get('lineage_digest') != lineage_snapshot(root, task)['digest']):
+            raise ValueError('quota clearance requires the current pending episode')
+        path = args.inspection_file
+        if not path.is_absolute() or path.parent != task_path(root, task['id']).parent:
+            raise ValueError('quota clearance evidence must be task-local')
+        raw = agy.read_regular(path, limit=1024 * 1024)
+        if hashlib.sha256(raw).hexdigest() != args.inspection_sha256:
+            raise ValueError('quota clearance evidence changed')
+        verifier = getattr(placement, 'verify_quota_clearance', None)
+        if verifier is None or verifier(root, task, episode, path, args.inspection_sha256) is not True:
+            raise ValueError('quota clearance requires a bound native inspection')
+        episode['inspection_cleared'] = True
+        episode.setdefault('clearance_receipts', []).append({'path': str(path), 'sha256': args.inspection_sha256,
+                                                            'at': now(), 'status': 'unknown'})
+        task.pop('quota_selection', None)
+        event(task, 'Recorded native quota interruption clearance', [str(path)])
+        result['quota_episode'] = episode
     elif args.command == 'quota-resolve':
         episode = task.get('quota_episode')
         if not isinstance(episode, dict) or episode.get('state') not in {
