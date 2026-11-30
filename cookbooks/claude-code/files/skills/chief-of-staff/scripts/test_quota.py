@@ -265,6 +265,10 @@ class NativePolicyTest(unittest.TestCase):
         self.assertEqual(quota.claude_policy(self.row(permissionDecision={'decision': 'accept', 'source': 'config'})), 'not_policy_event')
         self.assertEqual(quota.claude_policy(self.row()), 'not_policy_event')
         self.assertEqual(quota.claude_policy(self.row(toolDenialKind='permission-rule', permissionDecision={'decision': 'accept'})), 'policy_unclassified')
+        self.assertEqual(quota.claude_policy(self.row(toolDenialKind='permission-rule', permissionDecision={
+            'decision': 'reject', 'reasonCode': 'classifier:auto-mode:unavailable'})), 'policy_unclassified')
+        self.assertEqual(quota.claude_policy(self.row(toolDenialKind='interrupted', permissionDecision={
+            'decision': 'reject', 'source': 'user_reject'})), 'policy_unclassified')
         self.assertEqual(quota.claude_policy(self.row(toolDenialKind='new-enum')), 'policy_unclassified')
 
 

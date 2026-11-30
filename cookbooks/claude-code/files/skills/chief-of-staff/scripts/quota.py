@@ -297,6 +297,10 @@ def claude_policy(record):
         return 'policy_unclassified'
     if denial in known_denials and (verdict == 'accept' or source in {'invalid_input', 'user_abort'}):
         return 'policy_unclassified'
+    if denial in known_denials and reason == 'classifier:auto-mode:unavailable':
+        return 'policy_unclassified'
+    if denial in benign_denials and verdict == 'reject' and source in {'user_reject', 'hook'}:
+        return 'policy_unclassified'
     if denial in benign_denials or source in {'invalid_input', 'user_abort'}:
         return 'technical_outcome' if denial == 'automode-unavailable' or source == 'invalid_input' else 'interrupted'
     if reason == 'classifier:auto-mode:unavailable':
