@@ -384,6 +384,42 @@ def verify_quota_plan(root, task, plan, plan_sha256, *, deadline=None):
             and plan.get('native_executable_sha256') == installed['native_executable_sha256'])
 
 
+def verify_claude_plan(root, task, plan):
+    """Re-render the deployed Claude profile and enforce the task-bound recipe."""
+    if (not isinstance(plan, dict) or plan.get('task_id') != task['id']
+            or plan.get('owner_epoch') != owner_epoch(task)
+            or plan.get('origin_receipt_sha256') != (task.get('origin') or {}).get('receipt_sha256')
+            or plan.get('harness') != 'claude' or plan.get('route') not in {'hc', 'herdr1'}
+            or plan.get('launch_ready') is not True or plan.get('cwd') != task.get('cwd')):
+        return False
+    profile, model, effort = plan.get('profile'), plan.get('model'), plan.get('effort')
+    if (profile not in {'common', 'dev', 'cos', 'writing'} or not isinstance(model, str) or not model
+            or effort not in {'low', 'medium', 'high', 'xhigh', 'max'}):
+        return False
+    home = Path.home()
+    deployed = home / '.agents/profiles' / (profile + '.claude.md')
+    if (plan.get('profile_file') != str(deployed)
+            or plan.get('env_set') != {'CLAUDE_CODE_DISABLE_CLAUDE_MDS': '1'}
+            or plan.get('env_unset') != ['CLAUDE_CODE_EFFORT_LEVEL']
+            or plan.get('argv') != ['claude', '--model', model, '--effort', effort,
+                                    '--append-system-prompt-file', str(deployed)]):
+        return False
+    if task.get('workspace_mode') == 'repository_write':
+        verify_workspace_binding(root, task, home)
+    elif task.get('workspace_mode') not in {'repository_read', 'no_repository'}:
+        return False
+    source = Path(plan.get('source_root') or '')
+    source_facts = codex_repository(source, home)
+    expected_source = Path(source_facts['root']) / 'cookbooks/claude-code/files/instructions/generated'
+    if source != expected_source or source_facts['main_root'] != str(home / 'ManagedProjects/setup'):
+        return False
+    layers = ['common'] if profile == 'common' else ['common', profile]
+    rendered = b'\n'.join(read_bytes(source / (layer + '.claude.md')) for layer in layers)
+    return (len(rendered) == plan.get('instruction_bytes')
+            and hashlib.sha256(rendered).hexdigest() == plan.get('instruction_sha256')
+            and read_bytes(deployed) == rendered)
+
+
 class Conflict(ValueError):
     """A document version changed; reapply the same intent to a fresh value."""
 

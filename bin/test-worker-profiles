@@ -315,6 +315,43 @@ puts JSON.generate(capture.configs)
         self.assertIn('differs from the installed native binary', result.stderr)
         self.assertFalse((self.root / 'wrong-native').exists())
 
+    def test_claude_plan_revalidates_scope_and_deployed_profile(self):
+        scripts = BIN.parent / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts'
+        sys.path.insert(0, str(scripts))
+        self.addCleanup(lambda: sys.path.remove(str(scripts)))
+        import placement
+        setup = self.home / 'ManagedProjects/setup'
+        setup.mkdir()
+        subprocess.run(['git', 'init', '-q', str(setup)], check=True)
+        sources = setup / 'cookbooks/claude-code/files/instructions/generated'
+        sources.mkdir(parents=True)
+        (sources / 'common.claude.md').write_text('common fixture')
+        (sources / 'dev.claude.md').write_text('dev fixture')
+        profiles = self.home / '.agents/profiles'
+        profiles.mkdir(parents=True)
+        deployed = profiles / 'dev.claude.md'
+        deployed.write_bytes(b'common fixture\ndev fixture')
+        state = self.root / 'state'
+        task = {'id': '0011223344556677', 'owner': 'controller', 'history': [], 'cwd': str(self.repo),
+                'workspace_mode': 'repository_read', 'origin': {'receipt_sha256': 'a' * 64}}
+        directory = state / task['id'] / 'prepared'
+        directory.parent.mkdir(parents=True)
+        output = self.prepare('claude', directory, self.repo, 'sonnet', '--route', 'hc',
+            '--sources', str(sources), '--profiles-dir', str(profiles), '--task-id', task['id'],
+            '--owner-epoch', placement.owner_epoch(task), '--origin-receipt-sha256', 'a' * 64)
+        self.assertEqual(output.returncode, 0, output.stderr)
+        plan = json.loads((directory / 'launch-plan.json').read_bytes())
+        with patch.object(Path, 'home', return_value=self.home):
+            self.assertTrue(placement.verify_claude_plan(state, task, plan))
+            for field, value in [('task_id', 'f' * 16), ('owner_epoch', '0' * 64),
+                                 ('origin_receipt_sha256', '0' * 64), ('profile_file', str(self.root / 'foreign')),
+                                 ('argv', [*plan['argv'], '--dangerously-skip-permissions']),
+                                 ('env_set', {}), ('instruction_sha256', '0' * 64)]:
+                with self.subTest(field=field):
+                    self.assertFalse(placement.verify_claude_plan(state, task, dict(plan, **{field: value})))
+            deployed.write_bytes(b'changed profile')
+            self.assertFalse(placement.verify_claude_plan(state, task, plan))
+
     def test_codex_quota_plan_revalidates_task_install_and_registered_inputs(self):
         scripts = BIN.parent / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts'
         sys.path.insert(0, str(scripts))
