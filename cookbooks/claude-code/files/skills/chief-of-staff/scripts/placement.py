@@ -2259,7 +2259,7 @@ def capture_unused_shell(backend, member):
             'allocation_id': member['allocation_id']}
 
 
-def attest_live_process(executable, digest, expected_argv, foreground):
+def attest_live_process(executable, digest, expected_argv, foreground, *, launcher=None):
     """Bracket Linux PID/inode/hash proof with exact native foreground reads."""
     import quota
     if (not isinstance(expected_argv, list) or not expected_argv
@@ -2275,9 +2275,13 @@ def attest_live_process(executable, digest, expected_argv, foreground):
     resolved = shutil.which(program) if not os.path.isabs(program) else program
     expected_program = expected_argv[0]
     expected_resolved = shutil.which(expected_program) if not os.path.isabs(expected_program) else expected_program
+    expected_path = str(Path(expected_resolved).resolve(strict=True)) if expected_resolved else None
+    allowed_expected = {str(executable)}
+    if launcher is not None and expected_program == 'codex':
+        allowed_expected.add(str(launcher))
     if (not resolved or not expected_resolved
             or str(Path(resolved).resolve(strict=True)) != str(executable)
-            or str(Path(expected_resolved).resolve(strict=True)) != str(executable)):
+            or expected_path not in allowed_expected):
         raise ValueError('native foreground executable differs from the frozen recipe')
     proof = quota.verify_codex_rpc_process(first['pid'], executable, digest)
     if foreground() != first:
@@ -2728,8 +2732,14 @@ def verify_started_attempt(root, task, attempt):
             or hashlib.sha256(compact(launch).encode()).hexdigest() != binding.get('recipe_sha256')):
         raise ValueError('native start launch binding changed')
     identity = ((selection.get('context') or {}).get('plans') or {}).get(attempt['kind']) or {}
+    launcher = None
+    if attempt['kind'] == 'codex':
+        installed = (attempt.get('launch_plan') or {}).get('installed_codex')
+        if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
+            raise ValueError('Codex launcher installation changed since reservation')
+        launcher = installed['launcher']
     proof = attest_live_process(identity.get('native_executable'), identity.get('native_executable_sha256'),
-                               launch['argv'], lambda: native_worker_foreground(backend, member))
+                               launch['argv'], lambda: native_worker_foreground(backend, member), launcher=launcher)
     if proof != document.get('process') or int(proof['start_identity']) <= int(start.get('intent_boot_ticks') or 0):
         raise ValueError('native process identity or start ordering changed')
     return True
@@ -2808,8 +2818,14 @@ def start_worker(root, task, args, save_task):
         response = backend.call('agent', 'start', member['agent_name'], '--kind', attempt['kind'],
                                 '--pane', member['native_pane'], '--', *launch['argv'][1:], timeout=35)
         identity = task['quota_selection']['context']['plans'][attempt['kind']]
+        launcher = None
+        if attempt['kind'] == 'codex':
+            installed = (attempt.get('launch_plan') or {}).get('installed_codex')
+            if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
+                raise ValueError('Codex launcher installation changed before process verification')
+            launcher = installed['launcher']
         process = attest_live_process(identity['native_executable'], identity['native_executable_sha256'],
-                                     launch['argv'], lambda: native_worker_foreground(backend, member))
+                                     launch['argv'], lambda: native_worker_foreground(backend, member), launcher=launcher)
         if int(process['start_identity']) <= ticks:
             raise ValueError('native process predates its start intent')
         doc = {'schema': 'native-start-v1', 'task': task['id'], 'attempt': attempt['number'],

@@ -71,6 +71,23 @@ class AgyDispatchTest(unittest.TestCase):
             placement.attest_live_process(executable, digest, argv, lambda: next(snapshots))
         with self.assertRaisesRegex(ValueError, 'digest changed'):
             placement.attest_live_process(executable, '0' * 64, argv, lambda: dict(native))
+        with tempfile.TemporaryDirectory() as temporary:
+            launcher = Path(temporary) / 'codex'
+            launcher.write_text('# inert launcher fixture\n')
+            launcher.chmod(0o700)
+            expected = ['codex', *argv[1:]]
+            with patch.dict(os.environ, {'PATH': temporary + os.pathsep + os.environ['PATH']}):
+                with self.assertRaisesRegex(ValueError, 'executable differs'):
+                    placement.attest_live_process(executable, digest, expected, lambda: dict(native))
+                self.assertEqual(placement.attest_live_process(executable, digest, expected, lambda: dict(native),
+                                                               launcher=str(launcher))['pid'], os.getpid())
+                with self.assertRaisesRegex(ValueError, 'executable differs'):
+                    placement.attest_live_process(executable, digest, expected, lambda: dict(native),
+                                                  launcher='/foreign/codex')
+                (Path(temporary) / 'claude').symlink_to(launcher)
+                with self.assertRaisesRegex(ValueError, 'executable differs'):
+                    placement.attest_live_process(executable, digest, ['claude', *argv[1:]],
+                                                  lambda: dict(native), launcher=str(launcher))
 
     def test_parser_accepts_herdr1_and_default_plan_fields(self):
         args = tasks.parser().parse_args(['attempt', '0011223344556677', '--owner', 'controller',
