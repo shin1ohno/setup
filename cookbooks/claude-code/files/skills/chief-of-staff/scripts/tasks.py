@@ -1890,10 +1890,13 @@ def run(args, root):
             raise ValueError('a violating worker cannot be reused')
         if task.get('quota_policy') == 'auto-v1':
             raise ValueError('auto-v1 requires a registered quota selection')
-        if previous and previous.get('kind') != args.kind:
-            verifier = getattr(placement, 'verify_legacy_reroute', None)
-            if verifier is None or verifier(root, task, previous, args.kind) is not True:
-                raise ValueError('legacy reroute requires settled native quota and complete policy coverage')
+        for member in lineage['members']:
+            prior_task = task if member['task'] == task['id'] else read_task(root, member['task'])
+            for prior in prior_task.get('attempts', []):
+                if prior.get('kind') != args.kind:
+                    verifier = getattr(placement, 'verify_legacy_reroute', None)
+                    if verifier is None or verifier(root, prior_task, prior, args.kind) is not True:
+                        raise ValueError('legacy reroute requires settled native quota and complete policy coverage')
         if args.default_plan:
             raise ValueError('default-plan is agy-only')
         if strict and (args.model == "default" or not args.effort):

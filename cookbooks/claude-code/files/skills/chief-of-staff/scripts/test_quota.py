@@ -651,6 +651,25 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'legacy reroute requires settled native quota'):
             tasks.run(args, self.root)
         self.assertEqual(len(tasks.read_task(self.root, task['id'])['attempts']), 1)
+        successor = tasks.run(self.args('--predecessor-task', task['id']), self.root)['task']
+        successor['quota_policy'] = 'legacy'
+        tasks.save_task(self.root, successor)
+        args.task_id = successor['id']
+        with self.assertRaisesRegex(ValueError, 'legacy reroute requires settled native quota'):
+            tasks.run(args, self.root)
+        self.assertEqual(tasks.read_task(self.root, successor['id'])['attempts'], [])
+
+    def test_legacy_reroute_checks_predecessor_not_just_current_task(self):
+        predecessor = tasks.run(self.args(), self.root)['task']
+        predecessor.update(state='retry', quota_policy='legacy', attempts=[{'number': 1, 'kind': 'claude'}])
+        tasks.save_task(self.root, predecessor)
+        successor = tasks.run(self.args('--predecessor-task', predecessor['id']), self.root)['task']
+        successor['quota_policy'] = 'legacy'
+        tasks.save_task(self.root, successor)
+        args = tasks.parser().parse_args(['attempt', successor['id'], '--owner', 'controller', '--kind', 'codex',
+            '--model', 'gpt-6.1-sol', '--effort', 'high', '--reason', 'fixture', '--profile', 'dev'])
+        with self.assertRaisesRegex(ValueError, 'legacy reroute requires settled native quota'):
+            tasks.run(args, self.root)
 
     def test_lineage_budget_extension_uses_owner_decision_file(self):
         first = tasks.run(self.args(), self.root)['task']
