@@ -691,7 +691,7 @@ class NewTaskOriginTest(unittest.TestCase):
 
     def test_lineage_budget_extension_uses_owner_decision_file(self):
         first = tasks.run(self.args(), self.root)['task']
-        first['attempts'] = [{'number': 1, 'kind': 'codex'}, {'number': 2, 'kind': 'codex'},
+        first['attempts'] = [{'number': 1, 'kind': 'claude'}, {'number': 2, 'kind': 'claude'},
                              {'number': 3, 'kind': 'claude'}]
         tasks.save_task(self.root, first)
         second = tasks.run(self.args('--predecessor-task', first['id']), self.root)['task']
