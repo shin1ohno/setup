@@ -952,6 +952,28 @@ class NewTaskOriginTest(unittest.TestCase):
             tasks.run(args, self.root)
         self.assertEqual(tasks.read_task(self.root, task['id'])['attempts'], [])
 
+    def test_auto_v1_rejects_shell_helpers_at_each_ingress(self):
+        task = tasks.run(self.args(), self.root)['task']
+        task['state'] = 'starting'
+        task['attempts'] = [{'number': 1, 'kind': 'codex', 'route': 'hc', 'nonce': 'fixture',
+                             'helpers': [{'pane': 'fixture', 'terminal_id': 'term', 'creation_receipt': 'synthetic'}]}]
+        tasks.save_task(self.root, task)
+        common = [task['id'], '--owner', 'controller']
+        cases = [
+            ['helper-delegate', *common, '--hc-session', 'fixture', '--attempt', '1', '--nonce', 'fixture', '--kind', 'shell'],
+            ['helper-open', *common, '--hc-session', 'fixture', '--kind', 'shell'],
+            ['helper', *common, '--pane', 'fixture', '--terminal-id', 'term', '--kind', 'shell'],
+        ]
+        with patch.object(tasks.placement, 'issue_helper_authority', return_value={}) as delegate, \
+             patch.object(tasks.placement, 'open_allocation', return_value={'placement': {'role': 'helper', 'pane': 'fixture'}}) as allocate, \
+             patch.object(tasks.placement, 'authorize_helper_caller', return_value=(None, None)) as register:
+            for call in cases:
+                with self.subTest(command=call[0]), self.assertRaisesRegex(ValueError, 'does not permit shell helper'):
+                    tasks.run(tasks.parser().parse_args(call), self.root)
+            delegate.assert_not_called()
+            allocate.assert_not_called()
+            register.assert_not_called()
+
     def test_native_launch_freezes_first_and_resumed_turn_requests(self):
         task = tasks.run(self.args(), self.root)['task']
         task['quota_policy'] = 'legacy'

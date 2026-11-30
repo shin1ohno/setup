@@ -1643,6 +1643,9 @@ def run(args, root):
         stop = quota.dispatch_gate(task, harness, int(datetime.now(timezone.utc).timestamp()))
         if stop:
             raise ValueError(stop)
+    if (task.get('quota_policy') == 'auto-v1' and args.command in {'helper-delegate', 'helper-open', 'helper'}
+            and getattr(args, 'kind', None) == 'shell'):
+        raise ValueError('auto-v1 does not permit shell helper allocation')
     if ((getattr(args, 'kind', None) == 'agy') or
             (task.get('attempts') and task['attempts'][-1].get('kind') == 'agy')) and args.command in {
                 'attempt', 'launch-command', 'bind', 'worker-open', 'helper-open',
