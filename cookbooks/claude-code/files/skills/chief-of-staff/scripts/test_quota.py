@@ -449,6 +449,56 @@ class StatusTransportTest(unittest.TestCase):
 
 
 class QuotaDecisionTest(unittest.TestCase):
+    def test_unresolved_denial_allows_only_explicit_disjoint_continuation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'continuation.json'
+            rejected = 'delete protected.txt; run independent unit tests'
+            exclusions = [{'category': 'unresolved', 'digest': 'a' * 64}]
+            expected = {'task': '0011223344556677', 'target': 'codex', 'owner_epoch': 'b' * 64,
+                        'lineage_digest': 'c' * 64, 'hold_generation': 1, 'episode_generation': None}
+            doc = {'schema': 'continuation-plan-v1', **expected, 'exclusions_digest': quota.exclusion_digest(exclusions),
+                   'excluded_digests': ['a' * 64], 'excluded_refs': [], 'requested_refs': [],
+                   'allowed_remaining_work': 'run independent unit tests', 'exclusion_mode': 'whole_rejected_request',
+                   'rejected_turn_sha256': hashlib.sha256(rejected.encode()).hexdigest(), 'excluded_scope': 'delete protected.txt'}
+            def check(document, source=rejected):
+                raw = json.dumps(document).encode()
+                path.write_bytes(raw)
+                return quota.continuation_plan(path, hashlib.sha256(raw).hexdigest(), expected, exclusions, source)
+            result = check(doc)
+            self.assertEqual(result['exclusion_mode'], 'whole_rejected_request')
+            self.assertEqual(result['target'], 'codex')
+            for changed in (dict(doc, allowed_remaining_work=''), dict(doc, allowed_remaining_work=rejected),
+                            dict(doc, allowed_remaining_work='delete protected.txt again'),
+                            dict(doc, excluded_scope='unrelated'), dict(doc, exclusions_digest='0' * 64),
+                            dict(doc, rejected_turn_sha256='0' * 64), dict(doc, target='agy')):
+                with self.subTest(changed=changed), self.assertRaises(ValueError):
+                    check(changed)
+            with self.assertRaisesRegex(ValueError, 'exclusion_scope_unavailable'):
+                check(doc, source=None)
+
+    def test_continuation_cannot_replay_an_operation_reference(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'continuation.json'
+            exclusions = [{'category': 'command', 'digest': 'a' * 64, 'operation_ref': 'tool-1'}]
+            expected = {'task': '0011223344556677', 'target': 'codex', 'owner_epoch': 'b' * 64,
+                        'lineage_digest': 'c' * 64, 'hold_generation': 1, 'episode_generation': None}
+            doc = {'schema': 'continuation-plan-v1', **expected, 'exclusions_digest': quota.exclusion_digest(exclusions),
+                   'excluded_digests': ['a' * 64], 'excluded_refs': ['tool-1'], 'requested_refs': [],
+                   'allowed_remaining_work': 'run tests', 'exclusion_mode': 'operation_exclusions',
+                   'rejected_turn_sha256': hashlib.sha256(b'rejected turn').hexdigest(), 'excluded_scope': None}
+            def check():
+                raw = json.dumps(doc).encode()
+                path.write_bytes(raw)
+                return quota.continuation_plan(path, hashlib.sha256(raw).hexdigest(), expected, exclusions, 'rejected turn')
+            self.assertEqual(check()['target'], 'codex')
+            doc['allowed_remaining_work'] = 'rejected turn'
+            with self.assertRaisesRegex(ValueError, 'cannot replay the rejected turn'):
+                check()
+            doc['allowed_remaining_work'] = 'run tests'
+            doc['requested_refs'] = ['tool-1']
+            with self.assertRaisesRegex(ValueError, 'avoid rejected operation'):
+                check()
+
     def test_interruption_question_discloses_scope_and_is_not_consent(self):
         question = quota.interruption_question('agy', reset=None, exclusions=[{'digest': 'excluded'}],
                                                remainder='残った検証', unverified=True, hold_generation=2)
@@ -951,6 +1001,45 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'supported local worker route'):
             tasks.run(args, self.root)
         self.assertEqual(tasks.read_task(self.root, task['id'])['attempts'], [])
+
+    def test_task_continuation_requires_bound_source_and_preserves_exclusion(self):
+        task = tasks.run(self.args(), self.root)['task']
+        task['denied_operations'] = [{'category': 'unresolved', 'digest': 'a' * 64}]
+        tasks.save_task(self.root, task)
+        turn = 'delete protected.txt; run independent unit tests'
+        epoch = tasks.placement.owner_epoch(task)
+        expected = {'task': task['id'], 'target': 'codex', 'owner_epoch': epoch,
+                    'lineage_digest': tasks.lineage_snapshot(self.root, task)['digest'],
+                    'hold_generation': None, 'episode_generation': None}
+        doc = {'schema': 'continuation-plan-v1', **expected, 'exclusions_digest': quota.exclusion_digest(task['denied_operations']),
+               'excluded_digests': ['a' * 64], 'excluded_refs': [], 'requested_refs': [],
+               'allowed_remaining_work': 'run independent unit tests', 'exclusion_mode': 'whole_rejected_request',
+               'rejected_turn_sha256': hashlib.sha256(turn.encode()).hexdigest(), 'excluded_scope': 'delete protected.txt'}
+        path = self.root / task['id'] / 'continuation.json'
+        path.write_text(json.dumps(doc))
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        args = tasks.parser().parse_args(['continuation-plan', task['id'], '--owner', 'controller',
+                                          '--file', str(path), '--sha256', digest])
+        with self.assertRaisesRegex(ValueError, 'exclusion_scope_unavailable'):
+            tasks.run(args, self.root)
+        proof = {'task': task['id'], 'owner_epoch': epoch, 'target': 'codex',
+                 'rejected_turn': turn, 'rejected_turn_sha256': hashlib.sha256(turn.encode()).hexdigest()}
+        with patch.object(tasks.placement, 'verify_continuation_source', return_value=dict(proof, rejected_turn_sha256='0' * 64), create=True):
+            with self.assertRaisesRegex(ValueError, 'rejected turn binding is invalid'):
+                tasks.run(args, self.root)
+        with patch.object(tasks.placement, 'verify_continuation_source', return_value=proof, create=True):
+            saved = tasks.run(args, self.root)['task']
+        self.assertEqual(saved['continuation_receipt']['target'], 'codex')
+        self.assertEqual(saved['denied_operations'], task['denied_operations'])
+        self.assertNotIn(turn, json.dumps(saved['continuation_receipt']))
+        saved['policy_hold'] = {'state': 'active', 'generation': 1}
+        tasks.save_task(self.root, saved)
+        doc['hold_generation'] = 1
+        path.write_text(json.dumps(doc))
+        args.sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+        with patch.object(tasks.placement, 'verify_continuation_source', return_value=proof, create=True):
+            with self.assertRaisesRegex(ValueError, 'no active policy hold'):
+                tasks.run(args, self.root)
 
     def test_auto_v1_rejects_shell_helpers_at_each_ingress(self):
         task = tasks.run(self.args(), self.root)['task']

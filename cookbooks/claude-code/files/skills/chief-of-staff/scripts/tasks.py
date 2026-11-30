@@ -219,7 +219,7 @@ def parser():
     journal = sub.add_parser("journal", help="Append one line to today's controller journal")
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
-    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota", "quota-interrupt", "quota-clear", "quota-resolve", "policy-question", "policy-release", "policy-scan", "receive", "observe",
+    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota", "quota-interrupt", "quota-clear", "quota-resolve", "continuation-plan", "policy-question", "policy-release", "policy-scan", "receive", "observe",
                  "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "placement-prune", "settle", "launch-command", "wait-on"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
@@ -334,6 +334,9 @@ def parser():
         elif name == 'quota-clear':
             cmd.add_argument('--inspection-file', required=True, type=Path)
             cmd.add_argument('--inspection-sha256', required=True, type=nonempty)
+        elif name == 'continuation-plan':
+            cmd.add_argument('--file', required=True, type=Path)
+            cmd.add_argument('--sha256', required=True, type=nonempty)
         elif name == "policy-scan":
             cmd.add_argument("--transcript", type=Path)
         elif name == "policy-question":
@@ -1960,6 +1963,34 @@ def run(args, root):
         task['state'] = 'needs-user'
         event(task, 'Prepared post-start quota owner question', [str(request_path)])
         result['quota_episode'] = episode
+    elif args.command == 'continuation-plan':
+        exclusions = task.get('denied_operations') or []
+        hold = task.get('policy_hold') or {}
+        if not exclusions or hold.get('state') == 'active':
+            raise ValueError('continuation requires exclusions and no active policy hold')
+        path = args.file
+        if not path.is_absolute() or path.parent != task_path(root, task['id']).parent:
+            raise ValueError('continuation plan must be task-local')
+        verifier = getattr(placement, 'verify_continuation_source', None)
+        if verifier is None:
+            raise ValueError('exclusion_scope_unavailable: bound rejected turn is not verified')
+        proof = verifier(root, task, path, args.sha256)
+        if (not isinstance(proof, dict) or proof.get('task') != task['id']
+                or proof.get('owner_epoch') != placement.owner_epoch(task)
+                or proof.get('target') not in {'claude', 'codex', 'agy'}
+                or not isinstance(proof.get('rejected_turn'), str)
+                or hashlib.sha256(proof['rejected_turn'].encode()).hexdigest() != proof.get('rejected_turn_sha256')):
+            raise ValueError('exclusion_scope_unavailable: rejected turn binding is invalid')
+        snapshot = lineage_snapshot(root, task)
+        episode = task.get('quota_episode') or {}
+        expected = {'task': task['id'], 'target': proof['target'], 'owner_epoch': placement.owner_epoch(task),
+                    'lineage_digest': snapshot['digest'], 'hold_generation': hold.get('generation'),
+                    'episode_generation': episode.get('generation')}
+        receipt = quota.continuation_plan(path, args.sha256, expected, exclusions, proof['rejected_turn'])
+        task['continuation_receipt'] = {**receipt, **expected, 'source_sha256': proof['rejected_turn_sha256']}
+        task.pop('quota_selection', None)
+        event(task, 'Recorded excluded-operation continuation plan', [str(path)])
+        result['continuation_receipt'] = task['continuation_receipt']
     elif args.command == 'policy-scan':
         if not task.get('attempts'):
             raise ValueError('policy scan requires a reserved attempt')

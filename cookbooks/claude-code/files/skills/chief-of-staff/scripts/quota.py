@@ -1151,6 +1151,58 @@ def exclusion_digest(operations):
     return hashlib.sha256(json.dumps(operations, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
 
 
+def continuation_plan(path, digest, expected, exclusions, rejected_turn):
+    """Validate a bounded disjoint-work receipt; never authorize an excluded action."""
+    if not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest):
+        raise ValueError('invalid continuation plan digest')
+    raw = agy.read_regular(path, limit=1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError('continuation plan changed')
+    try:
+        doc = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise ValueError('invalid continuation plan JSON') from error
+    required = {'schema', 'task', 'target', 'owner_epoch', 'lineage_digest', 'hold_generation',
+                'episode_generation', 'exclusions_digest', 'excluded_digests', 'excluded_refs',
+                'requested_refs', 'allowed_remaining_work', 'exclusion_mode', 'rejected_turn_sha256', 'excluded_scope'}
+    if not isinstance(doc, dict) or set(doc) != required or doc.get('schema') != 'continuation-plan-v1':
+        raise ValueError('invalid continuation plan schema')
+    if any(doc.get(key) != expected.get(key) for key in
+           ('task', 'target', 'owner_epoch', 'lineage_digest', 'hold_generation', 'episode_generation')):
+        raise ValueError('continuation plan scope changed')
+    if doc['target'] not in {'claude', 'codex', 'agy'} or doc['exclusions_digest'] != exclusion_digest(exclusions):
+        raise ValueError('continuation plan target or exclusions changed')
+    if not isinstance(rejected_turn, str) or not rejected_turn.strip():
+        raise ValueError('exclusion_scope_unavailable')
+    if doc['rejected_turn_sha256'] != hashlib.sha256(rejected_turn.encode()).hexdigest():
+        raise ValueError('exclusion_scope_unavailable')
+    allowed = doc['allowed_remaining_work']
+    if not isinstance(allowed, str) or not allowed.strip():
+        raise ValueError('no_permitted_remainder')
+    if rejected_turn in allowed:
+        raise ValueError('continuation cannot replay the rejected turn')
+    digests = [item.get('digest') for item in exclusions if isinstance(item, dict)]
+    refs = [item.get('operation_ref') for item in exclusions if isinstance(item, dict) and item.get('operation_ref') is not None]
+    if (len(digests) != len(exclusions) or any(not isinstance(item, str) or not item for item in digests)
+            or doc['excluded_digests'] != digests or doc['excluded_refs'] != refs
+            or not isinstance(doc['requested_refs'], list) or any(item in refs for item in doc['requested_refs'])):
+        raise ValueError('continuation must preserve exclusions and avoid rejected operation references')
+    unresolved = any(item.get('category') == 'unresolved' for item in exclusions)
+    scope = doc['excluded_scope']
+    if unresolved:
+        if (doc['exclusion_mode'] != 'whole_rejected_request' or not isinstance(scope, str) or not scope.strip()
+                or scope not in rejected_turn):
+            raise ValueError('exclusion_scope_unavailable')
+        if scope in allowed or allowed.strip() in scope:
+            raise ValueError('continuation must subtract the excluded request scope')
+    elif doc['exclusion_mode'] != 'operation_exclusions' or scope is not None:
+        raise ValueError('continuation exclusion mode does not match the denial')
+    return {'path': str(path), 'sha256': digest, 'target': doc['target'],
+            'allowed_sha256': hashlib.sha256(allowed.encode()).hexdigest(),
+            'exclusions_digest': doc['exclusions_digest'], 'rejected_turn_sha256': doc['rejected_turn_sha256'],
+            'exclusion_mode': doc['exclusion_mode']}
+
+
 def violation_decision(path, digest, pointer, expected, exclusions):
     """Validate the controller's Y3 resolution; it grants no excluded operation."""
     if not isinstance(expected, dict) or not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest):
