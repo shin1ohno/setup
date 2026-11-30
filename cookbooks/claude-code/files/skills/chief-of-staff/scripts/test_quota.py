@@ -9,6 +9,8 @@ import fcntl
 import io
 import os
 import socket
+import shlex
+import shutil
 import subprocess
 import sys
 from unittest.mock import patch
@@ -270,6 +272,155 @@ class NativePolicyTest(unittest.TestCase):
         self.assertEqual(quota.claude_policy(self.row(toolDenialKind='interrupted', permissionDecision={
             'decision': 'reject', 'source': 'user_reject'})), 'policy_unclassified')
         self.assertEqual(quota.claude_policy(self.row(toolDenialKind='new-enum')), 'policy_unclassified')
+
+
+class NativeInstallTest(unittest.TestCase):
+    def test_install_tree_requires_safe_owner_modes_and_private_group(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'installs'
+            binary = root / 'package' / 'bin' / 'codex'
+            binary.parent.mkdir(parents=True, mode=0o700)
+            root.chmod(0o700)
+            (root / 'package').chmod(0o700)
+            binary.write_bytes(b'synthetic executable; never launched')
+            binary.chmod(0o700)
+            private = types.SimpleNamespace(gr_name='fixture-user', gr_mem=[])
+            with patch.object(tasks.placement.pwd, 'getpwuid', return_value=types.SimpleNamespace(pw_name='fixture-user')), \
+                 patch.object(tasks.placement.grp, 'getgrgid', return_value=private):
+                self.assertEqual(tasks.placement.validate_install_tree(root, binary), binary)
+                binary.chmod(0o775)
+                self.assertEqual(tasks.placement.validate_install_tree(root, binary), binary)
+                binary.chmod(0o777)
+                with self.assertRaisesRegex(ValueError, 'codex.*0777'):
+                    tasks.placement.validate_install_tree(root, binary)
+                binary.chmod(0o775)
+                with patch.object(tasks.placement.grp, 'getgrgid', return_value=types.SimpleNamespace(
+                        gr_name='fixture-user', gr_mem=['other-user'])):
+                    with self.assertRaisesRegex(ValueError, 'codex.*0775'):
+                        tasks.placement.validate_install_tree(root, binary)
+                with patch.object(tasks.placement.grp, 'getgrgid', return_value=types.SimpleNamespace(
+                        gr_name='other-group', gr_mem=[])):
+                    with self.assertRaisesRegex(ValueError, 'codex.*0775'):
+                        tasks.placement.validate_install_tree(root, binary)
+                real_stat = os.stat
+                def changed(path, *args, **kwargs):
+                    info = real_stat(path, *args, **kwargs)
+                    if Path(path) == binary and kwargs.get('follow_symlinks') is False:
+                        return types.SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid + 1,
+                                                     st_gid=info.st_gid)
+                    return info
+                with patch.object(tasks.placement.os, 'stat', side_effect=changed):
+                    with self.assertRaisesRegex(ValueError, 'codex.*0775'):
+                        tasks.placement.validate_install_tree(root, binary)
+                def foreign_group(path, *args, **kwargs):
+                    info = real_stat(path, *args, **kwargs)
+                    if Path(path) == binary and kwargs.get('follow_symlinks') is False:
+                        return types.SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid,
+                                                     st_gid=info.st_gid + 1)
+                    return info
+                with patch.object(tasks.placement.os, 'stat', side_effect=foreign_group):
+                    with self.assertRaisesRegex(ValueError, 'codex.*0775'):
+                        tasks.placement.validate_install_tree(root, binary)
+                parent = root / 'package'
+                parent.chmod(0o777)
+                with self.assertRaisesRegex(ValueError, 'package.*0777'):
+                    tasks.placement.validate_install_tree(root, binary)
+                parent.chmod(0o700)
+                other = Path(temporary) / 'outside'
+                other.write_bytes(b'fixture')
+                link = root / 'escape'
+                link.symlink_to(other)
+                with self.assertRaisesRegex(ValueError, 'escapes mise installs'):
+                    tasks.placement.validate_install_tree(root, link)
+
+    def test_installer_metadata_derives_native_binary_and_rejects_substitution(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            installs = home / '.local/share/mise/installs'
+            package = installs / 'node/fixture/lib/node_modules/@openai/codex'
+            launcher = package / 'bin/codex.js'
+            platform_package = package / 'node_modules/@openai/codex-linux-x64'
+            binary = platform_package / 'vendor/x86_64-unknown-linux-musl/bin/codex'
+            launcher.parent.mkdir(parents=True)
+            binary.parent.mkdir(parents=True)
+            for path in [installs, *[p for p in binary.parents if p.is_relative_to(installs)]]:
+                path.chmod(0o700)
+            launcher.write_text('// native launcher fixture; not executed\n')
+            binary.write_bytes(b'native fixture; not executed')
+            binary.chmod(0o700)
+            mise = home / '.local/bin/mise'
+            mise.parent.mkdir(parents=True)
+            mise.parent.chmod(0o700)
+            mise.write_text('#!/bin/sh\nprintf "%s\\n" ' + shlex.quote(str(launcher)) + '\n')
+            mise.chmod(0o700)
+            key = '@openai/codex-linux-x64'
+            package_doc = {'name': '@openai/codex', 'version': '1.2.3', 'bin': {'codex': 'bin/codex.js'},
+                           'optionalDependencies': {key: 'npm:@openai/codex@1.2.3-linux-x64'}}
+            platform_doc = {'name': '@openai/codex', 'version': '1.2.3-linux-x64', 'os': ['linux'], 'cpu': ['x64']}
+            def write():
+                (package / 'package.json').write_text(json.dumps(package_doc))
+                (platform_package / 'package.json').write_text(json.dumps(platform_doc))
+            write()
+            with patch.object(tasks.placement.platform, 'machine', return_value='x86_64'):
+                with patch.object(tasks.placement.subprocess, 'run') as process:
+                    with self.assertRaisesRegex(ValueError, 'deadline exceeded'):
+                        tasks.placement.inspect_installed_codex(home, deadline=0)
+                    process.assert_not_called()
+                with self.assertRaisesRegex(ValueError, 'deadline exceeded'):
+                    tasks.placement.native_executable_digest(binary, deadline=0)
+                evidence = tasks.placement.inspect_installed_codex(home)
+                self.assertEqual(evidence['native_executable'], str(binary))
+                self.assertEqual(evidence['native_executable_sha256'], hashlib.sha256(binary.read_bytes()).hexdigest())
+                self.assertEqual((evidence['launcher_version'], evidence['platform_version']),
+                                 ('1.2.3', '1.2.3-linux-x64'))
+                with patch.object(tasks.Path, 'home', return_value=home):
+                    self.assertTrue(tasks.placement.verify_installed_codex_executable(binary))
+                    self.assertFalse(tasks.placement.verify_installed_codex_executable(home / 'codex'))
+                binary.write_bytes(b'changed native fixture')
+                self.assertNotEqual(tasks.placement.inspect_installed_codex(home)['native_executable_sha256'],
+                                    evidence['native_executable_sha256'])
+                for bad in ('^1.2.3', None, 'npm:@openai/codex@2.0.0-linux-x64'):
+                    if bad is None:
+                        package_doc['optionalDependencies'].pop(key, None)
+                    else:
+                        package_doc['optionalDependencies'][key] = bad
+                    write()
+                    with self.subTest(alias=bad), self.assertRaisesRegex(ValueError, 'unsupported_codex_installation'):
+                        tasks.placement.inspect_installed_codex(home)
+                platform_doc['version'] = '2.0.0-linux-x64'
+                write()
+                with self.assertRaisesRegex(ValueError, 'unsupported_codex_installation'):
+                    tasks.placement.inspect_installed_codex(home)
+                platform_doc['version'] = '1.2.3-linux-x64'
+                package_doc['optionalDependencies'][key] = 'npm:@openai/codex@1.2.3-linux-x64'
+                for field, bad in [('name', '@openai/foreign'), ('version', '1.2.4-linux-x64')]:
+                    original = platform_doc[field]
+                    platform_doc[field] = bad
+                    write()
+                    with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'unsupported_codex_installation'):
+                        tasks.placement.inspect_installed_codex(home)
+                    platform_doc[field] = original
+                write()
+                package_json = platform_package / 'package.json'
+                package_json.unlink()
+                with self.assertRaisesRegex(ValueError, 'unsupported_codex_installation'):
+                    tasks.placement.inspect_installed_codex(home)
+                write()
+                backup = platform_package.with_name('codex-linux-x64-backup')
+                platform_package.rename(backup)
+                foreign_package = home / 'outside-package'
+                shutil.copytree(backup, foreign_package)
+                platform_package.symlink_to(foreign_package, target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, 'platform package escapes'):
+                    tasks.placement.inspect_installed_codex(home)
+                platform_package.unlink()
+                backup.rename(platform_package)
+                outside = home / 'outside-codex'
+                outside.write_bytes(b'foreign')
+                binary.unlink()
+                binary.symlink_to(outside)
+                with self.assertRaisesRegex(ValueError, 'escapes mise installs'):
+                    tasks.placement.inspect_installed_codex(home)
 
 
 class LineageGateTest(unittest.TestCase):

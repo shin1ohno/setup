@@ -1030,12 +1030,15 @@ LINEAR_REQUIRED = {"queued": "Todo", "starting": "In Progress", "running": "In P
                    "accepted": "Done", "cancelled": "Canceled"}
 
 
-def repository_key(cwd):
+def repository_key(cwd, *, deadline=None):
     """Read local Git metadata only; never resolve URLs over the network."""
     cwd = cwd.expanduser().resolve()
     def git(*args):
+        timeout = 10 if deadline is None else min(10, deadline - time.monotonic())
+        if timeout <= 0:
+            raise ValueError('repository verification deadline exceeded')
         return subprocess.run(["git", "-C", str(cwd), *args], check=True,
-                              capture_output=True, text=True).stdout.strip()
+                              capture_output=True, text=True, timeout=timeout).stdout.strip()
     common = Path(git("rev-parse", "--git-common-dir"))
     if not common.is_absolute():
         common = cwd / common
@@ -1911,7 +1914,7 @@ def run(args, root):
         if task.get('workspace_mode') not in {'repository_read', 'repository_write'}:
             raise ValueError('Codex quota acquisition requires the task repository context')
         try:
-            repository_key(Path(task['source_cwd']))
+            repository_key(Path(task['source_cwd']), deadline=deadline - 2)
         except (OSError, subprocess.SubprocessError, KeyError) as error:
             raise ValueError('task repository context is unavailable') from error
         directory = task_path(root, task['id']).parent
@@ -1931,7 +1934,7 @@ def run(args, root):
         verifier = getattr(placement, 'verify_quota_plan', None)
         if verifier is None:
             raise ValueError('prepared quota plan verification is unavailable')
-        if verifier(root, task, plan, args.plan_sha256) is not True:
+        if verifier(root, task, plan, args.plan_sha256, deadline=deadline - 2) is not True:
             raise ValueError('prepared quota plan is not verified for this task')
         prepared_home = (Path.home() / '.agents' / 'codex-homes' / plan['profile']).resolve(strict=True)
         env_set = plan.get('env_set') or {}

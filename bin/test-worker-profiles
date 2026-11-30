@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """Profile byte, argv, usage and opt-in native prompt-inspection regressions."""
 import hashlib
+import contextlib
+import fcntl
+import io
 import json
 import os
 from pathlib import Path
 import runpy
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 
 BIN = Path(__file__).resolve().parent
 PROFILE = runpy.run_path(str(BIN / "worker-profile"))
@@ -32,6 +37,28 @@ class ProfileTest(unittest.TestCase):
         (self.home / '.codex').mkdir()
         (self.home / '.codex/config.toml').write_text(
             '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(self.repo)))
+        installs = self.home / '.local/share/mise/installs'
+        package = installs / 'node/fixture/lib/node_modules/@openai/codex'
+        launcher = package / 'bin/codex.js'
+        platform_package = package / 'node_modules/@openai/codex-linux-x64'
+        self.native_codex = platform_package / 'vendor/x86_64-unknown-linux-musl/bin/codex'
+        launcher.parent.mkdir(parents=True)
+        self.native_codex.parent.mkdir(parents=True)
+        launcher.write_text('// synthetic launcher; never executed\n')
+        (package / 'package.json').write_text(json.dumps({'name': '@openai/codex', 'version': '1.2.3',
+            'bin': {'codex': 'bin/codex.js'}, 'optionalDependencies': {
+                '@openai/codex-linux-x64': 'npm:@openai/codex@1.2.3-linux-x64'}}))
+        (platform_package / 'package.json').write_text(json.dumps({'name': '@openai/codex',
+            'version': '1.2.3-linux-x64', 'os': ['linux'], 'cpu': ['x64']}))
+        self.native_codex.write_bytes(b'synthetic native executable; never launched')
+        self.native_codex.chmod(0o700)
+        for path in [installs, *[parent for parent in self.native_codex.parents if parent.is_relative_to(installs)]]:
+            path.chmod(0o700)
+        mise = self.home / '.local/bin/mise'
+        mise.parent.mkdir(parents=True)
+        mise.parent.chmod(0o700)
+        mise.write_text('#!/bin/sh\nprintf "%s\\n" ' + shlex.quote(str(launcher)) + '\n')
+        mise.chmod(0o700)
 
     def test_recipe_config_inherits_real_generated_permission_values(self):
         # Evaluate the real recipe with a capture-only resource DSL. Its real
@@ -145,7 +172,10 @@ puts JSON.generate(capture.configs)
                 "--profile", "dev", "--directory", str(destination), "--cwd", str(cwd),
                 "--model", model, "--effort", "medium", "--reason", "fixture",
                 "--profiles-dir", str(self.root / "profiles"),
-                "--codex-homes", str(self.root / "codex-homes"), *extra]
+                "--codex-homes", str(self.root / "codex-homes")]
+        if harness == 'codex':
+            argv += ['--native-executable', str(self.native_codex)]
+        argv += list(extra)
         return subprocess.run(argv, text=True, capture_output=True, timeout=10, env=dict(os.environ, HOME=str(self.home)))
 
     def codex_catalog(self, model):
@@ -196,6 +226,19 @@ puts JSON.generate(capture.configs)
         self.assertNotEqual(self.prepare('agy', invalid, self.root, variants[0][0], '--route', 'herdr1',
                                          '--catalog', str(catalog), '--effort', 'high').returncode, 0)
         self.assertFalse(invalid.exists())
+        scoped = self.root / 'scoped-agy'
+        result = self.prepare('agy', scoped, self.root, variants[0][0], '--route', 'herdr1',
+                              '--catalog', str(catalog), '--effort', 'low', '--task-id', '0123456789abcdef',
+                              '--owner-epoch', 'a' * 64, '--origin-receipt-sha256', 'b' * 64)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads((scoped / 'launch-plan.json').read_text())
+        self.assertEqual((plan['task_id'], plan['owner_epoch'], plan['origin_receipt_sha256']),
+                         ('0123456789abcdef', 'a' * 64, 'b' * 64))
+        invalid = self.root / 'partial-scope'
+        self.assertNotEqual(self.prepare('agy', invalid, self.root, variants[0][0], '--route', 'herdr1',
+                                         '--catalog', str(catalog), '--effort', 'low', '--task-id',
+                                         '0123456789abcdef').returncode, 0)
+        self.assertFalse(invalid.exists())
         doc['models'][0]['label'] = 'wrong model label'
         write()
         invalid = self.root / 'invalid-label'
@@ -230,6 +273,9 @@ puts JSON.generate(capture.configs)
         self.assertFalse([pair for pair in pairs if pair.startswith("projects=")])
         self.assertEqual(plan['codex_trust']['cwd'], str(cwd))
         self.assertEqual(plan['codex_trust']['main_root'], str(self.repo))
+        self.assertEqual(plan['native_executable'], str(self.native_codex))
+        self.assertEqual(plan['native_executable_sha256'], hashlib.sha256(self.native_codex.read_bytes()).hexdigest())
+        self.assertEqual(plan['catalog_sha256'], hashlib.sha256(self.codex_catalog(model).read_bytes()).hexdigest())
         self.assertEqual(plan["instruction_sha256"],
                          hashlib.sha256((home / "AGENTS.md").read_bytes()).hexdigest())
         for name in ["OPENAI_API_KEY", "CODEX_API_KEY", "CLAUDE_CODE_EFFORT_LEVEL"]:
@@ -256,6 +302,117 @@ puts JSON.generate(capture.configs)
         self.assertEqual(result.returncode, 1)
         self.assertIn("differs", result.stderr)
         self.assertFalse((self.root / "w2").exists())
+
+    def test_codex_prepare_refuses_wrapper_or_missing_native_executable(self):
+        self.deploy_fixture()
+        catalog = self.codex_catalog('m')
+        wrapper = self.root / 'launcher'
+        wrapper.write_bytes(b'synthetic wrapper')
+        wrapper.chmod(0o700)
+        result = self.prepare('codex', self.root / 'wrong-native', self.repo, 'm', '--catalog', str(catalog),
+                              '--native-executable', str(wrapper))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('differs from the installed native binary', result.stderr)
+        self.assertFalse((self.root / 'wrong-native').exists())
+
+    def test_codex_quota_plan_revalidates_task_install_and_registered_inputs(self):
+        scripts = BIN.parent / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts'
+        sys.path.insert(0, str(scripts))
+        self.addCleanup(lambda: sys.path.remove(str(scripts)))
+        import tasks
+        import placement
+        import quota
+        setup = self.home / 'ManagedProjects/setup'
+        setup.mkdir()
+        subprocess.run(['git', 'init', '-q', str(setup)], check=True)
+        sources = setup / 'cookbooks/claude-code/files/instructions/generated'
+        sources.mkdir(parents=True)
+        (sources / 'common.codex.md').write_text('common fixture')
+        (sources / 'dev.codex.md').write_text('dev fixture')
+        profile_home = self.home / '.agents/codex-homes/dev'
+        profile_home.mkdir(parents=True)
+        (profile_home / 'AGENTS.md').write_bytes(b'common fixture\ndev fixture')
+        trust = '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(self.repo))
+        (profile_home / 'config.toml').write_text(trust)
+        state = self.root / 'state'
+        state.mkdir(mode=0o700)
+        source = state / 'brief.txt'
+        source.write_text('owner fixture')
+        receipt = state / 'owner.json'
+        receipt.write_text(json.dumps({'schema': 'owner-request-v1', 'controller_owner': 'controller',
+            'request_key': 'request', 'action_id': 'action', 'source_kind': 'controller-brief',
+            'source_path': str(source), 'source_sha256': hashlib.sha256(source.read_bytes()).hexdigest(),
+            'source_locator': 'whole-file'}))
+        args = tasks.parser().parse_args(['new', '--owner', 'controller', '--topic', 'fixture', '--cwd', str(self.repo),
+            '--scope', 'read-only', '--acceptance', 'fixture', '--linear-waiver', 'fixture', '--quota-policy', 'auto-v1',
+            '--owner-request-ref', str(receipt), '--action-id', 'action', '--workspace-mode', 'repository_read'])
+        task = tasks.run(args, state)['task']
+        task_dir = state / task['id']
+        catalog = task_dir / 'catalog.json'
+        catalog.write_text(json.dumps({'models': [{'slug': 'm', 'supported_reasoning_levels': [{'effort': 'medium'}]}]}))
+        prepared = task_dir / 'prepared'
+        output = self.prepare('codex', prepared, self.repo, 'm', '--route', 'hc', '--catalog', str(catalog),
+            '--sources', str(sources), '--codex-homes', str(self.home / '.agents/codex-homes'),
+            '--task-id', task['id'], '--owner-epoch', placement.owner_epoch(task),
+            '--origin-receipt-sha256', task['origin']['receipt_sha256'])
+        self.assertEqual(output.returncode, 0, output.stderr)
+        path = prepared / 'launch-plan.json'
+        plan = json.loads(path.read_bytes())
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        raw = json.dumps({'id': 2, 'result': {'accountId': 'fixture', 'ordinaryUsageAllowed': False,
+            'rateLimits': {'limitId': 'codex', 'spendControlReached': False,
+                           'primary': {'usedPercent': 100, 'resetsAt': 4102444800}, 'secondary': None}}}).encode()
+        status = {'status': 'received', 'process_proof': {'pid': 1, 'start_identity': 'fixture',
+                    'executable_sha256': plan['native_executable_sha256']}}
+        command = tasks.parser().parse_args(['quota', task['id'], '--owner', 'controller', '--plan', str(path),
+                                             '--plan-sha256', digest])
+        lock_observations = []
+        def fake_rpc(*args, **kwargs):
+            with (state / '.lock').open('r') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    lock_observations.append(True)
+                else:
+                    lock_observations.append(False)
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+            return status, raw
+        output = io.StringIO()
+        with patch.object(Path, 'home', return_value=self.home), \
+             patch.dict(os.environ, {'COS_STATE_DIR': str(state)}), \
+             patch.object(quota, 'codex_status_rpc', side_effect=fake_rpc) as rpc, \
+             contextlib.redirect_stdout(output):
+            self.assertTrue(placement.verify_quota_plan(state, task, plan, digest))
+            self.assertEqual(tasks.main(['quota', task['id'], '--owner', 'controller', '--plan', str(path),
+                                         '--plan-sha256', digest]), 0)
+            result = json.loads(output.getvalue())
+            self.assertEqual(result['quota']['evidence']['signal']['status'], 'exhausted')
+            self.assertEqual(rpc.call_count, 1)
+            self.assertEqual(lock_observations, [True])
+            self.assertEqual(rpc.call_args.args[2], str(self.native_codex))
+            counterfeit = self.root / 'codex'
+            counterfeit.write_bytes(self.native_codex.read_bytes())
+            counterfeit.chmod(0o700)
+            altered_install = dict(plan['installed_codex'], launcher_version='9.9.9')
+            altered_trust = dict(plan['codex_trust'], main_projects_sha256='0' * 64)
+            for field, value in [('native_executable', str(counterfeit)), ('installed_codex', altered_install),
+                                 ('native_executable_sha256', '0' * 64), ('catalog_sha256', '0' * 64),
+                                 ('codex_trust', altered_trust),
+                                 ('owner_epoch', '0' * 64), ('origin_receipt_sha256', '0' * 64),
+                                 ('profile_file', str(self.root / 'foreign-profile')),
+                                 ('argv', [*plan['argv'], '--dangerously-bypass-approvals-and-sandbox'])]:
+                forged = dict(plan, **{field: value})
+                path.write_text(json.dumps(forged))
+                command.plan_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'not verified'):
+                    tasks.run(command, state)
+                self.assertEqual(rpc.call_count, 1)
+            forged = dict(plan, task_id='f' * 16)
+            path.write_text(json.dumps(forged))
+            command.plan_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(ValueError, 'not verified'):
+                tasks.run(command, state)
+            self.assertEqual(rpc.call_count, 1)
 
     def test_codex_trust_subset_and_exact_cwd_are_enforced_before_writes(self):
         _, homes = self.deploy_fixture()

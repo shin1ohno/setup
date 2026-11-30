@@ -26,7 +26,7 @@ def executable_digest(path):
     try:
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or not before.st_mode & 0o111:
-            raise ValueError('agy executable must be a regular executable')
+            raise ValueError('native executable must be a regular executable')
         digest = hashlib.sha256()
         while True:
             chunk = os.read(fd, 1024 * 1024)
@@ -37,7 +37,7 @@ def executable_digest(path):
         current = os.stat(path, follow_symlinks=False)
         identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns)
         if identity(before) != identity(after) or identity(before) != identity(current):
-            raise ValueError('agy executable changed during hashing')
+            raise ValueError('native executable changed during hashing')
         return digest.hexdigest()
     finally:
         os.close(fd)

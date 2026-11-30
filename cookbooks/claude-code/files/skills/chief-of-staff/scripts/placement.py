@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Owned worker allocations. The caller holds tasks.py's ledger lock."""
 import copy
+import grp
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path, PurePosixPath
 import pwd
 import re
@@ -22,7 +24,38 @@ DOC_LIMIT = 1024 * 1024
 CONTROLLER_ENV = {'COS_CONTROLLER_PANE', 'COS_CONTROLLER_SESSION'}
 
 
-def codex_repository(cwd, owner_home):
+def validate_install_tree(installs_root, executable):
+    """Require user-owned, non-world-writable native installation components."""
+    root = Path(installs_root).resolve(strict=True)
+    binary = Path(executable).resolve(strict=True)
+    if not root.is_absolute() or not binary.is_relative_to(root) or binary == root:
+        raise ValueError('unsupported_codex_installation: native executable escapes mise installs')
+    uid, primary_gid = os.getuid(), os.getgid()
+    username = pwd.getpwuid(uid).pw_name
+    parts = [root]
+    current = root
+    for component in binary.relative_to(root).parts:
+        current = current / component
+        parts.append(current)
+    for index, path in enumerate(parts):
+        info = path.lstat()
+        expected_type = stat.S_ISREG(info.st_mode) if index == len(parts) - 1 else stat.S_ISDIR(info.st_mode)
+        private_group = False
+        if info.st_gid == primary_gid:
+            try:
+                group = grp.getgrgid(info.st_gid)
+            except KeyError:
+                group = None
+            private_group = bool(group and group.gr_name == username and not group.gr_mem)
+        if (not expected_type or info.st_uid != uid or info.st_mode & 0o002
+                or (info.st_mode & 0o020 and not private_group)):
+            raise ValueError(f'unsupported_codex_installation: unsafe {path} mode {stat.S_IMODE(info.st_mode):04o}')
+    if not parts[-1].stat().st_mode & 0o111:
+        raise ValueError(f'unsupported_codex_installation: not executable {binary}')
+    return binary
+
+
+def codex_repository(cwd, owner_home, *, deadline=None):
     """Validate the selected local repository and any worktree backlinks."""
     cwd, owner_home = Path(cwd), Path(owner_home)
     if not cwd.is_absolute() or not owner_home.is_absolute() or cwd.resolve(strict=True) != cwd:
@@ -34,8 +67,11 @@ def codex_repository(cwd, owner_home):
         env.pop(key, None)
     def git(*args):
         try:
+            timeout = 10 if deadline is None else min(10, deadline - time.monotonic())
+            if timeout <= 0:
+                raise ValueError('repository verification deadline exceeded')
             result = subprocess.run(['git', '-C', str(cwd), *args], env=env, check=True,
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, timeout=timeout)
         except (OSError, subprocess.SubprocessError) as error:
             raise ValueError('Codex cwd is not a valid local repository') from error
         return result.stdout.removesuffix('\n')
@@ -73,9 +109,9 @@ def codex_repository(cwd, owner_home):
             'common_dir': str(common), 'main_root': str(main), 'managed_root': str(managed)}
 
 
-def codex_trust_evidence(cwd, owner_home, profile_config):
+def codex_trust_evidence(cwd, owner_home, profile_config, *, deadline=None):
     """Compare source-owned main/profile trust without adding runtime grants."""
-    facts = codex_repository(cwd, owner_home)
+    facts = codex_repository(cwd, owner_home, deadline=deadline)
     def project_tables(path, label):
         try:
             data = read_bytes(path, limit=1024 * 1024)
@@ -102,8 +138,8 @@ def codex_trust_evidence(cwd, owner_home, profile_config):
     return facts
 
 
-def workspace_facts(cwd, owner_home, base_commit, *, require_clean=True):
-    facts = codex_repository(cwd, owner_home)
+def workspace_facts(cwd, owner_home, base_commit, *, require_clean=True, deadline=None):
+    facts = codex_repository(cwd, owner_home, deadline=deadline)
     if facts['root'] == facts['main_root']:
         raise ValueError('repository_write requires a dedicated worktree')
     if not isinstance(base_commit, str) or not re.fullmatch(r'(?:[a-f0-9]{40}|[a-f0-9]{64})', base_commit):
@@ -113,8 +149,11 @@ def workspace_facts(cwd, owner_home, base_commit, *, require_clean=True):
         env.pop(key, None)
     def git(*args):
         try:
+            timeout = 10 if deadline is None else min(10, deadline - time.monotonic())
+            if timeout <= 0:
+                raise ValueError('workspace verification deadline exceeded')
             return subprocess.run(['git', '-C', facts['root'], *args], env=env, check=True,
-                                  capture_output=True, timeout=10).stdout
+                                  capture_output=True, timeout=timeout).stdout
         except (OSError, subprocess.SubprocessError) as error:
             raise ValueError('workspace Git facts cannot be verified') from error
     branch = git('symbolic-ref', '--quiet', '--short', 'HEAD').decode('utf-8').removesuffix('\n')
@@ -128,7 +167,7 @@ def workspace_facts(cwd, owner_home, base_commit, *, require_clean=True):
     return facts
 
 
-def verify_workspace_binding(root, task, owner_home):
+def verify_workspace_binding(root, task, owner_home, *, deadline=None):
     """Re-read the owner receipt and real branch/worktree facts before dispatch."""
     saved = task.get('workspace_receipt') or {}
     path = Path(saved.get('path') or '')
@@ -146,8 +185,8 @@ def verify_workspace_binding(root, task, owner_home):
             or receipt.get('source_receipt_sha256') != origin.get('receipt_sha256')
             or receipt.get('authorization') not in {'task_created', 'owner_authorized_preexisting'}):
         raise ValueError('workspace ownership receipt scope changed')
-    facts = workspace_facts(task['cwd'], owner_home, receipt.get('base_commit'), require_clean=False)
-    source = codex_repository(task['source_cwd'], owner_home)
+    facts = workspace_facts(task['cwd'], owner_home, receipt.get('base_commit'), require_clean=False, deadline=deadline)
+    source = codex_repository(task['source_cwd'], owner_home, deadline=deadline)
     frozen = saved.get('facts') or {}
     keys = ('cwd', 'root', 'gitdir', 'common_dir', 'main_root', 'managed_root', 'branch', 'base_commit')
     if (receipt.get('worktree_path') != task['cwd'] or receipt.get('branch') != facts['branch']
@@ -155,6 +194,158 @@ def verify_workspace_binding(root, task, owner_home):
             or any(facts.get(key) != frozen.get(key) for key in keys)):
         raise ValueError('workspace ownership or Git metadata changed')
     return facts
+
+
+def native_executable_digest(path, *, deadline=None):
+    path = Path(path)
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise ValueError('native executable is not canonical')
+    directory(path.parent)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid() or not before.st_mode & 0o111:
+            raise ValueError('native executable is not owned and executable')
+        digest = hashlib.sha256()
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ValueError('native executable verification deadline exceeded')
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        after = os.fstat(fd)
+        current = os.stat(path, follow_symlinks=False)
+        identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns)
+        if identity(before) != identity(after) or identity(before) != identity(current):
+            raise ValueError('native executable changed while hashing')
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def inspect_installed_codex(owner_home, *, deadline=None):
+    """Derive the native binary from the owner's mise and npm metadata, without executing Codex."""
+    home = Path(owner_home)
+    installs = (home / '.local/share/mise/installs').resolve(strict=True)
+    mise = home / '.local/bin/mise'
+    try:
+        if not mise.is_file() or mise.is_symlink():
+            raise ValueError('mise is missing or is a symlink')
+        validate_install_tree(mise.parent, mise)
+        env = dict(os.environ, HOME=str(home))
+        timeout = 10 if deadline is None else min(10, deadline - time.monotonic())
+        if timeout <= 0:
+            raise ValueError('installed identity verification deadline exceeded')
+        result = subprocess.run([str(mise), 'which', 'codex'], env=env, check=True,
+                                capture_output=True, text=True, timeout=timeout)
+        lines = result.stdout.splitlines()
+        if len(lines) != 1 or len(lines[0]) > 4096:
+            raise ValueError('mise returned an invalid launcher path')
+        launcher = Path(lines[0]).resolve(strict=True)
+        if not launcher.is_relative_to(installs) or not launcher.is_file():
+            raise ValueError('launcher escapes mise installs')
+        package_root = launcher.parent.parent
+        package_raw = read_bytes(package_root / 'package.json', limit=1024 * 1024)
+        package = json.loads(package_raw)
+        version = package.get('version')
+        if (package.get('name') != '@openai/codex' or not isinstance(version, str) or not version
+                or (package_root / package.get('bin', {}).get('codex', '')).resolve(strict=True) != launcher):
+            raise ValueError('launcher package metadata differs')
+        machine = platform.machine().lower()
+        variants = {('linux', 'x86_64'): ('linux-x64', 'x86_64-unknown-linux-musl', 'x64'),
+                    ('linux', 'aarch64'): ('linux-arm64', 'aarch64-unknown-linux-musl', 'arm64')}
+        if (sys.platform, machine) not in variants:
+            raise ValueError('platform or architecture has no reviewed layout')
+        suffix, triple, cpu = variants[(sys.platform, machine)]
+        key = '@openai/codex-' + suffix
+        spec = (package.get('optionalDependencies') or {}).get(key)
+        match = re.fullmatch(r'npm:(@[^/]+/[^@]+)@([^@]+)', spec) if isinstance(spec, str) else None
+        if not match or not match.group(2).startswith(version + '-' + suffix):
+            raise ValueError('platform dependency is not the expected npm alias')
+        platform_root = (package_root / 'node_modules' / key).resolve(strict=True)
+        if not platform_root.is_relative_to(installs):
+            raise ValueError('platform package escapes mise installs')
+        platform_raw = read_bytes(platform_root / 'package.json', limit=1024 * 1024)
+        native_package = json.loads(platform_raw)
+        if (native_package.get('name') != match.group(1) or native_package.get('version') != match.group(2)
+                or 'linux' not in native_package.get('os', []) or cpu not in native_package.get('cpu', [])):
+            raise ValueError('platform package name, version or architecture differs from its alias')
+        binary = validate_install_tree(installs, platform_root / 'vendor' / triple / 'bin' / 'codex')
+        digest = native_executable_digest(binary, deadline=deadline)
+        validate_install_tree(installs, binary)
+        return {'native_executable': str(binary), 'native_executable_sha256': digest,
+                'launcher': str(launcher), 'launcher_version': version, 'platform_package': key,
+                'platform_name': native_package['name'], 'platform_version': native_package['version'],
+                'launcher_package_sha256': hashlib.sha256(package_raw).hexdigest(),
+                'platform_package_sha256': hashlib.sha256(platform_raw).hexdigest()}
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError) as error:
+        raise ValueError('unsupported_codex_installation: ' + str(error)) from error
+
+
+def verify_installed_codex_executable(executable):
+    return inspect_installed_codex(Path.home())['native_executable'] == str(executable)
+
+
+def verify_quota_plan(root, task, plan, plan_sha256, *, deadline=None):
+    """Validate a prepared, task-bound Codex status identity before the fixed RPC."""
+    if (not re.fullmatch(r'[a-f0-9]{64}', str(plan_sha256)) or not isinstance(plan, dict)
+            or plan.get('task_id') != task['id'] or plan.get('owner_epoch') != owner_epoch(task)
+            or plan.get('origin_receipt_sha256') != (task.get('origin') or {}).get('receipt_sha256')
+            or plan.get('harness') != 'codex' or plan.get('route') not in {'hc', 'herdr1'}
+            or plan.get('launch_ready') is not True or plan.get('cwd') != task.get('cwd')):
+        return False
+    profile, model, effort = plan.get('profile'), plan.get('model'), plan.get('effort')
+    if (profile not in {'common', 'dev', 'cos', 'writing'} or not isinstance(model, str) or not model
+            or effort not in {'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}):
+        return False
+    home = Path.home()
+    profile_home = home / '.agents' / 'codex-homes' / profile
+    profile_path = profile_home / 'AGENTS.md'
+    if (plan.get('profile_file') != str(profile_path) or plan.get('codex_home') != str(profile_home)
+            or plan.get('env_set') != {'CODEX_HOME': str(profile_home)}
+            or plan.get('env_unset') != ['CLAUDE_CODE_EFFORT_LEVEL', 'OPENAI_API_KEY', 'CODEX_API_KEY']
+            or plan.get('argv') != ['codex', '--no-daemon', '-C', task['cwd'], '-m', model,
+                                    '-c', 'model_reasoning_effort="' + effort + '"',
+                                    '-c', 'project_doc_max_bytes=0']):
+        return False
+    if task.get('workspace_mode') == 'repository_write':
+        verify_workspace_binding(root, task, home, deadline=deadline)
+    elif task.get('workspace_mode') != 'repository_read':
+        return False
+    source_repo = codex_repository(task['source_cwd'], home, deadline=deadline)
+    trust = codex_trust_evidence(task['cwd'], home, profile_home / 'config.toml', deadline=deadline)
+    if trust != plan.get('codex_trust') or source_repo['common_dir'] != trust['common_dir']:
+        return False
+    source = Path(plan.get('source_root') or '')
+    source_facts = codex_repository(source, home, deadline=deadline)
+    expected_source = Path(source_facts['root']) / 'cookbooks/claude-code/files/instructions/generated'
+    if (source != expected_source or source_facts['main_root'] != str(home / 'ManagedProjects/setup')):
+        return False
+    layers = ['common'] if profile == 'common' else ['common', profile]
+    rendered = b'\n'.join(read_bytes(source / (layer + '.codex.md'), limit=32768) for layer in layers)
+    if (len(rendered) > 32768 or len(rendered) != plan.get('instruction_bytes')
+            or hashlib.sha256(rendered).hexdigest() != plan.get('instruction_sha256')
+            or read_bytes(profile_path, limit=32768) != rendered):
+        return False
+    catalog = Path(plan.get('catalog_path') or '')
+    task_dir = Path(root) / task['id']
+    if not catalog.is_absolute() or not catalog.is_relative_to(task_dir):
+        return False
+    raw = read_bytes(catalog, limit=1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != plan.get('catalog_sha256'):
+        return False
+    document = json.loads(raw)
+    models = document.get('models') if isinstance(document, dict) else None
+    if not isinstance(models, list) or not any(isinstance(item, dict) and item.get('slug') == model
+            and any(isinstance(level, dict) and level.get('effort') == effort
+                    for level in item.get('supported_reasoning_levels', [])) for item in models):
+        return False
+    executable = Path(plan.get('native_executable') or '')
+    installed = inspect_installed_codex(home, deadline=deadline)
+    return (executable.name == 'codex' and plan.get('installed_codex') == installed
+            and str(executable) == installed['native_executable']
+            and plan.get('native_executable_sha256') == installed['native_executable_sha256'])
 
 
 class Conflict(ValueError):
