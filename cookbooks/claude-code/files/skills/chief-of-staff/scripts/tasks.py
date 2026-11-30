@@ -219,7 +219,7 @@ def parser():
     journal = sub.add_parser("journal", help="Append one line to today's controller journal")
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
-    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota", "quota-interrupt", "quota-clear", "quota-resolve", "continuation-plan", "policy-question", "policy-release", "policy-scan", "receive", "observe",
+    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota", "quota-interrupt", "quota-clear", "quota-resolve", "continuation-plan", "policy-question", "policy-release", "policy-scan", "policy-dialog", "receive", "observe",
                  "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "placement-prune", "settle", "launch-command", "wait-on"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
@@ -339,6 +339,9 @@ def parser():
             cmd.add_argument('--sha256', required=True, type=nonempty)
         elif name == "policy-scan":
             cmd.add_argument("--transcript", type=Path)
+        elif name == 'policy-dialog':
+            cmd.add_argument('--screen-ref', required=True, type=Path)
+            cmd.add_argument('--screen-sha256', required=True, type=nonempty)
         elif name == "policy-question":
             cmd.add_argument("--request-file", required=True, type=Path)
             cmd.add_argument("--request-sha256", required=True, type=nonempty)
@@ -2033,6 +2036,33 @@ def run(args, root):
         task.pop('quota_selection', None)
         event(task, 'Recorded excluded-operation continuation plan', [str(path)])
         result['continuation_receipt'] = task['continuation_receipt']
+    elif args.command == 'policy-dialog':
+        if not task.get('attempts'):
+            raise ValueError('policy dialog requires a native attempt')
+        attempt = task['attempts'][-1]
+        path = args.screen_ref
+        if not path.is_absolute() or path.parent != task_path(root, task['id']).parent:
+            raise ValueError('policy screen evidence must be task-local')
+        raw = agy.read_regular(path, limit=16 * 1024 * 1024)
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest != args.screen_sha256:
+            raise ValueError('policy screen evidence digest changed')
+        verifier = getattr(placement, 'verify_policy_screen', None)
+        if verifier is None:
+            raise ValueError('native policy screen verification is unavailable')
+        proof = verifier(root, task, attempt, path, digest)
+        session = attempt.get('native_session') or attempt.get('observed_session')
+        if (not isinstance(proof, dict) or proof.get('classification') != 'policy_unclassified'
+                or proof.get('attempt') != attempt.get('number') or proof.get('nonce') != attempt.get('nonce')
+                or proof.get('host') != socket_module.gethostname() or proof.get('session') != session
+                or not isinstance(session, str) or not session or proof.get('receipt_sha256') != digest
+                or type(proof.get('line')) is not int or not 1 <= proof['line'] <= len(raw.splitlines())):
+            raise ValueError('native policy screen identity or classification is unverified')
+        native_event = {'classification': 'policy_unclassified', 'source': {'path': str(path),
+                        'sha256': digest, 'line': proof['line']}, 'operation': None}
+        result['recorded'] = quota.record_policy_event(task, attempt, native_event)
+        attempt['policy_coverage'] = {'status': 'coverage_unverified', 'reason': 'native_policy_screen'}
+        event(task, 'Recorded bound native policy screen', [str(path)])
     elif args.command == 'policy-scan':
         if not task.get('attempts'):
             raise ValueError('policy scan requires a reserved attempt')

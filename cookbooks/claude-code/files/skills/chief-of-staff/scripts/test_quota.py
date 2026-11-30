@@ -756,6 +756,37 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'owner decision'):
             tasks.run(self.args('--max-attempts', '4'), self.root)
 
+    def test_policy_screen_requires_bound_inspection_and_never_invents_quota(self):
+        task = tasks.run(self.args(), self.root)['task']
+        task['state'] = 'running'
+        task['attempts'] = [{'number': 1, 'nonce': 'nonce', 'kind': 'codex',
+                             'native_session': 'native-fixture',
+                             'execution_context': {'execution_cwd': str(self.root)}}]
+        tasks.save_task(self.root, task)
+        screen = self.root / task['id'] / 'screen.txt'
+        screen.write_text('synthetic inspected permission screen\n')
+        digest = hashlib.sha256(screen.read_bytes()).hexdigest()
+        args = tasks.parser().parse_args(['policy-dialog', task['id'], '--owner', 'controller',
+                                         '--screen-ref', str(screen), '--screen-sha256', digest])
+        with self.assertRaisesRegex(ValueError, 'verification is unavailable'):
+            tasks.run(args, self.root)
+        proof = {'classification': 'policy_unclassified', 'attempt': 1, 'nonce': 'nonce',
+                 'session': 'native-fixture', 'host': socket.gethostname(), 'receipt_sha256': digest, 'line': 1}
+        for field, value in [('classification', 'technical_error'), ('nonce', 'foreign'),
+                             ('session', 'foreign'), ('host', 'foreign'), ('receipt_sha256', '0' * 64), ('line', 2)]:
+            with self.subTest(field=field), patch.object(tasks.placement, 'verify_policy_screen',
+                                                       return_value=dict(proof, **{field: value}), create=True):
+                with self.assertRaisesRegex(ValueError, 'unverified'):
+                    tasks.run(args, self.root)
+            self.assertNotIn('policy_hold', tasks.read_task(self.root, task['id']))
+        with patch.object(tasks.placement, 'verify_policy_screen', return_value=proof, create=True):
+            self.assertTrue(tasks.run(args, self.root)['recorded'])
+            self.assertFalse(tasks.run(args, self.root)['recorded'])
+        saved = tasks.read_task(self.root, task['id'])
+        self.assertEqual(saved['policy_hold']['classification'], 'policy_unclassified')
+        self.assertEqual(quota.dispatch_gate(saved, 'claude', 0), 'policy_hold')
+        self.assertNotIn('quota_episode', saved)
+
     def test_lineage_index_tracks_reservation_and_rejects_truncation(self):
         task = tasks.run(self.args(), self.root)['task']
         index = tasks.read_lineage_index(self.root, task['origin'])
