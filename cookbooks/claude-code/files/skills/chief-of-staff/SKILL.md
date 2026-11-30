@@ -1,7 +1,7 @@
 ---
 name: chief-of-staff
 description: >-
-  Chief of Staff として話題を受け付け、Claude Code / Codex を選び、専用の Herdr workspace の個別 tab に委任して監視・評価・再試行し、重要な更新と検証済みの結果を報告します。
+  Chief of Staff として話題を受け付け、Claude Code / Codex / agy を選び、専用の Herdr workspace の個別 tab に委任して監視・評価・再試行し、重要な更新と検証済みの結果を報告します。
   「Chief of Staff」「参謀として」「話題の振り分け」「窓口になって」「chief-of-staff」で開始します。開始後はこの会話の全話題を扱います。
 ---
 
@@ -303,10 +303,12 @@ Transfer the original brief, artifacts, failed criteria, and verified facts.
 Preserve all unrelated/uncommitted work. Stop or explicitly retire the previous
 writer before transferring ownership; uncertain delivery must be resolved first.
 
-Default limit: **three execution/repair attempts per task**, including same-agent
-corrections. After exhaustion, report `needs-user` with attempted approaches,
+Default limit: **three execution/repair attempts per request/action lineage**,
+including same-agent corrections and attempts spent by predecessor tasks. A
+rerun does not reset the count. After exhaustion, report `needs-user` with attempted approaches,
 remaining failures, useful partial artifacts, and the smallest needed decision.
-The user may explicitly extend the budget. Do not loop indefinitely, conceal
+The user may explicitly extend the budget through `tasks.py extend` with the
+owner decision file. Do not loop indefinitely, conceal
 failures, or represent partial completion as a pass. Model/permission/cost limits
 do not become solvable just by repeatedly switching providers.
 

@@ -4,6 +4,11 @@ Load when the owner approves the Herdr 2 (`hc` / `herdr-core`) route for this
 session. Everything below was observed on pro-dev on 2026-11-07. Check the
 installed `hc --help` and the `herdr-core` skill before relying on any flag.
 
+`agy` is unsupported on this route: agy's OSC 7501 strings and hc's OSC
+consumption are source evidence, not a passed lifecycle canary. Refuse it before creating a
+space, tab, or terminal; do not substitute a raw launch. Use a supported route
+only after the normal selection and placement checks.
+
 ## Approval and identity
 
 The `hc` route is not a default. The owner approves it in each session; without
