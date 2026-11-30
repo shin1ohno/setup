@@ -1229,8 +1229,15 @@ def read_lineage_index(root, origin):
 
 
 def append_lineage_index(root, origin, event_item, *, create=False, expected_head=None):
+    new_directory = not (root / '.quota-lineage').exists()
     directory = placement.directory(root / '.quota-lineage', create=True)
     quota._private_parent(directory)
+    if new_directory:
+        directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
     path = lineage_index_path(root, origin)
     if path.exists():
         index = read_lineage_index(root, origin)
@@ -1255,6 +1262,11 @@ def append_lineage_index(root, origin, event_item, *, create=False, expected_hea
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
     return digest
 
 
