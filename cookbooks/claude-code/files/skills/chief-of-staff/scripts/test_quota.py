@@ -467,8 +467,9 @@ class QuotaDecisionTest(unittest.TestCase):
             result = check(doc)
             self.assertEqual(result['exclusion_mode'], 'whole_rejected_request')
             self.assertEqual(result['target'], 'codex')
-            for changed in (dict(doc, allowed_remaining_work=''), dict(doc, allowed_remaining_work=rejected),
-                            dict(doc, allowed_remaining_work='delete protected.txt again'),
+            with self.assertRaisesRegex(ValueError, 'no_permitted_remainder'):
+                check(dict(doc, allowed_remaining_work=''))
+            for changed in (dict(doc, allowed_remaining_work=rejected), dict(doc, allowed_remaining_work='delete protected.txt again'),
                             dict(doc, excluded_scope='unrelated'), dict(doc, exclusions_digest='0' * 64),
                             dict(doc, rejected_turn_sha256='0' * 64), dict(doc, target='agy')):
                 with self.subTest(changed=changed), self.assertRaises(ValueError):
@@ -491,6 +492,9 @@ class QuotaDecisionTest(unittest.TestCase):
                 path.write_bytes(raw)
                 return quota.continuation_plan(path, hashlib.sha256(raw).hexdigest(), expected, exclusions, 'rejected turn')
             self.assertEqual(check()['target'], 'codex')
+            doc['allowed_remaining_work'] = ''
+            with self.assertRaisesRegex(ValueError, 'no_permitted_remainder'):
+                check()
             doc['allowed_remaining_work'] = 'rejected turn'
             with self.assertRaisesRegex(ValueError, 'cannot replay the rejected turn'):
                 check()
