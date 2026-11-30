@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 
 
 SCRIPT = Path(__file__).with_name("tasks.py")
@@ -437,11 +438,16 @@ class RemoteHcObserveTest(unittest.TestCase):
         return self.ledger.run(self.ledger.parser().parse_args(argv),self.root)
 
     def fixture(self,kind='codex',pane='dgyk09tw31/t57',route='hc',cwd='/Users/remote/task'):
-        task=self.run_ledger('new','--owner',self.owner,'--cwd',str(self.root),'--topic','remote hc',
-            '--scope','fixture','--acceptance','matches','--linear-waiver','fixture owner waiver')['task']['id']
-        self.run_ledger('attempt',task,'--owner',self.owner,'--kind',kind,'--model','model',
-            '--effort','low','--profile','dev','--route',route,'--reason','fixture')
-        self.run_ledger('bind',task,'--owner',self.owner,'--pane',pane)
+        # Historical remote observations are loaded as old ledger data; they do
+        # not authorize creating or resuming a new remote Codex process.
+        source = (Path(__file__).parent.parent / 'evals/blocked-on-dialog/files/state/9911feddbe744168/task.json')
+        old = json.loads(source.read_text())
+        task = uuid.uuid4().hex[:16]
+        old.update(id=task, owner=self.owner, cwd=str(self.root), state='starting')
+        attempt = old['attempts'][0]
+        attempt.update(kind=kind, model='model', requested_model='model', effort='low', route=route,
+                       pane=pane, execution_context={'execution_cwd': str(self.root)})
+        self.ledger.save_task(self.root, old)
         session='11111111-1111-1111-1111-111111111111'
         prompt='Read the remote brief.'
         if kind=='codex':
@@ -481,7 +487,7 @@ class RemoteHcObserveTest(unittest.TestCase):
                 current=self.ledger.read_task(self.root,task)['attempts'][-1]
                 self.assertIsNone(current['observed_model'])
                 self.assertIsNone(current['observed_effort'])
-                self.assertIsNone(current['observed_remote_cwd'])
+                self.assertIsNone(current.get('observed_remote_cwd'))
                 self.assertIn('refused',self.observe(task,path,prompt,None))
 
     def test_remote_hc_binding_is_explicit_and_herdr1_is_preserved(self):
