@@ -32,6 +32,7 @@ MUTATIONS = [
     ('quota_policy', 'tasks.py', " or task.get('quota_policy') != 'auto-v1'", '', 'test_quota'),
     ('existing_attempt_ingress', 'tasks.py', "or (task.get('attempts') and task['attempts'][-1].get('kind') == 'agy')", 'or False', 'test_quota'),
     ('frozen_prompt', 'tasks.py', 'args.launch_prompt != turn', 'False', 'test_observe_agy'),
+    ('agy_rebind', 'tasks.py', "for h in task['history'] if 'rebind' in h", "for h in task['history'] if False", 'test_observe_agy.NativeEvidenceTest.test_rebind_invalidated_session_cannot_be_observed'),
     ('clear_prior_model', 'tasks.py', "attempt['observed_model'] = attempt['observed_effort'] = None", 'pass', 'test_observe_agy'),
     ('turn_prompt_freeze', 'tasks.py', "turn is not None and turn.get('prompt') != args.prompt", 'False', 'test_agy_dispatch'),
 ]

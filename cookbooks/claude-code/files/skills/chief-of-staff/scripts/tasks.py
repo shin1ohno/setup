@@ -1543,6 +1543,9 @@ def run(args, root):
                 attempt['created_at'], reuse=attempt.get('reuse', False))
             if attempt.get('resume_session') and attempt['resume_session'] != identity['session']:
                 raise ValueError('resumed session identity changed')
+            if any(h.get('previous_observation', {}).get('observed_session') == identity['session']
+                   for h in task['history'] if 'rebind' in h):
+                raise ValueError('native session was invalidated by rebind')
             observed = agy.completed(identity, attempt['created_at'], attempt['model'], attempt['effort'])
             after = placement.verify_agy_started(root, task, attempt)
             if before != after:

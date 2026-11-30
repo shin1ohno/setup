@@ -298,6 +298,24 @@ class NativeEvidenceTest(unittest.TestCase):
                 tasks.run(args, root)
         self.assertNotIn('native_session', tasks.read_task(root, task['id'])['attempts'][0])
 
+    def test_rebind_invalidated_session_cannot_be_observed(self):
+        root = self.root / 'ledger'
+        root.mkdir()
+        task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'running',
+                'contract': 'envelope-v1', 'quota_policy': 'auto-v1',
+                'history': [{'rebind': {}, 'previous_observation': {'observed_session': SESSION}}],
+                'attempts': [{'kind': 'agy', 'route': 'herdr1', 'created_at': SINCE,
+                              'model': 'gemini-4-hydrogen-high', 'effort': 'high',
+                              'original_launch_request': {'prompt': 'hello'},
+                              'turn_launch_request': {'prompt': 'hello'},
+                              'execution_context': {'execution_cwd': str(self.cwd)}}]}
+        tasks.save_task(root, task)
+        args = tasks.parser().parse_args(['observe', task['id'], '--owner', 'controller',
+                                          '--transcript', str(self.transcript)])
+        with patch.object(tasks.placement, 'verify_agy_started', return_value={'pid': 1}, create=True):
+            with self.assertRaisesRegex(ValueError, 'invalidated by rebind'):
+                tasks.run(args, root)
+
     def test_unsupported_models_refuse(self):
         for name in ('gemini-4-hydrogen-xhigh', 'gemini-4-neon-low', 'gemini-pro-orchestrator'):
             with self.subTest(name=name), self.assertRaises(ValueError):
