@@ -97,7 +97,27 @@ class AgyDispatchTest(unittest.TestCase):
             def call(prompt):
                 return tasks.run(tasks.parser().parse_args(['launch-command', task['id'], '--owner',
                                                              'controller', '--prompt', prompt]), root)
-            self.assertEqual(call('hello')['argv'][-2:], ['--prompt-interactive', 'hello'])
+            launch = call('hello')
+            self.assertEqual(launch['argv'][-2:], ['--prompt-interactive', 'hello'])
+            launch_file = task_dir / 'launch.json'
+            launch_file.write_text(json.dumps(launch))
+            launch_args = SimpleNamespace(hc_session=None, launch_file=str(launch_file))
+            current = tasks.read_task(root, task['id'])
+            self.assertEqual(placement.launch_recipe(root, current, current['attempts'][0], launch_args)['argv'], launch['argv'])
+            changed = dict(launch, argv=launch['argv'] + ['--print'])
+            launch_file.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(ValueError, 'differs from frozen'):
+                placement.launch_recipe(root, current, current['attempts'][0], launch_args)
+            changed = dict(launch, env_set={})
+            launch_file.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(ValueError, 'differs from frozen'):
+                placement.launch_recipe(root, current, current['attempts'][0], launch_args)
+            changed = dict(launch, env_unset=[])
+            launch_file.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(ValueError, 'differs from frozen'):
+                placement.launch_recipe(root, current, current['attempts'][0], launch_args)
+            with self.assertRaisesRegex(ValueError, 'requires its task-contained launch file'):
+                placement.launch_recipe(root, current, current['attempts'][0], SimpleNamespace(hc_session=None, launch_file=None))
             executable.write_bytes(b'replaced native fixture')
             with self.assertRaisesRegex(ValueError, 'executable digest changed'):
                 call('hello')

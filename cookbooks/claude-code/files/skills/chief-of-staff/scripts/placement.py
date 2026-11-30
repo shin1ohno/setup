@@ -1608,6 +1608,20 @@ def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
                 or not all(isinstance(arg, str) and '\0' not in arg for arg in recipe['argv'])
                 or recipe.get('cwd') != task['cwd']):
             raise ValueError('launch recipe has invalid argv/cwd')
+        if attempt.get('kind') == 'agy':
+            import agy
+            agy.verify_frozen_plan(root, task, attempt, owner_epoch(task))
+            plan = attempt['default_launch_plan']
+            turn = attempt.get('turn_launch_request') or {}
+            log = task_dir / ('agy-cli-%s.log' % attempt['number'])
+            expected_argv = agy.launch_argv(plan['argv'][0], attempt['model'], attempt['effort'], log,
+                                            turn.get('prompt'), attempt.get('resume_session'))
+            expected_env = {key: value for key, value in plan['env_set'].items() if key not in CONTROLLER_ENV}
+            expected_unset = list(dict.fromkeys([*plan['env_unset'], *sorted(CONTROLLER_ENV)]))
+            if (hc or recipe['argv'] != expected_argv or recipe.get('env_set') != expected_env
+                    or recipe.get('env_unset') != expected_unset):
+                raise ValueError('agy launch recipe differs from frozen native-default request')
+            return sanitized(recipe, task, attempt, root)
         plan = attempt.get('launch_plan')
         if plan and plan.get('launch_ready'):
             prefix = list(plan['argv'])
@@ -1650,6 +1664,8 @@ def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
         if hc and attempt['kind'] == 'codex' and '--no-daemon' not in recipe['argv']:
             raise ValueError('hc Codex requires --no-daemon')
         return sanitized(recipe, task, attempt, root, hc)
+    if attempt.get('kind') == 'agy':
+        raise ValueError('agy worker-open requires its task-contained launch file')
     if hc:
         if helper:
             return None
