@@ -12,6 +12,10 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('coverage_unverified', 'quota.py', "return 'coverage_unverified' if started else 'coverage_pending'", "return 'coverage_clear' if started else 'coverage_pending'", 'test_quota.CoverageTest.test_codex_and_agy_completed_records_never_create_complete_coverage'),
+    ('coverage_manifest', 'quota.py', 'not started or not manifest_complete or not settled', 'not started', 'test_quota.CoverageTest.test_claude_coverage_requires_settled_complete_manifest'),
+    ('coverage_events', 'quota.py', "any(event != 'not_policy_event' for event in events)", 'False', 'test_quota.CoverageTest.test_claude_coverage_requires_settled_complete_manifest'),
+
     ('violation_stop', 'quota.py', "hold.get('source') == 'exclusion_violation'", 'False', 'test_quota.LineageGateTest.test_violation_blocks_every_harness_and_ordinary_hold_pins_only_its_harness'),
     ('episode_reset', 'quota.py', "harness == episode.get('harness') and (reset_elapsed or inspected_clear)", "harness == episode.get('harness')", 'test_quota.LineageGateTest.test_unanswered_episode_blocks_all_until_same_harness_reset'),
     ('episode_no_switch', 'quota.py', "harness == episode.get('harness') and (reset_elapsed or inspected_clear)", '(reset_elapsed or inspected_clear)', 'test_quota.LineageGateTest.test_unanswered_episode_blocks_all_until_same_harness_reset'),

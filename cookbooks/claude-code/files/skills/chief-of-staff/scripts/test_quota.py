@@ -172,5 +172,21 @@ class LineageGateTest(unittest.TestCase):
         self.assertEqual(quota.dispatch_gate(task, 'claude', 100), 'policy_hold')
 
 
+class CoverageTest(unittest.TestCase):
+    def test_codex_and_agy_completed_records_never_create_complete_coverage(self):
+        for harness in ('codex', 'agy'):
+            self.assertEqual(quota.coverage_for(harness, started=True, manifest_complete=True, settled=True), 'coverage_unverified')
+            self.assertEqual(quota.coverage_for(harness, started=False), 'coverage_pending')
+
+    def test_claude_coverage_requires_settled_complete_manifest(self):
+        self.assertEqual(quota.coverage_for('claude', started=True, manifest_complete=True, settled=True), 'coverage_clear')
+        for complete, settled in ((False, True), (True, False)):
+            self.assertEqual(quota.coverage_for('claude', started=True, manifest_complete=complete, settled=settled), 'coverage_pending')
+        self.assertEqual(quota.coverage_for('claude', started=True, manifest_complete=True, settled=True,
+                                            events=['policy_rejected']), 'coverage_unverified')
+        self.assertEqual(quota.coverage_for('claude', started=True, manifest_complete=True, settled=True,
+                                            events=['unknown_new_enum']), 'coverage_unverified')
+
+
 if __name__ == '__main__':
     unittest.main()

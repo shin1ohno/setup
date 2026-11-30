@@ -189,3 +189,16 @@ def dispatch_gate(task, harness, now):
                 and episode.get('state') != 'question_delivery_pending'):
             return None
     return 'quota_episode_pending'
+
+
+def coverage_for(harness, *, started, manifest_complete=False, settled=False, events=()):
+    """Coverage is independent from quota; unsupported adapters never infer clear."""
+    if harness not in {'claude', 'codex', 'agy'}:
+        return 'coverage_unverified'
+    if harness in {'codex', 'agy'}:
+        return 'coverage_unverified' if started else 'coverage_pending'
+    if not started or not manifest_complete or not settled:
+        return 'coverage_pending'
+    if any(event != 'not_policy_event' for event in events):
+        return 'coverage_unverified'
+    return 'coverage_clear'
