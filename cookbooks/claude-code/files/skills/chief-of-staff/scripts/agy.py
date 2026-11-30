@@ -26,6 +26,20 @@ def variant(model, effort):
     return model, effort
 
 
+def launch_argv(executable, model, effort, log_path, prompt, session=None):
+    variant(model, effort)
+    if not isinstance(prompt, str) or not prompt or not Path(log_path).is_absolute():
+        raise ValueError('agy launch requires a prompt and an absolute log path')
+    if session is not None and (not isinstance(session, str) or not UUID.fullmatch(session)):
+        raise ValueError('agy resume requires a verified canonical UUID')
+    argv = [str(executable)]
+    if session is not None:
+        argv.extend(['--conversation', session])
+    argv.extend(['--model', model, '--effort', effort, '--log-file', str(log_path),
+                 '--prompt-interactive', prompt])
+    return argv
+
+
 def read_regular(path, limit=LIMIT):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:

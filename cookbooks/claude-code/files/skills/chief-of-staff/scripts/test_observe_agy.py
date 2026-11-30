@@ -37,6 +37,14 @@ class NativeEvidenceTest(unittest.TestCase):
     def identity(self):
         return agy.native_identity(self.transcript, self.metadata, self.cwd, 'hello', 'hello', SINCE)
 
+    def test_native_launch_argument_order_and_resume(self):
+        args = agy.launch_argv('agy', 'gemini-4-hydrogen-high', 'high', self.root / 'log', 'hello')
+        self.assertEqual(args, ['agy', '--model', 'gemini-4-hydrogen-high', '--effort', 'high',
+                                '--log-file', str(self.root / 'log'), '--prompt-interactive', 'hello'])
+        self.assertEqual(agy.launch_argv('agy', 'gemini-4-hydrogen-high', 'high', self.root / 'log', 'hello', SESSION)[1:3], ['--conversation', SESSION])
+        with self.assertRaises(ValueError):
+            agy.launch_argv('agy', 'gemini-4-hydrogen-high', 'high', self.root / 'log', 'hello', 'invalid')
+
     def test_completed_model_and_effort(self):
         self.assertEqual(agy.completed(self.identity(), SINCE, 'gemini-4-hydrogen-high', 'high')['response_indexes'], [1])
 
