@@ -462,7 +462,7 @@ class QuotaDecisionTest(unittest.TestCase):
                                                 unverified=False, hold_generation=None)
         self.assertIn('1970-01-01T00:01:40+00:00', confirmed['question'])
         with self.assertRaises(ValueError):
-            quota.interruption_question('agy', reset=None, exclusions=[], remainder='remaining',
+            quota.interruption_question('agy', reset=123, exclusions=[], remainder='remaining',
                                         unverified=False, hold_generation=None)
         with self.assertRaises(ValueError):
             quota.interruption_question('claude', reset=123, exclusions=[], remainder='remaining',
