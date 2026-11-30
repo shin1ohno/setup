@@ -1897,6 +1897,9 @@ def run(args, root):
             raise ValueError('auto-v1 requires a registered quota selection')
         for member in lineage['members']:
             prior_task = task if member['task'] == task['id'] else read_task(root, member['task'])
+            if (prior_task['id'] != task['id'] and prior_task.get('attempts')
+                    and prior_task.get('state') in {'starting', 'running', 'reviewing'}):
+                raise ValueError('another task in this lineage still has an active writer')
             for prior in prior_task.get('attempts', []):
                 if prior.get('kind') != args.kind:
                     verifier = getattr(placement, 'verify_legacy_reroute', None)

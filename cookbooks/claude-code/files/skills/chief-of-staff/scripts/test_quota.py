@@ -730,6 +730,18 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'legacy reroute requires settled native quota'):
             tasks.run(args, self.root)
 
+    def test_successor_cannot_overlap_running_lineage_writer(self):
+        predecessor = tasks.run(self.args(), self.root)['task']
+        predecessor.update(state='running', quota_policy='legacy', attempts=[{'number': 1, 'kind': 'claude'}])
+        tasks.save_task(self.root, predecessor)
+        successor = tasks.run(self.args('--predecessor-task', predecessor['id']), self.root)['task']
+        successor['quota_policy'] = 'legacy'
+        tasks.save_task(self.root, successor)
+        args = tasks.parser().parse_args(['attempt', successor['id'], '--owner', 'controller', '--kind', 'claude',
+            '--model', 'sonnet', '--effort', 'medium', '--reason', 'fixture', '--profile', 'dev'])
+        with self.assertRaisesRegex(ValueError, 'lineage still has an active writer'):
+            tasks.run(args, self.root)
+
     def test_lineage_budget_extension_uses_owner_decision_file(self):
         first = tasks.run(self.args(), self.root)['task']
         first['attempts'] = [{'number': 1, 'kind': 'claude'}, {'number': 2, 'kind': 'claude'},
