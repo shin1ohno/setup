@@ -19,17 +19,31 @@ class TasksTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.env = dict(os.environ, COS_STATE_DIR=self.tmp.name + "/state")
+        home = Path(self.tmp.name) / 'home'
+        self.repo = home / 'ManagedProjects' / 'repo'
+        self.repo.mkdir(parents=True)
+        subprocess.run(['git', 'init', '-q', str(self.repo)], check=True)
+        trust = '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(self.repo))
+        for path in (home / '.codex/config.toml', home / '.agents/codex-homes/dev/config.toml'):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(trust)
+        self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=self.tmp.name + "/state")
         self.task = self.call("new", "--owner", "/socket#w1:p1", "--topic", "A topic",
                               "--cwd", self.tmp.name, "--scope", "Local edits only",
                               "--acceptance", "Actual test passes", "--contract", "legacy")["task"]["id"]
 
     def call(self, *args, ok=True):
         if args[0] == "new":
+            args = list(args)
+            if args[args.index('--cwd') + 1] == self.tmp.name:
+                args[args.index('--cwd') + 1] = str(self.repo)
+            args = tuple(args)
             args += ("--linear-waiver", "Owner waived Linear for synthetic fixture")
             args += tuple(legacy_new_args(self.env['COS_STATE_DIR'], args[args.index('--owner') + 1]))
         if args[0] == "new" and "--contract" not in args:
             args += ("--contract", "legacy")
+        if args[0] == 'attempt' and '--route' not in args and args[args.index('--kind') + 1] == 'codex':
+            args += ('--route', 'herdr1')
         result = subprocess.run([sys.executable, str(SCRIPT), *args], env=self.env,
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
@@ -129,7 +143,7 @@ class TasksTest(unittest.TestCase):
 
     def test_parallel_reservation_has_one_winner(self):
         argv = [sys.executable, str(SCRIPT), "attempt", self.task, "--profile", "dev", "--kind", "codex",
-                "--model", "default", "--reason", "Concurrent reservation"]
+                "--model", "default", "--reason", "Concurrent reservation", "--route", "herdr1"]
         processes = [subprocess.Popen(argv, env=self.env, text=True,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                      for _ in range(2)]
@@ -189,7 +203,7 @@ class TasksTest(unittest.TestCase):
         return str(path)
 
     def test_default_route_preserves_legacy_callers(self):
-        attempt = self.attempt()
+        attempt = self.attempt('claude')
         self.assertEqual(attempt["route"], "herdr")
         self.assertIsNone(attempt["plan"])
 
