@@ -1241,7 +1241,7 @@ class PlacementTest(unittest.TestCase):
     def test_anchor_each_native_identity_and_foreground_gate(self):
         import placement
         for route in ['herdr1','hc']:
-            world=self.world(route);self.root=Path(self.tmp.name)/('anchor-'+route);self.root.mkdir()
+            world=self.world(route);self.root=Path(self.tmp.name)/('anchor-'+route);self.root.mkdir(mode=0o700)
             self.open(self.task(route),route)
             group=next(iter(placement.read_registry(self.root)['groups'].values()))
             backend=placement.adapter(self.owner,tasks.parser().parse_args(['worker-open','0'*16,
@@ -1826,7 +1826,7 @@ for line in sys.stdin:
     def test_zero_effect_group_failure_allows_subsequent_open(self):
         import placement
         for route in ['herdr1','hc']:
-            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir(mode=0o700)
             world=self.world(route);first=self.task(route);original=world.native
             def failed(argv,**kwargs):
                 if (argv[0]=='herdr' and argv[3:5]==['workspace','create']) or (argv[0]=='hc' and argv[1]=='run'):
@@ -1845,7 +1845,7 @@ for line in sys.stdin:
         import placement
         for route in ['herdr1','hc']:
             with self.subTest(route=route):
-                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir(mode=0o700)
                 world=self.world(route);first=self.task(route);original=world.native
                 pending=False
                 def refused(argv,**kwargs):
@@ -1878,7 +1878,7 @@ for line in sys.stdin:
         import placement
         for route in ['herdr1','hc']:
             with self.subTest(route=route):
-                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir(mode=0o700)
                 world=self.world(route);original=world.native
                 backend=(placement.Herdr if route=='herdr1' else placement.Hc)(self.owner,'fixture',None,world.proof)
                 before=placement.inventory_fingerprint(backend.inventory())
@@ -1897,7 +1897,7 @@ for line in sys.stdin:
         import placement
         for route in ['herdr1','hc']:
             with self.subTest(route=route):
-                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir(mode=0o700)
                 world=self.world(route);original=world.native;first=self.task(route)
                 def partial(argv,**kwargs):
                     result=original(argv,**kwargs)
@@ -1915,7 +1915,7 @@ for line in sys.stdin:
     def test_preview_refuses_moved_or_unsettled_members(self):
         import placement
         for route in ['herdr1','hc']:
-            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir(mode=0o700)
             world=self.world(route);member=self.open(self.task(route),route)['placement'];wid=member['workspace_id']
             if route=='herdr1':
                 worker=next(p for p in world.panes if p['terminal_id']==member['terminal_id'])
@@ -1937,7 +1937,7 @@ for line in sys.stdin:
             self.assertEqual(len(self.preview(route)['candidates']),1)
 
     def test_symlinked_cos_state_dir_remains_compatible(self):
-        real=self.root/'real';real.mkdir();alias=self.root/'alias';alias.symlink_to(real,target_is_directory=True)
+        real=self.root/'real';real.mkdir(mode=0o700);alias=self.root/'alias';alias.symlink_to(real,target_is_directory=True)
         env=dict(os.environ,COS_STATE_DIR=str(alias),PYTHONDONTWRITEBYTECODE='1')
         argv=[sys.executable,str(Path(tasks.__file__)),'new','--owner','fixture#controller','--topic','symlink',
               '--cwd',str(self.root),'--scope','fixture','--acceptance','fixture','--linear-waiver','fixture', *legacy_new_args(real, 'fixture#controller')]
@@ -1984,7 +1984,7 @@ for line in sys.stdin:
     def test_preview_hidden_hc_and_foreground_are_refused(self):
         import placement
         for route in ['herdr1','hc']:
-            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir(mode=0o700)
             world=self.world(route);member=self.open(self.task(route),route)['placement'];self.settled_fixture(member)
             wid=member['workspace_id']
             if route=='herdr1':
@@ -2202,7 +2202,7 @@ for line in sys.stdin:
     def test_hc_known_publication_rechecks_controller_and_result(self):
         import placement
         for controller_present in [False,True]:
-            patch.stopall();self.root=Path(self.tmp.name)/('publication-'+str(controller_present));self.root.mkdir()
+            patch.stopall();self.root=Path(self.tmp.name)/('publication-'+str(controller_present));self.root.mkdir(mode=0o700)
             world,_=self.terse_hc();member=self.open(self.task('hc'),'hc')['placement']
             registry=placement.read_registry(self.root);group=registry['groups'][member['group_key']]
             world.doc['spaces']=[s for s in world.doc['spaces'] if s['id']!=group['workspace_id']]
