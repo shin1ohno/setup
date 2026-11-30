@@ -1340,7 +1340,7 @@ def _claude_children(directory):
     return sorted(files)
 
 
-def scan_claude(main, session, cwd, since, *, settled, exclusions=None):
+def scan_claude(main, session, cwd, since, *, settled, exclusions=None, decision_at=None):
     """Scan a bound Claude parent and recursive child manifest for policy events."""
     main = Path(main)
     if not agy.UUID.fullmatch(session) or main.name != session + '.jsonl':
@@ -1355,6 +1355,10 @@ def scan_claude(main, session, cwd, since, *, settled, exclusions=None):
     links = []
     assistants = {}
     audit_rows = []
+    quota_rows = []
+    decision_at = int(time.time()) if decision_at is None else decision_at
+    if type(decision_at) is not int:
+        raise ValueError('Claude quota decision time must be an integer')
     identified = set()
     identified_cwd = set()
     for path in [main, *children]:
@@ -1400,6 +1404,8 @@ def scan_claude(main, session, cwd, since, *, settled, exclusions=None):
                     if row.get('type') == 'assistant' and isinstance(row.get('uuid'), str):
                         assistants[row['uuid']] = (row, {'path': str(path), 'line': number,
                                                          'sha256': hashlib.sha256(line).hexdigest()})
+                    if row.get('type') == 'assistant' and row.get('isApiErrorMessage') is True:
+                        quota_rows.append((row, path, number, hashlib.sha256(line).hexdigest(), child_id))
                     if exclusions is not None and row.get('type') == 'assistant':
                         audit_rows.append((row, {'path': str(path), 'line': number,
                                                 'sha256': hashlib.sha256(line).hexdigest()}))
@@ -1429,6 +1435,28 @@ def scan_claude(main, session, cwd, since, *, settled, exclusions=None):
         parent_links.update(linked)
     incomplete = (any(item['path'] not in identified or item['path'] not in identified_cwd for item in manifest)
                   or any(item['child_id'] not in parent_links for item in manifest if item['child_id']))
+    quota_observations = []
+    for row, path, number, line_hash, child_id in quota_rows:
+        native_cwd = row.get('cwd')
+        if (row.get('sessionId') != session or not isinstance(native_cwd, str)
+                or not os.path.isabs(native_cwd) or os.path.normpath(native_cwd) != native_cwd
+                or (not child_id and native_cwd != cwd) or (child_id and child_id not in parent_links)):
+            incomplete = True
+            continue
+        try:
+            observed = agy.timestamp(row.get('timestamp'))
+        except ValueError:
+            incomplete = True
+            continue
+        if observed < start:
+            continue
+        if observed.timestamp() > decision_at:
+            incomplete = True
+            continue
+        signal = claude_quota(row, decision_at)
+        if signal['status'] in {'exhausted', 'adapter_block'}:
+            quota_observations.append({'signal': signal, 'source': {'path': str(path), 'line': number,
+                                        'sha256': line_hash}, 'session': session, 'observed_at': row['timestamp']})
     for row, path, number, line_hash, child_id in records:
         classification = claude_policy(row)
         if classification in {'not_policy_event'}:
@@ -1482,7 +1510,7 @@ def scan_claude(main, session, cwd, since, *, settled, exclusions=None):
         'claude', started=True, manifest_complete=True, settled=True,
         events=[item['classification'] for item in events])
     result = {'coverage': coverage, 'manifest': manifest, 'events': events, 'session': session, 'cwd': cwd,
-              'manifest_complete': not incomplete, 'settled': settled}
+              'manifest_complete': not incomplete, 'settled': settled, 'quota_observations': quota_observations}
     if exclusions is not None:
         findings, audit_complete = [], bool(settled and not incomplete)
         for row, source in audit_rows:

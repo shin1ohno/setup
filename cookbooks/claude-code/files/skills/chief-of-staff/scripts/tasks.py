@@ -2109,7 +2109,8 @@ def run(args, root):
                                 and all(released.get(quota.native_policy_key(attempt, item)) == 'released' for item in policy_events)):
                             coverage = 'covered_with_released_denials'
                         attempt['policy_coverage'] = {'status': coverage, 'manifest': scan['manifest'],
-                                                      'session': scan['session'], 'cwd': scan['cwd']}
+                                                      'session': scan['session'], 'cwd': scan['cwd'],
+                                                      'quota_observations': scan['quota_observations']}
                     elif attempt['kind'] == 'codex':
                         scan = quota.audit_codex_stream(path, binding['session'], binding['cwd'], binding['started_at'], [])
                         attempt['policy_coverage'] = {'status': 'coverage_unverified', 'reason': 'unsupported_native_adapter',

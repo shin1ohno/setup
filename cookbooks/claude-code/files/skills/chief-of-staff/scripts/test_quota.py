@@ -4,6 +4,7 @@ import uuid
 import json
 import hashlib
 import contextlib
+from datetime import datetime
 import fcntl
 import io
 import os
@@ -1967,6 +1968,50 @@ class ClaudePolicyScanTest(unittest.TestCase):
         self.assertEqual(quota.audit_claude_tool(use, [result['events'][0]['operation']], self.cwd)['status'], 'exclusion_violation')
         self.assertEqual(quota.audit_claude_tool(dict(use, name='Unknown'), [result['events'][0]['operation']], self.cwd)['status'], 'audit_unverified')
         self.assertEqual(len(result['manifest']), 2)
+
+    def test_bound_claude_quota_is_collected_without_inventing_policy(self):
+        self.child_rows.pop()
+        row = {'type': 'assistant', 'sessionId': self.session, 'cwd': self.cwd,
+               'timestamp': '2026-11-29T06:08:24Z', 'isApiErrorMessage': True,
+               'error': 'rate_limit', 'apiErrorStatus': 429, 'quotaLimits': {'status': 'rejected',
+               'rateLimitType': 'five_hour', 'isUsingOverage': False, 'resetsAt': 4102444800}}
+        self.main_rows.append(row)
+        self.write()
+        at = int(datetime.fromisoformat('2026-11-29T06:08:25+00:00').timestamp())
+        def scan():
+            return quota.scan_claude(self.main, self.session, self.cwd, '2026-11-29T06:08:23Z',
+                                     settled=True, decision_at=at)
+        result = scan()
+        self.assertEqual(result['coverage'], 'coverage_clear')
+        self.assertEqual(result['quota_observations'][0]['signal']['status'], 'exhausted')
+        self.assertEqual(result['quota_observations'][0]['source']['line'], 3)
+        self.assertEqual(result['events'], [])
+        root = self.root / 'ledger'
+        root.mkdir()
+        attempt = {'number': 1, 'kind': 'claude', 'nonce': 'fixture',
+                   'execution_context': {'execution_cwd': self.cwd},
+                   'native_binding': {'path': str(self.main), 'native_root': str(self.root),
+                       'attempt': 1, 'nonce': 'fixture', 'host': socket.gethostname(), 'cwd': self.cwd,
+                       'harness': 'claude', 'session': self.session, 'started_at': '2026-11-29T06:08:23Z'}}
+        task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'running',
+                'contract': 'envelope-v1', 'attempts': [attempt], 'history': [], 'worker_settled': True}
+        tasks.save_task(root, task)
+        args = tasks.parser().parse_args(['policy-scan', task['id'], '--owner', 'controller'])
+        with patch.object(tasks.placement, 'verify_policy_binding', return_value=True, create=True):
+            coverage = tasks.run(args, root)['policy_coverage']
+        self.assertEqual(coverage['quota_observations'][0]['signal']['status'], 'exhausted')
+        self.assertNotIn('policy_hold', tasks.read_task(root, task['id']))
+        row['timestamp'] = '2026-11-29T06:08:22Z'
+        self.write()
+        self.assertEqual(scan()['quota_observations'], [])
+        row['timestamp'] = '2026-11-29T06:08:24Z'
+        row['quotaLimits']['rateLimitType'] = 'unsupported'
+        self.write()
+        self.assertEqual(scan()['quota_observations'][0]['signal']['status'], 'adapter_block')
+        row.pop('cwd')
+        self.write()
+        self.assertEqual(scan()['coverage'], 'coverage_unverified')
+        self.assertEqual(scan()['quota_observations'], [])
 
     def test_untimestamped_denial_requires_current_linked_tool_ancestry(self):
         self.child_rows[1].pop('timestamp')
