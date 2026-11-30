@@ -2002,6 +2002,7 @@ def run(args, root):
                    'owner_epoch': placement.owner_epoch(task), 'remainder_digest': remainder_digest,
                    'exclusions_digest': quota.exclusion_digest(exclusions), 'hold_generation': hold.get('generation'),
                    'trigger_sha256': trigger_sha256, 'trigger_source': receipt['source'], 'trigger_path': receipt['path'],
+                   'trigger_line': receipt.get('line'),
                    'native_session': native_session, 'host': proof['host'], 'observed_at': observed_time.isoformat(),
                    'reset': signal['reset'], 'remainder': args.remainder, **question}
         raw = json.dumps(request, ensure_ascii=False, sort_keys=True).encode() + b'\n'
@@ -2026,6 +2027,7 @@ def run(args, root):
                    'remainder_digest': remainder_digest, 'exclusions_digest': request['exclusions_digest'],
                    'hold_generation': request['hold_generation'],
                    'trigger_sha256': trigger_sha256, 'trigger_source': receipt['source'], 'trigger_path': receipt['path'],
+                   'trigger_line': receipt.get('line'),
                    'native_session': native_session, 'host': proof['host'], 'observed_at': observed_time.isoformat(),
                    'quota_status': signal['status'], 'reason': signal['reason'],
                    'reset': signal['reset'], 'coverage': 'coverage_unverified',

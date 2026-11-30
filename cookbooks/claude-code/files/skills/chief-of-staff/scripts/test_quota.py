@@ -837,6 +837,7 @@ class NewTaskOriginTest(unittest.TestCase):
             episode = tasks.run(args, self.root)['quota_episode']
         self.assertEqual(episode['state'], 'post_start_owner_pending')
         self.assertEqual(episode['trigger_source'], 'native_rollout')
+        self.assertEqual(episode['trigger_line'], 3)
         self.assertEqual(episode['quota_status'], 'exhausted')
         self.assertEqual(episode['coverage'], 'coverage_unverified')
         self.assertEqual(quota.dispatch_gate(tasks.read_task(self.root, task['id']), 'claude', int(now.timestamp())),
