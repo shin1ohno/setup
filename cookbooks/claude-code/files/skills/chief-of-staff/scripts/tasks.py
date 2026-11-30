@@ -1678,13 +1678,14 @@ def run(args, root):
         hold = task.get('policy_hold') or {}
         question = quota.interruption_question('codex', reset=signal['reset'], exclusions=exclusions,
             remainder=args.remainder, unverified=False,
-            hold_generation=hold.get('generation') if hold.get('state') == 'active' else None)
+            hold_generation=hold.get('generation'))
         generations = [item.get('generation', 0) for item in task.get('quota_episode_history', [])]
         generation = max(generations + [current.get('generation', 0)]) + 1
         request = {'kind': 'quota-interruption-question-v1', 'task': task['id'], 'attempt': attempt['number'],
                    'nonce': attempt['nonce'], 'generation': generation, 'lineage_digest': snapshot['digest'],
                    'owner_epoch': placement.owner_epoch(task), 'remainder_digest': remainder_digest,
-                   'exclusions_digest': quota.exclusion_digest(exclusions), 'trigger_sha256': args.receipt_sha256,
+                   'exclusions_digest': quota.exclusion_digest(exclusions), 'hold_generation': hold.get('generation'),
+                   'trigger_sha256': args.receipt_sha256,
                    'reset': signal['reset'], 'remainder': args.remainder, **question}
         raw = json.dumps(request, ensure_ascii=False, sort_keys=True).encode() + b'\n'
         request_path = task_path(root, task['id']).parent / ('quota-question-' + str(generation) + '.json')
@@ -1704,6 +1705,7 @@ def run(args, root):
                    'task': task['id'], 'harness': 'codex', 'attempt': attempt['number'], 'nonce': attempt['nonce'],
                    'generation': generation, 'owner_epoch': request['owner_epoch'], 'lineage_digest': snapshot['digest'],
                    'remainder_digest': remainder_digest, 'exclusions_digest': request['exclusions_digest'],
+                   'hold_generation': request['hold_generation'],
                    'trigger_sha256': args.receipt_sha256, 'reset': signal['reset'], 'coverage': 'coverage_unverified',
                    'request_path': str(request_path), 'request_sha256': hashlib.sha256(raw).hexdigest(),
                    'question': question['question'], 'answer_by_choice': question['answer_by_choice'],
@@ -1875,6 +1877,9 @@ def run(args, root):
         snapshot = lineage_snapshot(root, task)
         if episode.get('lineage_digest') != snapshot['digest']:
             raise ValueError('quota episode lineage changed')
+        if (episode.get('exclusions_digest') != quota.exclusion_digest(task.get('denied_operations') or [])
+                or episode.get('hold_generation') != (task.get('policy_hold') or {}).get('generation')):
+            raise ValueError('quota episode exclusions or policy generation changed')
         request_path = Path(episode.get('request_path') or '')
         if not request_path.is_absolute() or request_path.parent != task_path(root, task['id']).parent:
             raise ValueError('quota question request path is invalid')

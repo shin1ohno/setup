@@ -815,11 +815,12 @@ class NewTaskOriginTest(unittest.TestCase):
         task = tasks.run(self.args(), self.root)['task']
         digest = tasks.lineage_snapshot(self.root, task)['digest']
         epoch = tasks.placement.owner_epoch(task)
+        exclusion_digest = quota.exclusion_digest([])
         request_path = self.root / task['id'] / 'quota-question.json'
         request_path.write_text('synthetic frozen question')
-        episode = {'state': 'post_start_owner_pending', 'task': task['id'], 'harness': 'codex',
+        episode = {'state': 'question_delivery_pending', 'task': task['id'], 'harness': 'codex',
                    'generation': 1, 'owner_epoch': epoch, 'lineage_digest': digest,
-                   'remainder_digest': 'a' * 64, 'exclusions_digest': 'e' * 64,
+                   'remainder_digest': 'a' * 64, 'exclusions_digest': exclusion_digest,
                    'request_path': str(request_path), 'request_sha256': hashlib.sha256(request_path.read_bytes()).hexdigest(),
                    'question': 'Wait or authorize remainder?', 'asked_by': 'front',
                    'answer_by_choice': {'wait_same': 'Wait', 'authorize_claude_remainder': 'Authorize',
@@ -831,13 +832,25 @@ class NewTaskOriginTest(unittest.TestCase):
                'verified_by_front': 'verified fixture', 'question': episode['question'], 'answer': 'Wait',
                'asked_by': 'front', 'at': '2026-11-30T10:00:00Z', 'choice': 'wait_same',
                'episode': {'harness': 'codex', 'generation': 1, 'owner_epoch': epoch},
-               'lineage': {'digest': digest}, 'granted': {'remainder_digest': 'a' * 64, 'exclusions_digest': 'e' * 64}}
+               'lineage': {'digest': digest}, 'granted': {'remainder_digest': 'a' * 64, 'exclusions_digest': exclusion_digest}}
         path = self.root / task['id'] / 'decision.json'
         path.write_text(json.dumps(doc))
         def resolve():
             return tasks.run(tasks.parser().parse_args(['quota-resolve', task['id'], '--owner', 'controller',
                 '--decision-file', str(path), '--decision-sha256', hashlib.sha256(path.read_bytes()).hexdigest(),
                 '--decision-key', '/answer']), self.root)
+        changed = tasks.read_task(self.root, task['id'])
+        changed['denied_operations'] = [{'digest': 'f' * 64}]
+        tasks.save_task(self.root, changed)
+        with self.assertRaisesRegex(ValueError, 'exclusions or policy generation changed'):
+            resolve()
+        changed['denied_operations'] = []
+        changed['policy_hold'] = {'generation': 2, 'state': 'active'}
+        tasks.save_task(self.root, changed)
+        with self.assertRaisesRegex(ValueError, 'exclusions or policy generation changed'):
+            resolve()
+        changed.pop('policy_hold')
+        tasks.save_task(self.root, changed)
         request_path.write_text('changed question')
         with self.assertRaisesRegex(ValueError, 'question request changed'):
             resolve()
@@ -863,7 +876,7 @@ class NewTaskOriginTest(unittest.TestCase):
         current = resolve()['task']
         self.assertEqual(current['quota_episode']['state'], 'claude_remainder_pending')
         self.assertEqual(current['quota_episode']['owner_grant']['target'], 'claude')
-        self.assertEqual(current['quota_episode']['owner_grant']['exclusions_digest'], 'e' * 64)
+        self.assertEqual(current['quota_episode']['owner_grant']['exclusions_digest'], exclusion_digest)
         current['attempts'] = [{'number': 1, 'kind': 'codex'}]
         tasks.save_task(self.root, current)
         digest_after_start = tasks.lineage_snapshot(self.root, current)['digest']
