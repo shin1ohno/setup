@@ -363,6 +363,8 @@ def process_facts(argv):
     for index,value in enumerate(argv[:-1]):
         if value in {'resume','--resume','--session-id'} and re.fullmatch(r'[0-9a-f-]{36}',argv[index+1]):
             session=argv[index+1]
+        elif value == '--conversation' and re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', argv[index+1]):
+            session=argv[index+1]
     return dict(argv_sha256=original,program=program,native_session=session)
 
 

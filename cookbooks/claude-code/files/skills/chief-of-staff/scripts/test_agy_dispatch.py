@@ -3,6 +3,7 @@ import unittest
 import tempfile
 from pathlib import Path
 import agy
+import placement
 import tasks
 
 
@@ -50,6 +51,8 @@ class AgyDispatchTest(unittest.TestCase):
         self.assertEqual(argv[-2:], ['--prompt-interactive', 'hello'])
         self.assertNotIn('--print', argv)
         self.assertNotIn('--continue', argv)
+        self.assertEqual(placement.process_facts(argv)['native_session'], session)
+        self.assertIsNone(placement.process_facts(['agy', '--conversation', '-' * 36])['native_session'])
 
     def test_bind_requires_local_route_and_managed_native_start(self):
         with tempfile.TemporaryDirectory() as directory:
