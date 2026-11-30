@@ -172,8 +172,7 @@ def verify_workspace_binding(root, task, owner_home, *, deadline=None):
     """Re-read the owner receipt and real branch/worktree facts before dispatch."""
     saved = task.get('workspace_receipt') or {}
     path = Path(saved.get('path') or '')
-    if (not path.is_absolute() or path.parent != Path(root) / task['id']
-            or saved.get('owner_epoch') != owner_epoch(task)):
+    if not path.is_absolute() or path.parent != Path(root) / task['id']:
         raise ValueError('workspace ownership is missing or belongs to another owner epoch')
     raw = read_bytes(path, limit=1024 * 1024)
     if hashlib.sha256(raw).hexdigest() != saved.get('sha256'):
@@ -181,11 +180,47 @@ def verify_workspace_binding(root, task, owner_home, *, deadline=None):
     receipt = json.loads(raw)
     origin = task.get('origin') or {}
     if (receipt.get('schema') != 'workspace-ownership-v1' or receipt.get('task') != task['id']
-            or receipt.get('owner') != task['owner'] or receipt.get('owner_epoch') != owner_epoch(task)
+            or receipt.get('owner_epoch') != saved.get('owner_epoch')
             or receipt.get('action_id') != origin.get('action_id')
             or receipt.get('source_receipt_sha256') != origin.get('receipt_sha256')
             or receipt.get('authorization') not in {'task_created', 'owner_authorized_preexisting'}):
         raise ValueError('workspace ownership receipt scope changed')
+    handoffs = [entry['handoff'] for entry in task.get('history', []) if 'handoff' in entry]
+    offset = saved.get('handoff_count')
+    if offset is None and receipt.get('owner') == task.get('owner') and receipt.get('owner_epoch') == owner_epoch(task):
+        offset = len(handoffs)
+    if type(offset) is not int or not 0 <= offset <= len(handoffs):
+        raise ValueError('workspace ownership handoff origin is unavailable')
+    current_owner = receipt.get('owner')
+    def epoch(owner, count):
+        return owner_epoch({'owner': owner, 'history': [{'handoff': item} for item in handoffs[:count]]})
+    if epoch(current_owner, offset) != receipt.get('owner_epoch'):
+        raise ValueError('workspace original owner epoch changed')
+    transfers = saved.get('transfers') or []
+    if not isinstance(transfers, list) or len(transfers) != len(handoffs) - offset:
+        raise ValueError('workspace ownership transfer chain is incomplete')
+    previous = saved['sha256']
+    frozen_hash = hashlib.sha256(compact(saved.get('facts') or {}).encode()).hexdigest()
+    for index, reference in enumerate(transfers, start=offset):
+        transfer_path = Path(reference.get('path') or '') if isinstance(reference, dict) else Path('')
+        if not transfer_path.is_absolute() or transfer_path.parent != path.parent:
+            raise ValueError('workspace transfer receipt is foreign')
+        transfer_raw = read_bytes(transfer_path, limit=1024 * 1024)
+        digest = hashlib.sha256(transfer_raw).hexdigest()
+        if digest != reference.get('sha256'):
+            raise ValueError('workspace transfer receipt changed')
+        change = handoffs[index]
+        expected = {'schema': 'workspace-transfer-v1', 'task': task['id'],
+                    'action_id': origin.get('action_id'), 'source_receipt_sha256': origin.get('receipt_sha256'),
+                    'workspace_receipt_sha256': saved['sha256'], 'previous_sha256': previous,
+                    'from_owner': current_owner, 'to_owner': change.get('to'),
+                    'from_epoch': epoch(current_owner, index), 'to_epoch': epoch(change.get('to'), index + 1),
+                    'facts_sha256': frozen_hash}
+        if change.get('from') != current_owner or json.loads(transfer_raw) != expected:
+            raise ValueError('workspace ownership transfer scope changed')
+        current_owner, previous = change['to'], digest
+    if current_owner != task.get('owner') or epoch(current_owner, len(handoffs)) != owner_epoch(task):
+        raise ValueError('workspace ownership belongs to another owner epoch')
     facts = workspace_facts(task['cwd'], owner_home, receipt.get('base_commit'), require_clean=False, deadline=deadline)
     source = codex_repository(task['source_cwd'], owner_home, deadline=deadline)
     frozen = saved.get('facts') or {}

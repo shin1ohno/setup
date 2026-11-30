@@ -1082,6 +1082,35 @@ class NewTaskOriginTest(unittest.TestCase):
         with patch.object(tasks.Path, 'home', return_value=home):
             with self.assertRaisesRegex(ValueError, 'settled workers'):
                 tasks.run(cmd, self.root)
+        attached['attempts'] = []
+        attached['quota_selection'] = {'fixture': 'invalidated'}
+        tasks.save_task(self.root, attached)
+        handoff = tasks.parser().parse_args(['handoff', task['id'], '--owner', 'controller',
+                                             '--to', 'successor', '--note', 'fixture'])
+        with patch.object(tasks.Path, 'home', return_value=home):
+            subprocess.run(['git', '-C', str(worktree), 'checkout', '-q', '-b', 'handoff-drift'], check=True)
+            transfer_files = list((self.root / task['id']).glob('workspace-transfer-*.json'))
+            with self.assertRaisesRegex(ValueError, 'Git metadata changed'):
+                tasks.run(handoff, self.root)
+            self.assertEqual(list((self.root / task['id']).glob('workspace-transfer-*.json')), transfer_files)
+            self.assertEqual(tasks.read_task(self.root, task['id'])['owner'], 'controller')
+            subprocess.run(['git', '-C', str(worktree), 'checkout', '-q', 'fixture-task'], check=True)
+            transferred = tasks.run(handoff, self.root)['task']
+            self.assertNotIn('quota_selection', transferred)
+            self.assertEqual(transferred['workspace_receipt']['sha256'], attached['workspace_receipt']['sha256'])
+            self.assertEqual(tasks.placement.verify_workspace_binding(self.root, transferred, home)['root'], str(worktree))
+            transfer = transferred['workspace_receipt']['transfers'][0]
+            transfer_path = Path(transfer['path'])
+            original_transfer = transfer_path.read_bytes()
+            transfer_path.write_bytes(original_transfer + b' ')
+            with self.assertRaisesRegex(ValueError, 'transfer receipt changed'):
+                tasks.placement.verify_workspace_binding(self.root, transferred, home)
+            transfer_path.write_bytes(original_transfer)
+            handoff2 = tasks.parser().parse_args(['handoff', task['id'], '--owner', 'successor',
+                                                  '--to', 'third', '--note', 'fixture'])
+            twice = tasks.run(handoff2, self.root)['task']
+            self.assertEqual(len(twice['workspace_receipt']['transfers']), 2)
+            self.assertEqual(tasks.placement.verify_workspace_binding(self.root, twice, home)['root'], str(worktree))
 
     def test_codex_reserve_and_bind_recheck_trust_on_real_git_facts(self):
         home = self.root / 'home'

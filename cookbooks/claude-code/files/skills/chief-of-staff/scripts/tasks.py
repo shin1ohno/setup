@@ -1898,10 +1898,30 @@ def run(args, root):
                 result['audit'] = audit
                 save_task(root, task)
             old_owner = task["owner"]
+            workspace = task.get('workspace_receipt')
+            old_epoch = placement.owner_epoch(task)
+            if workspace:
+                placement.verify_workspace_binding(root, task, Path.home())
+                workspace.setdefault('handoff_count', sum('handoff' in item for item in task.get('history', [])))
             placement.transfer_supervision(root, task, args.to)
             task["owner"] = args.to
             event(task, "Owner handoff: " + args.note)
             task["history"][-1]["handoff"] = {"from": old_owner, "to": args.to}
+            task.pop('quota_selection', None)
+            if workspace:
+                transfers = workspace.setdefault('transfers', [])
+                previous = transfers[-1]['sha256'] if transfers else workspace['sha256']
+                origin = task.get('origin') or {}
+                transfer = {'schema': 'workspace-transfer-v1', 'task': task['id'],
+                            'action_id': origin.get('action_id'), 'source_receipt_sha256': origin.get('receipt_sha256'),
+                            'workspace_receipt_sha256': workspace['sha256'], 'previous_sha256': previous,
+                            'from_owner': old_owner, 'to_owner': args.to, 'from_epoch': old_epoch,
+                            'to_epoch': placement.owner_epoch(task),
+                            'facts_sha256': hashlib.sha256(placement.compact(workspace['facts']).encode()).hexdigest()}
+                path = task_path(root, task['id']).parent / ('workspace-transfer-' + uuid.uuid4().hex + '.json')
+                transfer_path, digest = placement.receipt(path, transfer)
+                transfers.append({'path': transfer_path, 'sha256': digest})
+                placement.verify_workspace_binding(root, task, Path.home())
         else:
             if task["state"] in TERMINAL:
                 raise ValueError("cannot change criteria of a completed task")
@@ -1964,7 +1984,8 @@ def run(args, root):
                         raise ValueError('workspace is already owned by another unsettled task')
         task['workspace_receipt'] = {'path': str(path), 'sha256': hashlib.sha256(raw).hexdigest(),
                                      'owner_epoch': expected['owner_epoch'], 'facts': facts,
-                                     'authorization': receipt['authorization']}
+                                     'authorization': receipt['authorization'],
+                                     'handoff_count': sum('handoff' in item for item in task.get('history', []))}
         task['cwd'] = facts['root']
         task.pop('quota_selection', None)
         event(task, 'Attached verified dedicated workspace', [str(path)])
