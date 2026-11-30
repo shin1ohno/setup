@@ -89,7 +89,7 @@ class TasksTest(unittest.TestCase):
 
     def test_budget_and_explicit_extension_preserve_original_criteria(self):
         names = []
-        for kind in ("codex", "claude", "codex"):
+        for kind in ("codex", "codex", "codex"):
             names.append(self.attempt(kind)["agent"])
             self.update("reviewing")
             result = self.update("retry")
@@ -114,7 +114,7 @@ class TasksTest(unittest.TestCase):
         self.call("extend", self.task, "--max-attempts", "4", "--note", "User: try once more",
                   "--decision-file", str(decision_path), "--decision-sha256", hashlib.sha256(decision_path.read_bytes()).hexdigest(),
                   "--decision-key", "/answer")
-        self.attempt("claude")
+        self.attempt("codex")
         self.assertEqual(self.call("show", self.task)["task"]["acceptance"],
                          ["Actual test passes"])
 
