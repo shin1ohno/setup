@@ -790,7 +790,7 @@ def apply_audit(task, attempt, finding, source):
             violation_id = hashlib.sha256(json.dumps(keys, sort_keys=True).encode()).hexdigest()
             # Controller resolution of Y3 extends decisions-1615 r1 and decision-v2-release.
             task['policy_hold'] = {'state': 'active', 'source': 'exclusion_violation',
-                                   'harness': attempt['kind'], 'generation': previous.get('generation', 0) + 1,
+                                   'harness': attempt['kind'], 'generation': max([previous.get('generation', 0)] + [item.get('generation', 0) for item in task.get('policy_events', [])]) + 1,
                                    'task': task['id'], 'attempt': attempt['number'],
                                    'violation_keys': keys, 'violation_id': violation_id}
             attempt['reuse_forbidden'] = True
@@ -835,8 +835,8 @@ def audit_codex_stream(path, session, cwd, since, exclusions):
     findings, digest, seen_meta = [], hashlib.sha256(), False
     try:
         before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode):
-            raise ValueError('Codex audit source is not regular')
+        if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid():
+            raise ValueError('Codex audit source is not regular or not owned by this user')
         with os.fdopen(fd, 'rb', closefd=False) as stream:
             number = 0
             while True:
@@ -992,9 +992,10 @@ def _open_native_stream(path):
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     finally:
         os.close(directory)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
         os.close(fd)
-        raise ValueError('native stream must be regular')
+        raise ValueError('native stream must be regular and owned by the execution user')
     return fd
 
 
@@ -1004,15 +1005,16 @@ def _claude_children(directory):
         raise ValueError('Claude subagent root cannot be a symlink')
     if not directory.exists():
         return []
-    if not directory.is_dir():
-        raise ValueError('Claude subagent root is invalid')
+    if not directory.is_dir() or directory.stat().st_uid != os.getuid():
+        raise ValueError('Claude subagent root is invalid or not owned by the execution user')
     files = []
     def failed(error):
         raise error
     for current, dirs, names in os.walk(directory, followlinks=False, onerror=failed):
         for name in dirs:
-            if (Path(current) / name).is_symlink():
-                raise ValueError('Claude subagent directory cannot be a symlink')
+            child = Path(current) / name
+            if child.is_symlink() or child.stat().st_uid != os.getuid():
+                raise ValueError('Claude subagent directory must be owned and cannot be a symlink')
         for name in names:
             if name.endswith('.jsonl'):
                 path = Path(current) / name
@@ -1133,4 +1135,89 @@ def scan_claude(main, session, cwd, since, *, settled):
     coverage = 'coverage_pending' if not settled else 'coverage_unverified' if incomplete else coverage_for(
         'claude', started=True, manifest_complete=True, settled=True,
         events=[item['classification'] for item in events])
-    return {'coverage': coverage, 'manifest': manifest, 'events': events, 'session': session, 'cwd': cwd}
+    return {'coverage': coverage, 'manifest': manifest, 'events': events, 'session': session, 'cwd': cwd,
+            'manifest_complete': not incomplete, 'settled': settled}
+
+
+def native_policy_key(attempt, native_event):
+    return hashlib.sha256(json.dumps({'attempt': attempt['number'], 'source': native_event['source'],
+        'classification': native_event['classification']}, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def record_policy_event(task, attempt, native_event):
+    """Record a new bound policy event once; historical released events do not re-hold."""
+    if not isinstance(native_event, dict) or native_event.get('classification') not in {'policy_rejected', 'policy_unclassified'}:
+        raise ValueError('only an evidenced policy event may create a hold')
+    source = native_event.get('source')
+    if (not isinstance(source, dict) or not isinstance(source.get('path'), str) or not os.path.isabs(source['path'])
+            or not isinstance(source.get('sha256'), str) or not re.fullmatch(r'[a-f0-9]{64}', source['sha256'])
+            or type(source.get('line')) is not int or source['line'] < 1):
+        raise ValueError('policy event source is invalid')
+    key = native_policy_key(attempt, native_event)
+    events = task.setdefault('policy_events', [])
+    if any(event.get('native_event_key') == key for event in events):
+        return False
+    previous = task.get('policy_hold') or {}
+    operation = native_event.get('operation')
+    if operation is None:
+        operation = {'category': 'unresolved', 'source': dict(source)}
+        operation['digest'] = hashlib.sha256(json.dumps(operation, sort_keys=True).encode()).hexdigest()
+    denied = task.setdefault('denied_operations', [])
+    if operation not in denied:
+        denied.append(operation)
+    hold = {'state': 'active', 'source': 'native_policy', 'classification': native_event['classification'],
+            'harness': attempt['kind'], 'task': task['id'], 'attempt': attempt['number'],
+            'generation': max([previous.get('generation', 0)] + [item.get('generation', 0) for item in events]) + 1, 'native_event_key': key,
+            'source_receipt': dict(source), 'operation_digest': operation.get('digest'),
+            'origin': dict(task.get('origin') or {}), 'cwd': (attempt.get('execution_context') or {}).get('execution_cwd')}
+    if not (previous.get('state') == 'active' and previous.get('source') == 'exclusion_violation'):
+        task['policy_hold'] = hold
+    events.append(dict(hold))
+    task.pop('quota_selection', None)
+    task['state'] = 'needs-user'
+    if isinstance(task.get('quota_episode'), dict):
+        task['quota_episode'].pop('owner_grant', None)
+    return True
+
+
+def native_policy_decision(path, digest, pointer, expected, exclusions, policy):
+    """Validate one owner release for a native policy event without authorizing replay."""
+    if not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest):
+        raise ValueError('policy decision digest is invalid')
+    raw = agy.read_regular(path, limit=1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError('policy decision digest changed')
+    try:
+        doc = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise ValueError('invalid policy decision JSON') from error
+    allowed = {'kind', 'task', 'request', 'verified_by_front', 'question', 'answer', 'granted',
+               'asked_by', 'at', 'episode', 'lineage', 'choice', 'native_event_key'}
+    if not isinstance(doc, dict) or set(doc) != allowed or doc.get('kind') != 'owner decision via question tool':
+        raise ValueError('policy release requires the recorded owner question')
+    for field in ('task', 'request', 'verified_by_front', 'question', 'answer', 'asked_by', 'at', 'native_event_key'):
+        if not isinstance(doc.get(field), str) or not doc[field].strip():
+            raise ValueError('policy decision is missing ' + field)
+    try:
+        at = datetime.fromisoformat(doc['at'].replace('Z', '+00:00'))
+    except ValueError as error:
+        raise ValueError('invalid policy decision timestamp') from error
+    if at.tzinfo is None or at.utcoffset() is None:
+        raise ValueError('policy decision timestamp lacks timezone')
+    choice = 'release_to_auto_v1' if policy == 'auto-v1' else 'release_to_legacy' if policy == 'legacy' else None
+    if not choice or doc.get('choice') != choice:
+        raise ValueError('policy release cannot change the task contract')
+    if (doc['task'] != expected.get('task') or doc['request'] != expected.get('path')
+            or doc['native_event_key'] != expected.get('native_event_key')
+            or doc['question'] != expected.get('question') or doc['asked_by'] != expected.get('asked_by')
+            or doc.get('episode') != {'generation': expected.get('generation'), 'owner_epoch': expected.get('owner_epoch')}
+            or doc.get('lineage') != {'digest': expected.get('lineage_digest')}
+            or _pointer(doc, pointer) != doc['answer']
+            or doc['answer'] != (expected.get('answer_by_choice') or {}).get(choice)):
+        raise ValueError('policy decision does not match the frozen question and hold')
+    granted = doc.get('granted')
+    if (not isinstance(granted, dict) or set(granted) != {'resolution', 'exclusions_digest'}
+            or granted.get('resolution') != choice or granted.get('exclusions_digest') != exclusion_digest(exclusions)):
+        raise ValueError('policy release must preserve all denied-operation exclusions')
+    return {'choice': choice, 'source': {'path': str(path), 'sha256': digest, 'pointer': pointer},
+            'native_event_key': doc['native_event_key'], 'exclusions_digest': exclusion_digest(exclusions)}

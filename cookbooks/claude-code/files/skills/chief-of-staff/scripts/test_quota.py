@@ -4,6 +4,7 @@ import uuid
 import json
 import hashlib
 import os
+import socket
 import subprocess
 import sys
 from unittest.mock import patch
@@ -983,6 +984,33 @@ class ClaudePolicyScanTest(unittest.TestCase):
         self.write()
         self.assertEqual(self.scan()['coverage'], 'coverage_unverified')
 
+    def test_new_native_denial_cannot_replace_an_active_violation(self):
+        attempt = {'number': 2, 'kind': 'claude'}
+        violation = {'state': 'active', 'source': 'exclusion_violation', 'generation': 1, 'harness': 'codex'}
+        task = {'id': '0011223344556677', 'state': 'needs-user', 'policy_hold': violation,
+                'policy_events': [dict(violation)]}
+        event = {'classification': 'policy_rejected', 'source': {'path': '/private/native.jsonl',
+                 'sha256': 'a' * 64, 'line': 2}, 'operation': None}
+        quota.record_policy_event(task, attempt, event)
+        self.assertEqual(task['policy_hold']['source'], 'exclusion_violation')
+        self.assertEqual(task['policy_events'][-1]['source'], 'native_policy')
+        self.assertEqual(task['policy_events'][-1]['generation'], 2)
+        event['source']['line'] = 3
+        quota.record_policy_event(task, attempt, event)
+        self.assertEqual(task['policy_events'][-1]['generation'], 3)
+
+    def test_foreign_owned_native_source_cannot_be_scanned(self):
+        real_fstat = os.fstat
+        def foreign(fd):
+            info = real_fstat(fd)
+            class Identity:
+                st_mode = info.st_mode
+                st_uid = info.st_uid + 1
+            return Identity()
+        with patch.object(quota.os, 'fstat', side_effect=foreign):
+            with self.assertRaisesRegex(ValueError, 'owned by the execution user'):
+                quota._open_native_stream(self.main)
+
     def test_foreign_child_and_unresolved_denial_cannot_clear(self):
         self.child_rows[1]['sourceToolAssistantUUID'] = 'unknown'
         self.write()
@@ -991,6 +1019,137 @@ class ClaudePolicyScanTest(unittest.TestCase):
         self.write()
         with self.assertRaisesRegex(ValueError, 'another session'):
             self.scan()
+
+    def test_policy_event_holds_only_affected_task_and_deduplicates(self):
+        attempt = {'number': 1, 'kind': 'claude', 'execution_context': {'execution_cwd': '/work/a'}}
+        task = {'id': '0011223344556677', 'state': 'running', 'origin': {'request_key': 'r'},
+                'quota_selection': {'selected': 'codex'}, 'quota_episode': {'owner_grant': {'fixture': True}}}
+        event = {'classification': 'policy_rejected', 'source': {'path': '/private/session.jsonl',
+                 'line': 5, 'sha256': 'a' * 64}, 'operation': None}
+        self.assertTrue(quota.record_policy_event(task, attempt, event))
+        self.assertEqual(task['state'], 'needs-user')
+        self.assertEqual(task['policy_hold']['harness'], 'claude')
+        self.assertEqual(task['policy_hold']['generation'], 1)
+        self.assertNotIn('quota_selection', task)
+        self.assertNotIn('owner_grant', task['quota_episode'])
+        self.assertEqual(task['denied_operations'][0]['category'], 'unresolved')
+        task['policy_hold']['state'] = 'released'
+        self.assertFalse(quota.record_policy_event(task, attempt, event))
+        self.assertEqual(task['policy_hold']['state'], 'released')
+        event['source']['line'] = 6
+        self.assertTrue(quota.record_policy_event(task, attempt, event))
+        self.assertEqual(task['policy_hold']['generation'], 2)
+        self.assertIsNone(quota.dispatch_gate({'id': 'independent'}, 'codex', 0))
+
+    def test_actual_policy_scan_uses_bound_child_and_persists_hold(self):
+        root = self.root / 'ledger'
+        root.mkdir()
+        attempt = {'number': 1, 'kind': 'claude', 'nonce': 'fixture',
+                   'execution_context': {'execution_cwd': self.cwd},
+                   'native_binding': {'path': str(self.main), 'native_root': str(self.root),
+                       'attempt': 1, 'nonce': 'fixture', 'host': socket.gethostname(), 'cwd': self.cwd,
+                       'harness': 'claude', 'session': self.session, 'started_at': '2026-11-29T06:08:23Z'}}
+        task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'running',
+                'contract': 'envelope-v1', 'quota_policy': 'legacy', 'attempts': [attempt], 'history': [],
+                'worker_settled': True}
+        tasks.save_task(root, task)
+        args = tasks.parser().parse_args(['policy-scan', task['id'], '--owner', 'controller'])
+        with patch.object(tasks.placement, 'verify_policy_binding', return_value=True, create=True):
+            result = tasks.run(args, root)
+        self.assertEqual(result['policy_coverage']['status'], 'coverage_unverified')
+        saved = tasks.read_task(root, task['id'])
+        self.assertEqual(saved['policy_hold']['source'], 'native_policy')
+        self.assertEqual(saved['state'], 'needs-user')
+        self.assertEqual(saved['denied_operations'][0]['category'], 'command')
+        args.transcript = self.root / 'unrelated.jsonl'
+        with self.assertRaisesRegex(ValueError, 'only an assertion'):
+            tasks.run(args, root)
+
+    def test_owner_release_preserves_exclusion_and_new_denial_reholds(self):
+        root = self.root / 'ledger'
+        root.mkdir()
+        attempt = {'number': 1, 'kind': 'claude', 'nonce': 'fixture',
+                   'execution_context': {'execution_cwd': self.cwd},
+                   'native_binding': {'path': str(self.main), 'native_root': str(self.root),
+                       'attempt': 1, 'nonce': 'fixture', 'host': socket.gethostname(), 'cwd': self.cwd,
+                       'harness': 'claude', 'session': self.session, 'started_at': '2026-11-29T06:08:23Z'}}
+        task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'running',
+                'contract': 'envelope-v1', 'quota_policy': 'auto-v1', 'attempts': [attempt], 'history': [],
+                'worker_settled': True}
+        tasks.save_task(root, task)
+        scan_args = tasks.parser().parse_args(['policy-scan', task['id'], '--owner', 'controller'])
+        with patch.object(tasks.placement, 'verify_policy_binding', return_value=True, create=True):
+            tasks.run(scan_args, root)
+        held = tasks.read_task(root, task['id'])
+        hold = held['policy_hold']
+        question = {'task': task['id'], 'native_event_key': hold['native_event_key'], 'generation': hold['generation'],
+                    'owner_epoch': tasks.placement.owner_epoch(held), 'lineage_digest': tasks.lineage_snapshot(root, held)['digest'],
+                    'exclusions_digest': quota.exclusion_digest(held['denied_operations']), 'question': 'Release or wait?',
+                    'asked_by': 'front', 'answer_by_choice': {'release_to_auto_v1': 'Release', 'wait': 'Wait'}}
+        request = root / task['id'] / 'request.json'
+        request.write_text(json.dumps(question))
+        args = tasks.parser().parse_args(['policy-question', task['id'], '--owner', 'controller',
+                '--request-file', str(request), '--request-sha256', hashlib.sha256(request.read_bytes()).hexdigest()])
+        tasks.run(args, root)
+        decision = {'kind': 'owner decision via question tool', 'task': task['id'], 'request': str(request),
+                    'verified_by_front': 'fixture', 'question': question['question'], 'answer': 'Release',
+                    'asked_by': 'front', 'at': '2026-11-30T12:00:00Z', 'choice': 'release_to_auto_v1',
+                    'native_event_key': hold['native_event_key'],
+                    'episode': {'generation': hold['generation'], 'owner_epoch': question['owner_epoch']},
+                    'lineage': {'digest': question['lineage_digest']},
+                    'granted': {'resolution': 'release_to_auto_v1', 'exclusions_digest': question['exclusions_digest']}}
+        path = root / task['id'] / 'decision.json'
+        path.write_text(json.dumps(decision))
+        release = tasks.parser().parse_args(['policy-release', task['id'], '--owner', 'controller',
+                    '--decision-file', str(path), '--decision-sha256', hashlib.sha256(path.read_bytes()).hexdigest(),
+                    '--decision-key', '/answer'])
+        released = tasks.run(release, root)['task']
+        self.assertEqual(released['policy_hold']['state'], 'released')
+        self.assertEqual(released['denied_operations'], held['denied_operations'])
+        with patch.object(tasks.placement, 'verify_policy_binding', return_value=True, create=True):
+            scanned = tasks.run(scan_args, root)
+        self.assertEqual(scanned['policy_coverage']['status'], 'covered_with_released_denials')
+        self.child_rows.append(dict(self.child_rows[1], uuid='new-event'))
+        self.write()
+        with patch.object(tasks.placement, 'verify_policy_binding', return_value=True, create=True):
+            tasks.run(scan_args, root)
+        newer = tasks.read_task(root, task['id'])
+        self.assertEqual(newer['policy_hold']['state'], 'active')
+        self.assertEqual(newer['policy_hold']['generation'], 2)
+
+    def test_native_release_cannot_switch_contract(self):
+        exclusions = [{'category': 'unresolved', 'digest': 'a' * 64}]
+        expected = {'task': '0011223344556677', 'path': '/private/request.json', 'native_event_key': 'e' * 64,
+                    'generation': 1, 'owner_epoch': 'b' * 64, 'lineage_digest': 'c' * 64,
+                    'question': 'Release or wait?', 'asked_by': 'front',
+                    'answer_by_choice': {'release_to_auto_v1': 'Release auto', 'release_to_legacy': 'Release legacy'}}
+        doc = {'kind': 'owner decision via question tool', 'task': expected['task'], 'request': expected['path'],
+               'verified_by_front': 'fixture', 'question': expected['question'], 'answer': 'Release auto',
+               'asked_by': 'front', 'at': '2026-11-30T12:00:00Z', 'choice': 'release_to_auto_v1',
+               'native_event_key': expected['native_event_key'],
+               'episode': {'generation': 1, 'owner_epoch': expected['owner_epoch']},
+               'lineage': {'digest': expected['lineage_digest']},
+               'granted': {'resolution': 'release_to_auto_v1', 'exclusions_digest': quota.exclusion_digest(exclusions)}}
+        path = self.root / 'decision.json'
+        path.write_text(json.dumps(doc))
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertEqual(quota.native_policy_decision(path, digest, '/answer', expected, exclusions, 'auto-v1')['choice'], 'release_to_auto_v1')
+        with self.assertRaisesRegex(ValueError, 'cannot change the task contract'):
+            quota.native_policy_decision(path, digest, '/answer', expected, exclusions, 'legacy')
+        doc['choice'] = doc['granted']['resolution'] = 'release_to_legacy'
+        doc['answer'] = 'Release legacy'
+        path.write_text(json.dumps(doc))
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertEqual(quota.native_policy_decision(path, digest, '/answer', expected, exclusions, 'legacy')['choice'], 'release_to_legacy')
+        with self.assertRaisesRegex(ValueError, 'cannot change the task contract'):
+            quota.native_policy_decision(path, digest, '/answer', expected, exclusions, 'auto-v1')
+
+    def test_policy_scan_technical_failure_does_not_fabricate_hold(self):
+        self.child_rows[1]['toolDenialKind'] = 'automode-unavailable'
+        self.write()
+        result = self.scan()
+        self.assertEqual(result['events'][0]['classification'], 'technical_outcome')
+        self.assertEqual(result['coverage'], 'coverage_unverified')
 
 
 if __name__ == '__main__':

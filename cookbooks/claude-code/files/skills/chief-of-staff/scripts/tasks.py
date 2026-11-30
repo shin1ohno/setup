@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shlex
+import socket as socket_module
 import stat
 import subprocess
 import sys
@@ -217,7 +218,7 @@ def parser():
     journal = sub.add_parser("journal", help="Append one line to today's controller journal")
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
-    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota-resolve", "policy-question", "policy-release", "receive", "observe",
+    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota-resolve", "policy-question", "policy-release", "policy-scan", "receive", "observe",
                  "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "placement-prune", "settle", "launch-command", "wait-on"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
@@ -320,6 +321,8 @@ def parser():
             cmd.add_argument("--evidence", action="append", type=nonempty, default=[])
             cmd.add_argument("--check", type=nonempty,
                              help="ID printed by an earlier `check` call (envelope-v1 accepted)")
+        elif name == "policy-scan":
+            cmd.add_argument("--transcript", type=Path)
         elif name == "policy-question":
             cmd.add_argument("--request-file", required=True, type=Path)
             cmd.add_argument("--request-sha256", required=True, type=nonempty)
@@ -1482,10 +1485,80 @@ def run(args, root):
                 "previous": previous, "acceptance": args.acceptance,
                 "attempt": len(task["attempts"])}
             record_cleared_wait(task, cleared)
+    elif args.command == 'policy-scan':
+        if not task.get('attempts'):
+            raise ValueError('policy scan requires a reserved attempt')
+        attempt = task['attempts'][-1]
+        binding = attempt.get('native_binding')
+        if not isinstance(binding, dict):
+            if args.transcript is not None:
+                raise ValueError('transcript is only an assertion on a registered source')
+            attempt['policy_coverage'] = {'status': 'coverage_pending', 'reason': 'native_binding_missing'}
+        else:
+            path = Path(binding.get('path') or '')
+            native_root = Path(binding.get('native_root') or '')
+            context = attempt.get('execution_context') or {}
+            if (not path.is_absolute() or not native_root.is_absolute() or not path.is_relative_to(native_root)
+                    or binding.get('attempt') != attempt['number'] or binding.get('nonce') != attempt.get('nonce')
+                    or binding.get('host') != socket_module.gethostname() or binding.get('cwd') != context.get('execution_cwd')
+                    or binding.get('harness') != attempt['kind'] or not binding.get('session')):
+                raise ValueError('policy scan native binding does not match the attempt')
+            if args.transcript is not None and args.transcript != path:
+                raise ValueError('transcript is only an assertion on the registered source')
+            if not hasattr(placement, 'verify_policy_binding'):
+                attempt['policy_coverage'] = {'status': 'coverage_unverified', 'reason': 'native_binding_proof_unavailable'}
+            else:
+                try:
+                    placement.verify_policy_binding(root, task, attempt, binding)
+                    if attempt['kind'] == 'claude':
+                        helpers = attempt.get('helpers') or []
+                        helpers_settled = not helpers or (hasattr(placement, 'verify_settled_helpers')
+                                           and placement.verify_settled_helpers(root, task, attempt))
+                        settled = bool(task.get('worker_settled') and helpers_settled)
+                        scan = quota.scan_claude(path, binding['session'], binding['cwd'], binding['started_at'], settled=settled)
+                        for native_event in scan['events']:
+                            if native_event['classification'] in {'policy_rejected', 'policy_unclassified'}:
+                                quota.record_policy_event(task, attempt, native_event)
+                        coverage = scan['coverage']
+                        policy_events = [item for item in scan['events'] if item['classification'] in {'policy_rejected', 'policy_unclassified'}]
+                        other_events = [item for item in scan['events'] if item['classification'] not in {'policy_rejected', 'policy_unclassified'}]
+                        released = {}
+                        for item in task.get('policy_events', []):
+                            if item.get('native_event_key'):
+                                released[item['native_event_key']] = item.get('state')
+                        if (policy_events and not other_events and scan['manifest_complete'] and scan['settled']
+                                and all(released.get(quota.native_policy_key(attempt, item)) == 'released' for item in policy_events)):
+                            coverage = 'covered_with_released_denials'
+                        attempt['policy_coverage'] = {'status': coverage, 'manifest': scan['manifest'],
+                                                      'session': scan['session'], 'cwd': scan['cwd']}
+                    elif attempt['kind'] == 'codex':
+                        scan = quota.audit_codex_stream(path, binding['session'], binding['cwd'], binding['started_at'], [])
+                        attempt['policy_coverage'] = {'status': 'coverage_unverified', 'reason': 'unsupported_native_adapter',
+                                                      'session': scan['session'], 'cwd': scan['cwd'],
+                                                      'path': scan['path'], 'sha256': scan['sha256']}
+                    elif attempt['kind'] == 'agy':
+                        first = next((a.get('original_launch_request') for a in task['attempts']
+                                      if a.get('kind') == 'agy' and a.get('original_launch_request')), None)
+                        if not first:
+                            raise ValueError('agy original request is unavailable')
+                        metadata = path.parent.parent.parent.parent.parent / 'cache' / 'conversation_metadata.json'
+                        identity = agy.native_identity(path, metadata, binding['cwd'], first['prompt'],
+                            attempt['turn_launch_request']['prompt'], binding['started_at'], reuse=attempt.get('reuse', False))
+                        if identity['session'] != binding['session']:
+                            raise ValueError('agy session does not match binding')
+                        attempt['policy_coverage'] = {'status': 'coverage_unverified', 'reason': 'unsupported_native_adapter',
+                                                      'session': identity['session'], 'cwd': identity['cwd'],
+                                                      'path': str(path), 'sha256': identity['transcript_sha256']}
+                    else:
+                        raise ValueError('unsupported native policy adapter')
+                except (ValueError, OSError, KeyError, TypeError):
+                    attempt['policy_coverage'] = {'status': 'coverage_unverified', 'reason': 'native_scan_incomplete'}
+        result['policy_coverage'] = attempt['policy_coverage']
+        event(task, 'Scanned registered native policy coverage')
     elif args.command == 'policy-question':
         hold = task.get('policy_hold') or {}
-        if hold.get('state') != 'active' or hold.get('source') != 'exclusion_violation':
-            raise ValueError('policy question requires an active exclusion violation')
+        if hold.get('state') != 'active' or hold.get('source') not in {'exclusion_violation', 'native_policy'}:
+            raise ValueError('policy question requires an active policy hold')
         path = args.request_file
         if not path.is_absolute() or not path.is_relative_to(task_path(root, task['id']).parent):
             raise ValueError('policy question request must be inside the task directory')
@@ -1497,16 +1570,19 @@ def run(args, root):
             question = json.loads(raw)
         except (ValueError, UnicodeDecodeError) as error:
             raise ValueError('invalid policy question request') from error
-        expected = {'violation_id': hold.get('violation_id'), 'task': task['id'],
+        identity_field = 'violation_id' if hold['source'] == 'exclusion_violation' else 'native_event_key'
+        expected = {identity_field: hold.get(identity_field), 'task': task['id'],
                     'generation': hold.get('generation'), 'owner_epoch': placement.owner_epoch(task),
                     'lineage_digest': lineage_snapshot(root, task)['digest'],
                     'exclusions_digest': quota.exclusion_digest(task.get('denied_operations') or [])}
         if not isinstance(question, dict) or any(question.get(k) != v for k, v in expected.items()):
             raise ValueError('policy question request scope changed')
         answers = question.get('answer_by_choice')
+        release_choice = 'release_to_auto_v1' if task.get('quota_policy') == 'auto-v1' else 'release_to_legacy'
+        expected_choices = {'release_to_auto_v1', 'cancel'} if hold['source'] == 'exclusion_violation' else {release_choice, 'wait'}
         if (not isinstance(question.get('question'), str) or not question['question'].strip()
                 or not isinstance(question.get('asked_by'), str) or not question['asked_by'].strip()
-                or not isinstance(answers, dict) or set(answers) != {'release_to_auto_v1', 'cancel'}
+                or not isinstance(answers, dict) or set(answers) != expected_choices
                 or any(not isinstance(answer, str) or not answer.strip() for answer in answers.values())
                 or len(set(answers.values())) != 2):
             raise ValueError('policy question must present exactly the approved choices')
@@ -1519,10 +1595,11 @@ def run(args, root):
         event(task, 'Recorded exclusion-violation question intent', [str(path)])
     elif args.command == 'policy-release':
         hold = task.get('policy_hold') or {}
-        if hold.get('state') != 'active' or hold.get('source') != 'exclusion_violation':
-            raise ValueError('policy release requires an active exclusion violation')
+        if hold.get('state') != 'active' or hold.get('source') not in {'exclusion_violation', 'native_policy'}:
+            raise ValueError('policy release requires an active policy hold')
         request = hold.get('question_request') or {}
-        if (request.get('violation_id') != hold.get('violation_id')
+        identity_field = 'violation_id' if hold['source'] == 'exclusion_violation' else 'native_event_key'
+        if (request.get(identity_field) != hold.get(identity_field)
                 or request.get('generation') != hold.get('generation')
                 or request.get('owner_epoch') != placement.owner_epoch(task)
                 or request.get('lineage_digest') != lineage_snapshot(root, task)['digest']
@@ -1531,18 +1608,35 @@ def run(args, root):
         question_bytes = agy.read_regular(request['path'], limit=1024 * 1024)
         if hashlib.sha256(question_bytes).hexdigest() != request['sha256']:
             raise ValueError('exclusion-violation question request changed')
-        decision = quota.violation_decision(args.decision_file, args.decision_sha256, args.decision_key,
-                                            request, task.get('denied_operations') or [])
+        if hold['source'] == 'exclusion_violation':
+            decision = quota.violation_decision(args.decision_file, args.decision_sha256, args.decision_key,
+                                                request, task.get('denied_operations') or [])
+        else:
+            decision = quota.native_policy_decision(args.decision_file, args.decision_sha256, args.decision_key,
+                                                    request, task.get('denied_operations') or [], task.get('quota_policy') or 'legacy')
         if decision['choice'] == 'release_to_auto_v1' and task.get('quota_policy') != 'auto-v1':
             raise ValueError('this decision cannot migrate a legacy quota contract')
         if decision['choice'] == 'cancel' and task.get('linear') and task['linear'].get('state') != 'Canceled':
             raise ValueError('record Linear Canceled before cancelling the task')
         hold['state'] = 'released'
         hold['resolution'] = decision
-        task.setdefault('policy_events', []).append(dict(hold))
+        events = task.setdefault('policy_events', [])
+        events.append(dict(hold))
+        pending = {}
+        for item in events:
+            key = item.get('native_event_key') or item.get('violation_id')
+            if key:
+                pending[key] = item
+        remaining = [item for item in pending.values() if item.get('state') == 'active']
         task.pop('quota_selection', None)
-        task['state'] = 'retry' if decision['choice'] == 'release_to_auto_v1' else 'cancelled'
-        event(task, 'Owner resolved exclusion violation: ' + decision['choice'], [str(args.decision_file)])
+        if decision['choice'] == 'cancel':
+            task['state'] = 'cancelled'
+        elif remaining:
+            task['policy_hold'] = min(remaining, key=lambda item: item.get('generation', 0))
+            task['state'] = 'needs-user'
+        else:
+            task['state'] = 'retry'
+        event(task, 'Owner resolved policy hold: ' + decision['choice'], [str(args.decision_file)])
     elif args.command == 'quota-resolve':
         episode = task.get('quota_episode')
         if not isinstance(episode, dict) or episode.get('state') not in {

@@ -12,6 +12,12 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('native_release_contract', 'quota.py', "if not choice or doc.get('choice') != choice:", 'if False:', 'test_quota.ClaudePolicyScanTest.test_native_release_cannot_switch_contract'),
+    ('native_release_preserve', 'tasks.py', "hold['state'] = 'released'", "hold['state'] = 'released'\n        task['denied_operations'] = []", 'test_quota.ClaudePolicyScanTest.test_owner_release_preserves_exclusion_and_new_denial_reholds'),
+    ('native_release_fence', 'tasks.py', "released.get(quota.native_policy_key(attempt, item)) == 'released'", 'False', 'test_quota.ClaudePolicyScanTest.test_owner_release_preserves_exclusion_and_new_denial_reholds'),
+    ('native_reject_rehold', 'quota.py', "if any(event.get('native_event_key') == key for event in events):", 'if False:', 'test_quota.ClaudePolicyScanTest.test_policy_event_holds_only_affected_task_and_deduplicates'),
+    ('native_violation_priority', 'quota.py', "if not (previous.get('state') == 'active' and previous.get('source') == 'exclusion_violation'):", 'if True:', 'test_quota.ClaudePolicyScanTest.test_new_native_denial_cannot_replace_an_active_violation'),
+
     ('claude_child_membership', 'quota.py', '_claude_children(child_root) != children', 'False', 'test_quota.ClaudePolicyScanTest.test_clean_coverage_requires_stopped_and_stable_complete_children'),
     ('claude_child_link', 'quota.py', "item['child_id'] not in parent_links", 'False', 'test_quota.ClaudePolicyScanTest.test_clean_coverage_requires_stopped_and_stable_complete_children'),
     ('claude_nested_link', 'quota.py', 'parent is None or parent in parent_links', 'parent is None', 'test_quota.ClaudePolicyScanTest.test_nested_child_with_native_parent_link_can_use_distinct_cwd'),
@@ -24,7 +30,7 @@ MUTATIONS = [
     ('violation_reuse', 'tasks.py', "if args.reuse_agent and previous and (previous.get('reuse_forbidden') or any(", "if args.reuse_agent and previous and (False or any(", 'test_quota.NewTaskOriginTest.test_violation_release_keeps_exclusions_and_never_reuses_worker'),
     ('violation_choice', 'quota.py', "choice not in {'release_to_auto_v1', 'cancel'}", 'False', 'test_quota.NewTaskOriginTest.test_violation_decision_rejects_unauthorized_and_stale_choices'),
     ('violation_stale', 'quota.py', "doc['violation_id'] != expected.get('violation_id')", 'False', 'test_quota.NewTaskOriginTest.test_violation_decision_rejects_unauthorized_and_stale_choices'),
-    ('violation_grant_fields', 'quota.py', "set(granted) != {'resolution', 'exclusions_digest'}", 'False', 'test_quota.NewTaskOriginTest.test_violation_decision_rejects_unauthorized_and_stale_choices'),
+    ('violation_grant_fields', 'quota.py', "or granted.get('resolution') != choice or granted.get('exclusions_digest') != exclusion_digest(exclusions)):\n        raise ValueError('violation decision cannot authorize an excluded operation')", "or granted.get('resolution') != choice or granted.get('exclusions_digest') != exclusion_digest(exclusions)) and False:\n        raise ValueError('violation decision cannot authorize an excluded operation')", 'test_quota.NewTaskOriginTest.test_violation_decision_rejects_unauthorized_and_stale_choices'),
     ('violation_operation_names', 'quota.py', 'any(value in field for value in forbidden for field in fields)', 'False', 'test_quota.NewTaskOriginTest.test_violation_decision_rejects_unauthorized_and_stale_choices'),
 
     ('audit_actual_acceptance', 'tasks.py', "if args.state == 'accepted' and task.get('denied_operations') and task.get('attempts'):", 'if False:', 'test_quota.ExclusionAuditTest.test_actual_acceptance_records_violation_before_refusal'),
@@ -37,9 +43,9 @@ MUTATIONS = [
     ('stream_opaque', 'quota.py', "findings.append({'status': 'audit_unverified', 'matches': [],\n                                         'source': {'path': str(path), 'line': number,\n                                                    'sha256': hashlib.sha256(line).hexdigest()}})", 'pass', 'test_quota.ExclusionAuditTest.test_codex_stream_does_not_ignore_unmodeled_tool_calls'),
 
     ('audit_hold_source', 'quota.py', "'state': 'active', 'source': 'exclusion_violation'", "'state': 'active', 'source': 'native_policy'", 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),
-    ('audit_needs_user', 'quota.py', "task['state'] = 'needs-user'", 'pass', 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),
-    ('audit_clear_selection', 'quota.py', "task.pop('quota_selection', None)", 'pass', 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),
-    ('audit_clear_grant', 'quota.py', "task['quota_episode'].pop('owner_grant', None)", 'pass', 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),
+    ('audit_needs_user', 'quota.py', "task.setdefault('policy_events', []).append(dict(task['policy_hold']))\n            task['state'] = 'needs-user'", "task.setdefault('policy_events', []).append(dict(task['policy_hold']))\n            pass", 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),
+    ('audit_clear_selection', 'quota.py', "task['state'] = 'needs-user'\n            task.pop('quota_selection', None)", "task['state'] = 'needs-user'\n            pass", 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),
+    ('audit_clear_grant', 'quota.py', "task['quota_episode'].pop('owner_grant', None)\n            attempt['observed_model']", "pass\n            attempt['observed_model']", 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),
     ('audit_clear_observation', 'quota.py', "attempt['observed_model'] = attempt['observed_effort'] = None", 'pass', 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),
     ('audit_unverified_acceptance', 'tasks.py', "if args.state == 'accepted' and task.get('audit_unverified'):", 'if False:', 'test_quota.ExclusionAuditTest.test_unverified_audit_blocks_actual_acceptance'),
 
