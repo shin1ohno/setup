@@ -1,6 +1,7 @@
 from test_quota import legacy_new_args
 """Observe allocation commands, native identities and the receiving topology."""
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -174,13 +175,9 @@ class PlacementTest(unittest.TestCase):
     def test_auto_allocation_records_frozen_launch_and_unused_shell(self):
         import placement
         world = self.world('herdr1')
-        task = self.task('herdr1')
-        record = tasks.read_task(self.root, task)
-        record['quota_policy'] = 'auto-v1'
-        tasks.save_task(self.root, record)
-        with patch.object(placement, 'verify_auto_dispatch', return_value=True, create=True):
-            launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
-                                                         '--prompt', 'fixture prompt']), self.root)
+        task = self.auto_claude_task()
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
         launch_file = self.root / task / 'launch.json'
         launch_file.write_text(json.dumps(launch))
         shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,
@@ -197,13 +194,15 @@ class PlacementTest(unittest.TestCase):
             return result
         args = tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
                                          '--herdr-session', 'fixture', '--launch-file', str(launch_file)])
-        with patch.object(placement, 'native', native), patch.object(
-                placement, 'verify_auto_dispatch', return_value=True, create=True):
+        with patch.object(placement, 'native', native):
             raw_bind = tasks.parser().parse_args(['bind', task, '--owner', self.owner,
                                                   '--pane', 'w1:p9', '--terminal-id', 'foreign'])
             with self.assertRaisesRegex(ValueError, 'receipted allocation'):
                 tasks.run(raw_bind, self.root)
-            allocated = tasks.run(args, self.root)['placement']
+            try:
+                allocated = tasks.run(args, self.root)['placement']
+            except (ValueError, KeyError) as error:
+                self.fail('valid managed allocation did not return a shell receipt: ' + str(error))
             self.assertIn('unused_shell', allocated)
             self.assertIn('launch_binding', allocated)
             self.assertEqual(allocated['unused_shell']['pid'], shell.pid)
@@ -215,12 +214,17 @@ class PlacementTest(unittest.TestCase):
             bound = tasks.run(bind, self.root)['task']
             self.assertEqual(bound['state'], 'starting')
             self.assertEqual(bound['attempts'][-1]['binding_state'], 'allocated_not_started')
+            self.assertTrue(tasks.lineage_zero_execution(self.root, bound)['no_prior_execution'])
             changed = copy.deepcopy(bound)
             changed['attempts'][-1]['placement']['unused_shell']['pid'] += 1
             tasks.save_task(self.root, changed)
+            self.assertFalse(tasks.lineage_zero_execution(self.root, changed)['no_prior_execution'])
             with self.assertRaisesRegex(ValueError, 'shell identity differs'):
                 tasks.run(bind, self.root)
             tasks.save_task(self.root, bound)
+            started = copy.deepcopy(bound)
+            started['attempts'][-1]['native_started'] = True
+            self.assertFalse(tasks.lineage_zero_execution(self.root, started)['no_prior_execution'])
             running = tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'running',
                                                 '--note', 'fixture', '--evidence', 'fixture'])
             with self.assertRaisesRegex(ValueError, 'has not started'):
@@ -360,6 +364,53 @@ class PlacementTest(unittest.TestCase):
             '--kind', kind, '--model', 'model', '--effort', 'low', '--profile', 'dev',
             '--route', route, '--plan', str(plan), '--reason', 'fixture']), self.root)
         return new['id']
+
+    def auto_claude_task(self):
+        import placement
+        patch.object(Path, 'home', return_value=self.home).start()
+        self.addCleanup(patch.stopall)
+        setup = self.managed / 'setup'
+        setup.mkdir()
+        subprocess.run(['git', 'init', '-q', str(setup)], check=True)
+        sources = setup / 'cookbooks/claude-code/files/instructions/generated'
+        sources.mkdir(parents=True)
+        (sources / 'common.claude.md').write_text('common fixture')
+        (sources / 'dev.claude.md').write_text('dev fixture')
+        profile = self.home / '.agents/profiles/dev.claude.md'
+        profile.parent.mkdir(parents=True)
+        rendered = b'common fixture\ndev fixture'
+        profile.write_bytes(rendered)
+        origin = legacy_new_args(self.root, self.owner)
+        origin[origin.index('--quota-policy') + 1] = 'auto-v1'
+        pos = origin.index('--legacy-reason')
+        del origin[pos:pos + 2]
+        task = tasks.run(tasks.parser().parse_args(['new', '--owner', self.owner, '--topic', 'fixture',
+            '--cwd', str(self.repo), '--scope', 'task-local', '--acceptance', 'fixture',
+            '--linear-waiver', 'fixture', *origin]), self.root)['task']
+        directory = self.root / task['id']
+        plan_file = directory / 'plan.json'
+        plan = {'harness': 'claude', 'profile': 'dev', 'route': 'herdr1', 'model': 'opus', 'effort': 'high',
+                'cwd': str(self.repo), 'launch_ready': True, 'task_id': task['id'],
+                'owner_epoch': placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
+                'profile_file': str(profile), 'source_root': str(sources),
+                'instruction_bytes': len(rendered), 'instruction_sha256': hashlib.sha256(rendered).hexdigest(),
+                'argv': ['claude', '--model', 'opus', '--effort', 'high', '--append-system-prompt-file', str(profile)],
+                'env_set': {'CLAUDE_CODE_DISABLE_CLAUDE_MDS': '1'}, 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL']}
+        plan_file.write_text(json.dumps(plan))
+        selection = {'schema': 'quota-selection-request-v1', 'task_id': task['id'],
+            'owner_epoch': placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
+            'work_type': 'Documents, PRDs', 'stage': None, 'review_author': None, 'failed_check': False,
+            'long_work': False, 'base_models': None, 'profile': 'dev', 'route': 'herdr1',
+            'allowed_harnesses': ['claude'], 'required_tools': [],
+            'plans': {'claude': {'path': str(plan_file), 'sha256': hashlib.sha256(plan_file.read_bytes()).hexdigest()}}}
+        request = directory / 'selection.json'
+        request.write_text(json.dumps(selection))
+        tasks.run(tasks.parser().parse_args(['quota', task['id'], '--owner', self.owner, '--selection-file', str(request),
+            '--selection-sha256', hashlib.sha256(request.read_bytes()).hexdigest()]), self.root)
+        tasks.run(tasks.parser().parse_args(['attempt', task['id'], '--owner', self.owner, '--kind', 'claude',
+            '--model', 'opus', '--effort', 'high', '--profile', 'dev', '--route', 'herdr1',
+            '--plan', str(plan_file), '--reason', 'fixture']), self.root)
+        return task['id']
 
     def open(self, task, route='herdr1', command='worker-open', extra=(),session='fixture',prompt='fixture prompt'):
         argv = [command, task, '--owner', self.owner,

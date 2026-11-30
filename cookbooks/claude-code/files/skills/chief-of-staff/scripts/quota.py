@@ -749,7 +749,8 @@ def owner_request(receipt_path, controller_owner, action_id):
             'source_sha256': source_digest}
 
 
-def lineage_execution(tasks, request_key, action_id, index, *, child=None, parent=None, predecessor=None):
+def lineage_execution(tasks, request_key, action_id, index, *, child=None, parent=None, predecessor=None,
+                      verified_unstarted=None):
     """Summarize durable lineage execution; unknown history never proves no prior work."""
     if (not isinstance(index, dict) or index.get('schema') != 'lineage-execution-v1'
             or index.get('request_key') != request_key or index.get('action_id') != action_id):
@@ -771,6 +772,8 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
              if (task.get('origin') or task).get('request_key') == request_key
              and (task.get('origin') or task).get('action_id') == action_id}
     reserved, member_ids, prior = set(), set(), bool(pre_cutover)
+    allocation_intents, allocated_shells, reserve_nonces = {}, {}, {}
+    verified_unstarted = verified_unstarted or {}
     missing = False
     for task in pre_cutover:
         for attempt in task.get('attempts', []):
@@ -802,11 +805,24 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
             if (entry['task_id'], number) in reserved:
                 missing = True
             reserved.add((entry['task_id'], number))
+            reserve_nonces[(entry['task_id'], number)] = entry.get('nonce')
+        elif kind == 'allocation_intent':
+            key = (entry['task_id'], entry.get('attempt'))
+            if (key not in reserved or key in allocation_intents
+                    or not isinstance(entry.get('nonce'), str) or entry.get('nonce') != reserve_nonces.get(key)
+                    or not re.fullmatch(r'[a-f0-9]{32}', str(entry.get('allocation_id') or ''))):
+                missing = True
+            allocation_intents[key] = entry
         elif kind in {'start', 'helper_start', 'ambiguous_start'}:
             prior = True
         elif kind == 'allocated_shell':
-            # A stored boolean cannot prove the shell's current PID/start identity.
-            missing = True
+            key = (entry['task_id'], entry.get('attempt'))
+            intent = allocation_intents.get(key) or {}
+            if (key not in allocation_intents or key in allocated_shells
+                    or entry.get('allocation_id') != intent.get('allocation_id')
+                    or entry.get('nonce') != intent.get('nonce')):
+                missing = True
+            allocated_shells[key] = entry
         elif kind == 'pruned_task':
             missing = True
         else:
@@ -821,8 +837,23 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
                 missing = True
             if attempt.get('native_started') or attempt.get('start_unknown'):
                 prior = True
-            if any(attempt.get(field) for field in ('placement', 'pane', 'terminal_id', 'helpers',
-                                                     'session', 'native_session', 'observed_session', 'observed_source')):
+            key = (task_id, attempt.get('number'))
+            proof, intent = verified_unstarted.get(key), allocation_intents.get(key)
+            if attempt.get('placement'):
+                if (not isinstance(proof, dict) or not intent
+                        or proof.get('allocation_id') != intent.get('allocation_id')
+                        or (attempt.get('placement') or {}).get('allocation_id') != proof.get('allocation_id')
+                        or proof.get('nonce') != intent.get('nonce') or proof.get('nonce') != attempt.get('nonce')
+                        or (proof.get('phase') == 'shell' and (not allocated_shells.get(key)
+                            or allocated_shells[key].get('proof_sha256') != proof.get('proof_sha256')))
+                        or proof.get('phase') not in {'intent', 'shell'}):
+                    missing = True
+            if ((attempt.get('pane') or attempt.get('terminal_id')) and
+                    (not isinstance(proof, dict) or proof.get('phase') != 'shell'
+                     or attempt.get('pane') != proof.get('pane') or attempt.get('terminal_id') != proof.get('terminal_id'))):
+                missing = True
+            if any(attempt.get(field) for field in ('helpers', 'session', 'native_session',
+                                                     'observed_session', 'observed_source')):
                 missing = True
     for task_id, number in reserved:
         if task_id in known and not any(attempt.get('number') == number for attempt in known[task_id].get('attempts', [])):

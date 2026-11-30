@@ -383,6 +383,9 @@ puts JSON.generate(capture.configs)
         import tasks
         import placement
         import quota
+        from test_worker_placement import NativeWorld
+        world = NativeWorld('herdr1')
+        owner = world.owner
         setup = self.home / 'ManagedProjects/setup'
         setup.mkdir()
         subprocess.run(['git', 'init', '-q', str(setup)], check=True)
@@ -402,11 +405,11 @@ puts JSON.generate(capture.configs)
         source = state / 'brief.txt'
         source.write_text('owner fixture')
         receipt = state / 'owner.json'
-        receipt.write_text(json.dumps({'schema': 'owner-request-v1', 'controller_owner': 'controller',
+        receipt.write_text(json.dumps({'schema': 'owner-request-v1', 'controller_owner': owner,
             'request_key': 'request', 'action_id': 'action', 'source_kind': 'controller-brief',
             'source_path': str(source), 'source_sha256': hashlib.sha256(source.read_bytes()).hexdigest(),
             'source_locator': 'whole-file'}))
-        args = tasks.parser().parse_args(['new', '--owner', 'controller', '--topic', 'fixture', '--cwd', str(self.repo),
+        args = tasks.parser().parse_args(['new', '--owner', owner, '--topic', 'fixture', '--cwd', str(self.repo),
             '--scope', 'read-only', '--acceptance', 'fixture', '--linear-waiver', 'fixture', '--quota-policy', 'auto-v1',
             '--owner-request-ref', str(receipt), '--action-id', 'action', '--workspace-mode', 'repository_read'])
         task = tasks.run(args, state)['task']
@@ -428,7 +431,7 @@ puts JSON.generate(capture.configs)
                            'primary': {'usedPercent': 100, 'resetsAt': 4102444800}, 'secondary': None}}}).encode()
         status = {'status': 'received', 'process_proof': {'pid': 1, 'start_identity': 'fixture',
                     'executable_sha256': plan['native_executable_sha256']}}
-        command = tasks.parser().parse_args(['quota', task['id'], '--owner', 'controller', '--plan', str(path),
+        command = tasks.parser().parse_args(['quota', task['id'], '--owner', owner, '--plan', str(path),
                                              '--plan-sha256', digest])
         lock_observations = []
         def fake_rpc(*args, **kwargs):
@@ -447,7 +450,7 @@ puts JSON.generate(capture.configs)
              patch.object(quota, 'codex_status_rpc', side_effect=fake_rpc) as rpc, \
              contextlib.redirect_stdout(output):
             self.assertTrue(placement.verify_quota_plan(state, task, plan, digest))
-            self.assertEqual(tasks.main(['quota', task['id'], '--owner', 'controller', '--plan', str(path),
+            self.assertEqual(tasks.main(['quota', task['id'], '--owner', owner, '--plan', str(path),
                                          '--plan-sha256', digest]), 0)
             result = json.loads(output.getvalue())
             self.assertEqual(result['quota']['evidence']['signal']['status'], 'exhausted')
@@ -455,7 +458,7 @@ puts JSON.generate(capture.configs)
             self.assertEqual(lock_observations, [True])
             self.assertEqual(rpc.call_args.args[2], str(self.native_codex))
             codex_dir = task_dir / 'row-codex'
-            codex = self.prepare('codex', codex_dir, self.repo, 'gpt-6.1-sol', '--effort', 'high', '--route', 'hc',
+            codex = self.prepare('codex', codex_dir, self.repo, 'gpt-6.1-sol', '--effort', 'high', '--route', 'herdr1',
                 '--catalog', str(catalog), '--sources', str(sources),
                 '--codex-homes', str(self.home / '.agents/codex-homes'), '--task-id', task['id'],
                 '--owner-epoch', placement.owner_epoch(task), '--origin-receipt-sha256', task['origin']['receipt_sha256'])
@@ -466,21 +469,21 @@ puts JSON.generate(capture.configs)
             profiles.mkdir(parents=True)
             (profiles / 'dev.claude.md').write_bytes(b'common claude fixture\ndev claude fixture')
             claude_dir = task_dir / 'row-claude'
-            claude = self.prepare('claude', claude_dir, self.repo, 'sonnet', '--route', 'hc',
+            claude = self.prepare('claude', claude_dir, self.repo, 'sonnet', '--route', 'herdr1',
                 '--sources', str(sources), '--profiles-dir', str(profiles), '--task-id', task['id'],
                 '--owner-epoch', placement.owner_epoch(task), '--origin-receipt-sha256', task['origin']['receipt_sha256'])
             self.assertEqual(claude.returncode, 0, claude.stderr)
             claude_file = claude_dir / 'launch-plan.json'
             output.seek(0)
             output.truncate()
-            self.assertEqual(tasks.main(['quota', task['id'], '--owner', 'controller', '--plan', str(codex_file),
+            self.assertEqual(tasks.main(['quota', task['id'], '--owner', owner, '--plan', str(codex_file),
                                          '--plan-sha256', codex_sha]), 0)
             selected_task = tasks.read_task(state, task['id'])
             request = {'schema': 'quota-selection-request-v1', 'task_id': task['id'],
                 'owner_epoch': placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
                 'work_type': 'Implementation, well specified', 'stage': None, 'review_author': None,
-                'failed_check': False, 'long_work': False, 'base_models': None, 'profile': 'dev', 'route': 'hc',
-                'allowed_harnesses': ['codex', 'claude', 'agy'], 'required_tools': [],
+                'failed_check': False, 'long_work': False, 'base_models': None, 'profile': 'dev', 'route': 'herdr1',
+                'allowed_harnesses': ['codex', 'claude'], 'required_tools': [],
                 'plans': {'codex': {'path': str(codex_file), 'sha256': codex_sha},
                           'claude': {'path': str(claude_file), 'sha256': hashlib.sha256(claude_file.read_bytes()).hexdigest()}}}
             proposal = tasks.selection_inputs(state, selected_task, request, int(time.time()))
@@ -493,34 +496,42 @@ puts JSON.generate(capture.configs)
             request_sha = hashlib.sha256(request_file.read_bytes()).hexdigest()
             output.seek(0)
             output.truncate()
-            self.assertEqual(tasks.main(['quota', task['id'], '--owner', 'controller',
+            self.assertEqual(tasks.main(['quota', task['id'], '--owner', owner,
                                          '--selection-file', str(request_file), '--selection-sha256', request_sha]), 0)
             registered = tasks.read_task(state, task['id'])['quota_selection']
             self.assertEqual(registered['decision']['outcome']['selected'], 'claude')
             self.assertEqual(registered['source']['sha256'], request_sha)
             self.assertEqual(registered['decision']['outcome']['skipped'], ['codex'])
             request_file.write_text(json.dumps(request) + ' ')
-            selection_args = tasks.parser().parse_args(['quota', task['id'], '--owner', 'controller',
+            selection_args = tasks.parser().parse_args(['quota', task['id'], '--owner', owner,
                 '--selection-file', str(request_file), '--selection-sha256', request_sha])
             with self.assertRaisesRegex(ValueError, 'request digest changed'):
                 tasks.run(selection_args, state)
             request_file.write_bytes(raw_request := json.dumps(request).encode())
             self.assertEqual(hashlib.sha256(raw_request).hexdigest(), request_sha)
             selected_task = tasks.read_task(state, task['id'])
-            wrong = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',
-                '--model', 'wrong', '--effort', 'medium', '--profile', 'dev', '--route', 'hc',
+            wrong = tasks.parser().parse_args(['attempt', task['id'], '--owner', owner, '--kind', 'claude',
+                '--model', 'wrong', '--effort', 'medium', '--profile', 'dev', '--route', 'herdr1',
                 '--plan', str(claude_file), '--reason', 'fixture'])
             with self.assertRaisesRegex(ValueError, 'differs from its registered quota selection'):
                 tasks.run(wrong, state)
             self.assertEqual(tasks.read_task(state, task['id'])['attempts'], [])
-            reserve = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',
-                '--model', 'sonnet', '--effort', 'medium', '--profile', 'dev', '--route', 'hc',
+            reserve = tasks.parser().parse_args(['attempt', task['id'], '--owner', owner, '--kind', 'claude',
+                '--model', 'sonnet', '--effort', 'medium', '--profile', 'dev', '--route', 'herdr1',
                 '--plan', str(claude_file), '--reason', 'fixture'])
             reserved = tasks.run(reserve, state)['task']
             self.assertEqual(reserved['attempts'][-1]['kind'], 'claude')
             self.assertEqual(reserved['quota_selection']['reservation'],
                              {'attempt': 1, 'nonce': reserved['attempts'][-1]['nonce']})
             self.assertTrue(placement.verify_auto_dispatch(state, reserved, reserved['attempts'][-1], reserve))
+            wrong_model = json.loads(json.dumps(reserved))
+            wrong_model['attempts'][-1]['model'] = 'wrong'
+            with self.assertRaisesRegex(ValueError, 'differs from registered selection'):
+                placement.verify_auto_dispatch(state, wrong_model, wrong_model['attempts'][-1], reserve)
+            wrong_snapshot = json.loads(json.dumps(reserved))
+            wrong_snapshot['attempts'][-1]['launch_plan']['argv'].append('--dangerously-skip-permissions')
+            with self.assertRaisesRegex(ValueError, 'differs from registered selection'):
+                placement.verify_auto_dispatch(state, wrong_snapshot, wrong_snapshot['attempts'][-1], reserve)
             foreign = json.loads(json.dumps(reserved))
             foreign['quota_selection']['reservation']['nonce'] = 'foreign'
             with self.assertRaisesRegex(ValueError, 'attempt and nonce'):
@@ -533,7 +544,36 @@ puts JSON.generate(capture.configs)
             expired['quota_selection']['decision']['expires_at'] = 0
             with self.assertRaisesRegex(ValueError, 'lease expired'):
                 tasks.verify_current_selection(state, expired, allow_reserved=True)
-            selected_task = reserved
+            launch = tasks.run(tasks.parser().parse_args(['launch-command', task['id'], '--owner', owner,
+                                                         '--prompt', 'fixture task']), state)
+            launch_file = task_dir / 'launch.json'
+            launch_file.write_text(json.dumps(launch))
+            shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.addCleanup(shell.stdin.close)
+            self.addCleanup(shell.wait)
+            self.addCleanup(shell.terminate)
+            original_native = world.native
+            def native(argv, **kwargs):
+                result = original_native(argv, **kwargs)
+                if 'process-info' in argv and len(world.panes) >= 3 and argv[-1] == world.panes[-1]['pane_id']:
+                    result['result']['process_info'] = {'shell_pid': shell.pid, 'foreground_processes': [
+                        {'pid': shell.pid, 'argv': ['/bin/sh', '-c', 'read value']}]}
+                return result
+            with patch.object(placement, 'native', native):
+                opened = tasks.run(tasks.parser().parse_args(['worker-open', task['id'], '--owner', owner,
+                    '--herdr-session', 'fixture', '--launch-file', str(launch_file)]), state)['placement']
+                bound = tasks.run(tasks.parser().parse_args(['bind', task['id'], '--owner', owner,
+                    '--pane', opened['pane'], '--terminal-id', opened['terminal_id']]), state)['task']
+                self.assertEqual(bound['attempts'][-1]['binding_state'], 'allocated_not_started')
+                self.assertLessEqual(bound['quota_selection']['decision']['expires_at'], registered['decision']['expires_at'])
+                self.assertTrue(tasks.lineage_zero_execution(state, bound)['no_prior_execution'])
+                self.assertTrue(placement.verify_auto_dispatch(state, bound, bound['attempts'][-1], reserve))
+                events = tasks.read_lineage_index(state, bound['origin'])['entries']
+                self.assertEqual([event['kind'] for event in events],
+                                 ['member', 'reserve', 'allocation_intent', 'allocated_shell'])
+                self.assertFalse(any('start' in call for call in world.calls))
+            selected_task = bound
             original_codex = codex_file.read_bytes()
             codex_file.write_bytes(original_codex + b' ')
             with self.assertRaisesRegex(ValueError, 'candidate plan changed'):

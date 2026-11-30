@@ -1306,14 +1306,20 @@ def read_lineage_index(root, origin):
 
 def append_lineage_index(root, origin, event_item, *, create=False, expected_head=None):
     if (not isinstance(event_item, dict) or not TASK_ID.fullmatch(str(event_item.get('task_id') or ''))
-            or event_item.get('kind') not in {'member', 'reserve', 'start', 'helper_start',
+            or event_item.get('kind') not in {'member', 'reserve', 'allocation_intent', 'start', 'helper_start',
                                                'ambiguous_start', 'allocated_shell', 'pruned_task'}):
         raise ValueError('invalid lineage execution event')
     if event_item['kind'] == 'member' and not re.fullmatch(r'[a-f0-9]{64}', str(event_item.get('origin_receipt_sha256') or '')):
         raise ValueError('lineage member requires its origin receipt digest')
-    if event_item['kind'] in {'reserve', 'start', 'helper_start', 'ambiguous_start', 'allocated_shell'} and (
+    if event_item['kind'] in {'reserve', 'allocation_intent', 'start', 'helper_start', 'ambiguous_start', 'allocated_shell'} and (
             type(event_item.get('attempt')) is not int or event_item['attempt'] < 1):
         raise ValueError('lineage execution event requires an attempt number')
+    if event_item['kind'] in {'allocation_intent', 'allocated_shell'} and (
+            not re.fullmatch(r'[a-f0-9]{16}', str(event_item.get('nonce') or ''))
+            or not re.fullmatch(r'[a-f0-9]{32}', str(event_item.get('allocation_id') or ''))
+            or (event_item['kind'] == 'allocated_shell'
+                and not re.fullmatch(r'[a-f0-9]{64}', str(event_item.get('proof_sha256') or '')))):
+        raise ValueError('lineage allocation event identity is invalid')
     new_directory = not (root / '.quota-lineage').exists()
     directory = placement.directory(root / '.quota-lineage', create=True)
     quota._private_parent(directory)
@@ -1360,7 +1366,7 @@ def append_lineage_index(root, origin, event_item, *, create=False, expected_hea
     return digest
 
 
-def lineage_zero_execution(root, task):
+def lineage_zero_execution(root, task, *, pending_allocation=None):
     """Reconcile the durable index against all surviving task records."""
     origin = task.get('origin')
     if not isinstance(origin, dict):
@@ -1370,6 +1376,36 @@ def lineage_zero_execution(root, task):
     if index['heads'][-1] != snapshot['index_head']:
         raise ValueError('lineage execution index changed during reconciliation')
     all_tasks = [task if item.get('id') == task['id'] else item for item in ledger_tasks(root)]
+    verified = {}
+    for member_task in all_tasks:
+        if ((member_task.get('origin') or {}).get('request_key') != origin.get('request_key')
+                or (member_task.get('origin') or {}).get('action_id') != origin.get('action_id')):
+            continue
+        for attempt in member_task.get('attempts', []):
+            member = attempt.get('placement')
+            if not isinstance(member, dict) or attempt.get('native_started') or attempt.get('start_unknown'):
+                continue
+            key = (member_task['id'], attempt.get('number'))
+            intents = [entry for entry in index['entries'] if entry.get('kind') == 'allocation_intent'
+                       and entry.get('task_id') == key[0] and entry.get('attempt') == key[1]
+                       and entry.get('nonce') == attempt.get('nonce')
+                       and entry.get('allocation_id') == member.get('allocation_id')]
+            if len(intents) != 1 or member.get('role') != 'worker':
+                continue
+            if (member.get('state') == 'reserved' or (member.get('state') == 'creating'
+                    and pending_allocation == member.get('allocation_id'))) and not any(member.get(field) for field in
+                    ('pane', 'terminal_id', 'creation_receipt', 'native_receipt')):
+                verified[key] = {'allocation_id': member['allocation_id'], 'nonce': attempt['nonce'], 'phase': 'intent'}
+            elif member.get('state') == 'ready' and member.get('unused_shell'):
+                try:
+                    proof = placement.verify_allocated_shell(root, member_task, attempt,
+                                                              member.get('pane'), member.get('terminal_id'))
+                except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+                    continue
+                digest = hashlib.sha256(placement.compact(proof).encode()).hexdigest()
+                verified[key] = {'allocation_id': member['allocation_id'], 'nonce': attempt['nonce'],
+                                 'phase': 'shell', 'proof_sha256': digest,
+                                 'pane': member.get('pane'), 'terminal_id': member.get('terminal_id')}
     predecessor_id = origin.get('predecessor')
     predecessor = next((item for item in all_tasks if item.get('id') == predecessor_id), None)
     if predecessor_id and predecessor is None:
@@ -1377,7 +1413,8 @@ def lineage_zero_execution(root, task):
     old_predecessor = predecessor_id if predecessor and not predecessor.get('origin') else None
     linear = task.get('linear') or {}
     execution = quota.lineage_execution(all_tasks, origin['request_key'], origin['action_id'], index,
-        child=linear.get('child'), parent=linear.get('parent'), predecessor=old_predecessor)
+        child=linear.get('child'), parent=linear.get('parent'), predecessor=old_predecessor,
+        verified_unstarted=verified)
     return {**execution, 'index_head': index['heads'][-1], 'lineage_digest': snapshot['digest']}
 
 
@@ -1424,7 +1461,7 @@ def registered_codex_signal(root, task, receipt, *, codex_home, executable, at):
     return signal
 
 
-def prestart_codex_skip_proposal(root, task, receipt, *, codex_home, executable, at):
+def prestart_codex_skip_proposal(root, task, receipt, *, codex_home, executable, at, pending_allocation=None):
     """Propose a pre-start skip only from the registered signal and whole lineage.
 
     This is not dispatch authority: prepared plan, candidate eligibility and the
@@ -1439,7 +1476,7 @@ def prestart_codex_skip_proposal(root, task, receipt, *, codex_home, executable,
     observed = datetime.fromisoformat(receipt['observed_at'].replace('Z', '+00:00')).timestamp()
     if at >= observed + 60:
         raise ValueError('pre-start skip requires a fresh registered status')
-    execution = lineage_zero_execution(root, task)
+    execution = lineage_zero_execution(root, task, pending_allocation=pending_allocation)
     if not execution['no_prior_execution'] or execution['history_incomplete']:
         raise ValueError('pre-start skip requires complete zero-execution lineage')
     return {'authority': 'proposal_only', 'harness': 'codex', 'signal': signal,
@@ -1448,7 +1485,7 @@ def prestart_codex_skip_proposal(root, task, receipt, *, codex_home, executable,
             'expires_at': min(int(observed + 60), signal['reset'])}
 
 
-def selection_inputs(root, task, document, at, *, allow_reserved=False):
+def selection_inputs(root, task, document, at, *, allow_reserved=False, pending_allocation=None):
     """Independently inspect the proposed row, plans and registered native signals."""
     if task.get('quota_policy') != 'auto-v1' or type(at) is not int:
         raise ValueError('selection inputs require auto-v1 and an integer decision time')
@@ -1515,7 +1552,8 @@ def selection_inputs(root, task, document, at, *, allow_reserved=False):
                     signals[item].get('status') == 'exhausted' and signals[item].get('reset', 0) > at
                     for item in candidates[:candidates.index('codex')])):
                 prestart_codex_skip_proposal(root, task, receipt, codex_home=plan['codex_home'],
-                                             executable=plan['native_executable'], at=at)
+                                             executable=plan['native_executable'], at=at,
+                                             pending_allocation=pending_allocation)
             signals['codex'] = signal
     context = {'task': task['id'], 'owner': task['owner'], 'owner_epoch': placement.owner_epoch(task),
                'origin_receipt_sha256': (task.get('origin') or {}).get('receipt_sha256'),
@@ -1530,7 +1568,7 @@ def selection_inputs(root, task, document, at, *, allow_reserved=False):
             'signals': signals, 'excluded': proposal['excluded']}
 
 
-def verify_current_selection(root, task, *, allow_reserved=False):
+def verify_current_selection(root, task, *, allow_reserved=False, pending_allocation=None):
     """Recompute a registered, unexpired selection from its actual source and native receipts."""
     saved = task.get('quota_selection') or {}
     source = saved.get('source') or {}
@@ -1550,7 +1588,8 @@ def verify_current_selection(root, task, *, allow_reserved=False):
     if (type(old.get('issued_at')) is not int or type(old.get('expires_at')) is not int
             or not old['issued_at'] <= at < old['expires_at'] or old['expires_at'] > old['issued_at'] + 60):
         raise ValueError('quota selection lease expired or is invalid')
-    current = selection_inputs(root, task, document, at, allow_reserved=allow_reserved)
+    current = selection_inputs(root, task, document, at, allow_reserved=allow_reserved,
+                               pending_allocation=pending_allocation)
     decision = current['decision']
     if (old['expires_at'] > decision['expires_at'] or any(old.get(key) != decision.get(key) for key in
             ('authority', 'context_sha256', 'signals_sha256', 'candidates', 'outcome'))
@@ -1559,6 +1598,39 @@ def verify_current_selection(root, task, *, allow_reserved=False):
     if old.get('outcome', {}).get('status') != 'selected':
         raise ValueError('quota selection does not authorize a worker')
     return document, current
+
+
+def advance_selection(root, task, *, pending_allocation=None):
+    """Rebind only an authorized allocation transition without extending its lease."""
+    saved = task.get('quota_selection') or {}
+    source = saved.get('source') or {}
+    path = Path(source.get('path') or '')
+    if not path.is_absolute() or not path.is_relative_to(task_path(root, task['id']).parent):
+        raise ValueError('selection transition has no task-local source')
+    raw = agy.read_regular(path, limit=1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != source.get('sha256'):
+        raise ValueError('selection transition source changed')
+    document = json.loads(raw)
+    at = int(datetime.now(timezone.utc).timestamp())
+    old_decision = saved.get('decision') or {}
+    if (type(old_decision.get('issued_at')) is not int or type(old_decision.get('expires_at')) is not int
+            or not old_decision['issued_at'] <= at < old_decision['expires_at']):
+        raise ValueError('selection transition lease expired')
+    current = selection_inputs(root, task, document, at, allow_reserved=True, pending_allocation=pending_allocation)
+    old_context, new_context = saved.get('context') or {}, current['context']
+    changed = {'lineage_digest', 'index_head'}
+    if ({key: value for key, value in old_context.items() if key not in changed} !=
+            {key: value for key, value in new_context.items() if key not in changed}
+            or old_decision.get('outcome') != current['decision']['outcome']
+            or saved.get('signals') != current['signals'] or saved.get('excluded') != current['excluded']):
+        raise ValueError('selection transition changed decision or non-lineage scope')
+    task.setdefault('quota_selection_history', []).append(json.loads(json.dumps(saved)))
+    decision = current['decision']
+    decision['issued_at'] = old_decision['issued_at']
+    decision['expires_at'] = min(decision['expires_at'], old_decision['expires_at'])
+    task['quota_selection'] = {'source': source, 'context': new_context, 'decision': decision,
+                               'signals': current['signals'], 'excluded': current['excluded'],
+                               'reservation': saved.get('reservation')}
 
 
 def audit_attempt(root, task, attempt):
@@ -2962,6 +3034,8 @@ def run(args, root):
         if args.pane:
             attempt["pane"] = args.pane
             attempt["terminal_id"] = args.terminal_id
+            if pending_shell:
+                advance_selection(root, task)
         if args.model:
             attempt["model"] = args.model
             attempt["observed_model"] = args.model

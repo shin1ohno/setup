@@ -530,15 +530,23 @@ def verify_claude_plan(root, task, plan):
 def verify_auto_dispatch(root, task, attempt, args):
     """Recompute the registered lease and bind it to this reserved attempt."""
     import tasks
-    document, verified = tasks.verify_current_selection(root, task, allow_reserved=True)
+    document, verified = tasks.verify_current_selection(root, task, allow_reserved=True,
+        pending_allocation=getattr(args, '_pending_allocation', None))
     reservation = (task.get('quota_selection') or {}).get('reservation') or {}
     if reservation != {'attempt': attempt.get('number'), 'nonce': attempt.get('nonce')}:
         raise ValueError('quota selection is not bound to this attempt and nonce')
     outcome = verified['decision']['outcome']
     reference = document['plans'].get(attempt.get('kind')) or {}
     frozen_path = attempt.get('default_plan') if attempt.get('kind') == 'agy' else attempt.get('plan')
+    cell = verified['context']['row']['cells'].get(attempt.get('kind'))
+    if attempt.get('kind') == 'codex' and cell is None:
+        cell = verified['context']['row'].get('codex_quota_fallback')
+    frozen_plan = attempt.get('default_launch_plan') if attempt.get('kind') == 'agy' else attempt.get('launch_plan')
+    current_plan = json.loads(read_bytes(reference.get('path') or '', limit=1024 * 1024))
     if (outcome.get('selected') != attempt.get('kind') or reference.get('path') != frozen_path
-            or attempt.get('route') != document.get('route') or attempt.get('profile') != document.get('profile')):
+            or attempt.get('route') != document.get('route') or attempt.get('profile') != document.get('profile')
+            or not isinstance(cell, dict) or attempt.get('model') != cell.get('model')
+            or attempt.get('effort') != cell.get('effort') or frozen_plan != current_plan):
         raise ValueError('reserved worker differs from registered selection')
     return True
 
@@ -2444,6 +2452,13 @@ def open_allocation(root, task, args, save_task):
         if launch_binding:
             member['launch_binding'] = launch_binding
         record['placement'] = member
+        if task.get('quota_policy') == 'auto-v1' and not helper:
+            import tasks
+            task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'],
+                {'kind': 'allocation_intent', 'task_id': task['id'], 'attempt': attempt['number'],
+                 'nonce': attempt['nonce'], 'allocation_id': member['allocation_id']},
+                expected_head=task['lineage']['index_head'])
+            tasks.advance_selection(root, task)
         if helper:
             member['creation_audit']=record.get('helper_audit')
         else:
@@ -2466,6 +2481,9 @@ def open_allocation(root, task, args, save_task):
                     group = new_group(root, registry, key, task, backend, group)
     else:
         group = new_group(root, registry, key, task, backend)
+    if task.get('quota_policy') == 'auto-v1' and not helper:
+        import tasks
+        tasks.verify_current_selection(root, task, allow_reserved=True)
     member.update(generation=group['generation'], workspace_id=group['workspace_id'])
     if isinstance(backend, Hc):
         member.update(tab_id='cos-tab-'+member['allocation_id'], doc_pane='cos-pane-'+member['allocation_id'])
@@ -2482,6 +2500,9 @@ def open_allocation(root, task, args, save_task):
     member['state'] = 'creating'
     group['state'] = 'ready'
     group['members'].append(member)
+    if task.get('quota_policy') == 'auto-v1' and not helper:
+        tasks.advance_selection(root, task, pending_allocation=member['allocation_id'])
+        args._pending_allocation = member['allocation_id']
     save_task(root, task)
     save_registry(root, registry)
     path = Path(root) / task['id'] / ('placement-'+str(attempt['number'])) / (member['allocation_id']+'.json')
@@ -2503,6 +2524,14 @@ def open_allocation(root, task, args, save_task):
         if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Herdr):
             member['unused_shell'] = capture_unused_shell(backend, member)
         member['state'] = 'ready'
+        if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Herdr) and not helper:
+            task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'],
+                {'kind': 'allocated_shell', 'task_id': task['id'], 'attempt': attempt['number'],
+                 'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
+                 'proof_sha256': hashlib.sha256(compact(member['unused_shell']).encode()).hexdigest()},
+                expected_head=task['lineage']['index_head'])
+            tasks.advance_selection(root, task)
+            args._pending_allocation = None
         if helper:
             record.update(pane=member['pane'], terminal_id=member['terminal_id'])
         save_task(root, task)
@@ -2510,6 +2539,8 @@ def open_allocation(root, task, args, save_task):
         return dict(placement=member, helper=record if helper else None, already_open=False,
                     process_created=isinstance(backend, Hc), env_unset=(recipe or {}).get('env_unset', []))
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        if hasattr(args, '_pending_allocation'):
+            args._pending_allocation = None
         record['watch_required'] = bool(member.get('pane') and isinstance(backend, Hc))
         save_task(root, task)
         save_registry(root, registry)

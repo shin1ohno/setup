@@ -854,6 +854,29 @@ class OwnerRequestTest(unittest.TestCase):
 
 
 class LineageExecutionTest(unittest.TestCase):
+    def test_verified_unused_shell_requires_matching_chained_allocation(self):
+        origin = {'request_key': 'request-1', 'action_id': 'action-1', 'receipt_sha256': 'a' * 64}
+        allocation, nonce, digest = 'c' * 32, 'd' * 16, 'e' * 64
+        attempt = {'number': 1, 'nonce': nonce, 'placement': {'allocation_id': allocation},
+                   'pane': 'p1', 'terminal_id': 't1'}
+        task = {'id': 'one', 'quota_policy': 'auto-v1', 'origin': origin, 'attempts': [attempt]}
+        common = {'task_id': 'one', 'request_key': 'request-1', 'action_id': 'action-1', 'attempt': 1, 'nonce': nonce}
+        reserve = dict(common, kind='reserve')
+        intent = dict(common, kind='allocation_intent', allocation_id=allocation)
+        shell = dict(common, kind='allocated_shell', allocation_id=allocation, proof_sha256=digest)
+        proof = {('one', 1): {'allocation_id': allocation, 'nonce': nonce, 'phase': 'shell',
+                              'proof_sha256': digest, 'pane': 'p1', 'terminal_id': 't1'}}
+        index = self.index([self.member('one'), reserve, intent, shell])
+        self.assertTrue(quota.lineage_execution([task], 'request-1', 'action-1', index,
+                                                verified_unstarted=proof)['no_prior_execution'])
+        self.assertFalse(quota.lineage_execution([task], 'request-1', 'action-1', index)['no_prior_execution'])
+        bad = dict(proof[('one', 1)], proof_sha256='f' * 64)
+        self.assertFalse(quota.lineage_execution([task], 'request-1', 'action-1', index,
+                         verified_unstarted={('one', 1): bad})['no_prior_execution'])
+        attempt['placement']['allocation_id'] = 'f' * 32
+        self.assertFalse(quota.lineage_execution([task], 'request-1', 'action-1', index,
+                                                verified_unstarted=proof)['no_prior_execution'])
+
     def index(self, entries=()):
         return {'schema': 'lineage-execution-v1', 'request_key': 'request-1', 'action_id': 'action-1', 'entries': list(entries)}
 
