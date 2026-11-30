@@ -395,9 +395,9 @@ def read_quota_decision(path, digest, pointer, expected):
         raise ValueError('expected decision scope is incomplete')
     if (not re.fullmatch(r'[0-9a-f]{16}', str(expected['task']))
             or expected['harness'] not in {'codex', 'agy'}
-            or any(type(expected[k]) is not int or expected[k] < 1 for k in ('generation', 'owner_epoch'))
+            or type(expected['generation']) is not int or expected['generation'] < 1
             or any(not isinstance(expected[k], str) or not re.fullmatch(r'[0-9a-f]{64}', expected[k])
-                   for k in ('lineage_digest', 'remainder_digest', 'exclusions_digest'))):
+                   for k in ('lineage_digest', 'remainder_digest', 'exclusions_digest', 'owner_epoch'))):
         raise ValueError('expected decision scope has invalid types')
     actual = {'task': doc['task'], 'harness': episode.get('harness'), 'generation': episode.get('generation'),
               'lineage_digest': lineage.get('digest'), 'remainder_digest': doc['granted'].get('remainder_digest'),

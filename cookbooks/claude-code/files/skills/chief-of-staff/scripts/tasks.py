@@ -217,7 +217,7 @@ def parser():
     journal = sub.add_parser("journal", help="Append one line to today's controller journal")
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
-    for name in ("show", "attempt", "bind", "update", "reported", "extend", "receive", "observe",
+    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota-resolve", "receive", "observe",
                  "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "placement-prune", "settle", "launch-command", "wait-on"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
@@ -320,6 +320,10 @@ def parser():
             cmd.add_argument("--evidence", action="append", type=nonempty, default=[])
             cmd.add_argument("--check", type=nonempty,
                              help="ID printed by an earlier `check` call (envelope-v1 accepted)")
+        elif name == "quota-resolve":
+            cmd.add_argument("--decision-file", required=True, type=Path)
+            cmd.add_argument("--decision-sha256", required=True, type=nonempty)
+            cmd.add_argument("--decision-key", required=True, type=nonempty)
         elif name in {"reported", "extend"}:
             cmd.add_argument("--note", required=True, type=nonempty)
             if name == "extend":
@@ -1412,6 +1416,42 @@ def run(args, root):
                 "previous": previous, "acceptance": args.acceptance,
                 "attempt": len(task["attempts"])}
             record_cleared_wait(task, cleared)
+    elif args.command == 'quota-resolve':
+        episode = task.get('quota_episode')
+        if not isinstance(episode, dict) or episode.get('state') not in {
+                'post_start_owner_pending', 'quota_reset_wait', 'claude_remainder_pending'}:
+            raise ValueError('quota resolution requires a delivered active episode')
+        if episode.get('task') != task['id'] or episode.get('owner_epoch') != placement.owner_epoch(task):
+            raise ValueError('quota episode belongs to a different task or owner epoch')
+        snapshot = lineage_snapshot(root, task)
+        if episode.get('lineage_digest') != snapshot['digest']:
+            raise ValueError('quota episode lineage changed')
+        expected = {'task': task['id'], 'harness': episode['harness'], 'generation': episode['generation'],
+                    'owner_epoch': episode['owner_epoch'], 'lineage_digest': episode['lineage_digest'],
+                    'remainder_digest': episode['remainder_digest'], 'exclusions_digest': episode['exclusions_digest'],
+                    'question': episode['question'], 'asked_by': episode['asked_by'],
+                    'answer_by_choice': episode['answer_by_choice']}
+        decision = quota.read_quota_decision(args.decision_file, args.decision_sha256, args.decision_key, expected)
+        if any(item.get('source', {}).get('sha256') == args.decision_sha256
+               for item in episode.get('decisions', [])):
+            raise ValueError('quota decision has already been consumed')
+        episode.setdefault('decisions', []).append(decision)
+        if decision['choice'] == 'wait_same':
+            episode['state'] = 'quota_reset_wait'
+            episode.pop('owner_grant', None)
+        elif decision['choice'] == 'authorize_claude_remainder':
+            episode['state'] = 'claude_remainder_pending'
+            episode['owner_grant'] = {'resolution': 'authorize_claude_remainder',
+                'episode_generation': episode['generation'], 'decision_sha256': args.decision_sha256,
+                'lineage_digest': episode['lineage_digest'], 'remainder_digest': episode['remainder_digest'],
+                'exclusions_digest': episode['exclusions_digest'], 'task': task['id'], 'target': 'claude'}
+        else:
+            episode['state'] = 'blocked'
+            episode['owner_resolution'] = decision['choice']
+            episode.pop('owner_grant', None)
+        task.pop('quota_selection', None)
+        task['state'] = 'needs-user'
+        event(task, 'Recorded owner quota decision: ' + decision['choice'], [str(args.decision_file)])
     elif args.command == "settle":
         if not args.owner or task["state"] not in {"needs-user", "cancelled"} or not task["attempts"]:
             raise ValueError("settle requires an owned needs-user/cancelled attempt")

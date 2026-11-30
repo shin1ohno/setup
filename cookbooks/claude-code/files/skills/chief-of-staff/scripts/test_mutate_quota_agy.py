@@ -12,6 +12,12 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('resolve_target', 'tasks.py', "'task': task['id'], 'target': 'claude'", "'task': task['id'], 'target': 'codex'", 'test_quota.NewTaskOriginTest.test_quota_resolve_wait_answer_never_grants_claude'),
+    ('resolve_exclusions', 'tasks.py', "'exclusions_digest': episode['exclusions_digest'], 'task': task['id'], 'target': 'claude'", "'exclusions_digest': 'changed', 'task': task['id'], 'target': 'claude'", 'test_quota.NewTaskOriginTest.test_quota_resolve_wait_answer_never_grants_claude'),
+
+    ('resolve_replay', 'tasks.py', "any(item.get('source', {}).get('sha256') == args.decision_sha256\n               for item in episode.get('decisions', []))", 'False', 'test_quota.NewTaskOriginTest.test_quota_resolve_wait_answer_never_grants_claude'),
+    ('resolve_wait_no_grant', 'tasks.py', "episode['state'] = 'quota_reset_wait'\n            episode.pop('owner_grant', None)", "episode['state'] = 'quota_reset_wait'\n            episode['owner_grant'] = {}", 'test_quota.NewTaskOriginTest.test_quota_resolve_wait_answer_never_grants_claude'),
+
     ('budget_lineage', 'tasks.py', "lineage['spent'] >= task[\"max_attempts\"]", "len(task['attempts']) >= task[\"max_attempts\"]", 'test_quota.NewTaskOriginTest.test_rerun_spends_whole_lineage_budget'),
     ('budget_extension_hash', 'quota.py', "if hashlib.sha256(raw).hexdigest() != digest:\n        raise ValueError('extension decision digest changed')", "if False:\n        raise ValueError('extension decision digest changed')", 'test_quota.NewTaskOriginTest.test_lineage_budget_extension_uses_owner_decision_file'),
     ('budget_extension_inheritance', 'tasks.py', "task['max_attempts'] = max(task['max_attempts'], inherited['max_attempts'])", 'pass', 'test_quota.NewTaskOriginTest.test_lineage_budget_extension_uses_owner_decision_file'),

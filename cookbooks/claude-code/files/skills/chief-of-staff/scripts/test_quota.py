@@ -298,12 +298,12 @@ class QuotaDecisionTest(unittest.TestCase):
                 'question': 'Wait or authorize remainder?', 'answer': 'Wait on the same harness',
                 'granted': {'remainder_digest': 'a' * 64, 'exclusions_digest': 'e' * 64},
                 'asked_by': 'controller', 'at': '2026-11-30T10:00:00Z',
-                'episode': {'harness': 'codex', 'generation': 1, 'owner_epoch': 3},
+                'episode': {'harness': 'codex', 'generation': 1, 'owner_epoch': 'c' * 64},
                 'lineage': {'digest': 'b' * 64}, 'choice': 'wait_same'}
 
     def expected(self):
         return {'task': '0011223344556677', 'harness': 'codex', 'generation': 1,
-                'owner_epoch': 3, 'lineage_digest': 'b' * 64, 'remainder_digest': 'a' * 64,
+                'owner_epoch': 'c' * 64, 'lineage_digest': 'b' * 64, 'remainder_digest': 'a' * 64,
                 'exclusions_digest': 'e' * 64, 'question': 'Wait or authorize remainder?',
                 'asked_by': 'controller', 'answer_by_choice': {'wait_same': 'Wait on the same harness',
                    'authorize_claude_remainder': 'Authorize Claude remainder'}}
@@ -323,7 +323,7 @@ class QuotaDecisionTest(unittest.TestCase):
                           'remainder_digest', 'exclusions_digest'):
                 expected = self.expected()
                 expected[field] = {'task': 'ffeeddccbbaa9988', 'harness': 'agy', 'generation': 2,
-                                   'owner_epoch': 4, 'lineage_digest': 'c' * 64,
+                                   'owner_epoch': 'd' * 64, 'lineage_digest': 'c' * 64,
                                    'remainder_digest': 'c' * 64, 'exclusions_digest': 'c' * 64}[field]
                 with self.subTest(field=field), self.assertRaises(ValueError):
                     self.check(root, self.decision(), expected)
@@ -542,6 +542,52 @@ class NewTaskOriginTest(unittest.TestCase):
         third = tasks.run(self.args('--predecessor-task', second['id']), self.root)['task']
         self.assertEqual(third['max_attempts'], 4)
         self.assertEqual(third['lineage']['spent_attempts'], 4)
+
+    def test_quota_resolve_wait_answer_never_grants_claude(self):
+        task = tasks.run(self.args(), self.root)['task']
+        digest = tasks.lineage_snapshot(self.root, task)['digest']
+        epoch = tasks.placement.owner_epoch(task)
+        episode = {'state': 'post_start_owner_pending', 'task': task['id'], 'harness': 'codex',
+                   'generation': 1, 'owner_epoch': epoch, 'lineage_digest': digest,
+                   'remainder_digest': 'a' * 64, 'exclusions_digest': 'e' * 64,
+                   'question': 'Wait or authorize remainder?', 'asked_by': 'front',
+                   'answer_by_choice': {'wait_same': 'Wait', 'authorize_claude_remainder': 'Authorize'}}
+        task['quota_episode'] = episode
+        task['state'] = 'needs-user'
+        tasks.save_task(self.root, task)
+        doc = {'kind': 'owner decision via question tool', 'task': task['id'], 'request': 'request.json',
+               'verified_by_front': 'verified fixture', 'question': episode['question'], 'answer': 'Wait',
+               'asked_by': 'front', 'at': '2026-11-30T10:00:00Z', 'choice': 'wait_same',
+               'episode': {'harness': 'codex', 'generation': 1, 'owner_epoch': epoch},
+               'lineage': {'digest': digest}, 'granted': {'remainder_digest': 'a' * 64, 'exclusions_digest': 'e' * 64}}
+        path = self.root / task['id'] / 'decision.json'
+        path.write_text(json.dumps(doc))
+        def resolve():
+            return tasks.run(tasks.parser().parse_args(['quota-resolve', task['id'], '--owner', 'controller',
+                '--decision-file', str(path), '--decision-sha256', hashlib.sha256(path.read_bytes()).hexdigest(),
+                '--decision-key', '/answer']), self.root)
+        doc['episode']['generation'] = 2
+        path.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, 'scope'):
+            resolve()
+        doc['episode']['generation'] = 1
+        doc['choice'] = 'authorize_claude_remainder'
+        path.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, 'choice'):
+            resolve()
+        doc['choice'] = 'wait_same'
+        path.write_text(json.dumps(doc))
+        current = resolve()['task']
+        self.assertEqual(current['quota_episode']['state'], 'quota_reset_wait')
+        self.assertNotIn('owner_grant', current['quota_episode'])
+        with self.assertRaisesRegex(ValueError, 'already been consumed'):
+            resolve()
+        doc['answer'], doc['choice'] = 'Authorize', 'authorize_claude_remainder'
+        path.write_text(json.dumps(doc))
+        current = resolve()['task']
+        self.assertEqual(current['quota_episode']['state'], 'claude_remainder_pending')
+        self.assertEqual(current['quota_episode']['owner_grant']['target'], 'claude')
+        self.assertEqual(current['quota_episode']['owner_grant']['exclusions_digest'], 'e' * 64)
 
 
 if __name__ == '__main__':
