@@ -18,8 +18,17 @@ GOOGLE_CLIENT_ID = os.environ["GOOGLE_CLIENT_ID"]
 GOOGLE_CLIENT_SECRET = os.environ["GOOGLE_CLIENT_SECRET"]
 GOOGLE_REDIRECT_URI = os.environ["GOOGLE_REDIRECT_URI"]
 ALLOWED_EMAILS = set(os.environ.get("ALLOWED_EMAILS", "").split(","))
-# Hydra's default DCR scope; dcr_proxy adds these to every registration.
-DCR_REQUIRED_SCOPES = ("openid", "offline", "offline_access")
+# Hydra's default DCR scopes plus MCP scopes advertised by protected resources;
+# dcr_proxy adds these to every registration so clients that omit `scope` at
+# DCR time can still request advertised MCP scopes on /oauth2/auth.
+DCR_REQUIRED_SCOPES = (
+    "openid",
+    "offline",
+    "offline_access",
+    "mcp:read",
+    "mcp:write",
+    "mcp:admin",
+)
 
 # In-memory state store for Google OAuth flow (maps state → login_challenge).
 # Bounded FIFO: oldest pending state is evicted at the cap so the dict
@@ -307,9 +316,10 @@ async def dcr_proxy(request: Request):
         "Accept": "application/json",
     }
 
-    # Ensure every dynamically-registered client is ALLOWED to request the
-    # scopes of Hydra's own DCR default (openid offline offline_access), on top
-    # of whatever it registered. Two clients register a scope narrower than
+    # Ensure every dynamically-registered client is ALLOWED to request both
+    # Hydra's own DCR default scopes (openid offline offline_access) and the MCP
+    # scopes advertised by protected resources (mcp:read/write/admin), on top
+    # of whatever it registered. Three clients register a scope narrower than
     # what their /authorize later asks for, and Hydra rejects with
     # `invalid_scope: ... not allowed to request scope '<x>'`:
     #   - Claude Code derives the DCR `scope` from the protected resource's
@@ -318,6 +328,8 @@ async def dcr_proxy(request: Request):
     #   - ChatGPT sends no scope at all, then asks for `openid offline_access`.
     #     Hydra would apply its default set to an absent scope, but this proxy
     #     must write the field, so the default has to be written here too.
+    #   - Antigravity CLI (agy) sends no scope at all, then asks /authorize for
+    #     `mcp:read mcp:write mcp:admin offline_access` from PRM scopes_supported.
     # Allowing a scope only permits the client to ask for it; consent still
     # grants exactly the requested set. Non-JSON bodies are forwarded unchanged.
     body = raw
