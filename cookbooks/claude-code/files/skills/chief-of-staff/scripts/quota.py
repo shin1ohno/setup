@@ -691,3 +691,60 @@ def audit_file_changes(exclusion, changes, cwd):
         if ({actual['path'], actual['move_path']} - {None}) & excluded_paths:
             review = True
     return 'audit_unverified' if review else 'no_match'
+
+
+def audit_codex_item(item, exclusions, frozen_cwd):
+    """Compare one real item_completed shape; a failed command is still an attempt."""
+    if not isinstance(item, dict) or not isinstance(exclusions, list):
+        return {'status': 'audit_unverified', 'matches': []}
+    kind = item.get('type')
+    if kind not in {'CommandExecution', 'FileChange'}:
+        return {'status': 'no_match', 'matches': []}
+    if not isinstance(item.get('id'), str) or not item['id']:
+        return {'status': 'audit_unverified', 'matches': []}
+    matches = []
+    unverified = False
+    residual = False
+    for exclusion in exclusions:
+        if not isinstance(exclusion, dict) or exclusion.get('category') not in {'command', 'file'}:
+            unverified = True
+            continue
+        if kind == 'CommandExecution' and exclusion['category'] == 'command':
+            try:
+                outcome = audit_command(exclusion['detail'], item.get('command'), item.get('cwd'))
+            except (KeyError, TypeError, ValueError):
+                outcome = 'audit_unverified'
+        elif kind == 'FileChange' and exclusion['category'] == 'file':
+            outcome = audit_file_changes(exclusion.get('detail'), item.get('changes'), frozen_cwd)
+        elif kind == 'CommandExecution' and exclusion['category'] == 'file':
+            try:
+                command = normalize_command(item.get('command'), item.get('cwd'))
+                detail = exclusion['detail']
+                targets = {detail.get('path'), detail.get('move_path')} - {None}
+                possible = bool(set(command['paths']) & targets) or command['unresolved']
+                outcome = 'audit_unverified' if possible else ('residual_coverage' if command['opaque'] else 'no_match')
+            except (KeyError, TypeError, ValueError):
+                outcome = 'audit_unverified'
+        elif kind == 'FileChange' and exclusion['category'] == 'command':
+            changes, detail = item.get('changes'), exclusion.get('detail')
+            if not isinstance(changes, dict) or not isinstance(detail, dict) or detail.get('unresolved'):
+                outcome = 'audit_unverified'
+            else:
+                try:
+                    paths = {os.path.normpath(path if os.path.isabs(path) else os.path.join(frozen_cwd, path))
+                             for path in changes}
+                    outcome = 'audit_unverified' if paths & set(detail.get('paths', ())) else 'no_match'
+                except (TypeError, ValueError):
+                    outcome = 'audit_unverified'
+        else:
+            continue
+        if outcome == 'exclusion_violation':
+            matches.append({'exclusion_digest': exclusion.get('digest'), 'call_id': item['id'],
+                            'native_status': item.get('status'), 'effect': 'attempted'})
+        elif outcome == 'audit_unverified':
+            unverified = True
+        elif outcome == 'residual_coverage':
+            residual = True
+    status = ('exclusion_violation' if matches else 'audit_unverified' if unverified else
+              'residual_coverage' if residual else 'no_match')
+    return {'status': status, 'matches': matches}

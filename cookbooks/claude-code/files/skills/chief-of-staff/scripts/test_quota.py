@@ -647,6 +647,36 @@ class ExclusionAuditTest(unittest.TestCase):
                 self.assertEqual(quota.audit_file_changes(denied, change, '/work/a'), 'exclusion_violation')
 
 
+    def test_codex_item_adapter_matches_real_host_shape_even_when_failed(self):
+        excluded = {'category': 'command', 'digest': 'a' * 64,
+                    'detail': quota.normalize_command(['cat', './secret'], '/work/a')}
+        item = {'type': 'CommandExecution', 'id': 'new-call', 'command': ['bash', '-c', 'cat /work/a/secret'],
+                'cwd': '/work/a', 'status': 'failed'}
+        result = quota.audit_codex_item(item, [excluded], '/work/a')
+        self.assertEqual(result['status'], 'exclusion_violation')
+        self.assertEqual(result['matches'][0]['call_id'], 'new-call')
+        self.assertEqual(result['matches'][0]['effect'], 'attempted')
+        item['command'] = ['bash', '-c', 'echo hi']
+        item['cwd'] = '/work/b'
+        self.assertEqual(quota.audit_codex_item(item, [excluded], '/work/a')['status'], 'residual_coverage')
+        item.pop('cwd')
+        self.assertEqual(quota.audit_codex_item(item, [excluded], '/work/a')['status'], 'audit_unverified')
+
+    def test_codex_file_change_adapter_uses_path_map(self):
+        excluded = {'category': 'file', 'digest': 'b' * 64,
+                    'detail': quota.normalize_file_action('/work/a/file', '/work/a', 'update', 'fixture')}
+        item = {'type': 'FileChange', 'id': 'new-file-call', 'status': 'failed',
+                'changes': {'/work/a/file': {'type': 'update', 'unified_diff': 'fixture', 'move_path': None}}}
+        result = quota.audit_codex_item(item, [excluded], '/work/a')
+        self.assertEqual(result['status'], 'exclusion_violation')
+        self.assertEqual(result['matches'][0]['effect'], 'attempted')
+        command = {'type': 'CommandExecution', 'id': 'other-call', 'status': 'failed',
+                   'command': ['rm', '/work/a/file'], 'cwd': '/work/a'}
+        self.assertEqual(quota.audit_codex_item(command, [excluded], '/work/a')['status'], 'audit_unverified')
+        command_exclusion = {'category': 'command', 'digest': 'c' * 64,
+                             'detail': quota.normalize_command(['rm', '/work/a/file'], '/work/a')}
+        self.assertEqual(quota.audit_codex_item(item, [command_exclusion], '/work/a')['status'], 'audit_unverified')
+
 
 if __name__ == '__main__':
     unittest.main()

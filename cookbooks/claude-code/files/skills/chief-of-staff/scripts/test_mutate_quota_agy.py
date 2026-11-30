@@ -12,6 +12,11 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('item_command', 'quota.py', "outcome = audit_command(exclusion['detail'], item.get('command'), item.get('cwd'))", "outcome = 'no_match'", 'test_quota.ExclusionAuditTest.test_codex_item_adapter_matches_real_host_shape_even_when_failed'),
+    ('item_file', 'quota.py', "outcome = audit_file_changes(exclusion.get('detail'), item.get('changes'), frozen_cwd)", "outcome = 'no_match'", 'test_quota.ExclusionAuditTest.test_codex_file_change_adapter_uses_path_map'),
+    ('item_cross_command_file', 'quota.py', "possible = bool(set(command['paths']) & targets) or command['unresolved']", 'possible = False', 'test_quota.ExclusionAuditTest.test_codex_file_change_adapter_uses_path_map'),
+    ('item_cross_file_command', 'quota.py', "'audit_unverified' if paths & set(detail.get('paths', ())) else 'no_match'", "'no_match'", 'test_quota.ExclusionAuditTest.test_codex_file_change_adapter_uses_path_map'),
+
     ('file_exact', 'quota.py', 'if actual == exclusion:', 'if False:', 'test_quota.ExclusionAuditTest.test_file_action_requires_exact_kind_patch_and_lexical_path'),
     ('file_same_path', 'quota.py', "if ({actual['path'], actual['move_path']} - {None}) & excluded_paths:", 'if False:', 'test_quota.ExclusionAuditTest.test_file_action_requires_exact_kind_patch_and_lexical_path'),
     ('file_content_shape', 'quota.py', "content = action.get('unified_diff') if kind == 'update' else action.get('content')", "content = action.get('unified_diff')", 'test_quota.ExclusionAuditTest.test_file_action_requires_exact_kind_patch_and_lexical_path'),
