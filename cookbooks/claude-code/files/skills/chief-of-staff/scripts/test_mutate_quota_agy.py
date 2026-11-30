@@ -12,6 +12,10 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('registered_receipt', 'tasks.py', "if receipt not in task.get('quota_rpc_history', []):", 'if False:', 'test_quota.NewTaskOriginTest.test_quota_command_acquires_and_registers_native_rpc_under_lock'),
+    ('registered_scope', 'tasks.py', "receipt.get('host') != socket_module.gethostname() or receipt.get('codex_home') != str(codex_home)", "receipt.get('host') != socket_module.gethostname()", 'test_quota.NewTaskOriginTest.test_quota_command_acquires_and_registers_native_rpc_under_lock'),
+    ('registered_raw_hash', 'tasks.py', "if hashlib.sha256(raw).hexdigest() != receipt.get('sha256'):", 'if False:', 'test_quota.NewTaskOriginTest.test_quota_command_acquires_and_registers_native_rpc_under_lock'),
+    ('registered_positive_ttl', 'tasks.py', "if signal['status'] == 'available' and at >= timestamp + 60:", 'if False:', 'test_quota.NewTaskOriginTest.test_quota_command_acquires_and_registers_native_rpc_under_lock'),
     ('lineage_ledger_shape', 'quota.py', "(task.get('origin') or task).get('request_key')", "task.get('request_key')", 'test_quota.LineageExecutionTest.test_index_recognizes_task_ledger_origin_shape'),
     ('agy_failed_check_override', 'quota.py', "if failed_check:\n        model = 'gemini-4-hydrogen-high'", "if False:\n        model = 'gemini-4-hydrogen-high'", 'test_quota.NativeQuotaTest.test_agy_cells_and_universal_failed_check_override'),
     ('lineage_start_digest', 'tasks.py', "json.dumps({'members': facts, 'execution': execution},", "json.dumps({'members': facts},", 'test_quota.NewTaskOriginTest.test_lineage_digest_changes_on_start_without_an_extra_attempt'),
