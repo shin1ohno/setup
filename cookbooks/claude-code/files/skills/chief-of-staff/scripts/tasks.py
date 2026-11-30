@@ -326,7 +326,10 @@ def parser():
             cmd.add_argument("--plan", required=True, type=Path)
             cmd.add_argument("--plan-sha256", required=True, type=nonempty)
         elif name == "quota-interrupt":
-            cmd.add_argument('--receipt-sha256', required=True, type=nonempty)
+            source = cmd.add_mutually_exclusive_group(required=True)
+            source.add_argument('--receipt-sha256', type=nonempty)
+            source.add_argument('--screen-ref', type=Path)
+            cmd.add_argument('--screen-sha256', type=nonempty)
             cmd.add_argument('--remainder', required=True, type=nonempty)
         elif name == "policy-scan":
             cmd.add_argument("--transcript", type=Path)
@@ -1635,16 +1638,31 @@ def run(args, root):
         if task.get('quota_policy') != 'auto-v1' or not task.get('attempts'):
             raise ValueError('quota interruption requires a started auto-v1 attempt')
         attempt = task['attempts'][-1]
-        if attempt.get('kind') != 'codex':
-            raise ValueError('this interruption source requires a Codex attempt')
-        matches = [item for item in task.get('quota_rpc_history', []) if item.get('sha256') == args.receipt_sha256]
-        if len(matches) != 1:
-            raise ValueError('quota interruption requires one registered status receipt')
-        receipt = matches[0]
+        harness = attempt.get('kind')
+        if harness not in {'codex', 'agy'}:
+            raise ValueError('quota interruption requires a Codex or agy attempt')
+        is_screen = args.screen_ref is not None
+        if is_screen:
+            if (not args.screen_ref.is_absolute() or args.screen_ref.parent != task_path(root, task['id']).parent
+                    or not args.screen_sha256):
+                raise ValueError('screen evidence must be a hashed task-local file')
+            screen = agy.read_regular(args.screen_ref, limit=1024 * 1024)
+            trigger_sha256 = hashlib.sha256(screen).hexdigest()
+            if trigger_sha256 != args.screen_sha256:
+                raise ValueError('screen evidence digest changed')
+            receipt = {'source': 'controller_screen', 'path': str(args.screen_ref), 'sha256': trigger_sha256}
+        else:
+            if harness != 'codex' or args.screen_sha256 is not None:
+                raise ValueError('registered status source requires Codex')
+            trigger_sha256 = args.receipt_sha256
+            matches = [item for item in task.get('quota_rpc_history', []) if item.get('sha256') == trigger_sha256]
+            if len(matches) != 1:
+                raise ValueError('quota interruption requires one registered status receipt')
+            receipt = matches[0]
         remainder_digest = hashlib.sha256(args.remainder.encode()).hexdigest()
         current = task.get('quota_episode') or {}
         if current.get('state') not in {None, 'completed', 'cancelled'}:
-            if (current.get('trigger_sha256') == args.receipt_sha256 and current.get('attempt') == attempt.get('number')
+            if (current.get('trigger_sha256') == trigger_sha256 and current.get('attempt') == attempt.get('number')
                     and current.get('remainder_digest') == remainder_digest):
                 return {'task': task, 'quota_episode': current, 'already_recorded': True}
             raise ValueError('an active quota interruption already exists')
@@ -1652,32 +1670,36 @@ def run(args, root):
         if verifier is None:
             raise ValueError('native interruption binding verification is unavailable')
         proof = verifier(root, task, attempt, receipt)
-        if (not isinstance(proof, dict) or proof.get('stopped') is not True
+        if (not isinstance(proof, dict) or (not is_screen and proof.get('stopped') is not True)
+                or (is_screen and proof.get('screen_confirmed') is not True)
                 or proof.get('attempt') != attempt.get('number') or proof.get('nonce') != attempt.get('nonce')
-                or proof.get('receipt_sha256') != args.receipt_sha256
+                or proof.get('receipt_sha256') != trigger_sha256
                 or type(proof.get('front_available')) is not bool
                 or not isinstance(proof.get('front_owner'), str) or not proof['front_owner'].strip()):
             raise ValueError('quota interruption binding or front-controller proof is invalid')
         at = int(datetime.now(timezone.utc).timestamp())
         try:
-            observed_time = datetime.fromisoformat(receipt['observed_at'].replace('Z', '+00:00'))
-            stopped_time = datetime.fromisoformat(proof['stopped_at'].replace('Z', '+00:00'))
-            if observed_time.tzinfo is None or stopped_time.tzinfo is None:
+            observed_time = datetime.fromisoformat((proof['observed_at'] if is_screen else receipt['observed_at']).replace('Z', '+00:00'))
+            bound_time = datetime.fromisoformat((proof['started_at'] if is_screen else proof['stopped_at']).replace('Z', '+00:00'))
+            if observed_time.tzinfo is None or bound_time.tzinfo is None:
                 raise ValueError('quota interruption timestamps lack timezone')
-            observed, stopped = observed_time.timestamp(), stopped_time.timestamp()
+            observed, bound = observed_time.timestamp(), bound_time.timestamp()
         except (ValueError, TypeError, KeyError) as error:
             raise ValueError('quota interruption timing is invalid') from error
-        if not stopped <= observed <= at or at >= observed + 60:
-            raise ValueError('quota interruption requires a fresh post-stop status receipt')
-        signal = registered_codex_signal(root, task, receipt, codex_home=receipt['codex_home'],
-                                         executable=receipt['native_executable'], at=at)
-        if signal.get('status') != 'exhausted':
-            raise ValueError('quota interruption needs a reached ordinary window')
+        if not bound <= observed <= at or at >= observed + 60:
+            raise ValueError('quota interruption requires fresh bound native evidence')
+        if is_screen:
+            signal = quota.unknown('native_quota_interruption_unverified')
+        else:
+            signal = registered_codex_signal(root, task, receipt, codex_home=receipt['codex_home'],
+                                             executable=receipt['native_executable'], at=at)
+            if signal.get('status') != 'exhausted':
+                raise ValueError('quota interruption needs a reached ordinary window')
         snapshot = lineage_snapshot(root, task)
         exclusions = task.get('denied_operations') or []
         hold = task.get('policy_hold') or {}
-        question = quota.interruption_question('codex', reset=signal['reset'], exclusions=exclusions,
-            remainder=args.remainder, unverified=False,
+        question = quota.interruption_question(harness, reset=signal['reset'], exclusions=exclusions,
+            remainder=args.remainder, unverified=is_screen,
             hold_generation=hold.get('generation'))
         generations = [item.get('generation', 0) for item in task.get('quota_episode_history', [])]
         generation = max(generations + [current.get('generation', 0)]) + 1
@@ -1685,7 +1707,7 @@ def run(args, root):
                    'nonce': attempt['nonce'], 'generation': generation, 'lineage_digest': snapshot['digest'],
                    'owner_epoch': placement.owner_epoch(task), 'remainder_digest': remainder_digest,
                    'exclusions_digest': quota.exclusion_digest(exclusions), 'hold_generation': hold.get('generation'),
-                   'trigger_sha256': args.receipt_sha256,
+                   'trigger_sha256': trigger_sha256, 'trigger_source': receipt['source'],
                    'reset': signal['reset'], 'remainder': args.remainder, **question}
         raw = json.dumps(request, ensure_ascii=False, sort_keys=True).encode() + b'\n'
         request_path = task_path(root, task['id']).parent / ('quota-question-' + str(generation) + '.json')
@@ -1702,11 +1724,13 @@ def run(args, root):
         if current:
             task.setdefault('quota_episode_history', []).append(dict(current))
         episode = {'state': 'post_start_owner_pending' if proof['front_available'] else 'question_delivery_pending',
-                   'task': task['id'], 'harness': 'codex', 'attempt': attempt['number'], 'nonce': attempt['nonce'],
+                   'task': task['id'], 'harness': harness, 'attempt': attempt['number'], 'nonce': attempt['nonce'],
                    'generation': generation, 'owner_epoch': request['owner_epoch'], 'lineage_digest': snapshot['digest'],
                    'remainder_digest': remainder_digest, 'exclusions_digest': request['exclusions_digest'],
                    'hold_generation': request['hold_generation'],
-                   'trigger_sha256': args.receipt_sha256, 'reset': signal['reset'], 'coverage': 'coverage_unverified',
+                   'trigger_sha256': trigger_sha256, 'trigger_source': receipt['source'],
+                   'quota_status': signal['status'], 'reason': signal['reason'],
+                   'reset': signal['reset'], 'coverage': 'coverage_unverified',
                    'request_path': str(request_path), 'request_sha256': hashlib.sha256(raw).hexdigest(),
                    'question': question['question'], 'answer_by_choice': question['answer_by_choice'],
                    'asked_by': proof['front_owner']}

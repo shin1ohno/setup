@@ -1084,7 +1084,7 @@ class NewTaskOriginTest(unittest.TestCase):
                 tasks.run(interrupt, self.root)
         future_stop = tasks.datetime.fromtimestamp(at + 5, tasks.timezone.utc).isoformat()
         with patch.object(tasks.placement, 'verify_quota_interruption', return_value=dict(proof, stopped_at=future_stop), create=True):
-            with self.assertRaisesRegex(ValueError, 'fresh post-stop status'):
+            with self.assertRaisesRegex(ValueError, 'fresh bound native evidence'):
                 tasks.run(interrupt, self.root)
         with patch.object(tasks.placement, 'verify_quota_interruption', return_value=proof, create=True):
             with patch.object(tasks, 'registered_codex_signal', return_value=quota.unknown('fixture')):
@@ -1118,6 +1118,29 @@ class NewTaskOriginTest(unittest.TestCase):
         evidence.write_bytes(raw + b' ')
         with self.assertRaisesRegex(ValueError, 'evidence changed'):
             recheck()
+
+    def test_controller_inspected_screen_keeps_agy_quota_unknown(self):
+        task = tasks.run(self.args(), self.root)['task']
+        task.update(state='running', attempts=[{'number': 1, 'kind': 'agy', 'nonce': 'fixture', 'route': 'herdr1'}])
+        tasks.save_task(self.root, task)
+        screen = self.root / task['id'] / 'screen-inspection.fixture'
+        screen.write_text('synthetic controller-inspection fixture')
+        digest = hashlib.sha256(screen.read_bytes()).hexdigest()
+        args = tasks.parser().parse_args(['quota-interrupt', task['id'], '--owner', 'controller',
+            '--screen-ref', str(screen), '--screen-sha256', digest, '--remainder', 'finish the allowed work'])
+        timestamp = tasks.datetime.now(tasks.timezone.utc).replace(microsecond=0).isoformat()
+        proof = {'attempt': 1, 'nonce': 'fixture', 'receipt_sha256': digest, 'front_owner': 'front',
+                 'front_available': True, 'screen_confirmed': True, 'started_at': timestamp, 'observed_at': timestamp}
+        with patch.object(tasks.placement, 'verify_quota_interruption', return_value=dict(proof, screen_confirmed=False), create=True):
+            with self.assertRaisesRegex(ValueError, 'binding or front-controller proof'):
+                tasks.run(args, self.root)
+        with patch.object(tasks.placement, 'verify_quota_interruption', return_value=proof, create=True):
+            episode = tasks.run(args, self.root)['quota_episode']
+        self.assertEqual(episode['quota_status'], 'unknown')
+        self.assertEqual(episode['reason'], 'native_quota_interruption_unverified')
+        self.assertIsNone(episode['reset'])
+        self.assertEqual(episode['state'], 'post_start_owner_pending')
+        self.assertEqual(episode['coverage'], 'coverage_unverified')
 
 
 class ExclusionAuditTest(unittest.TestCase):
