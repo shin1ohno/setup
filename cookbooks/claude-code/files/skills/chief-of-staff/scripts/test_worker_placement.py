@@ -462,8 +462,17 @@ class PlacementTest(unittest.TestCase):
                 codex['quota_rpc_history'] = [altered]
                 with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'identity changed'):
                     check_rpc(altered)
-            # Exercise the ledger screen adapter with the same fake native receiver.
+            # Exercise both real ledger adapters with the same fake native receiver.
             attempt['native_session'] = '63203c83-4313-414d-a39a-981ab955448c'
+            codex['quota_rpc_history'] = [later]
+            tasks.save_task(self.root, codex)
+            command = tasks.parser().parse_args(['quota-interrupt', task, '--owner', self.owner,
+                '--receipt-sha256', later['sha256'], '--remainder', 'finish fixture'])
+            rpc_episode = tasks.run(command, self.root)['quota_episode']
+            self.assertEqual(rpc_episode['state'], 'question_delivery_pending')
+            self.assertEqual(rpc_episode['quota_status'], 'exhausted')
+            self.assertEqual(rpc_episode['account_continuity'], 'not proven (no pre-start receipt); same prepared home')
+            codex['quota_episode'] = {**rpc_episode, 'state': 'completed'}
             codex['quota_rpc_history'] = []
             tasks.save_task(self.root, codex)
             command = tasks.parser().parse_args(['interruption-inspect', task, '--owner', self.owner])
@@ -475,6 +484,23 @@ class PlacementTest(unittest.TestCase):
             self.assertFalse(episode['front_available'])
             self.assertEqual(episode['quota_status'], 'unknown')
             self.assertEqual(episode['terminal_id'], opened['terminal_id'])
+            answer = {'kind': 'owner decision via question tool', 'task': task, 'request': episode['request_path'],
+                'verified_by_front': 'synthetic controller attestation', 'question': episode['question'],
+                'answer': episode['answer_by_choice']['wait_same'], 'asked_by': self.owner,
+                'at': datetime.now(timezone.utc).isoformat(), 'choice': 'wait_same',
+                'episode': {'harness': 'codex', 'generation': episode['generation'], 'owner_epoch': episode['owner_epoch'],
+                            'attempt': 1, 'terminal_id': opened['terminal_id']},
+                'lineage': {'digest': episode['lineage_digest']},
+                'granted': {'remainder_digest': episode['remainder_digest'], 'exclusions_digest': episode['exclusions_digest']}}
+            answer_path = self.root / task / 'synthetic-owner-answer.json'
+            answer_path.write_text(json.dumps(answer))
+            command = tasks.parser().parse_args(['quota-resolve', task, '--owner', self.owner,
+                '--decision-file', str(answer_path), '--decision-sha256', hashlib.sha256(answer_path.read_bytes()).hexdigest(),
+                '--decision-key', '/answer'])
+            resolved = tasks.run(command, self.root)['task']['quota_episode']
+            self.assertEqual(resolved['state'], 'quota_reset_wait')
+            self.assertTrue(resolved['front_available'])
+            self.assertEqual(resolved['front_evidence_class'], 'controller-attested decision file')
 
     def test_auto_hc_does_not_create_before_native_start_verifier_exists(self):
         world = self.world('hc')
