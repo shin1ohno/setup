@@ -218,6 +218,26 @@ def proposal_still_matches(proposal, context, candidates, signals, now):
                ('authority', 'context_sha256', 'signals_sha256', 'candidates', 'outcome'))
 
 
+def interruption_question(harness, *, reset, exclusions, remainder, unverified, hold_generation):
+    """Compose the owner choice; creating it does not constitute delivery or consent."""
+    if (harness not in {'codex', 'agy'} or (reset is not None and type(reset) is not int)
+            or not isinstance(exclusions, list) or not isinstance(remainder, str) or not remainder.strip()
+            or type(unverified) is not bool or (harness == 'agy' and not unverified)
+            or (hold_generation is not None and (type(hold_generation) is not int or hold_generation < 1))):
+        raise ValueError('invalid quota interruption question scope')
+    limit = 'quota 状態は未検証' if unverified else 'quota 枯渇を確認'
+    reset_text = str(reset) if reset is not None else '不明'
+    excluded = json.dumps(exclusions, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    question = (f'{harness} が開始後に quota により停止しました（{limit}、回復時刻: {reset_text}）。'
+                f'拒否操作の除外: {excluded}。policy hold generation: {hold_generation}。元の native policy coverage は未検証です。'
+                f'残作業: {remainder.strip()}。同じ harness の回復を待ちますか（推奨・既定）、'
+                'それとも除外を守る残作業を Claude に明示的に許可しますか。')
+    return {'question': question, 'answer_by_choice': {
+        'wait_same': '同じ harness の回復を待つ',
+        'authorize_claude_remainder': '除外を守る残作業を Claude に許可する',
+    }, 'authority': 'question_intent_only'}
+
+
 def claude_policy(record):
     """Classify a bound user tool-result; coverage is a separate operation."""
     if not isinstance(record, dict) or record.get('type') != 'user':

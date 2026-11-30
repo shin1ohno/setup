@@ -435,6 +435,19 @@ class StatusTransportTest(unittest.TestCase):
 
 
 class QuotaDecisionTest(unittest.TestCase):
+    def test_interruption_question_discloses_scope_and_is_not_consent(self):
+        question = quota.interruption_question('agy', reset=None, exclusions=[{'digest': 'excluded'}],
+                                               remainder='残った検証', unverified=True, hold_generation=2)
+        self.assertEqual(question['authority'], 'question_intent_only')
+        self.assertEqual(set(question['answer_by_choice']), {'wait_same', 'authorize_claude_remainder'})
+        for text in ('未検証', '不明', 'excluded', '残った検証', '推奨・既定', 'generation: 2'):
+            self.assertIn(text, question['question'])
+        with self.assertRaises(ValueError):
+            quota.interruption_question('agy', reset=None, exclusions=[], remainder='remaining',
+                                        unverified=False, hold_generation=None)
+        with self.assertRaises(ValueError):
+            quota.interruption_question('claude', reset=123, exclusions=[], remainder='remaining',
+                                        unverified=False, hold_generation=None)
     def decision(self):
         return {'kind': 'owner decision via question tool', 'task': '0011223344556677',
                 'request': 'synthetic-request.json', 'verified_by_front': 'verified fixture',
