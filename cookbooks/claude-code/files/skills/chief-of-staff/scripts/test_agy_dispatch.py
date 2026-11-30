@@ -67,6 +67,24 @@ class AgyDispatchTest(unittest.TestCase):
                 tasks.run(args, root)
             self.assertIsNone(tasks.read_task(root, task['id'])['attempts'][0]['pane'])
 
+    def test_remote_routes_refuse_before_any_dispatch_or_allocation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'starting',
+                    'contract': 'envelope-v1', 'quota_policy': 'auto-v1', 'history': [],
+                    'attempts': [{'number': 1, 'kind': 'agy', 'route': 'hc', 'pane': None}]}
+            tasks.save_task(root, task)
+            cases = [('launch-command', ['--prompt', 'hello']),
+                     ('bind', ['--pane', 'w1:p1']),
+                     ('worker-open', ['--hc-session', 'fixture']),
+                     ('helper-open', ['--hc-session', 'fixture']),
+                     ('helper', ['--pane', 'w1:p2', '--terminal-id', 't2', '--kind', 'shell'])]
+            for command, options in cases:
+                args = tasks.parser().parse_args([command, task['id'], '--owner', 'controller', *options])
+                with self.subTest(command=command), self.assertRaisesRegex(ValueError, 'local herdr1'):
+                    tasks.run(args, root)
+            self.assertEqual(tasks.read_task(root, task['id']), task)
+
 
 if __name__ == '__main__':
     unittest.main()
