@@ -1185,6 +1185,72 @@ def lineage_snapshot(root, task):
     return {'members': facts, 'digest': digest, 'spent': sum(row['attempts'] for row in facts)}
 
 
+def lineage_index_path(root, origin):
+    key = json.dumps([origin['request_key'], origin['action_id']], ensure_ascii=False, separators=(',', ':')).encode()
+    return root / '.quota-lineage' / (hashlib.sha256(key).hexdigest() + '.jsonl')
+
+
+def read_lineage_index(root, origin):
+    path = lineage_index_path(root, origin)
+    quota._private_parent(path.parent)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+        raise ValueError('lineage execution index must be owner-only')
+    raw = agy.read_regular(path, limit=16 * 1024 * 1024)
+    if not raw or not raw.endswith(b'\n'):
+        raise ValueError('lineage execution index is empty or incomplete')
+    entries, heads = [], []
+    previous = None
+    for number, line in enumerate(raw.splitlines(), 1):
+        try:
+            row = json.loads(line)
+            content = {'sequence': number, 'previous': previous, 'event': row['event']}
+            digest = hashlib.sha256(json.dumps(content, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            if type(row.get('sequence')) is not int or row != {**content, 'sha256': digest}:
+                raise ValueError('lineage execution chain changed')
+            event_item = row['event']
+            if (not isinstance(event_item, dict) or event_item.get('request_key') != origin['request_key']
+                    or event_item.get('action_id') != origin['action_id']):
+                raise ValueError('lineage execution index contains foreign scope')
+        except (KeyError, TypeError, json.JSONDecodeError) as error:
+            raise ValueError('lineage execution index is malformed') from error
+        entries.append(event_item)
+        heads.append(digest)
+        previous = digest
+    return {'schema': 'lineage-execution-v1', 'request_key': origin['request_key'],
+            'action_id': origin['action_id'], 'entries': entries, 'heads': heads}
+
+
+def append_lineage_index(root, origin, event_item, *, create=False, expected_head=None):
+    directory = placement.directory(root / '.quota-lineage', create=True)
+    quota._private_parent(directory)
+    path = lineage_index_path(root, origin)
+    if path.exists():
+        index = read_lineage_index(root, origin)
+        if expected_head is not None and expected_head not in index['heads']:
+            raise ValueError('lineage execution index lost a task checkpoint')
+        previous, number = index['heads'][-1], len(index['entries']) + 1
+        flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
+    else:
+        if not create or expected_head is not None:
+            raise ValueError('lineage execution index is missing')
+        previous, number = None, 1
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    event_item = {**event_item, 'request_key': origin['request_key'], 'action_id': origin['action_id']}
+    row = {'sequence': number, 'previous': previous, 'event': event_item}
+    digest = hashlib.sha256(json.dumps(row, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    data = json.dumps({**row, 'sha256': digest}, sort_keys=True, separators=(',', ':')).encode() + b'\n'
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, 'ab') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError('lineage execution index must be owner-only')
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return digest
+
+
 def registered_codex_signal(root, task, receipt, *, codex_home, executable, at):
     """Re-read ledger-registered bytes; a matching caller file is not a receipt."""
     if receipt not in task.get('quota_rpc_history', []):
@@ -1409,6 +1475,13 @@ def run(args, root):
             stream.write(frozen)
             stream.flush()
             os.fsync(stream.fileno())
+        if same:
+            index = read_lineage_index(root, task['origin'])
+            if any((item.get('lineage') or {}).get('index_head') not in index['heads'] for item in same):
+                raise ValueError('lineage execution index lost a predecessor checkpoint')
+        task['lineage']['index_head'] = append_lineage_index(root, task['origin'],
+            {'kind': 'member', 'task_id': task_id, 'origin_receipt_sha256': origin['receipt_sha256']},
+            create=not same)
         save_task(root, task)
         return {"task": task, "directory": str(directory)}
     if args.command == "list":
@@ -2138,6 +2211,12 @@ def run(args, root):
         task.pop("envelope_sha256", None)
         task.pop("envelope_deferred", None)
         cleared = clear_wait(task)
+        if task.get('origin'):
+            if not re.fullmatch(r'[a-f0-9]{64}', str(task.get('lineage', {}).get('index_head') or '')):
+                raise ValueError('lineage execution checkpoint is missing')
+            task['lineage']['index_head'] = append_lineage_index(root, task['origin'],
+                {'kind': 'reserve', 'task_id': task['id'], 'attempt': attempt['number'], 'nonce': attempt['nonce']},
+                expected_head=task.get('lineage', {}).get('index_head'))
         task["attempts"].append(attempt)
         task["state"] = "starting"
         event(task, args.reason)

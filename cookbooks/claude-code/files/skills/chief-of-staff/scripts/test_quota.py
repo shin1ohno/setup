@@ -669,6 +669,32 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(frozen.read_bytes(), self.receipt.read_bytes())
         self.assertEqual(task['origin']['request_key'], 'request-1')
         self.assertEqual(task['workspace_mode'], 'no_repository')
+
+    def test_lineage_index_tracks_reservation_and_rejects_truncation(self):
+        task = tasks.run(self.args(), self.root)['task']
+        index = tasks.read_lineage_index(self.root, task['origin'])
+        self.assertEqual([entry['kind'] for entry in index['entries']], ['member'])
+        self.assertEqual(index['heads'][-1], task['lineage']['index_head'])
+        task['quota_policy'] = 'legacy'
+        tasks.save_task(self.root, task)
+        args = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',
+            '--model', 'sonnet', '--effort', 'medium', '--reason', 'fixture', '--profile', 'dev'])
+        task = tasks.run(args, self.root)['task']
+        index = tasks.read_lineage_index(self.root, task['origin'])
+        self.assertEqual([entry['kind'] for entry in index['entries']], ['member', 'reserve'])
+        self.assertEqual(index['entries'][-1]['nonce'], task['attempts'][-1]['nonce'])
+        execution = quota.lineage_execution([task], 'request-1', 'action-1', index)
+        self.assertTrue(execution['no_prior_execution'])
+        self.assertEqual(execution['spent_attempts'], 1)
+        path = tasks.lineage_index_path(self.root, task['origin'])
+        lines = path.read_bytes().splitlines(keepends=True)
+        path.write_bytes(lines[0])
+        with self.assertRaisesRegex(ValueError, 'lost a task checkpoint'):
+            tasks.append_lineage_index(self.root, task['origin'], {'kind': 'reserve', 'task_id': task['id'], 'attempt': 2},
+                                       expected_head=task['lineage']['index_head'])
+        path.write_bytes(lines[0].replace(b'"member"', b'"forged"'))
+        with self.assertRaisesRegex(ValueError, 'chain changed'):
+            tasks.read_lineage_index(self.root, task['origin'])
         with self.assertRaisesRegex(ValueError, 'owner decision'):
             tasks.run(self.args('--max-attempts', '4'), self.root)
 
