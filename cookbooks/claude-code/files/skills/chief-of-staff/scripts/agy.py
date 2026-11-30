@@ -82,6 +82,8 @@ def verify_frozen_plan(root, task, attempt, owner_epoch):
                 'env_set': {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'},
                 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL']}
     if (attempt.get('route') != 'herdr1' or not origin.get('receipt_sha256')
+            or any(type(plan.get(key)) is not bool for key in
+                   ('profile_isolated', 'launch_ready', 'native_route_supported'))
             or any(plan.get(key) != value for key, value in expected.items())
             or not isinstance(plan.get('reason'), str) or not plan['reason'].strip()
             or plan.get('argv') != ['agy', '--model', attempt.get('model'), '--effort', attempt.get('effort')]):

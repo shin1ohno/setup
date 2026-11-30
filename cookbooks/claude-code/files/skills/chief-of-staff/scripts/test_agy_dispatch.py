@@ -88,6 +88,11 @@ class AgyDispatchTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'differs from task'):
                 call('hello')
             altered['attempts'][0]['default_launch_plan']['task_id'] = task['id']
+            altered['attempts'][0]['default_launch_plan']['profile_isolated'] = 0
+            tasks.save_task(root, altered)
+            with self.assertRaisesRegex(ValueError, 'differs from task'):
+                call('hello')
+            altered['attempts'][0]['default_launch_plan']['profile_isolated'] = False
             tasks.save_task(root, altered)
             original_catalog = catalog.read_text()
             catalog.write_text(original_catalog + '\n')
