@@ -2006,6 +2006,35 @@ def record_controller_authority(root,task,member,backend):
     member['controller_authority']=dict(path=str(path),sha256=hashlib.sha256(read_bytes(path)).hexdigest())
 
 
+def attest_unused_shell(process_info):
+    """Bind an unused local shell to one live PID and Linux start identity."""
+    if not isinstance(process_info, dict):
+        raise ValueError('shell process info is unavailable')
+    pid, foreground = process_info.get('shell_pid'), process_info.get('foreground_processes')
+    if (type(pid) is not int or pid <= 0 or not isinstance(foreground, list) or len(foreground) != 1
+            or not isinstance(foreground[0], dict) or foreground[0].get('pid') != pid):
+        raise ValueError('unused shell must be the sole foreground process')
+    argv = foreground[0].get('argv')
+    if (not isinstance(argv, list) or not argv or not isinstance(argv[0], str)
+            or Path(argv[0]).name.lstrip('-') not in {'sh', 'bash', 'zsh', 'fish', 'nu', 'dash'}):
+        raise ValueError('unused foreground is not a recognized shell')
+    proc = Path('/proc') / str(pid)
+    before = (proc / 'stat').read_text().rsplit(') ', 1)
+    if len(before) != 2 or len(before[1].split()) <= 19 or proc.stat().st_uid != os.getuid():
+        raise ValueError('unused shell start identity is unavailable')
+    executable = os.readlink(proc / 'exe')
+    shell = shutil.which(argv[0].lstrip('-')) if not os.path.isabs(argv[0]) else argv[0]
+    if (executable.endswith(' (deleted)') or not shell
+            or str(Path(shell).resolve(strict=True)) != executable):
+        raise ValueError('unused shell executable differs from foreground')
+    after = (proc / 'stat').read_text().rsplit(') ', 1)
+    started = before[1].split()[19]
+    if len(after) != 2 or len(after[1].split()) <= 19 or after[1].split()[19] != started:
+        raise ValueError('unused shell PID changed during verification')
+    return {'pid': pid, 'start_identity': started, 'executable': executable,
+            'argv_sha256': hashlib.sha256(compact(argv).encode()).hexdigest()}
+
+
 def attest_live_process(executable, digest, expected_argv, foreground):
     """Bracket Linux PID/inode/hash proof with exact native foreground reads."""
     import quota

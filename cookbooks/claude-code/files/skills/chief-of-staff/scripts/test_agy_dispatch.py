@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import sys
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
@@ -14,6 +15,23 @@ import tasks
 
 
 class AgyDispatchTest(unittest.TestCase):
+    def test_unused_shell_binds_live_pid_start_and_sole_foreground(self):
+        shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(shell.stdin.close)
+        self.addCleanup(shell.wait)
+        self.addCleanup(shell.terminate)
+        info = {'shell_pid': shell.pid, 'foreground_processes': [
+            {'pid': shell.pid, 'argv': ['/bin/sh', '-c', 'read value']}]}
+        proof = placement.attest_unused_shell(info)
+        self.assertEqual(proof['pid'], shell.pid)
+        self.assertTrue(proof['start_identity'])
+        with self.assertRaisesRegex(ValueError, 'sole foreground'):
+            placement.attest_unused_shell({**info, 'foreground_processes': info['foreground_processes'] * 2})
+        with self.assertRaisesRegex(ValueError, 'executable differs'):
+            placement.attest_unused_shell({**info, 'foreground_processes': [
+                {'pid': shell.pid, 'argv': ['/bin/bash']}]})
+
     def test_live_process_proof_brackets_exact_native_argv(self):
         executable = str(Path(sys.executable).resolve(strict=True))
         digest = agy.executable_digest(executable)
