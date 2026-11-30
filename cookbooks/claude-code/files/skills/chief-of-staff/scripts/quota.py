@@ -180,7 +180,7 @@ def selection_proposal(context, candidates, signals, now):
             or not isinstance(signals, dict) or type(now) is not int):
         raise ValueError('invalid selection proposal context')
     fresh = {}
-    expiry = now + 60
+    bounds = {}
     for name in candidates:
         signal = signals.get(name, unknown('not_probed'))
         if not isinstance(signal, dict):
@@ -192,13 +192,16 @@ def selection_proposal(context, candidates, signals, now):
                     or now >= min(observed + 60, valid)):
                 signal = unknown('positive_quota_expired_or_unbound')
             else:
-                expiry = min(expiry, observed + 60, valid)
+                bounds[name] = min(observed + 60, valid)
         if signal.get('status') == 'exhausted' and type(signal.get('reset')) is int and signal['reset'] > now:
-            expiry = min(expiry, signal['reset'])
+            bounds[name] = signal['reset']
         fresh[name] = signal
     outcome = select(candidates, fresh, now)
+    considered = candidates[:candidates.index(outcome['selected']) + 1] if outcome.get('selected') else candidates
+    expiry = min([now + 60] + [bounds[name] for name in considered if name in bounds])
     context_bytes = json.dumps(context, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
-    signal_bytes = json.dumps(fresh, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
+    signal_bytes = json.dumps({name: fresh[name] for name in considered}, sort_keys=True,
+                              separators=(',', ':'), ensure_ascii=False).encode()
     return {'authority': 'proposal_only', 'context_sha256': hashlib.sha256(context_bytes).hexdigest(),
             'signals_sha256': hashlib.sha256(signal_bytes).hexdigest(), 'candidates': list(candidates),
             'outcome': outcome, 'issued_at': now, 'expires_at': expiry}
