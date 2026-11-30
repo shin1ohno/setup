@@ -640,6 +640,18 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(before['spent'], after['spent'])
         self.assertNotEqual(before['digest'], after['digest'])
 
+    def test_legacy_reroute_refuses_uncorroborated_and_remote_coverage(self):
+        task = tasks.run(self.args(), self.root)['task']
+        task['quota_policy'] = 'legacy'
+        task['state'] = 'retry'
+        task['attempts'] = [{'number': 1, 'kind': 'claude', 'model': 'sonnet', 'route': 'agent'}]
+        tasks.save_task(self.root, task)
+        args = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'codex',
+            '--model', 'gpt-6.1-sol', '--effort', 'high', '--reason', 'fixture', '--profile', 'dev'])
+        with self.assertRaisesRegex(ValueError, 'legacy reroute requires settled native quota'):
+            tasks.run(args, self.root)
+        self.assertEqual(len(tasks.read_task(self.root, task['id'])['attempts']), 1)
+
     def test_lineage_budget_extension_uses_owner_decision_file(self):
         first = tasks.run(self.args(), self.root)['task']
         first['attempts'] = [{'number': 1, 'kind': 'codex'}, {'number': 2, 'kind': 'codex'},
