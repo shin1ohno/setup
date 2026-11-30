@@ -1713,6 +1713,8 @@ def run(args, root):
                    'trigger_sha256': trigger_sha256, 'trigger_source': receipt['source'],
                    'reset': signal['reset'], 'remainder': args.remainder, **question}
         raw = json.dumps(request, ensure_ascii=False, sort_keys=True).encode() + b'\n'
+        if len(raw) > 1024 * 1024:
+            raise ValueError('quota question exceeds the evidence limit')
         request_path = task_path(root, task['id']).parent / ('quota-question-' + str(generation) + '.json')
         try:
             fd = os.open(request_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)

@@ -1155,6 +1155,10 @@ class NewTaskOriginTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'binding or front-controller proof'):
                 tasks.run(args, self.root)
         with patch.object(tasks.placement, 'verify_quota_interruption', return_value=proof, create=True):
+            args.remainder = 'x' * (1024 * 1024)
+            with self.assertRaisesRegex(ValueError, 'question exceeds'):
+                tasks.run(args, self.root)
+            args.remainder = 'finish the allowed work'
             episode = tasks.run(args, self.root)['quota_episode']
         self.assertEqual(episode['quota_status'], 'unknown')
         self.assertEqual(episode['reason'], 'native_quota_interruption_unverified')
