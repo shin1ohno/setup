@@ -12,6 +12,11 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('rpc_method', 'quota.py', "'method': 'account/rateLimits/read'", "'method': 'turn/start'", 'test_quota.StatusTransportTest.test_fixed_rpc_uses_neutral_cwd_and_returns_observed_bytes'),
+    ('rpc_command', 'quota.py', "['codex', 'app-server', '--stdio']", "['codex', 'exec', '--stdio']", 'test_quota.StatusTransportTest.test_fixed_rpc_uses_neutral_cwd_and_returns_observed_bytes'),
+    ('rpc_unexpected_method', 'quota.py', "message.get('method') not in {'configWarning', 'remoteControl/status/changed'} or 'id' in message", 'False', 'test_quota.StatusTransportTest.test_unexpected_server_method_cannot_authorize_status'),
+    ('rpc_ancestor_mode', 'quota.py', 'if info.st_mode & 0o022:', 'if False:', 'test_quota.StatusTransportTest.test_status_rpc_rejects_group_writable_ancestor'),
+
     ('coverage_unverified', 'quota.py', "return 'coverage_unverified' if started else 'coverage_pending'", "return 'coverage_clear' if started else 'coverage_pending'", 'test_quota.CoverageTest.test_codex_and_agy_completed_records_never_create_complete_coverage'),
     ('coverage_manifest', 'quota.py', 'not started or not manifest_complete or not settled', 'not started', 'test_quota.CoverageTest.test_claude_coverage_requires_settled_complete_manifest'),
     ('coverage_events', 'quota.py', "any(event != 'not_policy_event' for event in events)", 'False', 'test_quota.CoverageTest.test_claude_coverage_requires_settled_complete_manifest'),
@@ -74,9 +79,11 @@ def main():
     output = args.output.resolve()
     if output.exists() and any(output.iterdir()):
         raise ValueError('mutation output must be empty')
-    output.mkdir(parents=True, exist_ok=True)
+    output.mkdir(parents=True, exist_ok=True, mode=0o700)
+    output.chmod(0o700)
     baseline = output / 'baseline'
     shutil.copytree(SOURCE, baseline, ignore=shutil.ignore_patterns('__pycache__'))
+    baseline.chmod(0o700)
     code, count, text = run_tests(baseline, ['test_quota', 'test_observe_agy', 'test_agy_dispatch'])
     (output / 'baseline.log').write_text(text)
     if code or count == 0 or 'OK' not in text:
@@ -86,6 +93,7 @@ def main():
     for name, filename, old, new, module in MUTATIONS:
         directory = output / name
         shutil.copytree(SOURCE, directory, ignore=shutil.ignore_patterns('__pycache__'))
+        directory.chmod(0o700)
         target = directory / filename
         original = target.read_text()
         if original.count(old) != 1:

@@ -1,6 +1,15 @@
 """Conservative quota classifiers; records are evidence, never tool instructions."""
 
+import json
 import math
+import os
+from pathlib import Path
+import selectors
+import signal
+import stat
+import subprocess
+import tempfile
+import time
 
 
 def unknown(reason):
@@ -202,3 +211,116 @@ def coverage_for(harness, *, started, manifest_complete=False, settled=False, ev
     if any(event != 'not_policy_event' for event in events):
         return 'coverage_unverified'
     return 'coverage_clear'
+
+
+def _private_parent(path):
+    path = Path(path)
+    if not path.is_absolute() or path.is_symlink() or not path.is_dir():
+        raise ValueError('evidence root must be a real absolute directory')
+    for component in (path, *path.parents):
+        info = component.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid()):
+            raise ValueError('evidence ancestor must be a trusted directory')
+        if info.st_mode & 0o022:
+            raise ValueError('evidence ancestor must not be group/world writable')
+    if path.stat().st_uid != os.getuid() or stat.S_IMODE(path.stat().st_mode) & 0o077:
+        raise ValueError('evidence root must be owner-only')
+    return path
+
+
+def codex_status_rpc(evidence_root, codex_home):
+    """Run the one fixed no-generation RPC; acquisition alone grants no authority."""
+    root = _private_parent(evidence_root)
+    home = Path(codex_home)
+    if not home.is_absolute() or not home.is_dir() or home.is_symlink():
+        raise ValueError('prepared CODEX_HOME must be an absolute real directory')
+    requests = [
+        {'id': 1, 'method': 'initialize', 'params': {'clientInfo': {'name': 'chief-of-staff', 'version': '1'}}},
+        {'method': 'initialized', 'params': {}},
+        {'id': 2, 'method': 'account/rateLimits/read', 'params': {}},
+    ]
+    payload = b''.join(json.dumps(item, separators=(',', ':')).encode() + b'\n' for item in requests)
+    deadline = time.monotonic() + 15
+    process = None
+    result = unknown('rpc_failed')
+    raw = None
+    with tempfile.TemporaryDirectory(prefix='codex-status-', dir=root) as cwd:
+        try:
+            env = dict(os.environ, CODEX_HOME=str(home))
+            process = subprocess.Popen(['codex', 'app-server', '--stdio'], cwd=cwd, env=env,
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                       start_new_session=True)
+            process.stdin.write(payload)
+            process.stdin.close()
+            os.set_blocking(process.stdout.fileno(), False)
+            buffer = bytearray()
+            initialized = False
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while time.monotonic() < deadline - 2:
+                    events = selector.select(max(0, deadline - 2 - time.monotonic()))
+                    if not events:
+                        break
+                    part = os.read(process.stdout.fileno(), 65536)
+                    if not part:
+                        break
+                    buffer.extend(part)
+                    if len(buffer) > 1024 * 1024:
+                        result = unknown('rpc_response_too_large')
+                        break
+                    while b'\n' in buffer:
+                        line, _, rest = buffer.partition(b'\n')
+                        buffer = bytearray(rest)
+                        try:
+                            message = json.loads(line)
+                        except (ValueError, UnicodeDecodeError):
+                            result = unknown('rpc_invalid_json')
+                            break
+                        if not isinstance(message, dict):
+                            result = unknown('rpc_invalid_message')
+                            break
+                        if 'method' in message:
+                            if message.get('method') not in {'configWarning', 'remoteControl/status/changed'} or 'id' in message:
+                                result = unknown('rpc_unexpected_method')
+                                break
+                            continue
+                        if message.get('id') == 1:
+                            if initialized or not isinstance(message.get('result'), dict):
+                                result = unknown('rpc_invalid_initialize')
+                                break
+                            initialized = True
+                        if message.get('id') == 2:
+                            if not initialized or not isinstance(message.get('result'), dict):
+                                result = unknown('rpc_invalid_response')
+                            else:
+                                raw = line
+                                result = {'status': 'received', 'reason': 'registered_transport_required', 'reset': None}
+                            break
+                    if raw is not None or result['reason'] != 'rpc_failed':
+                        break
+            if raw is None and result['reason'] == 'rpc_failed':
+                result = unknown('rpc_timeout_or_closed')
+        except (OSError, ValueError, BrokenPipeError):
+            result = unknown('rpc_transport_error')
+        finally:
+            if process is not None:
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        process.wait(timeout=max(0, min(1, deadline - time.monotonic())))
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                try:
+                    process.wait(timeout=max(0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    result = unknown('rpc_cleanup_failed')
+                    raw = None
+                if process.stdout is not None:
+                    process.stdout.close()
+    return result, raw

@@ -1,5 +1,10 @@
 """Quota policy ingress regressions; S3 extends these native adapters."""
 import unittest
+import json
+import os
+import subprocess
+import sys
+from unittest.mock import patch
 import tempfile
 from pathlib import Path
 import tasks
@@ -186,6 +191,82 @@ class CoverageTest(unittest.TestCase):
                                             events=['policy_rejected']), 'coverage_unverified')
         self.assertEqual(quota.coverage_for('claude', started=True, manifest_complete=True, settled=True,
                                             events=['unknown_new_enum']), 'coverage_unverified')
+
+
+class StatusTransportTest(unittest.TestCase):
+    def test_fixed_rpc_uses_neutral_cwd_and_returns_observed_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / 'codex-home'
+            home.mkdir(mode=0o700)
+            real_popen = subprocess.Popen
+            seen = []
+            program = ("import json,sys; r=[json.loads(x) for x in sys.stdin]; "
+                       "assert [x['method'] for x in r]==['initialize','initialized','account/rateLimits/read']; "
+                       "print(json.dumps({'id':1,'result':{}}),flush=True); "
+                       "print(json.dumps({'id':2,'result':{'ordinaryUsageAllowed':True}}),flush=True)")
+            def fake_popen(argv, **kwargs):
+                seen.append((argv, kwargs['cwd'], kwargs['env']['CODEX_HOME']))
+                return real_popen([sys.executable, '-c', program], **kwargs)
+            with patch.object(quota.subprocess, 'Popen', side_effect=fake_popen):
+                result, raw = quota.codex_status_rpc(root, home)
+            self.assertEqual(result['status'], 'received')
+            self.assertEqual(json.loads(raw)['id'], 2)
+            self.assertEqual(seen[0][0], ['codex', 'app-server', '--stdio'])
+            self.assertEqual(seen[0][2], str(home))
+            self.assertTrue(Path(seen[0][1]).is_relative_to(root))
+            self.assertNotEqual(Path(seen[0][1]), root)
+            self.assertFalse(Path(seen[0][1]).exists())
+
+    def test_unexpected_server_method_cannot_authorize_status(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / 'home'
+            home.mkdir(mode=0o700)
+            real_popen = subprocess.Popen
+            program = ("import json,sys; list(sys.stdin); "
+                       "print(json.dumps({'id':1,'result':{}}),flush=True); "
+                       "print(json.dumps({'method':'turn/start','id':42}),flush=True); "
+                       "print(json.dumps({'id':2,'result':{}}),flush=True)")
+            def fake_popen(argv, **kwargs):
+                return real_popen([sys.executable, '-c', program], **kwargs)
+            with patch.object(quota.subprocess, 'Popen', side_effect=fake_popen):
+                result, raw = quota.codex_status_rpc(root, home)
+            self.assertEqual(result['reason'], 'rpc_unexpected_method')
+            self.assertIsNone(raw)
+
+    def test_timeout_terminates_and_reaps_owned_process_group(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / 'home'
+            home.mkdir(mode=0o700)
+            real_popen = subprocess.Popen
+            children = []
+            def fake_popen(argv, **kwargs):
+                self.assertEqual(argv, ['codex', 'app-server', '--stdio'])
+                child = real_popen([sys.executable, '-c', 'import time; time.sleep(300)'], **kwargs)
+                children.append(child)
+                return child
+            with patch.object(quota.subprocess, 'Popen', side_effect=fake_popen), \
+                 patch.object(quota.selectors.DefaultSelector, 'select', return_value=[]):
+                result, raw = quota.codex_status_rpc(root, home)
+            self.assertEqual(result['reason'], 'rpc_timeout_or_closed')
+            self.assertIsNone(raw)
+            self.assertIsNotNone(children[0].returncode)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(children[0].pid, 0)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ['home'])
+
+    def test_status_rpc_rejects_group_writable_ancestor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            parent = root / 'shared'
+            parent.mkdir(mode=0o777)
+            parent.chmod(0o777)
+            child = parent / 'private'
+            child.mkdir(mode=0o700)
+            with self.assertRaisesRegex(ValueError, 'group/world writable'):
+                quota.codex_status_rpc(child, child)
 
 
 if __name__ == '__main__':
