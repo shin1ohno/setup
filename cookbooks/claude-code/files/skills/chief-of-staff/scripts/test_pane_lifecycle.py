@@ -11,6 +11,8 @@ import unittest
 from unittest.mock import patch
 
 import tasks
+import placement
+from test_worker_placement import NativeWorld
 
 
 class LifecycleTest(unittest.TestCase):
@@ -24,6 +26,7 @@ class LifecycleTest(unittest.TestCase):
                                number=1, pane='w1:p2', terminal_id='term2', kind='codex',
                                agent='worker', route='herdr1', requested_model='model', observed_model='model',
                                effort='low', observed_effort='low')])
+        self.record['attempts'][0]['nonce']='0'*16
         self.panes = [dict(pane_id='w1:p1', terminal_id='term1', agent='claude', agent_status='working'),
                       dict(pane_id='w1:p2', terminal_id='term2', name='worker', agent='codex', agent_status='idle')]
         fake = self.root/'herdr'
@@ -46,6 +49,18 @@ else: sys.exit(17)
         self.env.start()
         self.addCleanup(self.env.stop)
         (self.root/'socket').write_text('/fixture/socket')
+        self.world=NativeWorld()
+        self.world.proof['method']='foreground-ancestry'
+        self.world.panes += [dict(workspace_id='w1',tab_id='w1:t1',pane_id='w1:p'+str(n),
+            terminal_id='term'+str(n),agent='codex',agent_status='idle',name='worker') for n in (2,3,4)]
+        def native(argv,env=None,raw=False):
+            if argv[0]=='herdr' and argv[3:]==['status','server']:
+                return 'socket: '+(self.root/'socket').read_text()+'\n'
+            return self.world.native(argv,env,raw)
+        self.native_patch=patch.object(placement,'native',native)
+        self.native_patch.start(); self.addCleanup(self.native_patch.stop)
+        self.resolver_patch=patch.object(placement,'_helper_resolver',lambda action:copy.deepcopy(self.world.proof))
+        self.resolver_patch.start(); self.addCleanup(self.resolver_patch.stop)
 
     def select(self, record=None, panes=None, others=()):
         for path in self.root.glob('*/task.json'): path.unlink()
@@ -165,8 +180,10 @@ else: sys.exit(17)
                 '--kind','codex','--agent-name','helper')
         current=tasks.read_task(self.root,t); current['state']='running'
         tasks.save_task(self.root,current)
-        run('helper-open',t,'--owner',self.owner,'--herdr-session','fixture')
-        run('helper',t,'--owner',self.owner,'--pane','w1:p5','--terminal-id','term5',
+        opened=run('helper-open',t,'--owner',self.owner,'--herdr-session','fixture')['helper']
+        native=next(p for p in self.world.panes if p['pane_id']==opened['pane'])
+        native.update(agent='codex',name='helper',agent_status='idle')
+        run('helper',t,'--owner',self.owner,'--pane',opened['pane'],'--terminal-id',opened['terminal_id'],
             '--kind','codex','--agent-name','helper')
         self.assertEqual(len(tasks.read_task(self.root,t)['attempts'][-1]['helpers']),1)
 
@@ -290,6 +307,7 @@ else: sys.exit(17)
         tasks.save_task(self.root,original)
         run('attempt',t,*common,'--reuse-agent')
         launch=run('launch-command',t,'--owner',self.owner,'--prompt','hello')
+        self.assertIn('PATH',launch['env_set'])
         self.assertEqual(launch['env_set']['PATH'],os.environ['PATH'])
         import shlex
         self.assertIn('PATH='+os.environ['PATH'],shlex.split(launch['command']))
@@ -323,9 +341,9 @@ else: sys.exit(17)
         with self.assertRaisesRegex(ValueError,'live agent name'):
             register('w1:p5','term5')
         with self.assertRaisesRegex(ValueError,'creation receipt'):
-            register('w1:p6','term6','--agent-name','helper')
-        with self.assertRaisesRegex(ValueError,'creation receipt'):
             register('w1:p5','changed','--agent-name','helper')
+        with self.assertRaisesRegex(ValueError,'creation receipt'):
+            register('w1:p6','term6','--agent-name','helper')
         # Unconfirmed legacy helper registrations never authorize destruction.
         r=copy.deepcopy(self.record)
         r['attempts'][0]['helpers']=[dict(pane='w1:p3',terminal_id='term3',kind='claude',agent='helper')]
@@ -388,7 +406,9 @@ else: sys.exit(17)
         self.assertNotIn('pane split',(self.root/'calls').read_text())
         (self.root/'socket').write_text('/fixture/socket')
         run('helper-open')
-        self.assertIn('pane split',(self.root/'calls').read_text())
+        self.assertEqual(sum(c[3:5]==['workspace','create'] for c in self.world.calls),1)
+        self.assertEqual(sum(c[3:5]==['tab','create'] for c in self.world.calls),1)
+        self.assertFalse(any(c[3:5]==['pane','split'] for c in self.world.calls))
         for state in ('needs-user','accepted','cancelled','reviewing'):
             r['state']=state; tasks.save_task(self.root,r)
             before=(self.root/'calls').read_text()

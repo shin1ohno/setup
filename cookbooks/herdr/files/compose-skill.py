@@ -4,8 +4,23 @@ from pathlib import Path
 import subprocess
 import sys
 
+SIBLING_DEFAULT = "Default to a sibling pane in the current tab and the current working directory. Do not create a workspace, tab, worktree, or different cwd unless the user explicitly requests that topology or location."
+COS_PLACEMENT = SIBLING_DEFAULT + """
+
+The user-authorized Chief of Staff workflow has an explicit dedicated-worker-space
+policy. Use its managed `tasks.py worker-open` / `helper-open` allocator: one
+recorded workspace per controller and target, one tab per allocation, and
+`--no-focus` on creation. Keep the shell anchor, existing bound panes and the
+owner's focus unchanged. Never split the controller or an existing worker for
+this workflow. The split examples below describe the generic sibling default;
+CoS allocation follows its own recorded receipts and target proof.
+"""
+
 
 def compose(upstream, local):
+    if upstream.count(SIBLING_DEFAULT) != 1:
+        raise ValueError('pinned upstream sibling-default paragraph changed or duplicated')
+    upstream = upstream.replace(SIBLING_DEFAULT, COS_PLACEMENT, 1)
     start = upstream.index("Before issuing any control command,")
     end = upstream.index("## Learn the current CLI", start)
     gate = """Before controlling terminals, verify the caller with the managed helper:

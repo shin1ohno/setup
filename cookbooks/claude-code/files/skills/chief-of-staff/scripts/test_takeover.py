@@ -1,6 +1,7 @@
 """Exercise takeover.py against a private ledger and a fake caller-context helper."""
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -239,6 +240,50 @@ class TakeoverTest(unittest.TestCase):
         result = self.run_takeover("--from", OLD, "--to", NEW, "--note", "  ")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(self.owners()[self.open], OLD)
+
+    def test_handoff_preserves_creator_receipts_and_lists_each_inherited_watch(self):
+        import placement
+        path = self.state/self.open/'task.json'
+        task = json.loads(path.read_text())
+        target = dict(route='herdr1', session='fixture', socket_or_core='/socket', machine_id=None)
+        key = placement.group_key(OLD, target)
+        members=[]
+        for role, pane, allocation in [('worker','w9:p2','1'*32),('helper','w9:p4','2'*32)]:
+            raw = self.state/self.open/'placement-1'/(allocation+'.json')
+            raw.parent.mkdir(exist_ok=True)
+            raw.write_text(json.dumps(dict(result=dict(tab=dict(tab_id='w9:t2'),
+                root_pane=dict(pane_id=pane,workspace_id='w9',terminal_id='term-'+role)))))
+            member = dict(role=role, task_id=self.open, attempt=1, group_key=key, generation=1,
+                allocation_id=allocation, creator_owner=OLD, target=target, pane=pane,
+                workspace_id='w9', tab_id='w9:t2', terminal_id='term-'+role,
+                creation_receipt=str(raw), creation_sha256=hashlib.sha256(raw.read_bytes()).hexdigest())
+            members.append(member)
+        task['attempts'][0]['placement']=members[0]
+        task['attempts'][0]['helpers']=[dict(pane='w9:p4',terminal_id='term-helper',kind='codex',
+            agent='fixture-helper',placement=members[1])]
+        path.write_text(json.dumps(task))
+        placement.write_json(self.state/'worker-spaces.json',dict(version=1,groups={key:dict(
+            key=key, creator_owner=OLD,supervisor_owner=OLD,target=target,generation=1,members=members)}))
+        before={str(p):p.read_bytes() for p in self.state.glob('*/placement-1/*.json')}
+        registry_before=(self.state/'worker-spaces.json').read_bytes()
+        report,_=self.takeover('--dry-run')
+        self.assertEqual((self.state/'worker-spaces.json').read_bytes(),registry_before)
+        watches=[w for w in report['watches_to_arm'] if w['task_id']==self.open]
+        self.assertEqual({w['pane'] for w in watches},{'w9:p2','w9:p4'})
+        self.assertTrue(all(not w['armed'] and w['requires_identity_inventory'] for w in watches))
+        self.assertTrue(all(w['creator_owner']==OLD and w['target']==target for w in watches))
+        report,_=self.takeover()
+        after=self.ledger('show',self.open)['task']
+        self.assertEqual(after['attempts'],task['attempts'])
+        group=placement.read_registry(self.state)['groups'][key]
+        self.assertEqual(group['creator_owner'],OLD)
+        self.assertEqual(group['supervisor_owner'],NEW)
+        self.assertTrue(all(m['creator_owner']==OLD and m['supervisor_owner']==NEW for m in group['members']))
+        self.assertEqual({str(p):p.read_bytes() for p in self.state.glob('*/placement-1/*.json')},before)
+        moved=json.loads(Path(report['receipts_file']).read_text())['moved']
+        own=next(item for item in moved if item['id']==self.open)
+        self.assertEqual(own['placement'],members[0])
+        self.assertEqual(len(own['watches']),2)
 
 
 if __name__ == "__main__":

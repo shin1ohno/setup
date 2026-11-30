@@ -3,6 +3,14 @@
 This machine's herdr is managed by `cookbooks/herdr` in the setup repo
 (`~/ManagedProjects/setup`).
 
+The owner-approved Chief of Staff policy creates a recorded worker workspace
+per controller and target and a separate tab for every worker, helper, reviewer
+and resumed attempt. Use the CoS allocator with verified caller/target proof,
+retain its unused shell anchor, and pass `--no-focus`. Existing bound workers
+stay where they are; never move or rebind them to make the layout uniform.
+This exception does not authorize topology changes for ordinary Herdr tasks.
+Edit the composer and this supplement in setup; the deployed SKILL.md is generated.
+
 **`~/.config/herdr/config.toml` is a render target, not a source.** The
 cookbook rewrites it on every apply, so a direct edit disappears at the next
 converge. To change a keybinding or the theme, edit
@@ -90,11 +98,10 @@ The text was already submitted; only the lifecycle change is missing. Inspect
 `agent get` and `agent read` first. Prompting an already-`working` agent is
 also not turn-correlated — the current turn finishing can satisfy your wait.
 
-**Pass the topology target explicitly.** `tab create` and `workspace create`
-without `--workspace` follow the UI-focused workspace, which belongs to the
-human and can change mid-task; a fan-out that omitted it put two tabs in the
-operator's other workspace. Use `--workspace "$HERDR_WORKSPACE_ID"`, `--cwd`
-and `--no-focus` on every creation.
+**Pass the topology target explicitly.** `tab create` needs the verified or
+allocator-recorded `--workspace` target, plus `--cwd` and `--no-focus`.
+`workspace create` creates its own target and takes `--cwd` and `--no-focus`.
+Never derive placement from the UI-focused workspace or inherited IDs alone.
 
 **Detach preserves processes; stopping does not.** `server stop` and `session
 stop` kill every pane process. A restart restores layout, cwd and focus only:

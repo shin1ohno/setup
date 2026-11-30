@@ -1,192 +1,128 @@
 #!/usr/bin/env bash
-
-# Tests the background wait loop and the Codex start step in the Chief of Staff
-# dispatch reference. Each block is extracted from the document, so the text the
-# controller follows is the text under test. A fake herdr plays the worker's
-# states.
-#
-# The main case is a worker that writes its envelope while settled: no state
-# transition happens, so a loop that only waits for transitions misses it.
-#
-# Usage: bash test-cos-worker-wait-loop.sh <path-to-dispatch.md>
-
+# Execute the documented native watches and startup block against private receivers.
 set -uo pipefail
 DOC="${1:?path to references/dispatch.md}"
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 pass=0; fail=0
-
-awk '
-  /^```bash$/ { buf = ""; inblock = 1; next }
-  /^```$/ { if (inblock && buf ~ /reason=\$why/) { printf "%s", buf; exit } inblock = 0; next }
-  inblock { buf = buf $0 "\n" }
-' "$DOC" > "$D/loop.sh"
-
-mkdir "$D/bin"
-cat > "$D/bin/herdr" <<'FAKE'
-#!/bin/bash
-args=" $* "
-case "$args" in
-  *" agent get "*) [ ! -e "$WS/gone" ] || exit 1; [ -e "$WS/status" ] && cat "$WS/status"; exit 0 ;;
-  *" agent wait "*)
-    case "$args" in *" --until blocked "*) ;; *) echo "unexpected wait: $args" >> "$WS/bad" ;; esac
-    if [ -e "$WS/blocked" ]; then exit 0; fi
-    sleep 0.1
-    exit 1 ;;
-  *) echo "unexpected call: $args" >> "$WS/bad"; exit 2 ;;
-esac
-FAKE
-chmod +x "$D/bin/herdr"
-
-check() { # check <name> <0|1> [detail]
-  if [ "$2" = 0 ]; then
-    pass=$((pass+1)); printf 'ok   %s\n' "$1"
-  else
-    fail=$((fail+1)); printf 'FAIL %s :: %s\n' "$1" "${3:-}"
-  fi
+check() {
+  if [ "$2" = 0 ]; then pass=$((pass+1)); printf 'ok   %s\n' "$1"
+  else fail=$((fail+1)); printf 'FAIL %s :: %s\n' "$1" "${3:-}"; fi
 }
-
 N=0
-run() { # run <loop-file> ; sets WS first, then OUT and ELAPSED
-  local started=$SECONDS
-  OUT=$(WS=$WS s=test-session worker=w1 envelope="$WS/envelope-1.json" PATH="$D/bin:$PATH" \
-    timeout 20 bash "$1" 2>&1)
-  ELAPSED=$((SECONDS-started))
-}
-
 new_ws() { N=$((N+1)); WS="$D/ws$N"; mkdir "$WS"; }
 
-expect() { # expect <name> <reason> <max-seconds>
-  local bad=""
-  [ -e "$WS/bad" ] && bad=$(cat "$WS/bad")
-  [ "$OUT" = "reason=$2" ] && [ "$ELAPSED" -le "$3" ] && [ -z "$bad" ]
-  check "$1" $? "out=$OUT elapsed=$ELAPSED bad=$bad"
-}
+python3 - "$DOC" "$D" <<'WATCH'
+import json, os, pathlib, re, shutil, subprocess, sys, threading, time
+source, directory = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+bin_dir = directory/'watch-bin'; bin_dir.mkdir()
+fake = r"""#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+root = pathlib.Path(os.environ['WS'])
+route = pathlib.Path(sys.argv[0]).name
+args = sys.argv[3:] if route == 'herdr' else sys.argv[1:]
+with (root/'calls').open('a') as out:
+    out.write(json.dumps(dict(route=route, args=args, namespace=os.environ.get('HC_SESSION')))+'\n')
+status = (root/'status').read_text().strip()
+if (route == 'herdr' and args[:2] == ['agent','get']) or (route == 'hc' and args[:2] == ['get','--json']):
+    if status in ['gone','transport']:
+        key = 'code' if route == 'herdr' else 'kind'
+        word = ('agent_not_found' if route == 'herdr' else 'not_found') if status == 'gone' else 'unreachable'
+        print(json.dumps({'error': {key: word}})); sys.exit(1)
+    if route == 'herdr': print(json.dumps({'result': {'agent': {'agent_status':status}}}))
+    else: print(json.dumps({'state':'live','status':{'state':status}}))
+    sys.exit(0)
+if (route == 'herdr' and args[:2] == ['agent','wait']) or (route == 'hc' and args[:2] == ['wait','--json']):
+    budget = int(args[args.index('--timeout')+1]) if '--timeout' in args else 1000000
+    milliseconds = budget if route == 'herdr' else budget*1000
+    with (root/'waits').open('a') as out: out.write(str(milliseconds)+'\n')
+    time.sleep(.12)
+    if route == 'herdr': print(json.dumps({'error':{'code':'timeout'}})); sys.exit(1)
+    print(json.dumps({'reason':'timeout'})); sys.exit(0)
+with (root/'terminal-input').open('a') as out: out.write(' '.join(args))
+sys.exit(2)
+"""
+for name in ['herdr','hc']:
+    path=bin_dir/name; path.write_text(fake); path.chmod(0o700)
+blocks = {}
+for route, path in [('herdr1',source), ('hc',source.with_name('hc-route.md'))]:
+    matches = [b for b in re.findall(r'```bash\n(.*?)```',path.read_text(),re.S)
+               if b.startswith('# watch-route: '+route+'\n')]
+    assert len(matches)==1, (route,'watch block must be unique')
+    block=matches[0]
+    assert 'SECONDS+600' in block, 'outer ten-minute bound is required'
+    # Only the outer time and idle sampling clock are accelerated in fixtures.
+    blocks[route]=block.replace('SECONDS+600','SECONDS+3').replace('SECONDS+30','SECONDS+1')
+failures=[]
+sequence=0
+message='1-1732345678901234567-0123456789abcdef.json'
+def run(route, status='idle', initial=None, arrival=None, expect='timeout', reuse=None):
+    global sequence
+    sequence+=1
+    root=reuse or directory/('watch-'+str(sequence)); root.mkdir(exist_ok=True)
+    (root/'status').write_text(status)
+    script=root/'loop.sh'
+    script.write_text(blocks[route].replace('SECONDS+3','SECONDS+5') if expect=='idle' else blocks[route])
+    if initial: initial(root)
+    timer = threading.Timer(.3, lambda: arrival(root)) if arrival else None
+    env=dict(os.environ, WS=str(root), s='fixture', worker='worker', envelope=str(root/'envelope-1.json'),
+             PATH=str(bin_dir)+os.pathsep+os.environ['PATH'])
+    started=time.monotonic()
+    process=subprocess.Popen(['bash',str(script)],env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    armed=process.pid
+    if timer: timer.start()
+    try:
+        out, error=process.communicate(timeout=8)
+    finally:
+        if timer: timer.join()
+        if process.poll() is None: process.kill(); process.wait()
+    assert armed>0 and process.returncode==0, (armed, process.returncode,error)
+    assert out.strip()=='reason='+expect, (route,status,out,error)
+    assert not (root/'terminal-input').exists(), 'watch sent terminal input'
+    waits=[int(v) for v in (root/'waits').read_text().splitlines()] if (root/'waits').exists() else []
+    assert all(v<=15000 for v in waits), ('receiving native wait exceeded file-wake budget',waits)
+    calls=[json.loads(v) for v in (root/'calls').read_text().splitlines()] if (root/'calls').exists() else []
+    assert all(c['namespace']=='fixture' for c in calls if c['route']=='hc'), calls
+    if arrival and expect in ['inbox','envelope']:
+        assert time.monotonic()-started<2.8, 'file did not wake an unchanged idle worker'
+    return root
 
-grep -q 'SECONDS+600' "$D/loop.sh"; check "the wait is bounded at ten minutes" $?
-grep -q -- '--until blocked --timeout 15000' "$D/loop.sh"; check "each blocked wait is short" $?
-
-new_ws; echo '{}' > "$WS/envelope-1.json"
-run "$D/loop.sh"
-expect "envelope already present" envelope 3
-
-# The review's race: the worker is settled, no transition ever comes, and the
-# envelope appears while the loop is inside a wait.
-new_ws
-( sleep 1; echo '{}' > "$WS/envelope-1.json" ) &
-run "$D/loop.sh"
-wait
-expect "envelope written while the worker stays settled" envelope 5
-
-new_ws; touch "$WS/blocked"
-run "$D/loop.sh"
-expect "worker at a dialog" blocked 3
-
-new_ws; touch "$WS/gone"
-run "$D/loop.sh"
-expect "worker gone" gone 3
-
-new_ws
-( sleep 1; touch "$WS/gone" ) &
-run "$D/loop.sh"
-wait
-expect "worker disappears during the wait" gone 5
-
-new_ws
-( sleep 1; touch "$WS/blocked" ) &
-run "$D/loop.sh"
-wait
-expect "worker reaches a dialog during the wait" blocked 5
-
-# The ten minutes are shortened here only; the documented value is checked above.
-sed 's/SECONDS+600/SECONDS+2/' "$D/loop.sh" > "$D/short.sh"
-new_ws
-run "$D/short.sh"
-expect "nothing happens until the limit" timeout 6
-
-new_ws; mkdir "$WS/envelope-1.json"
-run "$D/short.sh"
-expect "a directory is not an envelope" timeout 6
-
-# Silent stop: idle with no envelope for three checks. The 15 s spacing is shortened
-# here only; the documented value is checked first.
-grep -q 'sleep 15' "$D/loop.sh"; check "idle checks are spaced" $?
-grep -q -- '-ge 3' "$D/loop.sh"; check "idle needs three checks" $?
-sed 's/sleep 15/sleep 0.2/' "$D/loop.sh" > "$D/fast.sh"
-IDLE='{"result":{"agent":{"agent_status":"idle"}}}'
-WORKING='{"result":{"agent":{"agent_status":"working"}}}'
-DONE='{"result":{"agent":{"agent_status":"done"}}}'
-
-new_ws; echo "$IDLE" > "$WS/status"
-run "$D/fast.sh"
-expect "idle with no envelope ends as idle" idle 10
-
-new_ws; echo "$WORKING" > "$WS/status"
-run "$D/short.sh"
-expect "a working agent is not idle" timeout 6
-
-new_ws; echo "$DONE" > "$WS/status"
-run "$D/short.sh"
-expect "a done agent (own background job) is not idle" timeout 6
-
-new_ws; echo "$IDLE" > "$WS/status"
-( sleep 0.2; echo '{}' > "$WS/envelope-1.json" ) &
-run "$D/fast.sh"
-wait
-expect "an envelope still wins while idle" envelope 10
-
-new_ws; echo "$IDLE" > "$WS/status"; touch "$WS/blocked"
-run "$D/fast.sh"
-expect "blocked wins over idle" blocked 5
-
-# Each detection, removed, must change the result.
-grep -v -- '-ge 3' "$D/fast.sh" | sed 's/SECONDS+600/SECONDS+3/' > "$D/mut1.sh"
-new_ws; echo "$IDLE" > "$WS/status"
-run "$D/mut1.sh"
-[ "$OUT" != "reason=idle" ]; check "without the idle exit the idle case fails" $? "out=$OUT"
-sed 's/\*.*agent_status.*idle.*) idle=\$((idle+1)) ;;/*) idle=0 ;;/' "$D/fast.sh" | sed 's/SECONDS+600/SECONDS+3/' > "$D/mut2.sh"
-cmp -s "$D/fast.sh" "$D/mut2.sh" && check "mutant 2 differs from the loop" 1 "sed did not match"
-new_ws; echo "$IDLE" > "$WS/status"
-run "$D/mut2.sh"
-[ "$OUT" != "reason=idle" ]; check "without the idle count the idle case fails" $? "out=$OUT"
-
-# Inbox: a validly named message ends the wait as inbox without calling herdr;
-# junk names, a symlink and a FIFO do not wake it.
-GOOD=1-1732345678901234567-0123456789abcdef.json
-new_ws; mkdir "$WS/inbox"; echo '{}' > "$WS/inbox/$GOOD"
-run "$D/short.sh"
-expect "a valid inbox message ends the wait" inbox 3
-new_ws; mkdir "$WS/inbox"
-( sleep 0.5; echo '{}' > "$WS/inbox/$GOOD" ) &
-run "$D/short.sh"
-wait
-expect "a message posted during the wait ends it" inbox 6
-new_ws; mkdir "$WS/inbox"; echo '{}' > "$WS/inbox/notes.json"; printf '{}' > "$WS/inbox/1-2-x	y.json"
-ln -s /etc/hostname "$WS/inbox/2-3-0123456789abcdef.json"; mkfifo "$WS/inbox/3-4-0123456789abcdef.json"
-run "$D/short.sh"
-expect "junk names, a symlink and a FIFO do not wake the loop" timeout 6
-new_ws; mkdir "$WS/inbox"; echo '{}' > "$WS/inbox/$GOOD"; echo '{}' > "$WS/envelope-1.json"
-run "$D/short.sh"
-expect "the envelope wins over the inbox" envelope 3
-
-# The controller's background shell is zsh on these hosts: an empty or missing
-# inbox must not abort the loop there (a bare glob would, with "no matches").
-if command -v zsh >/dev/null 2>&1; then
-  for variant in missing empty; do
-    new_ws; [ "$variant" = empty ] && mkdir "$WS/inbox"
-    started=$SECONDS
-    OUT=$(WS=$WS s=test-session worker=w1 envelope="$WS/envelope-1.json" PATH="$D/bin:$PATH" \
-      timeout 20 zsh -f "$D/short.sh" 2>&1)
-    ELAPSED=$((SECONDS-started))
-    expect "zsh: a $variant inbox runs to the limit" timeout 6
-  done
-  new_ws; mkdir "$WS/inbox"; echo '{}' > "$WS/inbox/$GOOD"
-  OUT=$(WS=$WS s=test-session worker=w1 envelope="$WS/envelope-1.json" PATH="$D/bin:$PATH" \
-    timeout 20 zsh -f "$D/short.sh" 2>&1)
-  [ "$OUT" = "reason=inbox" ]; check "zsh: a valid inbox message ends the wait" $? "out=$OUT"
-else
-  echo "SKIP zsh cases (zsh not installed)"
-fi
+def envelope(root): (root/'envelope-1.json').write_text('{}')
+def inbox(root):
+    (root/'inbox').mkdir(exist_ok=True); (root/'inbox'/message).write_text('{}')
+def junk(root):
+    (root/'inbox').mkdir(); (root/'inbox'/'notes.json').write_text('{}')
+    (root/'inbox'/'2-3-0123456789abcdef.json').symlink_to(root/'status')
+    os.mkfifo(root/'inbox'/'3-4-0123456789abcdef.json')
+for route in blocks:
+    cases=[('present envelope',dict(initial=envelope,expect='envelope')),
+           ('idle envelope arrival',dict(arrival=envelope,expect='envelope')),
+           ('idle inbox arrival',dict(arrival=inbox,expect='inbox')),
+           ('blocked',dict(status='blocked',expect='blocked')),
+           ('gone',dict(status='gone',expect='gone')),
+           ('transport',dict(status='transport',expect='transport')),
+           ('silent idle',dict(expect='idle')),
+           ('working outer bound',dict(status='working')),
+           ('done background work',dict(status='done')),
+           ('junk/fifo/symlink',dict(status='working',initial=junk)),
+           ('envelope priority',dict(initial=lambda root:(inbox(root),envelope(root)),expect='envelope'))]
+    if route=='hc': cases.append(('reported error',dict(status='error',expect='error')))
+    for label, kwargs in cases:
+        try:
+            run(route, **kwargs); print('ok  ',route,label)
+        except AssertionError as error:
+            failures.append((route,label,str(error))); print('FAIL',route,label,str(error))
+    try:
+        root=run(route,initial=inbox,expect='inbox')
+        (root/'inbox'/'read').mkdir(); (root/'inbox'/message).rename(root/'inbox'/'read'/message)
+        run(route,status='working',expect='timeout',reuse=root)
+        run(route,arrival=envelope,expect='envelope',reuse=root)
+        print('ok  ',route,'ack and rearm')
+    except AssertionError as error:
+        failures.append((route,'rearm',str(error))); print('FAIL',route,'rearm',str(error))
+assert not failures, failures
+WATCH
+check "both file-aware watch receivers" $?
 
 # --- the Codex start step -----------------------------------------------------
 

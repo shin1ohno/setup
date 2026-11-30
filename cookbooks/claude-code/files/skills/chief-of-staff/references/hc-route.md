@@ -39,77 +39,187 @@ without selecting another terminal. `prepare`/`verify`
 require a canonical UUID `CODEX_SESSION_ID` and implement Herdr 1 Codex visual
 proof; they cannot verify hc controllers.
 
-## Launch
+## Launch and placement
 
-The `hc` core starts processes with the PATH
-`/usr/local/bin:/usr/bin:/bin:/usr/games`, which lacks `~/.local/bin`, node and
-ruby. Project hooks that call bare `ruby` (for example the setup repo's
-`ruby .claude/hooks/guard-mitamae-dry-run.rb`) then exit 127 on every Bash call;
-hooks that go through `~/.claude/hooks/ruby-shim` still work.
+Keep the verified namespace and actual `hc server status --json` core ID.
+`HC_SESSION` chooses a core, not a UI space. The allocator uses one recorded
+named `herdr-app` space per controller/target and one tab per worker/helper,
+reviewer or resumed allocation. It never splits a controller or existing worker,
+selects/restores focus, starts another core or invents `hc tab/workspace` commands.
 
-- Start every worker with the controller's PATH so bare-ruby project hooks
-  resolve: `/usr/bin/env PATH="$PATH" ...`, expanded in the controller's shell.
-- Start Claude by absolute path: `/home/<user>/.local/bin/claude`.
-- Start Codex as `/usr/bin/env PATH="$PATH" codex --no-daemon`; the PATH must
-  include `~/.local/bin` and node's directory.
-- Put the prompt before variadic flags such as `--tools`; a variadic flag
-  otherwise consumes the prompt as one of its values.
-- Launch without `CLAUDE_CODE_EFFORT_LEVEL` in the environment, as on the
-  Herdr 1 route; it overrides the per-worker effort.
-- When the attempt's `bin/worker-profile prepare --route hc` plan says
-  `launch_ready: true`, launch from it: `/usr/bin/env` with one `-u` per `env_unset` entry,
-  one `KEY=VALUE` per `env_set` entry and the controller's PATH, then the plan
-  `argv` unchanged, the prompt, and the usual worker-floor and `--tools`
-  additions. Otherwise launch as above. See "Worker profiles and launch plans"
-  in `dispatch.md`.
-- Record the worker terminal with `bind --pane <terminal>` (no `--model` or
-  `--effort`: `tasks.py` refuses them for envelope-v1 Herdr attempts) and its effective
-  model/effort with `observe --transcript <session-log> --launch-prompt
-  <prompt>` (see "Model and effort per attempt" in `dispatch.md`); the session
-  logs are the same files as on the Herdr 1 route.
-- A prompt passed as argv to a worker in a directory it has not trusted yet
-  can sit unsent behind the trust dialog. After the dialog is accepted, read
-  the input box and press enter if the prompt is still there.
+Prepare the task's launch-command JSON in the controller with its actual PATH,
+then open it through the ledger. The file must be a regular contained task
+artifact; the allocator uses argv/env_set/env_unset/cwd, never its command string.
+A missing ready profile retains the documented `source: legacy-native` fallback:
+record its reason, kind/model/effort/profile, explicit native flags, cwd and the
+same four launch fields. That fallback cannot satisfy a profile-isolation criterion.
+
+```bash
+# placement-phase: hc-worker
+set -euo pipefail
+python3 "$skill/scripts/tasks.py" launch-command "$task" --owner "$owner" --prompt "$launch_prompt" > "$launch_file"
+allocation=$(python3 "$skill/scripts/tasks.py" worker-open "$task" --owner "$owner" --hc-session "$s" --launch-file "$launch_file")
+printf '%s\n' "$allocation" > "$open_result"
+terminal=$(printf '%s' "$allocation" | jq -er '.placement.pane')
+if [ "$(printf '%s' "$allocation" | jq -r '.already_open')" = true ]; then
+  echo 'Existing process verified; monitor it without another run.'
+  exit 0
+fi
+python3 "$skill/scripts/tasks.py" bind "$task" --owner "$owner" --pane "$terminal" \
+  --terminal-id "$(printf '%s' "$allocation" | jq -er '.placement.terminal_id')"
+# Observe the actual native session/model/effort, then arm the per-worker watch.
+```
+
+The native process command remains an argv array, with the controller as parent:
+
+```text
+hc run --json --bg --name <reserved-name> --cwd <task-cwd> --parent <controller-address> \
+  --outlive-parent --no-notify --label herdr.space=<owned-space-id> --label herdr.tab=<allocation-tab-id> \
+  --label cos.owner=<full-group-key> --label cos.allocation=<allocation-id> -- /usr/bin/env \
+  -u <env_unset> [...] PATH=<controller-PATH> <env_set> [...] <native-argv> <prompt> <route-options>
+```
+
+Codex includes `--no-daemon`. The allocator strips inherited/profile controller
+notification variables before applying env_unset, then supplies its own reserved
+worker metadata. `run --json` returns top-level address/created_ms/labels/argv/cwd/
+state/parent/notify. Fresh get verifies the core, full native creation identity,
+exact placement labels/name/parent and notify=false; PID is a process diagnostic.
+One raw-shell anchor uses run with no ARGV, cos.role=anchor, outlive-parent and
+no-notify. It is never a worker or a place to start a harness.
+
+Names/structure are published through bounded newline JSON-RPC on
+`hc connect --session <verified-namespace>`, using hello, terminal.get of the
+controller and versioned doc.get/doc.set(name=herdr-app). The adapter appends only
+its owned space/tab/name to the latest raw JSON. Unknown fields, array order,
+owner/controller trees and selection/focus/zoom/seen fields stay unchanged. An
+already adopted exact terminal reuses its actual pane leaf. Foreign IDs, duplicate
+terminals, unsupported owned trees or unavailable/oversize layouts refuse. A
+conflict rereads/reapplies the same intent, at most three times. A timeout reads
+back before resolution; transport failure never causes another native run.
+Started terminals/receipts remain recorded and require a watcher even when
+publication fails: read tasks.py show and arm that recorded address immediately.
+
+An attached consuming UI is required to verify placement/geometry/focus. Labels
+or a terminal-list exit code alone are synthetic/API evidence, never UI proof.
+A namespace without a consuming UI stays unverified; do not switch cores or use
+the controller tab as a fallback. A first prompt may still sit behind the native
+trust dialog; inspect it and preserve the existing first-prompt/observe gates.
+
+## Helper authority
+
+Controllers keep the original allocation path. A current local worker may use
+helper-open/helper only with its explicit attempt, nonce and helper ordinal.
+The fixed managed helper proves that worker; the allocation authority separately
+attests the live controller and exact core/namespace/address/created_ms, recorded
+name/harness/labels, original receipts and ownership epoch. Reads straddle proof
+and repeat before each native mutation. Native hc has no invented kind field:
+harness evidence comes from the actual launch/foreground program. `--parent`
+remains the controller, including delegated helpers.
+
+A legacy or inherited worker first requests controller-only helper-delegate.
+It records current native identity/authority without changing old placement or
+fabricating a creation receipt. Handoff (including away-and-back), settlement,
+new nonce/attempt, replacement or a changed active authority invalidates the
+old grant. There is no extra wall-clock expiry. hc accepts ancestry proof only;
+no visual proof or remote worker proof forwarding is added. A missing native
+identity is an inbox request, never a guessed target. For hc agent helpers the
+controller records the approved launch-file path/hash, ordinal, kind and name
+with helper-delegate; the worker uses that exact recipe. A shell needs no recipe.
+Reusing an ordinal reauthenticates and never starts twice; changed payloads refuse.
 
 ## Waiting and messages
 
-A worker's `hc send` back to the controller can fail with exit 127 when the
-worker was started without the controller's PATH, so a missing message is not
-evidence that the worker is still running. The controller keeps one background
-`hc wait --children any --timeout 600` (seconds) running so the harness wakes it,
-re-checks the terminals, the envelope file and the task inbox (`tasks.py inbox`)
-on each wake, then re-arms it. A
-timeout means "look now", not failure; the ten-minute stall diagnosis in
-`SKILL.md` still applies.
+New attempts use `notification_mode: inbox-only`. Workers post nonce-validated
+inbox/checklist files and atomically publish their envelope. Neither the brief
+nor the Stop hook sends controller input. Remove `COS_CONTROLLER_PANE` and
+`COS_CONTROLLER_SESSION` from inherited environments and from profile env_set
+before applying env_unset. Every native child uses `--no-notify`; leave unrelated
+global notification settings alone.
 
-The worker posts its report to the task inbox and then rings the doorbell with
-`hc send <controller-terminal> "[task <id> attempt <n>] inbox"` (dispatch.md,
-"Worker inbox and doorbell"), never `--force`, which can answer a dialog. The
-worker Stop hook's envelope-ready message works only through `herdr agent
-prompt`, so a controller on this route
-never passes the `COS_CONTROLLER_*` pair. A Claude worker still gets
-`COS_WORKER_TASK_ID`, `COS_WORKER_ATTEMPT` and `COS_STATE_DIR` (dispatch.md),
-which arm the state hook and the digest. The controller then has the wait, the
-worker's inbox and doorbell, and the worker's `state-<n>.json` /
-`digest-<n>.json`.
+Arm one file-aware watch for each active worker and each inherited worker on
+its verified namespace, including workers whose parent is the previous
+controller. Set `s`, `worker` (address), and `envelope` first. Run this exact loop
+through the harness's background-job facility and record its armed identifier.
+If the harness cannot wake on job completion, use bounded foreground waits and
+record that limitation. A children-only wait can miss a file posted while idle.
 
-`hc send` wraps its text in `<hc from=...>` tags, so a slash command such as
-`/context` sent with `hc send` reaches the model as an ordinary message. Type
-slash commands with `hc keys` instead.
+```bash
+# watch-route: hc
+end=$((SECONDS+600)); why=timeout; idle=0; next_idle=0
+reports_ready() {
+  [ -f "$envelope" ] && [ ! -L "$envelope" ] && { why=envelope; return 0; }
+  if find "${envelope%/*}/inbox" -maxdepth 1 -type f -name '*.json' 2>/dev/null | sed 's#.*/##' \
+    | grep -Eq '^[1-9][0-9]{0,2}-[0-9]+-[0-9a-f]{8,}\.json$'; then why=inbox; return 0; fi
+  return 1
+}
+while [ $SECONDS -lt $end ]; do
+  reports_ready && break
+  st=$(HC_SESSION="$s" hc get --json "$worker" 2>&1); rc=$?
+  if [ "$rc" != 0 ]; then
+    case "$(printf '%s' "$st" | jq -r '.error.kind // empty' 2>/dev/null)" in
+      not_found|finished) why=gone ;; *) why=transport ;;
+    esac
+    break
+  fi
+  state=$(printf '%s' "$st" | jq -er '.state' 2>/dev/null) || { why=transport; break; }
+  [ "$state" = finished ] && { why=gone; break; }
+  [ "$state" = live ] || { why=transport; break; }
+  status=$(printf '%s' "$st" | jq -r '.status.state // "unknown"' 2>/dev/null)
+  case "$status" in
+    blocked) why=blocked; break ;;
+    error) why=error; break ;;
+    idle) if [ "$SECONDS" -ge "$next_idle" ]; then idle=$((idle+1)); next_idle=$((SECONDS+30)); fi ;;
+    *) idle=0; next_idle=0 ;;
+  esac
+  [ "$idle" -ge 3 ] && { why=idle; break; }
+  before=$SECONDS
+  result=$(HC_SESSION="$s" hc wait --json "$worker" --timeout 15 2>&1); rc=$?
+  reports_ready && break
+  case "$rc" in
+    0|124) ;; 3|11) why=gone; break ;; 9) why=blocked; break ;; *) why=transport; break ;;
+  esac
+  [ "$SECONDS" -gt "$before" ] || sleep 1
+done
+echo "reason=$why"
+```
+
+Use the reason table in dispatch.md. `reason=error` requires reading the worker's
+state/digest and native error before any retry. A valid file wake is a cue to
+revalidate the nonce/envelope and current terminal identity, then act on the
+untrusted report. Acknowledge messages on a later turn after relay and re-arm
+before yielding. A blocked worker remains under a bounded watch until the
+owner answers; never answer its dialog through terminal input.
+
+Dispatch is complete only after allocation, started/observed execution and an
+armed watcher. The controller must not end its turn with an unwatched active
+worker. Files remain durable when its harness is absent; no independent daemon
+promises autonomous wake then. Handoff arms successor watches before yielding.
 
 ## Cleanup
 
-After receiving the envelope and `observe`, when entering `needs-user`, and at
-`accepted` or `cancelled`, run `hc kill <terminal>` then `hc rm <terminal>` once
-the worker is settled. First re-read `hc get --json <terminal>` and verify its
-completion evidence and absence of outstanding background work as well as its
-recorded identity, state and ownership; never kill a working or ambiguous worker.
-An orphan's owner terminal must be absent on the same core/namespace, not merely
-idle. Never touch another live controller's terminals. Save each hc helper's
-creation response and terminal ID in the attempt's artifact directory and
-notify the controller for manual cleanup; `helper-open` and `helper` are for
-local Herdr 1 panes, not hc terminals. The Herdr 1 `closable` command does not inspect hc;
-apply these checks manually using hc's actual live fields.
+Retire individual workers only after the existing envelope/receive/observe or
+explicit needs-user settlement/no-background-work/native-UUID gates and a fresh
+exact core/address/created_ms/name/harness check. A live working/blocked/unknown
+or moved worker is ineligible. Another live controller's terminal is never an
+orphan: its owner must actually be absent on that same target. Helpers retain
+their allocator receipt and get the same individual checks.
+
+After killing an eligible owned worker, re-read it until state=finished. While
+that creation identity is still readable, run `tasks.py placement-prune TASK
+--owner OWNER --hc-session NAMESPACE` (or `--ordinal N` for its helper), then
+`hc rm ADDRESS`. Pruning uses document CAS, removes only the exact finished
+allocation leaf/tab, preserves every foreign field/tab and refuses a moved or
+shared tree. It never kills anything. Save/read its receipt before considering
+retirement complete. Never kill an anchor or run server.stop.
+
+`closable --containers --owner OWNER --hc-session NAMESPACE` is read-only. Every
+live agent in any state, controller, foreign/unreceipted/mod object, non-anchor
+live occupant, unknown foreground or incomplete discovery refuses eligibility.
+The positive empty anchor-only group is retained with
+`conditional_container_close_unavailable`, with no bulk-close apply. Missing
+and displaced groups preserve all bindings/receipts; explicit group-reconcile
+and subsequent new generations follow dispatch.md. Old active allocations do
+not restart automatically.
 
 A later correction reserves `attempt --reuse-agent` with the same recorded
 harness/model/effort/profile/route and creates a new terminal. Resume the recorded

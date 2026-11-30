@@ -1450,5 +1450,79 @@ class DeployTest(unittest.TestCase):
         self.assertEqual(json.loads(cloud), [], "the cloud entry has no rbenv and installs nothing")
 
 
+class PlacementBoardTest(BoardCase):
+    def placed(self):
+        tid = self.fixture.ids['codex']
+        path = self.state / tid / 'task.json'
+        record = json.loads(path.read_text())
+        target = dict(route='hc', session=mark('namespace')+'\x1b[31m',
+                      socket_or_core=mark('core'), machine_id=None)
+        record['attempts'][-1]['placement'] = dict(group_key='a'*64, generation=1,
+            target=target, workspace_id=mark('space'), tab_id=mark('tab'), pane='t9')
+        record['attempts'][-1]['notification_mode'] = 'inbox-only'
+        path.write_text(json.dumps(record))
+        registry = dict(version=1, groups={'a'*64:dict(creator_owner=record['owner'],
+            target=target, generation=1, state='retained')})
+        (self.state/'worker-spaces.json').write_text(json.dumps(registry))
+        return tid, path, registry
+
+    def test_safe_placement_facts_band_and_legacy(self):
+        tid, path, registry = self.placed()
+        before = fingerprint(self.state)
+        data = self.dump('--no-gh')
+        self.assertEqual(fingerprint(self.state), before)
+        rows = self.rows(data)
+        self.assertEqual(len(rows), 11)
+        fact = next(f['value'] for f in rows[tid]['facts'] if f['label'] == 'Placement')
+        for token in [mark('namespace'), mark('core'), mark('space'), mark('tab'), 'retained']:
+            self.assertIn(token, fact)
+        self.assertNotIn('\x1b', fact)
+        self.assertIn(fact, next(g['placements'] for g in data['groups'] if rows[tid] in g['rows']))
+        self.assertIn('legacy placement', rows[self.fixture.ids['queued']]['placement'])
+        snapshot = self.base/'placement.html'
+        self.run_board('--snapshot',str(snapshot),'--no-gh','--state-dir',str(self.state))
+        html = snapshot.read_text()
+        self.assertNotIn('<img src=x onerror=alert(1)>',html)
+        self.assertNotIn('</script><script>alert(2)</script>',html)
+        self.assertNotIn(mark('space'), html)
+        self.assertNotIn(mark('namespace'), html)
+
+    def test_stale_target_drift_and_missing_registry(self):
+        tid, path, registry = self.placed()
+        registry['groups']['a'*64]['target'] = dict(route='hc', session='other')
+        (self.state/'worker-spaces.json').write_text(json.dumps(registry))
+        self.assertIn('stale target', self.rows(self.dump('--no-gh'))[tid]['placement'])
+        (self.state/'worker-spaces.json').unlink()
+        self.assertIn('missing registry', self.rows(self.dump('--no-gh'))[tid]['placement'])
+        record = json.loads(path.read_text())
+        registry['groups']['a'*64]['target'] = record['attempts'][-1]['placement']['target']
+        record['attempts'][-1]['placement_drift'] = dict(pane='t20')
+        path.write_text(json.dumps(record))
+        (self.state/'worker-spaces.json').write_text(json.dumps(registry))
+        self.assertIn('drift', self.rows(self.dump('--no-gh'))[tid]['placement'])
+
+    def test_invalid_registry_is_bounded_and_never_runs_native_tools(self):
+        self.placed()
+        target = self.state/'worker-spaces.json'
+        bins = self.base/'no-native'; bins.mkdir()
+        marker = self.base/'native-was-run'
+        for name in ['herdr','hc','ssh','gh']:
+            p=bins/name; p.write_text('#!/bin/sh\ntouch '+str(marker)+'\nexit 91\n'); p.chmod(0o700)
+        env=dict(PATH=str(bins)+os.pathsep+os.environ['PATH'])
+        for value in ['{', '[]', '{"version":2,"groups":{}}',
+                      json.dumps(dict(version=1,groups={},padding='x'*(2*1024*1024)))]:
+            target.write_text(value)
+            before=fingerprint(self.state)
+            data=self.dump('--no-gh',env=env)
+            self.assertEqual(fingerprint(self.state),before)
+            self.assertEqual(len(self.rows(data)),11)
+            self.assertTrue(any(e['task']=='worker-spaces' for e in data['errors']))
+        target.unlink(); target.symlink_to(self.state/self.fixture.ids['codex']/'task.json')
+        self.assertTrue(self.dump('--no-gh',env=env)['errors'])
+        target.unlink(); os.mkfifo(target)
+        self.assertTrue(self.dump('--no-gh',env=env)['errors'])
+        self.assertFalse(marker.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

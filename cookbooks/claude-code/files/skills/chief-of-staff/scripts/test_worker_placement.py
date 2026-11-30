@@ -1,0 +1,2228 @@
+"""Observe allocation commands, native identities and the receiving topology."""
+import copy
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+import subprocess
+import sys
+import shlex
+import re
+from unittest.mock import patch
+
+import tasks
+
+REAL_HELPER_RESOLVER=tasks.placement._helper_resolver
+
+
+class NativeWorld:
+    """A receiver: creation changes topology/focus, never just an exit code."""
+    def __init__(self, route='herdr1'):
+        self.route = route
+        self.owner = '/fixture/socket#w1:p1' if route == 'herdr1' else 'hc:fixture#t1'
+        self.proof = dict(verified=True, owner=self.owner, socket='/fixture/socket',
+                          pane_id='w1:p1', workspace_id='w1', tab_id='w1:t1',
+                          session='fixture', server='fixture', terminal_id='t1')
+        self.proof['method']='hc-foreground-ancestry' if route=='hc' else 'foreground-ancestry'
+        self.calls = []
+        self.next = 10
+        self.core = 'fixture-core'
+        self.conflicts = 0
+        self.version = 4
+        self.fail_after = None
+        self.doc_timeout = False
+        self.invalid_versions=[]
+        self.invalid_names=[]
+        self.focus = ('w1', 'w1:t1', 'w1:p1')
+        self.input = '所有者の書きかけです'.encode()
+        self.geometry = {'w1:p1': (0, 0, 120, 40, False)}
+        self.spaces = [dict(workspace_id='w1', label='owner')]
+        self.tabs = {'w1': [dict(tab_id='w1:t1')]}
+        self.panes = [dict(workspace_id='w1', tab_id='w1:t1', pane_id='w1:p1',
+                           terminal_id='controller', agent='codex', agent_status='working')]
+        self.terminals = {'t1': self.terminal('t1', {}, status={'state': 'working'})}
+        self.doc = dict(unknown={'order': [3, 1, 2]}, selection='owner', spaces=[dict(
+            id='owner', name='Owner', folder='/owner', extension=42,
+            tabs=[dict(id='owner-tab', name='Owner', root=dict(id='owner-tab', type='row',
+                children=[dict(id='owner-pane', type='block', content=dict(terminal='t1'))]))])])
+
+    def terminal(self, address, labels, **extra):
+        return dict(address=address, created_ms=self.next, pid=self.next,
+                    argv=['/bin/zsh'], cwd='/fixture', state='live', status=None,
+                    reported=False, labels=labels, notify=False, parent='t1',
+                    die_with_parent=False, foreground=dict(pid=self.next, argv=['/bin/zsh']), **extra) if not extra else {
+                        **self.terminal(address, labels), **extra}
+
+    def native(self, argv, env=None, raw=False):
+        self.calls.append(copy.deepcopy(argv))
+        if argv[-1] in {'resolve','verify'}:
+            return copy.deepcopy(self.proof)
+        if argv[0] == 'herdr':
+            if argv[1:3] == ['machine', 'list']:
+                return [dict(id='machine-id', session='remote', enabled=True)]
+            args = argv[3:]
+            if args == ['status', 'server']:
+                return 'socket: /fixture/socket\n'
+            if args == ['workspace', 'list']:
+                return {'result': {'workspaces': [dict(copy.deepcopy(s),focused=s['workspace_id']==self.focus[0]) for s in self.spaces]}}
+            if args[:2] == ['tab', 'list']:
+                return {'result': {'tabs': copy.deepcopy(self.tabs[args[-1]])}}
+            if args[:2] == ['pane', 'list']:
+                return {'result': {'panes': [dict(copy.deepcopy(p),focused=p['pane_id']==self.focus[2]) for p in self.panes if p['workspace_id']==args[-1]]}}
+            if args[:2] == ['pane', 'process-info']:
+                pane = next(p for p in self.panes if p['pane_id'] == args[-1])
+                shell = pane.get('shell', not pane.get('agent'))
+                program = '/bin/zsh' if shell else (pane.get('agent') or 'vim')
+                return {'result': {'process_info': dict(shell_pid=1,
+                    foreground_processes=[dict(pid=1 if shell else pane.get('pid', 2), argv=[program], cwd='/fixture')])}}
+            if args[:2] in (['workspace', 'create'], ['tab', 'create']):
+                self.next += 1
+                wid = 'w' + str(self.next) if args[0] == 'workspace' else args[args.index('--workspace')+1]
+                tid, pid = wid+':t'+str(self.next), wid+':p'+str(self.next)
+                if args[0] == 'workspace':
+                    self.spaces.append(dict(workspace_id=wid, label=args[args.index('--label')+1]))
+                    self.tabs[wid] = []
+                self.tabs[wid].append(dict(tab_id=tid))
+                pane = dict(workspace_id=wid, tab_id=tid, pane_id=pid,
+                            terminal_id='term'+str(self.next), agent=None, agent_status='unknown')
+                self.panes.append(pane)
+                self.geometry[pid] = (0, 0, 120, 40, False)
+                if '--no-focus' not in args:
+                    self.focus = (wid, tid, pid)
+                if self.fail_after == args[0]:
+                    raise ValueError('native response lost after creation')
+                result=dict(tab=dict(tab_id=tid),root_pane=copy.deepcopy(pane))
+                if args[0]=='workspace':result['workspace']=dict(workspace_id=wid)
+                return {'result':result}
+            if args[:2] == ['pane', 'split']:
+                self.geometry['w1:p1'] = (0, 0, 60, 40, False)
+                self.next += 1
+                pane=dict(workspace_id='w1',tab_id='w1:t1',pane_id='w1:p'+str(self.next),
+                          terminal_id='term'+str(self.next),agent=None)
+                self.panes.append(pane)
+                return {'result':dict(tab=dict(tab_id='w1:t1'),root_pane=pane)}
+            if args[:2] in (['workspace','close'],['tab','close'],['server','stop']):
+                return {'result':{}}
+            if args[:2] in (['pane','focus'],['workspace','select'],['tab','select']):
+                found=next((p for p in self.panes if p['pane_id']==args[-1]),None)
+                self.focus=(found['workspace_id'],found['tab_id'],found['pane_id']) if found else ('selected',args[-1],args[-1])
+                return {'result':{}}
+            if args[:2] in (['agent', 'get'], ['pane', 'get']):
+                pane = next(p for p in self.panes if p['pane_id'] == args[-1] or p.get('name') == args[-1])
+                return {'result': {'agent' if args[0] == 'agent' else 'pane': copy.deepcopy(pane)}}
+        if argv[0] == 'hc':
+            assert env['HC_SESSION'] == 'fixture'
+            args = argv[1:]
+            if args == ['server', 'status', '--json']:
+                return dict(core=dict(id=self.core))
+            if args[:2] == ['get', '--json']:
+                return copy.deepcopy(self.terminals[args[2]])
+            if args[:2] == ['ls', '--all']:
+                fields=('address','agent','cwd','name','parent','state','status','turn')
+                return dict(terminals=[{key:copy.deepcopy(item.get(key)) for key in fields}
+                    for item in self.terminals.values()],machines=[],hidden_finished=0)
+            if args[0] == 'run':
+                self.next += 1
+                labels = dict(args[i+1].split('=', 1) for i, v in enumerate(args) if v == '--label')
+                address = 't'+str(self.next)
+                terminal = self.terminal(address, labels,
+                    name=args[args.index('--name')+1], cwd=args[args.index('--cwd')+1],
+                    parent=args[args.index('--parent')+1], notify='--no-notify' not in args,
+                    die_with_parent='--outlive-parent' not in args)
+                if '--' in args:
+                    terminal['argv'] = args[args.index('--')+1:]
+                    terminal['foreground']['argv'] = terminal['argv']
+                self.terminals[address] = terminal
+                if terminal['notify']:
+                    self.input += b'parent note'
+                if self.fail_after == 'run':
+                    raise ValueError('native response lost after creation')
+                return {key:copy.deepcopy(terminal[key]) for key in ('address','name','cwd','state')}
+        raise AssertionError('unsupported native command: '+repr(argv))
+
+    def rpc(self, method, params):
+        self.calls.append(['rpc', method, copy.deepcopy(params)])
+        if method == 'hello':
+            return dict(core=dict(id=self.core))
+        if method == 'terminal.get':
+            return copy.deepcopy(self.terminals[params['terminal']])
+        if method == 'doc.get':
+            return dict(version=self.version, value=copy.deepcopy(self.doc))
+        if method == 'doc.set':
+            import placement
+            if self.conflicts:
+                self.conflicts -= 1
+                self.version += 1
+                self.doc['concurrent'] = self.version
+                raise placement.Conflict('conflict')
+            if params['version']!=self.version:
+                self.invalid_versions.append((params['version'],self.version))
+                raise placement.Conflict('version conflict')
+            if params['name']!='herdr-app':self.invalid_names.append(params['name'])
+            self.doc = copy.deepcopy(params['value'])
+            self.version += 1
+            if self.doc_timeout:
+                self.doc_timeout = False
+                raise TimeoutError('set response lost')
+            return dict(version=self.version)
+        raise AssertionError('unsupported RPC: '+method)
+
+
+class PlacementTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.owner = '/fixture/socket#w1:p1'
+
+    def world(self, route='herdr1'):
+        import placement
+        world = NativeWorld(route)
+        self.native_world=world
+        self.owner = world.owner
+        self.addCleanup(patch.stopall)
+        patch.object(placement, 'native', world.native).start()
+        patch.object(placement.Connect, 'request', lambda connection, method, params: world.rpc(method, params)).start()
+        patch.object(placement.Connect, '__enter__', lambda connection: connection).start()
+        patch.object(placement.Connect, '__exit__', lambda *args: None).start()
+        patch.dict(os.environ, {}, clear=False).start()
+        os.environ.pop('HC_SOCKET', None)
+        os.environ['HC_SESSION'] = 'fixture'
+        return world
+
+    def task(self, route='herdr1'):
+        new = tasks.run(tasks.parser().parse_args(['new', '--owner', self.owner,
+            '--topic', 'fixture', '--cwd', str(self.root), '--scope', 'fixture',
+            '--acceptance', 'fixture', '--linear-waiver', 'fixture owner waiver']), self.root)['task']
+        plan = self.root / ('plan-'+new['id']+'.json')
+        recipe = dict(route=route, harness='codex', profile='dev', launch_ready=True,
+                      argv=['codex', '--no-daemon', '-m', 'model', '-c', 'model_reasoning_effort=low'],
+                      env_set={}, env_unset=[])
+        plan.write_text(json.dumps(recipe))
+        tasks.run(tasks.parser().parse_args(['attempt', new['id'], '--owner', self.owner,
+            '--kind', 'codex', '--model', 'model', '--effort', 'low', '--profile', 'dev',
+            '--route', route, '--plan', str(plan), '--reason', 'fixture']), self.root)
+        return new['id']
+
+    def open(self, task, route='herdr1', command='worker-open', extra=(),session='fixture'):
+        argv = [command, task, '--owner', self.owner,
+                '--hc-session' if route == 'hc' else '--herdr-session', session, *extra]
+        if route == 'hc' and command == 'worker-open':
+            recipe = tasks.run(tasks.parser().parse_args(['launch-command', task,
+                '--owner', self.owner, '--prompt', 'fixture prompt']), self.root)
+            path = self.root / task / 'launch-1.json'
+            path.write_text(json.dumps(recipe))
+            argv += ['--launch-file', str(path)]
+        return tasks.run(tasks.parser().parse_args(argv), self.root)
+
+    def creates(self, world):
+        return [c for c in world.calls if 'create' in c or (c[0] == 'hc' and c[1] == 'run')]
+
+    def test_target_proof_refuses_before_mutation(self):
+        world = self.world()
+        task = self.task()
+        for field, bad in [('verified', False), ('socket', '/other'), ('session', 'other'),
+                           ('pane_id', 'w1:p9'), ('owner', '/other#w1:p1')]:
+            original = world.proof[field]
+            world.proof[field] = bad
+            with self.assertRaises(ValueError):
+                self.open(task)
+            self.assertEqual(self.creates(world), [])
+            world.proof[field] = original
+        world.panes = []
+        with self.assertRaises(ValueError):
+            self.open(task)
+        self.assertEqual(self.creates(world), [])
+
+    def test_group_and_allocation_reuse(self):
+        import placement
+        world = self.world()
+        task = self.task()
+        def checked(task):
+            try:return self.open(task)
+            except (ValueError,KeyError,TypeError,OSError):self.fail('verified open did not return its allocation; native creates='+str(len(self.creates(world))))
+        first = checked(task)
+        repeated = checked(task)
+        self.assertFalse(first['already_open'])
+        self.assertTrue(repeated['already_open'])
+        self.assertEqual(first['placement'], repeated['placement'])
+        other = checked(self.task())
+        self.assertEqual(first['placement']['workspace_id'], other['placement']['workspace_id'])
+        self.assertNotEqual(first['placement']['tab_id'], other['placement']['tab_id'])
+        self.assertEqual(sum(c[3:5] == ['workspace', 'create'] for c in world.calls), 1)
+        self.assertEqual(sum(c[3:5] == ['tab', 'create'] for c in world.calls), 2)
+        group = next(iter(placement.read_registry(self.root)['groups'].values()))
+        self.assertEqual(group['anchor']['role'], 'anchor')
+        self.assertNotEqual(group['anchor']['pane'], first['placement']['pane'])
+
+    def test_native_creation_response_loss_never_duplicates(self):
+        world = self.world()
+        task = self.task()
+        world.fail_after = 'workspace'
+        with self.assertRaises(ValueError):
+            self.open(task)
+        before = self.creates(world)
+        world.fail_after = None
+        with self.assertRaises(ValueError):
+            self.open(task)
+        self.assertEqual(self.creates(world), before)
+
+    def test_receipt_and_anchor_identity_refuse_reuse(self):
+        import placement
+        world = self.world()
+        self.open(self.task())
+        group = next(iter(placement.read_registry(self.root)['groups'].values()))
+        anchor = next(p for p in world.panes if p['pane_id'] == group['anchor']['pane'])
+        registry = (self.root / 'worker-spaces.json').read_bytes()
+        for field, bad in [('terminal_id', 'replacement'), ('agent', 'codex'), ('shell', False),
+                           ('tab_id', 'moved')]:
+            old = copy.deepcopy(anchor)
+            (self.root / 'worker-spaces.json').write_bytes(registry)
+            anchor[field] = bad
+            with self.assertRaises(ValueError):
+                self.open(self.task())
+            anchor.clear(); anchor.update(old)
+        (self.root / 'worker-spaces.json').write_bytes(registry)
+        self.open(self.task())  # The anchor test cannot pass by always refusing reuse.
+        Path(group['creation_receipt']).write_text('{}')
+        before = self.creates(world)
+        with self.assertRaises(ValueError):
+            self.open(self.task())
+        self.assertEqual(self.creates(world), before)
+
+    def test_controller_and_focused_worker_geometry_unchanged(self):
+        world = self.world()
+        original = (world.focus, copy.deepcopy(world.geometry), world.input)
+        try:first = self.open(self.task())['placement']
+        except ValueError:
+            self.assertEqual((world.focus,{k:world.geometry[k] for k in original[1]},world.input),original)
+            self.fail('a verified allocation was refused')
+        self.assertEqual((world.focus, {k:world.geometry[k] for k in original[1]}, world.input), original)
+        world.focus = (first['workspace_id'], first['tab_id'], first['pane'])
+        before = (world.focus, copy.deepcopy(world.geometry), world.input)
+        self.open(self.task())
+        self.assertEqual((world.focus, {k:world.geometry[k] for k in before[1]}, world.input), before)
+
+    def test_native_response_workspace_cannot_redirect_creation_or_recovery(self):
+        import placement
+        world=self.world();self.open(self.task());task=self.task()
+        original=world.native
+        def native(argv,**kwargs):
+            result=original(argv,**kwargs)
+            if argv[3:5]==['tab','create']:result['result']['root_pane']['workspace_id']='w1'
+            return result
+        before=self.creates(world)
+        with patch.object(placement,'native',native):
+            with self.assertRaises(ValueError):self.open(task)
+        self.assertEqual(len(self.creates(world)),len(before)+1)
+        saved=tasks.read_task(self.root,task)['attempts'][-1]['placement']
+        self.assertNotEqual(saved['workspace_id'],'w1')
+        self.assertTrue(Path(saved['creation_receipt']).is_file())
+        calls=self.creates(world)
+        with self.assertRaises(ValueError):self.open(task)
+        self.assertEqual(self.creates(world),calls)
+
+    def test_hc_exact_labels_native_identity_and_cas(self):
+        world = self.world('hc')
+        original = copy.deepcopy(world.doc)
+        world.conflicts = 2
+        first = self.open(self.task('hc'), 'hc')['placement']
+        worker = world.terminals[first['pane']]
+        self.assertEqual(worker['labels']['herdr.space'], first['workspace_id'])
+        self.assertEqual(worker['labels']['herdr.tab'], first['tab_id'])
+        self.assertEqual(worker['labels']['cos.allocation'], first['allocation_id'])
+        self.assertFalse(worker['notify'])
+        self.assertFalse(worker['die_with_parent'])
+        self.assertEqual(worker['parent'], 't1')
+        self.assertEqual(world.doc['spaces'][0], original['spaces'][0])
+        self.assertEqual(world.doc['selection'], original['selection'])
+        self.assertEqual(world.doc['unknown'], original['unknown'])
+        owned = world.doc['spaces'][1]
+        self.assertEqual(owned['id'], first['workspace_id'])
+        self.assertEqual(len(owned['tabs']), 2)
+        self.assertTrue(owned['name'].startswith('cos-workers-'))
+        self.assertIn('concurrent', world.doc)
+        self.assertEqual(world.input, '所有者の書きかけです'.encode())
+        repeated = self.open(first['task_id'], 'hc')
+        self.assertTrue(repeated['already_open'])
+        self.assertEqual(len([c for c in self.creates(world) if c[0] == 'hc']), 2)
+
+    def test_hc_owner_focused_worker_keeps_selection_zoom_and_existing_trees(self):
+        world=self.world('hc');first=self.open(self.task('hc'),'hc')['placement']
+        world.doc['selection']=dict(space=first['workspace_id'],tab=first['tab_id'],pane=first['doc_pane'])
+        world.doc['spaces'][1]['zoomedPane']=first['doc_pane']
+        original=copy.deepcopy(world.doc)
+        self.open(self.task('hc'),'hc')
+        self.assertEqual(world.doc['selection'],original['selection'])
+        self.assertEqual(world.doc['spaces'][0],original['spaces'][0])
+        self.assertEqual(world.doc['spaces'][1]['zoomedPane'],first['doc_pane'])
+        self.assertEqual(world.doc['spaces'][1]['tabs'][:2],original['spaces'][1]['tabs'])
+        self.assertEqual(world.input,'所有者の書きかけです'.encode())
+
+    def test_hc_terse_listing_requires_each_exact_native_get(self):
+        import placement
+        world=self.world('hc')
+        world.terminals['t9']=world.terminal('t9',{'herdr.space':'foreign-space','cos.owner':'foreign'})
+        backend=placement.Hc(self.owner,'fixture',None,world.proof)
+        listed=backend.call('ls','--all','--json')
+        self.assertNotIn('created_ms',listed['terminals'][0])
+        self.assertNotIn('labels',listed['terminals'][0])
+        inventory=backend.inventory()
+        self.assertEqual(inventory['terminals']['t9']['labels'],world.terminals['t9']['labels'])
+        original=world.native
+        for field,value in [('address','t8'),('created_ms',None),('labels',None),('state','finished')]:
+            def native(argv,**kwargs):
+                result=original(argv,**kwargs)
+                if argv[1:3]==['get','--json'] and argv[-1]=='t9':result[field]=value
+                return result
+            with patch.object(placement,'native',native):
+                with self.assertRaises(ValueError,msg=field):backend.inventory()
+        self.assertEqual(self.creates(world),[])
+
+    def test_hc_unpublished_foreign_space_label_blocks_anchor_creation(self):
+        import placement
+        world=self.world('hc');task=self.task('hc')
+        target=dict(route='hc',session='fixture',socket_or_core=world.core,machine_id=None)
+        key=placement.group_key(self.owner,target)
+        foreign=world.terminal('t9',{'herdr.space':'cos-workers-'+key+'-g1','herdr.tab':'foreign-tab'})
+        world.terminals['t9']=foreign
+        before=(copy.deepcopy(world.doc),world.input)
+        with self.assertRaises(ValueError):self.open(task,'hc')
+        self.assertEqual(self.creates(world),[])
+        self.assertEqual((world.doc,world.input),before)
+        self.assertEqual(world.terminals['t9'],foreign)
+        world.terminals['t9']['labels']={}
+        self.assertIn('placement',self.open(task,'hc'))
+
+    def test_reviewer_and_resumed_attempt_use_new_tabs_with_original_native_session(self):
+        session='ff08475d-0627-4047-89fd-86a87f58e8dc'
+        for route in ['herdr1','hc']:
+            world,task,worker=self.fresh_worker('resume-'+route,route)
+            record=tasks.read_task(self.root,task);old=copy.deepcopy(record['attempts'][-1]['placement'])
+            reviewer=self.open(self.task(route),route)['placement']
+            self.assertEqual(reviewer['group_key'],old['group_key']);self.assertNotEqual(reviewer['tab_id'],old['tab_id'])
+            record['state']='retry';record['attempts'][-1].update(native_session=session,observed_session=session,
+                observed_model='model',observed_effort='low')
+            tasks.save_task(self.root,record)
+            tasks.run(tasks.parser().parse_args(['attempt',task,'--owner',self.owner,'--kind','codex',
+                '--model','model','--effort','low','--profile','dev','--route',route,'--reuse-agent','--reason','fixture correction']),self.root)
+            if route=='herdr1':
+                world.panes.remove(worker)
+                world.tabs[old['workspace_id']]=[t for t in world.tabs[old['workspace_id']] if t['tab_id']!=old['tab_id']]
+            else:worker['state']='finished'
+            resumed=self.open(task,route)['placement']
+            self.assertEqual(resumed['group_key'],old['group_key']);self.assertNotEqual(resumed['tab_id'],old['tab_id'])
+            saved=tasks.read_task(self.root,task)
+            self.assertEqual(saved['attempts'][0]['placement'],old)
+            self.assertEqual(saved['attempts'][-1]['resume_session'],session)
+            launch=tasks.run(tasks.parser().parse_args(['launch-command',task,'--owner',self.owner,'--prompt','correction']),self.root)
+            self.assertIn(session,launch['argv'])
+
+    def test_owner_closed_group_preserves_old_bindings(self):
+        import placement
+        world = self.world()
+        task = self.task()
+        original = self.open(task)['placement']
+        wid = original['workspace_id']
+        world.spaces = [s for s in world.spaces if s['workspace_id'] != wid]
+        world.tabs.pop(wid)
+        world.panes = [p for p in world.panes if p['workspace_id'] != wid]
+        calls = self.creates(world)
+        with self.assertRaises(ValueError):
+            self.open(task)
+        self.assertEqual(self.creates(world), calls)
+        replacement = self.open(self.task())['placement']
+        self.assertEqual(replacement['generation'], 2)
+        self.assertNotEqual(replacement['workspace_id'], wid)
+        self.assertEqual(tasks.read_task(self.root, task)['attempts'][0]['placement'], original)
+        group = next(iter(placement.read_registry(self.root)['groups'].values()))
+        self.assertEqual(group['history'][0]['generation'], 1)
+        self.assertEqual(group['history'][0]['state'], 'missing')
+
+    def test_moved_member_is_drift_and_never_rebound(self):
+        world = self.world()
+        task = self.task()
+        original = self.open(task)['placement']
+        worker = next(p for p in world.panes if p['pane_id'] == original['pane'])
+        worker.update(pane_id='w1:p99', tab_id='w1:t1', workspace_id='w1',
+                      name=tasks.read_task(self.root, task)['attempts'][0]['agent'],
+                      agent='codex', agent_status='working')
+        world.tabs[original['workspace_id']]=[t for t in world.tabs[original['workspace_id']] if t['tab_id']!=original['tab_id']]
+        calls = self.creates(world)
+        with self.assertRaises(ValueError):
+            self.open(task)
+        current = tasks.read_task(self.root, task)['attempts'][0]
+        self.assertEqual(current['placement'], original)
+        self.assertEqual(current['placement_drift']['pane'], 'w1:p99')
+        self.assertEqual(self.creates(world), calls)
+        self.assertFalse(any('move' in c or 'rebind' in c for c in world.calls))
+
+    def preview(self, route='herdr1'):
+        argv = ['closable', '--containers', '--owner', self.owner,
+                '--hc-session' if route == 'hc' else '--herdr-session', 'fixture']
+        return tasks.run(tasks.parser().parse_args(argv), self.root)
+
+    def test_empty_anchor_positive_and_every_live_agent_negative(self):
+        for route in ['herdr1', 'hc']:
+            with self.subTest(route=route):
+                patch.stopall()
+                self.root = Path(self.tmp.name) / route
+                self.root.mkdir(mode=0o700)
+                world = self.world(route)
+                first = self.open(self.task(route), route)['placement']
+                self.settled_fixture(first)
+                if route == 'herdr1':
+                    world.panes = [p for p in world.panes if p['pane_id'] != first['pane']]
+                    world.tabs[first['workspace_id']] = [t for t in world.tabs[first['workspace_id']] if t['tab_id'] != first['tab_id']]
+                    anchor = next(p for p in world.panes if p['workspace_id'] == first['workspace_id'])
+                else:
+                    del world.terminals[first['pane']]
+                    world.doc['spaces'][1]['tabs'] = world.doc['spaces'][1]['tabs'][:1]
+                    anchor = world.terminals[world.doc['spaces'][1]['tabs'][0]['root']['children'][0]['content']['terminal']]
+                self.assertEqual(len(self.preview(route)['candidates']), 1)
+                for status in ['working', 'idle', 'done', 'blocked', 'unknown']:
+                    if route == 'herdr1':
+                        anchor.update(agent='codex', agent_status=status, shell=True)
+                    else:
+                        anchor.update(status={'state': status}, reported=True)
+                    observed = self.preview(route)
+                    self.assertEqual(observed['candidates'], [])
+                    self.assertIn('live_agent', str(observed['refused']))
+                self.assertFalse(any('close' in c or 'kill' in c or 'rm' in c for c in world.calls))
+
+    def test_hc_target_override_replacement_and_missing_controller(self):
+        world = self.world('hc')
+        task = self.task('hc')
+        with patch.dict(os.environ, HC_SOCKET='/other'):
+            with self.assertRaises(ValueError):
+                self.open(task, 'hc')
+        self.assertEqual(self.creates(world), [])
+        world.terminals['t1']['state'] = 'finished'
+        with self.assertRaises(ValueError):
+            self.open(task, 'hc')
+        self.assertEqual(self.creates(world), [])
+        world.terminals['t1']['state'] = 'live'
+        self.open(task, 'hc')
+        before = self.creates(world)
+        world.core = 'replacement-core'
+        with self.assertRaises(ValueError):
+            self.open(task, 'hc')
+        self.assertEqual(self.creates(world), before)
+
+    def test_hc_timeout_reads_back_and_never_restarts(self):
+        world = self.world('hc')
+        world.doc_timeout = True
+        task = self.task('hc')
+        first = self.open(task, 'hc')
+        self.assertEqual(len([c for c in self.creates(world) if c[0] == 'hc']), 2)
+        self.assertTrue(self.open(task, 'hc')['already_open'])
+        self.assertEqual(first['placement']['pane'], tasks.read_task(self.root, task)['attempts'][0]['placement']['pane'])
+
+    def test_hc_third_conflict_stops_and_preserves_terminal(self):
+        world = self.world('hc')
+        task = self.task('hc')
+        world.conflicts = 3
+        with self.assertRaises(ValueError):
+            self.open(task, 'hc')
+        self.assertEqual(len([c for c in self.creates(world) if c[0] == 'hc']), 1)
+        self.assertEqual(len([c for c in world.calls if c[:2] == ['rpc', 'doc.set']]), 3)
+        self.assertEqual(len(world.terminals), 2)
+        self.assertFalse(any('kill' in c or 'rm' in c for c in world.calls))
+
+    def test_saved_creation_receipt_recovers_a_failed_ledger_save(self):
+        import placement
+        world = self.world()
+        task = self.task()
+        original = tasks.save_task
+        injected = []
+        def saving(root, record):
+            member = record['attempts'][-1].get('placement', {})
+            if member.get('state') == 'started' and not injected:
+                injected.append(True)
+                raise OSError('injected ledger save failure after native creation')
+            return original(root, record)
+        with patch.object(tasks, 'save_task', saving):
+            with self.assertRaises(OSError):
+                self.open(task)
+        before = self.creates(world)
+        recovered = self.open(task)
+        self.assertTrue(recovered['already_open'])
+        self.assertEqual(self.creates(world), before)
+        self.assertEqual(recovered['placement']['state'], 'ready')
+        placement.check_receipt(recovered['placement'])
+
+    def test_saved_anchor_receipt_recovers_without_second_workspace(self):
+        import placement
+        world = self.world()
+        task = self.task()
+        original = placement.save_registry
+        def saving(root, registry):
+            group = next(iter(registry['groups'].values()))
+            if group.get('creation_receipt'):
+                raise OSError('injected post-create registry save failure')
+            return original(root, registry)
+        with patch.object(placement, 'save_registry', saving):
+            with self.assertRaises(OSError):
+                self.open(task)
+        self.assertEqual(sum(c[3:5] == ['workspace', 'create'] for c in world.calls), 1)
+        opened = self.open(task)
+        self.assertFalse(opened['already_open'])
+        self.assertEqual(sum(c[3:5] == ['workspace', 'create'] for c in world.calls), 1)
+        self.assertEqual(sum(c[3:5] == ['tab', 'create'] for c in world.calls), 1)
+
+    def test_foreign_label_and_missing_receipt_cannot_be_adopted(self):
+        import placement
+        world = self.world()
+        target = dict(route='herdr1', session='fixture', socket_or_core='/fixture/socket', machine_id=None)
+        key = placement.group_key(self.owner, target)
+        world.spaces.append(dict(workspace_id='w9', label='cos-workers-'+key[:12]))
+        world.tabs['w9'] = []
+        with self.assertRaises(ValueError):
+            self.open(self.task())
+        self.assertEqual(self.creates(world), [])
+        world.spaces.pop(); del world.tabs['w9']
+        first = self.open(self.task())
+        Path(first['placement']['creation_receipt']).unlink()
+        before = self.creates(world)
+        with self.assertRaises(ValueError):
+            self.open(first['placement']['task_id'])
+        self.assertEqual(self.creates(world), before)
+
+    def test_hc_foreign_tree_refuses_before_another_native_run(self):
+        world = self.world('hc')
+        first = self.open(self.task('hc'), 'hc')
+        before = self.creates(world)
+        world.doc['spaces'][1]['tabs'].append(dict(id='foreign-tab', name='foreign',
+            root=dict(id='foreign-root', type='block', content={'mod':'foreign'})))
+        with self.assertRaises(ValueError):
+            self.open(self.task('hc'), 'hc')
+        self.assertEqual(self.creates(world), before)
+        self.assertEqual(first['placement']['workspace_id'], world.doc['spaces'][1]['id'])
+
+    def live_worker(self, route='herdr1', placed=True):
+        world=self.world(route)
+        world.proof['method']='hc-foreground-ancestry' if route=='hc' else 'foreground-ancestry'
+        task=self.task(route)
+        if placed:
+            member=self.open(task,route)['placement']
+            pane=member['pane']
+            if route=='herdr1':
+                tasks.run(tasks.parser().parse_args(['bind',task,'--owner',self.owner,
+                    '--pane',pane,'--terminal-id',member['terminal_id']]),self.root)
+        else:
+            pane='w1:p2' if route=='herdr1' else 't2'
+            record=tasks.read_task(self.root,task)
+            record['attempts'][-1].update(pane=pane,terminal_id='legacy-term' if route=='herdr1' else pane)
+            tasks.save_task(self.root,record)
+            if route=='herdr1':
+                world.panes.append(dict(workspace_id='w1',tab_id='w1:t1',pane_id=pane,
+                    terminal_id='legacy-term',agent='codex',agent_status='working'))
+                world.geometry[pane]=(0,0,60,40,False)
+            else:
+                world.terminals[pane]=world.terminal(pane,{'herdr.space':'owner','herdr.tab':'owner-tab'},
+                    name=tasks.read_task(self.root,task)['attempts'][-1]['agent'],argv=['codex','--no-daemon'])
+                world.doc['spaces'][0]['tabs'][0]['root']['children'].append(dict(
+                    id='legacy-pane',type='block',content=dict(terminal=pane)))
+        record=tasks.read_task(self.root,task); attempt=record['attempts'][-1]
+        if route=='herdr1':
+            worker=next(p for p in world.panes if p['pane_id']==pane)
+            worker.update(agent='codex',name=attempt['agent'],agent_status='working',shell=False)
+        else:
+            worker=world.terminals[pane]; worker['status']={'state':'working'}
+            worker['foreground']['argv']=['codex','--no-daemon']
+        world.controller_proof=copy.deepcopy(world.proof)
+        world.worker_proof=(dict(verified=True,method='hc-foreground-ancestry',owner='hc:fixture#'+pane,
+            server='fixture',terminal_id=pane) if route=='hc' else dict(verified=True,
+            method='foreground-ancestry',socket='/fixture/socket',session='fixture',pane_id=pane,
+            workspace_id=worker['workspace_id'],tab_id=worker['tab_id']))
+        import placement
+        patch.object(placement,'_helper_resolver',lambda action:copy.deepcopy(world.proof),create=True).start()
+        return world,task,worker
+
+    def helper_call(self,task,route='herdr1',command='helper-open',ordinal=1,extra=(),credentials=True):
+        record=tasks.read_task(self.root,task); attempt=record['attempts'][-1]
+        argv=[command,task,'--owner',record['owner']]
+        if command in {'helper-open','helper-delegate'}:
+            argv+=['--hc-session' if route=='hc' else '--herdr-session','fixture']
+        if credentials:
+            argv+=['--attempt',str(attempt['number']),'--nonce',attempt['nonce']]
+        if command=='helper-open' and ordinal is not None:
+            argv+=['--ordinal',str(ordinal)]
+        argv+=list(extra)
+        try:
+            return tasks.run(tasks.parser().parse_args(argv),self.root)
+        except (ValueError,SystemExit,KeyError,TypeError,OSError) as error:
+            return {'refused':str(error)}
+
+    def authorization(self,task,route='herdr1',action='helper-open',overrides=None):
+        import placement
+        record=tasks.read_task(self.root,task); attempt=record['attempts'][-1]
+        argv=['helper-open',task,'--owner',record['owner'],
+            '--hc-session' if route=='hc' else '--herdr-session','fixture',
+            '--attempt',str(attempt['number']),'--nonce',attempt['nonce'],'--ordinal','1']
+        args=tasks.parser().parse_args(argv)
+        for key,value in (overrides or {}).items(): setattr(args,key,value)
+        try:
+            backend,context=placement.authorize_helper_caller(self.root,record,args,action)
+            return dict(backend=backend,context=context)
+        except (ValueError,KeyError,TypeError,OSError) as error:
+            return dict(refused=str(error))
+
+    def fresh_worker(self,label,route='herdr1',placed=True):
+        patch.stopall()
+        self.root=Path(self.tmp.name)/label; self.root.mkdir(mode=0o700)
+        return self.live_worker(route,placed)
+
+    def test_helper_current_attempt_each_condition(self):
+        cases=[('state','reviewing'),('state','needs-user'),('state','cancelled'),
+               ('worker_settled',True),('ended_at','2100-01-01T00:00:00Z')]
+        for index,(field,value) in enumerate(cases):
+            world,task,worker=self.fresh_worker('current-'+str(index))
+            world.proof=world.worker_proof
+            self.assertIn('context',self.authorization(task))
+            record=tasks.read_task(self.root,task)
+            if field=='ended_at': record['attempts'][-1][field]=value
+            else: record[field]=value
+            tasks.save_task(self.root,record)
+            before=self.creates(world)
+            self.assertIn('refused',self.authorization(task),(field,value))
+            self.assertEqual(self.creates(world),before)
+            self.assertNotIn('helpers',tasks.read_task(self.root,task)['attempts'][-1])
+
+    def test_helper_fixed_provider_and_no_copied_proof(self):
+        import placement,pwd
+        world,task,worker=self.live_worker()
+        world.proof=world.worker_proof
+        offset=len(world.calls)
+        with patch.object(placement,'_helper_resolver',REAL_HELPER_RESOLVER):
+            self.assertIn('context',self.authorization(task))
+        calls=[c for c in world.calls[offset:] if c[-1]=='resolve']
+        self.assertEqual(len(calls),1)
+        self.assertEqual(calls[0][1],str(Path(pwd.getpwuid(os.getuid()).pw_dir)/'.agents/skills/herdr/caller-context.py'))
+        for bad in [dict(verified=False),dict(method='copied-json')]:
+            original=copy.deepcopy(world.proof);world.proof.update(bad)
+            self.assertIn('refused',self.authorization(task))
+            world.proof=original
+        with patch.dict(os.environ,COS_CALLER_CONTEXT='/copied/proof.py'):
+            self.assertIn('refused',self.authorization(task))
+        before=self.creates(world)
+        with patch.dict(os.environ,HERDR_PANE_ID='w1:p1',HC_TERMINAL_ID='t1'):
+            original=world.proof;world.proof={}
+            self.assertIn('refused',self.authorization(task));world.proof=original
+        self.assertEqual(self.creates(world),before)
+
+    def test_worker_receipt_task_attempt_role_and_group_association(self):
+        import placement
+        world,task,worker=self.live_worker()
+        record=tasks.read_task(self.root,task); member=record['attempts'][-1]['placement']
+        target=member['target']; snapshot=placement.native_identity(target,member['pane'])
+        self.assertEqual(placement.verify_attempt_worker(self.root,record,snapshot,target),snapshot)
+        for field,value in [('id','b'*16),('number',2)]:
+            bad=copy.deepcopy(record)
+            if field=='id': bad['id']=value
+            else: bad['attempts'][-1]['number']=value
+            with self.assertRaises(ValueError): placement.verify_attempt_worker(self.root,bad,snapshot,target)
+        registry=placement.read_registry(self.root)
+        original=copy.deepcopy(registry)
+        for field,value in [('role','helper'),('creator_owner','/foreign#w1:p9')]:
+            bad=copy.deepcopy(record); bad['attempts'][-1]['placement'][field]=value
+            registry=copy.deepcopy(original);registry['groups'][member['group_key']]['members'][0][field]=value
+            placement.save_registry(self.root,registry)
+            with self.assertRaises(ValueError): placement.verify_attempt_worker(self.root,bad,snapshot,target)
+        placement.save_registry(self.root,original)
+        for field,value in [('task_id','b'*16),('attempt',2),('role','helper'),('creator_owner','/foreign#w1:p9')]:
+            registry=copy.deepcopy(original);registry['groups'][member['group_key']]['members'][0][field]=value
+            placement.save_registry(self.root,registry)
+            with self.assertRaises(ValueError): placement.verify_attempt_worker(self.root,record,snapshot,target)
+        placement.save_registry(self.root,original)
+
+    def test_helper_native_worker_fields_and_exact_proof(self):
+        import placement
+        for route in ['herdr1','hc']:
+            world,task,worker=self.fresh_worker('native-'+route,route)
+            record=tasks.read_task(self.root,task);member=record['attempts'][-1]['placement'];target=member['target']
+            snapshot=placement.native_identity(target,member['pane'])
+            proof=world.worker_proof
+            self.assertEqual(placement.verify_attempt_worker(self.root,record,snapshot,target,proof),snapshot)
+            fields=[('pane','foreign'),('terminal_id','foreign'),('workspace_id','foreign'),
+                    ('tab_id','foreign'),('name','foreign')]
+            if route=='hc': fields += [('core_id','foreign'),('created_ms',0),('pid',999)]
+            else: fields += [('kind','claude')]
+            for field,value in fields:
+                bad=copy.deepcopy(snapshot);bad[field]=value
+                with self.assertRaises(ValueError): placement.verify_attempt_worker(self.root,record,bad,target,proof)
+            bad=copy.deepcopy(snapshot);bad['foreground']['program']='vim'
+            with self.assertRaises(ValueError): placement.verify_attempt_worker(self.root,record,bad,target,proof)
+            proof_fields=([('method','foreground-ancestry'),('server','other'),('terminal_id','t999'),('owner','hc:fixture#t999')]
+                if route=='hc' else [('session','other'),('socket','/other'),('pane_id','w1:p999')])
+            for field,value in proof_fields:
+                bad=dict(proof,**{field:value})
+                with self.assertRaises(ValueError): placement.verify_attempt_worker(self.root,record,snapshot,target,bad)
+            if route=='hc':
+                for key in member['labels']:
+                    bad=copy.deepcopy(snapshot);bad['labels'][key]='foreign'
+                    with self.assertRaises(ValueError): placement.verify_attempt_worker(self.root,record,bad,target,proof)
+
+    def rewrite_authority(self,task,reference,change):
+        import placement,hashlib
+        body=json.loads(Path(reference['path']).read_text());change(body)
+        placement.write_json(reference['path'],body)
+        reference['sha256']=hashlib.sha256(Path(reference['path']).read_bytes()).hexdigest()
+        record=tasks.read_task(self.root,task)
+        record['attempts'][-1]['helper_authority']=reference
+        tasks.save_task(self.root,record)
+
+    def test_attestation_each_binding_and_active_reference(self):
+        fields=[('task_id','b'*16),('attempt',9),('nonce','f'*16),('issuer_owner','/foreign#w1:p1'),
+                ('owner_epoch','foreign'),('group_key','f'*64),('purpose','cleanup'),('version',2),
+                ('allowed_operations',['cleanup'])]
+        for index,(field,value) in enumerate(fields):
+            world,task,worker=self.fresh_worker('binding-'+str(index),placed=False)
+            issued=self.helper_call(task,command='helper-delegate')['authority']
+            world.proof=world.worker_proof
+            self.assertIn('context',self.authorization(task))
+            self.rewrite_authority(task,issued,lambda body:body.update({field:value}))
+            self.assertIn('refused',self.authorization(task),(field,value))
+            self.assertEqual(self.creates(world),[])
+        world,task,worker=self.fresh_worker('active-ref',placed=False)
+        old=self.helper_call(task,command='helper-delegate')['authority']
+        new=self.helper_call(task,command='helper-delegate')['authority']
+        self.assertNotEqual(old,new)
+        world.proof=world.worker_proof
+        context=self.authorization(task)['context']
+        current=tasks.read_task(self.root,task);current['attempts'][-1]['helper_authority']=old
+        tasks.save_task(self.root,current)
+        with self.assertRaises(ValueError): context.recheck()
+
+    def test_attestation_owner_epoch_away_and_back_and_no_environment_dump(self):
+        world,task,worker=self.live_worker(placed=False)
+        issued=self.helper_call(task,command='helper-delegate')['authority']
+        body=json.loads(Path(issued['path']).read_text())
+        self.assertEqual(body['historical']['core_id'],None)
+        self.assertFalse(body['historical_presence']['core_id'])
+        self.assertNotIn('PATH=',Path(issued['path']).read_text())
+        self.assertNotIn('foreground_argv',Path(issued['path']).read_text())
+        current=tasks.read_task(self.root,task)
+        current['history'] += [dict(handoff=dict(**{'from':self.owner,'to':'/fixture/socket#w1:p9'})),
+                               dict(handoff=dict(**{'from':'/fixture/socket#w1:p9','to':self.owner}))]
+        tasks.save_task(self.root,current)
+        world.proof=world.worker_proof
+        self.assertIn('refused',self.helper_call(task))
+        self.assertEqual(self.creates(world),[])
+
+    def test_worker_cannot_issue_controller_authority_even_with_inconsistent_hc_owner_field(self):
+        world,task,worker=self.live_worker('hc',False)
+        proof=copy.deepcopy(world.controller_proof)
+        proof['owner']=world.worker_proof['owner']
+        world.proof=proof
+        self.assertIn('refused',self.helper_call(task,'hc','helper-delegate'))
+        self.assertNotIn('helper_authority',tasks.read_task(self.root,task)['attempts'][-1])
+        self.assertEqual(list((self.root/task).glob('helper-authority-*')),[])
+
+    def test_hc_approved_recipe_and_payload_retry(self):
+        world,task,worker=self.live_worker('hc')
+        path=self.root/task/'helper-launch.json'
+        path.write_text(json.dumps(dict(argv=['codex','--no-daemon','-m','helper-model','helper prompt'],
+            env_set={'PATH':'/controller/path'},env_unset=[],cwd=str(self.root))))
+        options=('--kind','codex','--agent-name','helper','--launch-file',str(path))
+        world.proof=world.worker_proof
+        self.assertIn('refused',self.helper_call(task,'hc',extra=options))
+        world.proof=world.controller_proof
+        self.assertIn('authority',self.helper_call(task,'hc','helper-delegate',
+            extra=('--ordinal','1',*options)))
+        world.proof=world.worker_proof
+        result=self.helper_call(task,'hc',extra=options)
+        self.assertIn('helper',result,result)
+        helper=result['helper']; self.assertTrue(result['process_created'])
+        self.assertIn('PATH=/controller/path',world.terminals[helper['pane']]['argv'])
+        before=self.creates(world)
+        self.assertTrue(self.helper_call(task,'hc',extra=options).get('already_open'))
+        self.assertEqual(self.creates(world),before)
+        for changed in [('--kind','claude','--agent-name','helper','--launch-file',str(path)),
+                        ('--kind','codex','--agent-name','other','--launch-file',str(path))]:
+            self.assertIn('refused',self.helper_call(task,'hc',extra=changed))
+        path.write_text(path.read_text()+' ')
+        self.assertIn('refused',self.helper_call(task,'hc',extra=options))
+        self.assertEqual(self.creates(world),before)
+
+    def test_visual_failures_hc_exclusion_and_explicit_ordinal(self):
+        import placement
+        world,task,worker=self.live_worker()
+        world.proof=world.worker_proof
+        before=self.creates(world)
+        for message in ['expired','preconsumed','wrong session','duplicate','replaced occupant']:
+            def failed(action): raise ValueError(message)
+            with patch.object(placement,'_helper_resolver',failed):
+                self.assertIn('refused',self.helper_call(task,extra=('--caller-proof','visual')))
+            self.assertEqual(self.creates(world),before)
+        self.assertIn('refused',self.helper_call(task,ordinal=None))
+        self.assertNotIn('helpers',tasks.read_task(self.root,task)['attempts'][-1])
+        world,task,worker=self.fresh_worker('hc-visual','hc')
+        world.proof=world.worker_proof; actions=[]
+        def resolver(action): actions.append(action);return copy.deepcopy(world.proof)
+        with patch.object(placement,'_helper_resolver',resolver):
+            self.assertIn('refused',self.helper_call(task,'hc',extra=('--caller-proof','visual')))
+        self.assertEqual(actions,[])
+
+    def test_controller_helper_before_binding_and_retry_payload_match(self):
+        world=self.world();task=self.task()
+        first=self.helper_call(task,credentials=False)
+        self.assertIn('helper',first,first)
+        before=self.creates(world)
+        self.assertTrue(self.helper_call(task,credentials=False).get('already_open'))
+        self.assertIn('refused',self.helper_call(task,credentials=False,extra=('--agent-name','changed')))
+        self.assertIn('refused',self.helper_call(task,credentials=False,extra=('--kind','codex','--agent-name','helper')))
+        self.assertEqual(self.creates(world),before)
+
+    def test_hc_individual_finished_prune_preserves_anchor_and_foreign_tabs(self):
+        world=self.world('hc');task=self.task('hc')
+        member=copy.deepcopy(self.open(task,'hc')['placement'])
+        owned=world.doc['spaces'][1]
+        foreign=dict(id='owner-added',name='User',root=dict(id='user-root',type='block',content=dict(mod='viewer')))
+        owned['tabs'].append(foreign)
+        original_owner=copy.deepcopy(world.doc['spaces'][0])
+        current=tasks.read_task(self.root,task);current['state']='cancelled';tasks.save_task(self.root,current)
+        args=tasks.parser().parse_args(['placement-prune',task,'--owner',self.owner,'--hc-session','fixture'])
+        with self.assertRaises(ValueError):tasks.run(args,self.root)
+        world.terminals[member['pane']]['state']='finished'
+        result=tasks.run(args,self.root)
+        self.assertEqual(result['retained_anchor'],world.doc['spaces'][1]['tabs'][0]['root']['children'][0]['content']['terminal'])
+        self.assertEqual(world.doc['spaces'][0],original_owner)
+        self.assertEqual(world.doc['spaces'][1]['tabs'][-1],foreign)
+        self.assertEqual(len(world.doc['spaces'][1]['tabs']),2)
+        self.assertEqual(tasks.read_task(self.root,task)['attempts'][-1]['placement'],member)
+        calls=len([c for c in world.calls if c[:2]==['rpc','doc.set']])
+        self.assertTrue(tasks.run(args,self.root)['publication']['already_pruned'])
+        self.assertEqual(len([c for c in world.calls if c[:2]==['rpc','doc.set']]),calls)
+        self.assertFalse(any('kill' in c or 'rm' in c or 'close' in c or 'stop' in c for c in world.calls))
+
+    def test_finished_anchor_is_never_pruned_as_an_ordinary_member(self):
+        import placement
+        world,task,worker=self.live_worker('hc');backend=self.authorization(task,'hc')['backend']
+        member=tasks.read_task(self.root,task)['attempts'][-1]['placement']
+        group=placement.read_registry(self.root)['groups'][member['group_key']];anchor=group['anchor']
+        world.terminals[anchor['pane']]['state']='finished';before=copy.deepcopy(world.doc)
+        with self.assertRaises(ValueError):backend.prune_finished(group,anchor)
+        self.assertEqual(world.doc,before)
+
+    def test_saved_machine_cwd_receipt_and_no_local_fallback(self):
+        world=self.world();task=self.task()
+        result=self.open(task,session='remote',extra=('--machine','machine-id','--remote-cwd','/trusted/cos-'+task+'-1'))
+        member=result['placement']
+        self.assertTrue(member['pane'].startswith('machine:machine-id#'))
+        self.assertEqual(member['cwd'],'/trusted/cos-'+task+'-1')
+        create=[c for c in self.creates(world) if c[0]=='herdr']
+        self.assertEqual(len(create),2)
+        self.assertEqual(create[0][create[0].index('--cwd')+1],'/trusted')
+        self.assertEqual(create[1][create[1].index('--cwd')+1],member['cwd'])
+        self.assertTrue(all(c[1:3]==['--machine','machine-id'] for c in create))
+        self.assertFalse(any('COS_' in value for c in create for value in c if '=' in value))
+        self.assertTrue(self.open(task,session='remote',extra=('--machine','machine-id','--remote-cwd',member['cwd']))['already_open'])
+        before=self.creates(world)
+        with self.assertRaises(ValueError):self.open(self.task(),extra=('--machine','wrong','--remote-cwd','/trusted/cos-other'))
+        self.assertEqual(self.creates(world),before)
+
+    def test_displaced_group_requires_explicit_reconciliation_before_new_generation(self):
+        import placement
+        world,task,worker=self.live_worker()
+        original=copy.deepcopy(tasks.read_task(self.root,task)['attempts'][-1]['placement'])
+        worker.update(pane_id='w1:p99',workspace_id='w1',tab_id='w1:t1',agent_status='idle')
+        world.tabs[original['workspace_id']]=[t for t in world.tabs[original['workspace_id']] if t['tab_id']!=original['tab_id']]
+        with self.assertRaises(ValueError):self.open(task)
+        other=self.task(); before=self.creates(world)
+        with self.assertRaises(ValueError):self.open(other)
+        self.assertEqual(self.creates(world),before)
+        evidence=self.root/task/'reconciled.txt';evidence.write_text('Controller inspected native identity and received the result.')
+        argv=['group-reconcile','--owner',self.owner,'--herdr-session','fixture',
+            '--group-key',original['group_key'],'--generation','1','--evidence',str(evidence)]
+        choices=tasks.parser()._subparsers._group_actions[0].choices
+        self.assertIn('group-reconcile',choices)
+        args=tasks.parser().parse_args(argv)
+        with self.assertRaises(ValueError):tasks.run(args,self.root)
+        current=tasks.read_task(self.root,task);current['state']='running';tasks.save_task(self.root,current)
+        envelope=self.root/task/'envelope-1.json'
+        envelope.write_text(json.dumps(dict(task_id=task,attempt=1,status='done',summary='fixture',
+            artifacts=[str(evidence)],criteria=[dict(criterion='fixture',status='pass',evidence=str(evidence))],open_questions=[])))
+        tasks.run(tasks.parser().parse_args(['receive',task,'--owner',self.owner,'--file',str(envelope)]),self.root)
+        result=tasks.run(args,self.root)
+        self.assertTrue(result['reconciled'])
+        self.assertEqual(self.creates(world),before)
+        reopened=self.open(other)['placement']
+        self.assertEqual(reopened['generation'],2)
+        group=placement.read_registry(self.root)['groups'][original['group_key']]
+        self.assertEqual(group['history'][0]['state'],'displaced')
+        self.assertEqual(worker['pane_id'],'w1:p99')
+        self.assertEqual(tasks.read_task(self.root,task)['attempts'][-1]['placement'],original)
+        with self.assertRaises(ValueError):self.open(task)
+        self.assertFalse(any('close' in c or 'move' in c or 'kill' in c for c in world.calls))
+
+    def test_delegated_placed_worker_and_controller_share_group(self):
+        for route in ['herdr1','hc']:
+            with self.subTest(route=route):
+                patch.stopall(); self.root=Path(self.tmp.name)/route; self.root.mkdir(mode=0o700)
+                world,task,worker=self.live_worker(route)
+                original=copy.deepcopy(tasks.read_task(self.root,task)['attempts'][-1]['placement'])
+                world.proof=world.worker_proof
+                result=self.helper_call(task,route)
+                self.assertIn('helper',result,result)
+                helper=result['helper']['placement']
+                self.assertEqual(helper['workspace_id'],original['workspace_id'])
+                self.assertNotEqual(helper['tab_id'],original['tab_id'])
+                self.assertEqual(helper['creator_owner'],self.owner)
+                self.assertTrue(result['helper']['helper_audit'])
+                audit=json.loads(Path(result['helper']['helper_audit']['path']).read_text())
+                self.assertIsInstance(audit['worker_receipt'],dict)
+                self.assertEqual(audit['worker_receipt']['sha256'],original['creation_sha256'])
+                self.assertEqual(audit['worker_receipt']['path'],original['creation_receipt'])
+                self.assertEqual(audit['worker']['pane'],original['pane'])
+                repeat=self.helper_call(task,route)
+                self.assertTrue(repeat.get('already_open'),repeat)
+                self.assertEqual(repeat['helper']['placement'],helper)
+                self.assertEqual(tasks.read_task(self.root,task)['attempts'][-1]['placement'],original)
+                if route=='hc': self.assertEqual(world.terminals[helper['pane']]['parent'],'t1')
+
+    def test_delegated_legacy_requires_controller_attestation(self):
+        for route in ['herdr1','hc']:
+            with self.subTest(route=route):
+                patch.stopall(); self.root=Path(self.tmp.name)/route; self.root.mkdir(mode=0o700)
+                world,task,worker=self.live_worker(route,False)
+                binding=copy.deepcopy(tasks.read_task(self.root,task)['attempts'][-1])
+                world.proof=world.worker_proof
+                import placement
+                with self.assertRaises(ValueError):placement.helper_authority(self.root,tasks.read_task(self.root,task))
+                self.assertIn('refused',self.helper_call(task,route))
+                self.assertEqual(self.creates(world),[])
+                self.assertNotIn('helpers',tasks.read_task(self.root,task)['attempts'][-1])
+                self.assertIn('refused',self.helper_call(task,route,'helper-delegate'))
+                world.proof=world.controller_proof
+                authority=self.helper_call(task,route,'helper-delegate')
+                self.assertIn('authority',authority,authority)
+                self.assertEqual(self.creates(world),[])
+                self.rewrite_authority(task,authority['authority'],lambda body:body.update(issued_at='1970-01-01T00:00:00Z'))
+                world.proof=world.worker_proof
+                result=self.helper_call(task,route)
+                self.assertIn('helper',result,result)
+                current=tasks.read_task(self.root,task)['attempts'][-1]
+                self.assertEqual(current['pane'],binding['pane'])
+                self.assertNotIn('placement',current)
+                self.assertEqual(len(self.creates(world)),2)
+
+    def test_delegated_proof_and_current_attempt_precede_reservation(self):
+        world,task,worker=self.live_worker()
+        world.proof=world.worker_proof
+        before=tasks.read_task(self.root,task)
+        calls=self.creates(world)
+        for extra in [('--attempt','2'),('--nonce','0'*16)]:
+            result=self.helper_call(task,extra=extra)
+            self.assertIn('refused',result)
+            self.assertEqual(tasks.read_task(self.root,task),before)
+            self.assertEqual(self.creates(world),calls)
+        world.proof['verified']=False
+        self.assertIn('refused',self.helper_call(task))
+        world.proof['verified']=True
+        with patch.dict(os.environ,COS_CALLER_CONTEXT='/copied/proof.py'):
+            self.assertIn('refused',self.helper_call(task))
+        self.assertEqual(tasks.read_task(self.root,task),before)
+        self.assertIn('helper',self.helper_call(task))
+
+    def test_delegated_identity_race_before_side_effect_creates_nothing(self):
+        import placement
+        world,task,worker=self.live_worker()
+        world.proof=world.worker_proof
+        calls=self.creates(world)
+        before=tasks.read_task(self.root,task)
+        def resolver(action):
+            worker['terminal_id']='replacement'
+            return copy.deepcopy(world.proof)
+        with patch.object(placement,'_helper_resolver',resolver):
+            self.assertIn('refused',self.helper_call(task))
+        self.assertEqual(self.creates(world),calls)
+        self.assertEqual(tasks.read_task(self.root,task),before)
+
+    def test_delegation_is_helper_only_and_visual_is_allocator_owned(self):
+        import placement
+        world,task,worker=self.live_worker()
+        world.proof=world.worker_proof
+        self.assertTrue(callable(getattr(placement,'authorize_helper_caller',None)))
+        args=tasks.parser().parse_args(['helper-open',task,'--owner',self.owner,'--herdr-session','fixture',
+            '--attempt','1','--nonce',tasks.read_task(self.root,task)['attempts'][-1]['nonce'],'--ordinal','1'])
+        for action in ['worker-open','bind','containers','handoff','cleanup','helper-delegate']:
+            with self.assertRaises(ValueError):
+                placement.authorize_helper_caller(self.root,tasks.read_task(self.root,task),args,action)
+        actions=[]
+        def visual(action):
+            actions.append(action)
+            proof=copy.deepcopy(world.proof); proof['method']='session-visual-challenge'
+            return proof
+        with patch.object(placement,'_helper_resolver',visual):
+            result=self.helper_call(task,extra=('--caller-proof','visual'))
+            self.assertIn('helper',result,result)
+        self.assertEqual(actions,['verify'])
+
+    def test_worker_open_parser_preserves_native_target(self):
+        choices = tasks.parser()._subparsers._group_actions[0].choices
+        self.assertIn('worker-open', choices)
+        args = tasks.parser().parse_args(['worker-open', 'a'*16, '--owner', self.owner,
+                                          '--herdr-session', 'fixture'])
+        self.assertEqual(args.herdr_session, 'fixture')
+        self.assertIsNone(args.hc_session)
+
+    def test_group_full_key_and_controller_space_exclusion(self):
+        import placement
+        world=self.world();member=self.open(self.task())['placement']
+        backend=placement.adapter(self.owner,tasks.parser().parse_args(['worker-open',member['task_id'],
+            '--owner',self.owner,'--herdr-session','fixture']))
+        registry=placement.read_registry(self.root);group=registry['groups'][member['group_key']]
+        inventory=backend.inventory()
+        self.assertEqual(placement.reconcile_group(self.root,registry,group,backend,inventory),'ready')
+        for change in [lambda g:g.update(key='foreign'),
+                       lambda g:g['target'].update(session='other')]:
+            bad=copy.deepcopy(group);change(bad)
+            with self.assertRaises(ValueError):placement.reconcile_group(self.root,registry,bad,backend,inventory)
+        bad=copy.deepcopy(inventory);bad['panes']['w1:p1']['workspace_id']=group['workspace_id']
+        with self.assertRaises(ValueError):placement.reconcile_group(self.root,registry,group,backend,bad)
+
+    def test_endpoint_constructor_and_inventory_each_guard(self):
+        import placement
+        world=self.world();proof=copy.deepcopy(world.proof)
+        placement.Herdr(self.owner,'fixture',None,proof).inventory()
+        for field,value in [('socket','/foreign'),('session','other'),('pane_id','w1:p9')]:
+            with self.assertRaises(ValueError):placement.Herdr(self.owner,'fixture',None,dict(proof,**{field:value}))
+        for machine,session in [('wrong','remote'),('machine-id','wrong')]:
+            with self.assertRaises(ValueError):placement.Herdr(self.owner,session,machine,proof)
+        placement.Herdr(self.owner,'remote','machine-id',proof)
+        backend=placement.Herdr(self.owner,'fixture',None,proof)
+        target=dict(backend.target,socket_or_core='/foreign')
+        with self.assertRaises(ValueError):placement.native_identity(target,'w1:p1')
+        world.panes[0]['pane_id']='w1:p9'
+        with self.assertRaises(ValueError):backend.inventory()
+        patch.stopall();world=self.world('hc')
+        backend=placement.Hc(self.owner,'fixture',None,world.proof)
+        with patch.dict(os.environ,HC_SOCKET='/foreign'):
+            with self.assertRaises(ValueError):placement.Hc(self.owner,'fixture',None,world.proof)
+        world.core='replacement'
+        with self.assertRaises(ValueError):backend.check_core()
+        world.core='fixture-core';world.terminals['t1']['state']='finished'
+        with self.assertRaises(ValueError):backend.check_core()
+
+    def test_native_member_response_loss_never_duplicates(self):
+        world=self.world();first=self.open(self.task())
+        task=self.task();world.fail_after='tab'
+        with self.assertRaises(ValueError):self.open(task)
+        world.fail_after=None;before=self.creates(world)
+        with self.assertRaises(ValueError):self.open(task)
+        self.assertEqual(self.creates(world),before)
+        self.assertEqual(first['placement']['workspace_id'],self.creates(world)[-1][self.creates(world)[-1].index('--workspace')+1])
+
+    def test_locate_refuses_name_only_replacement(self):
+        import placement
+        world,task,worker=self.live_worker();member=tasks.read_task(self.root,task)['attempts'][-1]['placement']
+        backend=self.authorization(task)['backend'];worker['terminal_id']='replacement'
+        with self.assertRaises(ValueError):backend.locate(member,backend.inventory())
+        self.assertEqual(tasks.read_task(self.root,task)['attempts'][-1]['placement'],member)
+
+    def test_settlement_location_refuses_moved_allocation(self):
+        import placement
+        world,task,worker=self.live_worker();record=tasks.read_task(self.root,task)['attempts'][-1]
+        self.assertTrue(placement.settlement_location(self.root,record,worker))
+        for field,value in [('pane_id','foreign'),('terminal_id','foreign'),('workspace_id','foreign'),('tab_id','foreign')]:
+            self.assertFalse(placement.settlement_location(self.root,record,dict(worker,**{field:value})),field)
+
+    def test_hc_launch_never_injects_parent_notes(self):
+        world=self.world('hc');before=world.input
+        try:self.open(self.task('hc'),'hc')
+        except ValueError:pass
+        self.assertEqual(world.input,before)
+        self.assertTrue(all('--no-notify' in c for c in self.creates(world)))
+
+    def test_helper_registration_each_allocation_association(self):
+        import placement
+        world,task,worker=self.live_worker();world.proof=world.worker_proof
+        result=self.helper_call(task);self.assertIn('helper',result,result)
+        helper=result['helper'];member=helper['placement']
+        native=next(p for p in world.panes if p['pane_id']==helper['pane'])
+        native.update(agent='codex',name='registered-helper',agent_status='idle',shell=False)
+        record=tasks.read_task(self.root,task);backend=self.authorization(task)['backend']
+        def verify(r=record,h=helper,pane=helper['pane'],terminal=helper['terminal_id'],kind='codex',name='registered-helper'):
+            return placement.validate_binding(self.root,r,h,pane,terminal,kind,name,backend)
+        verify()
+        for field,value in [('id','b'*16),('number',2)]:
+            bad=copy.deepcopy(record)
+            if field=='id':bad['id']=value
+            else:bad['attempts'][-1]['number']=value
+            with self.assertRaises(ValueError):verify(r=bad)
+        bad=copy.deepcopy(helper);bad['placement']['role']='worker'
+        registry=placement.read_registry(self.root);saved=copy.deepcopy(registry)
+        registry['groups'][member['group_key']]['members'][-1]['role']='worker';placement.save_registry(self.root,registry)
+        with self.assertRaises(ValueError):verify(h=bad)
+        placement.save_registry(self.root,saved)
+        for kw in [dict(pane=worker['pane_id']),dict(terminal='foreign'),dict(kind='claude'),dict(name='foreign')]:
+            with self.assertRaises(ValueError):verify(**kw)
+        moved=copy.deepcopy(native);native.update(workspace_id='w1',tab_id='w1:t1')
+        world.tabs[member['workspace_id']]=[t for t in world.tabs[member['workspace_id']] if t['tab_id']!=member['tab_id']]
+        with self.assertRaises(ValueError):verify()
+        self.assertEqual(tasks.read_task(self.root,task)['attempts'][-1]['helpers'][0]['placement'],member)
+
+    def test_receipt_path_hash_and_decoded_identity_each_condition(self):
+        import placement,hashlib
+        for route in ['herdr1','hc']:
+            world,task,worker=self.fresh_worker('receipt-'+route,route)
+            record=tasks.read_task(self.root,task)['attempts'][-1]['placement']
+            backend=placement.receipt_adapter(record['target'])
+            self.assertIsInstance(placement.validate_record(self.root,backend,record),dict)
+            for field,value in [('creation_receipt',None),('creation_sha256',None),
+                    ('creation_sha256','f'*64),('terminal_id','foreign'),('pane','foreign'),
+                    ('workspace_id','foreign'),('tab_id','foreign'),('created_ms',999)]:
+                bad=copy.deepcopy(record);bad[field]=value
+                with self.assertRaises(ValueError,msg=(route,field)):
+                    placement.validate_record(self.root,backend,bad)
+            other=self.root/task/'other.json';other.write_bytes(Path(record['creation_receipt']).read_bytes())
+            bad=dict(record,creation_receipt=str(other))
+            with self.assertRaises(ValueError):placement.validate_record(self.root,backend,bad)
+            link=Path(record['creation_receipt']);raw=link.read_bytes();link.unlink();link.symlink_to(other)
+            with self.assertRaises(ValueError):placement.validate_record(self.root,backend,record)
+            link.unlink();link.write_bytes(raw)
+            foreign=Path(self.tmp.name)/('foreign-'+route+'.json');foreign.write_bytes(raw)
+            with self.assertRaises(ValueError):placement.validate_record(self.root,backend,dict(record,creation_receipt=str(foreign)))
+            raw_record=json.loads(raw)
+            if route=='hc':
+                for field,value in [('notify',True),('labels',{})]:
+                    changed=dict(raw_record,**{field:value});link.write_text(json.dumps(changed))
+                    bad=dict(record,creation_sha256=hashlib.sha256(link.read_bytes()).hexdigest())
+                    with self.assertRaises(ValueError):placement.validate_record(self.root,backend,bad)
+                link.write_bytes(raw)
+
+    def test_anchor_each_native_identity_and_foreground_gate(self):
+        import placement
+        for route in ['herdr1','hc']:
+            world=self.world(route);self.root=Path(self.tmp.name)/('anchor-'+route);self.root.mkdir()
+            self.open(self.task(route),route)
+            group=next(iter(placement.read_registry(self.root)['groups'].values()))
+            backend=placement.adapter(self.owner,tasks.parser().parse_args(['worker-open','0'*16,
+                '--owner',self.owner,'--hc-session' if route=='hc' else '--herdr-session','fixture']))
+            inventory=backend.inventory();anchor=group['anchor'];item=backend.locate(anchor,inventory)
+            backend.anchor_ok(anchor,item)
+            if route=='herdr1':world.panes.append(dict(pane_id='foreign',terminal_id='foreign',agent=None))
+            fields=[('workspace_id','foreign'),('tab_id','foreign')]
+            fields += ([('terminal_id','foreign'),('pane_id','foreign'),('agent','codex')]
+                       if route=='herdr1' else [('state','finished'),('argv',['vim']),('pid',0),('status',{'state':'idle'}),('reported',True)])
+            for field,value in fields:
+                with self.assertRaises(ValueError,msg=(route,field)):
+                    backend.anchor_ok(anchor,dict(item,**{field:value}))
+            if route=='herdr1':
+                original=world.native
+                for process in [dict(shell_pid=1,foreground_processes=[dict(pid=1,argv=['zsh']),dict(pid=2,argv=['zsh'])]),
+                        dict(shell_pid=0,foreground_processes=[dict(pid=0,argv=['zsh'])]),
+                        dict(shell_pid=None,foreground_processes=[dict(pid=1,argv=['zsh'])]),
+                        dict(shell_pid=1,foreground_processes=[dict(pid=2,argv=['zsh'])]),
+                        dict(shell_pid=1,foreground_processes=[dict(pid=1,argv=['vim'])])]:
+                    def native(argv,**kw):
+                        if 'process-info' in argv:return {'result':{'process_info':process}}
+                        return original(argv,**kw)
+                    with patch.object(placement,'native',native):
+                        with self.assertRaises(ValueError):backend.anchor_ok(anchor,item)
+            else:
+                with self.assertRaises(ValueError):backend.anchor_ok(anchor,dict(item,foreground=dict(item['foreground'],pid=999)))
+                with self.assertRaises(ValueError):backend.anchor_ok(anchor,dict(item,pid=0,foreground=dict(item['foreground'],pid=0)))
+                with self.assertRaises(ValueError):backend.anchor_ok(anchor,dict(item,argv=[item['argv'][0],'-f']))
+            patch.stopall()
+
+    def test_hc_verify_terminal_each_readback_gate(self):
+        import placement
+        world,task,worker=self.live_worker('hc')
+        record=tasks.read_task(self.root,task)['attempts'][-1]['placement']
+        backend=self.authorization(task,'hc')['backend']
+        backend.verify_terminal(record)
+        original=copy.deepcopy(worker)
+        cases=[('address','t999'),('created_ms',999),('notify',True),('parent','t999'),
+               ('name','other'),('cwd','/other'),('argv',['vim']),('die_with_parent',True)]
+        for field,value in cases:
+            worker.clear();worker.update(original);worker[field]=value
+            with self.assertRaises(ValueError,msg=field):backend.verify_terminal(record)
+        worker.clear();worker.update(original)
+        for key in record['labels']:
+            worker['labels']=dict(original['labels']);worker['labels'][key]='foreign'
+            with self.assertRaises(ValueError,msg=key):backend.verify_terminal(record)
+        worker.clear();worker.update(original)
+        for field,value in [('core_id','foreign'),('parent','foreign'),('expected_parent','foreign')]:
+            with self.assertRaises(ValueError):backend.verify_terminal(dict(record,**{field:value}))
+
+    def test_document_shapes_ownership_and_adopted_leaf(self):
+        import placement
+        world,task,worker=self.live_worker('hc');backend=self.authorization(task,'hc')['backend']
+        member=tasks.read_task(self.root,task)['attempts'][-1]['placement']
+        group=placement.read_registry(self.root)['groups'][member['group_key']]
+        original=copy.deepcopy(world.doc);tree=original['spaces'][1]['tabs'][1]
+        tree['root']['children'][0]['id']='actual-app-pane'
+        intended=backend.intent(original,group,member)
+        self.assertEqual(member['doc_pane'],'actual-app-pane')
+        self.assertEqual(intended,original)
+        for bad in [[],{},dict(spaces='wrong'),dict(spaces=[{}]),
+                dict(spaces=[original['spaces'][0],original['spaces'][0]]),
+                dict(original,spaces=[dict(original['spaces'][0],tabs=[tree,tree])]),
+                dict(original,unknown='x'*(1024*1024))]:
+            with self.assertRaises(ValueError):placement.document_shape(bad)
+        duplicate=copy.deepcopy(original);duplicate['spaces'][1]['tabs'][1]['root']['children'][0]['content']['terminal']='t1'
+        with self.assertRaises(ValueError):placement.document_shape(duplicate)
+        for change in [lambda tab:tab['root'].update(type='column'),
+                lambda tab:tab['root']['children'].append(copy.deepcopy(tab['root']['children'][0])),
+                lambda tab:tab['root']['children'][0].update(type='mod'),
+                lambda tab:tab['root']['children'][0]['content'].update(mod='foreign'),
+                lambda tab:tab['root']['children'][0].pop('id')]:
+            bad=copy.deepcopy(tree);change(bad)
+            with self.assertRaises(ValueError):placement.owned_tab(bad)
+        bad=copy.deepcopy(original);bad['spaces'][1]['tabs'][1]['root']['children'][0]['content']['terminal']='t999'
+        with self.assertRaises(ValueError):backend.intent(bad,group,member)
+        bad=copy.deepcopy(original);bad['spaces'][1]['tabs'][0]['id']='foreign-tab'
+        with self.assertRaises(ValueError):backend.intent(bad,group,member)
+        moved=copy.deepcopy(original);tab=moved['spaces'][1]['tabs'].pop();moved['spaces'][0]['tabs'].append(tab)
+        with self.assertRaises(ValueError):backend.intent(moved,group,member)
+        self.assertEqual(world.doc['spaces'][0],original['spaces'][0])
+
+    def test_preview_foreign_controller_foreground_and_incomplete_inventory(self):
+        import placement
+        world=self.world();first=self.open(self.task())['placement'];wid=first['workspace_id']
+        self.settled_fixture(first)
+        world.panes=[p for p in world.panes if p['pane_id']!=first['pane']]
+        world.tabs[wid]=[t for t in world.tabs[wid] if t['tab_id']!=first['tab_id']]
+        self.assertEqual(len(self.preview()['candidates']),1)
+        anchor=next(p for p in world.panes if p['workspace_id']==wid)
+        original=copy.deepcopy(world.panes);tabs=copy.deepcopy(world.tabs)
+        for pane in [dict(workspace_id=wid,tab_id=anchor['tab_id'],pane_id='w1:p90',terminal_id='foreign'),
+                     dict(workspace_id=wid,tab_id=anchor['tab_id'],pane_id='w1:p1',terminal_id='controller')]:
+            world.panes=copy.deepcopy(original)
+            if pane['pane_id']=='w1:p1':
+                world.panes=[p for p in world.panes if p['pane_id']!='w1:p1']
+                world.tabs['w1']=[]
+            world.panes.append(pane)
+            self.assertEqual(self.preview()['candidates'],[])
+        world.panes=copy.deepcopy(original);world.tabs=copy.deepcopy(tabs)
+        anchor=next(p for p in world.panes if p['workspace_id']==wid);anchor['shell']=False
+        self.assertEqual(self.preview()['candidates'],[])
+        world.panes=copy.deepcopy(original);world.tabs[wid].append(dict(tab_id='unlisted'))
+        with self.assertRaises(ValueError):self.preview()
+        world.tabs=tabs
+        self.assertEqual(len(self.preview()['candidates']),1)
+        controller_record=self.root/'controller-claim'/'task.json';controller_record.parent.mkdir()
+        controller_record.write_text(json.dumps(dict(owner='/fixture/socket#'+anchor['pane_id'])))
+        self.assertEqual(self.preview()['candidates'],[])
+        controller_record.unlink()
+        self.assertFalse(any('close' in c or 'kill' in c or 'stop' in c for c in world.calls))
+
+    def test_helper_stale_attempt_nonce_and_no_legacy_downgrade(self):
+        world,task,worker=self.live_worker();world.proof=world.worker_proof
+        self.assertIn('context',self.authorization(task))
+        for overrides in [dict(attempt_number=0),dict(nonce='f'*16),dict(owner='/foreign#w1:p1')]:
+            calls=copy.deepcopy(world.calls)
+            self.assertIn('refused',self.authorization(task,overrides=overrides))
+            self.assertEqual(world.calls,calls)
+        record=tasks.read_task(self.root,task)
+        record['attempts'][-1]['placement']['creation_sha256']='f'*64
+        tasks.save_task(self.root,record)
+        import placement
+        with self.assertRaises(ValueError):placement.helper_authority(self.root,record)
+        self.assertIn('refused',self.authorization(task))
+        self.assertNotIn('helper_authority',tasks.read_task(self.root,task)['attempts'][-1])
+
+    def test_helper_recheck_each_mutable_authority_and_native_identity(self):
+        import placement
+        cases=['owner','history','number','nonce','state','worker_settled','ended_at',
+               'controller','worker','reference']
+        for case in cases:
+            world,task,worker=self.fresh_worker('recheck-'+case,placed=False)
+            self.helper_call(task,command='helper-delegate');world.proof=world.worker_proof
+            context=self.authorization(task)['context'];context.recheck()
+            record=tasks.read_task(self.root,task)
+            if case=='controller':world.panes[0]['terminal_id']='replacement'
+            elif case=='worker':worker['terminal_id']='replacement'
+            elif case=='reference':
+                world.proof=world.controller_proof;self.helper_call(task,command='helper-delegate')
+                world.proof=world.worker_proof
+            else:
+                if case=='owner':record['owner']='/fixture/socket#w1:p99'
+                elif case=='history':record['history'].append(dict(handoff=dict(to=record['owner'])))
+                elif case in {'number','nonce','ended_at'}:record['attempts'][-1][case]={'number':2,'nonce':'f'*16,'ended_at':'now'}[case]
+                else:record[case]='reviewing' if case=='state' else True
+                tasks.save_task(self.root,record)
+            with self.assertRaises(ValueError,msg=case):context.recheck()
+
+    def test_recheck_pins_original_owner_attempt_nonce_epoch(self):
+        for field in ['owner','history','number','nonce']:
+            world,task,worker=self.fresh_worker('pinned-'+field)
+            context=self.authorization(task)['context']
+            record=tasks.read_task(self.root,task)
+            if field=='owner':
+                record['owner']='/fixture/socket#w1:p9'
+                import placement
+                context.epoch=placement.owner_epoch(record)
+            elif field=='history':record['history'].append(dict(handoff=dict(to=record['owner'])))
+            elif field=='number':record['attempts'][-1]['number']=2;context.args.attempt_number=2
+            else:record['attempts'][-1]['nonce']='f'*16;context.args.nonce='f'*16
+            tasks.save_task(self.root,record)
+            with self.assertRaises(ValueError):context.recheck()
+
+    def test_handoff_requires_new_authority_and_keeps_original_receipts(self):
+        import placement
+        world,task,worker=self.live_worker();world.proof=world.worker_proof
+        self.assertIn('helper',self.helper_call(task))
+        record=tasks.read_task(self.root,task);member=copy.deepcopy(record['attempts'][-1]['placement'])
+        raw=Path(member['creation_receipt']).read_bytes()
+        new='/fixture/socket#w1:p9'
+        world.panes.append(dict(world.panes[0],pane_id='w1:p9',terminal_id='successor'))
+        record['owner']=new;record['history'].append(dict(handoff=dict(**{'from':self.owner,'to':new})))
+        tasks.save_task(self.root,record);self.owner=new
+        self.assertIn('refused',self.helper_call(task,ordinal=2))
+        world.proof=dict(world.controller_proof,owner=new,pane_id='w1:p9')
+        self.assertIn('authority',self.helper_call(task,command='helper-delegate'))
+        world.proof=world.worker_proof
+        result=self.helper_call(task,ordinal=2)
+        self.assertIn('helper',result,result)
+        self.assertNotEqual(result['helper']['placement']['group_key'],member['group_key'])
+        self.assertEqual(tasks.read_task(self.root,task)['attempts'][-1]['placement'],member)
+        self.assertEqual(Path(member['creation_receipt']).read_bytes(),raw)
+
+    def test_implicit_authority_each_creator_epoch_condition(self):
+        import placement
+        world,task,worker=self.live_worker();record=tasks.read_task(self.root,task)
+        placement.helper_authority(self.root,record)
+        for field in ['creator_owner','owner_epoch']:
+            bad=copy.deepcopy(record);bad['attempts'][-1][field]='foreign'
+            with self.assertRaises(ValueError):placement.helper_authority(self.root,bad)
+        bad=copy.deepcopy(record);bad['attempts'][-1]['placement']['creator_owner']='foreign'
+        with self.assertRaises(ValueError):placement.helper_authority(self.root,bad)
+
+    def test_authority_reference_and_worker_receipt_each_condition(self):
+        import placement
+        world,task,worker=self.live_worker()
+        reference=self.helper_call(task,command='helper-delegate')['authority']
+        original=copy.deepcopy(tasks.read_task(self.root,task))
+        placement.helper_authority(self.root,original)
+        other=self.root/task/'other-authority.json';other.write_bytes(Path(reference['path']).read_bytes())
+        for field,value in [('path',str(other)),('sha256','f'*64)]:
+            record=copy.deepcopy(original);record['attempts'][-1]['helper_authority'][field]=value
+            with self.assertRaises(ValueError):placement.helper_authority(self.root,record)
+        path=Path(reference['path']);raw=path.read_bytes();path.unlink();path.symlink_to(other)
+        with self.assertRaises(ValueError):placement.helper_authority(self.root,original)
+        path.unlink();path.write_bytes(raw)
+        for field,value in [('controller',dict(owner='foreign')),('worker_receipt',dict(path='foreign',sha256='foreign'))]:
+            tasks.save_task(self.root,original)
+            self.rewrite_authority(task,copy.deepcopy(reference),lambda body:body.update({field:value}))
+            with self.assertRaises(ValueError):placement.helper_authority(self.root,tasks.read_task(self.root,task))
+            path.write_bytes(raw)
+        tasks.save_task(self.root,original)
+
+    def test_worker_receipt_target_generation_and_group_provenance(self):
+        import placement
+        world,task,worker=self.live_worker();record=tasks.read_task(self.root,task)
+        member=record['attempts'][-1]['placement'];target=member['target'];snapshot=placement.native_identity(target,member['pane'])
+        registry=placement.read_registry(self.root)
+        for field,value in [('key','foreign'),('creator_owner','foreign'),('target',dict(target,session='other'))]:
+            bad=copy.deepcopy(registry);bad['groups'][member['group_key']][field]=value;placement.save_registry(self.root,bad)
+            with self.assertRaises(ValueError):placement.verify_attempt_worker(self.root,record,snapshot,target)
+        placement.save_registry(self.root,registry)
+        bad=copy.deepcopy(record);bad['attempts'][-1]['placement']['generation']=99
+        with self.assertRaises(ValueError):placement.verify_attempt_worker(self.root,bad,snapshot,target)
+        bad=copy.deepcopy(record);bad['attempts'][-1]['pane']='foreign'
+        with self.assertRaises(ValueError):placement.verify_attempt_worker(self.root,bad,snapshot,target)
+        bad=copy.deepcopy(record);bad['attempts'][-1]['placement']['target']=dict(target,session='other')
+        changed=copy.deepcopy(registry);changed['groups'][member['group_key']]['members'][0]['target']=bad['attempts'][-1]['placement']['target']
+        placement.save_registry(self.root,changed)
+        with self.assertRaises(ValueError):placement.verify_attempt_worker(self.root,bad,snapshot,target)
+        placement.save_registry(self.root,registry)
+
+    def test_requested_helper_target_and_worker_endpoint_exclusions(self):
+        import placement
+        from types import SimpleNamespace
+        for route in ['herdr1','hc']:
+            world,task,worker=self.fresh_worker('endpoint-'+route,route)
+            record=tasks.read_task(self.root,task);target=record['attempts'][-1]['placement']['target']
+            good=dict(hc_session='fixture' if route=='hc' else None,herdr_session='fixture' if route=='herdr1' else None,machine=None)
+            self.assertEqual(placement.requested_target(record,SimpleNamespace(**good)),target)
+            for changed in [dict(hc_session='other') if route=='hc' else dict(herdr_session='other'),dict(machine='machine-id')]:
+                with self.assertRaises(ValueError):placement.requested_target(record,SimpleNamespace(**dict(good,**changed)))
+            bad=copy.deepcopy(record);bad['attempts'][-1]['route']='herdr1' if route=='hc' else 'hc'
+            other=dict(hc_session=None if route=='hc' else 'fixture',herdr_session='fixture' if route=='hc' else None,machine=None)
+            with self.assertRaises(ValueError):placement.requested_target(bad,SimpleNamespace(**other))
+            world.proof=world.worker_proof
+            with patch.dict(os.environ,HC_SOCKET='/foreign') if route=='hc' else patch.dict(os.environ,unused='fixture'):
+                if route=='hc':
+                    self.assertIn('refused',self.authorization(task,route))
+                    with self.assertRaises(ValueError):placement.native_identity(target,record['attempts'][-1]['pane'])
+            if route=='hc':
+                world.core='replacement';self.assertIn('refused',self.authorization(task,route))
+
+    def test_helper_cli_inputs_cannot_authenticate_other_commands(self):
+        import contextlib,io
+        for command in [['worker-open','a'*16,'--herdr-session','fixture'],['bind','a'*16,'--pane','w1:p2'],
+                        ['closable','--containers','--herdr-session','fixture'],['handoff','a'*16,'--to','/x#w1:p1']]:
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):tasks.parser().parse_args([*command,'--attempt','1','--nonce','a'*16,'--caller-proof','visual'])
+
+    def test_recheck_after_allocator_proof_at_each_native_boundary(self):
+        import placement
+        for route in ['herdr1','hc']:
+            for boundary in ['group','member','publish'] if route=='hc' else ['group','member']:
+                for replacement in ['worker','controller']:
+                    with self.subTest(route=route,boundary=boundary,replacement=replacement):
+                        world,task,worker=self.fresh_worker('boundary-'+route+'-'+boundary+'-'+replacement,route,False)
+                        self.helper_call(task,route,'helper-delegate');world.proof=world.worker_proof
+                        auth=self.authorization(task,route);backend=auth['backend'];context=auth['context']
+                        group=dict(name='fixture-group',workspace_id='fixture-space',key='key',cwd=str(self.root),members=[])
+                        member=dict(role='helper',allocation_id='fixture-allocation',agent_name='helper',label='helper',
+                            workspace_id='fixture-space',tab_id='fixture-tab',doc_pane='fixture-pane',cwd=str(self.root))
+                        group['anchor']=dict(member,role='anchor')
+                        if route=='herdr1' and boundary=='member':
+                            world.spaces.append(dict(workspace_id='fixture-space',label='fixture-group'))
+                            world.tabs['fixture-space']=[]
+                        if boundary=='publish':
+                            # Obtain an exactly identified shell first, then invalidate
+                            # authority immediately before the document write.
+                            raw=backend.create_group(group,str(self.root));anchor=group['anchor']
+                            anchor.update(expected_parent='t1',kind='shell')
+                            anchor['creation_receipt'],anchor['creation_sha256']=placement.receipt(self.root/task/'boundary-anchor.json',raw)
+                            anchor.update(backend.capture_identity(raw,anchor))
+                            member=anchor
+                        if replacement=='controller':
+                            if route=='herdr1':world.panes[0]['terminal_id']='replacement'
+                            else:world.terminals['t1']['created_ms']+=1
+                        elif route=='herdr1':worker['terminal_id']='replacement'
+                        else:worker['created_ms']+=1
+                        before=self.creates(world);sets=sum(c[:2]==['rpc','doc.set'] for c in world.calls)
+                        with self.assertRaises(ValueError):
+                            if boundary=='group':backend.create_group(group,str(self.root))
+                            elif boundary=='member':backend.create_member(group,member,str(self.root),None)
+                            else:backend.publish(group,member)
+                        self.assertEqual(self.creates(world),before)
+                        self.assertEqual(sum(c[:2]==['rpc','doc.set'] for c in world.calls),sets)
+
+    def test_hc_publication_conflict_bound_direct(self):
+        import placement
+        world,task,worker=self.live_worker('hc');auth=self.authorization(task,'hc');backend=auth['backend']
+        member=tasks.read_task(self.root,task)['attempts'][-1]['placement']
+        group=placement.read_registry(self.root)['groups'][member['group_key']]
+        before=self.creates(world);world.conflicts=3;offset=len(world.calls)
+        with self.assertRaises(ValueError):backend.publish(group,member)
+        self.assertEqual(sum(c[:2]==['rpc','doc.set'] for c in world.calls[offset:]),3)
+        self.assertEqual(self.creates(world),before)
+
+    def test_document_connection_core_controller_and_cas_receiving_checks(self):
+        import placement
+        try:world,task,worker=self.live_worker('hc')
+        except ValueError:
+            self.assertEqual(self.native_world.invalid_versions,[])
+            self.assertEqual(self.native_world.invalid_names,[])
+            self.fail('valid initial publication was refused')
+        backend=self.authorization(task,'hc')['backend']
+        connection=placement.Connect('fixture',backend.env)
+        backend.attest_connection(connection)
+        original=world.rpc
+        for method,field,value in [('hello','core','foreign'),('terminal.get','address','t999'),('terminal.get','state','finished')]:
+            def rpc(name,params):
+                result=original(name,params)
+                if name==method:result[field]=dict(id=value) if field=='core' else value
+                return result
+            with patch.object(placement.Connect,'request',lambda c,name,params:rpc(name,params)):
+                with self.assertRaises(ValueError):backend.attest_connection(connection)
+        member=tasks.read_task(self.root,task)['attempts'][-1]['placement']
+        group=placement.read_registry(self.root)['groups'][member['group_key']]
+        world.conflicts=2
+        try:result=backend.publish(group,member)
+        except ValueError:result=None
+        self.assertEqual(world.invalid_versions,[])
+        self.assertEqual(world.invalid_names,[])
+        self.assertIsInstance(result,dict)
+
+    def test_hc_timeout_mismatch_stays_ambiguous(self):
+        import placement
+        world,task,worker=self.live_worker('hc');backend=self.authorization(task,'hc')['backend']
+        member=tasks.read_task(self.root,task)['attempts'][-1]['placement']
+        group=placement.read_registry(self.root)['groups'][member['group_key']]
+        world.doc['spaces'][1]['tabs']=world.doc['spaces'][1]['tabs'][:1]
+        original=world.rpc;world.doc_timeout=True;before=self.creates(world)
+        def rpc(method,params):
+            saved=copy.deepcopy(world.doc)
+            try:return original(method,params)
+            except TimeoutError:world.doc=saved;raise
+        with patch.object(placement.Connect,'request',lambda connection,method,params:rpc(method,params)):
+            with self.assertRaises(ValueError):backend.publish(group,member)
+        self.assertEqual(self.creates(world),before)
+        self.assertIn(member['pane'],world.terminals)
+
+    def test_connect_newline_protocol_namespace_and_bounds(self):
+        import placement,time
+        binary=self.root/'hc';log=self.root/'rpc.jsonl'
+        binary.write_text('''#!/usr/bin/env python3
+import json,os,sys,time
+if sys.argv[1:]!=['connect','--session','fixture']:sys.exit(2)
+for line in sys.stdin:
+ request=json.loads(line)
+ with open(os.environ['WIRE_LOG'],'a') as f:f.write(json.dumps(request)+'\\n')
+ mode=os.environ.get('WIRE_MODE','ok')
+ if mode=='timeout':time.sleep(1);continue
+ if mode=='large':print(json.dumps(dict(id=request['id'],result='x'*(2*1024*1024+1))),flush=True);continue
+ response=dict(jsonrpc='2.0',id=request['id'],result={'seen':request['method']})
+ if mode=='identity':response['id']='unrequested'
+ if mode=='conflict':response=dict(id=request['id'],error=dict(data=dict(kind='conflict')))
+ print(json.dumps(response),flush=True)
+''');binary.chmod(0o700)
+        env=dict(os.environ,PATH=str(self.root)+':'+os.environ['PATH'],WIRE_LOG=str(log))
+        with placement.Connect('fixture',env) as connection:
+            self.assertEqual(connection.request('hello',{}),{'seen':'hello'})
+            self.assertEqual(connection.request('doc.get',{'name':'herdr-app'}),{'seen':'doc.get'})
+        requests=[json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([r['method'] for r in requests],['hello','doc.get'])
+        self.assertEqual(len({r['id'] for r in requests}),2)
+        for mode,error in [('identity',ValueError),('conflict',placement.Conflict),('large',ValueError),('timeout',TimeoutError)]:
+            with placement.Connect('fixture',dict(env,WIRE_MODE=mode)) as connection:
+                connection.deadline=time.monotonic()+(.5 if mode=='large' else .25)
+                with self.assertRaises(error,msg=mode):connection.request('doc.get',{'name':'herdr-app'})
+
+    def test_native_cli_response_is_bounded_before_use(self):
+        import placement
+        self.assertEqual(placement.native([sys.executable,'-c','print("{\\"ok\\":true}")']),{'ok':True})
+        with self.assertRaisesRegex(ValueError,'exceeds'):
+            placement.native([sys.executable,'-c','print("x"*(2*1024*1024+1))'],raw=True)
+
+    def test_both_helper_brief_passages_execute(self):
+        document=(Path(__file__).resolve().parents[1]/'references/dispatch.md').read_text()
+        opens=re.findall(r'`(tasks.py helper-open TASK[^`]+)`',document)
+        registrations=re.findall(r'`(tasks.py helper TASK[^`]+)`',document)
+        self.assertEqual(len(opens),2);self.assertEqual(len(registrations),2)
+        for index,(opening,registration) in enumerate(zip(opens,registrations)):
+            world,task,worker=self.fresh_worker('brief-'+str(index));world.proof=world.worker_proof
+            attempt=tasks.read_task(self.root,task)['attempts'][-1]
+            tokens=dict(TASK=task,CONTROLLER_OWNER=self.owner,ATTEMPT='1',NONCE=attempt['nonce'],
+                HELPER_ORDINAL='1',SESSION='fixture')
+            def execute(text):
+                argv=[tokens.get(token,token) for token in shlex.split(text)[1:]]
+                return tasks.run(tasks.parser().parse_args(argv),self.root)
+            result=execute(opening);helper=result['helper']
+            self.assertNotEqual(helper['placement']['tab_id'],attempt['placement']['tab_id'])
+            native=next(p for p in world.panes if p['pane_id']==helper['pane'])
+            native.update(agent='codex',name='brief-helper',shell=False)
+            tokens.update(RETURNED_PANE=helper['pane'],RETURNED_TERMINAL=helper['terminal_id'],KIND='codex',LIVE_NAME='brief-helper')
+            execute(registration)
+            self.assertEqual(tasks.read_task(self.root,task)['attempts'][-1]['helpers'][0]['agent'],'brief-helper')
+            self.assertEqual(worker['pane_id'],attempt['pane'])
+
+    def test_launch_environment_strips_inherited_and_profile_controller_targets(self):
+        import placement
+        world=self.world('hc');task=self.task('hc');record=tasks.read_task(self.root,task);attempt=record['attempts'][-1]
+        plan=attempt['launch_plan'];plan['env_set'].update(COS_CONTROLLER_PANE='t1',COS_CONTROLLER_SESSION='fixture')
+        tasks.save_task(self.root,record)
+        with patch.dict(os.environ,COS_CONTROLLER_PANE='t1',COS_CONTROLLER_SESSION='fixture'):
+            recipe=tasks.run(tasks.parser().parse_args(['launch-command',task,'--owner',self.owner,'--prompt','fixture']),self.root)
+            for name in placement.CONTROLLER_ENV:
+                self.assertNotIn(name,recipe['env_set']);self.assertIn(name,recipe['env_unset'])
+            sanitized=placement.sanitized(dict(env_set={name:'old' for name in placement.CONTROLLER_ENV},env_unset=[]),record,attempt,self.root,True)
+            for name in placement.CONTROLLER_ENV:
+                self.assertNotIn(name,sanitized['env_set']);self.assertIn(name,sanitized['env_unset'])
+
+    def test_actual_hook_and_brief_preserve_receiving_input(self):
+        repo=Path(__file__).resolve().parents[6]
+        command=['bash',str(repo/'cookbooks/claude-code/files/hooks/test-cos-worker-stop-notify.sh'),
+                 str(repo/'cookbooks/claude-code/files/hooks/cos-worker-stop-notify.rb')]
+        result=subprocess.run(command,cwd=repo,capture_output=True,text=True,timeout=90)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+    def test_actual_file_aware_watches(self):
+        repo=Path(__file__).resolve().parents[6]
+        command=['bash',str(repo/'cookbooks/claude-code/files/hooks/test-cos-worker-wait-loop.sh'),
+                 str(Path(__file__).resolve().parents[1]/'references/dispatch.md')]
+        result=subprocess.run(command,cwd=repo,capture_output=True,text=True,timeout=90)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+    def test_exact_distribution_includes_allocator(self):
+        repo=Path(__file__).resolve().parents[6]
+        result=subprocess.run(['ruby',str(repo/'bin/test-claude-distribution')],cwd=repo,
+                              capture_output=True,text=True,timeout=90)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+    def test_hc_recipe_each_preflight_binding(self):
+        for case in ['missing','path','sha256','kind','agent_name']:
+            world,task,worker=self.fresh_worker('recipe-'+case,'hc')
+            path=self.root/task/'helper-launch.json'
+            path.write_text(json.dumps(dict(argv=['codex','--no-daemon'],env_set={'PATH':'/controller/path'},env_unset=[],cwd=str(self.root))))
+            options=('--kind','codex','--agent-name','helper','--launch-file',str(path))
+            ref=self.helper_call(task,'hc','helper-delegate',extra=('--ordinal','1',*options))['authority']
+            if case=='missing':self.rewrite_authority(task,ref,lambda b:b['recipes'].clear())
+            elif case=='path':self.rewrite_authority(task,ref,lambda b:b['recipes']['1'].update(path=str(path)+'-other'))
+            elif case=='sha256':path.write_text(path.read_text()+' ')
+            else:self.rewrite_authority(task,ref,lambda b:b['recipes']['1'].update({case:'other'}))
+            world.proof=world.worker_proof;before=self.creates(world)
+            self.assertIn('refused',self.helper_call(task,'hc',extra=options),case)
+            self.assertEqual(self.creates(world),before)
+            self.assertNotIn('helpers',tasks.read_task(self.root,task)['attempts'][-1])
+
+    def test_displaced_reconcile_each_gate_and_absent_active_attempt(self):
+        import placement
+        world,task,worker=self.live_worker();member=tasks.read_task(self.root,task)['attempts'][-1]['placement']
+        backend=self.authorization(task)['backend'];group=placement.read_registry(self.root)['groups'][member['group_key']]
+        before=self.creates(world)
+        for change in [lambda t:t.update(envelope_receipt=None),
+                lambda t:t['attempts'][-1]['placement'].update(terminal_id='foreign')]:
+            record=tasks.read_task(self.root,task);change(record);tasks.save_task(self.root,record)
+            with self.assertRaises(ValueError):placement.ledger_reconciled(self.root,member)
+            record['attempts'][-1]['placement']=member;tasks.save_task(self.root,record)
+        world.panes=[p for p in world.panes if p is not worker]
+        saved_tabs=copy.deepcopy(world.tabs[member['workspace_id']])
+        world.tabs[member['workspace_id']]=[t for t in saved_tabs if t['tab_id']!=member['tab_id']]
+        with self.assertRaises(ValueError):placement.displaced_inventory(self.root,group,backend,backend.inventory())
+        record=tasks.read_task(self.root,task);record['envelope_receipt']={'path':'received'};tasks.save_task(self.root,record)
+        self.assertTrue(placement.displaced_inventory(self.root,group,backend,backend.inventory()))
+        world.panes.append(worker);world.tabs[member['workspace_id']]=saved_tabs;worker['agent_status']='working'
+        with self.assertRaises(ValueError):placement.displaced_inventory(self.root,group,backend,backend.inventory())
+        worker['agent_status']='idle';self.assertTrue(placement.displaced_inventory(self.root,group,backend,backend.inventory()))
+        evidence=self.root/task/'reconcile.txt';evidence.write_text('explicit receive inspection')
+        group['state']='displaced';registry=placement.read_registry(self.root);registry['groups'][group['key']]=group;placement.save_registry(self.root,registry)
+        args=tasks.parser().parse_args(['group-reconcile','--owner',self.owner,'--herdr-session','fixture',
+            '--group-key',group['key'],'--generation','1','--evidence',str(evidence)])
+        outside=self.root.parent/(self.root.name+'-outside-evidence.txt');outside.write_text('foreign evidence')
+        self.addCleanup(lambda:outside.unlink(missing_ok=True))
+        for field,value in [('group_key','f'*64),('generation',2),('evidence','relative')]:
+            bad=copy.deepcopy(args);setattr(bad,field,value)
+            with self.assertRaises(ValueError):placement.reconcile_container(self.root,bad)
+        bad=copy.deepcopy(args);bad.evidence=str(outside)
+        with self.assertRaises(ValueError):placement.reconcile_container(self.root,bad)
+        saved=placement.read_registry(self.root)
+        for field,value in [('creator_owner','foreign'),('target',dict(group['target'],session='other')),('state','ready')]:
+            bad=copy.deepcopy(saved);bad['groups'][group['key']][field]=value;placement.save_registry(self.root,bad)
+            with self.assertRaises(ValueError):placement.reconcile_container(self.root,args)
+        placement.save_registry(self.root,saved)
+        good=placement.reconcile_container(self.root,args);self.assertTrue(good['reconciled'])
+        group=placement.read_registry(self.root)['groups'][group['key']]
+        placement.validate_reconciliation(self.root,group,backend)
+        evidence.write_text('changed')
+        with self.assertRaises(ValueError):placement.validate_reconciliation(self.root,group,backend)
+        self.assertEqual(self.creates(world),before)
+
+    def test_displaced_native_identity_each_field_and_complete_hc_inventory(self):
+        import placement
+        for route in ['herdr1','hc']:
+            world,task,worker=self.fresh_worker('displaced-native-'+route,route)
+            record=tasks.read_task(self.root,task);record['envelope_receipt']={'path':'received'};tasks.save_task(self.root,record)
+            member=record['attempts'][-1]['placement'];group=placement.read_registry(self.root)['groups'][member['group_key']]
+            backend=self.authorization(task,route)['backend'];worker['agent_status']='idle'
+            if route=='hc':worker['status']={'state':'idle'}
+            inventory=backend.inventory()
+            self.assertTrue(placement.displaced_inventory(self.root,group,backend,inventory))
+            bad=copy.deepcopy(inventory);bad['spaces'][member['workspace_id']]['panes'].append(dict(terminal_id='foreign',pane_id='foreign'))
+            with self.assertRaises(ValueError):placement.displaced_inventory(self.root,group,backend,bad)
+            if route=='herdr1':
+                original=world.native
+                for field,value in [('terminal_id','foreign'),('agent','claude'),('name','foreign'),('agent_status','working')]:
+                    def native(argv,**kw):
+                        result=original(argv,**kw)
+                        if argv[3:5]==['agent','get'] and argv[-1]==member['pane']:
+                            result['result']['agent'][field]=value
+                        return result
+                    with patch.object(placement,'native',native):
+                        with self.assertRaises(ValueError):placement.displaced_inventory(self.root,group,backend,inventory)
+            else:
+                bad=copy.deepcopy(inventory);bad['terminals']['t999']=world.terminal('t999',{'herdr.space':member['workspace_id']})
+                with self.assertRaises(ValueError):placement.displaced_inventory(self.root,group,backend,bad)
+                for field,value in [('address','t999'),('created_ms',999),('name','foreign'),('status',dict(state='working'))]:
+                    bad=copy.deepcopy(inventory);bad['terminals'][member['pane']][field]=value
+                    with self.assertRaises(ValueError):placement.displaced_inventory(self.root,group,backend,bad)
+                original=world.native
+                for change in [dict(hidden_finished=1),dict(machines=[dict(state='disconnected')])]:
+                    def native(argv,**kw):
+                        result=original(argv,**kw)
+                        if argv[1:3]==['ls','--all']:result.update(change)
+                        return result
+                    with patch.object(placement,'native',native):
+                        with self.assertRaises(ValueError):backend.inventory()
+
+    def test_registry_read_does_not_create_state(self):
+        import placement
+        missing = self.root / 'missing'
+        self.assertEqual(placement.read_registry(missing), {'version': 1, 'groups': {}})
+        self.assertFalse(missing.exists())
+
+    def test_canonical_target_is_full_and_route_normalized(self):
+        import placement
+        target = dict(route='herdr', session='fixture', socket_or_core='/fixture/socket',
+                      machine_id=None)
+        key = placement.group_key(self.owner, target)
+        self.assertEqual(len(key), 64)
+        target['route'] = 'herdr1'
+        self.assertEqual(key, placement.group_key(self.owner, target))
+        for field, value in [('session', 'other'), ('socket_or_core', '/other/socket'),
+                             ('machine_id', 'saved-machine')]:
+            other = dict(target, **{field: value})
+            self.assertNotEqual(key, placement.group_key(self.owner, other))
+        self.assertNotEqual(key, placement.group_key('/fixture/socket#w1:p2', target))
+
+    def test_registry_refuses_symlink_fifo_and_oversize(self):
+        import placement
+        registry = self.root / 'worker-spaces.json'
+        other = self.root / 'other'
+        other.write_text('{"version":1,"groups":{}}')
+        registry.symlink_to(other)
+        with self.assertRaises(ValueError):
+            placement.read_registry(self.root)
+        registry.unlink()
+        os.mkfifo(registry)
+        with self.assertRaises(ValueError):
+            placement.read_registry(self.root)
+        registry.unlink()
+        registry.write_bytes(b' ' * (2*1024*1024+1))
+        with self.assertRaises(ValueError):
+            placement.read_registry(self.root)
+
+
+    def settled_fixture(self, member):
+        task=tasks.read_task(self.root,member['task_id']);task['state']='cancelled';tasks.save_task(self.root,task)
+        tasks.run(tasks.parser().parse_args(['settle',task['id'],'--owner',self.owner,
+            '--session-id','ff08475d-0627-4047-89fd-86a87f58e8dc','--note','fixture retired',
+            '--evidence','fixture confirms no background work']),self.root)
+
+    def test_zero_effect_group_failure_allows_subsequent_open(self):
+        import placement
+        for route in ['herdr1','hc']:
+            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+            world=self.world(route);first=self.task(route);original=world.native
+            def failed(argv,**kwargs):
+                if (argv[0]=='herdr' and argv[3:5]==['workspace','create']) or (argv[0]=='hc' and argv[1]=='run'):
+                    world.calls.append(copy.deepcopy(argv));world.terminals['t1']['status_ms']=999;raise placement.NativeRejected('native command failed: server refused')
+                return original(argv,**kwargs)
+            with patch.object(placement,'native',failed):
+                with self.assertRaises(ValueError):self.open(first,route)
+            self.assertEqual(len(world.spaces),1);self.assertEqual(len(world.terminals),1)
+            try:second=self.open(self.task(route),route)
+            except ValueError as error:self.fail('zero-effect create failure poisoned target: '+str(error))
+            self.assertIn('placement',second)
+            self.assertTrue(self.open(second['placement']['task_id'],route)['already_open'])
+            self.assertTrue(list((self.root/'worker-spaces').glob('**/rejected-*.json')))
+
+    def test_rejected_intent_recovery_ignores_unrelated_session_changes(self):
+        import placement
+        for route in ['herdr1','hc']:
+            with self.subTest(route=route):
+                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+                world=self.world(route);first=self.task(route);original=world.native
+                pending=False
+                def refused(argv,**kwargs):
+                    nonlocal pending
+                    if (argv[0]=='herdr' and argv[3:5]==['workspace','create']) or (argv[0]=='hc' and argv[1]=='run'):
+                        world.calls.append(copy.deepcopy(argv));pending=True
+                        raise placement.NativeRejected('server refused creation')
+                    if pending:
+                        pending=False
+                        raise OSError('inventory transport failed after refusal')
+                    return original(argv,**kwargs)
+                with patch.object(placement,'native',refused):
+                    with self.assertRaises(placement.NativeRejected):self.open(first,route)
+                group=next(iter(placement.read_registry(self.root)['groups'].values()))
+                self.assertTrue(group['creation_rejected'])
+                self.assertEqual(group['state'],'ambiguous')
+                if route=='herdr1':
+                    original(['herdr','--session','fixture','workspace','create','--cwd','/owner',
+                              '--label','unrelated-owner-tab','--no-focus'])
+                else:
+                    world.terminals['t999']=world.terminal('t999',{},name='unrelated-owner-tab')
+                    world.doc['spaces'][0]['tabs'].append(dict(id='unrelated-tab',name='Owner',
+                        root=dict(id='unrelated-pane',type='block',content=dict(terminal='t999'))))
+                try:result=self.open(self.task(route),route)
+                except ValueError as error:self.fail('unrelated changes poisoned rejected intent: '+str(error))
+                self.assertIn('placement',result)
+                self.assertTrue(list((self.root/'worker-spaces').glob('**/rejected-*.json')))
+
+    def test_legacy_rejected_intent_keeps_full_inventory_proof(self):
+        import placement
+        for route in ['herdr1','hc']:
+            with self.subTest(route=route):
+                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+                world=self.world(route);original=world.native
+                backend=(placement.Herdr if route=='herdr1' else placement.Hc)(self.owner,'fixture',None,world.proof)
+                before=placement.inventory_fingerprint(backend.inventory())
+                def refused(argv,**kwargs):
+                    if (argv[0]=='herdr' and argv[3:5]==['workspace','create']) or (argv[0]=='hc' and argv[1]=='run'):
+                        raise placement.NativeRejected('server refused creation')
+                    return original(argv,**kwargs)
+                with patch.object(placement,'native',refused), patch.object(placement,'discard_empty_intent',side_effect=OSError('inventory unavailable')):
+                    with self.assertRaises(placement.NativeRejected):self.open(self.task(route),route)
+                registry=placement.read_registry(self.root);group=next(iter(registry['groups'].values()))
+                group.pop('pre_create_inventory_scope');group['pre_create_inventory_sha256']=before
+                placement.save_registry(self.root,registry)
+                self.assertIn('placement',self.open(self.task(route),route))
+
+    def test_rejected_intent_keeps_partial_native_objects_on_both_routes(self):
+        import placement
+        for route in ['herdr1','hc']:
+            with self.subTest(route=route):
+                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+                world=self.world(route);original=world.native;first=self.task(route)
+                def partial(argv,**kwargs):
+                    result=original(argv,**kwargs)
+                    if (argv[0]=='herdr' and argv[3:5]==['workspace','create']) or (argv[0]=='hc' and argv[1]=='run'):
+                        raise placement.NativeRejected('server failed after partial creation')
+                    return result
+                with patch.object(placement,'native',partial):
+                    for _ in range(2):
+                        with self.assertRaises(ValueError):self.open(first,route)
+                        registry=placement.read_registry(self.root)
+                        self.assertEqual(len(registry['groups']),1)
+                        self.assertEqual(next(iter(registry['groups'].values()))['state'],'ambiguous')
+                self.assertEqual(len(self.creates(world)),1)
+
+    def test_preview_refuses_moved_or_unsettled_members(self):
+        import placement
+        for route in ['herdr1','hc']:
+            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+            world=self.world(route);member=self.open(self.task(route),route)['placement'];wid=member['workspace_id']
+            if route=='herdr1':
+                worker=next(p for p in world.panes if p['terminal_id']==member['terminal_id'])
+                world.tabs[wid]=[t for t in world.tabs[wid] if t['tab_id']!=member['tab_id']]
+                worker.update(workspace_id='w1',tab_id='w1:t1',pane_id='w1:p77',agent='codex',agent_status='working')
+            else:
+                world.doc['spaces'][1]['tabs']=world.doc['spaces'][1]['tabs'][:1]
+                world.doc['spaces'][0]['tabs'].append(dict(id='moved',root=dict(id='moved',content=dict(terminal=member['pane']))))
+                world.terminals[member['pane']]['labels']={'herdr.space':'owner','herdr.tab':'moved'}
+            self.assertEqual(self.preview(route)['candidates'],[])
+            self.settled_fixture(member)
+            self.assertEqual(self.preview(route)['candidates'],[])
+            if route=='herdr1':world.panes.remove(worker)
+            else:
+                del world.terminals[member['pane']];world.doc['spaces'][0]['tabs'].pop()
+            task=tasks.read_task(self.root,member['task_id']);task.pop('worker_settled',None);task['history']=[];tasks.save_task(self.root,task)
+            self.assertEqual(self.preview(route)['candidates'],[])
+            self.settled_fixture(member)
+            self.assertEqual(len(self.preview(route)['candidates']),1)
+
+    def test_symlinked_cos_state_dir_remains_compatible(self):
+        real=self.root/'real';real.mkdir();alias=self.root/'alias';alias.symlink_to(real,target_is_directory=True)
+        env=dict(os.environ,COS_STATE_DIR=str(alias),PYTHONDONTWRITEBYTECODE='1')
+        argv=[sys.executable,str(Path(tasks.__file__)),'new','--owner','fixture#controller','--topic','symlink',
+              '--cwd',str(self.root),'--scope','fixture','--acceptance','fixture','--linear-waiver','fixture']
+        result=subprocess.run(argv,env=env,capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        task=json.loads(result.stdout)['task']['id']
+        self.assertTrue((real/task/'task.json').is_file())
+        with patch.dict(os.environ,env):self.assertEqual(tasks.root_dir(),real.resolve())
+
+
+    def test_binding_checks_actual_receipt_and_rebind_is_refused(self):
+        import placement
+        world=self.world();task=self.task();member=self.open(task)['placement']
+        argv=['bind',task,'--owner',self.owner,'--pane',member['pane'],'--terminal-id',member['terminal_id']]
+        tasks.run(tasks.parser().parse_args(argv),self.root)
+        with self.assertRaises(ValueError):tasks.run(tasks.parser().parse_args([*argv,'--rebind','--evidence','fixture']),self.root)
+        helper=self.helper_call(task,credentials=False)['helper'];record=tasks.read_task(self.root,task)
+        h=helper['placement']
+        placement.validate_binding(self.root,record,helper,h['pane'],h['terminal_id'],kind='shell')
+        Path(h['creation_receipt']).write_text('{"tampered":true}')
+        with self.assertRaises(ValueError):placement.validate_binding(self.root,record,helper,h['pane'],h['terminal_id'],kind='shell')
+
+    def test_native_lost_response_never_retries_run(self):
+        world=self.world('hc');task=self.task('hc');world.fail_after='run'
+        for _ in range(2):
+            with self.assertRaises(ValueError):self.open(task,'hc')
+        self.assertEqual(sum(c[:2]==['hc','run'] for c in world.calls),1)
+        self.assertEqual(len(world.terminals),2)
+
+    def test_handoff_never_rewrites_panes_or_uses_focus(self):
+        import placement
+        world=self.world();task=self.task();self.open(task);record=tasks.read_task(self.root,task)
+        before=placement.read_registry(self.root);successor='/fixture/socket#w1:p9'
+        calls=copy.deepcopy(world.calls)
+        placement.transfer_supervision(self.root,record,successor)
+        after=placement.read_registry(self.root)
+        for key,g in after['groups'].items():
+            self.assertEqual(g['supervisor_owner'],successor)
+            for old,new in zip(before['groups'][key]['members'],g['members']):
+                self.assertEqual({k:v for k,v in new.items() if k!='supervisor_owner'},old)
+        self.assertEqual(world.calls,calls)
+        self.assertEqual(tasks.read_task(self.root,task),record)
+
+    def test_preview_hidden_hc_and_foreground_are_refused(self):
+        import placement
+        for route in ['herdr1','hc']:
+            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+            world=self.world(route);member=self.open(self.task(route),route)['placement'];self.settled_fixture(member)
+            wid=member['workspace_id']
+            if route=='herdr1':
+                world.panes=[p for p in world.panes if p['pane_id']!=member['pane']]
+                world.tabs[wid]=world.tabs[wid][:1]
+            else:
+                del world.terminals[member['pane']];world.doc['spaces'][1]['tabs']=world.doc['spaces'][1]['tabs'][:1]
+                world.terminals['t999']=world.terminal('t999',{'herdr.space':wid,'herdr.tab':'hidden'})
+                self.assertEqual(self.preview(route)['candidates'],[])
+                del world.terminals['t999']
+            self.assertEqual(len(self.preview(route)['candidates']),1)
+            if route=='herdr1':
+                native=world.native
+                for pid,program in [(2,'/bin/zsh'),(1,'/usr/bin/vim')]:
+                    def changed(argv,**kwargs):
+                        result=native(argv,**kwargs)
+                        if argv[3:5]==['pane','process-info']:
+                            result['result']['process_info']['foreground_processes']=[dict(pid=pid,argv=[program])]
+                        return result
+                    with patch.object(placement,'native',changed):self.assertEqual(self.preview(route)['candidates'],[])
+            else:
+                anchor=world.terminals[world.doc['spaces'][1]['tabs'][0]['root']['children'][0]['content']['terminal']]
+                original=copy.deepcopy(anchor['foreground'])
+                for foreground in [dict(pid=anchor['pid']+1,program='zsh'),dict(pid=anchor['pid'],program='vim')]:
+                    anchor['foreground']=foreground;self.assertEqual(self.preview(route)['candidates'],[])
+                anchor['foreground']=original
+            self.assertEqual(len(self.preview(route)['candidates']),1)
+
+
+    def test_empty_timeout_remains_ambiguous(self):
+        import placement
+        world=self.world('hc');task=self.task('hc');original=world.native
+        def timeout(argv,**kwargs):
+            if argv[:2]==['hc','run']:
+                world.calls.append(copy.deepcopy(argv));raise TimeoutError('response may still arrive')
+            return original(argv,**kwargs)
+        with patch.object(placement,'native',timeout):
+            for _ in range(2):
+                with self.assertRaises((ValueError,TimeoutError)):self.open(task,'hc')
+        self.assertEqual(sum(c[:2]==['hc','run'] for c in world.calls),1)
+
+    def test_partial_rejected_create_never_retries(self):
+        import placement
+        world=self.world('hc');task=self.task('hc');original=world.native
+        def rejected(argv,**kwargs):
+            result=original(argv,**kwargs)
+            if argv[:2]==['hc','run']:raise placement.NativeRejected('server failed after reserving a terminal')
+            return result
+        with patch.object(placement,'native',rejected):
+            for _ in range(2):
+                with self.assertRaises(ValueError):self.open(task,'hc')
+                registry=placement.read_registry(self.root)
+                self.assertEqual(len(registry['groups']),1)
+                self.assertEqual(next(iter(registry['groups'].values()))['state'],'ambiguous')
+        self.assertEqual(sum(c[:2]==['hc','run'] for c in world.calls),1)
+
+
+    def test_pre_dispatch_refusal_does_not_poison_target(self):
+        import placement
+        world=self.world();task=self.task()
+        def refused(backend):
+            world.panes[0]['terminal_id']='replacement-controller'
+            group=next(iter(placement.read_registry(self.root)['groups'].values()))
+            world.spaces.append(dict(workspace_id='w999',label=group['name']))
+            world.tabs['w999']=[dict(tab_id='w999:t1')]
+            world.panes.append(dict(workspace_id='w999',tab_id='w999:t1',pane_id='w999:p1',terminal_id='foreign'))
+            raise ValueError('caller changed before dispatch')
+        with patch.object(placement.Herdr,'before_mutation',refused):
+            with self.assertRaises(ValueError):self.open(task)
+        self.assertEqual(self.creates(world),[])
+        self.assertEqual(placement.read_registry(self.root)['groups'],{})
+        world.spaces=[space for space in world.spaces if space['workspace_id']!='w999']
+        del world.tabs['w999'];world.panes=[pane for pane in world.panes if pane['workspace_id']!='w999']
+        try:result=self.open(self.task())
+        except ValueError as error:self.fail('pre-dispatch refusal poisoned target: '+str(error))
+        self.assertIn('placement',result)
+
+    def test_native_rejection_requires_acknowledgement(self):
+        import placement
+        cases=[({'error':{'code':'workspace_create_failed'}},True),({'error':{'kind':'invalid_params'}},True),
+               ({'error':{'code':'transport_timeout'}},False),({'error':None},False)]
+        for value,acknowledged in cases:
+            code='import sys;sys.stderr.write('+repr(json.dumps(value))+');sys.exit(1)'
+            with self.assertRaises(ValueError) as caught:placement.native([sys.executable,'-c',code])
+            self.assertEqual(isinstance(caught.exception,placement.NativeRejected),acknowledged)
+
+
+    def test_herdr_inventory_rechecks_controller_socket(self):
+        import placement
+        world=self.world();backend=placement.Herdr(self.owner,'fixture',None,world.proof)
+        backend.inventory();original=world.native
+        def different(argv,**kwargs):
+            if argv[3:]==['status','server']:return 'socket: /different\n'
+            return original(argv,**kwargs)
+        with patch.object(placement,'native',different):
+            with self.assertRaises(ValueError):backend.inventory()
+        self.assertEqual(self.creates(world),[])
+
+    def terse_hc(self):
+        world=self.world('hc');original=world.native
+        def native(argv,**kwargs):
+            value=original(argv,**kwargs)
+            if argv[:2]==['hc','run']:
+                return {key:value[key] for key in ('address','name','cwd','state')}
+            return value
+        import placement
+        patch.object(placement,'native',native).start()
+        return world,native
+
+    def test_hc_terse_run_uses_durable_native_readback(self):
+        import placement
+        world,_=self.terse_hc();task=self.task('hc')
+        try:opened=self.open(task,'hc')
+        except (ValueError,KeyError,TypeError) as error:self.fail('terse native run failed: '+str(error))
+        member=opened['placement'];raw=placement.check_receipt(member)
+        self.assertNotIn('labels',raw)
+        self.assertEqual(json.loads(Path(member['native_receipt']).read_text())['labels'],member['labels'])
+        self.assertEqual(self.open(task,'hc')['placement'],member)
+        self.assertEqual(sum(call[:2]==['hc','run'] for call in world.calls),2)
+
+    def test_hc_lost_readback_keeps_run_receipt_and_never_repeats_run(self):
+        import placement
+        world,native=self.terse_hc();task=self.task('hc');lost=False
+        def failing(argv,**kwargs):
+            nonlocal lost
+            if argv[:2]==['hc','get'] and argv[-1]!='t1' and not lost:
+                lost=True
+                paths=list((self.root/'worker-spaces').glob('*/g1/anchor.json'))
+                self.assertEqual(len(paths),1)
+                self.assertEqual(json.loads(paths[0].read_text())['address'],argv[-1])
+                raise TimeoutError('native get response lost')
+            return native(argv,**kwargs)
+        with patch.object(placement,'native',failing):
+            with self.assertRaises(TimeoutError):self.open(task,'hc')
+        self.assertEqual(sum(call[:2]==['hc','run'] for call in world.calls),1)
+        self.assertIn('placement',self.open(task,'hc'))
+        self.assertEqual(sum(call[:2]==['hc','run'] for call in world.calls),2)
+
+    def test_hc_run_and_native_receipts_are_independently_checked(self):
+        import placement,hashlib
+        world,_=self.terse_hc();member=self.open(self.task('hc'),'hc')['placement']
+        backend=placement.Hc(self.owner,'fixture',None,world.proof)
+        run_path=Path(member['creation_receipt']);original=run_path.read_bytes()
+        for field,value in [('address','t999'),('name','other'),('cwd','/other'),('state','finished'),('pid',999)]:
+            changed=json.loads(original);changed[field]=value;run_path.write_text(json.dumps(changed))
+            altered=dict(member,creation_sha256=hashlib.sha256(run_path.read_bytes()).hexdigest())
+            with self.assertRaises(ValueError,msg=field):placement.validate_record(self.root,backend,altered)
+        run_path.write_bytes(original)
+        with self.assertRaises(ValueError):placement.validate_record(self.root,backend,dict(member,native_receipt='/foreign.json'))
+        native_path=Path(member['native_receipt']);native_path.write_bytes(native_path.read_bytes()+b' ')
+        with self.assertRaises(ValueError):placement.validate_record(self.root,backend,member)
+
+    def test_hc_capture_refuses_missing_creation_and_process_identity(self):
+        import placement
+        world,native=self.terse_hc();member=self.open(self.task('hc'),'hc')['placement']
+        backend=placement.Hc(self.owner,'fixture',None,world.proof)
+        response=placement.check_receipt(member);Path(member['native_receipt']).unlink()
+        for field,value in [('created_ms',None),('pid',0)]:
+            incoming={k:v for k,v in member.items() if k not in {'native_receipt','native_sha256'}}
+            def incomplete(argv,**kwargs):
+                result=native(argv,**kwargs)
+                if argv[:2]==['hc','get'] and argv[-1]==member['pane']:result[field]=value
+                return result
+            with patch.object(placement,'native',incomplete):
+                with self.assertRaises(ValueError,msg=field):backend.capture_identity(response,incoming)
+
+    def test_hc_unknown_publication_is_never_retried(self):
+        import placement
+        world,native=self.terse_hc();task=self.task('hc');lost=False
+        def failing(argv,**kwargs):
+            nonlocal lost
+            if argv[:2]==['hc','get'] and argv[-1]!='t1' and not lost:
+                lost=True;raise TimeoutError('readback lost before publication')
+            return native(argv,**kwargs)
+        with patch.object(placement,'native',failing):
+            with self.assertRaises(TimeoutError):self.open(task,'hc')
+        registry=placement.read_registry(self.root)
+        next(iter(registry['groups'].values()))['anchor']['publication_state']='started'
+        placement.save_registry(self.root,registry)
+        before=sum(c[:2]==['rpc','doc.set'] for c in world.calls)
+        with self.assertRaises(ValueError):self.open(task,'hc')
+        self.assertEqual(sum(c[:2]==['hc','run'] for c in world.calls),1)
+        self.assertEqual(sum(c[:2]==['rpc','doc.set'] for c in world.calls),before)
+
+    def test_hc_publication_checkpoint_precedes_native_write(self):
+        import placement
+        world,_=self.terse_hc();original=world.rpc;checked=0
+        def rpc(method,params):
+            nonlocal checked
+            if method=='doc.set':
+                checked+=1
+                group=next(iter(placement.read_registry(self.root)['groups'].values()))
+                latest=group['members'][-1] if group['members'] else group['anchor']
+                self.assertEqual(latest.get('publication_state'),'started')
+            return original(method,params)
+        world.rpc=rpc
+        self.open(self.task('hc'),'hc')
+        self.assertEqual(checked,2)
+
+    def test_hc_capture_refuses_nonlocal_or_missing_run_address(self):
+        import placement
+        world,native=self.terse_hc();member=self.open(self.task('hc'),'hc')['placement']
+        backend=placement.Hc(self.owner,'fixture',None,world.proof)
+        raw=placement.check_receipt(member);native_path=Path(member['native_receipt'])
+        for address in [None,'machine/t1','--all']:
+            native_path.unlink(missing_ok=True)
+            incoming={k:v for k,v in member.items() if k not in {'native_receipt','native_sha256'}}
+            def invalid(argv,**kwargs):
+                if argv[:2]==['hc','get'] and argv[-1]==address:
+                    return dict(world.terminals[member['pane']],address=address)
+                return native(argv,**kwargs)
+            with patch.object(placement,'native',invalid):
+                with self.assertRaises(ValueError,msg=address):backend.capture_identity(dict(raw,address=address),incoming)
+
+    def test_hc_known_publication_rechecks_controller_and_result(self):
+        import placement
+        for controller_present in [False,True]:
+            patch.stopall();self.root=Path(self.tmp.name)/('publication-'+str(controller_present));self.root.mkdir()
+            world,_=self.terse_hc();member=self.open(self.task('hc'),'hc')['placement']
+            registry=placement.read_registry(self.root);group=registry['groups'][member['group_key']]
+            world.doc['spaces']=[s for s in world.doc['spaces'] if s['id']!=group['workspace_id']]
+            group['anchor']['publication_state']='not-started'
+            backend=placement.Hc(self.owner,'fixture',None,world.proof)
+            if controller_present:world.terminals['t1']['labels']['herdr.space']=group['workspace_id']
+            else:backend.publish=lambda *args:None
+            inventory=backend.inventory()
+            with self.assertRaises(ValueError,msg=controller_present):
+                placement.reconcile_publication(self.root,registry,group,group['anchor'],backend,inventory)
+
+    def test_hc_anchor_waits_for_native_foreground_readback(self):
+        import placement
+        world,native=self.terse_hc();reads=0
+        def warming(argv,**kwargs):
+            nonlocal reads
+            item=native(argv,**kwargs)
+            if argv[:2]==['hc','get'] and item.get('labels',{}).get('cos.role')=='anchor':
+                reads+=1
+                if reads<=2:item.pop('foreground',None)
+            return item
+        with patch.object(placement,'native',warming):self.open(self.task('hc'),'hc')
+        anchor=next(iter(placement.read_registry(self.root)['groups'].values()))['anchor']
+        facts=json.loads(Path(anchor['native_receipt']).read_text())
+        self.assertEqual((facts.get('foreground') or {}).get('pid'),anchor['pid'])
+        self.assertEqual(sum(c[:2]==['hc','run'] for c in world.calls),2)
+
+    def test_hc_anchor_readback_deadline_is_bounded(self):
+        import placement
+        world,native=self.terse_hc();member=self.open(self.task('hc'),'hc')['placement']
+        backend=placement.Hc(self.owner,'fixture',None,world.proof);raw=placement.check_receipt(member)
+        Path(member['native_receipt']).unlink()
+        incoming={k:v for k,v in member.items() if k not in {'native_receipt','native_sha256'}}
+        incoming['role']='anchor'
+        def missing(argv,**kwargs):
+            item=native(argv,**kwargs)
+            if argv[:2]==['hc','get'] and argv[-1]==member['pane']:item.pop('foreground',None)
+            return item
+        with patch.object(placement,'native',missing),patch.object(placement.time,'monotonic',side_effect=[0,3]),\
+             patch.object(placement.time,'sleep',side_effect=lambda *_:self.fail('unbounded readback wait')):
+            with self.assertRaises(ValueError):backend.capture_identity(raw,incoming)
+
+    def test_hc_recovery_uses_publication_journal_over_stale_task(self):
+        import placement
+        class Crash(BaseException):pass
+        world,_=self.terse_hc();task=self.task('hc');original=placement.Hc.publish
+        def crash(backend,group,member):
+            if member['role']=='worker':raise Crash('exit after publication checkpoint')
+            return original(backend,group,member)
+        with patch.object(placement.Hc,'publish',crash):
+            with self.assertRaises(Crash):self.open(task,'hc')
+        record=tasks.read_task(self.root,task)['attempts'][-1]['placement']
+        self.assertEqual(record['publication_state'],'not-started')
+        group=next(iter(placement.read_registry(self.root)['groups'].values()))
+        self.assertEqual(group['members'][0]['publication_state'],'started')
+        sets=sum(c[:2]==['rpc','doc.set'] for c in world.calls)
+        with self.assertRaises(ValueError):self.open(task,'hc')
+        self.assertEqual(sum(c[:2]==['rpc','doc.set'] for c in world.calls),sets)
+        self.assertEqual(sum(c[:2]==['hc','run'] for c in world.calls),2)
+
+    def test_hc_publication_journal_requires_unique_member(self):
+        import placement
+        member=dict(allocation_id='allocation',publication_state='not-started')
+        with self.assertRaises(ValueError):placement.recorded_publication_state(dict(members=[member,dict(member)]),member)
+
+
+if __name__ == '__main__':
+    unittest.main()

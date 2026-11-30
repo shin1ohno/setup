@@ -390,5 +390,74 @@ class TasksTest(unittest.TestCase):
         self.assertEqual(task["history"][-1]["cleared_wait"]["task"], other)
 
 
+class RemoteHcObserveTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name); self.owner='hc:fixture#t1'
+        import tasks
+        self.ledger=tasks
+
+    def run_ledger(self,*argv):
+        return self.ledger.run(self.ledger.parser().parse_args(argv),self.root)
+
+    def fixture(self,kind='codex',pane='dgyk09tw31/t57',route='hc',cwd='/Users/remote/task'):
+        task=self.run_ledger('new','--owner',self.owner,'--cwd',str(self.root),'--topic','remote hc',
+            '--scope','fixture','--acceptance','matches','--linear-waiver','fixture owner waiver')['task']['id']
+        self.run_ledger('attempt',task,'--owner',self.owner,'--kind',kind,'--model','model',
+            '--effort','low','--profile','dev','--route',route,'--reason','fixture')
+        self.run_ledger('bind',task,'--owner',self.owner,'--pane',pane)
+        session='11111111-1111-1111-1111-111111111111'
+        prompt='Read the remote brief.'
+        if kind=='codex':
+            path=self.root/('rollout-fixture-'+session+'.jsonl')
+            records=[dict(type='session_meta',payload=dict(id=session,cwd=cwd)),
+                dict(type='event_msg',payload=dict(type='item_completed',item=dict(type='UserMessage',
+                    content=[dict(type='text',text=prompt)]))),
+                dict(type='turn_context',timestamp='2100-01-01T00:00:00Z',payload=dict(model='model',effort='low'))]
+        else:
+            path=self.root/(session+'.jsonl')
+            records=[dict(type='user',sessionId=session,cwd=cwd,message=dict(content=prompt)),
+                dict(type='assistant',sessionId=session,timestamp='2100-01-01T00:00:00Z',
+                    message=dict(model='model'),effort='low')]
+        path.write_text('\n'.join(json.dumps(r) for r in records)+'\n')
+        return task,path,prompt
+
+    def observe(self,task,path,prompt,cwd='/Users/remote/task'):
+        argv=['observe',task,'--owner',self.owner,'--transcript',str(path),'--launch-prompt',prompt]
+        if cwd is not None: argv+=['--remote-cwd',cwd]
+        try:
+            return self.run_ledger(*argv)
+        except ValueError as error:
+            return {'refused':str(error)}
+
+    def test_hc_remote_branch_and_exact_start_cwd(self):
+        for kind in ['claude','codex']:
+            with self.subTest(kind=kind):
+                task,path,prompt=self.fixture(kind)
+                result=self.observe(task,path,prompt)
+                self.assertEqual(result.get('observed'),dict(model='model',effort='low'),result)
+                current=self.ledger.read_task(self.root,task)['attempts'][-1]
+                self.assertEqual(current['observed_remote_cwd'],'/Users/remote/task')
+                self.assertEqual(current['observed_session'],'11111111-1111-1111-1111-111111111111')
+                # A local descendant check must never stand in for remote equality.
+                failed=self.observe(task,path,prompt,'/Users/remote')
+                self.assertIn('refused',failed)
+                current=self.ledger.read_task(self.root,task)['attempts'][-1]
+                self.assertIsNone(current['observed_model'])
+                self.assertIsNone(current['observed_effort'])
+                self.assertIsNone(current['observed_remote_cwd'])
+                self.assertIn('refused',self.observe(task,path,prompt,None))
+
+    def test_remote_hc_binding_is_explicit_and_herdr1_is_preserved(self):
+        for pane in ['t57','dgyk09tw31/not-a-terminal','dgyk09tw31/t57/extra','/t57','machine:id#w1:p1']:
+            task,path,prompt=self.fixture(pane=pane)
+            self.assertIn('machine-qualified',self.observe(task,path,prompt)['refused'])
+        task,path,prompt=self.fixture(route='herdr1',pane='machine:id#w1:p1')
+        self.assertEqual(self.observe(task,path,prompt).get('observed'),dict(model='model',effort='low'))
+        task,path,prompt=self.fixture()
+        for cwd in ['relative','/Users/remote/../task','/']:
+            self.assertIn('normalized absolute POSIX',self.observe(task,path,prompt,cwd)['refused'])
+
+
 if __name__ == "__main__":
     unittest.main()
