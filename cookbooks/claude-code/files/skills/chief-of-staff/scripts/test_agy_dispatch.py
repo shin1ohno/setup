@@ -4,6 +4,7 @@ import tempfile
 import hashlib
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 from pathlib import Path
 import agy
 import placement
@@ -24,7 +25,7 @@ class AgyDispatchTest(unittest.TestCase):
             task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'starting',
                     'contract': 'envelope-v1', 'quota_policy': 'auto-v1', 'cwd': directory,
                     'origin': {'receipt_sha256': 'a' * 64},
-                    'attempts': [{'number': 1, 'agent': 'worker', 'kind': 'agy', 'route': 'herdr1', 'model': 'gemini-4-hydrogen-medium',
+                    'attempts': [{'number': 1, 'nonce': '1234567890abcdef', 'agent': 'worker', 'kind': 'agy', 'route': 'herdr1', 'model': 'gemini-4-hydrogen-medium',
                                   'effort': 'medium', 'profile': 'dev', 'execution_context': {'execution_cwd': directory}}]}
             task_dir = root / task['id']
             task_dir.mkdir()
@@ -67,6 +68,12 @@ class AgyDispatchTest(unittest.TestCase):
                 tasks.freeze_agy_plan(root, task, reservation,
                     {'default_plan': frozen_path, 'default_launch_plan': frozen_plan})
             tasks.save_task(root, task)
+            with patch.object(placement, 'verify_auto_dispatch', return_value=True, create=True):
+                self.assertTrue(placement.recheck_dispatch(root, task, attempt, SimpleNamespace(kind=None)))
+                executable.write_bytes(b'replaced native fixture')
+                with self.assertRaisesRegex(ValueError, 'executable digest changed'):
+                    placement.recheck_dispatch(root, task, attempt, SimpleNamespace(kind=None))
+                executable.write_bytes(b'inert native fixture')
             def call(prompt):
                 return tasks.run(tasks.parser().parse_args(['launch-command', task['id'], '--owner',
                                                              'controller', '--prompt', prompt]), root)

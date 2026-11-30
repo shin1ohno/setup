@@ -2019,6 +2019,9 @@ def recheck_dispatch(root, original, attempt, args):
         trust = codex_trust_evidence(Path(current['cwd']), Path.home(), config)
         if actual.get('kind') == 'codex' and trust != context.get('codex_trust'):
             raise ValueError('Codex trust or repository facts changed since reservation')
+    if kind == 'agy':
+        import agy
+        agy.verify_frozen_plan(root, current, actual, owner_epoch(current))
     if current.get('quota_policy') == 'auto-v1':
         verifier = globals().get('verify_auto_dispatch')
         if verifier is None or verifier(root, current, actual, args) is not True:
