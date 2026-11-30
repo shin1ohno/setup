@@ -2139,6 +2139,17 @@ class ClaudePolicyScanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'another session'):
             self.scan()
 
+    def test_denial_cannot_resolve_tool_input_from_another_native_file(self):
+        foreign = self.child_rows.pop(0)
+        foreign.pop('agentId')
+        foreign.pop('isSidechain')
+        self.main_rows.append(foreign)
+        self.write()
+        result = self.scan()
+        self.assertEqual(result['events'][0]['classification'], 'policy_rejected')
+        self.assertEqual(result['events'][0]['operation_status'], 'unresolved')
+        self.assertEqual(result['coverage'], 'coverage_unverified')
+
     def test_policy_event_holds_only_affected_task_and_deduplicates(self):
         attempt = {'number': 1, 'kind': 'claude', 'execution_context': {'execution_cwd': '/work/a'}}
         task = {'id': '0011223344556677', 'state': 'running', 'origin': {'request_key': 'r'},

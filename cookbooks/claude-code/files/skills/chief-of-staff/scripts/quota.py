@@ -1448,6 +1448,9 @@ def scan_claude(main, session, cwd, since, *, settled, exclusions=None):
         entry = {'classification': classification, 'source': source, 'child_id': child_id,
                  'operation': None, 'operation_status': 'unresolved'}
         linked = assistants.get(row.get('sourceToolAssistantUUID'))
+        if linked and linked[1]['path'] != str(path):
+            incomplete = True
+            linked = None
         assistant, use_source = linked if linked else (None, None)
         message = (assistant or {}).get('message') or {}
         blocks = message.get('content') if isinstance(message, dict) else None
