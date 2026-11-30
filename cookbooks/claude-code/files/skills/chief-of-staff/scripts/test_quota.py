@@ -1733,6 +1733,16 @@ class ExclusionAuditTest(unittest.TestCase):
             self.assertEqual(len(result['findings']), 1)
             self.assertEqual(result['findings'][0]['status'], 'exclusion_violation')
             self.assertEqual(result['findings'][0]['source']['line'], 3)
+            real_stat = os.stat
+            def replaced(source, *args, **kwargs):
+                info = real_stat(source, *args, **kwargs)
+                if Path(source) == path and kwargs.get('follow_symlinks') is False:
+                    return types.SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + 1,
+                                                 st_size=info.st_size, st_mtime_ns=info.st_mtime_ns)
+                return info
+            with patch.object(quota.os, 'stat', side_effect=replaced):
+                with self.assertRaisesRegex(ValueError, 'path changed'):
+                    quota.audit_codex_stream(path, session, '/work/a', since, [excluded])
             rows[0]['payload']['id'] = 'foreign'
             write()
             with self.assertRaises(ValueError): quota.audit_codex_stream(path, session, '/work/a', since, [excluded])

@@ -1154,6 +1154,10 @@ def audit_codex_stream(path, session, cwd, since, exclusions):
         after = os.fstat(fd)
         if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
             raise ValueError('Codex audit source changed during scan')
+        current = os.stat(path, follow_symlinks=False)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+                current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns):
+            raise ValueError('Codex audit source path changed during scan')
         if not seen_meta:
             raise ValueError('Codex audit lacks native session metadata')
         return {'path': str(path), 'sha256': digest.hexdigest(), 'session': session,
