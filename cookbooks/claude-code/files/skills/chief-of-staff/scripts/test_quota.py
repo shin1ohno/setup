@@ -710,6 +710,21 @@ class NewTaskOriginTest(unittest.TestCase):
         path.write_bytes(lines[0].replace(b'"member"', b'"forged"'))
         with self.assertRaisesRegex(ValueError, 'chain changed'):
             tasks.read_lineage_index(self.root, task['origin'])
+
+    def test_lineage_index_refuses_change_between_read_and_append(self):
+        task = tasks.run(self.args(), self.root)['task']
+        path = tasks.lineage_index_path(self.root, task['origin'])
+        reader = tasks.read_lineage_index
+        def raced(root, origin):
+            index = reader(root, origin)
+            with path.open('ab') as stream:
+                stream.write(b' ')
+            return index
+        with patch.object(tasks, 'read_lineage_index', side_effect=raced):
+            with self.assertRaisesRegex(ValueError, 'changed before append'):
+                tasks.append_lineage_index(self.root, task['origin'],
+                    {'kind': 'reserve', 'task_id': task['id'], 'attempt': 1},
+                    expected_head=task['lineage']['index_head'])
         with self.assertRaisesRegex(ValueError, 'owner decision'):
             tasks.run(self.args('--max-attempts', '4'), self.root)
 

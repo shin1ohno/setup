@@ -1240,6 +1240,7 @@ def append_lineage_index(root, origin, event_item, *, create=False, expected_hea
             os.close(directory_fd)
     path = lineage_index_path(root, origin)
     if path.exists():
+        observed = path.lstat()
         index = read_lineage_index(root, origin)
         if expected_head is not None and expected_head not in index['heads']:
             raise ValueError('lineage execution index lost a task checkpoint')
@@ -1249,6 +1250,7 @@ def append_lineage_index(root, origin, event_item, *, create=False, expected_hea
         if not create or expected_head is not None:
             raise ValueError('lineage execution index is missing')
         previous, number = None, 1
+        observed = None
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     event_item = {**event_item, 'request_key': origin['request_key'], 'action_id': origin['action_id']}
     row = {'sequence': number, 'previous': previous, 'event': event_item}
@@ -1259,6 +1261,9 @@ def append_lineage_index(root, origin, event_item, *, create=False, expected_hea
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
             raise ValueError('lineage execution index must be owner-only')
+        if observed is not None and (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != (
+                observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns):
+            raise ValueError('lineage execution index changed before append')
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
