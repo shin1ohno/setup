@@ -1648,17 +1648,6 @@ def run(args, root):
         stop = quota.dispatch_gate(task, harness, int(datetime.now(timezone.utc).timestamp()))
         if stop:
             raise ValueError(stop)
-    if (task.get('quota_policy') == 'auto-v1' and args.command in {'helper-delegate', 'helper-open', 'helper'}
-            and getattr(args, 'kind', None) == 'shell'):
-        raise ValueError('auto-v1 does not permit shell helper allocation')
-    if task.get('quota_policy') == 'auto-v1' and args.command in {'helper-delegate', 'helper-open', 'helper'}:
-        verifier = getattr(placement, 'verify_auto_helper_scope', None)
-        if verifier is None or verifier(root, task, args) is not True:
-            raise ValueError('auto-v1 helper decision verification is unavailable')
-    if task.get('denied_operations') and args.command in {'worker-open', 'helper-open', 'helper-delegate', 'helper'}:
-        verifier = getattr(placement, 'verify_continuation_dispatch', None)
-        if verifier is None or verifier(root, task, args) is not True:
-            raise ValueError('continuation dispatch requires current exclusion and scope verification')
     if ((getattr(args, 'kind', None) == 'agy') or
             (task.get('attempts') and task['attempts'][-1].get('kind') == 'agy')) and args.command in {
                 'attempt', 'launch-command', 'bind', 'worker-open', 'helper-open',
@@ -1676,6 +1665,17 @@ def run(args, root):
         harness = (task.get('attempts') or [{}])[-1].get('kind')
         if harness == 'codex' or task.get('quota_policy') == 'auto-v1':
             raise ValueError('remote Codex and auto-v1 worker allocation are disabled')
+    if (task.get('quota_policy') == 'auto-v1' and args.command in {'helper-delegate', 'helper-open', 'helper'}
+            and getattr(args, 'kind', None) == 'shell'):
+        raise ValueError('auto-v1 does not permit shell helper allocation')
+    if task.get('quota_policy') == 'auto-v1' and args.command in {'helper-delegate', 'helper-open', 'helper'}:
+        verifier = getattr(placement, 'verify_auto_helper_scope', None)
+        if verifier is None or verifier(root, task, args) is not True:
+            raise ValueError('auto-v1 helper decision verification is unavailable')
+    if task.get('denied_operations') and args.command in {'worker-open', 'helper-open', 'helper-delegate', 'helper'}:
+        verifier = getattr(placement, 'verify_continuation_dispatch', None)
+        if verifier is None or verifier(root, task, args) is not True:
+            raise ValueError('continuation dispatch requires current exclusion and scope verification')
     if args.command == "show":
         return {"task": task}
     if args.command == "inbox":
