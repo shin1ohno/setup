@@ -178,8 +178,9 @@ class PlacementTest(unittest.TestCase):
         record = tasks.read_task(self.root, task)
         record['quota_policy'] = 'auto-v1'
         tasks.save_task(self.root, record)
-        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
-                                                     '--prompt', 'fixture prompt']), self.root)
+        with patch.object(placement, 'verify_auto_dispatch', return_value=True, create=True):
+            launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                         '--prompt', 'fixture prompt']), self.root)
         launch_file = self.root / task / 'launch.json'
         launch_file.write_text(json.dumps(launch))
         shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,

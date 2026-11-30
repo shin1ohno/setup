@@ -1812,6 +1812,13 @@ def run(args, root):
                 frozen = (current.get('execution_context') or {}).get('codex_trust')
                 if frozen != codex_trust:
                     raise ValueError('Codex trust or repository facts changed since reservation')
+    if task.get('quota_policy') == 'auto-v1' and args.command in {
+            'launch-command', 'bind', 'worker-open', 'helper-open', 'helper-delegate', 'helper',
+            'worker-start', 'helper-start'}:
+        current = (task.get('attempts') or [{}])[-1]
+        verifier = getattr(placement, 'verify_auto_dispatch', None)
+        if verifier is None or verifier(root, task, current, args) is not True:
+            raise ValueError('current quota selection verification is unavailable')
     if args.command == "show":
         return {"task": task}
     if args.command == "inbox":

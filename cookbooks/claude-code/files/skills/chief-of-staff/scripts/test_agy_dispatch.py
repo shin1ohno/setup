@@ -134,6 +134,11 @@ class AgyDispatchTest(unittest.TestCase):
                 tasks.freeze_agy_plan(root, task, reservation,
                     {'default_plan': frozen_path, 'default_launch_plan': frozen_plan})
             tasks.save_task(root, task)
+            unchecked = tasks.parser().parse_args(['launch-command', task['id'], '--owner', 'controller',
+                                                   '--prompt', 'hello'])
+            with self.assertRaisesRegex(ValueError, 'current quota selection verification is unavailable'):
+                tasks.run(unchecked, root)
+            self.assertNotIn('turn_launch_request', tasks.read_task(root, task['id'])['attempts'][0])
             with patch.object(placement, 'verify_auto_dispatch', return_value=True, create=True):
                 self.assertTrue(placement.recheck_dispatch(root, task, attempt, SimpleNamespace(kind=None)))
                 executable.write_bytes(b'replaced native fixture')
@@ -141,8 +146,9 @@ class AgyDispatchTest(unittest.TestCase):
                     placement.recheck_dispatch(root, task, attempt, SimpleNamespace(kind=None))
                 executable.write_bytes(b'inert native fixture')
             def call(prompt):
-                return tasks.run(tasks.parser().parse_args(['launch-command', task['id'], '--owner',
-                                                             'controller', '--prompt', prompt]), root)
+                with patch.object(placement, 'verify_auto_dispatch', return_value=True, create=True):
+                    return tasks.run(tasks.parser().parse_args(['launch-command', task['id'], '--owner',
+                                                                 'controller', '--prompt', prompt]), root)
             launch = call('hello')
             self.assertEqual(launch['argv'][-2:], ['--prompt-interactive', 'hello'])
             launch_file = task_dir / 'launch.json'
@@ -222,8 +228,9 @@ class AgyDispatchTest(unittest.TestCase):
                 tasks.run(args, root)
             task['attempts'][0]['route'] = 'herdr1'
             tasks.save_task(root, task)
-            with self.assertRaisesRegex(ValueError, 'receipted allocation'):
-                tasks.run(args, root)
+            with patch.object(placement, 'verify_auto_dispatch', return_value=True, create=True):
+                with self.assertRaisesRegex(ValueError, 'receipted allocation'):
+                    tasks.run(args, root)
             self.assertIsNone(tasks.read_task(root, task['id'])['attempts'][0]['pane'])
 
     def test_remote_routes_refuse_before_any_dispatch_or_allocation(self):
