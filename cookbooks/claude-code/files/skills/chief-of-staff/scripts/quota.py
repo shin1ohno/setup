@@ -1,6 +1,7 @@
 """Conservative quota classifiers; records are evidence, never tool instructions."""
 
 import json
+import argparse
 import hashlib
 from datetime import datetime
 import re
@@ -1296,3 +1297,43 @@ def verify_codex_rpc_process(pid, executable, expected_digest, *, deadline=None)
     if len(tail_after) != 2 or len(tail_after[1].split()) <= 19 or tail_after[1].split()[19] != started:
         raise ValueError('RPC process identity changed')
     return {'pid': pid, 'start_identity': started, 'executable_sha256': expected_digest}
+
+
+def main(argv=None):
+    """Inspect input as a proposal; only tasks.py can register native evidence."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('inventory', help='show the supported agy variants')
+    probe = commands.add_parser('probe', help='classify a supplied native-shaped JSON record')
+    probe.add_argument('--kind', required=True, choices=('claude', 'codex-rpc', 'codex-rollout', 'agy'))
+    probe.add_argument('--input', type=Path, required=True)
+    probe.add_argument('--now', type=int, required=True)
+    selection = commands.add_parser('select', help='compute a non-authoritative selection proposal')
+    selection.add_argument('--input', type=Path, required=True)
+    selection.add_argument('--now', type=int, required=True)
+    args = parser.parse_args(argv)
+    if args.command == 'inventory':
+        result = {'agy': [{'model': model, 'effort': effort} for model, effort in agy.VARIANTS.items()]}
+    else:
+        try:
+            data = json.loads(agy.read_regular(args.input, limit=1024 * 1024))
+            if args.command == 'probe':
+                adapters = {'claude': claude_quota, 'codex-rpc': codex_rpc, 'codex-rollout': codex_rollout}
+                result = adapters[args.kind](data, args.now) if args.kind != 'agy' else unknown('agy_no_exhaustion_adapter')
+            else:
+                if (not isinstance(data, dict) or not isinstance(data.get('candidates'), list)
+                        or not data['candidates'] or any(item not in ('claude', 'codex', 'agy') for item in data['candidates'])
+                        or len(set(data['candidates'])) != len(data['candidates'])
+                        or not isinstance(data.get('signals'), dict)
+                        or any(key not in data['candidates'] or not isinstance(value, dict)
+                               for key, value in data['signals'].items())):
+                    raise ValueError('selection proposal has invalid candidates or signals')
+                result = select(data['candidates'], data['signals'], args.now)
+            result = {'authority': 'proposal_only', 'result': result}
+        except (OSError, ValueError, TypeError, UnicodeDecodeError) as error:
+            parser.error(str(error))
+    print(json.dumps(result, sort_keys=True))
+
+
+if __name__ == '__main__':
+    main()

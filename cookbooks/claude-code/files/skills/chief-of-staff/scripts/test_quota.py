@@ -144,6 +144,32 @@ class NativeQuotaTest(unittest.TestCase):
         self.assertEqual(quota.select(['codex'], {'codex': {'status': 'unavailable', 'reason': 'x'}}, 100)['status'], 'technical_block')
 
 
+class QuotaProposalCliTest(unittest.TestCase):
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, str(Path(quota.__file__)), *map(str, args)],
+                              text=True, capture_output=True, check=False)
+
+    def test_inventory_has_only_the_five_owner_variants(self):
+        result = self.run_cli('inventory')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({item['model']: item['effort'] for item in json.loads(result.stdout)['agy']}, quota.agy.VARIANTS)
+        self.assertEqual(len(json.loads(result.stdout)['agy']), 5)
+
+    def test_probe_and_selection_are_explicitly_non_authoritative(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'proposal.json'
+            path.write_text(json.dumps({'candidates': ['codex', 'claude'], 'signals': {}}))
+            result = self.run_cli('select', '--input', path, '--now', '100')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            proposal = json.loads(result.stdout)
+            self.assertEqual(proposal['authority'], 'proposal_only')
+            self.assertEqual(proposal['result']['launch_basis'], 'preferred_unknown')
+            result = self.run_cli('probe', '--kind', 'agy', '--input', path, '--now', '100')
+            self.assertEqual(json.loads(result.stdout)['result']['status'], 'unknown')
+            path.write_text(json.dumps({'candidates': ['codex', 'codex'], 'signals': {}}))
+            self.assertNotEqual(self.run_cli('select', '--input', path, '--now', '100').returncode, 0)
+
+
 class NativePolicyTest(unittest.TestCase):
     def row(self, **values):
         return {'type': 'user', 'message': {'content': [{'type': 'tool_result',
