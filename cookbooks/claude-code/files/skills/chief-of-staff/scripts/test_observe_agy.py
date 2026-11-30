@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -122,6 +123,20 @@ class NativeEvidenceTest(unittest.TestCase):
         self.assertEqual(digest, hashlib.sha256(raw).hexdigest())
         with self.assertRaisesRegex(ValueError, 'record exceeds'):
             agy.read_json_lines(self.transcript, limit=7)
+        self.transcript.write_bytes(b'{"a":1}')
+        with self.assertRaisesRegex(ValueError, 'incomplete record'):
+            agy.read_json_lines(self.transcript)
+        self.transcript.write_bytes(raw)
+        real_stat = os.stat
+        def replaced(path, *args, **kwargs):
+            info = real_stat(path, *args, **kwargs)
+            if Path(path) == self.transcript and kwargs.get('follow_symlinks') is False:
+                return types.SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + 1,
+                                             st_size=info.st_size, st_mtime_ns=info.st_mtime_ns)
+            return info
+        with patch.object(agy.os, 'stat', side_effect=replaced):
+            with self.assertRaisesRegex(ValueError, 'path changed'):
+                agy.read_json_lines(self.transcript)
         self.transcript.unlink()
         self.transcript.symlink_to(self.metadata)
         with self.assertRaises(OSError):

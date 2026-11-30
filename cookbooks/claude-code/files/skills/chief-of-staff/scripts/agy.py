@@ -93,12 +93,18 @@ def read_json_lines(path, limit=LIMIT):
                 break
             if len(line) > limit:
                 raise ValueError('native transcript record exceeds the limit')
+            if not line.endswith(b'\n'):
+                raise ValueError('native transcript has an incomplete record')
             digest.update(line)
             if line.strip():
                 records.append(json.loads(line))
         after = os.fstat(stream.fileno())
         if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
             raise ValueError('native transcript changed during read')
+        current = os.stat(path, follow_symlinks=False)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+                current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns):
+            raise ValueError('native transcript path changed during read')
     return records, digest.hexdigest()
 
 
