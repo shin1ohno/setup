@@ -219,7 +219,7 @@ def parser():
     journal = sub.add_parser("journal", help="Append one line to today's controller journal")
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
-    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota", "quota-interrupt", "quota-clear", "quota-resolve", "continuation-plan", "policy-question", "policy-release", "policy-scan", "policy-dialog", "receive", "observe",
+    for name in ("show", "attempt", "bind", "update", "reported", "extend", "workspace", "quota", "quota-interrupt", "quota-clear", "quota-resolve", "continuation-plan", "policy-question", "policy-release", "policy-scan", "policy-dialog", "receive", "observe",
                  "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "placement-prune", "settle", "launch-command", "wait-on"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
@@ -325,6 +325,8 @@ def parser():
         elif name == "quota":
             cmd.add_argument("--plan", required=True, type=Path)
             cmd.add_argument("--plan-sha256", required=True, type=nonempty)
+        elif name == 'workspace':
+            cmd.add_argument('--receipt', required=True, type=Path)
         elif name == "quota-interrupt":
             source = cmd.add_mutually_exclusive_group(required=True)
             source.add_argument('--receipt-sha256', type=nonempty)
@@ -1826,6 +1828,54 @@ def run(args, root):
                 "previous": previous, "acceptance": args.acceptance,
                 "attempt": len(task["attempts"])}
             record_cleared_wait(task, cleared)
+    elif args.command == 'workspace':
+        if task.get('workspace_mode') != 'repository_write':
+            raise ValueError('workspace ownership requires repository_write')
+        if task.get('state') not in {'queued', 'retry', 'needs-user'}:
+            raise ValueError('workspace attachment requires an idle task state')
+        path = args.receipt
+        directory = task_path(root, task['id']).parent
+        if not path.is_absolute() or path.parent != directory:
+            raise ValueError('workspace receipt must be inside this task directory')
+        raw = agy.read_regular(path, limit=1024 * 1024)
+        try:
+            receipt = json.loads(raw)
+        except (ValueError, UnicodeDecodeError) as error:
+            raise ValueError('workspace receipt is invalid JSON') from error
+        expected = {'schema': 'workspace-ownership-v1', 'task': task['id'], 'owner': task['owner'],
+                    'owner_epoch': placement.owner_epoch(task), 'action_id': (task.get('origin') or {}).get('action_id'),
+                    'source_receipt_sha256': (task.get('origin') or {}).get('receipt_sha256')}
+        allowed = {*expected, 'worktree_path', 'branch', 'base_commit', 'authorization'}
+        if (not isinstance(receipt, dict) or set(receipt) != allowed
+                or any(receipt.get(key) != value for key, value in expected.items())
+                or receipt.get('authorization') not in {'task_created', 'owner_authorized_preexisting'}
+                or not isinstance(receipt.get('worktree_path'), str)):
+            raise ValueError('workspace receipt scope or authorization differs')
+        if task.get('attempts'):
+            verifier = getattr(placement, 'verify_lineage_settled', None)
+            if verifier is None or verifier(root, task) is not True:
+                raise ValueError('workspace change requires settled workers and helpers')
+        source = placement.codex_repository(task['source_cwd'], Path.home())
+        facts = placement.workspace_facts(receipt['worktree_path'], Path.home(), receipt.get('base_commit'))
+        if (facts['root'] != receipt['worktree_path'] or facts['branch'] != receipt.get('branch')
+                or facts['common_dir'] != source['common_dir']):
+            raise ValueError('workspace branch, root or source repository differs')
+        for other in ledger_tasks(root):
+            if (other['id'] != task['id']
+                    and (other.get('workspace_receipt') or {}).get('facts', {}).get('root') == facts['root']):
+                if other.get('state') not in {'accepted', 'cancelled'}:
+                    raise ValueError('workspace is already owned by another active task')
+                if other.get('attempts'):
+                    verifier = getattr(placement, 'verify_lineage_settled', None)
+                    if verifier is None or verifier(root, other) is not True:
+                        raise ValueError('workspace is already owned by another unsettled task')
+        task['workspace_receipt'] = {'path': str(path), 'sha256': hashlib.sha256(raw).hexdigest(),
+                                     'owner_epoch': expected['owner_epoch'], 'facts': facts,
+                                     'authorization': receipt['authorization']}
+        task['cwd'] = facts['root']
+        task.pop('quota_selection', None)
+        event(task, 'Attached verified dedicated workspace', [str(path)])
+        result['workspace_receipt'] = task['workspace_receipt']
     elif args.command == 'quota':
         deadline = time.monotonic() + 15
         if task.get('quota_policy') != 'auto-v1':

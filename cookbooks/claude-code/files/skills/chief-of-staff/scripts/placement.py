@@ -102,6 +102,32 @@ def codex_trust_evidence(cwd, owner_home, profile_config):
     return facts
 
 
+def workspace_facts(cwd, owner_home, base_commit):
+    facts = codex_repository(cwd, owner_home)
+    if facts['root'] == facts['main_root']:
+        raise ValueError('repository_write requires a dedicated worktree')
+    if not isinstance(base_commit, str) or not re.fullmatch(r'(?:[a-f0-9]{40}|[a-f0-9]{64})', base_commit):
+        raise ValueError('workspace base commit is invalid')
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')
+    for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'):
+        env.pop(key, None)
+    def git(*args):
+        try:
+            return subprocess.run(['git', '-C', facts['root'], *args], env=env, check=True,
+                                  capture_output=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError('workspace Git facts cannot be verified') from error
+    branch = git('symbolic-ref', '--quiet', '--short', 'HEAD').decode('utf-8').removesuffix('\n')
+    head = git('rev-parse', '--verify', 'HEAD').decode('ascii').strip()
+    if branch in {'main', 'master'} or not branch:
+        raise ValueError('workspace requires a dedicated task branch')
+    git('merge-base', '--is-ancestor', base_commit, head)
+    if git('status', '--porcelain=v1', '-z', '--untracked-files=all'):
+        raise ValueError('workspace ownership requires a clean worktree')
+    facts.update(branch=branch, head=head, base_commit=base_commit)
+    return facts
+
+
 class Conflict(ValueError):
     """A document version changed; reapply the same intent to a fresh value."""
 

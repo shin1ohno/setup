@@ -787,6 +787,103 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(third['quota_episode_history'], [done])
         self.assertEqual(third['quota_episode'], active)
 
+    def test_workspace_attach_binds_real_worktree_and_refuses_foreign_scope(self):
+        home = self.root / 'home'
+        repo = home / 'ManagedProjects' / 'repo'
+        repo.mkdir(parents=True)
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Fixture', '-c',
+                        'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+                        'commit', '--allow-empty', '-qm', 'fixture'], check=True)
+        base = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+        worktree = self.root / 'wt'
+        subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '-q', '-b', 'fixture-task', str(worktree)], check=True)
+        args = self.args()
+        args.cwd = str(repo)
+        args.workspace_mode = 'repository_write'
+        task = tasks.run(args, self.root)['task']
+        task['quota_selection'] = {'fixture': True}
+        tasks.save_task(self.root, task)
+        receipt_path = self.root / task['id'] / 'workspace.json'
+        receipt = {'schema': 'workspace-ownership-v1', 'task': task['id'], 'owner': task['owner'],
+                   'owner_epoch': tasks.placement.owner_epoch(task), 'action_id': task['origin']['action_id'],
+                   'source_receipt_sha256': task['origin']['receipt_sha256'], 'worktree_path': str(worktree),
+                   'branch': 'fixture-task', 'base_commit': base, 'authorization': 'task_created'}
+        def write(): receipt_path.write_text(json.dumps(receipt))
+        write()
+        cmd = tasks.parser().parse_args(['workspace', task['id'], '--owner', 'controller', '--receipt', str(receipt_path)])
+        task['state'] = 'running'
+        tasks.save_task(self.root, task)
+        with patch.object(tasks.Path, 'home', return_value=home):
+            with self.assertRaisesRegex(ValueError, 'idle task state'):
+                tasks.run(cmd, self.root)
+        task['state'] = 'queued'
+        tasks.save_task(self.root, task)
+        with patch.object(tasks.Path, 'home', return_value=home):
+            for field, value in [('task', 'foreign'), ('action_id', 'foreign'), ('owner_epoch', 'foreign'),
+                                 ('branch', 'foreign'), ('source_receipt_sha256', '0' * 64)]:
+                original = receipt[field]
+                receipt[field] = value
+                write()
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    tasks.run(cmd, self.root)
+                self.assertEqual(tasks.read_task(self.root, task['id'])['cwd'], str(repo))
+                receipt[field] = original
+            write()
+            (worktree / 'dirty').write_text('fixture')
+            with self.assertRaisesRegex(ValueError, 'clean worktree'):
+                tasks.run(cmd, self.root)
+            (worktree / 'dirty').unlink()
+            other = home / 'ManagedProjects' / 'other'
+            subprocess.run(['git', 'clone', '-q', '--local', str(repo), str(other)], check=True)
+            foreign_worktree = self.root / 'foreign-wt'
+            subprocess.run(['git', '-C', str(other), 'worktree', 'add', '-q', '-b',
+                            'foreign-task', str(foreign_worktree)], check=True)
+            receipt.update(worktree_path=str(foreign_worktree), branch='foreign-task')
+            write()
+            with self.assertRaisesRegex(ValueError, 'source repository differs'):
+                tasks.run(cmd, self.root)
+            receipt.update(worktree_path=str(worktree), branch='fixture-task')
+            write()
+            attached = tasks.run(cmd, self.root)['task']
+        self.assertEqual(attached['source_cwd'], str(repo))
+        self.assertEqual(attached['cwd'], str(worktree))
+        self.assertEqual(attached['workspace_receipt']['facts']['branch'], 'fixture-task')
+        self.assertEqual(attached['workspace_receipt']['facts']['base_commit'], base)
+        self.assertEqual(attached['workspace_receipt']['sha256'], hashlib.sha256(receipt_path.read_bytes()).hexdigest())
+        self.assertNotIn('quota_selection', attached)
+        second_origin = dict(self.origin, action_id='action-2')
+        second_receipt = self.root / 'request-2.json'
+        second_receipt.write_text(json.dumps(second_origin))
+        second_args = self.args()
+        second_args.cwd = str(repo)
+        second_args.workspace_mode = 'repository_write'
+        second_args.action_id = 'action-2'
+        second_args.owner_request_ref = second_receipt
+        second = tasks.run(second_args, self.root)['task']
+        foreign_path = self.root / second['id'] / 'workspace.json'
+        foreign = dict(receipt, task=second['id'], action_id='action-2',
+                       owner_epoch=tasks.placement.owner_epoch(second),
+                       source_receipt_sha256=second['origin']['receipt_sha256'])
+        foreign_path.write_text(json.dumps(foreign))
+        foreign_cmd = tasks.parser().parse_args(['workspace', second['id'], '--owner', 'controller',
+                                               '--receipt', str(foreign_path)])
+        with patch.object(tasks.Path, 'home', return_value=home):
+            with self.assertRaisesRegex(ValueError, 'already owned'):
+                tasks.run(foreign_cmd, self.root)
+        attached['state'] = 'cancelled'
+        attached['attempts'] = [{'number': 1, 'nonce': 'fixture', 'kind': 'codex', 'pane': 't1'}]
+        tasks.save_task(self.root, attached)
+        with patch.object(tasks.Path, 'home', return_value=home):
+            with self.assertRaisesRegex(ValueError, 'already owned'):
+                tasks.run(foreign_cmd, self.root)
+        attached['state'] = 'queued'
+        attached['attempts'] = [{'number': 1, 'nonce': 'fixture', 'kind': 'codex', 'pane': 't1'}]
+        tasks.save_task(self.root, attached)
+        with patch.object(tasks.Path, 'home', return_value=home):
+            with self.assertRaisesRegex(ValueError, 'settled workers'):
+                tasks.run(cmd, self.root)
+
     def test_policy_screen_requires_bound_inspection_and_never_invents_quota(self):
         task = tasks.run(self.args(), self.root)['task']
         task['state'] = 'running'
