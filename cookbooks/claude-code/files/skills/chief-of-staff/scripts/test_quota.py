@@ -589,6 +589,30 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(current['quota_episode']['owner_grant']['target'], 'claude')
         self.assertEqual(current['quota_episode']['owner_grant']['exclusions_digest'], 'e' * 64)
 
+    def test_exclusion_violation_blocks_real_attempt_and_helper_ingresses(self):
+        task = tasks.run(self.args(), self.root)['task']
+        task['state'] = 'starting'
+        task['attempts'] = [{'number': 1, 'kind': 'codex', 'nonce': 'fixture'}]
+        task['policy_hold'] = {'state': 'active', 'harness': 'codex', 'source': 'exclusion_violation'}
+        tasks.save_task(self.root, task)
+        common = [task['id'], '--owner', 'controller']
+        calls = [
+            ['attempt', *common, '--kind', 'codex', '--model', 'fixture', '--reason', 'fixture', '--profile', 'dev'],
+            ['attempt', *common, '--kind', 'claude', '--model', 'fixture', '--reason', 'fixture', '--profile', 'dev'],
+            ['launch-command', *common, '--prompt', 'fixture'],
+            ['worker-open', *common, '--herdr-session', 'fixture'],
+            ['helper-open', *common, '--herdr-session', 'fixture', '--kind', 'codex'],
+            ['helper-delegate', *common, '--herdr-session', 'fixture', '--kind', 'codex', '--attempt', '1', '--nonce', 'fixture'],
+            ['helper', *common, '--pane', 'fixture', '--terminal-id', 'fixture', '--kind', 'codex'],
+        ]
+        with patch.object(tasks.placement, 'open_allocation', side_effect=ValueError('blocked fake')) as allocation, \
+             patch.object(tasks.placement, 'issue_helper_authority', side_effect=ValueError('blocked fake')), \
+             patch.object(tasks.placement, 'authorize_helper_caller', side_effect=ValueError('blocked fake')):
+            for call in calls:
+                with self.subTest(command=call[0]), self.assertRaisesRegex(ValueError, 'exclusion_violation_needs_owner'):
+                    tasks.run(tasks.parser().parse_args(call), self.root)
+            allocation.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

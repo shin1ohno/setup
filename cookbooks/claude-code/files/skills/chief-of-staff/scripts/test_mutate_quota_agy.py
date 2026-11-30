@@ -12,6 +12,8 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('violation_ingress', 'tasks.py', "stop = quota.dispatch_gate(task, harness, int(datetime.now(timezone.utc).timestamp()))", 'stop = None', 'test_quota.NewTaskOriginTest.test_exclusion_violation_blocks_real_attempt_and_helper_ingresses'),
+
     ('resolve_target', 'tasks.py', "'task': task['id'], 'target': 'claude'", "'task': task['id'], 'target': 'codex'", 'test_quota.NewTaskOriginTest.test_quota_resolve_wait_answer_never_grants_claude'),
     ('resolve_exclusions', 'tasks.py', "'exclusions_digest': episode['exclusions_digest'], 'task': task['id'], 'target': 'claude'", "'exclusions_digest': 'changed', 'task': task['id'], 'target': 'claude'", 'test_quota.NewTaskOriginTest.test_quota_resolve_wait_answer_never_grants_claude'),
 
