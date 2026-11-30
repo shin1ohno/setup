@@ -357,6 +357,8 @@ def _pointer(document, pointer):
 
 def read_quota_decision(path, digest, pointer, expected):
     """Validate a recorded front-controller question-tool answer and its scope."""
+    if not isinstance(expected, dict):
+        raise ValueError('expected decision scope is missing')
     if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
         raise ValueError('invalid decision digest')
     raw = agy.read_regular(path, limit=1024 * 1024)
@@ -379,6 +381,8 @@ def read_quota_decision(path, digest, pointer, expected):
         raise ValueError('decision timestamp is invalid') from error
     if at.tzinfo is None or at.utcoffset() is None:
         raise ValueError('decision timestamp lacks timezone')
+    if doc['question'] != expected.get('question') or doc['asked_by'] != expected.get('asked_by'):
+        raise ValueError('question or front controller differs from the frozen source')
     if _pointer(doc, pointer) != doc['answer']:
         raise ValueError('decision pointer does not identify the recorded answer')
     episode = doc.get('episode')

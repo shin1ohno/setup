@@ -12,6 +12,9 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('decision_question', 'quota.py', "doc['question'] != expected.get('question')", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
+    ('decision_controller', 'quota.py', "doc['asked_by'] != expected.get('asked_by')", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
+
     ('decision_kind', 'quota.py', "doc.get('kind') != 'owner decision via question tool'", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
     ('decision_hash', 'quota.py', 'hashlib.sha256(raw).hexdigest() != digest', 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
     ('decision_pointer', 'quota.py', "_pointer(doc, pointer) != doc['answer']", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
@@ -104,7 +107,7 @@ def main():
     results = []
     for name, filename, old, new, module in MUTATIONS:
         directory = output / name
-        shutil.copytree(SOURCE, directory, ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(baseline, directory, ignore=shutil.ignore_patterns('__pycache__'))
         directory.chmod(0o700)
         target = directory / filename
         original = target.read_text()

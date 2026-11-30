@@ -287,7 +287,8 @@ class QuotaDecisionTest(unittest.TestCase):
     def expected(self):
         return {'task': '0011223344556677', 'harness': 'codex', 'generation': 1,
                 'owner_epoch': 3, 'lineage_digest': 'b' * 64, 'remainder_digest': 'a' * 64,
-                'exclusions_digest': 'e' * 64, 'answer_by_choice': {'wait_same': 'Wait on the same harness',
+                'exclusions_digest': 'e' * 64, 'question': 'Wait or authorize remainder?',
+                'asked_by': 'controller', 'answer_by_choice': {'wait_same': 'Wait on the same harness',
                    'authorize_claude_remainder': 'Authorize Claude remainder'}}
 
     def check(self, root, doc, expected=None, pointer='/answer', digest=None):
@@ -312,6 +313,10 @@ class QuotaDecisionTest(unittest.TestCase):
             with self.assertRaises(ValueError): self.check(root, self.decision(), pointer='/question')
             with self.assertRaises(ValueError): self.check(root, self.decision(), digest='0' * 64)
             changed = self.decision(); changed['choice'] = 'authorize_claude_remainder'
+            with self.assertRaises(ValueError): self.check(root, changed)
+            changed = self.decision(); changed['question'] = 'Another question?'
+            with self.assertRaises(ValueError): self.check(root, changed)
+            changed = self.decision(); changed['asked_by'] = 'other controller'
             with self.assertRaises(ValueError): self.check(root, changed)
             changed = self.decision(); changed['kind'] = 'controller note'
             with self.assertRaises(ValueError): self.check(root, changed)
