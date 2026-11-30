@@ -221,14 +221,16 @@ def parser():
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
     for name in ("show", "attempt", "bind", "update", "reported", "extend", "workspace", "quota", "quota-interrupt", "quota-clear", "quota-resolve", "continuation-plan", "policy-question", "policy-release", "policy-scan", "policy-dialog", "receive", "observe",
-                 "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "placement-prune", "settle", "launch-command", "wait-on"):
+                 "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "worker-start", "helper-start", "placement-prune", "settle", "launch-command", "wait-on"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
         cmd.add_argument("--owner", type=nonempty)
-        if name in {'helper','helper-open','helper-delegate'}:
-            cmd.add_argument('--attempt',dest='attempt_number',type=positive,required=name=='helper-delegate')
-            cmd.add_argument('--nonce',type=nonempty,required=name=='helper-delegate')
+        if name in {'helper','helper-open','helper-delegate','helper-start'}:
+            cmd.add_argument('--attempt',dest='attempt_number',type=positive,required=name in {'helper-delegate','helper-start'})
+            cmd.add_argument('--nonce',type=nonempty,required=name in {'helper-delegate','helper-start'})
             cmd.add_argument('--caller-proof',choices=('resolve','visual'),default='resolve')
+        if name == 'helper-start':
+            cmd.add_argument('--ordinal', type=positive, required=True)
         if name in {"helper-open", "helper-delegate", "worker-open"}:
             route = cmd.add_mutually_exclusive_group(required=True)
             route.add_argument("--herdr-session", type=nonempty)
@@ -1307,19 +1309,21 @@ def read_lineage_index(root, origin):
 
 def append_lineage_index(root, origin, event_item, *, create=False, expected_head=None):
     if (not isinstance(event_item, dict) or not TASK_ID.fullmatch(str(event_item.get('task_id') or ''))
-            or event_item.get('kind') not in {'member', 'reserve', 'allocation_intent', 'start', 'helper_start',
+            or event_item.get('kind') not in {'member', 'reserve', 'allocation_intent', 'start_intent', 'start', 'helper_start',
                                                'ambiguous_start', 'allocated_shell', 'pruned_task'}):
         raise ValueError('invalid lineage execution event')
     if event_item['kind'] == 'member' and not re.fullmatch(r'[a-f0-9]{64}', str(event_item.get('origin_receipt_sha256') or '')):
         raise ValueError('lineage member requires its origin receipt digest')
-    if event_item['kind'] in {'reserve', 'allocation_intent', 'start', 'helper_start', 'ambiguous_start', 'allocated_shell'} and (
+    if event_item['kind'] in {'reserve', 'allocation_intent', 'start_intent', 'start', 'helper_start', 'ambiguous_start', 'allocated_shell'} and (
             type(event_item.get('attempt')) is not int or event_item['attempt'] < 1):
         raise ValueError('lineage execution event requires an attempt number')
-    if event_item['kind'] in {'allocation_intent', 'allocated_shell'} and (
+    if event_item['kind'] in {'allocation_intent', 'allocated_shell', 'start_intent'} and (
             not re.fullmatch(r'[a-f0-9]{16}', str(event_item.get('nonce') or ''))
             or not re.fullmatch(r'[a-f0-9]{32}', str(event_item.get('allocation_id') or ''))
             or (event_item['kind'] == 'allocated_shell'
-                and not re.fullmatch(r'[a-f0-9]{64}', str(event_item.get('proof_sha256') or '')))):
+                and not re.fullmatch(r'[a-f0-9]{64}', str(event_item.get('proof_sha256') or '')))
+            or (event_item['kind'] == 'start_intent'
+                and not re.fullmatch(r'[a-f0-9]{64}', str(event_item.get('intent_token_sha256') or '')))):
         raise ValueError('lineage allocation event identity is invalid')
     new_directory = not (root / '.quota-lineage').exists()
     directory = placement.directory(root / '.quota-lineage', create=True)
@@ -1367,7 +1371,7 @@ def append_lineage_index(root, origin, event_item, *, create=False, expected_hea
     return digest
 
 
-def lineage_zero_execution(root, task, *, pending_allocation=None):
+def lineage_zero_execution(root, task, *, pending_allocation=None, pending_start=None, allow_started_attempt=None):
     """Reconcile the durable index against all surviving task records."""
     origin = task.get('origin')
     if not isinstance(origin, dict):
@@ -1384,7 +1388,7 @@ def lineage_zero_execution(root, task, *, pending_allocation=None):
             continue
         for attempt in member_task.get('attempts', []):
             member = attempt.get('placement')
-            if not isinstance(member, dict) or attempt.get('native_started') or attempt.get('start_unknown'):
+            if not isinstance(member, dict) or attempt.get('start_unknown'):
                 continue
             key = (member_task['id'], attempt.get('number'))
             intents = [entry for entry in index['entries'] if entry.get('kind') == 'allocation_intent'
@@ -1392,6 +1396,22 @@ def lineage_zero_execution(root, task, *, pending_allocation=None):
                        and entry.get('nonce') == attempt.get('nonce')
                        and entry.get('allocation_id') == member.get('allocation_id')]
             if len(intents) != 1 or member.get('role') != 'worker':
+                continue
+            if attempt.get('native_started'):
+                if member_task['id'] != task['id'] or attempt.get('number') != allow_started_attempt:
+                    continue
+                verifier = getattr(placement, 'verify_started_attempt', None)
+                try:
+                    if verifier is None or verifier(root, member_task, attempt) is not True:
+                        continue
+                except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+                    continue
+                start = attempt.get('native_start') or {}
+                shell_hash = hashlib.sha256(placement.compact(member.get('unused_shell')).encode()).hexdigest()
+                verified[key] = {'allocation_id': member['allocation_id'], 'nonce': attempt['nonce'], 'phase': 'started',
+                                 'proof_sha256': shell_hash, 'intent_token_sha256': start.get('intent_token_sha256'),
+                                 'start_receipt_sha256': start.get('receipt_sha256'),
+                                 'pane': member.get('pane'), 'terminal_id': member.get('terminal_id')}
                 continue
             if (member.get('state') == 'reserved' or (member.get('state') == 'creating'
                     and pending_allocation == member.get('allocation_id'))) and not any(member.get(field) for field in
@@ -1404,8 +1424,12 @@ def lineage_zero_execution(root, task, *, pending_allocation=None):
                 except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
                     continue
                 digest = hashlib.sha256(placement.compact(proof).encode()).hexdigest()
+                start = attempt.get('native_start') or {}
+                token_hash = hashlib.sha256(pending_start.encode()).hexdigest() if isinstance(pending_start, str) else None
+                phase = ('start_intent' if token_hash and start.get('state') == 'intent'
+                         and start.get('intent_token_sha256') == token_hash else 'shell')
                 verified[key] = {'allocation_id': member['allocation_id'], 'nonce': attempt['nonce'],
-                                 'phase': 'shell', 'proof_sha256': digest,
+                                 'phase': phase, 'proof_sha256': digest, 'intent_token_sha256': token_hash,
                                  'pane': member.get('pane'), 'terminal_id': member.get('terminal_id')}
     predecessor_id = origin.get('predecessor')
     predecessor = next((item for item in all_tasks if item.get('id') == predecessor_id), None)
@@ -1462,7 +1486,8 @@ def registered_codex_signal(root, task, receipt, *, codex_home, executable, at):
     return signal
 
 
-def prestart_codex_skip_proposal(root, task, receipt, *, codex_home, executable, at, pending_allocation=None):
+def prestart_codex_skip_proposal(root, task, receipt, *, codex_home, executable, at, pending_allocation=None,
+                                 pending_start=None):
     """Propose a pre-start skip only from the registered signal and whole lineage.
 
     This is not dispatch authority: prepared plan, candidate eligibility and the
@@ -1477,7 +1502,7 @@ def prestart_codex_skip_proposal(root, task, receipt, *, codex_home, executable,
     observed = datetime.fromisoformat(receipt['observed_at'].replace('Z', '+00:00')).timestamp()
     if at >= observed + 60:
         raise ValueError('pre-start skip requires a fresh registered status')
-    execution = lineage_zero_execution(root, task, pending_allocation=pending_allocation)
+    execution = lineage_zero_execution(root, task, pending_allocation=pending_allocation, pending_start=pending_start)
     if not execution['no_prior_execution'] or execution['history_incomplete']:
         raise ValueError('pre-start skip requires complete zero-execution lineage')
     return {'authority': 'proposal_only', 'harness': 'codex', 'signal': signal,
@@ -1486,7 +1511,7 @@ def prestart_codex_skip_proposal(root, task, receipt, *, codex_home, executable,
             'expires_at': min(int(observed + 60), signal['reset'])}
 
 
-def selection_inputs(root, task, document, at, *, allow_reserved=False, pending_allocation=None):
+def selection_inputs(root, task, document, at, *, allow_reserved=False, pending_allocation=None, pending_start=None):
     """Independently inspect the proposed row, plans and registered native signals."""
     if task.get('quota_policy') != 'auto-v1' or type(at) is not int:
         raise ValueError('selection inputs require auto-v1 and an integer decision time')
@@ -1502,6 +1527,18 @@ def selection_inputs(root, task, document, at, *, allow_reserved=False, pending_
     snapshot = lineage_snapshot(root, task)
     if snapshot['spent'] > task['max_attempts'] or (snapshot['spent'] == task['max_attempts'] and not allow_reserved):
         raise ValueError('attempt budget exhausted over request lineage')
+    origin = task.get('origin') or {}
+    members = [task if item.get('id') == task['id'] else item for item in ledger_tasks(root)]
+    for member in members:
+        other = member.get('origin') or {}
+        if (other.get('request_key'), other.get('action_id')) != (origin.get('request_key'), origin.get('action_id')):
+            continue
+        for attempt in member.get('attempts', []):
+            start = attempt.get('native_start') or {}
+            if start.get('state') == 'intent':
+                token_hash = hashlib.sha256(pending_start.encode()).hexdigest() if isinstance(pending_start, str) else None
+                if member['id'] != task['id'] or not token_hash or token_hash != start.get('intent_token_sha256'):
+                    raise ValueError('native start delivery remains ambiguous')
     candidates = []
     for name in proposal['candidates']:
         if not quota.dispatch_gate(task, name, at):
@@ -1561,9 +1598,15 @@ def selection_inputs(root, task, document, at, *, allow_reserved=False, pending_
             elif (signal.get('status') == 'exhausted' and all(
                     signals[item].get('status') == 'exhausted' and signals[item].get('reset', 0) > at
                     for item in candidates[:candidates.index('codex')])):
-                prestart_codex_skip_proposal(root, task, receipt, codex_home=plan['codex_home'],
-                                             executable=plan['native_executable'], at=at,
-                                             pending_allocation=pending_allocation)
+                current_attempt = (task.get('attempts') or [{}])[-1]
+                if current_attempt.get('native_started'):
+                    execution = lineage_zero_execution(root, task, allow_started_attempt=current_attempt.get('number'))
+                    if not execution.get('authorized_only') or execution.get('history_incomplete'):
+                        raise ValueError('selection start is not the only verified authorized execution')
+                else:
+                    prestart_codex_skip_proposal(root, task, receipt, codex_home=plan['codex_home'],
+                                                 executable=plan['native_executable'], at=at,
+                                                 pending_allocation=pending_allocation, pending_start=pending_start)
             signals['codex'] = signal
     context = {'task': task['id'], 'owner': task['owner'], 'owner_epoch': placement.owner_epoch(task),
                'origin_receipt_sha256': (task.get('origin') or {}).get('receipt_sha256'),
@@ -1578,7 +1621,7 @@ def selection_inputs(root, task, document, at, *, allow_reserved=False, pending_
             'signals': signals, 'excluded': proposal['excluded']}
 
 
-def verify_current_selection(root, task, *, allow_reserved=False, pending_allocation=None):
+def verify_current_selection(root, task, *, allow_reserved=False, pending_allocation=None, pending_start=None):
     """Recompute a registered, unexpired selection from its actual source and native receipts."""
     saved = task.get('quota_selection') or {}
     source = saved.get('source') or {}
@@ -1599,7 +1642,7 @@ def verify_current_selection(root, task, *, allow_reserved=False, pending_alloca
             or not old['issued_at'] <= at < old['expires_at'] or old['expires_at'] > old['issued_at'] + 60):
         raise ValueError('quota selection lease expired or is invalid')
     current = selection_inputs(root, task, document, at, allow_reserved=allow_reserved,
-                               pending_allocation=pending_allocation)
+                               pending_allocation=pending_allocation, pending_start=pending_start)
     decision = current['decision']
     if (old['expires_at'] > decision['expires_at'] or any(old.get(key) != decision.get(key) for key in
             ('authority', 'context_sha256', 'signals_sha256', 'candidates', 'outcome'))
@@ -1610,7 +1653,7 @@ def verify_current_selection(root, task, *, allow_reserved=False, pending_alloca
     return document, current
 
 
-def advance_selection(root, task, *, pending_allocation=None):
+def advance_selection(root, task, *, pending_allocation=None, pending_start=None):
     """Rebind only an authorized allocation transition without extending its lease."""
     saved = task.get('quota_selection') or {}
     source = saved.get('source') or {}
@@ -1626,7 +1669,8 @@ def advance_selection(root, task, *, pending_allocation=None):
     if (type(old_decision.get('issued_at')) is not int or type(old_decision.get('expires_at')) is not int
             or not old_decision['issued_at'] <= at < old_decision['expires_at']):
         raise ValueError('selection transition lease expired')
-    current = selection_inputs(root, task, document, at, allow_reserved=True, pending_allocation=pending_allocation)
+    current = selection_inputs(root, task, document, at, allow_reserved=True,
+                               pending_allocation=pending_allocation, pending_start=pending_start)
     old_context, new_context = saved.get('context') or {}, current['context']
     changed = {'lineage_digest', 'index_head'}
     if ({key: value for key, value in old_context.items() if key not in changed} !=
@@ -1980,7 +2024,7 @@ def run(args, root):
     if (task.get('quota_policy') == 'auto-v1' and args.command in {'helper-delegate', 'helper-open', 'helper'}
             and getattr(args, 'kind', None) == 'shell'):
         raise ValueError('auto-v1 does not permit shell helper allocation')
-    if task.get('quota_policy') == 'auto-v1' and args.command in {'helper-delegate', 'helper-open', 'helper'}:
+    if task.get('quota_policy') == 'auto-v1' and args.command in {'helper-delegate', 'helper-open', 'helper', 'helper-start'}:
         verifier = getattr(placement, 'verify_auto_helper_scope', None)
         if verifier is None or verifier(root, task, args) is not True:
             raise ValueError('auto-v1 helper decision verification is unavailable')
@@ -2796,6 +2840,12 @@ def run(args, root):
             raise ValueError("worker/helper-open requires an owned active attempt")
         result.update(placement.open_allocation(root, task, args, save_task))
         event(task, "Allocated " + result['placement']['role'] + " " + result['placement']['pane'])
+    elif args.command == 'worker-start':
+        if not args.owner or task['state'] != 'starting' or not task.get('attempts'):
+            raise ValueError('worker-start requires the owner and a reserved starting attempt')
+        result.update(placement.start_worker(root, task, args, save_task))
+    elif args.command == 'helper-start':
+        raise ValueError('helper-start requires verified helper-specific native start authority')
     elif args.command == "helper":
         if not args.owner:
             raise ValueError("helper registration requires the controller owner")
@@ -3058,6 +3108,10 @@ def run(args, root):
         attempt = task["attempts"][-1]
         if task.get('quota_policy') == 'auto-v1' and attempt.get('binding_state') == 'allocated_not_started':
             raise ValueError('allocated shell has not started a native worker')
+        if task.get('quota_policy') == 'auto-v1' and attempt.get('kind') != 'agy':
+            verifier = getattr(placement, 'verify_started_attempt', None)
+            if verifier is None or verifier(root, task, attempt) is not True:
+                raise ValueError('native start proof is unavailable for observation')
         if attempt.get('kind') == 'agy':
             attempt['observed_model'] = attempt['observed_effort'] = None
             attempt.pop('observed_agy_proof', None)
@@ -3238,6 +3292,10 @@ def run(args, root):
         if (task.get('quota_policy') == 'auto-v1' and args.state in {'running', 'reviewing', 'accepted'}
                 and (task.get('attempts') or [{}])[-1].get('binding_state') == 'allocated_not_started'):
             raise ValueError('allocated shell has not started a native worker')
+        if task.get('quota_policy') == 'auto-v1' and args.state in {'running', 'reviewing', 'accepted'}:
+            verifier = getattr(placement, 'verify_started_attempt', None)
+            if not task.get('attempts') or verifier is None or verifier(root, task, task['attempts'][-1]) is not True:
+                raise ValueError('native start proof is unavailable for this state')
         if args.state == 'accepted' and task.get('denied_operations') and task.get('attempts'):
             audit = audit_attempt(root, task, task['attempts'][-1])
             if audit != 'verified':

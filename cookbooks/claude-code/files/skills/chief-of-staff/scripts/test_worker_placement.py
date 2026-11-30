@@ -11,6 +11,7 @@ import subprocess
 import sys
 import shlex
 import re
+import time
 from unittest.mock import patch
 
 import tasks
@@ -56,7 +57,7 @@ class NativeWorld:
                     die_with_parent=False, foreground=dict(pid=self.next, argv=['/bin/zsh']), **extra) if not extra else {
                         **self.terminal(address, labels), **extra}
 
-    def native(self, argv, env=None, raw=False):
+    def native(self, argv, env=None, raw=False, timeout=10):
         self.calls.append(copy.deepcopy(argv))
         if argv[-1] in {'resolve','verify'}:
             return copy.deepcopy(self.proof)
@@ -172,6 +173,144 @@ class NativeWorld:
 
 
 class PlacementTest(unittest.TestCase):
+    def test_ambiguous_native_start_never_retries_or_falls_back(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.auto_claude_task()
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+        launch_file = self.root / task / 'launch.json'
+        launch_file.write_text(json.dumps(launch))
+        shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(shell.stdin.close)
+        self.addCleanup(shell.wait)
+        self.addCleanup(shell.terminate)
+        original = world.native
+        def native(argv, **kwargs):
+            args = argv[3:] if argv and argv[0] == 'herdr' else []
+            if args[:2] == ['pane', 'run']:
+                world.calls.append(copy.deepcopy(argv))
+                return {'result': {}}
+            if args[:2] == ['pane', 'read']:
+                world.calls.append(copy.deepcopy(argv))
+                return '$ '
+            if args[:2] == ['agent', 'start']:
+                world.calls.append(copy.deepcopy(argv))
+                raise TimeoutError('fixture response lost after dispatch')
+            result = original(argv, **kwargs)
+            if 'process-info' in argv and len(world.panes) >= 3 and argv[-1] == world.panes[-1]['pane_id']:
+                result['result']['process_info'] = {'shell_pid': shell.pid, 'foreground_processes': [
+                    {'pid': shell.pid, 'argv': ['/bin/sh', '-c', 'read value']}]}
+            return result
+        with patch.object(placement, 'native', native):
+            opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                '--herdr-session', 'fixture', '--launch-file', str(launch_file)]), self.root)['placement']
+            tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner,
+                '--pane', opened['pane'], '--terminal-id', opened['terminal_id']]), self.root)
+            command = tasks.parser().parse_args(['worker-start', task, '--owner', self.owner])
+            with self.assertRaises(TimeoutError):
+                tasks.run(command, self.root)
+            saved = tasks.read_task(self.root, task)
+            self.assertIs(saved['attempts'][-1].get('start_unknown'), True)
+            self.assertNotIn('quota_selection', saved)
+            self.assertFalse(tasks.lineage_zero_execution(self.root, saved)['no_prior_execution'])
+            with self.assertRaises(ValueError):
+                tasks.run(command, self.root)
+            self.assertEqual(len([call for call in world.calls if call[3:5] == ['agent', 'start']]), 1)
+
+    def test_auto_worker_start_journals_intent_and_reads_native_process(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.auto_claude_task()
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+        launch_file = self.root / task / 'launch.json'
+        launch_file.write_text(json.dumps(launch))
+        shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(shell.stdin.close)
+        self.addCleanup(shell.wait)
+        self.addCleanup(shell.terminate)
+        worker = {'process': None, 'inject_hold': False, 'wrong_argv': False, 'wrong_pid': False}
+        expected = ['claude', '--model', 'opus', '--effort', 'high', '--append-system-prompt-file',
+                    str(self.home / '.agents/profiles/dev.claude.md'), 'fixture prompt']
+        original = world.native
+        def native(argv, **kwargs):
+            args = argv[3:] if argv and argv[0] == 'herdr' else []
+            if args[:2] == ['pane', 'run']:
+                world.calls.append(copy.deepcopy(argv))
+                self.assertTrue(args[-1].startswith('unset '))
+                return {'result': {}}
+            if args[:2] == ['pane', 'read']:
+                world.calls.append(copy.deepcopy(argv))
+                if worker['inject_hold']:
+                    changed = tasks.read_task(self.root, task)
+                    changed['policy_hold'] = {'state': 'active', 'source': 'exclusion_violation', 'harness': 'claude'}
+                    tasks.save_task(self.root, changed)
+                    worker['inject_hold'] = False
+                return '$ '
+            if args[:2] == ['agent', 'start']:
+                world.calls.append(copy.deepcopy(argv))
+                self.assertEqual(args[args.index('--') + 1:], expected[1:])
+                time.sleep(.03)
+                child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.addCleanup(child.wait)
+                self.addCleanup(child.terminate)
+                worker['process'] = child
+                world.panes[-1].update(agent='claude', name=args[2], agent_status='working', pid=child.pid)
+                return {'result': {'started': True}}
+            result = original(argv, **kwargs)
+            if 'process-info' in argv and len(world.panes) >= 3 and argv[-1] == world.panes[-1]['pane_id']:
+                child = worker['process']
+                result['result']['process_info'] = {'shell_pid': shell.pid, 'foreground_processes': [
+                    {'pid': shell.pid if worker['wrong_pid'] or not child else child.pid,
+                     'argv': (expected + ['--print'] if worker['wrong_argv'] else expected)
+                             if child else ['/bin/sh', '-c', 'read value']}]}
+            return result
+        with patch.object(placement, 'native', native):
+            opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                '--herdr-session', 'fixture', '--launch-file', str(launch_file)]), self.root)['placement']
+            bound = tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner,
+                '--pane', opened['pane'], '--terminal-id', opened['terminal_id']]), self.root)['task']
+            self.assertEqual(bound['attempts'][-1]['binding_state'], 'allocated_not_started')
+            worker['inject_hold'] = True
+            with self.assertRaisesRegex(ValueError, 'exclusion_violation_needs_owner'):
+                tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+            self.assertFalse(any(call[3:5] == ['agent', 'start'] for call in world.calls))
+            cleared = tasks.read_task(self.root, task)
+            cleared.pop('policy_hold')
+            tasks.save_task(self.root, cleared)
+            try:
+                result = tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+            except (ValueError, KeyError, OSError) as error:
+                self.fail('valid native start was refused: ' + str(error))
+            self.assertEqual(result['native_start']['state'], 'started')
+            saved = tasks.read_task(self.root, task)
+            self.assertTrue(placement.verify_started_attempt(self.root, saved, saved['attempts'][-1]))
+            start_file = Path(saved['attempts'][-1]['native_start']['receipt'])
+            start_bytes = start_file.read_bytes()
+            start_file.write_bytes(start_bytes + b' ')
+            with self.assertRaisesRegex(ValueError, 'start receipt changed'):
+                placement.verify_started_attempt(self.root, saved, saved['attempts'][-1])
+            start_file.write_bytes(start_bytes)
+            worker['wrong_argv'] = True
+            with self.assertRaisesRegex(ValueError, 'argv differs'):
+                placement.verify_started_attempt(self.root, saved, saved['attempts'][-1])
+            worker['wrong_argv'] = False
+            worker['wrong_pid'] = True
+            with self.assertRaisesRegex(ValueError, 'executable differs'):
+                placement.verify_started_attempt(self.root, saved, saved['attempts'][-1])
+            worker['wrong_pid'] = False
+            events = tasks.read_lineage_index(self.root, saved['origin'])['entries']
+            self.assertEqual([event['kind'] for event in events],
+                             ['member', 'reserve', 'allocation_intent', 'allocated_shell', 'start_intent', 'start'])
+            self.assertEqual(len([call for call in world.calls if call[3:5] == ['agent', 'start']]), 1)
+            with self.assertRaises(ValueError):
+                tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+            self.assertEqual(len([call for call in world.calls if call[3:5] == ['agent', 'start']]), 1)
+
     def test_auto_hc_does_not_create_before_native_start_verifier_exists(self):
         world = self.world('hc')
         task = self.auto_claude_task(route='hc')

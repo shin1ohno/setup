@@ -772,7 +772,8 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
              if (task.get('origin') or task).get('request_key') == request_key
              and (task.get('origin') or task).get('action_id') == action_id}
     reserved, member_ids, prior = set(), set(), bool(pre_cutover)
-    allocation_intents, allocated_shells, reserve_nonces = {}, {}, {}
+    foreign_prior = bool(pre_cutover)
+    allocation_intents, allocated_shells, reserve_nonces, started_entries = {}, {}, {}, {}
     verified_unstarted = verified_unstarted or {}
     missing = False
     for task in pre_cutover:
@@ -813,8 +814,27 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
                     or not re.fullmatch(r'[a-f0-9]{32}', str(entry.get('allocation_id') or ''))):
                 missing = True
             allocation_intents[key] = entry
-        elif kind in {'start', 'helper_start', 'ambiguous_start'}:
+        elif kind == 'start_intent':
+            key = (entry['task_id'], entry.get('attempt'))
+            proof = verified_unstarted.get(key) or {}
+            if (proof.get('phase') not in {'start_intent', 'started'} or proof.get('allocation_id') != entry.get('allocation_id')
+                    or proof.get('nonce') != entry.get('nonce')
+                    or proof.get('intent_token_sha256') != entry.get('intent_token_sha256')):
+                prior = True
+                foreign_prior = True
+        elif kind == 'start':
+            key = (entry['task_id'], entry.get('attempt'))
+            proof = verified_unstarted.get(key) or {}
             prior = True
+            if (key in started_entries or proof.get('phase') != 'started'
+                    or proof.get('start_receipt_sha256') != entry.get('start_receipt_sha256')
+                    or proof.get('allocation_id') != entry.get('allocation_id')
+                    or proof.get('nonce') != entry.get('nonce')):
+                foreign_prior = True
+            started_entries[key] = entry
+        elif kind in {'helper_start', 'ambiguous_start'}:
+            prior = True
+            foreign_prior = True
         elif kind == 'allocated_shell':
             key = (entry['task_id'], entry.get('attempt'))
             intent = allocation_intents.get(key) or {}
@@ -835,21 +855,26 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
                 missing = True
             if task.get('quota_policy') != 'auto-v1':
                 missing = True
-            if attempt.get('native_started') or attempt.get('start_unknown'):
-                prior = True
             key = (task_id, attempt.get('number'))
+            proof = verified_unstarted.get(key)
+            if attempt.get('native_started'):
+                prior = True
+                if not isinstance(proof, dict) or proof.get('phase') != 'started' or key not in started_entries:
+                    foreign_prior = True
+            if attempt.get('start_unknown'):
+                prior = foreign_prior = True
             proof, intent = verified_unstarted.get(key), allocation_intents.get(key)
             if attempt.get('placement'):
                 if (not isinstance(proof, dict) or not intent
                         or proof.get('allocation_id') != intent.get('allocation_id')
                         or (attempt.get('placement') or {}).get('allocation_id') != proof.get('allocation_id')
                         or proof.get('nonce') != intent.get('nonce') or proof.get('nonce') != attempt.get('nonce')
-                        or (proof.get('phase') == 'shell' and (not allocated_shells.get(key)
+                        or (proof.get('phase') in {'shell', 'start_intent', 'started'} and (not allocated_shells.get(key)
                             or allocated_shells[key].get('proof_sha256') != proof.get('proof_sha256')))
-                        or proof.get('phase') not in {'intent', 'shell'}):
+                        or proof.get('phase') not in {'intent', 'shell', 'start_intent', 'started'}):
                     missing = True
             if ((attempt.get('pane') or attempt.get('terminal_id')) and
-                    (not isinstance(proof, dict) or proof.get('phase') != 'shell'
+                    (not isinstance(proof, dict) or proof.get('phase') not in {'shell', 'start_intent', 'started'}
                      or attempt.get('pane') != proof.get('pane') or attempt.get('terminal_id') != proof.get('terminal_id'))):
                 missing = True
             if any(attempt.get(field) for field in ('helpers', 'session', 'native_session',
@@ -859,6 +884,7 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
         if task_id in known and not any(attempt.get('number') == number for attempt in known[task_id].get('attempts', [])):
             missing = True
     return {'spent_attempts': len(reserved), 'no_prior_execution': not prior and not missing,
+            'authorized_only': not foreign_prior and not missing,
             'history_incomplete': missing, 'members': sorted(known)}
 
 

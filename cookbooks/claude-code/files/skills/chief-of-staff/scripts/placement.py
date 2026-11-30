@@ -11,6 +11,7 @@ import pwd
 import re
 import secrets
 import selectors
+import shlex
 import shutil
 import stat
 import subprocess
@@ -530,8 +531,10 @@ def verify_claude_plan(root, task, plan):
 def verify_auto_dispatch(root, task, attempt, args):
     """Recompute the registered lease and bind it to this reserved attempt."""
     import tasks
+    if attempt.get('native_started') and verify_started_attempt(root, task, attempt) is not True:
+        raise ValueError('native worker process is not verified')
     document, verified = tasks.verify_current_selection(root, task, allow_reserved=True,
-        pending_allocation=getattr(args, '_pending_allocation', None))
+        pending_allocation=getattr(args, '_pending_allocation', None), pending_start=getattr(args, '_pending_start', None))
     reservation = (task.get('quota_selection') or {}).get('reservation') or {}
     if reservation != {'attempt': attempt.get('number'), 'nonce': attempt.get('nonce')}:
         raise ValueError('quota selection is not bound to this attempt and nonce')
@@ -672,10 +675,10 @@ def check_receipt(record):
     return json.loads(raw)
 
 
-def native(argv, env=None, raw=False):
+def native(argv, env=None, raw=False, timeout=10):
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
         result = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL,
-                                stdout=output, stderr=errors, timeout=10)
+                                stdout=output, stderr=errors, timeout=timeout)
         output.seek(0); errors.seek(0)
         data = output.read(LIMIT + 1)
         error = errors.read(1000)
@@ -1342,8 +1345,10 @@ class Herdr:
         self.target = dict(route='herdr1', session=session, socket_or_core=endpoint, machine_id=machine)
         self.controller = pane if not machine else None
 
-    def call(self, *args, raw=False):
-        return native([*self.prefix, *args], raw=raw)
+    def call(self, *args, raw=False, timeout=10):
+        if timeout == 10:
+            return native([*self.prefix, *args], raw=raw)
+        return native([*self.prefix, *args], raw=raw, timeout=timeout)
 
     def inventory(self):
         status = self.call('status', 'server', raw=True)
@@ -2654,6 +2659,187 @@ def verify_allocated_shell(root, task, attempt, pane, terminal_id):
     if current != member.get('unused_shell'):
         raise ValueError('allocated shell identity differs from its receipt')
     return current
+
+
+def native_worker_foreground(backend, member):
+    pane = member['native_pane']
+    agent = backend.call('agent', 'get', pane)['result']['agent']
+    if (agent.get('agent') != member.get('kind') or agent.get('name') != member.get('agent_name')
+            or agent.get('terminal_id') != member.get('terminal_id')):
+        raise ValueError('native worker agent identity changed')
+    process = backend.call('pane', 'process-info', '--pane', pane)['result']['process_info']
+    foreground = process.get('foreground_processes')
+    if not isinstance(foreground, list) or len(foreground) != 1 or not isinstance(foreground[0], dict):
+        raise ValueError('native worker foreground is ambiguous')
+    return {'pid': foreground[0].get('pid'), 'argv': foreground[0].get('argv')}
+
+
+def verify_started_attempt(root, task, attempt):
+    """Recheck a journaled Herdr native start against live process and receipt."""
+    import tasks
+    from types import SimpleNamespace
+    member, start = attempt.get('placement') or {}, attempt.get('native_start') or {}
+    target = member.get('target') or {}
+    if (target.get('route') != 'herdr1' or target.get('machine_id') or start.get('state') != 'started'
+            or attempt.get('native_started') is not True or attempt.get('start_unknown')
+            or type(start.get('intent_boot_ticks')) is not int or start['intent_boot_ticks'] <= 0
+            or not re.fullmatch(r'[a-f0-9]{64}', str(start.get('intent_token_sha256') or ''))):
+        raise ValueError('native start is not a verified local Herdr worker')
+    path = Path(start.get('receipt') or '')
+    expected_path = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / (member['allocation_id'] + '.start.json')
+    if path != expected_path:
+        raise ValueError('native start receipt belongs to another allocation')
+    raw = read_bytes(path, limit=1024 * 1024)
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != start.get('receipt_sha256'):
+        raise ValueError('native start receipt changed')
+    document = json.loads(raw)
+    binding = member.get('launch_binding') or {}
+    selection = task.get('quota_selection') or {}
+    wanted = {'schema': 'native-start-v1', 'task': task['id'], 'attempt': attempt['number'],
+              'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
+              'intent_token_sha256': start.get('intent_token_sha256'),
+              'intent_boot_ticks': start.get('intent_boot_ticks'),
+              'selection_source_sha256': (selection.get('source') or {}).get('sha256'),
+              'recipe_sha256': binding.get('recipe_sha256'),
+              'shell_proof_sha256': hashlib.sha256(compact(member.get('unused_shell')).encode()).hexdigest()}
+    if any(document.get(key) != value for key, value in wanted.items()):
+        raise ValueError('native start receipt scope changed')
+    events = tasks.read_lineage_index(root, task['origin'])['entries']
+    intents = [item for item in events if item.get('kind') == 'start_intent'
+               and item.get('task_id') == task['id'] and item.get('attempt') == attempt['number']
+               and item.get('nonce') == attempt['nonce'] and item.get('allocation_id') == member['allocation_id']
+               and item.get('intent_token_sha256') == start.get('intent_token_sha256')
+               and item.get('intent_boot_ticks') == start.get('intent_boot_ticks')
+               and item.get('selection_source_sha256') == wanted['selection_source_sha256']
+               and item.get('recipe_sha256') == wanted['recipe_sha256']
+               and item.get('shell_proof_sha256') == wanted['shell_proof_sha256']]
+    starts = [item for item in events if item.get('kind') == 'start' and item.get('task_id') == task['id']
+              and item.get('attempt') == attempt['number'] and item.get('nonce') == attempt['nonce']
+              and item.get('allocation_id') == member['allocation_id'] and item.get('start_receipt_sha256') == digest]
+    if len(intents) != 1 or len(starts) != 1 or events.index(intents[0]) >= events.index(starts[0]):
+        raise ValueError('native start has no ordered intent and start journal')
+    args = SimpleNamespace(hc_session=None, herdr_session=target['session'], machine=None,
+                           launch_file=Path(binding.get('path') or ''))
+    backend = adapter(task['owner'], args)
+    validate_binding(root, task, attempt, member['pane'], member['terminal_id'], backend=backend)
+    launch = launch_recipe(root, task, attempt, args)
+    if (hashlib.sha256(read_bytes(args.launch_file, limit=1024 * 1024)).hexdigest() != binding.get('sha256')
+            or hashlib.sha256(compact(launch).encode()).hexdigest() != binding.get('recipe_sha256')):
+        raise ValueError('native start launch binding changed')
+    identity = ((selection.get('context') or {}).get('plans') or {}).get(attempt['kind']) or {}
+    proof = attest_live_process(identity.get('native_executable'), identity.get('native_executable_sha256'),
+                               launch['argv'], lambda: native_worker_foreground(backend, member))
+    if proof != document.get('process') or int(proof['start_identity']) <= int(start.get('intent_boot_ticks') or 0):
+        raise ValueError('native process identity or start ordering changed')
+    return True
+
+
+def verify_agy_started(root, task, attempt):
+    if attempt.get('kind') != 'agy' or verify_started_attempt(root, task, attempt) is not True:
+        raise ValueError('agy native start is not verified')
+    start = attempt['native_start']
+    document = json.loads(read_bytes(start['receipt'], limit=1024 * 1024))
+    return {'receipt_sha256': start['receipt_sha256'], 'process': document['process']}
+
+
+def start_worker(root, task, args, save_task):
+    """Start only a receipted shell, journaling intent before sending a native launch."""
+    import tasks
+    from types import SimpleNamespace
+    if task.get('quota_policy') != 'auto-v1':
+        raise ValueError('legacy managed native-start verification is unavailable')
+    attempt = task['attempts'][-1]
+    member = attempt.get('placement') or {}
+    target = member.get('target') or {}
+    if (attempt.get('binding_state') != 'allocated_not_started' or target.get('route') != 'herdr1'
+            or target.get('machine_id') or member.get('state') != 'ready'):
+        raise ValueError('worker-start requires a bound, unused local Herdr shell')
+    if attempt.get('native_start') or attempt.get('native_started') or attempt.get('start_unknown'):
+        raise ValueError('native start already exists or is ambiguous; never start twice')
+    native_args = SimpleNamespace(hc_session=None, herdr_session=target['session'], machine=None,
+                                  launch_file=Path((member.get('launch_binding') or {}).get('path') or ''))
+    backend = adapter(task['owner'], native_args)
+    backend.dispatch_recheck = lambda: recheck_dispatch(root, task, attempt, args)
+    shell = verify_allocated_shell(root, task, attempt, member['pane'], member['terminal_id'])
+    launch = launch_recipe(root, task, attempt, native_args)
+    binding = member['launch_binding']
+    if (hashlib.sha256(read_bytes(native_args.launch_file, limit=1024 * 1024)).hexdigest() != binding['sha256']
+            or hashlib.sha256(compact(launch).encode()).hexdigest() != binding['recipe_sha256']):
+        raise ValueError('worker-start launch binding changed')
+    names = launch.get('env_unset') or []
+    if any(not isinstance(name, str) or not re.fullmatch(r'[A-Z_][A-Z0-9_]*', name) for name in names):
+        raise ValueError('worker-start environment unset name is invalid')
+    if names:
+        command = shlex.join(['unset', *names])
+        backend.before_mutation()
+        backend.call('pane', 'run', member['native_pane'], command)
+        deadline = time.monotonic() + 60
+        while True:
+            visible = backend.call('pane', 'read', member['native_pane'], '--source', 'recent-unwrapped',
+                                   '--lines', '5', raw=True)
+            lines = [line for line in visible.splitlines() if line.strip()]
+            if lines and command not in lines[-1]:
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError('worker shell did not return to its prompt after environment setup')
+            time.sleep(.1)
+    if verify_allocated_shell(root, task, attempt, member['pane'], member['terminal_id']) != shell:
+        raise ValueError('worker shell changed after environment setup')
+    recheck_dispatch(root, task, attempt, args)
+    ticks = int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf('SC_CLK_TCK'))
+    token = secrets.token_hex(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    selection_hash = (task.get('quota_selection') or {}).get('source', {}).get('sha256')
+    shell_hash = hashlib.sha256(compact(shell).encode()).hexdigest()
+    intent = {'kind': 'start_intent', 'task_id': task['id'], 'attempt': attempt['number'],
+              'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
+              'intent_token_sha256': token_hash, 'intent_boot_ticks': ticks,
+              'selection_source_sha256': selection_hash, 'recipe_sha256': binding['recipe_sha256'],
+              'shell_proof_sha256': shell_hash}
+    task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'], intent,
+                                                               expected_head=task['lineage']['index_head'])
+    attempt['native_start'] = {'state': 'intent', 'intent_token_sha256': token_hash, 'intent_boot_ticks': ticks}
+    tasks.advance_selection(root, task, pending_start=token)
+    save_task(root, task)
+    args._pending_start = token
+    try:
+        backend.before_mutation()
+        response = backend.call('agent', 'start', member['agent_name'], '--kind', attempt['kind'],
+                                '--pane', member['native_pane'], '--', *launch['argv'][1:], timeout=35)
+        identity = task['quota_selection']['context']['plans'][attempt['kind']]
+        process = attest_live_process(identity['native_executable'], identity['native_executable_sha256'],
+                                     launch['argv'], lambda: native_worker_foreground(backend, member))
+        if int(process['start_identity']) <= ticks:
+            raise ValueError('native process predates its start intent')
+        doc = {'schema': 'native-start-v1', 'task': task['id'], 'attempt': attempt['number'],
+               'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
+               'intent_token_sha256': token_hash, 'intent_boot_ticks': ticks,
+               'selection_source_sha256': selection_hash, 'recipe_sha256': binding['recipe_sha256'],
+               'shell_proof_sha256': shell_hash, 'response': response, 'process': process}
+        path = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / (member['allocation_id'] + '.start.json')
+        receipt_path, receipt_sha = receipt(path, doc)
+        task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'],
+            {'kind': 'start', 'task_id': task['id'], 'attempt': attempt['number'], 'nonce': attempt['nonce'],
+             'allocation_id': member['allocation_id'], 'start_receipt_sha256': receipt_sha},
+            expected_head=task['lineage']['index_head'])
+        attempt['native_start'].update(state='started', receipt=receipt_path, receipt_sha256=receipt_sha)
+        attempt['native_started'] = True
+        attempt['binding_state'] = 'native_started'
+        tasks.advance_selection(root, task)
+        save_task(root, task)
+        return {'native_start': {'state': 'started', 'receipt': receipt_path, 'sha256': receipt_sha}}
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        attempt['start_unknown'] = True
+        attempt['native_start']['state'] = 'unknown'
+        task.pop('quota_selection', None)
+        task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'],
+            {'kind': 'ambiguous_start', 'task_id': task['id'], 'attempt': attempt['number'], 'nonce': attempt['nonce'],
+             'allocation_id': member['allocation_id']}, expected_head=task['lineage']['index_head'])
+        save_task(root, task)
+        raise
+    finally:
+        args._pending_start = None
 
 
 def record_helper_observation(root,helper):

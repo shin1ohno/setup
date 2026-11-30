@@ -564,11 +564,35 @@ puts JSON.generate(capture.configs)
             self.addCleanup(shell.wait)
             self.addCleanup(shell.terminate)
             original_native = world.native
+            native_child = {'process': None}
+            expected_argv = ['claude', '--model', 'sonnet', '--effort', 'medium', '--append-system-prompt-file',
+                             str(profiles / 'dev.claude.md'), 'fixture task']
             def native(argv, **kwargs):
+                args = argv[3:] if argv and argv[0] == 'herdr' else []
+                if args[:2] == ['pane', 'run']:
+                    world.calls.append(list(argv))
+                    self.assertTrue(args[-1].startswith('unset '))
+                    return {'result': {}}
+                if args[:2] == ['pane', 'read']:
+                    world.calls.append(list(argv))
+                    return '$ '
+                if args[:2] == ['agent', 'start']:
+                    world.calls.append(list(argv))
+                    self.assertEqual(args[args.index('--') + 1:], expected_argv[1:])
+                    time.sleep(.03)
+                    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    self.addCleanup(child.wait)
+                    self.addCleanup(child.terminate)
+                    native_child['process'] = child
+                    world.panes[-1].update(agent='claude', name=args[2], agent_status='working', pid=child.pid)
+                    return {'result': {'started': True}}
                 result = original_native(argv, **kwargs)
                 if 'process-info' in argv and len(world.panes) >= 3 and argv[-1] == world.panes[-1]['pane_id']:
+                    child = native_child['process']
                     result['result']['process_info'] = {'shell_pid': shell.pid, 'foreground_processes': [
-                        {'pid': shell.pid, 'argv': ['/bin/sh', '-c', 'read value']}]}
+                        {'pid': child.pid if child else shell.pid,
+                         'argv': expected_argv if child else ['/bin/sh', '-c', 'read value']}]}
                 return result
             with patch.object(placement, 'native', native):
                 opened = tasks.run(tasks.parser().parse_args(['worker-open', task['id'], '--owner', owner,
@@ -583,6 +607,14 @@ puts JSON.generate(capture.configs)
                 self.assertEqual([event['kind'] for event in events],
                                  ['member', 'reserve', 'allocation_intent', 'allocated_shell'])
                 self.assertFalse(any('start' in call for call in world.calls))
+                started = tasks.run(tasks.parser().parse_args(['worker-start', task['id'], '--owner', owner]), state)
+                self.assertEqual(started['native_start']['state'], 'started')
+                bound = tasks.read_task(state, task['id'])
+                self.assertFalse(tasks.lineage_zero_execution(state, bound)['no_prior_execution'])
+                self.assertTrue(placement.verify_auto_dispatch(state, bound, bound['attempts'][-1], reserve))
+                events = tasks.read_lineage_index(state, bound['origin'])['entries']
+                self.assertEqual([event['kind'] for event in events],
+                                 ['member', 'reserve', 'allocation_intent', 'allocated_shell', 'start_intent', 'start'])
             selected_task = bound
             original_codex = codex_file.read_bytes()
             codex_file.write_bytes(original_codex + b' ')
@@ -592,7 +624,7 @@ puts JSON.generate(capture.configs)
             executed = json.loads(json.dumps(selected_task))
             executed['attempts'] = [{'number': 1, 'kind': 'codex', 'native_started': True}]
             tasks.save_task(state, executed)
-            with self.assertRaisesRegex(ValueError, 'zero-execution lineage'):
+            with self.assertRaisesRegex(ValueError, 'zero-execution lineage|only verified authorized execution'):
                 tasks.selection_inputs(state, executed, request, int(time.time()))
             tasks.save_task(state, selected_task)
             self.assertEqual(rpc.call_count, 2)
