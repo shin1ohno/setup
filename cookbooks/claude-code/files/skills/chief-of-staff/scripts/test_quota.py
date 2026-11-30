@@ -1859,6 +1859,24 @@ class ClaudePolicyScanTest(unittest.TestCase):
         self.assertEqual(quota.audit_claude_tool(dict(use, name='Unknown'), [result['events'][0]['operation']], self.cwd)['status'], 'audit_unverified')
         self.assertEqual(len(result['manifest']), 2)
 
+    def test_untimestamped_denial_requires_current_linked_tool_ancestry(self):
+        self.child_rows[1].pop('timestamp')
+        self.write()
+        self.assertEqual(self.scan()['events'][0]['classification'], 'policy_rejected')
+        self.child_rows[0]['timestamp'] = '2026-11-29T06:08:22Z'
+        self.write()
+        result = self.scan()
+        self.assertEqual(result['coverage'], 'coverage_clear')
+        self.assertEqual(result['events'], [])
+        self.child_rows[0].pop('timestamp')
+        self.write()
+        result = self.scan()
+        self.assertEqual(result['coverage'], 'coverage_unverified')
+        self.assertEqual(result['events'], [])
+        self.child_rows[1]['sourceToolAssistantUUID'] = 'unknown'
+        self.write()
+        self.assertEqual(self.scan()['coverage'], 'coverage_unverified')
+
     def test_file_denial_captures_native_path_and_private_change_digest(self):
         cases = [('Write', {'file_path': './secret.txt', 'content': 'private-fixture-content'}),
                  ('Edit', {'file_path': './secret.txt', 'old_string': 'old-fixture',

@@ -1412,6 +1412,17 @@ def scan_claude(main, session, cwd, since, *, settled, exclusions=None):
         classification = claude_policy(row)
         if classification in {'not_policy_event'}:
             continue
+        if row.get('timestamp') is None:
+            parent = assistants.get(row.get('sourceToolAssistantUUID'))
+            try:
+                if parent is None or parent[1]['path'] != str(path):
+                    raise ValueError('missing same-source tool ancestry')
+                parent_time = agy.timestamp(parent[0].get('timestamp'))
+            except (TypeError, ValueError):
+                incomplete = True
+                continue
+            if parent_time < start:
+                continue
         source = {'path': str(path), 'line': number, 'sha256': line_hash}
         entry = {'classification': classification, 'source': source, 'child_id': child_id,
                  'operation': None, 'operation_status': 'unresolved'}
