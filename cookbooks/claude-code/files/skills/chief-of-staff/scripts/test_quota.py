@@ -322,5 +322,46 @@ class QuotaDecisionTest(unittest.TestCase):
             with self.assertRaises(ValueError): self.check(root, changed)
 
 
+class OwnerRequestTest(unittest.TestCase):
+    def test_origin_receipt_binds_source_and_excludes_tool_result(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, receipt_path = root / 'source.jsonl', root / 'request.json'
+            user = {'type': 'user', 'message': {'role': 'user', 'content': 'fixture'}}
+            source.write_text(json.dumps(user) + '\n')
+            receipt = {'schema': 'owner-request-v1', 'controller_owner': 'controller',
+                       'request_key': 'request-1', 'action_id': 'action-1', 'source_kind': 'native-user',
+                       'source_path': str(source), 'source_sha256': hashlib.sha256(source.read_bytes()).hexdigest(),
+                       'source_locator': {'line': 1}}
+            def write(): receipt_path.write_text(json.dumps(receipt))
+            write()
+            self.assertEqual(quota.owner_request(receipt_path, 'controller', 'action-1')['receipt']['request_key'], 'request-1')
+            with self.assertRaises(ValueError): quota.owner_request(receipt_path, 'foreign', 'action-1')
+            with self.assertRaises(ValueError): quota.owner_request(receipt_path, 'controller', 'action-2')
+            source.write_text(json.dumps({'type': 'user', 'message': {'role': 'user', 'content': 'changed'}}) + '\n')
+            with self.assertRaisesRegex(ValueError, 'source hash changed'):
+                quota.owner_request(receipt_path, 'controller', 'action-1')
+            source.write_text(json.dumps({'type': 'user', 'message': {'role': 'user', 'content': [
+                {'type': 'tool_result', 'tool_use_id': 'fixture'}]}}) + '\n')
+            with self.assertRaises(ValueError): quota.owner_request(receipt_path, 'controller', 'action-1')
+            receipt['source_sha256'] = hashlib.sha256(source.read_bytes()).hexdigest()
+            write()
+            with self.assertRaisesRegex(ValueError, 'not a user record'):
+                quota.owner_request(receipt_path, 'controller', 'action-1')
+            source.write_text(json.dumps({'kind': 'owner decision via question tool', 'answer': 'yes'}))
+            receipt.update(source_kind='question-tool', source_locator='/answer',
+                           source_sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+            write()
+            quota.owner_request(receipt_path, 'controller', 'action-1')
+            receipt['source_locator'] = '/kind'
+            write()
+            with self.assertRaises(ValueError): quota.owner_request(receipt_path, 'controller', 'action-1')
+            source.write_text('A frozen controller brief.')
+            receipt.update(source_kind='controller-brief', source_locator='whole-file',
+                           source_sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+            write()
+            quota.owner_request(receipt_path, 'controller', 'action-1')
+
+
 if __name__ == '__main__':
     unittest.main()

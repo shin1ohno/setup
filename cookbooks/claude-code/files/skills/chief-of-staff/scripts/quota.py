@@ -412,3 +412,71 @@ def read_quota_decision(path, digest, pointer, expected):
         raise ValueError('decision choice does not match the frozen question answer')
     return {'choice': choice, 'source': {'path': str(path), 'sha256': digest, 'pointer': pointer},
             'scope': actual}
+
+
+def owner_request(receipt_path, controller_owner, action_id):
+    """Verify a bounded controller-assigned origin and its real source bytes."""
+    raw = agy.read_regular(receipt_path, limit=1024 * 1024)
+    try:
+        receipt = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise ValueError('invalid owner-request receipt') from error
+    if not isinstance(receipt, dict) or receipt.get('schema') != 'owner-request-v1':
+        raise ValueError('invalid owner-request schema')
+    if receipt.get('controller_owner') != controller_owner or receipt.get('action_id') != action_id:
+        raise ValueError('owner-request controller or action mismatch')
+    if not isinstance(receipt.get('request_key'), str) or not receipt['request_key'].strip():
+        raise ValueError('owner-request request key missing')
+    if not isinstance(action_id, str) or not action_id.strip():
+        raise ValueError('owner-request action ID missing')
+    source_path = receipt.get('source_path')
+    source_digest = receipt.get('source_sha256')
+    if not isinstance(source_path, str) or not Path(source_path).is_absolute():
+        raise ValueError('owner-request source path must be absolute')
+    if not isinstance(source_digest, str) or not re.fullmatch(r'[a-f0-9]{64}', source_digest):
+        raise ValueError('owner-request source hash invalid')
+    source = agy.read_regular(source_path, limit=1024 * 1024)
+    if hashlib.sha256(source).hexdigest() != source_digest:
+        raise ValueError('owner-request source hash changed')
+    kind, locator = receipt.get('source_kind'), receipt.get('source_locator')
+    if kind == 'controller-brief':
+        if locator != 'whole-file' or not source.strip():
+            raise ValueError('controller brief locator or source invalid')
+    elif kind == 'question-tool':
+        try:
+            document = json.loads(source)
+        except (ValueError, UnicodeDecodeError) as error:
+            raise ValueError('question source is invalid JSON') from error
+        if not isinstance(document, dict) or document.get('kind') not in {
+                'owner decision via question tool', 'owner decisions via question tool'}:
+            raise ValueError('question source is not a recorded owner decision')
+        answer = _pointer(document, locator)
+        if not locator.endswith('/answer') or not isinstance(answer, str) or not answer.strip():
+            raise ValueError('question source pointer does not identify an answer')
+    elif kind == 'native-user':
+        if not isinstance(locator, dict) or type(locator.get('line')) is not int or locator['line'] < 1:
+            raise ValueError('native-user locator must identify a line')
+        lines = source.splitlines()
+        if locator['line'] > len(lines):
+            raise ValueError('native-user source line is absent')
+        try:
+            event = json.loads(lines[locator['line'] - 1])
+        except (ValueError, UnicodeDecodeError) as error:
+            raise ValueError('native-user source line is invalid JSON') from error
+        if not isinstance(event, dict):
+            raise ValueError('native-user source is not an object')
+        payload = event.get('payload') if isinstance(event.get('payload'), dict) else {}
+        message = event.get('message') if isinstance(event.get('message'), dict) else {}
+        content = message.get('content')
+        claude_user = (event.get('type') == 'user' and event.get('isSidechain') is not True
+                       and event.get('isMeta') is not True and message.get('role') == 'user'
+                       and (isinstance(content, str) or (isinstance(content, list) and bool(content)
+                            and all(isinstance(item, dict) and item.get('type') == 'text' for item in content))))
+        if not (claude_user or
+                (event.get('type') == 'response_item' and payload.get('type') == 'message' and payload.get('role') == 'user') or
+                (event.get('source') == 'USER_EXPLICIT' and event.get('type') == 'USER_INPUT')):
+            raise ValueError('native-user source is not a user record')
+    else:
+        raise ValueError('unsupported owner-request source kind')
+    return {'receipt': receipt, 'receipt_sha256': hashlib.sha256(raw).hexdigest(),
+            'source_sha256': source_digest}

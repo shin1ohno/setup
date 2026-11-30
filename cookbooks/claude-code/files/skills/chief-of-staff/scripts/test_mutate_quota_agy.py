@@ -12,6 +12,12 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('origin_controller', 'quota.py', "receipt.get('controller_owner') != controller_owner", 'False', 'test_quota.OwnerRequestTest.test_origin_receipt_binds_source_and_excludes_tool_result'),
+    ('origin_action', 'quota.py', "receipt.get('action_id') != action_id", 'False', 'test_quota.OwnerRequestTest.test_origin_receipt_binds_source_and_excludes_tool_result'),
+    ('origin_source_hash', 'quota.py', 'hashlib.sha256(source).hexdigest() != source_digest', 'False', 'test_quota.OwnerRequestTest.test_origin_receipt_binds_source_and_excludes_tool_result'),
+    ('origin_tool_result', 'quota.py', "item.get('type') == 'text'", 'True', 'test_quota.OwnerRequestTest.test_origin_receipt_binds_source_and_excludes_tool_result'),
+    ('origin_question_pointer', 'quota.py', "not locator.endswith('/answer')", 'False', 'test_quota.OwnerRequestTest.test_origin_receipt_binds_source_and_excludes_tool_result'),
+
     ('decision_question', 'quota.py', "doc['question'] != expected.get('question')", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
     ('decision_controller', 'quota.py', "doc['asked_by'] != expected.get('asked_by')", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
 
