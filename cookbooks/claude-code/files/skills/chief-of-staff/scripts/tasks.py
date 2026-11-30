@@ -1454,6 +1454,12 @@ def run(args, root):
                 and (item.get('origin') or {}).get('action_id') == args.action_id]
         if any(item.get('origin', {}).get('source_sha256') != receipt['source_sha256'] for item in same):
             raise ValueError('lineage request source changed')
+        if same:
+            index = read_lineage_index(root, receipt)
+            if any((item.get('lineage') or {}).get('index_head') not in index['heads'] for item in same):
+                raise ValueError('lineage execution index lost a predecessor checkpoint')
+        elif lineage_index_path(root, receipt).exists():
+            raise ValueError('lineage index exists but task history is missing')
         held = [item for item in same if (item.get('policy_hold') or {}).get('state') == 'active']
         if args.continues_task:
             matches = [item for item in held if item['id'] == args.continues_task and item['owner'] == args.owner]
@@ -1537,10 +1543,6 @@ def run(args, root):
             stream.write(frozen)
             stream.flush()
             os.fsync(stream.fileno())
-        if same:
-            index = read_lineage_index(root, task['origin'])
-            if any((item.get('lineage') or {}).get('index_head') not in index['heads'] for item in same):
-                raise ValueError('lineage execution index lost a predecessor checkpoint')
         task['lineage']['index_head'] = append_lineage_index(root, task['origin'],
             {'kind': 'member', 'task_id': task_id, 'origin_receipt_sha256': origin['receipt_sha256']},
             create=not same)

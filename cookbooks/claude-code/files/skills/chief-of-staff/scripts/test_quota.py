@@ -751,6 +751,15 @@ class NewTaskOriginTest(unittest.TestCase):
                     {'kind': 'reserve', 'task_id': task['id'], 'attempt': 1},
                     expected_head=task['lineage']['index_head'])
 
+    def test_new_action_refuses_a_journal_with_missing_task_history(self):
+        task = tasks.run(self.args(), self.root)['task']
+        index_path = tasks.lineage_index_path(self.root, task['origin'])
+        task_file = tasks.task_path(self.root, task['id'])
+        task_file.unlink()
+        with self.assertRaisesRegex(ValueError, 'index exists but task history is missing'):
+            tasks.run(self.args(), self.root)
+        self.assertTrue(index_path.is_file())
+
     def test_zero_execution_reconciles_predecessor_across_reruns(self):
         first = tasks.run(self.args(), self.root)['task']
         first['quota_policy'] = 'legacy'
