@@ -1413,6 +1413,11 @@ def run(args, root):
     if ((getattr(args, 'kind', None) == 'agy')
             or (task.get('attempts') and task['attempts'][-1].get('kind') == 'agy')):
         require_agy_contract(task)
+        if args.command in {'attempt', 'launch-command', 'bind', 'worker-open', 'helper-open',
+                            'helper-delegate', 'helper', 'worker-start', 'helper-start'}:
+            route = args.route if args.command == 'attempt' else (task.get('attempts') or [{}])[-1].get('route')
+            if route != 'herdr1' or getattr(args, 'machine', None) or getattr(args, 'remote_cwd', None):
+                raise ValueError('agy requires local herdr1 at every dispatch ingress')
     strict = task.get("contract") == "envelope-v1"
     if (args.owner and args.owner != task["owner"]) or (strict and args.command != "show" and not args.owner):
         raise ValueError("mutation requires this task's verified controller owner")
@@ -1973,6 +1978,10 @@ def run(args, root):
         if task["state"] not in {"starting", "running", "reviewing"}:
             raise ValueError("bind requires a live attempt")
         attempt = task["attempts"][-1]
+        if attempt.get('kind') == 'agy':
+            verifier = getattr(placement, 'verify_agy_started', None)
+            if not attempt.get('placement') or verifier is None or not verifier(root, task, attempt):
+                raise ValueError('agy bind requires a verified managed native start')
         if attempt.get('placement'):
             if args.rebind:
                 raise ValueError('placement bindings are immutable; reconcile and reserve a new attempt')

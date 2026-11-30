@@ -19,7 +19,7 @@ class AgyDispatchTest(unittest.TestCase):
             root = Path(directory)
             task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'starting',
                     'contract': 'envelope-v1', 'quota_policy': 'auto-v1',
-                    'attempts': [{'number': 1, 'kind': 'agy', 'model': 'gemini-4-hydrogen-medium',
+                    'attempts': [{'number': 1, 'kind': 'agy', 'route': 'herdr1', 'model': 'gemini-4-hydrogen-medium',
                                   'effort': 'medium', 'execution_context': {'execution_cwd': directory},
                                   'default_launch_plan': {'harness': 'agy', 'argv': ['agy'],
                                                           'env_set': {}, 'env_unset': []}}]}
@@ -50,6 +50,22 @@ class AgyDispatchTest(unittest.TestCase):
         self.assertEqual(argv[-2:], ['--prompt-interactive', 'hello'])
         self.assertNotIn('--print', argv)
         self.assertNotIn('--continue', argv)
+
+    def test_bind_requires_local_route_and_managed_native_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'starting',
+                    'contract': 'envelope-v1', 'quota_policy': 'auto-v1', 'history': [],
+                    'attempts': [{'number': 1, 'kind': 'agy', 'route': 'hc'}]}
+            tasks.save_task(root, task)
+            args = tasks.parser().parse_args(['bind', task['id'], '--owner', 'controller', '--pane', 'w1:p1'])
+            with self.assertRaisesRegex(ValueError, 'local herdr1'):
+                tasks.run(args, root)
+            task['attempts'][0]['route'] = 'herdr1'
+            tasks.save_task(root, task)
+            with self.assertRaisesRegex(ValueError, 'verified managed native start'):
+                tasks.run(args, root)
+            self.assertNotIn('pane', tasks.read_task(root, task['id'])['attempts'][0])
 
 
 if __name__ == '__main__':
