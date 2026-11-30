@@ -553,7 +553,8 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
     entries = index.get('entries')
     if not isinstance(entries, list) or not isinstance(tasks, list):
         raise ValueError('lineage execution index is malformed')
-    legacy = [task for task in tasks if task.get('pre_cutover') is True
+    legacy = [task for task in tasks if (task.get('pre_cutover') is True or
+              (not task.get('origin') and not task.get('request_key')))
               and any(a.get('kind') in {'codex', 'agy'} for a in task.get('attempts', []))]
     same_child = [task for task in legacy if child and (task.get('linear') or {}).get('child') == child]
     pre_cutover = [task for task in legacy if task in same_child or

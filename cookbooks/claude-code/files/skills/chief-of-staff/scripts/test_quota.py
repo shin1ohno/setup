@@ -531,6 +531,9 @@ class LineageExecutionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             quota.lineage_execution([old], 'request-1', 'action-1', self.index(),
                                     child='SH1-124', parent='SH1-2', predecessor='old')
+        old.pop('pre_cutover')
+        with self.assertRaisesRegex(ValueError, 'pre-cutover predecessor'):
+            quota.lineage_execution([old], 'request-1', 'action-1', self.index(), child='SH1-123')
 
     def test_uncertain_allocations_never_prove_no_prior_execution(self):
         base = {'task_id': 'one', 'request_key': 'request-1', 'action_id': 'action-1', 'kind': 'allocated_shell'}
