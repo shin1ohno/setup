@@ -280,6 +280,14 @@ If the output matches the target, drop the ssh wrapper and run the command direc
 
 Origin: 2026-04-23 weave — ssh'd to a host the session already ran on.
 
+**The owner's other machine is the mirror case.** A command written for the owner's Mac (an `ssh -L` tunnel, a browser login) fails when it runs on pro-dev, and an address that works from pro-dev may not work from the Mac. Before handing it over:
+
+1. Say which machine runs it, and that a `!` prefix runs it on this session's host instead.
+2. Check the route from that machine to the target. pro-dev sees an incoming session's source in `who` / `ss -tnp`; `ip neigh show <addr>` turns it into a MAC (`bc:24:11:…` is a Proxmox guest, so a subnet router); `home-monitor/contracts/devices.json` names the guest; `tailscale status` lists the owner's machines.
+3. With the route unknown, use the target's Tailscale name (`shin1ohno@pro-dev`). Tailscale SSH authenticates by tailnet identity (check mode asks for one browser login) and allows `ssh -L`; the LAN IP goes to sshd, which may not hold the Mac's key.
+
+Origin: 2026-11-30 SH1-351 owner OAuth purge. The owner first ran the Mac command in a pro-dev shell (`ssh -L` to itself took port 51381, and the helper's bind failed with `OSError`). The corrected command then used `shin1ohno@192.168.1.64`, which reached pro-dev's sshd through the Tailscale subnet router (source 192.168.1.60, CT 102) and asked for a password. `shin1ohno@pro-dev` worked.
+
 ## ssh-reachability-probe
 
 Trigger: you are about to (a) frame a step as "please run this on <host>" / present `! ssh/scp ...`, (b) claim "no key for <host>" / "this shell cannot reach <host>", or (c) design a flow around <host> being unreachable.
@@ -358,6 +366,7 @@ Origin: 2026-09-27/28 agent-pilot — three compound commands (a `gh aw compile`
 1. **パスは絶対、または同一ブロック内合成**: 相対パスを使うなら同じブロック内で `cd /abs/path && …` に続けます。cargo は `--manifest-path /abs/Cargo.toml`、git は `git -C /abs/path`（git-commit.md の Claude 側 `git -C` ルールのユーザー実行ブロック版）。セッション中に複数リポを触った場合、ユーザーの端末 cwd は Claude の作業対象リポと一致しない前提で書きます。
 2. **Pre-emit scan の 2 項目追加**: 既存の scratchpad パス検査・GPG チェーン切断検査（git-commit.md）に加え、emit 直前にブロックを見直します: (a) ブロック内の相対パスが、ブロック自身の cd 先と別のリポ / ディレクトリを指していないか、(b) `</parameter>` 等のツール呼び出しタグ断片が（特に末尾行に）混入していないか。混入 1 つでユーザーの round-trip が丸ごと無駄になります。
 3. **タグ断片の検出時の回復**: 自分の出力への `</parameter>` 混入を検出した、またはユーザーの実行失敗報告で判明した場合は、CLAUDE.md「Malformed tool call recovery」と同じ文脈飽和シグナルとして扱います（同ルールの発生回数カウントに含める）。
-4. **1 行が長すぎる / 連結が深い `!` ブロックは分割する**: `&&` 連結が 4 段以上、または 1 行が目安 200 文字を超えると、ユーザーは貼る前に内容を確認できず、貼り付け時の改行崩れも起きます。内容を Write でスクリプトにしてから `! bash /abs/path/script.sh` の 1 行にする方法もあります。対話プロンプト（パスフレーズ・確認）を含む手順を 1 段ずつに割るのは、途中で失敗しても後段が `&&` で連鎖し、どの段で落ちたか判別できなくなるためです。checkpoint には期待値（`subkey=1` 等）を明記し、「期待値でなければ次に進まない」と書きます。Origin: 2026-08-01 — 鍵投入手順を 7 段 `&&` 連結の 1 行で出してユーザーから分割を要求され、さらに連結形では途中段の無音失敗（保護付き subkey の drop）が検出できず secret のバージョンを 2 つ無駄にした。
+4. **連結が深い `!` ブロックは分割する**: `&&` 連結が 4 段以上になると、ユーザーは貼る前に内容を確認できません。内容を Write でスクリプトにしてから `! bash /abs/path/script.sh` の 1 行にする方法もあります。対話プロンプト（パスフレーズ・確認）を含む手順を 1 段ずつに割るのは、途中で失敗しても後段が `&&` で連鎖し、どの段で落ちたか判別できなくなるためです。checkpoint には期待値（`subkey=1` 等）を明記し、「期待値でなければ次に進まない」と書きます。Origin: 2026-08-01 — 鍵投入手順を 7 段 `&&` 連結の 1 行で出してユーザーから分割を要求され、さらに連結形では途中段の無音失敗（保護付き subkey の drop）が検出できず secret のバージョンを 2 つ無駄にした。
+5. **ユーザーが自分の端末に貼る行は 1 行約 100 文字まで**: Claude の画面からコピーした行は、端末幅で折り返した位置で割れることがあります。`\` 継続の複数行は、コピーした `\` の後ろに空白が付くと継続が切れます。長いパスは `F=/abs/path` の 1 行に分け、本体の行では `"$F"` を使います。長い URL はドラッグで選択してコピーさせず、端末上でクリックして開いてもらいます。貼り付けで割れたらしい報告（`hostname contains invalid characters`、`command not found: <引数>`、URL の途中に空白）が来たら、貼られた文字列で割れ目を確かめてから出し直します。Origin: 2026-11-30 SH1-351 の所有者 OAuth purge。`\` 継続の 3 行は `hostname contains invalid characters` で失敗しました。約 190 文字の 1 行も、リモートコマンドの途中で割れました。約 370 文字の認可 URL は、折り返しをまたいでドラッグでコピーされ、`scope=offlin%20e_access` になって Hydra に `invalid_scope` で拒否されました。`F=` の行と約 106 文字の ssh 行の組み合わせと、URL のクリックで成功しました。
 
 Origin: 2026-06-23 — 別ブロックの cd 前提の相対パス `open target/dashboard_shibuya.html` がユーザー端末 cwd で does-not-exist ×2（実体は sibling リポ側）; 2026-06-27 — `!` ブロック末尾に `</parameter>` が混入したままユーザーが実行しコマンド破壊、1 往復無駄。

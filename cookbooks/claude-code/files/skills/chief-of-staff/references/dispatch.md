@@ -761,6 +761,25 @@ checks these conditions itself. Any other widening, and any change to the task's
 authorized scope or criteria, still needs the owner's answer through the
 question tool.
 
+When the task may need the owner to run something (an OAuth login, a purge, a
+command on their own computer), the brief also sets these rules for any helper
+the owner runs. SH1-351 took five owner runs for one OAuth purge, because its
+helper printed only `OSError` and "Authorization was not completed.":
+
+- The helper's first output line names the computer to run it on. It checks its
+  preconditions (a free port, the right host) before starting, and on failure
+  names the cause, for example "port 51381 is in use: is this running on the
+  server itself?".
+- On failure it prints the error text, not only the exception type. On an OAuth
+  callback error it prints `error` and `error_description`, which carry no
+  secret.
+- The owner opens a long URL by clicking it in the terminal. Never ask them to
+  copy it by dragging: a wrapped URL copied that way gained a space, and Hydra
+  refused the scope.
+- A command the owner pastes follows "User-run block self-containment" in
+  `~/ManagedProjects/setup/.claude/rules/shell.md`: lines of about 100
+  characters at most, and no `\` continuation.
+
 When the brief carries past context (findings, decisions, known workarounds),
 mark it as already given and tell the worker to recall only for what the brief
 does not give, with search terms that are not already in the brief. SH1-230
