@@ -132,6 +132,7 @@ def parser():
         new.add_argument("--" + field, required=True, type=nonempty)
     new.add_argument("--acceptance", action="append", required=True, type=nonempty)
     new.add_argument("--contract", choices=("legacy", "envelope-v1"), default="envelope-v1")
+    new.add_argument("--quota-policy", choices=("auto-v1", "legacy"))
     new.add_argument("--max-attempts", type=positive, default=3)
     new.add_argument("--fresh-worker", action="store_true",
                      help="User requires a fresh agent and pane; prohibit worker reuse")
@@ -232,12 +233,14 @@ def parser():
             else:
                 cmd.add_argument("--acceptance", action="append", required=True, type=nonempty)
         elif name == "attempt":
-            cmd.add_argument("--kind", choices=("claude", "codex"), required=True)
+            cmd.add_argument("--kind", choices=("claude", "codex", "agy"), required=True)
             cmd.add_argument("--model", required=True, type=nonempty)
             cmd.add_argument("--reason", required=True, type=nonempty)
             cmd.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"))
             cmd.add_argument("--route", choices=("hc", "herdr1", "agent", "herdr"), default="herdr",
                              help="Launch route; herdr is a legacy unspecified terminal route")
+            cmd.add_argument("--default-plan", type=nonempty,
+                             help="Prepared native default plan for agy")
             cmd.add_argument("--plan", type=nonempty,
                              help="Launch plan file used for this attempt; omit for default launches")
             cmd.add_argument("--profile", choices=("common", "dev", "cos", "writing"), required=True,
@@ -1103,6 +1106,11 @@ def linear_audit(root, owner):
     return {"tasks": lag, "parents": overdue, "waivers": waiver_records(tasks, owner)}
 
 
+def require_agy_contract(task):
+    if task.get('contract') != 'envelope-v1' or task.get('quota_policy') != 'auto-v1':
+        raise ValueError('agy requires envelope-v1 and auto-v1')
+
+
 def run(args, root):
     if args.command in {"project-get", "project-set"}:
         key = repository_key(args.cwd)
@@ -1139,6 +1147,7 @@ def run(args, root):
             "acceptance": args.acceptance, "state": "queued",
             "max_attempts": args.max_attempts, "attempts": [], "history": [],
             "fresh_worker": args.fresh_worker, "contract": args.contract,
+            "quota_policy": args.quota_policy,
             "created_at": now(), "last_report": None, "report_pending": False,
         }
         if args.linear_child:
@@ -1157,6 +1166,9 @@ def run(args, root):
 
     task = read_task(root, args.task_id)
     result = {}
+    if ((getattr(args, 'kind', None) == 'agy')
+            or (task.get('attempts') and task['attempts'][-1].get('kind') == 'agy')):
+        require_agy_contract(task)
     strict = task.get("contract") == "envelope-v1"
     if (args.owner and args.owner != task["owner"]) or (strict and args.command != "show" and not args.owner):
         raise ValueError("mutation requires this task's verified controller owner")
@@ -1304,6 +1316,11 @@ def run(args, root):
             raise ValueError("reconcile the existing attempt before reserving another")
         if len(task["attempts"]) >= task["max_attempts"]:
             raise ValueError("attempt budget exhausted; explicit user extension required")
+        if args.kind == 'agy':
+            # S3 must register a scoped selection before this ingress can dispatch.
+            raise ValueError('agy requires a registered quota selection')
+        if args.default_plan:
+            raise ValueError('default-plan is agy-only')
         if strict and (args.model == "default" or not args.effort):
             raise ValueError("choose an explicit model and effort before dispatch")
         previous = task["attempts"][-1] if task["attempts"] else None
