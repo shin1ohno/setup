@@ -171,6 +171,25 @@ class NativeWorld:
 
 
 class PlacementTest(unittest.TestCase):
+    def test_hc_worker_recipe_cannot_change_frozen_prompt(self):
+        world = self.world('hc')
+        task = self.task('hc')
+        recipe = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'frozen request']), self.root)
+        recipe['argv'][-1] = 'different request'
+        path = self.root / task / 'tampered-launch.json'
+        path.write_text(json.dumps(recipe))
+        args = tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                                          '--hc-session', 'fixture', '--launch-file', str(path)])
+        before = self.creates(world)
+        with self.assertRaisesRegex(ValueError, 'immutable profile/session/options'):
+            tasks.run(args, self.root)
+        self.assertEqual(self.creates(world), before)
+        recipe['argv'][-1] = 'frozen request'
+        path.write_text(json.dumps(recipe))
+        self.assertIn('placement', tasks.run(args, self.root))
+        self.assertGreater(len(self.creates(world)), len(before))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

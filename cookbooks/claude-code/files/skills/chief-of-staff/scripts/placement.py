@@ -1276,8 +1276,11 @@ def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
                 prefix[1:1] = ['--resume', session] if attempt['kind'] == 'claude' else ['resume', session]
             wanted = sanitized(plan, task, attempt, root, hc)
             actual = sanitized(recipe, task, attempt, root, hc)
+            turn = attempt.get('turn_launch_request') or {}
             if (recipe['argv'][:len(prefix)] != prefix
                     or len(recipe['argv']) != len(prefix)+1+len(attempt.get('launch_options', []))
+                    or not isinstance(turn.get('prompt'), str)
+                    or recipe['argv'][len(prefix)] != turn['prompt']
                     or (attempt.get('launch_options') and recipe['argv'][-len(attempt['launch_options']):] != attempt['launch_options'])
                     or actual['env_set'] != wanted['env_set'] or actual['env_unset'] != wanted['env_unset']):
                 raise ValueError('launch recipe differs from immutable profile/session/options')
