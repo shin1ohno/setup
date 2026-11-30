@@ -21,6 +21,16 @@ import uuid
 from urllib.parse import urlsplit
 
 try:
+    import agy
+except ModuleNotFoundError as error:
+    if error.name != 'agy':
+        raise
+    spec = importlib.util.spec_from_file_location('agy', Path(__file__).with_name('agy.py'))
+    agy = importlib.util.module_from_spec(spec)
+    sys.modules['agy'] = agy
+    spec.loader.exec_module(agy)
+
+try:
     import placement
 except ModuleNotFoundError as error:
     if error.name != 'placement':
@@ -1207,6 +1217,36 @@ def run(args, root):
         return {"task": task}
     if args.command == "launch-command":
         attempt = task["attempts"][-1]
+        if attempt.get('kind') == 'agy':
+            plan = attempt.get('default_launch_plan')
+            if not plan or plan.get('harness') != 'agy':
+                raise ValueError('agy requires its frozen default plan')
+            turn = attempt.get('turn_launch_request')
+            if turn is not None and turn.get('prompt') != args.prompt:
+                raise ValueError('the frozen turn request cannot change')
+            turn = {'prompt': args.prompt}
+            first = next((a.get('original_launch_request') for a in task['attempts']
+                          if a.get('kind') == 'agy' and a.get('original_launch_request')), None)
+            if attempt.get('reuse') and not first:
+                raise ValueError('resume requires the frozen first request')
+            if not attempt.get('reuse'):
+                first = attempt.get('original_launch_request') or turn
+                if first.get('prompt') != args.prompt:
+                    raise ValueError('the frozen original request cannot change')
+                attempt['original_launch_request'] = first
+            attempt['turn_launch_request'] = turn
+            log = task_path(root, task['id']).parent / ('agy-cli-%s.log' % attempt['number'])
+            argv = agy.launch_argv(plan['argv'][0], attempt['model'], attempt['effort'], log,
+                                   args.prompt, attempt.get('resume_session'))
+            env_unset = list(dict.fromkeys([*plan['env_unset'], *sorted(placement.CONTROLLER_ENV)]))
+            env_set = {k: v for k, v in plan['env_set'].items() if k not in placement.CONTROLLER_ENV}
+            env = ['/usr/bin/env']
+            for key in env_unset:
+                env += ['-u', key]
+            env += [key + '=' + value for key, value in env_set.items()]
+            save_task(root, task)
+            return {'argv': argv, 'env_set': env_set, 'env_unset': env_unset,
+                    'command': shlex.join(env + argv), 'cwd': attempt['execution_context']['execution_cwd']}
         plan = attempt.get("launch_plan")
         if not plan or not plan.get("launch_ready") or plan.get("harness") != attempt["kind"]:
             raise ValueError("launch-command requires a recorded ready profile plan")
@@ -1459,6 +1499,40 @@ def run(args, root):
         if task["state"] not in {"starting", "running", "reviewing"}:
             raise ValueError("observe requires a live attempt")
         attempt = task["attempts"][-1]
+        if attempt.get('kind') == 'agy':
+            attempt['observed_model'] = attempt['observed_effort'] = None
+            attempt.pop('observed_agy_proof', None)
+            save_task(root, task)
+            if args.remote_cwd is not None or attempt.get('route') != 'herdr1':
+                raise ValueError('agy observation requires local herdr1')
+            if not hasattr(placement, 'verify_agy_started'):
+                raise ValueError('agy native process proof is unavailable')
+            first = next((a.get('original_launch_request') for a in task['attempts']
+                          if a.get('kind') == 'agy' and a.get('original_launch_request')), None)
+            if not first:
+                raise ValueError('agy original request is not frozen')
+            original = first['prompt']
+            turn = attempt['turn_launch_request']['prompt']
+            if args.launch_prompt is not None and args.launch_prompt != turn:
+                raise ValueError('launch-prompt does not match frozen turn')
+            before = placement.verify_agy_started(root, task, attempt)
+            metadata = args.transcript.parent.parent.parent.parent.parent / 'cache' / 'conversation_metadata.json'
+            identity = agy.native_identity(args.transcript, metadata,
+                attempt['execution_context']['execution_cwd'], original, turn,
+                attempt['created_at'], reuse=attempt.get('reuse', False))
+            if attempt.get('resume_session') and attempt['resume_session'] != identity['session']:
+                raise ValueError('resumed session identity changed')
+            observed = agy.completed(identity, attempt['created_at'], attempt['model'], attempt['effort'])
+            after = placement.verify_agy_started(root, task, attempt)
+            if before != after:
+                raise ValueError('agy native process changed during observation')
+            attempt.update(observed_model=observed['model'], observed_effort=observed['effort'],
+                           observed_source=str(args.transcript), observed_session=identity['session'])
+            attempt['observed_agy_proof'] = {k: v for k, v in identity.items() if k != 'records'}
+            attempt['observed_agy_proof'].update(process=after, response_indexes=observed['response_indexes'])
+            event(task, 'Observed ' + observed['model'] + ' / ' + observed['effort'], [str(args.transcript)])
+            save_task(root, task)
+            return {'observed': {'model': observed['model'], 'effort': observed['effort']}}
         if args.remote_cwd is not None or attempt.get("observed_remote_cwd") is not None:
             # A failed remote re-observation must not leave a usable old proof.
             attempt["observed_model"] = attempt["observed_effort"] = None

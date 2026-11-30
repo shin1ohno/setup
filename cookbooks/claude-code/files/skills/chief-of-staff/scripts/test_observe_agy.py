@@ -3,8 +3,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import agy
+import tasks
 
 SESSION = '63203c83-4313-414d-a39a-981ab955448c'
 SINCE = '2026-11-29T06:08:23+00:00'
@@ -104,6 +106,28 @@ class NativeEvidenceTest(unittest.TestCase):
             agy.read_regular(alias / self.transcript.name)
         with self.assertRaises(ValueError):
             agy.read_regular(self.transcript, limit=1)
+
+    def test_task_adapter_freezes_request_and_clears_failed_observation(self):
+        root = self.root / 'ledger'
+        root.mkdir()
+        task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'running',
+                'contract': 'envelope-v1', 'quota_policy': 'auto-v1', 'history': [],
+                'attempts': [{'kind': 'agy', 'route': 'herdr1', 'created_at': SINCE,
+                              'model': 'gemini-4-hydrogen-high', 'effort': 'high',
+                              'original_launch_request': {'prompt': 'hello'},
+                              'turn_launch_request': {'prompt': 'hello'},
+                              'execution_context': {'execution_cwd': str(self.cwd)}}]}
+        tasks.save_task(root, task)
+        argv = ['observe', task['id'], '--owner', 'controller', '--transcript', str(self.transcript)]
+        with patch.object(tasks.placement, 'verify_agy_started', return_value={'pid': 1}, create=True):
+            self.assertEqual(tasks.run(tasks.parser().parse_args(argv), root)['observed'],
+                             {'model': 'gemini-4-hydrogen-high', 'effort': 'high'})
+            with self.assertRaisesRegex(ValueError, 'frozen turn'):
+                tasks.run(tasks.parser().parse_args(argv + ['--launch-prompt', 'wrong']), root)
+        current = tasks.read_task(root, task['id'])['attempts'][-1]
+        self.assertIsNone(current['observed_model'])
+        self.assertIsNone(current['observed_effort'])
+        self.assertEqual(current['original_launch_request']['prompt'], 'hello')
 
     def test_unsupported_models_refuse(self):
         for name in ('gemini-4-hydrogen-xhigh', 'gemini-4-neon-low', 'gemini-pro-orchestrator'):
