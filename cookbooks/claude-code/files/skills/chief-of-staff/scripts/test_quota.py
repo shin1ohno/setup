@@ -1654,6 +1654,11 @@ class ClaudePolicyScanTest(unittest.TestCase):
         result = quota.scan_claude(self.main, self.session, self.cwd, '2026-11-29T06:08:23Z',
                                    settled=True, exclusions=[excluded])
         self.assertEqual(result['audit_findings'][0]['status'], 'no_match')
+        self.child_rows[0].pop('timestamp')
+        self.write()
+        result = quota.scan_claude(self.main, self.session, self.cwd, '2026-11-29T06:08:23Z',
+                                   settled=True, exclusions=[excluded])
+        self.assertFalse(result['audit_complete'])
 
     def test_claude_acceptance_observes_reissue_and_allows_disjoint_work(self):
         excluded = {'category': 'command', 'digest': 'a' * 64,
