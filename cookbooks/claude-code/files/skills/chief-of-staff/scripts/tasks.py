@@ -2321,8 +2321,10 @@ def run(args, root):
         for member in lineage['members']:
             prior_task = task if member['task'] == task['id'] else read_task(root, member['task'])
             if (prior_task['id'] != task['id'] and prior_task.get('attempts')
-                    and prior_task.get('state') in {'starting', 'running', 'reviewing'}):
-                raise ValueError('another task in this lineage still has an active writer')
+                    and prior_task.get('state') in {'starting', 'running', 'reviewing', 'needs-user'}):
+                verifier = getattr(placement, 'verify_lineage_settled', None)
+                if verifier is None or verifier(root, prior_task) is not True:
+                    raise ValueError('another task in this lineage still has an active writer or unverified settlement')
             for prior in prior_task.get('attempts', []):
                 if prior.get('kind') != args.kind:
                     verifier = getattr(placement, 'verify_legacy_reroute', None)

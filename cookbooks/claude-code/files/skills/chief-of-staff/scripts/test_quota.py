@@ -985,6 +985,10 @@ class NewTaskOriginTest(unittest.TestCase):
             '--model', 'sonnet', '--effort', 'medium', '--reason', 'fixture', '--profile', 'dev'])
         with self.assertRaisesRegex(ValueError, 'lineage still has an active writer'):
             tasks.run(args, self.root)
+        predecessor['state'] = 'needs-user'
+        tasks.save_task(self.root, predecessor)
+        with self.assertRaisesRegex(ValueError, 'unverified settlement'):
+            tasks.run(args, self.root)
 
     def test_remote_codex_and_auto_v1_refuse_before_allocation(self):
         task = tasks.run(self.args(), self.root)['task']
