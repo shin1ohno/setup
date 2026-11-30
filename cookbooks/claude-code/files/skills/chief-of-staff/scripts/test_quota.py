@@ -77,6 +77,18 @@ class AgyContractTest(unittest.TestCase):
 
 
 class NativeQuotaTest(unittest.TestCase):
+    def test_owner_candidate_order_and_review_author_separation(self):
+        self.assertEqual(quota.candidate_order('codex'), ['codex', 'claude', 'agy'])
+        self.assertEqual(quota.candidate_order('either'), ['codex', 'claude', 'agy'])
+        self.assertEqual(quota.candidate_order('claude'), ['claude', 'codex', 'agy'])
+        self.assertEqual(quota.candidate_order('agy'), ['agy', 'codex', 'claude'])
+        for author in ('codex', 'claude', 'agy'):
+            self.assertEqual(quota.candidate_order('review', review_author=author),
+                             [item for item in ('codex', 'claude', 'agy') if item != author])
+        for preferred, author in (('review', None), ('codex', 'claude'), ('unknown', None)):
+            with self.assertRaises(ValueError):
+                quota.candidate_order(preferred, review_author=author)
+
     def claude(self):
         return {'type': 'assistant', 'isApiErrorMessage': True, 'error': 'rate_limit',
                 'apiErrorStatus': 429, 'quotaLimits': {'status': 'rejected', 'resetsAt': 101,

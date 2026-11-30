@@ -40,7 +40,7 @@ def launch_argv(executable, model, effort, log_path, prompt, session=None):
     return argv
 
 
-def read_regular(path, limit=LIMIT):
+def _open_regular(path):
     path = Path(path)
     if not path.is_absolute() or '..' in path.parts:
         raise ValueError('native evidence path must be absolute without traversal')
@@ -53,6 +53,11 @@ def read_regular(path, limit=LIMIT):
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     finally:
         os.close(directory)
+    return fd
+
+
+def read_regular(path, limit=LIMIT):
+    fd = _open_regular(path)
     try:
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
@@ -76,18 +81,7 @@ def read_regular(path, limit=LIMIT):
 
 def read_json_lines(path, limit=LIMIT):
     """Read a stable transcript with a per-record, not per-session, limit."""
-    path = Path(path)
-    if not path.is_absolute() or '..' in path.parts:
-        raise ValueError('native evidence path must be absolute without traversal')
-    directory = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in path.parts[1:-1]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-            os.close(directory)
-            directory = child
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    finally:
-        os.close(directory)
+    fd = _open_regular(path)
     with os.fdopen(fd, 'rb') as stream:
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode):

@@ -112,6 +112,19 @@ def codex_rollout(record, now):
     return unknown('rollout_does_not_prove_available')
 
 
+def candidate_order(preferred, *, review_author=None):
+    """Return the owner's fixed preference order before feasibility filtering."""
+    orders = {'codex': ('codex', 'claude', 'agy'), 'either': ('codex', 'claude', 'agy'),
+              'claude': ('claude', 'codex', 'agy'), 'agy': ('agy', 'codex', 'claude')}
+    if preferred == 'review':
+        if review_author not in {'codex', 'claude', 'agy'}:
+            raise ValueError('review requires a known author harness')
+        return [item for item in orders['codex'] if item != review_author]
+    if preferred not in orders or review_author is not None:
+        raise ValueError('unknown or inconsistent preferred harness')
+    return list(orders[preferred])
+
+
 def select(candidates, signals, now):
     """Choose only by structured status; callers must enforce policy and lineage."""
     skipped = []
