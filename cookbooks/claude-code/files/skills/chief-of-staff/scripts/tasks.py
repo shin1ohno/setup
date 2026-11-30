@@ -1275,6 +1275,25 @@ def append_lineage_index(root, origin, event_item, *, create=False, expected_hea
     return digest
 
 
+def lineage_zero_execution(root, task):
+    """Reconcile the durable index against all surviving task records."""
+    origin = task.get('origin')
+    if not isinstance(origin, dict):
+        raise ValueError('zero-execution proof requires a frozen request origin')
+    snapshot = lineage_snapshot(root, task)
+    index = read_lineage_index(root, origin)
+    all_tasks = ledger_tasks(root)
+    predecessor_id = origin.get('predecessor')
+    predecessor = next((item for item in all_tasks if item.get('id') == predecessor_id), None)
+    if predecessor_id and predecessor is None:
+        raise ValueError('lineage predecessor is missing')
+    old_predecessor = predecessor_id if predecessor and not predecessor.get('origin') else None
+    linear = task.get('linear') or {}
+    execution = quota.lineage_execution(all_tasks, origin['request_key'], origin['action_id'], index,
+        child=linear.get('child'), parent=linear.get('parent'), predecessor=old_predecessor)
+    return {**execution, 'index_head': index['heads'][-1], 'lineage_digest': snapshot['digest']}
+
+
 def registered_codex_signal(root, task, receipt, *, codex_home, executable, at):
     """Re-read ledger-registered bytes; a matching caller file is not a receipt."""
     if receipt not in task.get('quota_rpc_history', []):

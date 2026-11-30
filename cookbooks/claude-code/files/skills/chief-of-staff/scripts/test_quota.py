@@ -696,6 +696,7 @@ class NewTaskOriginTest(unittest.TestCase):
         index = tasks.read_lineage_index(self.root, task['origin'])
         self.assertEqual([entry['kind'] for entry in index['entries']], ['member'])
         self.assertEqual(index['heads'][-1], task['lineage']['index_head'])
+        self.assertTrue(tasks.lineage_zero_execution(self.root, task)['no_prior_execution'])
         task['quota_policy'] = 'legacy'
         tasks.save_task(self.root, task)
         args = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',
@@ -711,6 +712,7 @@ class NewTaskOriginTest(unittest.TestCase):
         tasks.append_lineage_index(self.root, task['origin'],
             {'kind': 'ambiguous_start', 'task_id': task['id'], 'attempt': 1}, expected_head=task['lineage']['index_head'])
         self.assertNotEqual(before, tasks.lineage_snapshot(self.root, task)['digest'])
+        self.assertFalse(tasks.lineage_zero_execution(self.root, task)['no_prior_execution'])
         path = tasks.lineage_index_path(self.root, task['origin'])
         lines = path.read_bytes().splitlines(keepends=True)
         path.write_bytes(lines[0])
