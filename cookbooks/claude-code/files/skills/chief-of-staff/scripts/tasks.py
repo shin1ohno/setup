@@ -1446,6 +1446,8 @@ def require_agy_contract(task):
 
 
 def freeze_launch_request(task, attempt, prompt):
+    if not isinstance(prompt, str) or not prompt or len(prompt.encode()) > 1024 * 1024:
+        raise ValueError('launch request must be nonempty and bounded')
     turn = attempt.get('turn_launch_request')
     if turn is not None and turn.get('prompt') != prompt:
         raise ValueError('the frozen turn request cannot change')

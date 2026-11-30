@@ -1172,7 +1172,7 @@ def continuation_plan(path, digest, expected, exclusions, rejected_turn):
         raise ValueError('continuation plan scope changed')
     if doc['target'] not in {'claude', 'codex', 'agy'} or doc['exclusions_digest'] != exclusion_digest(exclusions):
         raise ValueError('continuation plan target or exclusions changed')
-    if not isinstance(rejected_turn, str) or not rejected_turn.strip():
+    if not isinstance(rejected_turn, str) or not rejected_turn.strip() or len(rejected_turn.encode()) > 1024 * 1024:
         raise ValueError('exclusion_scope_unavailable')
     if doc['rejected_turn_sha256'] != hashlib.sha256(rejected_turn.encode()).hexdigest():
         raise ValueError('exclusion_scope_unavailable')

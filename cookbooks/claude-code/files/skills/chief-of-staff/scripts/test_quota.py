@@ -476,6 +476,10 @@ class QuotaDecisionTest(unittest.TestCase):
                     check(changed)
             with self.assertRaisesRegex(ValueError, 'exclusion_scope_unavailable'):
                 check(doc, source=None)
+            oversized = 'x' * (1024 * 1024 + 1)
+            too_large = dict(doc, rejected_turn_sha256=hashlib.sha256(oversized.encode()).hexdigest(), excluded_scope='x')
+            with self.assertRaisesRegex(ValueError, 'exclusion_scope_unavailable'):
+                check(too_large, source=oversized)
 
     def test_continuation_cannot_replay_an_operation_reference(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1098,6 +1102,10 @@ class NewTaskOriginTest(unittest.TestCase):
                             'env_unset': [], 'env_set': {}}, 'launch_options': []}]
         tasks.save_task(self.root, task)
         args = tasks.parser().parse_args(['launch-command', task['id'], '--owner', 'controller', '--prompt', 'original'])
+        args.prompt = 'x' * (1024 * 1024 + 1)
+        with self.assertRaisesRegex(ValueError, 'nonempty and bounded'):
+            tasks.run(args, self.root)
+        args.prompt = 'original'
         tasks.run(args, self.root)
         args.prompt = 'changed'
         with self.assertRaisesRegex(ValueError, 'frozen turn request'):
