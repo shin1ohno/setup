@@ -2,6 +2,7 @@
 """Render and prepare explicit worker profiles; never dispatch or copy credentials."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -77,14 +78,6 @@ def toml_string(text):
     return '"' + "".join(out) + '"'
 
 
-def trust_override(cwd):
-    # Codex 0.167.0 ignores the dotted form projects."<path>".trust_level=...
-    # (the TUI still asks "Trust this folder?"); an inline table is honored and
-    # is never written back to config.toml, which the cookbook owns. It replaces
-    # any projects table, and the cookbook's config.toml has none.
-    return "projects={" + toml_string(str(cwd)) + '={trust_level="trusted"}}'
-
-
 def deployed(path, expected, what):
     """Read a cookbook-deployed artifact and require it to match the source."""
     try:
@@ -123,13 +116,18 @@ def prepare(args):
             raise ValueError(f"Codex home is not deployed at {worker_home}; apply claude-code::worker-profiles")
         profile = worker_home / "AGENTS.md"
         deployed(profile, data, "Codex profile")
+        placement_path = ROOT / "cookbooks/claude-code/files/skills/chief-of-staff/scripts/placement.py"
+        spec = importlib.util.spec_from_file_location("cos_worker_placement", placement_path)
+        placement = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(placement)
+        trust = placement.codex_trust_evidence(args.cwd, Path.home(), worker_home / "config.toml")
         env_set["CODEX_HOME"] = str(worker_home)
         env_unset += ["OPENAI_API_KEY", "CODEX_API_KEY"]
         argv = ["codex", "--no-daemon", "-C", str(args.cwd), "-m", args.model,
                 "-c", "model_reasoning_effort=" + toml_string(args.effort),
-                "-c", "project_doc_max_bytes=0",
-                "-c", trust_override(args.cwd)]
+                "-c", "project_doc_max_bytes=0"]
         extra["codex_home"] = str(worker_home)
+        extra["codex_trust"] = trust
     else:
         profile = args.profiles_dir / f"{args.profile}.claude.md"
         if not profile.is_absolute():

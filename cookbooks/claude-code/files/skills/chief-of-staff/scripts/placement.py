@@ -14,11 +14,92 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from datetime import datetime, timezone
 
 LIMIT = 2 * 1024 * 1024
 DOC_LIMIT = 1024 * 1024
 CONTROLLER_ENV = {'COS_CONTROLLER_PANE', 'COS_CONTROLLER_SESSION'}
+
+
+def codex_repository(cwd, owner_home):
+    """Validate the selected local repository and any worktree backlinks."""
+    cwd, owner_home = Path(cwd), Path(owner_home)
+    if not cwd.is_absolute() or not owner_home.is_absolute() or cwd.resolve(strict=True) != cwd:
+        raise ValueError('Codex cwd must be an existing canonical absolute directory')
+    if not cwd.is_dir():
+        raise ValueError('Codex cwd is not a directory')
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')
+    for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'):
+        env.pop(key, None)
+    def git(*args):
+        try:
+            result = subprocess.run(['git', '-C', str(cwd), *args], env=env, check=True,
+                                    capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError('Codex cwd is not a valid local repository') from error
+        return result.stdout.removesuffix('\n')
+    if git('rev-parse', '--is-bare-repository') != 'false':
+        raise ValueError('Codex cwd cannot be a bare repository')
+    root = Path(git('rev-parse', '--show-toplevel')).resolve(strict=True)
+    if not cwd.is_relative_to(root):
+        raise ValueError('Codex cwd is outside its reported worktree')
+    gitdir = Path(git('rev-parse', '--path-format=absolute', '--git-dir')).resolve(strict=True)
+    common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve(strict=True)
+    managed = (owner_home / 'ManagedProjects').resolve(strict=True)
+    main = common.parent
+    if (common.name != '.git' or not common.is_dir() or main.parent != managed
+            or (main / '.git').is_symlink() or (main / '.git').resolve(strict=True) != common):
+        raise ValueError('Codex repository main checkout is not under ManagedProjects')
+    if root != main:
+        marker = root / '.git'
+        if marker.is_symlink() or not marker.is_file():
+            raise ValueError('Codex worktree marker is missing or unsafe')
+        content = marker.read_text(encoding='utf-8').removesuffix('\n')
+        if not content.startswith('gitdir: '):
+            raise ValueError('Codex worktree marker is malformed')
+        marker_target = Path(content[len('gitdir: '):])
+        if not marker_target.is_absolute():
+            marker_target = marker.parent / marker_target
+        backlink = (gitdir / 'gitdir').read_text(encoding='utf-8').removesuffix('\n')
+        common_link = (gitdir / 'commondir').read_text(encoding='utf-8').removesuffix('\n')
+        if (marker_target.resolve(strict=True) != gitdir or Path(backlink).resolve(strict=True) != marker
+                or (gitdir / common_link).resolve(strict=True) != common
+                or gitdir.parent != common / 'worktrees'):
+            raise ValueError('Codex worktree backlinks do not match its main repository')
+    elif gitdir != common:
+        raise ValueError('Codex main checkout Git metadata differs')
+    return {'cwd': str(cwd), 'root': str(root), 'gitdir': str(gitdir),
+            'common_dir': str(common), 'main_root': str(main), 'managed_root': str(managed)}
+
+
+def codex_trust_evidence(cwd, owner_home, profile_config):
+    """Compare source-owned main/profile trust without adding runtime grants."""
+    facts = codex_repository(cwd, owner_home)
+    def project_tables(path, label):
+        try:
+            data = read_bytes(path, limit=1024 * 1024)
+            document = tomllib.loads(data.decode('utf-8'))
+            projects = document.get('projects', {})
+            if not isinstance(projects, dict) or any(not isinstance(value, dict) for value in projects.values()):
+                raise ValueError('invalid project table')
+            return projects
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            raise ValueError(f'codex_trust_converge_required: {label} {cwd}; converge required') from error
+    main = project_tables(Path(owner_home) / '.codex' / 'config.toml', 'main')
+    profile = project_tables(profile_config, 'profile')
+    trusted = lambda projects: {key for key, value in projects.items() if value.get('trust_level') == 'trusted'}
+    if not trusted(profile).issubset(trusted(main)):
+        raise ValueError(f'codex_trust_converge_required: profile subset {cwd}; converge required')
+    main_key = str(cwd) if str(cwd) in main else facts['main_root']
+    profile_key = str(cwd) if str(cwd) in profile else facts['main_root']
+    if main.get(main_key, {}).get('trust_level') != 'trusted':
+        raise ValueError(f'codex_trust_converge_required: main {main_key}; converge required')
+    if profile.get(profile_key, {}).get('trust_level') != 'trusted':
+        raise ValueError(f'codex_trust_converge_required: profile {profile_key}; converge required')
+    facts['main_projects_sha256'] = hashlib.sha256(compact(main).encode()).hexdigest()
+    facts['profile_projects_sha256'] = hashlib.sha256(compact(profile).encode()).hexdigest()
+    return facts
 
 
 class Conflict(ValueError):

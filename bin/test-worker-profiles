@@ -7,6 +7,7 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -21,6 +22,16 @@ class ProfileTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.home = self.root / 'home'
+        self.repo = self.home / 'ManagedProjects' / 'repo'
+        self.repo.mkdir(parents=True)
+        subprocess.run(['git', 'init', '-q', str(self.repo)], check=True)
+        subprocess.run(['git', '-C', str(self.repo), '-c', 'user.name=Fixture', '-c',
+                        'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+                        'commit', '--allow-empty', '-qm', 'fixture'], check=True)
+        (self.home / '.codex').mkdir()
+        (self.home / '.codex/config.toml').write_text(
+            '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(self.repo)))
 
     def test_recipe_config_inherits_real_generated_permission_values(self):
         # Evaluate the real recipe with a capture-only resource DSL. Its real
@@ -65,7 +76,7 @@ puts JSON.generate(capture.configs)
         ruby = subprocess.check_output(
             ["ruby", "-rrbconfig", "-e", "puts RbConfig.ruby"], text=True).strip()
         home = self.root / "home"
-        (home / ".codex").mkdir(parents=True)
+        (home / ".codex").mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, HOME=str(home))
         env.pop("CODEX_CONFIG_PREAMBLE", None)
         minimal_path = self.root / "only-awk"
@@ -125,16 +136,17 @@ puts JSON.generate(capture.configs)
         (homes / profile / "AGENTS.md").write_bytes(
             PROFILE["render"](PROFILE["SOURCES"], "codex", profile))
         (homes / profile / "config.toml").write_text(
-            'project_doc_max_bytes = 0\ncli_auth_credentials_store = "file"\n')
+            'project_doc_max_bytes = 0\ncli_auth_credentials_store = "file"\n'
+            '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(self.repo)))
         return profiles, homes
 
     def prepare(self, harness, destination, cwd, model, *extra):
-        argv = ["python3", str(BIN / "worker-profile"), "prepare", "--harness", harness,
+        argv = [sys.executable, str(BIN / "worker-profile"), "prepare", "--harness", harness,
                 "--profile", "dev", "--directory", str(destination), "--cwd", str(cwd),
                 "--model", model, "--effort", "medium", "--reason", "fixture",
                 "--profiles-dir", str(self.root / "profiles"),
                 "--codex-homes", str(self.root / "codex-homes"), *extra]
-        return subprocess.run(argv, text=True, capture_output=True, timeout=10)
+        return subprocess.run(argv, text=True, capture_output=True, timeout=10, env=dict(os.environ, HOME=str(self.home)))
 
     def codex_catalog(self, model):
         catalog = self.root / "catalog.json"
@@ -142,10 +154,10 @@ puts JSON.generate(capture.configs)
             "supported_reasoning_levels": [{"effort": "medium"}]}]}))
         return catalog
 
-    def test_codex_prepare_uses_the_fixed_home_and_trusts_only_the_cwd(self):
+    def test_codex_prepare_uses_fixed_home_and_inherited_trust(self):
         _, homes = self.deploy_fixture()
         model = "fixture-model; touch NEVER"
-        cwd = self.root / 'repo with "quote".and.dots'
+        cwd = self.repo / 'directory with "quote".and.dots'
         cwd.mkdir()
         destination = self.root / "worker with spaces"
         result = self.prepare("codex", destination, cwd, model, "--catalog", str(self.codex_catalog(model)))
@@ -159,9 +171,9 @@ puts JSON.generate(capture.configs)
         self.assertEqual(plan["argv"][:7], ["codex", "--no-daemon", "-C", str(cwd), "-m", model, "-c"])
         pairs = [plan["argv"][i + 1] for i, item in enumerate(plan["argv"]) if item == "-c"]
         self.assertEqual(pairs[:2], ['model_reasoning_effort="medium"', "project_doc_max_bytes=0"])
-        trust = [pair for pair in pairs if pair.startswith("projects=")]
-        self.assertEqual(len(trust), 1)
-        self.assertEqual(tomllib.loads(trust[0])["projects"], {str(cwd): {"trust_level": "trusted"}})
+        self.assertFalse([pair for pair in pairs if pair.startswith("projects=")])
+        self.assertEqual(plan['codex_trust']['cwd'], str(cwd))
+        self.assertEqual(plan['codex_trust']['main_root'], str(self.repo))
         self.assertEqual(plan["instruction_sha256"],
                          hashlib.sha256((home / "AGENTS.md").read_bytes()).hexdigest())
         for name in ["OPENAI_API_KEY", "CODEX_API_KEY", "CLAUDE_CODE_EFFORT_LEVEL"]:
@@ -178,16 +190,106 @@ puts JSON.generate(capture.configs)
 
     def test_codex_prepare_refuses_a_missing_or_stale_home(self):
         catalog = self.codex_catalog("m")
-        result = self.prepare("codex", self.root / "w1", self.root, "m", "--catalog", str(catalog))
+        result = self.prepare("codex", self.root / "w1", self.repo, "m", "--catalog", str(catalog))
         self.assertEqual(result.returncode, 1)
         self.assertIn("not deployed", result.stderr)
         self.assertFalse((self.root / "w1").exists())
         _, homes = self.deploy_fixture()
         (homes / "dev/AGENTS.md").write_text("stale profile\n")
-        result = self.prepare("codex", self.root / "w2", self.root, "m", "--catalog", str(catalog))
+        result = self.prepare("codex", self.root / "w2", self.repo, "m", "--catalog", str(catalog))
         self.assertEqual(result.returncode, 1)
         self.assertIn("differs", result.stderr)
         self.assertFalse((self.root / "w2").exists())
+
+    def test_codex_trust_subset_and_exact_cwd_are_enforced_before_writes(self):
+        _, homes = self.deploy_fixture()
+        catalog = self.codex_catalog('m')
+        main_config = self.home / '.codex/config.toml'
+        profile_config = homes / 'dev/config.toml'
+        subdir = self.repo / 'nested'
+        subdir.mkdir()
+        extra = self.home / 'ManagedProjects' / 'other'
+        extra.mkdir()
+        def table(path, level='trusted'):
+            return '[projects.%s]\ntrust_level = "%s"\n' % (json.dumps(str(path)), level)
+        def refused(name, expected):
+            dest = self.root / name
+            result = self.prepare('codex', dest, subdir, 'm', '--catalog', str(catalog))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('codex_trust_converge_required', result.stderr)
+            self.assertIn(expected, result.stderr)
+            self.assertFalse(dest.exists())
+        main_config.write_text(table(self.repo) + table(extra))
+        profile_config.write_text(table(self.repo))
+        result = self.prepare('codex', self.root / 'strict-subset', subdir, 'm', '--catalog', str(catalog))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        original = json.loads((self.root / 'strict-subset/launch-plan.json').read_text())['codex_trust']
+        profile_config.write_text('check_for_update_on_startup = false\n' + table(self.repo))
+        result = self.prepare('codex', self.root / 'unrelated-setting', subdir, 'm', '--catalog', str(catalog))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        updated = json.loads((self.root / 'unrelated-setting/launch-plan.json').read_text())['codex_trust']
+        self.assertEqual(original['profile_projects_sha256'], updated['profile_projects_sha256'])
+        main_config.write_text(table(self.repo))
+        profile_config.write_text(table(self.repo) + table(extra))
+        refused('extra-profile-grant', 'profile subset')
+        profile_config.write_text(table(self.repo))
+        main_config.write_text(table(self.repo) + table(subdir, 'untrusted'))
+        refused('main-exact-denial', 'main')
+        main_config.write_text(table(self.repo))
+        profile_config.write_text(table(self.repo) + table(subdir, 'untrusted'))
+        refused('profile-exact-denial', 'profile')
+        profile_config.write_text(table(self.repo))
+        main_config.write_text('')
+        refused('missing-main', 'profile subset')
+        main_config.write_text(table(self.repo))
+        profile_config.write_text('')
+        refused('missing-profile', 'profile')
+
+    def test_codex_rejects_nonrepo_new_clone_and_forged_worktree(self):
+        self.deploy_fixture()
+        catalog = self.codex_catalog('m')
+        def prepare(name, cwd):
+            return self.prepare('codex', self.root / name, cwd, 'm', '--catalog', str(catalog))
+        result = prepare('not-repo', self.root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / 'not-repo').exists())
+        outsider = self.root / 'outside-repository'
+        subprocess.run(['git', 'init', '-q', str(outsider)], check=True)
+        main_config = self.home / '.codex/config.toml'
+        profile_config = self.root / 'codex-homes/dev/config.toml'
+        extra = '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(outsider))
+        main_config.write_text(main_config.read_text() + extra)
+        profile_config.write_text(profile_config.read_text() + extra)
+        result = prepare('outside-managed', outsider)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / 'outside-managed').exists())
+        clone = self.home / 'ManagedProjects' / 'new-clone'
+        subprocess.run(['git', 'init', '-q', str(clone)], check=True)
+        result = prepare('not-converged', clone)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('codex_trust_converge_required', result.stderr)
+        self.assertFalse((self.root / 'not-converged').exists())
+        result = prepare('existing-after-clone', self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        wt = self.root / 'wt'
+        subprocess.run(['git', '-C', str(self.repo), 'worktree', 'add', '-q', '-b', 'fixture-worktree', str(wt)], check=True)
+        result = prepare('valid-worktree', wt)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads((self.root / 'valid-worktree/launch-plan.json').read_text())
+        self.assertEqual(plan['codex_trust']['main_root'], str(self.repo))
+        gitdir = Path(plan['codex_trust']['gitdir'])
+        backlink = gitdir / 'gitdir'
+        original = backlink.read_text()
+        backlink.write_text(str(self.repo / '.git') + '\n')
+        result = prepare('forged-backlink', wt)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / 'forged-backlink').exists())
+        backlink.write_text(original)
+        alias = self.root / 'repo-link'
+        alias.symlink_to(self.repo, target_is_directory=True)
+        result = prepare('symlink-cwd', alias)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / 'symlink-cwd').exists())
 
     def test_claude_prepare_appends_the_deployed_profile_file(self):
         profiles, _ = self.deploy_fixture()
@@ -217,7 +319,8 @@ puts JSON.generate(capture.configs)
             if route:
                 extra += ["--route", route]
             destination = self.root / f"plan-{harness}-{route}"
-            result = self.prepare(harness, destination, self.root, "m" if harness == "codex" else "sonnet", *extra)
+            cwd = self.repo if harness == 'codex' else self.root
+            result = self.prepare(harness, destination, cwd, "m" if harness == "codex" else "sonnet", *extra)
             self.assertEqual(result.returncode, 0, result.stderr)
             plan = json.loads((destination / "launch-plan.json").read_text())
             self.assertIs(plan["launch_ready"], ready, (harness, route))
@@ -241,11 +344,11 @@ puts JSON.generate(capture.configs)
         self.assertIn("differs", result.stderr)
         self.assertFalse((self.root / "c2").exists())
 
-    def test_trust_override_round_trips_awkward_paths_through_toml(self):
+    def test_toml_string_round_trips_awkward_paths(self):
         for path in ['/a/.claude/worktrees/x', '/q"uote', '/back\\slash', '/new\nline',
                      '/del\x7f', '/emoji\U0001F600', '/x=y/{z}', "/tab\there"]:
-            value = PROFILE["trust_override"](Path(path))
-            self.assertEqual(tomllib.loads(value), {"projects": {path: {"trust_level": "trusted"}}})
+            value = PROFILE["toml_string"](path)
+            self.assertEqual(tomllib.loads('value = ' + value), {"value": path})
 
     def test_first_call_usage_does_not_add_codex_cached_tokens_twice(self):
         event = dict(type="turn.completed", usage=dict(input_tokens=100, cached_input_tokens=80, output_tokens=5))
