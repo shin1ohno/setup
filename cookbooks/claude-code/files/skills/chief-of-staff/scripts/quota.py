@@ -237,19 +237,21 @@ def _private_parent(path):
     return path
 
 
-def codex_status_rpc(evidence_root, codex_home):
+def codex_status_rpc(evidence_root, codex_home, executable, executable_sha256, *, deadline=None):
     """Run the one fixed no-generation RPC; acquisition alone grants no authority."""
     root = _private_parent(evidence_root)
     home = Path(codex_home)
     if not home.is_absolute() or not home.is_dir() or home.is_symlink():
         raise ValueError('prepared CODEX_HOME must be an absolute real directory')
+    if not isinstance(executable, str) or not Path(executable).is_absolute() or not isinstance(executable_sha256, str) or not re.fullmatch(r'[a-f0-9]{64}', executable_sha256):
+        raise ValueError('status RPC requires a bound executable path and digest')
     requests = [
         {'id': 1, 'method': 'initialize', 'params': {'clientInfo': {'name': 'chief-of-staff', 'version': '1'}}},
         {'method': 'initialized', 'params': {}},
         {'id': 2, 'method': 'account/rateLimits/read', 'params': {}},
     ]
     payload = b''.join(json.dumps(item, separators=(',', ':')).encode() + b'\n' for item in requests)
-    deadline = time.monotonic() + 15
+    deadline = min(deadline, time.monotonic() + 15) if deadline is not None else time.monotonic() + 15
     process = None
     result = unknown('rpc_failed')
     raw = None
@@ -299,13 +301,26 @@ def codex_status_rpc(evidence_root, codex_home):
                             if initialized or not isinstance(message.get('result'), dict):
                                 result = unknown('rpc_invalid_initialize')
                                 break
+                            try:
+                                process_proof = verify_codex_rpc_process(process.pid, executable, executable_sha256, deadline=deadline - 2)
+                            except (OSError, ValueError):
+                                result = unknown('rpc_executable_unverified')
+                                break
                             initialized = True
                         if message.get('id') == 2:
                             if not initialized or not isinstance(message.get('result'), dict):
                                 result = unknown('rpc_invalid_response')
                             else:
+                                try:
+                                    final_proof = verify_codex_rpc_process(process.pid, executable, executable_sha256, deadline=deadline - 2)
+                                    if final_proof != process_proof:
+                                        raise ValueError('RPC process identity changed')
+                                except (OSError, ValueError):
+                                    result = unknown('rpc_executable_unverified')
+                                    break
                                 raw = line
-                                result = {'status': 'received', 'reason': 'registered_transport_required', 'reset': None}
+                                result = {'status': 'received', 'reason': 'registered_transport_required',
+                                          'reset': None, 'process_proof': final_proof}
                             break
                     if raw is not None or result['reason'] != 'rpc_failed':
                         break
@@ -1221,3 +1236,63 @@ def native_policy_decision(path, digest, pointer, expected, exclusions, policy):
         raise ValueError('policy release must preserve all denied-operation exclusions')
     return {'choice': choice, 'source': {'path': str(path), 'sha256': digest, 'pointer': pointer},
             'native_event_key': doc['native_event_key'], 'exclusions_digest': exclusion_digest(exclusions)}
+
+
+def executable_digest(path, *, deadline=None):
+    """Hash a real owned executable without trusting a version directory name."""
+    fd = _open_native_stream(path)
+    try:
+        before = os.fstat(fd)
+        if not before.st_mode & 0o111:
+            raise ValueError('prepared executable is not executable')
+        digest = hashlib.sha256()
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ValueError('executable digest deadline exceeded')
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        after = os.fstat(fd)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+            raise ValueError('prepared executable changed while hashing')
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def verify_codex_rpc_process(pid, executable, expected_digest, *, deadline=None):
+    """Bind a live Linux status process to the actual native inode and start identity."""
+    if type(pid) is not int or pid <= 0:
+        raise ValueError('invalid RPC process ID')
+    proc = Path('/proc') / str(pid)
+    stat_data = (proc / 'stat').read_text()
+    tail = stat_data.rsplit(') ', 1)
+    if len(tail) != 2 or len(tail[1].split()) <= 19:
+        raise ValueError('RPC process start identity unavailable')
+    started = tail[1].split()[19]
+    actual_path = os.readlink(proc / 'exe')
+    if actual_path.endswith(' (deleted)') or actual_path != str(Path(executable).resolve(strict=True)):
+        raise ValueError('RPC process executable differs from the prepared binary')
+    fd = os.open(proc / 'exe', os.O_RDONLY)
+    try:
+        live = os.fstat(fd)
+        expected = os.stat(executable, follow_symlinks=False)
+        if (live.st_dev, live.st_ino) != (expected.st_dev, expected.st_ino):
+            raise ValueError('RPC process executable inode changed')
+        digest = hashlib.sha256()
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ValueError('RPC process proof deadline exceeded')
+            part = os.read(fd, 1024 * 1024)
+            if not part:
+                break
+            digest.update(part)
+        if digest.hexdigest() != expected_digest or executable_digest(executable, deadline=deadline) != expected_digest:
+            raise ValueError('RPC process executable digest changed')
+    finally:
+        os.close(fd)
+    tail_after = (proc / 'stat').read_text().rsplit(') ', 1)
+    if len(tail_after) != 2 or len(tail_after[1].split()) <= 19 or tail_after[1].split()[19] != started:
+        raise ValueError('RPC process identity changed')
+    return {'pid': pid, 'start_identity': started, 'executable_sha256': expected_digest}

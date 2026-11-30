@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from urllib.parse import urlsplit
 
@@ -218,7 +219,7 @@ def parser():
     journal = sub.add_parser("journal", help="Append one line to today's controller journal")
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
-    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota-resolve", "policy-question", "policy-release", "policy-scan", "receive", "observe",
+    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota", "quota-resolve", "policy-question", "policy-release", "policy-scan", "receive", "observe",
                  "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "placement-prune", "settle", "launch-command", "wait-on"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
@@ -321,6 +322,9 @@ def parser():
             cmd.add_argument("--evidence", action="append", type=nonempty, default=[])
             cmd.add_argument("--check", type=nonempty,
                              help="ID printed by an earlier `check` call (envelope-v1 accepted)")
+        elif name == "quota":
+            cmd.add_argument("--plan", required=True, type=Path)
+            cmd.add_argument("--plan-sha256", required=True, type=nonempty)
         elif name == "policy-scan":
             cmd.add_argument("--transcript", type=Path)
         elif name == "policy-question":
@@ -1485,6 +1489,75 @@ def run(args, root):
                 "previous": previous, "acceptance": args.acceptance,
                 "attempt": len(task["attempts"])}
             record_cleared_wait(task, cleared)
+    elif args.command == 'quota':
+        deadline = time.monotonic() + 15
+        if task.get('quota_policy') != 'auto-v1':
+            raise ValueError('quota API requires auto-v1')
+        if not args.owner:
+            raise ValueError('quota acquisition requires the controller owner')
+        if task.get('workspace_mode') not in {'repository_read', 'repository_write'}:
+            raise ValueError('Codex quota acquisition requires the task repository context')
+        try:
+            repository_key(Path(task['source_cwd']))
+        except (OSError, subprocess.SubprocessError, KeyError) as error:
+            raise ValueError('task repository context is unavailable') from error
+        directory = task_path(root, task['id']).parent
+        if not args.plan.is_absolute() or not args.plan.is_relative_to(directory):
+            raise ValueError('prepared quota plan must be inside this task directory')
+        plan_bytes = agy.read_regular(args.plan, limit=1024 * 1024)
+        if hashlib.sha256(plan_bytes).hexdigest() != args.plan_sha256:
+            raise ValueError('prepared quota plan digest changed')
+        try:
+            plan = json.loads(plan_bytes)
+        except (ValueError, UnicodeDecodeError) as error:
+            raise ValueError('prepared quota plan is invalid JSON') from error
+        if (not isinstance(plan, dict) or plan.get('harness') != 'codex'
+                or plan.get('route') not in {'hc', 'herdr1'} or plan.get('cwd') != task['cwd']
+                or plan.get('profile') not in {'common', 'dev', 'cos', 'writing'}):
+            raise ValueError('prepared quota plan scope does not match the task')
+        prepared_home = (Path.home() / '.agents' / 'codex-homes' / plan['profile']).resolve(strict=True)
+        env_set = plan.get('env_set') or {}
+        if not isinstance(env_set, dict) or env_set.get('CODEX_HOME') != str(prepared_home):
+            raise ValueError('prepared Codex identity does not match the profile')
+        executable = plan.get('native_executable')
+        expected_digest = plan.get('native_executable_sha256')
+        if not isinstance(executable, str) or not Path(executable).is_absolute():
+            raise ValueError('prepared Codex executable is absent')
+        if quota.executable_digest(executable, deadline=deadline - 2) != expected_digest:
+            raise ValueError('prepared Codex executable digest changed')
+        status, raw = quota.codex_status_rpc(directory, prepared_home, executable, expected_digest, deadline=deadline)
+        evidence = None
+        if raw is not None:
+            proof = status.get('process_proof') if isinstance(status, dict) else None
+            if (not isinstance(proof, dict) or type(proof.get('pid')) is not int or proof['pid'] <= 0
+                    or not proof.get('start_identity') or proof.get('executable_sha256') != expected_digest):
+                raise ValueError('registered status requires the live executable proof')
+            account = None
+            try:
+                response = json.loads(raw)
+                native_result = response['result']
+                account = native_result.get('accountId')
+                signal = quota.codex_rpc(native_result, int(datetime.now(timezone.utc).timestamp()))
+                if not isinstance(account, str) or not account:
+                    signal = quota.unknown('native_identity_missing')
+            except (ValueError, KeyError, TypeError):
+                signal = quota.unknown('invalid_registered_rpc')
+            evidence_path = directory / ('quota-rpc-' + uuid.uuid4().hex + '.json')
+            fd = os.open(evidence_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            evidence = {'path': str(evidence_path), 'sha256': hashlib.sha256(raw).hexdigest(),
+                        'source': 'fixed_rpc', 'host': socket_module.gethostname(), 'codex_home': str(prepared_home),
+                        'account_sha256': hashlib.sha256(account.encode()).hexdigest() if isinstance(account, str) and account else None,
+                        'native_executable': executable, 'native_executable_sha256': expected_digest,
+                        'plan_sha256': args.plan_sha256, 'owner_epoch': placement.owner_epoch(task),
+                        'process_proof': proof,
+                        'observed_at': now(), 'signal': signal}
+            task.setdefault('quota_rpc_history', []).append(evidence)
+        result['quota'] = {'transport': status, 'evidence': evidence}
+        event(task, 'Acquired fixed Codex quota status')
     elif args.command == 'policy-scan':
         if not task.get('attempts'):
             raise ValueError('policy scan requires a reserved attempt')

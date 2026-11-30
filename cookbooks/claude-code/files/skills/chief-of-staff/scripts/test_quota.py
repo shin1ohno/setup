@@ -3,6 +3,9 @@ import unittest
 import uuid
 import json
 import hashlib
+import contextlib
+import fcntl
+import io
 import os
 import socket
 import subprocess
@@ -228,8 +231,9 @@ class StatusTransportTest(unittest.TestCase):
                 seen.append((argv, kwargs['cwd'], kwargs['env']['CODEX_HOME'], dict(kwargs['env'])))
                 return real_popen([sys.executable, '-c', program], **kwargs)
             with patch.dict(os.environ, {'OPENAI_API_KEY': 'fixture', 'CODEX_API_KEY': 'fixture'}), \
-                 patch.object(quota.subprocess, 'Popen', side_effect=fake_popen):
-                result, raw = quota.codex_status_rpc(root, home)
+                 patch.object(quota.subprocess, 'Popen', side_effect=fake_popen), \
+                 patch.object(quota, 'verify_codex_rpc_process', return_value={'pid': 1}):
+                result, raw = quota.codex_status_rpc(root, home, '/fixture/codex', 'a' * 64)
             self.assertEqual(result['status'], 'received')
             self.assertEqual(json.loads(raw)['id'], 2)
             self.assertEqual(seen[0][0], ['codex', 'app-server', '--stdio'])
@@ -239,6 +243,23 @@ class StatusTransportTest(unittest.TestCase):
             self.assertTrue(Path(seen[0][1]).is_relative_to(root))
             self.assertNotEqual(Path(seen[0][1]), root)
             self.assertFalse(Path(seen[0][1]).exists())
+
+    def test_rpc_executable_identity_drift_rejects_response(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / 'home'
+            home.mkdir(mode=0o700)
+            real_popen = subprocess.Popen
+            program = ("import json,sys; list(sys.stdin); "
+                       "print(json.dumps({'id':1,'result':{}}),flush=True); "
+                       "print(json.dumps({'id':2,'result':{}}),flush=True)")
+            def fake_popen(argv, **kwargs):
+                return real_popen([sys.executable, '-c', program], **kwargs)
+            with patch.object(quota.subprocess, 'Popen', side_effect=fake_popen), \
+                 patch.object(quota, 'verify_codex_rpc_process', side_effect=[{'pid': 1}, {'pid': 2}]):
+                result, raw = quota.codex_status_rpc(root, home, '/fixture/codex', 'a' * 64)
+            self.assertEqual(result['reason'], 'rpc_executable_unverified')
+            self.assertIsNone(raw)
 
     def test_unexpected_server_method_cannot_authorize_status(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -252,8 +273,9 @@ class StatusTransportTest(unittest.TestCase):
                        "print(json.dumps({'id':2,'result':{}}),flush=True)")
             def fake_popen(argv, **kwargs):
                 return real_popen([sys.executable, '-c', program], **kwargs)
-            with patch.object(quota.subprocess, 'Popen', side_effect=fake_popen):
-                result, raw = quota.codex_status_rpc(root, home)
+            with patch.object(quota.subprocess, 'Popen', side_effect=fake_popen), \
+                 patch.object(quota, 'verify_codex_rpc_process', return_value={'pid': 1}):
+                result, raw = quota.codex_status_rpc(root, home, '/fixture/codex', 'a' * 64)
             self.assertEqual(result['reason'], 'rpc_unexpected_method')
             self.assertIsNone(raw)
 
@@ -271,7 +293,7 @@ class StatusTransportTest(unittest.TestCase):
                 return child
             with patch.object(quota.subprocess, 'Popen', side_effect=fake_popen), \
                  patch.object(quota.selectors.DefaultSelector, 'select', return_value=[]) as select_mock:
-                result, raw = quota.codex_status_rpc(root, home)
+                result, raw = quota.codex_status_rpc(root, home, '/fixture/codex', 'a' * 64)
             self.assertLessEqual(select_mock.call_args.args[0], 13)
             self.assertEqual(result['reason'], 'rpc_timeout_or_closed')
             self.assertIsNone(raw)
@@ -279,6 +301,14 @@ class StatusTransportTest(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(children[0].pid, 0)
             self.assertEqual(sorted(p.name for p in root.iterdir()), ['home'])
+
+    def test_live_rpc_process_verifier_checks_own_executable_without_model_cli(self):
+        executable = os.readlink('/proc/self/exe')
+        digest = quota.executable_digest(executable)
+        proof = quota.verify_codex_rpc_process(os.getpid(), executable, digest)
+        self.assertEqual(proof['pid'], os.getpid())
+        with self.assertRaises(ValueError):
+            quota.verify_codex_rpc_process(os.getpid(), executable, '0' * 64)
 
     def test_status_rpc_rejects_group_writable_ancestor(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -289,7 +319,7 @@ class StatusTransportTest(unittest.TestCase):
             child = parent / 'private'
             child.mkdir(mode=0o700)
             with self.assertRaisesRegex(ValueError, 'group/world writable'):
-                quota.codex_status_rpc(child, child)
+                quota.codex_status_rpc(child, child, '/fixture/codex', 'a' * 64)
 
 
 class QuotaDecisionTest(unittest.TestCase):
@@ -705,6 +735,49 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(result['state'], 'cancelled')
         self.assertEqual(result['exclusion_violations'], task['exclusion_violations'])
         self.assertEqual(result['denied_operations'], task['denied_operations'])
+
+    def test_quota_command_acquires_and_registers_native_rpc_under_lock(self):
+        task = tasks.run(self.args(), self.root)['task']
+        repo = self.root / 'repo'
+        repo.mkdir()
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        task.update(cwd=str(repo), source_cwd=str(repo), workspace_mode='repository_read')
+        tasks.save_task(self.root, task)
+        home = self.root / 'home'
+        prepared = home / '.agents' / 'codex-homes' / 'dev'
+        prepared.mkdir(parents=True)
+        executable = self.root / 'fake-codex-binary'
+        executable.write_bytes(b'synthetic executable fixture')
+        executable.chmod(0o700)
+        executable_hash = hashlib.sha256(executable.read_bytes()).hexdigest()
+        plan = {'harness': 'codex', 'route': 'herdr1', 'cwd': str(repo), 'profile': 'dev',
+                'env_set': {'CODEX_HOME': str(prepared)}, 'native_executable': str(executable),
+                'native_executable_sha256': executable_hash}
+        path = self.root / task['id'] / 'plan.json'
+        path.write_text(json.dumps(plan))
+        raw = json.dumps({'id': 2, 'result': {'accountId': 'synthetic-account', 'ordinaryUsageAllowed': False,
+            'rateLimits': {'limitId': 'codex', 'spendControlReached': False,
+                           'primary': {'usedPercent': 100, 'resetsAt': 4102444800}, 'secondary': None}}}).encode()
+        called = []
+        def fake_rpc(directory, codex_home, actual_exe, actual_hash, *, deadline):
+            with (self.root / '.lock').open('r') as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            called.append((directory, codex_home, actual_exe, actual_hash))
+            return {'status': 'received', 'reason': 'registered_transport_required',
+                    'process_proof': {'pid': 1, 'start_identity': 'fixture', 'executable_sha256': actual_hash}}, raw
+        argv = ['quota', task['id'], '--owner', 'controller', '--plan', str(path),
+                '--plan-sha256', hashlib.sha256(path.read_bytes()).hexdigest()]
+        with patch.dict(os.environ, {'COS_STATE_DIR': str(self.root)}), patch.object(tasks.Path, 'home', return_value=home), \
+             patch.object(tasks.quota, 'codex_status_rpc', side_effect=fake_rpc), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tasks.main(argv), 0)
+        self.assertEqual(len(called), 1)
+        saved = tasks.read_task(self.root, task['id'])['quota_rpc_history'][0]
+        self.assertEqual(saved['signal']['status'], 'exhausted')
+        self.assertEqual(Path(saved['path']).read_bytes(), raw)
+        self.assertEqual(saved['sha256'], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(Path(saved['path']).stat().st_mode & 0o777, 0o600)
+        self.assertNotIn('synthetic-account', json.dumps(saved))
 
 
 class ExclusionAuditTest(unittest.TestCase):
@@ -1150,6 +1223,7 @@ class ClaudePolicyScanTest(unittest.TestCase):
         result = self.scan()
         self.assertEqual(result['events'][0]['classification'], 'technical_outcome')
         self.assertEqual(result['coverage'], 'coverage_unverified')
+
 
 
 if __name__ == '__main__':
