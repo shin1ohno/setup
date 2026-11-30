@@ -389,6 +389,38 @@ class PlacementTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'executable differs'):
                 placement.verify_started_attempt(self.root, saved, saved['attempts'][-1])
             worker['wrong_pid'] = False
+            from datetime import datetime, timezone
+            current = tasks.read_task(self.root, task)
+            session = current['attempts'][-1]['launch_plan']['native_session_id']
+            project = re.sub(r'[^A-Za-z0-9-]', '-', str(self.repo))
+            native_log = self.home / '.claude' / 'projects' / project / (session + '.jsonl')
+            native_log.parent.mkdir(parents=True)
+            now = datetime.now(timezone.utc).isoformat()
+            rows = [{'type': 'user', 'sessionId': session, 'cwd': str(self.repo),
+                     'timestamp': now, 'message': {'content': 'fixture prompt'}},
+                    {'type': 'assistant', 'sessionId': session, 'cwd': str(self.repo),
+                     'timestamp': now, 'effort': 'high', 'message': {'model': 'opus'}}]
+            native_log.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            with self.assertRaisesRegex(ValueError, 'assertion on the derived source'):
+                tasks.run(tasks.parser().parse_args(['observe', task, '--owner', self.owner,
+                    '--transcript', str(transcript), '--launch-prompt', 'fixture prompt']), self.root)
+            observed = tasks.run(tasks.parser().parse_args(['observe', task, '--owner', self.owner,
+                '--transcript', str(native_log), '--launch-prompt', 'fixture prompt']), self.root)
+            self.assertEqual(observed['observed'], {'model': 'opus', 'effort': 'high'})
+            saved = tasks.read_task(self.root, task)
+            binding = saved['attempts'][-1]['native_binding']
+            self.assertTrue(placement.verify_policy_binding(self.root, saved, saved['attempts'][-1], binding))
+            receipt_path = Path(binding['receipt'])
+            receipt_bytes = receipt_path.read_bytes()
+            receipt_path.write_bytes(receipt_bytes + b' ')
+            with self.assertRaisesRegex(ValueError, 'receipt changed'):
+                placement.verify_policy_binding(self.root, saved, saved['attempts'][-1], binding)
+            receipt_path.write_bytes(receipt_bytes)
+            raw = native_log.read_bytes()
+            native_log.write_bytes(raw.replace(b'"opus"', b'"fake"'))
+            with self.assertRaisesRegex(ValueError, 'prefix changed'):
+                placement.verify_policy_binding(self.root, saved, saved['attempts'][-1], binding)
+            native_log.write_bytes(raw)
             events = tasks.read_lineage_index(self.root, saved['origin'])['entries']
             self.assertEqual([event['kind'] for event in events],
                              ['member', 'reserve', 'allocation_intent', 'allocated_shell', 'start_intent', 'start'])
@@ -400,7 +432,7 @@ class PlacementTest(unittest.TestCase):
                                                '--note', 'fixture stopped'])
             tasks.run(stop, self.root)
             settle = tasks.parser().parse_args(['settle', task, '--owner', self.owner,
-                '--session-id', '63203c83-4313-414d-a39a-981ab955448c', '--note', 'fixture stopped',
+                '--session-id', session, '--note', 'fixture stopped',
                 '--evidence', 'fixture process and group checks'])
             child = worker['process']
             worker['process'] = None
@@ -423,6 +455,14 @@ class PlacementTest(unittest.TestCase):
             detached.wait()
             settled = tasks.run(settle, self.root)['task']
             self.assertTrue(settled['worker_settled'])
+            previous = settled['attempts'][-1]
+            self.assertEqual(tasks.validate_claude_session_reservation(
+                self.root, settled, previous['launch_plan'], True, previous), session)
+            later_selection = copy.deepcopy(settled)
+            later_selection['quota_selection'] = {'source': {'sha256': 'f' * 64}}
+            self.assertEqual(tasks.validate_claude_session_reservation(
+                self.root, later_selection, later_selection['attempts'][-1]['launch_plan'], True,
+                later_selection['attempts'][-1]), session)
             settlement = settled['history'][-1]['settlement']
             self.assertEqual(settlement['evidence_class'], placement.SETTLEMENT_EVIDENCE_CLASS)
             self.assertEqual(settlement['attributed_live_pids'], [])

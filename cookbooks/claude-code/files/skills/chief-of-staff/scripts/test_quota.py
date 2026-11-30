@@ -115,6 +115,22 @@ class ClaudeFrozenSessionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'does not prove'):
             self.identify()
 
+    def test_managed_observation_streams_without_the_legacy_file_cap(self):
+        assistant = {'type': 'assistant', 'sessionId': self.session, 'cwd': self.cwd,
+                     'timestamp': '2026-01-01T00:00:02+00:00', 'effort': 'high',
+                     'message': {'model': 'opus'}}
+        self.write(self.row, assistant)
+        with patch.object(tasks, 'TRANSCRIPT_LIMIT', 5):
+            with self.assertRaisesRegex(ValueError, 'too large'):
+                tasks.claude_pairs(self.path, Path(self.cwd), datetime.fromisoformat(self.start), 'exact prompt')
+            try:
+                pairs, session = tasks.claude_pairs(self.path, Path(self.cwd), datetime.fromisoformat(self.start),
+                                                    'exact prompt', stream=True)
+            except ValueError as error:
+                self.fail('managed stream was refused: ' + str(error))
+        self.assertEqual(pairs, [('opus', 'high')])
+        self.assertEqual(session, self.session)
+
 
 def legacy_new_args(root, owner):
     """Create an inert, uniquely scoped controller receipt for existing fixtures."""

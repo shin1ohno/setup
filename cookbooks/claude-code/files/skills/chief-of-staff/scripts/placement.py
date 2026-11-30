@@ -13,6 +13,7 @@ import secrets
 import selectors
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -3004,12 +3005,9 @@ def read_started_receipt(root, task, attempt):
         raise ValueError('native start receipt changed')
     document = json.loads(raw)
     binding = member.get('launch_binding') or {}
-    selection = task.get('quota_selection') or {}
     selection_hash = start.get('selection_source_sha256')
-    current_selection_hash = (selection.get('source') or {}).get('sha256')
-    if (not re.fullmatch(r'[a-f0-9]{64}', str(selection_hash or ''))
-            or (current_selection_hash is not None and current_selection_hash != selection_hash)):
-        raise ValueError('native start selection source changed')
+    if not re.fullmatch(r'[a-f0-9]{64}', str(selection_hash or '')):
+        raise ValueError('native start selection source is invalid')
     wanted = {'schema': 'native-start-v1', 'task': task['id'], 'attempt': attempt['number'],
               'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
               'intent_token_sha256': start.get('intent_token_sha256'),
@@ -3102,6 +3100,9 @@ def read_hc_started_receipt(root, task, attempt):
 def verify_hc_started_attempt(root, task, attempt):
     from types import SimpleNamespace
     document = read_hc_started_receipt(root, task, attempt)
+    current_selection_hash = ((task.get('quota_selection') or {}).get('source') or {}).get('sha256')
+    if current_selection_hash is not None and current_selection_hash != (attempt.get('native_start') or {}).get('selection_source_sha256'):
+        raise ValueError('live hc native start selection source changed')
     member = attempt['placement']
     target, binding = member['target'], member['launch_binding']
     args = SimpleNamespace(hc_session=target['session'], herdr_session=None, machine=None,
@@ -3129,6 +3130,113 @@ def verify_hc_started_attempt(root, task, attempt):
     return True
 
 
+def policy_original_prompt(task, attempt):
+    original = attempt.get('original_launch_request')
+    if attempt.get('reuse'):
+        original = next((item.get('original_launch_request') for item in task.get('attempts', [])
+                         if item is not attempt and item.get('kind') == attempt.get('kind')
+                         and item.get('agent') == attempt.get('agent') and item.get('original_launch_request')), None)
+    if not isinstance(original, dict) or not isinstance(original.get('prompt'), str) or not original['prompt']:
+        raise ValueError('native session has no frozen original prompt')
+    return original['prompt']
+
+
+def policy_session_identity(task, attempt, deadline):
+    import quota
+    plan = attempt.get('launch_plan') or {}
+    cwd = (attempt.get('execution_context') or {}).get('execution_cwd')
+    start = (attempt.get('native_start') or {}).get('intent_at')
+    prompt = policy_original_prompt(task, attempt)
+    if attempt.get('kind') == 'claude':
+        session = plan.get('native_session_id')
+        if attempt.get('reuse') and attempt.get('resume_session') != session:
+            raise ValueError('Claude resumed session differs from frozen plan')
+        identity = quota.claude_session_identity(plan.get('claude_config_home') or '', cwd, session,
+                                                  prompt, start, resume=bool(attempt.get('reuse')))
+        identity['evidence_class'] = 'native session UUID in frozen launch argv'
+        return identity
+    if attempt.get('kind') == 'codex' and not attempt.get('reuse'):
+        return quota.codex_session_identity(plan.get('codex_home') or '', cwd, prompt,
+                                             attempt.get('nonce'), start, deadline)
+    raise ValueError('native policy session discovery is unavailable for this attempt')
+
+
+def verify_policy_binding(root, task, attempt, binding):
+    import quota
+    if not isinstance(binding, dict):
+        raise ValueError('native policy binding is missing')
+    directory = Path(root) / task['id'] / ('placement-' + str(attempt['number']))
+    reference = Path(binding.get('receipt') or '')
+    if reference != directory / 'policy-binding.json':
+        raise ValueError('native policy binding receipt belongs to another attempt')
+    raw = read_bytes(reference, limit=1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != binding.get('receipt_sha256'):
+        raise ValueError('native policy binding receipt changed')
+    document = json.loads(raw)
+    expected = {'schema': 'native-policy-binding-v1', 'task': task['id'], 'attempt': attempt['number'],
+                'nonce': attempt.get('nonce'), 'host': socket.gethostname(), 'harness': attempt.get('kind'),
+                'cwd': (attempt.get('execution_context') or {}).get('execution_cwd'),
+                'started_at': (attempt.get('native_start') or {}).get('intent_at'),
+                'start_receipt_sha256': (attempt.get('native_start') or {}).get('receipt_sha256')}
+    if any(document.get(key) != value or binding.get(key) != value for key, value in expected.items()):
+        raise ValueError('native policy binding scope changed')
+    if {key: value for key, value in binding.items() if key not in {'receipt', 'receipt_sha256'}} != document:
+        raise ValueError('native policy binding differs from its receipt')
+    member = attempt.get('placement') or {}
+    if (member.get('target') or {}).get('route') == 'hc':
+        read_hc_started_receipt(root, task, attempt)
+    else:
+        read_started_receipt(root, task, attempt)
+    identity = policy_session_identity(task, attempt, document['deadline'])
+    for key in ('path', 'native_root', 'session', 'cwd', 'device', 'inode', 'started_at', 'evidence_class'):
+        if identity.get(key) != document.get(key):
+            raise ValueError('native policy transcript identity changed')
+    fd = quota._open_native_stream(document['path'])
+    try:
+        stat_result = os.fstat(fd)
+        remaining = document['size']
+        if type(remaining) is not int or remaining < 0 or stat_result.st_size < remaining:
+            raise ValueError('native policy transcript was truncated')
+        digest = hashlib.sha256()
+        while remaining:
+            chunk = os.read(fd, min(remaining, 1024 * 1024))
+            if not chunk:
+                raise ValueError('native policy transcript was truncated')
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if digest.hexdigest() != document.get('sha256'):
+            raise ValueError('native policy transcript prefix changed')
+    finally:
+        os.close(fd)
+    return True
+
+
+def register_policy_binding(root, task, attempt, asserted_path):
+    if verify_started_attempt(root, task, attempt) is not True:
+        raise ValueError('native worker process is not verified')
+    existing = attempt.get('native_binding')
+    if existing:
+        verify_policy_binding(root, task, attempt, existing)
+        if str(asserted_path) != existing['path']:
+            raise ValueError('transcript is only an assertion on the registered source')
+        return existing
+    deadline = datetime.now(timezone.utc).isoformat()
+    identity = policy_session_identity(task, attempt, deadline)
+    if str(asserted_path) != identity['path']:
+        raise ValueError('transcript is only an assertion on the derived source')
+    if verify_started_attempt(root, task, attempt) is not True:
+        raise ValueError('native worker process changed during session discovery')
+    document = {**identity, 'schema': 'native-policy-binding-v1', 'task': task['id'],
+                'attempt': attempt['number'], 'nonce': attempt['nonce'], 'host': socket.gethostname(),
+                'harness': attempt['kind'], 'deadline': deadline,
+                'start_receipt_sha256': attempt['native_start']['receipt_sha256']}
+    destination = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / 'policy-binding.json'
+    path, digest = receipt(destination, document)
+    binding = {**document, 'receipt': path, 'receipt_sha256': digest}
+    attempt['native_binding'] = binding
+    return binding
+
+
 def verify_started_attempt(root, task, attempt):
     """Recheck a journaled Herdr native start against live process and receipt."""
     from types import SimpleNamespace
@@ -3138,6 +3246,9 @@ def verify_started_attempt(root, task, attempt):
     member, start = attempt['placement'], attempt['native_start']
     target, binding = member['target'], member['launch_binding']
     selection = task.get('quota_selection') or {}
+    current_selection_hash = (selection.get('source') or {}).get('sha256')
+    if current_selection_hash is not None and current_selection_hash != start.get('selection_source_sha256'):
+        raise ValueError('live native start selection source changed')
     args = SimpleNamespace(hc_session=None, herdr_session=target['session'], machine=None,
                            launch_file=Path(binding.get('path') or ''))
     backend = adapter(task['owner'], args)

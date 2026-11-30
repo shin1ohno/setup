@@ -652,6 +652,32 @@ def read_log(path):
     return records
 
 
+def stream_native_log(path):
+    """Read complete native JSONL records without imposing a whole-file cap."""
+    descriptor = quota._open_native_stream(path)
+    try:
+        before = os.fstat(descriptor)
+        with os.fdopen(descriptor, 'rb', closefd=False) as handle:
+            while True:
+                line = handle.readline(16 * 1024 * 1024 + 1)
+                if not line:
+                    break
+                if len(line) > 16 * 1024 * 1024 or not line.endswith(b'\n'):
+                    raise ValueError('native transcript record is oversized or incomplete')
+                try:
+                    record = json.loads(line)
+                except (ValueError, UnicodeDecodeError) as error:
+                    raise ValueError('native transcript record is malformed') from error
+                if not isinstance(record, dict):
+                    raise ValueError('native transcript record is not an object')
+                yield record
+        after = os.fstat(descriptor)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+            raise ValueError('native transcript changed during observation')
+    finally:
+        os.close(descriptor)
+
+
 def text(value):
     return value if isinstance(value, str) and value else None
 
@@ -716,7 +742,7 @@ def remote_hc_binding(attempt):
         r'[a-z0-9][a-z0-9_-]{0,31}/t[0-9a-z]+', attempt.get('pane') or '')
 
 
-def claude_pairs(path, cwd, since, prompt, remote_cwd=None):
+def claude_pairs(path, cwd, since, prompt, remote_cwd=None, *, stream=False):
     """(model, effort) of the worker's own assistant turns since the attempt began.
 
     Harness-inserted `<synthetic>` turns and sidechain (subagent) turns are
@@ -725,7 +751,7 @@ def claude_pairs(path, cwd, since, prompt, remote_cwd=None):
         raise ValueError("Claude session log must be named <session-uuid>.jsonl")
     session = path.name[:-len(".jsonl")]
     started, pairs, first = False, [], None
-    for record in read_log(path):
+    for record in stream_native_log(path) if stream else read_log(path):
         if record.get("sessionId", session) != session:
             raise ValueError("a log entry belongs to another session")
         if not started and "cwd" in record:
@@ -750,33 +776,31 @@ def claude_pairs(path, cwd, since, prompt, remote_cwd=None):
     return pairs, session
 
 
-def codex_pairs(path, cwd, since, prompt, remote_cwd=None):
+def codex_pairs(path, cwd, since, prompt, remote_cwd=None, *, stream=False):
     """(model, effort) of every Codex turn_context since the attempt began."""
     match = ROLLOUT_LOG.fullmatch(path.name)
     if not match:
         raise ValueError("Codex log must be named rollout-<time>-<session-uuid>.jsonl")
-    records = read_log(path)
-    meta = records[0].get("payload") if records and records[0].get("type") == "session_meta" else None
+    records = iter(stream_native_log(path) if stream else read_log(path))
+    head = next(records, None)
+    meta = head.get("payload") if head and head.get("type") == "session_meta" else None
     if not isinstance(meta, dict) or meta.get("id") != match.group(1):
         raise ValueError("the rollout does not open with this session's session_meta")
     if not transcript_cwd_matches(meta.get("cwd"), cwd, remote_cwd):
         raise ValueError("the session did not start inside the task directory")
-    first = None
+    first, pairs = None, []
     for record in records:
         payload = record.get("payload")
         item = payload.get("item") if isinstance(payload, dict) else None
-        if isinstance(item, dict) and record.get("type") == "event_msg" \
+        if first is None and isinstance(item, dict) and record.get("type") == "event_msg" \
                 and payload.get("type") == "item_completed" and item.get("type") == "UserMessage":
             first = blocks_text(item.get("content")) or ""
-            break
-    require_launch_prompt(first, prompt)
-    pairs = []
-    for record in records:
         if record.get("type") != "turn_context" or log_time(record) < since:
             continue
         payload = record.get("payload")
         payload = payload if isinstance(payload, dict) else {}
         pairs.append((text(payload.get("model")), text(payload.get("effort"))))
+    require_launch_prompt(first, prompt)
     return pairs, match.group(1)
 
 
@@ -3331,6 +3355,22 @@ def run(args, root):
                 raise ValueError("remote cwd requires a machine-qualified herdr1 pane or hc terminal")
         if (attempt.get("route") == "agent") == bool(args.launch_prompt):
             raise ValueError("--launch-prompt is required on the herdr route and only there")
+        observation_prompt = args.launch_prompt
+        observation_since = datetime.fromisoformat(attempt['created_at'])
+        if task.get('quota_policy') == 'auto-v1' and attempt.get('kind') in {'claude', 'codex'}:
+            if args.remote_cwd is not None or attempt.get('route') not in {'herdr1', 'hc'}:
+                raise ValueError('managed native observation requires a local worker')
+            if args.launch_prompt != (attempt.get('turn_launch_request') or {}).get('prompt'):
+                raise ValueError('launch-prompt does not match the frozen turn')
+            try:
+                placement.register_policy_binding(root, task, attempt, args.transcript)
+            except (ValueError, OSError, KeyError, TypeError):
+                attempt['observed_model'] = attempt['observed_effort'] = None
+                save_task(root, task)
+                raise
+            save_task(root, task)
+            observation_prompt = placement.policy_original_prompt(task, attempt)
+            observation_since = datetime.fromisoformat(attempt['native_start']['intent_at'])
         if attempt.get("route") == "agent":
             if not attempt.get("session"):
                 raise ValueError("observe reads Agent-tool transcripts; bind the session first")
@@ -3341,8 +3381,8 @@ def run(args, root):
             reader = claude_pairs if attempt["kind"] == "claude" else codex_pairs
             try:
                 pairs, session = reader(args.transcript, attempt_execution_cwd(task, attempt),
-                                        datetime.fromisoformat(attempt["created_at"]),
-                                        args.launch_prompt, remote_cwd=args.remote_cwd)
+                                        observation_since, observation_prompt, remote_cwd=args.remote_cwd,
+                                        stream=task.get('quota_policy') == 'auto-v1')
             except (ValueError, OSError, KeyError, TypeError):
                 attempt['observed_model'] = attempt['observed_effort'] = None
                 attempt.pop('observed_remote_cwd', None)
