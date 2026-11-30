@@ -117,5 +117,23 @@ class NativeQuotaTest(unittest.TestCase):
         self.assertEqual(quota.select(['codex'], {'codex': {'status': 'unavailable', 'reason': 'x'}}, 100)['status'], 'technical_block')
 
 
+class NativePolicyTest(unittest.TestCase):
+    def row(self, **values):
+        return {'type': 'user', 'message': {'content': [{'type': 'tool_result',
+                'tool_use_id': 'synthetic', 'is_error': True}]}, **values}
+
+    def test_real_shaped_child_denial_and_nonpolicy_controls(self):
+        self.assertEqual(quota.claude_policy(self.row(toolDenialKind='permission-rule')), 'policy_rejected')
+        self.assertEqual(quota.claude_policy(self.row(permissionDecision={'decision': 'reject', 'source': 'user_reject'})), 'policy_rejected')
+        self.assertEqual(quota.claude_policy(self.row(permissionDecision={'decision': 'reject', 'source': 'hook', 'reasonCode': 'hook:PreToolUse'})), 'policy_rejected')
+        self.assertEqual(quota.claude_policy(self.row(permissionDecision={'decision': 'reject', 'source': 'invalid_input'})), 'technical_outcome')
+        self.assertEqual(quota.claude_policy(self.row(toolDenialKind='automode-unavailable')), 'technical_outcome')
+        self.assertEqual(quota.claude_policy(self.row(toolDenialKind='interrupted')), 'interrupted')
+        self.assertEqual(quota.claude_policy(self.row(permissionDecision={'decision': 'accept', 'source': 'config'})), 'not_policy_event')
+        self.assertEqual(quota.claude_policy(self.row()), 'not_policy_event')
+        self.assertEqual(quota.claude_policy(self.row(toolDenialKind='permission-rule', permissionDecision={'decision': 'accept'})), 'policy_unclassified')
+        self.assertEqual(quota.claude_policy(self.row(toolDenialKind='new-enum')), 'policy_unclassified')
+
+
 if __name__ == '__main__':
     unittest.main()

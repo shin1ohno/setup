@@ -111,3 +111,50 @@ def select(candidates, signals, now):
         basis = 'positive' if status == 'available' else 'preferred_unknown'
         return {'status': 'selected', 'selected': candidate, 'launch_basis': basis, 'skipped': skipped}
     return {'status': 'needs_owner', 'selected': None, 'skipped': skipped}
+
+
+def claude_policy(record):
+    """Classify a bound user tool-result; coverage is a separate operation."""
+    if not isinstance(record, dict) or record.get('type') != 'user':
+        return 'not_policy_event'
+    message = record.get('message')
+    if not isinstance(message, dict) or not isinstance(message.get('content'), list):
+        return 'coverage_unverified'
+    results = [item for item in message['content'] if isinstance(item, dict)
+               and item.get('type') == 'tool_result']
+    if not results:
+        return 'not_policy_event'
+    denial = record.get('toolDenialKind')
+    decision = record.get('permissionDecision')
+    if decision is not None and not isinstance(decision, dict):
+        return 'policy_unclassified'
+    decision = decision or {}
+    verdict, source = decision.get('decision'), decision.get('source')
+    reason = decision.get('reasonCode')
+    known_denials = {'user-rejected', 'permission-rule', 'automode-blocked'}
+    benign_denials = {'interrupted', 'cancelled', 'automode-unavailable'}
+    if denial not in known_denials | benign_denials | {None}:
+        return 'policy_unclassified'
+    if verdict not in {'accept', 'reject', None}:
+        return 'policy_unclassified'
+    if denial in known_denials and (verdict == 'accept' or source in {'invalid_input', 'user_abort'}):
+        return 'policy_unclassified'
+    if denial in benign_denials or source in {'invalid_input', 'user_abort'}:
+        return 'technical_outcome' if denial == 'automode-unavailable' or source == 'invalid_input' else 'interrupted'
+    if reason == 'classifier:auto-mode:unavailable':
+        return 'technical_outcome'
+    if denial in known_denials:
+        return 'policy_rejected'
+    if verdict == 'accept':
+        return 'not_policy_event'
+    if verdict == 'reject':
+        if source == 'user_reject':
+            return 'policy_rejected'
+        if source == 'hook' and reason == 'hook:PreToolUse':
+            return 'policy_rejected'
+        if source == 'config' and (reason or decision.get('reasonType')) in {'rule', 'safety', 'classifier', 'permission-rule'}:
+            return 'policy_rejected'
+        return 'policy_unclassified'
+    if source is not None or reason is not None:
+        return 'policy_unclassified'
+    return 'not_policy_event'

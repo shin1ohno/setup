@@ -12,6 +12,11 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('policy_kind', 'quota.py', "if denial in known_denials:\n        return 'policy_rejected'", "if False:\n        return 'policy_rejected'", 'test_quota.NativePolicyTest.test_real_shaped_child_denial_and_nonpolicy_controls'),
+    ('invalid_input', 'quota.py', "if denial in benign_denials or source in {'invalid_input', 'user_abort'}:", "if denial in benign_denials or source in {'user_abort'}:", 'test_quota.NativePolicyTest.test_real_shaped_child_denial_and_nonpolicy_controls'),
+    ('hook_denial', 'quota.py', "source == 'hook' and reason == 'hook:PreToolUse'", 'False', 'test_quota.NativePolicyTest.test_real_shaped_child_denial_and_nonpolicy_controls'),
+    ('contradictory_denial', 'quota.py', "if denial in known_denials and (verdict == 'accept' or source in {'invalid_input', 'user_abort'}):", 'if False:', 'test_quota.NativePolicyTest.test_real_shaped_child_denial_and_nonpolicy_controls'),
+
     ('claude_error', 'quota.py', "record.get('error') != 'rate_limit'", 'False', 'test_quota.NativeQuotaTest.test_claude_native_discriminators_and_scope'),
     ('claude_overage', 'quota.py', 'if overage is not False:', 'if False:', 'test_quota.NativeQuotaTest.test_claude_native_discriminators_and_scope'),
     ('claude_scope', 'quota.py', "scope not in {'five_hour', 'seven_day'}", 'False', 'test_quota.NativeQuotaTest.test_claude_native_discriminators_and_scope'),
