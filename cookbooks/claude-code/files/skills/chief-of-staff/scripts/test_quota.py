@@ -1555,7 +1555,14 @@ class ExclusionAuditTest(unittest.TestCase):
                                               '--note', 'fixture', '--evidence', 'fixture'])
             scan = {'sha256': 'f' * 64, 'findings': [{'status': 'exclusion_violation', 'source': source,
                     'matches': [{'call_id': 'new-call', 'exclusion_digest': 'a' * 64, 'native_status': 'failed'}]}]}
-            with patch.object(tasks.quota, 'audit_codex_stream', return_value=scan):
+            with patch.object(tasks.quota, 'audit_codex_stream', return_value=scan) as scanner:
+                with self.assertRaisesRegex(ValueError, 'exclusion audit blocks acceptance'):
+                    tasks.run(args, root)
+                scanner.assert_not_called()
+            unbound = tasks.read_task(root, task['id'])
+            self.assertNotIn('policy_hold', unbound)
+            with patch.object(tasks.quota, 'audit_codex_stream', return_value=scan), \
+                 patch.object(tasks.placement, 'verify_audit_end', return_value={'verified': True}, create=True):
                 with self.assertRaisesRegex(ValueError, 'exclusion audit blocks acceptance'):
                     tasks.run(args, root)
             saved = tasks.read_task(root, task['id'])

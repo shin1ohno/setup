@@ -1389,6 +1389,9 @@ def audit_attempt(root, task, attempt):
             before = verifier(root, task, attempt) if verifier else None
         except (ValueError, OSError, KeyError, TypeError):
             before = None
+        if not isinstance(before, dict) or not before:
+            task['audit_pending'] = True
+            return 'audit_unverified'
         if attempt['kind'] == 'codex':
             result = quota.audit_codex_stream(path, session, cwd, attempt['created_at'], exclusions)
             complete = True
@@ -1397,6 +1400,10 @@ def audit_attempt(root, task, attempt):
             result = {'findings': scan['audit_findings'], 'sha256': hashlib.sha256(
                 json.dumps(scan['manifest'], sort_keys=True, separators=(',', ':')).encode()).hexdigest()}
             complete = scan['audit_complete']
+        end = verifier(root, task, attempt)
+        if end != before:
+            task['audit_pending'] = True
+            return 'audit_unverified'
         statuses = []
         for finding in result['findings']:
             statuses.append(finding['status'])
@@ -1414,13 +1421,6 @@ def audit_attempt(root, task, attempt):
         if task.get('audit_unverified'):
             return 'audit_unverified'
         if not complete:
-            task['audit_pending'] = True
-            return 'audit_unverified'
-        if verifier is None or before is None:
-            task['audit_pending'] = True
-            return 'audit_unverified'
-        end = verifier(root, task, attempt)
-        if end != before:
             task['audit_pending'] = True
             return 'audit_unverified'
         attempt['audit_receipt'] = {'sha256': result['sha256'], 'session': session,
