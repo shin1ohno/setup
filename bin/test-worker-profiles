@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -320,6 +321,7 @@ puts JSON.generate(capture.configs)
         sys.path.insert(0, str(scripts))
         self.addCleanup(lambda: sys.path.remove(str(scripts)))
         import placement
+        import tasks
         setup = self.home / 'ManagedProjects/setup'
         setup.mkdir()
         subprocess.run(['git', 'init', '-q', str(setup)], check=True)
@@ -332,17 +334,39 @@ puts JSON.generate(capture.configs)
         deployed = profiles / 'dev.claude.md'
         deployed.write_bytes(b'common fixture\ndev fixture')
         state = self.root / 'state'
-        task = {'id': '0011223344556677', 'owner': 'controller', 'history': [], 'cwd': str(self.repo),
-                'workspace_mode': 'repository_read', 'origin': {'receipt_sha256': 'a' * 64}}
+        state.mkdir(mode=0o700)
+        source = state / 'brief.txt'
+        source.write_text('owner fixture')
+        receipt = state / 'owner.json'
+        receipt.write_text(json.dumps({'schema': 'owner-request-v1', 'controller_owner': 'controller',
+            'request_key': 'request', 'action_id': 'action', 'source_kind': 'controller-brief',
+            'source_path': str(source), 'source_sha256': hashlib.sha256(source.read_bytes()).hexdigest(),
+            'source_locator': 'whole-file'}))
+        args = tasks.parser().parse_args(['new', '--owner', 'controller', '--topic', 'fixture', '--cwd', str(self.repo),
+            '--scope', 'task-local', '--acceptance', 'fixture', '--linear-waiver', 'fixture', '--quota-policy', 'auto-v1',
+            '--owner-request-ref', str(receipt), '--action-id', 'action', '--workspace-mode', 'no_repository'])
+        task = tasks.run(args, state)['task']
         directory = state / task['id'] / 'prepared'
-        directory.parent.mkdir(parents=True)
-        output = self.prepare('claude', directory, self.repo, 'sonnet', '--route', 'hc',
+        output = self.prepare('claude', directory, self.repo, 'opus', '--effort', 'high', '--route', 'hc',
             '--sources', str(sources), '--profiles-dir', str(profiles), '--task-id', task['id'],
-            '--owner-epoch', placement.owner_epoch(task), '--origin-receipt-sha256', 'a' * 64)
+            '--owner-epoch', placement.owner_epoch(task), '--origin-receipt-sha256', task['origin']['receipt_sha256'])
         self.assertEqual(output.returncode, 0, output.stderr)
         plan = json.loads((directory / 'launch-plan.json').read_bytes())
         with patch.object(Path, 'home', return_value=self.home):
             self.assertTrue(placement.verify_claude_plan(state, task, plan))
+            raw = (directory / 'launch-plan.json').read_bytes()
+            request = {'schema': 'quota-selection-request-v1', 'task_id': task['id'],
+                'owner_epoch': placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
+                'work_type': 'Documents, PRDs', 'stage': None, 'review_author': None,
+                'failed_check': False, 'long_work': False, 'base_models': None, 'profile': 'dev', 'route': 'hc',
+                'allowed_harnesses': ['claude', 'codex', 'agy'], 'required_tools': [],
+                'plans': {'claude': {'path': str(directory / 'launch-plan.json'), 'sha256': hashlib.sha256(raw).hexdigest()}}}
+            proposal = tasks.selection_inputs(state, task, request, int(time.time()))
+            self.assertEqual(proposal['authority'], 'proposal_only')
+            self.assertEqual(proposal['decision']['outcome']['selected'], 'claude')
+            self.assertEqual(proposal['decision']['outcome']['launch_basis'], 'preferred_unknown')
+            with self.assertRaisesRegex(ValueError, 'required tool availability is unverified'):
+                tasks.selection_inputs(state, task, dict(request, required_tools=['mail']), int(time.time()))
             for field, value in [('task_id', 'f' * 16), ('owner_epoch', '0' * 64),
                                  ('origin_receipt_sha256', '0' * 64), ('profile_file', str(self.root / 'foreign')),
                                  ('argv', [*plan['argv'], '--dangerously-skip-permissions']),
@@ -366,6 +390,8 @@ puts JSON.generate(capture.configs)
         sources.mkdir(parents=True)
         (sources / 'common.codex.md').write_text('common fixture')
         (sources / 'dev.codex.md').write_text('dev fixture')
+        (sources / 'common.claude.md').write_text('common claude fixture')
+        (sources / 'dev.claude.md').write_text('dev claude fixture')
         profile_home = self.home / '.agents/codex-homes/dev'
         profile_home.mkdir(parents=True)
         (profile_home / 'AGENTS.md').write_bytes(b'common fixture\ndev fixture')
@@ -386,7 +412,8 @@ puts JSON.generate(capture.configs)
         task = tasks.run(args, state)['task']
         task_dir = state / task['id']
         catalog = task_dir / 'catalog.json'
-        catalog.write_text(json.dumps({'models': [{'slug': 'm', 'supported_reasoning_levels': [{'effort': 'medium'}]}]}))
+        catalog.write_text(json.dumps({'models': [{'slug': 'm', 'supported_reasoning_levels': [{'effort': 'medium'}]},
+            {'slug': 'gpt-6.1-sol', 'supported_reasoning_levels': [{'effort': 'high'}]}]}))
         prepared = task_dir / 'prepared'
         output = self.prepare('codex', prepared, self.repo, 'm', '--route', 'hc', '--catalog', str(catalog),
             '--sources', str(sources), '--codex-homes', str(self.home / '.agents/codex-homes'),
@@ -427,6 +454,52 @@ puts JSON.generate(capture.configs)
             self.assertEqual(rpc.call_count, 1)
             self.assertEqual(lock_observations, [True])
             self.assertEqual(rpc.call_args.args[2], str(self.native_codex))
+            codex_dir = task_dir / 'row-codex'
+            codex = self.prepare('codex', codex_dir, self.repo, 'gpt-6.1-sol', '--effort', 'high', '--route', 'hc',
+                '--catalog', str(catalog), '--sources', str(sources),
+                '--codex-homes', str(self.home / '.agents/codex-homes'), '--task-id', task['id'],
+                '--owner-epoch', placement.owner_epoch(task), '--origin-receipt-sha256', task['origin']['receipt_sha256'])
+            self.assertEqual(codex.returncode, 0, codex.stderr)
+            codex_file = codex_dir / 'launch-plan.json'
+            codex_sha = hashlib.sha256(codex_file.read_bytes()).hexdigest()
+            profiles = self.home / '.agents/profiles'
+            profiles.mkdir(parents=True)
+            (profiles / 'dev.claude.md').write_bytes(b'common claude fixture\ndev claude fixture')
+            claude_dir = task_dir / 'row-claude'
+            claude = self.prepare('claude', claude_dir, self.repo, 'sonnet', '--route', 'hc',
+                '--sources', str(sources), '--profiles-dir', str(profiles), '--task-id', task['id'],
+                '--owner-epoch', placement.owner_epoch(task), '--origin-receipt-sha256', task['origin']['receipt_sha256'])
+            self.assertEqual(claude.returncode, 0, claude.stderr)
+            claude_file = claude_dir / 'launch-plan.json'
+            output.seek(0)
+            output.truncate()
+            self.assertEqual(tasks.main(['quota', task['id'], '--owner', 'controller', '--plan', str(codex_file),
+                                         '--plan-sha256', codex_sha]), 0)
+            selected_task = tasks.read_task(state, task['id'])
+            request = {'schema': 'quota-selection-request-v1', 'task_id': task['id'],
+                'owner_epoch': placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
+                'work_type': 'Implementation, well specified', 'stage': None, 'review_author': None,
+                'failed_check': False, 'long_work': False, 'base_models': None, 'profile': 'dev', 'route': 'hc',
+                'allowed_harnesses': ['codex', 'claude', 'agy'], 'required_tools': [],
+                'plans': {'codex': {'path': str(codex_file), 'sha256': codex_sha},
+                          'claude': {'path': str(claude_file), 'sha256': hashlib.sha256(claude_file.read_bytes()).hexdigest()}}}
+            proposal = tasks.selection_inputs(state, selected_task, request, int(time.time()))
+            self.assertEqual(proposal['decision']['outcome']['selected'], 'claude')
+            self.assertEqual(proposal['decision']['outcome']['launch_basis'], 'preferred_unknown')
+            self.assertEqual(proposal['decision']['outcome']['skipped'], ['codex'])
+            self.assertEqual(proposal['authority'], 'proposal_only')
+            original_codex = codex_file.read_bytes()
+            codex_file.write_bytes(original_codex + b' ')
+            with self.assertRaisesRegex(ValueError, 'candidate plan changed'):
+                tasks.selection_inputs(state, selected_task, request, int(time.time()))
+            codex_file.write_bytes(original_codex)
+            executed = json.loads(json.dumps(selected_task))
+            executed['attempts'] = [{'number': 1, 'kind': 'codex', 'native_started': True}]
+            tasks.save_task(state, executed)
+            with self.assertRaisesRegex(ValueError, 'zero-execution lineage'):
+                tasks.selection_inputs(state, executed, request, int(time.time()))
+            tasks.save_task(state, selected_task)
+            self.assertEqual(rpc.call_count, 2)
             counterfeit = self.root / 'codex'
             counterfeit.write_bytes(self.native_codex.read_bytes())
             counterfeit.chmod(0o700)
@@ -443,13 +516,13 @@ puts JSON.generate(capture.configs)
                 command.plan_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
                 with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'not verified'):
                     tasks.run(command, state)
-                self.assertEqual(rpc.call_count, 1)
+                self.assertEqual(rpc.call_count, 2)
             forged = dict(plan, task_id='f' * 16)
             path.write_text(json.dumps(forged))
             command.plan_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
             with self.assertRaisesRegex(ValueError, 'not verified'):
                 tasks.run(command, state)
-            self.assertEqual(rpc.call_count, 1)
+            self.assertEqual(rpc.call_count, 2)
 
     def test_codex_trust_subset_and_exact_cwd_are_enforced_before_writes(self):
         _, homes = self.deploy_fixture()

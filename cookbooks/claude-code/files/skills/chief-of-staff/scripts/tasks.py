@@ -1444,6 +1444,88 @@ def prestart_codex_skip_proposal(root, task, receipt, *, codex_home, executable,
             'expires_at': min(int(observed + 60), signal['reset'])}
 
 
+def selection_inputs(root, task, document, at):
+    """Independently inspect the proposed row, plans and registered native signals."""
+    if task.get('quota_policy') != 'auto-v1' or type(at) is not int:
+        raise ValueError('selection inputs require auto-v1 and an integer decision time')
+    hold = task.get('policy_hold') or {}
+    if hold.get('state') == 'active' and hold.get('source') == 'exclusion_violation':
+        raise ValueError('exclusion_violation_needs_owner')
+    directory = task_path(root, task['id']).parent
+    proposal = quota.selection_request(document, task, directory, placement.owner_epoch(task))
+    if proposal['required_tools']:
+        verifier = getattr(placement, 'verify_required_tools', None)
+        if verifier is None or verifier(root, task, proposal) is not True:
+            raise ValueError('required tool availability is unverified')
+    snapshot = lineage_snapshot(root, task)
+    if snapshot['spent'] >= task['max_attempts']:
+        raise ValueError('attempt budget exhausted over request lineage')
+    candidates = []
+    for name in proposal['candidates']:
+        if not quota.dispatch_gate(task, name, at):
+            candidates.append(name)
+    if not candidates:
+        raise ValueError('policy hold or quota episode blocks all proposed candidates')
+    verified_plans, signals = {}, {}
+    for name in candidates:
+        reference = document['plans'][name]
+        raw = agy.read_regular(reference['path'], limit=1024 * 1024)
+        if hashlib.sha256(raw).hexdigest() != reference['sha256']:
+            raise ValueError('selection candidate plan changed')
+        try:
+            plan = json.loads(raw)
+        except (ValueError, UnicodeDecodeError) as error:
+            raise ValueError('selection candidate plan is invalid JSON') from error
+        cell = proposal['row']['cells'][name]
+        if name == 'codex' and cell is None:
+            cell = proposal['row']['codex_quota_fallback']
+        if (not isinstance(plan, dict) or not isinstance(cell, dict)
+                or plan.get('model') != cell['model'] or plan.get('effort') != cell['effort']
+                or plan.get('profile') != proposal['profile'] or plan.get('route') != proposal['route']):
+            raise ValueError('selection candidate differs from its work row or execution context')
+        if name == 'codex':
+            valid = placement.verify_quota_plan(root, task, plan, reference['sha256'])
+        elif name == 'claude':
+            valid = placement.verify_claude_plan(root, task, plan)
+        else:
+            candidate = {'route': plan.get('route'), 'profile': plan.get('profile'),
+                         'model': plan.get('model'), 'effort': plan.get('effort'), 'default_launch_plan': plan}
+            agy.verify_frozen_plan(root, task, candidate, placement.owner_epoch(task))
+            valid = True
+        if valid is not True:
+            raise ValueError('selection candidate profile, trust or identity verification failed')
+        verified_plans[name] = {'path': reference['path'], 'sha256': reference['sha256'], 'plan': plan}
+        signals[name] = quota.unknown('no_verified_native_quota')
+    if 'codex' in candidates:
+        codex = verified_plans['codex']
+        plan = codex['plan']
+        receipts = [item for item in task.get('quota_rpc_history', []) if item.get('plan_sha256') == codex['sha256']]
+        if receipts:
+            receipt = receipts[-1]
+            signal = registered_codex_signal(root, task, receipt, codex_home=plan['codex_home'],
+                                             executable=plan['native_executable'], at=at)
+            observed = int(datetime.fromisoformat(receipt['observed_at'].replace('Z', '+00:00')).timestamp())
+            if signal.get('status') == 'available':
+                signal = {**signal, 'observed_at': observed, 'valid_until': observed + 60}
+            elif (signal.get('status') == 'exhausted' and all(
+                    signals[item].get('status') == 'exhausted' and signals[item].get('reset', 0) > at
+                    for item in candidates[:candidates.index('codex')])):
+                prestart_codex_skip_proposal(root, task, receipt, codex_home=plan['codex_home'],
+                                             executable=plan['native_executable'], at=at)
+            signals['codex'] = signal
+    context = {'task': task['id'], 'owner': task['owner'], 'owner_epoch': placement.owner_epoch(task),
+               'origin_receipt_sha256': (task.get('origin') or {}).get('receipt_sha256'),
+               'host': socket_module.gethostname(), 'cwd': task['cwd'], 'workspace_mode': task['workspace_mode'],
+               'row': proposal['row'], 'profile': proposal['profile'], 'route': proposal['route'],
+               'plans': {name: {k: value for k, value in item.items() if k != 'plan'}
+                         for name, item in verified_plans.items()},
+               'lineage_digest': snapshot['digest'], 'index_head': snapshot['index_head'],
+               'hold': task.get('policy_hold'), 'quota_episode': task.get('quota_episode')}
+    decision = quota.selection_proposal(context, candidates, signals, at)
+    return {'authority': 'proposal_only', 'context': context, 'decision': decision,
+            'signals': signals, 'excluded': proposal['excluded']}
+
+
 def audit_attempt(root, task, attempt):
     """Recheck a bound alternate interval; incomplete evidence cannot grant acceptance."""
     exclusions = task.get('denied_operations') or []
