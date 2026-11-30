@@ -703,8 +703,8 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
         elif kind in {'start', 'helper_start', 'ambiguous_start'}:
             prior = True
         elif kind == 'allocated_shell':
-            if entry.get('unused_verified') is not True:
-                missing = True
+            # A stored boolean cannot prove the shell's current PID/start identity.
+            missing = True
         elif kind == 'pruned_task':
             missing = True
         else:

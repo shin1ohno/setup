@@ -657,7 +657,7 @@ class LineageExecutionTest(unittest.TestCase):
         members = [{'id': 'one', 'origin': {'request_key': 'request-1', 'action_id': 'action-1', 'receipt_sha256': 'a' * 64}, 'attempts': []}]
         self.assertFalse(quota.lineage_execution(members, 'request-1', 'action-1', self.index([self.member('one'), base]))['no_prior_execution'])
         base['unused_verified'] = True
-        self.assertTrue(quota.lineage_execution(members, 'request-1', 'action-1', self.index([self.member('one'), base]))['no_prior_execution'])
+        self.assertFalse(quota.lineage_execution(members, 'request-1', 'action-1', self.index([self.member('one'), base]))['no_prior_execution'])
         base['kind'] = 'pruned_task'
         self.assertFalse(quota.lineage_execution(members, 'request-1', 'action-1', self.index([self.member('one'), base]))['no_prior_execution'])
 
