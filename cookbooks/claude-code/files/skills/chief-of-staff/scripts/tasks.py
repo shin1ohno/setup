@@ -1841,9 +1841,12 @@ def run(args, root):
         if verifier is None:
             raise ValueError('native interruption binding verification is unavailable')
         proof = verifier(root, task, attempt, receipt)
+        native_session = attempt.get('native_session') or attempt.get('observed_session')
         if (not isinstance(proof, dict) or (not is_screen and proof.get('stopped') is not True)
                 or (is_screen and proof.get('screen_confirmed') is not True)
                 or proof.get('attempt') != attempt.get('number') or proof.get('nonce') != attempt.get('nonce')
+                or not isinstance(native_session, str) or not native_session
+                or proof.get('session') != native_session or proof.get('host') != socket_module.gethostname()
                 or proof.get('receipt_sha256') != trigger_sha256
                 or type(proof.get('front_available')) is not bool
                 or not isinstance(proof.get('front_owner'), str) or not proof['front_owner'].strip()):
@@ -1878,7 +1881,8 @@ def run(args, root):
                    'nonce': attempt['nonce'], 'generation': generation, 'lineage_digest': snapshot['digest'],
                    'owner_epoch': placement.owner_epoch(task), 'remainder_digest': remainder_digest,
                    'exclusions_digest': quota.exclusion_digest(exclusions), 'hold_generation': hold.get('generation'),
-                   'trigger_sha256': trigger_sha256, 'trigger_source': receipt['source'],
+                   'trigger_sha256': trigger_sha256, 'trigger_source': receipt['source'], 'trigger_path': receipt['path'],
+                   'native_session': native_session, 'host': proof['host'], 'observed_at': observed_time.isoformat(),
                    'reset': signal['reset'], 'remainder': args.remainder, **question}
         raw = json.dumps(request, ensure_ascii=False, sort_keys=True).encode() + b'\n'
         if len(raw) > 1024 * 1024:
@@ -1901,7 +1905,8 @@ def run(args, root):
                    'generation': generation, 'owner_epoch': request['owner_epoch'], 'lineage_digest': snapshot['digest'],
                    'remainder_digest': remainder_digest, 'exclusions_digest': request['exclusions_digest'],
                    'hold_generation': request['hold_generation'],
-                   'trigger_sha256': trigger_sha256, 'trigger_source': receipt['source'],
+                   'trigger_sha256': trigger_sha256, 'trigger_source': receipt['source'], 'trigger_path': receipt['path'],
+                   'native_session': native_session, 'host': proof['host'], 'observed_at': observed_time.isoformat(),
                    'quota_status': signal['status'], 'reason': signal['reason'],
                    'reset': signal['reset'], 'coverage': 'coverage_unverified',
                    'request_path': str(request_path), 'request_sha256': hashlib.sha256(raw).hexdigest(),

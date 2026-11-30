@@ -1236,7 +1236,8 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'scope changed'):
             recheck(codex_home=self.root)
         # UsageLimitReached with rate_limits=None emits no persisted token_count; the fresh RPC is the source.
-        current['attempts'] = [{'number': 1, 'kind': 'codex', 'nonce': 'nonce-fixture', 'route': 'herdr1'}]
+        current['attempts'] = [{'number': 1, 'kind': 'codex', 'nonce': 'nonce-fixture', 'route': 'herdr1',
+                                'native_session': 'session-fixture'}]
         current['state'] = 'running'
         tasks.save_task(self.root, current)
         interrupt = tasks.parser().parse_args(['quota-interrupt', task['id'], '--owner', 'controller',
@@ -1244,10 +1245,15 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'binding verification is unavailable'):
             tasks.run(interrupt, self.root)
         proof = {'stopped': True, 'attempt': 1, 'nonce': 'nonce-fixture', 'receipt_sha256': saved['sha256'],
-                 'stopped_at': saved['observed_at'], 'front_available': False, 'front_owner': 'front'}
+                 'session': 'session-fixture', 'host': socket.gethostname(), 'stopped_at': saved['observed_at'],
+                 'front_available': False, 'front_owner': 'front'}
         with patch.object(tasks.placement, 'verify_quota_interruption', return_value=dict(proof, stopped=False), create=True):
             with self.assertRaisesRegex(ValueError, 'binding or front-controller proof'):
                 tasks.run(interrupt, self.root)
+        for field in ('session', 'host'):
+            with patch.object(tasks.placement, 'verify_quota_interruption', return_value=dict(proof, **{field: 'foreign'}), create=True):
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'binding or front-controller proof'):
+                    tasks.run(interrupt, self.root)
         future_stop = tasks.datetime.fromtimestamp(at + 5, tasks.timezone.utc).isoformat()
         with patch.object(tasks.placement, 'verify_quota_interruption', return_value=dict(proof, stopped_at=future_stop), create=True):
             with self.assertRaisesRegex(ValueError, 'fresh bound native evidence'):
@@ -1287,7 +1293,8 @@ class NewTaskOriginTest(unittest.TestCase):
 
     def test_controller_inspected_screen_keeps_agy_quota_unknown(self):
         task = tasks.run(self.args(), self.root)['task']
-        task.update(state='running', attempts=[{'number': 1, 'kind': 'agy', 'nonce': 'fixture', 'route': 'herdr1'}])
+        task.update(state='running', attempts=[{'number': 1, 'kind': 'agy', 'nonce': 'fixture', 'route': 'herdr1',
+                                               'native_session': 'session-fixture'}])
         tasks.save_task(self.root, task)
         screen = self.root / task['id'] / 'screen-inspection.fixture'
         screen.write_text('synthetic controller-inspection fixture')
@@ -1300,7 +1307,8 @@ class NewTaskOriginTest(unittest.TestCase):
         args.screen_sha256 = digest
         timestamp = tasks.datetime.now(tasks.timezone.utc).replace(microsecond=0).isoformat()
         proof = {'attempt': 1, 'nonce': 'fixture', 'receipt_sha256': digest, 'front_owner': 'front',
-                 'front_available': True, 'screen_confirmed': True, 'started_at': timestamp, 'observed_at': timestamp}
+                 'front_available': True, 'screen_confirmed': True, 'session': 'session-fixture',
+                 'host': socket.gethostname(), 'started_at': timestamp, 'observed_at': timestamp}
         with patch.object(tasks.placement, 'verify_quota_interruption', return_value=dict(proof, screen_confirmed=False), create=True):
             with self.assertRaisesRegex(ValueError, 'binding or front-controller proof'):
                 tasks.run(args, self.root)
@@ -1337,7 +1345,8 @@ class NewTaskOriginTest(unittest.TestCase):
 
     def test_controller_inspected_codex_screen_does_not_claim_exhaustion(self):
         task = tasks.run(self.args(), self.root)['task']
-        task.update(state='running', attempts=[{'number': 1, 'kind': 'codex', 'nonce': 'fixture', 'route': 'hc'}])
+        task.update(state='running', attempts=[{'number': 1, 'kind': 'codex', 'nonce': 'fixture', 'route': 'hc',
+                                               'native_session': 'session-fixture'}])
         tasks.save_task(self.root, task)
         screen = self.root / task['id'] / 'screen-inspection.fixture'
         screen.write_text('synthetic controller-inspection fixture')
@@ -1346,7 +1355,8 @@ class NewTaskOriginTest(unittest.TestCase):
             '--screen-ref', str(screen), '--screen-sha256', digest, '--remainder', 'finish the allowed work'])
         timestamp = tasks.datetime.now(tasks.timezone.utc).replace(microsecond=0).isoformat()
         proof = {'attempt': 1, 'nonce': 'fixture', 'receipt_sha256': digest, 'front_owner': 'front',
-                 'front_available': True, 'screen_confirmed': True, 'started_at': timestamp, 'observed_at': timestamp}
+                 'front_available': True, 'screen_confirmed': True, 'session': 'session-fixture',
+                 'host': socket.gethostname(), 'started_at': timestamp, 'observed_at': timestamp}
         with patch.object(tasks.placement, 'verify_quota_interruption', return_value=proof, create=True):
             episode = tasks.run(args, self.root)['quota_episode']
         self.assertEqual((episode['harness'], episode['quota_status'], episode['reset']), ('codex', 'unknown', None))
