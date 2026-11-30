@@ -12,6 +12,10 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('audit_actual_acceptance', 'tasks.py', "if args.state == 'accepted' and task.get('denied_operations') and task.get('attempts'):", 'if False:', 'test_quota.ExclusionAuditTest.test_actual_acceptance_records_violation_before_refusal'),
+    ('audit_stopped_proof', 'tasks.py', "if verifier is None or before is None:\n            task['audit_pending'] = True\n            return 'audit_unverified'", "if verifier is None or before is None:\n            before = {'forged': True}\n            verifier = lambda *args: before", 'test_quota.ExclusionAuditTest.test_actual_acceptance_rechecks_bound_audit_and_allows_nonoverlap'),
+    ('audit_proof_stability', 'tasks.py', 'if end != before:', 'if False:', 'test_quota.ExclusionAuditTest.test_actual_acceptance_rechecks_bound_audit_and_allows_nonoverlap'),
+
     ('stream_session', 'quota.py', "payload.get('id') != session", 'False', 'test_quota.ExclusionAuditTest.test_codex_stream_binds_session_interval_and_detects_native_item'),
     ('stream_cwd', 'quota.py', "payload.get('cwd') != cwd", 'False', 'test_quota.ExclusionAuditTest.test_codex_stream_binds_session_interval_and_detects_native_item'),
     ('stream_interval', 'quota.py', "if agy.timestamp(record.get('timestamp')) <= reserved:\n                        continue\n                else:", "if False:\n                        continue\n                else:", 'test_quota.ExclusionAuditTest.test_codex_stream_binds_session_interval_and_detects_native_item'),

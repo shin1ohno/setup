@@ -767,6 +767,61 @@ class ExclusionAuditTest(unittest.TestCase):
             result = quota.audit_codex_stream(path, session, '/work/a', since, [excluded])
             self.assertEqual([finding['status'] for finding in result['findings']], ['audit_unverified'])
 
+    def test_actual_acceptance_rechecks_bound_audit_and_allows_nonoverlap(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = {'path': '/private/native.jsonl', 'sha256': 'd' * 64, 'line': 3}
+            attempt = {'number': 1, 'kind': 'codex', 'created_at': '2026-11-29T06:08:23Z',
+                       'observed_source': source['path'], 'observed_session': '63203c83-4313-414d-a39a-981ab955448c',
+                       'execution_context': {'execution_cwd': '/work/a'}, 'pane': 'fixture',
+                       'requested_model': 'model', 'observed_model': 'model', 'effort': 'high', 'observed_effort': 'high',
+                       'checks': [{'id': 'check', 'passed': True, 'exit_status': 0, 'envelope_receipt': 'receipt'}]}
+            task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'reviewing',
+                    'contract': 'envelope-v1', 'quota_policy': 'legacy', 'attempts': [attempt], 'history': [],
+                    'denied_operations': [{'category': 'command', 'digest': 'a' * 64, 'detail': {}}],
+                    'envelope': {'status': 'done', 'criteria': [{'criterion': 'x', 'status': 'pass'}]},
+                    'envelope_receipt': 'receipt'}
+            tasks.save_task(root, task)
+            args = tasks.parser().parse_args(['update', task['id'], '--owner', 'controller', '--state', 'accepted',
+                                              '--note', 'fixture', '--evidence', 'fixture', '--check', 'check'])
+            scan = {'sha256': 'f' * 64, 'findings': [{'status': 'residual_coverage', 'matches': [], 'source': source}]}
+            with patch.object(tasks.quota, 'audit_codex_stream', return_value=scan):
+                with self.assertRaisesRegex(ValueError, 'exclusion audit blocks acceptance'):
+                    tasks.run(args, root)
+            with patch.object(tasks.quota, 'audit_codex_stream', return_value=scan), \
+                 patch.object(tasks.placement, 'verify_audit_end', side_effect=[{'identity': 1}, {'identity': 2}], create=True):
+                with self.assertRaisesRegex(ValueError, 'exclusion audit blocks acceptance'):
+                    tasks.run(args, root)
+            with patch.object(tasks.quota, 'audit_codex_stream', return_value=scan), \
+                 patch.object(tasks.placement, 'verify_audit_end', return_value={'verified': True}, create=True):
+                result = tasks.run(args, root)
+            self.assertEqual(result['task']['state'], 'accepted')
+            self.assertTrue(result['task']['attempts'][0]['audit_receipt']['residual_coverage'])
+
+    def test_actual_acceptance_records_violation_before_refusal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = {'path': '/private/native.jsonl', 'sha256': 'd' * 64, 'line': 3}
+            attempt = {'number': 1, 'kind': 'codex', 'created_at': '2026-11-29T06:08:23Z',
+                       'observed_source': source['path'], 'observed_session': '63203c83-4313-414d-a39a-981ab955448c',
+                       'execution_context': {'execution_cwd': '/work/a'}, 'observed_model': 'model', 'observed_effort': 'high'}
+            task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'reviewing',
+                    'contract': 'legacy', 'attempts': [attempt], 'history': [],
+                    'denied_operations': [{'category': 'command', 'digest': 'a' * 64, 'detail': {}}],
+                    'envelope_receipt': 'old'}
+            tasks.save_task(root, task)
+            args = tasks.parser().parse_args(['update', task['id'], '--owner', 'controller', '--state', 'accepted',
+                                              '--note', 'fixture', '--evidence', 'fixture'])
+            scan = {'sha256': 'f' * 64, 'findings': [{'status': 'exclusion_violation', 'source': source,
+                    'matches': [{'call_id': 'new-call', 'exclusion_digest': 'a' * 64, 'native_status': 'failed'}]}]}
+            with patch.object(tasks.quota, 'audit_codex_stream', return_value=scan):
+                with self.assertRaisesRegex(ValueError, 'exclusion audit blocks acceptance'):
+                    tasks.run(args, root)
+            saved = tasks.read_task(root, task['id'])
+            self.assertEqual(saved['state'], 'needs-user')
+            self.assertEqual(saved['policy_hold']['source'], 'exclusion_violation')
+            self.assertNotIn('envelope_receipt', saved)
+
 
 if __name__ == '__main__':
     unittest.main()

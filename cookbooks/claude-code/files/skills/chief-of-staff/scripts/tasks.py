@@ -1161,6 +1161,55 @@ def lineage_snapshot(root, task):
     return {'members': facts, 'digest': digest, 'spent': sum(row['attempts'] for row in facts)}
 
 
+def audit_attempt(root, task, attempt):
+    """Recheck a bound alternate interval; incomplete evidence cannot grant acceptance."""
+    exclusions = task.get('denied_operations') or []
+    if not exclusions:
+        return 'not_required'
+    context = attempt.get('execution_context') or {}
+    path = attempt.get('observed_source')
+    session = attempt.get('observed_session')
+    cwd = context.get('execution_cwd')
+    if attempt.get('kind') != 'codex' or not path or not session or not cwd:
+        task['audit_pending'] = True
+        return 'audit_unverified'
+    try:
+        verifier = getattr(placement, 'verify_audit_end', None)
+        try:
+            before = verifier(root, task, attempt) if verifier else None
+        except (ValueError, OSError, KeyError, TypeError):
+            before = None
+        result = quota.audit_codex_stream(path, session, cwd, attempt['created_at'], exclusions)
+        statuses = []
+        for finding in result['findings']:
+            statuses.append(finding['status'])
+            quota.apply_audit(task, attempt, finding, finding['source'])
+        if 'exclusion_violation' in statuses:
+            return 'exclusion_violation'
+        if 'audit_unverified' in statuses:
+            task['audit_unverified'] = True
+            return 'audit_unverified'
+        if task.get('audit_unverified'):
+            return 'audit_unverified'
+        if verifier is None or before is None:
+            task['audit_pending'] = True
+            return 'audit_unverified'
+        end = verifier(root, task, attempt)
+        if end != before:
+            task['audit_pending'] = True
+            return 'audit_unverified'
+        attempt['audit_receipt'] = {'sha256': result['sha256'], 'session': session,
+                                    'attempt': attempt['number'], 'end_proof': end,
+                                    'residual_coverage': 'residual_coverage' in statuses}
+        task.pop('audit_pending', None)
+        return 'verified'
+    except (ValueError, OSError, KeyError, TypeError):
+        if (task.get('policy_hold') or {}).get('source') == 'exclusion_violation':
+            return 'exclusion_violation'
+        task['audit_pending'] = True
+        return 'audit_unverified'
+
+
 def require_agy_contract(task):
     if task.get('contract') != 'envelope-v1' or task.get('quota_policy') != 'auto-v1':
         raise ValueError('agy requires envelope-v1 and auto-v1')
@@ -1771,12 +1820,20 @@ def run(args, root):
             attempt["observed_remote_cwd"] = args.remote_cwd
         event(task, "Observed " + model + " / " + effort + " in the worker log",
               [str(args.transcript)])
-        result["observed"] = {"model": model, "effort": effort}
+        audit = audit_attempt(root, task, attempt)
+        result["audit"] = audit
+        if audit != 'exclusion_violation':
+            result["observed"] = {"model": model, "effort": effort}
     elif args.command == "receive":
         if task["state"] not in {"running", "reviewing"}:
             raise ValueError("receive requires a running or reviewing attempt")
         if args.deferred_by_owner and not args.owner:
             raise ValueError("--deferred-by-owner requires --owner")
+        audit = audit_attempt(root, task, task['attempts'][-1])
+        if audit == 'exclusion_violation':
+            event(task, 'Exclusion violation detected before envelope receipt')
+            save_task(root, task)
+            raise ValueError('exclusion violation requires an owner decision')
         try:
             envelope, digest = read_envelope(args.file, task, root,
                                              allow_deferred=bool(args.deferred_by_owner))
@@ -1837,6 +1894,12 @@ def run(args, root):
               ": " + args.note, [path])
         result["check"] = record
     elif args.command == "update":
+        if args.state == 'accepted' and task.get('denied_operations') and task.get('attempts'):
+            audit = audit_attempt(root, task, task['attempts'][-1])
+            if audit != 'verified':
+                event(task, 'Acceptance audit did not establish a clean interval')
+                save_task(root, task)
+                raise ValueError('exclusion audit blocks acceptance: ' + audit)
         if args.state == 'accepted' and task.get('audit_unverified'):
             raise ValueError('audit_unverified blocks acceptance pending review')
         if task.get("linear") and args.state == "accepted" and task["linear"]["state"] != "Done":
