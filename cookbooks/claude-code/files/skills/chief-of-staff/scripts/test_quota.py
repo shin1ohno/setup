@@ -1999,7 +1999,7 @@ class ClaudePolicyScanTest(unittest.TestCase):
         args = tasks.parser().parse_args(['policy-scan', task['id'], '--owner', 'controller'])
         with patch.object(tasks.placement, 'verify_policy_binding', return_value=True, create=True):
             coverage = tasks.run(args, root)['policy_coverage']
-        self.assertEqual(coverage['quota_observations'][0]['signal']['status'], 'exhausted')
+        self.assertEqual([entry['signal']['status'] for entry in coverage['quota_observations']], ['exhausted'])
         self.assertNotIn('policy_hold', tasks.read_task(root, task['id']))
         row['timestamp'] = '2026-11-29T06:08:22Z'
         self.write()
