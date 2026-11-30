@@ -133,7 +133,9 @@ else: sys.exit(17)
         plan.write_text(json.dumps(original))
         common=['--owner',self.owner,'--kind','codex','--model','model','--effort','low',
                 '--profile','dev','--route','herdr1','--reason','test']
-        run('attempt',t,*common,'--plan',str(plan),'--launch-options','["-a", "never"]')
+        with self.assertRaisesRegex(ValueError, 'launch suffixes must be empty'):
+            run('attempt',t,*common,'--plan',str(plan),'--launch-options','["-a", "never"]')
+        run('attempt',t,*common,'--plan',str(plan))
         record=tasks.read_task(self.root,t)
         record['state']='retry'
         record['attempts'][0].update(observed_session='11111111-1111-1111-1111-111111111111',
@@ -155,7 +157,7 @@ else: sys.exit(17)
         run('bind',t,'--owner',self.owner,'--pane','w1:p3','--terminal-id','term3')
         launch=run('launch-command',t,'--owner',self.owner,'--prompt','recall context')
         self.assertEqual(launch['argv'][1:3],['resume',resumed['resume_session']])
-        self.assertEqual(launch['argv'][-3:],['recall context','-a','never'])
+        self.assertEqual(launch['argv'][-1], 'recall context')
         self.assertEqual(launch['env_set'],original['env_set'])
         # Same session, but only this attempt's turns are model evidence.
         def log(session, at='2100-01-01T00:00:00Z'):

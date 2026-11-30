@@ -1464,6 +1464,24 @@ def freeze_launch_request(task, attempt, prompt):
     attempt['turn_launch_request'] = turn
 
 
+def validate_launch_options(root, task, harness, options):
+    if not isinstance(options, list) or not all(isinstance(item, str) for item in options):
+        raise ValueError('launch-options must be a JSON string array')
+    if not options:
+        return
+    if harness != 'claude':
+        raise ValueError('Codex and agy launch suffixes must be empty')
+    floor = Path.home() / '.claude' / 'worker-floor'
+    tools = 'Bash,Read,Edit,Write,Skill,ToolSearch,Agent,AskUserQuestion'
+    allowed = [['--settings', str(floor / 'docs.json')],
+               ['--settings', str(floor / 'impl.json'), '--tools', tools]]
+    if options not in allowed:
+        raise ValueError('Claude launch suffix is not an approved worker floor')
+    verifier = getattr(placement, 'verify_floor_options', None)
+    if verifier is None or verifier(root, task, options) is not True:
+        raise ValueError('Claude worker floor verification is unavailable')
+
+
 def run(args, root):
     if args.command in {"project-get", "project-set"}:
         key = repository_key(args.cwd)
@@ -1677,6 +1695,7 @@ def run(args, root):
         return {"task": task}
     if args.command == "launch-command":
         attempt = task["attempts"][-1]
+        validate_launch_options(root, task, attempt['kind'], attempt.get('launch_options', []))
         if attempt.get('kind') == 'agy':
             plan = attempt.get('default_launch_plan')
             if not plan or plan.get('harness') != 'agy':
@@ -2272,8 +2291,7 @@ def run(args, root):
                              f"requested route: {args.route})")
         plan = args.plan
         options = json.loads(args.launch_options) if args.launch_options is not None else []
-        if not isinstance(options, list) or not all(isinstance(item, str) for item in options):
-            raise ValueError("launch-options must be a JSON string array")
+        validate_launch_options(root, task, args.kind, options)
         if args.reuse_agent:
             if plan is not None and plan != previous.get("plan"):
                 raise ValueError("reuse cannot change the previous worker's launch plan")
@@ -2281,6 +2299,7 @@ def run(args, root):
             if args.launch_options is not None and options != previous.get("launch_options", []):
                 raise ValueError("reuse cannot change launch options")
             options = previous.get("launch_options", [])
+            validate_launch_options(root, task, args.kind, options)
         if args.plan is not None:
             path = Path(plan)
             if not path.is_absolute() or not path.is_file():

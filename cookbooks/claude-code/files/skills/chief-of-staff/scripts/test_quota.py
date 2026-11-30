@@ -985,6 +985,20 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'resume requires the frozen original request'):
             tasks.run(args, self.root)
 
+    def test_launch_suffix_refuses_bypass_and_requires_verified_floor(self):
+        task = tasks.run(self.args(), self.root)['task']
+        for harness in ('codex', 'agy'):
+            with self.subTest(harness=harness), self.assertRaisesRegex(ValueError, 'suffixes must be empty'):
+                tasks.validate_launch_options(self.root, task, harness, ['--dangerously-skip-permissions'])
+        for suffix in (['--settings=/tmp/unknown'], ['--tools', 'Bash'], ['--settings', '/tmp/unknown']):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, 'not an approved worker floor'):
+                tasks.validate_launch_options(self.root, task, 'claude', suffix)
+        approved = ['--settings', str(Path.home() / '.claude' / 'worker-floor' / 'docs.json')]
+        with self.assertRaisesRegex(ValueError, 'floor verification is unavailable'):
+            tasks.validate_launch_options(self.root, task, 'claude', approved)
+        with patch.object(tasks.placement, 'verify_floor_options', return_value=True, create=True):
+            tasks.validate_launch_options(self.root, task, 'claude', approved)
+
     def test_lineage_budget_extension_uses_owner_decision_file(self):
         first = tasks.run(self.args(), self.root)['task']
         first['attempts'] = [{'number': 1, 'kind': 'claude'}, {'number': 2, 'kind': 'claude'},
