@@ -2,6 +2,7 @@
 
 import json
 import argparse
+import ctypes
 import hashlib
 from datetime import datetime, timezone
 import re
@@ -1562,6 +1563,116 @@ def claude_session_identity(config_home, cwd, session, first_prompt, started_at,
                 'sha256': digest.hexdigest(), 'started_at': started_at}
     finally:
         os.close(fd)
+
+
+def _birth_ns(fd):
+    """Read Linux inode birth time on the already-open file, or fail closed."""
+    class Timestamp(ctypes.Structure):
+        _fields_ = [('sec', ctypes.c_int64), ('nsec', ctypes.c_uint32), ('reserved', ctypes.c_int32)]
+
+    class Statx(ctypes.Structure):
+        _fields_ = [('mask', ctypes.c_uint32), ('blksize', ctypes.c_uint32), ('attributes', ctypes.c_uint64),
+                    ('nlink', ctypes.c_uint32), ('uid', ctypes.c_uint32), ('gid', ctypes.c_uint32),
+                    ('mode', ctypes.c_uint16), ('spare0', ctypes.c_uint16), ('ino', ctypes.c_uint64),
+                    ('size', ctypes.c_uint64), ('blocks', ctypes.c_uint64), ('attributes_mask', ctypes.c_uint64),
+                    ('atime', Timestamp), ('btime', Timestamp), ('ctime', Timestamp), ('mtime', Timestamp),
+                    ('rdev_major', ctypes.c_uint32), ('rdev_minor', ctypes.c_uint32),
+                    ('dev_major', ctypes.c_uint32), ('dev_minor', ctypes.c_uint32),
+                    ('spare', ctypes.c_uint64 * 14)]
+
+    statx = getattr(ctypes.CDLL(None, use_errno=True), 'statx', None)
+    if statx is None:
+        raise ValueError('native filesystem birth time is unavailable')
+    statx.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.POINTER(Statx)]
+    statx.restype = ctypes.c_int
+    result = Statx()
+    if statx(fd, b'', 0x1000, 0x800, ctypes.byref(result)) != 0 or not result.mask & 0x800:
+        raise ValueError('native filesystem birth time is unavailable')
+    if result.btime.sec < 0 or result.btime.nsec >= 1_000_000_000:
+        raise ValueError('native filesystem birth time is invalid')
+    return result.btime.sec * 1_000_000_000 + result.btime.nsec
+
+
+def _time_ns(value):
+    moment = agy.timestamp(value).astimezone(timezone.utc)
+    delta = moment - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1000
+
+
+def codex_session_identity(codex_home, cwd, first_prompt, nonce, started_at, deadline):
+    """Find one cooperatively unique new rollout in the prepared Codex home."""
+    home = Path(codex_home)
+    if (not home.is_absolute() or os.path.normpath(str(home)) != str(home)
+            or not isinstance(cwd, str) or not os.path.isabs(cwd) or os.path.normpath(cwd) != cwd
+            or not isinstance(nonce, str) or not re.fullmatch(r'[a-f0-9]{16}', nonce)
+            or not isinstance(first_prompt, str) or ('Attempt nonce: ' + nonce) not in first_prompt.split('\n')):
+        raise ValueError('invalid Codex session scope or nonce')
+    lower, upper = _time_ns(started_at), _time_ns(deadline)
+    if lower >= upper:
+        raise ValueError('invalid Codex start and observation interval')
+    native_root = home / 'sessions'
+    if native_root.is_symlink() or not native_root.is_dir():
+        raise ValueError('Codex sessions root is unavailable')
+    matches = []
+    def failed(error):
+        raise error
+    for current, directories, names in os.walk(native_root, followlinks=False, onerror=failed):
+        if any((Path(current) / name).is_symlink() for name in directories):
+            raise ValueError('Codex session discovery encountered a symlink')
+        for name in names:
+            match = re.fullmatch(r'rollout-.+-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl', name)
+            if not match:
+                continue
+            path = Path(current) / name
+            fd = _open_native_stream(path)
+            try:
+                before = os.fstat(fd)
+                created = _birth_ns(fd)
+                if not lower < created <= upper:
+                    continue
+                digest = hashlib.sha256()
+                meta = None
+                first = None
+                with os.fdopen(fd, 'rb', closefd=False) as stream:
+                    for number in range(1, 2**63):
+                        line = stream.readline(16 * 1024 * 1024 + 1)
+                        if not line:
+                            break
+                        if len(line) > 16 * 1024 * 1024 or not line.endswith(b'\n'):
+                            raise ValueError('Codex rollout record is oversized or incomplete')
+                        digest.update(line)
+                        try:
+                            row = json.loads(line)
+                        except (ValueError, UnicodeDecodeError) as error:
+                            raise ValueError('invalid Codex rollout record') from error
+                        if not isinstance(row, dict):
+                            raise ValueError('invalid Codex rollout record')
+                        payload = row.get('payload')
+                        if number == 1 and row.get('type') == 'session_meta':
+                            meta = payload
+                        item = payload.get('item') if isinstance(payload, dict) else None
+                        if first is None and row.get('type') == 'event_msg' and isinstance(payload, dict) and payload.get('type') == 'item_completed' and isinstance(item, dict) and item.get('type') == 'UserMessage':
+                            content = item.get('content')
+                            if isinstance(content, str):
+                                first = content
+                            elif isinstance(content, list) and all(isinstance(part, dict) and part.get('type') in {'text', 'input_text'} and isinstance(part.get('text'), str) for part in content):
+                                first = ''.join(part['text'] for part in content)
+                            else:
+                                first = ''
+                after = os.fstat(fd)
+                if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+                    raise ValueError('Codex rollout changed during discovery')
+                if isinstance(meta, dict) and meta.get('id') == match.group(1) and meta.get('cwd') == cwd and first == first_prompt:
+                    matches.append({'path': str(path), 'native_root': str(native_root), 'session': match.group(1),
+                                    'cwd': cwd, 'size': before.st_size, 'device': before.st_dev, 'inode': before.st_ino,
+                                    'sha256': digest.hexdigest(), 'started_at': started_at, 'birth_ns': created,
+                                    'evidence_class': 'cooperative uniqueness (nonce in frozen prompt); not a native process-to-session receipt',
+                                    'residual': 'a same-user process could copy the prompt'})
+            finally:
+                os.close(fd)
+    if len(matches) != 1:
+        raise ValueError('Codex rollout discovery did not find exactly one match')
+    return matches[0]
 
 
 def _claude_children(directory):

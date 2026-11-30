@@ -21,6 +21,60 @@ import tasks
 import quota
 
 
+class CodexFrozenSessionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / 'codex'
+        self.root = self.home / 'sessions' / '2026' / '01' / '01'
+        self.root.mkdir(parents=True)
+        self.nonce = '0123456789abcdef'
+        self.prompt = 'Read brief\nAttempt nonce: ' + self.nonce
+        now = datetime.now(timezone.utc)
+        self.start = (now - timedelta(seconds=2)).isoformat()
+        self.deadline = (now + timedelta(seconds=2)).isoformat()
+
+    def write(self, cwd='/work', prompt=None):
+        session = str(uuid.uuid4())
+        path = self.root / ('rollout-2026-01-01T00-00-00-' + session + '.jsonl')
+        rows = [{'type': 'session_meta', 'payload': {'id': session, 'cwd': cwd}},
+                {'type': 'event_msg', 'payload': {'type': 'item_completed', 'item':
+                    {'type': 'UserMessage', 'content': [{'type': 'input_text', 'text': self.prompt if prompt is None else prompt}]}}}]
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        return path
+
+    def identify(self, **overrides):
+        options = dict(codex_home=self.home, cwd='/work', first_prompt=self.prompt, nonce=self.nonce,
+                       started_at=self.start, deadline=self.deadline)
+        options.update(overrides)
+        return quota.codex_session_identity(**options)
+
+    def test_unique_rollout_and_double_match(self):
+        path = self.write()
+        found = self.identify()
+        self.assertEqual(found['path'], str(path))
+        self.assertIn('not a native process-to-session receipt', found['evidence_class'])
+        self.write()
+        with self.assertRaisesRegex(ValueError, 'exactly one'):
+            self.identify()
+
+    def test_wrong_cwd_and_missing_nonce_do_not_match(self):
+        self.write(cwd='/elsewhere')
+        with self.assertRaisesRegex(ValueError, 'exactly one'):
+            self.identify()
+        with self.assertRaisesRegex(ValueError, 'nonce'):
+            self.identify(first_prompt='Read brief')
+        self.write(prompt='Read brief')
+        with self.assertRaisesRegex(ValueError, 'exactly one'):
+            self.identify()
+
+    def test_rollout_created_before_start_is_not_a_match(self):
+        self.write()
+        future = datetime.now(timezone.utc) + timedelta(seconds=1)
+        with self.assertRaisesRegex(ValueError, 'exactly one'):
+            self.identify(started_at=future.isoformat(), deadline=(future + timedelta(seconds=1)).isoformat())
+
+
 class ClaudeFrozenSessionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -12,6 +12,10 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('codex_session_unique', 'quota.py', 'if len(matches) != 1:\n        raise ValueError(\'Codex rollout discovery did not find exactly one match\')', 'if not matches:\n        raise ValueError(\'Codex rollout discovery did not find exactly one match\')', 'test_quota.CodexFrozenSessionTest.test_unique_rollout_and_double_match'),
+    ('codex_session_cwd', 'quota.py', "meta.get('id') == match.group(1) and meta.get('cwd') == cwd and first == first_prompt", "meta.get('id') == match.group(1) and first == first_prompt", 'test_quota.CodexFrozenSessionTest.test_wrong_cwd_and_missing_nonce_do_not_match'),
+    ('codex_session_nonce', 'quota.py', "or not isinstance(first_prompt, str) or ('Attempt nonce: ' + nonce) not in first_prompt.split('\\n')):", "or not isinstance(first_prompt, str)):", 'test_quota.CodexFrozenSessionTest.test_wrong_cwd_and_missing_nonce_do_not_match'),
+    ('codex_session_birth', 'quota.py', 'if not lower < created <= upper:', 'if not created <= upper:', 'test_quota.CodexFrozenSessionTest.test_rollout_created_before_start_is_not_a_match'),
     ('claude_fresh_uuid_unique', 'tasks.py', "if ((old.get('launch_plan') or {}).get('native_session_id') == session", "if (False", 'test_worker_placement.PlacementTest.test_claude_fresh_uuid_cannot_be_reused_and_unbound_resume_is_refused'),
     ('claude_resume_bound', 'tasks.py', "if (not previous or previous.get('observed_session') != session or binding.get('session') != session\n                or verifier is None or verifier(root, task, previous, binding) is not True):", 'if False:', 'test_worker_placement.PlacementTest.test_claude_fresh_uuid_cannot_be_reused_and_unbound_resume_is_refused'),
     ('claude_resume_uuid', 'placement.py', "if position + 1 >= len(prefix) or prefix[position + 1] != session:", 'if False:', 'test_worker_placement.PlacementTest.test_claude_resume_argv_uses_only_the_previously_bound_uuid'),
