@@ -1807,7 +1807,7 @@ def run(args, root):
             if (not args.screen_ref.is_absolute() or args.screen_ref.parent != task_path(root, task['id']).parent
                     or not args.screen_sha256):
                 raise ValueError('screen evidence must be a hashed task-local file')
-            screen = agy.read_regular(args.screen_ref, limit=1024 * 1024)
+            screen = agy.read_regular(args.screen_ref, limit=16 * 1024 * 1024)
             trigger_sha256 = hashlib.sha256(screen).hexdigest()
             if trigger_sha256 != args.screen_sha256:
                 raise ValueError('screen evidence digest changed')
