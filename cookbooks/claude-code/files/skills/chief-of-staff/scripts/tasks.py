@@ -329,6 +329,7 @@ def parser():
             source = cmd.add_mutually_exclusive_group(required=True)
             source.add_argument('--receipt-sha256', type=nonempty)
             source.add_argument('--screen-ref', type=Path)
+            source.add_argument('--rollout-sha256', type=nonempty)
             cmd.add_argument('--screen-sha256', type=nonempty)
             cmd.add_argument('--remainder', required=True, type=nonempty)
         elif name == 'quota-clear':
@@ -1904,6 +1905,7 @@ def run(args, root):
         if harness not in {'codex', 'agy'}:
             raise ValueError('quota interruption requires a Codex or agy attempt')
         is_screen = args.screen_ref is not None
+        is_rollout = args.rollout_sha256 is not None
         if is_screen:
             if (not args.screen_ref.is_absolute() or args.screen_ref.parent != task_path(root, task['id']).parent
                     or not args.screen_sha256):
@@ -1913,6 +1915,29 @@ def run(args, root):
             if trigger_sha256 != args.screen_sha256:
                 raise ValueError('screen evidence digest changed')
             receipt = {'source': 'controller_screen', 'path': str(args.screen_ref), 'sha256': trigger_sha256}
+        elif is_rollout:
+            if harness != 'codex' or args.screen_sha256 is not None:
+                raise ValueError('rollout status source requires Codex')
+            binding = attempt.get('native_binding') or {}
+            verifier = getattr(placement, 'verify_policy_binding', None)
+            if verifier is None or verifier(root, task, attempt, binding) is not True:
+                raise ValueError('native rollout binding verification is unavailable')
+            native_path, native_root = Path(binding.get('path') or ''), Path(binding.get('native_root') or '')
+            if (not native_path.is_absolute() or not native_root.is_absolute() or not native_path.is_relative_to(native_root)
+                    or binding.get('attempt') != attempt.get('number') or binding.get('nonce') != attempt.get('nonce')
+                    or binding.get('host') != socket_module.gethostname() or binding.get('harness') != 'codex'
+                    or binding.get('session') != (attempt.get('native_session') or attempt.get('observed_session'))
+                    or binding.get('cwd') != (attempt.get('execution_context') or {}).get('execution_cwd')):
+                raise ValueError('native rollout binding does not match the attempt')
+            scan = quota.audit_codex_stream(binding['path'], binding['session'], binding['cwd'],
+                                            binding['started_at'], [])
+            matched = [item for item in scan['quota_observations'] if item['source']['sha256'] == args.rollout_sha256]
+            if len(matched) != 1 or matched[0]['signal']['status'] != 'exhausted':
+                raise ValueError('rollout interruption requires one bound reached ordinary window')
+            observation = matched[0]
+            trigger_sha256 = args.rollout_sha256
+            receipt = {'source': 'native_rollout', 'path': observation['source']['path'], 'sha256': trigger_sha256,
+                       'line': observation['source']['line'], 'observed_at': observation['observed_at']}
         else:
             if harness != 'codex' or args.screen_sha256 is not None:
                 raise ValueError('registered status source requires Codex')
@@ -1945,7 +1970,7 @@ def run(args, root):
         at = int(datetime.now(timezone.utc).timestamp())
         try:
             observed_time = datetime.fromisoformat((proof['observed_at'] if is_screen else receipt['observed_at']).replace('Z', '+00:00'))
-            bound_time = datetime.fromisoformat((proof['started_at'] if is_screen else proof['stopped_at']).replace('Z', '+00:00'))
+            bound_time = datetime.fromisoformat((proof['started_at'] if is_screen or is_rollout else proof['stopped_at']).replace('Z', '+00:00'))
             if observed_time.tzinfo is None or bound_time.tzinfo is None:
                 raise ValueError('quota interruption timestamps lack timezone')
             observed, bound = observed_time.timestamp(), bound_time.timestamp()
@@ -1955,6 +1980,10 @@ def run(args, root):
             raise ValueError('quota interruption requires fresh bound native evidence')
         if is_screen:
             signal = quota.unknown('native_quota_interruption_unverified')
+        elif is_rollout:
+            signal = observation['signal']
+            if signal['reset'] <= at:
+                raise ValueError('rollout quota reset elapsed during interruption verification')
         else:
             signal = registered_codex_signal(root, task, receipt, codex_home=receipt['codex_home'],
                                              executable=receipt['native_executable'], at=at)

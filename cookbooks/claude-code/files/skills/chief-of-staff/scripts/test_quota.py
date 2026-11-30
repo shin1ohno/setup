@@ -4,7 +4,7 @@ import uuid
 import json
 import hashlib
 import contextlib
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import fcntl
 import io
 import os
@@ -797,6 +797,50 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(saved['policy_hold']['classification'], 'policy_unclassified')
         self.assertEqual(quota.dispatch_gate(saved, 'claude', 0), 'policy_hold')
         self.assertNotIn('quota_episode', saved)
+
+    def test_poststart_codex_rollout_interrupt_requires_bound_native_record(self):
+        task = tasks.run(self.args(), self.root)['task']
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        started = (now - timedelta(seconds=5)).isoformat()
+        observed = (now - timedelta(seconds=2)).isoformat()
+        session = '63203c83-4313-414d-a39a-981ab955448c'
+        path = self.root / task['id'] / 'rollout.jsonl'
+        rows = [{'type': 'session_meta', 'timestamp': started, 'payload': {'id': session, 'cwd': str(self.root)}},
+                {'type': 'turn_context', 'timestamp': observed, 'payload': {'cwd': str(self.root)}},
+                {'type': 'event_msg', 'timestamp': observed, 'payload': {'type': 'token_count', 'rate_limits': {
+                    'limit_id': 'codex', 'primary': {'used_percent': 100,
+                        'resets_at': int(now.timestamp()) + 3600}, 'secondary': None}}}]
+        lines = [(json.dumps(row) + '\n').encode() for row in rows]
+        path.write_bytes(b''.join(lines))
+        digest = hashlib.sha256(lines[2]).hexdigest()
+        attempt = {'number': 1, 'kind': 'codex', 'nonce': 'nonce', 'native_session': session,
+                   'execution_context': {'execution_cwd': str(self.root)},
+                   'native_binding': {'path': str(path), 'native_root': str(self.root), 'attempt': 1,
+                       'nonce': 'nonce', 'host': socket.gethostname(), 'cwd': str(self.root),
+                       'harness': 'codex', 'session': session, 'started_at': started}}
+        task.update(state='running', attempts=[attempt])
+        tasks.save_task(self.root, task)
+        args = tasks.parser().parse_args(['quota-interrupt', task['id'], '--owner', 'controller',
+                    '--rollout-sha256', digest, '--remainder', 'allowed remainder'])
+        proof = {'stopped': True, 'attempt': 1, 'nonce': 'nonce', 'receipt_sha256': digest,
+                 'session': session, 'host': socket.gethostname(), 'started_at': started,
+                 'front_available': True, 'front_owner': 'controller'}
+        with patch.object(tasks.placement, 'verify_policy_binding', return_value=False, create=True):
+            with self.assertRaisesRegex(ValueError, 'binding verification'):
+                tasks.run(args, self.root)
+        with patch.object(tasks.placement, 'verify_policy_binding', return_value=True, create=True), \
+             patch.object(tasks.placement, 'verify_quota_interruption', return_value=proof, create=True):
+            args.rollout_sha256 = '0' * 64
+            with self.assertRaisesRegex(ValueError, 'one bound reached'):
+                tasks.run(args, self.root)
+            args.rollout_sha256 = digest
+            episode = tasks.run(args, self.root)['quota_episode']
+        self.assertEqual(episode['state'], 'post_start_owner_pending')
+        self.assertEqual(episode['trigger_source'], 'native_rollout')
+        self.assertEqual(episode['quota_status'], 'exhausted')
+        self.assertEqual(episode['coverage'], 'coverage_unverified')
+        self.assertEqual(quota.dispatch_gate(tasks.read_task(self.root, task['id']), 'claude', int(now.timestamp())),
+                         'quota_episode_pending')
 
     def test_lineage_index_tracks_reservation_and_rejects_truncation(self):
         task = tasks.run(self.args(), self.root)['task']
