@@ -760,6 +760,20 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertFalse(result['no_prior_execution'])
         self.assertEqual(result['spent_attempts'], 1)
         self.assertIn(first['id'], result['members'])
+
+    def test_rerun_inherits_an_interrupted_index_reservation(self):
+        first = tasks.run(self.args(), self.root)['task']
+        first['quota_policy'] = 'legacy'
+        tasks.save_task(self.root, first)
+        reserve = tasks.parser().parse_args(['attempt', first['id'], '--owner', 'controller', '--kind', 'codex',
+            '--model', 'fixture', '--effort', 'high', '--reason', 'fixture', '--profile', 'dev'])
+        first = tasks.run(reserve, self.root)['task']
+        tasks.append_lineage_index(self.root, first['origin'],
+            {'kind': 'reserve', 'task_id': first['id'], 'attempt': 2}, expected_head=first['lineage']['index_head'])
+        successor = tasks.run(self.args('--predecessor-task', first['id']), self.root)['task']
+        self.assertEqual(successor['lineage']['spent_attempts'], 2)
+        self.assertEqual(tasks.lineage_snapshot(self.root, successor)['spent'], 2)
+        self.assertFalse(tasks.lineage_zero_execution(self.root, successor)['no_prior_execution'])
     def test_duplicate_active_hold_refuses_and_continuation_is_same_task(self):
         task = tasks.run(self.args(), self.root)['task']
         task['policy_hold'] = {'state': 'active', 'harness': 'codex'}

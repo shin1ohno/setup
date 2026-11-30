@@ -1489,6 +1489,12 @@ def run(args, root):
             for operation in item.get('denied_operations', []):
                 if operation not in denied:
                     denied.append(operation)
+        inherited_spent = sum(len(item.get('attempts', [])) for item in predecessors)
+        if same:
+            prior_snapshot = lineage_snapshot(root, same[0])
+            known_ids = {item['task'] for item in prior_snapshot['members']}
+            inherited_spent = prior_snapshot['spent'] + sum(len(item.get('attempts', [])) for item in predecessors
+                                                             if item['id'] not in known_ids)
         task_id = uuid.uuid4().hex[:16]
         task = {
             "id": task_id, "owner": args.owner, "topic": args.topic,
@@ -1503,7 +1509,7 @@ def run(args, root):
                        "predecessor": args.predecessor_task},
             "created_at": now(), "last_report": None, "report_pending": False,
             "lineage": {"members": [item['id'] for item in predecessors],
-                        "spent_attempts": sum(len(item.get('attempts', [])) for item in predecessors),
+                        "spent_attempts": inherited_spent,
                         "history_complete": False},
             "denied_operations": denied,
             "violating_workers": [worker for item in predecessors for worker in item.get('violating_workers', [])],
