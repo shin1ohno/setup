@@ -74,6 +74,40 @@ def read_regular(path, limit=LIMIT):
         os.close(fd)
 
 
+def read_json_lines(path, limit=LIMIT):
+    """Read a stable transcript with a per-record, not per-session, limit."""
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('native evidence path must be absolute without traversal')
+    directory = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    finally:
+        os.close(directory)
+    with os.fdopen(fd, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError('native transcript must be a regular file')
+        records, digest = [], hashlib.sha256()
+        while True:
+            line = stream.readline(limit + 1)
+            if not line:
+                break
+            if len(line) > limit:
+                raise ValueError('native transcript record exceeds the limit')
+            digest.update(line)
+            if line.strip():
+                records.append(json.loads(line))
+        after = os.fstat(stream.fileno())
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+            raise ValueError('native transcript changed during read')
+    return records, digest.hexdigest()
+
+
 def timestamp(value):
     try:
         result = datetime.fromisoformat(value.replace('Z', '+00:00'))
@@ -121,12 +155,11 @@ def native_identity(transcript, metadata, cwd, original_prompt, turn_prompt, sin
     expected_metadata = transcript.parent.parent.parent.parent.parent / 'cache' / 'conversation_metadata.json'
     if Path(metadata) != expected_metadata:
         raise ValueError('metadata does not belong to native transcript root')
-    native_bytes = read_regular(transcript)
     metadata_bytes = read_regular(metadata)
     try:
+        records, transcript_digest = read_json_lines(transcript)
         cache = json.loads(metadata_bytes)
         summary = cache['conversations'][session]['summary']
-        records = [json.loads(line) for line in native_bytes.splitlines() if line.strip()]
         if summary['ID'] != session:
             raise ValueError('cache session mismatch')
         native_cwd = workspace(summary['WorkspaceURIs'][0], cwd)
@@ -146,7 +179,7 @@ def native_identity(transcript, metadata, cwd, original_prompt, turn_prompt, sin
             raise ValueError('current native turn mismatch')
         turn_index = turns[0][0]
     return {'session': session, 'cwd': native_cwd, 'records': records, 'turn_index': turn_index,
-            'transcript_sha256': hashlib.sha256(native_bytes).hexdigest(),
+            'transcript_sha256': transcript_digest,
             'metadata_sha256': hashlib.sha256(metadata_bytes).hexdigest()}
 
 

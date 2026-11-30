@@ -1,5 +1,6 @@
 """Native-shaped agy observation fixtures (no model CLI is invoked)."""
 import json
+import hashlib
 import os
 from pathlib import Path
 import tempfile
@@ -112,6 +113,19 @@ class NativeEvidenceTest(unittest.TestCase):
             agy.read_regular(alias / self.transcript.name)
         with self.assertRaises(ValueError):
             agy.read_regular(self.transcript, limit=1)
+
+    def test_transcript_limit_applies_per_record_and_hash_covers_all_bytes(self):
+        raw = b'{"a":1}\n' * 10
+        self.transcript.write_bytes(raw)
+        records, digest = agy.read_json_lines(self.transcript, limit=8)
+        self.assertEqual(records, [{'a': 1}] * 10)
+        self.assertEqual(digest, hashlib.sha256(raw).hexdigest())
+        with self.assertRaisesRegex(ValueError, 'record exceeds'):
+            agy.read_json_lines(self.transcript, limit=7)
+        self.transcript.unlink()
+        self.transcript.symlink_to(self.metadata)
+        with self.assertRaises(OSError):
+            agy.read_json_lines(self.transcript)
 
     def test_task_adapter_freezes_request_and_clears_failed_observation(self):
         root = self.root / 'ledger'
