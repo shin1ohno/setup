@@ -3,7 +3,7 @@
 import json
 import argparse
 import hashlib
-from datetime import datetime
+from datetime import datetime, timezone
 import re
 import math
 import os
@@ -226,7 +226,10 @@ def interruption_question(harness, *, reset, exclusions, remainder, unverified, 
             or (hold_generation is not None and (type(hold_generation) is not int or hold_generation < 1))):
         raise ValueError('invalid quota interruption question scope')
     limit = 'quota 状態は未検証' if unverified else 'quota 枯渇を確認'
-    reset_text = str(reset) if reset is not None else '不明'
+    try:
+        reset_text = datetime.fromtimestamp(reset, timezone.utc).isoformat() if reset is not None else '不明'
+    except (OverflowError, OSError, ValueError) as error:
+        raise ValueError('quota reset is not a valid timestamp') from error
     excluded = json.dumps(exclusions, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     question = (f'{harness} が開始後に quota により停止しました（{limit}、回復時刻: {reset_text}）。'
                 f'拒否操作の除外: {excluded}。policy hold generation: {hold_generation}。元の native policy coverage は未検証です。'

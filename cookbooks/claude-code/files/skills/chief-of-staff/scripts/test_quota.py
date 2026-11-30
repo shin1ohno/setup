@@ -442,6 +442,9 @@ class QuotaDecisionTest(unittest.TestCase):
         self.assertEqual(set(question['answer_by_choice']), {'wait_same', 'authorize_claude_remainder', 'stop', 'defer'})
         for text in ('未検証', '不明', 'excluded', '残った検証', '推奨・既定', 'generation: 2'):
             self.assertIn(text, question['question'])
+        confirmed = quota.interruption_question('codex', reset=100, exclusions=[], remainder='remaining',
+                                                unverified=False, hold_generation=None)
+        self.assertIn('1970-01-01T00:01:40+00:00', confirmed['question'])
         with self.assertRaises(ValueError):
             quota.interruption_question('agy', reset=None, exclusions=[], remainder='remaining',
                                         unverified=False, hold_generation=None)
