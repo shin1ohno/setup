@@ -89,7 +89,38 @@ def deployed(path, expected, what):
     return data
 
 
+def prepare_agy(args):
+    if args.route != 'herdr1':
+        raise ValueError('agy requires the local herdr1 route')
+    if args.catalog is None:
+        raise ValueError('agy preparation requires a saved native catalog')
+    if (not args.directory.is_absolute() or args.directory.exists() or args.directory.is_symlink()
+            or not args.cwd.is_absolute() or not args.cwd.is_dir() or args.cwd.resolve(strict=True) != args.cwd):
+        raise ValueError('agy requires a new private directory and canonical existing cwd')
+    if not args.reason.strip():
+        raise ValueError('agy native-default reason must not be blank')
+    path = ROOT / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/agy.py'
+    spec = importlib.util.spec_from_file_location('cos_agy_evidence', path)
+    agy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agy)
+    evidence = agy.catalog(args.catalog, args.model, args.effort)
+    plan = dict(harness='agy', profile=args.profile, route=args.route, model=args.model, effort=args.effort,
+                reason=args.reason, cwd=str(args.cwd), argv=['agy', '--model', args.model, '--effort', args.effort],
+                env_set={'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}, env_unset=['CLAUDE_CODE_EFFORT_LEVEL'],
+                profile_isolated=False, profile_file=None, instruction_bytes=None, instruction_sha256=None,
+                native_route_supported=True, launch_ready=False, observed_model=None, observed_effort=None,
+                note='Native-default agy profile is not instruction-isolated or live-canary verified.', **evidence)
+    args.directory.mkdir(mode=0o700)
+    plan_file = args.directory / 'launch-plan.json'
+    plan_file.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    os.chmod(plan_file, 0o600)
+    return {key: value for key, value in plan.items() if key not in {'argv', 'env_set', 'env_unset'}} | {
+        'plan_file': str(plan_file)}
+
+
 def prepare(args):
+    if args.harness == 'agy':
+        return prepare_agy(args)
     data = render(args.sources, args.harness, args.profile)
     if args.model == "default" or not args.model.strip():
         raise ValueError("model must be selected explicitly")
@@ -162,7 +193,7 @@ def main():
     prep = sub.add_parser("prepare")
     for command in [build, prep]:
         command.add_argument("--sources", type=Path, default=SOURCES)
-        command.add_argument("--harness", choices=("claude", "codex"), required=True)
+        command.add_argument("--harness", choices=("claude", "codex", "agy") if command is prep else ("claude", "codex"), required=True)
         command.add_argument("--profile", choices=PROFILES, required=True)
     build.add_argument("--output", type=Path, required=True)
     prep.add_argument("--directory", type=Path, required=True)

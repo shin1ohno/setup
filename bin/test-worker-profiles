@@ -154,6 +154,62 @@ puts JSON.generate(capture.configs)
             "supported_reasoning_levels": [{"effort": "medium"}]}]}))
         return catalog
 
+    def test_agy_native_default_plan_uses_saved_catalog_and_binary_identity(self):
+        executable = self.root / 'antigravity'
+        executable.write_bytes(b'synthetic executable; never launched')
+        executable.chmod(0o700)
+        variants = [('gemini-4-hydrogen-low', 'low', 'Gemini 4 Hydrogen (Low)'),
+                    ('gemini-4-hydrogen-medium', 'medium', 'Gemini 4 Hydrogen (Medium)'),
+                    ('gemini-4-hydrogen-high', 'high', 'Gemini 4 Hydrogen (High)'),
+                    ('gemini-4-neon-high', 'high', 'Gemini 4 Neon (High)'),
+                    ('gemini-4-neon-xhigh', 'xhigh', 'Gemini 4 Neon (XHigh)')]
+        doc = {'schema': 'agy-catalog-v1', 'executable': str(executable),
+               'executable_sha256': hashlib.sha256(executable.read_bytes()).hexdigest(),
+               'models': [{'id': model, 'label': label} for model, _, label in variants] + [
+                   {'id': 'gemini-4-hydrogen-xhigh', 'label': 'Gemini 4 Hydrogen (XHigh)'}]}
+        catalog = self.root / 'agy-catalog.json'
+        def write(): catalog.write_text(json.dumps(doc))
+        write()
+        for model, effort, _ in variants:
+            target = self.root / ('plan-' + model)
+            result = self.prepare('agy', target, self.root, model, '--route', 'herdr1',
+                                  '--catalog', str(catalog), '--effort', effort)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            plan = json.loads((target / 'launch-plan.json').read_text())
+            self.assertFalse(plan['launch_ready'])
+            self.assertFalse(plan['profile_isolated'])
+            self.assertTrue(plan['native_route_supported'])
+            self.assertIsNone(plan['instruction_sha256'])
+            self.assertEqual(plan['argv'], ['agy', '--model', model, '--effort', effort])
+            self.assertEqual(plan['env_set'], {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'})
+            self.assertEqual(plan['native_executable_sha256'], doc['executable_sha256'])
+            self.assertEqual(plan['catalog_sha256'], hashlib.sha256(catalog.read_bytes()).hexdigest())
+        invalid = self.root / 'invalid-route'
+        self.assertNotEqual(self.prepare('agy', invalid, self.root, variants[0][0], '--route', 'hc',
+                                         '--catalog', str(catalog), '--effort', 'low').returncode, 0)
+        self.assertFalse(invalid.exists())
+        invalid = self.root / 'invalid-model'
+        self.assertNotEqual(self.prepare('agy', invalid, self.root, 'gemini-4-hydrogen-xhigh', '--route', 'herdr1',
+                                         '--catalog', str(catalog), '--effort', 'xhigh').returncode, 0)
+        self.assertFalse(invalid.exists())
+        invalid = self.root / 'invalid-effort'
+        self.assertNotEqual(self.prepare('agy', invalid, self.root, variants[0][0], '--route', 'herdr1',
+                                         '--catalog', str(catalog), '--effort', 'high').returncode, 0)
+        self.assertFalse(invalid.exists())
+        doc['models'][0]['label'] = 'wrong model label'
+        write()
+        invalid = self.root / 'invalid-label'
+        self.assertNotEqual(self.prepare('agy', invalid, self.root, variants[0][0], '--route', 'herdr1',
+                                         '--catalog', str(catalog), '--effort', 'low').returncode, 0)
+        self.assertFalse(invalid.exists())
+        doc['models'][0]['label'] = variants[0][2]
+        write()
+        executable.write_bytes(b'different executable')
+        invalid = self.root / 'changed-executable'
+        self.assertNotEqual(self.prepare('agy', invalid, self.root, variants[0][0], '--route', 'herdr1',
+                                         '--catalog', str(catalog), '--effort', 'low').returncode, 0)
+        self.assertFalse(invalid.exists())
+
     def test_codex_prepare_uses_fixed_home_and_inherited_trust(self):
         _, homes = self.deploy_fixture()
         model = "fixture-model; touch NEVER"

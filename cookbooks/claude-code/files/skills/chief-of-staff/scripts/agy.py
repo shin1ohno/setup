@@ -20,6 +20,53 @@ UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 LIMIT = 16 * 1024 * 1024
 
 
+def executable_digest(path):
+    """Hash a direct native binary without executing a model or its wrapper."""
+    fd = _open_regular(path)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or not before.st_mode & 0o111:
+            raise ValueError('agy executable must be a regular executable')
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        after = os.fstat(fd)
+        current = os.stat(path, follow_symlinks=False)
+        identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns)
+        if identity(before) != identity(after) or identity(before) != identity(current):
+            raise ValueError('agy executable changed during hashing')
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def catalog(path, model, effort):
+    """Validate a saved native models projection and its executable identity."""
+    variant(model, effort)
+    raw = read_regular(path, limit=1024 * 1024)
+    try:
+        doc = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise ValueError('agy catalog is not valid JSON') from error
+    if (not isinstance(doc, dict) or set(doc) != {'schema', 'executable', 'executable_sha256', 'models'}
+            or doc['schema'] != 'agy-catalog-v1' or not isinstance(doc['executable'], str)
+            or not Path(doc['executable']).is_absolute() or not isinstance(doc['models'], list)):
+        raise ValueError('agy catalog metadata is invalid')
+    expected_label = 'Gemini 4 ' + ('Hydrogen' if 'hydrogen' in model else 'Neon') + ' (' + (
+        'XHigh' if effort == 'xhigh' else effort.capitalize()) + ')'
+    matches = [row for row in doc['models'] if isinstance(row, dict) and row.get('id') == model]
+    if len(matches) != 1 or matches[0].get('label') != expected_label:
+        raise ValueError('agy model or label is not in the saved native catalog')
+    binary_hash = executable_digest(doc['executable'])
+    if binary_hash != doc['executable_sha256']:
+        raise ValueError('agy catalog executable digest changed')
+    return {'catalog_path': str(path), 'catalog_sha256': hashlib.sha256(raw).hexdigest(),
+            'native_executable': doc['executable'], 'native_executable_sha256': binary_hash}
+
+
 def variant(model, effort):
     if VARIANTS.get(model) != effort or model not in VARIANTS:
         raise ValueError('unsupported agy model or effort')
