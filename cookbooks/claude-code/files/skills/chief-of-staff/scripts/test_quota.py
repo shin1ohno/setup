@@ -703,6 +703,9 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual([entry['kind'] for entry in index['entries']], ['member'])
         self.assertEqual(index['heads'][-1], task['lineage']['index_head'])
         self.assertTrue(tasks.lineage_zero_execution(self.root, task)['no_prior_execution'])
+        with self.assertRaisesRegex(ValueError, 'attempt number'):
+            tasks.append_lineage_index(self.root, task['origin'], {'kind': 'reserve', 'task_id': task['id'], 'attempt': True},
+                                       expected_head=task['lineage']['index_head'])
         task['quota_policy'] = 'legacy'
         tasks.save_task(self.root, task)
         args = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',

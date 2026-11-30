@@ -1242,6 +1242,15 @@ def read_lineage_index(root, origin):
 
 
 def append_lineage_index(root, origin, event_item, *, create=False, expected_head=None):
+    if (not isinstance(event_item, dict) or not TASK_ID.fullmatch(str(event_item.get('task_id') or ''))
+            or event_item.get('kind') not in {'member', 'reserve', 'start', 'helper_start',
+                                               'ambiguous_start', 'allocated_shell', 'pruned_task'}):
+        raise ValueError('invalid lineage execution event')
+    if event_item['kind'] == 'member' and not re.fullmatch(r'[a-f0-9]{64}', str(event_item.get('origin_receipt_sha256') or '')):
+        raise ValueError('lineage member requires its origin receipt digest')
+    if event_item['kind'] in {'reserve', 'start', 'helper_start', 'ambiguous_start', 'allocated_shell'} and (
+            type(event_item.get('attempt')) is not int or event_item['attempt'] < 1):
+        raise ValueError('lineage execution event requires an attempt number')
     new_directory = not (root / '.quota-lineage').exists()
     directory = placement.directory(root / '.quota-lineage', create=True)
     quota._private_parent(directory)
