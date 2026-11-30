@@ -534,6 +534,10 @@ def verify_auto_dispatch(root, task, attempt, args):
     import tasks
     if attempt.get('native_started') and verify_started_attempt(root, task, attempt) is not True:
         raise ValueError('native worker process is not verified')
+    if ((attempt.get('native_start') or {}).get('state') == 'intent'
+            and ((attempt.get('placement') or {}).get('target') or {}).get('route') == 'hc'
+            and (attempt.get('placement') or {}).get('state') == 'started'):
+        verify_pending_hc_start(root, task, attempt)
     document, verified = tasks.verify_current_selection(root, task, allow_reserved=True,
         pending_allocation=getattr(args, '_pending_allocation', None), pending_start=getattr(args, '_pending_start', None))
     reservation = (task.get('quota_selection') or {}).get('reservation') or {}
@@ -673,7 +677,16 @@ def check_receipt(record):
     raw = read_bytes(path)
     if hashlib.sha256(raw).hexdigest() != expected:
         raise ValueError('creation receipt hash changed')
-    return json.loads(raw)
+    document = json.loads(raw)
+    if isinstance(document, dict) and document.get('schema') == 'hc-creation-v1':
+        intent = record.get('hc_start_intent') or {}
+        intent_path = Path(intent.get('path') or '')
+        if (not intent_path.is_absolute() or document.get('intent_sha256') != intent.get('sha256')
+                or hashlib.sha256(read_bytes(intent_path)).hexdigest() != intent.get('sha256')
+                or not isinstance(document.get('native_response'), dict)):
+            raise ValueError('hc creation receipt cites a foreign start intent')
+        return document['native_response']
+    return document
 
 
 def native(argv, env=None, raw=False, timeout=10):
@@ -846,6 +859,8 @@ def current_attempt(task, args, required=True):
 def verify_attempt_worker(root, task, worker, target, proof=None, expected=None, allow_recovery=False):
     """Validate this task's worker receipt and the freshly observed native worker."""
     attempt = task['attempts'][-1]
+    if task.get('quota_policy') == 'auto-v1' and verify_started_attempt(root, task, attempt) is not True:
+        raise ValueError('managed worker process proof is unavailable')
     if not attempt.get('pane'):
         raise ValueError('delegation requires a bound worker')
     member = attempt.get('placement')
@@ -2297,6 +2312,203 @@ def attest_live_process(executable, digest, expected_argv, foreground, *, launch
     return {**proof, 'argv_sha256': hashlib.sha256(compact(first['argv']).encode()).hexdigest()}
 
 
+def hc_worker_foreground(backend, member):
+    """Read the exact registered hc terminal and its current foreground."""
+    item = backend.verify_terminal(member)
+    if item.get('state') != 'live':
+        raise ValueError('hc worker is not live')
+    foreground = item.get('foreground') or {}
+    return {'pid': foreground.get('pid'), 'argv': foreground.get('argv')}
+
+
+def hc_intent_record(root, task, attempt, member, token, ticks, at):
+    """Persist the allocation-linked intent before hc starts any process."""
+    import tasks
+    entries = tasks.read_lineage_index(root, task['origin'])['entries']
+    allocations = [entry for entry in entries if entry.get('kind') == 'allocation_intent'
+                   and entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
+                   and entry.get('nonce') == attempt['nonce'] and entry.get('allocation_id') == member['allocation_id']]
+    if len(allocations) != 1:
+        raise ValueError('hc start needs exactly one prior allocation intent')
+    allocation_sha = hashlib.sha256(compact(allocations[0]).encode()).hexdigest()
+    binding = member.get('launch_binding') or {}
+    native_identity = ((task.get('quota_selection') or {}).get('context', {}).get('plans') or {}).get(attempt['kind']) or {}
+    document = {'schema': 'hc-start-intent-v1', 'task': task['id'], 'attempt': attempt['number'],
+                'nonce': attempt['nonce'], 'owner': task['owner'], 'owner_epoch': owner_epoch(task),
+                'allocation_id': member['allocation_id'], 'allocation_sha256': allocation_sha,
+                'target': member['target'], 'labels': member['labels'], 'recipe_sha256': binding.get('recipe_sha256'),
+                'selection_source_sha256': (task.get('quota_selection') or {}).get('source', {}).get('sha256'),
+                'native_executable': native_identity.get('native_executable'),
+                'native_executable_sha256': native_identity.get('native_executable_sha256'),
+                'intent_token_sha256': hashlib.sha256(token.encode()).hexdigest(), 'intent_boot_ticks': ticks,
+                'intent_at': at}
+    path = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / (member['allocation_id'] + '.intent.json')
+    receipt_path, receipt_sha = receipt(path, document)
+    member['hc_start_intent'] = {'path': receipt_path, 'sha256': receipt_sha}
+    event_item = {'kind': 'start_intent', 'task_id': task['id'], 'attempt': attempt['number'],
+                  'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
+                  'intent_token_sha256': document['intent_token_sha256'], 'intent_boot_ticks': ticks,
+                  'intent_at': at, 'intent_receipt_sha256': receipt_sha,
+                  'selection_source_sha256': document['selection_source_sha256'],
+                  'recipe_sha256': document['recipe_sha256'], 'allocation_sha256': allocation_sha}
+    task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'], event_item,
+                                                               expected_head=task['lineage']['index_head'])
+    attempt['native_start'] = {'state': 'intent', 'intent_token_sha256': document['intent_token_sha256'],
+                               'intent_boot_ticks': ticks, 'intent_at': at,
+                               'selection_source_sha256': document['selection_source_sha256'],
+                               'intent_receipt_sha256': receipt_sha}
+    return document
+
+
+def verify_pending_hc_start(root, task, attempt):
+    """Check a just-created hc process before publishing its terminal."""
+    from types import SimpleNamespace
+    import tasks
+    member, start = attempt.get('placement') or {}, attempt.get('native_start') or {}
+    reference = member.get('hc_start_intent') or {}
+    directory_path = Path(root) / task['id'] / ('placement-' + str(attempt['number']))
+    path = Path(reference.get('path') or '')
+    if path != directory_path / (member['allocation_id'] + '.intent.json'):
+        raise ValueError('pending hc intent belongs to another allocation')
+    raw = read_bytes(path)
+    if hashlib.sha256(raw).hexdigest() != reference.get('sha256'):
+        raise ValueError('pending hc intent changed')
+    intent = json.loads(raw)
+    expected = {'schema': 'hc-start-intent-v1', 'task': task['id'], 'attempt': attempt['number'],
+                'nonce': attempt['nonce'], 'owner': task['owner'], 'owner_epoch': owner_epoch(task),
+                'allocation_id': member['allocation_id'], 'target': member['target'], 'labels': member['labels'],
+                'recipe_sha256': member['launch_binding']['recipe_sha256'],
+                'selection_source_sha256': start.get('selection_source_sha256'),
+                'intent_token_sha256': start.get('intent_token_sha256'), 'intent_boot_ticks': start.get('intent_boot_ticks'),
+                'intent_at': start.get('intent_at')}
+    if any(intent.get(key) != value for key, value in expected.items()) or reference['sha256'] != start.get('intent_receipt_sha256'):
+        raise ValueError('pending hc intent scope changed')
+    entries = tasks.read_lineage_index(root, task['origin'])['entries']
+    allocations = [entry for entry in entries if entry.get('kind') == 'allocation_intent'
+                   and entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
+                   and entry.get('nonce') == attempt['nonce'] and entry.get('allocation_id') == member['allocation_id']]
+    intents = [entry for entry in entries if entry.get('kind') == 'start_intent'
+               and entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
+               and entry.get('nonce') == attempt['nonce'] and entry.get('allocation_id') == member['allocation_id']
+               and entry.get('intent_token_sha256') == start.get('intent_token_sha256')
+               and entry.get('intent_boot_ticks') == start.get('intent_boot_ticks')
+               and entry.get('intent_receipt_sha256') == reference['sha256']]
+    if (len(allocations) != 1 or len(intents) != 1
+            or hashlib.sha256(compact(allocations[0]).encode()).hexdigest() != intent.get('allocation_sha256')
+            or entries.index(allocations[0]) >= entries.index(intents[0])):
+        raise ValueError('pending hc intent is not ordered after its allocation')
+    check_receipt(member)
+    target = member['target']
+    args = SimpleNamespace(hc_session=target['session'], herdr_session=None, machine=None,
+                           launch_file=Path(member['launch_binding']['path']))
+    backend = adapter(task['owner'], args)
+    if backend.target != target:
+        raise ValueError('pending hc target changed')
+    launch = launch_recipe(root, task, attempt, args)
+    binding = member['launch_binding']
+    if (hashlib.sha256(read_bytes(args.launch_file)).hexdigest() != binding['sha256']
+            or hashlib.sha256(compact(launch).encode()).hexdigest() != binding['recipe_sha256']):
+        raise ValueError('pending hc recipe changed')
+    identity = ((task.get('quota_selection') or {}).get('context', {}).get('plans') or {}).get(attempt['kind']) or {}
+    if (intent.get('native_executable') != identity.get('native_executable')
+            or intent.get('native_executable_sha256') != identity.get('native_executable_sha256')):
+        raise ValueError('pending hc executable identity changed')
+    launcher = None
+    if attempt['kind'] == 'codex':
+        installed = (attempt.get('launch_plan') or {}).get('installed_codex')
+        if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
+            raise ValueError('pending Codex launcher installation changed')
+        launcher = installed['launcher']
+    process = attest_live_process(identity.get('native_executable'), identity.get('native_executable_sha256'),
+                                 launch['argv'], lambda: hc_worker_foreground(backend, member), launcher=launcher)
+    if int(process['start_identity']) <= start['intent_boot_ticks']:
+        raise ValueError('pending hc process predates its start intent')
+    return process
+
+
+def inspect_hc_unknown_start(root, task, attempt):
+    """Inspect a lost hc response without adopting or retrying a worker."""
+    from types import SimpleNamespace
+    import tasks
+    member, start = attempt.get('placement') or {}, attempt.get('native_start') or {}
+    target, reference = member.get('target') or {}, member.get('hc_start_intent') or {}
+    if (target.get('route') != 'hc' or not attempt.get('start_unknown') or start.get('state') != 'unknown'
+            or member.get('creation_receipt') or member.get('native_receipt')):
+        raise ValueError('reconciliation requires an hc start with a lost creation response')
+    path = Path(reference.get('path') or '')
+    expected_path = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / (member['allocation_id'] + '.intent.json')
+    if path != expected_path:
+        raise ValueError('unknown hc start intent path is foreign')
+    raw = read_bytes(path)
+    if hashlib.sha256(raw).hexdigest() != reference.get('sha256') or reference.get('sha256') != start.get('intent_receipt_sha256'):
+        raise ValueError('unknown hc start intent changed')
+    intent = json.loads(raw)
+    wanted = {'schema': 'hc-start-intent-v1', 'task': task['id'], 'attempt': attempt['number'],
+              'nonce': attempt['nonce'], 'owner': task['owner'], 'owner_epoch': owner_epoch(task),
+              'allocation_id': member['allocation_id'], 'target': target, 'labels': member['labels'],
+              'intent_token_sha256': start.get('intent_token_sha256'), 'intent_boot_ticks': start.get('intent_boot_ticks'),
+              'intent_at': start.get('intent_at'), 'recipe_sha256': (member.get('launch_binding') or {}).get('recipe_sha256')}
+    if any(intent.get(key) != value for key, value in wanted.items()):
+        raise ValueError('unknown hc start intent scope changed')
+    entries = tasks.read_lineage_index(root, task['origin'])['entries']
+    relevant = [item for item in entries if item.get('task_id') == task['id']
+                and item.get('attempt') == attempt['number'] and item.get('nonce') == attempt['nonce']
+                and item.get('allocation_id') == member['allocation_id']]
+    allocations = [item for item in relevant if item.get('kind') == 'allocation_intent']
+    intents = [item for item in relevant if item.get('kind') == 'start_intent'
+               and item.get('intent_receipt_sha256') == reference['sha256']]
+    unknowns = [item for item in relevant if item.get('kind') == 'ambiguous_start']
+    if (len(allocations) != 1 or len(intents) != 1 or len(unknowns) != 1
+            or hashlib.sha256(compact(allocations[0]).encode()).hexdigest() != intent.get('allocation_sha256')
+            or not entries.index(allocations[0]) < entries.index(intents[0]) < entries.index(unknowns[0])):
+        raise ValueError('unknown hc start has no ordered allocation and intent journal')
+    result = {'status': 'needs-user', 'reason': 'missing_hc_run_receipt', 'intent_sha256': reference['sha256'],
+              'task': task['id'], 'attempt': attempt['number'], 'allocation_id': member['allocation_id']}
+    try:
+        args = SimpleNamespace(hc_session=target['session'], herdr_session=None, machine=None,
+                               launch_file=Path(member['launch_binding']['path']))
+        backend = adapter(task['owner'], args)
+        if backend.target != target:
+            raise ValueError('hc target changed')
+        inventory = backend.inventory()
+        matches = [item for item in inventory['terminals'].values()
+                   if all(item.get('labels', {}).get(key) == value for key, value in member['labels'].items())]
+        result['matching_terminals'] = len(matches)
+        if len(matches) != 1:
+            result['reason'] = 'ambiguous_hc_terminal_inventory'
+        else:
+            item = matches[0]
+            started = datetime.fromisoformat(intent['intent_at'])
+            if (started.tzinfo is None or type(item.get('created_ms')) is not int
+                    or item['created_ms'] < int(started.timestamp() * 1000)):
+                raise ValueError('hc terminal creation time predates or cannot bind the intent')
+            observed = {**member, 'pane': item['address'], 'terminal_id': item['address'],
+                        'created_ms': item['created_ms'], 'core_id': target['socket_or_core'],
+                        'parent': backend.controller}
+            recipe = launch_recipe(root, task, attempt, args)
+            if hashlib.sha256(compact(recipe).encode()).hexdigest() != intent['recipe_sha256']:
+                raise ValueError('hc reconciliation recipe changed')
+            launcher = None
+            if attempt['kind'] == 'codex':
+                installed = (attempt.get('launch_plan') or {}).get('installed_codex')
+                if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
+                    raise ValueError('hc reconciliation Codex launcher changed')
+                launcher = installed['launcher']
+            process = attest_live_process(intent['native_executable'], intent['native_executable_sha256'],
+                                         recipe['argv'], lambda: hc_worker_foreground(backend, observed), launcher=launcher)
+            if int(process['start_identity']) <= intent['intent_boot_ticks']:
+                raise ValueError('hc reconciliation process predates intent')
+            result.update(terminal_id=item['address'], created_ms=item['created_ms'], process=process,
+                          reason='matched_process_but_missing_hc_run_receipt')
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        result['reason'] = 'hc_reconciliation_unverified'
+        result['detail'] = str(error)[:400]
+    result['at'] = datetime.now(timezone.utc).isoformat()
+    receipt_path = Path(root) / task['id'] / ('hc-reconciliation-' + secrets.token_hex(16) + '.json')
+    result['receipt'], result['receipt_sha256'] = receipt(receipt_path, result)
+    return result
+
+
 def recheck_dispatch(root, original, attempt, args):
     """Re-read current ledger authority immediately before a native mutation."""
     import quota
@@ -2353,10 +2565,8 @@ def open_allocation(root, task, args, save_task):
     route = 'herdr1' if attempt.get('route', 'herdr') == 'herdr' else attempt['route']
     if route != backend.target['route']:
         raise ValueError('allocation route differs from reserved attempt')
-    if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Hc):
-        verifier = globals().get('verify_hc_launch_support')
-        if verifier is None or verifier(root, task, attempt, args) is not True:
-            raise ValueError('hc managed native-start verification is unavailable')
+    if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Hc) and helper:
+        raise ValueError('hc helper native-start verification is unavailable')
     recipe = launch_recipe(root, task, attempt, args, helper, authorization)
     launch_binding = None
     if task.get('quota_policy') == 'auto-v1':
@@ -2527,9 +2737,21 @@ def open_allocation(root, task, args, save_task):
     save_task(root, task)
     save_registry(root, registry)
     path = Path(root) / task['id'] / ('placement-'+str(attempt['number'])) / (member['allocation_id']+'.json')
+    hc_token = None
+    if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Hc) and not helper:
+        recheck_dispatch(root, task, attempt, args)
+        hc_token = secrets.token_hex(32)
+        ticks = int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf('SC_CLK_TCK'))
+        hc_intent_record(root, task, attempt, member, hc_token, ticks, datetime.now(timezone.utc).isoformat())
+        tasks.advance_selection(root, task, pending_allocation=member['allocation_id'], pending_start=hc_token)
+        args._pending_start = hc_token
+        save_task(root, task)
+        save_registry(root, registry)
     try:
         response = backend.create_member(group, member, allocation_cwd, recipe)
-        member['creation_receipt'], member['creation_sha256'] = receipt(path, response)
+        creation = ({'schema': 'hc-creation-v1', 'intent_sha256': member['hc_start_intent']['sha256'],
+                     'native_response': response} if hc_token else response)
+        member['creation_receipt'], member['creation_sha256'] = receipt(path, creation)
         member.update(created_identity(backend,response,member))
         member['state'] = 'started'
         record.update(creation_receipt=member['creation_receipt']) if helper else None
@@ -2537,6 +2759,10 @@ def open_allocation(root, task, args, save_task):
             record.update(pane=member['pane'], terminal_id=member['terminal_id'], watch_required=True)
         save_task(root, task)
         save_registry(root, registry)
+        if hc_token:
+            verify_pending_hc_start(root, task, attempt)
+            tasks.advance_selection(root, task, pending_allocation=member['allocation_id'], pending_start=hc_token)
+            save_task(root, task)
         member['publication_receipt'] = publish_created(root,registry,group,member,backend)
         validate_record(root, backend, member)
         item = backend.locate(member, backend.inventory())
@@ -2545,6 +2771,40 @@ def open_allocation(root, task, args, save_task):
         if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Herdr):
             member['unused_shell'] = capture_unused_shell(backend, member)
         member['state'] = 'ready'
+        if hc_token:
+            identity = task['quota_selection']['context']['plans'][attempt['kind']]
+            launcher = None
+            if attempt['kind'] == 'codex':
+                installed = (attempt.get('launch_plan') or {}).get('installed_codex')
+                if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
+                    raise ValueError('Codex launcher installation changed before hc process verification')
+                launcher = installed['launcher']
+            process = attest_live_process(identity['native_executable'], identity['native_executable_sha256'],
+                                         recipe['argv'], lambda: hc_worker_foreground(backend, member), launcher=launcher)
+            if int(process['start_identity']) <= ticks:
+                raise ValueError('hc native process predates its start intent')
+            start_doc = {'schema': 'hc-native-start-v1', 'task': task['id'], 'attempt': attempt['number'],
+                         'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
+                         'terminal_id': member['terminal_id'], 'created_ms': member['created_ms'],
+                         'intent_sha256': member['hc_start_intent']['sha256'], 'creation_sha256': member['creation_sha256'],
+                         'recipe_sha256': member['launch_binding']['recipe_sha256'],
+                         'selection_source_sha256': attempt['native_start']['selection_source_sha256'],
+                         'native_executable': identity['native_executable'],
+                         'native_executable_sha256': identity['native_executable_sha256'], 'process': process}
+            start_path = path.with_suffix('.start.json')
+            start_receipt, start_sha = receipt(start_path, start_doc)
+            task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'],
+                {'kind': 'start', 'task_id': task['id'], 'attempt': attempt['number'], 'nonce': attempt['nonce'],
+                 'allocation_id': member['allocation_id'], 'start_receipt_sha256': start_sha},
+                expected_head=task['lineage']['index_head'])
+            attempt['native_start'].update(state='started', receipt=start_receipt, receipt_sha256=start_sha)
+            attempt['native_started'] = True
+            attempt['binding_state'] = 'native_started'
+            save_task(root, task)
+            save_registry(root, registry)
+            args._pending_allocation = None
+            args._pending_start = None
+            tasks.advance_selection(root, task)
         if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Herdr) and not helper:
             task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'],
                 {'kind': 'allocated_shell', 'task_id': task['id'], 'attempt': attempt['number'],
@@ -2560,8 +2820,18 @@ def open_allocation(root, task, args, save_task):
         return dict(placement=member, helper=record if helper else None, already_open=False,
                     process_created=isinstance(backend, Hc), env_unset=(recipe or {}).get('env_unset', []))
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        if hc_token and (attempt.get('native_start') or {}).get('state') != 'started':
+            attempt['start_unknown'] = True
+            attempt['native_start']['state'] = 'unknown'
+            task.pop('quota_selection', None)
+            task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'],
+                {'kind': 'ambiguous_start', 'task_id': task['id'], 'attempt': attempt['number'],
+                 'nonce': attempt['nonce'], 'allocation_id': member['allocation_id']},
+                expected_head=task['lineage']['index_head'])
         if hasattr(args, '_pending_allocation'):
             args._pending_allocation = None
+        if hasattr(args, '_pending_start'):
+            args._pending_start = None
         record['watch_required'] = bool(member.get('pane') and isinstance(backend, Hc))
         save_task(root, task)
         save_registry(root, registry)
@@ -2746,9 +3016,102 @@ def read_started_receipt(root, task, attempt):
     return document
 
 
+def read_hc_started_receipt(root, task, attempt):
+    import tasks
+    member, start = attempt.get('placement') or {}, attempt.get('native_start') or {}
+    if ((member.get('target') or {}).get('route') != 'hc' or start.get('state') != 'started'
+            or attempt.get('native_started') is not True or attempt.get('start_unknown')):
+        raise ValueError('hc native start is not verified')
+    reference = member.get('hc_start_intent') or {}
+    intent_path = Path(reference.get('path') or '')
+    expected_dir = Path(root) / task['id'] / ('placement-' + str(attempt['number']))
+    if intent_path != expected_dir / (member['allocation_id'] + '.intent.json'):
+        raise ValueError('hc intent belongs to another allocation')
+    intent_raw = read_bytes(intent_path)
+    if hashlib.sha256(intent_raw).hexdigest() != reference.get('sha256'):
+        raise ValueError('hc start intent changed')
+    intent = json.loads(intent_raw)
+    expected = {'schema': 'hc-start-intent-v1', 'task': task['id'], 'attempt': attempt['number'],
+                'nonce': attempt['nonce'], 'owner': member['creator_owner'], 'owner_epoch': attempt['owner_epoch'],
+                'allocation_id': member['allocation_id'], 'target': member['target'], 'labels': member['labels'],
+                'recipe_sha256': (member.get('launch_binding') or {}).get('recipe_sha256'),
+                'selection_source_sha256': start.get('selection_source_sha256'),
+                'intent_token_sha256': start.get('intent_token_sha256'), 'intent_boot_ticks': start.get('intent_boot_ticks'),
+                'intent_at': start.get('intent_at')}
+    if any(intent.get(key) != value for key, value in expected.items()) or start.get('intent_receipt_sha256') != reference['sha256']:
+        raise ValueError('hc start intent scope changed')
+    check_receipt(member)
+    path = Path(start.get('receipt') or '')
+    if path != expected_dir / (member['allocation_id'] + '.start.json'):
+        raise ValueError('hc start receipt belongs to another allocation')
+    raw = read_bytes(path)
+    if hashlib.sha256(raw).hexdigest() != start.get('receipt_sha256'):
+        raise ValueError('hc start receipt changed')
+    document = json.loads(raw)
+    wanted = {'schema': 'hc-native-start-v1', 'task': task['id'], 'attempt': attempt['number'],
+              'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
+              'terminal_id': member.get('terminal_id'), 'created_ms': member.get('created_ms'),
+              'intent_sha256': reference['sha256'], 'creation_sha256': member.get('creation_sha256'),
+              'recipe_sha256': expected['recipe_sha256'], 'selection_source_sha256': expected['selection_source_sha256'],
+              'native_executable': intent.get('native_executable'), 'native_executable_sha256': intent.get('native_executable_sha256')}
+    if any(document.get(key) != value for key, value in wanted.items()):
+        raise ValueError('hc start receipt does not bind its intent and creation')
+    entries = tasks.read_lineage_index(root, task['origin'])['entries']
+    allocations = [entry for entry in entries if entry.get('kind') == 'allocation_intent'
+                   and entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
+                   and entry.get('nonce') == attempt['nonce'] and entry.get('allocation_id') == member['allocation_id']]
+    intents = [entry for entry in entries if entry.get('kind') == 'start_intent'
+               and entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
+               and entry.get('nonce') == attempt['nonce'] and entry.get('allocation_id') == member['allocation_id']
+               and entry.get('intent_token_sha256') == start.get('intent_token_sha256')
+               and entry.get('intent_boot_ticks') == start.get('intent_boot_ticks')
+               and entry.get('intent_receipt_sha256') == reference['sha256']
+               and entry.get('allocation_sha256') == intent.get('allocation_sha256')]
+    starts = [entry for entry in entries if entry.get('kind') == 'start'
+              and entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
+              and entry.get('allocation_id') == member['allocation_id'] and entry.get('start_receipt_sha256') == start['receipt_sha256']]
+    if (len(allocations) != 1 or len(intents) != 1 or len(starts) != 1
+            or hashlib.sha256(compact(allocations[0]).encode()).hexdigest() != intent.get('allocation_sha256')
+            or not entries.index(allocations[0]) < entries.index(intents[0]) < entries.index(starts[0])):
+        raise ValueError('hc start has no ordered allocation, intent and start journal')
+    return document
+
+
+def verify_hc_started_attempt(root, task, attempt):
+    from types import SimpleNamespace
+    document = read_hc_started_receipt(root, task, attempt)
+    member = attempt['placement']
+    target, binding = member['target'], member['launch_binding']
+    args = SimpleNamespace(hc_session=target['session'], herdr_session=None, machine=None,
+                           launch_file=Path(binding['path']))
+    backend = adapter(task['owner'], args)
+    validate_binding(root, task, attempt, member['pane'], member['terminal_id'], backend=backend)
+    launch = launch_recipe(root, task, attempt, args)
+    if (hashlib.sha256(read_bytes(args.launch_file, limit=1024 * 1024)).hexdigest() != binding.get('sha256')
+            or hashlib.sha256(compact(launch).encode()).hexdigest() != binding.get('recipe_sha256')):
+        raise ValueError('hc start launch binding changed')
+    identity = ((task.get('quota_selection') or {}).get('context', {}).get('plans') or {}).get(attempt['kind']) or {}
+    if (document.get('native_executable') != identity.get('native_executable')
+            or document.get('native_executable_sha256') != identity.get('native_executable_sha256')):
+        raise ValueError('hc native executable identity changed')
+    launcher = None
+    if attempt['kind'] == 'codex':
+        installed = (attempt.get('launch_plan') or {}).get('installed_codex')
+        if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
+            raise ValueError('Codex launcher installation changed since reservation')
+        launcher = installed['launcher']
+    proof = attest_live_process(identity.get('native_executable'), identity.get('native_executable_sha256'),
+                               launch['argv'], lambda: hc_worker_foreground(backend, member), launcher=launcher)
+    if proof != document.get('process') or int(proof['start_identity']) <= attempt['native_start']['intent_boot_ticks']:
+        raise ValueError('hc foreground process identity or start ordering changed')
+    return True
+
+
 def verify_started_attempt(root, task, attempt):
     """Recheck a journaled Herdr native start against live process and receipt."""
     from types import SimpleNamespace
+    if ((attempt.get('placement') or {}).get('target') or {}).get('route') == 'hc':
+        return verify_hc_started_attempt(root, task, attempt)
     document = read_started_receipt(root, task, attempt)
     member, start = attempt['placement'], attempt['native_start']
     target, binding = member['target'], member['launch_binding']
@@ -2886,6 +3249,8 @@ def same_stopped_proof(first, second):
 def verify_stopped_attempt(root, task, attempt):
     """Check a started worker's receipt, current shell and empty process group."""
     from types import SimpleNamespace
+    if ((attempt.get('placement') or {}).get('target') or {}).get('route') == 'hc':
+        return verify_hc_stopped_attempt(root, task, attempt)
     document = read_started_receipt(root, task, attempt)
     member, process = attempt['placement'], document.get('process') or {}
     target = member['target']
@@ -2921,6 +3286,56 @@ def verify_stopped_attempt(root, task, attempt):
             'attribution_scan': scan}
 
 
+def verify_hc_stopped_attempt(root, task, attempt):
+    """Verify the receipt-bound hc terminal ended and scan its process lineage."""
+    from types import SimpleNamespace
+    document = read_hc_started_receipt(root, task, attempt)
+    member, process = attempt['placement'], document.get('process') or {}
+    if (type(process.get('pid')) is not int or type(process.get('process_group')) is not int
+            or type(process.get('session')) is not int or not str(process.get('start_identity') or '').isdigit()):
+        raise ValueError('hc start receipt lacks process group identity')
+    target = member['target']
+    args = SimpleNamespace(hc_session=target['session'], herdr_session=None, machine=None)
+    backend = adapter(task['owner'], args)
+    if backend.target != target:
+        raise ValueError('stopped hc target changed')
+    validate_record(root, backend, member)
+    group = history_group(read_registry(root), member['group_key'], member['generation'])
+    matching = [item for item in group['members'] if item.get('allocation_id') == member['allocation_id']]
+    if len(matching) != 1 or any(matching[0].get(key) != member.get(key) for key in
+            ('task_id', 'attempt', 'role', 'creation_receipt', 'creation_sha256', 'pane', 'terminal_id')):
+        raise ValueError('stopped hc allocation receipt changed')
+    item = backend.verify_terminal(member)
+    if item.get('state') != 'finished':
+        raise ValueError('hc terminal has not finished')
+    inventory = backend.inventory()
+    location = inventory['panes'].get(member['pane']) or {}
+    if location.get('workspace_id') != member['workspace_id'] or location.get('tab_id') != member['tab_id']:
+        raise ValueError('stopped hc terminal is absent or moved')
+    try:
+        fields = (Path('/proc') / str(process['pid']) / 'stat').read_text().rsplit(') ', 1)[1].split()
+    except FileNotFoundError:
+        fields = None
+    except (OSError, IndexError) as error:
+        raise ValueError('hc worker process state is unavailable') from error
+    if fields is not None and len(fields) <= 19:
+        raise ValueError('hc worker process state is malformed')
+    if fields and fields[19] == str(process['start_identity']) and fields[0] not in {'Z', 'X'}:
+        raise ValueError('hc worker process is still live')
+    if not process_group_is_empty(process['process_group'], process['session']):
+        raise ValueError('hc worker process group still has live or unreaped processes')
+    again = backend.verify_terminal(member)
+    if (again.get('state') != 'finished' or again.get('created_ms') != member['created_ms']
+            or not process_group_is_empty(process['process_group'], process['session'])):
+        raise ValueError('stopped hc terminal changed during verification')
+    scan = attributed_process_scan(Path(root) / task['id'], attempt['nonce'], process['pid'], process['start_identity'])
+    if scan['attributed_live_pids']:
+        raise ValueError('attributed worker processes remain: ' + ', '.join(map(str, scan['attributed_live_pids'])))
+    return {'start_receipt_sha256': attempt['native_start']['receipt_sha256'], 'shell': None,
+            'terminal_id': member['terminal_id'], 'created_ms': member['created_ms'],
+            'process_group': process['process_group'], 'session': process['session'], 'attribution_scan': scan}
+
+
 def capture_interruption_screen(root, task, attempt):
     """Read the bound native terminal; callers cannot supply screen bytes."""
     from types import SimpleNamespace
@@ -2937,7 +3352,11 @@ def capture_interruption_screen(root, task, attempt):
     backend = adapter(task['owner'], args)
     if backend.target != target:
         raise ValueError('interruption inspection target changed')
-    validate_binding(root, task, attempt, member.get('pane'), member.get('terminal_id'), backend=backend)
+    if target['route'] == 'hc':
+        if backend.verify_terminal(member).get('state') != 'finished':
+            raise ValueError('interruption inspection hc terminal is not finished')
+    else:
+        validate_binding(root, task, attempt, member.get('pane'), member.get('terminal_id'), backend=backend)
     if target['route'] == 'herdr1':
         raw = backend.call('agent', 'read', attempt['agent'], '--source', 'recent-unwrapped', '--lines', '40', raw=True)
     else:

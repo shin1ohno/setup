@@ -31,7 +31,8 @@ HANDOFF_FIELDS = ("quota_policy", "quota_selection", "quota_selection_history", 
                   "quota_episode_history", "policy_hold", "policy_events", "policy_releases",
                   "denied_operations", "origin", "lineage", "continuation_receipt",
                   "exclusion_audit", "exclusion_violations", "audit_unverified", "audit_invalidated",
-                  "violating_workers", "source_cwd", "workspace_mode", "workspace_receipt")
+                  "violating_workers", "source_cwd", "workspace_mode", "workspace_receipt",
+                  "hc_start_reconciliations", "interruption_inspections")
 
 
 class Refused(Exception):

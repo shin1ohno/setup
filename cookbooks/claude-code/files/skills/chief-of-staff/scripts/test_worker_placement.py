@@ -502,7 +502,9 @@ class PlacementTest(unittest.TestCase):
             self.assertTrue(resolved['front_available'])
             self.assertEqual(resolved['front_evidence_class'], 'controller-attested decision file')
 
-    def test_auto_hc_does_not_create_before_native_start_verifier_exists(self):
+    def exercise_hc_start(self, mode='ok'):
+        import placement
+        import inspect
         world = self.world('hc')
         task = self.auto_claude_task(route='hc')
         launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
@@ -511,10 +513,152 @@ class PlacementTest(unittest.TestCase):
         launch_file.write_text(json.dumps(launch))
         args = tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
                                          '--hc-session', 'fixture', '--launch-file', str(launch_file)])
-        before = self.creates(world)
-        with self.assertRaisesRegex(ValueError, 'hc managed native-start verification is unavailable'):
-            tasks.run(args, self.root)
-        self.assertEqual(self.creates(world), before)
+        original = world.native
+        expected = ['claude', '--model', 'opus', '--effort', 'high', '--append-system-prompt-file',
+                    str(self.home / '.agents/profiles/dev.claude.md'), 'fixture prompt']
+        foreground_reads = [0]
+        foreground_frame = [None]
+        worker_process = [None]
+        if mode == 'preexisting':
+            worker_process[0] = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            self.addCleanup(worker_process[0].wait)
+            self.addCleanup(worker_process[0].terminate)
+            time.sleep(.05)
+        def native(argv, **kwargs):
+            if argv[:2] == ['hc', 'run'] and '--' in argv:
+                before = tasks.read_task(self.root, task)
+                self.assertEqual(before['attempts'][-1]['native_start']['state'], 'intent')
+                kinds = [item['kind'] for item in tasks.read_lineage_index(self.root, before['origin'])['entries']]
+                self.assertEqual(kinds[-2:], ['allocation_intent', 'start_intent'])
+            result = original(argv, **kwargs)
+            if argv[:2] == ['hc', 'run'] and '--' in argv:
+                time.sleep(.03)
+                child = worker_process[0] if mode == 'preexisting' else subprocess.Popen(
+                    [sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                if mode != 'preexisting':
+                    self.addCleanup(child.wait)
+                    self.addCleanup(child.terminate)
+                worker_process[0] = child
+                item = world.terminals[result['address']]
+                item['created_ms'] = int(time.time() * 1000)
+                item['pid'] = child.pid
+                item['foreground'] = {'pid': child.pid, 'argv': expected + (['--print'] if mode == 'argv' else [])}
+                if mode == 'lost':
+                    raise TimeoutError('fixture response lost after hc process creation')
+            if argv[:3] == ['hc', 'get', '--json'] and argv[3] != 't1':
+                frames = [frame.frame for frame in inspect.stack() if frame.function == 'attest_live_process']
+                if frames:
+                    if frames[0] is not foreground_frame[0]:
+                        foreground_frame[0], foreground_reads[0] = frames[0], 0
+                    foreground_reads[0] += 1
+                    if mode == 'readback' and foreground_reads[0] == 2:
+                        result['foreground']['pid'] += 1
+            return result
+        with patch.object(placement, 'native', native):
+            if mode != 'ok':
+                error_type = TimeoutError if mode == 'lost' else ValueError
+                expected_error = {'lost': 'response lost', 'readback': 'foreground changed',
+                                  'argv': 'argv differs', 'preexisting': 'predates its start intent'}[mode]
+                with self.assertRaisesRegex(error_type, expected_error):
+                    tasks.run(args, self.root)
+                saved = tasks.read_task(self.root, task)
+                self.assertTrue(saved['attempts'][-1]['start_unknown'])
+                self.assertNotIn('quota_selection', saved)
+                if mode in {'argv', 'readback', 'preexisting'}:
+                    self.assertEqual(saved['attempts'][-1]['placement']['publication_state'], 'not-started')
+                runs = len([call for call in world.calls if call[:2] == ['hc', 'run'] and '--' in call])
+                if mode == 'lost':
+                    reconciled = tasks.run(tasks.parser().parse_args(['reconcile-start', task, '--owner', self.owner]), self.root)
+                    self.assertEqual(reconciled['reconciliation']['reason'], 'matched_process_but_missing_hc_run_receipt')
+                    self.assertEqual(reconciled['reconciliation']['matching_terminals'], 1)
+                    self.assertEqual(reconciled['task']['state'], 'needs-user')
+                    self.assertTrue(reconciled['task']['attempts'][-1]['start_unknown'])
+                    self.assertFalse(reconciled['task']['attempts'][-1].get('native_started', False))
+                    self.assertNotIn('creation_receipt', reconciled['task']['attempts'][-1]['placement'])
+                    original_address = reconciled['reconciliation']['terminal_id']
+                    duplicate = copy.deepcopy(world.terminals[original_address])
+                    duplicate['address'] = 'tduplicate'
+                    world.terminals['tduplicate'] = duplicate
+                    ambiguous = tasks.run(tasks.parser().parse_args(['reconcile-start', task, '--owner', self.owner]), self.root)
+                    self.assertEqual(ambiguous['reconciliation']['reason'], 'ambiguous_hc_terminal_inventory')
+                    self.assertEqual(ambiguous['reconciliation']['matching_terminals'], 2)
+                    world.terminals.pop('tduplicate')
+                    created_ms = world.terminals[original_address]['created_ms']
+                    world.terminals[original_address]['created_ms'] = created_ms - 3600000
+                    older = tasks.run(tasks.parser().parse_args(['reconcile-start', task, '--owner', self.owner]), self.root)
+                    self.assertEqual(older['reconciliation']['reason'], 'hc_reconciliation_unverified')
+                    self.assertIn('predates', older['reconciliation']['detail'])
+                    world.terminals[original_address]['created_ms'] = created_ms
+                with self.assertRaises(ValueError):
+                    tasks.run(args, self.root)
+                self.assertEqual(runs, len([call for call in world.calls if call[:2] == ['hc', 'run'] and '--' in call]))
+                return
+            try:
+                opened = tasks.run(args, self.root)['placement']
+            except (ValueError, OSError, KeyError, TypeError) as error:
+                self.fail('valid hc native start was refused: ' + str(error))
+            saved = tasks.read_task(self.root, task)
+            self.assertTrue(saved['attempts'][-1]['native_started'])
+            self.assertTrue(placement.verify_started_attempt(self.root, saved, saved['attempts'][-1]))
+            saved['attempts'][-1]['observed_model'] = 'opus'
+            saved['attempts'][-1]['observed_effort'] = 'high'
+            tasks.save_task(self.root, saved)
+            world.terminals[opened['pane']]['foreground']['argv'] = expected + ['--print']
+            transcript = self.root / task / 'hc-unread-transcript.jsonl'
+            transcript.write_text('{}\n')
+            observe = tasks.parser().parse_args(['observe', task, '--owner', self.owner,
+                '--transcript', str(transcript), '--launch-prompt', 'fixture prompt'])
+            with self.assertRaisesRegex(ValueError, 'argv differs'):
+                tasks.run(observe, self.root)
+            invalid = tasks.read_task(self.root, task)
+            self.assertIsNone(invalid['attempts'][-1]['observed_model'])
+            self.assertNotIn('quota_selection', invalid)
+            world.terminals[opened['pane']]['foreground']['argv'] = expected
+            tasks.save_task(self.root, saved)
+            bound = tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner,
+                '--pane', opened['pane'], '--terminal-id', opened['terminal_id']]), self.root)['task']
+            self.assertTrue(bound['attempts'][-1]['native_started'])
+            creation = json.loads(Path(opened['creation_receipt']).read_text())
+            creation['intent_sha256'] = '0' * 64
+            forged_path = self.root / task / 'foreign-creation.json'
+            forged_path.write_text(json.dumps(creation))
+            forged = {**opened, 'creation_receipt': str(forged_path),
+                      'creation_sha256': hashlib.sha256(forged_path.read_bytes()).hexdigest()}
+            with self.assertRaisesRegex(ValueError, 'foreign start intent'):
+                placement.check_receipt(forged)
+            with self.assertRaisesRegex(ValueError, 'has not finished'):
+                placement.verify_stopped_attempt(self.root, bound, bound['attempts'][-1])
+            world.terminals[opened['pane']]['state'] = 'finished'
+            with self.assertRaisesRegex(ValueError, 'process is still live'):
+                placement.verify_stopped_attempt(self.root, bound, bound['attempts'][-1])
+            worker_process[0].terminate()
+            worker_process[0].wait()
+            tasks.run(tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'needs-user',
+                '--note', 'fixture completed']), self.root)
+            settled = tasks.run(tasks.parser().parse_args(['settle', task, '--owner', self.owner,
+                '--session-id', '63203c83-4313-414d-a39a-981ab955448c', '--note', 'fixture completed',
+                '--evidence', 'fake receiver and OS process readback']), self.root)['task']
+            self.assertTrue(placement.verify_lineage_settled(self.root, settled))
+            settlement = settled['history'][-1]['settlement']
+            self.assertEqual(settlement['evidence_class'], placement.SETTLEMENT_EVIDENCE_CLASS)
+            self.assertEqual(settlement['attributed_live_pids'], [])
+
+    def test_auto_hc_does_not_create_before_native_start_verifier_exists(self):
+        self.exercise_hc_start()
+
+    def test_hc_start_response_loss_is_unknown_and_never_retried(self):
+        self.exercise_hc_start('lost')
+
+    def test_hc_start_refuses_changed_foreground_readback(self):
+        self.exercise_hc_start('readback')
+
+    def test_hc_start_refuses_argv_outside_recipe(self):
+        self.exercise_hc_start('argv')
+
+    def test_hc_start_refuses_process_predating_intent(self):
+        self.exercise_hc_start('preexisting')
 
     def test_auto_allocation_records_frozen_launch_and_unused_shell(self):
         import placement

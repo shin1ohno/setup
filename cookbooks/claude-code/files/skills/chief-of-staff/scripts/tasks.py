@@ -220,7 +220,7 @@ def parser():
     journal = sub.add_parser("journal", help="Append one line to today's controller journal")
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
-    for name in ("show", "attempt", "bind", "update", "reported", "extend", "workspace", "quota", "interruption-inspect", "quota-interrupt", "quota-clear", "quota-resolve", "continuation-plan", "policy-question", "policy-release", "policy-scan", "policy-dialog", "receive", "observe",
+    for name in ("show", "attempt", "bind", "update", "reported", "extend", "workspace", "quota", "interruption-inspect", "reconcile-start", "quota-interrupt", "quota-clear", "quota-resolve", "continuation-plan", "policy-question", "policy-release", "policy-scan", "policy-dialog", "receive", "observe",
                  "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "worker-start", "helper-start", "placement-prune", "settle", "launch-command", "wait-on"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
@@ -1398,6 +1398,19 @@ def lineage_zero_execution(root, task, *, pending_allocation=None, pending_start
                        and entry.get('allocation_id') == member.get('allocation_id')]
             if len(intents) != 1 or member.get('role') != 'worker':
                 continue
+            start = attempt.get('native_start') or {}
+            token_hash = hashlib.sha256(pending_start.encode()).hexdigest() if isinstance(pending_start, str) else None
+            if ((member.get('target') or {}).get('route') == 'hc' and member.get('state') == 'started'
+                    and pending_allocation == member.get('allocation_id') and token_hash
+                    and start.get('state') == 'intent' and start.get('intent_token_sha256') == token_hash):
+                try:
+                    placement.verify_pending_hc_start(root, member_task, attempt)
+                except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+                    continue
+                verified[key] = {'allocation_id': member['allocation_id'], 'nonce': attempt['nonce'],
+                                 'phase': 'start_intent', 'intent_token_sha256': token_hash,
+                                 'pane': member.get('pane'), 'terminal_id': member.get('terminal_id')}
+                continue
             if attempt.get('native_started'):
                 if member_task['id'] != task['id'] or attempt.get('number') != allow_started_attempt:
                     continue
@@ -1417,7 +1430,12 @@ def lineage_zero_execution(root, task, *, pending_allocation=None, pending_start
             if (member.get('state') == 'reserved' or (member.get('state') == 'creating'
                     and pending_allocation == member.get('allocation_id'))) and not any(member.get(field) for field in
                     ('pane', 'terminal_id', 'creation_receipt', 'native_receipt')):
-                verified[key] = {'allocation_id': member['allocation_id'], 'nonce': attempt['nonce'], 'phase': 'intent'}
+                start = attempt.get('native_start') or {}
+                token_hash = hashlib.sha256(pending_start.encode()).hexdigest() if isinstance(pending_start, str) else None
+                phase = ('start_intent' if token_hash and start.get('state') == 'intent'
+                         and start.get('intent_token_sha256') == token_hash else 'intent')
+                verified[key] = {'allocation_id': member['allocation_id'], 'nonce': attempt['nonce'],
+                                 'phase': phase, 'intent_token_sha256': token_hash}
             elif member.get('state') == 'ready' and member.get('unused_shell'):
                 try:
                     proof = placement.verify_allocated_shell(root, member_task, attempt,
@@ -2403,6 +2421,13 @@ def run(args, root):
                 result['quota']['prestart_skip'] = {'authority': 'none',
                                                     'reason': 'prestart_proof_unavailable'}
         event(task, 'Acquired fixed Codex quota status')
+    elif args.command == 'reconcile-start':
+        if not args.owner or not task.get('attempts'):
+            raise ValueError('start reconciliation requires the owned current attempt')
+        result['reconciliation'] = placement.inspect_hc_unknown_start(root, task, task['attempts'][-1])
+        task.setdefault('hc_start_reconciliations', []).append(result['reconciliation'])
+        task['state'] = 'needs-user'
+        event(task, 'Reconciled ambiguous hc start; owner decision required', [result['reconciliation']['receipt']])
     elif args.command == 'interruption-inspect':
         if not args.owner or task.get('quota_policy') != 'auto-v1' or not task.get('attempts'):
             raise ValueError('interruption inspection requires an owned auto-v1 attempt')

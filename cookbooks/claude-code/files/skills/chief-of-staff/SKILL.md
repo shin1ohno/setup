@@ -106,7 +106,8 @@ evidence, and group parallel workers by (model, effort).
 
 ## Dispatch and monitor
 
-Reserve the attempt's harness/model/effort/profile, then use `tasks.py
+Prepare the candidate plans, register the `auto-v1` selection, reserve the
+selected harness/model/effort/profile, then use `tasks.py
 worker-open` with the verified controller and target. New workers, reviewers,
 resumes and authorized helpers receive separate tabs in the recorded dedicated
 workspace/space for that controller and target. Both routes preserve the
@@ -116,7 +117,11 @@ the unused shell anchor. Running legacy workers remain in their original places.
 
 Prepare a launch plan with `bin/worker-profile prepare --route <hc|agent|herdr1>`
 and use it when `launch_ready: true`; preserve the documented native fallback
-and record its reason. Follow dispatch.md for receipt-bound startup, `bind` and
+and record its reason. On Herdr 1, a bound shell is only pending until
+`tasks.py worker-start` attests the native process. On hc, `worker-open` journals
+intent before the combined creation/start and attests its process before bind;
+use `reconcile-start` for a lost response and never retry an unknown start.
+Follow dispatch.md for receipt-bound startup, `bind` and
 model/session observation. Workers receive a self-contained brief and must **not**
 invoke Chief of Staff or create worker trees unless explicitly authorized. Every
 brief carries the task directory, nonce, file ownership and test budget, and
