@@ -102,7 +102,7 @@ def codex_trust_evidence(cwd, owner_home, profile_config):
     return facts
 
 
-def workspace_facts(cwd, owner_home, base_commit):
+def workspace_facts(cwd, owner_home, base_commit, *, require_clean=True):
     facts = codex_repository(cwd, owner_home)
     if facts['root'] == facts['main_root']:
         raise ValueError('repository_write requires a dedicated worktree')
@@ -122,9 +122,38 @@ def workspace_facts(cwd, owner_home, base_commit):
     if branch in {'main', 'master'} or not branch:
         raise ValueError('workspace requires a dedicated task branch')
     git('merge-base', '--is-ancestor', base_commit, head)
-    if git('status', '--porcelain=v1', '-z', '--untracked-files=all'):
+    if require_clean and git('status', '--porcelain=v1', '-z', '--untracked-files=all'):
         raise ValueError('workspace ownership requires a clean worktree')
     facts.update(branch=branch, head=head, base_commit=base_commit)
+    return facts
+
+
+def verify_workspace_binding(root, task, owner_home):
+    """Re-read the owner receipt and real branch/worktree facts before dispatch."""
+    saved = task.get('workspace_receipt') or {}
+    path = Path(saved.get('path') or '')
+    if (not path.is_absolute() or path.parent != Path(root) / task['id']
+            or saved.get('owner_epoch') != owner_epoch(task)):
+        raise ValueError('workspace ownership is missing or belongs to another owner epoch')
+    raw = read_bytes(path, limit=1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != saved.get('sha256'):
+        raise ValueError('workspace ownership receipt changed')
+    receipt = json.loads(raw)
+    origin = task.get('origin') or {}
+    if (receipt.get('schema') != 'workspace-ownership-v1' or receipt.get('task') != task['id']
+            or receipt.get('owner') != task['owner'] or receipt.get('owner_epoch') != owner_epoch(task)
+            or receipt.get('action_id') != origin.get('action_id')
+            or receipt.get('source_receipt_sha256') != origin.get('receipt_sha256')
+            or receipt.get('authorization') not in {'task_created', 'owner_authorized_preexisting'}):
+        raise ValueError('workspace ownership receipt scope changed')
+    facts = workspace_facts(task['cwd'], owner_home, receipt.get('base_commit'), require_clean=False)
+    source = codex_repository(task['source_cwd'], owner_home)
+    frozen = saved.get('facts') or {}
+    keys = ('cwd', 'root', 'gitdir', 'common_dir', 'main_root', 'managed_root', 'branch', 'base_commit')
+    if (receipt.get('worktree_path') != task['cwd'] or receipt.get('branch') != facts['branch']
+            or facts['common_dir'] != source['common_dir']
+            or any(facts.get(key) != frozen.get(key) for key in keys)):
+        raise ValueError('workspace ownership or Git metadata changed')
     return facts
 
 
@@ -173,9 +202,15 @@ def read_bytes(path, limit=LIMIT):
     except OSError as error:
         raise ValueError('cannot read regular record: '+str(path)) from error
     with os.fdopen(fd, 'rb') as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
             raise ValueError('record is not a regular file: '+str(path))
         data = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+        current = os.stat(path, follow_symlinks=False)
+        identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns)
+        if identity(before) != identity(after) or identity(before) != identity(current):
+            raise ValueError('record changed during read: '+str(path))
     if len(data) > limit:
         raise ValueError('record exceeds size limit: '+str(path))
     return data

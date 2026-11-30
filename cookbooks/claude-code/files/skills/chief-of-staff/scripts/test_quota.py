@@ -762,6 +762,20 @@ class NewTaskOriginTest(unittest.TestCase):
             '--linear-waiver', 'fixture', '--quota-policy', 'auto-v1', '--owner-request-ref', str(self.receipt),
             '--action-id', 'action-1', '--workspace-mode', 'no_repository', *extra])
 
+    def trusted_codex_repository(self):
+        home = self.root / 'trusted-home'
+        repo = home / 'ManagedProjects' / 'repo'
+        repo.mkdir(parents=True)
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        main = home / '.codex/config.toml'
+        profile = home / '.agents/codex-homes/dev/config.toml'
+        main.parent.mkdir(parents=True)
+        profile.parent.mkdir(parents=True)
+        trust = '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(repo))
+        main.write_text(trust)
+        profile.write_text(trust)
+        return home, repo
+
     def test_new_freezes_real_receipt_and_enforces_three_attempt_budget(self):
         task = tasks.run(self.args(), self.root)['task']
         frozen = self.root / task['id'] / 'owner-request.json'
@@ -804,6 +818,11 @@ class NewTaskOriginTest(unittest.TestCase):
         task = tasks.run(args, self.root)['task']
         task['quota_selection'] = {'fixture': True}
         tasks.save_task(self.root, task)
+        dispatch = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',
+                     '--model', 'sonnet', '--effort', 'medium', '--reason', 'fixture', '--profile', 'dev', '--route', 'hc'])
+        with patch.object(tasks.Path, 'home', return_value=home):
+            with self.assertRaisesRegex(ValueError, 'workspace ownership is missing'):
+                tasks.run(dispatch, self.root)
         receipt_path = self.root / task['id'] / 'workspace.json'
         receipt = {'schema': 'workspace-ownership-v1', 'task': task['id'], 'owner': task['owner'],
                    'owner_epoch': tasks.placement.owner_epoch(task), 'action_id': task['origin']['action_id'],
@@ -852,6 +871,35 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(attached['workspace_receipt']['facts']['base_commit'], base)
         self.assertEqual(attached['workspace_receipt']['sha256'], hashlib.sha256(receipt_path.read_bytes()).hexdigest())
         self.assertNotIn('quota_selection', attached)
+        with patch.object(tasks.Path, 'home', return_value=home):
+            self.assertEqual(tasks.placement.verify_workspace_binding(self.root, attached, home)['root'], str(worktree))
+            with self.assertRaisesRegex(ValueError, 'registered quota selection'):
+                tasks.run(dispatch, self.root)
+            before = receipt_path.read_bytes()
+            receipt_path.write_bytes(before + b' ')
+            with self.assertRaisesRegex(ValueError, 'receipt changed'):
+                tasks.run(dispatch, self.root)
+            receipt_path.write_bytes(before)
+            real_stat = os.stat
+            def replaced(path, *args, **kwargs):
+                info = real_stat(path, *args, **kwargs)
+                if Path(path) == receipt_path and kwargs.get('follow_symlinks') is False:
+                    return types.SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + 1,
+                                                 st_size=info.st_size, st_mtime_ns=info.st_mtime_ns)
+                return info
+            with patch.object(tasks.placement.os, 'stat', side_effect=replaced):
+                with self.assertRaisesRegex(ValueError, 'record changed during read'):
+                    tasks.run(dispatch, self.root)
+            subprocess.run(['git', '-C', str(worktree), 'checkout', '-q', '-b', 'different-task'], check=True)
+            with self.assertRaisesRegex(ValueError, 'Git metadata changed'):
+                tasks.run(dispatch, self.root)
+            changed = tasks.read_task(self.root, task['id'])
+            changed['workspace_receipt']['facts']['branch'] = 'different-task'
+            tasks.save_task(self.root, changed)
+            with self.assertRaisesRegex(ValueError, 'Git metadata changed'):
+                tasks.run(dispatch, self.root)
+            tasks.save_task(self.root, attached)
+            subprocess.run(['git', '-C', str(worktree), 'checkout', '-q', 'fixture-task'], check=True)
         second_origin = dict(self.origin, action_id='action-2')
         second_receipt = self.root / 'request-2.json'
         second_receipt.write_text(json.dumps(second_origin))
@@ -883,6 +931,59 @@ class NewTaskOriginTest(unittest.TestCase):
         with patch.object(tasks.Path, 'home', return_value=home):
             with self.assertRaisesRegex(ValueError, 'settled workers'):
                 tasks.run(cmd, self.root)
+
+    def test_codex_reserve_and_bind_recheck_trust_on_real_git_facts(self):
+        home = self.root / 'home'
+        repo = home / 'ManagedProjects' / 'repo'
+        repo.mkdir(parents=True)
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        main = home / '.codex/config.toml'
+        profile = home / '.agents/codex-homes/dev/config.toml'
+        main.parent.mkdir(parents=True)
+        profile.parent.mkdir(parents=True)
+        trusted = '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(repo))
+        main.write_text(trusted)
+        profile.write_text(trusted)
+        args = self.args('--quota-policy', 'legacy', '--legacy-reason', 'fixture')
+        args.cwd = str(repo)
+        args.workspace_mode = 'repository_read'
+        task = tasks.run(args, self.root)['task']
+        reserve = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'codex',
+                    '--model', 'fixture', '--effort', 'high', '--reason', 'fixture', '--profile', 'dev', '--route', 'herdr1'])
+        with patch.object(tasks.Path, 'home', return_value=home):
+            main.write_text('')
+            with self.assertRaisesRegex(ValueError, 'codex_trust_converge_required'):
+                tasks.run(reserve, self.root)
+            self.assertEqual(tasks.read_task(self.root, task['id'])['attempts'], [])
+            main.write_text(trusted)
+            reserved = tasks.run(reserve, self.root)['task']
+            context = reserved['attempts'][0]['execution_context']
+            self.assertEqual(context['execution_cwd'], str(repo))
+            self.assertEqual(context['codex_trust']['main_root'], str(repo))
+            bind = tasks.parser().parse_args(['bind', task['id'], '--owner', 'controller',
+                                              '--pane', 'fixture-pane', '--terminal-id', 'fixture-terminal'])
+            main.write_text(trusted + '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(home / 'ManagedProjects/other')))
+            with self.assertRaisesRegex(ValueError, 'trust or repository facts changed'):
+                tasks.run(bind, self.root)
+            main.write_text(trusted)
+            profile.write_text('')
+            with self.assertRaisesRegex(ValueError, 'codex_trust_converge_required'):
+                tasks.run(bind, self.root)
+            self.assertIsNone(tasks.read_task(self.root, task['id'])['attempts'][0]['pane'])
+
+    def test_attempt_execution_cwd_cannot_change_after_reservation(self):
+        task = tasks.run(self.args('--quota-policy', 'legacy', '--legacy-reason', 'fixture'), self.root)['task']
+        reserve = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',
+                    '--model', 'sonnet', '--effort', 'medium', '--reason', 'fixture', '--profile', 'dev', '--route', 'hc'])
+        reserved = tasks.run(reserve, self.root)['task']
+        self.assertEqual(reserved['attempts'][0]['execution_context']['execution_cwd'], task['cwd'])
+        other = self.root / 'other'
+        other.mkdir()
+        reserved['cwd'] = str(other)
+        tasks.save_task(self.root, reserved)
+        launch = tasks.parser().parse_args(['launch-command', task['id'], '--owner', 'controller', '--prompt', 'fixture'])
+        with self.assertRaisesRegex(ValueError, 'execution cwd changed'):
+            tasks.run(launch, self.root)
 
     def test_policy_screen_requires_bound_inspection_and_never_invents_quota(self):
         task = tasks.run(self.args(), self.root)['task']
@@ -1036,12 +1137,15 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertTrue(index_path.is_file())
 
     def test_zero_execution_reconciles_predecessor_across_reruns(self):
-        first = tasks.run(self.args(), self.root)['task']
+        home, repo = self.trusted_codex_repository()
+        new = self.args(); new.cwd = str(repo); new.workspace_mode = 'repository_read'
+        first = tasks.run(new, self.root)['task']
         first['quota_policy'] = 'legacy'
         tasks.save_task(self.root, first)
         reserve = tasks.parser().parse_args(['attempt', first['id'], '--owner', 'controller', '--kind', 'codex',
-            '--model', 'fixture', '--effort', 'high', '--reason', 'fixture', '--profile', 'dev'])
-        first = tasks.run(reserve, self.root)['task']
+            '--model', 'fixture', '--effort', 'high', '--reason', 'fixture', '--profile', 'dev', '--route', 'herdr1'])
+        with patch.object(tasks.Path, 'home', return_value=home):
+            first = tasks.run(reserve, self.root)['task']
         first['attempts'][0]['native_started'] = True
         first['state'] = 'retry'
         tasks.save_task(self.root, first)
@@ -1055,12 +1159,15 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertIn(first['id'], result['members'])
 
     def test_rerun_inherits_an_interrupted_index_reservation(self):
-        first = tasks.run(self.args(), self.root)['task']
+        home, repo = self.trusted_codex_repository()
+        new = self.args(); new.cwd = str(repo); new.workspace_mode = 'repository_read'
+        first = tasks.run(new, self.root)['task']
         first['quota_policy'] = 'legacy'
         tasks.save_task(self.root, first)
         reserve = tasks.parser().parse_args(['attempt', first['id'], '--owner', 'controller', '--kind', 'codex',
-            '--model', 'fixture', '--effort', 'high', '--reason', 'fixture', '--profile', 'dev'])
-        first = tasks.run(reserve, self.root)['task']
+            '--model', 'fixture', '--effort', 'high', '--reason', 'fixture', '--profile', 'dev', '--route', 'herdr1'])
+        with patch.object(tasks.Path, 'home', return_value=home):
+            first = tasks.run(reserve, self.root)['task']
         tasks.append_lineage_index(self.root, first['origin'],
             {'kind': 'reserve', 'task_id': first['id'], 'attempt': 2}, expected_head=first['lineage']['index_head'])
         successor = tasks.run(self.args('--predecessor-task', first['id']), self.root)['task']

@@ -1689,6 +1689,12 @@ def run(args, root):
         stop = quota.dispatch_gate(task, harness, int(datetime.now(timezone.utc).timestamp()))
         if stop:
             raise ValueError(stop)
+        if args.command != 'attempt' and task.get('attempts'):
+            context = task['attempts'][-1].get('execution_context')
+            if context and context.get('execution_cwd') != task.get('cwd'):
+                raise ValueError('active attempt execution cwd changed')
+        if task.get('workspace_mode') == 'repository_write':
+            placement.verify_workspace_binding(root, task, Path.home())
     if ((getattr(args, 'kind', None) == 'agy') or
             (task.get('attempts') and task['attempts'][-1].get('kind') == 'agy')) and args.command in {
                 'attempt', 'launch-command', 'bind', 'worker-open', 'helper-open',
@@ -1717,6 +1723,26 @@ def run(args, root):
         verifier = getattr(placement, 'verify_continuation_dispatch', None)
         if verifier is None or verifier(root, task, args) is not True:
             raise ValueError('continuation dispatch requires current exclusion and scope verification')
+    codex_trust = None
+    if args.command in {'attempt', 'launch-command', 'bind', 'worker-open', 'helper-open', 'helper-delegate',
+                        'helper', 'worker-start', 'helper-start'}:
+        current = (task.get('attempts') or [{}])[-1]
+        kind = getattr(args, 'kind', None) or current.get('kind')
+        if kind == 'shell':
+            kind = current.get('kind')
+        if kind == 'codex' and args.command != 'attempt':
+            route = current.get('route')
+            if route not in {'hc', 'herdr1'} or getattr(args, 'machine', None) or getattr(args, 'remote_cwd', None):
+                raise ValueError('new and resumed Codex require a supported local route')
+            profile = current.get('profile')
+            if profile not in {'common', 'dev', 'cos', 'writing'}:
+                raise ValueError('Codex dispatch requires a recorded profile')
+            codex_home = Path.home() / '.agents' / 'codex-homes' / profile
+            codex_trust = placement.codex_trust_evidence(Path(task['cwd']), Path.home(), codex_home / 'config.toml')
+            if current.get('kind') == 'codex':
+                frozen = (current.get('execution_context') or {}).get('codex_trust')
+                if frozen != codex_trust:
+                    raise ValueError('Codex trust or repository facts changed since reservation')
     if args.command == "show":
         return {"task": task}
     if args.command == "inbox":
@@ -2495,6 +2521,11 @@ def run(args, root):
                     verifier = getattr(placement, 'verify_legacy_reroute', None)
                     if verifier is None or verifier(root, prior_task, prior, args.kind) is not True:
                         raise ValueError('legacy reroute requires settled native quota and complete policy coverage')
+        if args.kind == 'codex':
+            if args.route not in {'hc', 'herdr1'}:
+                raise ValueError('new and resumed Codex require a supported local route')
+            codex_home = Path.home() / '.agents' / 'codex-homes' / args.profile
+            codex_trust = placement.codex_trust_evidence(Path(task['cwd']), Path.home(), codex_home / 'config.toml')
         if args.default_plan:
             raise ValueError('default-plan is agy-only')
         if strict and (args.model == "default" or not args.effort):
@@ -2542,6 +2573,8 @@ def run(args, root):
             "notification_mode": "inbox-only",
             "creator_owner": task['owner'], "owner_epoch": placement.owner_epoch(task),
             "launch_options": options,
+            "execution_context": {"execution_cwd": task['cwd'], "source_cwd": task.get('source_cwd', task['cwd']),
+                                  "workspace_mode": task.get('workspace_mode'), "codex_trust": codex_trust},
         }
         if args.reuse_agent:
             attempt["agent"] = previous["agent"]
