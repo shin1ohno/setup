@@ -18,7 +18,7 @@ Full discipline: rules/ask-user-question.md（常時ロード）。probe gates �
 | Target | Use when |
 |---|---|
 | `~/.claude/CLAUDE.md` (always) | Every conversation; 1-3 sentences; or a navigational pointer |
-| `~/.agents/AGENTS.md` (always — Claude via `@`, Codex via `~/.codex/AGENTS.md`) | Tool-agnostic rule for both agents; no Claude-only tool names. Permission-boundary text stays in CLAUDE.md / `rules/` (classifier input) |
+| `~/.agents/AGENTS.md` (always — Claude via `@`, Codex via `~/.codex/AGENTS.md`, agy via `~/.gemini/AGENTS.md`) | Tool-agnostic rule for all three agents; no Claude-only tool names. Permission-boundary text stays in CLAUDE.md / `rules/` (classifier input) |
 | `~/.claude/rules/<topic>.md` (always — all auto-loaded) | Core rule or safety gate that fires in most sessions; >3 sentences; multiple sub-cases |
 | Path-scoped rule (`rules/` file with `paths:` frontmatter; loads when a matching file is Read/Edited; globs relative to session cwd) | Matters only while working on matching files |
 | `~/.claude/docs/<topic>.md` (on-demand via Read) | Task playbook or the detail/origin half of a split rule; reached via a playbooks row or `Detail: see …`; opens with `Load when …` |
