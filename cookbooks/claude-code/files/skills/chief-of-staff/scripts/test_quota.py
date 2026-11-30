@@ -807,6 +807,7 @@ class NewTaskOriginTest(unittest.TestCase):
         old_args = self.args()
         old_args.linear_waiver, old_args.linear_child, old_args.linear_parent = None, 'SH1-123', 'SH1-1'
         old = tasks.run(old_args, self.root)['task']
+        tasks.lineage_index_path(self.root, old['origin']).unlink()
         old.pop('origin')
         old['attempts'] = [{'number': 1, 'kind': 'codex'}]
         tasks.save_task(self.root, old)
