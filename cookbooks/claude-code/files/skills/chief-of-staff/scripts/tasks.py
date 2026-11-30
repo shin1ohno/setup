@@ -1596,6 +1596,15 @@ def run(args, root):
                           for episode in active_episodes}
         if len(episode_hashes) > 1:
             raise ValueError('conflicting active quota episodes require reconciliation')
+        inherited_episodes = []
+        for item in sorted(predecessors, key=lambda member: member['id']):
+            history = list(item.get('quota_episode_history') or [])
+            episode = item.get('quota_episode')
+            if episode and episode.get('state') in {'completed', 'cancelled'}:
+                history.append(episode)
+            for episode in history:
+                if episode not in inherited_episodes:
+                    inherited_episodes.append(episode)
         denied = []
         for item in predecessors:
             for operation in item.get('denied_operations', []):
@@ -1628,6 +1637,8 @@ def run(args, root):
         }
         if active_episodes:
             task['quota_episode'] = active_episodes[0]
+        if inherited_episodes:
+            task['quota_episode_history'] = inherited_episodes
         prior_extensions = [item['budget_extension'] for item in predecessors if item.get('budget_extension')]
         if prior_extensions:
             inherited = max(prior_extensions, key=lambda item: item['max_attempts'])

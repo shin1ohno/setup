@@ -771,6 +771,22 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'owner decision'):
             tasks.run(self.args('--max-attempts', '4'), self.root)
 
+    def test_rerun_inherits_completed_and_active_quota_episode_history(self):
+        task = tasks.run(self.args(), self.root)['task']
+        done = {'generation': 1, 'state': 'completed', 'question': 'first', 'decisions': [{'choice': 'wait_same'}]}
+        active = {'generation': 2, 'state': 'post_start_owner_pending', 'harness': 'codex', 'reset': 4102444800,
+                  'question': 'second', 'decisions': []}
+        task['quota_episode_history'] = [done]
+        task['quota_episode'] = active
+        tasks.save_task(self.root, task)
+        successor = tasks.run(self.args(), self.root)['task']
+        self.assertEqual(successor['quota_episode_history'], [done])
+        self.assertEqual(successor['quota_episode'], active)
+        self.assertEqual(quota.dispatch_gate(successor, 'claude', 100), 'quota_episode_pending')
+        third = tasks.run(self.args(), self.root)['task']
+        self.assertEqual(third['quota_episode_history'], [done])
+        self.assertEqual(third['quota_episode'], active)
+
     def test_policy_screen_requires_bound_inspection_and_never_invents_quota(self):
         task = tasks.run(self.args(), self.root)['task']
         task['state'] = 'running'
