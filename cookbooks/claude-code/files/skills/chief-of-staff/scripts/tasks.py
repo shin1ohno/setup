@@ -1380,7 +1380,7 @@ def audit_attempt(root, task, attempt):
     path = attempt.get('observed_source')
     session = attempt.get('observed_session')
     cwd = context.get('execution_cwd')
-    if attempt.get('kind') != 'codex' or not path or not session or not cwd:
+    if attempt.get('kind') not in {'codex', 'claude'} or not path or not session or not cwd:
         task['audit_pending'] = True
         return 'audit_unverified'
     try:
@@ -1389,7 +1389,14 @@ def audit_attempt(root, task, attempt):
             before = verifier(root, task, attempt) if verifier else None
         except (ValueError, OSError, KeyError, TypeError):
             before = None
-        result = quota.audit_codex_stream(path, session, cwd, attempt['created_at'], exclusions)
+        if attempt['kind'] == 'codex':
+            result = quota.audit_codex_stream(path, session, cwd, attempt['created_at'], exclusions)
+            complete = True
+        else:
+            scan = quota.scan_claude(path, session, cwd, attempt['created_at'], settled=True, exclusions=exclusions)
+            result = {'findings': scan['audit_findings'], 'sha256': hashlib.sha256(
+                json.dumps(scan['manifest'], sort_keys=True, separators=(',', ':')).encode()).hexdigest()}
+            complete = scan['audit_complete']
         statuses = []
         for finding in result['findings']:
             statuses.append(finding['status'])
@@ -1405,6 +1412,9 @@ def audit_attempt(root, task, attempt):
             task['audit_unverified'] = True
             return 'audit_unverified'
         if task.get('audit_unverified'):
+            return 'audit_unverified'
+        if not complete:
+            task['audit_pending'] = True
             return 'audit_unverified'
         if verifier is None or before is None:
             task['audit_pending'] = True

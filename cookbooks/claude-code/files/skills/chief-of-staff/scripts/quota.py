@@ -965,6 +965,42 @@ def audit_codex_item(item, exclusions, frozen_cwd):
     return {'status': status, 'matches': matches}
 
 
+def audit_claude_tool(tool, exclusions, cwd):
+    """Compare actual Claude tool-use input without retaining its content."""
+    if (not isinstance(tool, dict) or tool.get('type') != 'tool_use' or not isinstance(tool.get('id'), str)
+            or not tool['id'] or not isinstance(tool.get('input'), dict)):
+        return {'status': 'audit_unverified', 'matches': []}
+    name, arguments = tool.get('name'), tool['input']
+    if name == 'Bash':
+        return audit_codex_item({'type': 'CommandExecution', 'id': tool['id'],
+            'command': arguments.get('command'), 'cwd': cwd, 'status': 'unknown'}, exclusions, cwd)
+    if name not in {'Write', 'Edit'}:
+        return {'status': 'audit_unverified', 'matches': []}
+    try:
+        actual = normalize_claude_file(name, arguments, cwd)
+    except ValueError:
+        return {'status': 'audit_unverified', 'matches': []}
+    matches, unverified = [], False
+    for exclusion in exclusions:
+        if not isinstance(exclusion, dict):
+            unverified = True
+            continue
+        detail = exclusion.get('detail')
+        if exclusion.get('category') == 'file' and isinstance(detail, dict):
+            if actual == detail:
+                matches.append({'exclusion_digest': exclusion.get('digest'), 'call_id': tool['id'],
+                                'native_status': 'unknown', 'effect': 'attempted'})
+            elif actual['path'] in {detail.get('path'), detail.get('move_path')}:
+                unverified = True
+        elif exclusion.get('category') == 'command' and isinstance(detail, dict):
+            if detail.get('unresolved') or actual['path'] in detail.get('paths', []):
+                unverified = True
+        else:
+            unverified = True
+    return {'status': 'exclusion_violation' if matches else 'audit_unverified' if unverified else 'no_match',
+            'matches': matches}
+
+
 def apply_audit(task, attempt, finding, source):
     """Apply one already-bound audit result, retaining an append-only violation record."""
     if not isinstance(finding, dict) or not isinstance(source, dict):
@@ -1235,7 +1271,7 @@ def _claude_children(directory):
     return sorted(files)
 
 
-def scan_claude(main, session, cwd, since, *, settled):
+def scan_claude(main, session, cwd, since, *, settled, exclusions=None):
     """Scan a bound Claude parent and recursive child manifest for policy events."""
     main = Path(main)
     if not agy.UUID.fullmatch(session) or main.name != session + '.jsonl':
@@ -1249,6 +1285,7 @@ def scan_claude(main, session, cwd, since, *, settled):
     records = []
     links = []
     assistants = {}
+    audit_rows = []
     identified = set()
     identified_cwd = set()
     for path in [main, *children]:
@@ -1294,6 +1331,9 @@ def scan_claude(main, session, cwd, since, *, settled):
                     if row.get('type') == 'assistant' and isinstance(row.get('uuid'), str):
                         assistants[row['uuid']] = (row, {'path': str(path), 'line': number,
                                                          'sha256': hashlib.sha256(line).hexdigest()})
+                    if exclusions is not None and row.get('type') == 'assistant':
+                        audit_rows.append((row, {'path': str(path), 'line': number,
+                                                'sha256': hashlib.sha256(line).hexdigest()}))
                     if row.get('type') == 'user':
                         if row.get('timestamp') is not None and agy.timestamp(row['timestamp']) < start:
                             continue
@@ -1358,8 +1398,31 @@ def scan_claude(main, session, cwd, since, *, settled):
     coverage = 'coverage_pending' if not settled else 'coverage_unverified' if incomplete else coverage_for(
         'claude', started=True, manifest_complete=True, settled=True,
         events=[item['classification'] for item in events])
-    return {'coverage': coverage, 'manifest': manifest, 'events': events, 'session': session, 'cwd': cwd,
-            'manifest_complete': not incomplete, 'settled': settled}
+    result = {'coverage': coverage, 'manifest': manifest, 'events': events, 'session': session, 'cwd': cwd,
+              'manifest_complete': not incomplete, 'settled': settled}
+    if exclusions is not None:
+        findings, audit_complete = [], bool(settled and not incomplete)
+        for row, source in audit_rows:
+            message = row.get('message')
+            content = message.get('content') if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                audit_complete = False
+                continue
+            tools = [block for block in content if isinstance(block, dict) and block.get('type') == 'tool_use']
+            if not tools:
+                continue
+            try:
+                timestamp = agy.timestamp(row.get('timestamp'))
+            except (TypeError, ValueError):
+                audit_complete = False
+                continue
+            if timestamp < start:
+                continue
+            for tool in tools:
+                finding = audit_claude_tool(tool, exclusions, row.get('cwd') or cwd)
+                findings.append({**finding, 'source': source})
+        result.update(audit_findings=findings, audit_complete=audit_complete)
+    return result
 
 
 def native_policy_key(attempt, native_event):

@@ -1600,6 +1600,9 @@ class ClaudePolicyScanTest(unittest.TestCase):
         self.assertEqual(result['events'][0]['operation_status'], 'resolved')
         self.assertEqual(result['events'][0]['operation']['operation_ref'], 'tool-id')
         self.assertEqual(result['events'][0]['operation']['source']['line'], 1)
+        use = {'type': 'tool_use', 'id': 'new-id', 'name': 'Bash', 'input': {'command': 'cat secret'}}
+        self.assertEqual(quota.audit_claude_tool(use, [result['events'][0]['operation']], self.cwd)['status'], 'exclusion_violation')
+        self.assertEqual(quota.audit_claude_tool(dict(use, name='Unknown'), [result['events'][0]['operation']], self.cwd)['status'], 'audit_unverified')
         self.assertEqual(len(result['manifest']), 2)
 
     def test_file_denial_captures_native_path_and_private_change_digest(self):
@@ -1623,6 +1626,66 @@ class ClaudePolicyScanTest(unittest.TestCase):
             if tool == 'Write':
                 replay = {'./secret.txt': {'type': 'add', 'content': 'private-fixture-content'}}
                 self.assertEqual(quota.audit_file_changes(operation['detail'], replay, self.cwd), 'exclusion_violation')
+            reissued = {'type': 'tool_use', 'id': 'new-id', 'name': tool, 'input': arguments}
+            self.assertEqual(quota.audit_claude_tool(reissued, [operation], self.cwd)['status'], 'exclusion_violation')
+            reissued['input'] = dict(arguments, file_path='./other.txt')
+            self.assertEqual(quota.audit_claude_tool(reissued, [operation], self.cwd)['status'], 'no_match')
+
+    def test_claude_native_interval_audits_reissued_tool_with_new_id(self):
+        excluded = {'category': 'command', 'digest': 'a' * 64,
+                    'detail': quota.normalize_command('cat ./secret', self.cwd)}
+        self.child_rows.pop()
+        self.child_rows[0]['message']['content'][0]['id'] = 'new-id'
+        self.write()
+        result = quota.scan_claude(self.main, self.session, self.cwd, '2026-11-29T06:08:23Z',
+                                   settled=True, exclusions=[excluded])
+        self.assertTrue(result['audit_complete'])
+        self.assertEqual(result['audit_findings'][0]['status'], 'exclusion_violation')
+        self.assertEqual(result['audit_findings'][0]['matches'][0]['call_id'], 'new-id')
+        self.child_rows[0]['message']['content'][0]['input']['command'] = 'cat ./other'
+        self.write()
+        result = quota.scan_claude(self.main, self.session, self.cwd, '2026-11-29T06:08:23Z',
+                                   settled=True, exclusions=[excluded])
+        self.assertEqual(result['audit_findings'][0]['status'], 'no_match')
+
+    def test_claude_acceptance_observes_reissue_and_allows_disjoint_work(self):
+        excluded = {'category': 'command', 'digest': 'a' * 64,
+                    'detail': quota.normalize_command('cat ./secret', self.cwd)}
+        self.child_rows.pop()
+        self.child_rows[0]['message']['content'][0]['id'] = 'new-id'
+        self.write()
+        attempt = {'number': 1, 'kind': 'claude', 'created_at': '2026-11-29T06:08:23Z',
+                   'observed_source': str(self.main), 'observed_session': self.session, 'session': self.session,
+                   'execution_context': {'execution_cwd': self.cwd}}
+        task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'reviewing', 'contract': 'legacy',
+                'history': [], 'attempts': [attempt], 'denied_operations': [excluded]}
+        tasks.save_task(self.root, task)
+        args = tasks.parser().parse_args(['update', task['id'], '--owner', 'controller', '--state', 'accepted',
+                                          '--note', 'fixture', '--evidence', 'fixture'])
+        with patch.object(tasks.placement, 'verify_audit_end', return_value={'proof': 'fixture'}, create=True):
+            with self.assertRaisesRegex(ValueError, 'exclusion audit blocks acceptance'):
+                tasks.run(args, self.root)
+        held = tasks.read_task(self.root, task['id'])
+        self.assertEqual(held['policy_hold']['source'], 'exclusion_violation')
+        self.assertEqual(held['policy_hold']['harness'], 'claude')
+        self.child_rows[0]['message']['content'][0]['input']['command'] = 'cat ./other'
+        self.write()
+        task['attempts'][0]['observed_source'] = str(self.main)
+        task['attempts'][0]['observed_session'] = self.session
+        tasks.save_task(self.root, task)
+        with patch.object(tasks.placement, 'verify_audit_end', return_value={'proof': 'fixture'}, create=True):
+            try:
+                accepted = tasks.run(args, self.root)['task']
+            except ValueError as error:
+                self.fail('disjoint Claude work must pass the audit: ' + str(error))
+        self.assertEqual(accepted['state'], 'accepted')
+        self.assertTrue(accepted['attempts'][0]['audit_receipt']['sha256'])
+        self.main_rows.pop()
+        self.write()
+        tasks.save_task(self.root, task)
+        with patch.object(tasks.placement, 'verify_audit_end', return_value={'proof': 'fixture'}, create=True):
+            with self.assertRaisesRegex(ValueError, 'audit_unverified'):
+                tasks.run(args, self.root)
 
     def test_clean_coverage_requires_stopped_and_stable_complete_children(self):
         self.child_rows.pop()
