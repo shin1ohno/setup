@@ -737,6 +737,25 @@ class NewTaskOriginTest(unittest.TestCase):
                 tasks.append_lineage_index(self.root, task['origin'],
                     {'kind': 'reserve', 'task_id': task['id'], 'attempt': 1},
                     expected_head=task['lineage']['index_head'])
+
+    def test_zero_execution_reconciles_predecessor_across_reruns(self):
+        first = tasks.run(self.args(), self.root)['task']
+        first['quota_policy'] = 'legacy'
+        tasks.save_task(self.root, first)
+        reserve = tasks.parser().parse_args(['attempt', first['id'], '--owner', 'controller', '--kind', 'codex',
+            '--model', 'fixture', '--effort', 'high', '--reason', 'fixture', '--profile', 'dev'])
+        first = tasks.run(reserve, self.root)['task']
+        first['attempts'][0]['native_started'] = True
+        first['state'] = 'retry'
+        tasks.save_task(self.root, first)
+        successor = tasks.run(self.args('--predecessor-task', first['id']), self.root)['task']
+        try:
+            result = tasks.lineage_zero_execution(self.root, successor)
+        except ValueError as error:
+            self.fail('surviving predecessor must be reconciled: ' + str(error))
+        self.assertFalse(result['no_prior_execution'])
+        self.assertEqual(result['spent_attempts'], 1)
+        self.assertIn(first['id'], result['members'])
     def test_duplicate_active_hold_refuses_and_continuation_is_same_task(self):
         task = tasks.run(self.args(), self.root)['task']
         task['policy_hold'] = {'state': 'active', 'harness': 'codex'}
