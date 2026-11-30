@@ -488,6 +488,25 @@ puts JSON.generate(capture.configs)
             self.assertEqual(proposal['decision']['outcome']['launch_basis'], 'preferred_unknown')
             self.assertEqual(proposal['decision']['outcome']['skipped'], ['codex'])
             self.assertEqual(proposal['authority'], 'proposal_only')
+            request_file = task_dir / 'selection.json'
+            request_file.write_text(json.dumps(request))
+            request_sha = hashlib.sha256(request_file.read_bytes()).hexdigest()
+            output.seek(0)
+            output.truncate()
+            self.assertEqual(tasks.main(['quota', task['id'], '--owner', 'controller',
+                                         '--selection-file', str(request_file), '--selection-sha256', request_sha]), 0)
+            registered = tasks.read_task(state, task['id'])['quota_selection']
+            self.assertEqual(registered['decision']['outcome']['selected'], 'claude')
+            self.assertEqual(registered['source']['sha256'], request_sha)
+            self.assertEqual(registered['decision']['outcome']['skipped'], ['codex'])
+            request_file.write_text(json.dumps(request) + ' ')
+            selection_args = tasks.parser().parse_args(['quota', task['id'], '--owner', 'controller',
+                '--selection-file', str(request_file), '--selection-sha256', request_sha])
+            with self.assertRaisesRegex(ValueError, 'request digest changed'):
+                tasks.run(selection_args, state)
+            request_file.write_bytes(raw_request := json.dumps(request).encode())
+            self.assertEqual(hashlib.sha256(raw_request).hexdigest(), request_sha)
+            selected_task = tasks.read_task(state, task['id'])
             original_codex = codex_file.read_bytes()
             codex_file.write_bytes(original_codex + b' ')
             with self.assertRaisesRegex(ValueError, 'candidate plan changed'):

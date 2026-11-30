@@ -323,8 +323,11 @@ def parser():
             cmd.add_argument("--check", type=nonempty,
                              help="ID printed by an earlier `check` call (envelope-v1 accepted)")
         elif name == "quota":
-            cmd.add_argument("--plan", required=True, type=Path)
-            cmd.add_argument("--plan-sha256", required=True, type=nonempty)
+            source = cmd.add_mutually_exclusive_group(required=True)
+            source.add_argument("--plan", type=Path)
+            source.add_argument("--selection-file", type=Path)
+            cmd.add_argument("--plan-sha256", type=nonempty)
+            cmd.add_argument("--selection-sha256", type=nonempty)
         elif name == 'workspace':
             cmd.add_argument('--receipt', required=True, type=Path)
         elif name == "quota-interrupt":
@@ -2088,6 +2091,41 @@ def run(args, root):
             raise ValueError('quota API requires auto-v1')
         if not args.owner:
             raise ValueError('quota acquisition requires the controller owner')
+        if args.selection_file:
+            if args.plan_sha256 or not re.fullmatch(r'[a-f0-9]{64}', str(args.selection_sha256 or '')):
+                raise ValueError('selection registration requires its exact SHA-256')
+            directory = task_path(root, task['id']).parent
+            if not args.selection_file.is_absolute() or not args.selection_file.is_relative_to(directory):
+                raise ValueError('selection request must be inside this task directory')
+            raw = agy.read_regular(args.selection_file, limit=1024 * 1024)
+            if hashlib.sha256(raw).hexdigest() != args.selection_sha256:
+                raise ValueError('selection request digest changed')
+            try:
+                document = json.loads(raw)
+            except (ValueError, UnicodeDecodeError) as error:
+                raise ValueError('selection request is invalid JSON') from error
+            at = int(datetime.now(timezone.utc).timestamp())
+            proposal = selection_inputs(root, task, document, at)
+            outcome = proposal['decision']['outcome']
+            previous = task.get('quota_selection')
+            if (previous and previous.get('decision', {}).get('outcome', {}).get('selected') != outcome.get('selected')
+                    and task.get('attempts')):
+                verifier = getattr(placement, 'verify_lineage_settled', None)
+                if verifier is None or verifier(root, task) is not True:
+                    raise ValueError('a different selection requires settled prior workers and helpers')
+            if previous:
+                task.setdefault('quota_selection_history', []).append(previous)
+            if outcome.get('status') == 'selected':
+                task['quota_selection'] = {'source': {'path': str(args.selection_file), 'sha256': args.selection_sha256},
+                                           'context': proposal['context'], 'decision': proposal['decision'],
+                                           'signals': proposal['signals'], 'excluded': proposal['excluded']}
+            else:
+                task.pop('quota_selection', None)
+            event(task, 'Registered recomputed quota selection')
+            save_task(root, task)
+            return {'selection': task.get('quota_selection'), 'outcome': outcome}
+        if args.selection_sha256 or not re.fullmatch(r'[a-f0-9]{64}', str(args.plan_sha256 or '')):
+            raise ValueError('quota acquisition requires its exact plan SHA-256')
         if task.get('workspace_mode') not in {'repository_read', 'repository_write'}:
             raise ValueError('Codex quota acquisition requires the task repository context')
         try:
