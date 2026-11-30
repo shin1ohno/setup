@@ -1610,6 +1610,10 @@ def executable_digest(path, *, deadline=None):
         after = os.fstat(fd)
         if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
             raise ValueError('prepared executable changed while hashing')
+        current = os.stat(path, follow_symlinks=False)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+                current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns):
+            raise ValueError('prepared executable path changed while hashing')
         return digest.hexdigest()
     finally:
         os.close(fd)

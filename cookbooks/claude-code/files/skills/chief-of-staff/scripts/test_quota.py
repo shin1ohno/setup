@@ -435,6 +435,16 @@ class StatusTransportTest(unittest.TestCase):
         self.assertEqual(proof['pid'], os.getpid())
         with self.assertRaises(ValueError):
             quota.verify_codex_rpc_process(os.getpid(), executable, '0' * 64)
+        real_stat = os.stat
+        def replaced(path, *args, **kwargs):
+            info = real_stat(path, *args, **kwargs)
+            if str(path) == executable and kwargs.get('follow_symlinks') is False:
+                return types.SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + 1,
+                                             st_size=info.st_size, st_mtime_ns=info.st_mtime_ns)
+            return info
+        with patch.object(quota.os, 'stat', side_effect=replaced):
+            with self.assertRaisesRegex(ValueError, 'path changed'):
+                quota.executable_digest(executable)
 
     def test_status_rpc_rejects_group_writable_ancestor(self):
         with tempfile.TemporaryDirectory() as temporary:
