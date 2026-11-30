@@ -12,6 +12,10 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('claude_fresh_uuid_unique', 'tasks.py', "if ((old.get('launch_plan') or {}).get('native_session_id') == session", "if (False", 'test_worker_placement.PlacementTest.test_claude_fresh_uuid_cannot_be_reused_and_unbound_resume_is_refused'),
+    ('claude_resume_bound', 'tasks.py', "if (not previous or previous.get('observed_session') != session or binding.get('session') != session\n                or verifier is None or verifier(root, task, previous, binding) is not True):", 'if False:', 'test_worker_placement.PlacementTest.test_claude_fresh_uuid_cannot_be_reused_and_unbound_resume_is_refused'),
+    ('claude_resume_uuid', 'placement.py', "if position + 1 >= len(prefix) or prefix[position + 1] != session:", 'if False:', 'test_worker_placement.PlacementTest.test_claude_resume_argv_uses_only_the_previously_bound_uuid'),
+    ('codex_prompt_nonce', 'tasks.py', "return prompt + '\\n' + marker", 'return prompt', 'test_worker_placement.PlacementTest.test_codex_frozen_prompt_carries_brief_and_exact_nonce_line'),
     ('claude_bound_uuid', 'quota.py', "if not isinstance(row, dict) or row.get('sessionId') not in (None, session):", 'if not isinstance(row, dict):', 'test_quota.ClaudeFrozenSessionTest.test_missing_file_and_mismatched_uuid_are_refused'),
     ('claude_bound_original_prompt', 'quota.py', 'first != first_prompt or (resume and not new_entry)', 'False or (resume and not new_entry)', 'test_quota.ClaudeFrozenSessionTest.test_resume_needs_a_new_entry_and_exact_original_prompt'),
     ('claude_resume_new_entry', 'quota.py', '(resume and not new_entry)', 'False', 'test_quota.ClaudeFrozenSessionTest.test_resume_needs_a_new_entry_and_exact_original_prompt'),

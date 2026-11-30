@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import uuid
 from datetime import datetime, timezone
 
 LIMIT = 2 * 1024 * 1024
@@ -507,11 +508,19 @@ def verify_claude_plan(root, task, plan):
         return False
     home = Path.home()
     deployed = home / '.agents/profiles' / (profile + '.claude.md')
-    if (plan.get('profile_file') != str(deployed)
+    config_home = os.environ.get('CLAUDE_CONFIG_DIR') or str(home / '.claude')
+    session = plan.get('native_session_id')
+    try:
+        valid_session = isinstance(session, str) and str(uuid.UUID(session, version=4)) == session and uuid.UUID(session).version == 4
+    except (ValueError, AttributeError):
+        valid_session = False
+    if (not os.path.isabs(config_home) or os.path.normpath(config_home) != config_home
+            or plan.get('claude_config_home') != config_home or plan.get('profile_file') != str(deployed)
             or plan.get('env_set') != {'CLAUDE_CODE_DISABLE_CLAUDE_MDS': '1'}
             or plan.get('env_unset') != ['CLAUDE_CODE_EFFORT_LEVEL']
+            or not valid_session
             or plan.get('argv') != ['claude', '--model', model, '--effort', effort,
-                                    '--append-system-prompt-file', str(deployed)]):
+                                    '--append-system-prompt-file', str(deployed), '--session-id', session]):
         return False
     if task.get('workspace_mode') == 'repository_write':
         verify_workspace_binding(root, task, home)
@@ -1790,6 +1799,24 @@ def sanitized(recipe, task, attempt, root, hc=False, controller_path=None):
     return result
 
 
+def prepared_worker_argv(plan, attempt):
+    """Build a resume from the immutable plan without allocating a new session."""
+    prefix = list(plan['argv'])
+    if attempt.get('reuse'):
+        session = attempt.get('resume_session')
+        if not session or not re.fullmatch(r'[0-9a-f-]{36}', session):
+            raise ValueError('resume requires its observed native UUID')
+        if attempt['kind'] == 'claude' and '--session-id' in prefix:
+            if prefix.count('--session-id') != 1:
+                raise ValueError('Claude plan has ambiguous session options')
+            position = prefix.index('--session-id')
+            if position + 1 >= len(prefix) or prefix[position + 1] != session:
+                raise ValueError('Claude resume does not match the bound session')
+            del prefix[position:position + 2]
+        prefix[1:1] = ['--resume', session] if attempt['kind'] == 'claude' else ['resume', session]
+    return prefix
+
+
 def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
     path = getattr(args, 'launch_file', None)
     hc = bool(args.hc_session)
@@ -1847,12 +1874,7 @@ def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
             return sanitized(recipe, task, attempt, root)
         plan = attempt.get('launch_plan')
         if plan and plan.get('launch_ready'):
-            prefix = list(plan['argv'])
-            if attempt.get('reuse'):
-                session = attempt.get('resume_session')
-                if not session or not re.fullmatch(r'[0-9a-f-]{36}', session):
-                    raise ValueError('resume requires its observed native UUID')
-                prefix[1:1] = ['--resume', session] if attempt['kind'] == 'claude' else ['resume', session]
+            prefix = prepared_worker_argv(plan, attempt)
             wanted = sanitized(plan, task, attempt, root, hc)
             actual = sanitized(recipe, task, attempt, root, hc)
             turn = attempt.get('turn_launch_request') or {}

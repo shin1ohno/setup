@@ -1789,6 +1789,45 @@ def require_agy_contract(task):
         raise ValueError('agy requires envelope-v1 and auto-v1')
 
 
+def validate_claude_session_reservation(root, task, plan, reuse, previous):
+    """Do not reissue a fresh Claude session or resume an unbound one."""
+    session = plan.get('native_session_id') if isinstance(plan, dict) else None
+    try:
+        valid = isinstance(session, str) and str(uuid.UUID(session)) == session and uuid.UUID(session).version == 4
+    except (ValueError, AttributeError):
+        valid = False
+    if not valid:
+        raise ValueError('Claude plan needs a canonical UUID v4 session')
+    if reuse:
+        binding = (previous or {}).get('native_binding') or {}
+        verifier = getattr(placement, 'verify_policy_binding', None)
+        if (not previous or previous.get('observed_session') != session or binding.get('session') != session
+                or verifier is None or verifier(root, task, previous, binding) is not True):
+            raise ValueError('Claude resume requires its earlier verified native session binding')
+        return session
+    for item in ledger_tasks(root):
+        for old in item.get('attempts', []):
+            if ((old.get('launch_plan') or {}).get('native_session_id') == session
+                    or (old.get('native_binding') or {}).get('session') == session
+                    or old.get('observed_session') == session):
+                raise ValueError('fresh Claude session UUID was already used')
+    config = Path(plan.get('claude_config_home') or '')
+    projects = config / 'projects'
+    if not config.is_absolute():
+        raise ValueError('Claude config home is invalid')
+    if projects.is_symlink():
+        raise ValueError('Claude project root cannot be a symlink')
+    if projects.exists():
+        def failed(error):
+            raise error
+        for current, directories, names in os.walk(projects, followlinks=False, onerror=failed):
+            if any((Path(current) / name).is_symlink() for name in directories):
+                raise ValueError('Claude project discovery encountered a symlink')
+            if session + '.jsonl' in names:
+                raise ValueError('fresh Claude session UUID already has a transcript')
+    return session
+
+
 def freeze_launch_request(task, attempt, prompt):
     if not isinstance(prompt, str) or not prompt or len(prompt.encode()) > 1024 * 1024:
         raise ValueError('launch request must be nonempty and bounded')
@@ -1811,6 +1850,23 @@ def freeze_launch_request(task, attempt, prompt):
             raise ValueError('the frozen original request cannot change')
         attempt['original_launch_request'] = original
     attempt['turn_launch_request'] = turn
+
+
+def managed_codex_prompt(root, task, attempt, prompt):
+    """Bind the exact task brief and attempt nonce into the first native turn."""
+    if not isinstance(prompt, str) or not re.fullmatch(r'[a-f0-9]{16}', str(attempt.get('nonce') or '')):
+        raise ValueError('Codex launch requires its attempt nonce')
+    brief = task_path(root, task['id']).parent / ('brief-%s.md' % attempt['number'])
+    if str(brief) not in prompt:
+        raise ValueError('Codex launch prompt must identify this attempt brief')
+    agy.read_regular(brief, limit=1024 * 1024)
+    marker = 'Attempt nonce: ' + attempt['nonce']
+    lines = prompt.split('\n')
+    if marker in lines:
+        if lines.count(marker) != 1:
+            raise ValueError('Codex launch prompt repeats its attempt nonce')
+        return prompt
+    return prompt + '\n' + marker
 
 
 def validate_launch_options(root, task, harness, options):
@@ -2156,14 +2212,12 @@ def run(args, root):
         plan = attempt.get("launch_plan")
         if not plan or not plan.get("launch_ready") or plan.get("harness") != attempt["kind"]:
             raise ValueError("launch-command requires a recorded ready profile plan")
-        freeze_launch_request(task, attempt, args.prompt)
-        argv = list(plan["argv"])
-        if attempt.get("reuse"):
-            session = attempt.get("resume_session")
-            if not session or not re.fullmatch(UUID, session):
-                raise ValueError("resume requires an observed session UUID")
-            argv[1:1] = ["--resume", session] if attempt["kind"] == "claude" else ["resume", session]
-        argv += [args.prompt, *attempt.get("launch_options", [])]
+        prompt = args.prompt
+        if task.get('quota_policy') == 'auto-v1' and attempt.get('kind') == 'codex':
+            prompt = managed_codex_prompt(root, task, attempt, prompt)
+        freeze_launch_request(task, attempt, prompt)
+        argv = placement.prepared_worker_argv(plan, attempt)
+        argv += [prompt, *attempt.get("launch_options", [])]
         env = ["/usr/bin/env"]
         env_unset = list(dict.fromkeys([*plan["env_unset"], *sorted(placement.CONTROLLER_ENV)]))
         for key in env_unset:
@@ -2173,7 +2227,7 @@ def run(args, root):
             env_set["PATH"] = os.environ["PATH"]
         env += [key + "=" + value for key, value in env_set.items()]
         save_task(root, task)
-        return {"argv": argv, "env_set": env_set, "env_unset": env_unset,
+        return {"argv": argv, "env_set": env_set, "env_unset": env_unset, 'launch_prompt': prompt,
                 "command": shlex.join(env + argv), "cwd": task["cwd"]}
     if args.command in {"handoff", "criteria"}:
         if not args.owner:
@@ -3061,6 +3115,9 @@ def run(args, root):
                 raise ValueError("plan route must match the attempt route")
             if launch.get("harness") != args.kind or not launch.get("launch_ready"):
                 raise ValueError("attempt requires a ready plan for the requested harness")
+        if task.get('quota_policy') == 'auto-v1' and args.kind == 'claude':
+            frozen = previous.get('launch_plan') if args.reuse_agent and previous else (launch if args.plan else None)
+            validate_claude_session_reservation(root, task, frozen, args.reuse_agent, previous)
         read_scope = None
         if task.get('workspace_mode') == 'repository_read':
             read_scope = placement.read_scope_snapshot(task['cwd'])

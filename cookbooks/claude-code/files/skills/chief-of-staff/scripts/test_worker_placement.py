@@ -12,6 +12,7 @@ import sys
 import shlex
 import re
 import time
+import uuid
 from unittest.mock import patch
 
 import tasks
@@ -173,6 +174,46 @@ class NativeWorld:
 
 
 class PlacementTest(unittest.TestCase):
+    def test_claude_fresh_uuid_cannot_be_reused_and_unbound_resume_is_refused(self):
+        task_id = self.auto_claude_task()
+        task = tasks.read_task(self.root, task_id)
+        previous = task['attempts'][-1]
+        plan = previous['launch_plan']
+        with self.assertRaisesRegex(ValueError, 'already used'):
+            tasks.validate_claude_session_reservation(self.root, task, plan, False, None)
+        with self.assertRaisesRegex(ValueError, 'earlier verified'):
+            tasks.validate_claude_session_reservation(self.root, task, plan, True, previous)
+
+    def test_claude_resume_argv_uses_only_the_previously_bound_uuid(self):
+        import placement
+        session = str(uuid.uuid4())
+        plan = {'argv': ['claude', '--session-id', session, '--model', 'opus']}
+        fresh = placement.prepared_worker_argv(plan, {'kind': 'claude'})
+        self.assertEqual(fresh, plan['argv'])
+        resumed = placement.prepared_worker_argv(plan, {'kind': 'claude', 'reuse': True,
+                                                        'resume_session': session})
+        self.assertEqual(resumed, ['claude', '--resume', session, '--model', 'opus'])
+        with self.assertRaisesRegex(ValueError, 'does not match'):
+            placement.prepared_worker_argv(plan, {'kind': 'claude', 'reuse': True,
+                                                  'resume_session': str(uuid.uuid4())})
+
+    def test_codex_frozen_prompt_carries_brief_and_exact_nonce_line(self):
+        ident = uuid.uuid4().hex[:16]
+        attempt = {'number': 1, 'nonce': '0123456789abcdef'}
+        directory = self.root / ident
+        directory.mkdir()
+        brief = directory / 'brief-1.md'
+        brief.write_text('synthetic brief')
+        task = {'id': ident}
+        prompt = 'Read ' + str(brief)
+        frozen = tasks.managed_codex_prompt(self.root, task, attempt, prompt)
+        self.assertEqual(frozen, prompt + '\nAttempt nonce: 0123456789abcdef')
+        self.assertEqual(tasks.managed_codex_prompt(self.root, task, attempt, frozen), frozen)
+        with self.assertRaisesRegex(ValueError, 'repeats'):
+            tasks.managed_codex_prompt(self.root, task, attempt, frozen + '\nAttempt nonce: 0123456789abcdef')
+        with self.assertRaisesRegex(ValueError, 'brief'):
+            tasks.managed_codex_prompt(self.root, task, attempt, 'unrelated')
+
     def test_attribution_finds_detached_cmdline_and_ppid_descendants(self):
         import placement
         directory = self.root / 'synthetic-attribution-target'
@@ -258,7 +299,8 @@ class PlacementTest(unittest.TestCase):
         self.addCleanup(shell.terminate)
         worker = {'process': None, 'inject_hold': False, 'wrong_argv': False, 'wrong_pid': False}
         expected = ['claude', '--model', 'opus', '--effort', 'high', '--append-system-prompt-file',
-                    str(self.home / '.agents/profiles/dev.claude.md'), 'fixture prompt']
+                    str(self.home / '.agents/profiles/dev.claude.md'), '--session-id',
+                    tasks.read_task(self.root, task)['attempts'][-1]['launch_plan']['native_session_id'], 'fixture prompt']
         expected_name = [None]
         original = world.native
         def native(argv, **kwargs):
@@ -515,7 +557,8 @@ class PlacementTest(unittest.TestCase):
                                          '--hc-session', 'fixture', '--launch-file', str(launch_file)])
         original = world.native
         expected = ['claude', '--model', 'opus', '--effort', 'high', '--append-system-prompt-file',
-                    str(self.home / '.agents/profiles/dev.claude.md'), 'fixture prompt']
+                    str(self.home / '.agents/profiles/dev.claude.md'), '--session-id',
+                    tasks.read_task(self.root, task)['attempts'][-1]['launch_plan']['native_session_id'], 'fixture prompt']
         foreground_reads = [0]
         foreground_frame = [None]
         worker_process = [None]
@@ -881,12 +924,16 @@ class PlacementTest(unittest.TestCase):
             '--linear-waiver', 'fixture', *origin]), self.root)['task']
         directory = self.root / task['id']
         plan_file = directory / 'plan.json'
+        native_session = str(uuid.uuid4())
         plan = {'harness': 'claude', 'profile': 'dev', 'route': route, 'model': 'opus', 'effort': 'high',
                 'cwd': str(self.repo), 'launch_ready': True, 'task_id': task['id'],
                 'owner_epoch': placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
                 'profile_file': str(profile), 'source_root': str(sources),
                 'instruction_bytes': len(rendered), 'instruction_sha256': hashlib.sha256(rendered).hexdigest(),
-                'argv': ['claude', '--model', 'opus', '--effort', 'high', '--append-system-prompt-file', str(profile)],
+                'native_session_id': native_session,
+                'claude_config_home': str(self.home / '.claude'),
+                'argv': ['claude', '--model', 'opus', '--effort', 'high', '--append-system-prompt-file', str(profile),
+                         '--session-id', native_session],
                 'env_set': {'CLAUDE_CODE_DISABLE_CLAUDE_MDS': '1'}, 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL']}
         plan_file.write_text(json.dumps(plan))
         selection = {'schema': 'quota-selection-request-v1', 'task_id': task['id'],

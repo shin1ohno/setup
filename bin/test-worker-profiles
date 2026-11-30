@@ -566,7 +566,8 @@ puts JSON.generate(capture.configs)
             original_native = world.native
             native_child = {'process': None}
             expected_argv = ['claude', '--model', 'sonnet', '--effort', 'medium', '--append-system-prompt-file',
-                             str(profiles / 'dev.claude.md'), 'fixture task']
+                             str(profiles / 'dev.claude.md'), '--session-id',
+                             json.loads(claude_file.read_text())['native_session_id'], 'fixture task']
             def native(argv, **kwargs):
                 args = argv[3:] if argv and argv[0] == 'herdr' else []
                 if args[:2] == ['pane', 'run']:
@@ -772,7 +773,7 @@ puts JSON.generate(capture.configs)
         profile = profiles / "dev.claude.md"
         self.assertEqual(plan["env_set"], {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"})
         self.assertEqual(plan["argv"], ["claude", "--model", "sonnet", "--effort", "medium",
-                                        "--append-system-prompt-file", str(profile)])
+                                        "--append-system-prompt-file", str(profile), "--session-id", plan['native_session_id']])
         self.assertEqual(plan["profile_file"], str(profile))
         self.assertEqual(plan["instruction_sha256"], hashlib.sha256(profile.read_bytes()).hexdigest())
         self.assertIn("CLAUDE_CODE_EFFORT_LEVEL", plan["env_unset"])

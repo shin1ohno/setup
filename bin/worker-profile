@@ -8,6 +8,7 @@ import os
 import re
 from pathlib import Path
 import sys
+import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = ROOT / "cookbooks/claude-code/files/instructions/generated"
@@ -194,8 +195,13 @@ def prepare(args):
         # Drops memory files, rules and their imports (SH1-69); the profile is
         # appended so the built-in system prompt stays.
         env_set["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] = "1"
+        config_home = Path(os.environ.get('CLAUDE_CONFIG_DIR') or (Path.home() / '.claude'))
+        if not config_home.is_absolute() or os.path.normpath(str(config_home)) != str(config_home):
+            raise ValueError('Claude config home must be an absolute normalized path')
+        extra['claude_config_home'] = str(config_home)
+        extra['native_session_id'] = str(uuid.uuid4())
         argv = ["claude", "--model", args.model, "--effort", args.effort,
-                "--append-system-prompt-file", str(profile)]
+                "--append-system-prompt-file", str(profile), '--session-id', extra['native_session_id']]
     ready, note = readiness(args.harness, args.route)
     directory.mkdir(mode=0o700)
     plan = dict(harness=args.harness, profile=args.profile, route=args.route, model=args.model,
