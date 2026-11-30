@@ -1144,6 +1144,10 @@ class NewTaskOriginTest(unittest.TestCase):
         digest = hashlib.sha256(screen.read_bytes()).hexdigest()
         args = tasks.parser().parse_args(['quota-interrupt', task['id'], '--owner', 'controller',
             '--screen-ref', str(screen), '--screen-sha256', digest, '--remainder', 'finish the allowed work'])
+        args.screen_sha256 = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'screen evidence digest changed'):
+            tasks.run(args, self.root)
+        args.screen_sha256 = digest
         timestamp = tasks.datetime.now(tasks.timezone.utc).replace(microsecond=0).isoformat()
         proof = {'attempt': 1, 'nonce': 'fixture', 'receipt_sha256': digest, 'front_owner': 'front',
                  'front_available': True, 'screen_confirmed': True, 'started_at': timestamp, 'observed_at': timestamp}
