@@ -1706,6 +1706,10 @@ def run(args, root):
     if args.command == "launch-command":
         attempt = task["attempts"][-1]
         validate_launch_options(root, task, attempt['kind'], attempt.get('launch_options', []))
+        if task.get('denied_operations'):
+            verifier = getattr(placement, 'verify_continuation_launch', None)
+            if verifier is None or verifier(root, task, attempt, args.prompt) is not True:
+                raise ValueError('continuation launch requires current exclusion and scope verification')
         if attempt.get('kind') == 'agy':
             plan = attempt.get('default_launch_plan')
             if not plan or plan.get('harness') != 'agy':

@@ -1132,6 +1132,22 @@ class NewTaskOriginTest(unittest.TestCase):
         with patch.object(tasks.placement, 'verify_floor_options', return_value=True, create=True):
             tasks.validate_launch_options(self.root, task, 'claude', approved)
 
+    def test_continuation_launch_cannot_bypass_scope_verification(self):
+        task = tasks.run(self.args(), self.root)['task']
+        task['quota_policy'] = 'legacy'
+        task['state'] = 'starting'
+        task['denied_operations'] = [{'category': 'unresolved', 'digest': 'a' * 64}]
+        task['attempts'] = [{'number': 1, 'agent': 'worker', 'kind': 'claude', 'route': 'herdr1',
+            'launch_plan': {'launch_ready': True, 'harness': 'claude', 'argv': ['claude'],
+                            'env_unset': [], 'env_set': {}}, 'launch_options': []}]
+        tasks.save_task(self.root, task)
+        args = tasks.parser().parse_args(['launch-command', task['id'], '--owner', 'controller', '--prompt', 'disjoint'])
+        with self.assertRaisesRegex(ValueError, 'current exclusion and scope verification'):
+            tasks.run(args, self.root)
+        self.assertNotIn('turn_launch_request', tasks.read_task(self.root, task['id'])['attempts'][0])
+        with patch.object(tasks.placement, 'verify_continuation_launch', return_value=True, create=True):
+            self.assertEqual(tasks.run(args, self.root)['argv'][-1], 'disjoint')
+
     def test_lineage_budget_extension_uses_owner_decision_file(self):
         first = tasks.run(self.args(), self.root)['task']
         first['attempts'] = [{'number': 1, 'kind': 'claude'}, {'number': 2, 'kind': 'claude'},
