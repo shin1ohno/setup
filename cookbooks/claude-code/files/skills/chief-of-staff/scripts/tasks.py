@@ -1884,6 +1884,14 @@ def run(args, root):
                         'observed_at': now(), 'signal': signal}
             task.setdefault('quota_rpc_history', []).append(evidence)
         result['quota'] = {'transport': status, 'evidence': evidence}
+        if evidence and evidence['signal'].get('status') == 'exhausted':
+            try:
+                result['quota']['prestart_skip'] = prestart_codex_skip_proposal(
+                    root, task, evidence, codex_home=prepared_home, executable=executable,
+                    at=int(datetime.now(timezone.utc).timestamp()))
+            except (ValueError, OSError, KeyError, TypeError):
+                result['quota']['prestart_skip'] = {'authority': 'none',
+                                                    'reason': 'prestart_proof_unavailable'}
         event(task, 'Acquired fixed Codex quota status')
     elif args.command == 'quota-interrupt':
         if task.get('quota_policy') != 'auto-v1' or not task.get('attempts'):
