@@ -173,6 +173,29 @@ def select(candidates, signals, now):
     return {'status': 'needs_owner', 'selected': None, 'skipped': skipped}
 
 
+def eligible_candidates(candidates, eligibility):
+    """Keep known infeasibility distinct from runtime security failures."""
+    if (not isinstance(candidates, list) or not candidates or len(set(candidates)) != len(candidates)
+            or any(item not in {'codex', 'claude', 'agy'} for item in candidates)
+            or not isinstance(eligibility, dict) or set(eligibility) != set(candidates)):
+        raise ValueError('invalid eligibility proposal')
+    feasible, skipped = [], []
+    for harness in candidates:
+        item = eligibility[harness]
+        if not isinstance(item, dict) or item.get('status') not in {'eligible', 'infeasible', 'technical_block'}:
+            raise ValueError('invalid candidate eligibility')
+        status, reason = item['status'], item.get('reason')
+        if status != 'eligible' and (not isinstance(reason, str) or not reason.strip()):
+            raise ValueError('candidate exclusion needs an explicit reason')
+        if status == 'technical_block':
+            return {'status': 'technical_block', 'candidate': harness, 'reason': reason}
+        if status == 'eligible':
+            feasible.append(harness)
+        else:
+            skipped.append({'candidate': harness, 'reason': reason})
+    return {'status': 'eligible' if feasible else 'no_eligible_candidates', 'candidates': feasible, 'skipped': skipped}
+
+
 def selection_proposal(context, candidates, signals, now):
     """Build a short-lived proposal; callers must still prove every input."""
     if (not isinstance(context, dict) or not isinstance(candidates, list) or not candidates

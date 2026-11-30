@@ -77,6 +77,19 @@ class AgyContractTest(unittest.TestCase):
 
 
 class NativeQuotaTest(unittest.TestCase):
+    def test_eligibility_skip_is_distinct_from_security_stop(self):
+        order = ['codex', 'claude', 'agy']
+        evidence = {'codex': {'status': 'infeasible', 'reason': 'no_declared_repository'},
+                    'claude': {'status': 'eligible'}, 'agy': {'status': 'eligible'}}
+        proposal = quota.eligible_candidates(order, evidence)
+        self.assertEqual(proposal['candidates'], ['claude', 'agy'])
+        self.assertEqual(proposal['skipped'], [{'candidate': 'codex', 'reason': 'no_declared_repository'}])
+        evidence['codex'] = {'status': 'technical_block', 'reason': 'codex_trust_converge_required'}
+        self.assertEqual(quota.eligible_candidates(order, evidence),
+                         {'status': 'technical_block', 'candidate': 'codex', 'reason': 'codex_trust_converge_required'})
+        evidence['codex'] = {'status': 'infeasible'}
+        with self.assertRaises(ValueError):
+            quota.eligible_candidates(order, evidence)
     def test_selection_proposal_expires_and_binds_context_and_native_signals(self):
         context = {'task': 'fixture', 'owner_epoch': 'epoch', 'lineage': 'lineage'}
         candidates = ['codex', 'claude']
