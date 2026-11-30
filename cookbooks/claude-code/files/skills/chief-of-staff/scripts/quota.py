@@ -561,8 +561,9 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
         raise ValueError('pre-cutover predecessor must be declared and validated')
     if predecessor and not any(task.get('id') == predecessor for task in pre_cutover):
         raise ValueError('pre-cutover predecessor does not match the Linear scope')
-    known = {task.get('id'): task for task in tasks if task.get('request_key') == request_key
-             and task.get('action_id') == action_id}
+    known = {task.get('id'): task for task in tasks
+             if (task.get('origin') or task).get('request_key') == request_key
+             and (task.get('origin') or task).get('action_id') == action_id}
     reserved, prior = set(), bool(pre_cutover)
     missing = False
     for task in pre_cutover:

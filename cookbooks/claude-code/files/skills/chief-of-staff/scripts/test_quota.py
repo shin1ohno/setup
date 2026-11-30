@@ -504,6 +504,16 @@ class LineageExecutionTest(unittest.TestCase):
         self.assertFalse(result['no_prior_execution'])
         self.assertEqual(result['spent_attempts'], 1)
 
+    def test_index_recognizes_task_ledger_origin_shape(self):
+        task = {'id': 'one', 'origin': {'request_key': 'request-1', 'action_id': 'action-1'},
+                'attempts': [{'number': 1, 'native_started': True}]}
+        entry = {'task_id': 'one', 'request_key': 'request-1', 'action_id': 'action-1',
+                 'kind': 'reserve', 'attempt': 1}
+        result = quota.lineage_execution([task], 'request-1', 'action-1', self.index([entry]))
+        self.assertEqual(result['members'], ['one'])
+        self.assertFalse(result['no_prior_execution'])
+        self.assertFalse(result['history_incomplete'])
+
     def test_pre_cutover_rerun_requires_validated_predecessor(self):
         old = {'id': 'old', 'pre_cutover': True, 'linear': {'child': 'SH1-123', 'parent': 'SH1-1'},
                'attempts': [{'number': 1, 'kind': 'codex'}]}
