@@ -866,7 +866,14 @@ class NewTaskOriginTest(unittest.TestCase):
         argv = ['quota', task['id'], '--owner', 'controller', '--plan', str(path),
                 '--plan-sha256', hashlib.sha256(path.read_bytes()).hexdigest()]
         with patch.dict(os.environ, {'COS_STATE_DIR': str(self.root)}), patch.object(tasks.Path, 'home', return_value=home), \
-             patch.object(tasks.quota, 'codex_status_rpc', side_effect=fake_rpc), contextlib.redirect_stdout(io.StringIO()):
+             patch.object(tasks.quota, 'codex_status_rpc', side_effect=fake_rpc), \
+             patch.object(tasks.placement, 'verify_quota_plan', return_value=False, create=True), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(tasks.main(argv), 1)
+            self.assertEqual(called, [])
+        with patch.dict(os.environ, {'COS_STATE_DIR': str(self.root)}), patch.object(tasks.Path, 'home', return_value=home), \
+             patch.object(tasks.quota, 'codex_status_rpc', side_effect=fake_rpc), \
+             patch.object(tasks.placement, 'verify_quota_plan', return_value=True, create=True), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(tasks.main(argv), 0)
         self.assertEqual(len(called), 1)
         saved = tasks.read_task(self.root, task['id'])['quota_rpc_history'][0]

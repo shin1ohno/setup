@@ -1563,6 +1563,11 @@ def run(args, root):
                 or plan.get('route') not in {'hc', 'herdr1'} or plan.get('cwd') != task['cwd']
                 or plan.get('profile') not in {'common', 'dev', 'cos', 'writing'}):
             raise ValueError('prepared quota plan scope does not match the task')
+        verifier = getattr(placement, 'verify_quota_plan', None)
+        if verifier is None:
+            raise ValueError('prepared quota plan verification is unavailable')
+        if verifier(root, task, plan, args.plan_sha256) is not True:
+            raise ValueError('prepared quota plan is not verified for this task')
         prepared_home = (Path.home() / '.agents' / 'codex-homes' / plan['profile']).resolve(strict=True)
         env_set = plan.get('env_set') or {}
         if not isinstance(env_set, dict) or env_set.get('CODEX_HOME') != str(prepared_home):
