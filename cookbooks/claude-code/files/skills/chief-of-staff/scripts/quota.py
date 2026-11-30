@@ -682,6 +682,8 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
         if entry['task_id'] not in known:
             missing = True
         kind = entry.get('kind')
+        if kind != 'member' and entry['task_id'] not in member_ids:
+            missing = True
         if kind == 'member':
             if not isinstance(entry.get('origin_receipt_sha256'), str) or not re.fullmatch(r'[a-f0-9]{64}', entry['origin_receipt_sha256']):
                 raise ValueError('lineage member lacks an origin receipt')
