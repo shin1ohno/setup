@@ -28,6 +28,14 @@ directory "#{node[:setup][:root]}/samba-server" do
   mode "755"
 end
 
+# Logging: `systemd file` sends every samba daemon message to the journal
+# (sd_journal_send), so the CT's journald and the elastic-agent journald input
+# ship it to Elasticsearch, and keeps the per-client files in /var/log/samba.
+# Listing `file` only states what happens anyway: smbd, nmbd and winbindd run
+# in samba's file-log mode, where reopen_logs_internal() re-enables the file
+# backend after applying `logging` (lib/util/debug.c, Samba 4.22). The files
+# stay capped by `max log size` and are the fallback if this CT's journald is
+# masked again (node[:lxc_journald][:enabled] = false).
 file staging_conf do
   owner node[:setup][:user]
   group node[:setup][:group]
@@ -38,7 +46,7 @@ file staging_conf do
         server string = %h server (Samba %v)
         log file = /var/log/samba/log.%m
         max log size = 1000
-        logging = file
+        logging = systemd file
         panic action = /usr/share/samba/panic-action %d
         server role = standalone server
         obey pam restrictions = yes
@@ -61,6 +69,7 @@ execute "install samba-server config" do
   command "sudo install -m 644 -o root -g root #{staging_conf} #{system_conf}"
   not_if "diff -q #{staging_conf} #{system_conf} 2>/dev/null"
   notifies :run, "execute[restart smbd + nmbd]"
+  notifies :run, "execute[reload winbind]"
 end
 
 execute "enable smbd + nmbd" do
@@ -70,5 +79,15 @@ end
 
 execute "restart smbd + nmbd" do
   command "sudo systemctl restart smbd.service nmbd.service"
+  action :nothing
+end
+
+# winbindd is not restarted with smbd and nmbd, and it re-reads smb.conf
+# (including `logging`) only on SIGHUP or a reload-config message. The unit's
+# ExecReload sends SIGHUP, so a reload applies the new config without
+# dropping anything; try-reload-or-restart is a no-op when winbind is not
+# running.
+execute "reload winbind" do
+  command "sudo systemctl try-reload-or-restart winbind.service"
   action :nothing
 end
