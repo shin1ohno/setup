@@ -653,3 +653,41 @@ def audit_command(exclusion, command, cwd):
     if observed['opaque'] or exclusion.get('opaque'):
         return 'residual_coverage'
     return 'no_match'
+
+
+def normalize_file_action(path, cwd, action, patch, move_path=None):
+    """Retain lexical paths and a digest; the raw change remains private evidence."""
+    if not all(isinstance(value, str) and value and '\x00' not in value for value in (path, cwd, action)):
+        raise ValueError('file action path, cwd and operation are required')
+    if action not in {'add', 'delete', 'update'}:
+        raise ValueError('unsupported file action kind')
+    if not os.path.isabs(cwd) or not isinstance(patch, str):
+        raise ValueError('file action requires an absolute cwd and a textual patch')
+    if move_path is not None and (not isinstance(move_path, str) or not move_path or '\x00' in move_path):
+        raise ValueError('invalid file move path')
+    canonical = os.path.normpath(path if os.path.isabs(path) else os.path.join(cwd, path))
+    destination = (os.path.normpath(move_path if os.path.isabs(move_path) else os.path.join(cwd, move_path))
+                   if move_path is not None else None)
+    return {'path': canonical, 'kind': action, 'patch_sha256': hashlib.sha256(patch.encode()).hexdigest(),
+            'move_path': destination}
+
+
+def audit_file_changes(exclusion, changes, cwd):
+    if not isinstance(exclusion, dict) or not isinstance(changes, dict):
+        return 'audit_unverified'
+    review = False
+    for path, action in changes.items():
+        if not isinstance(action, dict):
+            return 'audit_unverified'
+        try:
+            kind = action.get('type')
+            content = action.get('unified_diff') if kind == 'update' else action.get('content')
+            actual = normalize_file_action(path, cwd, kind, content, action.get('move_path'))
+        except (TypeError, ValueError):
+            return 'audit_unverified'
+        if actual == exclusion:
+            return 'exclusion_violation'
+        excluded_paths = {exclusion.get('path'), exclusion.get('move_path')} - {None}
+        if ({actual['path'], actual['move_path']} - {None}) & excluded_paths:
+            review = True
+    return 'audit_unverified' if review else 'no_match'

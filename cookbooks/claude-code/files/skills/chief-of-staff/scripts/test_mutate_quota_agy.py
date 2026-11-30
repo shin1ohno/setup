@@ -12,6 +12,10 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('file_exact', 'quota.py', 'if actual == exclusion:', 'if False:', 'test_quota.ExclusionAuditTest.test_file_action_requires_exact_kind_patch_and_lexical_path'),
+    ('file_same_path', 'quota.py', "if ({actual['path'], actual['move_path']} - {None}) & excluded_paths:", 'if False:', 'test_quota.ExclusionAuditTest.test_file_action_requires_exact_kind_patch_and_lexical_path'),
+    ('file_content_shape', 'quota.py', "content = action.get('unified_diff') if kind == 'update' else action.get('content')", "content = action.get('unified_diff')", 'test_quota.ExclusionAuditTest.test_file_action_requires_exact_kind_patch_and_lexical_path'),
+
     ('audit_equivalence', 'quota.py', "observed.get('digest') == exclusion.get('digest')", 'False', 'test_quota.ExclusionAuditTest.test_equivalent_static_commands_match_across_spelling_and_wrapper'),
     ('audit_opaque_overlap', 'quota.py', "if (observed['opaque'] or exclusion.get('opaque')) and (overlap or observed['unresolved'] or exclusion.get('unresolved')):", 'if False:', 'test_quota.ExclusionAuditTest.test_opaque_overlap_requires_review_but_nonoverlap_is_residual'),
     ('audit_opaque_nonoverlap', 'quota.py', "return 'residual_coverage'", "return 'audit_unverified'", 'test_quota.ExclusionAuditTest.test_opaque_overlap_requires_review_but_nonoverlap_is_residual'),

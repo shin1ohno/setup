@@ -629,6 +629,24 @@ class ExclusionAuditTest(unittest.TestCase):
         self.assertEqual(quota.audit_command(denied, ['bash', '-c', 'cat "$TARGET"'], '/work/b'), 'audit_unverified')
         self.assertEqual(quota.audit_command(denied, ['cp', '--target-directory=/work/a', 'file'], '/work/b'), 'audit_unverified')
 
+    def test_file_action_requires_exact_kind_patch_and_lexical_path(self):
+        denied = quota.normalize_file_action('./secret', '/work/a', 'update', 'fixture patch')
+        exact = {'/work/a/secret': {'type': 'update', 'unified_diff': 'fixture patch', 'move_path': None}}
+        self.assertEqual(quota.audit_file_changes(denied, exact, '/work/a'), 'exclusion_violation')
+        exact['/work/a/secret']['unified_diff'] = 'different patch'
+        self.assertEqual(quota.audit_file_changes(denied, exact, '/work/a'), 'audit_unverified')
+        exact['/work/a/other'] = exact.pop('/work/a/secret')
+        self.assertEqual(quota.audit_file_changes(denied, exact, '/work/a'), 'no_match')
+        exact['/work/a/other']['move_path'] = '/work/a/secret'
+        self.assertEqual(quota.audit_file_changes(denied, exact, '/work/a'), 'audit_unverified')
+        self.assertEqual(quota.audit_file_changes(denied, {'/work/a/secret': 'unknown'}, '/work/a'), 'audit_unverified')
+        for kind in ('add', 'delete'):
+            denied = quota.normalize_file_action('./secret', '/work/a', kind, 'fixture content')
+            change = {'/work/a/secret': {'type': kind, 'content': 'fixture content'}}
+            with self.subTest(kind=kind):
+                self.assertEqual(quota.audit_file_changes(denied, change, '/work/a'), 'exclusion_violation')
+
+
 
 if __name__ == '__main__':
     unittest.main()
