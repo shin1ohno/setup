@@ -688,6 +688,8 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(frozen.read_bytes(), self.receipt.read_bytes())
         self.assertEqual(task['origin']['request_key'], 'request-1')
         self.assertEqual(task['workspace_mode'], 'no_repository')
+        with self.assertRaisesRegex(ValueError, 'owner decision'):
+            tasks.run(self.args('--max-attempts', '4'), self.root)
 
     def test_lineage_index_tracks_reservation_and_rejects_truncation(self):
         task = tasks.run(self.args(), self.root)['task']
@@ -733,9 +735,6 @@ class NewTaskOriginTest(unittest.TestCase):
                 tasks.append_lineage_index(self.root, task['origin'],
                     {'kind': 'reserve', 'task_id': task['id'], 'attempt': 1},
                     expected_head=task['lineage']['index_head'])
-        with self.assertRaisesRegex(ValueError, 'owner decision'):
-            tasks.run(self.args('--max-attempts', '4'), self.root)
-
     def test_duplicate_active_hold_refuses_and_continuation_is_same_task(self):
         task = tasks.run(self.args(), self.root)['task']
         task['policy_hold'] = {'state': 'active', 'harness': 'codex'}
