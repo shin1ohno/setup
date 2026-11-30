@@ -1798,7 +1798,10 @@ def run(args, root):
             kind = current.get('kind')
         if kind == 'codex' and args.command != 'attempt':
             route = current.get('route')
-            if route not in {'hc', 'herdr1'} or getattr(args, 'machine', None) or getattr(args, 'remote_cwd', None):
+            pane = getattr(args, 'pane', None) or ''
+            remote_pane = pane.startswith('machine:') or bool(re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,31}/t[0-9a-z]+', pane))
+            if (route not in {'hc', 'herdr1'} or getattr(args, 'machine', None)
+                    or getattr(args, 'remote_cwd', None) or remote_pane):
                 raise ValueError('new and resumed Codex require a supported local route')
             profile = current.get('profile')
             if profile not in {'common', 'dev', 'cos', 'writing'}:

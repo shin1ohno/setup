@@ -24,9 +24,17 @@ class HerdrObserveTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name).resolve()
+        base = Path(self.tmp.name).resolve()
+        home = base / 'home'
+        self.root = home / 'ManagedProjects' / 'repo'
+        self.root.mkdir(parents=True)
+        subprocess.run(['git', 'init', '-q', str(self.root)], check=True)
+        trusted = '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(self.root))
+        for path in (home / '.codex/config.toml', home / '.agents/codex-homes/dev/config.toml'):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(trusted)
         self.owner = "hc:default#t1"
-        self.env = dict(os.environ, COS_STATE_DIR=str(self.root / "state"))
+        self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=str(base / "state"))
         result = self.call("new", "--owner", self.owner, "--topic", "Fixture",
                            "--cwd", str(self.root), "--scope", "fixture only",
                            "--acceptance", "fixture check")
@@ -48,6 +56,8 @@ class HerdrObserveTest(unittest.TestCase):
         return self.call(command, self.task, "--owner", self.owner, *args, **kwargs)
 
     def start(self, kind="claude", model="sonnet", effort="medium", bind=True, route="herdr", plan=None):
+        if kind == 'codex' and route == 'herdr' and plan is None:
+            route = 'herdr1'
         self.mutate("attempt", "--profile", "dev", "--kind", kind, "--model", model, "--effort", effort,
                     "--reason", "fixture", "--route", route,
                     *(["--plan", str(plan)] if plan else []))
@@ -132,6 +142,15 @@ class HerdrObserveTest(unittest.TestCase):
 
     def remote_start(self, kind="claude", model="sonnet"):
         self.start(kind=kind, model=model, route="herdr1", bind=False)
+        if kind == 'codex':
+            self.mutate('bind', '--pane', 'machine:mini-id#w1:p2', ok=False)
+            # Historical ledger fixture: no new remote process or binding is authorized.
+            path = self.directory / 'task.json'
+            record = json.loads(path.read_text())
+            record['attempts'][-1]['pane'] = 'machine:mini-id#w1:p2'
+            record['state'] = 'running'
+            path.write_text(json.dumps(record))
+            return
         self.mutate("bind", "--pane", "machine:mini-id#w1:p2")
         self.mutate("update", "--state", "running", "--note", "remote fixture",
                     "--evidence", str(self.evidence))
@@ -154,6 +173,11 @@ class HerdrObserveTest(unittest.TestCase):
         self.remote_observe(self.codex_log([self.context()], cwd="/Users/remote/task"))
         self.receive()
         self.accept()
+
+    def test_remote_codex_hc_bind_is_refused_before_binding(self):
+        self.start(kind='codex', model='gpt-6.1-sol', route='hc', bind=False)
+        self.assertIn('supported local route', self.mutate('bind', '--pane', 'remote/t2', ok=False)['error'])
+        self.assertIsNone(self.attempt()['pane'])
 
     def test_remote_mismatch_including_child_cwd_revokes_previous_proof(self):
         self.remote_start()
@@ -195,6 +219,11 @@ class HerdrObserveTest(unittest.TestCase):
                                           "--acceptance", "pass")["task"]["id"]
                     plan = self.root / "launch-plan.json"
                     plan.write_text(json.dumps({"route": route, "harness": kind, "launch_ready": True}))
+                    if route == 'herdr' and kind == 'codex':
+                        self.mutate('attempt', '--profile', 'dev', '--kind', kind, '--model', 'sonnet',
+                                    '--effort', 'medium', '--reason', 'fixture', '--route', route,
+                                    '--plan', str(plan), ok=False)
+                        continue
                     self.start(kind=kind, route=route, plan=plan)
                     attempt = self.attempt()
                     self.assertEqual(attempt["route"], route)
