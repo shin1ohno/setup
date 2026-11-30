@@ -454,6 +454,9 @@ class QuotaDecisionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             quota.interruption_question('claude', reset=123, exclusions=[], remainder='remaining',
                                         unverified=False, hold_generation=None)
+        with self.assertRaises(ValueError):
+            quota.interruption_question('codex', reset=None, exclusions=[], remainder='remaining',
+                                        unverified=False, hold_generation=None)
     def decision(self):
         return {'kind': 'owner decision via question tool', 'task': '0011223344556677',
                 'request': 'synthetic-request.json', 'verified_by_front': 'verified fixture',

@@ -223,6 +223,7 @@ def interruption_question(harness, *, reset, exclusions, remainder, unverified, 
     if (harness not in {'codex', 'agy'} or (reset is not None and type(reset) is not int)
             or not isinstance(exclusions, list) or not isinstance(remainder, str) or not remainder.strip()
             or type(unverified) is not bool or (harness == 'agy' and not unverified)
+            or (not unverified and (reset is None or reset <= 0))
             or (hold_generation is not None and (type(hold_generation) is not int or hold_generation < 1))):
         raise ValueError('invalid quota interruption question scope')
     limit = 'quota 状態は未検証' if unverified else 'quota 枯渇を確認'
