@@ -26,6 +26,28 @@ class AgyDispatchTest(unittest.TestCase):
         proof = placement.attest_unused_shell(info)
         self.assertEqual(proof['pid'], shell.pid)
         self.assertTrue(proof['start_identity'])
+        member = {'native_pane': 'w2:p2', 'terminal_id': 'terminal-2', 'allocation_id': 'allocation-2'}
+        class Backend:
+            def __init__(self):
+                self.calls = 0
+                self.changed = False
+            def call(self, *args):
+                self.calls += 1
+                self_args = ('pane', 'process-info', '--pane', member['native_pane'])
+                if args != self_args:
+                    raise AssertionError(args)
+                value = dict(info)
+                if self.changed and self.calls == 2:
+                    value['shell_pid'] = shell.pid + 1
+                return {'result': {'process_info': value}}
+        backend = Backend()
+        saved = placement.capture_unused_shell(backend, member)
+        self.assertEqual(saved['allocation_id'], member['allocation_id'])
+        self.assertEqual(saved['start_identity'], proof['start_identity'])
+        backend = Backend()
+        backend.changed = True
+        with self.assertRaisesRegex(ValueError, 'changed during'):
+            placement.capture_unused_shell(backend, member)
         with self.assertRaisesRegex(ValueError, 'sole foreground'):
             placement.attest_unused_shell({**info, 'foreground_processes': info['foreground_processes'] * 2})
         with self.assertRaisesRegex(ValueError, 'executable differs'):

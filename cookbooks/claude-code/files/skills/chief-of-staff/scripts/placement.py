@@ -2035,6 +2035,21 @@ def attest_unused_shell(process_info):
             'argv_sha256': hashlib.sha256(compact(argv).encode()).hexdigest()}
 
 
+def capture_unused_shell(backend, member):
+    """Re-read the allocated pane around the OS proof before persisting it."""
+    pane = member.get('native_pane')
+    if not pane or not member.get('terminal_id'):
+        raise ValueError('unused shell requires a receipted native allocation')
+    def current():
+        return backend.call('pane', 'process-info', '--pane', pane)['result']['process_info']
+    first = current()
+    proof = attest_unused_shell(first)
+    if current() != first:
+        raise ValueError('allocated shell changed during process verification')
+    return {**proof, 'pane': pane, 'terminal_id': member['terminal_id'],
+            'allocation_id': member['allocation_id']}
+
+
 def attest_live_process(executable, digest, expected_argv, foreground):
     """Bracket Linux PID/inode/hash proof with exact native foreground reads."""
     import quota
@@ -2187,11 +2202,16 @@ def open_allocation(root, task, args, save_task):
             save_registry(root, registry)
             if isinstance(backend, Hc):
                 inventory=reconcile_publication(root,registry,group,member,backend,backend.inventory())
+            elif task.get('quota_policy') == 'auto-v1':
+                member['unused_shell'] = capture_unused_shell(backend, member)
             member['state'] = 'ready'
             save_task(root, task)
             save_registry(root, registry)
         if member.get('pane'):
             validate_record(root, backend, member)
+            if (task.get('quota_policy') == 'auto-v1' and isinstance(backend, Herdr)
+                    and not member.get('unused_shell')):
+                raise ValueError('allocated shell receipt is missing; reconcile before reuse')
             try:
                 state = reconcile_group(root, registry, group, backend, inventory)
             except ValueError:
@@ -2272,6 +2292,8 @@ def open_allocation(root, task, args, save_task):
         item = backend.locate(member, backend.inventory())
         if item is None or item.get('workspace_id') != member['workspace_id'] or item.get('tab_id') != member['tab_id']:
             raise ValueError('allocation native location readback differs')
+        if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Herdr):
+            member['unused_shell'] = capture_unused_shell(backend, member)
         member['state'] = 'ready'
         if helper:
             record.update(pane=member['pane'], terminal_id=member['terminal_id'])
