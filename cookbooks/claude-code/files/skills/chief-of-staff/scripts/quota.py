@@ -125,6 +125,37 @@ def candidate_order(preferred, *, review_author=None):
     return list(orders[preferred])
 
 
+def agy_cell(work_type, *, stage=None, failed_check=False):
+    """Return the owner-selected agy cell without changing another harness."""
+    cells = {
+        'Implementation, well specified': 'gemini-4-hydrogen-medium',
+        'Implementation, exacting': 'gemini-4-neon-xhigh',
+        'Small edits, extraction': 'gemini-4-hydrogen-medium',
+        'Review, security': 'gemini-4-neon-high',
+        'Documents, PRDs': 'gemini-4-neon-high',
+        'Operations, infrastructure changes': 'gemini-4-hydrogen-high',
+        'Daily admin (mail, calendar)': 'gemini-4-hydrogen-medium',
+        'Checkable output (tests, verifier)': 'gemini-4-hydrogen-low',
+    }
+    stages = {
+        'Implementation, ambiguous, multi-file or migration': {'plan': 'gemini-4-neon-xhigh', 'build': 'gemini-4-hydrogen-medium'},
+        'Research, many sources': {'readers': 'gemini-4-hydrogen-medium', 'synthesis': 'gemini-4-neon-high'},
+    }
+    if work_type in stages:
+        if stage not in stages[work_type]:
+            raise ValueError('agy stage is required and must match the work type')
+        model = stages[work_type][stage]
+    elif work_type in cells and stage is None:
+        model = cells[work_type]
+    else:
+        raise ValueError('agy is unavailable for this work type or stage')
+    if type(failed_check) is not bool:
+        raise ValueError('failed-check flag must be boolean')
+    if failed_check:
+        model = 'gemini-4-hydrogen-high'
+    return {'model': model, 'effort': agy.VARIANTS[model], 'profile_isolated': False}
+
+
 def select(candidates, signals, now):
     """Choose only by structured status; callers must enforce policy and lineage."""
     skipped = []

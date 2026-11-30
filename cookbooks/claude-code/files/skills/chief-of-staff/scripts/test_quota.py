@@ -77,6 +77,30 @@ class AgyContractTest(unittest.TestCase):
 
 
 class NativeQuotaTest(unittest.TestCase):
+    def test_agy_cells_and_universal_failed_check_override(self):
+        expected = [
+            ('Implementation, well specified', None, 'gemini-4-hydrogen-medium'),
+            ('Implementation, ambiguous, multi-file or migration', 'plan', 'gemini-4-neon-xhigh'),
+            ('Implementation, ambiguous, multi-file or migration', 'build', 'gemini-4-hydrogen-medium'),
+            ('Implementation, exacting', None, 'gemini-4-neon-xhigh'),
+            ('Small edits, extraction', None, 'gemini-4-hydrogen-medium'),
+            ('Review, security', None, 'gemini-4-neon-high'),
+            ('Research, many sources', 'readers', 'gemini-4-hydrogen-medium'),
+            ('Research, many sources', 'synthesis', 'gemini-4-neon-high'),
+            ('Documents, PRDs', None, 'gemini-4-neon-high'),
+            ('Operations, infrastructure changes', None, 'gemini-4-hydrogen-high'),
+            ('Daily admin (mail, calendar)', None, 'gemini-4-hydrogen-medium'),
+            ('Checkable output (tests, verifier)', None, 'gemini-4-hydrogen-low'),
+        ]
+        for work, stage, model in expected:
+            cell = quota.agy_cell(work, stage=stage)
+            self.assertEqual(cell, {'model': model, 'effort': quota.agy.VARIANTS[model], 'profile_isolated': False})
+            self.assertEqual(quota.agy_cell(work, stage=stage, failed_check=True)['model'], 'gemini-4-hydrogen-high')
+        for work, stage in [('CoS itself', None), ('Implementation, well specified', 'plan'),
+                            ('Research, many sources', None)]:
+            with self.assertRaises(ValueError):
+                quota.agy_cell(work, stage=stage, failed_check=True)
+
     def test_owner_candidate_order_and_review_author_separation(self):
         self.assertEqual(quota.candidate_order('codex'), ['codex', 'claude', 'agy'])
         self.assertEqual(quota.candidate_order('either'), ['codex', 'claude', 'agy'])
