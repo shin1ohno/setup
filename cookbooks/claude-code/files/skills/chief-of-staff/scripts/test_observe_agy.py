@@ -68,6 +68,11 @@ class NativeEvidenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             agy.completed(self.identity(), SINCE, 'gemini-4-hydrogen-high', 'high')
         self.rows[1]['status'] = 'DONE'
+        self.rows.append(dict(self.rows[1], status='PENDING'))
+        self.write()
+        with self.assertRaises(ValueError):
+            agy.completed(self.identity(), SINCE, 'gemini-4-hydrogen-high', 'high')
+        self.rows.pop()
         self.rows.append(dict(self.rows[1], model='gemini-4-neon-high'))
         self.write()
         with self.assertRaises(ValueError):
@@ -93,9 +98,9 @@ class NativeEvidenceTest(unittest.TestCase):
         self.assertEqual(agy.completed(identity, SINCE, 'gemini-4-hydrogen-high', 'high')['response_indexes'], [3])
 
     def test_later_unrelated_turn_cannot_supply_completion(self):
-        self.rows[1]['status'] = 'PENDING'
+        self.rows[1]['type'] = 'GENERIC'
         self.rows.append(dict(self.rows[0], content='<USER_REQUEST>\nother\n</USER_REQUEST>'))
-        self.rows.append(dict(self.rows[1], status='DONE'))
+        self.rows.append(dict(self.rows[1], type='PLANNER_RESPONSE'))
         self.write()
         with self.assertRaises(ValueError):
             agy.completed(self.identity(), SINCE, 'gemini-4-hydrogen-high', 'high')

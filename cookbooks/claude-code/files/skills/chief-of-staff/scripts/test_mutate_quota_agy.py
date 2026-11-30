@@ -18,7 +18,7 @@ MUTATIONS = [
     ('source_user', 'agy.py', "isinstance(row, dict) and row.get('source') == 'USER_EXPLICIT' and row.get('type') == 'USER_INPUT'", "isinstance(row, dict) and row.get('type') == 'USER_INPUT'", 'test_observe_agy'),
     ('wrapper_count', 'agy.py', "content.count('<USER_REQUEST>') != 1 or content.count('</USER_REQUEST>') != 1", 'False', 'test_observe_agy'),
     ('response_source', 'agy.py', "row.get('source') != 'MODEL' or ", '', 'test_observe_agy'),
-    ('response_type', 'agy.py', "row.get('type') != 'PLANNER_RESPONSE' or ", '', 'test_observe_agy'),
+    ('response_type', 'agy.py', "row.get('type') != 'PLANNER_RESPONSE'", 'False', 'test_observe_agy'),
     ('response_timestamp', 'agy.py', "if timestamp(row.get('created_at')) <= after:", 'if False:', 'test_observe_agy'),
     ('turn_timestamp', 'agy.py', "max(timestamp(since), timestamp(identity['records'][identity['turn_index']].get('created_at')))", 'timestamp(since)', 'test_observe_agy'),
     ('cache_identity', 'agy.py', "if summary['ID'] != session:", 'if False:', 'test_observe_agy'),
