@@ -1837,6 +1837,9 @@ class ExclusionAuditTest(unittest.TestCase):
                     {'type': 'event_msg', 'timestamp': timestamp, 'payload': {'type': 'task_started'}},
                     {'type': 'turn_context', 'timestamp': timestamp, 'payload': {'approval_policy': 'never',
                      'sandbox_policy': {'type': 'danger-full-access'}, 'cwd': '/work/a'}},
+                    {'type': 'event_msg', 'timestamp': timestamp, 'payload': {'type': 'token_count',
+                     'rate_limits': {'limit_id': 'codex', 'primary': {'used_percent': 100,
+                                     'resets_at': 4102444800}, 'secondary': None}}},
                     {'type': 'event_msg', 'timestamp': timestamp, 'payload': {'type': 'task_complete',
                      'last_agent_message': 'private output'}}]
             path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
@@ -1845,6 +1848,7 @@ class ExclusionAuditTest(unittest.TestCase):
                              ['task_started', 'turn_context', 'task_complete'])
             self.assertEqual(result['diagnostics'][1]['approval_policy'], 'never')
             self.assertEqual(result['diagnostics'][1]['sandbox_type'], 'danger-full-access')
+            self.assertEqual([entry['signal']['status'] for entry in result['quota_observations']], ['exhausted'])
             self.assertNotIn('private output', json.dumps(result))
             self.assertEqual(quota.coverage_for('codex', started=True, manifest_complete=True, settled=True),
                              'coverage_unverified')
@@ -1863,7 +1867,11 @@ class ExclusionAuditTest(unittest.TestCase):
                 coverage = tasks.run(args, root)['policy_coverage']
             self.assertEqual(coverage['status'], 'coverage_unverified')
             self.assertEqual(coverage['diagnostics'], result['diagnostics'])
+            self.assertEqual(coverage['quota_observations'], result['quota_observations'])
             self.assertTrue(coverage['gaps'])
+            rows[2]['payload']['cwd'] = '/work/foreign'
+            path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            self.assertEqual(quota.audit_codex_stream(path, session, '/work/a', since, [])['quota_observations'], [])
 
     def test_actual_acceptance_rechecks_bound_audit_and_allows_nonoverlap(self):
         with tempfile.TemporaryDirectory() as temporary:

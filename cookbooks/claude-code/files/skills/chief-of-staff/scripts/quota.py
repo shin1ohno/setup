@@ -1058,7 +1058,7 @@ def apply_audit(task, attempt, finding, source):
     return {'status': status, 'new_violations': len(new) if status == 'exclusion_violation' else 0}
 
 
-def audit_codex_stream(path, session, cwd, since, exclusions):
+def audit_codex_stream(path, session, cwd, since, exclusions, *, decision_at=None):
     """Read a bound Codex rollout without truncating its interval or exposing arguments."""
     path = Path(path)
     if not path.is_absolute() or '..' in path.parts or not agy.UUID.fullmatch(session):
@@ -1076,7 +1076,10 @@ def audit_codex_stream(path, session, cwd, since, exclusions):
     finally:
         os.close(directory)
     findings, digest, seen_meta = [], hashlib.sha256(), False
-    diagnostics = []
+    diagnostics, quota_observations, turn_cwd = [], [], None
+    decision_at = int(time.time()) if decision_at is None else decision_at
+    if type(decision_at) is not int:
+        raise ValueError('Codex quota decision time must be an integer')
     try:
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid():
@@ -1112,6 +1115,7 @@ def audit_codex_stream(path, session, cwd, since, exclusions):
                         continue
                     source = {'line': number, 'sha256': hashlib.sha256(line).hexdigest()}
                     if record.get('type') == 'turn_context':
+                        turn_cwd = payload.get('cwd')
                         policy = payload.get('approval_policy')
                         sandbox = payload.get('sandbox_policy')
                         sandbox_type = sandbox.get('type') if isinstance(sandbox, dict) else None
@@ -1120,6 +1124,15 @@ def audit_codex_stream(path, session, cwd, since, exclusions):
                             'sandbox_type': sandbox_type if isinstance(sandbox_type, str) and sandbox_type in {'danger-full-access', 'read-only', 'workspace-write'} else None})
                     else:
                         diagnostics.append({'kind': payload['type'], 'source': source})
+                    continue
+                if record.get('type') == 'event_msg' and payload.get('type') == 'token_count':
+                    observed = agy.timestamp(record.get('timestamp'))
+                    if observed > reserved and observed.timestamp() <= decision_at and turn_cwd == cwd:
+                        signal = codex_rollout(record, decision_at)
+                        if signal['status'] == 'exhausted':
+                            quota_observations.append({'signal': signal, 'source': {'path': str(path),
+                                'line': number, 'sha256': hashlib.sha256(line).hexdigest()},
+                                'session': session, 'observed_at': record['timestamp']})
                     continue
                 item = None
                 if record.get('type') == 'response_item' and payload.get('type') in {'function_call', 'custom_tool_call'}:
@@ -1161,7 +1174,8 @@ def audit_codex_stream(path, session, cwd, since, exclusions):
         if not seen_meta:
             raise ValueError('Codex audit lacks native session metadata')
         return {'path': str(path), 'sha256': digest.hexdigest(), 'session': session,
-                'cwd': cwd, 'findings': findings, 'diagnostics': diagnostics}
+                'cwd': cwd, 'findings': findings, 'diagnostics': diagnostics,
+                'quota_observations': quota_observations}
     finally:
         os.close(fd)
 

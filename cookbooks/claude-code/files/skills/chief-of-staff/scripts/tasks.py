@@ -2117,6 +2117,7 @@ def run(args, root):
                                                       'session': scan['session'], 'cwd': scan['cwd'],
                                                       'path': scan['path'], 'sha256': scan['sha256'],
                                                       'diagnostics': scan['diagnostics'],
+                                                      'quota_observations': scan['quota_observations'],
                                                       'gaps': ['native rejection and descendant coverage unavailable']}
                     elif attempt['kind'] == 'agy':
                         first = next((a.get('original_launch_request') for a in task['attempts']
