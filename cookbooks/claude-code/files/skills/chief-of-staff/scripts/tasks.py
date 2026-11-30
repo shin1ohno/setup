@@ -1167,7 +1167,12 @@ def lineage_snapshot(root, task):
             raise ValueError('lineage source mismatch')
     facts = sorted([{'task': item['id'], 'attempts': len(item.get('attempts', [])),
                      'budget': item.get('max_attempts', 3)} for item in members], key=lambda row: row['task'])
-    digest = hashlib.sha256(json.dumps(facts, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    execution = [{'task': item['id'], 'attempts': [
+        {key: attempt.get(key) for key in ('number', 'nonce', 'kind', 'native_started', 'start_unknown',
+                                            'native_session', 'creation_sha256', 'placement', 'helpers')}
+        for attempt in item.get('attempts', [])]} for item in sorted(members, key=lambda row: row['id'])]
+    digest = hashlib.sha256(json.dumps({'members': facts, 'execution': execution},
+                                       sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     return {'members': facts, 'digest': digest, 'spent': sum(row['attempts'] for row in facts)}
 
 

@@ -591,6 +591,17 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'budget exhausted over request lineage'):
             tasks.run(args, self.root)
 
+    def test_lineage_digest_changes_on_start_without_an_extra_attempt(self):
+        task = tasks.run(self.args(), self.root)['task']
+        task['attempts'] = [{'number': 1, 'kind': 'codex', 'nonce': 'fixture'}]
+        tasks.save_task(self.root, task)
+        before = tasks.lineage_snapshot(self.root, task)
+        task['attempts'][0]['native_started'] = True
+        tasks.save_task(self.root, task)
+        after = tasks.lineage_snapshot(self.root, task)
+        self.assertEqual(before['spent'], after['spent'])
+        self.assertNotEqual(before['digest'], after['digest'])
+
     def test_lineage_budget_extension_uses_owner_decision_file(self):
         first = tasks.run(self.args(), self.root)['task']
         first['attempts'] = [{'number': 1, 'kind': 'codex'}, {'number': 2, 'kind': 'codex'},
