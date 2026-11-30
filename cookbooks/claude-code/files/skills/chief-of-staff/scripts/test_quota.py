@@ -990,6 +990,17 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unverified settlement'):
             tasks.run(args, self.root)
 
+    def test_retry_cannot_reuse_a_bound_unsettled_worker(self):
+        task = tasks.run(self.args(), self.root)['task']
+        task.update(state='needs-user', quota_policy='legacy',
+                    attempts=[{'number': 1, 'kind': 'claude', 'pane': 'fixture'}])
+        tasks.save_task(self.root, task)
+        args = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',
+            '--model', 'sonnet', '--effort', 'medium', '--reason', 'fixture', '--profile', 'dev'])
+        with self.assertRaisesRegex(ValueError, 'retry requires verified settlement'):
+            tasks.run(args, self.root)
+        self.assertEqual(len(tasks.read_task(self.root, task['id'])['attempts']), 1)
+
     def test_remote_codex_and_auto_v1_refuse_before_allocation(self):
         task = tasks.run(self.args(), self.root)['task']
         task['state'] = 'starting'
