@@ -1,3 +1,4 @@
+from test_quota import legacy_new_args
 """Observe allocation commands, native identities and the receiving topology."""
 import copy
 import json
@@ -194,7 +195,7 @@ class PlacementTest(unittest.TestCase):
     def task(self, route='herdr1'):
         new = tasks.run(tasks.parser().parse_args(['new', '--owner', self.owner,
             '--topic', 'fixture', '--cwd', str(self.root), '--scope', 'fixture',
-            '--acceptance', 'fixture', '--linear-waiver', 'fixture owner waiver']), self.root)['task']
+            '--acceptance', 'fixture', '--linear-waiver', 'fixture owner waiver', *legacy_new_args(self.root, self.owner)]), self.root)['task']
         plan = self.root / ('plan-'+new['id']+'.json')
         recipe = dict(route=route, harness='codex', profile='dev', launch_ready=True,
                       argv=['codex', '--no-daemon', '-m', 'model', '-c', 'model_reasoning_effort=low'],
@@ -1895,7 +1896,7 @@ for line in sys.stdin:
         real=self.root/'real';real.mkdir();alias=self.root/'alias';alias.symlink_to(real,target_is_directory=True)
         env=dict(os.environ,COS_STATE_DIR=str(alias),PYTHONDONTWRITEBYTECODE='1')
         argv=[sys.executable,str(Path(tasks.__file__)),'new','--owner','fixture#controller','--topic','symlink',
-              '--cwd',str(self.root),'--scope','fixture','--acceptance','fixture','--linear-waiver','fixture']
+              '--cwd',str(self.root),'--scope','fixture','--acceptance','fixture','--linear-waiver','fixture', *legacy_new_args(real, 'fixture#controller')]
         result=subprocess.run(argv,env=env,capture_output=True,text=True)
         self.assertEqual(result.returncode,0,result.stderr)
         task=json.loads(result.stdout)['task']['id']

@@ -1,3 +1,4 @@
+from test_quota import legacy_new_args
 """Exercise takeover.py against a private ledger and a fake caller-context helper."""
 
 import json
@@ -64,6 +65,7 @@ class TakeoverTest(unittest.TestCase):
         if args[0] == "new":
             args += ("--contract", "legacy",
                      "--linear-waiver", "Owner waived Linear for synthetic fixture")
+            args += tuple(legacy_new_args(self.state, args[args.index('--owner') + 1]))
         result = subprocess.run([sys.executable, str(SCRIPTS / "tasks.py"), *args], env=self.env,
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)

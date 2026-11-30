@@ -12,6 +12,12 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('new_budget_limit', 'tasks.py', 'if args.max_attempts > 3:', 'if False:', 'test_quota.NewTaskOriginTest.test_new_freezes_real_receipt_and_enforces_three_attempt_budget'),
+    ('new_duplicate_hold', 'tasks.py', 'if held:', 'if False:', 'test_quota.NewTaskOriginTest.test_duplicate_active_hold_refuses_and_continuation_is_same_task'),
+    ('new_lineage_spent', 'tasks.py', "sum(len(item.get('attempts', [])) for item in predecessors)", '0', 'test_quota.NewTaskOriginTest.test_rerun_inherits_attempts_exclusions_and_episode'),
+    ('new_exclusions', 'tasks.py', '"denied_operations": denied,', '"denied_operations": [],', 'test_quota.NewTaskOriginTest.test_rerun_inherits_attempts_exclusions_and_episode'),
+    ('new_episode', 'tasks.py', "task['quota_episode'] = active_episodes[0]", 'pass', 'test_quota.NewTaskOriginTest.test_rerun_inherits_attempts_exclusions_and_episode'),
+
     ('lineage_predecessor', 'quota.py', 'if len(matches) != 1:', 'if False:', 'test_quota.LineageExecutionTest.test_pre_cutover_rerun_requires_validated_predecessor'),
     ('lineage_spent', 'quota.py', "reserved.add((entry['task_id'], number))", 'pass', 'test_quota.LineageExecutionTest.test_prior_execution_and_budget_survive_rerun'),
     ('lineage_execution', 'quota.py', "elif kind in {'start', 'helper_start', 'ambiguous_start'}:\n            prior = True", "elif kind in {'start', 'helper_start', 'ambiguous_start'}:\n            pass", 'test_quota.LineageExecutionTest.test_prior_execution_and_budget_survive_rerun'),

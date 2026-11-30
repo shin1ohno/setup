@@ -1,3 +1,4 @@
+from test_quota import legacy_new_args
 """Lifecycle selectors fail closed against a fake Herdr process and ledger."""
 import contextlib
 import io
@@ -120,7 +121,9 @@ else: sys.exit(17)
         with self.assertRaises(ValueError): self.select(panes=self.panes[1:])
 
     def test_resume_snapshot_new_pane_and_identity_guards(self):
-        def run(*args): return tasks.run(tasks.parser().parse_args(args), self.root)
+        def run(*args):
+            if args[0] == 'new': args += tuple(legacy_new_args(self.root, self.owner))
+            return tasks.run(tasks.parser().parse_args(args), self.root)
         t=run('new','--linear-waiver','Owner fixture waiver','--owner',self.owner,'--cwd',str(self.root),'--topic','resume',
               '--scope','test','--acceptance','works')['task']['id']
         plan=self.root/'plan.json'
@@ -273,7 +276,9 @@ else: sys.exit(17)
         (self.root/'agents').unlink()
 
     def test_hc_path_resume_guards_and_unknown_profile(self):
-        def run(*args): return tasks.run(tasks.parser().parse_args(args),self.root)
+        def run(*args):
+            if args[0] == 'new': args += tuple(legacy_new_args(self.root, self.owner))
+            return tasks.run(tasks.parser().parse_args(args),self.root)
         t=run('new','--linear-waiver','Owner fixture waiver','--owner',self.owner,'--cwd',str(self.root),'--topic','fixture',
               '--scope','test','--acceptance','works')['task']['id']
         plan=self.root/'hc-plan.json'
@@ -362,7 +367,9 @@ else: sys.exit(17)
         self.assertNotIn('terminal_id',tasks.read_task(self.root,r['id'])['attempts'][0])
 
     def test_every_needs_user_entry_requires_fresh_settle(self):
-        def run(*args): return tasks.run(tasks.parser().parse_args(args),self.root)
+        def run(*args):
+            if args[0] == 'new': args += tuple(legacy_new_args(self.root, self.owner))
+            return tasks.run(tasks.parser().parse_args(args),self.root)
         for transition in ('needs-user','retry'):
             with self.subTest(transition=transition):
                 r=copy.deepcopy(self.record); r.update(state='needs-user',max_attempts=1)
@@ -380,7 +387,9 @@ else: sys.exit(17)
                 self.assertEqual(len(self.select(tasks.read_task(self.root,r['id']))),1)
 
     def test_new_attempt_discards_previous_settle(self):
-        def run(*args): return tasks.run(tasks.parser().parse_args(args),self.root)
+        def run(*args):
+            if args[0] == 'new': args += tuple(legacy_new_args(self.root, self.owner))
+            return tasks.run(tasks.parser().parse_args(args),self.root)
         t=run('new','--linear-waiver','Owner fixture waiver','--owner',self.owner,'--cwd',str(self.root),'--topic','fixture',
               '--scope','test','--acceptance','works')['task']['id']
         common=['--owner',self.owner,'--kind','codex','--model','model','--effort','low',
@@ -416,7 +425,9 @@ else: sys.exit(17)
             self.assertEqual(before,(self.root/'calls').read_text())
 
     def test_plan_validation_at_reservation_and_launch(self):
-        def run(*args): return tasks.run(tasks.parser().parse_args(args),self.root)
+        def run(*args):
+            if args[0] == 'new': args += tuple(legacy_new_args(self.root, self.owner))
+            return tasks.run(tasks.parser().parse_args(args),self.root)
         t=run('new','--linear-waiver','Owner fixture waiver','--owner',self.owner,'--cwd',str(self.root),'--topic','fixture',
               '--scope','test','--acceptance','works')['task']['id']
         plan=self.root/'plan.json'

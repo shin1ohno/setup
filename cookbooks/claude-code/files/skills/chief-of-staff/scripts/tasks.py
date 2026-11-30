@@ -31,6 +31,16 @@ except ModuleNotFoundError as error:
     spec.loader.exec_module(agy)
 
 try:
+    import quota
+except ModuleNotFoundError as error:
+    if error.name != 'quota':
+        raise
+    spec = importlib.util.spec_from_file_location('quota', Path(__file__).with_name('quota.py'))
+    quota = importlib.util.module_from_spec(spec)
+    sys.modules['quota'] = quota
+    spec.loader.exec_module(quota)
+
+try:
     import placement
 except ModuleNotFoundError as error:
     if error.name != 'placement':
@@ -142,7 +152,13 @@ def parser():
         new.add_argument("--" + field, required=True, type=nonempty)
     new.add_argument("--acceptance", action="append", required=True, type=nonempty)
     new.add_argument("--contract", choices=("legacy", "envelope-v1"), default="envelope-v1")
-    new.add_argument("--quota-policy", choices=("auto-v1", "legacy"))
+    new.add_argument("--quota-policy", choices=("auto-v1", "legacy"), required=True)
+    new.add_argument("--legacy-reason", type=nonempty)
+    new.add_argument("--owner-request-ref", type=Path, required=True)
+    new.add_argument("--action-id", type=nonempty, required=True)
+    new.add_argument("--workspace-mode", choices=("repository_read", "repository_write", "no_repository"), required=True)
+    new.add_argument("--continues-task", type=nonempty)
+    new.add_argument("--predecessor-task", type=nonempty)
     new.add_argument("--max-attempts", type=positive, default=3)
     new.add_argument("--fresh-worker", action="store_true",
                      help="User requires a fresh agent and pane; prohibit worker reuse")
@@ -1150,6 +1166,52 @@ def run(args, root):
         if not ((args.linear_child and args.linear_parent and not args.linear_waiver)
                 or (args.linear_waiver and not args.linear_child and not args.linear_parent)):
             raise ValueError("new requires Linear child and parent or an explicit owner waiver")
+        if args.max_attempts > 3:
+            raise ValueError('additional attempts require an owner decision through extend')
+        if args.quota_policy == 'legacy' and not args.legacy_reason:
+            raise ValueError('legacy quota policy requires a recorded reason')
+        if args.quota_policy != 'legacy' and args.legacy_reason:
+            raise ValueError('legacy reason is valid only for legacy policy')
+        origin_path = args.owner_request_ref
+        if not origin_path.is_absolute() or not origin_path.is_relative_to(root):
+            raise ValueError('owner-request receipt must be inside controller evidence root')
+        origin = quota.owner_request(origin_path, args.owner, args.action_id)
+        receipt = origin['receipt']
+        candidates = ledger_tasks(root)
+        same = [item for item in candidates if item.get('origin', {}).get('request_key') == receipt['request_key']
+                and item.get('origin', {}).get('action_id') == args.action_id]
+        if any(item.get('origin', {}).get('source_sha256') != receipt['source_sha256'] for item in same):
+            raise ValueError('lineage request source changed')
+        held = [item for item in same if (item.get('policy_hold') or {}).get('state') == 'active']
+        if args.continues_task:
+            matches = [item for item in held if item['id'] == args.continues_task and item['owner'] == args.owner]
+            if len(matches) != 1:
+                raise ValueError('continuation requires the exact owned held action')
+            return {'task': matches[0], 'directory': str(task_path(root, matches[0]['id']).parent), 'continued': True}
+        if held:
+            raise ValueError('duplicate_held_action')
+        old_tasks = [item for item in candidates if args.linear_child and not item.get('origin')
+                     and (item.get('linear') or {}).get('child') == issue_identifier(args.linear_child)
+                     and any(attempt.get('kind') in {'codex', 'agy'} for attempt in item.get('attempts', []))]
+        if old_tasks and not any(item['id'] == args.predecessor_task for item in old_tasks):
+            raise ValueError('pre-cutover predecessor must be declared and validated')
+        if args.predecessor_task and not any(item['id'] == args.predecessor_task for item in same + old_tasks):
+            raise ValueError('predecessor is not in this request lineage')
+        predecessors = list(same)
+        if args.predecessor_task:
+            predecessors.extend(item for item in old_tasks if item['id'] == args.predecessor_task
+                                and item not in predecessors)
+        active_episodes = [item['quota_episode'] for item in predecessors
+                           if item.get('quota_episode') and item['quota_episode'].get('state') not in {'completed', 'cancelled'}]
+        episode_hashes = {hashlib.sha256(json.dumps(episode, sort_keys=True).encode()).hexdigest()
+                          for episode in active_episodes}
+        if len(episode_hashes) > 1:
+            raise ValueError('conflicting active quota episodes require reconciliation')
+        denied = []
+        for item in predecessors:
+            for operation in item.get('denied_operations', []):
+                if operation not in denied:
+                    denied.append(operation)
         task_id = uuid.uuid4().hex[:16]
         task = {
             "id": task_id, "owner": args.owner, "topic": args.topic,
@@ -1157,17 +1219,37 @@ def run(args, root):
             "acceptance": args.acceptance, "state": "queued",
             "max_attempts": args.max_attempts, "attempts": [], "history": [],
             "fresh_worker": args.fresh_worker, "contract": args.contract,
-            "quota_policy": args.quota_policy,
+            "quota_policy": args.quota_policy, "legacy_reason": args.legacy_reason,
+            "source_cwd": str(cwd.resolve()), "workspace_mode": args.workspace_mode,
+            "origin": {"request_key": receipt['request_key'], "action_id": args.action_id,
+                       "source_sha256": receipt['source_sha256'], "receipt_sha256": origin['receipt_sha256'],
+                       "predecessor": args.predecessor_task},
             "created_at": now(), "last_report": None, "report_pending": False,
+            "lineage": {"members": [item['id'] for item in predecessors],
+                        "spent_attempts": sum(len(item.get('attempts', [])) for item in predecessors),
+                        "history_complete": False},
+            "denied_operations": denied,
         }
+        if active_episodes:
+            task['quota_episode'] = active_episodes[0]
         if args.linear_child:
             attach_linear(root, task, args.linear_child, args.linear_parent)
         event(task, "Task created")
         if args.linear_waiver:
             task["history"][-1]["linear_waiver"] = {
                 "owner": args.owner, "reason": args.linear_waiver}
+        directory = task_path(root, task_id).parent
+        placement.directory(directory, create=True)
+        frozen = agy.read_regular(origin_path, limit=1024 * 1024)
+        if hashlib.sha256(frozen).hexdigest() != origin['receipt_sha256']:
+            raise ValueError('owner-request receipt changed during creation')
+        fd = os.open(directory / 'owner-request.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(frozen)
+            stream.flush()
+            os.fsync(stream.fileno())
         save_task(root, task)
-        return {"task": task, "directory": str(task_path(root, task_id).parent)}
+        return {"task": task, "directory": str(directory)}
     if args.command == "list":
         tasks = ledger_tasks(root)
         return {"waivers": waiver_records(tasks, args.owner), "tasks": [task for task in tasks if task["owner"] == args.owner
@@ -1377,9 +1459,8 @@ def run(args, root):
             raise ValueError("reconcile the existing attempt before reserving another")
         if len(task["attempts"]) >= task["max_attempts"]:
             raise ValueError("attempt budget exhausted; explicit user extension required")
-        if args.kind == 'agy':
-            # S3 must register a scoped selection before this ingress can dispatch.
-            raise ValueError('agy requires a registered quota selection')
+        if task.get('quota_policy') == 'auto-v1':
+            raise ValueError('auto-v1 requires a registered quota selection')
         if args.default_plan:
             raise ValueError('default-plan is agy-only')
         if strict and (args.model == "default" or not args.effort):

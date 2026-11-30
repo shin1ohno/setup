@@ -1,5 +1,6 @@
 """Quota policy ingress regressions; S3 extends these native adapters."""
 import unittest
+import uuid
 import json
 import hashlib
 import os
@@ -10,6 +11,22 @@ import tempfile
 from pathlib import Path
 import tasks
 import quota
+
+
+def legacy_new_args(root, owner):
+    """Create an inert, uniquely scoped controller receipt for existing fixtures."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ident = uuid.uuid4().hex
+    source = root / ('fixture-brief-' + ident + '.txt')
+    source.write_text('synthetic fixture request: ' + ident)
+    receipt = root / ('fixture-request-' + ident + '.json')
+    value = {'schema': 'owner-request-v1', 'controller_owner': owner, 'request_key': ident,
+             'action_id': ident, 'source_kind': 'controller-brief', 'source_path': str(source),
+             'source_sha256': hashlib.sha256(source.read_bytes()).hexdigest(), 'source_locator': 'whole-file'}
+    receipt.write_text(json.dumps(value))
+    return ['--quota-policy', 'legacy', '--legacy-reason', 'synthetic fixture',
+            '--owner-request-ref', str(receipt), '--action-id', ident, '--workspace-mode', 'no_repository']
 
 
 class AgyContractTest(unittest.TestCase):
@@ -400,6 +417,60 @@ class LineageExecutionTest(unittest.TestCase):
         self.assertTrue(quota.lineage_execution([], 'request-1', 'action-1', self.index([base]))['no_prior_execution'])
         base['kind'] = 'pruned_task'
         self.assertFalse(quota.lineage_execution([], 'request-1', 'action-1', self.index([base]))['no_prior_execution'])
+
+
+class NewTaskOriginTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        source = self.root / 'brief.txt'
+        source.write_text('owner brief fixture')
+        self.receipt = self.root / 'request.json'
+        self.origin = {'schema': 'owner-request-v1', 'controller_owner': 'controller',
+                       'request_key': 'request-1', 'action_id': 'action-1', 'source_kind': 'controller-brief',
+                       'source_path': str(source), 'source_sha256': hashlib.sha256(source.read_bytes()).hexdigest(),
+                       'source_locator': 'whole-file'}
+        self.receipt.write_text(json.dumps(self.origin))
+
+    def args(self, *extra):
+        return tasks.parser().parse_args(['new', '--owner', 'controller', '--topic', 'fixture',
+            '--cwd', str(self.root), '--scope', 'fixture', '--acceptance', 'check',
+            '--linear-waiver', 'fixture', '--quota-policy', 'auto-v1', '--owner-request-ref', str(self.receipt),
+            '--action-id', 'action-1', '--workspace-mode', 'no_repository', *extra])
+
+    def test_new_freezes_real_receipt_and_enforces_three_attempt_budget(self):
+        task = tasks.run(self.args(), self.root)['task']
+        frozen = self.root / task['id'] / 'owner-request.json'
+        self.assertEqual(frozen.read_bytes(), self.receipt.read_bytes())
+        self.assertEqual(task['origin']['request_key'], 'request-1')
+        self.assertEqual(task['workspace_mode'], 'no_repository')
+        with self.assertRaisesRegex(ValueError, 'owner decision'):
+            tasks.run(self.args('--max-attempts', '4'), self.root)
+
+    def test_duplicate_active_hold_refuses_and_continuation_is_same_task(self):
+        task = tasks.run(self.args(), self.root)['task']
+        task['policy_hold'] = {'state': 'active', 'harness': 'codex'}
+        tasks.save_task(self.root, task)
+        with self.assertRaisesRegex(ValueError, 'duplicate_held_action'):
+            tasks.run(self.args(), self.root)
+        result = tasks.run(self.args('--continues-task', task['id']), self.root)
+        self.assertTrue(result['continued'])
+        self.assertEqual(result['task']['id'], task['id'])
+        self.assertEqual(len(tasks.ledger_tasks(self.root)), 1)
+
+    def test_rerun_inherits_attempts_exclusions_and_episode(self):
+        first = tasks.run(self.args(), self.root)['task']
+        first['attempts'] = [{'number': 1, 'kind': 'codex'}]
+        first['denied_operations'] = [{'digest': 'a' * 64}]
+        first['quota_episode'] = {'state': 'post_start_owner_pending', 'harness': 'codex',
+                                  'generation': 1, 'reset': 100}
+        tasks.save_task(self.root, first)
+        second = tasks.run(self.args('--predecessor-task', first['id']), self.root)['task']
+        self.assertEqual(second['lineage']['spent_attempts'], 1)
+        self.assertEqual(second['denied_operations'], first['denied_operations'])
+        self.assertEqual(second.get('quota_episode'), first['quota_episode'])
+        self.assertIn(first['id'], second['lineage']['members'])
 
 
 if __name__ == '__main__':

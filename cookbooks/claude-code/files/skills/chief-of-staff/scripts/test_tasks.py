@@ -1,3 +1,4 @@
+from test_quota import legacy_new_args
 """Exercise ledger guarantees through the same CLI used by both harnesses."""
 
 import json
@@ -24,6 +25,7 @@ class TasksTest(unittest.TestCase):
     def call(self, *args, ok=True):
         if args[0] == "new":
             args += ("--linear-waiver", "Owner waived Linear for synthetic fixture")
+            args += tuple(legacy_new_args(self.env['COS_STATE_DIR'], args[args.index('--owner') + 1]))
         if args[0] == "new" and "--contract" not in args:
             args += ("--contract", "legacy")
         result = subprocess.run([sys.executable, str(SCRIPT), *args], env=self.env,
@@ -398,6 +400,8 @@ class RemoteHcObserveTest(unittest.TestCase):
         self.ledger=tasks
 
     def run_ledger(self,*argv):
+        if argv[0] == 'new':
+            argv += tuple(legacy_new_args(self.root, argv[argv.index('--owner') + 1]))
         return self.ledger.run(self.ledger.parser().parse_args(argv),self.root)
 
     def fixture(self,kind='codex',pane='dgyk09tw31/t57',route='hc',cwd='/Users/remote/task'):

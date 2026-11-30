@@ -1,3 +1,4 @@
+from test_quota import legacy_new_args
 """Offline controller records, migration compatibility and independent close gates."""
 import json
 import os
@@ -20,6 +21,8 @@ class LinearTest(unittest.TestCase):
         self.owner = '/socket#controller'
 
     def run_cli(self, *args):
+        if args[0] == 'new':
+            args += tuple(legacy_new_args(self.root, args[args.index('--owner') + 1]))
         with tasks.locked(self.root):
             return tasks.run(tasks.parser().parse_args(args), self.root)
 

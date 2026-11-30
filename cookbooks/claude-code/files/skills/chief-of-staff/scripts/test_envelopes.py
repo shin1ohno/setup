@@ -1,3 +1,4 @@
+from test_quota import legacy_new_args
 """No worker launch: validate new contracts and old persisted tasks through CLI."""
 import json
 import os
@@ -28,6 +29,7 @@ class EnvelopeTest(unittest.TestCase):
     def call(self, *args, ok=True):
         if args[0] == "new":
             args += ("--linear-waiver", "Owner waived Linear for synthetic fixture")
+            args += tuple(legacy_new_args(self.env['COS_STATE_DIR'], args[args.index('--owner') + 1]))
         result = subprocess.run([sys.executable, str(SCRIPT), *args], env=self.env,
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
