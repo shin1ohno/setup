@@ -157,6 +157,52 @@ def agy_cell(work_type, *, stage=None, failed_check=False):
     return {'model': model, 'effort': agy.VARIANTS[model], 'profile_isolated': False}
 
 
+def work_row(work_type, *, stage=None, review_author=None, failed_check=False, long_work=False, base_models=None):
+    """Return the fixed dispatch cells; this does not establish eligibility or quota."""
+    if type(failed_check) is not bool or type(long_work) is not bool:
+        raise ValueError('work classification flags must be boolean')
+    rows = {
+        'Implementation, well specified': ('codex', ('sonnet', 'medium'), ('gpt-6.1-sol', 'high')),
+        'Implementation, exacting': ('codex', ('opus', 'xhigh' if long_work else 'high'), ('gpt-6.1-sol', 'max')),
+        'Small edits, extraction': ('either', ('haiku', 'medium'), ('gpt-6-luna', 'low')),
+        'Review, security': ('review', ('opus', 'high'), ('gpt-6.1-sol', 'high')),
+        'Documents, PRDs': ('claude', ('opus', 'high'), None),
+        'Operations, infrastructure changes': ('either', ('opus', 'high'), ('gpt-6.1-sol', 'high')),
+        'Daily admin (mail, calendar)': ('claude', ('haiku', 'medium'), None),
+    }
+    if work_type == 'Implementation, ambiguous, multi-file or migration':
+        choices = {'plan': ('gpt-6.1-sol', 'xhigh'), 'build': ('gpt-6.1-terra', 'medium'),
+                   'failed-check fix': ('gpt-6.1-terra', 'high')}
+        if stage not in choices:
+            raise ValueError('ambiguous implementation requires a supported stage')
+        row = ('codex', ('opus', 'xhigh' if long_work else 'high'), choices[stage])
+    elif work_type == 'Research, many sources':
+        if stage not in {'readers', 'synthesis'}:
+            raise ValueError('research requires a supported stage')
+        row = ('claude', ('haiku', 'medium') if stage == 'readers' else ('opus', 'high'), None)
+    elif work_type == 'Checkable output (tests, verifier)':
+        if stage is not None or not isinstance(base_models, dict) or set(base_models) != {'claude', 'codex'} \
+                or any(not isinstance(value, str) or not value.strip() for value in base_models.values()):
+            raise ValueError('checkable output requires both original row models')
+        effort = 'high' if failed_check else 'low'
+        row = ('either', (base_models['claude'], effort), (base_models['codex'], effort))
+    elif work_type in rows and stage is None:
+        row = rows[work_type]
+    else:
+        raise ValueError('unsupported worker row or stage')
+    preferred, claude, codex = row
+    order = candidate_order(preferred, review_author=review_author)
+    agy_stage = stage if work_type in {'Implementation, ambiguous, multi-file or migration',
+                                       'Research, many sources'} else None
+    agy_model = agy_cell(work_type, stage=agy_stage, failed_check=failed_check)
+    cells = {'claude': {'model': claude[0], 'effort': claude[1]},
+             'codex': {'model': codex[0], 'effort': codex[1]} if codex else None,
+             'agy': agy_model}
+    return {'work_type': work_type, 'default': preferred, 'stage': stage, 'order': order, 'cells': cells,
+            'codex_quota_fallback': ({'model': 'gpt-6.1-sol', 'effort': 'high',
+                                      'source_row': 'Operations, infrastructure changes'} if codex is None else None)}
+
+
 def select(candidates, signals, now):
     """Choose only by structured status; callers must enforce policy and lineage."""
     skipped = []

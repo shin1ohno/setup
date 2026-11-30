@@ -12,6 +12,8 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('worker_row_default', 'quota.py', "'Implementation, well specified': ('codex', ('sonnet', 'medium'), ('gpt-6.1-sol', 'high'))", "'Implementation, well specified': ('claude', ('sonnet', 'medium'), ('gpt-6.1-sol', 'high'))", 'test_quota.NativeQuotaTest.test_worker_rows_preserve_default_and_existing_model_cells'),
+    ('worker_row_fallback', 'quota.py', "'codex_quota_fallback': ({'model': 'gpt-6.1-sol', 'effort': 'high',", "'codex_quota_fallback': ({'model': 'wrong', 'effort': 'high',", 'test_quota.NativeQuotaTest.test_worker_rows_preserve_default_and_existing_model_cells'),
     ('continuation_turn_bound', 'quota.py', 'len(rejected_turn.encode()) > 1024 * 1024', 'False', 'test_quota.QuotaDecisionTest.test_unresolved_denial_allows_only_explicit_disjoint_continuation'),
     ('native_prompt_bound', 'tasks.py', 'len(prompt.encode()) > 1024 * 1024', 'False', 'test_quota.NewTaskOriginTest.test_native_launch_freezes_first_and_resumed_turn_requests'),
     ('continuation_empty_remainder', 'quota.py', "if not isinstance(allowed, str) or not allowed.strip():", 'if False:', 'test_quota.QuotaDecisionTest.test_continuation_cannot_replay_an_operation_reference'),

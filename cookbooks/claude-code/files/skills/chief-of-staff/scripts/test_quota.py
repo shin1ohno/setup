@@ -81,6 +81,43 @@ class AgyContractTest(unittest.TestCase):
 
 
 class NativeQuotaTest(unittest.TestCase):
+    def test_worker_rows_preserve_default_and_existing_model_cells(self):
+        cases = [
+            ('Implementation, well specified', None, 'codex', ('sonnet', 'medium'), ('gpt-6.1-sol', 'high')),
+            ('Implementation, ambiguous, multi-file or migration', 'plan', 'codex', ('opus', 'high'), ('gpt-6.1-sol', 'xhigh')),
+            ('Implementation, ambiguous, multi-file or migration', 'build', 'codex', ('opus', 'high'), ('gpt-6.1-terra', 'medium')),
+            ('Implementation, ambiguous, multi-file or migration', 'failed-check fix', 'codex', ('opus', 'high'), ('gpt-6.1-terra', 'high')),
+            ('Implementation, exacting', None, 'codex', ('opus', 'high'), ('gpt-6.1-sol', 'max')),
+            ('Small edits, extraction', None, 'either', ('haiku', 'medium'), ('gpt-6-luna', 'low')),
+            ('Review, security', None, 'review', ('opus', 'high'), ('gpt-6.1-sol', 'high')),
+            ('Research, many sources', 'readers', 'claude', ('haiku', 'medium'), None),
+            ('Research, many sources', 'synthesis', 'claude', ('opus', 'high'), None),
+            ('Documents, PRDs', None, 'claude', ('opus', 'high'), None),
+            ('Operations, infrastructure changes', None, 'either', ('opus', 'high'), ('gpt-6.1-sol', 'high')),
+            ('Daily admin (mail, calendar)', None, 'claude', ('haiku', 'medium'), None),
+        ]
+        for work, stage, default, claude, codex in cases:
+            with self.subTest(work=work, stage=stage):
+                row = quota.work_row(work, stage=stage, review_author='claude' if default == 'review' else None)
+                self.assertEqual(row['default'], default)
+                self.assertEqual(tuple(row['cells']['claude'].values()), claude)
+                actual = row['cells']['codex']
+                self.assertEqual(tuple(actual.values()) if actual else None, codex)
+                if codex is None:
+                    self.assertEqual(row['codex_quota_fallback'], {'model': 'gpt-6.1-sol', 'effort': 'high',
+                                                                  'source_row': 'Operations, infrastructure changes'})
+                self.assertEqual(row['cells']['agy'], quota.agy_cell(work, stage=stage))
+        self.assertEqual(quota.work_row('Review, security', review_author='codex')['order'], ['claude', 'agy'])
+        self.assertEqual(quota.work_row('Implementation, exacting', long_work=True)['cells']['claude']['effort'], 'xhigh')
+        base = {'claude': 'sonnet', 'codex': 'gpt-fixture'}
+        check = quota.work_row('Checkable output (tests, verifier)', base_models=base, failed_check=True)
+        self.assertEqual(check['cells']['codex'], {'model': 'gpt-fixture', 'effort': 'high'})
+        self.assertEqual(check['cells']['agy']['model'], 'gemini-4-hydrogen-high')
+        for invalid in [('CoS itself', None), ('Research, many sources', None),
+                        ('Implementation, ambiguous, multi-file or migration', 'unknown')]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                quota.work_row(invalid[0], stage=invalid[1])
+
     def test_eligibility_skip_is_distinct_from_security_stop(self):
         order = ['codex', 'claude', 'agy']
         evidence = {'codex': {'status': 'infeasible', 'reason': 'no_declared_repository'},
