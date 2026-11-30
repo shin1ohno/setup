@@ -965,6 +965,12 @@ class NewTaskOriginTest(unittest.TestCase):
         tasks.save_task(self.root, task)
         accept = tasks.parser().parse_args(['update', task['id'], '--owner', 'controller', '--state', 'accepted',
                                            '--note', 'fixture', '--evidence', 'fixture'])
+        task['attempts'][-1]['observed_remote_cwd'] = '/remote/checkout'
+        tasks.save_task(self.root, task)
+        with self.assertRaisesRegex(ValueError, 'unavailable on the remote execution host'):
+            tasks.run(accept, self.root)
+        task['attempts'][-1].pop('observed_remote_cwd')
+        tasks.save_task(self.root, task)
         with self.assertRaisesRegex(ValueError, 'scope_changed_unattributed'):
             tasks.run(accept, self.root)
         saved = tasks.read_task(self.root, task['id'])

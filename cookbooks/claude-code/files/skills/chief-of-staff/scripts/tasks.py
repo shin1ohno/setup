@@ -3040,6 +3040,9 @@ def run(args, root):
             attempt = task['attempts'][-1]
             context = attempt.get('execution_context') or {}
             if context.get('workspace_mode') == 'repository_read':
+                target = (attempt.get('placement') or {}).get('target') or {}
+                if attempt.get('observed_remote_cwd') or target.get('machine_id'):
+                    raise ValueError('read-only scope verification is unavailable on the remote execution host')
                 before = context.get('read_scope_before')
                 if not isinstance(before, dict):
                     raise ValueError('read-only scope baseline is unavailable')
