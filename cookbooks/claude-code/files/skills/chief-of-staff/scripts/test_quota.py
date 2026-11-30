@@ -601,6 +601,18 @@ class LineageExecutionTest(unittest.TestCase):
         self.assertFalse(result['no_prior_execution'])
         self.assertFalse(result['history_incomplete'])
 
+    def test_durable_index_requires_every_frozen_member_receipt(self):
+        task = {'id': 'one', 'origin': {'request_key': 'request-1', 'action_id': 'action-1',
+                                        'receipt_sha256': 'a' * 64}, 'attempts': []}
+        member = {'task_id': 'one', 'request_key': 'request-1', 'action_id': 'action-1',
+                  'kind': 'member', 'origin_receipt_sha256': 'a' * 64}
+        index = dict(self.index([member]), schema='lineage-execution-v1')
+        self.assertTrue(quota.lineage_execution([task], 'request-1', 'action-1', index)['no_prior_execution'])
+        index['entries'] = []
+        self.assertFalse(quota.lineage_execution([task], 'request-1', 'action-1', index)['no_prior_execution'])
+        index['entries'] = [dict(member, origin_receipt_sha256='b' * 64)]
+        self.assertFalse(quota.lineage_execution([task], 'request-1', 'action-1', index)['no_prior_execution'])
+
     def test_pre_cutover_rerun_requires_validated_predecessor(self):
         old = {'id': 'old', 'pre_cutover': True, 'linear': {'child': 'SH1-123', 'parent': 'SH1-1'},
                'attempts': [{'number': 1, 'kind': 'codex'}]}

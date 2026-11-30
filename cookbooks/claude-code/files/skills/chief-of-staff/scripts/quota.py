@@ -665,7 +665,7 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
     known = {task.get('id'): task for task in tasks
              if (task.get('origin') or task).get('request_key') == request_key
              and (task.get('origin') or task).get('action_id') == action_id}
-    reserved, prior = set(), bool(pre_cutover)
+    reserved, member_ids, prior = set(), set(), bool(pre_cutover)
     missing = False
     for task in pre_cutover:
         for attempt in task.get('attempts', []):
@@ -681,7 +681,14 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
         if entry['task_id'] not in known:
             missing = True
         kind = entry.get('kind')
-        if kind == 'reserve':
+        if kind == 'member':
+            if not isinstance(entry.get('origin_receipt_sha256'), str) or not re.fullmatch(r'[a-f0-9]{64}', entry['origin_receipt_sha256']):
+                raise ValueError('lineage member lacks an origin receipt')
+            origin = (known.get(entry['task_id']) or {}).get('origin') or {}
+            if origin.get('receipt_sha256') != entry['origin_receipt_sha256']:
+                missing = True
+            member_ids.add(entry['task_id'])
+        elif kind == 'reserve':
             number = entry.get('attempt')
             if type(number) is not int or number < 1:
                 raise ValueError('lineage reservation number is invalid')
@@ -696,6 +703,8 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
         else:
             raise ValueError('unknown lineage execution event')
     for task_id, task in known.items():
+        if index.get('schema') == 'lineage-execution-v1' and task_id not in member_ids:
+            missing = True
         for attempt in task.get('attempts', []):
             if (task_id, attempt.get('number')) not in reserved:
                 missing = True
