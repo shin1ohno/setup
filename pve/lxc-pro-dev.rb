@@ -39,6 +39,10 @@ node.reverse_merge!(
   },
   codex_cli: { remote_control: true },
   herdr_core: { manage_history: true },
+  # journald cap (cookbooks/lxc-mask-unsupported-units): this CT wrote up to
+  # 31.6 MB/day of journal before #365 masked it, so the 128M default would
+  # keep about 4 days. 512M keeps about 16 days and is 0.6% of its free space.
+  lxc_journald: { system_max_use: "512M" },
 )
 
 include_cookbook "lxc-dev-workstation"
