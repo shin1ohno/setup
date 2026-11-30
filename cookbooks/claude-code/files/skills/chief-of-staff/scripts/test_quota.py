@@ -825,7 +825,8 @@ class NewTaskOriginTest(unittest.TestCase):
         proof = {'stopped': True, 'attempt': 1, 'nonce': 'nonce', 'receipt_sha256': digest,
                  'session': session, 'host': socket.gethostname(), 'started_at': started,
                  'front_available': True, 'front_owner': 'controller'}
-        with patch.object(tasks.placement, 'verify_policy_binding', return_value=False, create=True):
+        with patch.object(tasks.placement, 'verify_policy_binding', return_value=False, create=True), \
+             patch.object(tasks.placement, 'verify_quota_interruption', return_value=proof, create=True):
             with self.assertRaisesRegex(ValueError, 'binding verification'):
                 tasks.run(args, self.root)
         with patch.object(tasks.placement, 'verify_policy_binding', return_value=True, create=True), \
