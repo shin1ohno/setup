@@ -12,6 +12,11 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('lineage_predecessor', 'quota.py', 'if len(matches) != 1:', 'if False:', 'test_quota.LineageExecutionTest.test_pre_cutover_rerun_requires_validated_predecessor'),
+    ('lineage_spent', 'quota.py', "reserved.add((entry['task_id'], number))", 'pass', 'test_quota.LineageExecutionTest.test_prior_execution_and_budget_survive_rerun'),
+    ('lineage_execution', 'quota.py', "elif kind in {'start', 'helper_start', 'ambiguous_start'}:\n            prior = True", "elif kind in {'start', 'helper_start', 'ambiguous_start'}:\n            pass", 'test_quota.LineageExecutionTest.test_prior_execution_and_budget_survive_rerun'),
+    ('lineage_allocation', 'quota.py', "entry.get('unused_verified') is not True", 'False', 'test_quota.LineageExecutionTest.test_uncertain_allocations_never_prove_no_prior_execution'),
+
     ('origin_controller', 'quota.py', "receipt.get('controller_owner') != controller_owner", 'False', 'test_quota.OwnerRequestTest.test_origin_receipt_binds_source_and_excludes_tool_result'),
     ('origin_action', 'quota.py', "receipt.get('action_id') != action_id", 'False', 'test_quota.OwnerRequestTest.test_origin_receipt_binds_source_and_excludes_tool_result'),
     ('origin_source_hash', 'quota.py', 'hashlib.sha256(source).hexdigest() != source_digest', 'False', 'test_quota.OwnerRequestTest.test_origin_receipt_binds_source_and_excludes_tool_result'),

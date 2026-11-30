@@ -480,3 +480,59 @@ def owner_request(receipt_path, controller_owner, action_id):
         raise ValueError('unsupported owner-request source kind')
     return {'receipt': receipt, 'receipt_sha256': hashlib.sha256(raw).hexdigest(),
             'source_sha256': source_digest}
+
+
+def lineage_execution(tasks, request_key, action_id, index, *, child=None, parent=None, predecessor=None):
+    """Summarize durable lineage execution; unknown history never proves no prior work."""
+    if not isinstance(index, dict) or index.get('request_key') != request_key or index.get('action_id') != action_id:
+        raise ValueError('lineage execution index is missing or foreign')
+    entries = index.get('entries')
+    if not isinstance(entries, list) or not isinstance(tasks, list):
+        raise ValueError('lineage execution index is malformed')
+    pre_cutover = [task for task in tasks if task.get('pre_cutover') is True
+                   and child and task.get('linear', {}).get('child') == child
+                   and any(a.get('kind') in {'codex', 'agy'} for a in task.get('attempts', []))]
+    if pre_cutover:
+        matches = [task for task in pre_cutover if task.get('id') == predecessor
+                   and (task.get('linear', {}).get('child') == child
+                        or (parent and task.get('linear', {}).get('parent') == parent))]
+        if len(matches) != 1:
+            raise ValueError('pre-cutover predecessor must be declared and validated')
+    known = {task.get('id'): task for task in tasks if task.get('request_key') == request_key
+             and task.get('action_id') == action_id}
+    reserved, prior = set(), bool(pre_cutover)
+    missing = False
+    for task in pre_cutover:
+        for attempt in task.get('attempts', []):
+            number = attempt.get('number')
+            if type(number) is not int or number < 1:
+                raise ValueError('pre-cutover attempt number is invalid')
+            reserved.add((task['id'], number))
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get('task_id'), str):
+            raise ValueError('lineage execution entry is malformed')
+        if entry.get('request_key') != request_key or entry.get('action_id') != action_id:
+            raise ValueError('foreign entry in lineage execution index')
+        kind = entry.get('kind')
+        if kind == 'reserve':
+            number = entry.get('attempt')
+            if type(number) is not int or number < 1:
+                raise ValueError('lineage reservation number is invalid')
+            reserved.add((entry['task_id'], number))
+        elif kind in {'start', 'helper_start', 'ambiguous_start'}:
+            prior = True
+        elif kind == 'allocated_shell':
+            if entry.get('unused_verified') is not True:
+                missing = True
+        elif kind == 'pruned_task':
+            missing = True
+        else:
+            raise ValueError('unknown lineage execution event')
+    for task_id, task in known.items():
+        for attempt in task.get('attempts', []):
+            if (task_id, attempt.get('number')) not in reserved:
+                missing = True
+            if attempt.get('native_started') or attempt.get('start_unknown'):
+                prior = True
+    return {'spent_attempts': len(reserved), 'no_prior_execution': not prior and not missing,
+            'history_incomplete': missing, 'members': sorted(known)}

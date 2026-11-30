@@ -363,5 +363,44 @@ class OwnerRequestTest(unittest.TestCase):
             quota.owner_request(receipt_path, 'controller', 'action-1')
 
 
+class LineageExecutionTest(unittest.TestCase):
+    def index(self, entries=()):
+        return {'request_key': 'request-1', 'action_id': 'action-1', 'entries': list(entries)}
+
+    def test_prior_execution_and_budget_survive_rerun(self):
+        tasks_ = [{'id': 'first', 'request_key': 'request-1', 'action_id': 'action-1',
+                   'attempts': [{'number': 1, 'native_started': True}]},
+                  {'id': 'second', 'request_key': 'request-1', 'action_id': 'action-1', 'attempts': []}]
+        entry = {'task_id': 'first', 'request_key': 'request-1', 'action_id': 'action-1', 'kind': 'reserve', 'attempt': 1}
+        result = quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index([entry]))
+        self.assertEqual(result['spent_attempts'], 1)
+        self.assertFalse(result['no_prior_execution'])
+        tasks_[0]['attempts'][0].pop('native_started')
+        self.assertTrue(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index([entry]))['no_prior_execution'])
+        for kind in ('start', 'helper_start', 'ambiguous_start'):
+            event = dict(entry, kind=kind)
+            self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index([entry, event]))['no_prior_execution'])
+        self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index())['no_prior_execution'])
+
+    def test_pre_cutover_rerun_requires_validated_predecessor(self):
+        old = {'id': 'old', 'pre_cutover': True, 'linear': {'child': 'SH1-123', 'parent': 'SH1-1'},
+               'attempts': [{'number': 1, 'kind': 'codex'}]}
+        with self.assertRaises(ValueError):
+            quota.lineage_execution([old], 'request-1', 'action-1', self.index(), child='SH1-123')
+        with self.assertRaises(ValueError):
+            quota.lineage_execution([old], 'request-1', 'action-1', self.index(), child='SH1-123', predecessor='wrong')
+        value = quota.lineage_execution([old], 'request-1', 'action-1', self.index(), child='SH1-123', predecessor='old')
+        self.assertFalse(value['no_prior_execution'])
+        self.assertEqual(value['spent_attempts'], 1)
+
+    def test_uncertain_allocations_never_prove_no_prior_execution(self):
+        base = {'task_id': 'one', 'request_key': 'request-1', 'action_id': 'action-1', 'kind': 'allocated_shell'}
+        self.assertFalse(quota.lineage_execution([], 'request-1', 'action-1', self.index([base]))['no_prior_execution'])
+        base['unused_verified'] = True
+        self.assertTrue(quota.lineage_execution([], 'request-1', 'action-1', self.index([base]))['no_prior_execution'])
+        base['kind'] = 'pruned_task'
+        self.assertFalse(quota.lineage_execution([], 'request-1', 'action-1', self.index([base]))['no_prior_execution'])
+
+
 if __name__ == '__main__':
     unittest.main()
