@@ -2685,10 +2685,9 @@ def native_worker_foreground(backend, member):
     return {'pid': foreground[0].get('pid'), 'argv': foreground[0].get('argv')}
 
 
-def verify_started_attempt(root, task, attempt):
-    """Recheck a journaled Herdr native start against live process and receipt."""
+def read_started_receipt(root, task, attempt):
+    """Validate the immutable start receipt and ordered lineage entries."""
     import tasks
-    from types import SimpleNamespace
     member, start = attempt.get('placement') or {}, attempt.get('native_start') or {}
     target = member.get('target') or {}
     if (target.get('route') != 'herdr1' or target.get('machine_id') or start.get('state') != 'started'
@@ -2735,6 +2734,16 @@ def verify_started_attempt(root, task, attempt):
               and item.get('allocation_id') == member['allocation_id'] and item.get('start_receipt_sha256') == digest]
     if len(intents) != 1 or len(starts) != 1 or events.index(intents[0]) >= events.index(starts[0]):
         raise ValueError('native start has no ordered intent and start journal')
+    return document
+
+
+def verify_started_attempt(root, task, attempt):
+    """Recheck a journaled Herdr native start against live process and receipt."""
+    from types import SimpleNamespace
+    document = read_started_receipt(root, task, attempt)
+    member, start = attempt['placement'], attempt['native_start']
+    target, binding = member['target'], member['launch_binding']
+    selection = task.get('quota_selection') or {}
     args = SimpleNamespace(hc_session=None, herdr_session=target['session'], machine=None,
                            launch_file=Path(binding.get('path') or ''))
     backend = adapter(task['owner'], args)
@@ -2763,6 +2772,106 @@ def verify_agy_started(root, task, attempt):
     start = attempt['native_start']
     document = json.loads(read_bytes(start['receipt'], limit=1024 * 1024))
     return {'receipt_sha256': start['receipt_sha256'], 'process': document['process']}
+
+
+def process_group_is_empty(group, session, allowed_pids=()):
+    """Scan the worker's Linux group/session, with a positive control."""
+    if type(group) is not int or group <= 0 or type(session) is not int or session <= 0:
+        raise ValueError('native process group identity is invalid')
+    seen_self = False
+    occupied = []
+    for name in os.listdir('/proc'):
+        if not name.isdigit():
+            continue
+        try:
+            data = (Path('/proc') / name / 'stat').read_text().rsplit(') ', 1)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise ValueError('native process group inventory is incomplete') from error
+        if len(data) != 2 or len(data[1].split()) <= 19:
+            raise ValueError('native process group inventory is malformed')
+        fields = data[1].split()
+        if int(name) == os.getpid():
+            seen_self = True
+        if (fields[2] == str(group) or fields[3] == str(session)) and int(name) not in allowed_pids:
+            occupied.append(int(name))
+    if not seen_self:
+        raise ValueError('native process group inventory failed its positive control')
+    return not occupied
+
+
+def verify_stopped_attempt(root, task, attempt):
+    """Check a started worker's receipt, current shell and empty process group."""
+    from types import SimpleNamespace
+    document = read_started_receipt(root, task, attempt)
+    member, process = attempt['placement'], document.get('process') or {}
+    target = member['target']
+    if (type(process.get('pid')) is not int or type(process.get('process_group')) is not int
+            or type(process.get('session')) is not int or not str(process.get('start_identity') or '').isdigit()):
+        raise ValueError('native start receipt lacks process group identity')
+    args = SimpleNamespace(hc_session=None, herdr_session=target['session'], machine=None)
+    backend = adapter(task['owner'], args)
+    if backend.target != target:
+        raise ValueError('stopped worker target changed')
+    validate_record(root, backend, member)
+    group = history_group(read_registry(root), member['group_key'], member['generation'])
+    matching = [item for item in group['members'] if item.get('allocation_id') == member['allocation_id']]
+    if len(matching) != 1 or any(matching[0].get(key) != member.get(key) for key in
+            ('task_id', 'attempt', 'role', 'creation_receipt', 'creation_sha256', 'pane', 'terminal_id')):
+        raise ValueError('stopped worker allocation receipt changed')
+    item = backend.locate(member, backend.inventory())
+    if (item is None or item.get('workspace_id') != member['workspace_id'] or item.get('tab_id') != member['tab_id']):
+        raise ValueError('stopped worker allocation is absent or moved')
+    shell = capture_unused_shell(backend, member)
+    if shell != member.get('unused_shell') or shell['pid'] == process['pid']:
+        raise ValueError('stopped worker did not return to its recorded shell')
+    if not process_group_is_empty(process['process_group'], process['session'], {shell['pid']}):
+        raise ValueError('worker process group still has live or unreaped processes')
+    if capture_unused_shell(backend, member) != shell or not process_group_is_empty(
+            process['process_group'], process['session'], {shell['pid']}):
+        raise ValueError('stopped worker changed during settlement verification')
+    return {'start_receipt_sha256': attempt['native_start']['receipt_sha256'], 'shell': shell,
+            'process_group': process['process_group'], 'session': process['session'],
+            'coverage': 'process-group/session only; detached descendants are not observable'}
+
+
+def verify_lineage_settled(root, task):
+    """Require live receiving-state checks for every prior worker and helper."""
+    for attempt in task.get('attempts', []):
+        if attempt.get('start_unknown'):
+            return False
+        if attempt.get('helpers'):
+            return False
+        if attempt.get('native_started'):
+            evidence = [item.get('settlement') for item in task.get('history', [])
+                        if (item.get('settlement') or {}).get('attempt') == attempt.get('number')]
+            if not evidence or evidence[-1].get('no_background_work') is not True:
+                return False
+            if evidence[-1].get('native_end') != verify_stopped_attempt(root, task, attempt):
+                return False
+        elif attempt.get('placement'):
+            return False
+        elif any(attempt.get(field) for field in ('pane', 'terminal_id', 'session', 'native_session', 'observed_session')):
+            return False
+        elif task.get('state') in {'starting', 'running', 'reviewing', 'needs-user'}:
+            return False
+    return True
+
+
+def verify_settled_helpers(root, task, attempt):
+    return not bool(attempt.get('helpers'))
+
+
+def verify_quota_stop_settled(root, task):
+    return bool(task.get('worker_settled')) and verify_lineage_settled(root, task)
+
+
+def verify_agy_settlement(root, task, attempt, session):
+    if attempt.get('kind') != 'agy' or not re.fullmatch(
+            r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', str(session)):
+        raise ValueError('agy settlement session identity is invalid')
+    return verify_stopped_attempt(root, task, attempt)
 
 
 def start_worker(root, task, args, save_task):

@@ -324,6 +324,25 @@ class PlacementTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
             self.assertEqual(len([call for call in world.calls if call[3:5] == ['agent', 'start']]), 1)
+            stop = tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'needs-user',
+                                               '--note', 'fixture stopped'])
+            tasks.run(stop, self.root)
+            settle = tasks.parser().parse_args(['settle', task, '--owner', self.owner,
+                '--session-id', '63203c83-4313-414d-a39a-981ab955448c', '--note', 'fixture stopped',
+                '--evidence', 'fixture process and group checks'])
+            child = worker['process']
+            worker['process'] = None
+            with self.assertRaisesRegex(ValueError, 'process group still has'):
+                placement.verify_stopped_attempt(self.root, saved, saved['attempts'][-1])
+            with self.assertRaisesRegex(ValueError, 'process group still has'):
+                tasks.run(settle, self.root)
+            self.assertFalse(tasks.read_task(self.root, task)['worker_settled'])
+            child.terminate()
+            child.wait()
+            world.panes[-1]['agent_status'] = 'done'
+            settled = tasks.run(settle, self.root)['task']
+            self.assertTrue(settled['worker_settled'])
+            self.assertTrue(placement.verify_lineage_settled(self.root, settled))
 
     def test_auto_hc_does_not_create_before_native_start_verifier_exists(self):
         world = self.world('hc')

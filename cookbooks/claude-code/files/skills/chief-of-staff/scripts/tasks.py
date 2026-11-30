@@ -2820,6 +2820,16 @@ def run(args, root):
         if not args.owner or task["state"] not in {"needs-user", "cancelled"} or not task["attempts"]:
             raise ValueError("settle requires an owned needs-user/cancelled attempt")
         attempt = task["attempts"][-1]
+        native_end = None
+        if attempt.get('kind') == 'agy':
+            if not placement.verify_settled_helpers(root, task, attempt):
+                raise ValueError('settlement requires verified stopped helpers')
+        elif attempt.get('native_started'):
+            if not placement.verify_settled_helpers(root, task, attempt):
+                raise ValueError('settlement requires verified stopped helpers')
+            native_end = placement.verify_stopped_attempt(root, task, attempt)
+        elif task.get('quota_policy') == 'auto-v1':
+            raise ValueError('settlement requires a verified native start and end')
         if attempt.get('kind') == 'agy':
             session = args.session_id or attempt.get('observed_session')
             if not session or not re.fullmatch(UUID, session):
@@ -2827,6 +2837,7 @@ def run(args, root):
             if not hasattr(placement, 'verify_agy_settlement'):
                 raise ValueError('agy start receipt verification is unavailable')
             start_receipt = placement.verify_agy_settlement(root, task, attempt, session)
+            native_end = start_receipt
             native_root = Path.home() / '.gemini' / 'antigravity-cli'
             transcript = native_root / 'brain' / session / '.system_generated' / 'logs' / 'transcript.jsonl'
             metadata = native_root / 'cache' / 'conversation_metadata.json'
@@ -2854,7 +2865,8 @@ def run(args, root):
             raise ValueError("settled needs-user worker requires a recorded native session UUID")
         task["worker_settled"] = True
         event(task, "Worker settled; no outstanding background work: " + args.note, args.evidence)
-        task['history'][-1]['settlement']=dict(attempt=attempt['number'],native_session=session,no_background_work=True)
+        task['history'][-1]['settlement']=dict(attempt=attempt['number'],native_session=session,
+                                               no_background_work=True, native_end=native_end)
     elif args.command == 'placement-prune':
         result.update(placement.prune_placement(root,task,args,model_matches))
         event(task,'Pruned only the finished allocation leaf; retained anchor')
