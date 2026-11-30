@@ -159,7 +159,9 @@ def agy_cell(work_type, *, stage=None, failed_check=False):
 
 def work_row(work_type, *, stage=None, review_author=None, failed_check=False, long_work=False, base_models=None):
     """Return the fixed dispatch cells; this does not establish eligibility or quota."""
-    if type(failed_check) is not bool or type(long_work) is not bool:
+    if (not isinstance(work_type, str) or (stage is not None and not isinstance(stage, str))
+            or (review_author is not None and not isinstance(review_author, str))
+            or type(failed_check) is not bool or type(long_work) is not bool):
         raise ValueError('work classification flags must be boolean')
     rows = {
         'Implementation, well specified': ('codex', ('sonnet', 'medium'), ('gpt-6.1-sol', 'high')),
@@ -201,6 +203,58 @@ def work_row(work_type, *, stage=None, review_author=None, failed_check=False, l
     return {'work_type': work_type, 'default': preferred, 'stage': stage, 'order': order, 'cells': cells,
             'codex_quota_fallback': ({'model': 'gpt-6.1-sol', 'effort': 'high',
                                       'source_row': 'Operations, infrastructure changes'} if codex is None else None)}
+
+
+def selection_request(document, task, task_dir, owner_epoch):
+    """Validate a controller proposal; returned eligibility is not launch authority."""
+    fields = {'schema', 'task_id', 'owner_epoch', 'origin_receipt_sha256', 'work_type', 'stage',
+              'review_author', 'failed_check', 'long_work', 'base_models', 'profile', 'route',
+              'allowed_harnesses', 'required_tools', 'plans'}
+    if (not isinstance(document, dict) or set(document) != fields
+            or document.get('schema') != 'quota-selection-request-v1'
+            or document.get('task_id') != task.get('id') or document.get('owner_epoch') != owner_epoch
+            or document.get('origin_receipt_sha256') != (task.get('origin') or {}).get('receipt_sha256')
+            or not re.fullmatch(r'[a-f0-9]{64}', str(document.get('origin_receipt_sha256') or ''))):
+        raise ValueError('selection proposal scope or schema differs from the task')
+    profile, route = document['profile'], document['route']
+    if (not isinstance(profile, str) or profile not in {'common', 'dev', 'cos', 'writing'}
+            or not isinstance(route, str) or route not in {'hc', 'herdr1'}):
+        raise ValueError('selection proposal needs a supported local route and profile')
+    allowed, tools, plans = document['allowed_harnesses'], document['required_tools'], document['plans']
+    if (not isinstance(allowed, list) or not allowed
+            or any(not isinstance(item, str) or item not in {'claude', 'codex', 'agy'} for item in allowed)
+            or len(set(allowed)) != len(allowed) or not isinstance(tools, list)
+            or any(not isinstance(item, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', item) for item in tools)
+            or len(set(tools)) != len(tools)
+            or not isinstance(plans, dict) or any(key not in {'claude', 'codex', 'agy'} for key in plans)):
+        raise ValueError('selection proposal has invalid boundaries, tools or plans')
+    row = work_row(document['work_type'], stage=document['stage'], review_author=document['review_author'],
+                   failed_check=document['failed_check'], long_work=document['long_work'],
+                   base_models=document['base_models'])
+    mode = task.get('workspace_mode')
+    if not isinstance(mode, str) or mode not in {'repository_read', 'repository_write', 'no_repository'}:
+        raise ValueError('selection workspace mode is unavailable')
+    eligible, excluded = [], []
+    for name in row['order']:
+        reason = ('owner_data_boundary' if name not in allowed else
+                  'route_unsupported' if name == 'agy' and route != 'herdr1' else
+                  'repository_not_declared' if name == 'codex' and mode == 'no_repository' else None)
+        if reason:
+            excluded.append({'candidate': name, 'reason': reason})
+            continue
+        reference = plans.get(name)
+        if (not isinstance(reference, dict) or set(reference) != {'path', 'sha256'}
+                or not isinstance(reference.get('path'), str)
+                or not Path(reference['path']).is_absolute()
+                or '..' in Path(reference['path']).parts
+                or not Path(reference['path']).is_relative_to(Path(task_dir))
+                or not re.fullmatch(r'[a-f0-9]{64}', str(reference.get('sha256') or ''))):
+            raise ValueError('eligible candidate lacks a task-contained prepared plan')
+        eligible.append(name)
+    if not eligible:
+        raise ValueError('selection proposal has no eligible candidate')
+    return {'authority': 'proposal_only', 'row': row, 'candidates': eligible, 'excluded': excluded,
+            'required_tools': list(tools), 'profile': profile, 'route': route}
 
 
 def select(candidates, signals, now):

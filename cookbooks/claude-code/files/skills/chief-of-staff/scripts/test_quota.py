@@ -81,6 +81,34 @@ class AgyContractTest(unittest.TestCase):
 
 
 class NativeQuotaTest(unittest.TestCase):
+    def test_selection_proposal_prefilters_scope_before_quota_walk(self):
+        root = Path('/fixture/task')
+        task = {'id': '0011223344556677', 'origin': {'receipt_sha256': 'a' * 64},
+                'workspace_mode': 'no_repository'}
+        document = {'schema': 'quota-selection-request-v1', 'task_id': task['id'], 'owner_epoch': 'b' * 64,
+            'origin_receipt_sha256': 'a' * 64, 'work_type': 'Documents, PRDs', 'stage': None,
+            'review_author': None, 'failed_check': False, 'long_work': False, 'base_models': None,
+            'profile': 'writing', 'route': 'herdr1', 'allowed_harnesses': ['codex', 'claude', 'agy'],
+            'required_tools': [], 'plans': {name: {'path': str(root / (name + '.json')), 'sha256': 'c' * 64}
+                                           for name in ('codex', 'claude', 'agy')}}
+        result = quota.selection_request(document, task, root, 'b' * 64)
+        self.assertEqual(result['authority'], 'proposal_only')
+        self.assertEqual(result['candidates'], ['claude', 'agy'])
+        self.assertEqual(result['excluded'], [{'candidate': 'codex', 'reason': 'repository_not_declared'}])
+        document['route'] = 'hc'
+        result = quota.selection_request(document, task, root, 'b' * 64)
+        self.assertEqual(result['candidates'], ['claude'])
+        self.assertIn({'candidate': 'agy', 'reason': 'route_unsupported'}, result['excluded'])
+        changed = dict(document, owner_epoch='f' * 64)
+        with self.assertRaisesRegex(ValueError, 'scope or schema'):
+            quota.selection_request(changed, task, root, 'b' * 64)
+        changed = dict(document, plans={'claude': {'path': '/foreign/plan', 'sha256': 'c' * 64}})
+        with self.assertRaisesRegex(ValueError, 'task-contained prepared plan'):
+            quota.selection_request(changed, task, root, 'b' * 64)
+        changed = dict(document, allowed_harnesses=[{}])
+        with self.assertRaisesRegex(ValueError, 'invalid boundaries'):
+            quota.selection_request(changed, task, root, 'b' * 64)
+
     def test_worker_rows_preserve_default_and_existing_model_cells(self):
         cases = [
             ('Implementation, well specified', None, 'codex', ('sonnet', 'medium'), ('gpt-6.1-sol', 'high')),
