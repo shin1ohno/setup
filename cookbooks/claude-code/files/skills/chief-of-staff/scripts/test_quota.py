@@ -742,6 +742,22 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'lineage still has an active writer'):
             tasks.run(args, self.root)
 
+    def test_remote_codex_and_auto_v1_refuse_before_allocation(self):
+        task = tasks.run(self.args(), self.root)['task']
+        task['state'] = 'starting'
+        for policy, kind in [('legacy', 'codex'), ('auto-v1', 'claude')]:
+            task['quota_policy'] = policy
+            task['attempts'] = [{'number': 1, 'kind': kind, 'route': 'herdr'}]
+            tasks.save_task(self.root, task)
+            args = tasks.parser().parse_args(['worker-open', task['id'], '--owner', 'controller',
+                '--herdr-session', 'fixture', '--machine', 'remote'])
+            with self.subTest(policy=policy, kind=kind), patch.object(tasks.placement, 'open_allocation',
+                    return_value={'placement': {'role': 'worker', 'pane': 'fixture'}}) as allocation:
+                with self.assertRaisesRegex(ValueError, 'remote Codex and auto-v1'):
+                    tasks.run(args, self.root)
+                allocation.assert_not_called()
+            self.assertNotIn('placement', tasks.read_task(self.root, task['id'])['attempts'][0])
+
     def test_lineage_budget_extension_uses_owner_decision_file(self):
         first = tasks.run(self.args(), self.root)['task']
         first['attempts'] = [{'number': 1, 'kind': 'claude'}, {'number': 2, 'kind': 'claude'},

@@ -1421,6 +1421,10 @@ def run(args, root):
     strict = task.get("contract") == "envelope-v1"
     if (args.owner and args.owner != task["owner"]) or (strict and args.command != "show" and not args.owner):
         raise ValueError("mutation requires this task's verified controller owner")
+    if args.command in {'worker-open', 'helper-open', 'helper-delegate'} and getattr(args, 'machine', None):
+        harness = (task.get('attempts') or [{}])[-1].get('kind')
+        if harness == 'codex' or task.get('quota_policy') == 'auto-v1':
+            raise ValueError('remote Codex and auto-v1 worker allocation are disabled')
     if args.command in {'attempt', 'launch-command', 'worker-open', 'helper-open', 'helper-delegate',
                         'helper', 'worker-start', 'helper-start'}:
         harness = getattr(args, 'kind', None) or (task.get('attempts') or [{}])[-1].get('kind')
