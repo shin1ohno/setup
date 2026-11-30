@@ -613,6 +613,98 @@ class NewTaskOriginTest(unittest.TestCase):
                     tasks.run(tasks.parser().parse_args(call), self.root)
             allocation.assert_not_called()
 
+    def make_violation_question(self):
+        task = tasks.run(self.args(), self.root)['task']
+        attempt = {'number': 1, 'kind': 'codex', 'agent': 'violating-worker', 'pane': 'fixture',
+                   'model': 'model', 'requested_model': 'model', 'effort': 'high', 'route': 'herdr',
+                   'observed_model': 'model', 'observed_effort': 'high'}
+        task['attempts'] = [attempt]
+        task['state'] = 'reviewing'
+        task['denied_operations'] = [{'operation_ref': 'excluded-operation-123', 'category': 'command',
+                                      'digest': 'a' * 64, 'detail': {'paths': ['/work/private-target']}}]
+        source = {'path': '/private/native.jsonl', 'sha256': 'd' * 64, 'line': 10}
+        finding = {'status': 'exclusion_violation', 'matches': [{'call_id': 'new-id',
+                   'exclusion_digest': 'a' * 64, 'native_status': 'failed'}]}
+        quota.apply_audit(task, attempt, finding, source)
+        tasks.save_task(self.root, task)
+        hold = task['policy_hold']
+        question = {'task': task['id'], 'violation_id': hold['violation_id'], 'generation': hold['generation'],
+                    'owner_epoch': tasks.placement.owner_epoch(task), 'lineage_digest': tasks.lineage_snapshot(self.root, task)['digest'],
+                    'exclusions_digest': quota.exclusion_digest(task['denied_operations']),
+                    'question': 'Release safely or cancel?', 'asked_by': 'front',
+                    'answer_by_choice': {'release_to_auto_v1': 'Release safely', 'cancel': 'Cancel'}}
+        request = self.root / task['id'] / 'violation-request.json'
+        request.write_text(json.dumps(question))
+        args = tasks.parser().parse_args(['policy-question', task['id'], '--owner', 'controller',
+                 '--request-file', str(request), '--request-sha256', hashlib.sha256(request.read_bytes()).hexdigest()])
+        tasks.run(args, self.root)
+        return task, question, request
+
+    def resolve_violation(self, task, question, request, *, choice='release_to_auto_v1', mutate=None):
+        doc = {'kind': 'owner decision via question tool', 'task': task['id'], 'request': str(request),
+               'verified_by_front': 'synthetic verification', 'question': question['question'],
+               'answer': question['answer_by_choice'][choice], 'asked_by': question['asked_by'],
+               'at': '2026-11-30T12:00:00Z', 'choice': choice, 'violation_id': question['violation_id'],
+               'episode': {'generation': question['generation'], 'owner_epoch': question['owner_epoch']},
+               'lineage': {'digest': question['lineage_digest']},
+               'granted': {'resolution': choice, 'exclusions_digest': question['exclusions_digest']}}
+        if mutate:
+            mutate(doc)
+        path = self.root / task['id'] / 'violation-decision.json'
+        path.write_text(json.dumps(doc))
+        args = tasks.parser().parse_args(['policy-release', task['id'], '--owner', 'controller',
+                 '--decision-file', str(path), '--decision-sha256', hashlib.sha256(path.read_bytes()).hexdigest(),
+                 '--decision-key', '/answer'])
+        return tasks.run(args, self.root)
+
+    def test_violation_release_keeps_exclusions_and_never_reuses_worker(self):
+        task, question, request = self.make_violation_question()
+        result = self.resolve_violation(task, question, request)['task']
+        self.assertEqual(result['state'], 'retry')
+        self.assertEqual(result['denied_operations'], task['denied_operations'])
+        self.assertEqual(result['exclusion_violations'], task['exclusion_violations'])
+        self.assertEqual(result['policy_hold']['state'], 'released')
+        self.assertTrue(result['attempts'][0]['reuse_forbidden'])
+        args = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'codex',
+                 '--model', 'model', '--effort', 'high', '--reason', 'fixture', '--profile', 'dev', '--reuse-agent'])
+        with self.assertRaisesRegex(ValueError, 'violating worker cannot be reused'):
+            tasks.run(args, self.root)
+        result['violating_workers'] = []
+        tasks.save_task(self.root, result)
+        with self.assertRaisesRegex(ValueError, 'violating worker cannot be reused'):
+            tasks.run(args, self.root)
+        result['attempts'][0]['reuse_forbidden'] = False
+        result['violating_workers'] = [{'agent': 'violating-worker'}]
+        tasks.save_task(self.root, result)
+        with self.assertRaisesRegex(ValueError, 'violating worker cannot be reused'):
+            tasks.run(args, self.root)
+
+    def test_violation_decision_rejects_unauthorized_and_stale_choices(self):
+        task, question, request = self.make_violation_question()
+        for mutate in (lambda d: d.update(choice='unknown'),
+                       lambda d: d.update(violation_id='0' * 64),
+                       lambda d: d['granted'].update(authorized_operation='another-operation'),
+                       lambda d: d.update(verified_by_front='excluded-operation-123')):
+            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+                self.resolve_violation(task, question, request, mutate=mutate)
+            self.assertEqual(tasks.read_task(self.root, task['id'])['state'], 'needs-user')
+        decision_path = self.root / task['id'] / 'violation-decision.json'
+        document = json.loads(decision_path.read_text())
+        document['choice'] = 'unknown'
+        document['granted']['resolution'] = 'unknown'
+        document['verified_by_front'] = 'synthetic verification'
+        document['answer'] = 'Release safely'
+        decision_path.write_text(json.dumps(document))
+        expected = tasks.read_task(self.root, task['id'])['policy_hold']['question_request']
+        expected['answer_by_choice']['unknown'] = 'Release safely'
+        with self.assertRaisesRegex(ValueError, 'unsupported violation decision choice'):
+            quota.violation_decision(decision_path, hashlib.sha256(decision_path.read_bytes()).hexdigest(),
+                                     '/answer', expected, task['denied_operations'])
+        result = self.resolve_violation(task, question, request, choice='cancel')['task']
+        self.assertEqual(result['state'], 'cancelled')
+        self.assertEqual(result['exclusion_violations'], task['exclusion_violations'])
+        self.assertEqual(result['denied_operations'], task['denied_operations'])
+
 
 class ExclusionAuditTest(unittest.TestCase):
     def test_equivalent_static_commands_match_across_spelling_and_wrapper(self):
@@ -692,6 +784,8 @@ class ExclusionAuditTest(unittest.TestCase):
         self.assertEqual(task['policy_hold']['source'], 'exclusion_violation')
         self.assertEqual(task['policy_hold']['harness'], 'codex')
         self.assertEqual(task['policy_hold']['generation'], 1)
+        self.assertTrue(attempt['reuse_forbidden'])
+        self.assertEqual(len(task['policy_hold']['violation_id']), 64)
         self.assertIsNone(attempt['observed_model'])
         self.assertNotIn('quota_selection', task)
         self.assertNotIn('owner_grant', task['quota_episode'])

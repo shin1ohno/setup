@@ -217,7 +217,7 @@ def parser():
     journal = sub.add_parser("journal", help="Append one line to today's controller journal")
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
-    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota-resolve", "receive", "observe",
+    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota-resolve", "policy-question", "policy-release", "receive", "observe",
                  "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "placement-prune", "settle", "launch-command", "wait-on"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
@@ -320,7 +320,10 @@ def parser():
             cmd.add_argument("--evidence", action="append", type=nonempty, default=[])
             cmd.add_argument("--check", type=nonempty,
                              help="ID printed by an earlier `check` call (envelope-v1 accepted)")
-        elif name == "quota-resolve":
+        elif name == "policy-question":
+            cmd.add_argument("--request-file", required=True, type=Path)
+            cmd.add_argument("--request-sha256", required=True, type=nonempty)
+        elif name in {"quota-resolve", "policy-release"}:
             cmd.add_argument("--decision-file", required=True, type=Path)
             cmd.add_argument("--decision-sha256", required=True, type=nonempty)
             cmd.add_argument("--decision-key", required=True, type=nonempty)
@@ -1184,6 +1187,11 @@ def audit_attempt(root, task, attempt):
         for finding in result['findings']:
             statuses.append(finding['status'])
             quota.apply_audit(task, attempt, finding, finding['source'])
+            hold = task.get('policy_hold') or {}
+            if hold.get('source') == 'exclusion_violation' and hold.get('state') == 'active':
+                hold['lineage_digest'] = lineage_snapshot(root, task)['digest']
+                hold['owner_epoch'] = placement.owner_epoch(task)
+                hold['exclusions_digest'] = quota.exclusion_digest(exclusions)
         if 'exclusion_violation' in statuses:
             return 'exclusion_violation'
         if 'audit_unverified' in statuses:
@@ -1312,6 +1320,7 @@ def run(args, root):
                         "spent_attempts": sum(len(item.get('attempts', [])) for item in predecessors),
                         "history_complete": False},
             "denied_operations": denied,
+            "violating_workers": [worker for item in predecessors for worker in item.get('violating_workers', [])],
         }
         if active_episodes:
             task['quota_episode'] = active_episodes[0]
@@ -1473,6 +1482,67 @@ def run(args, root):
                 "previous": previous, "acceptance": args.acceptance,
                 "attempt": len(task["attempts"])}
             record_cleared_wait(task, cleared)
+    elif args.command == 'policy-question':
+        hold = task.get('policy_hold') or {}
+        if hold.get('state') != 'active' or hold.get('source') != 'exclusion_violation':
+            raise ValueError('policy question requires an active exclusion violation')
+        path = args.request_file
+        if not path.is_absolute() or not path.is_relative_to(task_path(root, task['id']).parent):
+            raise ValueError('policy question request must be inside the task directory')
+        raw = agy.read_regular(path, limit=1024 * 1024)
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest != args.request_sha256:
+            raise ValueError('policy question request digest changed')
+        try:
+            question = json.loads(raw)
+        except (ValueError, UnicodeDecodeError) as error:
+            raise ValueError('invalid policy question request') from error
+        expected = {'violation_id': hold.get('violation_id'), 'task': task['id'],
+                    'generation': hold.get('generation'), 'owner_epoch': placement.owner_epoch(task),
+                    'lineage_digest': lineage_snapshot(root, task)['digest'],
+                    'exclusions_digest': quota.exclusion_digest(task.get('denied_operations') or [])}
+        if not isinstance(question, dict) or any(question.get(k) != v for k, v in expected.items()):
+            raise ValueError('policy question request scope changed')
+        answers = question.get('answer_by_choice')
+        if (not isinstance(question.get('question'), str) or not question['question'].strip()
+                or not isinstance(question.get('asked_by'), str) or not question['asked_by'].strip()
+                or not isinstance(answers, dict) or set(answers) != {'release_to_auto_v1', 'cancel'}
+                or any(not isinstance(answer, str) or not answer.strip() for answer in answers.values())
+                or len(set(answers.values())) != 2):
+            raise ValueError('policy question must present exactly the approved choices')
+        old = hold.get('question_request')
+        if old and old.get('sha256') != digest:
+            raise ValueError('policy question already exists for this violation')
+        hold['question_request'] = {'path': str(path), 'sha256': digest, 'question': question['question'],
+                                    'asked_by': question['asked_by'], 'answer_by_choice': answers,
+                                    **expected}
+        event(task, 'Recorded exclusion-violation question intent', [str(path)])
+    elif args.command == 'policy-release':
+        hold = task.get('policy_hold') or {}
+        if hold.get('state') != 'active' or hold.get('source') != 'exclusion_violation':
+            raise ValueError('policy release requires an active exclusion violation')
+        request = hold.get('question_request') or {}
+        if (request.get('violation_id') != hold.get('violation_id')
+                or request.get('generation') != hold.get('generation')
+                or request.get('owner_epoch') != placement.owner_epoch(task)
+                or request.get('lineage_digest') != lineage_snapshot(root, task)['digest']
+                or request.get('exclusions_digest') != quota.exclusion_digest(task.get('denied_operations') or [])):
+            raise ValueError('exclusion-violation question is missing or stale')
+        question_bytes = agy.read_regular(request['path'], limit=1024 * 1024)
+        if hashlib.sha256(question_bytes).hexdigest() != request['sha256']:
+            raise ValueError('exclusion-violation question request changed')
+        decision = quota.violation_decision(args.decision_file, args.decision_sha256, args.decision_key,
+                                            request, task.get('denied_operations') or [])
+        if decision['choice'] == 'release_to_auto_v1' and task.get('quota_policy') != 'auto-v1':
+            raise ValueError('this decision cannot migrate a legacy quota contract')
+        if decision['choice'] == 'cancel' and task.get('linear') and task['linear'].get('state') != 'Canceled':
+            raise ValueError('record Linear Canceled before cancelling the task')
+        hold['state'] = 'released'
+        hold['resolution'] = decision
+        task.setdefault('policy_events', []).append(dict(hold))
+        task.pop('quota_selection', None)
+        task['state'] = 'retry' if decision['choice'] == 'release_to_auto_v1' else 'cancelled'
+        event(task, 'Owner resolved exclusion violation: ' + decision['choice'], [str(args.decision_file)])
     elif args.command == 'quota-resolve':
         episode = task.get('quota_episode')
         if not isinstance(episode, dict) or episode.get('state') not in {
@@ -1592,13 +1662,18 @@ def run(args, root):
         lineage = lineage_snapshot(root, task)
         if lineage['spent'] >= task["max_attempts"]:
             raise ValueError("attempt budget exhausted over request lineage; explicit user extension required")
+        previous = task["attempts"][-1] if task["attempts"] else None
+        violating = task.get('violating_workers') or []
+        if args.reuse_agent and previous and (previous.get('reuse_forbidden') or any(
+                previous.get(field) and previous.get(field) == worker.get(field)
+                for worker in violating for field in ('agent', 'pane', 'terminal_id', 'native_session'))):
+            raise ValueError('a violating worker cannot be reused')
         if task.get('quota_policy') == 'auto-v1':
             raise ValueError('auto-v1 requires a registered quota selection')
         if args.default_plan:
             raise ValueError('default-plan is agy-only')
         if strict and (args.model == "default" or not args.effort):
             raise ValueError("choose an explicit model and effort before dispatch")
-        previous = task["attempts"][-1] if task["attempts"] else None
         if args.reuse_agent and task.get("fresh_worker"):
             raise ValueError("user requires a fresh worker; agent reuse is forbidden")
         if args.reuse_agent and (previous is None or previous["kind"] != args.kind

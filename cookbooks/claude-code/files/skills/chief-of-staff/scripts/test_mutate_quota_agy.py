@@ -12,6 +12,14 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('violation_release_exclusions', 'tasks.py', "hold['state'] = 'released'", "hold['state'] = 'released'\n        task['denied_operations'] = []", 'test_quota.NewTaskOriginTest.test_violation_release_keeps_exclusions_and_never_reuses_worker'),
+    ('violation_release_record', 'tasks.py', "hold['state'] = 'released'", "hold['state'] = 'released'\n        task['exclusion_violations'] = []", 'test_quota.NewTaskOriginTest.test_violation_release_keeps_exclusions_and_never_reuses_worker'),
+    ('violation_reuse', 'tasks.py', "if args.reuse_agent and previous and (previous.get('reuse_forbidden') or any(", "if args.reuse_agent and previous and (False or any(", 'test_quota.NewTaskOriginTest.test_violation_release_keeps_exclusions_and_never_reuses_worker'),
+    ('violation_choice', 'quota.py', "choice not in {'release_to_auto_v1', 'cancel'}", 'False', 'test_quota.NewTaskOriginTest.test_violation_decision_rejects_unauthorized_and_stale_choices'),
+    ('violation_stale', 'quota.py', "doc['violation_id'] != expected.get('violation_id')", 'False', 'test_quota.NewTaskOriginTest.test_violation_decision_rejects_unauthorized_and_stale_choices'),
+    ('violation_grant_fields', 'quota.py', "set(granted) != {'resolution', 'exclusions_digest'}", 'False', 'test_quota.NewTaskOriginTest.test_violation_decision_rejects_unauthorized_and_stale_choices'),
+    ('violation_operation_names', 'quota.py', 'any(value in field for value in forbidden for field in fields)', 'False', 'test_quota.NewTaskOriginTest.test_violation_decision_rejects_unauthorized_and_stale_choices'),
+
     ('audit_actual_acceptance', 'tasks.py', "if args.state == 'accepted' and task.get('denied_operations') and task.get('attempts'):", 'if False:', 'test_quota.ExclusionAuditTest.test_actual_acceptance_records_violation_before_refusal'),
     ('audit_stopped_proof', 'tasks.py', "if verifier is None or before is None:\n            task['audit_pending'] = True\n            return 'audit_unverified'", "if verifier is None or before is None:\n            before = {'forged': True}\n            verifier = lambda *args: before", 'test_quota.ExclusionAuditTest.test_actual_acceptance_rechecks_bound_audit_and_allows_nonoverlap'),
     ('audit_proof_stability', 'tasks.py', 'if end != before:', 'if False:', 'test_quota.ExclusionAuditTest.test_actual_acceptance_rechecks_bound_audit_and_allows_nonoverlap'),
@@ -71,12 +79,12 @@ MUTATIONS = [
     ('origin_tool_result', 'quota.py', "item.get('type') == 'text'", 'True', 'test_quota.OwnerRequestTest.test_origin_receipt_binds_source_and_excludes_tool_result'),
     ('origin_question_pointer', 'quota.py', "not locator.endswith('/answer')", 'False', 'test_quota.OwnerRequestTest.test_origin_receipt_binds_source_and_excludes_tool_result'),
 
-    ('decision_question', 'quota.py', "doc['question'] != expected.get('question')", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
-    ('decision_controller', 'quota.py', "doc['asked_by'] != expected.get('asked_by')", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
+    ('decision_question', 'quota.py', "if doc['question'] != expected.get('question') or doc['asked_by'] != expected.get('asked_by'):", "if False or doc['asked_by'] != expected.get('asked_by'):", 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
+    ('decision_controller', 'quota.py', "if doc['question'] != expected.get('question') or doc['asked_by'] != expected.get('asked_by'):", "if doc['question'] != expected.get('question') or False:", 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
 
-    ('decision_kind', 'quota.py', "doc.get('kind') != 'owner decision via question tool'", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
+    ('decision_kind', 'quota.py', "if not isinstance(doc, dict) or doc.get('kind') != 'owner decision via question tool':", "if not isinstance(doc, dict) or False:", 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
     ('decision_hash', 'quota.py', "if hashlib.sha256(raw).hexdigest() != digest:\n        raise ValueError('decision digest changed')", "if False:\n        raise ValueError('decision digest changed')", 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
-    ('decision_pointer', 'quota.py', "_pointer(doc, pointer) != doc['answer']", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
+    ('decision_pointer', 'quota.py', "if _pointer(doc, pointer) != doc['answer']:", 'if False:', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
     ('decision_answer', 'quota.py', "choices[choice] != doc['answer']", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
     ('decision_scope', 'quota.py', "actual != {k: expected[k] for k in required}", 'False', 'test_quota.QuotaDecisionTest.test_decision_binds_question_answer_episode_lineage_and_scope'),
 

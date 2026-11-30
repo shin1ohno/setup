@@ -782,10 +782,17 @@ def apply_audit(task, attempt, finding, source):
         if new:
             violations.extend(new)
             previous = task.get('policy_hold') or {}
+            keys = [item['key'] for item in new]
+            violation_id = hashlib.sha256(json.dumps(keys, sort_keys=True).encode()).hexdigest()
+            # Controller resolution of Y3 extends decisions-1615 r1 and decision-v2-release.
             task['policy_hold'] = {'state': 'active', 'source': 'exclusion_violation',
                                    'harness': attempt['kind'], 'generation': previous.get('generation', 0) + 1,
                                    'task': task['id'], 'attempt': attempt['number'],
-                                   'violation_keys': [item['key'] for item in new]}
+                                   'violation_keys': keys, 'violation_id': violation_id}
+            attempt['reuse_forbidden'] = True
+            worker = {field: attempt.get(field) for field in ('agent', 'pane', 'terminal_id', 'native_session')}
+            if any(worker.values()) and worker not in task.setdefault('violating_workers', []):
+                task['violating_workers'].append(worker)
             task.setdefault('policy_events', []).append(dict(task['policy_hold']))
             task['state'] = 'needs-user'
             task.pop('quota_selection', None)
@@ -889,3 +896,80 @@ def audit_codex_stream(path, session, cwd, since, exclusions):
                 'cwd': cwd, 'findings': findings}
     finally:
         os.close(fd)
+
+
+def exclusion_digest(operations):
+    if not isinstance(operations, list):
+        raise ValueError('denied-operation exclusions are invalid')
+    return hashlib.sha256(json.dumps(operations, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
+
+
+def violation_decision(path, digest, pointer, expected, exclusions):
+    """Validate the controller's Y3 resolution; it grants no excluded operation."""
+    if not isinstance(expected, dict) or not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest):
+        raise ValueError('violation decision scope or digest is invalid')
+    raw = agy.read_regular(path, limit=1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError('violation decision digest changed')
+    try:
+        doc = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise ValueError('invalid violation decision JSON') from error
+    allowed = {'kind', 'task', 'request', 'verified_by_front', 'question', 'answer', 'granted',
+               'asked_by', 'at', 'episode', 'lineage', 'choice', 'violation_id'}
+    if not isinstance(doc, dict) or set(doc) != allowed or doc.get('kind') != 'owner decision via question tool':
+        raise ValueError('violation decision must use the approved question-tool schema')
+    for field in ('task', 'request', 'verified_by_front', 'question', 'answer', 'asked_by', 'at', 'violation_id'):
+        if not isinstance(doc.get(field), str) or not doc[field].strip():
+            raise ValueError('violation decision is missing ' + field)
+    try:
+        at = datetime.fromisoformat(doc['at'].replace('Z', '+00:00'))
+    except ValueError as error:
+        raise ValueError('invalid violation decision timestamp') from error
+    if at.tzinfo is None or at.utcoffset() is None:
+        raise ValueError('violation decision timestamp lacks timezone')
+    if (doc['task'] != expected.get('task') or doc['violation_id'] != expected.get('violation_id')
+            or doc['request'] != expected.get('path')):
+        raise ValueError('violation decision identifies a stale or foreign violation')
+    episode, lineage = doc.get('episode'), doc.get('lineage')
+    if (not isinstance(episode, dict) or episode != {'generation': expected.get('generation'),
+            'owner_epoch': expected.get('owner_epoch')} or not isinstance(lineage, dict)
+            or lineage != {'digest': expected.get('lineage_digest')}):
+        raise ValueError('violation decision lineage or generation changed')
+    choice = doc.get('choice')
+    if choice not in {'release_to_auto_v1', 'cancel'}:
+        raise ValueError('unsupported violation decision choice')
+    if (doc['question'] != expected.get('question') or doc['asked_by'] != expected.get('asked_by')
+            or _pointer(doc, pointer) != doc['answer']
+            or doc['answer'] != (expected.get('answer_by_choice') or {}).get(choice)):
+        raise ValueError('violation decision differs from the recorded owner question')
+    granted = doc.get('granted')
+    if (not isinstance(granted, dict) or set(granted) != {'resolution', 'exclusions_digest'}
+            or granted.get('resolution') != choice or granted.get('exclusions_digest') != exclusion_digest(exclusions)):
+        raise ValueError('violation decision cannot authorize an excluded operation')
+    def strings(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, list):
+            for item in value:
+                yield from strings(item)
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from strings(item)
+
+    forbidden = []
+    for entry in exclusions:
+        if not isinstance(entry, dict):
+            raise ValueError('denied-operation exclusion is invalid')
+        forbidden.extend(value for value in strings(entry.get('operation_ref')) if len(value) >= 8)
+        detail = entry.get('detail') or {}
+        if not isinstance(detail, dict) or not isinstance(detail.get('paths', []), list):
+            raise ValueError('denied-operation detail is invalid')
+        forbidden.extend(value for value in detail.get('paths', []) if isinstance(value, str) and len(value) >= 8)
+        forbidden.extend(value for value in (detail.get('path'), detail.get('move_path'))
+                         if isinstance(value, str) and len(value) >= 8)
+    fields = list(strings(doc))
+    if any(value in field for value in forbidden for field in fields):
+        raise ValueError('violation decision names an excluded operation')
+    return {'choice': choice, 'source': {'path': str(path), 'sha256': digest, 'pointer': pointer},
+            'violation_id': doc['violation_id'], 'exclusions_digest': exclusion_digest(exclusions)}
