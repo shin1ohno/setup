@@ -99,6 +99,23 @@ class HerdrObserveTest(unittest.TestCase):
         extra = ("--launch-prompt", prompt) if prompt else ()
         return self.mutate("observe", "--transcript", str(path), *extra, ok=ok)
 
+    def test_observation_uses_frozen_attempt_cwd_after_workspace_change(self):
+        self.start()
+        old = self.root / 'original-checkout'
+        old.mkdir()
+        new = self.root / 'other-checkout'
+        new.mkdir()
+        task_file = self.directory / 'task.json'
+        saved = json.loads(task_file.read_text())
+        saved['attempts'][-1]['execution_context']['execution_cwd'] = str(old)
+        saved['cwd'] = str(new)
+        task_file.write_text(json.dumps(saved))
+        old_log = self.claude_log([self.turn()], cwd=str(old))
+        self.assertEqual(self.observe(old_log)['observed']['effort'], 'medium')
+        changed_log = self.claude_log([self.turn()], cwd=str(new))
+        self.observe(changed_log, ok=False)
+        self.assertIsNone(self.attempt()['observed_model'])
+
     def attempt(self):
         return self.call("show", self.task)["task"]["attempts"][-1]
 

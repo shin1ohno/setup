@@ -1136,6 +1136,47 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'execution cwd changed'):
             tasks.run(launch, self.root)
 
+    def test_historical_evidence_uses_attempt_cwd_not_current_workspace(self):
+        old = self.root / 'old-checkout'
+        new = self.root / 'new-checkout'
+        old.mkdir()
+        new.mkdir()
+        old_file, new_file = old / 'check.log', new / 'check.log'
+        old_file.write_text('old result')
+        new_file.write_text('new result')
+        task = {'id': '0011223344556677', 'cwd': str(new), 'history': [], 'acceptance': ['criterion'], 'attempts': [
+            {'number': 1, 'execution_context': {'execution_cwd': str(old)}}]}
+        (self.root / task['id']).mkdir()
+        try:
+            old_result = tasks.check_file(old_file, task, self.root)[0]
+        except ValueError as error:
+            self.fail('the original attempt evidence was refused: ' + str(error))
+        self.assertEqual(old_result, str(old_file))
+        with self.assertRaisesRegex(ValueError, 'inside the task or checkout'):
+            tasks.check_file(new_file, task, self.root)
+        envelope = {'task_id': task['id'], 'attempt': 1, 'status': 'done', 'summary': 'fixture',
+                    'artifacts': [str(old_file)], 'criteria': [
+                        {'criterion': 'criterion', 'status': 'pass', 'evidence': str(old_file)}],
+                    'open_questions': []}
+        envelope_file = self.root / task['id'] / 'envelope.json'
+        envelope_file.write_text(json.dumps(envelope))
+        self.assertEqual(tasks.read_envelope(envelope_file, task, self.root)[0], envelope)
+        envelope['artifacts'] = [str(new_file)]
+        envelope_file.write_text(json.dumps(envelope))
+        with self.assertRaisesRegex(ValueError, 'artifact must be a regular file'):
+            tasks.read_envelope(envelope_file, task, self.root)
+        historical = task['attempts'][0]
+        historical.pop('execution_context')
+        historical['placement'] = {'cwd': str(old)}
+        self.assertEqual(tasks.check_file(old_file, task, self.root)[0], str(old_file))
+        self.assertEqual(historical['execution_context_migration']['source'], 'placement')
+        historical['placement']['other'] = 'changed'
+        with self.assertRaisesRegex(ValueError, 'migrated source changed'):
+            tasks.check_file(old_file, task, self.root)
+        historical.pop('placement')
+        with self.assertRaisesRegex(ValueError, 'historical_context_unverified'):
+            tasks.check_file(old_file, task, self.root)
+
     def test_policy_screen_requires_bound_inspection_and_never_invents_quota(self):
         task = tasks.run(self.args(), self.root)['task']
         task['state'] = 'running'

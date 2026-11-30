@@ -786,9 +786,44 @@ def single_pair(pairs):
     return distinct[0], None
 
 
+def attempt_execution_cwd(task, attempt):
+    """Use the attempt's own recorded checkout, never a later mutable task cwd."""
+    context = attempt.get('execution_context') or {}
+    value = context.get('execution_cwd')
+    if value is None:
+        placement_cwd = (attempt.get('placement') or {}).get('cwd')
+        launch_cwd = (attempt.get('launch_plan') or {}).get('cwd')
+        if placement_cwd and launch_cwd and placement_cwd != launch_cwd:
+            raise ValueError('historical_context_unverified: recorded cwd facts disagree')
+        value = placement_cwd or launch_cwd
+        if not value:
+            raise ValueError('historical_context_unverified: no immutable execution cwd')
+        source = 'placement' if placement_cwd else 'launch_plan'
+        source_bytes = json.dumps(attempt[source], sort_keys=True, separators=(',', ':'),
+                                  ensure_ascii=False).encode()
+        migration = {'execution_cwd': value, 'source': source,
+                     'source_sha256': hashlib.sha256(source_bytes).hexdigest()}
+        if attempt.get('execution_context_migration') not in (None, migration):
+            raise ValueError('historical_context_unverified: migrated source changed')
+        attempt.setdefault('execution_context_migration', migration)
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise ValueError('historical_context_unverified: execution cwd is invalid')
+    try:
+        canonical = Path(value).resolve(strict=True)
+    except OSError as error:
+        raise ValueError('historical_context_unverified: execution cwd is unavailable') from error
+    if str(canonical) != value or not canonical.is_dir():
+        raise ValueError('historical_context_unverified: execution cwd changed')
+    return canonical
+
+
+def attempt_evidence_roots(task, root):
+    return [attempt_execution_cwd(task, task['attempts'][-1]), task_path(root, task['id']).parent.resolve()]
+
+
 def check_file(path, task, root):
     """Hash a contained regular evidence file so later edits are detectable."""
-    roots = [Path(task["cwd"]).resolve(), task_path(root, task["id"]).parent.resolve()]
+    roots = attempt_evidence_roots(task, root)
     if not path.is_absolute():
         raise ValueError("check file must be an absolute path")
     resolved = path.resolve(strict=True)
@@ -839,7 +874,7 @@ def read_envelope(path, task, root, allow_deferred=False):
     allow_deferred admits a done envelope whose non-passing criteria are all
     unverified; the caller records them as owner-deferred to a controller check.
     """
-    roots = [Path(task["cwd"]).resolve(), task_path(root, task["id"]).parent.resolve()]
+    roots = attempt_evidence_roots(task, root)
     data = envelope_bytes(path, roots)
     digest = hashlib.sha256(data).hexdigest()
     if digest in task["attempts"][-1].get("invalidated_envelope_sha256", []):
@@ -2609,7 +2644,9 @@ def run(args, root):
             "creator_owner": task['owner'], "owner_epoch": placement.owner_epoch(task),
             "launch_options": options,
             "execution_context": {"execution_cwd": task['cwd'], "source_cwd": task.get('source_cwd', task['cwd']),
-                                  "workspace_mode": task.get('workspace_mode'), "codex_trust": codex_trust},
+                                  "workspace_mode": task.get('workspace_mode'), "codex_trust": codex_trust,
+                                  "workspace_receipt_sha256": (task.get('workspace_receipt') or {}).get('sha256'),
+                                  "artifact_roots": [str(task_path(root, task['id']).parent), task['cwd']]},
         }
         if agy_plan:
             attempt['default_plan'], attempt['default_launch_plan'] = agy_plan
@@ -2779,9 +2816,15 @@ def run(args, root):
             if not attempt.get("pane"):
                 raise ValueError("bind the worker pane or terminal before observing its log")
             reader = claude_pairs if attempt["kind"] == "claude" else codex_pairs
-            pairs, session = reader(args.transcript, Path(task["cwd"]).resolve(),
-                                    datetime.fromisoformat(attempt["created_at"]),
-                                    args.launch_prompt, remote_cwd=args.remote_cwd)
+            try:
+                pairs, session = reader(args.transcript, attempt_execution_cwd(task, attempt),
+                                        datetime.fromisoformat(attempt["created_at"]),
+                                        args.launch_prompt, remote_cwd=args.remote_cwd)
+            except (ValueError, OSError, KeyError, TypeError):
+                attempt['observed_model'] = attempt['observed_effort'] = None
+                attempt.pop('observed_remote_cwd', None)
+                save_task(root, task)
+                raise
         pair, refusal = single_pair(pairs)
         if attempt.get("resume_session") and attempt["resume_session"] != session:
             refusal = "resumed worker must retain the recorded session identity"
