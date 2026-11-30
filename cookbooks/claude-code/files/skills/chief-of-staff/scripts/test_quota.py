@@ -1755,6 +1755,44 @@ class ExclusionAuditTest(unittest.TestCase):
             result = quota.audit_codex_stream(path, session, '/work/a', since, [excluded])
             self.assertEqual([finding['status'] for finding in result['findings']], ['audit_unverified'])
 
+    def test_codex_diagnostics_preserve_native_settings_and_end_without_clearance(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'rollout.jsonl'
+            session = '63203c83-4313-414d-a39a-981ab955448c'
+            since = '2026-11-29T06:08:23Z'
+            timestamp = '2026-11-29T06:08:24Z'
+            rows = [{'type': 'session_meta', 'timestamp': since, 'payload': {'id': session, 'cwd': '/work/a'}},
+                    {'type': 'event_msg', 'timestamp': timestamp, 'payload': {'type': 'task_started'}},
+                    {'type': 'turn_context', 'timestamp': timestamp, 'payload': {'approval_policy': 'never',
+                     'sandbox_policy': {'type': 'danger-full-access'}, 'cwd': '/work/a'}},
+                    {'type': 'event_msg', 'timestamp': timestamp, 'payload': {'type': 'task_complete',
+                     'last_agent_message': 'private output'}}]
+            path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            result = quota.audit_codex_stream(path, session, '/work/a', since, [])
+            self.assertEqual([row['kind'] for row in result['diagnostics']],
+                             ['task_started', 'turn_context', 'task_complete'])
+            self.assertEqual(result['diagnostics'][1]['approval_policy'], 'never')
+            self.assertEqual(result['diagnostics'][1]['sandbox_type'], 'danger-full-access')
+            self.assertNotIn('private output', json.dumps(result))
+            self.assertEqual(quota.coverage_for('codex', started=True, manifest_complete=True, settled=True),
+                             'coverage_unverified')
+            root = Path(temporary) / 'ledger'
+            root.mkdir()
+            attempt = {'number': 1, 'kind': 'codex', 'nonce': 'fixture',
+                       'execution_context': {'execution_cwd': '/work/a'},
+                       'native_binding': {'path': str(path), 'native_root': temporary,
+                           'attempt': 1, 'nonce': 'fixture', 'host': socket.gethostname(), 'cwd': '/work/a',
+                           'harness': 'codex', 'session': session, 'started_at': since}}
+            task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'running',
+                    'contract': 'envelope-v1', 'attempts': [attempt], 'history': []}
+            tasks.save_task(root, task)
+            args = tasks.parser().parse_args(['policy-scan', task['id'], '--owner', 'controller'])
+            with patch.object(tasks.placement, 'verify_policy_binding', return_value=True, create=True):
+                coverage = tasks.run(args, root)['policy_coverage']
+            self.assertEqual(coverage['status'], 'coverage_unverified')
+            self.assertEqual(coverage['diagnostics'], result['diagnostics'])
+            self.assertTrue(coverage['gaps'])
+
     def test_actual_acceptance_rechecks_bound_audit_and_allows_nonoverlap(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

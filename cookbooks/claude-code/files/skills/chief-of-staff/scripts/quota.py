@@ -1076,6 +1076,7 @@ def audit_codex_stream(path, session, cwd, since, exclusions):
     finally:
         os.close(directory)
     findings, digest, seen_meta = [], hashlib.sha256(), False
+    diagnostics = []
     try:
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid():
@@ -1104,6 +1105,22 @@ def audit_codex_stream(path, session, cwd, since, exclusions):
                     continue
                 if not seen_meta:
                     raise ValueError('Codex audit lacks native session metadata')
+                if (record.get('type') == 'turn_context' or
+                        (record.get('type') == 'event_msg' and payload.get('type') in
+                         {'task_started', 'task_complete', 'turn_aborted'})):
+                    if agy.timestamp(record.get('timestamp')) <= reserved:
+                        continue
+                    source = {'line': number, 'sha256': hashlib.sha256(line).hexdigest()}
+                    if record.get('type') == 'turn_context':
+                        policy = payload.get('approval_policy')
+                        sandbox = payload.get('sandbox_policy')
+                        sandbox_type = sandbox.get('type') if isinstance(sandbox, dict) else None
+                        diagnostics.append({'kind': 'turn_context', 'source': source,
+                            'approval_policy': policy if isinstance(policy, str) and policy in {'never', 'on-request', 'on-failure', 'untrusted'} else None,
+                            'sandbox_type': sandbox_type if isinstance(sandbox_type, str) and sandbox_type in {'danger-full-access', 'read-only', 'workspace-write'} else None})
+                    else:
+                        diagnostics.append({'kind': payload['type'], 'source': source})
+                    continue
                 item = None
                 if record.get('type') == 'response_item' and payload.get('type') in {'function_call', 'custom_tool_call'}:
                     if agy.timestamp(record.get('timestamp')) <= reserved:
@@ -1140,7 +1157,7 @@ def audit_codex_stream(path, session, cwd, since, exclusions):
         if not seen_meta:
             raise ValueError('Codex audit lacks native session metadata')
         return {'path': str(path), 'sha256': digest.hexdigest(), 'session': session,
-                'cwd': cwd, 'findings': findings}
+                'cwd': cwd, 'findings': findings, 'diagnostics': diagnostics}
     finally:
         os.close(fd)
 

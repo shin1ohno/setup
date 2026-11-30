@@ -2052,7 +2052,9 @@ def run(args, root):
                         scan = quota.audit_codex_stream(path, binding['session'], binding['cwd'], binding['started_at'], [])
                         attempt['policy_coverage'] = {'status': 'coverage_unverified', 'reason': 'unsupported_native_adapter',
                                                       'session': scan['session'], 'cwd': scan['cwd'],
-                                                      'path': scan['path'], 'sha256': scan['sha256']}
+                                                      'path': scan['path'], 'sha256': scan['sha256'],
+                                                      'diagnostics': scan['diagnostics'],
+                                                      'gaps': ['native rejection and descendant coverage unavailable']}
                     elif attempt['kind'] == 'agy':
                         first = next((a.get('original_launch_request') for a in task['attempts']
                                       if a.get('kind') == 'agy' and a.get('original_launch_request')), None)
