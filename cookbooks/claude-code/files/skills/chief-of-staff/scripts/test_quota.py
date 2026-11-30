@@ -1744,6 +1744,7 @@ class ClaudePolicyScanTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'exclusion audit blocks acceptance'):
                 tasks.run(args, self.root)
         held = tasks.read_task(self.root, task['id'])
+        self.assertIn('policy_hold', held)
         self.assertEqual(held['policy_hold']['source'], 'exclusion_violation')
         self.assertEqual(held['policy_hold']['harness'], 'claude')
         self.child_rows[0]['message']['content'][0]['input']['command'] = 'cat ./other'
