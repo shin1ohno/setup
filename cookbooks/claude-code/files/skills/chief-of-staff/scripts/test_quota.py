@@ -1147,6 +1147,14 @@ class NewTaskOriginTest(unittest.TestCase):
             '--inspection-file', str(inspection), '--inspection-sha256', hashlib.sha256(inspection.read_bytes()).hexdigest()])
         with self.assertRaisesRegex(ValueError, 'bound native inspection'):
             tasks.run(clear_args, self.root)
+        changed = tasks.read_task(self.root, task['id'])
+        changed['denied_operations'] = [{'digest': 'f' * 64}]
+        tasks.save_task(self.root, changed)
+        with patch.object(tasks.placement, 'verify_quota_clearance', return_value=True, create=True):
+            with self.assertRaisesRegex(ValueError, 'current pending episode'):
+                tasks.run(clear_args, self.root)
+        changed['denied_operations'] = []
+        tasks.save_task(self.root, changed)
         with patch.object(tasks.placement, 'verify_quota_clearance', return_value=True, create=True):
             cleared = tasks.run(clear_args, self.root)['task']
         self.assertIsNone(quota.dispatch_gate(cleared, 'agy', 100))

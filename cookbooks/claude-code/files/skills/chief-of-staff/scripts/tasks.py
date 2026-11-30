@@ -1898,7 +1898,9 @@ def run(args, root):
         episode = task.get('quota_episode') or {}
         if (episode.get('state') not in {'post_start_owner_pending', 'question_delivery_pending', 'quota_reset_wait'}
                 or episode.get('task') != task['id'] or episode.get('owner_epoch') != placement.owner_epoch(task)
-                or episode.get('lineage_digest') != lineage_snapshot(root, task)['digest']):
+                or episode.get('lineage_digest') != lineage_snapshot(root, task)['digest']
+                or episode.get('exclusions_digest') != quota.exclusion_digest(task.get('denied_operations') or [])
+                or episode.get('hold_generation') != (task.get('policy_hold') or {}).get('generation')):
             raise ValueError('quota clearance requires the current pending episode')
         path = args.inspection_file
         if not path.is_absolute() or path.parent != task_path(root, task['id']).parent:
