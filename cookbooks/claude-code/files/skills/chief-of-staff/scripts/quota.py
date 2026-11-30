@@ -688,11 +688,15 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
             origin = (known.get(entry['task_id']) or {}).get('origin') or {}
             if origin.get('receipt_sha256') != entry['origin_receipt_sha256']:
                 missing = True
+            if entry['task_id'] in member_ids:
+                missing = True
             member_ids.add(entry['task_id'])
         elif kind == 'reserve':
             number = entry.get('attempt')
             if type(number) is not int or number < 1:
                 raise ValueError('lineage reservation number is invalid')
+            if (entry['task_id'], number) in reserved:
+                missing = True
             reserved.add((entry['task_id'], number))
         elif kind in {'start', 'helper_start', 'ambiguous_start'}:
             prior = True

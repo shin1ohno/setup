@@ -620,6 +620,12 @@ class LineageExecutionTest(unittest.TestCase):
         self.assertFalse(quota.lineage_execution([task], 'request-1', 'action-1', index)['no_prior_execution'])
         index['entries'] = [dict(member, origin_receipt_sha256='b' * 64)]
         self.assertFalse(quota.lineage_execution([task], 'request-1', 'action-1', index)['no_prior_execution'])
+        index['entries'] = [member, member]
+        self.assertFalse(quota.lineage_execution([task], 'request-1', 'action-1', index)['no_prior_execution'])
+        task['attempts'] = [{'number': 1}]
+        reserve = {'task_id': 'one', 'request_key': 'request-1', 'action_id': 'action-1', 'kind': 'reserve', 'attempt': 1}
+        index['entries'] = [member, reserve, reserve]
+        self.assertFalse(quota.lineage_execution([task], 'request-1', 'action-1', index)['no_prior_execution'])
         index.pop('schema')
         with self.assertRaisesRegex(ValueError, 'index is missing or foreign'):
             quota.lineage_execution([task], 'request-1', 'action-1', index)
