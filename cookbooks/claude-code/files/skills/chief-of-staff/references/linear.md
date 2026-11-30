@@ -63,9 +63,19 @@ first check for a matching child by request reference, task purpose and existing
 After an ambiguous connector response, search/fetch again before retrying. Create
 the child as Todo, then record its identifiers before reserving an attempt:
 
+First record the actual owner request as an `owner-request-v1` receipt in the
+controller evidence directory, with its source path, SHA-256, source kind and
+locator, controller owner, request key and action ID. Keep the same request key
+and action ID for a rerun of the same action; declare its predecessor where
+required. `new` freezes a copy in the created task directory. Choose the actual
+workspace mode; repository writes attach the task-owned worktree before quota
+selection or reservation.
+
 ```sh
 python3 "$ledger" new --owner <verified-controller-owner> --topic <topic> \
   --cwd /absolute/repository --scope <scope> --acceptance <criterion> \
+  --quota-policy auto-v1 --owner-request-ref /absolute/controller-evidence/owner-request.json \
+  --action-id <action-id> --workspace-mode repository_write \
   --linear-child <child-identifier> --linear-parent <parent-identifier>
 python3 "$ledger" linear-state <task-id> --owner <verified-controller-owner> \
   --state Todo --note <confirmed-creation-reference>
