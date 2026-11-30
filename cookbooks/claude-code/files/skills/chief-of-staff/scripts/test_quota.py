@@ -17,7 +17,8 @@ class AgyContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             task = {'id': '0011223344556677', 'owner': 'controller', 'contract': 'legacy',
-                    'quota_policy': 'auto-v1', 'state': 'starting', 'attempts': [{'kind': 'agy'}]}
+                    'quota_policy': 'auto-v1', 'state': 'starting', 'fresh_worker': False, 'history': [],
+                    'attempts': [{'kind': 'agy', 'pane': None, 'session': None, 'route': 'herdr1'}]}
             tasks.save_task(root, task)
             common = ['0011223344556677', '--owner', 'controller']
             calls = [

@@ -1299,7 +1299,28 @@ def run(args, root):
         if not args.owner or task["state"] not in {"needs-user", "cancelled"} or not task["attempts"]:
             raise ValueError("settle requires an owned needs-user/cancelled attempt")
         attempt = task["attempts"][-1]
-        if args.session_id:
+        if attempt.get('kind') == 'agy':
+            session = args.session_id or attempt.get('observed_session')
+            if not session or not re.fullmatch(UUID, session):
+                raise ValueError('agy settlement requires a canonical native session')
+            if not hasattr(placement, 'verify_agy_settlement'):
+                raise ValueError('agy start receipt verification is unavailable')
+            start_receipt = placement.verify_agy_settlement(root, task, attempt, session)
+            native_root = Path.home() / '.gemini' / 'antigravity-cli'
+            transcript = native_root / 'brain' / session / '.system_generated' / 'logs' / 'transcript.jsonl'
+            metadata = native_root / 'cache' / 'conversation_metadata.json'
+            first = next((a.get('original_launch_request') for a in task['attempts']
+                          if a.get('kind') == 'agy' and a.get('original_launch_request')), None)
+            if not first:
+                raise ValueError('agy original request is not frozen')
+            identity = agy.native_identity(transcript, metadata,
+                attempt['execution_context']['execution_cwd'], first['prompt'],
+                attempt['turn_launch_request']['prompt'], attempt['created_at'],
+                reuse=attempt.get('reuse', False))
+            attempt['native_session'] = session
+            attempt['identity_verified'] = {k: v for k, v in identity.items() if k != 'records'}
+            attempt['identity_verified']['start_receipt'] = start_receipt
+        elif args.session_id:
             if not re.fullmatch(UUID, args.session_id):
                 raise ValueError("native session must be a UUID")
             attempt["native_session"] = args.session_id

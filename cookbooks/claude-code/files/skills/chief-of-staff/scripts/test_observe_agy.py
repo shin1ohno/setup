@@ -1,5 +1,6 @@
 """Native-shaped agy observation fixtures (no model CLI is invoked)."""
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -128,6 +129,169 @@ class NativeEvidenceTest(unittest.TestCase):
         self.assertIsNone(current['observed_model'])
         self.assertIsNone(current['observed_effort'])
         self.assertEqual(current['original_launch_request']['prompt'], 'hello')
+
+    def test_observe_requires_native_uuid_and_matching_cache_identity(self):
+        invalid = self.transcript.parent.parent.parent.parent / 'BAD-UUID' / '.system_generated' / 'logs'
+        invalid.mkdir(parents=True)
+        candidate = invalid / 'transcript.jsonl'
+        candidate.write_text(self.transcript.read_text())
+        self.cache['conversations']['BAD-UUID'] = {'summary': {'ID': 'BAD-UUID', 'WorkspaceURIs': [self.cwd.as_uri()]}}
+        self.write()
+        with self.assertRaises(ValueError):
+            agy.native_identity(candidate, self.metadata, self.cwd, 'hello', 'hello', SINCE)
+        self.cache['conversations'][SESSION]['summary']['ID'] = 'different'
+        self.write()
+        with self.assertRaises(ValueError):
+            self.identity()
+
+    def test_observe_requires_native_local_workspace_uri(self):
+        for uri in ('file://remote' + str(self.cwd), 'https://example.invalid/repo',
+                    self.cwd.as_uri() + '/..', self.root.as_uri(), ''):
+            self.cache['conversations'][SESSION]['summary']['WorkspaceURIs'] = [uri]
+            self.write()
+            with self.subTest(uri=uri), self.assertRaises((ValueError, FileNotFoundError)):
+                self.identity()
+
+    def test_observe_requires_exact_first_launch_prompt(self):
+        for content in ('<USER_REQUEST>hello</USER_REQUEST>',
+                        '<USER_REQUEST>\nhello\n</USER_REQUEST><USER_REQUEST>\nx\n</USER_REQUEST>',
+                        '<USER_REQUEST>\nhello \n</USER_REQUEST>'):
+            self.rows[0]['content'] = content
+            self.write()
+            with self.subTest(content=content), self.assertRaises(ValueError):
+                self.identity()
+        self.rows[0]['content'] = '<USER_REQUEST>\nhello\n</USER_REQUEST>'
+        self.rows[0]['source'] = 'MODEL'
+        self.write()
+        with self.assertRaises(ValueError):
+            self.identity()
+
+    def test_observe_counts_only_new_completed_model_responses(self):
+        for field, value in [('source', 'USER_EXPLICIT'), ('type', 'GENERIC'),
+                             ('status', 'PENDING'), ('created_at', '2020-01-01T00:00:00Z'), ('created_at', SINCE)]:
+            old = self.rows[1][field]
+            self.rows[1][field] = value
+            self.write()
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                agy.completed(self.identity(), SINCE, 'gemini-4-hydrogen-high', 'high')
+            self.rows[1][field] = old
+        self.rows[1]['created_at'] = '2026-11-29T06:08:24'
+        self.write()
+        with self.assertRaises(ValueError):
+            agy.completed(self.identity(), SINCE, 'gemini-4-hydrogen-high', 'high')
+
+    def test_observe_requires_model_and_validated_variant_effort(self):
+        self.rows[1].pop('model')
+        self.write()
+        with self.assertRaises(ValueError):
+            agy.completed(self.identity(), SINCE, 'gemini-4-hydrogen-high', 'high')
+        self.rows[1]['model'] = 'gemini-4-hydrogen-high'
+        self.write()
+        with self.assertRaises(ValueError):
+            agy.completed(self.identity(), SINCE, 'gemini-4-hydrogen-high', 'medium')
+
+    def test_native_transcript_and_metadata_file_guards(self):
+        self.metadata.unlink()
+        os.mkfifo(self.metadata)
+        with self.assertRaises(ValueError):
+            self.identity()
+        self.metadata.unlink()
+        self.metadata.mkdir()
+        with self.assertRaises(ValueError):
+            self.identity()
+
+    def test_agy_resume_requires_matching_current_turn_before_new_response(self):
+        self.rows.append(dict(self.rows[0], created_at='2026-11-29T06:08:30Z',
+                              content='<USER_REQUEST>\nother\n</USER_REQUEST>'))
+        self.rows.append(dict(self.rows[1], created_at='2026-11-29T06:08:31Z'))
+        self.write()
+        with self.assertRaises(ValueError):
+            agy.native_identity(self.transcript, self.metadata, self.cwd, 'hello', 'correction', SINCE, reuse=True)
+        self.rows[-2]['content'] = '<USER_REQUEST>\ncorrection\n</USER_REQUEST>'
+        self.rows[-1]['created_at'] = '2026-11-29T06:08:29Z'
+        self.write()
+        identity = agy.native_identity(self.transcript, self.metadata, self.cwd, 'hello', 'correction', SINCE, reuse=True)
+        with self.assertRaises(ValueError):
+            agy.completed(identity, SINCE, 'gemini-4-hydrogen-high', 'high')
+
+    def test_every_reobserve_failure_revokes_previous_model_effort(self):
+        root = self.root / 'ledger'
+        root.mkdir()
+        task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'running',
+                'contract': 'envelope-v1', 'quota_policy': 'auto-v1', 'history': [],
+                'attempts': [{'kind': 'agy', 'route': 'herdr1', 'created_at': SINCE,
+                              'model': 'gemini-4-hydrogen-high', 'effort': 'high',
+                              'original_launch_request': {'prompt': 'hello'},
+                              'turn_launch_request': {'prompt': 'hello'},
+                              'execution_context': {'execution_cwd': str(self.cwd)}}]}
+        argv = ['observe', task['id'], '--owner', 'controller', '--transcript', str(self.transcript)]
+        for problem in ('file', 'json', 'schema', 'identity', 'pair'):
+            self.setUpFixtureData()
+            task['attempts'][0]['observed_model'] = 'stale'
+            task['attempts'][0]['observed_effort'] = 'high'
+            tasks.save_task(root, task)
+            if problem == 'file': self.transcript.unlink()
+            if problem == 'json': self.transcript.write_text('{')
+            if problem == 'schema': self.metadata.write_text('{}')
+            if problem == 'identity':
+                self.cache['conversations'][SESSION]['summary']['ID'] = 'foreign'
+                self.write()
+            if problem == 'pair':
+                self.rows[1]['model'] = 'gemini-4-neon-high'
+                self.write()
+            with self.subTest(problem=problem), patch.object(tasks.placement, 'verify_agy_started', return_value={'pid': 1}, create=True):
+                with self.assertRaises((ValueError, OSError)):
+                    tasks.run(tasks.parser().parse_args(argv), root)
+                attempt = tasks.read_task(root, task['id'])['attempts'][0]
+                self.assertIsNone(attempt['observed_model'])
+                self.assertIsNone(attempt['observed_effort'])
+
+    def setUpFixtureData(self):
+        self.rows = [
+            {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+             'created_at': SINCE, 'content': '<USER_REQUEST>\nhello\n</USER_REQUEST>'},
+            {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-29T06:08:24Z', 'model': 'gemini-4-hydrogen-high'},
+        ]
+        self.cache = {'conversations': {SESSION: {'summary': {'ID': SESSION, 'WorkspaceURIs': [self.cwd.as_uri()]}}}}
+        self.write()
+
+    def test_settle_uuid_requires_native_identity_before_reuse(self):
+        native = self.root / '.gemini' / 'antigravity-cli'
+        transcript = native / 'brain' / SESSION / '.system_generated' / 'logs' / 'transcript.jsonl'
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps(self.rows[0]) + '\n')
+        metadata = native / 'cache' / 'conversation_metadata.json'
+        metadata.parent.mkdir()
+        metadata.write_text(json.dumps(self.cache))
+        root = self.root / 'ledger'
+        root.mkdir()
+        task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'needs-user',
+                'contract': 'envelope-v1', 'quota_policy': 'auto-v1', 'history': [],
+                'attempts': [{'number': 1, 'kind': 'agy', 'route': 'herdr1', 'created_at': SINCE,
+                              'model': 'gemini-4-hydrogen-high', 'effort': 'high',
+                              'original_launch_request': {'prompt': 'hello'},
+                              'turn_launch_request': {'prompt': 'hello'},
+                              'execution_context': {'execution_cwd': str(self.cwd)}}]}
+        tasks.save_task(root, task)
+        args = tasks.parser().parse_args(['settle', task['id'], '--owner', 'controller', '--note', 'stopped',
+                                          '--evidence', 'fixture', '--session-id', SESSION])
+        with patch.object(tasks.Path, 'home', return_value=self.root), \
+             patch.object(tasks.placement, 'verify_agy_settlement', return_value={'receipt': 'fixture'}, create=True):
+            tasks.run(args, root)
+        saved = tasks.read_task(root, task['id'])['attempts'][0]
+        self.assertEqual(saved['identity_verified']['session'], SESSION)
+        self.assertEqual(saved['native_session'], SESSION)
+        self.assertIsNone(saved.get('observed_model'))
+        self.assertIsNone(saved.get('observed_effort'))
+        self.cache['conversations'][SESSION]['summary']['ID'] = 'foreign'
+        metadata.write_text(json.dumps(self.cache))
+        tasks.save_task(root, task)
+        with patch.object(tasks.Path, 'home', return_value=self.root), \
+             patch.object(tasks.placement, 'verify_agy_settlement', return_value={'receipt': 'fixture'}, create=True):
+            with self.assertRaisesRegex(ValueError, 'cache session mismatch'):
+                tasks.run(args, root)
+        self.assertNotIn('native_session', tasks.read_task(root, task['id'])['attempts'][0])
 
     def test_unsupported_models_refuse(self):
         for name in ('gemini-4-hydrogen-xhigh', 'gemini-4-neon-low', 'gemini-pro-orchestrator'):

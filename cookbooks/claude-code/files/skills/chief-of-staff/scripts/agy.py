@@ -162,7 +162,7 @@ def completed(identity, since, model, effort):
             break
         if row.get('source') != 'MODEL' or row.get('type') != 'PLANNER_RESPONSE' or row.get('status') != 'DONE':
             continue
-        if timestamp(row.get('created_at')) < after:
+        if timestamp(row.get('created_at')) <= after:
             continue
         found = row.get('model')
         if found not in VARIANTS:

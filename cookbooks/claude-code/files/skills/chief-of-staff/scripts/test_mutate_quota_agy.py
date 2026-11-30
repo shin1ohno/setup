@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Run focused quota/agy mutations in private copies and retain their evidence."""
+import argparse
+import difflib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+SOURCE = Path(__file__).resolve().parent
+MUTATIONS = [
+    ('native_prompt_flag', 'agy.py', "'--prompt-interactive', prompt", "'--print', prompt", 'test_observe_agy'),
+    ('parent_no_follow', 'agy.py', 'os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory', 'os.O_RDONLY | os.O_DIRECTORY, dir_fd=directory', 'test_observe_agy'),
+    ('uuid_layout', 'agy.py', 'not UUID.fullmatch(session) or ', '', 'test_observe_agy'),
+    ('source_user', 'agy.py', "isinstance(row, dict) and row.get('source') == 'USER_EXPLICIT' and row.get('type') == 'USER_INPUT'", "isinstance(row, dict) and row.get('type') == 'USER_INPUT'", 'test_observe_agy'),
+    ('wrapper_count', 'agy.py', "content.count('<USER_REQUEST>') != 1 or content.count('</USER_REQUEST>') != 1", 'False', 'test_observe_agy'),
+    ('response_source', 'agy.py', "row.get('source') != 'MODEL' or ", '', 'test_observe_agy'),
+    ('response_type', 'agy.py', "row.get('type') != 'PLANNER_RESPONSE' or ", '', 'test_observe_agy'),
+    ('response_timestamp', 'agy.py', "if timestamp(row.get('created_at')) <= after:", 'if False:', 'test_observe_agy'),
+    ('turn_timestamp', 'agy.py', "max(timestamp(since), timestamp(identity['records'][identity['turn_index']].get('created_at')))", 'timestamp(since)', 'test_observe_agy'),
+    ('cache_identity', 'agy.py', "if summary['ID'] != session:", 'if False:', 'test_observe_agy'),
+    ('exact_prompt', 'agy.py', "request(inputs[0][1].get('content')) != original_prompt", 'False', 'test_observe_agy'),
+    ('completed_status', 'agy.py', "row.get('status') != 'DONE'", 'False', 'test_observe_agy'),
+    ('mixed_pair', 'agy.py', 'if pairs != {(model, effort)}:', 'if (model, effort) not in pairs:', 'test_observe_agy'),
+    ('local_uri', 'agy.py', "parsed.scheme != 'file' or parsed.netloc or parsed.query or parsed.fragment", 'False', 'test_observe_agy'),
+    ('reuse_new_turn', 'agy.py', 'if not reuse:', 'if True:', 'test_observe_agy.NativeEvidenceTest.test_reuse_requires_a_new_turn_even_for_identical_prompt'),
+    ('later_user_turn', 'agy.py', "if row.get('source') == 'USER_EXPLICIT' and row.get('type') == 'USER_INPUT':", 'if False:', 'test_observe_agy'),
+    ('contract', 'tasks.py', "task.get('contract') != 'envelope-v1' or ", '', 'test_quota'),
+    ('quota_policy', 'tasks.py', " or task.get('quota_policy') != 'auto-v1'", '', 'test_quota'),
+    ('existing_attempt_ingress', 'tasks.py', "or (task.get('attempts') and task['attempts'][-1].get('kind') == 'agy')", 'or False', 'test_quota'),
+    ('frozen_prompt', 'tasks.py', 'args.launch_prompt != turn', 'False', 'test_observe_agy'),
+    ('clear_prior_model', 'tasks.py', "attempt['observed_model'] = attempt['observed_effort'] = None", 'pass', 'test_observe_agy'),
+    ('turn_prompt_freeze', 'tasks.py', "turn is not None and turn.get('prompt') != args.prompt", 'False', 'test_agy_dispatch'),
+]
+
+
+def run_tests(directory, modules):
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', TMPDIR=str(directory))
+    result = subprocess.run([sys.executable, '-m', 'unittest', *modules], cwd=directory,
+                            env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    match = re.search(r'Ran (\d+) tests? in ', result.stdout)
+    return result.returncode, int(match.group(1)) if match else 0, result.stdout
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', required=True, type=Path)
+    args = parser.parse_args()
+    output = args.output.resolve()
+    if output.exists() and any(output.iterdir()):
+        raise ValueError('mutation output must be empty')
+    output.mkdir(parents=True, exist_ok=True)
+    baseline = output / 'baseline'
+    shutil.copytree(SOURCE, baseline, ignore=shutil.ignore_patterns('__pycache__'))
+    code, count, text = run_tests(baseline, ['test_quota', 'test_observe_agy', 'test_agy_dispatch'])
+    (output / 'baseline.log').write_text(text)
+    if code or count == 0 or 'OK' not in text:
+        raise ValueError('baseline failed or ran no tests')
+    baseline_count = count
+    results = []
+    for name, filename, old, new, module in MUTATIONS:
+        directory = output / name
+        shutil.copytree(SOURCE, directory, ignore=shutil.ignore_patterns('__pycache__'))
+        target = directory / filename
+        original = target.read_text()
+        if original.count(old) != 1:
+            raise ValueError('mutation anchor not unique: ' + name)
+        changed = original.replace(old, new)
+        target.write_text(changed)
+        (output / (name + '.diff')).write_text(''.join(difflib.unified_diff(
+            original.splitlines(keepends=True), changed.splitlines(keepends=True),
+            fromfile=filename, tofile=filename)))
+        code, count, text = run_tests(directory, [module])
+        (output / (name + '.log')).write_text(text)
+        killed = code != 0 and count > 0 and 'FAIL:' in text and 'ERROR:' not in text
+        results.append({'name': name, 'module': module, 'tests_run': count,
+                        'exit_status': code, 'killed': bool(killed)})
+    (output / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
+    print(json.dumps({'baseline_tests': baseline_count, 'mutants': len(results),
+                      'killed': sum(row['killed'] for row in results)}))
+    if not all(row['killed'] for row in results):
+        raise ValueError('one or more focused mutants survived or failed outside an assertion')
+
+
+if __name__ == '__main__':
+    main()
