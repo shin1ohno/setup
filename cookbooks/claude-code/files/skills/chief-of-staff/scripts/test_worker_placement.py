@@ -172,6 +172,20 @@ class NativeWorld:
 
 
 class PlacementTest(unittest.TestCase):
+    def test_auto_hc_does_not_create_before_native_start_verifier_exists(self):
+        world = self.world('hc')
+        task = self.auto_claude_task(route='hc')
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+        launch_file = self.root / task / 'launch.json'
+        launch_file.write_text(json.dumps(launch))
+        args = tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                                         '--hc-session', 'fixture', '--launch-file', str(launch_file)])
+        before = self.creates(world)
+        with self.assertRaisesRegex(ValueError, 'hc managed native-start verification is unavailable'):
+            tasks.run(args, self.root)
+        self.assertEqual(self.creates(world), before)
+
     def test_auto_allocation_records_frozen_launch_and_unused_shell(self):
         import placement
         world = self.world('herdr1')
@@ -365,7 +379,7 @@ class PlacementTest(unittest.TestCase):
             '--route', route, '--plan', str(plan), '--reason', 'fixture']), self.root)
         return new['id']
 
-    def auto_claude_task(self):
+    def auto_claude_task(self, route='herdr1'):
         import placement
         patch.object(Path, 'home', return_value=self.home).start()
         self.addCleanup(patch.stopall)
@@ -389,7 +403,7 @@ class PlacementTest(unittest.TestCase):
             '--linear-waiver', 'fixture', *origin]), self.root)['task']
         directory = self.root / task['id']
         plan_file = directory / 'plan.json'
-        plan = {'harness': 'claude', 'profile': 'dev', 'route': 'herdr1', 'model': 'opus', 'effort': 'high',
+        plan = {'harness': 'claude', 'profile': 'dev', 'route': route, 'model': 'opus', 'effort': 'high',
                 'cwd': str(self.repo), 'launch_ready': True, 'task_id': task['id'],
                 'owner_epoch': placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
                 'profile_file': str(profile), 'source_root': str(sources),
@@ -400,7 +414,7 @@ class PlacementTest(unittest.TestCase):
         selection = {'schema': 'quota-selection-request-v1', 'task_id': task['id'],
             'owner_epoch': placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
             'work_type': 'Documents, PRDs', 'stage': None, 'review_author': None, 'failed_check': False,
-            'long_work': False, 'base_models': None, 'profile': 'dev', 'route': 'herdr1',
+            'long_work': False, 'base_models': None, 'profile': 'dev', 'route': route,
             'allowed_harnesses': ['claude'], 'required_tools': [],
             'plans': {'claude': {'path': str(plan_file), 'sha256': hashlib.sha256(plan_file.read_bytes()).hexdigest()}}}
         request = directory / 'selection.json'
@@ -408,7 +422,7 @@ class PlacementTest(unittest.TestCase):
         tasks.run(tasks.parser().parse_args(['quota', task['id'], '--owner', self.owner, '--selection-file', str(request),
             '--selection-sha256', hashlib.sha256(request.read_bytes()).hexdigest()]), self.root)
         tasks.run(tasks.parser().parse_args(['attempt', task['id'], '--owner', self.owner, '--kind', 'claude',
-            '--model', 'opus', '--effort', 'high', '--profile', 'dev', '--route', 'herdr1',
+            '--model', 'opus', '--effort', 'high', '--profile', 'dev', '--route', route,
             '--plan', str(plan_file), '--reason', 'fixture']), self.root)
         return task['id']
 

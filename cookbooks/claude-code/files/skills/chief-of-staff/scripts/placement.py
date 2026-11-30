@@ -2336,6 +2336,10 @@ def open_allocation(root, task, args, save_task):
     route = 'herdr1' if attempt.get('route', 'herdr') == 'herdr' else attempt['route']
     if route != backend.target['route']:
         raise ValueError('allocation route differs from reserved attempt')
+    if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Hc):
+        verifier = globals().get('verify_hc_launch_support')
+        if verifier is None or verifier(root, task, attempt, args) is not True:
+            raise ValueError('hc managed native-start verification is unavailable')
     recipe = launch_recipe(root, task, attempt, args, helper, authorization)
     launch_binding = None
     if task.get('quota_policy') == 'auto-v1':
