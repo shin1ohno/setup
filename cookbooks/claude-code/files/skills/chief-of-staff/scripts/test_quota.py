@@ -220,6 +220,9 @@ class LineageGateTest(unittest.TestCase):
         task['quota_episode']['inspection_cleared'] = True
         self.assertIsNone(quota.dispatch_gate(task, 'codex', 200))
         task['quota_episode']['state'] = 'question_delivery_pending'
+        self.assertIsNone(quota.dispatch_gate(task, 'codex', 200))
+        self.assertEqual(quota.dispatch_gate(task, 'claude', 200), 'quota_episode_pending')
+        task['quota_episode']['inspection_cleared'] = False
         self.assertEqual(quota.dispatch_gate(task, 'codex', 200), 'quota_episode_pending')
 
     def test_only_explicit_scoped_grant_allows_claude_remainder(self):

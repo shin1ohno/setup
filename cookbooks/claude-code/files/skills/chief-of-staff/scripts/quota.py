@@ -217,8 +217,7 @@ def dispatch_gate(task, harness, now):
         reset = episode.get('reset')
         reset_elapsed = type(reset) is int and reset <= now
         inspected_clear = episode.get('inspection_cleared') is True
-        if (harness == episode.get('harness') and (reset_elapsed or inspected_clear)
-                and episode.get('state') != 'question_delivery_pending'):
+        if harness == episode.get('harness') and (reset_elapsed or inspected_clear):
             return None
     return 'quota_episode_pending'
 
