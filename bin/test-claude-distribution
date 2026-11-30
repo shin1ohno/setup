@@ -158,8 +158,8 @@ Dir.mktmpdir("distribution-graph-") do |home|
   raise "cloud missed shared skill" unless cloud.rows.any? { |_, name, _| name.include?("chief-of-staff/SKILL.md") }
   [current, cloud].each do |graph|
     expected_cos_files = %w[SKILL.md agents/openai.yaml references/dispatch.md references/hc-route.md
-      references/linear.md references/report.md references/supervision-handoff.md scripts/board.rb
-      scripts/inbox.py scripts/placement.py scripts/prune.py scripts/takeover.py scripts/tasks.py]
+      references/linear.md references/report.md references/supervision-handoff.md scripts/agy.py scripts/board.rb
+      scripts/inbox.py scripts/placement.py scripts/prune.py scripts/quota.py scripts/takeover.py scripts/tasks.py]
     cos_files = graph.rows.select { |kind, name, _|
       kind == "remote_file" && name.start_with?("#{home}/.agents/skills/chief-of-staff/")
     }
