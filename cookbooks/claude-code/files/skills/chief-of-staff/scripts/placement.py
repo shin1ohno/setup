@@ -2284,6 +2284,13 @@ def attest_live_process(executable, digest, expected_argv, foreground, *, launch
             or expected_path not in allowed_expected):
         raise ValueError('native foreground executable differs from the frozen recipe')
     proof = quota.verify_codex_rpc_process(first['pid'], executable, digest)
+    stat_data = (Path('/proc') / str(first['pid']) / 'stat').read_text().rsplit(') ', 1)
+    if len(stat_data) != 2 or len(stat_data[1].split()) <= 19:
+        raise ValueError('native process group identity is unavailable')
+    fields = stat_data[1].split()
+    if fields[19] != proof['start_identity'] or not fields[2].isdigit() or not fields[3].isdigit():
+        raise ValueError('native process group or start identity changed')
+    proof.update(process_group=int(fields[2]), session=int(fields[3]))
     if foreground() != first:
         raise ValueError('native foreground changed during process verification')
     return {**proof, 'argv_sha256': hashlib.sha256(compact(first['argv']).encode()).hexdigest()}
@@ -2700,11 +2707,16 @@ def verify_started_attempt(root, task, attempt):
     document = json.loads(raw)
     binding = member.get('launch_binding') or {}
     selection = task.get('quota_selection') or {}
+    selection_hash = start.get('selection_source_sha256')
+    current_selection_hash = (selection.get('source') or {}).get('sha256')
+    if (not re.fullmatch(r'[a-f0-9]{64}', str(selection_hash or ''))
+            or (current_selection_hash is not None and current_selection_hash != selection_hash)):
+        raise ValueError('native start selection source changed')
     wanted = {'schema': 'native-start-v1', 'task': task['id'], 'attempt': attempt['number'],
               'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
               'intent_token_sha256': start.get('intent_token_sha256'),
               'intent_boot_ticks': start.get('intent_boot_ticks'),
-              'selection_source_sha256': (selection.get('source') or {}).get('sha256'),
+              'selection_source_sha256': selection_hash,
               'recipe_sha256': binding.get('recipe_sha256'),
               'shell_proof_sha256': hashlib.sha256(compact(member.get('unused_shell')).encode()).hexdigest()}
     if any(document.get(key) != value for key, value in wanted.items()):
@@ -2809,7 +2821,8 @@ def start_worker(root, task, args, save_task):
               'shell_proof_sha256': shell_hash}
     task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'], intent,
                                                                expected_head=task['lineage']['index_head'])
-    attempt['native_start'] = {'state': 'intent', 'intent_token_sha256': token_hash, 'intent_boot_ticks': ticks}
+    attempt['native_start'] = {'state': 'intent', 'intent_token_sha256': token_hash, 'intent_boot_ticks': ticks,
+                               'selection_source_sha256': selection_hash}
     tasks.advance_selection(root, task, pending_start=token)
     save_task(root, task)
     args._pending_start = token

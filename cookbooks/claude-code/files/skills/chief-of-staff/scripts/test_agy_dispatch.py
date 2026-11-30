@@ -62,6 +62,8 @@ class AgyDispatchTest(unittest.TestCase):
         proof = placement.attest_live_process(executable, digest, argv, lambda: dict(native))
         self.assertEqual(proof['pid'], os.getpid())
         self.assertTrue(proof['start_identity'])
+        self.assertEqual(proof['process_group'], os.getpgrp())
+        self.assertEqual(proof['session'], os.getsid(0))
         with self.assertRaisesRegex(ValueError, 'argv differs'):
             placement.attest_live_process(executable, digest, argv + ['--extra'], lambda: dict(native))
         with self.assertRaisesRegex(ValueError, 'executable differs'):

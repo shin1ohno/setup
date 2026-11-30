@@ -255,7 +255,8 @@ class PlacementTest(unittest.TestCase):
                 self.assertEqual(args[args.index('--') + 1:], expected[1:])
                 time.sleep(.03)
                 child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
-                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         start_new_session=True)
                 self.addCleanup(child.wait)
                 self.addCleanup(child.terminate)
                 worker['process'] = child
