@@ -2107,6 +2107,11 @@ class ClaudePolicyScanTest(unittest.TestCase):
                 'worker_settled': True}
         tasks.save_task(root, task)
         args = tasks.parser().parse_args(['policy-scan', task['id'], '--owner', 'controller'])
+        with patch.object(tasks.placement, 'verify_policy_binding', return_value=False, create=True):
+            unverified = tasks.run(args, root)
+        self.assertEqual(unverified['policy_coverage']['status'], 'coverage_unverified')
+        self.assertEqual(unverified['policy_coverage']['reason'], 'native_scan_incomplete')
+        self.assertNotIn('policy_hold', tasks.read_task(root, task['id']))
         with patch.object(tasks.placement, 'verify_policy_binding', return_value=True, create=True):
             result = tasks.run(args, root)
         self.assertEqual(result['policy_coverage']['status'], 'coverage_unverified')

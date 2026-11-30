@@ -2025,7 +2025,8 @@ def run(args, root):
                 attempt['policy_coverage'] = {'status': 'coverage_unverified', 'reason': 'native_binding_proof_unavailable'}
             else:
                 try:
-                    placement.verify_policy_binding(root, task, attempt, binding)
+                    if placement.verify_policy_binding(root, task, attempt, binding) is not True:
+                        raise ValueError('native policy binding was not verified')
                     if attempt['kind'] == 'claude':
                         helpers = attempt.get('helpers') or []
                         helpers_settled = not helpers or (hasattr(placement, 'verify_settled_helpers')
