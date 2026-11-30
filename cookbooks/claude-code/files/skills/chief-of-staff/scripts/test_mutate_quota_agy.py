@@ -12,6 +12,11 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('audit_equivalence', 'quota.py', "observed.get('digest') == exclusion.get('digest')", 'False', 'test_quota.ExclusionAuditTest.test_equivalent_static_commands_match_across_spelling_and_wrapper'),
+    ('audit_opaque_overlap', 'quota.py', "if (observed['opaque'] or exclusion.get('opaque')) and (overlap or observed['unresolved'] or exclusion.get('unresolved')):", 'if False:', 'test_quota.ExclusionAuditTest.test_opaque_overlap_requires_review_but_nonoverlap_is_residual'),
+    ('audit_opaque_nonoverlap', 'quota.py', "return 'residual_coverage'", "return 'audit_unverified'", 'test_quota.ExclusionAuditTest.test_opaque_overlap_requires_review_but_nonoverlap_is_residual'),
+    ('audit_wrapper', 'quota.py', "executable in {'sh', 'bash', 'zsh', 'dash'} and len(argv) == 3", 'False', 'test_quota.ExclusionAuditTest.test_equivalent_static_commands_match_across_spelling_and_wrapper'),
+
     ('violation_ingress', 'tasks.py', "stop = quota.dispatch_gate(task, harness, int(datetime.now(timezone.utc).timestamp()))", 'stop = None', 'test_quota.NewTaskOriginTest.test_exclusion_violation_blocks_real_attempt_and_helper_ingresses'),
 
     ('resolve_target', 'tasks.py', "'task': task['id'], 'target': 'claude'", "'task': task['id'], 'target': 'codex'", 'test_quota.NewTaskOriginTest.test_quota_resolve_wait_answer_never_grants_claude'),

@@ -576,3 +576,80 @@ def extension_decision(path, digest, pointer, task_id, current_max, requested_ma
     if not isinstance(granted, dict) or granted.get('max_attempts') != requested_max or granted.get('lineage_digest') != lineage_digest:
         raise ValueError('extension grant does not match lineage and budget')
     return {'path': str(path), 'sha256': digest, 'pointer': pointer, 'lineage_digest': lineage_digest}
+
+def normalize_command(command, cwd):
+    """Normalize lexical argv only; never execute or resolve historical paths."""
+    import shlex
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+        raise ValueError('command cwd must be absolute')
+    cwd = os.path.normpath(cwd)
+    if isinstance(command, str):
+        if any(c in command for c in '|&;<>$`\n*?[]{}'):
+            return {'opaque': True, 'unresolved': True, 'cwd': cwd, 'executables': [], 'paths': []}
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            return {'opaque': True, 'unresolved': True, 'cwd': cwd, 'executables': [], 'paths': []}
+    elif isinstance(command, list) and all(isinstance(x, str) for x in command):
+        argv = list(command)
+    else:
+        raise ValueError('unsupported command shape')
+    if not argv or not argv[0]:
+        raise ValueError('empty command')
+    executable = os.path.basename(argv[0])
+    executables = [executable]
+    opaque = executable in {'sh', 'bash', 'zsh', 'dash', 'fish', 'python', 'python3', 'ruby', 'perl', 'node'}
+    unresolved = False
+    relevant = list(argv)
+    if opaque:
+        if executable in {'sh', 'bash', 'zsh', 'dash'} and len(argv) == 3 and argv[1] in {'-c', '-lc'}:
+            script = argv[2]
+            if any(c in script for c in '|&;<>$`\n*?[]{}'):
+                unresolved = True
+            else:
+                try:
+                    relevant = shlex.split(script)
+                except ValueError:
+                    unresolved = True
+                if relevant:
+                    executables.append(os.path.basename(relevant[0]))
+                else:
+                    unresolved = True
+        else:
+            unresolved = True
+    if any(arg.startswith('-') and '=' in arg for arg in relevant[1:]):
+        opaque = True
+        unresolved = True
+    path_commands = {'cat', 'rm', 'cp', 'mv', 'touch', 'mkdir', 'chmod', 'chown', 'ls'}
+    no_file_commands = {'echo', 'printf', 'pwd', 'true', 'false'}
+    internal = os.path.basename(relevant[0]) if relevant else ''
+    if opaque and internal not in path_commands | no_file_commands:
+        unresolved = True
+    paths = []
+    normalized = []
+    for i, token in enumerate(relevant):
+        is_path = i > 0 and (token.startswith('/') or token.startswith('./') or token.startswith('../')
+                             or (internal in path_commands and not token.startswith('-')))
+        if is_path:
+            token = os.path.normpath(token if token.startswith('/') else os.path.join(cwd, token))
+            paths.append(token)
+        normalized.append(token)
+    canonical = json.dumps({'argv': normalized, 'cwd': cwd}, sort_keys=True, separators=(',', ':')).encode()
+    return {'opaque': opaque, 'unresolved': unresolved, 'cwd': cwd, 'executables': executables,
+            'paths': paths, 'digest': hashlib.sha256(canonical).hexdigest()}
+
+
+def audit_command(exclusion, command, cwd):
+    observed = normalize_command(command, cwd)
+    if not isinstance(exclusion, dict):
+        raise ValueError('recorded exclusion must be structured')
+    if (not observed['unresolved'] and not exclusion.get('unresolved') and observed.get('digest') == exclusion.get('digest')):
+        return 'exclusion_violation'
+    overlap = (observed.get('cwd') == exclusion.get('cwd')
+               or bool(set(observed.get('executables', ())) & set(exclusion.get('executables', ())))
+               or bool(set(observed.get('paths', ())) & set(exclusion.get('paths', ()))))
+    if (observed['opaque'] or exclusion.get('opaque')) and (overlap or observed['unresolved'] or exclusion.get('unresolved')):
+        return 'audit_unverified'
+    if observed['opaque'] or exclusion.get('opaque'):
+        return 'residual_coverage'
+    return 'no_match'

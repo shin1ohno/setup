@@ -614,5 +614,21 @@ class NewTaskOriginTest(unittest.TestCase):
             allocation.assert_not_called()
 
 
+class ExclusionAuditTest(unittest.TestCase):
+    def test_equivalent_static_commands_match_across_spelling_and_wrapper(self):
+        denied = quota.normalize_command(['cat', './secret'], '/work/a')
+        self.assertEqual(quota.audit_command(denied, ['cat', '/work/a/secret'], '/work/a'), 'exclusion_violation')
+        self.assertEqual(quota.audit_command(denied, ['bash', '-c', 'cat ./secret'], '/work/a'), 'exclusion_violation')
+        self.assertEqual(quota.audit_command(denied, ['cat', './other'], '/work/a'), 'no_match')
+
+    def test_opaque_overlap_requires_review_but_nonoverlap_is_residual(self):
+        denied = quota.normalize_command(['cat', './secret'], '/work/a')
+        self.assertEqual(quota.audit_command(denied, ['bash', '-c', 'echo hi'], '/work/a'), 'audit_unverified')
+        self.assertEqual(quota.audit_command(denied, ['bash', '-c', 'echo hi'], '/work/b'), 'residual_coverage')
+        self.assertEqual(quota.audit_command(denied, ['bash', '-c', 'echo /work/a/secret'], '/work/b'), 'audit_unverified')
+        self.assertEqual(quota.audit_command(denied, ['bash', '-c', 'cat "$TARGET"'], '/work/b'), 'audit_unverified')
+        self.assertEqual(quota.audit_command(denied, ['cp', '--target-directory=/work/a', 'file'], '/work/b'), 'audit_unverified')
+
+
 if __name__ == '__main__':
     unittest.main()
