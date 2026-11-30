@@ -219,7 +219,7 @@ def parser():
     journal = sub.add_parser("journal", help="Append one line to today's controller journal")
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
-    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota", "quota-resolve", "policy-question", "policy-release", "policy-scan", "receive", "observe",
+    for name in ("show", "attempt", "bind", "update", "reported", "extend", "quota", "quota-interrupt", "quota-resolve", "policy-question", "policy-release", "policy-scan", "receive", "observe",
                  "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "placement-prune", "settle", "launch-command", "wait-on"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
@@ -325,6 +325,9 @@ def parser():
         elif name == "quota":
             cmd.add_argument("--plan", required=True, type=Path)
             cmd.add_argument("--plan-sha256", required=True, type=nonempty)
+        elif name == "quota-interrupt":
+            cmd.add_argument('--receipt-sha256', required=True, type=nonempty)
+            cmd.add_argument('--remainder', required=True, type=nonempty)
         elif name == "policy-scan":
             cmd.add_argument("--transcript", type=Path)
         elif name == "policy-question":
@@ -1628,6 +1631,88 @@ def run(args, root):
             task.setdefault('quota_rpc_history', []).append(evidence)
         result['quota'] = {'transport': status, 'evidence': evidence}
         event(task, 'Acquired fixed Codex quota status')
+    elif args.command == 'quota-interrupt':
+        if task.get('quota_policy') != 'auto-v1' or not task.get('attempts'):
+            raise ValueError('quota interruption requires a started auto-v1 attempt')
+        attempt = task['attempts'][-1]
+        if attempt.get('kind') != 'codex':
+            raise ValueError('this interruption source requires a Codex attempt')
+        matches = [item for item in task.get('quota_rpc_history', []) if item.get('sha256') == args.receipt_sha256]
+        if len(matches) != 1:
+            raise ValueError('quota interruption requires one registered status receipt')
+        receipt = matches[0]
+        remainder_digest = hashlib.sha256(args.remainder.encode()).hexdigest()
+        current = task.get('quota_episode') or {}
+        if current.get('state') not in {None, 'completed', 'cancelled'}:
+            if (current.get('trigger_sha256') == args.receipt_sha256 and current.get('attempt') == attempt.get('number')
+                    and current.get('remainder_digest') == remainder_digest):
+                return {'task': task, 'quota_episode': current, 'already_recorded': True}
+            raise ValueError('an active quota interruption already exists')
+        verifier = getattr(placement, 'verify_quota_interruption', None)
+        if verifier is None:
+            raise ValueError('native interruption binding verification is unavailable')
+        proof = verifier(root, task, attempt, receipt)
+        if (not isinstance(proof, dict) or proof.get('stopped') is not True
+                or proof.get('attempt') != attempt.get('number') or proof.get('nonce') != attempt.get('nonce')
+                or proof.get('receipt_sha256') != args.receipt_sha256
+                or type(proof.get('front_available')) is not bool
+                or not isinstance(proof.get('front_owner'), str) or not proof['front_owner'].strip()):
+            raise ValueError('quota interruption binding or front-controller proof is invalid')
+        at = int(datetime.now(timezone.utc).timestamp())
+        try:
+            observed_time = datetime.fromisoformat(receipt['observed_at'].replace('Z', '+00:00'))
+            stopped_time = datetime.fromisoformat(proof['stopped_at'].replace('Z', '+00:00'))
+            if observed_time.tzinfo is None or stopped_time.tzinfo is None:
+                raise ValueError('quota interruption timestamps lack timezone')
+            observed, stopped = observed_time.timestamp(), stopped_time.timestamp()
+        except (ValueError, TypeError, KeyError) as error:
+            raise ValueError('quota interruption timing is invalid') from error
+        if not stopped <= observed <= at or at >= observed + 60:
+            raise ValueError('quota interruption requires a fresh post-stop status receipt')
+        signal = registered_codex_signal(root, task, receipt, codex_home=receipt['codex_home'],
+                                         executable=receipt['native_executable'], at=at)
+        if signal.get('status') != 'exhausted':
+            raise ValueError('quota interruption needs a reached ordinary window')
+        snapshot = lineage_snapshot(root, task)
+        exclusions = task.get('denied_operations') or []
+        hold = task.get('policy_hold') or {}
+        question = quota.interruption_question('codex', reset=signal['reset'], exclusions=exclusions,
+            remainder=args.remainder, unverified=False,
+            hold_generation=hold.get('generation') if hold.get('state') == 'active' else None)
+        generations = [item.get('generation', 0) for item in task.get('quota_episode_history', [])]
+        generation = max(generations + [current.get('generation', 0)]) + 1
+        request = {'kind': 'quota-interruption-question-v1', 'task': task['id'], 'attempt': attempt['number'],
+                   'nonce': attempt['nonce'], 'generation': generation, 'lineage_digest': snapshot['digest'],
+                   'owner_epoch': placement.owner_epoch(task), 'remainder_digest': remainder_digest,
+                   'exclusions_digest': quota.exclusion_digest(exclusions), 'trigger_sha256': args.receipt_sha256,
+                   'reset': signal['reset'], 'remainder': args.remainder, **question}
+        raw = json.dumps(request, ensure_ascii=False, sort_keys=True).encode() + b'\n'
+        request_path = task_path(root, task['id']).parent / ('quota-question-' + str(generation) + '.json')
+        try:
+            fd = os.open(request_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            if agy.read_regular(request_path, limit=1024 * 1024) != raw:
+                raise ValueError('existing quota question request differs')
+        else:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+        if current:
+            task.setdefault('quota_episode_history', []).append(dict(current))
+        episode = {'state': 'post_start_owner_pending' if proof['front_available'] else 'question_delivery_pending',
+                   'task': task['id'], 'harness': 'codex', 'attempt': attempt['number'], 'nonce': attempt['nonce'],
+                   'generation': generation, 'owner_epoch': request['owner_epoch'], 'lineage_digest': snapshot['digest'],
+                   'remainder_digest': remainder_digest, 'exclusions_digest': request['exclusions_digest'],
+                   'trigger_sha256': args.receipt_sha256, 'reset': signal['reset'], 'coverage': 'coverage_unverified',
+                   'request_path': str(request_path), 'request_sha256': hashlib.sha256(raw).hexdigest(),
+                   'question': question['question'], 'answer_by_choice': question['answer_by_choice'],
+                   'asked_by': proof['front_owner']}
+        task['quota_episode'] = episode
+        task.pop('quota_selection', None)
+        task['state'] = 'needs-user'
+        event(task, 'Prepared post-start quota owner question', [str(request_path)])
+        result['quota_episode'] = episode
     elif args.command == 'policy-scan':
         if not task.get('attempts'):
             raise ValueError('policy scan requires a reserved attempt')
@@ -1783,17 +1868,23 @@ def run(args, root):
     elif args.command == 'quota-resolve':
         episode = task.get('quota_episode')
         if not isinstance(episode, dict) or episode.get('state') not in {
-                'post_start_owner_pending', 'quota_reset_wait', 'claude_remainder_pending'}:
+                'question_delivery_pending', 'post_start_owner_pending', 'quota_reset_wait', 'claude_remainder_pending'}:
             raise ValueError('quota resolution requires a delivered active episode')
         if episode.get('task') != task['id'] or episode.get('owner_epoch') != placement.owner_epoch(task):
             raise ValueError('quota episode belongs to a different task or owner epoch')
         snapshot = lineage_snapshot(root, task)
         if episode.get('lineage_digest') != snapshot['digest']:
             raise ValueError('quota episode lineage changed')
+        request_path = Path(episode.get('request_path') or '')
+        if not request_path.is_absolute() or request_path.parent != task_path(root, task['id']).parent:
+            raise ValueError('quota question request path is invalid')
+        request_bytes = agy.read_regular(request_path, limit=1024 * 1024)
+        if hashlib.sha256(request_bytes).hexdigest() != episode.get('request_sha256'):
+            raise ValueError('quota question request changed')
         expected = {'task': task['id'], 'harness': episode['harness'], 'generation': episode['generation'],
                     'owner_epoch': episode['owner_epoch'], 'lineage_digest': episode['lineage_digest'],
                     'remainder_digest': episode['remainder_digest'], 'exclusions_digest': episode['exclusions_digest'],
-                    'question': episode['question'], 'asked_by': episode['asked_by'],
+                    'request': str(request_path), 'question': episode['question'], 'asked_by': episode['asked_by'],
                     'answer_by_choice': episode['answer_by_choice']}
         decision = quota.read_quota_decision(args.decision_file, args.decision_sha256, args.decision_key, expected)
         if any(item.get('source', {}).get('sha256') == args.decision_sha256
@@ -1810,11 +1901,17 @@ def run(args, root):
                 'lineage_digest': episode['lineage_digest'], 'remainder_digest': episode['remainder_digest'],
                 'exclusions_digest': episode['exclusions_digest'], 'task': task['id'], 'target': 'claude'}
         else:
-            episode['state'] = 'blocked'
+            if decision['choice'] == 'stop' and task.get('linear') and task['linear'].get('state') != 'Canceled':
+                raise ValueError('record Linear Canceled before cancelling the task')
+            if decision['choice'] == 'stop' and task.get('attempts'):
+                verifier = getattr(placement, 'verify_quota_stop_settled', None)
+                if verifier is None or verifier(root, task) is not True:
+                    raise ValueError('quota stop requires settled worker and helpers')
+            episode['state'] = 'cancelled' if decision['choice'] == 'stop' else 'blocked'
             episode['owner_resolution'] = decision['choice']
             episode.pop('owner_grant', None)
         task.pop('quota_selection', None)
-        task['state'] = 'needs-user'
+        task['state'] = 'cancelled' if decision['choice'] == 'stop' else 'needs-user'
         event(task, 'Recorded owner quota decision: ' + decision['choice'], [str(args.decision_file)])
     elif args.command == "settle":
         if not args.owner or task["state"] not in {"needs-user", "cancelled"} or not task["attempts"]:

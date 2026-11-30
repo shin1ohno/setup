@@ -439,7 +439,7 @@ class QuotaDecisionTest(unittest.TestCase):
         question = quota.interruption_question('agy', reset=None, exclusions=[{'digest': 'excluded'}],
                                                remainder='残った検証', unverified=True, hold_generation=2)
         self.assertEqual(question['authority'], 'question_intent_only')
-        self.assertEqual(set(question['answer_by_choice']), {'wait_same', 'authorize_claude_remainder'})
+        self.assertEqual(set(question['answer_by_choice']), {'wait_same', 'authorize_claude_remainder', 'stop', 'defer'})
         for text in ('未検証', '不明', 'excluded', '残った検証', '推奨・既定', 'generation: 2'):
             self.assertIn(text, question['question'])
         with self.assertRaises(ValueError):
@@ -460,7 +460,7 @@ class QuotaDecisionTest(unittest.TestCase):
     def expected(self):
         return {'task': '0011223344556677', 'harness': 'codex', 'generation': 1,
                 'owner_epoch': 'c' * 64, 'lineage_digest': 'b' * 64, 'remainder_digest': 'a' * 64,
-                'exclusions_digest': 'e' * 64, 'question': 'Wait or authorize remainder?',
+                'exclusions_digest': 'e' * 64, 'request': 'synthetic-request.json', 'question': 'Wait or authorize remainder?',
                 'asked_by': 'controller', 'answer_by_choice': {'wait_same': 'Wait on the same harness',
                    'authorize_claude_remainder': 'Authorize Claude remainder'}}
 
@@ -475,6 +475,9 @@ class QuotaDecisionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.assertEqual(self.check(root, self.decision())['choice'], 'wait_same')
+            foreign_request = dict(self.decision(), request='other-request.json')
+            with self.assertRaisesRegex(ValueError, 'question or front controller'):
+                self.check(root, foreign_request)
             for field in ('task', 'harness', 'generation', 'owner_epoch', 'lineage_digest',
                           'remainder_digest', 'exclusions_digest'):
                 expected = self.expected()
@@ -804,15 +807,19 @@ class NewTaskOriginTest(unittest.TestCase):
         task = tasks.run(self.args(), self.root)['task']
         digest = tasks.lineage_snapshot(self.root, task)['digest']
         epoch = tasks.placement.owner_epoch(task)
+        request_path = self.root / task['id'] / 'quota-question.json'
+        request_path.write_text('synthetic frozen question')
         episode = {'state': 'post_start_owner_pending', 'task': task['id'], 'harness': 'codex',
                    'generation': 1, 'owner_epoch': epoch, 'lineage_digest': digest,
                    'remainder_digest': 'a' * 64, 'exclusions_digest': 'e' * 64,
+                   'request_path': str(request_path), 'request_sha256': hashlib.sha256(request_path.read_bytes()).hexdigest(),
                    'question': 'Wait or authorize remainder?', 'asked_by': 'front',
-                   'answer_by_choice': {'wait_same': 'Wait', 'authorize_claude_remainder': 'Authorize'}}
+                   'answer_by_choice': {'wait_same': 'Wait', 'authorize_claude_remainder': 'Authorize',
+                                        'stop': 'Stop', 'defer': 'Defer'}}
         task['quota_episode'] = episode
         task['state'] = 'needs-user'
         tasks.save_task(self.root, task)
-        doc = {'kind': 'owner decision via question tool', 'task': task['id'], 'request': 'request.json',
+        doc = {'kind': 'owner decision via question tool', 'task': task['id'], 'request': str(request_path),
                'verified_by_front': 'verified fixture', 'question': episode['question'], 'answer': 'Wait',
                'asked_by': 'front', 'at': '2026-11-30T10:00:00Z', 'choice': 'wait_same',
                'episode': {'harness': 'codex', 'generation': 1, 'owner_epoch': epoch},
@@ -823,6 +830,10 @@ class NewTaskOriginTest(unittest.TestCase):
             return tasks.run(tasks.parser().parse_args(['quota-resolve', task['id'], '--owner', 'controller',
                 '--decision-file', str(path), '--decision-sha256', hashlib.sha256(path.read_bytes()).hexdigest(),
                 '--decision-key', '/answer']), self.root)
+        request_path.write_text('changed question')
+        with self.assertRaisesRegex(ValueError, 'question request changed'):
+            resolve()
+        request_path.write_text('synthetic frozen question')
         doc['episode']['generation'] = 2
         path.write_text(json.dumps(doc))
         with self.assertRaisesRegex(ValueError, 'scope'):
@@ -845,6 +856,12 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(current['quota_episode']['state'], 'claude_remainder_pending')
         self.assertEqual(current['quota_episode']['owner_grant']['target'], 'claude')
         self.assertEqual(current['quota_episode']['owner_grant']['exclusions_digest'], 'e' * 64)
+        doc['answer'], doc['choice'] = 'Stop', 'stop'
+        path.write_text(json.dumps(doc))
+        current = resolve()['task']
+        self.assertEqual(current['state'], 'cancelled')
+        self.assertEqual(current['quota_episode']['state'], 'cancelled')
+        self.assertNotIn('owner_grant', current['quota_episode'])
 
     def test_exclusion_violation_blocks_real_attempt_and_helper_ingresses(self):
         task = tasks.run(self.args(), self.root)['task']
@@ -1014,14 +1031,49 @@ class NewTaskOriginTest(unittest.TestCase):
         current = tasks.read_task(self.root, task['id'])
         saved = current['quota_rpc_history'][0]
         at = int(tasks.datetime.now(tasks.timezone.utc).timestamp())
-        def recheck(receipt=saved, **overrides):
-            return tasks.registered_codex_signal(self.root, current, receipt,
+        def recheck(receipt=None, **overrides):
+            return tasks.registered_codex_signal(self.root, current, saved if receipt is None else receipt,
                 codex_home=overrides.get('codex_home', prepared), executable=executable, at=at)
         self.assertEqual(recheck()['status'], 'exhausted')
         with self.assertRaisesRegex(ValueError, 'not registered'):
             recheck(dict(saved, sha256='0' * 64))
         with self.assertRaisesRegex(ValueError, 'scope changed'):
             recheck(codex_home=self.root)
+        # UsageLimitReached with rate_limits=None emits no persisted token_count; the fresh RPC is the source.
+        current['attempts'] = [{'number': 1, 'kind': 'codex', 'nonce': 'nonce-fixture', 'route': 'herdr1'}]
+        current['state'] = 'running'
+        tasks.save_task(self.root, current)
+        interrupt = tasks.parser().parse_args(['quota-interrupt', task['id'], '--owner', 'controller',
+            '--receipt-sha256', saved['sha256'], '--remainder', 'finish the allowed work'])
+        with self.assertRaisesRegex(ValueError, 'binding verification is unavailable'):
+            tasks.run(interrupt, self.root)
+        proof = {'stopped': True, 'attempt': 1, 'nonce': 'nonce-fixture', 'receipt_sha256': saved['sha256'],
+                 'stopped_at': saved['observed_at'], 'front_available': False, 'front_owner': 'front'}
+        with patch.object(tasks.placement, 'verify_quota_interruption', return_value=dict(proof, stopped=False), create=True):
+            with self.assertRaisesRegex(ValueError, 'binding or front-controller proof'):
+                tasks.run(interrupt, self.root)
+        future_stop = tasks.datetime.fromtimestamp(at + 5, tasks.timezone.utc).isoformat()
+        with patch.object(tasks.placement, 'verify_quota_interruption', return_value=dict(proof, stopped_at=future_stop), create=True):
+            with self.assertRaisesRegex(ValueError, 'fresh post-stop status'):
+                tasks.run(interrupt, self.root)
+        with patch.object(tasks.placement, 'verify_quota_interruption', return_value=proof, create=True):
+            with patch.object(tasks, 'registered_codex_signal', return_value=quota.unknown('fixture')):
+                with self.assertRaisesRegex(ValueError, 'reached ordinary window'):
+                    tasks.run(interrupt, self.root)
+            episode = tasks.run(interrupt, self.root)['quota_episode']
+            self.assertEqual(episode['state'], 'question_delivery_pending')
+            self.assertEqual(episode['coverage'], 'coverage_unverified')
+            self.assertEqual(episode['asked_by'], 'front')
+            try:
+                repeated = tasks.run(interrupt, self.root)
+            except ValueError as error:
+                self.fail('the same interruption must reuse its question: ' + str(error))
+            self.assertTrue(repeated['already_recorded'])
+        current = tasks.read_task(self.root, task['id'])
+        self.assertEqual(current['state'], 'needs-user')
+        self.assertEqual(quota.dispatch_gate(current, 'claude', at), 'quota_episode_pending')
+        self.assertEqual(len(list((self.root / task['id']).glob('quota-question-*.json'))), 1)
+        saved = current['quota_rpc_history'][0]
         evidence = Path(saved['path'])
         positive = json.loads(raw)
         positive['result']['ordinaryUsageAllowed'] = True

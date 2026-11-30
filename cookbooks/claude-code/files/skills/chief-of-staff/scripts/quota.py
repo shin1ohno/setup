@@ -235,6 +235,7 @@ def interruption_question(harness, *, reset, exclusions, remainder, unverified, 
     return {'question': question, 'answer_by_choice': {
         'wait_same': '同じ harness の回復を待つ',
         'authorize_claude_remainder': '除外を守る残作業を Claude に許可する',
+        'stop': '停止する', 'defer': '保留する',
     }, 'authority': 'question_intent_only'}
 
 
@@ -513,7 +514,8 @@ def read_quota_decision(path, digest, pointer, expected):
         raise ValueError('decision timestamp is invalid') from error
     if at.tzinfo is None or at.utcoffset() is None:
         raise ValueError('decision timestamp lacks timezone')
-    if doc['question'] != expected.get('question') or doc['asked_by'] != expected.get('asked_by'):
+    if (not isinstance(expected.get('request'), str) or doc['request'] != expected['request']
+            or doc['question'] != expected.get('question') or doc['asked_by'] != expected.get('asked_by')):
         raise ValueError('question or front controller differs from the frozen source')
     if _pointer(doc, pointer) != doc['answer']:
         raise ValueError('decision pointer does not identify the recorded answer')
