@@ -271,7 +271,7 @@ class PlacementTest(unittest.TestCase):
         os.environ['HC_SESSION'] = 'fixture'
         return world
 
-    def task(self, route='herdr1'):
+    def task(self, route='herdr1', kind='codex'):
         if not (self.repo / '.git').exists():
             subprocess.run(['git', 'init', '-q', str(self.repo)], check=True)
         main = self.home / '.codex/config.toml'
@@ -290,12 +290,14 @@ class PlacementTest(unittest.TestCase):
             '--acceptance', 'fixture', '--linear-waiver', 'fixture owner waiver', *legacy_new_args(self.root, self.owner),
             '--workspace-mode', 'repository_read']), self.root)['task']
         plan = self.root / ('plan-'+new['id']+'.json')
-        recipe = dict(route=route, harness='codex', profile='dev', launch_ready=True,
-                      argv=['codex', '--no-daemon', '-m', 'model', '-c', 'model_reasoning_effort=low'],
+        argv = (['codex', '--no-daemon', '-m', 'model', '-c', 'model_reasoning_effort=low']
+                if kind == 'codex' else ['claude', '--model', 'model', '--effort', 'low'])
+        recipe = dict(route=route, harness=kind, profile='dev', launch_ready=True,
+                      argv=argv,
                       env_set={}, env_unset=[])
         plan.write_text(json.dumps(recipe))
         tasks.run(tasks.parser().parse_args(['attempt', new['id'], '--owner', self.owner,
-            '--kind', 'codex', '--model', 'model', '--effort', 'low', '--profile', 'dev',
+            '--kind', kind, '--model', 'model', '--effort', 'low', '--profile', 'dev',
             '--route', route, '--plan', str(plan), '--reason', 'fixture']), self.root)
         return new['id']
 
@@ -1002,7 +1004,7 @@ class PlacementTest(unittest.TestCase):
         self.assertEqual(world.doc,before)
 
     def test_saved_machine_cwd_receipt_and_no_local_fallback(self):
-        world=self.world();task=self.task()
+        world=self.world();task=self.task(kind='claude')
         result=self.open(task,session='remote',extra=('--machine','machine-id','--remote-cwd','/trusted/cos-'+task+'-1'))
         member=result['placement']
         self.assertTrue(member['pane'].startswith('machine:machine-id#'))
@@ -1015,7 +1017,11 @@ class PlacementTest(unittest.TestCase):
         self.assertFalse(any('COS_' in value for c in create for value in c if '=' in value))
         self.assertTrue(self.open(task,session='remote',extra=('--machine','machine-id','--remote-cwd',member['cwd']))['already_open'])
         before=self.creates(world)
-        with self.assertRaises(ValueError):self.open(self.task(),extra=('--machine','wrong','--remote-cwd','/trusted/cos-other'))
+        with self.assertRaises(ValueError):self.open(self.task(kind='claude'),extra=('--machine','wrong','--remote-cwd','/trusted/cos-other'))
+        self.assertEqual(self.creates(world),before)
+        codex=self.task()
+        with self.assertRaisesRegex(ValueError, 'remote Codex'):
+            self.open(codex,session='remote',extra=('--machine','machine-id','--remote-cwd','/trusted/cos-'+codex+'-1'))
         self.assertEqual(self.creates(world),before)
 
     def test_displaced_group_requires_explicit_reconciliation_before_new_generation(self):
