@@ -3,6 +3,7 @@ import unittest
 import tempfile
 import hashlib
 import json
+from types import SimpleNamespace
 from pathlib import Path
 import agy
 import placement
@@ -47,6 +48,24 @@ class AgyDispatchTest(unittest.TestCase):
                 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL'], 'catalog_path': str(catalog),
                 'catalog_sha256': hashlib.sha256(catalog.read_bytes()).hexdigest(),
                 'native_executable': str(executable), 'native_executable_sha256': native_hash}
+            plan_file = task_dir / 'plan.json'
+            plan_file.write_text(json.dumps(attempt['default_launch_plan']))
+            reservation = SimpleNamespace(plan=None, default_plan=str(plan_file), reuse_agent=False,
+                                          route='herdr1', profile='dev', model=attempt['model'], effort='medium')
+            frozen_path, frozen_plan = tasks.freeze_agy_plan(root, task, reservation, None)
+            self.assertEqual(frozen_plan, attempt['default_launch_plan'])
+            plan_file.write_text('{"harness":"foreign"}')
+            reservation.reuse_agent = True
+            try:
+                reused = tasks.freeze_agy_plan(root, task, reservation,
+                    {'default_plan': frozen_path, 'default_launch_plan': frozen_plan})[1]
+            except ValueError as error:
+                self.fail('reuse did not retain the frozen snapshot: ' + str(error))
+            self.assertEqual(reused, frozen_plan)
+            reservation.default_plan = str(task_dir / 'other.json')
+            with self.assertRaisesRegex(ValueError, 'cannot change'):
+                tasks.freeze_agy_plan(root, task, reservation,
+                    {'default_plan': frozen_path, 'default_launch_plan': frozen_plan})
             tasks.save_task(root, task)
             def call(prompt):
                 return tasks.run(tasks.parser().parse_args(['launch-command', task['id'], '--owner',

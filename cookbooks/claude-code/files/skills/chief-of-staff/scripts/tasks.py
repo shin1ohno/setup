@@ -1520,6 +1520,34 @@ def validate_launch_options(root, task, harness, options):
         raise ValueError('Claude worker floor verification is unavailable')
 
 
+def freeze_agy_plan(root, task, args, previous):
+    """Freeze a task-local default snapshot; resumed workers reuse that snapshot."""
+    if args.plan:
+        raise ValueError('agy default-plan and profile plan are mutually exclusive')
+    if args.reuse_agent:
+        if not previous or not previous.get('default_launch_plan'):
+            raise ValueError('agy reuse requires its previous native-default snapshot')
+        path = previous.get('default_plan')
+        if args.default_plan and args.default_plan != path:
+            raise ValueError('agy reuse cannot change the frozen default-plan path')
+        plan = json.loads(json.dumps(previous['default_launch_plan']))
+    else:
+        if not args.default_plan:
+            raise ValueError('agy attempt requires a default-plan')
+        path = args.default_plan
+        source = Path(path)
+        if not source.is_absolute() or not source.is_relative_to(Path(root) / task['id']):
+            raise ValueError('agy default-plan must be inside the task directory')
+        try:
+            plan = json.loads(agy.read_regular(source, limit=1024 * 1024))
+        except (ValueError, UnicodeDecodeError) as error:
+            raise ValueError('agy default-plan is not valid bounded JSON') from error
+    proposed = {'route': args.route, 'profile': args.profile, 'model': args.model,
+                'effort': args.effort, 'default_launch_plan': plan}
+    agy.verify_frozen_plan(root, task, proposed, placement.owner_epoch(task))
+    return path, plan
+
+
 def run(args, root):
     if args.command in {"project-get", "project-set"}:
         key = repository_key(args.cwd)
@@ -2530,7 +2558,10 @@ def run(args, root):
                 raise ValueError('new and resumed Codex require a supported local route')
             codex_home = Path.home() / '.agents' / 'codex-homes' / args.profile
             codex_trust = placement.codex_trust_evidence(Path(task['cwd']), Path.home(), codex_home / 'config.toml')
-        if args.default_plan:
+        agy_plan = None
+        if args.kind == 'agy':
+            agy_plan = freeze_agy_plan(root, task, args, previous)
+        elif args.default_plan:
             raise ValueError('default-plan is agy-only')
         if strict and (args.model == "default" or not args.effort):
             raise ValueError("choose an explicit model and effort before dispatch")
@@ -2580,6 +2611,8 @@ def run(args, root):
             "execution_context": {"execution_cwd": task['cwd'], "source_cwd": task.get('source_cwd', task['cwd']),
                                   "workspace_mode": task.get('workspace_mode'), "codex_trust": codex_trust},
         }
+        if agy_plan:
+            attempt['default_plan'], attempt['default_launch_plan'] = agy_plan
         if args.reuse_agent:
             attempt["agent"] = previous["agent"]
             previous_profile = previous.get("profile") or (previous.get("launch_plan") or {}).get("profile")
