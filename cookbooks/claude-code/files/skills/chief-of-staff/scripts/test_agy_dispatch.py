@@ -19,7 +19,7 @@ class AgyDispatchTest(unittest.TestCase):
             root = Path(directory)
             task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'starting',
                     'contract': 'envelope-v1', 'quota_policy': 'auto-v1',
-                    'attempts': [{'number': 1, 'kind': 'agy', 'route': 'herdr1', 'model': 'gemini-4-hydrogen-medium',
+                    'attempts': [{'number': 1, 'agent': 'worker', 'kind': 'agy', 'route': 'herdr1', 'model': 'gemini-4-hydrogen-medium',
                                   'effort': 'medium', 'execution_context': {'execution_cwd': directory},
                                   'default_launch_plan': {'harness': 'agy', 'argv': ['agy'],
                                                           'env_set': {}, 'env_unset': []}}]}

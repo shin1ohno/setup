@@ -138,7 +138,8 @@ else: sys.exit(17)
         record['state']='retry'
         record['attempts'][0].update(observed_session='11111111-1111-1111-1111-111111111111',
                                      observed_model='model',observed_effort='low',
-                                     launch_prompt='original',pane='w1:p2')
+                                     launch_prompt='original',pane='w1:p2',
+                                     original_launch_request={'prompt':'original'})
         tasks.save_task(self.root,record)
         for flag,value in [('--kind','claude'),('--model','different'),('--effort','high'),
                            ('--profile','common'),('--route','hc')]:

@@ -952,6 +952,39 @@ class NewTaskOriginTest(unittest.TestCase):
             tasks.run(args, self.root)
         self.assertEqual(tasks.read_task(self.root, task['id'])['attempts'], [])
 
+    def test_native_launch_freezes_first_and_resumed_turn_requests(self):
+        task = tasks.run(self.args(), self.root)['task']
+        task['quota_policy'] = 'legacy'
+        task['state'] = 'starting'
+        task['attempts'] = [{'number': 1, 'agent': 'worker', 'kind': 'claude', 'route': 'herdr1',
+            'launch_plan': {'launch_ready': True, 'harness': 'claude', 'argv': ['claude'],
+                            'env_unset': [], 'env_set': {}}, 'launch_options': []}]
+        tasks.save_task(self.root, task)
+        args = tasks.parser().parse_args(['launch-command', task['id'], '--owner', 'controller', '--prompt', 'original'])
+        tasks.run(args, self.root)
+        args.prompt = 'changed'
+        with self.assertRaisesRegex(ValueError, 'frozen turn request'):
+            tasks.run(args, self.root)
+        saved = tasks.read_task(self.root, task['id'])
+        self.assertEqual(saved['attempts'][0]['original_launch_request']['prompt'], 'original')
+        prior = saved['attempts'][0]
+        resumed = dict(prior, number=2, reuse=True, resume_session='63203c83-4313-414d-a39a-981ab955448c')
+        resumed.pop('original_launch_request')
+        resumed.pop('turn_launch_request')
+        saved['attempts'].append(resumed)
+        tasks.save_task(self.root, saved)
+        args.prompt = 'follow up'
+        tasks.run(args, self.root)
+        current = tasks.read_task(self.root, task['id'])
+        self.assertEqual(current['attempts'][0]['original_launch_request']['prompt'], 'original')
+        self.assertEqual(current['attempts'][1]['turn_launch_request']['prompt'], 'follow up')
+        current['attempts'][0].pop('original_launch_request')
+        current['attempts'][1].pop('turn_launch_request')
+        current['attempts'][1]['original_launch_request'] = {'prompt': 'forged'}
+        tasks.save_task(self.root, current)
+        with self.assertRaisesRegex(ValueError, 'resume requires the frozen original request'):
+            tasks.run(args, self.root)
+
     def test_lineage_budget_extension_uses_owner_decision_file(self):
         first = tasks.run(self.args(), self.root)['task']
         first['attempts'] = [{'number': 1, 'kind': 'claude'}, {'number': 2, 'kind': 'claude'},

@@ -1442,6 +1442,28 @@ def require_agy_contract(task):
         raise ValueError('agy requires envelope-v1 and auto-v1')
 
 
+def freeze_launch_request(task, attempt, prompt):
+    turn = attempt.get('turn_launch_request')
+    if turn is not None and turn.get('prompt') != prompt:
+        raise ValueError('the frozen turn request cannot change')
+    turn = {'prompt': prompt}
+    if attempt.get('reuse'):
+        if not isinstance(attempt.get('agent'), str) or not attempt['agent']:
+            raise ValueError('resume requires the original worker identity')
+        original = next((item.get('original_launch_request') for item in task['attempts']
+                         if item is not attempt and item.get('kind') == attempt.get('kind')
+                         and item.get('agent') == attempt.get('agent')
+                         and item.get('original_launch_request')), None)
+        if not original:
+            raise ValueError('resume requires the frozen original request')
+    else:
+        original = attempt.get('original_launch_request') or turn
+        if original.get('prompt') != prompt:
+            raise ValueError('the frozen original request cannot change')
+        attempt['original_launch_request'] = original
+    attempt['turn_launch_request'] = turn
+
+
 def run(args, root):
     if args.command in {"project-get", "project-set"}:
         key = repository_key(args.cwd)
@@ -1659,20 +1681,7 @@ def run(args, root):
             plan = attempt.get('default_launch_plan')
             if not plan or plan.get('harness') != 'agy':
                 raise ValueError('agy requires its frozen default plan')
-            turn = attempt.get('turn_launch_request')
-            if turn is not None and turn.get('prompt') != args.prompt:
-                raise ValueError('the frozen turn request cannot change')
-            turn = {'prompt': args.prompt}
-            first = next((a.get('original_launch_request') for a in task['attempts']
-                          if a.get('kind') == 'agy' and a.get('original_launch_request')), None)
-            if attempt.get('reuse') and not first:
-                raise ValueError('resume requires the frozen first request')
-            if not attempt.get('reuse'):
-                first = attempt.get('original_launch_request') or turn
-                if first.get('prompt') != args.prompt:
-                    raise ValueError('the frozen original request cannot change')
-                attempt['original_launch_request'] = first
-            attempt['turn_launch_request'] = turn
+            freeze_launch_request(task, attempt, args.prompt)
             log = task_path(root, task['id']).parent / ('agy-cli-%s.log' % attempt['number'])
             argv = agy.launch_argv(plan['argv'][0], attempt['model'], attempt['effort'], log,
                                    args.prompt, attempt.get('resume_session'))
@@ -1688,6 +1697,7 @@ def run(args, root):
         plan = attempt.get("launch_plan")
         if not plan or not plan.get("launch_ready") or plan.get("harness") != attempt["kind"]:
             raise ValueError("launch-command requires a recorded ready profile plan")
+        freeze_launch_request(task, attempt, args.prompt)
         argv = list(plan["argv"])
         if attempt.get("reuse"):
             session = attempt.get("resume_session")
@@ -1703,6 +1713,7 @@ def run(args, root):
         if attempt.get("route") == "hc":
             env_set["PATH"] = os.environ["PATH"]
         env += [key + "=" + value for key, value in env_set.items()]
+        save_task(root, task)
         return {"argv": argv, "env_set": env_set, "env_unset": env_unset,
                 "command": shlex.join(env + argv), "cwd": task["cwd"]}
     if args.command in {"handoff", "criteria"}:

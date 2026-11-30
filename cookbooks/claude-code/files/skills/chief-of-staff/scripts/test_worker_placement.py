@@ -206,12 +206,12 @@ class PlacementTest(unittest.TestCase):
             '--route', route, '--plan', str(plan), '--reason', 'fixture']), self.root)
         return new['id']
 
-    def open(self, task, route='herdr1', command='worker-open', extra=(),session='fixture'):
+    def open(self, task, route='herdr1', command='worker-open', extra=(),session='fixture',prompt='fixture prompt'):
         argv = [command, task, '--owner', self.owner,
                 '--hc-session' if route == 'hc' else '--herdr-session', session, *extra]
         if route == 'hc' and command == 'worker-open':
             recipe = tasks.run(tasks.parser().parse_args(['launch-command', task,
-                '--owner', self.owner, '--prompt', 'fixture prompt']), self.root)
+                '--owner', self.owner, '--prompt', prompt]), self.root)
             path = self.root / task / 'launch-1.json'
             path.write_text(json.dumps(recipe))
             argv += ['--launch-file', str(path)]
@@ -404,7 +404,8 @@ class PlacementTest(unittest.TestCase):
             reviewer=self.open(self.task(route),route)['placement']
             self.assertEqual(reviewer['group_key'],old['group_key']);self.assertNotEqual(reviewer['tab_id'],old['tab_id'])
             record['state']='retry';record['attempts'][-1].update(native_session=session,observed_session=session,
-                observed_model='model',observed_effort='low')
+                observed_model='model',observed_effort='low',
+                original_launch_request={'prompt':'fixture prompt'})
             tasks.save_task(self.root,record)
             tasks.run(tasks.parser().parse_args(['attempt',task,'--owner',self.owner,'--kind','codex',
                 '--model','model','--effort','low','--profile','dev','--route',route,'--reuse-agent','--reason','fixture correction']),self.root)
@@ -412,7 +413,7 @@ class PlacementTest(unittest.TestCase):
                 world.panes.remove(worker)
                 world.tabs[old['workspace_id']]=[t for t in world.tabs[old['workspace_id']] if t['tab_id']!=old['tab_id']]
             else:worker['state']='finished'
-            resumed=self.open(task,route)['placement']
+            resumed=self.open(task,route,prompt='correction')['placement']
             self.assertEqual(resumed['group_key'],old['group_key']);self.assertNotEqual(resumed['tab_id'],old['tab_id'])
             saved=tasks.read_task(self.root,task)
             self.assertEqual(saved['attempts'][0]['placement'],old)
