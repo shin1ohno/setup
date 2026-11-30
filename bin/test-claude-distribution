@@ -46,14 +46,16 @@ class Graph
 
   def run_command(command)
     generator = File.join(ROOT, "cookbooks/codex-cli/files/generate_config.sh")
-    expected = ["env", "-u", "CODEX_CONFIG_PREAMBLE", "HOME=#{@home}",
-                "bash", generator, "--permission-policy"]
-    raise ArgumentError, "unexpected graph command" unless Shellwords.split(command) == expected
+    prefix = ["env", "-u", "CODEX_CONFIG_PREAMBLE", "HOME=#{@home}", "bash", generator]
+    argv = Shellwords.split(command)
+    mode = argv.last
+    raise ArgumentError, "unexpected graph command" unless argv == prefix + [mode] &&
+      %w(--permission-policy --project-trust).include?(mode)
 
     # Execute fixed argv, never the supplied shell text. Use only the fixture
     # home and omit an ambient preamble override, just as the recipe does.
     output, status = Open3.capture2({"HOME" => @home, "CODEX_CONFIG_PREAMBLE" => nil},
-                                   "bash", generator, "--permission-policy")
+                                   "bash", generator, mode)
     raise "permission generator failed" unless status.success?
 
     Struct.new(:stdout).new(output)

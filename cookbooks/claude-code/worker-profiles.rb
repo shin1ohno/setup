@@ -38,6 +38,7 @@ policy_generator = File.expand_path("../codex-cli/files/generate_config.sh", Fil
 policy_home = "'#{node[:setup][:home].gsub("'", "'\"'\"'")}'"
 policy_script = "'#{policy_generator.gsub("'", "'\"'\"'")}'"
 permission_policy = run_command("env -u CODEX_CONFIG_PREAMBLE HOME=#{policy_home} bash #{policy_script} --permission-policy").stdout
+project_trust = run_command("env -u CODEX_CONFIG_PREAMBLE HOME=#{policy_home} bash #{policy_script} --project-trust").stdout
 
 directory codex_homes do
   owner node[:setup][:user]
@@ -82,7 +83,7 @@ profiles.each do |profile|
   file "#{home}/config.toml" do
     # Workers must not wait for an interactive update choice. The owner's
     # normal Codex home retains its own update policy.
-    content "check_for_update_on_startup = false\nproject_doc_max_bytes = 0\ncli_auth_credentials_store = \"file\"\n#{permission_policy}"
+    content "check_for_update_on_startup = false\nproject_doc_max_bytes = 0\ncli_auth_credentials_store = \"file\"\n#{permission_policy}#{project_trust}"
     owner node[:setup][:user]
     group node[:setup][:group]
     mode "600"

@@ -14,6 +14,8 @@ import pwd
 import shutil
 import subprocess
 import tempfile
+import json
+import tomllib
 import unittest
 
 REPO = Path(__file__).resolve().parent.parent
@@ -119,6 +121,71 @@ class WorkerProfilesRecipeTest(unittest.TestCase):
             self.assertIn("link[%s/auth.json] to will change from '%s' to '%s'" % (
                 self.home / ".agents/codex-homes" / profile, wrong,
                 self.home / ".codex/auth.json"), output)
+
+    def test_main_and_profiles_share_exact_project_trust_across_converges(self):
+        self.home = self.root / 'home with spaces'
+        self.home.mkdir()
+        projects = self.home / 'ManagedProjects'
+        projects.mkdir()
+        generator = REPO / 'cookbooks/codex-cli/files/generate_config.sh'
+        server_config = self.root / 'servers.yml'
+        server_config.write_text('mcp_servers: {}\n')
+        graph_source = (REPO / 'bin/test-claude-distribution').read_text().split('Dir.mktmpdir(', 1)[0]
+        graph = self.root / 'profile-graph.rb'
+        graph.write_text(graph_source + '''\nhome = ARGV.fetch(0)
+path = File.join(COOKBOOK, "worker-profiles.rb")
+graph = Graph.new(home)
+graph.evaluate(File.read(path), path)
+puts JSON.generate(graph.rows.select { |kind, name, _| kind == "file" && name.end_with?("/config.toml") })
+''')
+        # The graph helper derives ROOT from its own path; place an equivalent
+        # fixed path in this private copy without executing arbitrary commands.
+        graph.write_text(graph.read_text().replace('ROOT = File.expand_path("..", __dir__)',
+                                                   'ROOT = ' + json.dumps(str(REPO))))
+        env = dict(os.environ, HOME=str(self.home))
+        env.pop('CODEX_CONFIG_PREAMBLE', None)
+
+        def check(expected):
+            main = self.root / 'main.toml'
+            subprocess.run(['bash', str(generator), str(server_config), str(main)], env=env, check=True,
+                           capture_output=True, text=True)
+            project_only = subprocess.check_output(['bash', str(generator), '--project-trust'], env=env, text=True)
+            expected_set = {str(self.home), *(str(path) for path in expected)}
+            self.assertEqual(set(tomllib.loads(project_only)['projects']), expected_set)
+            self.assertEqual(set(tomllib.loads(main.read_text())['projects']), expected_set)
+            rows = json.loads(subprocess.check_output([os.environ.get('RUBY', 'ruby'), str(graph), str(self.home)],
+                                                      env=env, text=True))
+            self.assertEqual(len(rows), 4)
+            for _, _, attributes in rows:
+                config = tomllib.loads(attributes['content'][0])
+                self.assertEqual(set(config['projects']), expected_set)
+                self.assertNotIn(str(projects / 'obsolete'), config['projects'])
+
+        awkward = projects / 'quote" slash\\ line\n tab\t'
+        awkward.mkdir()
+        first = projects / 'first'
+        first.mkdir()
+        (projects / '.hidden').mkdir()
+        (projects / 'file').write_text('not a directory')
+        stale = self.home / '.agents/codex-homes/dev/config.toml'
+        stale.parent.mkdir(parents=True)
+        stale.write_text('[projects."%s"]\ntrust_level = "trusted"\n' % (projects / 'obsolete'))
+        check([awkward, first])
+        first.rmdir()
+        second = projects / 'second'
+        second.mkdir()
+        check([awkward, second])
+        code, output = self.dry_run(RECIPE)
+        self.assertEqual(code, 0, output)
+        self.assertIn('obsolete', output)
+
+    def test_project_only_mode_has_no_external_tool_dependency(self):
+        generator = REPO / 'cookbooks/codex-cli/files/generate_config.sh'
+        empty_path = self.root / 'empty-path'
+        empty_path.mkdir()
+        env = dict(os.environ, HOME=str(self.home), PATH=str(empty_path), CODEX_CONFIG_PREAMBLE='/does/not/exist')
+        output = subprocess.check_output([shutil.which('bash'), str(generator), '--project-trust'], env=env, text=True)
+        self.assertEqual(set(tomllib.loads(output)['projects']), {str(self.home)})
 
 
 if __name__ == "__main__":
