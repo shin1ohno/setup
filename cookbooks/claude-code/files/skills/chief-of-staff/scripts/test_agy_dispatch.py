@@ -3,6 +3,8 @@ import unittest
 import tempfile
 import hashlib
 import json
+import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
@@ -12,6 +14,24 @@ import tasks
 
 
 class AgyDispatchTest(unittest.TestCase):
+    def test_live_process_proof_brackets_exact_native_argv(self):
+        executable = str(Path(sys.executable).resolve(strict=True))
+        digest = agy.executable_digest(executable)
+        argv = [item.decode() for item in Path('/proc/self/cmdline').read_bytes().split(b'\0') if item]
+        native = {'pid': os.getpid(), 'argv': argv}
+        proof = placement.attest_live_process(executable, digest, argv, lambda: dict(native))
+        self.assertEqual(proof['pid'], os.getpid())
+        self.assertTrue(proof['start_identity'])
+        with self.assertRaisesRegex(ValueError, 'argv differs'):
+            placement.attest_live_process(executable, digest, argv + ['--extra'], lambda: dict(native))
+        with self.assertRaisesRegex(ValueError, 'executable differs'):
+            placement.attest_live_process(executable, digest, ['/bin/sh', *argv[1:]], lambda: dict(native))
+        snapshots = iter([dict(native), {**native, 'pid': native['pid'] + 1}])
+        with self.assertRaisesRegex(ValueError, 'changed during'):
+            placement.attest_live_process(executable, digest, argv, lambda: next(snapshots))
+        with self.assertRaisesRegex(ValueError, 'digest changed'):
+            placement.attest_live_process(executable, '0' * 64, argv, lambda: dict(native))
+
     def test_parser_accepts_herdr1_and_default_plan_fields(self):
         args = tasks.parser().parse_args(['attempt', '0011223344556677', '--owner', 'controller',
                                           '--kind', 'agy', '--model', 'gemini-4-hydrogen-medium',

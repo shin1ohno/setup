@@ -11,6 +11,7 @@ import pwd
 import re
 import secrets
 import selectors
+import shutil
 import stat
 import subprocess
 import sys
@@ -1987,6 +1988,32 @@ def record_controller_authority(root,task,member,backend):
         return
     write_json(path,body,exclusive=True)
     member['controller_authority']=dict(path=str(path),sha256=hashlib.sha256(read_bytes(path)).hexdigest())
+
+
+def attest_live_process(executable, digest, expected_argv, foreground):
+    """Bracket Linux PID/inode/hash proof with exact native foreground reads."""
+    import quota
+    if (not isinstance(expected_argv, list) or not expected_argv
+            or not all(isinstance(item, str) for item in expected_argv)):
+        raise ValueError('native expected argv is invalid')
+    first = foreground()
+    if (not isinstance(first, dict) or type(first.get('pid')) is not int or first['pid'] <= 0
+            or not isinstance(first.get('argv'), list) or not first['argv']
+            or not all(isinstance(item, str) for item in first['argv'])
+            or first['argv'][1:] != expected_argv[1:]):
+        raise ValueError('native foreground argv differs from the frozen recipe')
+    program = first['argv'][0]
+    resolved = shutil.which(program) if not os.path.isabs(program) else program
+    expected_program = expected_argv[0]
+    expected_resolved = shutil.which(expected_program) if not os.path.isabs(expected_program) else expected_program
+    if (not resolved or not expected_resolved
+            or str(Path(resolved).resolve(strict=True)) != str(executable)
+            or str(Path(expected_resolved).resolve(strict=True)) != str(executable)):
+        raise ValueError('native foreground executable differs from the frozen recipe')
+    proof = quota.verify_codex_rpc_process(first['pid'], executable, digest)
+    if foreground() != first:
+        raise ValueError('native foreground changed during process verification')
+    return {**proof, 'argv_sha256': hashlib.sha256(compact(first['argv']).encode()).hexdigest()}
 
 
 def recheck_dispatch(root, original, attempt, args):
