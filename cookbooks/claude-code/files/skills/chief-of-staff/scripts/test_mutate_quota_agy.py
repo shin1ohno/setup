@@ -18,7 +18,7 @@ MUTATIONS = [
     ('new_exclusions', 'tasks.py', '"denied_operations": denied,', '"denied_operations": [],', 'test_quota.NewTaskOriginTest.test_rerun_inherits_attempts_exclusions_and_episode'),
     ('new_episode', 'tasks.py', "task['quota_episode'] = active_episodes[0]", 'pass', 'test_quota.NewTaskOriginTest.test_rerun_inherits_attempts_exclusions_and_episode'),
 
-    ('lineage_predecessor', 'quota.py', 'if len(matches) != 1:', 'if False:', 'test_quota.LineageExecutionTest.test_pre_cutover_rerun_requires_validated_predecessor'),
+    ('lineage_predecessor', 'quota.py', "if same_child and not any(task.get('id') == predecessor for task in same_child):", 'if False:', 'test_quota.LineageExecutionTest.test_pre_cutover_rerun_requires_validated_predecessor'),
     ('lineage_spent', 'quota.py', "reserved.add((entry['task_id'], number))", 'pass', 'test_quota.LineageExecutionTest.test_prior_execution_and_budget_survive_rerun'),
     ('lineage_execution', 'quota.py', "elif kind in {'start', 'helper_start', 'ambiguous_start'}:\n            prior = True", "elif kind in {'start', 'helper_start', 'ambiguous_start'}:\n            pass", 'test_quota.LineageExecutionTest.test_prior_execution_and_budget_survive_rerun'),
     ('lineage_allocation', 'quota.py', "entry.get('unused_verified') is not True", 'False', 'test_quota.LineageExecutionTest.test_uncertain_allocations_never_prove_no_prior_execution'),

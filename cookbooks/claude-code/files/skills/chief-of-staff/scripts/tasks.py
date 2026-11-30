@@ -1190,10 +1190,15 @@ def run(args, root):
             return {'task': matches[0], 'directory': str(task_path(root, matches[0]['id']).parent), 'continued': True}
         if held:
             raise ValueError('duplicate_held_action')
-        old_tasks = [item for item in candidates if args.linear_child and not item.get('origin')
-                     and (item.get('linear') or {}).get('child') == issue_identifier(args.linear_child)
-                     and any(attempt.get('kind') in {'codex', 'agy'} for attempt in item.get('attempts', []))]
-        if old_tasks and not any(item['id'] == args.predecessor_task for item in old_tasks):
+        legacy_runs = [item for item in candidates if not item.get('origin')
+                       and any(attempt.get('kind') in {'codex', 'agy'} for attempt in item.get('attempts', []))]
+        child_id = issue_identifier(args.linear_child) if args.linear_child else None
+        parent_id = issue_identifier(args.linear_parent) if args.linear_parent else None
+        same_child = [item for item in legacy_runs if child_id and (item.get('linear') or {}).get('child') == child_id]
+        old_tasks = [item for item in legacy_runs if item in same_child or
+                     (item['id'] == args.predecessor_task and parent_id
+                      and (item.get('linear') or {}).get('parent') == parent_id)]
+        if same_child and not any(item['id'] == args.predecessor_task for item in same_child):
             raise ValueError('pre-cutover predecessor must be declared and validated')
         if args.predecessor_task and not any(item['id'] == args.predecessor_task for item in same + old_tasks):
             raise ValueError('predecessor is not in this request lineage')

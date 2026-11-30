@@ -489,15 +489,15 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
     entries = index.get('entries')
     if not isinstance(entries, list) or not isinstance(tasks, list):
         raise ValueError('lineage execution index is malformed')
-    pre_cutover = [task for task in tasks if task.get('pre_cutover') is True
-                   and child and task.get('linear', {}).get('child') == child
-                   and any(a.get('kind') in {'codex', 'agy'} for a in task.get('attempts', []))]
-    if pre_cutover:
-        matches = [task for task in pre_cutover if task.get('id') == predecessor
-                   and (task.get('linear', {}).get('child') == child
-                        or (parent and task.get('linear', {}).get('parent') == parent))]
-        if len(matches) != 1:
-            raise ValueError('pre-cutover predecessor must be declared and validated')
+    legacy = [task for task in tasks if task.get('pre_cutover') is True
+              and any(a.get('kind') in {'codex', 'agy'} for a in task.get('attempts', []))]
+    same_child = [task for task in legacy if child and (task.get('linear') or {}).get('child') == child]
+    pre_cutover = [task for task in legacy if task in same_child or
+                   (task.get('id') == predecessor and parent and (task.get('linear') or {}).get('parent') == parent)]
+    if same_child and not any(task.get('id') == predecessor for task in same_child):
+        raise ValueError('pre-cutover predecessor must be declared and validated')
+    if predecessor and not any(task.get('id') == predecessor for task in pre_cutover):
+        raise ValueError('pre-cutover predecessor does not match the Linear scope')
     known = {task.get('id'): task for task in tasks if task.get('request_key') == request_key
              and task.get('action_id') == action_id}
     reserved, prior = set(), bool(pre_cutover)

@@ -409,6 +409,12 @@ class LineageExecutionTest(unittest.TestCase):
         value = quota.lineage_execution([old], 'request-1', 'action-1', self.index(), child='SH1-123', predecessor='old')
         self.assertFalse(value['no_prior_execution'])
         self.assertEqual(value['spent_attempts'], 1)
+        value = quota.lineage_execution([old], 'request-1', 'action-1', self.index(),
+                                        child='SH1-124', parent='SH1-1', predecessor='old')
+        self.assertEqual(value['spent_attempts'], 1)
+        with self.assertRaises(ValueError):
+            quota.lineage_execution([old], 'request-1', 'action-1', self.index(),
+                                    child='SH1-124', parent='SH1-2', predecessor='old')
 
     def test_uncertain_allocations_never_prove_no_prior_execution(self):
         base = {'task_id': 'one', 'request_key': 'request-1', 'action_id': 'action-1', 'kind': 'allocated_shell'}
@@ -458,6 +464,23 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertTrue(result['continued'])
         self.assertEqual(result['task']['id'], task['id'])
         self.assertEqual(len(tasks.ledger_tasks(self.root)), 1)
+
+    def test_pre_cutover_predecessor_can_match_linear_parent(self):
+        old_args = self.args()
+        old_args.linear_waiver, old_args.linear_child, old_args.linear_parent = None, 'SH1-123', 'SH1-1'
+        old = tasks.run(old_args, self.root)['task']
+        old.pop('origin')
+        old['attempts'] = [{'number': 1, 'kind': 'codex'}]
+        tasks.save_task(self.root, old)
+        rerun = self.args('--predecessor-task', old['id'])
+        rerun.linear_waiver, rerun.linear_child, rerun.linear_parent = None, 'SH1-124', 'SH1-1'
+        successor = tasks.run(rerun, self.root)['task']
+        self.assertEqual(successor['lineage']['spent_attempts'], 1)
+        self.assertIn(old['id'], successor['lineage']['members'])
+        blocked = self.args()
+        blocked.linear_waiver, blocked.linear_child, blocked.linear_parent = None, 'SH1-123', 'SH1-1'
+        with self.assertRaisesRegex(ValueError, 'pre-cutover predecessor'):
+            tasks.run(blocked, self.root)
 
     def test_rerun_inherits_attempts_exclusions_and_episode(self):
         first = tasks.run(self.args(), self.root)['task']
