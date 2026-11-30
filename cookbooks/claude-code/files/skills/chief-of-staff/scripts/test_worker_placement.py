@@ -171,6 +171,30 @@ class NativeWorld:
 
 
 class PlacementTest(unittest.TestCase):
+    def test_hc_legacy_recipe_requires_native_verification(self):
+        world = self.world('hc')
+        task = self.task('hc')
+        record = tasks.read_task(self.root, task)
+        record['attempts'][-1].pop('launch_plan')
+        tasks.save_task(self.root, record)
+        recipe = {'source': 'legacy-native', 'fallback_reason': 'fixture', 'kind': 'codex',
+                  'model': 'model', 'effort': 'low', 'profile': 'dev', 'cwd': str(self.root),
+                  'argv': ['codex', '--no-daemon', '-m', 'model', '-c', 'model_reasoning_effort=low',
+                           'fixture', '--dangerously-bypass-approvals-and-sandbox'],
+                  'env_set': {}, 'env_unset': []}
+        path = self.root / task / 'legacy-launch.json'
+        path.write_text(json.dumps(recipe))
+        args = tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                                          '--hc-session', 'fixture', '--launch-file', str(path)])
+        before = self.creates(world)
+        with self.assertRaisesRegex(ValueError, 'legacy native launch recipe verification is unavailable'):
+            tasks.run(args, self.root)
+        self.assertEqual(self.creates(world), before)
+        recipe['argv'].pop()
+        path.write_text(json.dumps(recipe))
+        with patch.object(tasks.placement, 'verify_legacy_recipe', return_value=True, create=True):
+            self.assertIn('placement', tasks.run(args, self.root))
+
     def test_hc_worker_recipe_cannot_change_frozen_prompt(self):
         world = self.world('hc')
         task = self.task('hc')

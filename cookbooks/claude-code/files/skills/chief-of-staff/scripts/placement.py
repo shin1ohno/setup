@@ -1288,6 +1288,9 @@ def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
                 or any(recipe.get(field) != attempt.get(field) for field in ('kind', 'model', 'effort', 'profile'))):
             raise ValueError('legacy native launch requires its recorded fallback and model/profile/effort')
         else:
+            verifier = globals().get('verify_legacy_recipe')
+            if verifier is None or verifier(root, task, attempt, recipe) is not True:
+                raise ValueError('legacy native launch recipe verification is unavailable')
             argv = recipe['argv']
             executable = Path(argv[0]).name
             def flag_value(names, value):
