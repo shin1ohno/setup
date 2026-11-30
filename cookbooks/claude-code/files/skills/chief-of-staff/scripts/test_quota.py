@@ -864,9 +864,18 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(current['quota_episode']['state'], 'claude_remainder_pending')
         self.assertEqual(current['quota_episode']['owner_grant']['target'], 'claude')
         self.assertEqual(current['quota_episode']['owner_grant']['exclusions_digest'], 'e' * 64)
+        current['attempts'] = [{'number': 1, 'kind': 'codex'}]
+        tasks.save_task(self.root, current)
+        digest_after_start = tasks.lineage_snapshot(self.root, current)['digest']
+        current['quota_episode']['lineage_digest'] = digest_after_start
+        tasks.save_task(self.root, current)
+        doc['lineage']['digest'] = digest_after_start
         doc['answer'], doc['choice'] = 'Stop', 'stop'
         path.write_text(json.dumps(doc))
-        current = resolve()['task']
+        with self.assertRaisesRegex(ValueError, 'requires settled worker and helpers'):
+            resolve()
+        with patch.object(tasks.placement, 'verify_quota_stop_settled', return_value=True, create=True):
+            current = resolve()['task']
         self.assertEqual(current['state'], 'cancelled')
         self.assertEqual(current['quota_episode']['state'], 'cancelled')
         self.assertNotIn('owner_grant', current['quota_episode'])
