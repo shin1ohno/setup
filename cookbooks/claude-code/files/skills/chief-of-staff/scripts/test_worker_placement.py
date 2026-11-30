@@ -178,7 +178,7 @@ class PlacementTest(unittest.TestCase):
         record['attempts'][-1].pop('launch_plan')
         tasks.save_task(self.root, record)
         recipe = {'source': 'legacy-native', 'fallback_reason': 'fixture', 'kind': 'codex',
-                  'model': 'model', 'effort': 'low', 'profile': 'dev', 'cwd': str(self.root),
+                  'model': 'model', 'effort': 'low', 'profile': 'dev', 'cwd': str(self.repo),
                   'argv': ['codex', '--no-daemon', '-m', 'model', '-c', 'model_reasoning_effort=low',
                            'fixture', '--dangerously-bypass-approvals-and-sandbox'],
                   'env_set': {}, 'env_unset': []}
@@ -218,6 +218,12 @@ class PlacementTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.home = self.root / 'home'
+        self.home.mkdir(mode=0o700)
+        self.managed = self.home / 'ManagedProjects'
+        self.managed.mkdir(mode=0o700)
+        self.repo = self.managed / 'repo'
+        self.repo.mkdir(mode=0o700)
         self.owner = '/fixture/socket#w1:p1'
 
     def world(self, route='herdr1'):
@@ -236,9 +242,23 @@ class PlacementTest(unittest.TestCase):
         return world
 
     def task(self, route='herdr1'):
+        if not (self.repo / '.git').exists():
+            subprocess.run(['git', 'init', '-q', str(self.repo)], check=True)
+        main = self.home / '.codex/config.toml'
+        profile = self.home / '.agents/codex-homes/dev/config.toml'
+        main.parent.mkdir(parents=True, exist_ok=True)
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        table = '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(self.repo))
+        for config in (main, profile):
+            prior = config.read_text() if config.exists() else ''
+            if table not in prior:
+                config.write_text(prior + table)
+        patch.object(Path, 'home', return_value=self.home).start()
+        self.addCleanup(patch.stopall)
         new = tasks.run(tasks.parser().parse_args(['new', '--owner', self.owner,
-            '--topic', 'fixture', '--cwd', str(self.root), '--scope', 'fixture',
-            '--acceptance', 'fixture', '--linear-waiver', 'fixture owner waiver', *legacy_new_args(self.root, self.owner)]), self.root)['task']
+            '--topic', 'fixture', '--cwd', str(self.repo), '--scope', 'fixture',
+            '--acceptance', 'fixture', '--linear-waiver', 'fixture owner waiver', *legacy_new_args(self.root, self.owner),
+            '--workspace-mode', 'repository_read']), self.root)['task']
         plan = self.root / ('plan-'+new['id']+'.json')
         recipe = dict(route=route, harness='codex', profile='dev', launch_ready=True,
                       argv=['codex', '--no-daemon', '-m', 'model', '-c', 'model_reasoning_effort=low'],
@@ -869,7 +889,7 @@ class PlacementTest(unittest.TestCase):
         world,task,worker=self.live_worker('hc')
         path=self.root/task/'helper-launch.json'
         path.write_text(json.dumps(dict(argv=['codex','--no-daemon','-m','helper-model','helper prompt'],
-            env_set={'PATH':'/controller/path'},env_unset=[],cwd=str(self.root))))
+            env_set={'PATH':'/controller/path'},env_unset=[],cwd=str(self.repo))))
         options=('--kind','codex','--agent-name','helper','--launch-file',str(path))
         world.proof=world.worker_proof
         self.assertIn('refused',self.helper_call(task,'hc',extra=options))
@@ -1688,7 +1708,7 @@ for line in sys.stdin:
         for case in ['missing','path','sha256','kind','agent_name']:
             world,task,worker=self.fresh_worker('recipe-'+case,'hc')
             path=self.root/task/'helper-launch.json'
-            path.write_text(json.dumps(dict(argv=['codex','--no-daemon'],env_set={'PATH':'/controller/path'},env_unset=[],cwd=str(self.root))))
+            path.write_text(json.dumps(dict(argv=['codex','--no-daemon'],env_set={'PATH':'/controller/path'},env_unset=[],cwd=str(self.repo))))
             options=('--kind','codex','--agent-name','helper','--launch-file',str(path))
             ref=self.helper_call(task,'hc','helper-delegate',extra=('--ordinal','1',*options))['authority']
             if case=='missing':self.rewrite_authority(task,ref,lambda b:b['recipes'].clear())
