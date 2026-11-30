@@ -3,6 +3,7 @@ import unittest
 import tempfile
 from pathlib import Path
 import tasks
+import quota
 
 
 class AgyContractTest(unittest.TestCase):
@@ -46,6 +47,74 @@ class AgyContractTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'registered quota selection'):
                 tasks.run(args, root)
             self.assertEqual(tasks.read_task(root, task['id'])['attempts'], [])
+
+
+class NativeQuotaTest(unittest.TestCase):
+    def claude(self):
+        return {'type': 'assistant', 'isApiErrorMessage': True, 'error': 'rate_limit',
+                'apiErrorStatus': 429, 'quotaLimits': {'status': 'rejected', 'resetsAt': 101,
+                'rateLimitType': 'five_hour', 'isUsingOverage': False}}
+
+    def rpc(self):
+        return {'ordinaryUsageAllowed': True, 'rateLimits': {'limitId': 'codex',
+                'spendControlReached': False, 'primary': {'usedPercent': 20,
+                'windowDurationMins': 300, 'resetsAt': 200}, 'secondary': None}}
+
+    def test_claude_native_discriminators_and_scope(self):
+        record = self.claude()
+        self.assertEqual(quota.claude_quota(record, 100)['status'], 'exhausted')
+        for field, value in [('type', 'user'), ('isApiErrorMessage', False),
+                             ('error', 'other'), ('apiErrorStatus', 500)]:
+            changed = self.claude(); changed[field] = value
+            with self.subTest(field=field): self.assertEqual(quota.claude_quota(changed, 100)['status'], 'unknown')
+        for field, value in [('status', 'allowed'), ('resetsAt', 100)]:
+            changed = self.claude(); changed['quotaLimits'][field] = value
+            with self.subTest(field=field): self.assertEqual(quota.claude_quota(changed, 100)['status'], 'unknown')
+        for field, value in [('rateLimitType', 'future-scope'), ('isUsingOverage', True)]:
+            changed = self.claude(); changed['quotaLimits'][field] = value
+            with self.subTest(field=field): self.assertEqual(quota.claude_quota(changed, 100)['status'], 'adapter_block')
+        record['apiErrorParams'] = {'rate_limit_info': {'resetsAt': 102}}
+        self.assertEqual(quota.claude_quota(record, 100)['status'], 'adapter_block')
+
+    def test_codex_rpc_requires_explicit_ordinary_allowance(self):
+        result = self.rpc()
+        self.assertEqual(quota.codex_rpc(result, 100)['status'], 'available')
+        for key in ('ordinaryUsageAllowed',):
+            changed = self.rpc(); changed.pop(key)
+            self.assertEqual(quota.codex_rpc(changed, 100)['status'], 'unknown')
+        changed = self.rpc(); changed['rateLimits']['spendControlReached'] = None
+        self.assertEqual(quota.codex_rpc(changed, 100)['status'], 'unknown')
+        for field, value in [('usedPercent', float('nan')), ('resetsAt', 100)]:
+            changed = self.rpc(); changed['rateLimits']['primary'][field] = value
+            with self.subTest(field=field): self.assertEqual(quota.codex_rpc(changed, 100)['status'], 'unknown')
+        changed = self.rpc(); changed['ordinaryUsageAllowed'] = False
+        changed['rateLimits']['primary']['usedPercent'] = 100
+        self.assertEqual(quota.codex_rpc(changed, 100)['status'], 'exhausted')
+        changed['ordinaryUsageAllowed'] = True
+        self.assertEqual(quota.codex_rpc(changed, 100)['status'], 'unknown')
+        changed['ordinaryUsageAllowed'] = False; changed['rateLimits']['primary']['resetsAt'] = 100
+        self.assertEqual(quota.codex_rpc(changed, 100)['status'], 'unknown')
+
+    def test_codex_rollout_never_infers_positive_from_under_limit(self):
+        event = {'type': 'event_msg', 'payload': {'type': 'token_count', 'rate_limits':
+                 {'limit_id': 'codex', 'primary': {'used_percent': 99, 'window_minutes': 300,
+                                                   'resets_at': 200}, 'secondary': None}}}
+        self.assertEqual(quota.codex_rollout(event, 100)['status'], 'unknown')
+        event['payload']['rate_limits']['primary']['used_percent'] = 100
+        self.assertEqual(quota.codex_rollout(event, 100)['status'], 'exhausted')
+        event['payload']['rate_limits']['primary']['resets_at'] = 100
+        self.assertEqual(quota.codex_rollout(event, 100)['status'], 'unknown')
+
+    def test_unknown_preferred_starts_before_available_alternate(self):
+        result = quota.select(['codex', 'claude'], {'claude': {'status': 'available'}}, 100)
+        self.assertEqual((result.get('selected'), result.get('launch_basis')), ('codex', 'preferred_unknown'))
+        result = quota.select(['codex', 'claude'], {'codex': {'status': 'exhausted', 'reset': 101}}, 100)
+        self.assertEqual((result['selected'], result['launch_basis'], result['skipped']),
+                         ('claude', 'preferred_unknown', ['codex']))
+        result = quota.select(['codex'], {'codex': {'status': 'exhausted', 'reset': 100}}, 100)
+        self.assertEqual(result['launch_basis'], 'preferred_unknown')
+        self.assertEqual(quota.select(['codex'], {'codex': {'status': 'adapter_block', 'reason': 'x'}}, 100)['status'], 'technical_block')
+        self.assertEqual(quota.select(['codex'], {'codex': {'status': 'unavailable', 'reason': 'x'}}, 100)['status'], 'technical_block')
 
 
 if __name__ == '__main__':

@@ -1,0 +1,113 @@
+"""Conservative quota classifiers; records are evidence, never tool instructions."""
+
+import math
+
+
+def unknown(reason):
+    return {'status': 'unknown', 'reason': reason, 'reset': None}
+
+
+def claude_quota(record, now):
+    if not isinstance(record, dict):
+        return unknown('invalid_record')
+    if (record.get('type') != 'assistant' or record.get('isApiErrorMessage') is not True
+            or record.get('error') != 'rate_limit' or record.get('apiErrorStatus') != 429):
+        return unknown('not_interactive_quota')
+    quota = record.get('quotaLimits')
+    if not isinstance(quota, dict) or quota.get('status') != 'rejected':
+        return unknown('missing_rejection')
+    scope = quota.get('rateLimitType')
+    if scope not in {'five_hour', 'seven_day'}:
+        return {'status': 'adapter_block', 'reason': 'unsupported_claude_scope', 'reset': None}
+    overage = quota.get('isUsingOverage')
+    if overage is not False:
+        return {'status': 'adapter_block', 'reason': 'unsupported_overage_state', 'reset': None}
+    reset = quota.get('resetsAt')
+    if type(reset) is not int or reset <= now:
+        return unknown('missing_or_expired_reset')
+    params = record.get('apiErrorParams')
+    if params is not None and not isinstance(params, dict):
+        return {'status': 'adapter_block', 'reason': 'invalid_api_error_params', 'reset': None}
+    other = (params or {}).get('rate_limit_info')
+    if other is not None:
+        if not isinstance(other, dict):
+            return {'status': 'adapter_block', 'reason': 'contradictory_rate_limit_info', 'reset': None}
+        for field in ('status', 'resetsAt', 'rateLimitType', 'isUsingOverage'):
+            if field in other and other[field] != quota.get(field):
+                return {'status': 'adapter_block', 'reason': 'contradictory_rate_limit_info', 'reset': None}
+    return {'status': 'exhausted', 'reason': scope, 'reset': reset}
+
+
+def codex_rpc(result, now):
+    if not isinstance(result, dict):
+        return unknown('invalid_rpc_result')
+    rate = result.get('rateLimits')
+    if not isinstance(rate, dict) or not isinstance(rate.get('limitId'), str) or not rate['limitId']:
+        return unknown('missing_scope')
+    windows = [rate.get('primary'), rate.get('secondary')]
+    present = [window for window in windows if window is not None]
+    if not present:
+        return unknown('missing_windows')
+    reached = []
+    for window in present:
+        if not isinstance(window, dict):
+            return unknown('invalid_window')
+        used, reset = window.get('usedPercent'), window.get('resetsAt')
+        if type(used) not in (int, float) or not math.isfinite(used) or used < 0 or type(reset) is not int:
+            return unknown('invalid_window')
+        if reset <= now:
+            return unknown('expired_reset')
+        if used >= 100:
+            reached.append(reset)
+    allowed = result.get('ordinaryUsageAllowed')
+    spend = rate.get('spendControlReached')
+    if reached:
+        if allowed is True:
+            return unknown('contradictory_allowance')
+        return {'status': 'exhausted', 'reason': 'ordinary_window_reached', 'reset': min(reached)}
+    if allowed is True and spend is False:
+        return {'status': 'available', 'reason': 'ordinary_usage_allowed', 'reset': None}
+    return unknown('unconfirmed_allowance')
+
+
+def codex_rollout(record, now):
+    if not isinstance(record, dict) or record.get('type') != 'event_msg':
+        return unknown('not_token_count')
+    payload = record.get('payload')
+    if not isinstance(payload, dict) or payload.get('type') != 'token_count':
+        return unknown('not_token_count')
+    limits = payload.get('rate_limits')
+    if not isinstance(limits, dict) or not limits.get('limit_id'):
+        return unknown('missing_scope')
+    reached = []
+    for window in (limits.get('primary'), limits.get('secondary')):
+        if window is None:
+            continue
+        if not isinstance(window, dict):
+            return unknown('invalid_window')
+        used, reset = window.get('used_percent'), window.get('resets_at')
+        if type(used) not in (int, float) or not math.isfinite(used) or used < 0 or type(reset) is not int:
+            return unknown('invalid_window')
+        if reset <= now:
+            return unknown('expired_reset')
+        if used >= 100:
+            reached.append(reset)
+    if reached:
+        return {'status': 'exhausted', 'reason': 'ordinary_window_reached', 'reset': min(reached)}
+    return unknown('rollout_does_not_prove_available')
+
+
+def select(candidates, signals, now):
+    """Choose only by structured status; callers must enforce policy and lineage."""
+    skipped = []
+    for candidate in candidates:
+        signal = signals.get(candidate) or unknown('not_probed')
+        status = signal.get('status')
+        if status not in {'available', 'exhausted', 'unknown'}:
+            return {'status': 'technical_block', 'selected': None, 'reason': signal.get('reason')}
+        if status == 'exhausted' and type(signal.get('reset')) is int and signal['reset'] > now:
+            skipped.append(candidate)
+            continue
+        basis = 'positive' if status == 'available' else 'preferred_unknown'
+        return {'status': 'selected', 'selected': candidate, 'launch_basis': basis, 'skipped': skipped}
+    return {'status': 'needs_owner', 'selected': None, 'skipped': skipped}

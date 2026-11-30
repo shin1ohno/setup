@@ -12,6 +12,13 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('claude_error', 'quota.py', "record.get('error') != 'rate_limit'", 'False', 'test_quota.NativeQuotaTest.test_claude_native_discriminators_and_scope'),
+    ('claude_overage', 'quota.py', 'if overage is not False:', 'if False:', 'test_quota.NativeQuotaTest.test_claude_native_discriminators_and_scope'),
+    ('claude_scope', 'quota.py', "scope not in {'five_hour', 'seven_day'}", 'False', 'test_quota.NativeQuotaTest.test_claude_native_discriminators_and_scope'),
+    ('claude_reset', 'quota.py', 'type(reset) is not int or reset <= now', 'type(reset) is not int', 'test_quota.NativeQuotaTest.test_claude_native_discriminators_and_scope'),
+    ('codex_positive', 'quota.py', 'allowed is True and spend is False', 'allowed is not False and spend is not True', 'test_quota.NativeQuotaTest.test_codex_rpc_requires_explicit_ordinary_allowance'),
+    ('preferred_unknown', 'quota.py', "if status not in {'available', 'exhausted', 'unknown'}:", "if status == 'unknown':", 'test_quota.NativeQuotaTest.test_unknown_preferred_starts_before_available_alternate'),
+
     ('native_prompt_flag', 'agy.py', "'--prompt-interactive', prompt", "'--print', prompt", 'test_observe_agy'),
     ('parent_no_follow', 'agy.py', 'os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory', 'os.O_RDONLY | os.O_DIRECTORY, dir_fd=directory', 'test_observe_agy'),
     ('uuid_layout', 'agy.py', 'not UUID.fullmatch(session) or ', '', 'test_observe_agy'),
