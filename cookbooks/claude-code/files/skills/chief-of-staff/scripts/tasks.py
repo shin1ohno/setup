@@ -1176,6 +1176,49 @@ def lineage_snapshot(root, task):
     return {'members': facts, 'digest': digest, 'spent': sum(row['attempts'] for row in facts)}
 
 
+def registered_codex_signal(root, task, receipt, *, codex_home, executable, at):
+    """Re-read ledger-registered bytes; a matching caller file is not a receipt."""
+    if receipt not in task.get('quota_rpc_history', []):
+        raise ValueError('quota evidence is not registered to this task')
+    directory = task_path(root, task['id']).parent
+    path = Path(receipt.get('path') or '')
+    if (not path.is_absolute() or path.parent != directory or receipt.get('source') != 'fixed_rpc'
+            or receipt.get('host') != socket_module.gethostname() or receipt.get('codex_home') != str(codex_home)
+            or receipt.get('native_executable') != str(executable)
+            or receipt.get('owner_epoch') != placement.owner_epoch(task)):
+        raise ValueError('registered quota evidence scope changed')
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+        raise ValueError('registered quota evidence must be an owner-only regular file')
+    raw = agy.read_regular(path, limit=1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != receipt.get('sha256'):
+        raise ValueError('registered quota evidence changed')
+    proof = receipt.get('process_proof') or {}
+    digest = receipt.get('native_executable_sha256')
+    if (type(proof.get('pid')) is not int or proof['pid'] <= 0 or not proof.get('start_identity')
+            or proof.get('executable_sha256') != digest or quota.executable_digest(executable) != digest):
+        raise ValueError('registered quota executable proof changed')
+    try:
+        observed = datetime.fromisoformat(receipt['observed_at'].replace('Z', '+00:00'))
+        if observed.tzinfo is None:
+            raise ValueError('missing observation timezone')
+        timestamp = observed.timestamp()
+        data = json.loads(raw)
+        native = data['result']
+        account = native['accountId']
+        if (data.get('id') != 2 or not isinstance(account, str) or not account
+                or hashlib.sha256(account.encode()).hexdigest() != receipt.get('account_sha256')):
+            raise ValueError('registered quota account does not match')
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError) as error:
+        raise ValueError('registered quota evidence is malformed') from error
+    if timestamp > at:
+        raise ValueError('registered quota observation is in the future')
+    signal = quota.codex_rpc(native, at)
+    if signal['status'] == 'available' and at >= timestamp + 60:
+        return quota.unknown('positive_quota_expired')
+    return signal
+
+
 def audit_attempt(root, task, attempt):
     """Recheck a bound alternate interval; incomplete evidence cannot grant acceptance."""
     exclusions = task.get('denied_operations') or []

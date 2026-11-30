@@ -875,6 +875,31 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(saved['sha256'], hashlib.sha256(raw).hexdigest())
         self.assertEqual(Path(saved['path']).stat().st_mode & 0o777, 0o600)
         self.assertNotIn('synthetic-account', json.dumps(saved))
+        current = tasks.read_task(self.root, task['id'])
+        saved = current['quota_rpc_history'][0]
+        at = int(tasks.datetime.now(tasks.timezone.utc).timestamp())
+        def recheck(receipt=saved, **overrides):
+            return tasks.registered_codex_signal(self.root, current, receipt,
+                codex_home=overrides.get('codex_home', prepared), executable=executable, at=at)
+        self.assertEqual(recheck()['status'], 'exhausted')
+        with self.assertRaisesRegex(ValueError, 'not registered'):
+            recheck(dict(saved, sha256='0' * 64))
+        with self.assertRaisesRegex(ValueError, 'scope changed'):
+            recheck(codex_home=self.root)
+        evidence = Path(saved['path'])
+        positive = json.loads(raw)
+        positive['result']['ordinaryUsageAllowed'] = True
+        positive['result']['rateLimits']['primary']['usedPercent'] = 20
+        positive_raw = json.dumps(positive).encode()
+        evidence.write_bytes(positive_raw)
+        saved['sha256'] = hashlib.sha256(positive_raw).hexdigest()
+        saved['observed_at'] = tasks.datetime.fromtimestamp(at - 60, tasks.timezone.utc).isoformat()
+        self.assertEqual(recheck()['reason'], 'positive_quota_expired')
+        saved['observed_at'] = tasks.datetime.fromtimestamp(at, tasks.timezone.utc).isoformat()
+        self.assertEqual(recheck()['status'], 'available')
+        evidence.write_bytes(raw + b' ')
+        with self.assertRaisesRegex(ValueError, 'evidence changed'):
+            recheck()
 
 
 class ExclusionAuditTest(unittest.TestCase):
