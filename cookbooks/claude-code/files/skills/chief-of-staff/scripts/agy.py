@@ -67,6 +67,35 @@ def catalog(path, model, effort):
             'native_executable': doc['executable'], 'native_executable_sha256': binary_hash}
 
 
+def verify_frozen_plan(root, task, attempt, owner_epoch):
+    """Recheck the task-bound native catalog and executable without launching agy."""
+    plan = attempt.get('default_launch_plan')
+    origin = task.get('origin') or {}
+    if not isinstance(plan, dict):
+        raise ValueError('agy requires a frozen native-default plan')
+    expected = {'harness': 'agy', 'route': 'herdr1', 'cwd': task.get('cwd'),
+                'profile': attempt.get('profile'), 'model': attempt.get('model'),
+                'effort': attempt.get('effort'), 'task_id': task.get('id'),
+                'owner_epoch': owner_epoch, 'origin_receipt_sha256': origin.get('receipt_sha256'),
+                'profile_isolated': False, 'launch_ready': False, 'native_route_supported': True,
+                'profile_file': None, 'instruction_bytes': None, 'instruction_sha256': None,
+                'env_set': {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'},
+                'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL']}
+    if (attempt.get('route') != 'herdr1' or not origin.get('receipt_sha256')
+            or any(plan.get(key) != value for key, value in expected.items())
+            or not isinstance(plan.get('reason'), str) or not plan['reason'].strip()
+            or plan.get('argv') != ['agy', '--model', attempt.get('model'), '--effort', attempt.get('effort')]):
+        raise ValueError('agy frozen plan differs from task, attempt or native-default scope')
+    path = Path(plan.get('catalog_path') or '')
+    task_dir = Path(root) / task['id']
+    if not path.is_absolute() or not path.is_relative_to(task_dir):
+        raise ValueError('agy catalog must be inside this task directory')
+    evidence = catalog(path, attempt['model'], attempt['effort'])
+    if any(plan.get(key) != value for key, value in evidence.items()):
+        raise ValueError('agy catalog or native executable changed since preparation')
+    return evidence
+
+
 def variant(model, effort):
     if VARIANTS.get(model) != effort or model not in VARIANTS:
         raise ValueError('unsupported agy model or effort')

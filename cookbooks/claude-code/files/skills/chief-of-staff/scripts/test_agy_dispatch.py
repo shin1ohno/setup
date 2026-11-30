@@ -1,6 +1,8 @@
 """Agy dispatch contract regressions; S4 extends actual allocator adapters."""
 import unittest
 import tempfile
+import hashlib
+import json
 from pathlib import Path
 import agy
 import placement
@@ -20,15 +22,52 @@ class AgyDispatchTest(unittest.TestCase):
             root = Path(directory)
             task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'starting',
                     'contract': 'envelope-v1', 'quota_policy': 'auto-v1', 'cwd': directory,
+                    'origin': {'receipt_sha256': 'a' * 64},
                     'attempts': [{'number': 1, 'agent': 'worker', 'kind': 'agy', 'route': 'herdr1', 'model': 'gemini-4-hydrogen-medium',
-                                  'effort': 'medium', 'execution_context': {'execution_cwd': directory},
-                                  'default_launch_plan': {'harness': 'agy', 'argv': ['agy'],
-                                                          'env_set': {}, 'env_unset': []}}]}
+                                  'effort': 'medium', 'profile': 'dev', 'execution_context': {'execution_cwd': directory}}]}
+            task_dir = root / task['id']
+            task_dir.mkdir()
+            executable = task_dir / 'native-agy'
+            executable.write_bytes(b'inert native fixture')
+            executable.chmod(0o700)
+            native_hash = hashlib.sha256(executable.read_bytes()).hexdigest()
+            catalog = task_dir / 'catalog.json'
+            catalog.write_text(json.dumps({'schema': 'agy-catalog-v1', 'executable': str(executable),
+                                           'executable_sha256': native_hash, 'models': [
+                                               {'id': 'gemini-4-hydrogen-medium', 'label': 'Gemini 4 Hydrogen (Medium)'}]}))
+            attempt = task['attempts'][0]
+            attempt['default_launch_plan'] = {'harness': 'agy', 'route': 'herdr1', 'cwd': directory,
+                'profile': 'dev', 'model': attempt['model'], 'effort': 'medium', 'reason': 'fixture',
+                'task_id': task['id'], 'owner_epoch': placement.owner_epoch(task),
+                'origin_receipt_sha256': 'a' * 64, 'profile_isolated': False,
+                'launch_ready': False, 'native_route_supported': True, 'profile_file': None,
+                'instruction_bytes': None, 'instruction_sha256': None,
+                'argv': ['agy', '--model', attempt['model'], '--effort', 'medium'],
+                'env_set': {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'},
+                'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL'], 'catalog_path': str(catalog),
+                'catalog_sha256': hashlib.sha256(catalog.read_bytes()).hexdigest(),
+                'native_executable': str(executable), 'native_executable_sha256': native_hash}
             tasks.save_task(root, task)
             def call(prompt):
                 return tasks.run(tasks.parser().parse_args(['launch-command', task['id'], '--owner',
                                                              'controller', '--prompt', prompt]), root)
             self.assertEqual(call('hello')['argv'][-2:], ['--prompt-interactive', 'hello'])
+            executable.write_bytes(b'replaced native fixture')
+            with self.assertRaisesRegex(ValueError, 'executable digest changed'):
+                call('hello')
+            executable.write_bytes(b'inert native fixture')
+            altered = tasks.read_task(root, task['id'])
+            altered['attempts'][0]['default_launch_plan']['task_id'] = 'ffffffffffffffff'
+            tasks.save_task(root, altered)
+            with self.assertRaisesRegex(ValueError, 'differs from task'):
+                call('hello')
+            altered['attempts'][0]['default_launch_plan']['task_id'] = task['id']
+            tasks.save_task(root, altered)
+            original_catalog = catalog.read_text()
+            catalog.write_text(original_catalog + '\n')
+            with self.assertRaisesRegex(ValueError, 'catalog or native executable changed'):
+                call('hello')
+            catalog.write_text(original_catalog)
             with self.assertRaisesRegex(ValueError, 'frozen'):
                 call('changed')
             saved = tasks.read_task(root, task['id'])['attempts'][0]

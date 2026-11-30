@@ -1790,6 +1790,7 @@ def run(args, root):
             plan = attempt.get('default_launch_plan')
             if not plan or plan.get('harness') != 'agy':
                 raise ValueError('agy requires its frozen default plan')
+            agy.verify_frozen_plan(root, task, attempt, placement.owner_epoch(task))
             freeze_launch_request(task, attempt, args.prompt)
             log = task_path(root, task['id']).parent / ('agy-cli-%s.log' % attempt['number'])
             argv = agy.launch_argv(plan['argv'][0], attempt['model'], attempt['effort'], log,
