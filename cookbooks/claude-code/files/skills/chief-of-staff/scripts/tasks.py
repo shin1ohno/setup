@@ -1739,6 +1739,10 @@ def run(args, root):
         if not args.owner:
             raise ValueError("mutation requires this task's verified controller owner")
         if args.command == "handoff":
+            if task.get('denied_operations') and task.get('attempts'):
+                audit = audit_attempt(root, task, task['attempts'][-1])
+                result['audit'] = audit
+                save_task(root, task)
             old_owner = task["owner"]
             placement.transfer_supervision(root, task, args.to)
             task["owner"] = args.to
@@ -2563,6 +2567,13 @@ def run(args, root):
         if task["state"] not in {"running", "reviewing"}:
             raise ValueError("check requires a running or reviewing attempt")
         attempt = task["attempts"][-1]
+        audit = audit_attempt(root, task, attempt)
+        if audit != 'not_required':
+            result['audit'] = audit
+        if audit == 'exclusion_violation':
+            event(task, 'Exclusion violation detected before recording a check')
+            save_task(root, task)
+            raise ValueError('exclusion violation requires an owner decision')
         if args.covers:
             deferred = task.get("envelope_deferred")
             if not deferred or deferred.get("receipt") != task.get("envelope_receipt"):

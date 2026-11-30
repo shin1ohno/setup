@@ -1766,6 +1766,37 @@ class ClaudePolicyScanTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'audit_unverified'):
                 tasks.run(args, self.root)
 
+    def test_claude_reissue_is_recorded_at_check_and_handoff(self):
+        excluded = {'category': 'command', 'digest': 'a' * 64,
+                    'detail': quota.normalize_command('cat ./secret', self.cwd)}
+        self.child_rows.pop()
+        self.child_rows[0]['message']['content'][0]['id'] = 'new-id'
+        self.write()
+        attempt = {'number': 1, 'kind': 'claude', 'created_at': '2026-11-29T06:08:23Z',
+                   'observed_source': str(self.main), 'observed_session': self.session, 'session': self.session,
+                   'execution_context': {'execution_cwd': self.cwd}}
+        task = {'id': '0011223344556677', 'owner': 'controller', 'cwd': self.cwd, 'state': 'reviewing', 'contract': 'legacy',
+                'history': [], 'attempts': [attempt], 'denied_operations': [excluded]}
+        tasks.save_task(self.root, task)
+        check = self.root / task['id'] / 'check.txt'
+        check.write_text('fixture')
+        args = tasks.parser().parse_args(['check', task['id'], '--owner', 'controller', '--file', str(check),
+                                          '--exit-status', '0', '--note', 'fixture'])
+        with patch.object(tasks.placement, 'verify_audit_end', return_value={'proof': 'fixture'}, create=True):
+            with self.assertRaisesRegex(ValueError, 'exclusion violation'):
+                tasks.run(args, self.root)
+        saved = tasks.read_task(self.root, task['id'])
+        self.assertEqual(saved['policy_hold']['source'], 'exclusion_violation')
+        self.assertFalse(saved['attempts'][0].get('checks'))
+        tasks.save_task(self.root, task)
+        args = tasks.parser().parse_args(['handoff', task['id'], '--owner', 'controller', '--to', 'successor', '--note', 'fixture'])
+        with patch.object(tasks.placement, 'verify_audit_end', return_value={'proof': 'fixture'}, create=True), \
+             patch.object(tasks.placement, 'transfer_supervision', return_value=None):
+            transferred = tasks.run(args, self.root)['task']
+        self.assertEqual(transferred['owner'], 'successor')
+        self.assertIn('policy_hold', transferred)
+        self.assertEqual(transferred['policy_hold']['source'], 'exclusion_violation')
+
     def test_clean_coverage_requires_stopped_and_stable_complete_children(self):
         self.child_rows.pop()
         self.write()
