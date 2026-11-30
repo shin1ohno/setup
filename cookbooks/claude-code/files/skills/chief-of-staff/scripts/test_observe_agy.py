@@ -97,6 +97,14 @@ class NativeEvidenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             agy.completed(self.identity(), SINCE, 'gemini-4-hydrogen-high', 'high')
 
+    def test_parent_symlink_and_oversize_refuse(self):
+        alias = self.root / 'alias'
+        alias.symlink_to(self.transcript.parent, target_is_directory=True)
+        with self.assertRaises(OSError):
+            agy.read_regular(alias / self.transcript.name)
+        with self.assertRaises(ValueError):
+            agy.read_regular(self.transcript, limit=1)
+
     def test_unsupported_models_refuse(self):
         for name in ('gemini-4-hydrogen-xhigh', 'gemini-4-neon-low', 'gemini-pro-orchestrator'):
             with self.subTest(name=name), self.assertRaises(ValueError):
