@@ -677,6 +677,56 @@ class ExclusionAuditTest(unittest.TestCase):
                              'detail': quota.normalize_command(['rm', '/work/a/file'], '/work/a')}
         self.assertEqual(quota.audit_codex_item(item, [command_exclusion], '/work/a')['status'], 'audit_unverified')
 
+    def test_violation_creates_task_hold_and_invalidates_acceptance_once(self):
+        attempt = {'number': 2, 'kind': 'codex', 'observed_model': 'model', 'observed_effort': 'high',
+                   'checks': [{'id': 'old-check'}]}
+        task = {'id': '0011223344556677', 'state': 'reviewing', 'attempts': [attempt],
+                'quota_selection': {'chosen': 'codex'}, 'quota_episode': {'owner_grant': {'fixture': True}},
+                'envelope': {'status': 'done'}, 'envelope_receipt': 'receipt', 'envelope_sha256': 'c' * 64}
+        source = {'path': '/private/native.jsonl', 'sha256': 'd' * 64, 'line': 10}
+        finding = {'status': 'exclusion_violation', 'matches': [{'call_id': 'new-id',
+                   'exclusion_digest': 'e' * 64, 'native_status': 'failed'}]}
+        result = quota.apply_audit(task, attempt, finding, source)
+        self.assertEqual(result['new_violations'], 1)
+        self.assertEqual(task['state'], 'needs-user')
+        self.assertEqual(task['policy_hold']['source'], 'exclusion_violation')
+        self.assertEqual(task['policy_hold']['harness'], 'codex')
+        self.assertEqual(task['policy_hold']['generation'], 1)
+        self.assertIsNone(attempt['observed_model'])
+        self.assertNotIn('quota_selection', task)
+        self.assertNotIn('owner_grant', task['quota_episode'])
+        self.assertNotIn('envelope_receipt', task)
+        self.assertEqual(task['audit_invalidated'][0]['checks'], [{'id': 'old-check'}])
+        task['policy_hold']['state'] = 'released'
+        self.assertEqual(quota.apply_audit(task, attempt, finding, source)['new_violations'], 0)
+        self.assertEqual(task['policy_hold']['state'], 'released')
+        self.assertEqual(len(task['policy_events']), 1)
+        finding['matches'][0]['call_id'] = 'another-id'
+        self.assertEqual(quota.apply_audit(task, attempt, finding, source)['new_violations'], 1)
+        self.assertEqual(task['policy_hold']['generation'], 2)
+
+    def test_nonoverlapping_opaque_action_records_residual_without_block(self):
+        attempt = {'number': 1, 'kind': 'codex'}
+        task = {'id': '0011223344556677', 'state': 'reviewing'}
+        source = {'path': '/private/native.jsonl', 'sha256': 'd' * 64, 'line': 10}
+        quota.apply_audit(task, attempt, {'status': 'residual_coverage'}, source)
+        self.assertNotIn('audit_unverified', task)
+        self.assertNotIn('policy_hold', task)
+        self.assertEqual(task['state'], 'reviewing')
+        quota.apply_audit(task, attempt, {'status': 'audit_unverified'}, source)
+        self.assertTrue(task['audit_unverified'])
+
+    def test_unverified_audit_blocks_actual_acceptance(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'reviewing',
+                    'contract': 'legacy', 'audit_unverified': True, 'attempts': [], 'history': []}
+            tasks.save_task(root, task)
+            args = tasks.parser().parse_args(['update', task['id'], '--owner', 'controller', '--state', 'accepted',
+                                              '--note', 'fixture', '--evidence', 'fixture'])
+            with self.assertRaisesRegex(ValueError, 'audit_unverified'):
+                tasks.run(args, root)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -748,3 +748,57 @@ def audit_codex_item(item, exclusions, frozen_cwd):
     status = ('exclusion_violation' if matches else 'audit_unverified' if unverified else
               'residual_coverage' if residual else 'no_match')
     return {'status': status, 'matches': matches}
+
+
+def apply_audit(task, attempt, finding, source):
+    """Apply one already-bound audit result, retaining an append-only violation record."""
+    if not isinstance(finding, dict) or not isinstance(source, dict):
+        raise ValueError('invalid audit result or source')
+    status = finding.get('status')
+    if status not in {'exclusion_violation', 'audit_unverified', 'residual_coverage', 'no_match'}:
+        raise ValueError('unsupported audit status')
+    if (not isinstance(source.get('path'), str) or not os.path.isabs(source['path'])
+            or not isinstance(source.get('sha256'), str) or not re.fullmatch(r'[a-f0-9]{64}', source['sha256'])
+            or type(source.get('line')) is not int or source['line'] < 1):
+        raise ValueError('audit source receipt is invalid')
+    if status == 'exclusion_violation':
+        matches = finding.get('matches')
+        if not isinstance(matches, list) or not matches:
+            raise ValueError('violation requires actual matched operations')
+        violations = task.setdefault('exclusion_violations', [])
+        new = []
+        for match in matches:
+            if (not isinstance(match, dict) or not isinstance(match.get('call_id'), str)
+                    or not isinstance(match.get('exclusion_digest'), str)
+                    or not re.fullmatch(r'[a-f0-9]{64}', match['exclusion_digest'])):
+                raise ValueError('violation match lacks a call and exclusion digest')
+            key = hashlib.sha256(json.dumps({'attempt': attempt['number'], 'source': source,
+                'call_id': match['call_id'], 'exclusion_digest': match['exclusion_digest']},
+                sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            if not any(item.get('key') == key for item in violations):
+                new.append({'key': key, 'source': dict(source), 'attempt': attempt['number'],
+                            'call_id': match['call_id'], 'exclusion_digest': match['exclusion_digest'],
+                            'native_status': match.get('native_status'), 'effect': 'attempted'})
+        if new:
+            violations.extend(new)
+            previous = task.get('policy_hold') or {}
+            task['policy_hold'] = {'state': 'active', 'source': 'exclusion_violation',
+                                   'harness': attempt['kind'], 'generation': previous.get('generation', 0) + 1,
+                                   'task': task['id'], 'attempt': attempt['number'],
+                                   'violation_keys': [item['key'] for item in new]}
+            task.setdefault('policy_events', []).append(dict(task['policy_hold']))
+            task['state'] = 'needs-user'
+            task.pop('quota_selection', None)
+            if isinstance(task.get('quota_episode'), dict):
+                task['quota_episode'].pop('owner_grant', None)
+            attempt['observed_model'] = attempt['observed_effort'] = None
+            invalidated = {'envelope': task.pop('envelope', None),
+                           'envelope_receipt': task.pop('envelope_receipt', None),
+                           'envelope_sha256': task.pop('envelope_sha256', None),
+                           'checks': attempt.pop('checks', [])}
+            task.setdefault('audit_invalidated', []).append(invalidated)
+    elif status == 'audit_unverified':
+        task['audit_unverified'] = True
+    task.setdefault('exclusion_audit', []).append({'status': status, 'source': dict(source),
+                                                   'attempt': attempt['number']})
+    return {'status': status, 'new_violations': len(new) if status == 'exclusion_violation' else 0}

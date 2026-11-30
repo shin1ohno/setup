@@ -12,6 +12,13 @@ import sys
 
 SOURCE = Path(__file__).resolve().parent
 MUTATIONS = [
+    ('audit_hold_source', 'quota.py', "'state': 'active', 'source': 'exclusion_violation'", "'state': 'active', 'source': 'native_policy'", 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),
+    ('audit_needs_user', 'quota.py', "task['state'] = 'needs-user'", 'pass', 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),
+    ('audit_clear_selection', 'quota.py', "task.pop('quota_selection', None)", 'pass', 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),
+    ('audit_clear_grant', 'quota.py', "task['quota_episode'].pop('owner_grant', None)", 'pass', 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),
+    ('audit_clear_observation', 'quota.py', "attempt['observed_model'] = attempt['observed_effort'] = None", 'pass', 'test_quota.ExclusionAuditTest.test_violation_creates_task_hold_and_invalidates_acceptance_once'),
+    ('audit_unverified_acceptance', 'tasks.py', "if args.state == 'accepted' and task.get('audit_unverified'):", 'if False:', 'test_quota.ExclusionAuditTest.test_unverified_audit_blocks_actual_acceptance'),
+
     ('item_command', 'quota.py', "outcome = audit_command(exclusion['detail'], item.get('command'), item.get('cwd'))", "outcome = 'no_match'", 'test_quota.ExclusionAuditTest.test_codex_item_adapter_matches_real_host_shape_even_when_failed'),
     ('item_file', 'quota.py', "outcome = audit_file_changes(exclusion.get('detail'), item.get('changes'), frozen_cwd)", "outcome = 'no_match'", 'test_quota.ExclusionAuditTest.test_codex_file_change_adapter_uses_path_map'),
     ('item_cross_command_file', 'quota.py', "possible = bool(set(command['paths']) & targets) or command['unresolved']", 'possible = False', 'test_quota.ExclusionAuditTest.test_codex_file_change_adapter_uses_path_map'),

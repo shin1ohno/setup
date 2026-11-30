@@ -1837,6 +1837,8 @@ def run(args, root):
               ": " + args.note, [path])
         result["check"] = record
     elif args.command == "update":
+        if args.state == 'accepted' and task.get('audit_unverified'):
+            raise ValueError('audit_unverified blocks acceptance pending review')
         if task.get("linear") and args.state == "accepted" and task["linear"]["state"] != "Done":
             raise ValueError("Linear Done must be recorded before accepted")
         if task.get("linear") and args.state == "cancelled" and task["linear"]["state"] != "Canceled":
