@@ -1337,7 +1337,7 @@ def scan_claude(main, session, cwd, since, *, settled, exclusions=None):
             after = os.fstat(fd)
             if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
                 raise ValueError('Claude native source changed during scan')
-            manifest.append({'path': str(path), 'size': before.st_size, 'inode': before.st_ino,
+            manifest.append({'path': str(path), 'size': before.st_size, 'device': before.st_dev, 'inode': before.st_ino,
                              'mtime_ns': before.st_mtime_ns, 'sha256': digest.hexdigest(), 'child_id': child_id})
         finally:
             os.close(fd)
@@ -1345,7 +1345,7 @@ def scan_claude(main, session, cwd, since, *, settled, exclusions=None):
         raise ValueError('Claude child membership changed during scan')
     for record in manifest:
         current = os.stat(record['path'], follow_symlinks=False)
-        if (current.st_ino, current.st_size, current.st_mtime_ns) != (record['inode'], record['size'], record['mtime_ns']):
+        if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (record['device'], record['inode'], record['size'], record['mtime_ns']):
             raise ValueError('Claude manifest changed after scan')
     events = []
     parent_links = set()

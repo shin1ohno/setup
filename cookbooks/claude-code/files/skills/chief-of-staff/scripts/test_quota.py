@@ -12,6 +12,7 @@ import subprocess
 import sys
 from unittest.mock import patch
 import tempfile
+import types
 from pathlib import Path
 import tasks
 import quota
@@ -1719,6 +1720,18 @@ class ClaudePolicyScanTest(unittest.TestCase):
         self.assertEqual(self.scan()['coverage'], 'coverage_unverified')
         with patch.object(quota, '_claude_children', side_effect=[[], [self.child]]):
             with self.assertRaisesRegex(ValueError, 'membership changed'):
+                self.scan()
+
+    def test_manifest_rejects_a_different_device_with_the_same_inode(self):
+        real_stat = os.stat
+        def changed(path, *args, **kwargs):
+            info = real_stat(path, *args, **kwargs)
+            if str(path) == str(self.main) and kwargs.get('follow_symlinks') is False:
+                return types.SimpleNamespace(st_dev=info.st_dev + 1, st_ino=info.st_ino,
+                                             st_size=info.st_size, st_mtime_ns=info.st_mtime_ns)
+            return info
+        with patch.object(quota.os, 'stat', side_effect=changed):
+            with self.assertRaisesRegex(ValueError, 'manifest changed'):
                 self.scan()
 
     def test_nested_child_with_native_parent_link_can_use_distinct_cwd(self):
