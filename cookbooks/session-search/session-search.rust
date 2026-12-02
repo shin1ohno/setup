@@ -1,5 +1,6 @@
 pin bf1d5ac69e7eaf95de2ce34abf24eefc9f6a7a8c
 host pro-dev
+host mini
 sha256 db68cd40261c9c32abe6326c014048f7718241dfd3d40614f44f867fec8a9849 aarch64-apple-darwin
 sha256 764bcab9a903c09af7be5fa3ae49590ce7d45f04e9c034fc7d8348619e06fae7 x86_64-unknown-linux-gnu
 sha256 e2a87e9166ce82390a26d3df9a699bc1c088d37ffa916e3c3f89a87d1bd641ed aarch64-unknown-linux-gnu
