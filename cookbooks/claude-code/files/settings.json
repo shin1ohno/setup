@@ -201,6 +201,15 @@
         ]
       },
       {
+        "matcher": "clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/ruby-shim ~/.claude/hooks/recall-at-start.rb"
+          }
+        ]
+      },
+      {
         "matcher": "compact",
         "hooks": [
           {
