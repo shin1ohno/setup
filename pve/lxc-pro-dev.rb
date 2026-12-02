@@ -184,6 +184,150 @@ execute "reload + enable pro-dev tailnet-routes timer" do
   action :nothing
 end
 
+# Keep the RA-learned IPv6 default route only while eth0 has a global address.
+#
+# Why this is needed: the RTX advertises both the ULA fd97:b085:767d::/64 and
+# the delegated prefix (home-monitor rtx-hnd.tf), and its RA also installs a
+# default route here. When the delegated prefix goes missing (observed
+# 2026-12-02: ULA only, while pro-dev held 240f:146:70c8:2::/64 in August), the
+# default route stays, every internet-bound IPv6 connect leaves with a ULA
+# source, nothing upstream routes it, and the SYN sits unanswered for the
+# kernel SYN timeout (~127 s). glibc/curl hide this with Happy Eyeballs, but
+# Zig 0.16's std http client (static, own resolver, connect race that runs
+# inline when its thread pool is busy) stalls on it, so `zig build --fetch`
+# of ghostty's deps from deps.files.ghostty.org hangs for minutes and can end
+# in TlsInitializationFailed. A source-scoped rule (`from fc00::/7`) does NOT
+# help: the route lookup happens before source address selection.
+#
+# Fix: while eth0 has no 2000::/3 address, set accept_ra_defrtr=0 and drop the
+# RA default route, so v6 connects fail at once and IPv4 wins. accept_ra_defrtr
+# only gates the default route; SLAAC addresses still arrive, so when the
+# delegated prefix comes back the guard sets it to 1 and the next RA
+# re-installs the route. Proved both ways in a rootless netns (slirp4netns
+# ULA + RA default route): chief-of-staff task d71d6a43afee41e7 logs/16.
+#
+# A /etc/sysctl.d drop-in would not do: systemd-sysctl is masked in this
+# unprivileged CT (see cookbooks/lxc-pro-router), and an unconditional 0 would
+# keep IPv6 off the internet after the prefix returns. Same timer shape as
+# tailnet-routes above (OnBootSec + OnActiveSec + OnUnitInactiveSec).
+
+file "#{node[:setup][:root]}/lxc-pro-dev-ipv6-defrtr-guard.sh" do
+  owner node[:setup][:user]
+  group node[:setup][:group]
+  mode "755"
+  content <<~SH
+    #!/bin/bash
+    # Managed by setup/pve/lxc-pro-dev.rb. Do not edit by hand.
+    #
+    # Keep an RA-learned IPv6 default route only while the interface holds a
+    # global (2000::/3) address to source internet traffic from.
+    #
+    # With only a ULA, a default route sends every internet-bound v6 connect out
+    # with a ULA source; nothing upstream routes it, so the SYN is dropped and the
+    # connect blocks for the kernel SYN timeout (about 127 s). Clients without
+    # Happy Eyeballs (Zig 0.16's std http client) stall on it.
+    #
+    # accept_ra_defrtr only controls the default route: SLAAC addresses still
+    # arrive while it is 0, so once a global prefix comes back this script sees it
+    # and turns the default route back on (the next RA re-installs it).
+    #
+    # usage: lxc-pro-dev-ipv6-defrtr-guard.sh [iface]   (default eth0)
+    set -euo pipefail
+    export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    iface="${1:-eth0}"
+    conf="/proc/sys/net/ipv6/conf/${iface}/accept_ra_defrtr"
+    [ -w "$conf" ] || { echo "ipv6-defrtr-guard: $conf not writable" >&2; exit 1; }
+
+    # Capture first: `ip ... | grep -q` under pipefail reads as "no match" when
+    # grep exits early and ip dies of SIGPIPE.
+    addrs="$(ip -6 addr show dev "$iface" scope global)"
+    if grep -Eq 'inet6 [23][0-9a-f]{0,3}:' <<<"$addrs"; then
+      want=1
+    else
+      want=0
+    fi
+
+    cur="$(cat "$conf")"
+    if [ "$cur" != "$want" ]; then
+      echo "$want" > "$conf"
+      echo "ipv6-defrtr-guard: ${iface} accept_ra_defrtr ${cur} -> ${want}"
+    fi
+
+    if [ "$want" = 0 ]; then
+      while [ -n "$(ip -6 route show default dev "$iface" proto ra)" ]; do
+        ip -6 route del default dev "$iface" proto ra
+        echo "ipv6-defrtr-guard: dropped RA default route on ${iface} (no global address)"
+      done
+    fi
+  SH
+end
+
+execute "install pro-dev ipv6-defrtr-guard script" do
+  command "sudo install -m 755 -o root -g root #{node[:setup][:root]}/lxc-pro-dev-ipv6-defrtr-guard.sh /usr/local/sbin/lxc-pro-dev-ipv6-defrtr-guard.sh"
+  not_if "diff -q #{node[:setup][:root]}/lxc-pro-dev-ipv6-defrtr-guard.sh /usr/local/sbin/lxc-pro-dev-ipv6-defrtr-guard.sh 2>/dev/null"
+end
+
+file "#{node[:setup][:root]}/lxc-pro-dev-ipv6-defrtr-guard.service" do
+  owner node[:setup][:user]
+  group node[:setup][:group]
+  mode "644"
+  content <<~UNIT
+    [Unit]
+    Description=Drop the RA IPv6 default route while eth0 has no global address (pro-dev)
+    After=network-online.target
+    Wants=network-online.target
+
+    [Service]
+    Type=oneshot
+    ExecStart=/usr/local/sbin/lxc-pro-dev-ipv6-defrtr-guard.sh eth0
+
+    [Install]
+    WantedBy=multi-user.target
+  UNIT
+end
+
+execute "install pro-dev ipv6-defrtr-guard systemd unit" do
+  command "sudo install -m 644 -o root -g root #{node[:setup][:root]}/lxc-pro-dev-ipv6-defrtr-guard.service /etc/systemd/system/lxc-pro-dev-ipv6-defrtr-guard.service"
+  not_if "diff -q #{node[:setup][:root]}/lxc-pro-dev-ipv6-defrtr-guard.service /etc/systemd/system/lxc-pro-dev-ipv6-defrtr-guard.service 2>/dev/null"
+  notifies :run, "execute[reload + enable pro-dev ipv6-defrtr-guard timer]"
+end
+
+file "#{node[:setup][:root]}/lxc-pro-dev-ipv6-defrtr-guard.timer" do
+  owner node[:setup][:user]
+  group node[:setup][:group]
+  mode "644"
+  content <<~UNIT
+    [Unit]
+    Description=Periodically re-check the IPv6 default route guard on eth0 (pro-dev)
+
+    [Timer]
+    OnBootSec=30s
+    OnActiveSec=30s
+    OnUnitInactiveSec=60s
+    Unit=lxc-pro-dev-ipv6-defrtr-guard.service
+
+    [Install]
+    WantedBy=timers.target
+  UNIT
+end
+
+execute "install pro-dev ipv6-defrtr-guard systemd timer" do
+  command "sudo install -m 644 -o root -g root #{node[:setup][:root]}/lxc-pro-dev-ipv6-defrtr-guard.timer /etc/systemd/system/lxc-pro-dev-ipv6-defrtr-guard.timer"
+  not_if "diff -q #{node[:setup][:root]}/lxc-pro-dev-ipv6-defrtr-guard.timer /etc/systemd/system/lxc-pro-dev-ipv6-defrtr-guard.timer 2>/dev/null"
+  notifies :run, "execute[reload + enable pro-dev ipv6-defrtr-guard timer]"
+end
+
+execute "reload + enable pro-dev ipv6-defrtr-guard timer" do
+  # Same sequence as the tailnet-routes timer above: restart so a changed
+  # .timer takes effect, then start the service once to run the guard now and
+  # seed OnUnitInactiveSec's reference point.
+  command "sudo systemctl daemon-reload && " \
+          "sudo systemctl enable lxc-pro-dev-ipv6-defrtr-guard.timer && " \
+          "sudo systemctl restart lxc-pro-dev-ipv6-defrtr-guard.timer && " \
+          "sudo systemctl start lxc-pro-dev-ipv6-defrtr-guard.service"
+  action :nothing
+end
+
 # Headless cron runners for the self-heal create/resolve loops. pro-dev is the
 # only host with interactive claude creds + gh repo scope + fleet reach, so the
 # cookbook self-guards on hostname. Persists what was previously interactive
