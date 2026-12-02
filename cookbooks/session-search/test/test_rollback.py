@@ -179,18 +179,18 @@ esac
             print("OK manifest guards 1, 4, 5, 6 and build identity", flush=True)
 
         def cache_case():
-            manifest(x, ["air"]); converge(); launch("fixture-rust", x)
-            manifest(y, ["air"]); converge(); launch("fixture-rust", y)
-            manifest(x, ["air"]); converge(extra={"FAIL_DOWNLOAD": "1"}); launch("fixture-rust", x)
+            manifest(x, ["work-pro"]); converge(); launch("fixture-rust", x)
+            manifest(y, ["work-pro"]); converge(); launch("fixture-rust", y)
+            manifest(x, ["work-pro"]); converge(extra={"FAIL_DOWNLOAD": "1"}); launch("fixture-rust", x)
             print("PASS RT1 cache rollback launcher executes X", flush=True)
 
         def python_gate_case():
-            manifest(x, ["air"]); converge(); launch("fixture-rust", x)
+            manifest(x, ["work-pro"]); converge(); launch("fixture-rust", x)
             share = home / ".local/share/session-search"
             marker = share / "DEPLOYED_BINARY"
             before_marker = marker.read_bytes(); before_launcher = launcher.read_bytes()
             # y has a valid available binary, but its Python tree cannot be fetched.
-            manifest(y, ["air"])
+            manifest(y, ["work-pro"])
             converge(extra={"SESSION_SEARCH_ORIGIN": str(work / "missing-origin")})
             assert marker.read_bytes() == before_marker, "binary deployed despite failed Python gate"
             assert not (share / "bin" / ("ccs-" + y)).exists(), "binary placement ran despite Python failure"
@@ -208,32 +208,32 @@ esac
         python_gate_case()
 
         manifest(py); converge(); launch("ccs 0.2.0"); checks("Python")
-        manifest(x, ["air"]); converge(); launch("fixture-rust", x); checks("Rust X")
+        manifest(x, ["work-pro"]); converge(); launch("fixture-rust", x); checks("Rust X")
         manifest(x); converge(extra={"FAIL_DOWNLOAD": "1"}); launch("ccs 0.2.0"); checks("engine off")
         manifest(old); converge(); launch("ccs 0.2.0"); checks("old Python pin revert")
-        manifest(x, ["air"]); converge(); launch("fixture-rust", x)
-        manifest(y, ["air"]); converge(); launch("fixture-rust", y); checks("Rust Y")
-        manifest(x, ["air"]); converge(extra={"FAIL_DOWNLOAD": "1"}); launch("fixture-rust", x); checks("Rust X cache rollback")
+        manifest(x, ["work-pro"]); converge(); launch("fixture-rust", x)
+        manifest(y, ["work-pro"]); converge(); launch("fixture-rust", y); checks("Rust Y")
+        manifest(x, ["work-pro"]); converge(extra={"FAIL_DOWNLOAD": "1"}); launch("fixture-rust", x); checks("Rust X cache rollback")
         before = launcher.read_bytes()
         manifest(old)
         # New fixture share's source remote is unavailable, forcing Python fetch WARN.
         converge(extra={"SESSION_SEARCH_ORIGIN": str(work / "missing-origin")})
         assert launcher.read_bytes() == before; launch("fixture-rust"); checks("fetch failure desired Python pin")
-        manifest(y, ["air"])
+        manifest(y, ["work-pro"])
         bad_manifest = rustfile.read_text().replace(sums[y][NATIVE], "0" * 64)
         rustfile.write_text(bad_manifest)
         converge(1, "sha256 mismatch"); assert launcher.read_bytes() == before; launch("fixture-rust")
         checks("wrong artifact hash", 1, "sha256 mismatch")
-        manifest(x, ["air"], y)
+        manifest(x, ["work-pro"], y)
         assert "ENGINE python" in converge(); launch("ccs 0.2.0")
         checks("host pin mismatch", 1, "pin mismatch")
-        manifest(x, ["air"]); converge(); launch("fixture-rust")
+        manifest(x, ["work-pro"]); converge(); launch("fixture-rust")
         # N17: all three spoofing forms must fail both real check entrypoints.
         shutil.rmtree(origin / "crates")
         git("add", "-A"); git("commit", "-qm", "fixture: deleted Rust directory")
         deleted = git("rev-parse", "HEAD")
         manifest(deleted); checks("N17 deleted crates descendant", 1, "missing sha256")
-        manifest(py, ["air"]); checks("N17 Python pin with host", 1, "missing sha256")
+        manifest(py, ["work-pro"]); checks("N17 Python pin with host", 1, "missing sha256")
         rustfile.write_text(rustfile.read_text().rstrip("\n"))
         checks("Python pin with unterminated final host record", 1, "missing sha256")
         git("checkout", "-qb", "side", py)
@@ -272,14 +272,14 @@ esac
         bg("config", "commit.gpgsign", "false")
         bg("add", "-A"); bg("commit", "-qm", "fixture: bump baseline")
         # Do not inherit the rollback recipe's override path into this command.
-        call([python, bump_repo / "bin/bump-session-search", x, "--hosts", "air"], extra={"SESSION_SEARCH_RUST_FILE": ""})
+        call([python, bump_repo / "bin/bump-session-search", x, "--hosts", "work-pro"], extra={"SESSION_SEARCH_RUST_FILE": ""})
         assert set(bg("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()) == {
             "cookbooks/session-search/session-search.pin", "cookbooks/session-search/session-search.rust"}
         assert (bump_cb / "session-search.pin").read_text() == x + "\n"
         bump_manifest = bump_cb / "session-search.rust"
-        bump_manifest.write_text(bump_manifest.read_text().replace("host air", "host\t  air"))
+        bump_manifest.write_text(bump_manifest.read_text().replace("host work-pro", "host\t  work-pro"))
         bg("add", "-A"); bg("commit", "-qm", "fixture: alternate valid manifest whitespace")
-        call([python, bump_repo / "bin/bump-session-search", "--engine-off", "air"])
+        call([python, bump_repo / "bin/bump-session-search", "--engine-off", "work-pro"])
         assert bg("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD") == "cookbooks/session-search/session-search.rust"
         assert "host " not in (bump_cb / "session-search.rust").read_text()
         print("PASS bump command commits pin/hashes together; engine-off changes only hosts")
