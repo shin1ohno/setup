@@ -14,6 +14,7 @@ from unittest.mock import patch
 import tasks
 
 REAL_HELPER_RESOLVER=tasks.placement._helper_resolver
+REAL_NATIVE=tasks.placement.native
 
 
 class NativeWorld:
@@ -2026,6 +2027,125 @@ for line in sys.stdin:
             with self.assertRaises(ValueError) as caught:placement.native([sys.executable,'-c',code])
             self.assertEqual(isinstance(caught.exception,placement.NativeRejected),acknowledged)
 
+
+    PLAIN_CREATE_FAILURE='echo "failed to connect to socket" >&2; exit 1'
+
+    def unclassified_group_failure(self,route):
+        """Fail the group create with plain-text stderr through the real classifier."""
+        import placement
+        world=self.world(route);first=self.task(route);original=world.native
+        def failing(argv,**kwargs):
+            if (argv[0]=='herdr' and argv[3:5]==['workspace','create']) or argv[:2]==['hc','run']:
+                world.calls.append(copy.deepcopy(argv))
+                return REAL_NATIVE(['sh','-c',self.PLAIN_CREATE_FAILURE])
+            return original(argv,**kwargs)
+        with patch.object(placement,'native',failing):
+            with self.assertRaises(ValueError) as caught:self.open(first,route)
+        self.assertNotIsInstance(caught.exception,placement.NativeRejected)
+        group=next(iter(placement.read_registry(self.root)['groups'].values()))
+        self.assertEqual(group['state'],'ambiguous')
+        return world,group
+
+    def settle_args(self,route,group,evidence,generation=None):
+        return tasks.parser().parse_args(['group-settle','--owner',self.owner,
+            '--hc-session' if route=='hc' else '--herdr-session','fixture','--group-key',group['key'],
+            '--generation',str(generation or group['generation']),'--evidence',str(evidence)])
+
+    def age_ambiguity(self,seconds=60):
+        import placement
+        registry=placement.read_registry(self.root)
+        for group in registry['groups'].values():
+            if group['state']=='ambiguous':group['ambiguous_at']-=seconds
+        placement.save_registry(self.root,registry)
+
+    def test_ambiguous_group_without_side_effect(self):
+        """D2 residual: a plain-stderr create failure left the target ambiguous for good."""
+        import placement
+        for route in ['herdr1','hc']:
+            with self.subTest(route=route):
+                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+                world,group=self.unclassified_group_failure(route)
+                self.assertEqual(len(world.spaces),1);self.assertEqual(len(world.terminals),1)
+                second=self.task(route);before=len(self.creates(world))
+                with self.assertRaisesRegex(ValueError,'ambiguous native creation without a saved response'):
+                    self.open(second,route)
+                self.assertEqual(len(self.creates(world)),before)
+                choices=tasks.parser()._subparsers._group_actions[0].choices
+                self.assertTrue('group-settle' in choices,'no controller command settles an ambiguous group')
+                evidence=self.root/second/'settle-evidence.txt'
+                evidence.write_text('Controller listed the native session: no worker space or anchor terminal.')
+                with self.assertRaisesRegex(ValueError,'late native creation'):
+                    tasks.run(self.settle_args(route,group,evidence),self.root)
+                self.age_ambiguity()
+                result=tasks.run(self.settle_args(route,group,evidence),self.root)
+                self.assertTrue(result['settled']);self.assertIsNone(result['restored_generation'])
+                self.assertEqual(placement.read_registry(self.root)['groups'],{})
+                audit=json.loads(Path(result['rejected']['path']).read_text())
+                self.assertEqual(audit['state'],'rejected')
+                self.assertEqual(audit['settlement']['evidence']['path'],str(evidence))
+                self.assertEqual(len(self.creates(world)),before)
+                try:opened=self.open(second,route)
+                except ValueError as error:self.fail('settled target still refuses allocation: '+str(error))
+                self.assertEqual(len(self.creates(world)),before+2)
+                self.assertTrue(self.open(second,route)['already_open'])
+                ready=next(iter(placement.read_registry(self.root)['groups'].values()))
+                with self.assertRaisesRegex(ValueError,'exact ambiguous'):
+                    tasks.run(self.settle_args(route,ready,evidence),self.root)
+                self.assertEqual(opened['placement']['generation'],1)
+
+    def test_ambiguous_group_settle_refuses_wrong_identity_and_evidence(self):
+        import placement
+        world,group=self.unclassified_group_failure('herdr1');self.age_ambiguity()
+        task=self.task();evidence=self.root/task/'settle-evidence.txt';evidence.write_text('checked')
+        outside=self.root.parent/(self.root.name+'-outside-settle.txt');outside.write_text('foreign')
+        self.addCleanup(lambda:outside.unlink(missing_ok=True))
+        for bad in [self.settle_args('herdr1',group,evidence,generation=2),
+                    self.settle_args('herdr1',group,outside),self.settle_args('herdr1',group,'relative')]:
+            with self.assertRaises(ValueError):tasks.run(bad,self.root)
+        saved=placement.read_registry(self.root)
+        for field,value in [('creator_owner','foreign'),('target',dict(group['target'],session='other'))]:
+            changed=copy.deepcopy(saved);changed['groups'][group['key']][field]=value
+            placement.save_registry(self.root,changed)
+            with self.assertRaises(ValueError):tasks.run(self.settle_args('herdr1',group,evidence),self.root)
+        placement.save_registry(self.root,saved)
+        self.assertEqual(placement.read_registry(self.root),saved)
+        self.assertFalse(list((self.root/'worker-spaces').glob('**/rejected-*.json')))
+        self.assertTrue(tasks.run(self.settle_args('herdr1',group,evidence),self.root)['settled'])
+
+    def test_ambiguous_group_settle_never_discards_created_group(self):
+        import placement
+        for route,kind in [('herdr1','workspace'),('hc','run')]:
+            with self.subTest(route=route):
+                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+                # The native side creates the space/terminal, then the answer is lost.
+                world=self.world(route);first=self.task(route);world.fail_after=kind
+                with self.assertRaises(ValueError) as caught:self.open(first,route)
+                self.assertNotIsInstance(caught.exception,placement.NativeRejected)
+                world.fail_after=None
+                group=next(iter(placement.read_registry(self.root)['groups'].values()))
+                self.assertEqual(group['state'],'ambiguous');self.age_ambiguity()
+                saved=placement.read_registry(self.root);created=len(self.creates(world))
+                evidence=self.root/first/'settle-evidence.txt';evidence.write_text('checked')
+                with self.assertRaisesRegex(ValueError,'never discard a created group'):
+                    tasks.run(self.settle_args(route,group,evidence),self.root)
+                self.assertEqual(placement.read_registry(self.root),saved)
+                self.assertFalse(list((self.root/'worker-spaces').glob('**/rejected-*.json')))
+                self.assertEqual(len(self.creates(world)),created)
+
+    def test_ambiguous_group_settle_refuses_saved_creation_receipt(self):
+        import placement
+        for route in ['herdr1','hc']:
+            with self.subTest(route=route):
+                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+                world,group=self.unclassified_group_failure(route);self.age_ambiguity()
+                task=self.task(route);evidence=self.root/task/'settle-evidence.txt';evidence.write_text('checked')
+                path=placement.creation_path(self.root,group['anchor'])
+                placement.write_json(path,dict(result='saved response'),exclusive=True)
+                saved=placement.read_registry(self.root)
+                with self.assertRaisesRegex(ValueError,'creation receipt exists'):
+                    tasks.run(self.settle_args(route,group,evidence),self.root)
+                self.assertEqual(placement.read_registry(self.root),saved)
+                self.assertTrue(path.exists())
 
     def test_herdr_inventory_rechecks_controller_socket(self):
         import placement

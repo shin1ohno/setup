@@ -177,6 +177,15 @@ def parser():
     reconcile.add_argument('--group-key',required=True,type=nonempty)
     reconcile.add_argument('--generation',required=True,type=positive)
     reconcile.add_argument('--evidence',required=True,type=Path)
+    settle_group=sub.add_parser('group-settle',help='Settle an ambiguous owned generation that native readback shows was never created')
+    settle_group.add_argument('--owner',required=True,type=nonempty)
+    settle_route=settle_group.add_mutually_exclusive_group(required=True)
+    settle_route.add_argument('--herdr-session',type=nonempty)
+    settle_route.add_argument('--hc-session',type=nonempty)
+    settle_group.add_argument('--machine',type=nonempty)
+    settle_group.add_argument('--group-key',required=True,type=nonempty)
+    settle_group.add_argument('--generation',required=True,type=positive)
+    settle_group.add_argument('--evidence',required=True,type=Path)
     inbox = sub.add_parser("inbox", help="Read-only: unread worker inbox messages of the current attempt")
     ack = sub.add_parser("inbox-ack", help="Move one inbox message to inbox/read/ after acting on it")
     pr = sub.add_parser("pr", help="Record a GitHub pull request URL on the task (no network)")
@@ -1121,6 +1130,8 @@ def run(args, root):
         return closable(args, root)
     if args.command == 'group-reconcile':
         return placement.reconcile_container(root,args)
+    if args.command == 'group-settle':
+        return placement.settle_ambiguous_group(root,args)
     if args.command == "prs":
         return list_prs(root, args.owner)
     if args.command == "journal":

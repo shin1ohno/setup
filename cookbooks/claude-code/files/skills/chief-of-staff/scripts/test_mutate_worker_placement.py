@@ -250,6 +250,14 @@ gate('D3-root-alias','root_dir',"Path(os.environ.get('COS_STATE_DIR', '~/.local/
 gate('G05-unacknowledged','discard_empty_intent',"not group.get('creation_rejected')",'test_empty_timeout_remains_ambiguous')
 gate('G05-pre-dispatch','discard_empty_intent',"group.get('pre_dispatch_refused')",'test_pre_dispatch_refusal_does_not_poison_target')
 gate('G05-acknowledged','native',"NativeRejected if acknowledged else ValueError",'test_native_rejection_requires_acknowledgement','ValueError')
+gate('G05-settle-owner','settle_ambiguous_group',"not group or group['creator_owner']!=args.owner or args.group_key!=group['key'] or group['key']!=group_key(args.owner,backend.target)",'test_ambiguous_group_settle_refuses_wrong_identity_and_evidence')
+gate('G05-settle-ambiguous','settle_ambiguous_group',"group['target']!=backend.target or group['generation']!=args.generation or group['state']!='ambiguous'",'test_ambiguous_group_without_side_effect')
+gate('G05-settle-receipt','settle_ambiguous_group',"any(item.exists() or item.is_symlink() for item in (path,path.with_suffix('.native.json')))",'test_ambiguous_group_settle_refuses_saved_creation_receipt')
+gate('G05-settle-quiet','settle_ambiguous_group',"isinstance(ambiguous_at,(int,float)) and clock()-ambiguous_at<SETTLE_QUIET_SECONDS",'test_ambiguous_group_without_side_effect')
+gate('G05-settle-evidence','settle_ambiguous_group',"not evidence.is_absolute() or not evidence.is_relative_to(Path(root))",'test_ambiguous_group_settle_refuses_wrong_identity_and_evidence')
+gate('G05-settle-readback','settle_ambiguous_group',"intent_objects(backend.inventory(),group)",'test_ambiguous_group_settle_never_discards_created_group','[]')
+gate('G05-settle-space','intent_objects',"any(space['native'].get(key)==group['name'] for key in ('label','name'))",'test_ambiguous_group_settle_never_discards_created_group')
+gate('G05-settle-terminal','intent_objects',"item.get('name')==anchor['agent_name'] or (space_id is not None and labels.get('herdr.space')==space_id)",'test_ambiguous_group_settle_never_discards_created_group')
 
 for label,expression in [('address',"response.get('address')!=item.get('address')"),
                          ('name',"response.get('name')!=item.get('name')"),
