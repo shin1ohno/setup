@@ -3,8 +3,9 @@
 # Black-box tests for hooks/recall-at-start.rb and its wiring.
 #
 # T1  config enabled -> JSON with hookEventName SessionStart and an
-#     additionalContext holding the tool name, the ToolSearch select string,
-#     the M3 marker, the "forbid"/"fixed reply" exemption; under 10000 chars.
+#     additionalContext holding the tool name, the M3 marker, the
+#     "forbid"/"fixed reply" exemption, and no ToolSearch / "deferred" wording
+#     (the tool is loaded from the start, SH1-248); under 10000 chars.
 # T2  no config / enabled:false / enabled not true / malformed JSON / non-object
 #     JSON / unreadable (directory) / bad tool name -> empty stdout, empty
 #     stderr, exit 0.
@@ -47,13 +48,16 @@ prep; printf '{"enabled":true,"tool":"%s"}' "$TOOL" > "$CFG"; go
 [ "$RC" -eq 0 ] && [ -z "$ERR" ] && ok "enabled exit 0, stderr empty" || bad "enabled exit 0, stderr empty" "rc=$RC err=$ERR"
 CTX=$(printf '%s' "$OUT" | "$RUBY" -rjson -e 'j=JSON.parse(STDIN.read); abort("event") unless j.dig("hookSpecificOutput","hookEventName")=="SessionStart"; print j.dig("hookSpecificOutput","additionalContext")' 2>&1) \
   && ok "enabled JSON shape" || bad "enabled JSON shape" "$CTX | $OUT"
-for needle in "Memory recall at session start:" "$TOOL" "ToolSearch query \"select:$TOOL\"" "before the first reply" "forbid memory tools" "fixed reply" "take precedence"; do
+for needle in "Memory recall at session start:" "$TOOL" "before the first reply" "forbid memory tools" "fixed reply" "take precedence"; do
   case "$CTX" in *"$needle"*) ok "enabled text has '$needle'";; *) bad "enabled text has '$needle'" "$CTX";; esac
+done
+for banned in "ToolSearch" "deferred" "select:"; do
+  case "$CTX" in *"$banned"*) bad "enabled text lacks '$banned'" "$CTX";; *) ok "enabled text lacks '$banned'";; esac
 done
 [ "${#CTX}" -lt 10000 ] && [ "${#CTX}" -gt 100 ] && ok "enabled text length ${#CTX}" || bad "enabled text length" "${#CTX}"
 # tool name comes from config
 prep; printf '{"enabled":true,"tool":"mcp__other__recall"}' > "$CFG"; go
-case "$OUT" in *"select:mcp__other__recall"*) ok "tool name from config";; *) bad "tool name from config" "$OUT";; esac
+case "$OUT" in *"mcp__other__recall"*) ok "tool name from config";; *) bad "tool name from config" "$OUT";; esac
 
 # T2: every off / broken shape is silent
 prep; go; silent "no config"
