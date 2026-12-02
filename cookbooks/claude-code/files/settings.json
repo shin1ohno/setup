@@ -155,6 +155,11 @@
             "type": "command",
             "command": "~/.claude/hooks/ruby-shim ~/.claude/hooks/mirror-file-memory.rb",
             "timeout": 60
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/ruby-shim ~/.claude/hooks/warn-memory-index-line.rb",
+            "timeout": 5
           }
         ]
       },
