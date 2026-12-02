@@ -2212,6 +2212,48 @@ for line in sys.stdin:
         native_path=Path(member['native_receipt']);native_path.write_bytes(native_path.read_bytes()+b' ')
         with self.assertRaises(ValueError):placement.validate_record(self.root,backend,member)
 
+    def hc_placed_records(self):
+        """The placed worker and its group's anchor, with an hc backend for both."""
+        import placement
+        world,_=self.terse_hc();backend=placement.Hc(self.owner,'fixture',None,world.proof)
+        member=self.open(self.task('hc'),'hc')['placement']
+        group=next(iter(placement.read_registry(self.root)['groups'].values()))
+        return backend,(member,group['anchor'])
+
+    def hc_readback(self,record,change):
+        """Validate `record` against its native readback receipt edited by
+        `change(item)`, then restore the receipt."""
+        import placement,hashlib
+        native_path=Path(record['native_receipt']);original=native_path.read_bytes()
+        item=json.loads(original);change(item);native_path.write_text(json.dumps(item))
+        try:
+            return placement.validate_record(self.root,self.backend,
+                dict(record,native_sha256=hashlib.sha256(native_path.read_bytes()).hexdigest()))
+        finally:native_path.write_bytes(original)
+
+    def test_hc_foreign_readback_label_is_ignored(self):
+        # herdr-app 0.1.15 adds its own `where` label to every terminal it shows.
+        self.backend,records=self.hc_placed_records()
+        for record in records:
+            try:self.hc_readback(record,lambda item:item['labels'].update({'where':'cos3.x / 1'}))
+            except ValueError as error:self.fail(record['role']+': foreign where label refused: '+str(error))
+
+    def test_hc_readback_owned_label_change_or_loss_fails(self):
+        import placement
+        self.backend,records=self.hc_placed_records()
+        for record in records:
+            # cos.* first: identities() re-reads herdr.space/tab after this check.
+            for key in sorted(record['labels'],key=lambda key:not key.startswith('cos.')):
+                for label,change in [('changed',lambda labels,key=key:labels.update({key:'other'})),
+                                     ('missing',lambda labels,key=key:labels.pop(key))]:
+                    with self.assertRaises(ValueError,msg=record['role']+' '+label+' '+key):
+                        self.hc_readback(record,lambda item,change=change:(change(item['labels']),item['labels'].update({'where':'x'})))
+            with self.assertRaises(ValueError,msg=record['role']+' unexpected owned key'):
+                self.hc_readback(record,lambda item:item['labels'].update({'cos.extra':'x'}))
+            with self.assertRaises(ValueError,msg=record['role']+' notify'):
+                self.hc_readback(record,lambda item:item.update(notify=True))
+            placement.validate_record(self.root,self.backend,record)
+
     def test_hc_capture_refuses_missing_creation_and_process_identity(self):
         import placement
         world,native=self.terse_hc();member=self.open(self.task('hc'),'hc')['placement']
