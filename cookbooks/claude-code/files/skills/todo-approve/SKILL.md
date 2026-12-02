@@ -69,6 +69,8 @@ TODO 管理パイプラインの「承認」段。無人 collect は inferred �
 
 ## `--apply-air-pending`（laptop 限定）
 
+laptop は work-pro（air は 2026-12 に引退）。タグ `air` と `air_pending_forget` は保存済みの todo が持つキーなので、名前はそのまま使う。
+
 箱（service account）が `forget` できなかった user-stated todo の一括処置。追跡 todo（`tags:['todo','work','air']`、本文に対象 id と probe 証拠 1 行ずつ）を reconcile が起票している。
 
 1. `hostname` が `sh1-dev-instance-1` なら「箱では処置不能。laptop で実行」で停止。

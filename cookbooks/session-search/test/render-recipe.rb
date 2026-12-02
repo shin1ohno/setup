@@ -16,7 +16,7 @@ class RecipeFixture
   def initialize(path, home)
     raise "fixture marker required" unless File.file?("#{home}/.fixture-home")
     @path, @home, @resources = path, home, []
-    @node = { profile: { label: "air", hostname: "fixture" },
+    @node = { profile: { label: "work-pro", hostname: "fixture" },
               hw: { machine: RUBY_PLATFORM.include?("arm64") || RUBY_PLATFORM.include?("aarch64") ? "aarch64" : "x86_64" },
               setup: { user: ENV.fetch("USER", "runner"), group: "fixture", home: home } }
     @node.define_singleton_method(:reverse_merge!) { |value| merge!(value) }

@@ -118,7 +118,7 @@ Subagent transcripts are not archived (§6.5); they would add about 1.9 GB per h
 | C | Retention | Masked main JSONL plus `tool-results/` are archived to object storage: GCS for work, S3 for personal. ES and the archive keep a session for 365 days after its last update. Local JSONL keeps Claude Code's `cleanupPeriodDays` (30). |
 | D | Semantic search | In v1, as message-level kNN on `text`, fused with BM25 by client-side RRF (k = 60, the existing `scoring.rrf_fuse`). It is off the keystroke path (§6.7). |
 | E | Masking | Prefixed API keys and tokens, private-key blocks, and `.env`/config-style secret values. A prefixed token becomes `[REDACTED:<kind>:<hmac8>]`; a low-entropy kind (`config-secret`, `url-credential`, `bearer`, `private-key`) becomes `[REDACTED:<kind>]` with no tag, because a 32-bit tag lets a key holder confirm guessed passwords offline. Masking runs on the client before anything leaves the host, and the server re-scans every record. |
-| F | Boundary | Work hosts (air, sh1-cloud) use only memory-work. Personal hosts (pro-dev, mini, neo) use only the personal store. The server derives the caller's host from its authenticated identity (§7.6), never from the request body, and rejects any write whose `session_key` belongs to another host. |
+| F | Boundary | Work hosts (work-pro, sh1-cloud) use only memory-work. Personal hosts (pro-dev, mini, neo) use only the personal store. The server derives the caller's host from its authenticated identity (§7.6), never from the request body, and rejects any write whose `session_key` belongs to another host. |
 | I | Authorization | The sessions app has its own default-deny gate: one middleware runs `require_proxy_secret` → `parse_identity` → an explicit route-to-scope table for every route, and an unlisted route is 403. Scopes come from a new `SESSION_SCOPE_POLICY`; unset or malformed means deny-all. `CLIENT_POLICY` is not extended: its parser rejects `sessions:*` and an unknown tool voids the whole policy, which would lock `memory-mirror` out. |
 | G | Access path | Clients never talk to ES directly. Every call goes through the memory-v2 server's new `/memory/sessions/v1/*` routes behind the existing auth proxy. The work ES is loopback-bound and the personal ES is LAN-only, so a direct path does not exist from air anyway. |
 | H | Parsing location | The server parses. A client only diffs, masks, and ships raw (masked) lines. As a result, one parser exists, and the whole index can be rebuilt from the archive without any client. |
@@ -526,7 +526,7 @@ Scopes are `sessions:ingest`, `sessions:read` and `sessions:purge`. Hydra's `sco
   - the operator (`authorization_code`, sub limited to the personal operator account; a second account allowed through the host-local `ALLOWED_SUBS` drop-in gets no session scope) gets read and purge;
   - `memory-mirror` gets nothing.
 - **Work**:
-  - the tailnet human identity (air, matched by StableID) maps to host `air` with all three scopes;
+  - the tailnet human identity (work-pro, matched by StableID) maps to host `work-pro` with all three scopes;
   - the box machine identity (`sh1-dev-instance-sa`) maps to host `sh1-dev-instance-1` with ingest and read. Read covers both hosts by user decision, although the machine identity includes autonomous agents that handle untrusted input; the StableID→label table lives in the server env.
 
 ## 8. Failure modes and class-wide countermeasures

@@ -185,7 +185,7 @@
   (`~/.claude/plans/ai-memory-extraction-2026-09-27/review-f1.md`) chose
   per-host read scope plus separate GitHub keys, not deploy keys: the shared
   principal reads only `/ssh-keys/devices/*/public`; only the four
-  interactive dev machines (pro-dev's user, air, neo, mini) get a GitHub key,
+  interactive dev machines (pro-dev's user, neo, mini) get a GitHub key,
   generated apart from their login keys under `/ssh-keys/github/<k>`; the 24
   `github_user_ssh_key.device` registrations go; service LXCs leave the
   managed `authorized_keys` sections and their seed lines are removed on
