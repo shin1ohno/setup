@@ -72,6 +72,11 @@
       "Bash(git push origin HEAD:*)",
       "Bash(git reset:*)",
       "Bash(git rebase:*)",
+      "Read(.env.*)",
+      "Read(~/.config/memory-mirror/**)",
+      "Read(id_rsa)",
+      "Read(id_ed25519)",
+      "Edit(.env*)",
       "Bash(git -C * push --force*)",
       "Bash(git -C * push -f*)",
       "Bash(git -C * push --mirror*)",
@@ -91,12 +96,7 @@
       "Bash(git -C * rebase)",
       "Bash(git -C * rebase *)",
       "Bash(git -C * push origin HEAD)",
-      "Bash(git -C * push origin HEAD *)",
-      "Read(.env.*)",
-      "Read(~/.config/memory-mirror/**)",
-      "Read(id_rsa)",
-      "Read(id_ed25519)",
-      "Edit(.env*)"
+      "Bash(git -C * push origin HEAD *)"
     ]
   },
   "hooks": {
