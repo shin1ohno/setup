@@ -1323,6 +1323,17 @@ def history_group(registry, key, generation):
     return old[0]
 
 
+def allocator_labels(labels):
+    """Project an hc label set onto the keys the allocator owns.
+
+    The allocator writes herdr.space, herdr.tab and cos.* labels; a consuming
+    app may add labels of its own (herdr-app 0.1.15 adds `where`), and those
+    say nothing about which allocation a terminal belongs to.
+    """
+    return {key: value for key, value in labels.items()
+            if key in {'herdr.space', 'herdr.tab'} or key.startswith('cos.')}
+
+
 def validate_record(root, backend, record):
     path = Path(record.get('creation_receipt') or '/')
     if not path.is_relative_to(Path(root).absolute()):
@@ -1336,7 +1347,11 @@ def validate_record(root, backend, record):
     response = check_receipt(record)
     if isinstance(backend, Hc):
         facts=backend.creation_facts(response,record)
-        if facts.get('labels') != record.get('labels') or facts.get('notify') is not False:
+        native_labels, owned = facts.get('labels'), record.get('labels')
+        # Only the allocator-owned keys must equal the creation labels: a
+        # missing, changed or unexpected owned key fails, foreign keys do not.
+        if (not isinstance(native_labels, dict) or not isinstance(owned, dict) or not owned
+                or allocator_labels(native_labels) != owned or facts.get('notify') is not False):
             raise ValueError('creation receipt labels/notify disagree')
     identity = backend.identities(response, record)
     for field in ('workspace_id', 'tab_id', 'pane', 'terminal_id', 'created_ms'):
