@@ -11,7 +11,7 @@ stay where they are; never move or rebind them to make the layout uniform.
 This exception does not authorize topology changes for ordinary Herdr tasks.
 Edit the composer and this supplement in setup; the deployed SKILL.md is generated.
 
-Before using local keybindings, configuration, agent diagnostics, notifications, or pane controls, read `local-reference.md`.
+Before using local keybindings, configuration, agent diagnostics, notifications, or pane controls, read `local-reference.md` in this skill's base directory.
 
 **Do not run `herdr update` or `herdr channel set`, and refuse a `--remote`
 binary replacement.** The cookbook pins the release by version plus sha256 and
