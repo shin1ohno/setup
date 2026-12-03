@@ -145,6 +145,16 @@ ES 8.x security plugin で 5 ロール: `elastic` (built-in superuser, 緊急復
 - HTTP TLS の優先度 (LAN-only なら遅らせて OK、Tailscale 経由公開する場合は Phase 7 即実施)
 - Vector の `buffer.type` (現 `memory` → 再起動で in-flight 喪失。`disk` + bind-mount に切替するか)
 
+## 追記: ES のデータは rpool にある（2026-12-03）
+
+現在、es-0/1/2 のデータは `/mnt/data`（USB X8）ではなく、PVE の rpool の ZFS dataset（`/rpool/data/es-data-es-<n>`、`pct config` の mp0）にある。USB の上で PVE の I/O が飽和したためである。rpool は 928 GB で、ほかの LXC と共有している。
+
+2026-12-03 に ES のデータが rpool を 95% まで埋め、ES が index を読み取り専用にした（約 2 時間）。保持期間を短くして、ES を rpool に収めている（`cookbooks/lxc-elasticsearch/files/bootstrap-init.sh` の ILM の policy）。
+
+- `metrics`: rollover から 14 日で削除。
+- `metrics-prometheus.collector`: 7 日で削除。
+- 取得の間隔: 60 秒。
+
 ## References
 
 - 関連 PR (Loki + Promtail → Vector 移行、本 ADR の前提整備): #208 / #209 / #210 / #211 / #212 / #213 / #214 / #215 / #221
