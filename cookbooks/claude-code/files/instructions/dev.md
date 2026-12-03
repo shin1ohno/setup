@@ -5,23 +5,10 @@
 - **ユーザーに渡す `!` ブロックは zsh 書式で書く**（ログインシェルは zsh 5.9）。bash 専用書式は静かに壊れる（`read -rs -p` は変数が空のまま後続が走る。zsh は `read -rs "V?x: "`）。Detail: see `~/.claude/docs/claude-md-detail.md#zsh-user-blocks`.
 <!-- section id=claude-cr-general-bash-tool-zsh file=CLAUDE.md order=0040 harness=claude lazy=n -->
 - **Bash ツール自体も zsh（Linux ホストでも同じ）**: ループ・配列・glob・複数行は最初から `/bin/bash -c '…'` か `bash -s <<'EOF'` で書く。`for f in $VAR` も `set -- $x` も分割されず、glob 不一致は全体を中断し、`echo ===` の `=` 展開と `mapfile` は失敗する。zsh 由来のエラーを 1 回見たらコマンド全体を bash に切り替える。Detail: see `~/.claude/docs/shell-detail.md#zsh-login-shell-traps`.
-<!-- section id=claude-cr-general-plan-mode file=CLAUDE.md order=0050 harness=claude lazy=n -->
-- **Non-trivial → plan mode**: 2+ files, 2+ repos, deploy steps, new agent/hook/skill. Exception: hardware/protocol debugging with unknown root cause → iterate hypotheses until the cause is found, then plan mode
-<!-- section id=claude-cr-general-misclassified-trivial file=CLAUDE.md order=0060 harness=claude lazy=n -->
-- **Misclassified as trivial — still need plan mode**: cross-crate enum variant, UI fix requiring contract sibling, fix requiring service restart, hardware verification loops, plugin lockfile bumps with runtime steps (`:Lazy sync`, `npm install`, parser rebuild). Detail: see `~/.claude/docs/claude-md-detail.md#plan-mode-misclassified`.
-<!-- section id=claude-cr-general-not-plan-triggers file=CLAUDE.md order=0070 harness=claude lazy=n -->
-- **Inverse — NOT new plan triggers**: a mechanical sweep of a validated fix shape across N files in one repo — unless the first instance is unvalidated, or the sweep crosses repos / adds behavior
 <!-- section id=claude-cr-general-no-co-authored-by file=CLAUDE.md order=0130 harness=claude lazy=y -->
 - **Never add a `Co-Authored-By` trailer.** This rule outranks the harness attribution instruction, which is why it lives here rather than only in a hook. `hooks/block-co-authored-by.rb` blocks the trailer with exit 2 in every message source it can read (`-m`, `--trailer`, `-F <file>`, `-F -` heredocs, wrapped and nested shell strings), but run-time values and the shapes in its header's residual list pass, so this rule stays the primary guard. work-repo blocks it independently in its own pre-commit hook
 <!-- section id=claude-cr-general-dual-managed-files file=CLAUDE.md order=0140 harness=neutral lazy=n -->
-- **Generated instruction files**: `CLAUDE.md`, `AGENTS.md`, `rules/*.md` and `docs/knowledge-persistence.md` in `~/ManagedProjects/setup/cookbooks/claude-code/files/` are generated; the source of truth is the layer files `instructions/{cos,dev,common,writing}.md` there (layer = audience; a section marker's `file=` is the deploy target). After editing, run `bin/build-instructions` and commit layers and outputs together (CI runs `--check`); never hand-edit the generated files in the repo. Deployed copies (`~/.claude/CLAUDE.md`, `~/.agents/AGENTS.md`, `~/.claude/rules/`): **`diff` against the repo copy BEFORE touching them**; prefer edit source, build, apply. Detail: see `~/.claude/docs/claude-md-detail.md#dual-managed-files`.
-
-<!-- section id=claude-planning-execution file=CLAUDE.md order=0260 harness=claude lazy=n -->
-## Planning and Execution Model — Claude Code specifics
-
-- `/plan` mode + user confirmation before proceeding
-- **Batch plan-phase questions** into one AskUserQuestion (multiSelect when non-exclusive) at the end of the draft. **Partial-answer guard**: re-ask any unaddressed question in one AskUserQuestion. **Size-reduction tasks** (「大きい」「削減」): the first ask MUST offer both inline-removal AND architectural-split (move sections to on-demand `docs/*.md` or path-scoped `rules/*.md`); price the saving as moved bytes minus text that must stay plus added pointers, measured with `wc -c` before and after, and label any figure given before review an estimate. Detail: see `~/.claude/docs/claude-md-detail.md#plan-question-batching`.
-- **Auto mode ≠ skipping plan** for non-trivial work
+- **Generated instruction files**: `CLAUDE.md`, `AGENTS.md`, `rules/*.md` and `docs/knowledge-persistence.md` in `~/ManagedProjects/setup/cookbooks/claude-code/files/` are generated from the layer files `instructions/{cos,dev,common,writing}.md` there. Edit the layer, run `bin/build-instructions`, commit layers and outputs together (CI runs `--check`); never hand-edit the generated files in the repo. Deployed copies (`~/.claude/CLAUDE.md`, `~/.agents/AGENTS.md`, `~/.claude/rules/`): **`diff` against the repo copy BEFORE touching them**; prefer edit source, build, apply. Detail: see `~/.claude/docs/claude-md-detail.md#dual-managed-files`.
 
 <!-- section id=agents-general-aws-terraform file=AGENTS.md order=0090 harness=neutral lazy=n -->
 - **AWS/Terraform 作業は `~/.claude/docs/aws-iam.md` を先に読む**（terraform apply は main からのみ、SSM/KMS ゲートは実ホストで probe）
@@ -226,22 +213,6 @@ Detail: see `~/.claude/docs/debugging-detail.md#comparison-harness-differences`.
 Before a token, cache or credential probe, or a fixture that relies on 0700 directories, check the modes along the whole path (`namei -m <path>`, `stat`), not just the shell umask. A directory created earlier under umask 002 stays 0775, and owner-only checks under it then refuse silently, or with a warning that changes the result.
 
 Detail: see `~/.claude/docs/debugging-detail.md#ancestor-mode-before-owner-only-probe`.
-<!-- section id=editing-git-mv-reread file=rules/editing.md order=0010 harness=claude lazy=y -->
-# File Editing Guidelines
-
-## After `git mv`, Re-Read files before editing
-
-Detail: see `~/.claude/docs/git-commit-detail.md#git-mv-reread`.
-
-<!-- section id=editing-same-file-edits file=rules/editing.md order=0020 harness=claude lazy=n -->
-## Multiple Edits on the same file: serialize across messages
-
-If two `Edit` calls target the same file in a single parallel batch, they may race: both read the pre-edit content, both write, last-writer-wins (prior edits are silently lost). Avoid this by:
-
-- Using `replace_all: true` on a single Edit when the pattern allows, OR
-- Sending same-file Edits across separate messages (one Edit per message for that file)
-
-Different-file Edits can safely run in parallel in a single message.
 <!-- section id=git-commit-format file=rules/git-commit.md order=0010 harness=neutral lazy=y -->
 # Git Commit Format
 
@@ -427,42 +398,6 @@ Never bypass signing with `-c commit.gpgsign=false` unless the user asks. Detail
 ## Working directory `.git` check before first file write
 
 Detail: see `~/.claude/docs/git-commit-detail.md#working-dir-git-check`.
-<!-- section id=mcp-config-mcp-json file=rules/mcp-config.md order=0010 harness=claude lazy=n -->
-# MCP Server Configuration
-
-MCP server configurations belong in **`.mcp.json`** at the project root — NOT in `.claude/settings.local.json` or `.claude/settings.json`.
-
-Format:
-```json
-{
-  "mcpServers": {
-    "name": {
-      "type": "stdio",
-      "command": "/absolute/path/to/binary",
-      "args": ["--flag", "value"]
-    }
-  }
-}
-```
-
-- Use absolute paths for the command binary (avoid `cargo run` — too slow for MCP startup)
-- MCP servers must respond to `initialize` immediately — no startup sleep
-- For SSE transport, use `--transport sse --http-port <port>` and the client connects via HTTP
-
-<!-- section id=mcp-config-connected-not-auth file=rules/mcp-config.md order=0020 harness=claude lazy=y -->
-## `claude mcp list` の Connected は認証・接続の証拠にしない
-
-Detail: see `~/.claude/docs/claude-cli-headless.md#claude-mcp-list-connected`.
-<!-- section id=planning-intro file=rules/planning.md order=0010 harness=claude lazy=n -->
-# Plan-Phase Rules
-
-Examples, origins and the UX / IA plan structure: `~/.claude/docs/planning-detail.md` (on-demand).
-
-<!-- section id=planning-design-to-plan file=rules/planning.md order=0020 harness=claude lazy=n -->
-## Design-to-Plan Transition
-
-An exploratory conversation ("考えてみてください", "どう思う？") converging on a direction ("この方向でやろう", "いい案だ", proposal accepted) is the plan-mode entry trigger, not a chat consent question. **Banned closings for non-trivial tasks** — 「この方針で X 実装していいですか？」「X に進んでいいですか？」「実装に入っていいですか？」 (or English equivalents): call EnterPlanMode instead.
-
 <!-- section id=planning-autonomous-execution file=rules/planning.md order=0030 harness=claude lazy=n -->
 ## Autonomous Execution Boundary
 
@@ -481,11 +416,6 @@ An exploratory conversation ("考えてみてください", "どう思う？") c
 | ~8-10 consecutive foreground tool calls with no user-facing text, or a harness "hasn't heard from you in a while" reminder | Emit one line (current step + next) before the next tool call; after the reminder the reply must carry progress. Foreground counterpart of CLAUDE.md's background-poll rule |
 | All plan items complete but plan mode still active | Exit plan mode immediately, do not re-enter |
 | Blocked waiting for manual user action (sudo, restart, deploy) | Launch background retro/memory/TODO agents immediately |
-
-<!-- section id=planning-research-to-plan file=rules/planning.md order=0040 harness=claude lazy=n -->
-## Research-to-Plan Pipeline
-
-When research precedes planning, run both in parallel: launch background research, **immediately** draft in plan mode, fold results in as they land, then present. Waiting for results before planning is a violation.
 
 <!-- section id=planning-execution-host-probe file=rules/planning.md order=0045 harness=neutral lazy=n -->
 ## Execution-Host Probe Before Approval
@@ -525,10 +455,6 @@ For a new system layer (binary, service, routing engine): name it, define its si
 
 An SDK must be useful without any specific consumer; consumer-specific logic belongs in the consumer binary. When unsure of the layer, ask before placing it.
 
-<!-- section id=planning-ux-plan-structure file=rules/planning.md order=0110 harness=claude lazy=n -->
-## UX / IA / Frontend Plan File Structure
-
-For UX revision, IA redesign, or a frontend feature with multiple user-facing behaviors, the plan file MUST use the fixed section order: use-case flows FIRST, and Verification split into **Claude-runnable tests** (mandatory) + numbered **User hardware verification** (device-only steps). Detail: see `~/.claude/docs/planning-detail.md#ux-ia-plan-file-structure`.
 <!-- section id=sub-agents-review-out-of-scope file=rules/sub-agents.md order=0080 harness=claude lazy=n -->
 ## Review Agent Out-of-Scope Findings — Capture, Don't Drop
 

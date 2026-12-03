@@ -1,9 +1,5 @@
 ## Japanese Output Discipline
 
-canon は `~/.agents/AGENTS.md` の Japanese Output Discipline。git commit・source comment・spec は英語。
-
-## Japanese Output Discipline
-
 When responding in Japanese (default), follow these. They override English-rule wording on output style; rule *behavior* (AskUserQuestion, Plan-then-confirm, Verify-before-done) is unchanged. Without these, calque-style "変な日本語" leaks through.
 
 ### スタイル
@@ -59,5 +55,5 @@ Before dispatching a verify/dedup agent that may flag "duplicates" or "orphans" 
 
 ## Synthesis Stage — Pass Data by Path, Split the Output
 
-Pass the merged upstream data to a synthesis agent by file PATH plus the jq/Read commands for the columns it needs — never interpolated into the prompt, and tell it not to `cat` the whole file. Split a large deliverable (catalog, inventory, long report) into disjoint section ranges across agents and concatenate. Symptom: synthesis returns `null` / empty with a mid-response server error while every upstream succeeded — resume with data in a file and output split (upstream replays from cache). Detail: see `~/.claude/docs/sub-agents-detail.md#synthesis-stage-data-by-path`.
+Pass merged upstream data to a synthesis agent by file PATH, never interpolated into the prompt, and split a large deliverable into disjoint ranges across agents. Detail: see `~/.claude/docs/sub-agents-detail.md#synthesis-stage-data-by-path`.
 

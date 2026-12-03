@@ -1,22 +1,20 @@
-912e0f9de993ac8b58984f52cd070373a51bd571dd1c8cb7139628eb66ce3789  cookbooks/claude-code/files/AGENTS.md
-72e45ca8780fbc44bae35f3f1ac41178a1c338feef7a8521f6ac1e2ed7ed3034  cookbooks/claude-code/files/CLAUDE.md
-101481f886cc929c86f1a50d96ec086a4d2cef8f4efe8754f5344ef1e54cc65d  cookbooks/claude-code/files/docs/knowledge-persistence.md
-72a041ba3f97d2216e3317abd48e9e57919b62ee4e6bb866d9baaa3445560519  cookbooks/claude-code/files/instructions/generated/common.claude.md
-cfbfdcd512ba3fdccadb4c54ccacf6127dc8300f2ec440bb628f09261fa23f7a  cookbooks/claude-code/files/instructions/generated/common.codex.md
-ee5a1c56bb24d241d80694ce2146c96f2caa5e81dc8dfd1066c62410f9c06248  cookbooks/claude-code/files/instructions/generated/cos.claude.md
-5323af17f497e195b32483893eb9f203f0ca06e49a9169ddf89a3d9005158349  cookbooks/claude-code/files/instructions/generated/cos.codex.md
-6238e6b0c8213597b3217e8c108b0341813b590e622aa8e2952656103f265a8e  cookbooks/claude-code/files/instructions/generated/dev.claude.md
-2cc3dd5b3cdb270dbecd9cd6ead18c368488dc9790087778103ad0a5710a72fb  cookbooks/claude-code/files/instructions/generated/dev.codex.md
+f0f4f14ed7f09aaf3a789a77a4db6b170bfc79bbb54fd4b6e3f6cd14a82dccb1  cookbooks/claude-code/files/AGENTS.md
+12c38c77fa052dc27fb5b123cbeb3e1f09e70eb29c8fb293bf1d3a7ed7bd1579  cookbooks/claude-code/files/CLAUDE.md
+c459c045a51cc8f591b516a6a8200f757ec5b3e911de9fec34b8a383fe38db6e  cookbooks/claude-code/files/docs/knowledge-persistence.md
+c9f4122bb7771aed9c2b47525211c820a9bf17af372cd62adad5ffbd6e1beb5b  cookbooks/claude-code/files/instructions/generated/common.claude.md
+b40e87b9d26a19f9c57ab43a4bd25f6a0482192559ccd852287d883c5ab85957  cookbooks/claude-code/files/instructions/generated/common.codex.md
+8cea600c6c61a9b2aa7802a02993a71fd57d10f02e86c65ee1887ae54dcbfd1d  cookbooks/claude-code/files/instructions/generated/cos.claude.md
+e3b1a557d23efb7177933ec9bcf84c5fe33e96b649b2f70c1bf9ba1c81526953  cookbooks/claude-code/files/instructions/generated/cos.codex.md
+1f44e0b71a9158f1a988c8787738bd6f21d02149b2be303f49873d8d742b4236  cookbooks/claude-code/files/instructions/generated/dev.claude.md
+9ee38b4815f3eb0c781b77cc59ce89cfb3b7b2d154b3ad7eac975f8654e18c0d  cookbooks/claude-code/files/instructions/generated/dev.codex.md
 cc194e84f783f40c88925f7ce1b11810c397a51b53bccce81016e85111711168  cookbooks/claude-code/files/instructions/generated/writing.claude.md
 8d4a017d923cf5ac26dec84d850db267212fb8535df1327290c5cfd1b44ea64a  cookbooks/claude-code/files/instructions/generated/writing.codex.md
 f57343ad47659010b082a1614a19420e19745cf273f2acaed6d9f9baa5c1f3cd  cookbooks/claude-code/files/rules/adversarial-review.md
 2de9f2121b3a27b15ec7d169b5b36b8f2cded9ba2dc4cfaa7f61691bad67dcfc  cookbooks/claude-code/files/rules/ask-user-question.md
 64830d2a5e3f7c9f8f50a7d0608bc645dd75ffb015544ccd553127134a5e1f2d  cookbooks/claude-code/files/rules/debugging.md
-38fd248ff0b2271e3ba686343e8305c6c50804f944ddc0f57821d3742cb97e1f  cookbooks/claude-code/files/rules/editing.md
 0130bd628389e7e683788930ea3cccd55f399cde9af750ff25c6c409dfbe027f  cookbooks/claude-code/files/rules/git-commit.md
-ddc58d9c2c4f79e41776bc410bf99bc60f58073eb6bd7f5cde1e96bf83c5fcf3  cookbooks/claude-code/files/rules/mcp-config.md
 792cea4c8a43cb6f9500a46afb52641064856aa2cc1cdf957fc4f401f28f9f7e  cookbooks/claude-code/files/rules/planning.md
-338755bab90eef825e3b3eff3bea9b0b3637e1a54d786cced4b57222ebb77e08  cookbooks/claude-code/files/rules/sub-agents.md
+209c6c97e98d6e102721f98f0ac81ee22a1388ed5c92460ab5767cada7b45191  cookbooks/claude-code/files/rules/sub-agents.md
 section adversarial-review dev rules/adversarial-review.md 0010 neutral n
 section agents-bp-denominator-claim-source common AGENTS.md 0220 neutral n
 section agents-bp-domain-term-verification common AGENTS.md 0190 neutral n
@@ -59,7 +57,6 @@ section ask-user-question-core cos rules/ask-user-question.md 0010 claude n
 section ask-user-question-pause-and-labels cos rules/ask-user-question.md 0030 claude n
 section ask-user-question-pause-destructive common rules/ask-user-question.md 0020 claude n
 section claude-bp-act-try-propose common CLAUDE.md 0170 neutral n
-section claude-bp-background-batch-progress cos CLAUDE.md 0250 claude n
 section claude-bp-blocked-on-manual cos CLAUDE.md 0210 claude n
 section claude-bp-completion-signal-probe cos CLAUDE.md 0190 claude n
 section claude-bp-long-running-polls common CLAUDE.md 0240 claude n
@@ -72,24 +69,19 @@ section claude-cr-general-bash-tool-zsh dev CLAUDE.md 0040 claude n
 section claude-cr-general-conversation-start common CLAUDE.md 0080 neutral n
 section claude-cr-general-deferred-work-todo common CLAUDE.md 0090 neutral n
 section claude-cr-general-dual-managed-files dev CLAUDE.md 0140 neutral n
-section claude-cr-general-every-conclusion common CLAUDE.md 0110 neutral n
-section claude-cr-general-file-memory-mirror common CLAUDE.md 0120 claude n
 section claude-cr-general-first-turn-ambiguity cos CLAUDE.md 0100 claude n
-section claude-cr-general-misclassified-trivial dev CLAUDE.md 0060 claude n
+section claude-cr-general-misclassified-trivial cos CLAUDE.md 0060 claude n
 section claude-cr-general-no-co-authored-by dev CLAUDE.md 0130 claude y
-section claude-cr-general-not-plan-triggers dev CLAUDE.md 0070 claude n
-section claude-cr-general-plan-mode dev CLAUDE.md 0050 claude n
+section claude-cr-general-not-plan-triggers cos CLAUDE.md 0070 claude n
+section claude-cr-general-plan-mode cos CLAUDE.md 0050 claude n
 section claude-cr-general-zsh-blocks dev CLAUDE.md 0030 claude n
 section claude-critical-askuserquestion cos CLAUDE.md 0010 claude n
 section claude-detail-playbooks common CLAUDE.md 0270 claude n
-section claude-japanese-output-pointer cos CLAUDE.md 0160 neutral n
 section claude-knowledge-persistence common CLAUDE.md 0350 claude n
-section claude-planning-execution dev CLAUDE.md 0260 claude n
-section claude-plugins cos CLAUDE.md 0290 claude n
+section claude-planning-execution cos CLAUDE.md 0260 claude n
 section claude-rule-placement cos CLAUDE.md 0150 claude n
 section claude-session-retrospective common CLAUDE.md 0330 claude n
 section claude-shared-instructions common CLAUDE.md 0020 claude n
-section claude-sub-agent-pointer cos CLAUDE.md 0280 claude n
 section claude-writing-deliverable-to-file writing CLAUDE.md 0300 neutral n
 section claude-writing-medium-shape writing CLAUDE.md 0310 claude n
 section claude-writing-self-review-pass writing CLAUDE.md 0320 claude n
@@ -112,8 +104,6 @@ section debugging-state-evidence dev rules/debugging.md 0040 neutral n
 section debugging-summary dev rules/debugging.md 0010 neutral n
 section debugging-suspected-driver-deployed dev rules/debugging.md 0160 neutral n
 section debugging-wire-protocol dev rules/debugging.md 0110 neutral n
-section editing-git-mv-reread dev rules/editing.md 0010 claude y
-section editing-same-file-edits dev rules/editing.md 0020 claude n
 section git-commit-body-file-stdin dev rules/git-commit.md 0220 claude y
 section git-commit-branch-check dev rules/git-commit.md 0060 neutral y
 section git-commit-branch-check-config-edits dev rules/git-commit.md 0070 neutral n
@@ -141,20 +131,18 @@ section git-commit-tag-release dev rules/git-commit.md 0200 neutral y
 section git-commit-tmpdir-isolation dev rules/git-commit.md 0230 claude y
 section git-commit-working-dir-git-check dev rules/git-commit.md 0260 neutral n
 section knowledge-persistence common docs/knowledge-persistence.md 0010 claude n
-section mcp-config-connected-not-auth dev rules/mcp-config.md 0020 claude y
-section mcp-config-mcp-json dev rules/mcp-config.md 0010 claude n
 section planning-architecture-first dev rules/planning.md 0090 claude n
 section planning-autonomous-execution dev rules/planning.md 0030 claude n
 section planning-cross-repo-design dev rules/planning.md 0080 claude n
-section planning-design-to-plan dev rules/planning.md 0020 claude n
+section planning-design-to-plan cos rules/planning.md 0020 claude n
 section planning-execution-host-probe dev rules/planning.md 0045 neutral n
-section planning-intro dev rules/planning.md 0010 claude n
+section planning-intro cos rules/planning.md 0010 claude n
 section planning-parallel-stream dev rules/planning.md 0060 claude n
 section planning-requested-partition-fidelity common rules/planning.md 0050 claude n
-section planning-research-to-plan dev rules/planning.md 0040 claude n
+section planning-research-to-plan cos rules/planning.md 0040 claude n
 section planning-sdk-vs-consumer dev rules/planning.md 0100 neutral n
 section planning-standard-mechanism-first dev rules/planning.md 0070 claude n
-section planning-ux-plan-structure dev rules/planning.md 0110 claude n
+section planning-ux-plan-structure cos rules/planning.md 0110 claude n
 section sub-agents-60-second-rule common rules/sub-agents.md 0190 claude n
 section sub-agents-analysis-only-scope cos rules/sub-agents.md 0040 claude n
 section sub-agents-auto-review-agent cos rules/sub-agents.md 0070 claude n
@@ -171,6 +159,5 @@ section sub-agents-review-out-of-scope dev rules/sub-agents.md 0080 claude n
 section sub-agents-scratch-files cos rules/sub-agents.md 0110 claude n
 section sub-agents-synthesis cos rules/sub-agents.md 0150 neutral n
 section sub-agents-team-messaging cos rules/sub-agents.md 0060 claude n
-section sub-agents-tool-selection cos rules/sub-agents.md 0180 claude n
 section sub-agents-toolsearch common rules/sub-agents.md 0100 claude n
 section sub-agents-verify-dedup cos rules/sub-agents.md 0140 neutral n

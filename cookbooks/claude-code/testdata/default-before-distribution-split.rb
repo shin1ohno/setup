@@ -325,9 +325,24 @@ directory "#{node[:setup][:home]}/.claude/rules" do
   action :create
 end
 
-%w(ask-user-question.md sub-agents.md git-commit.md mcp-config.md debugging.md editing.md planning.md adversarial-review.md).each do |file_name|
+%w(ask-user-question.md sub-agents.md git-commit.md debugging.md planning.md adversarial-review.md).each do |file_name|
   remote_file "#{node[:setup][:home]}/.claude/rules/#{file_name}" do
     source "files/rules/#{file_name}"
+    owner node[:setup][:user]
+    group node[:setup][:group]
+    mode "644"
+    action :create
+  end
+end
+
+# Deploy path-scoped rules: hand-maintained files with `paths:` frontmatter in
+# files/rules-scoped/ (bin/build-instructions does not generate them). A
+# user-level scoped rule loads after a Read or Edit of a matching file under
+# the session working directory (canary 2026-12-03, Claude Code 2.1.334), so
+# each one keeps an always-loaded pointer in CLAUDE.md.
+%w(rule-placement.md mcp-config.md).each do |file_name|
+  remote_file "#{node[:setup][:home]}/.claude/rules/#{file_name}" do
+    source "files/rules-scoped/#{file_name}"
     owner node[:setup][:user]
     group node[:setup][:group]
     mode "644"
@@ -734,6 +749,8 @@ end
 # only creates files from the deploy lists above — it never prunes entries
 # removed from those lists, so every deployed host keeps loading the stale
 # rules/ copies until they are deleted explicitly.
+# editing.md: both of its sections were deleted (2026-12), so the file is no
+# longer generated or deployed.
 %w(
   architecture.md
   aws-iam.md
@@ -742,6 +759,7 @@ end
   cookbook-prs.md
   data-collection.md
   docker-compose.md
+  editing.md
   elasticsearch.md
   ffi-audit.md
   frontend-dev.md
