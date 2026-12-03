@@ -35,11 +35,11 @@ Exception: this repo's skills are cookbook-managed. After `skill-creator` produc
 
 ## Plugin Development
 
-When building a new Claude Code plugin (manifest + components), use the `plugin-dev` plugin's skills: `agent-development`, `command-development`, `hook-development`, `mcp-integration`, `plugin-settings`, `plugin-structure`, `skill-development`. These encode Anthropic's official structure and avoid the common mistake of placing `skills/` / `commands/` inside `.claude-plugin/`.
+`plugin-dev` is disabled by default; when needed, run `claude plugin enable plugin-dev@claude-plugins-official --scope user` and start a new session (the next cookbook apply restores the default). When building a new Claude Code plugin (manifest + components), use its skills: `agent-development`, `command-development`, `hook-development`, `mcp-integration`, `plugin-settings`, `plugin-structure`, `skill-development`. These encode Anthropic's official structure and avoid the common mistake of placing `skills/` / `commands/` inside `.claude-plugin/`.
 
 ## Hook Generation
 
-When the user asks to create a new Claude Code hook based on a conversation pattern ("whenever X happens, warn me"), use the `hookify` plugin. Hookify rules live in `.claude/hookify.{rule-name}.local.md` and are distinct from the Ruby hook scripts in `cookbooks/claude-code/files/hooks/` — the Ruby hooks enforce hard guards (pre-commit checks, co-authored-by blocking), hookify rules emit soft reminders.
+`hookify` is disabled by default; when needed, run `claude plugin enable hookify@claude-plugins-official --scope user` and start a new session (the next cookbook apply restores the default). When the user asks to create a new Claude Code hook based on a conversation pattern ("whenever X happens, warn me"), use it. Hookify rules live in `.claude/hookify.{rule-name}.local.md` and are distinct from the Ruby hook scripts in `cookbooks/claude-code/files/hooks/` — the Ruby hooks enforce hard guards (pre-commit checks, co-authored-by blocking), hookify rules emit soft reminders.
 
 Do NOT use hookify for scenarios that belong in a Ruby hook script. Ruby hooks are mandatory for: commit gating, tool-input mutation, whitespace/newline enforcement.
 
@@ -54,8 +54,8 @@ These plugins self-advertise their own triggers via frontmatter — Claude auto-
 - `document-skills` (`anthropic-agent-skills`) — create/edit Office formats (DOCX/PDF/PPTX/XLSX)
 - `/design-md:generate` (`design-md`, `saladdays-skills`) — generate a `DESIGN.md` design-system rulebook for a product with 3+ AI-generated screens needing visual cohesion
 - `/roundtable:start` (`roundtable`, `saladdays-skills`) — structured multi-expert deliberation on cross-domain judgment calls ("レビューして" / "多角的に評価" / "専門家に聞きたい" / "議論して")
-- `hookify` plugin — create a soft-reminder hook from a conversation pattern ("whenever X happens, warn me"). Rules live in `.claude/hookify.{rule-name}.local.md`. Do NOT use hookify for hard guards (commit gating, tool-input mutation, whitespace/newline enforcement) — those are mandatory Ruby hooks in `cookbooks/claude-code/files/hooks/`
-- `plugin-dev` plugin skills (`agent-development`, `command-development`, `hook-development`, `mcp-integration`, `plugin-settings`, `plugin-structure`, `skill-development`) — building a new Claude Code plugin; avoids placing `skills/`/`commands/` inside `.claude-plugin/`
+- `hookify` plugin (disabled by default; enable as above) — create a soft-reminder hook from a conversation pattern ("whenever X happens, warn me"). Rules live in `.claude/hookify.{rule-name}.local.md`. Do NOT use hookify for hard guards (commit gating, tool-input mutation, whitespace/newline enforcement) — those are mandatory Ruby hooks in `cookbooks/claude-code/files/hooks/`
+- `plugin-dev` plugin skills (disabled by default; enable as above) (`agent-development`, `command-development`, `hook-development`, `mcp-integration`, `plugin-settings`, `plugin-structure`, `skill-development`) — building a new Claude Code plugin; avoids placing `skills/`/`commands/` inside `.claude-plugin/`
 
 ## CLAUDE.md Maintenance
 

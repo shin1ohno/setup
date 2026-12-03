@@ -303,8 +303,8 @@
     "security-guidance@claude-plugins-official": true,
     "commit-commands@claude-plugins-official": true,
     "skill-creator@claude-plugins-official": true,
-    "plugin-dev@claude-plugins-official": true,
-    "hookify@claude-plugins-official": true,
+    "plugin-dev@claude-plugins-official": false,
+    "hookify@claude-plugins-official": false,
     "claude-code-setup@claude-plugins-official": true,
     "mcp-server-dev@claude-plugins-official": true,
     "feature-dev@claude-plugins-official": true,
@@ -318,6 +318,7 @@
     "crit@crit": true,
     "fractal@plasma": true
   },
+  "skillListingBudgetFraction": 0.005,
   "enableAllProjectMcpServers": true,
   "skipDangerousModePermissionPrompt": true,
   "theme": "auto",

@@ -119,6 +119,12 @@ Dir.mktmpdir("distribution-graph-") do |home|
     refused = true
   end
   raise "graph must refuse unrelated commands" unless refused
+  # The four retired skills need explicit post-split delete resources.
+  %w[verify-cognee verify-data-integrity ingest-batch].each do |skill|
+    old.rows << ["file", "#{home}/.claude/skills/#{skill}/SKILL.md", {"action" => [:delete]}]
+    old.rows << ["directory", "#{home}/.claude/skills/#{skill}", {"action" => [:delete]}]
+  end
+  old.rows << ["file", "#{home}/.claude/skills/ingest-pdf.md", {"action" => [:delete]}]
   expected_profile_resources = %w[.agents .agents/profiles .claude .claude/agents .agents/codex-homes]
     .map { |dir| ["directory", "#{home}/#{dir}"] }
   %w[common dev cos writing].each do |profile|
