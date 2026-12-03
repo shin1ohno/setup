@@ -8,11 +8,15 @@
 # Bootstrap steps (executed in this strict order):
 #   1. Wait for cluster to be at least YELLOW (single-node OK during
 #      cluster formation; goes GREEN once 2+ peer nodes joined).
-#   2. PUT ILM policy logs-rtx-7d.
-#   3. PUT component templates (logs-rtx-mappings, logs-rtx-settings).
-#   4. PUT index template logs-rtx (data_stream: {}, composed_of bind).
-#   5. Create data stream logs-rtx-default (PUT _data_stream/, idempotent
-#      404→create, 200→exists).
+#   2. PUT ILM policies (logs-rtx-7d, logs-wlx-7d, metrics, home-monitoring-14d,
+#      metrics-prometheus-collector-7d).
+#   3. PUT component templates (logs-rtx-*, logs-wlx-*, and the logs@custom,
+#      elasticsearch@custom, kibana@custom retention overrides).
+#   4. PUT index templates logs-rtx, logs-wlx, metrics-prometheus.collector.
+#   5. Create data streams logs-rtx-default and logs-wlx-default (PUT
+#      _data_stream/, idempotent 404→create, 200→exists); roll over
+#      metrics-prometheus.collector-default once if its write index predates
+#      its template.
 #   6. PUT roles (vector_writer / grafana_reader / rtx_analyst).
 #   7. Drift-detection loop: for each application user, probe
 #      _security/_authenticate; on 401, run elasticsearch-reset-password
@@ -260,6 +264,45 @@ ensure_data_stream() {
   esac
 }
 
+# A changed index template reaches a data stream only at its next rollover.
+# Roll over once when the current write index still carries another ILM
+# policy, so a retention change takes effect now; later runs find the write
+# index on the expected policy and do nothing. A missing data stream is left
+# for the writer to create from the template.
+ensure_write_index_lifecycle() {
+  local ds="$1"
+  local policy="$2"
+  local code write_index current
+  code=$(es_curl -o /dev/null -w '%{http_code}' "${ES_URL}/_data_stream/${ds}")
+  if [ "${code}" = "404" ]; then
+    echo "[bootstrap] data stream ${ds} absent; its writer creates it from the template"
+    return 0
+  fi
+  [ "${code}" = "200" ] || {
+    echo "[bootstrap] unexpected HTTP ${code} probing data stream ${ds}" >&2
+    return 1
+  }
+  write_index=$(es_curl "${ES_URL}/_data_stream/${ds}" | python3 -c '
+import json, sys
+print(json.load(sys.stdin)["data_streams"][0]["indices"][-1]["index_name"])
+')
+  current=$(es_curl "${ES_URL}/${write_index}/_settings/index.lifecycle.name" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print(next(iter(d.values()))["settings"]["index"].get("lifecycle", {}).get("name", ""))
+')
+  if [ "${current}" = "${policy}" ]; then
+    echo "[bootstrap] ${ds} write index already on ILM policy ${policy}"
+    return 0
+  fi
+  es_curl -X POST "${ES_URL}/${ds}/_rollover" \
+    | grep -q '"acknowledged":true' || {
+      echo "[bootstrap] rollover of ${ds} failed" >&2
+      return 1
+    }
+  echo "[bootstrap] rolled over ${ds} (write index was on '${current}', template sets ${policy})"
+}
+
 # --- Step 6: roles -------------------------------------------------------
 
 put_role() {
@@ -424,13 +467,33 @@ main() {
   put_ilm_policy "logs-rtx-7d" "ilm-policy-rtx-7d.json"
 
   # Bound the x-pack built-in `metrics` ILM policy (hot-only, no delete phase
-  # by default) with a 30d delete phase. Without this, every metrics-* data
-  # stream (prometheus.collector, system.*, elastic_agent.*, stack_monitoring.*)
-  # accumulates backing indices indefinitely — the root cause of both the live
-  # cluster disk growth and the S3 snapshot bloat (see snapshot-bootstrap.sh).
+  # by default) with a 14d delete phase. Without this, every metrics-* data
+  # stream (system.*, elastic_agent.*) accumulates backing indices
+  # indefinitely. 30 days was too long: on 2026-12-03 the ES datasets filled
+  # the PVE pool rpool and ES set read_only_allow_delete on every index.
   # PUT is idempotent and re-asserts on every converge, countering any x-pack
-  # reset on upgrade.
-  put_ilm_policy "metrics" "ilm-policy-metrics-30d.json"
+  # reset on upgrade. A shorter min_age also applies to indices already
+  # waiting in the hot phase, so the first converge deletes the ones past it.
+  put_ilm_policy "metrics" "ilm-policy-metrics-14d.json"
+
+  # 14-day retention for ES/Kibana self-monitoring and the logs-* streams that
+  # use the built-in templates. The integration packages compose
+  # <name>@custom component templates, which ES upgrades never replace.
+  put_ilm_policy "home-monitoring-14d" "ilm-policy-home-monitoring-14d.json"
+  put_component_template "logs@custom" \
+    "${FILES_DIR}/component-templates/logs-custom.json"
+  put_component_template "elasticsearch@custom" \
+    "${FILES_DIR}/component-templates/elasticsearch-custom.json"
+  put_component_template "kibana@custom" \
+    "${FILES_DIR}/component-templates/kibana-custom.json"
+
+  # The Prometheus federation copy (elastic-agent on CT 111) is the largest
+  # stream, about 12 GB a day with its replica, and Prometheus keeps its own
+  # 30 days. Give it a 7-day policy through an index template that matches
+  # the built-in `metrics` template except for the lifecycle name.
+  put_ilm_policy "metrics-prometheus-collector-7d" "ilm-policy-prometheus-collector-7d.json"
+  put_index_template "metrics-prometheus.collector" "index-template-prometheus-collector.json"
+  ensure_write_index_lifecycle "metrics-prometheus.collector-default" "metrics-prometheus-collector-7d"
 
   put_component_template "logs-rtx-mappings" \
     "${FILES_DIR}/component-templates/logs-rtx-mappings.json"

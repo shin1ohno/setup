@@ -21,8 +21,12 @@
   # go_* runtime metrics. Filtering at federation time keeps ES storage
   # bounded — full federate would emit ~5x the volume.
   #
-  # period: 30s — downstream copy, more conservative than Prometheus's
-  # 15s scrape (this is a secondary observability path, not source of truth).
+  # period: 60s — downstream copy of Prometheus's 15s scrape (this is a
+  # secondary observability path, not source of truth; Prometheus keeps
+  # its own 30 days). 30s produced about 12 GB a day with the replica and,
+  # with the 30-day metrics policy, filled the PVE pool on 2026-12-03. The
+  # stream now has its own 7-day ILM policy (lxc-elasticsearch
+  # index-template-prometheus-collector.json).
   - type: prometheus/metrics
     id: prometheus-federation
     use_output: default
@@ -33,7 +37,7 @@
         metricsets: [collector]
         hosts: ["127.0.0.1:9090"]
         metrics_path: /federate
-        period: 30s
+        period: 60s
         query:
           'match[]':
             - '{__name__=~"node_.*|pve_.*|if(?:HC)?(In|Out)(Octets|Errors|Discards)|ifSpeed|ifHighSpeed|ifAdminStatus|ifOperStatus|sysUpTime|sysName|yrf.*|yrh.*|auto_mitamae_.*|bootstrap_lxc_creds_.*|up|scrape_.*"}'
