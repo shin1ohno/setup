@@ -4,13 +4,11 @@
 Always-loaded summary. Examples and origins: `~/.claude/docs/sub-agents-detail.md` (on demand — Read it when a section pointer matches).
 
 - 1 agent = 1 task: never give multiple roles to a single agent
-- Run parallelizable tasks in parallel (Agent tool parallel calls)
 - Review gate: always include a review step for important outputs
-- Background first: any research task that does not block the next step (memory searches at conversation start, web research, catalog lookups) uses `run_in_background: true`; the main conversation never idles waiting for research
 
 ## Parallel Stream File-Exclusivity Declaration
 
-Before launching 3+ parallel sub-agents over one repository: (1) list each stream's planned file edits in its prompt; (2) cross-reference both ways — a file in 2+ streams' scopes, and a manifest entry (module list, INTERFACES file, scaffold listing) owned by zero streams, are both plan defects; a registration test catching the latter takes its expected list from that same manifest; (3) for a file with 2+ owners choose explicitly: serialize (B rebases after A merges), merge the two scopes into one agent, or split the file; (4) state the decision in each prompt: "You will write to FILES X, Y, Z. DO NOT modify any file under cookbooks/foo/ — Stream <name> owns it." Detail: see `~/.claude/docs/sub-agents-detail.md#parallel-stream-file-exclusivity`.
+Before launching 3+ parallel sub-agents over one repository: list each stream's planned file edits, resolve every file owned by 2+ streams or by none, and state the ownership in each prompt. Detail: see `~/.claude/docs/sub-agents-detail.md#parallel-stream-file-exclusivity`.
 
 ## Sub-agent Destructive-Operation Scope Boundary
 
@@ -24,19 +22,11 @@ An agent whose task is **analysis, design, or review** MUST NOT edit, create, or
 
 ## Agent-Team Messaging Contract — SendMessage delivery, single-send, inbox probe, shutdown
 
-Teammates (TeamCreate / SendMessage) deliver results ONLY via `SendMessage` — their plain-text output never reaches the lead (the opposite of Task-tool sub-agents, so never put the Analysis-only "Return your findings as text…" sentence in a teammate prompt). Fan-out prompts MUST state: 「完了＝findings 全文を SendMessage で <lead の named agent id> 宛に 1 回だけ送る。ToolSearch select:SendMessage で schema を先にロード」.
-
-- **Lead**: `to:"main"` is rejected as self-address — address a named agent. Probe your own inbox before nudging; a nudge is a short resend request, NEVER the full task prompt.
-- **Worker**: an identical prompt for a completed task → resend the finished report, do not re-execute.
-- **Lead**: shut down a teammate in the same turn its deliverable is collected and no more work is planned.
-- **Lead**: judge completion by the artifact, never by `idle`; an idle agent with no file and no message gets one short resend request, and after a second silent round probe that section yourself (know the fallback source at fan-out time).
-- **Lead**: before blaming the environment for a silent stream, check whether a sibling under the same conditions succeeded.
-
-Backstop: `hooks/warn-background-launch-no-progress.rb` (Stop, non-blocking). Detail: see `~/.claude/docs/sub-agents-detail.md#agent-team-messaging-contract`.
+Teammates (TeamCreate / SendMessage) deliver results ONLY via `SendMessage` — their plain-text output never reaches the lead. Before a team fan-out, and whenever a teammate goes silent, Read `~/.claude/docs/sub-agents-detail.md#agent-team-messaging-contract` (the sentence every fan-out prompt carries, single-send, inbox probe, shutdown).
 
 ## Auto-Launched Review Agent — Dedupe + Completion by Findings Return
 
-For auto-launched security/code-review agents (claude.ai-side, not a repo hook): (1) skip a re-launch when a review with the same prompt/diff hash returned findings or is in flight within ~10 min; (2) a review is done ONLY when it returned findings via `ReportFindings` / `StructuredOutput` — a session with zero assistant entries or one that died mid-`tool_use` is NOT reviewed and must not count for dedupe; re-run it or leave a WARN. Detail: see `~/.claude/docs/sub-agents-detail.md#auto-launched-review-agent`.
+An auto-launched review is done ONLY when it returned findings; a session that died without them is not reviewed and does not count for dedupe. Detail: see `~/.claude/docs/sub-agents-detail.md#auto-launched-review-agent`.
 
 ## Review Agent Out-of-Scope Findings — Capture, Don't Drop
 
@@ -48,7 +38,7 @@ A fleet health-check prompt MUST name the per-service FUNCTIONAL probe (data flo
 
 ## Tool Availability — ToolSearch Before Claiming Unavailable
 
-A sub-agent missing a named tool (`SendMessage`, `EnterPlanMode`, `AskUserQuestion`, a skill, an MCP tool) calls `ToolSearch("select:<tool_name>")`, then `ToolSearch("<keyword>")`, before reporting it absent; only then escalate (SendMessage to parent, blocker in the output, partial completion). Prompts depending on deferred tools say so: "If a tool appears unavailable, call `ToolSearch('<tool>')` before reporting the blockage" / "ToolSearch with `select:SendMessage` to load the SendMessage schema." Detail: see `~/.claude/docs/sub-agents-detail.md#tool-availability-toolsearch`.
+Prompts depending on deferred tools say so: "If a tool appears unavailable, call `ToolSearch('<tool>')` before reporting the blockage" / "ToolSearch with `select:SendMessage` to load the SendMessage schema." Detail: see `~/.claude/docs/sub-agents-detail.md#tool-availability-toolsearch`.
 
 ## Sub-agent Scratch-File Discipline
 
@@ -68,7 +58,7 @@ Detail (origins): see `~/.claude/docs/sub-agents-detail.md#mandatory-delegation-
 
 ## Bulk Research Pattern
 
-For multi-source collection, **proactively** split by independence (1 agent = 1 brand / category / theme), launch all in background in one message, have each WebFetch and save to the memory MCP (`remember` / `ingest`), and show a live progress table. For cited output, the collector never judges its own citations: a separate verifier's completion requirements say "do not let a status code end the check on a PMID / DOI / URL — assert three things (`curl -f` succeeds; content-type and magic match what was expected; the body contains the expected token), because pages that return 2xx while saying 'not found' exist. Then confirm the author, year, journal and title on the page match the record — not merely that the citation is plausible." The verifier leaves rejected items in place with their reason. Detail: see `~/.claude/docs/sub-agents-detail.md#bulk-research-pattern`.
+For multi-source collection, **proactively** split by independence (1 agent = 1 brand / category / theme), launch all in background in one message, and show a live progress table. For cited output the collector never judges its own citations: before launching, Read `~/.claude/docs/sub-agents-detail.md#bulk-research-pattern` (the separate verifier's completion requirements).
 
 ## Verify / Dedup Criteria Must Match the Data Model
 
@@ -76,7 +66,7 @@ Before dispatching a verify/dedup agent that may flag "duplicates" or "orphans" 
 
 ## Synthesis Stage — Pass Data by Path, Split the Output
 
-Pass the merged upstream data to a synthesis agent by file PATH plus the jq/Read commands for the columns it needs — never interpolated into the prompt, and tell it not to `cat` the whole file. Split a large deliverable (catalog, inventory, long report) into disjoint section ranges across agents and concatenate. Symptom: synthesis returns `null` / empty with a mid-response server error while every upstream succeeded — resume with data in a file and output split (upstream replays from cache). Detail: see `~/.claude/docs/sub-agents-detail.md#synthesis-stage-data-by-path`.
+Pass merged upstream data to a synthesis agent by file PATH, never interpolated into the prompt, and split a large deliverable into disjoint ranges across agents. Detail: see `~/.claude/docs/sub-agents-detail.md#synthesis-stage-data-by-path`.
 
 ## Long-Running Tasks
 
@@ -85,16 +75,6 @@ A sub-agent running a task longer than a few minutes (stability/load tests, mult
 ## Background Agent Progress Tracking
 
 **A launch and its observation loop are ONE unit.** Any background start expected to exceed ~10 min (workflow batch, Ultraplan, remote research, multi-agent fan-out) must, in the SAME turn, state the expected duration in one line and establish an observation loop (`Monitor`, an until-loop, or `ScheduleWakeup`). Closing the turn with "完了時に通知が来ます" is a violation — completion notifications are unreliable. **Emit it before being asked**: one done N/M line (done N/M, latest completed stream, last-activity time) on every pass; a user "status?" / "止まってませんか" means the discipline already failed — answer with concrete progress before other work. A dead watcher (Monitor timeout, failed notification) means re-probe in the same turn and keep the obligation until a re-armed watch confirms it started. Observe before you kill: no `TaskStop` until tool activity is zero across 2 consecutive probes and the transcript tail is read. Backstop: `hooks/warn-background-launch-no-progress.rb` (Stop, non-blocking). Detail: see `~/.claude/docs/sub-agents-detail.md#background-agent-deadline-tracking`.
-
-## Tool Selection Guide
-
-| Situation | Tool |
-|-----------|------|
-| One-off research / exploration | Agent tool (Explore) |
-| Simple code search | Glob / Grep directly |
-| 3+ step non-standard task | /plan → implement |
-| 2+ independent research tasks | Background sub-agents (parallel) |
-| Multi-brand/category survey | 1 agent per category (background) |
 
 ## 60-Second Rule for Inline Commands
 

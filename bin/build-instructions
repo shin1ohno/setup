@@ -109,9 +109,7 @@ LEGACY_FILES = %w[
   rules/adversarial-review.md
   rules/ask-user-question.md
   rules/debugging.md
-  rules/editing.md
   rules/git-commit.md
-  rules/mcp-config.md
   rules/planning.md
   rules/sub-agents.md
 ].freeze

@@ -30,6 +30,8 @@ config は 2 形式ある。
 
 ## connector-timeout-origin
 
+**Rule**: When an MCP connector call (`recall` / `remember` / `browse`) hangs or times out, probe the endpoint first: `curl -si --max-time 8 <endpoint URL>`. Any HTTP response (401 / 406 / 200) = service alive, fault is connector-local — continue via a fallback path and retry the connector later. No response / connection refused = genuine outage.
+
 Fallback paths when the connector is down but the endpoint answers: another registered store, curl-MCP for loopback servers, or deferring the write; the connector often recovers within the session. This is the memory/MCP specialization of `rules/debugging.md`'s Noisy Non-Failure Pattern.
 
 Origin: 2026-07-08 — the ai-memory connector timed out for ~40 min while `mcp.ohno.be` answered 401 in 0.06s; writes proceeded via the local store and the connector recovered mid-session.
@@ -66,3 +68,7 @@ Async write model: a write is stored immediately as `raw`, then a keeper (on the
 Label variants: knowledge notes use Topic / Context (project, stack) / Problem / Solution / Why; reviews Rating / Pros / Cons / Verdict; analyses Findings / Recommendation / Risks. A record holding only facts makes the next reader redo the interpretation from scratch; write the assessment so it can be checked later ("contradicts the measured value", "the denominators are asymmetric"), not as an impression.
 
 Origin: 2026-09-10 — the operator asked for "the facts, the internal interpretation, and your assessment of that interpretation" to be stored together.
+
+## documents-pdfs
+
+Whole documents: `ingest(document, dataset, doc_key)` — upserts by `(dataset, doc_key)`, so re-ingesting supersedes. PDFs: extract text first (PyPDF2 for text PDFs; render and read pages for image PDFs), then `ingest`.
