@@ -1032,6 +1032,22 @@ jobs:
         bash cookbooks/claude-code/files/hooks/test-warn-loop-repo-shared-tree.sh \
           cookbooks/claude-code/files/hooks
 
+    - name: Monitoring alert rules and Alertmanager render
+      run: |
+        # Every rule file must parse; the alerts that reach email or drive the
+        # Alertmanager heartbeat have firing and quiet unit cases; the render
+        # script keeps the SNS key out of the config, writes 0400 files and
+        # produces a config amtool accepts. Images match docker-compose.yml.
+        set -euo pipefail
+        alerts=cookbooks/lxc-monitoring/files/alerts
+        rules=()
+        for f in "$alerts"/*.yml; do rules+=("/a/$(basename "$f")"); done
+        docker run --rm --entrypoint promtool -v "$PWD/$alerts:/a:ro" prom/prometheus:v2.55.1 \
+          check rules "${rules[@]}"
+        docker run --rm --entrypoint promtool -v "$PWD/cookbooks/lxc-monitoring:/c:ro" \
+          -w /c/test/alerts prom/prometheus:v2.55.1 test rules storage-and-path.test.yml
+        bash cookbooks/lxc-monitoring/test/test-render-alertmanager.sh
+
     - name: Format-on-edit hook regression suite
       run: |
         # hooks/format-on-edit.rb (PostToolUse Edit|Write) runs rustfmt /

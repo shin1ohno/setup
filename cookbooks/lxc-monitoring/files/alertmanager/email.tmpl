@@ -1,0 +1,8 @@
+{{/*
+  Email body for the SNS receiver. It deliberately carries no labels,
+  annotations or generator URLs: those hold internal addresses and runbook
+  commands, and the mail leaves the house in plain text. The rule itself is
+  in setup cookbooks/lxc-monitoring/files/alerts/.
+*/}}
+{{ define "home.email.message" }}{{ .Status | toUpper }}: {{ .GroupLabels.alertname }} ({{ len .Alerts }} alert(s)).
+Details: Prometheus /alerts on CT 111 (monitoring). Rule source: setup cookbooks/lxc-monitoring/files/alerts/.{{ end }}

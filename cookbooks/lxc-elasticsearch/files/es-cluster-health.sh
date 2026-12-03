@@ -63,6 +63,35 @@ if [[ -n "${MONITOR_PASSWORD:-}" ]]; then
   [[ -n "${ts}" ]] && slm_age=$(( now - ts / 1000 ))
 fi
 
+# Per-node disk use and the number of indices carrying a block. On 2026-12-03
+# the nodes crossed the flood-stage watermark and ES put read_only_allow_delete
+# on 104 indices while the health color stayed green, so neither the color
+# above nor any other probe noticed. Both endpoints need only the monitor
+# cluster privilege. blocked = -1 means the probe could not read the state.
+disk_lines=""
+blocked="-1"
+if [[ -n "${MONITOR_PASSWORD:-}" ]]; then
+  alloc=$(curl -sS --max-time 10 --cacert "${CA_CERT}" \
+    -u "es_monitor:${MONITOR_PASSWORD}" \
+    "https://${host}:9200/_cat/allocation?format=json&h=node,disk.percent" 2>/dev/null || true)
+  disk_lines=$(python3 -c '
+import json, re, sys
+for row in json.load(sys.stdin):
+    node, pct = row.get("node") or "", row.get("disk.percent")
+    if re.fullmatch(r"[A-Za-z0-9_.-]+", node) and pct is not None and str(pct).isdigit():
+        print("elasticsearch_node_disk_used_percent{es_node=\"%s\"} %s" % (node, pct))
+' <<<"${alloc}" 2>/dev/null || true)
+  blk=$(curl -sS --max-time 10 --cacert "${CA_CERT}" \
+    -u "es_monitor:${MONITOR_PASSWORD}" \
+    "https://${host}:9200/_cluster/state/blocks?filter_path=blocks" 2>/dev/null || true)
+  parsed_blocked=$(python3 -c '
+import json, sys
+b = json.load(sys.stdin).get("blocks", {})
+print(len(b.get("indices", {})) + (1 if b.get("global") else 0))
+' <<<"${blk}" 2>/dev/null || true)
+  [[ "${parsed_blocked}" =~ ^[0-9]+$ ]] && blocked="${parsed_blocked}"
+fi
+
 mkdir -p "${TEXTFILE_DIR}"
 tmp=$(mktemp "${OUT}.XXXXXX")
 trap 'rm -f "${tmp}"' EXIT
@@ -80,6 +109,12 @@ trap 'rm -f "${tmp}"' EXIT
   echo "# HELP elasticsearch_slm_last_success_age_seconds Seconds since the last successful SLM snapshot (-1 = unknown/never)"
   echo "# TYPE elasticsearch_slm_last_success_age_seconds gauge"
   echo "elasticsearch_slm_last_success_age_seconds ${slm_age}"
+  echo "# HELP elasticsearch_node_disk_used_percent Disk used on each data node, from _cat/allocation"
+  echo "# TYPE elasticsearch_node_disk_used_percent gauge"
+  [[ -n "${disk_lines}" ]] && printf '%s\n' "${disk_lines}"
+  echo "# HELP elasticsearch_blocked_indices Indices with a cluster-state block, plus 1 for a global block (-1 = unreadable)"
+  echo "# TYPE elasticsearch_blocked_indices gauge"
+  echo "elasticsearch_blocked_indices ${blocked}"
 } > "${tmp}"
 mv "${tmp}" "${OUT}"
 trap - EXIT
