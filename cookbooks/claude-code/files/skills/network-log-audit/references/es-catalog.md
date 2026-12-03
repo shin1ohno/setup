@@ -17,8 +17,8 @@ as-of 2026-09-06。数値はすべて実測で、母数と窓を添えてある�
 |---|---|---|---|---|---|
 | `logs-rtx-default` | 2026-08-29T09:53Z → 現在 | 2,337,825 | 234,882 | `logs-rtx-7d` | **7〜8 日** |
 | `logs-wlx-default` | 2026-08-29T15:46Z → 現在 | 218,011 | 30,529 | `logs-wlx-7d` | **7〜8 日** |
-| `metrics-prometheus.collector-default` | 2026-08-05T05:33Z → 現在 | 763,996,910 | 24,582,009 | `metrics` | 30〜60 日（実測 31.9 日） |
-| `metrics-system.network-default` | 2026-07-11T01:53Z → 現在 | 16,666,960 | 293,756 | `metrics` | 30〜60 日（実測 57 日） |
+| `metrics-prometheus.collector-default` | 2026-08-05T05:33Z → 現在 | 763,996,910 | 24,582,009 | `metrics-prometheus-collector-7d`（2026-12-03 から） | **約 8 日**（1 日で rollover、7 日で削除。変更前の実測 31.9 日。8〜30 日前は Prometheus 本体） |
+| `metrics-system.network-default` | 2026-07-11T01:53Z → 現在 | 16,666,960 | 293,756 | `metrics` | rollover 周期 + 14 日（2026-12-03 から。変更前の実測 57 日） |
 | `logs-system.journal-default` | 2026-11-08T02:29Z → 現在（2026-11-29 実測。書き込み元は `pro` だけ） | 610,476 | 29,332（直近 7 日） | `home-monitoring-14d` | **14 日 + rollover 待ち（実測 21 日）** |
 | `synthetics-tcp-default` | 2026-05-10T08:37Z → 現在 | 1,203,047 | 11,520 | `synthetics-…tcp…_policy` | ~395 日 |
 | `synthetics-http-default` | 2026-05-10T08:37Z → 現在 | 1,299,456 | 10,080 | `synthetics-…http…_policy` | ~395 日 |

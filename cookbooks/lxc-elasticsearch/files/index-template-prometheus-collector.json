@@ -1,0 +1,28 @@
+{
+  "index_patterns": ["metrics-prometheus.collector-*"],
+  "priority": 200,
+  "composed_of": [
+    "metrics@mappings",
+    "data-streams@mappings",
+    "metrics@settings",
+    "metrics@custom"
+  ],
+  "ignore_missing_component_templates": ["metrics@custom"],
+  "data_stream": {
+    "hidden": false,
+    "allow_custom_routing": false
+  },
+  "allow_auto_create": true,
+  "template": {
+    "settings": {
+      "index": {
+        "lifecycle": {
+          "name": "metrics-prometheus-collector-7d"
+        }
+      }
+    }
+  },
+  "_meta": {
+    "description": "The built-in metrics template (metrics-*-*, priority 100) with a 7-day ILM policy for the Prometheus federation copy only."
+  }
+}

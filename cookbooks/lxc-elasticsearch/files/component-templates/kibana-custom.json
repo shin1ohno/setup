@@ -1,0 +1,14 @@
+{
+  "template": {
+    "settings": {
+      "index": {
+        "lifecycle": {
+          "name": "home-monitoring-14d"
+        }
+      }
+    }
+  },
+  "_meta": {
+    "description": "home fleet override: bound retention via home-monitoring-14d. User-owned; not replaced on ES upgrade."
+  }
+}

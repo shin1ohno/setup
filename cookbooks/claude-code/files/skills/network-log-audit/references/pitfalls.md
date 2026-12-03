@@ -160,7 +160,7 @@ RTX830     ac:44:f2:64:d2:84  192.168.1.254   ITM
 | WLX313（ITM）が syslog を送っていない | 未修正の観測穴 |
 | LXC の journald ログが ES に無い（unbound / Vector のサービスログが ES に無い） | 原因特定済み（2026-11-29）: `cookbooks/lxc-mask-unsupported-units`（#365、2026-05-16）が各 LXC の journald を mask した。PVE ホストは CT の出力を拾わないので、サービスの出力は `/dev/null` に捨てられている。elastic-agent の journald input は Healthy のまま読むものが無い。`node[:lxc_journald][:enabled]` で CT ごとに戻す。CT 103 で canary 中で、他の CT は未修正 |
 | `logs-nginx.access-default` が 2026-05-10 で供給停止（2 本目の backing index は 0 docs のまま 4 か月） | 復活か廃止か未決 |
-| `metrics-*` がスナップショット対象外（リンクフラップの唯一の 30 日ソースがバックアップされていない） | 未対応 |
+| `metrics-*` がスナップショット対象外（リンクフラップの 30 日分は Prometheus 本体だけにあり、バックアップされていない。ES の `metrics-prometheus.collector` は 2026-12-03 から約 8 日分） | 未対応 |
 | v6 QUIC 戻りの IN(11) reject 6〜8% | 受容中。恒久対策は plan mode + adversarial review 必須 |
 | `rtx_access_list_ipv6_dynamic.source` に validator が無く、取り違えが plan にも apply にも現れない | TODO.md に起票済み |
 | SFTP キャッシュ読みの同型 provider リソース（nat_masquerade / syslog / system / httpd / bridge / ipv6_* / nat_static / pptp / l2tp_service / admin / sshd） | 未監査（dns_server / dhcp_scope は v0.14.1、snmp_server は v0.15.0 で修正済み） |

@@ -219,8 +219,9 @@ cmd_register_slm() {
   # metrics-elasticsearch.stack_monitoring accounted for ~95% of the repo
   # (~400 GiB, $10/mo trajectory). metrics are reconstructable from the live
   # exporters, so their DR value does not justify the storage cost; the
-  # accompanying `metrics` ILM delete phase (ilm-policy-metrics-30d.json) now
-  # bounds live metrics retention at ~30d instead of unbounded growth.
+  # accompanying `metrics` ILM delete phase (ilm-policy-metrics-14d.json) now
+  # bounds live metrics retention at 14d after rollover, and
+  # prometheus.collector at 7d (ilm-policy-prometheus-collector-7d.json).
   #
   # ACCEPTED TRADEOFF (informed decision 2026-06-27): excluding metrics-*
   # reintroduces the 2026-05 failure mode for metrics-prometheus.collector —

@@ -18,7 +18,10 @@
 #   - /etc/systemd/system/elasticsearch.service.d/override.conf (cookbook-managed)
 #
 # State volume (host bind-mount): /data/elasticsearch/{data,logs,certs}
-#   — on PVE host /mnt/data/elasticsearch/<node>/ (USB X8 SSD, 200 GB).
+#   — on PVE host /rpool/data/es-data-es-<n> (ZFS datasets in rpool, shared
+#     with the other LXCs; `pct config 112` mp0). ADR 0005 placed it on
+#     /mnt/data (USB X8 SSD), which saturated host I/O; retention is what
+#     keeps it inside rpool (bootstrap-init.sh ILM policies).
 #   — Phase 3a manual op chowns the parent dir 100000:100000 so it
 #     surfaces as root:root inside the container; the cookbook chowns
 #     the data/ logs/ certs/ subdirs to the elasticsearch system user
@@ -366,7 +369,10 @@ end
   index-template-rtx.json
   ilm-policy-wlx-7d.json
   index-template-wlx.json
-  ilm-policy-metrics-30d.json
+  ilm-policy-metrics-14d.json
+  ilm-policy-home-monitoring-14d.json
+  ilm-policy-prometheus-collector-7d.json
+  index-template-prometheus-collector.json
   bootstrap-roles.json
 ].each do |f|
   remote_file "#{files_dir}/#{f}" do
@@ -377,7 +383,10 @@ end
   end
 end
 
-%w[logs-rtx-mappings.json logs-rtx-settings.json logs-wlx-mappings.json logs-wlx-settings.json].each do |f|
+%w[
+  logs-rtx-mappings.json logs-rtx-settings.json logs-wlx-mappings.json logs-wlx-settings.json
+  logs-custom.json elasticsearch-custom.json kibana-custom.json
+].each do |f|
   remote_file "#{files_dir}/component-templates/#{f}" do
     source "files/component-templates/#{f}"
     owner user
