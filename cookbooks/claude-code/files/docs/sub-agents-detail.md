@@ -2,6 +2,8 @@
 
 ## parallel-stream-file-exclusivity
 
+**Rule**: Before launching 3+ parallel sub-agents over one repository: (1) list each stream's planned file edits in its prompt; (2) cross-reference both ways — a file in 2+ streams' scopes, and a manifest entry (module list, INTERFACES file, scaffold listing) owned by zero streams, are both plan defects; a registration test catching the latter takes its expected list from that same manifest; (3) for a file with 2+ owners choose explicitly: serialize (B rebases after A merges), merge the two scopes into one agent, or split the file; (4) state the decision in each prompt: "You will write to FILES X, Y, Z. DO NOT modify any file under cookbooks/foo/ — Stream <name> owns it."
+
 Origin: 2026-05-09 two parallel streams both created the same cookbook file; one full PR cycle wasted on the merge conflict.
 
 Zero-owner check origin: 2026-09-26 — 18 of 43 manifest modules were owned by no stream; such an entry ships as a missing module the integrator writes unplanned. A registration test taking its expected list from one stream's files instead of the manifest inherits the same blind spot. File-split example: `cookbooks/elastic-agent/files/elastic-agent.linux.yml.tmpl` vs `elastic-agent.darwin.yml.tmpl`.
@@ -19,6 +21,8 @@ Origin: 2026-05-31 an analysis agent stopped a panic but broke the plan-order co
 Origin: 2026-06-01 a synthesis agent restarted a production service with an unvalidated config during the analysis phase.
 
 ## auto-launched-review-agent
+
+**Rule**: For auto-launched security/code-review agents (claude.ai-side, not a repo hook): (1) skip a re-launch when a review with the same prompt/diff hash returned findings or is in flight within ~10 min; (2) a review is done ONLY when it returned findings via `ReportFindings` / `StructuredOutput` — a session with zero assistant entries or one that died mid-`tool_use` is NOT reviewed and must not count for dedupe; re-run it or leave a WARN.
 
 Origin: 2026-06/07 — 7 byte-identical double-fire pairs (10-96 s apart) plus ~10 findings-never-returned sessions; one AWS_PROFILE-global diff died 76 s in and was never re-reviewed, and one pair's only valid review was the 2nd fire after the 1st died at 96 s.
 
@@ -45,6 +49,8 @@ Origin: 2026-05-09 a stream blocked itself reporting SendMessage/EnterPlanMode u
 
 ## bulk-research-pattern
 
+**Rule**: For multi-source collection, **proactively** split by independence (1 agent = 1 brand / category / theme), launch all in background in one message, have each WebFetch and save to the memory MCP (`remember` / `ingest`), and show a live progress table. For cited output, the collector never judges its own citations: a separate verifier's completion requirements say "do not let a status code end the check on a PMID / DOI / URL — assert three things (`curl -f` succeeds; content-type and magic match what was expected; the body contains the expected token), because pages that return 2xx while saying 'not found' exist. Then confirm the author, year, journal and title on the page match the record — not merely that the citation is plausible." The verifier leaves rejected items in place with their reason.
+
 1. **Split by independence**: divide targets so each agent's work is self-contained — 1 agent = 1 brand, category, or theme
 2. **Launch all agents in background in parallel**: use `run_in_background: true` for all agents in a single message
 3. **Each agent's responsibility**: WebFetch reviews → fetch specs from manufacturer sites → save to the memory MCP (`remember` / `ingest`)
@@ -66,6 +72,8 @@ A key that legitimately repeats (chunks of one document sharing a `doc_key`, ver
 Origin: 2026-09-27 pro-dev — a 17-batch workflow migrated local file-memory notes into the memory v2 store, each batch followed by a verifier and a fixer allowed to `forget`. The verifier prompt said "more than one live item for a doc_key = duplicate". memory v2 splits one ingest into several items that share `doc_key` and `parent_id` and differ only in `chunk_index` (a 10 KB note became 10 items), so every multi-chunk document would have been reported as a duplicate and the fixer would have forgotten valid chunks. Caught before any verifier ran: the workflow was stopped, the prompt rewritten to "two different live parent_ids per doc_key", the fixer limited to items the batch itself created and forbidden from forgetting individual chunks, and the run resumed — the completed writers replayed from cache. The final store check (115 doc_keys, 0 duplicate parents) used the corrected invariant.
 
 ## synthesis-stage-data-by-path
+
+**Rule**: Pass the merged upstream data to a synthesis agent by file PATH plus the jq/Read commands for the columns it needs — never interpolated into the prompt, and tell it not to `cat` the whole file. Split a large deliverable (catalog, inventory, long report) into disjoint section ranges across agents and concatenate. Symptom: synthesis returns `null` / empty with a mid-response server error while every upstream succeeded — resume with data in a file and output split (upstream replays from cache).
 
 Origin: 2026-08-05 — a two-phase workflow (6 discovery streams → 6 category verifiers → 1 synthesis) lost its synthesis step to `API Error: Server error mid-response`, returning `catalog: null` while all 12 upstream agents had succeeded. Two causes, both in how the synthesis call was built: the script interpolated the whole verified dataset (248KB of JSON) into the synthesis prompt, and asked one agent for a 6-section catalog in a single response. Resuming with the dataset written to a file (the prompt carried only the path plus the jq commands to read columns) and the output split across two agents by section range succeeded — the upstream agents replayed from cache, so only the synthesis re-ran. Both fixes are cheap and independent of the failure being transient: the prompt size grows with the fan-out, which is exactly the case the fan-out exists for.
 
@@ -100,6 +108,16 @@ Pattern: launch with `run_in_background: true`, emit one short user-facing line 
 Origin: 2026-04-23 attempted `docker compose up -d --build` inline as a foreground Bash call; user corrected "時間がかかるタスクは SubAgent で".
 
 ## agent-team-messaging-contract
+
+**Rule**: Teammates (TeamCreate / SendMessage) deliver results ONLY via `SendMessage` — their plain-text output never reaches the lead (the opposite of Task-tool sub-agents, so never put the Analysis-only "Return your findings as text…" sentence in a teammate prompt). Fan-out prompts MUST state: 「完了＝findings 全文を SendMessage で <lead の named agent id> 宛に 1 回だけ送る。ToolSearch select:SendMessage で schema を先にロード」.
+
+- **Lead**: `to:"main"` is rejected as self-address — address a named agent. Probe your own inbox before nudging; a nudge is a short resend request, NEVER the full task prompt.
+- **Worker**: an identical prompt for a completed task → resend the finished report, do not re-execute.
+- **Lead**: shut down a teammate in the same turn its deliverable is collected and no more work is planned.
+- **Lead**: judge completion by the artifact, never by `idle`; an idle agent with no file and no message gets one short resend request, and after a second silent round probe that section yourself (know the fallback source at fan-out time).
+- **Lead**: before blaming the environment for a silent stream, check whether a sibling under the same conditions succeeded.
+
+Backstop: `hooks/warn-background-launch-no-progress.rb` (Stop, non-blocking).
 
 Origin: 2026-06-18 work-repo ×3 sessions — the lead sent with `to:"main"` and was rejected (「You are the main conversation — "main" addresses you. Send to a named agent instead.」); 4/4 teammates finished and emitted findings as plain text that never reached the lead, and the team-lead ran a SendMessage re-request round-trip (0bc32f7d). 2026-07-06 ×2 sessions — the lead re-sent the full task prompt and the worker defended with 「再送要求と判断し、検証済みの同じ完全レポートを再送します」 (45450f91); a teammate whose deliverable was already collected was not shut down until the user prompted 「動作が終わったSubAgentは閉じれますか？」 (da4dcecc).
 
