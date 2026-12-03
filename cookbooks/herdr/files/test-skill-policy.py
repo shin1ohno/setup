@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from pathlib import Path
 import importlib.util
+import hashlib
 import shutil
 import subprocess
 import unittest
@@ -13,6 +14,7 @@ spec.loader.exec_module(compose)
 # recipe version assertion forces remeasurement whenever the pin changes.
 GENERATED_HERDR_BODY_CHARS = 15133
 GENERATED_HERDR_VERSION = "0.9.1"
+GENERATED_HERDR_COMPOSER_SHA256 = "df84558f057e0be88c9ff6f146acc2b3cfdc0551be7704cc3db319cd75a914d5"
 # Pin content as well as version: replacing an asset under an existing version
 # still requires measuring the generated text again.
 GENERATED_HERDR_PINS = (
@@ -33,6 +35,9 @@ def injected_body(text):
 class PolicyTest(unittest.TestCase):
     def test_reinjection_body_limits(self):
         recipe = (root / 'cookbooks/herdr/default.rb').read_text()
+        composer = Path(__file__).with_name('compose-skill.py').read_bytes()
+        self.assertEqual(hashlib.sha256(composer).hexdigest(), GENERATED_HERDR_COMPOSER_SHA256,
+                         'remeasure generated Herdr body after a composer change')
         self.assertIn(f'herdr_version = "{GENERATED_HERDR_VERSION}"', recipe,
                       'remeasure generated Herdr body after a pin change')
         for pin in GENERATED_HERDR_PINS:
