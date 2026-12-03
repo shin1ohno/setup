@@ -1041,6 +1041,11 @@ jobs:
         bash cookbooks/claude-code/files/hooks/test-format-on-edit.sh \
           cookbooks/claude-code/files/hooks/format-on-edit.rb
 
+    - name: Memory index line warning hook regression suite
+      run: |
+        bash cookbooks/claude-code/files/hooks/test-warn-memory-index-line.sh \
+          cookbooks/claude-code/files/hooks/warn-memory-index-line.rb
+
     - name: Validate JSON files
       run: |
         # Check if any JSON files exist and validate them
