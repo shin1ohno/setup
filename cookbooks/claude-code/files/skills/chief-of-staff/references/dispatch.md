@@ -422,7 +422,7 @@ The last line decides the controller's next step:
 | `reason=gone` | Native identity is absent and no envelope exists | Treat as an abnormal exit: read `state-<n>.json` (`error`, `ended`, milestones) and `digest-<n>.json` first, then inspect the pane and logs, then repair or report. A failed socket call looks the same, so confirm with a second `agent get` |
 | `reason=idle` | `agent get` showed `idle` on three checks about 30 seconds apart and no envelope exists: a silent stop | A worker whose latest inbox message (current attempt) is a `wait --on <who>` is waiting, not idle: re-arm the loop and follow up with `<who>`. Otherwise read `state-<n>.json` and `digest-<n>.json` first. Read the pane tail (`agent read "$worker" --source recent-unwrapped --lines 40`) only when they are absent or do not explain the stop (status still `working`), and classify it, see below |
 | `reason=transport` | A CLI/socket response failed or was malformed | Save the error, verify the same target and identity, inspect state files and re-arm after recovery; never infer exit or restart the worker |
-| `reason=timeout` | Ten minutes passed | Look now, not a failure. Re-check state and re-arm. Without observable progress, run the stall diagnosis in `SKILL.md` |
+| `reason=timeout` | Ten minutes passed | Look now, not a failure. Re-check state and re-arm. Without observable progress, run the stall diagnosis in `references/procedures.md`, section "Dispatch and monitor" |
 
 The two files sit in the task directory of a Claude worker launched with
 `COS_WORKER_TASK_ID` and `COS_WORKER_ATTEMPT` on either route. `state-<n>.json`
@@ -933,7 +933,7 @@ criteria state the intended change instead.
 ## Reviewer brief
 
 A reviewer receives the original brief, criteria and raw artifacts with no
-desired verdict (`SKILL.md`, "Evaluate, repair, deliver"). Every reviewer brief
+desired verdict (`references/procedures.md`, "Evaluate, repair, deliver"). Every reviewer brief
 also uses its own recorded allocation in a separate tab (a new task or authorized helper), the same inbox-only contract and per-worker watch, and includes these lines:
 
 ```text
