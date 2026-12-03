@@ -24,7 +24,7 @@
 #   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.shin1ohno.macos-hub.plist
 # The bundle-ID-keyed grant survives future binary replacements via this cookbook.
 #
-# macos-hub converges only on the work Macs (air, work-pro). Identity is
+# macos-hub converges only on the work Mac (work-pro). Identity is
 # resolved once by cookbooks/host-profile (node[:profile][:label]); edge_id ==
 # the label. Other hosts are skipped — same pattern as edge-agent.
 
@@ -38,7 +38,7 @@ edge_id = node[:profile][:label]
 unless %w[air work-pro].include?(edge_id)
   MItamae.logger.warn(
     "macos-hub: host '#{node[:profile][:hostname]}' is not a work Mac " \
-    "(node[:profile][:label]=#{edge_id.inspect}) — macos-hub only converges on air / work-pro.",
+    "(node[:profile][:label]=#{edge_id.inspect}) — macos-hub only converges on work-pro.",
   )
   return
 end

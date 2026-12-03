@@ -8,7 +8,7 @@
 #   AWS_REGION
 #   ES_PASSWORD_SSM    SSM path to the elastic_agent_writer password
 #   ES_USERNAME        ES username (e.g. elastic_agent_writer)
-#   VARIANT            "air" | "neo"
+#   VARIANT            "neo"
 #   TEMPLATE           absolute path to elastic-agent.yml.tmpl
 #   OUTPUT             absolute path to write the rendered yml
 

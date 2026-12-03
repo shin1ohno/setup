@@ -10,7 +10,7 @@ groups:
       # Kibana synthetics TCP probe (elastic-agent.synthetics-input.yml), NOT
       # these metrics — the self-heal observer reads Kibana alerts-as-data, not
       # Prometheus. Coverage note: et_watchdog_* reaches Prometheus only from
-      # hosts whose node-exporter is scraped (today pro-dev). mini/air/neo are
+      # hosts whose node-exporter is scraped (today pro-dev). mini/neo are
       # covered by the Kibana synthetics probe; bare-metal pro is unscraped, so
       # its watchdog is recovery-only. Origin: issue #567 (mini et listener wedge).
       - alert: EternalTerminalListenerDown

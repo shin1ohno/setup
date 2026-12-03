@@ -217,8 +217,9 @@ live agent in any state, controller, foreign/unreceipted/mod object, non-anchor
 live occupant, unknown foreground or incomplete discovery refuses eligibility.
 The positive empty anchor-only group is retained with
 `conditional_container_close_unavailable`, with no bulk-close apply. Missing
-and displaced groups preserve all bindings/receipts; explicit group-reconcile
-and subsequent new generations follow dispatch.md. Old active allocations do
+and displaced groups preserve all bindings/receipts; explicit group-reconcile,
+group-settle for an ambiguous creation that left nothing, and subsequent new
+generations follow dispatch.md. Old active allocations do
 not restart automatically.
 
 A later correction reserves `attempt --reuse-agent` with the same recorded

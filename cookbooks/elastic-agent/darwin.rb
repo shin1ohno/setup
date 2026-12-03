@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 #
-# elastic-agent (macOS): standalone Elastic Agent on air / neo.
+# elastic-agent (macOS): standalone Elastic Agent on neo.
 #
 # Tarball + `elastic-agent install` subcommand (drops a launchd plist). Config
 # rendered by generate_config.sh (sed-style substitution including the
@@ -28,14 +28,14 @@
 #   ./bin/mitamae local darwin.rb
 
 # Identity is resolved once by cookbooks/host-profile (node[:profile][:label]).
-# The macOS Elastic Agent converges only on the Mac fleet (Air + neo); pro is
+# The macOS Elastic Agent converges only on the Mac fleet (neo); pro is
 # bare-metal Linux and takes the Linux path. variant == the label.
 variant = node[:profile][:label]
 
-unless ["air", "neo"].include?(variant)
+unless ["neo"].include?(variant)
   MItamae.logger.warn(
     "elastic-agent: host '#{node[:profile][:hostname]}' (node[:profile][:label]=" \
-    "#{variant.inspect}) is not in the macOS Elastic Agent fleet (air/neo) — " \
+    "#{variant.inspect}) is not in the macOS Elastic Agent fleet (neo) — " \
     "no Elastic Agent installed on this host."
   )
   return

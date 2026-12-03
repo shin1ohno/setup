@@ -16,7 +16,7 @@
 #   - $XDG_STATE_HOME/edge-agent/               (tokens, cache, stdout/stderr logs)
 #
 # Host identity is resolved once by cookbooks/host-profile (node[:profile][:label]
-# = "pro"/"air"/"neo", nil on non-fleet hosts). variant == the label, so the
+# = "pro"/"work-pro"/"neo", nil on non-fleet hosts). variant == the label, so the
 # per-host config-<variant>.toml selection in common.rb reads it directly instead of
 # re-deriving identity from `hostname -s` + a serial-hostname hash. Hosts not in
 # the host-profile FLEET table are skipped — same pattern as ssh-keys.

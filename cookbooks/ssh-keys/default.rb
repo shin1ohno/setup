@@ -104,8 +104,8 @@ devices = config["devices"]                 # Hash<key, device>
 # Identify current device by hostname-s. Registry entries can override
 # matching with an explicit `hostname_override` field when the device's
 # OS-level hostname differs from its conceptual key — e.g. a Mac whose
-# factory serial-format short hostname (`XMHTM6QVQX`) is unrelated to
-# the human label (`air`) used in SSH config / authorized_keys comments.
+# factory serial-format short hostname (`DGYK09TW31`) is unrelated to
+# the human label (`work-pro`) used in SSH config / authorized_keys comments.
 current_device_name = run_command("hostname -s").stdout.strip.downcase
 current_device_key, current_device = devices.find do |k, d|
   (d["hostname_override"] || k).downcase == current_device_name
