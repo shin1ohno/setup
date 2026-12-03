@@ -12,6 +12,8 @@ See @~/.agents/AGENTS.md
 ## Behavioral Principles — Claude Code specifics
 
 - **Act / try / propose は harness 既定**（宣言でなく実行、代替比較は結果のみ、明確な問題には具体プラン）
+<!-- section id=claude-bp-no-regret-execution file=CLAUDE.md order=0180 harness=claude lazy=n -->
+- **No-regret execution**: reversible / clearly-scoped / in-plan items execute, don't list. Blocked items → `! <cmd>` for the user
 <!-- section id=claude-bp-scope-before-done file=CLAUDE.md order=0200 harness=claude lazy=n -->
 - **Scope-before-done**: verify every plan deliverable attempted. Failed first try → alternative or AskUserQuestion. Never unilaterally shrink scope
 <!-- section id=claude-bp-stale-wakeup-guard file=CLAUDE.md order=0220 harness=claude lazy=n -->

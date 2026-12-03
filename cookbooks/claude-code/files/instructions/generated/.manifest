@@ -1,7 +1,7 @@
 f0f4f14ed7f09aaf3a789a77a4db6b170bfc79bbb54fd4b6e3f6cd14a82dccb1  cookbooks/claude-code/files/AGENTS.md
-73e7d933eac16a72706c335611504c54e273726576d2c5f6ae101a4ab2d72b22  cookbooks/claude-code/files/CLAUDE.md
+12c38c77fa052dc27fb5b123cbeb3e1f09e70eb29c8fb293bf1d3a7ed7bd1579  cookbooks/claude-code/files/CLAUDE.md
 c459c045a51cc8f591b516a6a8200f757ec5b3e911de9fec34b8a383fe38db6e  cookbooks/claude-code/files/docs/knowledge-persistence.md
-fe9655b11b64f50c895bbf5be1cee273a4fc6666393f57f3a686b4db6319ef72  cookbooks/claude-code/files/instructions/generated/common.claude.md
+c9f4122bb7771aed9c2b47525211c820a9bf17af372cd62adad5ffbd6e1beb5b  cookbooks/claude-code/files/instructions/generated/common.claude.md
 b40e87b9d26a19f9c57ab43a4bd25f6a0482192559ccd852287d883c5ab85957  cookbooks/claude-code/files/instructions/generated/common.codex.md
 8cea600c6c61a9b2aa7802a02993a71fd57d10f02e86c65ee1887ae54dcbfd1d  cookbooks/claude-code/files/instructions/generated/cos.claude.md
 e3b1a557d23efb7177933ec9bcf84c5fe33e96b649b2f70c1bf9ba1c81526953  cookbooks/claude-code/files/instructions/generated/cos.codex.md
@@ -60,6 +60,7 @@ section claude-bp-act-try-propose common CLAUDE.md 0170 neutral n
 section claude-bp-blocked-on-manual cos CLAUDE.md 0210 claude n
 section claude-bp-completion-signal-probe cos CLAUDE.md 0190 claude n
 section claude-bp-long-running-polls common CLAUDE.md 0240 claude n
+section claude-bp-no-regret-execution common CLAUDE.md 0180 claude n
 section claude-bp-progress-ledger-stale-facts common CLAUDE.md 0230 claude n
 section claude-bp-scope-before-done common CLAUDE.md 0200 claude n
 section claude-bp-stale-wakeup-guard common CLAUDE.md 0220 claude n
