@@ -3,8 +3,9 @@
 # Black-box tests for hooks/recall-at-start.rb and its wiring.
 #
 # T1  config enabled -> JSON with hookEventName SessionStart and an
-#     additionalContext holding the tool name, the ToolSearch select string,
-#     the M3 marker, the "forbid"/"fixed reply" exemption; under 10000 chars.
+#     additionalContext holding the tool name, the M3 marker, the
+#     "forbid"/"fixed reply" exemption, and no ToolSearch / "deferred" wording
+#     (the tool is loaded from the start, SH1-248); under 10000 chars.
 # T2  no config / enabled:false / enabled not true / malformed JSON / non-object
 #     JSON / unreadable (directory) / bad tool name -> empty stdout, empty
 #     stderr, exit 0.
@@ -47,13 +48,16 @@ prep; printf '{"enabled":true,"tool":"%s"}' "$TOOL" > "$CFG"; go
 [ "$RC" -eq 0 ] && [ -z "$ERR" ] && ok "enabled exit 0, stderr empty" || bad "enabled exit 0, stderr empty" "rc=$RC err=$ERR"
 CTX=$(printf '%s' "$OUT" | "$RUBY" -rjson -e 'j=JSON.parse(STDIN.read); abort("event") unless j.dig("hookSpecificOutput","hookEventName")=="SessionStart"; print j.dig("hookSpecificOutput","additionalContext")' 2>&1) \
   && ok "enabled JSON shape" || bad "enabled JSON shape" "$CTX | $OUT"
-for needle in "Memory recall at session start:" "$TOOL" "ToolSearch query \"select:$TOOL\"" "before the first reply" "forbid memory tools" "fixed reply" "take precedence"; do
+for needle in "Memory recall at session start:" "$TOOL" "before the first reply" "forbid memory tools" "fixed reply" "take precedence"; do
   case "$CTX" in *"$needle"*) ok "enabled text has '$needle'";; *) bad "enabled text has '$needle'" "$CTX";; esac
+done
+for banned in "ToolSearch" "deferred" "select:"; do
+  case "$CTX" in *"$banned"*) bad "enabled text lacks '$banned'" "$CTX";; *) ok "enabled text lacks '$banned'";; esac
 done
 [ "${#CTX}" -lt 10000 ] && [ "${#CTX}" -gt 100 ] && ok "enabled text length ${#CTX}" || bad "enabled text length" "${#CTX}"
 # tool name comes from config
 prep; printf '{"enabled":true,"tool":"mcp__other__recall"}' > "$CFG"; go
-case "$OUT" in *"select:mcp__other__recall"*) ok "tool name from config";; *) bad "tool name from config" "$OUT";; esac
+case "$OUT" in *"mcp__other__recall"*) ok "tool name from config";; *) bad "tool name from config" "$OUT";; esac
 
 # T2: every off / broken shape is silent
 prep; go; silent "no config"
@@ -74,9 +78,10 @@ wiring() { # settings default.rb mirror -> prints failures, rc 0 when wired
   local s="$1" d="$2" m="$3" rc=0
   "$RUBY" -rjson -e '
     j = JSON.parse(File.read(ARGV[0]))
-    g = j.dig("hooks","SessionStart").find { |x| x["matcher"] == "startup" } or abort("no startup group")
-    cmds = g["hooks"].map { |h| h["command"] }
-    abort("recall-at-start.rb not registered under SessionStart[startup]") unless cmds.any? { |c| c.include?("hooks/recall-at-start.rb") }
+    groups = j.dig("hooks","SessionStart").select { |x| x["hooks"].any? { |h| h["command"].include?("hooks/recall-at-start.rb") } }
+    abort("recall-at-start.rb not registered under SessionStart") if groups.empty?
+    ms = groups.map { |x| x["matcher"] }.sort
+    abort("recall-at-start.rb must be registered for exactly startup and clear (not resume), got #{ms.inspect}") unless ms == %w(clear startup)
     abort("must not be SubagentStart-registered") if (j.dig("hooks","SubagentStart") || []).to_s.include?("recall-at-start")
   ' "$s" || rc=1
   grep -q 'recall-at-start\.rb' "$d" || { echo "default.rb does not distribute recall-at-start.rb"; rc=1; }
@@ -88,6 +93,11 @@ if W=$(wiring "$COOKBOOK/files/settings.json" "$COOKBOOK/default.rb" "$MIRROR" 2
 mkdir -p "$ROOT/neg"
 "$RUBY" -rjson -e 'j=JSON.parse(File.read(ARGV[0])); j["hooks"]["SessionStart"].each { |g| g["hooks"].reject! { |h| h["command"].include?("recall-at-start") } }; File.write(ARGV[1], JSON.generate(j))' "$COOKBOOK/files/settings.json" "$ROOT/neg/settings.json"
 if wiring "$ROOT/neg/settings.json" "$COOKBOOK/default.rb" "$MIRROR" >/dev/null 2>&1; then bad "negative control: settings registration removed" "wiring still passes"; else ok "negative control: settings registration removed fails"; fi
+# matcher controls: clear missing, or resume present, must each fail the wiring check
+"$RUBY" -rjson -e 'j=JSON.parse(File.read(ARGV[0])); j["hooks"]["SessionStart"].reject! { |g| g["matcher"] == "clear" && g["hooks"].all? { |h| h["command"].include?("recall-at-start") } }; File.write(ARGV[1], JSON.generate(j))' "$COOKBOOK/files/settings.json" "$ROOT/neg/no-clear.json"
+if wiring "$ROOT/neg/no-clear.json" "$COOKBOOK/default.rb" "$MIRROR" >/dev/null 2>&1; then bad "negative control: clear registration removed" "wiring still passes"; else ok "negative control: clear registration removed fails"; fi
+"$RUBY" -rjson -e 'j=JSON.parse(File.read(ARGV[0])); j["hooks"]["SessionStart"] << {"matcher"=>"resume","hooks"=>[{"type"=>"command","command"=>"~/.claude/hooks/ruby-shim ~/.claude/hooks/recall-at-start.rb"}]}; File.write(ARGV[1], JSON.generate(j))' "$COOKBOOK/files/settings.json" "$ROOT/neg/with-resume.json"
+if wiring "$ROOT/neg/with-resume.json" "$COOKBOOK/default.rb" "$MIRROR" >/dev/null 2>&1; then bad "negative control: resume registration added" "wiring still passes"; else ok "negative control: resume registration added fails"; fi
 sed 's/recall-at-start\.rb//g' "$COOKBOOK/default.rb" > "$ROOT/neg/default.rb"
 if wiring "$COOKBOOK/files/settings.json" "$ROOT/neg/default.rb" "$MIRROR" >/dev/null 2>&1; then bad "negative control: distribution removed" "wiring still passes"; else ok "negative control: distribution removed fails"; fi
 sed 's/recall-at-start\.json//g' "$MIRROR" > "$ROOT/neg/mirror.rb"

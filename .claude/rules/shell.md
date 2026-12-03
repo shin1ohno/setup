@@ -4,7 +4,7 @@ Examples and origins: `~/.claude/docs/shell-detail.md` (on-demand).
 
 ## Locality Check Before Assuming Remote
 
-Before any command that assumes a named host (`pro`, `air`, `$service.home.local`) is remote — ssh, scp, rsync, a "run this on $host" handoff — run `hostname -s`; if it matches, drop the ssh wrapper and run directly. A command the owner runs on another of their machines names that machine (a `!` prefix runs it here instead), and its target address is checked from that machine's side first (`tailscale status`, home-monitor `contracts/devices.json`, `ip neigh` of the source address in `who`/`ss`); with the route unknown, use the target's Tailscale name, not a LAN IP. Detail: see `~/.claude/docs/shell-detail.md#locality-check`.
+Before any command that assumes a named host (`pro`, `work-pro`, `$service.home.local`) is remote — ssh, scp, rsync, a "run this on $host" handoff — run `hostname -s`; if it matches, drop the ssh wrapper and run directly. A command the owner runs on another of their machines names that machine (a `!` prefix runs it here instead), and its target address is checked from that machine's side first (`tailscale status`, home-monitor `contracts/devices.json`, `ip neigh` of the source address in `who`/`ss`); with the route unknown, use the target's Tailscale name, not a LAN IP. Detail: see `~/.claude/docs/shell-detail.md#locality-check`.
 
 ## SSH Reachability Probe Before Delegating or Claiming "No Key"
 

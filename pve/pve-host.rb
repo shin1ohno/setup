@@ -33,7 +33,7 @@ include_cookbook "pve-host"
 # (matches the existing `pro` entry, ssh_user=root) — the cookbook fetches
 # /ssh-keys/devices/pro/private into /root/.ssh/pro_ed25519 and adds the
 # managed-section authorized_keys entries that let every other client
-# (pro-dev, air, neo, nrt, ipad, iphone) ssh in as root.
+# (pro-dev, neo, nrt, ipad, iphone) ssh in as root.
 #
 # Requires AWS credentials on the PVE host. The cookbook's
 # require_external_auth gate skips with a warning on a fresh host

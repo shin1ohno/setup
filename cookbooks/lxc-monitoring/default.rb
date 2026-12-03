@@ -300,7 +300,7 @@ end
 
 # Eternal Terminal listener health — fed by each et host's et-watchdog
 # node_exporter textfile metrics (cookbooks/eternal-terminal). Reaches
-# Prometheus only from scraped hosts (today pro-dev); mini/air/neo et health is
+# Prometheus only from scraped hosts (today pro-dev); mini/neo et health is
 # covered centrally by the Kibana synthetics TCP probe. Origin: issue #567.
 remote_file "#{deploy_dir}/alerts/et-watchdog.yml" do
   source "files/alerts/et-watchdog.yml"

@@ -351,7 +351,9 @@ allocations may create the next generation after complete inventory proves the
 old native members absent/finished. A still-live moved member records drift and
 retains its old binding; reconcile it without moving/relabeling it back. An
 ambiguous create/publication stops allocations until exact readback reconciles
-the saved intent. Never fall back to the controller tab or another server.
+the saved intent; an ambiguous group creation that left nothing behind is
+settled with `group-settle` below. Never fall back to the controller tab or
+another server.
 
 Give a new worker its first prompt as an argument after `--`: a one-line
 `<launch-prompt>` naming the brief file, before any variadic flag such as
@@ -595,6 +597,28 @@ changes no terminal or immutable binding. A later new allocation can create the
 next generation while retaining the old displaced history. Reopening an old
 active allocation never restarts it. Unknown/replaced/incomplete identities stay
 blocked. Evidence and the same-target native identities are rechecked at rollover.
+
+A group creation whose native answer is unclassified (plain-text stderr such as
+`failed to connect to socket`, a timeout or a lost response) stays `ambiguous`:
+a JSON refusal from herdr or hc is settled during allocation, but nothing tells
+an unanswered create from a refused one, so every later allocation for that
+owner and target refuses and never creates again. Wait at least 30 seconds after
+the failure, list the native session yourself (no worker space named
+`cos-workers-<key prefix>`, no anchor terminal), save what you saw as a task
+artifact, then run as the verified creator:
+
+```text
+python3 <skill>/scripts/tasks.py group-settle --owner <verified-owner> --herdr-session <s> \
+  --group-key <full-key> --generation <n> --evidence <absolute-task-artifact>
+```
+
+Use `--hc-session` on hc. It refuses unless the group is this exact ambiguous
+generation, no creation receipt exists, the quiet period has passed and a
+complete native readback shows no space or terminal the intent could have made.
+It writes a `rejected-*.json` audit record with the evidence hash and restores
+the previous generation, or drops the empty record. A group that was created
+(receipt, live terminal or labelled space) is never discarded: recover it with
+the next allocation, or reconcile it as above.
 
 The controller may issue `helper-delegate TASK --owner OWNER --attempt A --nonce N`
 with the task's route selector for a legacy worker or after handoff/process

@@ -272,7 +272,7 @@
   # `dig +short @192.168.1.61 mini.home.local` returns exactly one address
   # BEFORE suspecting etserver.
   #
-  # air/neo are roaming laptops, shipped `enabled: false`: a closed laptop is
+  # neo is a roaming laptop, shipped `enabled: false`: a closed laptop is
   # always DOWN, which would reopen/close a self-heal issue every sleep cycle
   # (notification churn). Their et is still recovered locally by the darwin
   # et-watchdog; the central probe would add only low-value visibility. Flip to
@@ -315,22 +315,6 @@
         hosts: ["mini.home.local:2022"]
         timeout: 10s
         tags: [eternal-terminal, et, mini, lan-internal]
-
-  - type: synthetics/tcp
-    id: synthetics-air-et-tcp
-    use_output: default
-    data_stream:
-      namespace: default
-    streams:
-      - data_stream.dataset: tcp
-        type: tcp
-        id: air-et-tcp-2022
-        name: Eternal Terminal air TCP 2022
-        enabled: false # roaming laptop — see NOTE above (flip true to accept churn)
-        schedule: "@every 60s"
-        hosts: ["air.home.local:2022"]
-        timeout: 10s
-        tags: [eternal-terminal, et, air, roaming]
 
   - type: synthetics/tcp
     id: synthetics-neo-et-tcp

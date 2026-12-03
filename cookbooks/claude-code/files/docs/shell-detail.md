@@ -61,7 +61,7 @@ Origin: 2026-05-11 PR #330 — multi-line `awk -v` passed Linux CI, failed macOS
 
 `bash -n`, `ruby -c`, and `mitamae --dry-run` check syntax and resource placement only — they do NOT verify that external commands exist on the target OS. A script using a Linux-only command passes all static checks and misfires silently at runtime.
 
-**Trigger**: any shell script deployed by a cookbook that runs on macOS (`darwin.rb`, any `air` / `ohnos-macbook` role) that was written or tested on Linux.
+**Trigger**: any shell script deployed by a cookbook that runs on macOS (`darwin.rb`, any `work-pro` / `ohnos-macbook` role) that was written or tested on Linux.
 
 Before shipping, grep the script for Linux-only commands:
 
@@ -276,7 +276,7 @@ Cheapest possible check before writing any command that assumes a target host is
 hostname -s
 ```
 
-If the output matches the target, drop the ssh wrapper and run the command directly. Whenever a user message mentions a host by name (`pro`, `air`, `$service.home.local`, etc.) and the command you're about to issue depends on that host being remote, run this check first. It is also free to run as part of any "deploy this" or "restart the service on $host" workflow.
+If the output matches the target, drop the ssh wrapper and run the command directly. Whenever a user message mentions a host by name (`pro`, `work-pro`, `$service.home.local`, etc.) and the command you're about to issue depends on that host being remote, run this check first. It is also free to run as part of any "deploy this" or "restart the service on $host" workflow.
 
 Origin: 2026-04-23 weave — ssh'd to a host the session already ran on.
 

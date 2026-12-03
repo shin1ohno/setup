@@ -14,7 +14,7 @@
 # The secret lives outside ~/.claude so the agent never reads it
 # (settings.json also denies Read on ~/.config/memory-mirror/**).
 #
-# Hosts: pro-dev, mini, and neo (FLEET label). The work hosts (air, work-pro,
+# Hosts: pro-dev, mini, and neo (FLEET label). The work hosts (work-pro,
 # sh1-cloud) are excluded on purpose; every other host is skipped. The doc_key
 # prefix is written into the config (`host`) because a Mac's gethostname is
 # not stable.
