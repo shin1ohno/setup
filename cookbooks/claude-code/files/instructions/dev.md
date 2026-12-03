@@ -159,6 +159,13 @@ For a third-party SDK error string, **grep the SDK source for it before any web 
 
 Detail: see `~/.claude/docs/debugging-detail.md#read-the-source-before-researching`.
 
+<!-- section id=debugging-failure-class file=rules/debugging.md order=0130 harness=claude lazy=n -->
+## Frame the Failure Class Before Writing the Fix
+
+Ask "what failure class is this?" before "what stops this error?". Structural triggers: rotating addresses, stored tokens against a mutable endpoint, paths another process manages, timestamps/versions/hashes outliving scope. Structural → propose the class-wide fix (discovery/caching/fallback) via AskUserQuestion; transient → retry suffices. Retry alone never completes a structural fix.
+
+Detail: see `~/.claude/docs/debugging-detail.md#frame-the-failure-class`.
+
 <!-- section id=debugging-remediation-feasible file=rules/debugging.md order=0140 harness=claude lazy=n -->
 ## Verify a chosen remediation is feasible before executing it
 

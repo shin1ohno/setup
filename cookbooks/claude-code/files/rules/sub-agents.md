@@ -4,7 +4,9 @@
 Always-loaded summary. Examples and origins: `~/.claude/docs/sub-agents-detail.md` (on demand — Read it when a section pointer matches).
 
 - 1 agent = 1 task: never give multiple roles to a single agent
+- Run parallelizable tasks in parallel (Agent tool parallel calls)
 - Review gate: always include a review step for important outputs
+- Background first: any research task that does not block the next step (memory searches at conversation start, web research, catalog lookups) uses `run_in_background: true`; the main conversation never idles waiting for research
 
 ## Parallel Stream File-Exclusivity Declaration
 

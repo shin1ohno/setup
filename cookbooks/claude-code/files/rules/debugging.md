@@ -64,6 +64,12 @@ For a third-party SDK error string, **grep the SDK source for it before any web 
 
 Detail: see `~/.claude/docs/debugging-detail.md#read-the-source-before-researching`.
 
+## Frame the Failure Class Before Writing the Fix
+
+Ask "what failure class is this?" before "what stops this error?". Structural triggers: rotating addresses, stored tokens against a mutable endpoint, paths another process manages, timestamps/versions/hashes outliving scope. Structural → propose the class-wide fix (discovery/caching/fallback) via AskUserQuestion; transient → retry suffices. Retry alone never completes a structural fix.
+
+Detail: see `~/.claude/docs/debugging-detail.md#frame-the-failure-class`.
+
 ## Verify a chosen remediation is feasible before executing it
 
 After AskUserQuestion picks a remediation, run the cheapest probe proving its precondition **before** the destructive/expensive step (snapshot, commit, backup, tag, role exists; credential is not a shared rotating token; device identified by a per-device identifier). Absent → do not run it; return with feasible options.

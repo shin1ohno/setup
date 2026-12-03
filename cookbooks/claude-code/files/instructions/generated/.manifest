@@ -3,18 +3,18 @@ f0f4f14ed7f09aaf3a789a77a4db6b170bfc79bbb54fd4b6e3f6cd14a82dccb1  cookbooks/clau
 c459c045a51cc8f591b516a6a8200f757ec5b3e911de9fec34b8a383fe38db6e  cookbooks/claude-code/files/docs/knowledge-persistence.md
 fe9655b11b64f50c895bbf5be1cee273a4fc6666393f57f3a686b4db6319ef72  cookbooks/claude-code/files/instructions/generated/common.claude.md
 b40e87b9d26a19f9c57ab43a4bd25f6a0482192559ccd852287d883c5ab85957  cookbooks/claude-code/files/instructions/generated/common.codex.md
-c3756a461c57171f61089ac54581e0833821ff5ae5d559813847f5885e29ed87  cookbooks/claude-code/files/instructions/generated/cos.claude.md
+8cea600c6c61a9b2aa7802a02993a71fd57d10f02e86c65ee1887ae54dcbfd1d  cookbooks/claude-code/files/instructions/generated/cos.claude.md
 e3b1a557d23efb7177933ec9bcf84c5fe33e96b649b2f70c1bf9ba1c81526953  cookbooks/claude-code/files/instructions/generated/cos.codex.md
-563e2bdefa539035f48458226c07f98c6ba70645808ef1363c7f30fc2cfab1ff  cookbooks/claude-code/files/instructions/generated/dev.claude.md
+1f44e0b71a9158f1a988c8787738bd6f21d02149b2be303f49873d8d742b4236  cookbooks/claude-code/files/instructions/generated/dev.claude.md
 9ee38b4815f3eb0c781b77cc59ce89cfb3b7b2d154b3ad7eac975f8654e18c0d  cookbooks/claude-code/files/instructions/generated/dev.codex.md
 cc194e84f783f40c88925f7ce1b11810c397a51b53bccce81016e85111711168  cookbooks/claude-code/files/instructions/generated/writing.claude.md
 8d4a017d923cf5ac26dec84d850db267212fb8535df1327290c5cfd1b44ea64a  cookbooks/claude-code/files/instructions/generated/writing.codex.md
 f57343ad47659010b082a1614a19420e19745cf273f2acaed6d9f9baa5c1f3cd  cookbooks/claude-code/files/rules/adversarial-review.md
 2de9f2121b3a27b15ec7d169b5b36b8f2cded9ba2dc4cfaa7f61691bad67dcfc  cookbooks/claude-code/files/rules/ask-user-question.md
-7313a048eb2eb5340a3ead366db0b419ba73c1bf80004f27d4809624be0f752c  cookbooks/claude-code/files/rules/debugging.md
+64830d2a5e3f7c9f8f50a7d0608bc645dd75ffb015544ccd553127134a5e1f2d  cookbooks/claude-code/files/rules/debugging.md
 0130bd628389e7e683788930ea3cccd55f399cde9af750ff25c6c409dfbe027f  cookbooks/claude-code/files/rules/git-commit.md
 792cea4c8a43cb6f9500a46afb52641064856aa2cc1cdf957fc4f401f28f9f7e  cookbooks/claude-code/files/rules/planning.md
-7413fe131409f4b6e25753a51d93b95c30224489e109ff6c8698719ac4418d83  cookbooks/claude-code/files/rules/sub-agents.md
+209c6c97e98d6e102721f98f0ac81ee22a1388ed5c92460ab5767cada7b45191  cookbooks/claude-code/files/rules/sub-agents.md
 section adversarial-review dev rules/adversarial-review.md 0010 neutral n
 section agents-bp-denominator-claim-source common AGENTS.md 0220 neutral n
 section agents-bp-domain-term-verification common AGENTS.md 0190 neutral n
@@ -90,6 +90,7 @@ section debugging-auth-gate-live-token dev rules/debugging.md 0050 neutral n
 section debugging-background-wait dev rules/debugging.md 0170 neutral n
 section debugging-chain-verify-fix dev rules/debugging.md 0150 claude n
 section debugging-comparison-harness dev rules/debugging.md 0180 neutral n
+section debugging-failure-class dev rules/debugging.md 0130 claude n
 section debugging-fix-loop-escalation dev rules/debugging.md 0100 claude n
 section debugging-no-repro-push dev rules/debugging.md 0090 neutral n
 section debugging-noisy-non-failure dev rules/debugging.md 0030 neutral n
