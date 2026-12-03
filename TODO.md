@@ -197,6 +197,19 @@
   §3.1); then F3 (SH1-64) in setup (ssh-keys role split, real-read gate,
   `insteadOf` retirement on CT 104 root, pro-dev and mini, seed-line removal
   after the user approves the target list).
+- **Progress (2026-12-03)**: `cookbooks/ssh-keys` now trusts only operator
+  seats (ssh.user + ssh.key_file, or client_only), so the service-host keys
+  leave the managed `authorized_keys` section of every host the orchestrator
+  converges (PVE root, CT 104 root). Three files have no scheduled converge
+  and still trust the seven service keys until an owner-run
+  `COOKBOOK=ssh-keys ./bin/mitamae local test-cookbook.rb` at the merge
+  commit: mini `/Users/shin1ohno/.ssh/authorized_keys`, work-pro
+  `/Users/sh1/.ssh/authorized_keys` and pro-dev
+  `/home/shin1ohno/.ssh/authorized_keys`. Still open: the own-CT seed lines
+  (each service CT's own key in its root `authorized_keys`, on CT 116, 119
+  and 120); every service CT can still read the pro operator-seat private key
+  through `pve-bootstrap-ssm` until the role split's phase 1 (per-machine
+  principals); the GitHub registrations.
 
 ## CT 104 root holds the admin (`sh1admn`) static key (Medium)
 
