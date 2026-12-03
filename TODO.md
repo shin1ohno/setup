@@ -197,6 +197,11 @@
   §3.1); then F3 (SH1-64) in setup (ssh-keys role split, real-read gate,
   `insteadOf` retirement on CT 104 root, pro-dev and mini, seed-line removal
   after the user approves the target list).
+- **Progress (2026-12-03)**: `cookbooks/ssh-keys` now trusts only operator
+  seats (ssh.user + ssh.key_file, or client_only), so the service-host keys
+  left every managed `authorized_keys` section. Still open: the unmanaged seed
+  lines (each service CT's own key in its root `authorized_keys`), the GitHub
+  registrations and the per-host read scope.
 
 ## CT 104 root holds the admin (`sh1admn`) static key (Medium)
 
