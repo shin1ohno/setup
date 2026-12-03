@@ -26,6 +26,18 @@ global:
 rule_files:
   - /etc/prometheus/alerts/*.yml
 
+# Alertmanager (docker-compose profile `alerting`) delivers an allowlist of
+# critical alerts to SNS without going through Elasticsearch. While it is not
+# running (the [alertmanager] AWS profile not yet placed on this host),
+# Prometheus only logs failed sends; rule evaluation is unaffected.
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+      basic_auth:
+        username: prometheus
+        password_file: /etc/prometheus/alertmanager-client/password
+
 scrape_configs:
   - job_name: node-monitoring
     honor_labels: true

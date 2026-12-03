@@ -18,6 +18,7 @@ groups:
         for: 2m
         labels:
           severity: critical
+          notify: email
         annotations:
           summary: "Elasticsearch cluster es-home-monitor is RED (2m+)"
           description: >
@@ -47,6 +48,7 @@ groups:
         for: 5m
         labels:
           severity: critical
+          notify: email
         annotations:
           summary: "Elasticsearch cluster health unknown from all nodes (5m+)"
           description: >
@@ -79,6 +81,7 @@ groups:
         for: 5m
         labels:
           severity: warning
+          notify: email
         annotations:
           summary: "ES cluster-health metric absent from all es nodes (5m+)"
           description: >
@@ -104,3 +107,48 @@ groups:
             the es_monitor probe). The off-host S3 backup — the only recovery
             path for a hardware-induced corrupt index — is not running.
             Runbook: ssh root@192.168.1.10 'pct exec 112 -- bash -lc "set -a; . /etc/elasticsearch/elasticsearch-secrets.env; set +a; curl -sk --cacert /etc/elasticsearch/certs/ca.crt -u elastic:\$ELASTIC_PASSWORD https://192.168.1.77:9200/_slm/policy/daily-snapshot?pretty"'
+
+      # Disk and block alerts. Fed by elasticsearch_node_disk_used_percent and
+      # elasticsearch_blocked_indices from es-cluster-health.sh. On 2026-12-03
+      # the nodes crossed the flood-stage watermark (95%) and ES put
+      # read_only_allow_delete on 104 indices while the health color stayed
+      # green, so no alert above fired. max() drops series labels, so nothing
+      # a scraped host writes can reach the email text.
+      - alert: ESDiskAboveLowWatermark
+        expr: max(elasticsearch_node_disk_used_percent) >= 85
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An ES data node is above the low disk watermark (85%)"
+          description: >
+            ES stops allocating new shards to that node. The data lives on the
+            PVE pool rpool, shared with other LXCs; check ILM retention
+            (lxc-elasticsearch bootstrap-init.sh) and rpool usage.
+
+      - alert: ESDiskAboveHighWatermark
+        expr: max(elasticsearch_node_disk_used_percent) >= 90
+        for: 5m
+        labels:
+          severity: critical
+          notify: email
+        annotations:
+          summary: "An ES data node is above the high disk watermark (90%)"
+          description: >
+            ES moves shards away and, at 95%, makes every index read-only, which
+            stops ccs session ingest and memory MCP writes. Free rpool space or
+            shorten ILM retention before flood-stage.
+
+      - alert: ESWriteBlocked
+        expr: max(elasticsearch_blocked_indices) > 0
+        for: 2m
+        labels:
+          severity: critical
+          notify: email
+        annotations:
+          summary: "Elasticsearch has indices with a block (read-only)"
+          description: >
+            At least one index carries a cluster-state block, usually
+            read_only_allow_delete from the flood-stage watermark. ES lifts it
+            by itself once every node is below the high watermark (90%).
+            Runbook: _cluster/state/blocks and _cat/allocation from an es node.

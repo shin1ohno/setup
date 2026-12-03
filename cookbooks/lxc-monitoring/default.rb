@@ -372,6 +372,83 @@ remote_file "#{deploy_dir}/alerts/mitamae-gates.yml" do
   notifies :run, "execute[restart monitoring]"
 end
 
+# Heartbeat for the Alertmanager -> SNS path; see files/alerts/alert-path.yml.
+remote_file "#{deploy_dir}/alerts/alert-path.yml" do
+  source "files/alerts/alert-path.yml"
+  owner user
+  group group
+  mode "0644"
+  notifies :run, "execute[restart monitoring]"
+end
+
+# === Alertmanager (compose profile `alerting`) ===
+#
+# The alert path that does not go through Elasticsearch: an allowlist of
+# critical alerts and a 15-minute heartbeat go to SNS (home-monitor
+# alertmanager.tf). Its AWS key is NOT in SSM for pve-bootstrap-ssm (every LXC
+# holds that profile); an operator places it once as the [alertmanager]
+# profile in /root/.aws/credentials:
+#   aws ssm get-parameter ... /home-monitor/iam/alertmanager/... \
+#     | bin/bootstrap-lxc-creds (single-profile mode, profile alertmanager, --stdin) 111
+# Until then Alertmanager stays off and Prometheus only logs failed sends.
+# render-alertmanager.sh (as root) writes the runtime files owned by uid
+# 65534, the user both images run as, mode 0400; see that script's header.
+alerting_ready = begin
+  File.read("/root/.aws/credentials").match?(/^\[alertmanager\]\s*$/)
+rescue StandardError
+  false
+end
+# COMPOSE_PROFILES rather than the flag, so docker compose and `config
+# --services` both see the profile.
+compose_profile = alerting_ready ? "COMPOSE_PROFILES=alerting " : ""
+unless alerting_ready
+  MItamae.logger.warn("lxc-monitoring: no [alertmanager] profile in /root/.aws/credentials; " \
+                      "Alertmanager stays off (an operator places it with bin/bootstrap-lxc-creds, profile alertmanager, --stdin, CT 111)")
+end
+
+package "apache2-utils" # htpasswd -B for Alertmanager's bcrypt basic-auth hash
+
+alertmanager_src = "#{deploy_dir}/alertmanager-src"
+render_alertmanager = "#{node[:setup][:root]}/lxc-monitoring/render-alertmanager.sh"
+
+directory alertmanager_src do
+  owner user
+  group group
+  mode "755"
+end
+
+%w[alertmanager.yml.tmpl email.tmpl].each do |f|
+  remote_file "#{alertmanager_src}/#{f}" do
+    source "files/alertmanager/#{f}"
+    owner user
+    group group
+    mode "0644"
+    notifies :run, "execute[render alertmanager]"
+  end
+end
+
+remote_file render_alertmanager do
+  source "files/render-alertmanager.sh"
+  owner "root"
+  group "root"
+  mode "0755"
+  notifies :run, "execute[render alertmanager]"
+end
+
+# Runs every converge unless check says the outputs are current (0) or only
+# the operator's key is missing (3). Exit 4 (STS unreachable or the key
+# rejected) is logged and does not fail the converge: one failing resource
+# here would stop every other CT 111 change. That failure still surfaces,
+# because the heartbeat stops and the CloudWatch dead man's alarm mails the
+# owner.
+execute "render alertmanager" do
+  command "#{render_alertmanager} apply #{deploy_dir} #{aws_region}; rc=$?; " \
+          "[ $rc -eq 4 ] && echo 'lxc-monitoring: WARN render-alertmanager could not name the AWS account' >&2; " \
+          "[ $rc -eq 0 ] || [ $rc -eq 4 ]"
+  not_if "#{render_alertmanager} check #{deploy_dir} #{aws_region}; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 3 ]"
+  notifies :run, "execute[restart monitoring]"
+end
+
 # Vector (RTX syslog → Elasticsearch). Replaces the prior Promtail syslog
 # target: RTX1210/RTX830 firmware emits non-standard syslog (`<PRI>tag msg`
 # with no TIMESTAMP/HOSTNAME) that neither RFC5424 nor RFC3164 strict
@@ -652,7 +729,7 @@ project_name = File.basename(deploy_dir)
 # CLAUDE.md "Docker Build in Unprivileged PVE LXC" rule. No subdir-context
 # Dockerfiles here (only image pulls), so classic builder is sufficient.
 execute "ensure monitoring running" do
-  command "DOCKER_BUILDKIT=0 docker compose -f #{compose_path} up -d"
+  command "#{compose_profile}DOCKER_BUILDKIT=0 docker compose -f #{compose_path} up -d"
   user user
   # Gate on .env (grafana/pve-exporter/elastic env vars), snmp.yml
   # (bind-mounted into snmp-exporter — Docker creates a directory if the
@@ -666,7 +743,8 @@ execute "ensure monitoring running" do
     test -f #{env_output_path} || exit 1;
     test -f #{snmp_yml_path} || exit 1;
     test -f #{elastic_ca_target} || exit 1;
-    expected=$(docker compose -f #{compose_path} config --services 2>/dev/null | sort | tr '\\n' ' ');
+    test -f #{deploy_dir}/alertmanager-client/password || exit 1;
+    expected=$(#{compose_profile}docker compose -f #{compose_path} config --services 2>/dev/null | sort | tr '\\n' ' ');
     [ -n "$expected" ] || exit 1;
     running=$(docker ps --filter "label=com.docker.compose.project=#{project_name}"
                         --filter status=running --format '{{.Label "com.docker.compose.service"}}'
@@ -691,7 +769,7 @@ execute "restart monitoring" do
   # was removed from the compose in the Vector migration; without
   # --remove-orphans, the old promtail container kept running and
   # holding UDP 514 so the new vector container couldn't bind).
-  command "DOCKER_BUILDKIT=0 docker compose -f #{compose_path} up -d --force-recreate --remove-orphans"
+  command "#{compose_profile}DOCKER_BUILDKIT=0 docker compose -f #{compose_path} up -d --force-recreate --remove-orphans"
   user user
   action :nothing
   # Skip when .env was not generated, snmp.yml hasn't been rendered, or
@@ -701,7 +779,10 @@ execute "restart monitoring" do
   # snmp.yml would leave snmp-exporter crash-looping; missing
   # elastic-ca.crt would leave Vector crash-looping with tls.ca_file
   # pointing at a directory. Same guard pattern as cookbooks/lxc-hydra.
-  only_if "test -f #{env_output_path} && test -f #{snmp_yml_path} && test -f #{elastic_ca_target}"
+  # The Alertmanager password file is bind-mounted into prometheus; Docker
+  # would create a directory in its place if it were missing.
+  only_if "test -f #{env_output_path} && test -f #{snmp_yml_path} && test -f #{elastic_ca_target} && " \
+          "test -f #{deploy_dir}/alertmanager-client/password"
 end
 
 # MCP fleet health monitoring — extracted to its own cookbook in Phase 7
