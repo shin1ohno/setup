@@ -46,7 +46,8 @@
       "mcp__claude_ai_memory__memory_stats"
     ],
     "ask": [
-      "Bash(git push)"
+      "Bash(git push)",
+      "Bash(git -C * push)"
     ],
     "deny": [
       "Bash(sudo:*)",
@@ -75,7 +76,27 @@
       "Read(~/.config/memory-mirror/**)",
       "Read(id_rsa)",
       "Read(id_ed25519)",
-      "Edit(.env*)"
+      "Edit(.env*)",
+      "Bash(git -C * push --force*)",
+      "Bash(git -C * push -f*)",
+      "Bash(git -C * push --mirror*)",
+      "Bash(git -C * push --delete*)",
+      "Bash(git -C * push origin --force*)",
+      "Bash(git -C * push origin -f*)",
+      "Bash(git -C * push origin --mirror*)",
+      "Bash(git -C * push origin --delete*)",
+      "Bash(git -C * push origin -d*)",
+      "Bash(git -C * push -u origin --force*)",
+      "Bash(git -C * push -u origin -f*)",
+      "Bash(git -C * push origin main)",
+      "Bash(git -C * push -u origin main)",
+      "Bash(git -C * push origin HEAD:main)",
+      "Bash(git -C * reset)",
+      "Bash(git -C * reset *)",
+      "Bash(git -C * rebase)",
+      "Bash(git -C * rebase *)",
+      "Bash(git -C * push origin HEAD)",
+      "Bash(git -C * push origin HEAD *)"
     ]
   },
   "hooks": {
