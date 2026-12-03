@@ -652,6 +652,14 @@ jobs:
         # unreachable/lock/mismatch/unverified; verified same-SHA throttled).
         bash cookbooks/auto-mitamae-target/test/run-state-scenarios.sh
 
+    - name: apply-pve-lxcs recovery tool scenarios (role split T8a)
+      run: |
+        # Runs the PRODUCTION bin/apply-pve-lxcs with pct / git stand-ins:
+        # pct exec per CT (local for the PVE host row), a detached checkout
+        # of the given SHA (never git pull), AWS_PROFILE=pve-bootstrap-ssm for
+        # mitamae, refusals, per-host failure, the runner's lock.
+        bash test/bin/apply-pve-lxcs.sh
+
     - name: mac-block-tracker scenarios
       run: |
         # Runs the PRODUCTION tracker unmodified with dig / ip / aws / ssh

@@ -1,58 +1,128 @@
 #!/usr/bin/env bash
-# bin/apply-pve-lxcs — apply pve/lxc-<host>.rb to all PVE-virtualized
-# LXCs in parallel via SSH.
+# bin/apply-pve-lxcs — recovery tool: converge hosts of the auto-mitamae push
+# set WITHOUT going through mitamae-runner, from the PVE host.
 #
-# Assumes:
-#   - LAN-internal DNS resolves "<host><HOSTNAME_SUFFIX>" for each host
-#     (default suffix .home.local matches the home-router DNS;
-#     LXCs are NOT on Tailscale, so bare names do not resolve via
-#     Magic DNS)
-#   - shared setup repo at REPO_PATH on each target (default /root/setup)
-#   - passwordless sudo for the SSH user on each LXC
+# Use it when a host's runner refuses valid commands (for example after a
+# runner grammar change) or the orchestrator cannot reach it. Normal
+# converges go through the orchestrator; to force one through the runner,
+# delete /var/lib/auto-mitamae/apply-state on the host instead.
 #
-# Usage:
-#   bin/apply-pve-lxcs                       # all 10 LXCs in parallel
-#   bin/apply-pve-lxcs hydra weave           # subset only
-#   PARALLEL_JOBS=2 bin/apply-pve-lxcs       # cap concurrency
-#   REPO_PATH=/opt/setup bin/apply-pve-lxcs
-#   HOSTNAME_SUFFIX="" bin/apply-pve-lxcs    # bare names (use ssh aliases)
+# Runs on the PVE host as root. For each label it looks up ct_id and role in
+# the committed hosts.json (the orchestrator's push set) and runs, inside the
+# CT through `pct exec <ct_id>` (locally for the row whose ct_id is null, the
+# PVE host itself):
+#   cd /root/setup
+#   git fetch origin main && git checkout --detach <sha>
+#   AWS_PROFILE=pve-bootstrap-ssm ./bin/mitamae local <role>
+# under the runner's own lock, so it never races an orchestrator converge.
+# `pct exec` needs no SSH trust into the CT (no CT root trusts a PVE
+# identity), and AWS_PROFILE matches the runner's export, so bare
+# require_external_auth gates resolve the fleet profile instead of
+# [default].
+#
+# Usage (on the PVE host):
+#   bin/apply-pve-lxcs [--sha <40-hex>] <label>...   # labels from hosts.json
+#   bin/apply-pve-lxcs [--sha <40-hex>] --all
+#   bin/apply-pve-lxcs --list
+# Without --sha the tool applies the current origin/main head, read with
+# `git ls-remote` (no ref of the local checkout changes). Hosts run one at a
+# time; the exit status is non-zero if any host failed.
+#
+# Test hooks (test/bin/apply-pve-lxcs.sh): APPLY_PVE_LXCS_HOSTS_JSON,
+# APPLY_PVE_LXCS_REPO_PATH, APPLY_PVE_LXCS_LOCK_FILE, APPLY_PVE_LXCS_SOURCE_REPO.
 
 set -euo pipefail
 
-REPO_PATH="${REPO_PATH:-/root/setup}"
-PARALLEL_JOBS="${PARALLEL_JOBS:-4}"
-HOSTNAME_SUFFIX="${HOSTNAME_SUFFIX-.home.local}"
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SOURCE_REPO="${APPLY_PVE_LXCS_SOURCE_REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+HOSTS_JSON="${APPLY_PVE_LXCS_HOSTS_JSON:-$SOURCE_REPO/cookbooks/auto-mitamae-orchestrator/files/hosts.json}"
+REPO_PATH="${APPLY_PVE_LXCS_REPO_PATH:-/root/setup}"
+LOCK_FILE="${APPLY_PVE_LXCS_LOCK_FILE:-/var/lock/auto-mitamae.lock}"
+LOCK_WAIT_SEC="${APPLY_PVE_LXCS_LOCK_WAIT_SEC:-900}"
 
-declare -a hosts=(
-  consent
-  housekeeping
-  hydra
-  memory
-  pro-dev
-  pro-router
-  roon
-  roon-mcp
-  samba
-  weave
-)
-[ "$#" -gt 0 ] && hosts=("$@")
+[[ "$REPO_PATH" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "apply-pve-lxcs: bad REPO_PATH [$REPO_PATH]" >&2; exit 2; }
+[[ "$LOCK_FILE" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "apply-pve-lxcs: bad LOCK_FILE [$LOCK_FILE]" >&2; exit 2; }
+[[ "$LOCK_WAIT_SEC" =~ ^[0-9]+$ ]] || { echo "apply-pve-lxcs: bad LOCK_WAIT_SEC [$LOCK_WAIT_SEC]" >&2; exit 2; }
 
-apply_one() {
-  local host=$1
-  local target="${host}${HOSTNAME_SUFFIX}"
-  local recipe="pve/lxc-${host}.rb"
-  ssh -o BatchMode=yes "${target}" \
-    "sudo -n bash -c 'set -euo pipefail; cd ${REPO_PATH} && git pull --ff-only && ./bin/setup && ./bin/mitamae local ${recipe}'"
+usage() {
+  sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  exit 2
 }
-export -f apply_one
-export REPO_PATH HOSTNAME_SUFFIX
 
-if command -v parallel >/dev/null 2>&1; then
-  printf '%s\n' "${hosts[@]}" \
-    | parallel -j "${PARALLEL_JOBS}" --line-buffer --tag apply_one {}
-else
-  for h in "${hosts[@]}"; do
-    printf '==> %s\n' "$h"
-    apply_one "$h"
-  done
+die() { echo "apply-pve-lxcs: $*" >&2; exit 2; }
+
+command -v jq >/dev/null 2>&1 || die "jq is required"
+[[ -r "$HOSTS_JSON" ]] || die "cannot read $HOSTS_JSON"
+jq -e 'type == "array" and length > 0' "$HOSTS_JSON" >/dev/null 2>&1 \
+  || die "$HOSTS_JSON is not a non-empty JSON array"
+
+sha=""
+all=0
+labels=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --sha) [[ $# -ge 2 ]] || usage; sha="$2"; shift 2 ;;
+    --sha=*) sha="${1#--sha=}"; shift ;;
+    --all) all=1; shift ;;
+    --list) jq -r '.[] | "\(.label)\t\(.ct_id // "local")\t\(.role)"' "$HOSTS_JSON"; exit 0 ;;
+    -h|--help) usage ;;
+    -*) die "unknown option $1" ;;
+    *) labels+=("$1"); shift ;;
+  esac
+done
+
+if [[ "$all" -eq 1 ]]; then
+  [[ ${#labels[@]} -eq 0 ]] || die "--all takes no labels"
+  mapfile -t labels < <(jq -r '.[].label' "$HOSTS_JSON")
+fi
+[[ ${#labels[@]} -gt 0 ]] || usage
+
+if [[ -z "$sha" ]]; then
+  sha=$(git -C "$SOURCE_REPO" ls-remote origin refs/heads/main | awk 'NR == 1 {print $1}')
+fi
+[[ "$sha" =~ ^[a-f0-9]{40}$ ]] || die "not a 40-hex SHA: [$sha]"
+
+# The command run inside the target. Every interpolated value is validated
+# above or below against a strict pattern, so no quoting can be broken.
+remote_script() { # role
+  cat <<SCRIPT
+set -euo pipefail
+exec 9>"$LOCK_FILE"
+flock -w $LOCK_WAIT_SEC 9 || { echo "apply-pve-lxcs: lock $LOCK_FILE busy for ${LOCK_WAIT_SEC}s" >&2; exit 75; }
+cd "$REPO_PATH"
+git fetch --quiet origin main
+git checkout --quiet --detach $sha
+export AWS_PROFILE=pve-bootstrap-ssm
+exec ./bin/mitamae local $1
+SCRIPT
+}
+
+failed=()
+for label in "${labels[@]}"; do
+  [[ "$label" =~ ^[a-z0-9-]+$ ]] || die "invalid label [$label]"
+  row=$(jq -c --arg l "$label" '[.[] | select(.label == $l)]' "$HOSTS_JSON")
+  [[ $(jq 'length' <<<"$row") -eq 1 ]] || die "label [$label] matches $(jq 'length' <<<"$row") rows of $HOSTS_JSON"
+  role=$(jq -r '.[0].role' <<<"$row")
+  ct_id=$(jq -r '.[0].ct_id // ""' <<<"$row")
+  [[ "$role" =~ ^pve/[a-z0-9-]+\.rb$ ]] || die "label [$label] has role [$role] outside pve/<name>.rb"
+  [[ -z "$ct_id" || "$ct_id" =~ ^[0-9]+$ ]] || die "label [$label] has ct_id [$ct_id]"
+
+  if [[ -z "$ct_id" ]]; then
+    echo "==> $label (local) $role @ $sha"
+    if bash -c "$(remote_script "$role")"; then rc=0; else rc=$?; fi
+  else
+    echo "==> $label (CT $ct_id) $role @ $sha"
+    if pct exec "$ct_id" -- bash -c "$(remote_script "$role")"; then rc=0; else rc=$?; fi
+  fi
+  if [[ "$rc" -eq 0 ]]; then
+    echo "<== $label ok"
+  else
+    echo "<== $label FAILED (exit $rc)" >&2
+    failed+=("$label")
+  fi
+done
+
+if [[ ${#failed[@]} -gt 0 ]]; then
+  echo "apply-pve-lxcs: failed: ${failed[*]}" >&2
+  exit 1
 fi
