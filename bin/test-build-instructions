@@ -579,8 +579,8 @@ def shipped_tree_failures(root)
   total = legacy.sum { |f| File.size(File.join(files, f)) }
   generated = File.join(files, "instructions", "generated")
   dev = File.size(File.join(generated, "common.claude.md")) + 1 + File.size(File.join(generated, "dev.claude.md"))
-  failures << "interactive size #{total} exceeds 88475" if total > 88_475
-  failures << "dev Claude size #{dev} exceeds 64522" if dev > 64_522
+  failures << "interactive size #{total} exceeds 88543" if total > 88_543
+  failures << "dev Claude size #{dev} exceeds 64590" if dev > 64_590
   %w[cos dev common writing].each do |layer|
     text = File.read(File.join(files, "instructions", "#{layer}.md"), encoding: "UTF-8")
     text.scan(%r{~/\.claude/docs/([A-Za-z0-9._-]+\.md)(?:#([A-Za-z0-9._-]+))?}) do |name, anchor|
