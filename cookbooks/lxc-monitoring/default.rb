@@ -406,7 +406,16 @@ unless alerting_ready
                       "Alertmanager stays off (an operator places it with bin/bootstrap-lxc-creds, profile alertmanager, --stdin, CT 111)")
 end
 
-package "apache2-utils" # htpasswd -B for Alertmanager's bcrypt basic-auth hash
+# htpasswd -B for the bcrypt basic-auth hash. Not a `package` resource: on
+# 2026-12-03 a stale apt index (404 for a superseded .deb) failed that
+# resource and stopped every CT 111 converge. Refresh the index first, and
+# warn rather than fail; render-alertmanager.sh then cannot hash and the
+# heartbeat stops, which the CloudWatch dead man's alarm reports.
+execute "install apache2-utils for Alertmanager basic auth" do
+  command "(apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq apache2-utils) || " \
+          "echo 'lxc-monitoring: WARN could not install apache2-utils (htpasswd)' >&2"
+  not_if "command -v htpasswd"
+end
 
 alertmanager_src = "#{deploy_dir}/alertmanager-src"
 render_alertmanager = "#{node[:setup][:root]}/lxc-monitoring/render-alertmanager.sh"
@@ -436,15 +445,14 @@ remote_file render_alertmanager do
 end
 
 # Runs every converge unless check says the outputs are current (0) or only
-# the operator's key is missing (3). Exit 4 (STS unreachable or the key
-# rejected) is logged and does not fail the converge: one failing resource
-# here would stop every other CT 111 change. That failure still surfaces,
-# because the heartbeat stops and the CloudWatch dead man's alarm mails the
-# owner.
+# the operator's key is missing (3). Any failure (4: STS unreachable or the
+# key rejected; anything else: a missing tool or a broken template) is
+# logged and does not fail the converge: one failing resource here would
+# stop every other CT 111 change. It still surfaces, because the heartbeat
+# stops and the CloudWatch dead man's alarm mails the owner.
 execute "render alertmanager" do
   command "#{render_alertmanager} apply #{deploy_dir} #{aws_region}; rc=$?; " \
-          "[ $rc -eq 4 ] && echo 'lxc-monitoring: WARN render-alertmanager could not name the AWS account' >&2; " \
-          "[ $rc -eq 0 ] || [ $rc -eq 4 ]"
+          "[ $rc -eq 0 ] || echo \"lxc-monitoring: WARN render-alertmanager exited $rc\" >&2; true"
   not_if "#{render_alertmanager} check #{deploy_dir} #{aws_region}; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 3 ]"
   notifies :run, "execute[restart monitoring]"
 end
