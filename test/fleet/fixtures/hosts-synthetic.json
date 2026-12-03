@@ -1,0 +1,6 @@
+[
+  {"host": "198.51.100.12", "user": "root", "role": "pve/lxc-example-b.rb", "label": "host-b", "ct_id": 902},
+  {"host": "198.51.100.13", "user": "root", "role": "pve/lxc-example-c.rb", "label": "host-c", "ct_id": 903},
+  {"host": "198.51.100.11", "user": "root", "role": "pve/lxc-example-a.rb", "label": "host-a", "ct_id": 901},
+  {"host": "198.51.100.10", "user": "root", "role": "pve/example-d.rb",     "label": "host-d"}
+]

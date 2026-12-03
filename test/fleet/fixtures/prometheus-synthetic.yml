@@ -1,0 +1,12 @@
+# Synthetic prometheus.yml: one static node-* job for a host outside the
+# registry, one non-node job.
+scrape_configs:
+  - job_name: node-host-z
+    honor_labels: true
+    static_configs:
+      - targets: ["host-z.example.test:9100"]
+        labels:
+          host: host-z
+  - job_name: blackbox
+    static_configs:
+      - targets: ["198.51.100.99"]

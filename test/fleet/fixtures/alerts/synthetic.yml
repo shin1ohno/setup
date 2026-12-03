@@ -1,0 +1,9 @@
+# Synthetic alert rules: one exact job name the render must keep, one regex
+# matcher that names no job.
+groups:
+  - name: synthetic
+    rules:
+      - alert: SyntheticHeartbeat
+        expr: max(up{job="node-host-a"}) == 1
+      - alert: SyntheticNodeDown
+        expr: up{job=~"node-.*"} == 0
