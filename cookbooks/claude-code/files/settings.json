@@ -176,6 +176,11 @@
             "type": "command",
             "command": "~/.claude/hooks/ruby-shim ~/.claude/hooks/mirror-file-memory.rb",
             "timeout": 60
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/ruby-shim ~/.claude/hooks/warn-memory-index-line.rb",
+            "timeout": 5
           }
         ]
       },
@@ -298,8 +303,8 @@
     "security-guidance@claude-plugins-official": true,
     "commit-commands@claude-plugins-official": true,
     "skill-creator@claude-plugins-official": true,
-    "plugin-dev@claude-plugins-official": true,
-    "hookify@claude-plugins-official": true,
+    "plugin-dev@claude-plugins-official": false,
+    "hookify@claude-plugins-official": false,
     "claude-code-setup@claude-plugins-official": true,
     "mcp-server-dev@claude-plugins-official": true,
     "feature-dev@claude-plugins-official": true,
@@ -313,6 +318,7 @@
     "crit@crit": true,
     "fractal@plasma": true
   },
+  "skillListingBudgetFraction": 0.005,
   "enableAllProjectMcpServers": true,
   "skipDangerousModePermissionPrompt": true,
   "theme": "auto",

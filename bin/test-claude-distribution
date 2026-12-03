@@ -97,6 +97,11 @@ Dir.mktmpdir("distribution-graph-") do |home|
   old = Graph.new(home)
   old.evaluate(File.read(File.join(COOKBOOK, "testdata/default-before-distribution-split.rb")),
                File.join(COOKBOOK, "default.rb"))
+  # The memory index warning hook is an explicit post-split addition.
+  old.rows << ["remote_file", "#{home}/.claude/hooks/warn-memory-index-line.rb", {
+    "source" => ["files/hooks/warn-memory-index-line.rb"], "owner" => ["fixture-user"],
+    "group" => ["fixture-group"], "mode" => ["755"], "action" => [:create],
+  }]
   current = Graph.new(home)
   current.evaluate(File.read(File.join(COOKBOOK, "default.rb")), File.join(COOKBOOK, "default.rb"))
 
@@ -114,6 +119,12 @@ Dir.mktmpdir("distribution-graph-") do |home|
     refused = true
   end
   raise "graph must refuse unrelated commands" unless refused
+  # The four retired skills need explicit post-split delete resources.
+  %w[verify-cognee verify-data-integrity ingest-batch].each do |skill|
+    old.rows << ["file", "#{home}/.claude/skills/#{skill}/SKILL.md", {"action" => [:delete]}]
+    old.rows << ["directory", "#{home}/.claude/skills/#{skill}", {"action" => [:delete]}]
+  end
+  old.rows << ["file", "#{home}/.claude/skills/ingest-pdf.md", {"action" => [:delete]}]
   expected_profile_resources = %w[.agents .agents/profiles .claude .claude/agents .agents/codex-homes]
     .map { |dir| ["directory", "#{home}/#{dir}"] }
   %w[common dev cos writing].each do |profile|
@@ -174,6 +185,6 @@ Dir.mktmpdir("distribution-graph-") do |home|
       }
     end
   end
-  puts "Local resource declarations match the pre-split fixture (including every hook) plus the #{profiles.rows.size} worker-profile resources."
+  puts "Local resource declarations match the pre-split fixture (including every hook) plus the #{profiles.rows.size} worker-profile resources and explicit additions."
   puts "Cloud declares only instruction, skill and agent distribution."
 end
