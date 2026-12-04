@@ -322,6 +322,112 @@ class AgyDispatchTest(unittest.TestCase):
                     tasks.run(args, root)
             self.assertEqual(tasks.read_task(root, task['id']), task)
 
+    def frozen_agy(self, directory):
+        """A task-local default snapshot built from the plan shape bin/worker-profile writes."""
+        root = Path(directory)
+        task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'starting', 'contract': 'envelope-v1',
+                'quota_policy': 'auto-v1', 'cwd': directory, 'origin': {'receipt_sha256': 'a' * 64},
+                'history': [], 'attempts': []}
+        task_dir = root / task['id']
+        task_dir.mkdir()
+        executable = task_dir / 'native-agy'
+        executable.write_bytes(b'inert native fixture')
+        executable.chmod(0o700)
+        digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+        catalog = task_dir / 'catalog.json'
+        catalog.write_text(json.dumps({'schema': 'agy-catalog-v1', 'executable': str(executable),
+            'executable_sha256': digest, 'models': [{'id': 'gemini-4-hydrogen-medium',
+                                                     'label': 'Gemini 4 Hydrogen (Medium)'}]}))
+        plan = {'harness': 'agy', 'route': 'herdr1', 'cwd': directory, 'profile': 'dev',
+                'model': 'gemini-4-hydrogen-medium', 'effort': 'medium', 'reason': 'owner agy cell',
+                'task_id': task['id'], 'owner_epoch': placement.owner_epoch(task), 'origin_receipt_sha256': 'a' * 64,
+                'profile_isolated': False, 'launch_ready': False, 'native_route_supported': True,
+                'profile_file': None, 'instruction_bytes': None, 'instruction_sha256': None,
+                'argv': ['agy', '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium'],
+                'env_set': {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}, 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL'],
+                'catalog_path': str(catalog), 'catalog_sha256': hashlib.sha256(catalog.read_bytes()).hexdigest(),
+                'native_executable': str(executable), 'native_executable_sha256': digest}
+        plan_file = task_dir / 'plan.json'
+        plan_file.write_text(json.dumps(plan))
+        return root, task, plan, plan_file
+
+    def test_agy_prompt_and_resume_use_native_flags_once(self):
+        session = '63203c83-4313-414d-a39a-981ab955448c'
+        fresh = agy.launch_argv('agy', 'gemini-4-hydrogen-medium', 'medium', '/safe/log', 'first turn')
+        self.assertEqual(fresh, ['agy', '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium',
+                                 '--log-file', '/safe/log', '--prompt-interactive', 'first turn'])
+        self.assertEqual(fresh.count('--prompt-interactive'), 1)
+        self.assertEqual(fresh.count('first turn'), 1)
+        resumed = agy.launch_argv('agy', 'gemini-4-hydrogen-medium', 'medium', '/safe/log', 'next turn', session)
+        self.assertEqual(resumed[:3], ['agy', '--conversation', session])
+        self.assertEqual(resumed[-2:], ['--prompt-interactive', 'next turn'])
+        self.assertNotIn('first turn', resumed)
+        for word in ('resume', '--resume', '--continue', '--print', '-p'):
+            self.assertNotIn(word, resumed)
+        self.assertEqual(resumed.count(session), 1)
+        for bad in ('', None):
+            with self.subTest(prompt=bad), self.assertRaises(ValueError):
+                agy.launch_argv('agy', 'gemini-4-hydrogen-medium', 'medium', '/safe/log', bad)
+        for bad in ('resume', session.upper(), 'last', '-' * 36):
+            with self.subTest(session=bad), self.assertRaises(ValueError):
+                agy.launch_argv('agy', 'gemini-4-hydrogen-medium', 'medium', '/safe/log', 'turn', bad)
+        with self.assertRaises(ValueError):
+            agy.launch_argv('agy', 'gemini-4-hydrogen-medium', 'medium', 'relative/log', 'turn')
+
+    def test_agy_inherits_policy_and_refuses_extra_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, task, plan, _ = self.frozen_agy(directory)
+            for options in (['--mode', 'auto'], ['--dangerously-skip-permissions'], ['--sandbox', 'none'],
+                            ['--trust', directory], ['--yolo'], ['--settings', '/tmp/x.json'], ['--anything']):
+                with self.subTest(options=options), self.assertRaisesRegex(ValueError, 'must be empty'):
+                    tasks.validate_launch_options(root, task, 'agy', options)
+            self.assertIsNone(tasks.validate_launch_options(root, task, 'agy', []))
+            argv = agy.launch_argv(plan['argv'][0], plan['model'], plan['effort'], '/safe/log', 'turn')
+            for flag in ('--mode', 'auto', '--dangerously-skip-permissions', '--sandbox', '--trust', '--yolo'):
+                self.assertNotIn(flag, argv)
+            attempt = {'route': 'herdr1', 'profile': 'dev', 'model': plan['model'], 'effort': plan['effort']}
+            for extra in (['--mode', 'auto'], ['--dangerously-skip-permissions'], ['--approval-mode', 'yolo']):
+                with self.subTest(frozen=extra), self.assertRaisesRegex(ValueError, 'differs'):
+                    agy.verify_frozen_plan(root, task, dict(attempt, default_launch_plan=dict(plan, argv=plan['argv'] + extra)),
+                                           placement.owner_epoch(task))
+            agy.verify_frozen_plan(root, task, dict(attempt, default_launch_plan=plan), placement.owner_epoch(task))
+
+    def test_agy_reuse_uses_snapshot_and_same_owner_route_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, task, plan, plan_file = self.frozen_agy(directory)
+            fresh = SimpleNamespace(plan=None, default_plan=str(plan_file), reuse_agent=False, route='herdr1',
+                                    profile='dev', model=plan['model'], effort=plan['effort'])
+            path, frozen = tasks.freeze_agy_plan(root, task, fresh, None)
+            previous = {'default_plan': path, 'default_launch_plan': frozen}
+            # The mutable file changes after reservation; reuse keeps the frozen snapshot.
+            plan_file.write_text(json.dumps(dict(plan, env_set={}, argv=plan['argv'] + ['--mode', 'auto'])))
+            reuse = SimpleNamespace(**dict(vars(fresh), reuse_agent=True, default_plan=None))
+            try:
+                self.assertEqual(tasks.freeze_agy_plan(root, task, reuse, previous)[1], frozen)
+            except ValueError as error:
+                self.fail('reuse reloaded the mutable plan: ' + str(error))
+            for field, value in (('route', 'hc'), ('profile', 'writing'), ('model', 'gemini-4-hydrogen-high'),
+                                 ('effort', 'high')):
+                changed = SimpleNamespace(**dict(vars(reuse), **{field: value}))
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    tasks.freeze_agy_plan(root, task, changed, previous)
+            with self.assertRaisesRegex(ValueError, 'cannot change'):
+                tasks.freeze_agy_plan(root, task, SimpleNamespace(**dict(vars(reuse), default_plan=str(plan_file) + '.x')),
+                                      previous)
+            with self.assertRaisesRegex(ValueError, 'previous native-default snapshot'):
+                tasks.freeze_agy_plan(root, task, reuse, None)
+            for key, value in (('env_set', {}), ('argv', plan['argv'] + ['--mode', 'auto'])):
+                with self.subTest(snapshot=key), self.assertRaises(ValueError):
+                    tasks.freeze_agy_plan(root, task, reuse, {'default_plan': path,
+                                                              'default_launch_plan': dict(frozen, **{key: value})})
+            # A new owner epoch (handoff) invalidates the snapshot's owner binding.
+            moved = dict(task, owner='other-controller')
+            with self.assertRaises(ValueError):
+                tasks.freeze_agy_plan(root, moved, reuse, previous)
+            # A reused worker never invents a session: the argv takes only a verified UUID.
+            with self.assertRaises(ValueError):
+                agy.launch_argv('agy', plan['model'], plan['effort'], '/safe/log', 'turn', 'invented-session')
+
 
 SCRIPTS = Path(__file__).resolve().parent
 SKILL = SCRIPTS.parent
