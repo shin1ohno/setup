@@ -64,7 +64,12 @@ class NativeEvidenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.identity()
 
-    def test_no_generation_and_mixed_pairs_refuse(self):
+    def test_observe_refuses_no_generation_and_mixed_pairs(self):
+        self.rows.pop()
+        self.write()
+        with self.assertRaisesRegex(ValueError, 'does not match'):
+            agy.completed(self.identity(), SINCE, 'gemini-4-hydrogen-high', 'high')
+        self.setUpFixtureData()
         self.rows[1]['status'] = 'PENDING'
         self.write()
         with self.assertRaises(ValueError):
@@ -367,11 +372,173 @@ class NativeEvidenceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'invalidated by rebind'):
                 tasks.run(args, root)
 
-    def test_unsupported_models_refuse(self):
-        for name in ('gemini-4-hydrogen-xhigh', 'gemini-4-neon-low', 'gemini-pro-orchestrator'):
-            with self.subTest(name=name), self.assertRaises(ValueError):
-                agy.variant(name, 'high')
+    def test_only_five_owner_variants_can_be_observed(self):
+        for name, effort in agy.VARIANTS.items():
+            self.assertEqual(agy.variant(name, effort), (name, effort))
+        self.assertEqual(len(agy.VARIANTS), 5)
+        forbidden = [('gemini-4-hydrogen-xhigh', 'xhigh'), ('gemini-4-neon-low', 'low'),
+                     ('gemini-4-neon-medium', 'medium'), ('gemini-4-flash', 'high'), ('gemini-4-carbon', 'high'),
+                     ('gemini-4-argon', 'high'), ('gemini-pro-orchestrator', 'high'), ('claude-opus-4', 'high'),
+                     ('gpt-6.1-sol', 'high'), ('gemini-4-hydrogen-high', 'max'), ('gemini-4-neon-xhigh', 'ultra')]
+        for name, effort in forbidden:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'unsupported agy model'):
+                agy.variant(name, effort)
+        # A model the native `models` listing advertises is still refused.
+        executable = self.root / 'native-agy'
+        executable.write_bytes(b'inert native fixture')
+        listing = self.root / 'catalog.json'
+        listing.write_text(json.dumps({'schema': 'agy-catalog-v1', 'executable': str(executable),
+                                       'executable_sha256': hashlib.sha256(b'inert native fixture').hexdigest(),
+                                       'models': [{'id': 'gemini-4-hydrogen-xhigh', 'label': 'Gemini 4 Hydrogen (XHigh)'},
+                                                  {'id': 'gemini-pro-orchestrator', 'label': 'Orchestrator'}]}))
+        for name, effort in (('gemini-4-hydrogen-xhigh', 'xhigh'), ('gemini-pro-orchestrator', 'high')):
+            with self.subTest(listed=name), self.assertRaisesRegex(ValueError, 'unsupported agy model'):
+                agy.catalog(listing, name, effort)
+        # Explicitly synthetic: requested Orchestrator while the native response is Hydrogen high.
+        with self.assertRaisesRegex(ValueError, 'unsupported agy model'):
+            agy.completed(self.identity(), SINCE, 'gemini-pro-orchestrator', 'high')
+        self.rows[1]['model'] = 'gemini-pro-orchestrator'
+        self.write()
+        with self.assertRaises(ValueError):
+            agy.completed(self.identity(), SINCE, 'gemini-4-hydrogen-high', 'high')
 
+    def ledger_task(self, root, **attempt):
+        task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'running',
+                'contract': 'envelope-v1', 'quota_policy': 'auto-v1', 'history': [],
+                'attempts': [dict({'number': 1, 'kind': 'agy', 'route': 'herdr1', 'created_at': SINCE,
+                                   'model': 'gemini-4-hydrogen-high', 'requested_model': 'gemini-4-hydrogen-high',
+                                   'effort': 'high', 'pane': 'w1:p2',
+                                   'original_launch_request': {'prompt': 'hello'},
+                                   'turn_launch_request': {'prompt': 'hello'},
+                                   'execution_context': {'execution_cwd': str(self.cwd)}}, **attempt)]}
+        tasks.save_task(root, task)
+        return task
+
+    def observe(self, root, task, *extra):
+        argv = ['observe', task['id'], '--owner', 'controller', '--transcript', str(self.transcript), *extra]
+        with patch.object(tasks.placement, 'verify_agy_started', return_value={'pid': 1}, create=True):
+            return tasks.run(tasks.parser().parse_args(argv), root)
+
+    def observed(self, root, task, *extra):
+        """A positive control: a refusal here is a behavioral failure, not an error."""
+        try:
+            return self.observe(root, task, *extra)
+        except (ValueError, OSError) as error:
+            self.fail('valid native observation was refused: ' + str(error))
+
+    def test_rebind_and_resume_keep_native_session_and_fresh_turn(self):
+        root = self.root / 'ledger'
+        root.mkdir()
+        task = self.ledger_task(root)
+        self.assertEqual(self.observed(root, task)['observed']['model'], 'gemini-4-hydrogen-high')
+        saved = tasks.read_task(root, task['id'])
+        self.assertEqual(saved['attempts'][0]['observed_session'], SESSION)
+        # A rebind invalidates the old native session for every later observation.
+        saved['history'].append({'rebind': {}, 'previous_observation': {'observed_session': SESSION}})
+        tasks.save_task(root, saved)
+        with self.assertRaisesRegex(ValueError, 'invalidated by rebind'):
+            self.observe(root, saved)
+        self.assertIsNone(tasks.read_task(root, task['id'])['attempts'][0]['observed_model'])
+        # A resumed attempt keeps the same UUID and needs a fresh turn after its own start.
+        resumed = self.ledger_task(root)
+        second = dict(resumed['attempts'][0], number=2, reuse=True, resume_session=SESSION,
+                      created_at='2026-11-29T06:08:25+00:00', turn_launch_request={'prompt': 'correction'})
+        second.pop('original_launch_request')
+        resumed['attempts'].append(second)
+        tasks.save_task(root, resumed)
+        with self.assertRaises(ValueError):
+            self.observe(root, resumed)
+        self.assertIsNone(tasks.read_task(root, task['id'])['attempts'][1].get('observed_model'))
+        self.rows.append({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                          'created_at': '2026-11-29T06:08:30Z', 'content': '<USER_REQUEST>\ncorrection\n</USER_REQUEST>'})
+        self.rows.append(dict(self.rows[1], created_at='2026-11-29T06:08:31Z'))
+        self.write()
+        self.assertEqual(self.observed(root, resumed)['observed']['model'], 'gemini-4-hydrogen-high')
+        self.assertEqual(tasks.read_task(root, task['id'])['attempts'][1]['observed_session'], SESSION)
+        # A foreign UUID for the resumed attempt is refused even with valid native content.
+        foreign = tasks.read_task(root, task['id'])
+        foreign['attempts'][1]['resume_session'] = '00000000-0000-4000-8000-000000000000'
+        tasks.save_task(root, foreign)
+        with self.assertRaisesRegex(ValueError, 'resumed session identity changed'):
+            self.observe(root, foreign)
+        self.assertIsNone(tasks.read_task(root, task['id'])['attempts'][1]['observed_model'])
+
+    def test_agy_observe_expected_prompt_is_frozen_not_cli_argument(self):
+        root = self.root / 'ledger'
+        root.mkdir()
+        task = self.ledger_task(root)
+        self.rows[0]['content'] = '<USER_REQUEST>\nother\n</USER_REQUEST>'
+        self.write()
+        for extra in ((), ('--launch-prompt', 'other')):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.observe(root, task, *extra)
+            attempt = tasks.read_task(root, task['id'])['attempts'][0]
+            self.assertIsNone(attempt['observed_model'])
+            self.assertNotIn('observed_agy_proof', attempt)
+            self.assertEqual(attempt['original_launch_request']['prompt'], 'hello')
+        self.setUpFixtureData()
+        self.assertEqual(self.observed(root, task, '--launch-prompt', 'hello')['observed']['effort'], 'high')
+        # Resume: the original first prompt stays A while the distinct current turn must match.
+        resumed = tasks.read_task(root, task['id'])
+        second = dict(resumed['attempts'][0], number=2, reuse=True, resume_session=SESSION,
+                      created_at='2026-11-29T06:08:25+00:00', turn_launch_request={'prompt': 'correction'})
+        for key in ('original_launch_request', 'observed_model', 'observed_effort', 'observed_agy_proof'):
+            second.pop(key, None)
+        resumed['attempts'].append(second)
+        tasks.save_task(root, resumed)
+        self.rows.append({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                          'created_at': '2026-11-29T06:08:30Z', 'content': '<USER_REQUEST>\ncorrection\n</USER_REQUEST>'})
+        self.rows.append(dict(self.rows[1], created_at='2026-11-29T06:08:31Z'))
+        self.write()
+        self.assertEqual(self.observed(root, resumed, '--launch-prompt', 'correction')['observed']['model'],
+                         'gemini-4-hydrogen-high')
+        saved = tasks.read_task(root, task['id'])
+        self.assertEqual(saved['attempts'][0]['original_launch_request']['prompt'], 'hello')
+        self.assertEqual(saved['attempts'][1]['turn_launch_request']['prompt'], 'correction')
+
+    def test_accept_requires_matching_observation_envelope_and_check(self):
+        root = self.root / 'ledger'
+        root.mkdir()
+        task = self.ledger_task(root)
+        task['state'] = 'reviewing'
+        evidence = root / task['id'] / 'check.log'
+        evidence.write_text('pass\n')
+        task['envelope'] = {'status': 'done', 'criteria': [{'criterion': 'c', 'status': 'pass'}]}
+        task['envelope_receipt'] = 'receipt-1'
+        task['attempts'][0].update(observed_model='gemini-4-hydrogen-high', observed_effort='high',
+                                   checks=[{'id': 'check-1', 'exit_status': 0, 'passed': True,
+                                            'envelope_receipt': 'receipt-1', 'file': str(evidence)}])
+        def accept(document, check='check-1'):
+            tasks.save_task(root, document)
+            argv = ['update', document['id'], '--owner', 'controller', '--state', 'accepted',
+                    '--note', 'verified', '--evidence', 'check-1', '--check', check]
+            with patch.object(tasks.placement, 'verify_started_attempt', return_value=True, create=True):
+                return tasks.run(tasks.parser().parse_args(argv), root)
+        import copy
+        cases = {
+            'requested/observed model': lambda t: t['attempts'][0].update(observed_model='gemini-4-neon-high'),
+            'requested/observed effort': lambda t: t['attempts'][0].update(observed_effort='medium'),
+            'unobserved': lambda t: t['attempts'][0].update(observed_model=None, observed_effort=None),
+            'missing envelope': lambda t: t.pop('envelope'),
+            'incomplete envelope': lambda t: t['envelope'].update(status='blocked'),
+            'failing criterion': lambda t: t['envelope']['criteria'][0].update(status='fail'),
+            'missing check': lambda t: t['attempts'][0].update(checks=[]),
+            'stale check': lambda t: t['attempts'][0]['checks'][0].update(envelope_receipt='older'),
+            'failed check': lambda t: t['attempts'][0]['checks'][0].update(exit_status=1),
+        }
+        for name, change in cases.items():
+            document = copy.deepcopy(task)
+            change(document)
+            with self.subTest(case=name), self.assertRaises(ValueError):
+                accept(document)
+            self.assertEqual(tasks.read_task(root, task['id'])['state'], 'reviewing')
+        with self.assertRaisesRegex(ValueError, 'pass --check'):
+            accept(copy.deepcopy(task), check='other')
+        try:
+            accept(copy.deepcopy(task))
+        except ValueError as error:
+            self.fail('valid agy acceptance was refused: ' + str(error))
+        self.assertEqual(tasks.read_task(root, task['id'])['state'], 'accepted')
 
 if __name__ == '__main__':
     unittest.main()
