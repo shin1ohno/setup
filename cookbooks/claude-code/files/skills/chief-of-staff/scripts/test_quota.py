@@ -1657,9 +1657,15 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'scope changed'):
             propose(codex_home=self.root)
         for signal in (quota.unknown('fixture'), {'status': 'available', 'reason': 'ordinary_usage_allowed', 'reset': None}):
-            with self.subTest(signal=signal['status']), patch.object(tasks, 'registered_codex_signal', return_value=signal), \
-                    self.assertRaisesRegex(ValueError, 'registered native exhaustion'):
-                propose()
+            with self.subTest(signal=signal['status']), patch.object(tasks, 'registered_codex_signal', return_value=signal):
+                try:
+                    propose()
+                except ValueError as error:
+                    self.assertIn('registered native exhaustion', str(error))
+                    continue
+                except TypeError as error:
+                    self.fail('a non-exhausted signal reached the skip proposal: ' + str(error))
+                self.fail('a non-exhausted signal produced a skip proposal')
         unknown = dict(receipt, sha256='0' * 64)
         with self.assertRaisesRegex(ValueError, 'not registered'):
             tasks.prestart_codex_skip_proposal(self.root, task, unknown, codex_home=prepared,
