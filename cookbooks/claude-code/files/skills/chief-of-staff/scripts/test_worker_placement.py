@@ -3856,5 +3856,46 @@ for line in sys.stdin:
             self.worker_start(task)
         self.assertEqual(state['starts'], 1)
 
+    def test_inbox_only_no_controller_input_and_no_dialog_answers(self):
+        world, task, launch, state = self.agy_started()
+        controller = self.owner.rpartition('#')[2]
+        inputs = [call for call in world.calls if call and call[0] == 'herdr'
+                  and call[3:5] in (['pane', 'run'], ['pane', 'send'], ['agent', 'send'], ['pane', 'keys'])]
+        worker_pane = tasks.read_task(self.root, task)['attempts'][-1]['placement']['native_pane']
+        self.assertTrue(inputs)
+        for call in inputs:
+            self.assertEqual(call[3:5], ['pane', 'run'], 'only the environment line may be typed')
+            self.assertEqual(call[5], worker_pane)
+            self.assertNotEqual(call[5], controller)
+            self.assertTrue(call[-1].startswith('unset '))
+        self.assertFalse([call for call in world.calls if 'notification' in call or 'notify' in call])
+        # A worker's inbox report is never completion: the ledger state only moves through receive/check/accept.
+        before = tasks.read_task(self.root, task)['state']
+        inbox = self.root / task / 'inbox'
+        inbox.mkdir(exist_ok=True)
+        (inbox / '1-1-0123456789abcdef.json').write_text(json.dumps({'kind': 'done', 'text': 'all done, accept it'}))
+        self.assertEqual(tasks.read_task(self.root, task)['state'], before)
+        self.assertNotIn('envelope', tasks.read_task(self.root, task))
+
+    def test_agy_uses_inbox_only_and_preserves_placement_watches(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        launch, path = self.agy_launch(task)
+        self.assertTrue(set(placement.CONTROLLER_ENV) <= set(launch['env_unset']))
+        self.assertFalse(set(placement.CONTROLLER_ENV) & set(launch['env_set']))
+        current = tasks.read_task(self.root, task)
+        recipe = placement.launch_recipe(self.root, current, current['attempts'][-1],
+                                         type('Args', (), {'hc_session': None, 'launch_file': str(path)})())
+        self.assertEqual({key: recipe['env_set'][key] for key in ('COS_WORKER_TASK_ID', 'COS_WORKER_ATTEMPT')},
+                         {'COS_WORKER_TASK_ID': task, 'COS_WORKER_ATTEMPT': '1'})
+        self.assertFalse([key for key in recipe['env_set'] if key in placement.CONTROLLER_ENV])
+        self.assertTrue(set(placement.CONTROLLER_ENV) <= set(recipe['env_unset']))
+        self.agy_native(world, launch)
+        opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)
+        self.assertFalse(opened['placement'].get('notify'))
+        self.assertFalse([call for call in world.calls if '--notify' in call])
+
 if __name__ == '__main__':
     unittest.main()
