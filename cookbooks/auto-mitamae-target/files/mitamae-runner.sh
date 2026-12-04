@@ -104,9 +104,11 @@ if [[ -n "${SSH_CONNECTION:-}" ]]; then
           AUTO_MITAMAE_RUNNER_TEXTFILE_DIR
 fi
 
-# Grammar metric (see header). Written on every invocation, refused or not. Never fatal: a missing or
-# read-only textfile directory skips the write, and every step is checked
-# explicitly because errexit is suspended inside `if !` callers.
+# Grammar metric (see header). Written on every invocation, refused or not.
+# Never fatal: it runs with errexit active (plain calls below), so every step
+# is checked explicitly and the function always returns 0 — a missing or
+# read-only directory skips the write, and a failed printf/chmod/mv (a full
+# /var after mktemp) removes the temp file. The status line must follow.
 runner_textfile_dir="${AUTO_MITAMAE_RUNNER_TEXTFILE_DIR:-/var/lib/node_exporter/textfile}"
 write_grammar_metric() {
     local would_refuse="$1" out tmp

@@ -415,7 +415,7 @@ assert_eq "s5 no temp file left beside the metric" 0 "$(find "$RT" -name '*.tmp.
 
 # Role paths outside pve/<lower-case-name>.rb: refused before any git or
 # mitamae step, and counted.
-for r in ../x.rb /tmp/x.rb pve/../x.rb cookbooks/x.rb pve/Lxc-A.rb pve/lxc_a.rb pve/sub/x.rb; do
+for r in ../x.rb /tmp/x.rb pve/../x.rb cookbooks/x.rb pve/Lxc-A.rb pve/lxc_a.rb pve/sub/x.rb ../pve/lxc-a.rb x/pve/lxc-a.rb; do
     rm -f "$PROM"
     before=$(calls); head_before=$(git -C "$T/target" rev-parse HEAD)
     out=$(run_cmd "$r $SHA_B")
@@ -442,6 +442,18 @@ rm -f "$PROM"
 out=$( exec 9>"$T/runner.lock"; flock -n 9; SSH_ORIGINAL_COMMAND="pve/lxc-test.rb $SHA_B" bash "$RUNNER" 2>/dev/null )
 assert_eq "s5 lock_held run" lock_held "$(status_of "$out")"
 assert_eq "s5 lock_held run still writes would_refuse 0" 0 "$(would_refuse)"
+
+# A metric write that fails after mktemp (a full /var: chmod or mv fails)
+# never costs the status line, and leaves no temp file behind.
+for tool in chmod mv; do
+    mkdir -p "$T/fail-$tool"; printf '#!/bin/bash\nexit 1\n' > "$T/fail-$tool/$tool"; chmod +x "$T/fail-$tool/$tool"
+    out=$(PATH="$T/fail-$tool:$PATH" run_cmd "pve/lxc-test.rb $SHA_B")
+    case "$(status_of "$out")" in
+        success|up_to_date) ok "s5 failing $tool in the metric write → runner still answers (= $(status_of "$out"))" ;;
+        *) bad "s5 failing $tool in the metric write broke the runner: [$out]" ;;
+    esac
+    assert_eq "s5 failing $tool → no temp file left" 0 "$(find "$RT" -name '*.tmp.*' | wc -l | tr -d ' ')"
+done
 
 # A missing textfile directory never costs the status line.
 out=$(AUTO_MITAMAE_RUNNER_TEXTFILE_DIR="$T/no-such-dir" run_cmd "pve/lxc-test.rb $SHA_B")
