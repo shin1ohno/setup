@@ -495,6 +495,19 @@ MUTATIONS = [
     ('q14_ingress_lease', 'tasks.py', "            or not old['issued_at'] <= at < old['expires_at'] or old['expires_at'] > old['issued_at'] + 60):", "            or old['expires_at'] > old['issued_at'] + 60):", 'test_worker_placement.PlacementTest.test_launch_revalidates_quota_before_any_native_creation'),
     ('q14_reservation_bind', 'placement.py', "    if reservation != {'attempt': attempt.get('number'), 'nonce': attempt.get('nonce')}:\n        raise ValueError('quota selection is not bound to this attempt and nonce')", "    if False:\n        raise ValueError('quota selection is not bound to this attempt and nonce')", 'test_worker_placement.PlacementTest.test_launch_revalidates_quota_before_any_native_creation'),
     ('q19_final_recheck', 'placement.py', '    recheck_dispatch(root, task, attempt, args)\n    ticks = int(', '    ticks = int(', 'test_worker_placement.PlacementTest.test_native_start_rechecks_after_shell_wait_and_each_retry'),
+    ('l18_subset', 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/placement.py', 'if not trusted(profile).issubset(trusted(main)):', 'if False:', 'script:bin/test-worker-profiles:ProfileTest.test_codex_runtime_subset_and_effective_trust_without_global_drift_block'),
+    ('l18_main_effective', 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/placement.py', "if main.get(main_key, {}).get('trust_level') != 'trusted':", 'if False:', 'script:bin/test-worker-profiles:ProfileTest.test_codex_runtime_subset_and_effective_trust_without_global_drift_block'),
+    ('l18_profile_effective', 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/placement.py', "if profile.get(profile_key, {}).get('trust_level') != 'trusted':", 'if False:', 'script:bin/test-worker-profiles:ProfileTest.test_codex_runtime_subset_and_effective_trust_without_global_drift_block'),
+    ('l18_main_exact', 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/placement.py', "main_key = str(cwd) if str(cwd) in main else facts['main_root']", "main_key = facts['main_root']", 'script:bin/test-worker-profiles:ProfileTest.test_codex_runtime_subset_and_effective_trust_without_global_drift_block'),
+    ('l18_profile_exact', 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/placement.py', "profile_key = str(cwd) if str(cwd) in profile else facts['main_root']", "profile_key = facts['main_root']", 'script:bin/test-worker-profiles:ProfileTest.test_codex_runtime_subset_and_effective_trust_without_global_drift_block'),
+    ('l17_managed_root', 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/placement.py', 'or not common.is_dir() or main.parent != managed', 'or not common.is_dir() or False', 'script:bin/test-worker-profiles:ProfileTest.test_codex_cwd_is_trusted_repo_or_validated_worktree'),
+    ('l17_backlink', 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/placement.py', 'or Path(backlink).resolve(strict=True) != marker', 'or False', 'script:bin/test-worker-profiles:ProfileTest.test_codex_cwd_is_trusted_repo_or_validated_worktree'),
+    ('l07_inline_trust', 'bin/worker-profile', '"-c", "project_doc_max_bytes=0"]', '"-c", "project_doc_max_bytes=0", "-c", "projects={}"]', 'script:bin/test-worker-profiles:ProfileTest.test_codex_keeps_existing_argv_except_generated_trust_override'),
+    ('l19_emitter_blank_line', 'cookbooks/codex-cli/files/generate_config.sh', '  printf \'[projects."%s"]\\n\' "$(toml_project_key "$HOME_DIR")"\n  echo \'trust_level = "trusted"\'\n  echo ""\n', '  printf \'[projects."%s"]\\n\' "$(toml_project_key "$HOME_DIR")"\n  echo \'trust_level = "trusted"\'\n', 'script:bin/test-worker-profiles:ProfileTest.test_full_main_config_output_keeps_current_fixture_bytes'),
+    ('l19_main_line', 'cookbooks/codex-cli/files/generate_config.sh', '  # Add trusted projects from the same source used by worker profiles.\n  emit_project_trust\n', "  # Add trusted projects from the same source used by worker profiles.\n  echo '# trust'\n  emit_project_trust\n", 'script:bin/test-worker-profiles:ProfileTest.test_full_main_config_output_keeps_current_fixture_bytes'),
+    ('l15_project_only_mode', 'cookbooks/codex-cli/files/generate_config.sh', 'if [ "${1:-}" = "--project-trust" ]; then\n  emit_project_trust\n  exit 0\nfi', 'if [ "${1:-}" = "--project-trust" ]; then\n  exit 0\nfi', 'script:bin/test-worker-profiles-recipe:WorkerProfilesRecipeTest.test_codex_project_trust_has_one_source_and_replaces_stale_entries'),
+    ('l15_profile_append', 'cookbooks/claude-code/worker-profiles.rb', '#{permission_policy}#{project_trust}"', '#{permission_policy}"', 'script:bin/test-worker-profiles-recipe:WorkerProfilesRecipeTest.test_codex_project_trust_has_one_source_and_replaces_stale_entries'),
+    ('l15_shared_main_emitter', 'cookbooks/codex-cli/files/generate_config.sh', '  # Add trusted projects from the same source used by worker profiles.\n  emit_project_trust\n', '  # Add trusted projects from the same source used by worker profiles.\n  echo \'[projects."\'"$HOME_DIR"\'"]\'\n  echo \'trust_level = "trusted"\'\n  echo \'\'\n', 'script:bin/test-worker-profiles-recipe:WorkerProfilesRecipeTest.test_codex_project_trust_has_one_source_and_replaces_stale_entries'),
 ]
 
 
@@ -519,12 +532,15 @@ MIRROR = [
     'cookbooks/claude-code/files/instructions/generated',
     'cookbooks/claude-code/worker-profiles.rb',
     'cookbooks/codex-cli/files/generate_config.sh',
+    'bin/test-worker-profiles-recipe',
 ]
 
 
 def run_tests(root, targets):
     """Run unittest module targets in the scripts directory, or one `script:PATH[:TEST]` target."""
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', TMPDIR=str(root))
+    if 'MITAMAE' not in env and (REPO / 'bin/mitamae').exists():
+        env['MITAMAE'] = str(REPO / 'bin/mitamae')
     if len(targets) == 1 and targets[0].startswith('script:'):
         _, path, *names = targets[0].split(':')
         command, cwd = [sys.executable, str(root / path), *names], root

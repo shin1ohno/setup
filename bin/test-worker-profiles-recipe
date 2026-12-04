@@ -122,7 +122,7 @@ class WorkerProfilesRecipeTest(unittest.TestCase):
                 self.home / ".agents/codex-homes" / profile, wrong,
                 self.home / ".codex/auth.json"), output)
 
-    def test_main_and_profiles_share_exact_project_trust_across_converges(self):
+    def test_codex_project_trust_has_one_source_and_replaces_stale_entries(self):
         self.home = self.root / 'home with spaces'
         self.home.mkdir()
         projects = self.home / 'ManagedProjects'
@@ -151,15 +151,15 @@ puts JSON.generate(graph.rows.select { |kind, name, _| kind == "file" && name.en
                            capture_output=True, text=True)
             project_only = subprocess.check_output(['bash', str(generator), '--project-trust'], env=env, text=True)
             expected_set = {str(self.home), *(str(path) for path in expected)}
-            self.assertEqual(set(tomllib.loads(project_only)['projects']), expected_set)
-            self.assertEqual(set(tomllib.loads(main.read_text())['projects']), expected_set)
+            self.assertEqual(set(tomllib.loads(project_only).get('projects', {})), expected_set)
+            self.assertEqual(set(tomllib.loads(main.read_text()).get('projects', {})), expected_set)
             rows = json.loads(subprocess.check_output([os.environ.get('RUBY', 'ruby'), str(graph), str(self.home)],
                                                       env=env, text=True))
             self.assertEqual(len(rows), 4)
             for _, _, attributes in rows:
                 config = tomllib.loads(attributes['content'][0])
-                self.assertEqual(set(config['projects']), expected_set)
-                self.assertNotIn(str(projects / 'obsolete'), config['projects'])
+                self.assertEqual(set(config.get('projects', {})), expected_set)
+                self.assertNotIn(str(projects / 'obsolete'), config.get('projects', {}))
 
         awkward = projects / 'quote" slash\\ line\n tab\t'
         awkward.mkdir()

@@ -264,6 +264,34 @@ puts JSON.generate(capture.configs)
                                          '--catalog', str(catalog), '--effort', 'low').returncode, 0)
         self.assertFalse(invalid.exists())
 
+    # cookbooks/codex-cli/files/generate_config.sh output at f7fe2ec for the ordinary HOME,
+    # preamble and MCP-stub fixture below, with the HOME path replaced by {HOME}.
+    F7FE2EC_MAIN_CONFIG = 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n\nmodel = "fixture-model"\n[model_providers.fixture]\nname = "Fixture"\n\n[skills]\nmax_context_tokens = 8000\n\n[projects."{HOME}"]\ntrust_level = "trusted"\n\n[projects."{HOME}/ManagedProjects/alpha"]\ntrust_level = "trusted"\n\n[projects."{HOME}/ManagedProjects/beta"]\ntrust_level = "trusted"\n\n[mcp_servers.fixture]\ncommand = "/usr/bin/true"\nargs = ["--stub"]\n\n'
+
+    def test_full_main_config_output_keeps_current_fixture_bytes(self):
+        home = self.root / 'parity-home'
+        for name in ('alpha', 'beta'):
+            (home / 'ManagedProjects' / name).mkdir(parents=True)
+        (home / '.codex').mkdir()
+        (home / '.codex/config-preamble.toml').write_text('model = "fixture-model"\n[model_providers.fixture]\nname = "Fixture"\n')
+        servers = self.root / 'servers.yml'
+        servers.write_text('mcp_servers:\n  fixture:\n    command: /usr/bin/true\n    args: ["--stub"]\n')
+        output = self.root / 'main.toml'
+        env = dict(os.environ, HOME=str(home))
+        env.pop('CODEX_CONFIG_PREAMBLE', None)
+        generator = BIN.parent / 'cookbooks/codex-cli/files/generate_config.sh'
+        subprocess.run(['bash', str(generator), str(servers), str(output)], env=env, check=True,
+                       capture_output=True, text=True, timeout=60)
+        self.assertEqual(output.read_text(), self.F7FE2EC_MAIN_CONFIG.replace('{HOME}', str(home)))
+        project_only = subprocess.check_output(['bash', str(generator), '--project-trust'], env=env, text=True, timeout=60)
+        self.assertEqual(set(tomllib.loads(project_only)['projects']), set(tomllib.loads(output.read_text())['projects']))
+        # Awkward directory names keep valid TOML and the intended set.
+        awkward = home / 'ManagedProjects' / 'quote" slash\\ tab\t'
+        awkward.mkdir()
+        subprocess.run(['bash', str(generator), str(servers), str(output)], env=env, check=True,
+                       capture_output=True, text=True, timeout=60)
+        self.assertIn(str(awkward), tomllib.loads(output.read_text())['projects'])
+
     def agy_catalog(self, data=b'synthetic executable; never launched'):
         executable = self.root / 'antigravity'
         executable.write_bytes(data)
@@ -331,7 +359,7 @@ puts JSON.generate(capture.configs)
         with self.assertRaisesRegex(ValueError, 'differs from task'):
             agy['verify_frozen_plan'](self.root, task, attempt, 'a' * 64)
 
-    def test_codex_prepare_uses_fixed_home_and_inherited_trust(self):
+    def test_codex_keeps_existing_argv_except_generated_trust_override(self):
         _, homes = self.deploy_fixture()
         model = "fixture-model; touch NEVER"
         cwd = self.repo / 'directory with "quote".and.dots'
@@ -750,7 +778,7 @@ puts JSON.generate(capture.configs)
                 tasks.run(command, state)
             self.assertEqual(rpc.call_count, 2)
 
-    def test_codex_trust_subset_and_exact_cwd_are_enforced_before_writes(self):
+    def test_codex_runtime_subset_and_effective_trust_without_global_drift_block(self):
         _, homes = self.deploy_fixture()
         catalog = self.codex_catalog('m')
         main_config = self.home / '.codex/config.toml'
@@ -794,7 +822,7 @@ puts JSON.generate(capture.configs)
         profile_config.write_text('')
         refused('missing-profile', 'profile')
 
-    def test_codex_rejects_nonrepo_new_clone_and_forged_worktree(self):
+    def test_codex_cwd_is_trusted_repo_or_validated_worktree(self):
         self.deploy_fixture()
         catalog = self.codex_catalog('m')
         def prepare(name, cwd):
