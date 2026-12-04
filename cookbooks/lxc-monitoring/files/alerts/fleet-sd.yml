@@ -20,7 +20,8 @@
 # CT 111 does not converge, so there is no upper bound: the render keeps the
 # last good file, and after 14,400 s + 30 min the staleness rule below fires,
 # which names the render although the cause is the hold
-# (AutoMitamaeCanaryFailing in auto-mitamae.yml names the hold itself).
+# (AutoMitamaeCanaryFailing and AutoMitamaeCanaryHeld in auto-mitamae.yml
+# name the hold itself).
 groups:
   - name: fleet-sd
     rules:
