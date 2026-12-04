@@ -7,7 +7,8 @@
 #   bash cookbooks/lxc-monitoring/test/test-render-alertmanager.sh
 #
 # When docker is available, the rendered alertmanager.yml is also checked
-# with the pinned image's amtool.
+# with the pinned image's amtool: check-config and the routes of the alerts
+# that must mail the owner (amtool config routes test).
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -99,7 +100,32 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   else
     ng "amtool check-config"; cat "$T/amtool"
   fi
-  rm -rf "$chk"
+  # 9. Routing: the alerts that must mail the owner reach the email receiver
+  # only with notify="email"; anything else goes to null. amtool exits
+  # non-zero when the route's receiver differs from --verify.receivers.
+  route() { # <config dir> <expected receiver> <label=value>...
+    local dir=$1 want=$2; shift 2
+    docker run --rm --entrypoint amtool -v "$dir:/etc/alertmanager:ro" prom/alertmanager:v0.29.0 \
+      config routes test --config.file=/etc/alertmanager/alertmanager.yml --verify.receivers="$want" "$@" \
+      >"$T/route" 2>&1
+  }
+  for a in FleetSdRenderFailed FleetSdPushSetUnscraped; do
+    route "$chk" email alertname=$a notify=email severity=critical && ok "route $a -> email" || { ng "route $a -> email"; cat "$T/route"; }
+    route "$chk" null alertname=$a severity=critical && ok "route $a without notify -> null" || { ng "route $a without notify -> null"; cat "$T/route"; }
+  done
+  route "$chk" null alertname=NodeExporterDown notify=email severity=critical && ok "route unlisted alert -> null" || ng "route unlisted alert -> null"
+  route "$chk" heartbeat alertname=AlertPathHeartbeat severity=none && ok "route heartbeat" || ng "route heartbeat"
+  # Positive control: the allowlist without FleetSdRenderFailed must fail the
+  # email case, or the cases above cannot see the regex.
+  mut=$(mktemp -d) && chmod 0755 "$mut"
+  sed 's/|FleetSdRenderFailed//' "$chk/alertmanager.yml" > "$mut/alertmanager.yml"
+  cp "$chk/email.tmpl" "$mut/" && chmod 0644 "$mut"/*
+  if ! grep -q 'FleetSdRenderFailed' "$mut/alertmanager.yml" && ! route "$mut" email alertname=FleetSdRenderFailed notify=email severity=critical; then
+    ok "mutant allowlist without FleetSdRenderFailed is caught"
+  else
+    ng "mutant allowlist without FleetSdRenderFailed is caught"
+  fi
+  rm -rf "$chk" "$mut"
 else
   echo "skip amtool check-config (no docker)"
 fi

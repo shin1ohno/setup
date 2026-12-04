@@ -13,7 +13,7 @@
     "host-k": {"kind": "ec2-tailscale", "ssh": {"key_name": "host-k", "ssh_host": "host-k", "user": "ec2-user"}},
     "host-b": {"ip": "198.51.100.12", "kind": "lxc", "lxc": {"bridge": "vmbr1", "cores": 1, "ct_id": 902, "memory": 1024}, "ssh": {"key_name": "host-b"}},
     "host-i": {"kind": "macos", "ssh": {"key_name": "host-i", "ssh_host": "host-i", "user": "example"}},
-    "host-e": {"ip": "198.51.100.15", "kind": "lxc", "lxc": {"bridge": "vmbr0", "cores": 2, "ct_id": 905, "memory": 2048}, "ssh": {"key_name": "host-e"}},
+    "host-e": {"ip": "198.51.100.11", "kind": "lxc", "lxc": {"bridge": "vmbr0", "cores": 2, "ct_id": 905, "memory": 2048}, "ssh": {"key_name": "host-e"}},
     "host-j": {"client_only": true, "kind": "app-client", "ssh": {"ssm_prefix": "/ssh-keys/devices/host-j"}}
   }
 }

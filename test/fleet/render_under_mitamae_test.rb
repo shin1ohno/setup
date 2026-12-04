@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 #
 # T8 of the phase 2 plan (Linear SH1-487): the render under mitamae's mruby
-# (bin/mitamae local test/fleet/render-under-mitamae.rb). The success path
+# (bin/mitamae local test/fleet/render-under-mitamae.rb, which includes the
+# CT 111 recipe cookbooks/lxc-monitoring/fleet_sd.rb). The success path
 # must write a file byte-identical to CRuby's bin/fleet-plan output; a fetch
 # that fails, a resolver that raises (also a ScriptError, which a bare rescue
 # misses) and a library that does not load must keep the file, write the
@@ -17,10 +18,11 @@ KEEP = "[\n{\"targets\":[\"198.51.100.200:9100\"],\"labels\":{\"job\":\"node-hos
 
 # One mitamae run in a fresh directory. Returns exit status, log, file, status text.
 def mitamae(dir, lib_dir: "#{ROOT}/lib/fleet", fetch: ["cat", "#{FIX}/registry-synthetic.json"],
-            push_set: "#{FIX}/hosts-synthetic.json", current: nil)
+            push_set: "#{FIX}/hosts-synthetic.json", current: nil, allow_shrink: false)
   sd = "#{dir}/node.json"
   File.open(sd, "w") { |f| f.write(current) } if current
-  node = { "fleet_sd_test" => {
+  File.open("#{dir}/allow-shrink", "w") { |f| f.write("") } if allow_shrink
+  node = { "fleet_sd" => {
     "lib_dir" => lib_dir, "roles_dir" => "#{ROOT}/roles", "push_set" => push_set, "alerts_dir" => "#{FIX}/alerts",
     "prometheus_yml" => "#{FIX}/prometheus-synthetic.yml", "policy" => "#{FIX}/host-policy-synthetic.json",
     "fetch_command" => fetch, "sd_path" => sd, "status_path" => "#{dir}/fleet-sd.prom",
@@ -89,15 +91,54 @@ FleetTest.check("T8 (4) a library that does not load keeps the file, reports res
   end
 end
 
-glue = "test/fleet/render-under-mitamae.rb"
+# Copies the library into dir/lib and appends `extra` to one of its files.
+def lib_variant(dir, file, extra)
+  FileUtils.mkdir_p("#{dir}/lib")
+  FileUtils.cp(Dir.glob("#{ROOT}/lib/fleet/*.rb"), "#{dir}/lib")
+  File.open("#{dir}/lib/#{file}", "a") { |f| f.write(extra) }
+  "#{dir}/lib"
+end
+FleetTest.check("T8 (5) a library mruby cannot parse (SyntaxError, a ScriptError) keeps the file, exit 0") do
+  case_dir do |dir|
+    r = mitamae(dir, lib_dir: lib_variant(dir, "resolver.rb", "\ndef x(\n"), current: KEEP)
+    explain.call(r) unless r[:exit].zero?
+    r[:exit].zero? && r[:file] == KEEP && status_of.call(r, "resolver_error") && r[:log].include?("SyntaxError")
+  end
+end
+FleetTest.check("T8 (5b) NotImplementedError from SdRender.inputs (outside SdRender.run) keeps the file, exit 0") do
+  case_dir do |dir|
+    extra = "\nmodule ::Fleet\n  module SdRender\n    def self.inputs(**_)\n      raise NotImplementedError, \"t8 inputs\"\n    end\n  end\nend\n"
+    r = mitamae(dir, lib_dir: lib_variant(dir, "sd_render.rb", extra), current: KEEP)
+    explain.call(r) unless r[:exit].zero?
+    r[:exit].zero? && r[:file] == KEEP && status_of.call(r, "resolver_error") && r[:log].include?("NotImplementedError: t8 inputs")
+  end
+end
+six = "[\n" + (1..6).map { |i| JSON.generate({ "targets" => ["198.51.100.#{100 + i}:9100"], "labels" => { "job" => "node-old-#{i}", "host" => "old-#{i}" } }) }.join(",\n") + "\n]\n"
+FleetTest.check("T8 (6) without the allow-shrink file, two targets fewer are kept (validation_failed)") do
+  case_dir do |dir|
+    r = mitamae(dir, current: six)
+    r[:exit].zero? && r[:file] == six && status_of.call(r, "validation_failed")
+  end
+end
+FleetTest.check("T8 (6b) with the allow-shrink file, two targets fewer are written") do
+  case_dir do |dir|
+    r = mitamae(dir, current: six, allow_shrink: true)
+    r[:exit].zero? && r[:file] != six && JSON.parse(r[:file]).size == 4 && status_of.call(r, "ok")
+  end
+end
+
+glue = "cookbooks/lxc-monitoring/fleet_sd.rb"
 load_lines = "      eval(File.read(\"\#{t[:lib_dir]}/resolver.rb\"))\n      eval(File.read(\"\#{t[:lib_dir]}/sd_render.rb\"))\n"
 FleetTest.positive_controls(__FILE__, [
   ["use a CRuby-only method (Hash#sum)", "lib/fleet/resolver.rb",
    "\"ignored\" => devices.size", "\"ignored\" => devices.sum { |_k, _v| 1 }"],
   ["remove the rescue from the glue", glue, "    rescue Exception => glue_error", "    rescue NoMemoryError => glue_error"],
+  ["narrow the glue's rescue to a bare rescue", glue, "    rescue Exception => glue_error", "    rescue => glue_error"],
+  ["drop the allow-shrink wiring", glue, "allow_shrink: File.exist?(t[:allow_shrink_file])", "allow_shrink: false"],
   ["narrow every rescue to StandardError", [["lib/fleet/sd_render.rb", "rescue Exception", "rescue StandardError", :all],
                                             [glue, "rescue Exception", "rescue StandardError", :all]]],
   ["load the library at compile time", [[glue, load_lines, ""],
-                                        [glue, "t = node[:fleet_sd_test]\n", "t = node[:fleet_sd_test]\n#{load_lines.gsub(/^ +/, "")}"]]],
+                                        [glue, "fleet_sd_override = node[:fleet_sd] || {}\n",
+                                         "fleet_sd_override = node[:fleet_sd] || {}\nt = fleet_sd_override\n#{load_lines.gsub(/^ +/, "")}"]]],
 ])
 FleetTest.finish

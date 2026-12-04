@@ -182,6 +182,18 @@ remote_file "#{deploy_dir}/prometheus.yml" do
   notifies :run, "execute[restart monitoring]"
 end
 
+# Registry-generated node_exporter targets (Linear SH1-487, phase 2): the
+# file_sd jobs in prometheus.yml read sd/node.json, which fleet_sd.rb renders
+# on every converge and never deletes or empties. The directory is
+# bind-mounted read-only into Prometheus (uid 65534), hence 755.
+directory "#{deploy_dir}/sd" do
+  owner user
+  group group
+  mode "755"
+end
+
+include_recipe "fleet_sd"
+
 remote_file "#{deploy_dir}/grafana/provisioning/datasources/prometheus.yml" do
   source "files/grafana/provisioning/datasources/prometheus.yml"
   owner user
@@ -366,6 +378,16 @@ end
 # fleet-wide signal; MitamaeGateReportStale guards the reporter itself.
 remote_file "#{deploy_dir}/alerts/mitamae-gates.yml" do
   source "files/alerts/mitamae-gates.yml"
+  owner user
+  group group
+  mode "0644"
+  notifies :run, "execute[restart monitoring]"
+end
+
+# file_sd render health (fleet_sd.rb): render failures and push-set hosts no
+# scrape job covers, both mailed through the Alertmanager email route.
+remote_file "#{deploy_dir}/alerts/fleet-sd.yml" do
+  source "files/alerts/fleet-sd.yml"
   owner user
   group group
   mode "0644"

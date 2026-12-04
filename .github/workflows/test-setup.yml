@@ -1058,18 +1058,25 @@ jobs:
     - name: Monitoring alert rules and Alertmanager render
       run: |
         # Every rule file must parse; the alerts that reach email or drive the
-        # Alertmanager heartbeat have firing and quiet unit cases; the render
-        # script keeps the SNS key out of the config, writes 0400 files and
-        # produces a config amtool accepts. Images match docker-compose.yml.
+        # Alertmanager heartbeat have firing and quiet unit cases (every
+        # test/alerts/*.test.yml); the render script keeps the SNS key out of
+        # the config, writes 0400 files, produces a config amtool accepts and
+        # routes the email allowlist (amtool config routes test). SH1-487
+        # T11/T15: promtool check config with a rendered sd/node.json, and
+        # mutants (severity, expr, notify, file_sd key) that must fail.
+        # Images match docker-compose.yml.
         set -euo pipefail
         alerts=cookbooks/lxc-monitoring/files/alerts
         rules=()
         for f in "$alerts"/*.yml; do rules+=("/a/$(basename "$f")"); done
         docker run --rm --entrypoint promtool -v "$PWD/$alerts:/a:ro" prom/prometheus:v2.55.1 \
           check rules "${rules[@]}"
+        tests=()
+        for f in cookbooks/lxc-monitoring/test/alerts/*.test.yml; do tests+=("$(basename "$f")"); done
         docker run --rm --entrypoint promtool -v "$PWD/cookbooks/lxc-monitoring:/c:ro" \
-          -w /c/test/alerts prom/prometheus:v2.55.1 test rules storage-and-path.test.yml
+          -w /c/test/alerts prom/prometheus:v2.55.1 test rules "${tests[@]}"
         bash cookbooks/lxc-monitoring/test/test-render-alertmanager.sh
+        bash cookbooks/lxc-monitoring/test/test-fleet-sd.sh
 
     - name: Format-on-edit hook regression suite
       run: |
