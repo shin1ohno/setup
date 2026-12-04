@@ -3611,6 +3611,73 @@ class ClaudePolicyScanTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'audit_unverified'):
                 tasks.run(args, self.root)
 
+    def test_audit_end_proof_binds_main_and_sidechain_bytes_across_the_scan(self):
+        """Q48 post-run audit: the real end proof covers every bound file; a change mid-scan is unverified."""
+        excluded = {'category': 'command', 'digest': 'a' * 64,
+                    'detail': quota.normalize_command('cat ./secret', self.cwd)}
+        self.child_rows.pop()
+        self.child_rows[0]['message']['content'][0]['input']['command'] = 'cat ./other'
+        self.write()
+        attempt = {'number': 1, 'kind': 'claude', 'created_at': '2026-11-29T06:08:23Z',
+                   'observed_source': str(self.main), 'observed_session': self.session, 'session': self.session,
+                   'execution_context': {'execution_cwd': self.cwd}}
+        task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'reviewing', 'contract': 'legacy',
+                'history': [], 'attempts': [attempt], 'denied_operations': [excluded]}
+        args = tasks.parser().parse_args(['update', task['id'], '--owner', 'controller', '--state', 'accepted',
+                                          '--note', 'fixture', '--evidence', 'fixture'])
+        real_scan = quota.scan_claude
+        def scan_then(change):
+            def wrapped(*a, **k):
+                result = real_scan(*a, **k)
+                change()
+                return result
+            return wrapped
+        late = self.main.parent / self.session / 'subagents' / 'agent-late-2.jsonl'
+        def append(path):
+            with path.open('a') as stream:
+                stream.write('\n')
+        changes = {
+            'main appended': lambda: append(self.main),
+            'sidechain appended': lambda: append(self.child),
+            'new sidechain': lambda: late.write_text(''),
+        }
+        for name, change in changes.items():
+            with self.subTest(change=name):
+                self.write()
+                late.unlink(missing_ok=True)
+                tasks.save_task(self.root, task)
+                with patch.object(tasks.quota, 'scan_claude', side_effect=scan_then(change)):
+                    with self.assertRaisesRegex(ValueError, 'audit_unverified'):
+                        tasks.run(args, self.root)
+                self.assertNotIn('audit_receipt', tasks.read_task(self.root, task['id'])['attempts'][0])
+        self.write()
+        late.unlink(missing_ok=True)
+        tasks.save_task(self.root, task)
+        try:
+            accepted = tasks.run(args, self.root)['task']
+        except ValueError as error:
+            self.fail('a stable bound interval with disjoint work must pass: ' + str(error))
+        proof = accepted['attempts'][0]['audit_receipt']['end_proof']
+        self.assertEqual([item['path'] for item in proof['files']], [str(self.main), str(self.child)])
+        self.assertEqual(proof['files'][1].get('sha256'), hashlib.sha256(self.child.read_bytes()).hexdigest())
+        # A link in place of the bound source, or a source for another session, is never proof.
+        real = self.root / 'moved.jsonl'
+        self.main.rename(real)
+        self.main.symlink_to(real)
+        tasks.save_task(self.root, task)
+        with self.assertRaisesRegex(ValueError, 'audit_unverified'):
+            tasks.run(args, self.root)
+        self.main.unlink()
+        real.rename(self.main)
+        foreign = dict(attempt, observed_session='11111111-2222-4333-8444-555555555555')
+        tasks.save_task(self.root, dict(task, attempts=[foreign]))
+        with self.assertRaisesRegex(ValueError, 'audit_unverified'):
+            tasks.run(args, self.root)
+        unbound = dict(attempt, native_binding={'path': str(self.root / 'other.jsonl'), 'session': self.session})
+        tasks.save_task(self.root, dict(task, attempts=[unbound]))
+        with self.assertRaisesRegex(ValueError, 'audit_unverified'):
+            tasks.run(args, self.root)
+
     def test_claude_reissue_is_recorded_at_check_and_handoff(self):
         excluded = {'category': 'command', 'digest': 'a' * 64,
                     'detail': quota.normalize_command('cat ./secret', self.cwd)}

@@ -3808,6 +3808,47 @@ def verify_quota_interruption(root, task, attempt, evidence):
             'front_available': False, 'front_owner': task['owner']}
 
 
+def native_file_identity(path):
+    """Identity and content digest of one owned native record file, read without following links."""
+    import quota
+    fd = quota._open_native_stream(path)
+    try:
+        before = os.fstat(fd)
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns)
+    if identity(before) != identity(after):
+        raise ValueError('native record changed while it was read')
+    return {'path': str(path), 'device': before.st_dev, 'inode': before.st_ino, 'size': before.st_size,
+            'mtime_ns': before.st_mtime_ns, 'sha256': digest.hexdigest()}
+
+
+def verify_audit_end(root, task, attempt):
+    """End-of-interval proof for an exclusion audit: the bound native files and their exact bytes.
+
+    The caller takes it before and after the scan; any append, replacement or new Claude
+    sidechain in between makes the two proofs differ, so the audit stays unverified.
+    """
+    import quota
+    # audit_attempt has already required a codex/claude kind, a source path and a session.
+    path, session = Path(attempt['observed_source']), attempt['observed_session']
+    binding = attempt.get('native_binding')
+    if isinstance(binding, dict) and (binding.get('path') != str(path) or binding.get('session') != session):
+        raise ValueError('exclusion audit source differs from the native binding')
+    files = [path]
+    if attempt['kind'] == 'claude':
+        files += quota._claude_children(path.parent / session / 'subagents')
+    return {'attempt': attempt.get('number'), 'session': session,
+            'files': [native_file_identity(item) for item in files]}
+
+
 def verify_lineage_settled(root, task):
     """Require live receiving-state checks for every prior worker and helper."""
     for attempt in task.get('attempts', []):
