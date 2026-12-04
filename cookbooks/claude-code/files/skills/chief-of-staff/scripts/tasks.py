@@ -224,6 +224,8 @@ def parser():
             cmd.add_argument('--hc-session',required=True,type=nonempty)
             cmd.add_argument('--ordinal',type=positive)
         elif name == "settle":
+            cmd.add_argument("--attempt", dest="attempt_number", type=positive,
+                             help="Settle an ended earlier attempt; the latest attempt omits this")
             cmd.add_argument("--session-id", type=nonempty)
             cmd.add_argument("--evidence", action="append", required=True, type=nonempty)
             cmd.add_argument("--note", required=True, type=nonempty)
@@ -240,6 +242,8 @@ def parser():
                 cmd.add_argument("--to", required=True, type=nonempty)
             else:
                 cmd.add_argument("--acceptance", action="append", required=True, type=nonempty)
+                cmd.add_argument("--end-attempt", action="store_true",
+                                 help="Confirm ending a starting/running attempt")
         elif name == "attempt":
             cmd.add_argument("--kind", choices=("claude", "codex"), required=True)
             cmd.add_argument("--model", required=True, type=nonempty)
@@ -1112,6 +1116,40 @@ def linear_audit(root, owner):
     return {"tasks": lag, "parents": overdue, "waivers": waiver_records(tasks, owner)}
 
 
+def settle_past_attempt(task, args):
+    """Record that an ended, non-latest attempt left no background work.
+
+    A displaced group reconciles every member attempt by receipt or settlement,
+    and an attempt ended by `criteria` or a retry has neither. This appends only
+    the settlement event; the task state and worker_settled stay unchanged.
+    """
+    number = args.attempt_number
+    if not args.owner:
+        raise ValueError("settle requires this task's verified controller owner")
+    matches = [a for a in task["attempts"] if a["number"] == number]
+    if len(matches) != 1:
+        raise ValueError("settle --attempt " + str(number) + ": no such attempt")
+    if number == task["attempts"][-1]["number"]:
+        raise ValueError("settle --attempt " + str(number)
+                         + ": the latest attempt is settled without --attempt")
+    attempt = matches[0]
+    if not args.session_id or not re.fullmatch(UUID, args.session_id):
+        raise ValueError("settle --attempt requires --session-id with the attempt's native session UUID")
+    if args.session_id not in {attempt.get("native_session"), attempt.get("observed_session")}:
+        raise ValueError("settle --attempt " + str(number)
+                         + ": session UUID matches neither its native nor its observed session")
+    for item in args.evidence:
+        path = Path(item)
+        if not path.is_absolute() or path.is_symlink() or not path.is_file():
+            raise ValueError("settle --attempt evidence must be an existing absolute regular file: " + item)
+    if any((e.get("settlement") or {}).get("attempt") == number for e in task["history"]):
+        raise ValueError("settle --attempt " + str(number) + ": attempt is already settled")
+    event(task, "Past attempt " + str(number) + " settled; no outstanding background work: "
+          + args.note, args.evidence)
+    task["history"][-1]["settlement"] = dict(attempt=number, native_session=args.session_id,
+                                             no_background_work=True)
+
+
 def run(args, root):
     if args.command in {"project-get", "project-set"}:
         key = repository_key(args.cwd)
@@ -1238,8 +1276,14 @@ def run(args, root):
         else:
             if task["state"] in TERMINAL:
                 raise ValueError("cannot change criteria of a completed task")
+            live = task["state"] in {"starting", "running"} and bool(task["attempts"])
+            if live and not args.end_attempt:
+                raise ValueError("criteria would end live attempt " + str(task["attempts"][-1]["number"])
+                                 + " while the task is " + task["state"] + "; pass --end-attempt")
             previous = {"acceptance": task["acceptance"],
                         "envelope": task.pop("envelope", None), "checks": []}
+            if live:
+                result["ended_attempt"] = task["attempts"][-1]["number"]
             if task["attempts"]:
                 previous["checks"] = task["attempts"][-1].pop("checks", [])
                 task["attempts"][-1]["ended_at"] = now()
@@ -1254,6 +1298,9 @@ def run(args, root):
                 "previous": previous, "acceptance": args.acceptance,
                 "attempt": len(task["attempts"])}
             record_cleared_wait(task, cleared)
+    elif args.command == "settle" and args.attempt_number is not None:
+        settle_past_attempt(task, args)
+        result["settled_attempt"] = args.attempt_number
     elif args.command == "settle":
         if not args.owner or task["state"] not in {"needs-user", "cancelled"} or not task["attempts"]:
             raise ValueError("settle requires an owned needs-user/cancelled attempt")
