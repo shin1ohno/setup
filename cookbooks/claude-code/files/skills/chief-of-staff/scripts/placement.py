@@ -1908,6 +1908,46 @@ def prepared_worker_argv(plan, attempt):
     return prefix
 
 
+def verify_legacy_recipe(root, task, attempt, recipe):
+    """Plan line 231 / L13: a legacy-native argv is the documented construction and nothing else.
+
+    Claude: claude [--resume S] PROMPT --model M --effort E [approved floor suffix].
+    Codex:  codex [resume S] [--no-daemon] -m M -c model_reasoning_effort=E
+            [-c check_for_update_on_startup=false] PROMPT.
+    Any other token (aliases, equal forms, duplicates, generic -c, permission, sandbox,
+    trust, print or remote options) refuses; auto-v1 never uses this fallback.
+    """
+    kind, argv = attempt.get('kind'), list(recipe.get('argv') or [])
+    if task.get('quota_policy') == 'auto-v1' or kind not in {'claude', 'codex'} or not argv:
+        return False
+    if Path(argv.pop(0)).name != kind:
+        return False
+    if attempt.get('reuse'):
+        expected = ['--resume' if kind == 'claude' else 'resume', attempt.get('resume_session')]
+        if argv[:2] != expected:
+            return False
+        del argv[:2]
+    options = list(attempt.get('launch_options') or [])
+    if kind == 'claude':
+        if options and verify_floor_options(root, task, options) is not True:
+            return False
+        if not argv or argv[0].startswith('-'):
+            return False
+        constructed = [argv[0], '--model', attempt['model'], '--effort', attempt['effort'], *options]
+        return argv == constructed
+    if options:
+        return False
+    if argv[:1] == ['--no-daemon']:
+        del argv[0]
+    base = ['-m', attempt['model'], '-c', 'model_reasoning_effort=' + attempt['effort']]
+    if argv[:4] != base:
+        return False
+    del argv[:4]
+    if argv[:2] == ['-c', 'check_for_update_on_startup=false']:
+        del argv[:2]
+    return len(argv) == 1 and not argv[0].startswith('-')
+
+
 def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
     path = getattr(args, 'launch_file', None)
     hc = bool(args.hc_session)
@@ -3966,6 +4006,68 @@ def verify_audit_end(root, task, attempt):
         files += quota._claude_children(path.parent / session / 'subagents')
     return {'attempt': attempt.get('number'), 'session': session,
             'files': [native_file_identity(item) for item in files]}
+
+
+def released_rejection(root, task):
+    """The owner-released hold whose frozen turn request is the rejected work (Q35/Q49)."""
+    import tasks
+    hold = task.get('policy_hold') or {}
+    if hold.get('state') != 'released':
+        released = [item for item in task.get('policy_events', []) if item.get('state') == 'released']
+        hold = max(released, key=lambda item: item.get('generation', 0)) if released else {}
+    if hold.get('state') != 'released' or not isinstance(hold.get('resolution'), dict):
+        raise ValueError('exclusion_scope_unavailable: no owner-released hold names the rejected turn')
+    owner = task if hold.get('task') in {None, task['id']} else tasks.read_task(root, hold['task'])
+    attempt = next((item for item in owner.get('attempts', []) if item.get('number') == hold.get('attempt')), None)
+    turn = ((attempt or {}).get('turn_launch_request') or {}).get('prompt')
+    if not isinstance(turn, str) or not turn:
+        raise ValueError('exclusion_scope_unavailable: the rejected turn request was not frozen')
+    return hold, turn
+
+
+def verify_continuation_source(root, task, path, sha256):
+    """Bind a continuation plan to the rejected attempt's frozen turn request, never to caller text."""
+    import agy
+    raw = agy.read_regular(path, limit=DOC_LIMIT)
+    if hashlib.sha256(raw).hexdigest() != sha256:
+        raise ValueError('continuation plan changed')
+    document = json.loads(raw)
+    if not isinstance(document, dict) or document.get('task') != task['id']:
+        raise ValueError('continuation plan belongs to another task')
+    hold, turn = released_rejection(root, task)
+    return {'task': task['id'], 'owner_epoch': owner_epoch(task), 'target': document.get('target'),
+            'rejected_turn': turn, 'rejected_turn_sha256': hashlib.sha256(turn.encode()).hexdigest()}
+
+
+def verify_continuation_launch(root, task, attempt, prompt):
+    """The first attempt after a recorded continuation launches only its allowed, disjoint work."""
+    import quota
+    receipt = task.get('continuation_receipt') or {}
+    exclusions = task.get('denied_operations') or []
+    if (receipt.get('target') != attempt.get('kind') or receipt.get('task') != task['id']
+            or receipt.get('owner_epoch') != owner_epoch(task)
+            or receipt.get('exclusions_digest') != quota.exclusion_digest(exclusions)
+            or receipt.get('hold_generation') != (task.get('policy_hold') or {}).get('generation')
+            or receipt.get('episode_generation') != (task.get('quota_episode') or {}).get('generation')
+            or attempt.get('number') != receipt.get('attempts_at', -1) + 1):
+        return False
+    proof = verify_continuation_source(root, task, Path(receipt['path']), receipt['sha256'])
+    if proof['rejected_turn_sha256'] != receipt.get('source_sha256'):
+        return False
+    document = json.loads(read_bytes(receipt['path'], limit=DOC_LIMIT))
+    allowed, scope = document['allowed_remaining_work'], document['excluded_scope']
+    if (not isinstance(prompt, str) or allowed not in prompt or proof['rejected_turn'] in prompt
+            or (isinstance(scope, str) and scope in prompt)
+            or any(ref and ref in prompt for ref in document['excluded_refs'])):
+        return False
+    return True
+
+
+def verify_continuation_dispatch(root, task, args):
+    """Open or helper work under exclusions only for the attempt whose turn passed the launch binding."""
+    attempt = (task.get('attempts') or [{}])[-1]
+    prompt = (attempt.get('turn_launch_request') or {}).get('prompt')
+    return prompt is not None and verify_continuation_launch(root, task, attempt, prompt) is True
 
 
 def verify_lineage_settled(root, task):

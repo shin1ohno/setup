@@ -2781,7 +2781,8 @@ def run(args, root):
                     'lineage_digest': snapshot['digest'], 'hold_generation': hold.get('generation'),
                     'episode_generation': episode.get('generation')}
         receipt = quota.continuation_plan(path, args.sha256, expected, exclusions, proof['rejected_turn'])
-        task['continuation_receipt'] = {**receipt, **expected, 'source_sha256': proof['rejected_turn_sha256']}
+        task['continuation_receipt'] = {**receipt, **expected, 'source_sha256': proof['rejected_turn_sha256'],
+                                        'attempts_at': len(task.get('attempts', []))}
         task.pop('quota_selection', None)
         event(task, 'Recorded excluded-operation continuation plan', [str(path)])
         result['continuation_receipt'] = task['continuation_receipt']

@@ -922,10 +922,38 @@ class PlacementTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'legacy native launch recipe verification is unavailable'):
             tasks.run(args, self.root)
         self.assertEqual(self.creates(world), before)
+        # Plan line 231: only the documented construction; everything else refuses before creation.
+        base = ['codex', '--no-daemon', '-m', 'model', '-c', 'model_reasoning_effort=low']
+        smuggled = {'generic config': base + ['-c', 'sandbox_mode="danger-full-access"', 'fixture'],
+                    'equal-form alias': ['codex', '--no-daemon', '--model=model', '-c', 'model_reasoning_effort=low', 'fixture'],
+                    'duplicate model': base[:4] + ['-m', 'model'] + base[4:] + ['fixture'],
+                    'option in the prompt slot': base + ['--full-auto'],
+                    'two prompts': base + ['fixture', 'second'],
+                    'no prompt': base,
+                    'another model': ['codex', '--no-daemon', '-m', 'other', '-c', 'model_reasoning_effort=low', 'fixture'],
+                    'another executable': ['bash'] + base[1:] + ['fixture']}
+        for name, argv in smuggled.items():
+            path.write_text(json.dumps(dict(recipe, argv=argv)))
+            with self.subTest(argv=name), self.assertRaisesRegex(ValueError, 'legacy native launch recipe'):
+                tasks.run(args, self.root)
+            self.assertEqual(self.creates(world), before)
+        record = tasks.read_task(self.root, task)
+        self.assertFalse(tasks.placement.verify_legacy_recipe(self.root, dict(record, quota_policy='auto-v1'),
+                                                              record['attempts'][-1], dict(recipe, argv=base + ['fixture'])))
+        claude = dict(record['attempts'][-1], kind='claude', model='sonnet', effort='medium', launch_options=[])
+        documented = ['claude', 'fixture', '--model', 'sonnet', '--effort', 'medium']
+        self.assertTrue(tasks.placement.verify_legacy_recipe(self.root, record, claude, {'argv': documented}))
+        for name, argv in (('extra settings', documented + ['--settings', '/tmp/x']),
+                           ('print in the prompt slot', ['claude', '--print', '--model', 'sonnet', '--effort', 'medium'])):
+            with self.subTest(claude=name):
+                self.assertFalse(tasks.placement.verify_legacy_recipe(self.root, record, claude, {'argv': argv}))
         recipe['argv'].pop()
         path.write_text(json.dumps(recipe))
-        with patch.object(tasks.placement, 'verify_legacy_recipe', return_value=True, create=True):
-            self.assertIn('placement', tasks.run(args, self.root))
+        try:
+            opened = tasks.run(args, self.root)
+        except ValueError as error:
+            self.fail('the documented legacy-native Codex construction must open: ' + str(error))
+        self.assertIn('placement', opened)
 
     def test_hc_worker_recipe_cannot_change_frozen_prompt(self):
         world = self.world('hc')

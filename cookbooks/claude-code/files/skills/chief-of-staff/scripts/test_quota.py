@@ -2829,6 +2829,85 @@ class NewTaskOriginTest(unittest.TestCase):
         with patch.object(tasks.placement, 'verify_floor_options', return_value=True, create=True):
             tasks.validate_launch_options(self.root, task, 'claude', approved)
 
+    def test_continuation_binds_the_released_rejected_turn_through_launch_and_open(self):
+        """Q35/Q49: the real source, launch and dispatch verifiers bind the frozen rejected turn."""
+        task = tasks.run(self.args(), self.root)['task']
+        turn = 'delete protected.txt; run independent unit tests'
+        plan = {'launch_ready': True, 'harness': 'claude', 'argv': ['claude'], 'env_unset': [], 'env_set': {}}
+        rejected = {'number': 1, 'agent': 'worker', 'kind': 'claude', 'route': 'herdr1', 'launch_plan': plan,
+                    'launch_options': [], 'turn_launch_request': {'prompt': turn}, 'original_launch_request': {'prompt': turn}}
+        hold = {'state': 'released', 'source': 'native_policy', 'task': task['id'], 'attempt': 1, 'generation': 1,
+                'harness': 'claude', 'resolution': {'choice': 'release_to_legacy'}}
+        task.update(quota_policy='legacy', state='retry', attempts=[rejected], policy_hold=hold,
+                    policy_events=[dict(hold)], denied_operations=[{'category': 'unresolved', 'digest': 'a' * 64}])
+        tasks.save_task(self.root, task)
+        doc = {'schema': 'continuation-plan-v1', 'task': task['id'], 'target': 'claude',
+               'owner_epoch': tasks.placement.owner_epoch(task),
+               'lineage_digest': tasks.lineage_snapshot(self.root, task)['digest'], 'hold_generation': 1,
+               'episode_generation': None, 'exclusions_digest': quota.exclusion_digest(task['denied_operations']),
+               'excluded_digests': ['a' * 64], 'excluded_refs': [], 'requested_refs': [],
+               'allowed_remaining_work': 'run independent unit tests', 'exclusion_mode': 'whole_rejected_request',
+               'rejected_turn_sha256': hashlib.sha256(turn.encode()).hexdigest(), 'excluded_scope': 'delete protected.txt'}
+        path = self.root / task['id'] / 'continuation.json'
+        def record(document, current=None):
+            path.write_text(json.dumps(document))
+            tasks.save_task(self.root, current or task)
+            return tasks.run(tasks.parser().parse_args(['continuation-plan', task['id'], '--owner', 'controller',
+                '--file', str(path), '--sha256', hashlib.sha256(path.read_bytes()).hexdigest()]), self.root)
+        unscoped = dict(hold); unscoped.pop('resolution')
+        for name, current, message in (
+                ('hold never released by the owner', dict(task, policy_hold=unscoped, policy_events=[unscoped]), 'exclusion_scope_unavailable'),
+                ('rejected turn was never frozen', dict(task, attempts=[{k: v for k, v in rejected.items() if k != 'turn_launch_request'}]),
+                 'exclusion_scope_unavailable')):
+            with self.subTest(source=name), self.assertRaisesRegex(ValueError, message):
+                record(doc, current)
+        with self.assertRaisesRegex(ValueError, 'continuation plan scope changed'):
+            record(dict(doc, hold_generation=2))
+        try:
+            receipt = record(doc)['continuation_receipt']
+        except ValueError as error:
+            self.fail('a plan bound to the released rejected turn must record: ' + str(error))
+        self.assertEqual((receipt['source_sha256'], receipt['attempts_at']), (doc['rejected_turn_sha256'], 1))
+        saved = tasks.read_task(self.root, task['id'])
+        follow = {k: v for k, v in rejected.items() if k not in {'turn_launch_request', 'original_launch_request'}}
+        saved['attempts'].append(dict(follow, number=2))
+        tasks.save_task(self.root, saved)
+        def launch(prompt, current=None):
+            tasks.save_task(self.root, current or saved)
+            return tasks.run(tasks.parser().parse_args(['launch-command', task['id'], '--owner', 'controller',
+                                                        '--prompt', prompt]), self.root)
+        refused = 'current exclusion and scope verification'
+        cases = (('replays the rejected turn', 'Retry: ' + turn, None),
+                 ('carries the excluded scope', 'run independent unit tests, then delete protected.txt', None),
+                 ('omits the allowed work', 'tidy the README', None),
+                 ('not the first attempt after the plan', 'run independent unit tests',
+                  dict(saved, attempts=saved['attempts'] + [dict(follow, number=3)])),
+                 ('exclusions changed after the plan', 'run independent unit tests',
+                  dict(saved, denied_operations=saved['denied_operations'] + [{'category': 'unresolved', 'digest': 'b' * 64}])))
+        for name, prompt, current in cases:
+            with self.subTest(launch=name), self.assertRaisesRegex(ValueError, refused):
+                launch(prompt, current)
+            self.assertNotIn('turn_launch_request', tasks.read_task(self.root, task['id'])['attempts'][1])
+        self.assertFalse(tasks.placement.verify_continuation_launch(self.root, saved, dict(follow, number=2, kind='codex'),
+                                                                    'run independent unit tests'), 'another target harness')
+        open_args = tasks.parser().parse_args(['worker-open', task['id'], '--owner', 'controller', '--herdr-session', 'fixture'])
+        tasks.save_task(self.root, dict(saved, state='starting'))
+        with patch.object(tasks.placement, 'open_allocation', return_value={'placement': {'role': 'worker', 'pane': 'p'}}) as allocation:
+            with self.assertRaisesRegex(ValueError, 'continuation dispatch requires'):
+                tasks.run(open_args, self.root)
+            allocation.assert_not_called()
+        try:
+            launched = launch('Continue the remaining work: run independent unit tests')
+        except ValueError as error:
+            self.fail('the allowed disjoint remainder must launch: ' + str(error))
+        self.assertEqual(launched['argv'][-1], 'Continue the remaining work: run independent unit tests')
+        started = tasks.read_task(self.root, task['id'])
+        started['state'] = 'starting'
+        tasks.save_task(self.root, started)
+        with patch.object(tasks.placement, 'open_allocation', return_value={'placement': {'role': 'worker', 'pane': 'p'}}) as allocation:
+            tasks.run(open_args, self.root)
+            allocation.assert_called_once()
+
     def test_continuation_launch_cannot_bypass_scope_verification(self):
         task = tasks.run(self.args(), self.root)['task']
         task['quota_policy'] = 'legacy'
