@@ -23,11 +23,13 @@ def render(current:, fetch:, inputs:, allow_shrink: false, status_dir: nil)
   Dir.mktmpdir do |dir|
     sd = "#{dir}/node.json"
     File.open(sd, "w") { |f| f.write(current) } if current
+    inode_before = current ? File.stat(sd).ino : nil
     status = "#{status_dir || dir}/fleet-sd.prom"
     result, meta = S.run(sd_path: sd, status_path: status, fetch: fetch, inputs: inputs, allow_shrink: allow_shrink, now: 1_700_000_000)
     after = File.exist?(sd) ? File.read(sd) : nil
     mode = File.exist?(sd) ? File.stat(sd).mode & 0o777 : nil
-    { result: result, meta: meta, after: after, mode: mode, status: File.exist?(status) ? File.read(status) : "" }
+    { result: result, meta: meta, after: after, mode: mode, status: File.exist?(status) ? File.read(status) : "",
+      inode_before: inode_before, inode: File.exist?(sd) ? File.stat(sd).ino : nil, leftovers: Dir.glob("#{dir}/*.tmp") }
   end
 end
 ok_fetch = -> { registry_text }
@@ -108,6 +110,21 @@ FleetTest.check("T14 (5) two targets fewer are written with the shrink override"
   r = render(current: groups.call(6), fetch: ok_fetch, inputs: inputs, allow_shrink: true)
   r[:result] == "ok" && r[:after] == golden
 end
+FleetTest.check("T14 (2c) an empty body is rejected even when no alert rule names a job") do
+  r = render(current: nil, fetch: ok_fetch, inputs: inputs.merge(push_set: [], alert_jobs: []))
+  r[:result] == "validation_failed" && r[:after].nil? && r[:meta]["error"].include?("no targets")
+end
+FleetTest.check("T14 (5c) a push-set host gone from the registry: one target fewer is written and reported missing") do
+  reg = JSON.parse(registry_text)
+  reg["devices"].delete("host-c")
+  r = render(current: golden, fetch: -> { JSON.generate(reg) }, inputs: inputs)
+  r[:result] == "ok" && JSON.parse(r[:after]).size == 3 && !r[:after].include?("host-c") &&
+    r[:status].include?("fleet_sd_unscraped{label=\"host-c\",reason=\"missing\"} 1") && r[:status].include?("fleet_sd_targets 3")
+end
+FleetTest.check("T14 (6) the file is replaced by tmp + rename (new inode, no .tmp left)") do
+  r = render(current: groups.call(5), fetch: ok_fetch, inputs: inputs)
+  r[:result] == "ok" && r[:inode] != r[:inode_before] && r[:leftovers].empty?
+end
 FleetTest.check("T14 status: ok series, timestamp, ignored count; no unscraped series when clean") do
   s = render(current: nil, fetch: ok_fetch, inputs: inputs)[:status]
   S::RESULTS.all? { |res| s.include?("fleet_sd_render_status{result=\"#{res}\"} #{res == "ok" ? 1 : 0}") } &&
@@ -125,6 +142,11 @@ FleetTest.positive_controls(__FILE__, [
   ["drop the chmod", "lib/fleet/sd_render.rb", "File.chmod(0644, tmp)", "nil"],
   ["ignore the shrink override", "lib/fleet/sd_render.rb", " && !allow_shrink\n", "\n"],
   ["change the label template to node_<key>", "lib/fleet/resolver.rb", "\"job\" => \"node-\#{p[\"key\"]}\"", "\"job\" => \"node_\#{p[\"key\"]}\""],
+  ["drop the empty-body check", "lib/fleet/sd_render.rb", "      return \"body has no targets\" if groups.empty?\n", ""],
+  ["forget the unscraped report on a write", "lib/fleet/sd_render.rb",
+   "        write_atomic(sd_path, detail) unless detail == current\n",
+   "        write_atomic(sd_path, detail) unless detail == current\n        meta[\"unscraped\"] = []\n"],
+  ["write the file in place", "lib/fleet/sd_render.rb", "      tmp = \"\#{path}.tmp\"\n", "      tmp = path\n"],
   ["drop the job check", "lib/fleet/sd_render.rb", "missing = alert_jobs.reject { |j| jobs.include?(j) }", "missing = []"],
 ])
 FleetTest.finish

@@ -57,6 +57,15 @@ FleetTest.check("T7 two targets with one ip raise") do
     e.message.include?("share ip")
   end
 end
+FleetTest.check("T7 a non-target entry sharing a target's ip (host-e = host-a) does not raise") do
+  registry["devices"]["host-e"]["ip"] == registry["devices"]["host-a"]["ip"] && R.file_sd(plan.call, "node-metrics") == golden
+end
+FleetTest.check("T7 strict: a push-set host whose kind has no role (appliance) is ignored, not raised") do
+  R.file_sd(plan.call(registry, push_set + [{ "host" => "198.51.100.20", "label" => "host-g" }]), "node-metrics") == golden
+end
+FleetTest.check("T12 static_node_jobs reads the host labels of static node-* jobs only") do
+  R.static_node_jobs(YAML.load(File.read("#{FleetTest::FIXTURES}/prometheus-synthetic.yml"))) == ["host-z"]
+end
 FleetTest.check("T7 consumers: observability-stack consumes node-metrics, which only baseline roles provide") do
   consumer = roles.find { |r| r["name"] == "observability-stack" }
   consumer["consumes"].map { |c| c["service"] } == ["node-metrics"] &&
@@ -103,7 +112,8 @@ Dir.mktmpdir do |dir|
   end
   FleetTest.check("T12 fleet-plan check-scrape exits non-zero and names the four hosts") do
     out, _err, st = run.call("#{dir}/hosts.json")
-    !st.success? && expected.all? { |l, r| out.include?("unscraped\t#{l}\t#{r}") } && !out.include?("host-y")
+    !st.success? && expected.all? { |l, r| out.include?("unscraped\t#{l}\t#{r}") } && !out.include?("host-y") &&
+      !out.include?("host-z")
   end
   FleetTest.check("T12 fleet-plan check-scrape exits 0 on the clean fixture") do
     run.call("#{FleetTest::FIXTURES}/hosts-synthetic.json")[2].success?
@@ -122,5 +132,13 @@ FleetTest.positive_controls(__FILE__, [
   ["compare labels only", "lib/fleet/resolver.rb",
    "next if rendered[label] == h[\"host\"]", "next if plan[\"entries\"].key?(label)"],
   ["ignore the opt-out", "lib/fleet/resolver.rb", "next if opt_out.include?(label)", "nil"],
+  ["widen the duplicate-ip check to every entry", "lib/fleet/resolver.rb",
+   "        baseline = by_kind[d[\"kind\"]]\n",
+   "        raise Error, \"shared ip\" if strict && d[\"ip\"] && devices.any? { |k2, d2| k2 != key && d2[\"ip\"] == d[\"ip\"] }\n        baseline = by_kind[d[\"kind\"]]\n"],
+  ["raise for a push-set host whose kind has no role", "lib/fleet/resolver.rb",
+   "        next unless baseline && labels.include?(key)\n",
+   "        raise Error, \"no role\" if strict && labels.include?(key) && !baseline\n        next unless baseline && labels.include?(key)\n"],
+  ["static_node_jobs reads nothing", "lib/fleet/resolver.rb",
+   "next [] unless sc[\"job_name\"].to_s.start_with?(\"node-\")", "next []"],
 ])
 FleetTest.finish
