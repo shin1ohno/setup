@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 #
 # T8 of the phase 2 plan (Linear SH1-487): the render under mitamae's mruby
-# (bin/mitamae local test/fleet/render-under-mitamae.rb). The success path
+# (bin/mitamae local test/fleet/render-under-mitamae.rb, which includes the
+# CT 111 recipe cookbooks/lxc-monitoring/fleet_sd.rb). The success path
 # must write a file byte-identical to CRuby's bin/fleet-plan output; a fetch
 # that fails, a resolver that raises (also a ScriptError, which a bare rescue
 # misses) and a library that does not load must keep the file, write the
@@ -20,7 +21,7 @@ def mitamae(dir, lib_dir: "#{ROOT}/lib/fleet", fetch: ["cat", "#{FIX}/registry-s
             push_set: "#{FIX}/hosts-synthetic.json", current: nil)
   sd = "#{dir}/node.json"
   File.open(sd, "w") { |f| f.write(current) } if current
-  node = { "fleet_sd_test" => {
+  node = { "fleet_sd" => {
     "lib_dir" => lib_dir, "roles_dir" => "#{ROOT}/roles", "push_set" => push_set, "alerts_dir" => "#{FIX}/alerts",
     "prometheus_yml" => "#{FIX}/prometheus-synthetic.yml", "policy" => "#{FIX}/host-policy-synthetic.json",
     "fetch_command" => fetch, "sd_path" => sd, "status_path" => "#{dir}/fleet-sd.prom",
@@ -89,7 +90,7 @@ FleetTest.check("T8 (4) a library that does not load keeps the file, reports res
   end
 end
 
-glue = "test/fleet/render-under-mitamae.rb"
+glue = "cookbooks/lxc-monitoring/fleet_sd.rb"
 load_lines = "      eval(File.read(\"\#{t[:lib_dir]}/resolver.rb\"))\n      eval(File.read(\"\#{t[:lib_dir]}/sd_render.rb\"))\n"
 FleetTest.positive_controls(__FILE__, [
   ["use a CRuby-only method (Hash#sum)", "lib/fleet/resolver.rb",
@@ -98,6 +99,7 @@ FleetTest.positive_controls(__FILE__, [
   ["narrow every rescue to StandardError", [["lib/fleet/sd_render.rb", "rescue Exception", "rescue StandardError", :all],
                                             [glue, "rescue Exception", "rescue StandardError", :all]]],
   ["load the library at compile time", [[glue, load_lines, ""],
-                                        [glue, "t = node[:fleet_sd_test]\n", "t = node[:fleet_sd_test]\n#{load_lines.gsub(/^ +/, "")}"]]],
+                                        [glue, "fleet_sd_override = node[:fleet_sd] || {}\n",
+                                         "fleet_sd_override = node[:fleet_sd] || {}\nt = fleet_sd_override\n#{load_lines.gsub(/^ +/, "")}"]]],
 ])
 FleetTest.finish

@@ -1,0 +1,109 @@
+# Health of the registry-generated scrape targets (Linear SH1-487, phase 2).
+#
+# Input: the fleet_sd_* textfile metrics cookbooks/lxc-monitoring/fleet_sd.rb
+# writes on every CT 111 converge, read only through the static fleet-sd-self
+# job (prometheus.yml), never through sd/node.json, the file they guard.
+#
+# Delivery: severity critical alone reaches nobody, because self-heal-observer's
+# Prometheus alert family ships disabled (SELF_HEAL_PROM_URL=""). Both alerts
+# carry notify: email and are on the alertname allowlist of
+# alertmanager/alertmanager.yml.tmpl, which mails the owner through SNS; CI
+# checks that route with amtool (test/test-render-alertmanager.sh).
+#
+# Timing. The render runs when CT 111 converges. A setup commit converges at
+# once (drift). A registry republish from home-monitor is not a setup commit,
+# so CT 111 sees it at its next reconcile: its last success + 3,600 s + its
+# jitter (at most 3,600 s), reached by the next 5-minute orchestrator cycle,
+# about 7,800 s in the worst case (mitamae-gates.yml). With `for: 30m` on top,
+# a republish that drops a push-set host alerts within about 9,600 s. While
+# the canary holds the fleet (orchestrator.sh stops before any other host),
+# CT 111 does not converge, so there is no upper bound: the render keeps the
+# last good file, and after 14,400 s + 30 min the staleness rule below fires,
+# which names the render although the cause is the hold
+# (AutoMitamaeCanaryFailing in auto-mitamae.yml names the hold itself).
+groups:
+  - name: fleet-sd
+    rules:
+      # The last render kept the old file: the registry fetch failed, the
+      # resolver raised (a target without ip, two targets with one ip), or the
+      # body failed validation (empty, missing a job an alert rule names, or
+      # more than one target fewer without /etc/fleet/sd-allow-shrink).
+      # max by (result) drops every other label.
+      - alert: FleetSdRenderFailed
+        expr: max by (result) (fleet_sd_render_status{job="fleet-sd-self",result!="ok"}) == 1
+        for: 30m
+        labels:
+          severity: critical
+          notify: email
+          component: fleet-sd
+          check: status
+        annotations:
+          summary: "file_sd render on CT 111 kept the last good targets ({{ $labels.result }})"
+          description: >
+            fleet_sd.rb could not produce a new sd/node.json and kept the
+            existing file, so registry changes are not reaching the scrape
+            targets. The reason is in the CT 111 converge log
+            (lxc-monitoring: fleet file_sd render ...). Check it with
+            bin/fleet-plan check-scrape --ssm and bin/fleet-plan targets
+            node-metrics --ssm --file-sd from a setup checkout.
+
+      # No render status at all: fleet-sd-self cannot scrape CT 111's
+      # node_exporter, or no converge has rendered since the textfile was
+      # lost.
+      - alert: FleetSdRenderFailed
+        expr: absent(fleet_sd_render_timestamp_seconds{job="fleet-sd-self"})
+        for: 30m
+        labels:
+          severity: critical
+          notify: email
+          component: fleet-sd
+          check: absent
+        annotations:
+          summary: "file_sd render status absent on CT 111"
+          description: >
+            fleet_sd_render_timestamp_seconds is not scraped through the
+            fleet-sd-self job: either Prometheus cannot reach
+            host.docker.internal:9100 (extra_hosts in docker-compose.yml) or
+            fleet_sd.rb has not written fleet-sd.prom. The file_sd targets
+            may be missing or stale with no other signal.
+
+      # The render has not run for twice the reconcile window
+      # (2 x (RECONCILE_INTERVAL_SEC + RECONCILE_JITTER_SEC) = 14,400 s), so a
+      # normal throttled cadence does not fire it. Also fires during a long
+      # canary hold; see the header.
+      - alert: FleetSdRenderFailed
+        expr: time() - max(fleet_sd_render_timestamp_seconds{job="fleet-sd-self"}) > 14400
+        for: 30m
+        labels:
+          severity: critical
+          notify: email
+          component: fleet-sd
+          check: stale
+        annotations:
+          summary: "file_sd render on CT 111 has not run for over 4 hours"
+          description: >
+            CT 111 has not converged for more than two reconcile windows, so
+            registry changes are not reaching the scrape targets. Check the
+            auto-mitamae canary and CT 111's last apply status first.
+
+      # A push-set host (auto-mitamae-orchestrator hosts.json) that no scrape
+      # job covers and that config/host-policy.json does not opt out, with the
+      # reason: missing (not in the registry), kind (its kind has no
+      # node-metrics provider in roles/*/role.json), no_ip, or ip_mismatch
+      # (hosts.json `host` differs from the registry ip). Replaces rule 1 of
+      # bin/check-host-configs for registry changes made outside setup.
+      - alert: FleetSdPushSetUnscraped
+        expr: max by (label, reason) (fleet_sd_unscraped{job="fleet-sd-self"}) > 0
+        for: 30m
+        labels:
+          severity: critical
+          notify: email
+          component: fleet-sd
+        annotations:
+          summary: "push-set host {{ $labels.label }} is not scraped ({{ $labels.reason }})"
+          description: >
+            auto-mitamae converges {{ $labels.label }}, but no node_exporter
+            scrape job covers it, so NodeExporterDown and every node metric
+            alert are blind for it. Fix the registry (home-monitor
+            contracts/devices.json) or hosts.json, or list the host in
+            config/host-policy.json unmonitored_by_node_exporter with a reason.

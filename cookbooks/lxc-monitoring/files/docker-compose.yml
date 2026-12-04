@@ -30,9 +30,15 @@ services:
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./alerts:/etc/prometheus/alerts:ro
+      # file_sd targets rendered by cookbooks/lxc-monitoring/fleet_sd.rb
+      - ./sd:/etc/prometheus/sd:ro
       - /data/monitoring/prometheus:/prometheus
       # basic-auth password for Alertmanager (render-alertmanager.sh, 0400 uid 65534)
       - ./alertmanager-client:/etc/prometheus/alertmanager-client:ro
+    # fleet-sd-self scrapes this LXC's own node_exporter through the bridge
+    # gateway, so the render status does not depend on sd/node.json.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - default
       - alerting
