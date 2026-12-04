@@ -2832,6 +2832,94 @@ class NewTaskOriginTest(unittest.TestCase):
         with patch.object(tasks.placement, 'verify_floor_options', return_value=True, create=True):
             tasks.validate_launch_options(self.root, task, 'claude', approved)
 
+    def test_release_start_race_obeys_current_hold_generation(self):
+        """Q43: real processes serialized by the ledger lock; the order is set by the lock, not by sleeps."""
+        task = tasks.run(self.args(), self.root)['task']
+        directory = self.root / task['id']
+        source = directory / 'native-policy.jsonl'
+        source.write_text('{"row": 1}\n{"row": 2}\n')
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        attempt = {'number': 1, 'kind': 'claude', 'route': 'herdr1', 'execution_context': {'execution_cwd': task['cwd']},
+                   'turn_launch_request': {'prompt': 'delete protected.txt; run independent unit tests'}}
+        def native(line):
+            return {'classification': 'policy_rejected', 'source': {'path': str(source), 'sha256': digest, 'line': line},
+                    'operation': {'category': 'command', 'digest': str(line) * 64, 'operation_ref': 'tool-%d' % line}}
+        task.update(quota_policy='legacy', state='needs-user', attempts=[attempt])
+        self.assertTrue(quota.record_policy_event(task, attempt, native(1)))
+        tasks.save_task(self.root, task)
+        def ask():
+            current = tasks.read_task(self.root, task['id'])
+            hold = current['policy_hold']
+            request = {'native_event_key': hold['native_event_key'], 'task': task['id'], 'generation': hold['generation'],
+                       'owner_epoch': tasks.placement.owner_epoch(current),
+                       'lineage_digest': tasks.lineage_snapshot(self.root, current)['digest'],
+                       'exclusions_digest': quota.exclusion_digest(current['denied_operations']),
+                       'question': 'Release the hold or wait?', 'asked_by': 'front',
+                       'answer_by_choice': {'release_to_legacy': 'Release', 'wait': 'Wait'}}
+            path = directory / ('policy-question-%d.json' % hold['generation'])
+            path.write_text(json.dumps(request))
+            tasks.run(tasks.parser().parse_args(['policy-question', task['id'], '--owner', 'controller', '--request-file',
+                str(path), '--request-sha256', hashlib.sha256(path.read_bytes()).hexdigest()]), self.root)
+            decision = {'kind': 'owner decision via question tool', 'task': task['id'], 'request': str(path),
+                        'verified_by_front': 'front', 'question': request['question'], 'answer': 'Release',
+                        'asked_by': 'front', 'at': '2026-12-04T12:00:00Z', 'choice': 'release_to_legacy',
+                        'native_event_key': hold['native_event_key'],
+                        'episode': {'generation': hold['generation'], 'owner_epoch': request['owner_epoch']},
+                        'lineage': {'digest': request['lineage_digest']},
+                        'granted': {'resolution': 'release_to_legacy', 'exclusions_digest': request['exclusions_digest']}}
+            answer = directory / ('decision-%d.json' % hold['generation'])
+            answer.write_text(json.dumps(decision))
+            return answer
+        def command(*argv):
+            return subprocess.Popen([sys.executable, str(Path(tasks.__file__).resolve()), *argv],
+                                    env=dict(os.environ, COS_STATE_DIR=str(self.root), PYTHONDONTWRITEBYTECODE='1'),
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        def finish(process):
+            _, error = process.communicate(timeout=120)
+            return process.returncode, error
+        def release(answer):
+            return command('policy-release', task['id'], '--owner', 'controller', '--decision-file', str(answer),
+                           '--decision-sha256', hashlib.sha256(answer.read_bytes()).hexdigest(), '--decision-key', '/answer')
+        g1_answer = ask()
+        # A same-event rescan under the lock before the release invents nothing.
+        with tasks.locked(self.root):
+            current = tasks.read_task(self.root, task['id'])
+            self.assertFalse(quota.record_policy_event(current, current['attempts'][0], native(1)))
+        code, error = finish(release(g1_answer))
+        self.assertEqual(code, 0, error)
+        released = tasks.read_task(self.root, task['id'])
+        self.assertEqual((released['policy_hold']['state'], released['state']), ('released', 'retry'))
+        # A rescan of the released g1 event must not invent g2.
+        with tasks.locked(self.root):
+            self.assertFalse(quota.record_policy_event(released, released['attempts'][0], native(1)))
+            tasks.save_task(self.root, released)
+        self.assertNotEqual(tasks.read_task(self.root, task['id'])['policy_hold']['state'], 'active')
+        # The controller computed a decision lease, then a new event lands before the delayed start.
+        released['quota_selection'] = {'source': {'path': str(directory / 'selection.json'), 'sha256': 'f' * 64}}
+        tasks.save_task(self.root, released)
+        with tasks.locked(self.root):
+            replay = release(g1_answer)
+            alternate = command('attempt', task['id'], '--owner', 'controller', '--kind', 'codex', '--model', 'gpt-6.1-sol',
+                                '--effort', 'high', '--reason', 'fixture', '--profile', 'dev', '--route', 'herdr1')
+            current = tasks.read_task(self.root, task['id'])
+            self.assertTrue(quota.record_policy_event(current, current['attempts'][0], native(2)))
+            tasks.save_task(self.root, current)
+        self.assertNotEqual(finish(replay)[0], 0, 'the g1 release must not replay against g2')
+        code, error = finish(alternate)
+        self.assertNotEqual(code, 0)
+        self.assertIn('policy_hold', error)
+        held = tasks.read_task(self.root, task['id'])
+        self.assertEqual((held['policy_hold']['state'], held['policy_hold']['generation']), ('active', 2))
+        self.assertNotIn('quota_selection', held, 'a new hold invalidates the earlier decision lease')
+        self.assertEqual(len(held['attempts']), 1)
+        # A distinct owner release for g2 restores ordinary routing; the exclusions stay.
+        code, error = finish(release(ask()))
+        self.assertEqual(code, 0, error)
+        final = tasks.read_task(self.root, task['id'])
+        self.assertEqual((final['policy_hold']['generation'], final['policy_hold']['state'], final['state']), (2, 'released', 'retry'))
+        self.assertIsNone(quota.dispatch_gate(final, 'codex', 0))
+        self.assertEqual(len(final['denied_operations']), 2)
+
     def test_continuation_binds_the_released_rejected_turn_through_launch_and_open(self):
         """Q35/Q49: the real source, launch and dispatch verifiers bind the frozen rejected turn."""
         task = tasks.run(self.args(), self.root)['task']
