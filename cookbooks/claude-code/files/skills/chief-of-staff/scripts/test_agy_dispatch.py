@@ -623,6 +623,285 @@ class DeployedExampleTest(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()):
                 tasks.parser().parse_args(base[:index] + base[index + 2:])
 
+
+# Plan d2ee6e7745c449f4 section 5: the only files this build may change.
+F_FILES = {
+    'cookbooks/claude-code/files/skills/chief-of-staff/SKILL.md',
+    'cookbooks/claude-code/files/skills/chief-of-staff/agents/openai.yaml',
+    'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md',
+    'cookbooks/claude-code/files/skills/chief-of-staff/references/hc-route.md',
+    'cookbooks/claude-code/files/skills/chief-of-staff/references/supervision-handoff.md',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/tasks.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/quota.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/agy.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/board.rb',
+    'cookbooks/claude-code/chief-of-staff-skill.rb',
+    'bin/worker-profile',
+    'bin/test-worker-profiles',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_quota.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_observe_agy.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_agy_dispatch.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_quota_agy.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_quota_board.py',
+    'cookbooks/claude-code/files/hooks/test-cos-worker-wait-loop.sh',
+    'docs/runbook/worker-instruction-profiles.md',
+    'bin/test-claude-distribution',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/placement.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_worker_placement.py',
+    '.github/workflows/test-setup.yml',
+    'cookbooks/claude-code/worker-profiles.rb',
+    'cookbooks/codex-cli/files/generate_config.sh',
+    'bin/test-worker-profiles-recipe',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/takeover.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_tasks.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_takeover.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_checklist.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_envelopes.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_inbox.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_ledger_revisions.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_linear.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_observe.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_observe_herdr.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_pane_lifecycle.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_remote_dispatch.py',
+    'cookbooks/claude-code/files/skills/chief-of-staff/references/linear.md',
+    'cookbooks/claude-code/files/skills/chief-of-staff/evals/build-fixtures.sh',
+    'cookbooks/claude-code/files/skills/chief-of-staff/evals/README.md',
+}
+# Each required receipt is read and judged from its own content; a caller flag is never proof.
+SUITE_PASS = {
+    'python-discovery': r'^Ran ([1-9][0-9]*) tests? in .*\n\nOK\b',
+    'worker-profiles': r'^Ran ([1-9][0-9]*) tests? in .*\n\nOK\b',
+    'worker-profiles-recipe': r'^Ran ([1-9][0-9]*) tests? in .*\n\nOK\b',
+    'cloud-setup': r'^Ran ([1-9][0-9]*) tests? in .*\n\nOK\b',
+    'claude-distribution': r'^Local resource declarations match the pre-split fixture',
+    'wait-loop': r'^passed=([1-9][0-9]*) failed=0$',
+    'worker-state-hook': r'^passed=([1-9][0-9]*) failed=0$',
+    'stop-notify-hook': r'^passed=([1-9][0-9]*) failed=0$',
+    'audit-cookbook-reachability': r'^OK: every cookbook is reachable or allowlisted\.$',
+    'lint-cookbooks': r'^OK: no violations\.$',
+}
+DRY_RUNS = {'claude-code::chief-of-staff-skill': 'cookbooks/claude-code/chief-of-staff-skill.rb',
+            'claude-code::worker-profiles': 'cookbooks/claude-code/worker-profiles.rb'}
+# B10 / T10 live receiving-state receipts; a unit build cannot supply them.
+LIVE_FIELDS = ('agy_fresh', 'agy_resume_same_uuid', 'agy_inbox', 'agy_observation', 'agy_check',
+               'agy_retirement', 'codex_ready_hc_repository', 'codex_ready_hc_worktree',
+               'codex_ready_herdr1_repository', 'codex_ready_herdr1_worktree',
+               'codex_refusal_hc_task_directory', 'codex_refusal_herdr1_task_directory')
+
+
+def registered(entry, criterion):
+    """Rehash one registered evidence file; its bytes, not the manifest, are the evidence."""
+    import re
+    if not isinstance(entry, dict) or not re.fullmatch(r'[a-f0-9]{64}', str(entry.get('sha256') or '')):
+        raise ValueError(criterion + ': evidence entry needs a path and sha256')
+    path = Path(str(entry.get('log') or entry.get('results') or entry.get('receipt') or ''))
+    if not path.is_absolute() or path.is_symlink() or not path.is_file():
+        raise ValueError(criterion + ': evidence is not an absolute regular file: ' + str(path))
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != entry['sha256']:
+        raise ValueError(criterion + ': evidence changed after registration: ' + str(path))
+    return data.decode('utf-8', 'replace')
+
+
+def changed_scope(source_root, baseline, upstream):
+    """The build's own changes: commits since the upstream merge base plus the working tree."""
+    def git(*args):
+        return subprocess.run(['git', '-C', str(source_root), *args], check=True, capture_output=True,
+                              text=True).stdout
+    if subprocess.run(['git', '-C', str(source_root), 'merge-base', '--is-ancestor', baseline, 'HEAD'],
+                      capture_output=True).returncode != 0:
+        raise ValueError('B11: baseline is not an ancestor of the build head')
+    base = git('merge-base', 'HEAD', upstream).strip() if upstream else baseline
+    names = set()
+    for args in (('diff', '--name-only', base, 'HEAD'), ('diff', '--name-only'), ('diff', '--name-only', '--cached'),
+                 ('ls-files', '--others', '--exclude-standard')):
+        names.update(line for line in git(*args).splitlines() if line)
+    return names
+
+
+def validate_build_evidence(manifest_path, source_root, baseline, stage, upstream=None):
+    import re
+    if stage not in {'unit', 'complete'}:
+        raise ValueError('stage must be unit or complete')
+    manifest = json.loads(Path(manifest_path).read_text())
+    if not isinstance(manifest, dict) or manifest.get('schema') != 'build-receipt-v1':
+        raise ValueError('B09: build receipt schema is not build-receipt-v1')
+    outside = sorted(changed_scope(source_root, baseline, upstream) - F_FILES)
+    if outside:
+        raise ValueError('B11: files outside F01-F41 changed: ' + ', '.join(outside))
+    suites = {item.get('name'): item for item in manifest.get('suites') or [] if isinstance(item, dict)}
+    for name, pattern in SUITE_PASS.items():
+        if name not in suites:
+            raise ValueError('B09: required suite receipt is missing: ' + name)
+        text = registered(suites[name], 'B09 ' + name)
+        if not re.search(pattern, text, re.M) or re.search(r'^(FAILED|FAIL:|ERROR:)', text, re.M):
+            raise ValueError('B09: suite receipt does not show a passing run: ' + name)
+    mutations = {item.get('name'): item for item in manifest.get('mutations') or [] if isinstance(item, dict)}
+    for name in ('placement', 'quota-agy'):
+        if name not in mutations:
+            raise ValueError('B09: required mutation receipt is missing: ' + name)
+        rows = json.loads(registered(mutations[name], 'B09 ' + name))
+        if (not isinstance(rows, list) or not rows
+                or any(not isinstance(row, dict) or row.get('killed') is not True
+                       or not isinstance(row.get('tests_run', 1), int) or row.get('tests_run', 1) < 1 for row in rows)):
+            raise ValueError('B09: mutation receipt has a survivor, invalid or zero-test run: ' + name)
+    dry = {item.get('cookbook'): item for item in manifest.get('dry_runs') or [] if isinstance(item, dict)}
+    for cookbook, recipe in DRY_RUNS.items():
+        if cookbook not in dry:
+            raise ValueError('B09: mitamae dry-run receipt is missing: ' + cookbook)
+        text = registered(dry[cookbook], 'B09 ' + cookbook)
+        if (not text.startswith(' INFO : Starting mitamae...') or ('/' + recipe) not in text
+                or re.search(r'^ ?ERROR ?:', text, re.M) or not text.rstrip().endswith('exit=0')):
+            raise ValueError('B09: mitamae dry-run receipt does not show a clean run: ' + cookbook)
+    result = {'stage': stage, 'scope': 'F01-F41', 'suites': sorted(suites), 'mutations': sorted(mutations),
+              'dry_runs': sorted(dry)}
+    if stage == 'unit':
+        result['unverified'] = ['B10', 'B08 live', 'B13 live']
+        return result
+    live = manifest.get('live')
+    if not isinstance(live, dict):
+        raise ValueError('B10: live receiving-state receipts are missing')
+    for field in LIVE_FIELDS:
+        entry = live.get(field)
+        text = registered(entry, 'B10 ' + field)
+        try:
+            receipt = json.loads(text)
+        except ValueError:
+            raise ValueError('B10: live receipt is not a native receiver record: ' + field) from None
+        if (not isinstance(receipt, dict) or receipt.get('origin') != 'native-receiver'
+                or receipt.get('fixture') is not False or not receipt.get('observed_at')
+                or not isinstance(receipt.get('native'), dict) or not receipt['native']):
+            raise ValueError('B10: live receipt is fixture, prose or not native receiving state: ' + field)
+    fresh = json.loads(registered(live['agy_fresh'], 'B10 agy_fresh'))
+    resumed = json.loads(registered(live['agy_resume_same_uuid'], 'B10 agy_resume_same_uuid'))
+    if fresh['native'].get('session') != resumed['native'].get('session') or not fresh['native'].get('session'):
+        raise ValueError('B10: resumed agy run does not reuse the fresh native session')
+    result['unverified'] = []
+    return result
+
+
+class BuildEvidenceTest(unittest.TestCase):
+    """D06: the validator judges receipts by their own bytes and the real git scope."""
+    SUITE_TEXT = {
+        'python-discovery': 'Ran 590 tests in 1078.300s\n\nOK\n', 'worker-profiles': 'Ran 23 tests in 9.1s\n\nOK\n',
+        'worker-profiles-recipe': 'Ran 6 tests in 30.2s\n\nOK\n', 'cloud-setup': 'Ran 12 tests in 1.0s\n\nOK\n',
+        'claude-distribution': 'Local resource declarations match the pre-split fixture (including every hook).\n',
+        'wait-loop': 'passed=21 failed=0\n', 'worker-state-hook': 'passed=60 failed=0\n',
+        'stop-notify-hook': 'passed=49 failed=0\n',
+        'audit-cookbook-reachability': 'OK: every cookbook is reachable or allowlisted.\n',
+        'lint-cookbooks': 'cookbook lint (242 recipes scanned)\nOK: no violations.\n'}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        def git(*args):
+            subprocess.run(['git', '-C', str(self.repo), '-c', 'user.name=Fixture', '-c', 'user.email=f@example.invalid',
+                            '-c', 'commit.gpgsign=false', *args], check=True, capture_output=True)
+        self.git = git
+        git('init', '-q')
+        target = self.repo / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/quota.py'
+        target.parent.mkdir(parents=True)
+        target.write_text('baseline\n')
+        git('add', '-A'); git('commit', '-qm', 'baseline')
+        self.baseline = subprocess.run(['git', '-C', str(self.repo), 'rev-parse', 'HEAD'], check=True,
+                                       capture_output=True, text=True).stdout.strip()
+        target.write_text('changed\n')
+        git('add', '-A'); git('commit', '-qm', 'build')
+        self.evidence = self.root / 'evidence'
+        self.evidence.mkdir()
+
+    def entry(self, name, text, key='log'):
+        self.count = getattr(self, 'count', 0) + 1
+        path = self.evidence / ('%03d-%s.txt' % (self.count, name.replace(':', '-')))
+        path.write_text(text)
+        return {key: str(path), 'sha256': hashlib.sha256(text.encode()).hexdigest()}
+
+    def manifest(self, **changes):
+        doc = {'schema': 'build-receipt-v1',
+               'suites': [dict(self.entry(name, text), name=name) for name, text in self.SUITE_TEXT.items()],
+               'mutations': [dict(self.entry(name, json.dumps([{'name': 'm', 'killed': True, 'tests_run': 1}]),
+                                             'results'), name=name) for name in ('placement', 'quota-agy')],
+               'dry_runs': [dict(self.entry(cookbook, ' INFO : Starting mitamae...\n INFO :   Recipe: /build/' + recipe
+                                            + '\n INFO : done\nexit=0\n'), cookbook=cookbook)
+                            for cookbook, recipe in DRY_RUNS.items()]}
+        doc.update(changes)
+        path = self.root / 'build-receipt.json'
+        path.write_text(json.dumps(doc))
+        return path
+
+    def validate(self, path, stage='unit'):
+        return validate_build_evidence(path, self.repo, self.baseline, stage, upstream=None)
+
+    def live(self, **override):
+        receipts = {}
+        for field in LIVE_FIELDS:
+            # Explicitly synthetic: the shape a native receiver record must have; never T10 evidence.
+            body = {'origin': 'native-receiver', 'fixture': False, 'observed_at': '2026-12-04T00:00:00Z',
+                    'native': {'session': '63203c83-4313-414d-a39a-981ab955448c', 'field': field}}
+            body.update(override.get(field, {}))
+            receipts[field] = self.entry(field, json.dumps(body), 'receipt')
+        return receipts
+
+    def test_build_receipt_requires_scope_checks_and_live_receiver_fields(self):
+        result = self.validate(self.manifest())
+        self.assertEqual(result['stage'], 'unit')
+        self.assertIn('B10', result['unverified'])
+        with self.assertRaisesRegex(ValueError, 'B10'):
+            self.validate(self.manifest(), 'complete')
+        self.assertEqual(self.validate(self.manifest(live=self.live()), 'complete')['unverified'], [])
+        for field, override in (('agy_fresh', {'fixture': True}), ('agy_inbox', {'origin': 'worker-report'}),
+                                ('codex_ready_hc_worktree', {'native': {}}),
+                                ('agy_resume_same_uuid', {'native': {'session': '00000000-0000-4000-8000-000000000000'}})):
+            with self.subTest(live=field), self.assertRaisesRegex(ValueError, 'B10'):
+                self.validate(self.manifest(live=self.live(**{field: override})), 'complete')
+        prose = self.live()
+        prose['agy_check'] = self.entry('prose', 'The worker said the check passed.', 'receipt')
+        with self.assertRaisesRegex(ValueError, 'B10'):
+            self.validate(self.manifest(live=prose), 'complete')
+        missing = self.live()
+        missing.pop('agy_retirement')
+        with self.assertRaisesRegex(ValueError, 'B10'):
+            self.validate(self.manifest(live=missing), 'complete')
+        # Each unit criterion is read from its own receipt.
+        doc = json.loads(self.manifest().read_text())
+        cases = {
+            'missing suite': dict(suites=doc['suites'][1:]),
+            'failing suite': dict(suites=[dict(self.entry('python-discovery', 'Ran 590 tests in 1s\n\nFAILED (failures=1)\n'),
+                                               name='python-discovery')] + doc['suites'][1:]),
+            'caller boolean only': dict(suites=[{'name': 'python-discovery', 'passed': True}] + doc['suites'][1:]),
+            'survivor': dict(mutations=[dict(self.entry('quota-agy', json.dumps([{'name': 'm', 'killed': False}]), 'results'),
+                                            name='quota-agy'), doc['mutations'][0]]),
+            'zero-test mutant': dict(mutations=[dict(self.entry('quota-agy', json.dumps([{'name': 'm', 'killed': True,
+                                     'tests_run': 0}]), 'results'), name='quota-agy'), doc['mutations'][0]]),
+            'dirty dry-run': dict(dry_runs=[dict(self.entry('dry', ' INFO : Starting mitamae...\n INFO :   Recipe: /build/'
+                                                            'cookbooks/claude-code/chief-of-staff-skill.rb\nERROR : boom\nexit=1\n'),
+                                                 cookbook='claude-code::chief-of-staff-skill'), doc['dry_runs'][1]]),
+            'missing dry-run': dict(dry_runs=doc['dry_runs'][1:]),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name), self.assertRaisesRegex(ValueError, 'B09'):
+                self.validate(self.manifest(**change))
+        path = self.manifest()
+        log = Path(json.loads(path.read_text())['suites'][0]['log'])
+        log.write_text(log.read_text() + 'appended later\n')
+        with self.assertRaisesRegex(ValueError, 'changed after registration'):
+            self.validate(path)
+        # Scope comes from git itself: an out-of-inventory file (committed or not) is refused.
+        (self.repo / 'README.md').write_text('out of scope\n')
+        with self.assertRaisesRegex(ValueError, 'B11'):
+            self.validate(self.manifest())
+        (self.repo / 'README.md').unlink()
+        self.validate(self.manifest())
+        try:
+            with self.assertRaisesRegex(ValueError, 'B11'):
+                validate_build_evidence(self.manifest(), self.repo, 'f' * 40, 'unit', upstream=None)
+        except subprocess.CalledProcessError as error:
+            self.fail('a foreign baseline reached git diff instead of the ancestry refusal: ' + str(error))
+
 class MutationRunnerTest(unittest.TestCase):
     """B09/T7: the focused runner must reject survivors, import errors, zero-test and missing targets."""
     ANCHOR = "if len(matches) != 1:\n        raise ValueError('Codex rollout discovery did not find exactly one match')"
@@ -660,4 +939,20 @@ class MutationRunnerTest(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    if '--validate-build-evidence' in sys.argv:
+        import argparse
+        cli = argparse.ArgumentParser(description='Validate a build evidence manifest (plan D06).')
+        cli.add_argument('--validate-build-evidence', required=True, type=Path)
+        cli.add_argument('--source-root', required=True, type=Path)
+        cli.add_argument('--baseline', required=True)
+        cli.add_argument('--upstream', default='origin/main')
+        cli.add_argument('--stage', required=True, choices=('unit', 'complete'))
+        options = cli.parse_args()
+        try:
+            print(json.dumps(validate_build_evidence(options.validate_build_evidence, options.source_root,
+                                                     options.baseline, options.stage, options.upstream)))
+        except (ValueError, OSError, subprocess.CalledProcessError) as error:
+            print(json.dumps({'error': str(error)}))
+            sys.exit(1)
+    else:
+        unittest.main()
