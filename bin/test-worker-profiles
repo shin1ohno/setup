@@ -23,6 +23,25 @@ PROFILE = runpy.run_path(str(BIN / "worker-profile"))
 USAGE = runpy.run_path(str(BIN / "instruction-usage"))
 
 
+def _owned_native():
+    """A user-owned copy of `sleep` used as the native executable of fixture workers.
+
+    Native identity checks require an executable owned by the execution user; a
+    CI interpreter is root-owned, so the interpreter itself cannot stand in.
+    """
+    import atexit
+    import shutil as _shutil
+    directory = Path(tempfile.mkdtemp(prefix='native-'))
+    target = directory / 'native-sleep'
+    _shutil.copy2(_shutil.which('sleep'), target)
+    target.chmod(0o700)
+    atexit.register(_shutil.rmtree, directory, True)
+    return target.resolve()
+
+
+NATIVE = _owned_native()
+
+
 class ProfileTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -60,7 +79,7 @@ class ProfileTest(unittest.TestCase):
         mise.parent.chmod(0o700)
         mise.write_text('#!/bin/sh\nprintf "%s\\n" ' + shlex.quote(str(launcher)) + '\n')
         mise.chmod(0o700)
-        (mise.parent / 'claude').symlink_to(Path(sys.executable).resolve())
+        (mise.parent / 'claude').symlink_to(NATIVE)
 
     def test_recipe_config_inherits_real_generated_permission_values(self):
         # Evaluate the real recipe with a capture-only resource DSL. Its real
@@ -637,7 +656,7 @@ puts JSON.generate(capture.configs)
             with self.assertRaisesRegex(ValueError, 'no longer matches current scope'):
                 placement.verify_auto_dispatch(state, reserved, reserved['attempts'][-1], reserve)
             claude_link.unlink()
-            claude_link.symlink_to(Path(sys.executable).resolve())
+            claude_link.symlink_to(NATIVE)
             wrong_model = json.loads(json.dumps(reserved))
             wrong_model['attempts'][-1]['model'] = 'wrong'
             with self.assertRaisesRegex(ValueError, 'differs from registered selection'):
@@ -685,7 +704,7 @@ puts JSON.generate(capture.configs)
                     world.calls.append(list(argv))
                     self.assertEqual(args[args.index('--') + 1:], expected_argv[1:])
                     time.sleep(.03)
-                    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                    child = subprocess.Popen([str(NATIVE), '60'],
                                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                              start_new_session=True)
                     self.addCleanup(child.wait)

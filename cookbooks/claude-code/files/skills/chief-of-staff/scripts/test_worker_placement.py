@@ -21,6 +21,25 @@ REAL_HELPER_RESOLVER=tasks.placement._helper_resolver
 REAL_NATIVE=tasks.placement.native
 
 
+def _owned_native():
+    """A user-owned copy of `sleep` used as the native executable of fixture workers.
+
+    Native identity checks require an executable owned by the execution user; a
+    CI interpreter is root-owned, so the interpreter itself cannot stand in.
+    """
+    import atexit
+    import shutil as _shutil
+    directory = Path(tempfile.mkdtemp(prefix='native-'))
+    target = directory / 'native-sleep'
+    _shutil.copy2(_shutil.which('sleep'), target)
+    target.chmod(0o700)
+    atexit.register(_shutil.rmtree, directory, True)
+    return target.resolve()
+
+
+NATIVE = _owned_native()
+
+
 class NativeWorld:
     """A receiver: creation changes topology/focus, never just an exit code."""
     def __init__(self, route='herdr1'):
@@ -328,7 +347,7 @@ class PlacementTest(unittest.TestCase):
                 world.calls.append(copy.deepcopy(argv))
                 self.assertEqual(args[args.index('--') + 1:], expected[1:])
                 time.sleep(.03)
-                child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                child = subprocess.Popen([str(NATIVE), '60'],
                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                          start_new_session=True)
                 self.addCleanup(child.wait)
@@ -503,7 +522,7 @@ class PlacementTest(unittest.TestCase):
             codex = copy.deepcopy(settled)
             attempt = codex['attempts'][-1]
             attempt['kind'] = 'codex'
-            executable = str(Path(sys.executable).resolve())
+            executable = str(NATIVE)
             executable_sha = hashlib.sha256(Path(executable).read_bytes()).hexdigest()
             plan = {'codex_home': str(self.home / 'codex-profile'), 'native_executable': executable,
                     'native_executable_sha256': executable_sha}
@@ -606,7 +625,7 @@ class PlacementTest(unittest.TestCase):
         foreground_frame = [None]
         worker_process = [None]
         if mode == 'preexisting':
-            worker_process[0] = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+            worker_process[0] = subprocess.Popen([str(NATIVE), '60'],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             self.addCleanup(worker_process[0].wait)
             self.addCleanup(worker_process[0].terminate)
@@ -621,7 +640,7 @@ class PlacementTest(unittest.TestCase):
             if argv[:2] == ['hc', 'run'] and '--' in argv:
                 time.sleep(.03)
                 child = worker_process[0] if mode == 'preexisting' else subprocess.Popen(
-                    [sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL,
+                    [str(NATIVE), '60'], stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                 if mode != 'preexisting':
                     self.addCleanup(child.wait)
@@ -945,7 +964,7 @@ class PlacementTest(unittest.TestCase):
         self.addCleanup(patch.stopall)
         fixture_bin = self.home / 'bin'
         fixture_bin.mkdir()
-        (fixture_bin / 'claude').symlink_to(Path(sys.executable).resolve())
+        (fixture_bin / 'claude').symlink_to(NATIVE)
         patch.dict(os.environ, {'PATH': str(fixture_bin) + os.pathsep + os.environ['PATH']}).start()
         setup = self.managed / 'setup'
         setup.mkdir()
@@ -1007,7 +1026,7 @@ class PlacementTest(unittest.TestCase):
         fixture_bin = self.home / 'bin'
         fixture_bin.mkdir(exist_ok=True)
         if not (fixture_bin / 'agy').exists():
-            (fixture_bin / 'agy').symlink_to(Path(sys.executable).resolve())
+            (fixture_bin / 'agy').symlink_to(NATIVE)
         patch.dict(os.environ, {'PATH': str(fixture_bin) + os.pathsep + os.environ['PATH']}).start()
         origin = legacy_new_args(self.root, self.owner)
         origin[origin.index('--quota-policy') + 1] = 'auto-v1'
@@ -1017,7 +1036,7 @@ class PlacementTest(unittest.TestCase):
             '--cwd', str(self.repo), '--scope', 'task-local', '--acceptance', 'fixture',
             '--linear-waiver', 'fixture', *origin]), self.root)['task']
         directory = self.root / task['id']
-        executable = Path(sys.executable).resolve()
+        executable = NATIVE
         digest = agy.executable_digest(executable)
         catalog = directory / 'agy-catalog.json'
         catalog.write_text(json.dumps({'schema': 'agy-catalog-v1', 'executable': str(executable),
@@ -1091,7 +1110,7 @@ class PlacementTest(unittest.TestCase):
                 state['starts'] += 1
                 self.assertEqual(args[args.index('--') + 1:], launch['argv'][1:])
                 time.sleep(.03)
-                child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                child = subprocess.Popen([str(NATIVE), '60'],
                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                          stderr=subprocess.DEVNULL, start_new_session=True)
                 self.addCleanup(child.wait)
@@ -3498,7 +3517,7 @@ for line in sys.stdin:
             self.assertIsNone(current['observed_model'])
             self.assertIsNone(current['observed_effort'])
         # A different live PID (another process with the same argv) is not the attested start.
-        other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL,
+        other = subprocess.Popen([str(NATIVE), '60'], stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         self.addCleanup(other.wait)
         self.addCleanup(other.terminate)
@@ -3735,7 +3754,7 @@ for line in sys.stdin:
     def test_worker_start_refuses_unjournaled_or_predating_foreground(self):
         # Raw model start before worker-start: the receipted shell is no longer the foreground.
         world, task, launch, path, state = self.agy_bound()
-        early = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL,
+        early = subprocess.Popen([str(NATIVE), '60'], stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         self.addCleanup(early.wait)
         self.addCleanup(early.terminate)
