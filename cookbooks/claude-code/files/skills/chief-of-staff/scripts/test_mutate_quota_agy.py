@@ -430,6 +430,13 @@ MUTATIONS = [
     ('l12_update_pending_shell', 'tasks.py', "                and (task.get('attempts') or [{}])[-1].get('binding_state') == 'allocated_not_started'):", '                and False):', 'test_worker_placement.PlacementTest.test_bind_requires_allocator_placement_and_native_start_receipt'),
     ('l16_start_proof_compare', 'placement.py', "    if proof != document.get('process') or int(proof['start_identity']) <= int(start.get('intent_boot_ticks') or 0):", "    if int(proof['start_identity']) <= int(start.get('intent_boot_ticks') or 0):", 'test_worker_placement.PlacementTest.test_agy_running_executable_drift_revokes_observation'),
     ('l16_catalog_recheck', 'agy.py', '    if any(plan.get(key) != value for key, value in evidence.items()):', '    if False:', 'test_worker_placement.PlacementTest.test_agy_running_executable_drift_revokes_observation'),
+    ('l02_profile_isolated', 'bin/worker-profile', 'profile_isolated=False, profile_file=None,', 'profile_isolated=True, profile_file=None,', 'script:bin/test-worker-profiles:ProfileTest.test_agy_has_no_unverified_profile_or_credential_home'),
+    ('l02_launch_ready', 'bin/worker-profile', 'native_route_supported=True, launch_ready=False,', 'native_route_supported=True, launch_ready=True,', 'script:bin/test-worker-profiles:ProfileTest.test_agy_has_no_unverified_profile_or_credential_home'),
+    ('l02_profile_home', 'bin/worker-profile', 'profile_isolated=False, profile_file=None, instruction_bytes=None,', "profile_isolated=False, profile_file=str(Path.home() / '.agents/profiles/agy.md'), instruction_bytes=None,", 'script:bin/test-worker-profiles:ProfileTest.test_agy_has_no_unverified_profile_or_credential_home'),
+    ('l06_updater_knob', 'bin/worker-profile', "env_set={'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}, env_unset=['CLAUDE_CODE_EFFORT_LEVEL'],", "env_set={}, env_unset=['CLAUDE_CODE_EFFORT_LEVEL'],", 'script:bin/test-worker-profiles:ProfileTest.test_agy_launch_disables_builtin_updater_without_config_write'),
+    ('l06_binary_hash', 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/agy.py', "    if binary_hash != doc['executable_sha256']:", '    if False:', 'script:bin/test-worker-profiles:ProfileTest.test_agy_launch_disables_builtin_updater_without_config_write'),
+    ('l06_frozen_knob', 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/agy.py', "                'env_set': {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'},\n", '', 'script:bin/test-worker-profiles:ProfileTest.test_agy_launch_disables_builtin_updater_without_config_write'),
+    ('l06_config_write', 'bin/worker-profile', "    args.directory.mkdir(mode=0o700)\n    plan_file = args.directory / 'launch-plan.json'", "    args.directory.mkdir(mode=0o700)\n    (Path.home() / '.gemini/antigravity-cli/settings.json').write_text('{}')\n    plan_file = args.directory / 'launch-plan.json'", 'script:bin/test-worker-profiles:ProfileTest.test_agy_launch_disables_builtin_updater_without_config_write'),
 ]
 
 
@@ -448,6 +455,12 @@ MIRROR = [
     'cookbooks/claude-code/chief-of-staff-skill.rb',
     'bin/test-claude-distribution',
     '.github/workflows/test-setup.yml',
+    'bin/worker-profile',
+    'bin/instruction-usage',
+    'bin/test-worker-profiles',
+    'cookbooks/claude-code/files/instructions/generated',
+    'cookbooks/claude-code/worker-profiles.rb',
+    'cookbooks/codex-cli/files/generate_config.sh',
 ]
 
 

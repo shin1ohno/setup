@@ -264,6 +264,73 @@ puts JSON.generate(capture.configs)
                                          '--catalog', str(catalog), '--effort', 'low').returncode, 0)
         self.assertFalse(invalid.exists())
 
+    def agy_catalog(self, data=b'synthetic executable; never launched'):
+        executable = self.root / 'antigravity'
+        executable.write_bytes(data)
+        executable.chmod(0o700)
+        doc = {'schema': 'agy-catalog-v1', 'executable': str(executable),
+               'executable_sha256': hashlib.sha256(data).hexdigest(),
+               'models': [{'id': 'gemini-4-hydrogen-medium', 'label': 'Gemini 4 Hydrogen (Medium)'}]}
+        catalog = self.root / 'agy-catalog.json'
+        catalog.write_text(json.dumps(doc))
+        return executable, catalog
+
+    def home_snapshot(self):
+        return {str(path.relative_to(self.home)): (path.read_bytes() if path.is_file() else None)
+                for path in sorted(self.home.rglob('*'))}
+
+    def test_agy_has_no_unverified_profile_or_credential_home(self):
+        _, catalog = self.agy_catalog()
+        before = self.home_snapshot()
+        target = self.root / 'agy-plan'
+        result = self.prepare('agy', target, self.root, 'gemini-4-hydrogen-medium', '--route', 'herdr1',
+                              '--catalog', str(catalog))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.home_snapshot(), before, 'agy preparation wrote under HOME')
+        self.assertFalse((self.root / 'profiles').exists() and any('agy' in p.name for p in (self.root / 'profiles').iterdir()))
+        self.assertFalse((self.root / 'codex-homes').exists() and any((self.root / 'codex-homes').iterdir()))
+        plan = json.loads((target / 'launch-plan.json').read_text())
+        self.assertIs(plan['profile_isolated'], False)
+        self.assertIs(plan['launch_ready'], False)
+        for key in ('profile_file', 'instruction_bytes', 'instruction_sha256'):
+            self.assertIsNone(plan[key])
+        self.assertNotIn('codex_home', plan)
+        self.assertNotIn('claude_config_home', plan)
+        self.assertEqual(sorted(path.name for path in target.iterdir()), ['launch-plan.json'])
+        recipe = (BIN.parent / 'cookbooks/claude-code/worker-profiles.rb').read_text()
+        self.assertNotIn('agy', recipe)
+        self.assertNotIn('.gemini', recipe)
+
+    def test_agy_launch_disables_builtin_updater_without_config_write(self):
+        executable, catalog = self.agy_catalog()
+        settings = self.home / '.gemini/antigravity-cli/settings.json'
+        settings.parent.mkdir(parents=True)
+        settings.write_text('{"autoUpdate": true}\n')
+        before = self.home_snapshot()
+        target = self.root / 'agy-plan'
+        result = self.prepare('agy', target, self.root, 'gemini-4-hydrogen-medium', '--route', 'herdr1',
+                              '--catalog', str(catalog))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads((target / 'launch-plan.json').read_text())
+        self.assertEqual(plan['env_set'], {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'})
+        self.assertEqual(plan['argv'], ['agy', '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium'])
+        self.assertEqual(self.home_snapshot(), before, 'persistent CLI configuration changed')
+        executable.write_bytes(b'updated executable with a different hash')
+        changed = self.root / 'agy-plan-changed'
+        result = self.prepare('agy', changed, self.root, 'gemini-4-hydrogen-medium', '--route', 'herdr1',
+                              '--catalog', str(catalog))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('digest changed', result.stderr)
+        self.assertFalse(changed.exists())
+        # The frozen launch recheck also requires the knob; a plan without it is not agy's default.
+        agy = runpy.run_path(str(BIN.parent / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/agy.py'))
+        task = {'id': '0123456789abcdef', 'cwd': str(self.root), 'origin': {'receipt_sha256': 'b' * 64}}
+        stripped = dict(plan, env_set={}, task_id=task['id'], owner_epoch='a' * 64, origin_receipt_sha256='b' * 64)
+        attempt = {'route': 'herdr1', 'profile': 'dev', 'model': 'gemini-4-hydrogen-medium', 'effort': 'medium',
+                   'default_launch_plan': stripped}
+        with self.assertRaisesRegex(ValueError, 'differs from task'):
+            agy['verify_frozen_plan'](self.root, task, attempt, 'a' * 64)
+
     def test_codex_prepare_uses_fixed_home_and_inherited_trust(self):
         _, homes = self.deploy_fixture()
         model = "fixture-model; touch NEVER"
