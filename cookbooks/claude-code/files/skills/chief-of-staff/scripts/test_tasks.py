@@ -544,7 +544,9 @@ class TasksTest(unittest.TestCase):
         self.assertEqual(task["attempts"], before["attempts"])
         self.assertEqual(task["history"][:-1], before["history"])
         self.assertEqual(task["history"][-1]["settlement"],
-                         {"attempt": 1, "native_session": self.FIRST, "no_background_work": True})
+                         # answer-2-legacy-settlement.md: #1340's record plus the legacy evidence class.
+                         {"attempt": 1, "native_session": self.FIRST, "no_background_work": True,
+                          "evidence_class": "legacy controller attestation; no native process proof"})
         self.assertEqual(task["history"][-1]["evidence"], [evidence])
         self.assertIn("already settled", self.settle(1, self.FIRST, evidence, ok=False)["error"])
         # The observed session also identifies an attempt, in any task state.
