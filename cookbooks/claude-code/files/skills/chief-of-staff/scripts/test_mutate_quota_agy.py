@@ -551,6 +551,9 @@ MUTATIONS = [
     ('q34_frozen_cwd', 'quota.py', "            'origin': dict(task.get('origin') or {}), 'cwd': (attempt.get('execution_context') or {}).get('execution_cwd')}", "            'origin': dict(task.get('origin') or {})}", 'test_quota.QuotaPlanGateTest.test_frozen_task_hold_survives_pruned_worktree'),
     ('q34_pin_other_harness', 'quota.py', "        if hold.get('harness') != harness:\n            return 'policy_hold'", "        if False:\n            return 'policy_hold'", 'test_quota.QuotaPlanGateTest.test_frozen_task_hold_survives_pruned_worktree'),
     ('q34_event_dedup', 'quota.py', "    if any(event.get('native_event_key') == key for event in events):\n        return False", '    if False:\n        return False', 'test_quota.QuotaPlanGateTest.test_frozen_task_hold_survives_pruned_worktree'),
+    ('q38_zero_execution', 'tasks.py', "    if not execution['no_prior_execution'] or execution['history_incomplete']:\n        raise ValueError('pre-start skip requires complete zero-execution lineage')", "    if False:\n        raise ValueError('pre-start skip requires complete zero-execution lineage')", 'test_quota.NewTaskOriginTest.test_codex_prestart_native_exhaustion_falls_back_without_prior_execution'),
+    ('q38_fresh_status', 'tasks.py', "    if at >= observed + 60:\n        raise ValueError('pre-start skip requires a fresh registered status')", "    if False:\n        raise ValueError('pre-start skip requires a fresh registered status')", 'test_quota.NewTaskOriginTest.test_codex_prestart_native_exhaustion_falls_back_without_prior_execution'),
+    ('q38_registered_exhaustion', 'tasks.py', "    if signal.get('status') != 'exhausted':\n        raise ValueError('pre-start skip requires registered native exhaustion')", "    if False:\n        raise ValueError('pre-start skip requires registered native exhaustion')", 'test_quota.NewTaskOriginTest.test_codex_prestart_native_exhaustion_falls_back_without_prior_execution'),
 ]
 
 

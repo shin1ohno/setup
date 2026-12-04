@@ -1599,6 +1599,86 @@ class NewTaskOriginTest(unittest.TestCase):
             register(good, 'not-a-digest')
         self.assertNotIn('quota_selection', tasks.read_task(self.root, task['id']))
 
+    def registered_exhausted_codex(self):
+        """The Q36 path: real tasks.py quota with a fixed-transport fake returning the saved camelCase shape."""
+        task = tasks.run(self.args(), self.root)['task']
+        repo = self.root / 'repo'
+        repo.mkdir()
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        task.update(cwd=str(repo), source_cwd=str(repo), workspace_mode='repository_read')
+        tasks.save_task(self.root, task)
+        home = self.root / 'home'
+        prepared = home / '.agents' / 'codex-homes' / 'dev'
+        prepared.mkdir(parents=True)
+        executable = self.root / 'fake-codex-binary'
+        executable.write_bytes(b'synthetic executable fixture')
+        executable.chmod(0o700)
+        digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+        plan = {'harness': 'codex', 'route': 'herdr1', 'cwd': str(repo), 'profile': 'dev',
+                'env_set': {'CODEX_HOME': str(prepared)}, 'native_executable': str(executable),
+                'native_executable_sha256': digest}
+        path = self.root / task['id'] / 'plan.json'
+        path.write_text(json.dumps(plan))
+        raw = json.dumps({'id': 2, 'result': {'accountId': 'synthetic-account', 'ordinaryUsageAllowed': False,
+            'rateLimits': {'limitId': 'codex', 'spendControlReached': False,
+                           'primary': {'usedPercent': 100, 'resetsAt': 4102444800}, 'secondary': None}}}).encode()
+        def fake_rpc(directory, codex_home, actual_exe, actual_hash, *, deadline):
+            return {'status': 'received', 'reason': 'registered_transport_required',
+                    'process_proof': {'pid': 1, 'start_identity': 'fixture', 'executable_sha256': actual_hash}}, raw
+        argv = ['quota', task['id'], '--owner', 'controller', '--plan', str(path),
+                '--plan-sha256', hashlib.sha256(path.read_bytes()).hexdigest()]
+        with patch.dict(os.environ, {'COS_STATE_DIR': str(self.root)}), patch.object(tasks.Path, 'home', return_value=home), \
+             patch.object(tasks.quota, 'codex_status_rpc', side_effect=fake_rpc), \
+             patch.object(tasks.placement, 'verify_quota_plan', return_value=True, create=True), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tasks.main(argv), 0)
+        current = tasks.read_task(self.root, task['id'])
+        return current, current['quota_rpc_history'][0], prepared, executable
+
+    def test_codex_prestart_native_exhaustion_falls_back_without_prior_execution(self):
+        task, receipt, prepared, executable = self.registered_exhausted_codex()
+        at = int(tasks.datetime.now(tasks.timezone.utc).timestamp())
+        def propose(current=None, **overrides):
+            return tasks.prestart_codex_skip_proposal(self.root, current or task, receipt,
+                codex_home=overrides.get('codex_home', prepared), executable=executable, at=overrides.get('at', at))
+        try:
+            proposal = propose()
+        except ValueError as error:
+            self.fail('registered exhaustion with an empty lineage was refused: ' + str(error))
+        self.assertEqual((proposal['authority'], proposal['harness'], proposal['signal']['status']),
+                         ('proposal_only', 'codex', 'exhausted'))
+        self.assertEqual(proposal['members'], [task['id']])
+        # The skip only moves Codex aside; Claude then starts as preferred_unknown, not as proven available.
+        outcome = quota.select(['codex', 'claude'], {'codex': proposal['signal']}, at)
+        self.assertEqual((outcome['selected'], outcome['launch_basis'], outcome['skipped']),
+                         ('claude', 'preferred_unknown', ['codex']))
+        with self.assertRaisesRegex(ValueError, 'fresh registered status'):
+            propose(at=at + 61)
+        with self.assertRaisesRegex(ValueError, 'scope changed'):
+            propose(codex_home=self.root)
+        for signal in (quota.unknown('fixture'), {'status': 'available', 'reason': 'ordinary_usage_allowed', 'reset': None}):
+            with self.subTest(signal=signal['status']), patch.object(tasks, 'registered_codex_signal', return_value=signal), \
+                    self.assertRaisesRegex(ValueError, 'registered native exhaustion'):
+                propose()
+        unknown = dict(receipt, sha256='0' * 64)
+        with self.assertRaisesRegex(ValueError, 'not registered'):
+            tasks.prestart_codex_skip_proposal(self.root, task, unknown, codex_home=prepared,
+                                               executable=executable, at=at)
+        # Any execution anywhere in the request/action lineage removes the exception.
+        index = tasks.lineage_index_path(self.root, task['origin'])
+        before = index.read_bytes()
+        for kind in ('start', 'helper_start', 'ambiguous_start'):
+            try:
+                tasks.append_lineage_index(self.root, task['origin'], {'kind': kind, 'task_id': task['id'], 'attempt': 1})
+                with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'zero-execution lineage'):
+                    propose()
+            finally:
+                index.write_bytes(before)
+        predecessor = dict(task, id='ffffffffffffffff', attempts=[{'number': 1, 'kind': 'codex', 'native_started': True}])
+        tasks.save_task(self.root, predecessor)
+        with self.assertRaises(ValueError):
+            propose()
+
     def trusted_codex_repository(self):
         home = self.root / 'trusted-home'
         repo = home / 'ManagedProjects' / 'repo'
