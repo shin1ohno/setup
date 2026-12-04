@@ -456,6 +456,198 @@ class NativeQuotaTest(unittest.TestCase):
         self.assertEqual(quota.select(['codex'], {'codex': {'status': 'unavailable', 'reason': 'x'}}, 100)['status'], 'technical_block')
 
 
+
+class QuotaPlanGateTest(unittest.TestCase):
+    """Plan section 7 Q-gates on the pure native classifiers and selector.
+
+    Field names follow native-shapes.json: the Claude primary sample's quotaLimits fields and the
+    saved camelCase app-server RPC result/rateLimits fields; the Codex rollout token_count is the
+    snake_case persisted shape. Times are fake-clock fixtures (now=100).
+    """
+    NOW = 100
+
+    def claude(self, **quota_fields):
+        limits = {'status': 'rejected', 'resetsAt': 200, 'unifiedRateLimitFallbackAvailable': False,
+                  'rateLimitType': 'five_hour', 'overageStatus': 'rejected',
+                  'overageDisabledReason': 'org_level_disabled', 'upgradePaths': [], 'isUsingOverage': False}
+        limits.update(quota_fields)
+        return {'type': 'assistant', 'isApiErrorMessage': True, 'error': 'rate_limit', 'apiErrorStatus': 429,
+                'apiError': 'rate_limit', 'isSidechain': False, 'quotaLimits': limits,
+                'message': {'content': [{'type': 'text', 'text': "You've hit your limit"}]}}
+
+    def rpc(self, used=20, reset=300, allowed=True, spend=False, **extra):
+        rate = {'credits': None, 'individualLimit': None, 'limitId': 'codex', 'limitName': None,
+                'normalModelSlug': None, 'planType': 'pro', 'rateLimitReachedType': None,
+                'primary': {'usedPercent': used, 'windowDurationMins': 300, 'resetsAt': reset},
+                'secondary': None, 'spendControlReached': spend}
+        rate.update(extra)
+        return {'accountId': 'acct', 'ordinaryUsageAllowed': allowed, 'rateLimitResetCredits': None,
+                'rateLimitUpsell': None, 'rateLimits': rate, 'rateLimitsByLimitId': {'codex': rate}}
+
+    def rollout(self, used=100, reset=300, **extra):
+        limits = {'limit_id': 'codex', 'limit_name': None, 'credits': None, 'plan_type': 'pro',
+                  'primary': {'used_percent': used, 'window_minutes': 300, 'resets_at': reset},
+                  'secondary': None, 'rate_limit_reached_type': None, 'spend_control_reached': None}
+        limits.update(extra)
+        return {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': None, 'rate_limits': limits}}
+
+    def test_all_exhausted_starts_no_worker_and_requests_owner_once(self):
+        signals = {'codex': quota.codex_rpc(self.rpc(used=100, allowed=False), self.NOW),
+                   'claude': quota.claude_quota(self.claude(), self.NOW)}
+        self.assertEqual({name: value['status'] for name, value in signals.items()},
+                         {'codex': 'exhausted', 'claude': 'exhausted'})
+        outcome = quota.select(['codex', 'claude'], signals, self.NOW)
+        self.assertEqual(outcome, {'status': 'needs_owner', 'selected': None, 'skipped': ['codex', 'claude']})
+        proposal = quota.selection_proposal({'task': 'fixture'}, ['codex', 'claude'], signals, self.NOW)
+        self.assertEqual(proposal['outcome']['status'], 'needs_owner')
+        self.assertIsNone(proposal['outcome']['selected'])
+        # One composed owner outcome per round: the same evidence yields the same single outcome.
+        self.assertEqual(quota.selection_proposal({'task': 'fixture'}, ['codex', 'claude'], signals, self.NOW),
+                         proposal)
+        # An unsupported agy (route-ineligible on hc) is not a fictitious third negative.
+        self.assertEqual(quota.select(['codex', 'claude', 'agy'], signals, self.NOW)['selected'], 'agy')
+        self.assertEqual(quota.select(['codex', 'claude', 'agy'], signals, self.NOW)['launch_basis'], 'preferred_unknown')
+
+    def test_unknown_timeout_is_neither_available_nor_exhausted(self):
+        for value in (None, {}, {'error': 'timeout'}, {'rateLimits': None}, {'result': 'login ok'}):
+            with self.subTest(rpc=value):
+                self.assertEqual(quota.codex_rpc(value, self.NOW)['status'], 'unknown')
+        for record in ({'type': 'system', 'subtype': 'init', 'model': 'opus'},
+                       {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Usage limit reached'}]}},
+                       {'type': 'user', 'toolUseResult': 'Error: permission dialog'}):
+            with self.subTest(record=record):
+                self.assertEqual(quota.claude_quota(record, self.NOW)['status'], 'unknown')
+        unknown = quota.unknown('timeout')
+        self.assertEqual(unknown, {'status': 'unknown', 'reason': 'timeout', 'reset': None})
+        outcome = quota.select(['codex', 'claude'], {'codex': unknown}, self.NOW)
+        self.assertEqual((outcome['selected'], outcome['launch_basis'], outcome['skipped']),
+                         ('codex', 'preferred_unknown', []))
+
+    def test_stale_or_reset_passed_requires_reprobe(self):
+        positive = dict(quota.codex_rpc(self.rpc(), self.NOW), observed_at=self.NOW - 60, valid_until=self.NOW + 60)
+        proposal = quota.selection_proposal({'task': 'fixture'}, ['claude', 'codex'],
+                                            {'claude': {'status': 'unknown', 'reason': 'x'}, 'codex': positive}, self.NOW)
+        self.assertEqual(proposal['outcome']['launch_basis'], 'preferred_unknown')
+        fresh = dict(positive, observed_at=self.NOW - 10)
+        proposal = quota.selection_proposal({'task': 'fixture'}, ['codex'], {'codex': fresh}, self.NOW)
+        self.assertEqual(proposal['outcome']['launch_basis'], 'positive')
+        stale = quota.selection_proposal({'task': 'fixture'}, ['codex'], {'codex': positive}, self.NOW)
+        self.assertEqual(stale['outcome']['launch_basis'], 'preferred_unknown')
+        # A negative whose reset has elapsed no longer skips; it needs a new read.
+        elapsed = {'status': 'exhausted', 'reason': 'ordinary_window_reached', 'reset': self.NOW}
+        outcome = quota.select(['codex', 'claude'], {'codex': elapsed}, self.NOW)
+        self.assertEqual((outcome['selected'], outcome['launch_basis'], outcome['skipped']),
+                         ('codex', 'preferred_unknown', []))
+        self.assertEqual(quota.codex_rpc(self.rpc(used=100, reset=self.NOW, allowed=False), self.NOW)['status'], 'unknown')
+        self.assertEqual(quota.claude_quota(self.claude(resetsAt=self.NOW), self.NOW)['status'], 'unknown')
+
+    def test_credit_balance_and_reset_offer_do_not_drive_spending(self):
+        for extra in ({'credits': {'balance': 0, 'hasCredits': False}}, {'credits': {'balance': 100, 'hasCredits': True}}):
+            result = self.rpc(**extra)
+            result['rateLimitResetCredits'] = {'available': 1}
+            self.assertEqual(quota.codex_rpc(result, self.NOW)['status'], 'available')
+        spent = self.rpc(spend=True)
+        self.assertEqual(quota.codex_rpc(spent, self.NOW)['status'], 'unknown')
+        offer = self.rpc(allowed=None)
+        offer['rateLimitUpsell'] = {'offer': 'buy credits'}
+        self.assertEqual(quota.codex_rpc(offer, self.NOW)['status'], 'unknown')
+        reached = self.rpc(used=100, allowed=False)
+        reached['rateLimitResetCredits'] = {'available': 1}
+        self.assertEqual(quota.codex_rpc(reached, self.NOW)['status'], 'exhausted')
+        source = Path(quota.__file__).read_text()
+        for action in ('rateLimitResetCredits', 'purchase', 'upgrade'):
+            self.assertNotIn(action + '(', source)
+
+    def test_unknown_only_round_starts_eligible_preferred_without_quota_claim(self):
+        for order in (['codex', 'claude', 'agy'], ['claude', 'codex', 'agy'], ['agy', 'codex', 'claude']):
+            signals = {name: quota.unknown('unsupported_status_source') for name in order}
+            outcome = quota.select(order, signals, self.NOW)
+            with self.subTest(order=order):
+                self.assertEqual(outcome, {'status': 'selected', 'selected': order[0],
+                                           'launch_basis': 'preferred_unknown', 'skipped': []})
+                proposal = quota.selection_proposal({'task': 'fixture'}, order, signals, self.NOW)
+                self.assertEqual(proposal['outcome']['selected'], order[0])
+                self.assertNotEqual(proposal['outcome']['status'], 'needs_owner')
+        self.assertEqual(quota.select(['codex'], {}, self.NOW).get('launch_basis'), 'preferred_unknown')
+
+    def test_rollout_and_rpc_shapes_are_not_interchangeable(self):
+        under = self.rollout(used=20)
+        self.assertEqual(quota.codex_rollout(under, self.NOW)['status'], 'unknown')
+        self.assertEqual(quota.codex_rollout(self.rollout(), self.NOW)['status'], 'exhausted')
+        # Snake_case rollout content handed to the RPC parser (or the reverse) proves nothing.
+        self.assertEqual(quota.codex_rpc(under['payload'], self.NOW)['status'], 'unknown')
+        self.assertEqual(quota.codex_rpc(under['payload']['rate_limits'], self.NOW)['status'], 'unknown')
+        self.assertEqual(quota.codex_rollout({'type': 'event_msg', 'payload': self.rpc()}, self.NOW)['status'], 'unknown')
+        mixed = self.rpc()
+        mixed['rateLimits']['primary'] = {'used_percent': 20, 'resets_at': 300}
+        self.assertEqual(quota.codex_rpc(mixed, self.NOW)['status'], 'unknown')
+        # Null spend/reached fields are not an ordinary-usage allowance.
+        null_allowance = self.rpc(allowed=None, spend=None)
+        self.assertEqual(quota.codex_rpc(null_allowance, self.NOW)['status'], 'unknown')
+        self.assertEqual(quota.codex_rpc(self.rpc(spend=None), self.NOW)['status'], 'unknown')
+        self.assertEqual(quota.codex_rpc(self.rpc(), self.NOW)['status'], 'available')
+
+    def test_claude_quota_limits_future_reset_is_the_only_native_fallback_trigger(self):
+        self.assertEqual(quota.claude_quota(self.claude(), self.NOW),
+                         {'status': 'exhausted', 'reason': 'five_hour', 'reset': 200})
+        self.assertEqual(quota.claude_quota(self.claude(rateLimitType='seven_day'), self.NOW)['status'], 'exhausted')
+        removals = {'type': ('type', 'user'), 'isApiErrorMessage': ('isApiErrorMessage', False),
+                    'error': ('error', 'invalid_request'), 'status429': ('apiErrorStatus', 500)}
+        for name, (field, value) in removals.items():
+            record = self.claude()
+            record[field] = value
+            with self.subTest(top=name):
+                self.assertEqual(quota.claude_quota(record, self.NOW)['status'], 'unknown')
+        for field, value in (('status', 'allowed_warning'), ('resetsAt', self.NOW), ('resetsAt', '200'),
+                             ('resetsAt', None)):
+            with self.subTest(limit=field, value=value):
+                self.assertEqual(quota.claude_quota(self.claude(**{field: value}), self.NOW)['status'], 'unknown')
+        missing = self.claude()
+        missing.pop('quotaLimits')
+        self.assertEqual(quota.claude_quota(missing, self.NOW)['status'], 'unknown')
+        unrelated = {'type': 'assistant', 'isApiErrorMessage': True, 'error': 'rate_limit', 'apiErrorStatus': 429,
+                     'message': {'content': [{'type': 'text', 'text': 'API Error: 429'}]}}
+        self.assertEqual(quota.claude_quota(unrelated, self.NOW)['status'], 'unknown')
+        self.assertEqual(quota.claude_quota("You've hit your limit · resets 3pm", self.NOW)['status'], 'unknown')
+        # Only the exhausted preferred is skipped; an unknown one is never skipped.
+        signals = {'claude': quota.claude_quota(self.claude(), self.NOW)}
+        self.assertEqual(quota.select(['claude', 'codex'], signals, self.NOW)['selected'], 'codex')
+        signals = {'claude': quota.claude_quota(unrelated, self.NOW)}
+        self.assertEqual(quota.select(['claude', 'codex'], signals, self.NOW)['selected'], 'claude')
+        conflicting = self.claude()
+        conflicting['apiErrorParams'] = {'rate_limit_info': {'resetsAt': 999}}
+        self.assertEqual(quota.claude_quota(conflicting, self.NOW)['status'], 'adapter_block')
+
+    def test_codex_native_reached_window_is_not_credit_or_spend_denial(self):
+        self.assertEqual(quota.codex_rollout(self.rollout(), self.NOW),
+                         {'status': 'exhausted', 'reason': 'ordinary_window_reached', 'reset': 300})
+        self.assertEqual(quota.codex_rollout(self.rollout(used=99.9), self.NOW)['status'], 'unknown')
+        self.assertEqual(quota.codex_rollout(self.rollout(credits={'balance': 0}), self.NOW)['status'], 'exhausted')
+        self.assertEqual(quota.codex_rollout(self.rollout(used=20, credits={'balance': 0},
+                                                          rate_limit_reached_type='credits'), self.NOW)['status'], 'unknown')
+        self.assertEqual(quota.codex_rollout(self.rollout(limit_id=None), self.NOW)['status'], 'unknown')
+        self.assertEqual(quota.codex_rpc(self.rpc(used=100, allowed=False), self.NOW)['status'], 'exhausted')
+        self.assertEqual(quota.codex_rpc(self.rpc(used=99, allowed=False), self.NOW)['status'], 'unknown')
+        self.assertEqual(quota.codex_rpc(self.rpc(used=20, allowed=False, spend=True,
+                                                  rateLimitReachedType='credits'), self.NOW)['status'], 'unknown')
+        # A verified negative skips only its exact candidate.
+        signals = {'codex': quota.codex_rollout(self.rollout(), self.NOW)}
+        outcome = quota.select(['codex', 'claude', 'agy'], signals, self.NOW)
+        self.assertEqual((outcome['selected'], outcome['skipped']), ('claude', ['codex']))
+
+    def test_unlisted_claude_quota_scope_reports_technical_block(self):
+        for fields in ({'rateLimitType': 'seven_day_opus'}, {'rateLimitType': 'fixture_future_scope'},
+                       {'isUsingOverage': True}, {'isUsingOverage': None}):
+            signal = quota.claude_quota(self.claude(**fields), self.NOW)
+            with self.subTest(fields=fields):
+                self.assertEqual(signal['status'], 'adapter_block')
+                outcome = quota.select(['claude', 'codex'], {'claude': signal}, self.NOW)
+                self.assertEqual(outcome['status'], 'technical_block')
+                self.assertIsNone(outcome['selected'])
+                self.assertNotIn('needs_owner', json.dumps(outcome))
+        valid = quota.select(['claude', 'codex'], {'claude': quota.claude_quota(self.claude(), self.NOW)}, self.NOW)
+        self.assertEqual(valid['selected'], 'codex')
+
 class QuotaProposalCliTest(unittest.TestCase):
     def run_cli(self, *args):
         return subprocess.run([sys.executable, str(Path(quota.__file__)), *map(str, args)],
