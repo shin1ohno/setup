@@ -81,7 +81,7 @@ def verify_frozen_plan(root, task, attempt, owner_epoch):
                 'profile_file': None, 'instruction_bytes': None, 'instruction_sha256': None,
                 'env_set': {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'},
                 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL']}
-    if (attempt.get('route') != 'herdr1' or not origin.get('receipt_sha256')
+    if (attempt.get('kind', 'agy') != 'agy' or attempt.get('route') != 'herdr1' or not origin.get('receipt_sha256')
             or any(type(plan.get(key)) is not bool for key in
                    ('profile_isolated', 'launch_ready', 'native_route_supported'))
             or any(plan.get(key) != value for key, value in expected.items())

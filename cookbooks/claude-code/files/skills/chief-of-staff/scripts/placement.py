@@ -1863,6 +1863,8 @@ def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
             raise ValueError('launch recipe has invalid argv/cwd')
         if attempt.get('kind') == 'agy':
             import agy
+            if recipe.get('source') is not None or 'fallback_reason' in recipe:
+                raise ValueError('agy has no legacy-native launch; only its frozen default recipe')
             agy.verify_frozen_plan(root, task, attempt, owner_epoch(task))
             plan = attempt['default_launch_plan']
             turn = attempt.get('turn_launch_request') or {}

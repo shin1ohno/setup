@@ -998,7 +998,7 @@ class PlacementTest(unittest.TestCase):
                   'gemini-4-hydrogen-high': 'Gemini 4 Hydrogen (High)', 'gemini-4-neon-high': 'Gemini 4 Neon (High)',
                   'gemini-4-neon-xhigh': 'Gemini 4 Neon (XHigh)'}
 
-    def auto_agy_task(self, route='herdr1'):
+    def auto_agy_task(self, route='herdr1', reserve=True):
         """An auto-v1 agy task through real new/quota/attempt, with an inert executable as the native agy."""
         import agy
         import placement
@@ -1045,10 +1045,18 @@ class PlacementTest(unittest.TestCase):
         request.write_text(json.dumps(selection))
         tasks.run(tasks.parser().parse_args(['quota', task['id'], '--owner', self.owner, '--selection-file',
             str(request), '--selection-sha256', hashlib.sha256(request.read_bytes()).hexdigest()]), self.root)
-        tasks.run(tasks.parser().parse_args(['attempt', task['id'], '--owner', self.owner, '--kind', 'agy',
-            '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium', '--profile', 'dev', '--route', route,
-            '--default-plan', str(plan_file), '--reason', 'owner agy cell']), self.root)
+        self.agy_plan_file = plan_file
+        if reserve:
+            tasks.run(tasks.parser().parse_args(self.agy_reserve_argv(task['id'], route=route)), self.root)
         return task['id']
+
+    def agy_reserve_argv(self, task, **override):
+        values = dict(kind='agy', model='gemini-4-hydrogen-medium', effort='medium', profile='dev',
+                      route='herdr1', plan=str(self.agy_plan_file))
+        values.update(override)
+        return ['attempt', task, '--owner', self.owner, '--kind', values['kind'], '--model', values['model'],
+                '--effort', values['effort'], '--profile', values['profile'], '--route', values['route'],
+                '--default-plan', values['plan'], '--reason', 'owner agy cell']
 
     def agy_launch(self, task, prompt='fixture prompt', name='launch.json'):
         launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
@@ -3476,6 +3484,169 @@ for line in sys.stdin:
         observe_revokes('catalog or native executable changed')
         with self.assertRaises(ValueError):
             placement.verify_agy_started(self.root, tasks.read_task(self.root, task), tasks.read_task(self.root, task)['attempts'][-1])
+
+    def test_agy_plan_and_route_must_match_selected_attempt(self):
+        world = self.world('herdr1')
+        task = self.auto_agy_task(reserve=False)
+        other_plan = self.root / task / 'other-plan.json'
+        other_plan.write_text(self.agy_plan_file.read_text())
+        mismatches = {'model': dict(model='gemini-4-hydrogen-high'),
+                      'effort': dict(effort='high'), 'profile': dict(profile='writing'),
+                      'default-plan path': dict(plan=str(other_plan))}
+        for name, override in mismatches.items():
+            with self.subTest(reserve=name), self.assertRaisesRegex(ValueError, 'differs from its registered quota selection'):
+                tasks.run(tasks.parser().parse_args(self.agy_reserve_argv(task, **override)), self.root)
+        for route in ('hc', 'agent', 'herdr'):
+            with self.subTest(route=route), self.assertRaisesRegex(ValueError, 'local herdr1'):
+                tasks.run(tasks.parser().parse_args(self.agy_reserve_argv(task, route=route)), self.root)
+        self.assertEqual(tasks.read_task(self.root, task)['attempts'], [])
+        try:
+            tasks.run(tasks.parser().parse_args(self.agy_reserve_argv(task)), self.root)
+        except ValueError as error:
+            self.fail('selected agy reservation was refused: ' + str(error))
+        import agy
+        import placement
+        pristine = copy.deepcopy(tasks.read_task(self.root, task))
+        fields = (('cwd', str(self.home)), ('profile', 'writing'), ('model', 'gemini-4-hydrogen-high'),
+                  ('effort', 'high'), ('task_id', 'ffffffffffffffff'), ('harness', 'claude'),
+                  ('route', 'hc'), ('catalog_sha256', 'f' * 64))
+        for field, value in fields:
+            changed = copy.deepcopy(pristine)
+            changed['attempts'][-1]['default_launch_plan'][field] = value
+            tasks.save_task(self.root, changed)
+            with self.subTest(launch=field), self.assertRaisesRegex(
+                    ValueError, 'differs from (task|registered selection)|catalog or native executable changed'):
+                tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+            # The frozen-plan verifier itself refuses each field, independent of the selection binding.
+            with self.subTest(frozen=field), self.assertRaisesRegex(ValueError, 'differs from task|catalog or native executable changed'):
+                agy.verify_frozen_plan(self.root, changed, changed['attempts'][-1], placement.owner_epoch(changed))
+        for field, value in (('kind', 'claude'), ('route', 'hc'), ('profile', 'writing'), ('model', 'gemini-4-hydrogen-high')):
+            changed = copy.deepcopy(pristine)
+            changed['attempts'][-1][field] = value
+            with self.subTest(attempt=field), self.assertRaisesRegex(ValueError, 'differs from task|native-default'):
+                agy.verify_frozen_plan(self.root, changed, changed['attempts'][-1], placement.owner_epoch(changed))
+        tasks.save_task(self.root, copy.deepcopy(pristine))
+        launch, path = self.agy_launch(task)
+        for route in ('hc', 'agent'):
+            changed = copy.deepcopy(tasks.read_task(self.root, task))
+            changed['attempts'][-1]['route'] = route
+            tasks.save_task(self.root, changed)
+            for command in ('launch-command', 'worker-open', 'helper-open'):
+                extra = {'launch-command': ['--prompt', 'fixture prompt'],
+                         'worker-open': ['--herdr-session', 'fixture', '--launch-file', str(path)],
+                         'helper-open': ['--herdr-session', 'fixture']}[command]
+                with self.subTest(route=route, command=command), self.assertRaisesRegex(ValueError, 'local herdr1'):
+                    tasks.run(tasks.parser().parse_args([command, task, '--owner', self.owner, *extra]), self.root)
+        for remote in (['--machine', 'machine-id'], ['--remote-cwd', '/srv/repo']):
+            tasks.save_task(self.root, copy.deepcopy(pristine))
+            with self.subTest(remote=remote), self.assertRaises(ValueError):
+                tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner, '--herdr-session',
+                    'fixture', '--launch-file', str(path), *remote]), self.root)
+        self.assertEqual(self.creates(world), [])
+
+    def test_agy_alias_and_legacy_native_refuse_before_mutation(self):
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        launch, path = self.agy_launch(task)
+        state = self.agy_native(world, launch)
+        pristine = copy.deepcopy(tasks.read_task(self.root, task))
+        legacy = self.root / task / 'legacy-native.json'
+        legacy.write_text(json.dumps(dict(launch, source='legacy-native', fallback_reason='native fallback')))
+        with self.assertRaisesRegex(ValueError, 'no legacy-native launch'):
+            tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner, '--herdr-session',
+                'fixture', '--launch-file', str(legacy)]), self.root)
+        with self.assertRaisesRegex(ValueError, 'local herdr1'):
+            tasks.run(tasks.parser().parse_args(self.agy_reserve_argv(task, route='herdr')), self.root)
+        alias = copy.deepcopy(pristine)
+        alias['attempts'][-1]['route'] = 'herdr'
+        tasks.save_task(self.root, alias)
+        for command, extra in (('launch-command', ['--prompt', 'fixture prompt']),
+                               ('worker-open', ['--herdr-session', 'fixture', '--launch-file', str(path)]),
+                               ('helper-open', ['--herdr-session', 'fixture']), ('worker-start', [])):
+            with self.subTest(command=command), self.assertRaisesRegex(ValueError, 'local herdr1'):
+                tasks.run(tasks.parser().parse_args([command, task, '--owner', self.owner, *extra]), self.root)
+        self.assertEqual(self.creates(world), [])
+        self.assertEqual(state['starts'], 0)
+        # Started from a valid open, a later legacy-native recipe still cannot drive worker-start.
+        tasks.save_task(self.root, pristine)
+        opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)['placement']
+        tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', opened['pane'],
+            '--terminal-id', opened['terminal_id']]), self.root)
+        path.write_text(json.dumps(dict(launch, source='legacy-native', fallback_reason='native fallback')))
+        with self.assertRaisesRegex(ValueError, 'no legacy-native launch|launch binding changed'):
+            tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+        self.assertEqual(state['starts'], 0)
+
+    def test_agy_allocation_recovery_never_creates_a_second_writer(self):
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        launch, path = self.agy_launch(task)
+        state = self.agy_native(world, launch)
+        outside = self.root / 'outside-launch.json'
+        outside.write_text(json.dumps(launch))
+        for name, extra in (('no recipe', []), ('foreign recipe', ['--launch-file', str(outside)])):
+            with self.subTest(recipe=name), self.assertRaisesRegex(ValueError, 'task-contained launch file|contained in this task'):
+                tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                    '--herdr-session', 'fixture', *extra]), self.root)
+        changed = self.root / task / 'changed-env.json'
+        changed.write_text(json.dumps(dict(launch, env_set={'AGY_CLI_DISABLE_AUTO_UPDATE': 'false'})))
+        with self.assertRaisesRegex(ValueError, 'agy launch recipe differs'):
+            tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                '--herdr-session', 'fixture', '--launch-file', str(changed)]), self.root)
+        self.assertEqual(self.creates(world), [])
+        first = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)
+        created = len(self.creates(world))
+        repeated = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)
+        self.assertTrue(repeated['already_open'])
+        self.assertEqual(len(self.creates(world)), created)
+        with self.assertRaisesRegex(ValueError, 'launch binding differs|agy launch recipe differs'):
+            tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                '--herdr-session', 'fixture', '--launch-file', str(changed)]), self.root)
+        with self.assertRaisesRegex(ValueError, 'target differs|session'):
+            tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                '--herdr-session', 'other', '--launch-file', str(path)]), self.root)
+        tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', first['placement']['pane'],
+            '--terminal-id', first['placement']['terminal_id']]), self.root)
+        # The frozen snapshot or catalog changing after open blocks the start; nothing is created.
+        pristine = copy.deepcopy(tasks.read_task(self.root, task))
+        snapshot = copy.deepcopy(pristine)
+        snapshot['attempts'][-1]['default_launch_plan']['reason'] = ''
+        tasks.save_task(self.root, snapshot)
+        with self.assertRaisesRegex(ValueError, 'differs from (task|registered selection)'):
+            tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+        tasks.save_task(self.root, copy.deepcopy(pristine))
+        catalog = Path(pristine['attempts'][-1]['default_launch_plan']['catalog_path'])
+        original = catalog.read_text()
+        catalog.write_text(original + '\n')
+        with self.assertRaisesRegex(ValueError, 'catalog or native executable changed'):
+            tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+        catalog.write_text(original)
+        tasks.save_task(self.root, copy.deepcopy(pristine))
+        self.assertEqual(state['starts'], 0)
+        try:
+            tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+        except (ValueError, KeyError, OSError) as error:
+            self.fail('valid agy native start was refused: ' + str(error))
+        # A retriggered start, open or rebind after the start never creates a second writer.
+        with self.assertRaisesRegex(ValueError, 'never start twice|bound, unused'):
+            tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+        again = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)
+        self.assertTrue(again['already_open'])
+        with self.assertRaisesRegex(ValueError, 'immutable'):
+            tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', 'w1:p1',
+                '--terminal-id', 't1', '--rebind', '--evidence', 'retry']), self.root)
+        self.assertEqual(state['starts'], 1)
+        self.assertEqual(len(self.creates(world)), created)
+        # Helper authority stays with the verified controller: another owner cannot open a helper.
+        with self.assertRaises(ValueError):
+            tasks.run(tasks.parser().parse_args(['helper-open', task, '--owner', 'another-controller',
+                '--herdr-session', 'fixture', '--kind', 'agy']), self.root)
+        self.assertEqual(len(self.creates(world)), created)
 
 if __name__ == '__main__':
     unittest.main()
