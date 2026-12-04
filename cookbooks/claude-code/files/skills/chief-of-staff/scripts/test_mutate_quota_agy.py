@@ -560,6 +560,7 @@ MUTATIONS = [
     ('l13_empty_suffix', 'tasks.py', "    if harness != 'claude':\n        raise ValueError('Codex and agy launch suffixes must be empty')", "    if False:\n        raise ValueError('Codex and agy launch suffixes must be empty')", 'test_quota.NewTaskOriginTest.test_all_harness_suffixes_refuse_policy_overrides_on_reuse_and_helpers'),
     ('q01_registered_signal', 'tasks.py', "            signals['codex'] = signal\n", "            signals['codex'] = quota.unknown('registered signal ignored')\n", 'test_quota.NewTaskOriginTest.test_preferred_exhausted_selects_available_alternate_without_owner'),
     ('q01_receipt_scope', 'tasks.py', "        receipts = [item for item in task.get('quota_rpc_history', []) if item.get('plan_sha256') == codex['sha256']]", "        receipts = [item for item in task.get('quota_rpc_history', []) if item.get('plan_sha256') == 'foreign']", 'test_quota.NewTaskOriginTest.test_preferred_exhausted_selects_available_alternate_without_owner'),
+    ('q12_receipt_scope', 'tasks.py', "        receipts = [item for item in task.get('quota_rpc_history', []) if item.get('plan_sha256') == codex['sha256']]", "        receipts = list(task.get('quota_rpc_history', []))", 'test_quota.NewTaskOriginTest.test_unknown_round_probes_each_harness_scope_once'),
 ]
 
 

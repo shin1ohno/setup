@@ -1666,6 +1666,26 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(selected['signals']['claude']['status'], 'unknown')
         self.assertNotIn('needs_owner', json.dumps(selected['decision']))
         self.assertFalse(list(directory.glob('quota-question-*.json')))
+        self.q01_document = document
+
+    def test_unknown_round_probes_each_harness_scope_once(self):
+        self.test_preferred_exhausted_selects_available_alternate_without_owner()
+        task = tasks.read_task(self.root, tasks.ledger_tasks(self.root)[0]['id'])
+        executable = self.root / 'fake-codex-binary'
+        at = int(tasks.datetime.now(tasks.timezone.utc).timestamp())
+        # Only the registered receipt for this exact plan scope counts; another scope is never reused.
+        foreign = dict(task['quota_rpc_history'][0], plan_sha256='f' * 64)
+        task['quota_rpc_history'] = [foreign]
+        calls = []
+        with patch.object(tasks.placement, 'verify_quota_plan', return_value=True, create=True), \
+             patch.object(tasks.placement, 'verify_claude_plan', return_value=True, create=True), \
+             patch.object(tasks.shutil, 'which', return_value=str(executable)), \
+             patch.object(tasks.quota, 'codex_status_rpc', side_effect=lambda *a, **k: calls.append(a)):
+            selected = tasks.selection_inputs(self.root, task, self.q01_document, at)
+        self.assertEqual(calls, [], 'a selection round never probes a model or reads quota again')
+        outcome = selected['decision']['outcome']
+        self.assertEqual((outcome['selected'], outcome['launch_basis'], outcome['skipped']), ('codex', 'preferred_unknown', []))
+        self.assertEqual(selected['signals']['codex']['reason'], 'no_verified_native_quota')
 
     def test_codex_prestart_native_exhaustion_falls_back_without_prior_execution(self):
         task, receipt, prepared, executable = self.registered_exhausted_codex()
