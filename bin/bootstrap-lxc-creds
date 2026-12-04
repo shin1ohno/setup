@@ -41,9 +41,14 @@
 # target-side script writes.
 #
 # The key pair travels to the target on ssh stdin only — never in an argv on
-# the operator host, the PVE host or the target — and is never printed. The
-# target-side rewrite runs under /var/lock/aws-creds-bootstrap.lock (exit 75
-# when held) and writes 0600 files through a temp file + rename.
+# the operator host, the PVE host or the target — and is never printed. It is
+# first written to a staging profile "<NAME>-seed-staging"; sts, the ARN and
+# the reads are checked with that profile, and only if all pass does it
+# replace <NAME>. On any failure the staging profile is removed and <NAME> is
+# left exactly as it was (a failed seed keeps the previous pair). The
+# target-side rewrites run under /var/lock/aws-creds-bootstrap.lock (exit 75
+# when held), write 0600 files through a temp file + rename, and put
+# /usr/local/bin (awscli v2) on PATH, which `pct exec` does not.
 # Exit: 0 ok; 1 target not running / no pair; 2 sts failed or ARN mismatch;
 # 3 a read check did not match; 64 usage; 75 lock held.
 
@@ -52,14 +57,17 @@ set -euo pipefail
 usage() { sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 64; }
 die() { echo "bootstrap-lxc-creds: $*" >&2; exit 64; }
 
-# Target-side writer. PROFILE, REGION, LOGIN and ROOT are prepended by the
-# caller after validation; the pair arrives on stdin.
+# Target-side writer. PROFILE, REGION, LOGIN, ROOT and ACTION are prepended by
+# the caller after validation. The new pair is first written to a staging
+# profile "<PROFILE>-seed-staging" (ACTION=stage, the pair on stdin); the
+# caller then checks identity and reads against the staging profile, and only
+# on success replaces <PROFILE> with it (ACTION=promote). On any failure it
+# removes the staging profile (ACTION=discard), so the machine keeps its
+# previous <PROFILE> section untouched.
 read -r -d '' TARGET_WRITE_SCRIPT <<'TEOF' || true
 set -euo pipefail
-IFS= read -r AKID
-IFS= read -r SAK
-[[ "$AKID" =~ ^[A-Z0-9]{16,128}$ ]] || { echo "access key id has an unexpected shape" >&2; exit 65; }
-[[ -n "$SAK" && "$SAK" != *[[:space:]]* ]] || { echo "secret access key is empty or has whitespace" >&2; exit 65; }
+# pct exec runs with /sbin:/bin:/usr/sbin:/usr/bin; awscli v2 is in /usr/local/bin.
+export PATH="$ROOT/usr/local/sbin:$ROOT/usr/local/bin:$PATH"
 if [[ "$LOGIN" == root ]]; then home="$ROOT/root"; else home="$ROOT/home/$LOGIN"; fi
 [[ -d "$home" ]] || { echo "no home directory for $LOGIN" >&2; exit 66; }
 mkdir -p "$ROOT/var/lock"
@@ -68,6 +76,8 @@ flock -n 9 || { echo "another bootstrap in progress" >&2; exit 75; }
 umask 077
 mkdir -p "$home/.aws"
 chmod 700 "$home/.aws"
+STAGE="${PROFILE}-seed-staging"
+cfg_header() { if [[ "$1" == default ]]; then echo "[default]"; else echo "[profile $1]"; fi; }
 drop_section() { # <file> <header>...: the file without those sections
   [ -f "$1" ] || return 0
   local f="$1"; shift
@@ -76,22 +86,34 @@ drop_section() { # <file> <header>...: the file without those sections
     /^[[:space:]]*\[/ { skip = ($0 in want) }
     !skip' "$f"
 }
-if [[ "$PROFILE" == default ]]; then cfg_header="[default]"; else cfg_header="[profile ${PROFILE}]"; fi
-{
-  drop_section "$home/.aws/credentials" "[${PROFILE}]"
-  printf '[%s]\naws_access_key_id = %s\naws_secret_access_key = %s\n' "$PROFILE" "$AKID" "$SAK"
-} > "$home/.aws/credentials.new"
-{
-  # A [profile default] header (what earlier versions wrote) is dropped too.
-  drop_section "$home/.aws/config" "$cfg_header" "[profile ${PROFILE}]"
-  printf '%s\nregion = %s\n' "$cfg_header" "$REGION"
-} > "$home/.aws/config.new"
-chmod 600 "$home/.aws/credentials.new" "$home/.aws/config.new"
+rename_section() { # stdin -> stdout, with the <from> header line replaced by <to>
+  awk -v from="$1" -v to="$2" '$0 == from { print to; next } { print }'
+}
+cred="$home/.aws/credentials" conf="$home/.aws/config"
+case "$ACTION" in
+  stage)
+    IFS= read -r AKID
+    IFS= read -r SAK
+    [[ "$AKID" =~ ^[A-Z0-9]{16,128}$ ]] || { echo "access key id has an unexpected shape" >&2; exit 65; }
+    [[ -n "$SAK" && "$SAK" != *[[:space:]]* ]] || { echo "secret access key is empty or has whitespace" >&2; exit 65; }
+    { drop_section "$cred" "[$STAGE]"; printf '[%s]\naws_access_key_id = %s\naws_secret_access_key = %s\n' "$STAGE" "$AKID" "$SAK"; } > "$cred.new"
+    { drop_section "$conf" "[profile $STAGE]"; printf '[profile %s]\nregion = %s\n' "$STAGE" "$REGION"; } > "$conf.new" ;;
+  promote)
+    # The previous section is dropped only now, after the staged pair passed.
+    # A [profile default] header (what earlier versions wrote) is dropped too.
+    drop_section "$cred" "[$PROFILE]" | rename_section "[$STAGE]" "[$PROFILE]" > "$cred.new"
+    drop_section "$conf" "$(cfg_header "$PROFILE")" "[profile $PROFILE]" | rename_section "[profile $STAGE]" "$(cfg_header "$PROFILE")" > "$conf.new" ;;
+  discard)
+    drop_section "$cred" "[$STAGE]" > "$cred.new"
+    drop_section "$conf" "[profile $STAGE]" > "$conf.new" ;;
+  *) echo "bad ACTION" >&2; exit 64 ;;
+esac
+chmod 600 "$cred.new" "$conf.new"
 if [[ "$LOGIN" != root ]]; then
-  chown "$LOGIN:" "$home/.aws" "$home/.aws/credentials.new" "$home/.aws/config.new"
+  chown "$LOGIN:" "$home/.aws" "$cred.new" "$conf.new"
 fi
-mv "$home/.aws/credentials.new" "$home/.aws/credentials"
-mv "$home/.aws/config.new" "$home/.aws/config"
+mv "$cred.new" "$cred"
+mv "$conf.new" "$conf"
 TEOF
 
 # Target-side identity and read checks. PROFILE, LOGIN, ROOT, NAMES (one per
@@ -99,6 +121,7 @@ TEOF
 # "<OK|DENIED|MISSING|ERROR> <name>" per name — never a value.
 read -r -d '' TARGET_CHECK_SCRIPT <<'TEOF' || true
 set -uo pipefail
+export PATH="$ROOT/usr/local/sbin:$ROOT/usr/local/bin:$PATH"
 if [[ "$LOGIN" == root ]]; then as=(); export HOME="$ROOT/root"
 else as=(runuser -u "$LOGIN" -- env HOME="$ROOT/home/$LOGIN"); fi
 arn=""
@@ -206,25 +229,35 @@ fi
 # The scripts travel as base64 in argv (no secret; the alphabet is inert at
 # every shell layer); the key pair travels on stdin.
 q() { printf '%q' "$1"; }
-b64=$(printf 'PROFILE=%s\nREGION=%s\nLOGIN=%s\nROOT=%s\n%s\n' \
-        "$(q "$profile")" "$(q "$region")" "$(q "$login")" "$(q "$root_prefix")" "$TARGET_WRITE_SCRIPT" | base64 | tr -d '\n')
-printf '%s\n%s\n' "$akid" "$sak" | run_on_target "$b64"
+writer() { # action -> base64 of the writer script
+  printf 'PROFILE=%s\nREGION=%s\nLOGIN=%s\nROOT=%s\nACTION=%s\n%s\n' \
+    "$(q "$profile")" "$(q "$region")" "$(q "$login")" "$(q "$root_prefix")" "$1" "$TARGET_WRITE_SCRIPT" | base64 | tr -d '\n'
+}
+stage="${profile}-seed-staging"
+printf '%s\n%s\n' "$akid" "$sak" | run_on_target "$(writer stage)"
 akid="" sak=""
-echo "placed: [${profile}] for ${login} on $(where) (other profiles untouched)"
+echo "staged: [${stage}] for ${login} on $(where); [${profile}] not touched yet"
 
 b64=$(printf 'PROFILE=%s\nLOGIN=%s\nROOT=%s\nNAMES=%s\n%s\n' \
-        "$(q "$profile")" "$(q "$login")" "$(q "$root_prefix")" "$(q "$names")" "$TARGET_CHECK_SCRIPT" | base64 | tr -d '\n')
+        "$(q "$stage")" "$(q "$login")" "$(q "$root_prefix")" "$(q "$names")" "$TARGET_CHECK_SCRIPT" | base64 | tr -d '\n')
 result=$(run_on_target "$b64" < /dev/null) || true
 
+# fail <code> <message>: remove the staging profile, keep [profile] as it was
+fail() {
+  echo "$2" >&2
+  if run_on_target "$(writer discard)" < /dev/null; then
+    echo "discarded the staged pair; [${profile}] on $(where) is unchanged" >&2
+  else
+    echo "WARN: could not remove [${stage}] on $(where); [${profile}] is unchanged" >&2
+  fi
+  exit "$1"
+}
+
 arn=$(sed -n 's/^ARN //p' <<<"$result" | head -1)
-if [[ -z "$arn" ]]; then
-  echo "not usable: sts get-caller-identity failed 3 times with [${profile}] on $(where)" >&2
-  exit 2
-fi
+[[ -n "$arn" ]] || fail 2 "not usable: sts get-caller-identity failed 3 times with the staged pair on $(where)"
 echo "identity: $arn"
 if [[ -n "$expect_arn" && "$arn" != *":${expect_arn}" ]]; then
-  echo "ARN mismatch: expected *:${expect_arn}" >&2
-  exit 2
+  fail 2 "ARN mismatch: expected *:${expect_arn}"
 fi
 
 if [[ ${#expect[@]} -gt 0 ]]; then
@@ -239,6 +272,8 @@ if [[ ${#expect[@]} -gt 0 ]]; then
       bad=1
     fi
   done
-  (( bad == 0 )) || exit 3
+  (( bad == 0 )) || fail 3 "read check failed"
 fi
-echo "OK: [${profile}] on $(where) is ${arn##*:}${check_file:+, reads as listed in ${check_file}}"
+
+run_on_target "$(writer promote)" < /dev/null
+echo "OK: [${profile}] on $(where) is ${arn##*:} (replaced only after the checks)${check_file:+, reads as listed in ${check_file}}"
