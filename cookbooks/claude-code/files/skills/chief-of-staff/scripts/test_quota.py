@@ -2544,6 +2544,91 @@ class NewTaskOriginTest(unittest.TestCase):
             tasks.run(args, self.root)
         self.assertEqual(tasks.read_task(self.root, successor['id'])['attempts'], [])
 
+    def test_legacy_startup_routing_requires_native_coverage_and_never_dialog_text(self):
+        """D04/Q40: the documented legacy branch and the real attempt ingress agree."""
+        guide = (Path(tasks.__file__).resolve().parent.parent / 'references' / 'dispatch.md').read_text()
+        start = guide.index('### Legacy provider changes')
+        branch = guide[start:guide.index('\n#', start + 1)]
+        for phrase in ('structured `quotaLimits` exhaustion', 'complete main and sidechain coverage',
+                       'settled', 'remote or Agent-tool', 'coverage_unverified', 'never answer'):
+            self.assertIn(phrase.lower(), ' '.join(branch.lower().split()))
+        self.assertNotRegex(branch.lower(), r'reroute (after|on) (an? )?(observed )?(startup|response|generic) error')
+        home, repo = self.trusted_codex_repository()
+        new = self.args(); new.cwd = str(repo); new.workspace_mode = 'repository_read'
+        task = tasks.run(new, self.root)['task']
+        session = '63203c83-4313-414d-a39a-981ab955448c'
+        main = self.root / 'claude-projects' / (session + '.jsonl')
+        child = main.parent / session / 'subagents' / 'agent-child-1.jsonl'
+        child.parent.mkdir(parents=True)
+        now = datetime.now(timezone.utc)
+        common = {'sessionId': session, 'cwd': str(repo), 'timestamp': (now - timedelta(seconds=30)).isoformat()}
+        limit = {'status': 'rejected', 'rateLimitType': 'five_hour', 'isUsingOverage': False, 'resetsAt': 4102444800}
+        exhausted = dict(common, type='assistant', isApiErrorMessage=True, error='rate_limit', apiErrorStatus=429,
+                         quotaLimits=limit)
+        clean_child = dict(common, agentId='child-1', isSidechain=True, type='assistant', uuid='child-reply',
+                           message={'role': 'assistant', 'content': [{'type': 'text', 'text': 'done'}]})
+        def write(last, child_rows=(clean_child,)):
+            rows = [dict(common, type='user', message={'role': 'user', 'content': 'request'}),
+                    dict(common, type='attachment', attachment={'origin': {'senderTaskId': 'child-1'}}), last]
+            main.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            child.write_text(''.join(json.dumps(row) + '\n' for row in child_rows))
+        attempt = {'number': 1, 'kind': 'claude', 'model': 'sonnet', 'effort': 'medium', 'route': 'herdr',
+                   'created_at': (now - timedelta(seconds=60)).isoformat(), 'pane': 'w1',
+                   'observed_source': str(main), 'observed_session': session,
+                   'execution_context': {'execution_cwd': str(repo)}}
+        settlement = {'attempt': 1, 'native_session': session, 'no_background_work': True,
+                      'evidence_class': tasks.placement.LEGACY_SETTLEMENT_CLASS}
+        task.update(quota_policy='legacy', state='retry', attempts=[attempt],
+                    history=task['history'] + [{'at': now.isoformat(), 'note': 'settled', 'settlement': settlement}])
+        reserve = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'codex',
+            '--model', 'gpt-6.1-sol', '--effort', 'high', '--reason', 'fixture', '--profile', 'dev', '--route', 'herdr1'])
+        def reroute(prior=None, history=None):
+            tasks.save_task(self.root, dict(task, attempts=[dict(attempt, **(prior or {}))],
+                                            history=history if history is not None else task['history']))
+            with patch.object(tasks.Path, 'home', return_value=home):
+                return tasks.run(reserve, self.root)['task']
+        refusal = 'legacy reroute requires settled native quota and complete policy coverage'
+        dialog = dict(common, type='assistant', message={'role': 'assistant', 'content': [{'type': 'text',
+                      'text': 'Approaching rate limits. Switch to Sonnet for lower credit usage?'}]})
+        generic = dict(common, type='assistant', isApiErrorMessage=True, error='unknown', apiErrorStatus=500,
+                       message={'role': 'assistant', 'content': [{'type': 'text', 'text': 'API Error: usage limit'}]})
+        denied = [dict(clean_child, uuid='assistant-id', message={'role': 'assistant', 'content': [
+                      {'type': 'tool_use', 'id': 'tool-id', 'name': 'Bash', 'input': {'command': 'cat ./secret'}}]}),
+                  dict(common, agentId='child-1', isSidechain=True, type='user', sourceToolAssistantUUID='assistant-id',
+                       toolDenialKind='permission-rule', message={'role': 'user', 'content': [
+                       {'type': 'tool_result', 'tool_use_id': 'tool-id', 'is_error': True}]})]
+        cases = [('dialog text only', dialog, None, None, None),
+                 ('generic error text', generic, None, None, None),
+                 ('expired reset', dict(exhausted, quotaLimits=dict(limit, resetsAt=int(now.timestamp()) - 60)), None, None, None),
+                 ('policy rejection in a sidechain', exhausted, denied, None, None),
+                 ('remote Herdr pane', exhausted, None, {'pane': 'machine:dgyk#w1'}, None),
+                 ('Agent-tool route', exhausted, None, {'route': 'agent'}, None),
+                 ('remote hc terminal', exhausted, None, {'route': 'hc', 'pane': 'dgyk/t3'}, None),
+                 ('writer not settled', exhausted, None, None, task['history'][:-1]),
+                 ('settlement for another session', exhausted, None, None,
+                  task['history'][:-1] + [{'settlement': dict(settlement, native_session='11111111-2222-4333-8444-555555555555')}]),
+                 ('unlabeled settlement', exhausted, None, None,
+                  task['history'][:-1] + [{'settlement': {k: v for k, v in settlement.items() if k != 'evidence_class'}}]),
+                 ('Codex attempt has no clear coverage', exhausted, None, {'kind': 'codex'}, None)]
+        for name, last, child_rows, prior, history in cases:
+            with self.subTest(case=name):
+                write(last, child_rows or (clean_child,))
+                kind = (prior or {}).get('kind')
+                if kind == 'codex':
+                    self.assertFalse(tasks.placement.verify_legacy_reroute(self.root, task, dict(attempt, kind='codex'), 'claude'))
+                    continue
+                with self.assertRaisesRegex(ValueError, refusal):
+                    reroute(prior, history)
+                self.assertEqual(len(tasks.read_task(self.root, task['id'])['attempts']), 1)
+        write(exhausted)
+        self.assertFalse(tasks.placement.verify_legacy_reroute(self.root, dict(task, quota_policy='auto-v1'), attempt, 'codex'),
+                         'a managed consumer never accepts a legacy controller attestation')
+        try:
+            rerouted = reroute()
+        except ValueError as error:
+            self.fail('a local settled Claude attempt with structured exhaustion and full coverage must reroute: ' + str(error))
+        self.assertEqual([item['kind'] for item in rerouted['attempts']], ['claude', 'codex'])
+
     def test_legacy_reroute_checks_predecessor_not_just_current_task(self):
         predecessor = tasks.run(self.args(), self.root)['task']
         predecessor.update(state='retry', quota_policy='legacy', attempts=[{'number': 1, 'kind': 'claude'}])

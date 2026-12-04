@@ -54,6 +54,22 @@ Leave permission/sandbox settings at the user's configured policy. Never add
 or a trust bypass to make orchestration unattended. CLI options such as old
 Codex `--full-auto` / `-a` are version-dependent and may no longer exist.
 
+### Legacy provider changes
+
+A `legacy` task keeps controller-directed routing, narrowed on purpose: reserve a
+different harness after an attempt only when that attempt was a local Claude
+worker whose bound transcript shows a structured `quotaLimits` exhaustion with a
+future reset, complete main and sidechain coverage with no policy event, and a
+settled writer (a `settle` record for the same native session). `tasks.py
+attempt` checks this for every earlier attempt in the request lineage. Startup
+or response error text, a login or usage dialog, a policy rejection and an
+expired reset never qualify. A Codex or agy attempt has no clear post-start
+coverage, so there is no legacy provider change after one. Remote or Agent-tool
+legacy Claude keeps its existing run and observation protocol but has no
+execution-host coverage adapter: a provider change after it is refused and
+reported as `coverage_unverified`, not as a policy hold or an empty quota. The
+controller and workers never answer a native dialog to get past it.
+
 ## Ledger operations
 
 Run the helper from the loaded skill directory; do not assume a checkout path.

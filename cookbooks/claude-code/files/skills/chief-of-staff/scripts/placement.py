@@ -3848,6 +3848,48 @@ def verify_quota_interruption(root, task, attempt, evidence):
             'front_available': False, 'front_owner': task['owner']}
 
 
+REMOTE_HC_PANE = re.compile(r'[a-z0-9][a-z0-9_-]{0,31}/t[0-9a-z]+')
+
+
+def verify_legacy_reroute(root, task, attempt, kind):
+    """D04/Q40 (plan V5/N7): a provider change after an attempt needs that attempt's own proof.
+
+    Only a local Claude attempt qualifies: its bound main+sidechain transcript is complete
+    with no policy event, its writer is settled, and it holds a structured quotaLimits
+    exhaustion with a future reset. Codex/agy post-start coverage is never clear; remote and
+    Agent-tool attempts have no execution-host coverage adapter (coverage_unverified). Pane,
+    dialog or error text is never read here, so it can never route.
+    """
+    import quota
+    if attempt.get('kind') != 'claude':
+        return False
+    member = attempt.get('placement') or {}
+    pane = str(attempt.get('pane') or '')
+    if (attempt.get('route', 'herdr') not in {'herdr', 'herdr1', 'hc'}
+            or (member.get('target') or {}).get('machine_id') or attempt.get('observed_remote_cwd')
+            or pane.startswith('machine:') or REMOTE_HC_PANE.fullmatch(pane)):
+        return False
+    path, session = attempt.get('observed_source'), attempt.get('observed_session')
+    cwd = (attempt.get('execution_context') or {}).get('execution_cwd')
+    if not path or not session or not cwd or not attempt.get('created_at'):
+        return False
+    settlements = [item.get('settlement') for item in task.get('history', [])
+                   if (item.get('settlement') or {}).get('attempt') == attempt.get('number')]
+    if (not settlements or settlements[-1].get('no_background_work') is not True
+            or settlements[-1].get('native_session') != session):
+        return False
+    if attempt.get('native_started') or task.get('quota_policy') == 'auto-v1':
+        if (settlements[-1].get('evidence_class') != SETTLEMENT_EVIDENCE_CLASS or not same_stopped_proof(
+                settlements[-1].get('native_end'), verify_stopped_attempt(root, task, attempt))):
+            return False
+    elif settlements[-1].get('evidence_class') != LEGACY_SETTLEMENT_CLASS:
+        return False
+    scan = quota.scan_claude(path, session, cwd, attempt['created_at'], settled=True)
+    if scan['coverage'] != 'coverage_clear':
+        return False
+    return any(item['signal'].get('status') == 'exhausted' for item in scan['quota_observations'])
+
+
 def verify_quota_clearance(root, task, episode, path, sha256):
     """Y5: an unknown-reset Codex interruption clears only by a later registered read-only RPC.
 
