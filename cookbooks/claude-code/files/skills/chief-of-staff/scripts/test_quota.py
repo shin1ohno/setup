@@ -4117,6 +4117,37 @@ class ClaudePolicyScanTest(unittest.TestCase):
         with patch.object(quota.os, 'fstat', side_effect=foreign):
             with self.assertRaisesRegex(ValueError, 'owned by the execution user'):
                 quota._open_native_stream(self.main)
+        # Attempt 3 audit: drive the real policy-scan ingress; each binding/interval field is compared.
+        self.child_rows.pop()
+        self.write()
+        binding = {'path': str(self.main), 'native_root': str(self.root), 'attempt': 1, 'nonce': 'n' * 16,
+                   'host': socket.gethostname(), 'cwd': self.cwd, 'harness': 'claude', 'session': self.session,
+                   'started_at': '2026-11-29T06:08:23Z'}
+        attempt = {'number': 1, 'kind': 'claude', 'nonce': 'n' * 16, 'execution_context': {'execution_cwd': self.cwd}}
+        task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'running', 'contract': 'legacy',
+                'history': [], 'worker_settled': True, 'attempts': [attempt]}
+        def scan(changes=None, transcript=None, current=None):
+            item = dict(attempt, native_binding=dict(binding, **(changes or {})))
+            tasks.save_task(self.root, dict(task, attempts=[dict(item, **(current or {}))]))
+            argv = ['policy-scan', task['id'], '--owner', 'controller'] + (['--transcript', str(transcript)] if transcript else [])
+            with patch.object(tasks.placement, 'verify_policy_binding', return_value=True):
+                return tasks.run(tasks.parser().parse_args(argv), self.root)['policy_coverage']['status']
+        self.assertEqual(scan(), 'coverage_clear')
+        older = self.root / 'older.jsonl'
+        older.write_text(self.main.read_text())
+        mismatches = {'older attempt': {'attempt': 0}, 'foreign nonce': {'nonce': 'f' * 16},
+                      'foreign host': {'host': 'elsewhere'}, 'mismatched cwd': {'cwd': '/elsewhere'},
+                      'another harness': {'harness': 'codex'}, 'path outside the native root': {'native_root': '/elsewhere'}}
+        for name, changes in mismatches.items():
+            with self.subTest(binding=name), self.assertRaisesRegex(ValueError, 'does not match the attempt'):
+                scan(changes)
+        with self.assertRaisesRegex(ValueError, 'only an assertion on the registered source'):
+            scan(transcript=older)
+        self.assertEqual(scan({'session': '11111111-2222-4333-8444-555555555555'}), 'coverage_unverified')
+        real = self.root / 'real-main.jsonl'
+        self.main.rename(real)
+        self.main.symlink_to(real)
+        self.assertEqual(scan(), 'coverage_unverified', 'a symlinked transcript is never clear')
 
     def test_foreign_child_and_unresolved_denial_cannot_clear(self):
         self.child_rows[1]['sourceToolAssistantUUID'] = 'unknown'
