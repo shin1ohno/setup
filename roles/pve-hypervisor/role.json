@@ -1,0 +1,6 @@
+{
+  "name": "pve-hypervisor",
+  "baseline": {"kind": ["pve-host"]},
+  "platforms": ["pve-host"],
+  "provides": [{"service": "node-metrics", "port": 9100, "probe": "http"}]
+}

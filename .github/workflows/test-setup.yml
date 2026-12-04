@@ -643,6 +643,19 @@ jobs:
         # must agree, or disagree only where config/host-policy.json says why.
         ./bin/check-host-configs
 
+    - name: Fleet resolver v0 and file_sd render (SH1-487 T7-T10, T12, T14)
+      run: |
+        # lib/fleet, bin/fleet-plan and roles/*/role.json on synthetic data
+        # only (test/fleet/fixtures). T8 runs the render under mitamae's mruby,
+        # the runtime CT 111 uses, so ./bin/setup fetches the pinned binary.
+        # Each suite ends with positive controls: every listed mutant of the
+        # library, the glue or a fixture must make a case fail.
+        mkdir -p "$HOME/tmp"
+        ./bin/setup
+        ruby test/fleet/resolver_test.rb
+        ruby test/fleet/sd_render_test.rb
+        ruby test/fleet/render_under_mitamae_test.rb
+
     - name: auto-mitamae per-SHA apply-state scenarios (ADR 0009)
       run: |
         # Runs the PRODUCTION runner + orchestrator unmodified in a tmpdir with
