@@ -1073,7 +1073,8 @@ class PlacementTest(unittest.TestCase):
         self.addCleanup(shell.stdin.close)
         self.addCleanup(shell.wait)
         self.addCleanup(shell.terminate)
-        state = {'process': None, 'argv': list(launch['argv']), 'pid': None, 'starts': 0}
+        state = {'process': None, 'argv': list(launch['argv']), 'pid': None, 'starts': 0,
+                 'on_pane_read': None, 'pre_start': None, 'lose_reply': False}
         original = world.native
         def native(argv, **kwargs):
             args = argv[3:] if argv and argv[0] == 'herdr' else []
@@ -1082,6 +1083,8 @@ class PlacementTest(unittest.TestCase):
                 return {'result': {}}
             if args[:2] == ['pane', 'read']:
                 world.calls.append(copy.deepcopy(argv))
+                if state['on_pane_read']:
+                    state['on_pane_read']()
                 return '$ '
             if args[:2] == ['agent', 'start']:
                 world.calls.append(copy.deepcopy(argv))
@@ -1095,13 +1098,18 @@ class PlacementTest(unittest.TestCase):
                 self.addCleanup(child.terminate)
                 state['process'] = child
                 world.panes[-1].update(agent='agy', name=args[2], agent_status='working', pid=child.pid)
+                if state['lose_reply']:
+                    raise ValueError('native response lost after start')
                 return {'result': {'started': True}}
             result = original(argv, **kwargs)
             if 'process-info' in argv and len(world.panes) >= 3 and argv[-1] == world.panes[-1]['pane_id']:
                 child = state['process']
-                result['result']['process_info'] = {'shell_pid': shell.pid, 'foreground_processes': [
-                    {'pid': state['pid'] or (child.pid if child else shell.pid),
-                     'argv': state['argv'] if child else ['/bin/sh', '-c', 'read value']}]}
+                if child is None and state['pre_start']:
+                    result['result']['process_info'] = copy.deepcopy(state['pre_start'])
+                else:
+                    foreground = {'pid': state['pid'] or (child.pid if child else shell.pid),
+                                  'argv': state['argv'] if child else ['/bin/sh', '-c', 'read value']}
+                    result['result']['process_info'] = {'shell_pid': shell.pid, 'foreground_processes': [foreground]}
             return result
         patch.object(placement, 'native', native).start()
         return state
@@ -3670,6 +3678,158 @@ for line in sys.stdin:
         (directory / 'task.json').write_text(json.dumps(task))
         with self.assertRaisesRegex(ValueError, 'explicit native-UUID settlement'):
             placement.ledger_reconciled(self.root, member)
+
+    def shifted_clock(self, seconds):
+        """Fake clock for lease expiry: tasks and placement read now() from these classes."""
+        import datetime as real
+        import placement
+        base = real.datetime
+        class Shifted(base):
+            @classmethod
+            def now(cls, tz=None):
+                return base.now(tz) + real.timedelta(seconds=seconds)
+        patchers = [patch.object(tasks, 'datetime', Shifted), patch.object(placement, 'datetime', Shifted)]
+        for patcher in patchers:
+            patcher.start()
+        return lambda: [patcher.stop() for patcher in patchers]
+
+    def agy_bound(self):
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        launch, path = self.agy_launch(task)
+        state = self.agy_native(world, launch)
+        opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)['placement']
+        tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', opened['pane'],
+            '--terminal-id', opened['terminal_id']]), self.root)
+        return world, task, launch, path, state
+
+    def worker_start(self, task):
+        return tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+
+    def test_worker_start_refuses_unjournaled_or_predating_foreground(self):
+        # Raw model start before worker-start: the receipted shell is no longer the foreground.
+        world, task, launch, path, state = self.agy_bound()
+        early = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(early.wait)
+        self.addCleanup(early.terminate)
+        state['pre_start'] = {'shell_pid': early.pid, 'foreground_processes': [{'pid': early.pid, 'argv': list(launch['argv'])}]}
+        with self.assertRaises(ValueError):
+            self.worker_start(task)
+        # A different live shell in the same pane is not the receipted unused shell either.
+        other_shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(other_shell.stdin.close)
+        self.addCleanup(other_shell.wait)
+        self.addCleanup(other_shell.terminate)
+        state['pre_start'] = {'shell_pid': other_shell.pid, 'foreground_processes': [
+            {'pid': other_shell.pid, 'argv': ['/bin/sh', '-c', 'read value']}]}
+        with self.assertRaisesRegex(ValueError, 'differs from its receipt'):
+            self.worker_start(task)
+        self.assertEqual(state['starts'], 0)
+        self.assertNotIn('native_start', tasks.read_task(self.root, task)['attempts'][-1])
+        # A process older than the start intent is never adopted, even with the exact argv.
+        state['pre_start'] = None
+        original_popen = subprocess.Popen
+        def report_early(*args, **kwargs):
+            return early
+        with patch.object(subprocess, 'Popen', side_effect=report_early):
+            with self.assertRaisesRegex(ValueError, 'predates its start intent|identity'):
+                self.worker_start(task)
+        current = tasks.read_task(self.root, task)['attempts'][-1]
+        self.assertTrue(current.get('start_unknown'))
+        self.assertNotEqual((current.get('native_start') or {}).get('state'), 'started')
+        with self.assertRaisesRegex(ValueError, 'never start twice|bound, unused|selection source is missing'):
+            self.worker_start(task)
+        self.assertEqual(state['starts'], 1)
+
+    def test_worker_start_lost_reply_and_racing_foreground_are_never_adopted(self):
+        for case in ('lost reply', 'foreign foreground'):
+            with self.subTest(case=case):
+                world, task, launch, path, state = self.agy_bound()
+                if case == 'lost reply':
+                    state['lose_reply'] = True
+                else:
+                    state['argv'] = list(launch['argv']) + ['--print']
+                with self.assertRaises(ValueError):
+                    self.worker_start(task)
+                current = tasks.read_task(self.root, task)
+                self.assertTrue(current['attempts'][-1].get('start_unknown'))
+                self.assertNotIn('quota_selection', current)
+                with self.assertRaises(ValueError):
+                    self.worker_start(task)
+                self.assertEqual(state['starts'], 1)
+
+    def test_launch_revalidates_quota_before_any_native_creation(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        launch, path = self.agy_launch(task)
+        state = self.agy_native(world, launch)
+        open_args = ['worker-open', task, '--owner', self.owner, '--herdr-session', 'fixture', '--launch-file', str(path)]
+        restore = self.shifted_clock(120)
+        try:
+            with self.assertRaisesRegex(ValueError, 'quota selection lease expired or is invalid'):
+                tasks.run(tasks.parser().parse_args(open_args), self.root)
+            # A direct placement entry rechecks the same lease; it is not a bypass.
+            args = tasks.parser().parse_args(open_args)
+            with self.assertRaisesRegex(ValueError, 'lease expired'):
+                placement.open_allocation(self.root, tasks.read_task(self.root, task), args, tasks.save_task)
+        finally:
+            restore()
+        self.assertEqual(self.creates(world), [])
+        pristine = copy.deepcopy(tasks.read_task(self.root, task))
+        for name, change in (('nonce', lambda t: t['quota_selection'].update(reservation={'attempt': 1, 'nonce': 'f' * 16})),
+                             ('owner epoch', lambda t: t.update(owner='/other/socket#w1:p1')),
+                             ('decision', lambda t: t['quota_selection']['decision']['outcome'].update(selected='claude'))):
+            changed = copy.deepcopy(pristine)
+            change(changed)
+            tasks.save_task(self.root, changed)
+            with self.subTest(change=name), self.assertRaises(ValueError):
+                placement.open_allocation(self.root, changed, tasks.parser().parse_args(open_args), tasks.save_task)
+            self.assertEqual(self.creates(world), [])
+        # Refused opens journal their allocation intent first (fail closed for zero-execution), so the
+        # positive control is a fresh task with a current lease.
+        fresh = self.auto_agy_task()
+        _, fresh_path = self.agy_launch(fresh)
+        try:
+            tasks.run(tasks.parser().parse_args(['worker-open', fresh, '--owner', self.owner, '--herdr-session',
+                                                 'fixture', '--launch-file', str(fresh_path)]), self.root)
+        except ValueError as error:
+            self.fail('a current selection was refused at open: ' + str(error))
+        self.assertTrue(self.creates(world))
+        self.assertEqual(state['starts'], 0)
+
+    def test_native_start_rechecks_after_shell_wait_and_each_retry(self):
+        world, task, launch, path, state = self.agy_bound()
+        restore = []
+        state['on_pane_read'] = lambda: restore.append(self.shifted_clock(120)) if not restore else None
+        try:
+            with self.assertRaisesRegex(ValueError, 'lease expired'):
+                self.worker_start(task)
+        finally:
+            for stop in restore:
+                stop()
+        state['on_pane_read'] = None
+        self.assertEqual(state['starts'], 0)
+        current = tasks.read_task(self.root, task)
+        self.assertNotIn('native_start', current['attempts'][-1])
+        # The final recheck refuses before any start intent reaches the durable lineage journal.
+        kinds = [entry['kind'] for entry in tasks.read_lineage_index(self.root, current['origin'])['entries']]
+        self.assertNotIn('start_intent', kinds)
+        # The same choice is renewed from the same request; the start then proceeds once.
+        request = self.root / task / 'selection.json'
+        try:
+            tasks.run(tasks.parser().parse_args(['quota', task, '--owner', self.owner, '--selection-file', str(request),
+                '--selection-sha256', hashlib.sha256(request.read_bytes()).hexdigest()]), self.root)
+            self.worker_start(task)
+        except (ValueError, KeyError, OSError) as error:
+            self.fail('same-choice renewal or the following start was refused: ' + str(error))
+        self.assertEqual(state['starts'], 1)
+        with self.assertRaises(ValueError):
+            self.worker_start(task)
+        self.assertEqual(state['starts'], 1)
 
 if __name__ == '__main__':
     unittest.main()
