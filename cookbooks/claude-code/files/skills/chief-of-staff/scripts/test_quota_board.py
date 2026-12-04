@@ -9,7 +9,7 @@ from test_board import BOARD, Fixture, RUBY
 
 
 class QuotaBoardTest(unittest.TestCase):
-    def test_quota_evidence_is_visible_as_text_without_completion(self):
+    def test_board_worker_text_is_not_quota_or_completion_authority(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / 'state'
             fixture = Fixture(root)
@@ -26,13 +26,13 @@ class QuotaBoardTest(unittest.TestCase):
             data = json.loads(subprocess.run(cmd + ['--dump-json'], check=True, capture_output=True, text=True).stdout)
             row = data['needs_you'][0]
             facts = {fact['label']: fact['value'] for fact in row['facts']}
-            self.assertIn('codex → agy', facts['Quota selection'])
-            self.assertEqual(facts['Quota skips'], 'codex')
-            self.assertIn('<script>quota</script>', facts['Quota codex'])
-            self.assertIn('/evidence/native', facts['Quota interruption'])
-            self.assertIn('decision wait_same', facts['Quota interruption'])
-            self.assertEqual(facts['Exclusion audit'], 'audit_unverified')
-            self.assertEqual(facts['Status'], 'no Claude state file (agy worker)')
+            self.assertIn('codex → agy', facts.get('Quota selection', ''))
+            self.assertEqual(facts.get('Quota skips'), 'codex')
+            self.assertIn('<script>quota</script>', facts.get('Quota codex', ''))
+            self.assertIn('/evidence/native', facts.get('Quota interruption', ''))
+            self.assertIn('decision wait_same', facts.get('Quota interruption', ''))
+            self.assertEqual(facts.get('Exclusion audit'), 'audit_unverified')
+            self.assertEqual(facts.get('Status'), 'no Claude state file (agy worker)')
             self.assertNotEqual(row['state'], 'accepted')
             html = Path(directory) / 'board.html'
             subprocess.run(cmd + ['--snapshot', str(html)], check=True, capture_output=True, text=True)

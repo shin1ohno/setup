@@ -648,6 +648,60 @@ class QuotaPlanGateTest(unittest.TestCase):
         valid = quota.select(['claude', 'codex'], {'claude': quota.claude_quota(self.claude(), self.NOW)}, self.NOW)
         self.assertEqual(valid['selected'], 'codex')
 
+    def test_each_row_freezes_feasible_fallback_cwd_before_quota(self):
+        """Plan section 2 rows x workspace mode: infeasible candidates skip before quota, never as exhausted."""
+        root = Path('/fixture/task')
+        task = {'id': '0011223344556677', 'origin': {'receipt_sha256': 'a' * 64}}
+        rows = [('Implementation, well specified', None, None), ('Implementation, exacting', None, None),
+                ('Implementation, ambiguous, multi-file or migration', 'build', None),
+                ('Small edits, extraction', None, None), ('Review, security', None, 'claude'),
+                ('Research, many sources', 'readers', None), ('Documents, PRDs', None, None),
+                ('Operations, infrastructure changes', None, None), ('Daily admin (mail, calendar)', None, None)]
+        for work, stage, author in rows:
+            for mode in ('repository_read', 'repository_write', 'no_repository'):
+                for route in ('herdr1', 'hc'):
+                    document = {'schema': 'quota-selection-request-v1', 'task_id': task['id'], 'owner_epoch': 'b' * 64,
+                        'origin_receipt_sha256': 'a' * 64, 'work_type': work, 'stage': stage, 'review_author': author,
+                        'failed_check': False, 'long_work': False, 'base_models': None, 'profile': 'dev', 'route': route,
+                        'allowed_harnesses': ['codex', 'claude', 'agy'], 'required_tools': [],
+                        'plans': {name: {'path': str(root / (name + '.json')), 'sha256': 'c' * 64}
+                                  for name in ('codex', 'claude', 'agy')}}
+                    with self.subTest(work=work, mode=mode, route=route):
+                        order = quota.work_row(work, stage=stage, review_author=author)['order']
+                        expected = [name for name in order if not (name == 'codex' and mode == 'no_repository')
+                                    and not (name == 'agy' and route != 'herdr1')]
+                        if not expected:
+                            with self.assertRaisesRegex(ValueError, 'no eligible candidate'):
+                                quota.selection_request(document, dict(task, workspace_mode=mode), root, 'b' * 64)
+                            continue
+                        result = quota.selection_request(document, dict(task, workspace_mode=mode), root, 'b' * 64)
+                        self.assertEqual(result['candidates'], expected)
+                        reasons = {item['candidate']: item['reason'] for item in result['excluded']}
+                        if mode == 'no_repository' and 'codex' in order:
+                            self.assertEqual(reasons['codex'], 'repository_not_declared')
+                        if route != 'herdr1' and 'agy' in order:
+                            self.assertEqual(reasons['agy'], 'route_unsupported')
+                        self.assertNotIn('exhausted', json.dumps(result))
+        # A runtime trust failure on a feasible candidate stops the round; it is not a skip.
+        stop = quota.eligible_candidates(['codex', 'claude'], {'codex': {'status': 'technical_block',
+            'reason': 'codex_trust_converge_required: /home/u/ManagedProjects/new'}, 'claude': {'status': 'eligible'}})
+        self.assertEqual(stop['status'], 'technical_block')
+        self.assertIn('converge_required', stop['reason'])
+
+    def test_quota_receipt_preserves_skips_signals_and_reset_times(self):
+        signals = {'codex': {'status': 'exhausted', 'reason': 'ordinary_window_reached', 'reset': 4102444800},
+                   'claude': quota.unknown('no_verified_native_quota')}
+        proposal = quota.selection_proposal({'task': 'fixture'}, ['codex', 'claude', 'agy'], signals, 100)
+        self.assertEqual(proposal['outcome']['skipped'], ['codex'])
+        self.assertEqual(proposal['outcome']['selected'], 'claude')
+        considered = json.dumps({name: signals[name] for name in ('codex', 'claude')}, sort_keys=True,
+                                separators=(',', ':'), ensure_ascii=False).encode()
+        self.assertEqual(proposal['signals_sha256'], hashlib.sha256(considered).hexdigest())
+        changed = dict(signals, codex=dict(signals['codex'], reset=4102444801))
+        self.assertNotEqual(quota.selection_proposal({'task': 'fixture'}, ['codex', 'claude', 'agy'], changed, 100)['signals_sha256'],
+                            proposal['signals_sha256'])
+        self.assertFalse(quota.proposal_still_matches(proposal, {'task': 'fixture'}, ['codex', 'claude', 'agy'], changed, 101))
+
 class QuotaProposalCliTest(unittest.TestCase):
     def run_cli(self, *args):
         return subprocess.run([sys.executable, str(Path(quota.__file__)), *map(str, args)],
@@ -1453,6 +1507,33 @@ class NewTaskOriginTest(unittest.TestCase):
             '--cwd', str(self.root), '--scope', 'fixture', '--acceptance', 'check',
             '--linear-waiver', 'fixture', '--quota-policy', 'auto-v1', '--owner-request-ref', str(self.receipt),
             '--action-id', 'action-1', '--workspace-mode', 'no_repository', *extra])
+
+    def test_new_tasks_require_explicit_quota_policy_and_legacy_reason(self):
+        import contextlib
+        import io
+        base = ['new', '--owner', 'controller', '--topic', 'fixture', '--cwd', str(self.root), '--scope', 'fixture',
+                '--acceptance', 'check', '--linear-waiver', 'fixture', '--owner-request-ref', str(self.receipt),
+                '--action-id', 'action-1', '--workspace-mode', 'no_repository']
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            tasks.parser().parse_args(base)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            tasks.parser().parse_args(base + ['--quota-policy', 'legacy', '--legacy-reason', ' '])
+        with self.assertRaisesRegex(ValueError, 'requires a recorded reason'):
+            tasks.run(tasks.parser().parse_args(base + ['--quota-policy', 'legacy']), self.root)
+        with self.assertRaisesRegex(ValueError, 'valid only for legacy'):
+            tasks.run(tasks.parser().parse_args(base + ['--quota-policy', 'auto-v1', '--legacy-reason', 'x']), self.root)
+        self.assertEqual(len(tasks.ledger_tasks(self.root)), 0)
+        task = tasks.run(tasks.parser().parse_args(base + ['--quota-policy', 'legacy', '--legacy-reason',
+                                                           'historical controller routing']), self.root)['task']
+        self.assertEqual((task['quota_policy'], task['legacy_reason']), ('legacy', 'historical controller routing'))
+        self.assertEqual(task['origin']['action_id'], 'action-1')
+        self.assertEqual(task['workspace_mode'], 'no_repository')
+        # An old record without the new fields stays readable.
+        old = dict(task, id='ffffffffffffffff')
+        for key in ('quota_policy', 'legacy_reason', 'origin', 'workspace_mode'):
+            old.pop(key)
+        tasks.save_task(self.root, old)
+        self.assertEqual(tasks.read_task(self.root, old['id'])['id'], old['id'])
 
     def trusted_codex_repository(self):
         home = self.root / 'trusted-home'

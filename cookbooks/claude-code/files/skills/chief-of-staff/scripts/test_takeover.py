@@ -39,7 +39,7 @@ os.execv(sys.executable, [sys.executable, os.environ["REAL_TASKS"], *sys.argv[1:
 
 
 class HandoffSummaryTest(unittest.TestCase):
-    def test_preserves_only_present_authoritative_state(self):
+    def test_handoff_preserves_quota_and_policy_history_with_watches(self):
         episode = {'state': 'post_start_owner_pending', 'generation': 2,
                    'question': {'sha256': 'a'}, 'owner_grant': {'sha256': 'b'}}
         task = {'id': 'task', 'state': 'needs-user', 'attempts': [],
@@ -48,7 +48,7 @@ class HandoffSummaryTest(unittest.TestCase):
                 'lineage': {'spent': 2}, 'workspace_receipt': {'sha256': 'c'}}
         result = takeover.summary(Path('/private'), task)
         for key in ('quota_episode', 'policy_hold', 'denied_operations', 'lineage', 'workspace_receipt'):
-            self.assertEqual(result[key], task[key])
+            self.assertEqual(result.get(key), task[key])
         self.assertNotIn('quota_selection', result)
         self.assertNotIn('origin', result)
 
