@@ -95,7 +95,7 @@ ssh root@pve.home.local "pct exec 109 -- aws sts get-caller-identity --profile p
 #   - CreateAccessKey (terraform apply creating new secondary)
 ```
 
-If any consumer in (c) returns `InvalidClientTokenId`, run `bin/bootstrap-lxc-creds <CT>` from the PVE host to force-re-seed that LXC. The orchestrator's lazy re-seed typically catches this within 5 min, but a manual force is the immediate remedy.
+If any consumer in (c) returns `InvalidClientTokenId`, re-seed that machine from the operator seat with the pipe in "Phase 1: per-machine principals and retirement" above (`bin/bootstrap-lxc-creds --profile <NAME> --stdin --expect-arn <arn> <CT>`, pair read with `sh1admn`). The bare `bin/bootstrap-lxc-creds <CT>` form, which copied the PVE host's profile, no longer exists, and nothing re-seeds a machine automatically.
 
 ## Post-rotation logging
 
