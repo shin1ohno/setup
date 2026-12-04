@@ -2652,7 +2652,8 @@ for line in sys.stdin:
         repo=Path(__file__).resolve().parents[6]
         command=['bash',str(repo/'cookbooks/claude-code/files/hooks/test-cos-worker-wait-loop.sh'),
                  str(Path(__file__).resolve().parents[1]/'references/dispatch.md')]
-        result=subprocess.run(command,cwd=repo,capture_output=True,text=True,timeout=90)
+        # The harness also runs the W01/W06 documented-block tests; a mutated watch runs to its bounds.
+        result=subprocess.run(command,cwd=repo,capture_output=True,text=True,timeout=300)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
     def test_exact_distribution_includes_allocator(self):

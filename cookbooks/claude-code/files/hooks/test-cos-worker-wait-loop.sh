@@ -235,8 +235,10 @@ check "without the busy retry the start fails" $?
 
 # --- agy watch and the scan-before-quota failure path (plan W01/W06) -----------
 # The Python tests extract the same document's blocks and run them against fakes.
+# CI passes a relative document path; resolve it before changing directory.
+doc_abs="$(cd "$(dirname "$DOC")" && pwd)/$(basename "$DOC")"
 scripts="$(cd "$(dirname "$DOC")/../scripts" && pwd)"
-out=$(cd "$scripts" && COS_DISPATCH_DOC="$DOC" PYTHONDONTWRITEBYTECODE=1 TMPDIR="$D" python3 -m unittest \
+out=$(cd "$scripts" && COS_DISPATCH_DOC="$doc_abs" PYTHONDONTWRITEBYTECODE=1 TMPDIR="$D" python3 -m unittest \
   test_agy_dispatch.DocumentedWatchTest.test_agy_envelope_inbox_blocked_wait_and_recovery \
   test_agy_dispatch.DocumentedWatchTest.test_watch_scans_bound_main_and_sidechains_before_quota_fallback 2>&1)
 check "agy watch and scan-before-quota documented blocks" $? "$out"
