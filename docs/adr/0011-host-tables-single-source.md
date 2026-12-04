@@ -107,7 +107,8 @@ FLEET/Prometheus の 3 表照合そのもの（既存検証 (1)〜(4)、`node-me
     `FleetSdRenderFailed`（stale）が出る。公開時点での検査は `TODO.md` に記録した。
 - `config/host-policy.json` から `prometheus_only` と `prometheus_job_label_aliases` を削除した
   （規則 2・3 とともに不要）。設計レビューの F1・F2 はこれで閉じ、F3・F4 は `TODO.md` に残る。
-- SH1-477（setup `main` の ruleset）の状態（2026-12-04 04:32Z、読み取りで確認）: home-monitor `main` に
-  `github-guards.tf` が merge 済み（`140a8fc`、required checks は `syntax-check` と `supply-chain`）だが
-  未 apply で、setup の ruleset は 0 件、setup PR #1333 は open。ssm-validation を required にする案
-  （Q10-B）は、その merge 済みファイルの変更になる。
+- SH1-477（setup `main` の ruleset）は 2026-12-04 に有効になった（読み取りで確認: 04:32Z は 0 件、05:33Z に有効）: ruleset
+  `setup-main-guard` が active で、PR を必須とし、required checks は `syntax-check` と `supply-chain`。
+  定義は home-monitor の `github-guards.tf`（`140a8fc`）、setup 側の規則文は PR #1333。phase 2 の CI のうち
+  AWS を要さないもの（T7–T15）は required の `syntax-check` で動き、AWS を要する `check-scrape --ssm` は
+  任意の ssm-validation で動く。ssm-validation を required にする案（Q10-B）は `github-guards.tf` の変更になる。
