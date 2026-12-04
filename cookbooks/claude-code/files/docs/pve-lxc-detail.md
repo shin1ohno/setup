@@ -218,7 +218,7 @@ Symptom: cookbook reports apply success but follow-up verify shows the SSM-fetch
 
 For LXC-fleet cookbooks under the auto-mitamae pattern, seed the AWS profile (or whatever credential `require_external_auth` checks) BEFORE the first `mitamae local`. The two reliable channels:
 
-1. **Operator script**: `bin/bootstrap-lxc-creds <CT>` (setup repo, 2026-05-07 onwards) — copies the profile from the PVE host into the fresh LXC via `pct exec` writes
+1. **Operator script**: `bin/bootstrap-lxc-creds --profile pve-bootstrap-ssm --stdin --expect-arn user/fleet/<key> --check-reads <file> <CT>` (setup repo; since role split phase 1 the pair is the machine's own `fleet/<key>` key, read with `sh1admn` from `/home-monitor/iam/fleet/<key>/*` and piped on stdin; the old copy-from-the-PVE-host mode is gone) — writes the one profile via `pct exec`, proves the ARN and checks reads by name
 2. **Env vars on first apply**: `AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... ./bin/mitamae local pve/lxc-X.rb`
 
 Then orchestrator-driven subsequent applies have the auth in place and the gated block runs every cycle.

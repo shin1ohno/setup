@@ -15,7 +15,7 @@ This repository configures:
 | Bare-metal Linux workstation | `pro` | `linux.rb` (refuses to apply inside any container — guarded by `systemd-detect-virt -c`; bypass with `MITAMAE_FORCE_BARE_METAL=1`) |
 | Proxmox VE host | the host that runs the LXCs | `pve/pve-host.rb` |
 | Developer workstation LXC | `pro-dev` (CT 104), future `*-dev` | `pve/lxc-pro-dev.rb` (delegates to the `lxc-dev-workstation` cookbook; future LXCs reuse it with their own `node[:lxc_dev][:*]` overrides) |
-| Service LXC | `lxc-hydra`, `lxc-memory`, `lxc-monitoring`, `lxc-roon`, `lxc-roon-mcp`, `lxc-weave`, `lxc-samba`, `lxc-housekeeping`, `lxc-consent`, `lxc-pro-router`, `lxc-es-0/1/2` (Elasticsearch cluster), `lxc-kibana`, `lxc-apm-server` | matching `pve/lxc-<service>.rb` (apply all in parallel via `bin/apply-pve-lxcs`) |
+| Service LXC | `lxc-hydra`, `lxc-memory`, `lxc-monitoring`, `lxc-roon`, `lxc-roon-mcp`, `lxc-weave`, `lxc-samba`, `lxc-housekeeping`, `lxc-consent`, `lxc-pro-router`, `lxc-es-0/1/2` (Elasticsearch cluster), `lxc-kibana`, `lxc-apm-server` | matching `pve/lxc-<service>.rb` (converged by auto-mitamae; `bin/apply-pve-lxcs <label>` is the pct-exec recovery path) |
 | macOS | `work-pro`, `ohnos-macbook` | `darwin.rb` |
 
 `linux.rb` is bare-metal-only: MCP servers (ai-memory, hydra, hydra-consent), Roon Server / MCP and the Elastic stack (`docs/adr/0005-rtx-logs-loki-to-elasticsearch.md`) run in dedicated LXCs, NOT on bare-metal pro.
@@ -36,8 +36,9 @@ Roles: `core` (CLI tools), `programming` (languages), `llm` (MCP servers, Claude
 ./bin/setup                               # download mitamae (macOS and Linux)
 ./bin/mitamae local darwin.rb             # full macOS setup (linux.rb on bare-metal Linux)
 ./bin/mitamae local darwin.rb --dry-run   # dry run
-./bin/apply-pve-lxcs                      # apply all pve/lxc-*.rb in parallel
-./bin/bootstrap-lxc-creds <CT>            # seed AWS profile into a fresh LXC before its first apply
+./bin/apply-pve-lxcs <label>              # recovery: converge a push-set host via pct exec, from the PVE host
+./bin/bootstrap-lxc-creds --profile pve-bootstrap-ssm --stdin --expect-arn user/fleet/<key> --check-reads <file> <CT>
+                                          # seed a machine's own fleet/<key> principal (pair on stdin)
 ```
 
 `cookbooks/mac-sudo` ships `Defaults:<user> timestamp_type=global, timestamp_timeout=60`, so a full darwin apply prompts for sudo at most once (Touch ID via pam_tid). Auto-mitamae: `cookbooks/auto-mitamae-target` installs the forced-command `mitamae-runner` on each LXC; `cookbooks/auto-mitamae-orchestrator` drives periodic fleet apply from cron on monitoring (CT 111) — drift-checker every 2 min, orchestrator every 5 min, watchdog every 3 min.

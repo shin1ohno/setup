@@ -652,6 +652,26 @@ jobs:
         # unreachable/lock/mismatch/unverified; verified same-SHA throttled).
         bash cookbooks/auto-mitamae-target/test/run-state-scenarios.sh
 
+    - name: bootstrap-lxc-creds seed scenarios (role split T4)
+      run: |
+        # Runs the PRODUCTION bin/bootstrap-lxc-creds with ssh / pct / aws /
+        # runuser / chown stand-ins and a scratch target filesystem: bare <CT>
+        # refused, only the named section replaced, --expect-arn, 3 sts tries,
+        # --check-reads by name (expected OK and expected DENIED), --user,
+        # [default] config header, --pve-host, the pair never in an argv.
+        bash test/bin/bootstrap-lxc-creds.sh
+
+    - name: no setup code reads the shared key's own credentials (role split T5)
+      run: |
+        # /home-monitor/iam/pve-bootstrap-ssm/* is the shared user's key pair;
+        # after role split phase 1 no cookbook or bin script reads it (the
+        # aws-credentials include in lxc-dev-workstation was the last reader).
+        # Comment lines are ignored; the claude-code docs may name the path.
+        if git grep -n -E "^[[:space:]]*[^#[:space:]].*/home-monitor/iam/pve-bootstrap-ssm" -- cookbooks bin ':!cookbooks/claude-code/files/docs'; then
+          echo "::error::setup code reads /home-monitor/iam/pve-bootstrap-ssm/* again"
+          exit 1
+        fi
+
     - name: mac-block-tracker scenarios
       run: |
         # Runs the PRODUCTION tracker unmodified with dig / ip / aws / ssh
