@@ -1535,6 +1535,43 @@ class NewTaskOriginTest(unittest.TestCase):
         tasks.save_task(self.root, old)
         self.assertEqual(tasks.read_task(self.root, old['id'])['id'], old['id'])
 
+    def test_quota_files_refuse_nonregular_oversized_and_replaced_inputs(self):
+        task = tasks.run(self.args(), self.root)['task']
+        directory = self.root / task['id']
+        def register(path, digest):
+            return tasks.run(tasks.parser().parse_args(['quota', task['id'], '--owner', 'controller',
+                '--selection-file', str(path), '--selection-sha256', digest]), self.root)
+        good = directory / 'selection.json'
+        good.write_text('{}')
+        digest = hashlib.sha256(b'{}').hexdigest()
+        fifo = directory / 'fifo.json'
+        os.mkfifo(fifo)
+        folder = directory / 'folder.json'
+        folder.mkdir()
+        link = directory / 'link.json'
+        link.symlink_to(good)
+        large = directory / 'large.json'
+        large.write_bytes(b' ' * (1024 * 1024 + 1))
+        outside = self.root / 'outside.json'
+        outside.write_text('{}')
+        cases = {'fifo': (fifo, digest, 'bounded regular file'), 'directory': (folder, digest, None),
+                 'symlink': (link, digest, None),
+                 'oversized': (large, hashlib.sha256(large.read_bytes()).hexdigest(), 'bounded regular file'),
+                 'replaced': (good, hashlib.sha256(b'{"changed": true}').hexdigest(), 'digest changed'),
+                 'outside task': (outside, digest, 'inside this task directory'),
+                 'relative': (Path('selection.json'), digest, 'inside this task directory')}
+        for name, (path, value, message) in cases.items():
+            with self.subTest(case=name):
+                if message:
+                    with self.assertRaisesRegex(ValueError, message):
+                        register(path, value)
+                else:
+                    with self.assertRaises((ValueError, OSError)):
+                        register(path, value)
+        with self.assertRaisesRegex(ValueError, 'exact SHA-256'):
+            register(good, 'not-a-digest')
+        self.assertNotIn('quota_selection', tasks.read_task(self.root, task['id']))
+
     def trusted_codex_repository(self):
         home = self.root / 'trusted-home'
         repo = home / 'ManagedProjects' / 'repo'

@@ -538,6 +538,10 @@ MUTATIONS = [
     ('w05_policy_hold', 'takeover.py', '"quota_episode_history", "policy_hold", "policy_events",', '"quota_episode_history", "policy_events",', 'test_takeover.HandoffSummaryTest.test_handoff_preserves_quota_and_policy_history_with_watches'),
     ('w05_quota_episode', 'takeover.py', '"quota_rpc_history", "quota_episode",', '"quota_rpc_history",', 'test_takeover.HandoffSummaryTest.test_handoff_preserves_quota_and_policy_history_with_watches'),
     ('w05_lineage', 'takeover.py', '"denied_operations", "origin", "lineage", "continuation_receipt",', '"denied_operations", "origin", "continuation_receipt",', 'test_takeover.HandoffSummaryTest.test_handoff_preserves_quota_and_policy_history_with_watches'),
+    ('q13_contained', 'tasks.py', '            if not args.selection_file.is_absolute() or not args.selection_file.is_relative_to(directory):', '            if not args.selection_file.is_absolute():', 'test_quota.NewTaskOriginTest.test_quota_files_refuse_nonregular_oversized_and_replaced_inputs'),
+    ('q13_digest', 'tasks.py', "            if hashlib.sha256(raw).hexdigest() != args.selection_sha256:\n                raise ValueError('selection request digest changed')", "            if False:\n                raise ValueError('selection request digest changed')", 'test_quota.NewTaskOriginTest.test_quota_files_refuse_nonregular_oversized_and_replaced_inputs'),
+    ('q13_regular', 'agy.py', '        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:', '        if before.st_size > limit:', 'test_quota.NewTaskOriginTest.test_quota_files_refuse_nonregular_oversized_and_replaced_inputs'),
+    ('q13_size', 'agy.py', '        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:', '        if not stat.S_ISREG(before.st_mode):', 'test_quota.NewTaskOriginTest.test_quota_files_refuse_nonregular_oversized_and_replaced_inputs'),
 ]
 
 
