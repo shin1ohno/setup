@@ -1615,6 +1615,7 @@ class NewTaskOriginTest(unittest.TestCase):
         executable.chmod(0o700)
         digest = hashlib.sha256(executable.read_bytes()).hexdigest()
         plan = {'harness': 'codex', 'route': 'herdr1', 'cwd': str(repo), 'profile': 'dev',
+                'model': 'gpt-6.1-sol', 'effort': 'high', 'codex_home': str(prepared),
                 'env_set': {'CODEX_HOME': str(prepared)}, 'native_executable': str(executable),
                 'native_executable_sha256': digest}
         path = self.root / task['id'] / 'plan.json'
@@ -1633,7 +1634,38 @@ class NewTaskOriginTest(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(tasks.main(argv), 0)
         current = tasks.read_task(self.root, task['id'])
+        self.codex_plan_path = path
         return current, current['quota_rpc_history'][0], prepared, executable
+
+    def test_preferred_exhausted_selects_available_alternate_without_owner(self):
+        task, receipt, prepared, executable = self.registered_exhausted_codex()
+        directory = self.root / task['id']
+        claude_plan = directory / 'claude-plan.json'
+        claude_plan.write_text(json.dumps({'harness': 'claude', 'model': 'sonnet', 'effort': 'medium',
+                                           'profile': 'dev', 'route': 'herdr1'}))
+        document = {'schema': 'quota-selection-request-v1', 'task_id': task['id'],
+            'owner_epoch': tasks.placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
+            'work_type': 'Implementation, well specified', 'stage': None, 'review_author': None,
+            'failed_check': False, 'long_work': False, 'base_models': None, 'profile': 'dev', 'route': 'herdr1',
+            'allowed_harnesses': ['codex', 'claude'], 'required_tools': [],
+            'plans': {name: {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+                      for name, path in (('codex', self.codex_plan_path), ('claude', claude_plan))}}
+        at = int(tasks.datetime.now(tasks.timezone.utc).timestamp())
+        with patch.object(tasks.placement, 'verify_quota_plan', return_value=True, create=True), \
+             patch.object(tasks.placement, 'verify_claude_plan', return_value=True, create=True), \
+             patch.object(tasks.shutil, 'which', return_value=str(executable)), \
+             patch.object(tasks.quota, 'codex_status_rpc', side_effect=AssertionError('selection must not probe')):
+            try:
+                selected = tasks.selection_inputs(self.root, task, document, at)
+            except ValueError as error:
+                self.fail('registered Codex exhaustion did not select the alternate: ' + str(error))
+        outcome = selected['decision']['outcome']
+        self.assertEqual((outcome['status'], outcome['selected'], outcome['launch_basis'], outcome['skipped']),
+                         ('selected', 'claude', 'preferred_unknown', ['codex']))
+        self.assertEqual(selected['signals']['codex']['status'], 'exhausted')
+        self.assertEqual(selected['signals']['claude']['status'], 'unknown')
+        self.assertNotIn('needs_owner', json.dumps(selected['decision']))
+        self.assertFalse(list(directory.glob('quota-question-*.json')))
 
     def test_codex_prestart_native_exhaustion_falls_back_without_prior_execution(self):
         task, receipt, prepared, executable = self.registered_exhausted_codex()
