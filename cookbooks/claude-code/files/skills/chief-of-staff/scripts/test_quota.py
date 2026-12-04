@@ -246,7 +246,7 @@ class AgyContractTest(unittest.TestCase):
 
 
 class NativeQuotaTest(unittest.TestCase):
-    def test_selection_proposal_prefilters_scope_before_quota_walk(self):
+    def test_tool_route_and_author_filters_run_before_quota_choice(self):
         root = Path('/fixture/task')
         task = {'id': '0011223344556677', 'origin': {'receipt_sha256': 'a' * 64},
                 'workspace_mode': 'no_repository'}
@@ -679,7 +679,7 @@ class NativePolicyTest(unittest.TestCase):
         return {'type': 'user', 'message': {'content': [{'type': 'tool_result',
                 'tool_use_id': 'synthetic', 'is_error': True}]}, **values}
 
-    def test_real_shaped_child_denial_and_nonpolicy_controls(self):
+    def test_interactive_claude_policy_classification_uses_semantic_source(self):
         self.assertEqual(quota.claude_policy(self.row(toolDenialKind='permission-rule')), 'policy_rejected')
         self.assertEqual(quota.claude_policy(self.row(permissionDecision={'decision': 'reject', 'source': 'user_reject'})), 'policy_rejected')
         self.assertEqual(quota.claude_policy(self.row(permissionDecision={'decision': 'reject', 'source': 'hook', 'reasonCode': 'hook:PreToolUse'})), 'policy_rejected')
@@ -846,7 +846,7 @@ class NativeInstallTest(unittest.TestCase):
 
 
 class LineageGateTest(unittest.TestCase):
-    def test_violation_blocks_every_harness_and_ordinary_hold_pins_only_its_harness(self):
+    def test_approval_rejection_prevents_provider_fallback(self):
         task = {'policy_hold': {'state': 'active', 'harness': 'codex', 'source': 'exclusion_violation'}}
         for harness in ('codex', 'claude', 'agy'):
             self.assertEqual(quota.dispatch_gate(task, harness, 100), 'exclusion_violation_needs_owner')
@@ -886,7 +886,7 @@ class LineageGateTest(unittest.TestCase):
 
 
 class CoverageTest(unittest.TestCase):
-    def test_codex_and_agy_completed_records_never_create_complete_coverage(self):
+    def test_codex_agy_policy_coverage_is_never_clear_by_absence(self):
         for harness in ('codex', 'agy'):
             self.assertEqual(quota.coverage_for(harness, started=True, manifest_complete=True, settled=True), 'coverage_unverified')
             self.assertEqual(quota.coverage_for(harness, started=False), 'coverage_pending')
@@ -902,7 +902,7 @@ class CoverageTest(unittest.TestCase):
 
 
 class StatusTransportTest(unittest.TestCase):
-    def test_fixed_rpc_uses_neutral_cwd_and_returns_observed_bytes(self):
+    def test_no_generation_probe_and_fixed_neutral_status_context(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             home = root / 'codex-home'
@@ -930,7 +930,7 @@ class StatusTransportTest(unittest.TestCase):
             self.assertNotEqual(Path(seen[0][1]), root)
             self.assertFalse(Path(seen[0][1]).exists())
 
-    def test_rpc_executable_identity_drift_rejects_response(self):
+    def test_signal_scope_identity_and_binary_must_match(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             home = root / 'home'
@@ -983,7 +983,7 @@ class StatusTransportTest(unittest.TestCase):
                 self.assertEqual(result['reason'], 'rpc_invalid_response_id')
                 self.assertIsNone(raw)
 
-    def test_timeout_terminates_and_reaps_owned_process_group(self):
+    def test_hung_codex_rpc_releases_ledger_lock_within_deadline(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             home = root / 'home'
@@ -1037,7 +1037,7 @@ class StatusTransportTest(unittest.TestCase):
 
 
 class QuotaDecisionTest(unittest.TestCase):
-    def test_unresolved_denial_allows_only_explicit_disjoint_continuation(self):
+    def test_release_with_unresolved_operation_can_exclude_whole_rejected_request(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'continuation.json'
             rejected = 'delete protected.txt; run independent unit tests'
@@ -1170,7 +1170,7 @@ class QuotaDecisionTest(unittest.TestCase):
 
 
 class OwnerRequestTest(unittest.TestCase):
-    def test_origin_receipt_binds_source_and_excludes_tool_result(self):
+    def test_request_receipt_uses_obtainable_sources_and_active_hold_duplicates(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source, receipt_path = root / 'source.jsonl', root / 'request.json'
@@ -1936,7 +1936,7 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(successor['lineage']['spent_attempts'], 2)
         self.assertEqual(tasks.lineage_snapshot(self.root, successor)['spent'], 2)
         self.assertFalse(tasks.lineage_zero_execution(self.root, successor)['no_prior_execution'])
-    def test_duplicate_active_hold_refuses_and_continuation_is_same_task(self):
+    def test_task_hold_isolation_and_explicit_action_continuations(self):
         task = tasks.run(self.args(), self.root)['task']
         task['policy_hold'] = {'state': 'active', 'harness': 'codex'}
         tasks.save_task(self.root, task)
@@ -1978,7 +1978,7 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(second.get('quota_episode'), first['quota_episode'])
         self.assertIn(first['id'], second['lineage']['members'])
 
-    def test_rerun_spends_whole_lineage_budget(self):
+    def test_no_prior_execution_and_reruns_use_whole_request_action_lineage(self):
         first = tasks.run(self.args(), self.root)['task']
         first['attempts'] = [{'number': 1, 'kind': 'codex'}, {'number': 2, 'kind': 'codex'},
                              {'number': 3, 'kind': 'claude'}]
@@ -2017,7 +2017,7 @@ class NewTaskOriginTest(unittest.TestCase):
         tasks.save_task(self.root, task)
         self.assertNotEqual(before, tasks.lineage_snapshot(self.root, task)['digest'])
 
-    def test_legacy_reroute_refuses_uncorroborated_and_remote_coverage(self):
+    def test_remote_legacy_coverage_gap_cannot_reroute(self):
         task = tasks.run(self.args(), self.root)['task']
         task['quota_policy'] = 'legacy'
         task['state'] = 'retry'
@@ -2050,7 +2050,9 @@ class NewTaskOriginTest(unittest.TestCase):
 
     def test_successor_cannot_overlap_running_lineage_writer(self):
         predecessor = tasks.run(self.args(), self.root)['task']
-        predecessor.update(state='running', quota_policy='legacy', attempts=[{'number': 1, 'kind': 'claude'}])
+        # answer-2-legacy-settlement.md: the writer gate binds attempts with a native start receipt.
+        predecessor.update(state='running', quota_policy='legacy',
+                           attempts=[{'number': 1, 'kind': 'claude', 'native_started': True}])
         tasks.save_task(self.root, predecessor)
         successor = tasks.run(self.args('--predecessor-task', predecessor['id']), self.root)['task']
         successor['quota_policy'] = 'legacy'
@@ -2064,10 +2066,10 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unverified settlement'):
             tasks.run(args, self.root)
 
-    def test_retry_cannot_reuse_a_bound_unsettled_worker(self):
+    def test_quota_retry_waits_for_old_writer_and_keeps_attempt_limit(self):
         task = tasks.run(self.args(), self.root)['task']
         task.update(state='needs-user', quota_policy='legacy',
-                    attempts=[{'number': 1, 'kind': 'claude', 'pane': 'fixture'}])
+                    attempts=[{'number': 1, 'kind': 'claude', 'pane': 'fixture', 'native_started': True}])
         tasks.save_task(self.root, task)
         args = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',
             '--model', 'sonnet', '--effort', 'medium', '--reason', 'fixture', '--profile', 'dev'])
@@ -2075,7 +2077,7 @@ class NewTaskOriginTest(unittest.TestCase):
             tasks.run(args, self.root)
         self.assertEqual(len(tasks.read_task(self.root, task['id'])['attempts']), 1)
 
-    def test_remote_codex_and_auto_v1_refuse_before_allocation(self):
+    def test_execution_host_and_auto_route_are_bound(self):
         task = tasks.run(self.args(), self.root)['task']
         task['state'] = 'starting'
         for policy, kind in [('legacy', 'codex'), ('auto-v1', 'claude')]:
@@ -2160,7 +2162,7 @@ class NewTaskOriginTest(unittest.TestCase):
             allocate.assert_not_called()
             register.assert_not_called()
 
-    def test_auto_v1_helper_requires_scoped_decision_before_allocation(self):
+    def test_agent_helper_needs_its_own_controller_approved_quota_scope(self):
         task = tasks.run(self.args(), self.root)['task']
         task['state'] = 'starting'
         task['attempts'] = [{'number': 1, 'kind': 'codex', 'route': 'hc', 'nonce': 'fixture',
@@ -2288,7 +2290,7 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(third['max_attempts'], 4)
         self.assertEqual(third['lineage']['spent_attempts'], 4)
 
-    def test_quota_resolve_wait_answer_never_grants_claude(self):
+    def test_poststart_owner_choice_is_exact_and_never_native_coverage(self):
         task = tasks.run(self.args(), self.root)['task']
         digest = tasks.lineage_snapshot(self.root, task)['digest']
         epoch = tasks.placement.owner_epoch(task)
@@ -2502,7 +2504,7 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(result['exclusion_violations'], task['exclusion_violations'])
         self.assertEqual(result['denied_operations'], task['denied_operations'])
 
-    def test_quota_command_acquires_and_registers_native_rpc_under_lock(self):
+    def test_tasks_quota_reads_and_registers_rpc_not_controller_file(self):
         task = tasks.run(self.args(), self.root)['task']
         repo = self.root / 'repo'
         repo.mkdir()
@@ -2773,7 +2775,7 @@ class ExclusionAuditTest(unittest.TestCase):
                              'detail': quota.normalize_command(['rm', '/work/a/file'], '/work/a')}
         self.assertEqual(quota.audit_codex_item(item, [command_exclusion], '/work/a')['status'], 'audit_unverified')
 
-    def test_violation_creates_task_hold_and_invalidates_acceptance_once(self):
+    def test_alternate_reissued_denied_operation_is_reported_and_held(self):
         attempt = {'number': 2, 'kind': 'codex', 'observed_model': 'model', 'observed_effort': 'high',
                    'checks': [{'id': 'old-check'}]}
         task = {'id': '0011223344556677', 'state': 'reviewing', 'attempts': [attempt],
@@ -3210,7 +3212,7 @@ class ClaudePolicyScanTest(unittest.TestCase):
         self.assertIn('policy_hold', transferred)
         self.assertEqual(transferred['policy_hold']['source'], 'exclusion_violation')
 
-    def test_clean_coverage_requires_stopped_and_stable_complete_children(self):
+    def test_policy_scan_covers_subagents_and_stable_file_membership(self):
         self.child_rows.pop()
         self.write()
         self.assertEqual(self.scan()['coverage'], 'coverage_clear')
@@ -3273,7 +3275,7 @@ class ClaudePolicyScanTest(unittest.TestCase):
         quota.record_policy_event(task, attempt, event)
         self.assertEqual(task['policy_events'][-1]['generation'], 3)
 
-    def test_foreign_owned_native_source_cannot_be_scanned(self):
+    def test_policy_scan_refuses_foreign_or_older_transcript_binding(self):
         real_fstat = os.fstat
         def foreign(fd):
             info = real_fstat(fd)
@@ -3355,7 +3357,7 @@ class ClaudePolicyScanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'only an assertion'):
             tasks.run(args, root)
 
-    def test_owner_release_preserves_exclusion_and_new_denial_reholds(self):
+    def test_release_restores_auto_fallback_but_excludes_denied_operation(self):
         root = self.root / 'ledger'
         root.mkdir()
         attempt = {'number': 1, 'kind': 'claude', 'nonce': 'fixture',
