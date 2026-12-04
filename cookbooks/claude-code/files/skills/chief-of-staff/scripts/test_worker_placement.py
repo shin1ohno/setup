@@ -994,6 +994,126 @@ class PlacementTest(unittest.TestCase):
             '--plan', str(plan_file), '--reason', 'fixture']), self.root)
         return task['id']
 
+    AGY_LABELS = {'gemini-4-hydrogen-low': 'Gemini 4 Hydrogen (Low)', 'gemini-4-hydrogen-medium': 'Gemini 4 Hydrogen (Medium)',
+                  'gemini-4-hydrogen-high': 'Gemini 4 Hydrogen (High)', 'gemini-4-neon-high': 'Gemini 4 Neon (High)',
+                  'gemini-4-neon-xhigh': 'Gemini 4 Neon (XHigh)'}
+
+    def auto_agy_task(self, route='herdr1'):
+        """An auto-v1 agy task through real new/quota/attempt, with an inert executable as the native agy."""
+        import agy
+        import placement
+        patch.object(Path, 'home', return_value=self.home).start()
+        self.addCleanup(patch.stopall)
+        fixture_bin = self.home / 'bin'
+        fixture_bin.mkdir(exist_ok=True)
+        if not (fixture_bin / 'agy').exists():
+            (fixture_bin / 'agy').symlink_to(Path(sys.executable).resolve())
+        patch.dict(os.environ, {'PATH': str(fixture_bin) + os.pathsep + os.environ['PATH']}).start()
+        origin = legacy_new_args(self.root, self.owner)
+        origin[origin.index('--quota-policy') + 1] = 'auto-v1'
+        pos = origin.index('--legacy-reason')
+        del origin[pos:pos + 2]
+        task = tasks.run(tasks.parser().parse_args(['new', '--owner', self.owner, '--topic', 'agy fixture',
+            '--cwd', str(self.repo), '--scope', 'task-local', '--acceptance', 'fixture',
+            '--linear-waiver', 'fixture', *origin]), self.root)['task']
+        directory = self.root / task['id']
+        executable = Path(sys.executable).resolve()
+        digest = agy.executable_digest(executable)
+        catalog = directory / 'agy-catalog.json'
+        catalog.write_text(json.dumps({'schema': 'agy-catalog-v1', 'executable': str(executable),
+            'executable_sha256': digest,
+            'models': [{'id': name, 'label': label} for name, label in self.AGY_LABELS.items()]}))
+        plan = {'harness': 'agy', 'route': route, 'cwd': str(self.repo), 'profile': 'dev',
+                'model': 'gemini-4-hydrogen-medium', 'effort': 'medium', 'reason': 'owner agy cell',
+                'task_id': task['id'], 'owner_epoch': placement.owner_epoch(task),
+                'origin_receipt_sha256': task['origin']['receipt_sha256'], 'profile_isolated': False,
+                'launch_ready': False, 'native_route_supported': True, 'profile_file': None,
+                'instruction_bytes': None, 'instruction_sha256': None,
+                'argv': ['agy', '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium'],
+                'env_set': {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}, 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL'],
+                'catalog_path': str(catalog), 'catalog_sha256': hashlib.sha256(catalog.read_bytes()).hexdigest(),
+                'native_executable': str(executable), 'native_executable_sha256': digest}
+        plan_file = directory / 'agy-plan.json'
+        plan_file.write_text(json.dumps(plan))
+        selection = {'schema': 'quota-selection-request-v1', 'task_id': task['id'],
+            'owner_epoch': placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
+            'work_type': 'Implementation, well specified', 'stage': None, 'review_author': None,
+            'failed_check': False, 'long_work': False, 'base_models': None, 'profile': 'dev', 'route': route,
+            'allowed_harnesses': ['agy'], 'required_tools': [],
+            'plans': {'agy': {'path': str(plan_file), 'sha256': hashlib.sha256(plan_file.read_bytes()).hexdigest()}}}
+        request = directory / 'selection.json'
+        request.write_text(json.dumps(selection))
+        tasks.run(tasks.parser().parse_args(['quota', task['id'], '--owner', self.owner, '--selection-file',
+            str(request), '--selection-sha256', hashlib.sha256(request.read_bytes()).hexdigest()]), self.root)
+        tasks.run(tasks.parser().parse_args(['attempt', task['id'], '--owner', self.owner, '--kind', 'agy',
+            '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium', '--profile', 'dev', '--route', route,
+            '--default-plan', str(plan_file), '--reason', 'owner agy cell']), self.root)
+        return task['id']
+
+    def agy_launch(self, task, prompt='fixture prompt', name='launch.json'):
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', prompt]), self.root)
+        path = self.root / task / name
+        path.write_text(json.dumps(launch))
+        return launch, path
+
+    def agy_native(self, world, launch):
+        """Wrap NativeWorld: agent start spawns an inert process whose foreground argv the test controls."""
+        import placement
+        shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(shell.stdin.close)
+        self.addCleanup(shell.wait)
+        self.addCleanup(shell.terminate)
+        state = {'process': None, 'argv': list(launch['argv']), 'pid': None, 'starts': 0}
+        original = world.native
+        def native(argv, **kwargs):
+            args = argv[3:] if argv and argv[0] == 'herdr' else []
+            if args[:2] == ['pane', 'run']:
+                world.calls.append(copy.deepcopy(argv))
+                return {'result': {}}
+            if args[:2] == ['pane', 'read']:
+                world.calls.append(copy.deepcopy(argv))
+                return '$ '
+            if args[:2] == ['agent', 'start']:
+                world.calls.append(copy.deepcopy(argv))
+                state['starts'] += 1
+                self.assertEqual(args[args.index('--') + 1:], launch['argv'][1:])
+                time.sleep(.03)
+                child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, start_new_session=True)
+                self.addCleanup(child.wait)
+                self.addCleanup(child.terminate)
+                state['process'] = child
+                world.panes[-1].update(agent='agy', name=args[2], agent_status='working', pid=child.pid)
+                return {'result': {'started': True}}
+            result = original(argv, **kwargs)
+            if 'process-info' in argv and len(world.panes) >= 3 and argv[-1] == world.panes[-1]['pane_id']:
+                child = state['process']
+                result['result']['process_info'] = {'shell_pid': shell.pid, 'foreground_processes': [
+                    {'pid': state['pid'] or (child.pid if child else shell.pid),
+                     'argv': state['argv'] if child else ['/bin/sh', '-c', 'read value']}]}
+            return result
+        patch.object(placement, 'native', native).start()
+        return state
+
+    def agy_started(self, prompt='fixture prompt'):
+        """Fresh agy worker: real launch-command → worker-open → pending bind → worker-start."""
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        launch, path = self.agy_launch(task, prompt)
+        state = self.agy_native(world, launch)
+        opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)['placement']
+        tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', opened['pane'],
+            '--terminal-id', opened['terminal_id']]), self.root)
+        try:
+            tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+        except (ValueError, KeyError, OSError) as error:
+            self.fail('valid agy native start was refused: ' + str(error))
+        return world, task, launch, state
+
     def open(self, task, route='herdr1', command='worker-open', extra=(),session='fixture',prompt='fixture prompt'):
         argv = [command, task, '--owner', self.owner,
                 '--hc-session' if route == 'hc' else '--herdr-session', session, *extra]
@@ -3178,6 +3298,184 @@ for line in sys.stdin:
         member=dict(allocation_id='allocation',publication_state='not-started')
         with self.assertRaises(ValueError):placement.recorded_publication_state(dict(members=[member,dict(member)]),member)
 
+
+    def test_placement_agy_default_recipe_exact_first_and_resume_argv(self):
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        try:
+            launch, path = self.agy_launch(task)
+        except (ValueError, KeyError) as error:
+            self.fail('valid agy launch-command was refused: ' + str(error))
+        saved = tasks.read_task(self.root, task)['attempts'][-1]
+        log = str(self.root / task / 'agy-cli-1.log')
+        self.assertEqual(launch['argv'], ['agy', '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium',
+                                          '--log-file', log, '--prompt-interactive', 'fixture prompt'])
+        self.assertEqual((saved.get('original_launch_request') or {}).get('prompt'), 'fixture prompt')
+        tampered = {
+            'positional prompt': lambda a: a[:-2] + ['fixture prompt'],
+            'missing -i flag': lambda a: a[:-2] + ['fixture prompt', 'fixture prompt'],
+            'duplicate interactive prompt': lambda a: a + ['--prompt-interactive', 'fixture prompt'],
+            'changed prompt': lambda a: a[:-1] + ['other prompt'],
+            'log path': lambda a: a[:6] + [str(self.root / 'elsewhere.log')] + a[7:],
+            'invented UUID': lambda a: a[:1] + ['--conversation', str(uuid.uuid4())] + a[1:],
+            'print mode': lambda a: a + ['--print'],
+        }
+        for name, change in tampered.items():
+            bad = self.root / task / ('bad-%d.json' % len(world.calls))
+            bad.write_text(json.dumps(dict(launch, argv=change(list(launch['argv'])))))
+            with self.subTest(recipe=name), self.assertRaisesRegex(ValueError, 'agy launch recipe differs'):
+                tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                    '--herdr-session', 'fixture', '--launch-file', str(bad)]), self.root)
+            self.assertEqual(self.creates(world), [])
+        with self.assertRaisesRegex(ValueError, 'frozen'):
+            self.agy_launch(task, 'a different first prompt', 'other.json')
+        # Resume: the allocator recipe for a new tab must carry the same native UUID and the
+        # distinct frozen turn; the original first request is never replaced.
+        import placement
+        session = str(uuid.uuid4())
+        current = tasks.read_task(self.root, task)
+        resumed = dict(current['attempts'][-1], number=2, reuse=True, resume_session=session,
+                       turn_launch_request={'prompt': 'resume turn'})
+        resumed.pop('original_launch_request', None)
+        current['attempts'].append(resumed)
+        expected = ['agy', '--conversation', session, '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium',
+                    '--log-file', str(self.root / task / 'agy-cli-2.log'), '--prompt-interactive', 'resume turn']
+        recipe = dict(launch, argv=expected)
+        good = self.root / task / 'resume.json'
+        good.write_text(json.dumps(recipe))
+        args = type('Args', (), {'hc_session': None, 'launch_file': str(good)})()
+        try:
+            self.assertEqual(placement.launch_recipe(self.root, current, resumed, args)['argv'], expected)
+        except ValueError as error:
+            self.fail('valid same-UUID resume recipe was refused: ' + str(error))
+        for name, argv in {'other UUID': expected[:2] + [str(uuid.uuid4())] + expected[3:],
+                           'no UUID': expected[:1] + expected[3:],
+                           'first prompt resent': expected[:-1] + ['fixture prompt'],
+                           'codex resume syntax': ['agy', 'resume', session] + expected[3:]}.items():
+            bad = self.root / task / ('resume-bad-%s.json' % name.replace(' ', '-'))
+            bad.write_text(json.dumps(dict(recipe, argv=argv)))
+            args.launch_file = str(bad)
+            with self.subTest(resume=name), self.assertRaisesRegex(ValueError, 'agy launch recipe differs'):
+                placement.launch_recipe(self.root, current, resumed, args)
+        self.assertEqual(current['attempts'][0]['original_launch_request']['prompt'], 'fixture prompt')
+
+    def test_process_facts_records_agy_conversation_uuid(self):
+        import placement
+        session = str(uuid.uuid4())
+        facts = placement.process_facts(['agy', '--conversation', session, '--model', 'gemini-4-hydrogen-medium',
+                                         '--effort', 'medium', '--prompt-interactive', 'turn'])
+        self.assertEqual((facts['program'], facts['native_session']), ('agy', session))
+        for argv in (['agy', '--conversation', session.upper()], ['agy', '--conversation', 'not-a-uuid'],
+                     ['agy', '--conversation=' + session], ['agy', '--model', session]):
+            with self.subTest(argv=argv):
+                self.assertIsNone(placement.process_facts(argv)['native_session'])
+        self.assertIsNone(placement.process_facts(['agy', '--model', 'm', '--prompt-interactive', 'x'])['native_session'])
+
+    def test_live_started_argv_must_equal_frozen_recipe(self):
+        import placement
+        world, task, launch, state = self.agy_started()
+        saved = tasks.read_task(self.root, task)
+        self.assertEqual(saved['attempts'][-1]['native_start']['state'], 'started')
+        try:
+            self.assertTrue(placement.verify_started_attempt(self.root, saved, saved['attempts'][-1]))
+            placement.verify_agy_started(self.root, saved, saved['attempts'][-1])
+        except ValueError as error:
+            self.fail('valid live agy argv was refused: ' + str(error))
+        argv = list(launch['argv'])
+        drifts = {
+            'auto mode': argv + ['--mode', 'auto'],
+            'permission bypass': argv[:1] + ['--dangerously-skip-permissions'] + argv[1:],
+            'wrong effort': [value if value != 'medium' else 'high' for value in argv],
+            'print': argv + ['--print'],
+            'continue': argv + ['--continue'],
+            'resume alias': argv[:1] + ['--resume', str(uuid.uuid4())] + argv[1:],
+        }
+        for name, live in drifts.items():
+            state['argv'] = live
+            with self.subTest(drift=name):
+                with self.assertRaisesRegex(ValueError, 'argv differs'):
+                    placement.verify_started_attempt(self.root, saved, saved['attempts'][-1])
+                with self.assertRaisesRegex(ValueError, 'argv differs|not verified'):
+                    placement.verify_agy_started(self.root, saved, saved['attempts'][-1])
+                with self.assertRaises(ValueError):
+                    tasks.run(tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'running',
+                        '--note', 'x', '--evidence', 'x']), self.root)
+        state['argv'] = argv
+        self.assertEqual(tasks.read_task(self.root, task)['state'], saved['state'])
+        self.assertEqual(state['starts'], 1)
+
+    def test_bind_requires_allocator_placement_and_native_start_receipt(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        launch, path = self.agy_launch(task)
+        state = self.agy_native(world, launch)
+        for pane in ('w1:p1', 'machine:remote#w9:p9', 'w42:p42'):
+            with self.subTest(raw=pane), self.assertRaisesRegex(ValueError, 'receipted allocation'):
+                tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', pane,
+                    '--terminal-id', 'raw']), self.root)
+        self.assertIsNone(tasks.read_task(self.root, task)['attempts'][-1].get('pane'))
+        opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)['placement']
+        bound = tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', opened['pane'],
+            '--terminal-id', opened['terminal_id']]), self.root)['task']
+        self.assertEqual(bound['attempts'][-1]['binding_state'], 'allocated_not_started')
+        transcript = self.root / task / 'transcript.jsonl'
+        transcript.write_text('{}\n')
+        for argv in (['update', task, '--owner', self.owner, '--state', 'running', '--note', 'x', '--evidence', 'x'],
+                     ['observe', task, '--owner', self.owner, '--transcript', str(transcript)]):
+            with self.subTest(command=argv[0]), self.assertRaisesRegex(ValueError, 'allocated shell has not started'):
+                tasks.run(tasks.parser().parse_args(argv), self.root)
+        self.assertEqual(state['starts'], 0)
+        # Without a native start receipt the attempt is never treated as a started worker.
+        current = tasks.read_task(self.root, task)
+        current['attempts'][-1]['binding_state'] = 'native_started'
+        tasks.save_task(self.root, current)
+        with self.assertRaises(ValueError):
+            placement.verify_agy_started(self.root, current, current['attempts'][-1])
+        with self.assertRaises(ValueError):
+            tasks.run(tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'running',
+                '--note', 'x', '--evidence', 'x']), self.root)
+
+    def test_agy_running_executable_drift_revokes_observation(self):
+        import placement
+        world, task, launch, state = self.agy_started()
+        saved = tasks.read_task(self.root, task)
+        attempt = saved['attempts'][-1]
+        attempt['observed_model'], attempt['observed_effort'] = 'gemini-4-hydrogen-medium', 'medium'
+        tasks.save_task(self.root, saved)
+        transcript = self.root / task / 'transcript.jsonl'
+        transcript.write_text('{}\n')
+        pristine = copy.deepcopy(tasks.read_task(self.root, task))
+        def observe_revokes(reason):
+            # Each drift starts from the valid started state; a refusal also drops the selection.
+            tasks.save_task(self.root, copy.deepcopy(pristine))
+            with self.assertRaisesRegex(ValueError, reason):
+                tasks.run(tasks.parser().parse_args(['observe', task, '--owner', self.owner,
+                    '--transcript', str(transcript)]), self.root)
+            current = tasks.read_task(self.root, task)['attempts'][-1]
+            self.assertIsNone(current['observed_model'])
+            self.assertIsNone(current['observed_effort'])
+        # A different live PID (another process with the same argv) is not the attested start.
+        other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.terminate)
+        state['pid'] = other.pid
+        observe_revokes('identity or start ordering changed')
+        state['pid'] = None
+        # The frozen catalog binary changing on disk is drift even with an unchanged recipe hash.
+        catalog = Path(saved['attempts'][-1]['default_launch_plan']['catalog_path'])
+        document = json.loads(catalog.read_text())
+        replacement = self.home / 'replaced-agy'
+        replacement.write_bytes(b'replaced native fixture')
+        replacement.chmod(0o700)
+        document['executable'] = str(replacement)
+        document['executable_sha256'] = hashlib.sha256(b'replaced native fixture').hexdigest()
+        catalog.write_text(json.dumps(document))
+        observe_revokes('catalog or native executable changed')
+        with self.assertRaises(ValueError):
+            placement.verify_agy_started(self.root, tasks.read_task(self.root, task), tasks.read_task(self.root, task)['attempts'][-1])
 
 if __name__ == '__main__':
     unittest.main()
