@@ -643,6 +643,19 @@ jobs:
         # must agree, or disagree only where config/host-policy.json says why.
         ./bin/check-host-configs
 
+    - name: Fleet resolver v0 and file_sd render (SH1-487 T7-T10, T12, T14)
+      run: |
+        # lib/fleet, bin/fleet-plan and roles/*/role.json on synthetic data
+        # only (test/fleet/fixtures). T8 runs the render under mitamae's mruby,
+        # the runtime CT 111 uses, so ./bin/setup fetches the pinned binary.
+        # Each suite ends with positive controls: every listed mutant of the
+        # library, the glue or a fixture must make a case fail.
+        mkdir -p "$HOME/tmp"
+        ./bin/setup
+        ruby test/fleet/resolver_test.rb
+        ruby test/fleet/sd_render_test.rb
+        ruby test/fleet/render_under_mitamae_test.rb
+
     - name: auto-mitamae per-SHA apply-state scenarios (ADR 0009)
       run: |
         # Runs the PRODUCTION runner + orchestrator unmodified in a tmpdir with
@@ -651,6 +664,14 @@ jobs:
         # same-SHA reconcile failure retried; canary hold on
         # unreachable/lock/mismatch/unverified; verified same-SHA throttled).
         bash cookbooks/auto-mitamae-target/test/run-state-scenarios.sh
+
+    - name: apply-pve-lxcs recovery tool scenarios (role split T8a)
+      run: |
+        # Runs the PRODUCTION bin/apply-pve-lxcs with pct / git stand-ins:
+        # pct exec per CT (local for the PVE host row), a detached checkout
+        # of the given SHA (never git pull), AWS_PROFILE=pve-bootstrap-ssm for
+        # mitamae, refusals, per-host failure, the runner's lock.
+        bash test/bin/apply-pve-lxcs.sh
 
     - name: bootstrap-lxc-creds seed scenarios (role split T4)
       run: |
@@ -1065,18 +1086,25 @@ jobs:
     - name: Monitoring alert rules and Alertmanager render
       run: |
         # Every rule file must parse; the alerts that reach email or drive the
-        # Alertmanager heartbeat have firing and quiet unit cases; the render
-        # script keeps the SNS key out of the config, writes 0400 files and
-        # produces a config amtool accepts. Images match docker-compose.yml.
+        # Alertmanager heartbeat have firing and quiet unit cases (every
+        # test/alerts/*.test.yml); the render script keeps the SNS key out of
+        # the config, writes 0400 files, produces a config amtool accepts and
+        # routes the email allowlist (amtool config routes test). SH1-487
+        # T11/T15: promtool check config with a rendered sd/node.json, and
+        # mutants (severity, expr, notify, file_sd key) that must fail.
+        # Images match docker-compose.yml.
         set -euo pipefail
         alerts=cookbooks/lxc-monitoring/files/alerts
         rules=()
         for f in "$alerts"/*.yml; do rules+=("/a/$(basename "$f")"); done
         docker run --rm --entrypoint promtool -v "$PWD/$alerts:/a:ro" prom/prometheus:v2.55.1 \
           check rules "${rules[@]}"
+        tests=()
+        for f in cookbooks/lxc-monitoring/test/alerts/*.test.yml; do tests+=("$(basename "$f")"); done
         docker run --rm --entrypoint promtool -v "$PWD/cookbooks/lxc-monitoring:/c:ro" \
-          -w /c/test/alerts prom/prometheus:v2.55.1 test rules storage-and-path.test.yml
+          -w /c/test/alerts prom/prometheus:v2.55.1 test rules "${tests[@]}"
         bash cookbooks/lxc-monitoring/test/test-render-alertmanager.sh
+        bash cookbooks/lxc-monitoring/test/test-fleet-sd.sh
 
     - name: Format-on-edit hook regression suite
       run: |

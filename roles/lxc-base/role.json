@@ -1,0 +1,6 @@
+{
+  "name": "lxc-base",
+  "baseline": {"kind": ["lxc"]},
+  "platforms": ["lxc"],
+  "provides": [{"service": "node-metrics", "port": 9100, "probe": "http"}]
+}

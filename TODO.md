@@ -164,7 +164,7 @@
 - **Why**: found by the review of SH1-104 (2026-11-07); pre-existing, and that change only captures it.
 - **First step**: replace `.git/` in that step with the directory from `git rev-parse --git-dir`, which is `<primary>/.git/worktrees/<name>` in a linked worktree, and change the relative `! git commit -F .git/...` form to an absolute path.
 
-## Any fleet LXC can read an account-wide GitHub push key, and setup main is unprotected (High)
+## Any fleet LXC can read an account-wide GitHub push key (High)
 
 - **Failure class**: a compromise of ONE fleet LXC becomes a fleet-wide root
   compromise. Every fleet host shares the `pve-bootstrap-ssm` identity, which
@@ -172,7 +172,7 @@
   (home-monitor `pve-bootstrap-iam.tf:108-124`). Each of those keys is
   registered as a GitHub *user* SSH key (`ssh-devices.tf:117`,
   `github_user_ssh_key`), i.e. push access to every repository of the account.
-  setup's `main` has no ruleset and no branch protection (probed 2026-09-28:
+  setup's `main` had no ruleset and no branch protection (probed 2026-09-28:
   `gh api repos/shin1ohno/setup/rulesets --jq length` → 0,
   `…/branches/main/protection` → 404 "Branch not protected"), and auto-mitamae
   converges every setup `main` SHA onto the fleet as root within minutes.
@@ -180,8 +180,17 @@
   ADR draft (`docs/adr/0013-ai-memory-own-repo.md`). A new `shin1ohno/ai-memory`
   repo created with default settings would inherit the same exposure for
   CT 119. It is outside that ADR's scope, so it is tracked here.
-- **Decided (2026-09-28)**: setup `main` keeps no ruleset (ADR 0013 Decision
-  10), so the fix is on the key side. The F1 adversarial review
+- **Decided (2026-12-03, supersedes 2026-09-28)**: setup `main` gets the
+  ADR 0013 Decision 10 receiving rule: PR, zero approvals, required checks,
+  deletion/non-FF protection and admin bypass for PRs only (SH1-473; SH1-469
+  D4). Fleet user keys still authenticate as the owner/admin. A green PR's
+  local merge push is accepted as that PR's merge; the owner's API credential
+  can also bypass failed/pending checks on a PR merge. No-PR direct pushes,
+  non-FF updates and deletion of main are refused, while these PR paths remain.
+  The owner applies after review; production refusal is not tested. This is
+  accident prevention: agents retain administrator reach. It does not remove account-wide
+  keys or their feature-branch/other-repository access, so F2/F3 remain open.
+  The F1 adversarial review
   (`~/.claude/plans/ai-memory-extraction-2026-09-27/review-f1.md`) chose
   per-host read scope plus separate GitHub keys, not deploy keys: the shared
   principal reads only `/ssh-keys/devices/*/public`; only the four

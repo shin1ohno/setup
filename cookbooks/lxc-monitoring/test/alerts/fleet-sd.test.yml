@@ -1,0 +1,157 @@
+# promtool test rules for alerts/fleet-sd.yml (Linear SH1-487, T15). Each of
+# the three FleetSdRenderFailed rules (status, absent, stale) and
+# FleetSdPushSetUnscraped has a firing and a quiet case; exp_labels pin
+# severity critical and notify email, which the Alertmanager email route
+# needs. The same series scraped through another job (a node-* job) must
+# not count: only fleet-sd-self is independent of sd/node.json. Synthetic
+# labels only. CI runs every test/alerts/*.test.yml, and
+# test/test-fleet-sd.sh checks that a severity or expr mutation fails here.
+rule_files:
+- ../../files/alerts/fleet-sd.yml
+evaluation_interval: 1m
+tests:
+# status: a kept render fires after 30 minutes, with the reason.
+- interval: 1m
+  input_series:
+  - series: fleet_sd_render_status{job="fleet-sd-self",instance="host.docker.internal:9100",result="ok"}
+    values: 0x40
+  - series: fleet_sd_render_status{job="fleet-sd-self",instance="host.docker.internal:9100",result="fetch_failed"}
+    values: 1x40
+  - series: fleet_sd_render_timestamp_seconds{job="fleet-sd-self",instance="host.docker.internal:9100"}
+    values: 0x40
+  alert_rule_test:
+  - eval_time: 25m
+    alertname: FleetSdRenderFailed
+    exp_alerts: []
+  - eval_time: 35m
+    alertname: FleetSdRenderFailed
+    exp_alerts:
+    - exp_labels:
+        result: fetch_failed
+        severity: critical
+        notify: email
+        component: fleet-sd
+        check: status
+      exp_annotations:
+        summary: file_sd render on CT 111 kept the last good targets (fetch_failed)
+        description: 'fleet_sd.rb could not produce a new sd/node.json and kept the existing file, so registry changes are not reaching the scrape targets. The reason is in the CT 111 converge log (lxc-monitoring: fleet file_sd render ...). Check it with bin/fleet-plan check-scrape --ssm and bin/fleet-plan targets node-metrics --ssm --file-sd from a setup checkout.
+
+          '
+# status quiet: ok through fleet-sd-self; a failure seen only through another
+# job does not count.
+- interval: 1m
+  input_series:
+  - series: fleet_sd_render_status{job="fleet-sd-self",instance="host.docker.internal:9100",result="ok"}
+    values: 1x40
+  - series: fleet_sd_render_status{job="fleet-sd-self",instance="host.docker.internal:9100",result="resolver_error"}
+    values: 0x40
+  - series: fleet_sd_render_status{job="node-host-q",instance="198.51.100.1:9100",result="resolver_error"}
+    values: 1x40
+  - series: fleet_sd_render_timestamp_seconds{job="fleet-sd-self",instance="host.docker.internal:9100"}
+    values: 0x40
+  alert_rule_test:
+  - eval_time: 35m
+    alertname: FleetSdRenderFailed
+    exp_alerts: []
+# absent: no status through fleet-sd-self (only through another job).
+- interval: 1m
+  input_series:
+  - series: fleet_sd_render_timestamp_seconds{job="node-host-q",instance="198.51.100.1:9100"}
+    values: 0x40
+  alert_rule_test:
+  - eval_time: 25m
+    alertname: FleetSdRenderFailed
+    exp_alerts: []
+  - eval_time: 35m
+    alertname: FleetSdRenderFailed
+    exp_alerts:
+    - exp_labels:
+        job: fleet-sd-self
+        severity: critical
+        notify: email
+        component: fleet-sd
+        check: absent
+      exp_annotations:
+        summary: file_sd render status absent on CT 111
+        description: 'fleet_sd_render_timestamp_seconds is not scraped through the fleet-sd-self job: either Prometheus cannot reach host.docker.internal:9100 (extra_hosts in docker-compose.yml) or fleet_sd.rb has not written fleet-sd.prom. The file_sd targets may be missing or stale with no other signal.
+
+          '
+# stale: the last render is more than 14,400 s old from the start (time()
+# at 35m is 2,100, so the age is 22,100 s).
+- interval: 1m
+  input_series:
+  - series: fleet_sd_render_status{job="fleet-sd-self",instance="host.docker.internal:9100",result="ok"}
+    values: 1x40
+  - series: fleet_sd_render_timestamp_seconds{job="fleet-sd-self",instance="host.docker.internal:9100"}
+    values: -20000x40
+  alert_rule_test:
+  - eval_time: 35m
+    alertname: FleetSdRenderFailed
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        notify: email
+        component: fleet-sd
+        check: stale
+      exp_annotations:
+        summary: file_sd render on CT 111 has not run for over 4 hours
+        description: 'CT 111 has not converged for more than two reconcile windows, so registry changes are not reaching the scrape targets. Check the auto-mitamae canary and CT 111''s last apply status first.
+
+          '
+# stale quiet: at most 14,300 s old (at 35m) is inside two reconcile windows.
+- interval: 1m
+  input_series:
+  - series: fleet_sd_render_status{job="fleet-sd-self",instance="host.docker.internal:9100",result="ok"}
+    values: 1x40
+  - series: fleet_sd_render_timestamp_seconds{job="fleet-sd-self",instance="host.docker.internal:9100"}
+    values: -12200x40
+  alert_rule_test:
+  - eval_time: 35m
+    alertname: FleetSdRenderFailed
+    exp_alerts: []
+# unscraped: one alert per host with the reason, after 30 minutes.
+- interval: 1m
+  input_series:
+  - series: fleet_sd_unscraped{job="fleet-sd-self",instance="host.docker.internal:9100",label="host-x",reason="missing"}
+    values: 1x40
+  - series: fleet_sd_unscraped{job="fleet-sd-self",instance="host.docker.internal:9100",label="host-b",reason="ip_mismatch"}
+    values: 1x40
+  alert_rule_test:
+  - eval_time: 25m
+    alertname: FleetSdPushSetUnscraped
+    exp_alerts: []
+  - eval_time: 35m
+    alertname: FleetSdPushSetUnscraped
+    exp_alerts:
+    - exp_labels:
+        label: host-b
+        reason: ip_mismatch
+        severity: critical
+        notify: email
+        component: fleet-sd
+      exp_annotations:
+        summary: push-set host host-b is not scraped (ip_mismatch)
+        description: 'auto-mitamae converges host-b, but no node_exporter scrape job covers it, so NodeExporterDown and every node metric alert are blind for it. Fix the registry (home-monitor contracts/devices.json) or hosts.json, or list the host in config/host-policy.json unmonitored_by_node_exporter with a reason.
+
+          '
+    - exp_labels:
+        label: host-x
+        reason: missing
+        severity: critical
+        notify: email
+        component: fleet-sd
+      exp_annotations:
+        summary: push-set host host-x is not scraped (missing)
+        description: 'auto-mitamae converges host-x, but no node_exporter scrape job covers it, so NodeExporterDown and every node metric alert are blind for it. Fix the registry (home-monitor contracts/devices.json) or hosts.json, or list the host in config/host-policy.json unmonitored_by_node_exporter with a reason.
+
+          '
+# unscraped quiet: nothing through fleet-sd-self; the same series through
+# another job does not count.
+- interval: 1m
+  input_series:
+  - series: fleet_sd_unscraped{job="node-host-q",instance="198.51.100.1:9100",label="host-x",reason="missing"}
+    values: 1x40
+  alert_rule_test:
+  - eval_time: 35m
+    alertname: FleetSdPushSetUnscraped
+    exp_alerts: []

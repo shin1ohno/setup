@@ -1,6 +1,6 @@
 # ADR 0013: ai-memory（memory-v2）を独立リポ `shin1ohno/ai-memory` へ移し、setup は取得・配置・設定を持つ
 
-**Status**: Accepted（2026-09-28、ユーザー決定）。2026-11-28 に Decision 8・決定事項 2・S3 (i)(iii)(v)・S4・Rejected alternatives を改訂（ai-memory の Rust 移行計画 W2。改訂は所有者の承認で有効になる）
+**Status**: Accepted（2026-09-28、ユーザー決定）。2026-11-28 に Decision 8・決定事項 2・S3 (i)(iii)(v)・S4・Rejected alternatives を改訂（ai-memory の Rust 移行計画 W2。改訂は所有者の承認で有効になる）。2026-12-03、所有者の承認により Decision 10 と setup の帰結を改訂（SH1-473、SH1-469 D4）。受信側ルールの有効化は home-monitor の PR レビュー後に所有者が行う
 
 ## Context
 
@@ -112,9 +112,11 @@ verify` で「ai-memory の `release.yml` が `source_sha` の main で GitHub �
 
 unit 8 本、`generate_env_v2.sh`、`memory-keeper-health.sh`、`requirements*.txt`、hook とそのテスト、`register-memory-mirror` を ai-memory に置く。SSM パス、AWS プロファイル、ES の接続先、OIDC の issuer・audience・subject（`ALLOWED_SUBS` を含む）、配置パスなどのサイト値は setup が env で注入する。claude-code cookbook は pin した ai-memory から hook を取得して今と同じく全ホストに配り、hook の登録と本体は同じ cookbook に置く（結合 8）。
 
-### 10. setup main には ruleset を掛けない（現状維持）
+### 10. setup main に PR と必須チェックの ruleset を掛ける（2026-12-03 改訂）
 
-帰結は S1 に書いた。
+2026-09-28 の「掛けない」を変更する。setup main は fleet の収束元なので、通常の更新経路で未検査の commit の到達と main の強制更新・削除を受信側で止める。home-monitor の `github-guards.tf` に `setup-main-guard` を定義し、対象を `refs/heads/main` だけとする。PR 必須、承認数 0、`syntax-check` と `supply-chain` を必須にし、repository-admin role 5 の bypass は PR 経由だけにする。必須チェックが成功した open PR の local merge を push すると、GitHub はその PR の merge として受理・記録する（canary 実測、所有者が許容）。failed / pending のチェックや PR 外の commit を加えた local merge push は拒否された。一方で、role 5 の PR bypass は `gh pr merge --admin` や管理者の REST merge により failed / pending の PR も merge できる（canary 実測）。setup の agent は必須チェックが全て成功した PR だけを通常の ruleset が効く経路で merge し、チェックが failed / pending の間は `--admin`、REST merge API、GraphQL `mergePullRequest` のいずれも使ってはならない。管理者資格情報に届く agent に対する強制的な分離ではなく、全ての直接 push や未検査 merge を禁止するものではない。
+
+これは事故防止であり、資格情報の分離ではない。agent は所有者の GitHub token や `sh1admn` に引き続き届き、意図的には ruleset を変更できる。所有者が自分の資格情報でこの 1 resource だけを作り、home-monitor の state に import する。既存の SSM GitHub token の権限は広げない。ai-memory の承認 1（S4）は変更しない。検証は同一 rule の disposable canary で拒否・許可・export / disable / restore を測り、本番は有効な rule の GET と実際の green PR merge に限る。本番 main の拒否試験は未実施として記録する。帰結と残る鍵の露出は S1、owner の適用・import・rollback は home-monitor の `docs/runbooks/setup-main-guard.md` に書く。
 
 ### 11. factory のリポでは Linear の GitHub Issues 同期を切る
 
@@ -126,13 +128,13 @@ ai-memory の切り出し（Linear SH1-13）は、切替に要る作業を facto
 
 ## セキュリティ上の前提（Decision 5〜10 の根拠）
 
-- **S1 既存の露出（setup では本 ADR の後も残る）**: fleet 各デバイスの GitHub user key（アカウント全体への push 権）は home-monitor が登録し（`ssh-devices.tf:117-120`）、秘密鍵は SSM `/ssh-keys/devices/*` にあって、fleet 共有の `pve-bootstrap-ssm` が読める（`pve-bootstrap-iam.tf:107-127`）。setup main には ruleset も branch protection も無い（2026-09-28 の読み取り probe: `gh api repos/shin1ohno/setup/rulesets` が 0 件、`branches/main/protection` が 404「Branch not protected」）。fleet のどの LXC を取られても setup main へ直接 push でき、それが fleet 全体への root での deploy になる。ai-memory を既定設定のまま作ると同じ状態を 2 つ目のリポにも作るので、ai-memory には作成時から ruleset を掛ける（S4）。setup main には ruleset を掛けない（Decision 10）ので、S1 の鍵による setup main への直接 push の経路は残る。L6 で App が開く setup の PR にも merge 前のレビューを機械的に強制するものは無く、所有者の手動 merge が唯一のレビューである（overlay の workflow には merge の手順を置かない）。self-heal-resolve の自律 merge（S3 (iii)）も残る。fleet 鍵の修正は別トラックで進める（setup `TODO.md` 先頭の項目、home-monitor の apply はユーザーの許可制）。F1 の adversarial review（`review-f1.md`）は deploy key を採らず、共有 principal の読み取りを公開鍵だけに縮め、GitHub の鍵を対話用の開発機 4 台分だけログイン鍵から切り離して作り直す案に決めた（F2 が home-monitor、F3 が setup の追従）。本 ADR の段取りはそれを待たない
+- **S1 既存の露出（鍵の経路は残り、setup main の受信を別に制限する）**: fleet 各デバイスの GitHub user key（アカウント全体への push 権）は home-monitor が登録し（`ssh-devices.tf:117-120`）、秘密鍵は SSM `/ssh-keys/devices/*` にあり、fleet 共有の `pve-bootstrap-ssm` が読める（`pve-bootstrap-iam.tf:107-127`）。2026-09-28 の probe では setup main に ruleset も branch protection も無く、直接 push が fleet 全体への root deploy になる経路があった。2026-12-03 改訂の Decision 10 は、所有者による適用後に main の PR・必須チェック・非強制更新・削除禁止を受信側で課す。green PR の local merge push はその PR の merge として許可する。fleet の user key は所有者・管理者の identity で認証する経路を残し、別途 agent が届く所有者 API token では failed / pending の PR bypass merge も可能である。承認数は 0 なので L6 の人間によるレビューまでは強制せず、self-heal-resolve の自律 merge（S3 (iii)）も維持する。鍵の account-wide な feature branch・他リポへの権限は残る。agent が別途届く管理者資格情報による rule 変更も防がない事故防止であり、F2/F3 の代わりではない。ai-memory は S4 の別の承認方針に従う。fleet 鍵の修正は別トラックで進める（setup `TODO.md` 先頭の項目、home-monitor の apply はユーザーの許可制）。F1 の adversarial review（`review-f1.md`）は deploy key を採らず、共有 principal の読み取りを公開鍵だけに縮め、GitHub の鍵を対話用の開発機 4 台分だけログイン鍵から切り離して作り直す案に決めた（F2 が home-monitor、F3 が setup の追従）。本 ADR の段取りはそれを待たない
 - **S2 不採用にした (b) 浮動 ref の帰結**: ai-memory main への push（S1 の鍵、factory の書き込み token、loop-facts:24）が setup の commit も canary も経ずに、最長約 72 分で CT 119 へ root で載る（「反映経路の変化」）
 - **S3 (a) pin が統制として効く条件**（Decision 8 はこれを前提にする）: 次のどれかが欠けると (b) に近づく。
   (i) SHA で pin する。tag を pin して git checkout で取ると、tag を動かせる者が setup の commit なしで reconcile 時に CT 119 を変えうる [推測: 取得の実装次第]。先例の roon-mcp は tag pin である（`lxc-roon-mcp/default.rb:30,146`、`#v0.5.7`）。Decision 8 は SHA に決めた。コンパイル成果物の pin も SHA と sha256 で、tag `bin-<source_sha>` は取得 URL の一部にすぎず、内容は sha256 が固定する（2026-11-28 改訂）。
   (ii) bump PR の差分は 40 文字の SHA だけで、ai-memory 側のコード差分がレビュー面に出ない。PR 本文に `compare/<old>...<new>` を必須にする。L3 の pin 上げ種別（`bump-pin-v1`）は、信頼されたステップが SHA を解決して compare リンクを書き、fleet deploy の経路に LLM を入れない。
   (iii) setup には人間の merge を経ない経路が既にある。self-heal-resolve は class A/B を merge まで自律で行う（`claude-code/files/skills/self-heal-resolve/SKILL.md:7,73-74`）。ai-memory の pin と MANIFEST をその対象から外す（class D 扱い、L6 の前提）。2026-11-28 の改訂で `ai-memory-bin.pin` も class D に加える。
-  (iv) L3・L6 で agent が bump PR を書く場合は human merge を必須にする。setup には ruleset が無いので、これを機械的に強制するものは無い（S1）
+  (iv) L3・L6 で agent が bump PR を書く場合は human merge を必須にする。Decision 10 の setup ruleset は PR・必須チェックを課すが承認数は 0 なので、human merge 自体は機械的に強制しない（S1）
   (v) pin は ai-memory main の祖先に限る。同じリポの未 merge のブランチにある commit も SHA で取得できるので、SHA pin だけでは未レビューの commit を指せる。`bump-pin-v1` は `git ls-remote … refs/heads/main` で SHA を解決し、CT 119 の配置（C31）と setup の CI（C33）は `git merge-base --is-ancestor <pin> refs/remotes/origin/main` で確かめる。コンパイル成果物の `source_sha` にも同じ条件を適用し、setup の CI が provenance の検査と併せて確かめる（2026-11-28 改訂）
 - **S4 ai-memory の ruleset（リポ作成時に 2 段で掛ける）**: 第 1 段はリポ作成時で、ai-memory への App の install と secret の投入より前に掛ける。main への変更は PR 必須、code owner（所有者）の承認 1、所有者の bypass は PR 経由だけとし、tag は別の ruleset で作成・変更・削除を止める（承認 1 で bypass が無いと、所有者自身の PR が merge できない。loop-options §1 の 8）。2026-11-28 の改訂で、この tag の ruleset から `refs/tags/bin-*` だけを外し、release workflow が `bin-<source_sha>` を作れるようにする。その前提として Immutable Releases を有効にし、公開後の release の資産と tag を変えられないようにする。承認 1 が縛るのは所有者以外が作った PR で、承認者は code owner に限る（Decision 6）。第 2 段は初回 import の後で、`guard` と CI の job（`ai-memory-ci`）を required checks にする bypass の無い別の ruleset を足す（import 前の main には対象ファイルが無く CI が通らないので、先に足すと scaffold の PR を merge できない）。CT 119 が ai-memory から取得を始めるのは setup の切替からなので、両段ともそれより前に入る。ruleset の変更には Administration 権限が要り、user key（git 操作のみ）も App（Administration を持たせない、R1）もそれを持たない [推測: GitHub の権限モデルからの推論、未実測]。S1 の鍵による直接 push は第 1 段で止まる
 - **S5 個人データ**: unit の `ALLOWED_SUBS` に個人メール 2 件（`memory-v2-proxy.service:32`、値は伏せる）、テストにメール 1 件、`eval/golden_set.jsonl:1-3` に身体属性がある（survey `runtime-code.risks`）。setup で既に公開済みである。fresh（Decision 7）なので setup の履歴は持ち込まないが、初回 import は setup@SHA と同一なので、unit とテストのメールは ai-memory にも載り、サイト値を注入へ移した後も ai-memory の履歴に残る。身体属性を含む `eval/golden_set.jsonl`（38 行中 3 行）と `eval/reconcile_cases.jsonl`（20 行中 5 行）は import の対応表から外し、2 つ目の public リポには載せない（決定事項 6）
@@ -207,7 +209,7 @@ anti-pattern)」）と ADR 0003:30 は無条件に読め、後続のセッショ
 - **L3**: blockedBy で親子を張り、親が Done になると中継が待機中の子の経路へ並列に dispatch する（Lambda の 4 秒の制限内）。「pin を上げる」は決定的な `bump-pin-v1` 種別で、書き先が setup なので L6 が要る。bump PR は S3 (ii)・(iv) に従う
 - **L4**: import の envelope では agent を起動しない（2026-09-28 のユーザー決定、R1 の D1）。信頼されたジョブが allowlist のリポを 40 桁の SHA で fetch し、その SHA が既定ブランチの祖先であることを確かめ、`git ls-tree` の entry（mode 100644・100755 の blob だけ）を `git update-index --cacheinfo` で対応表どおりの path に置いて commit を組み立てる。commit 後にもう一度 (mode, OID) を照合し、1 つでも違えば PR を出さない（安全 3）。agent が import 領域を読まないので、指示ファイルの除去（安全 2）は不要になる。allowlist に無いリポ、tag・branch の ref、symlink と submodule の entry は拒否する。allowed_paths が空だと T1・T2 のタスクが認証のファイルに触れられるので、リポごとの保護リスト `.github/agent-protected.txt`（ai-memory では `proxy.py`・`identity.py`・`policy_mcp.py` と unit 2 本）を先に入れる
 - **L5**: pro-dev の runner が pin 上げの後に CT 119 の 4 点（handoff §9）を確かめ、recall と remember まで往復させる。CLIENT_POLICY の文法は ingest と forget しか許さない（`identity.py:203,288-292`、`memory-mcp-v2.service:27`）ので、identity.py の認可モデルを変える。recall は dataset で絞れないので全 memory を読める Hydra client が 1 つ増え、client id が 3 リポ契約（結合 7）に 1 つ増える（loop-options 安全 4）。secret は pro-dev だけが読めるように置き、R4 の adversarial review と実トークンの往復確認を必須にする。runner を CT 119 に置かないのは Decision 3 のため
-- **L6**: setup にも factory を入れる（T3）。setup の merge は fleet deploy で、App の setup への Contents 書き込みは ADR 0002:23 の「cookbook write 権限 (LXC RCE 等価)」そのものなので、App が開く setup の PR が fleet deploy の経路になる。setup main には ruleset を掛けないので（Decision 10）、所有者の手動 merge だけがレビューである（S1）。前提は、ADR 0003 不変条件 1 の lint 検査（`bin/lint-cookbooks` は未検査、loop-options §3 L6）、self-heal-resolve が pin と MANIFEST を class D として扱うこと（S3 (iii)）、setup の保護リスト、overlay の workflow に merge の手順を置かないことである。setup 用の App と secret は R3 で決める
+- **L6**: setup にも factory を入れる（T3）。setup の merge は fleet deploy で、App の setup への Contents 書き込みは ADR 0002:23 の「cookbook write 権限 (LXC RCE 等価)」そのものなので、App が開く setup の PR が fleet deploy の経路になる。Decision 10 の改訂で setup main は PR・必須チェックの受信制限を受けるが、承認数 0 なので、この経路の人間によるレビューは引き続き所有者の手動 merge に依存する（S1）。前提は、ADR 0003 不変条件 1 の lint 検査（`bin/lint-cookbooks` は未検査、loop-options §3 L6）、self-heal-resolve が pin と MANIFEST を class D として扱うこと（S3 (iii)）、setup の保護リスト、overlay の workflow に merge の手順を置かないことである。setup 用の App と secret は R3 で決める
 
 ## Consequences
 
@@ -344,7 +346,7 @@ PR と hook の取得元の切替は出さず、長引くなら互換用の複�
 - **tag pin・release tarball・wheel**: tag は動かせる者に経路を開き（S3 (i)）、tarball は release workflow を、wheel はパッケージ構成の変更を先に要する（決定事項 2）。2026-11-28 の改訂で、コンパイル成果物に限り release の資産を採る。不採用の理由だった release workflow は、Rust 移行（W2）で ai-memory の `release.yml` として作るので解消した。tag を pin に使わない点（S3 (i)）は変えず、内容は sha256 で固定する。スクリプト類の tarball は引き続き採らない
 - **履歴を持ち込む（filter-repo・subtree split）**: main への直接 push か rebase merge が要り、gpgsig は無効になり、S5 の個人データも入る（決定事項 5）
 - **所有者の PAT で agent の PR を開く**: 所有者が作者になり承認 1 が効かないか、所有者を bypass に入れて実質承認 0 になる（Decision 6）。machine account の classic PAT も承認は効くが、アカウントと PAT の期限の管理が増え、L2 でリポが増えるなら App が有利である（loop-options §6 Q6）
-- **setup main に ruleset を掛ける**: 所有者を bypass に入れないと self-heal-resolve の自律 merge が止まり、所有者の認証で開いた PR は承認もできない。bypass に入れると所有者の一存で merge でき、掛けないのと実質同じになる（loop-options §6 Q10）。ユーザーは掛けないことを選んだ（Decision 10、帰結は S1）
+- **setup main に ruleset を掛ける（2026-09-28 の不採用を 2026-12-03 に変更）**: 当初は承認と所有者 bypass の兼ね合いから掛けないと決めた（loop-options §6 Q10）。改訂 Decision 10 は承認数 0 と PR-only bypass で self-heal-resolve / controller の PR merge を維持しつつ、必須チェックで通常の経路の未検査更新を止める事故防止を採る。green PR の local merge push が PR merge として受理される実測を許容し、管理者の PR bypass（failed / pending も merge 可能）と資格情報への到達、F2/F3 の鍵分離課題は残す（S1）。ai-memory の承認 1 を setup に移す決定ではない
 
 ## References
 
