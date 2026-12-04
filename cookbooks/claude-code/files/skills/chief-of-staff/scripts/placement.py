@@ -29,6 +29,9 @@ DOC_LIMIT = 1024 * 1024
 SETTLE_QUIET_SECONDS = 30
 CONTROLLER_ENV = {'COS_CONTROLLER_PANE', 'COS_CONTROLLER_SESSION'}
 SETTLEMENT_EVIDENCE_CLASS = 'group/session empty and attribution scan clean; detached unattributable descendants not observable (cooperative policy residual)'
+# Controller amendment answer-2-legacy-settlement.md: a legacy (no native start) settle keeps
+# its f7fe2ec record and says what it is; no managed consumer may accept this class.
+LEGACY_SETTLEMENT_CLASS = 'legacy controller attestation; no native process proof'
 
 
 def validate_install_tree(installs_root, executable):

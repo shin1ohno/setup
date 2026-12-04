@@ -3019,16 +3019,26 @@ def run(args, root):
             session = attempt.get("observed_session")
         if task["state"] == "needs-user" and not re.fullmatch(UUID, session or ""):
             raise ValueError("settled needs-user worker requires a recorded native session UUID")
-        if not placement.same_stopped_proof(native_end, native_end):
+        managed_settle = (attempt.get('native_started') or task.get('quota_policy') == 'auto-v1'
+                          or attempt.get('kind') == 'agy')
+        if not managed_settle:
+            # Legacy attempt: the exact f7fe2ec/main record (ledger_reconciled reads it), labeled.
+            task["worker_settled"] = True
+            event(task, "Worker settled; no outstanding background work: " + args.note, args.evidence)
+            task['history'][-1]['settlement'] = dict(attempt=attempt['number'], native_session=session,
+                                                     no_background_work=True,
+                                                     evidence_class=placement.LEGACY_SETTLEMENT_CLASS)
+        elif not placement.same_stopped_proof(native_end, native_end):
             raise ValueError('settlement requires clean native process attribution evidence')
-        task["worker_settled"] = True
-        event(task, "Worker settlement evidence: " + args.note, args.evidence)
-        task['history'][-1]['at'] = datetime.now(timezone.utc).isoformat()
-        task['history'][-1]['settlement']=dict(attempt=attempt['number'],native_session=session,
-                                               no_background_work=True, native_end=native_end,
-                                               evidence_class=placement.SETTLEMENT_EVIDENCE_CLASS,
-                                               attributed_live_pids=(native_end or {}).get('attribution_scan', {}).get('attributed_live_pids'),
-                                               scan_counts=(native_end or {}).get('attribution_scan', {}).get('counts'))
+        else:
+            task["worker_settled"] = True
+            event(task, "Worker settlement evidence: " + args.note, args.evidence)
+            task['history'][-1]['at'] = datetime.now(timezone.utc).isoformat()
+            task['history'][-1]['settlement']=dict(attempt=attempt['number'],native_session=session,
+                                                   no_background_work=True, native_end=native_end,
+                                                   evidence_class=placement.SETTLEMENT_EVIDENCE_CLASS,
+                                                   attributed_live_pids=(native_end or {}).get('attribution_scan', {}).get('attributed_live_pids'),
+                                                   scan_counts=(native_end or {}).get('attribution_scan', {}).get('counts'))
     elif args.command == 'placement-prune':
         result.update(placement.prune_placement(root,task,args,model_matches))
         event(task,'Pruned only the finished allocation leaf; retained anchor')
@@ -3102,12 +3112,16 @@ def run(args, root):
                 raise ValueError('attempt differs from its registered quota selection')
         for member in lineage['members']:
             prior_task = task if member['task'] == task['id'] else read_task(root, member['task'])
-            if (prior_task['id'] != task['id'] and prior_task.get('attempts')
+            # Controller amendment answer-2-legacy-settlement.md: the native settlement gates apply
+            # to managed attempts only; a legacy attempt keeps its f7fe2ec retry contract.
+            prior_managed = (task.get('quota_policy') == 'auto-v1'
+                             or any(attempt.get('native_started') for attempt in prior_task.get('attempts', [])))
+            if (prior_managed and prior_task['id'] != task['id'] and prior_task.get('attempts')
                     and prior_task.get('state') in {'starting', 'running', 'reviewing', 'needs-user'}):
                 verifier = getattr(placement, 'verify_lineage_settled', None)
                 if verifier is None or verifier(root, prior_task) is not True:
                     raise ValueError('another task in this lineage still has an active writer or unverified settlement')
-            if (prior_task['id'] == task['id'] and prior_task.get('state') in {'retry', 'needs-user'}
+            if (prior_managed and prior_task['id'] == task['id'] and prior_task.get('state') in {'retry', 'needs-user'}
                     and any(any(attempt.get(field) for field in ('placement', 'pane', 'terminal_id', 'session', 'native_session', 'observed_session', 'helpers'))
                             for attempt in prior_task.get('attempts', []))):
                 verifier = getattr(placement, 'verify_lineage_settled', None)

@@ -1074,6 +1074,55 @@ class LineageExecutionTest(unittest.TestCase):
             self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index(entries + [event]))['no_prior_execution'])
         self.assertFalse(quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index())['no_prior_execution'])
 
+    def test_legacy_settlement_never_satisfies_managed_reuse_or_zero_execution(self):
+        """Controller amendment answer-2-legacy-settlement.md: legacy settles are attestation only."""
+        legacy = {'attempt': 1, 'native_session': '63203c83-4313-414d-a39a-981ab955448c',
+                  'no_background_work': True, 'evidence_class': tasks.placement.LEGACY_SETTLEMENT_CLASS}
+        # Zero-execution: a settled legacy member (even without a session) is prior history.
+        tasks_ = [{'id': 'first', 'quota_policy': 'legacy', 'worker_settled': True,
+                   'origin': {'request_key': 'request-1', 'action_id': 'action-1', 'receipt_sha256': 'a' * 64},
+                   'history': [{'settlement': dict(legacy, native_session=None)}],
+                   'attempts': [{'number': 1}]},
+                  {'id': 'second', 'quota_policy': 'auto-v1',
+                   'origin': {'request_key': 'request-1', 'action_id': 'action-1', 'receipt_sha256': 'a' * 64},
+                   'attempts': []}]
+        entries = [self.member('first'), self.member('second'),
+                   {'task_id': 'first', 'request_key': 'request-1', 'action_id': 'action-1', 'kind': 'reserve', 'attempt': 1}]
+        result = quota.lineage_execution(tasks_, 'request-1', 'action-1', self.index(entries))
+        self.assertFalse(result['no_prior_execution'])
+        self.assertTrue(result['history_incomplete'])
+        # Managed reuse: a native-started attempt with a legacy-class record is refused, even when
+        # every other field looks like a managed record and the live stopped proof matches.
+        scan = {'evidence_class': tasks.placement.SETTLEMENT_EVIDENCE_CLASS, 'attributed_live_pids': [],
+                'counts': {'seen': 3, 'stat_readable': 3, 'cmdline_readable': 3, 'unreadable': 0, 'vanished': 0}}
+        native_end = {'shell': {'pid': 1}, 'attribution_scan': scan}
+        managed = {'id': 'third', 'quota_policy': 'auto-v1', 'state': 'needs-user',
+                   'attempts': [{'number': 1, 'native_started': True}],
+                   'history': [{'settlement': legacy}]}
+        with patch.object(tasks.placement, 'verify_stopped_attempt', return_value=native_end):
+            self.assertFalse(tasks.placement.verify_lineage_settled(Path('/nonexistent'), managed))
+            forged = dict(legacy, native_end=native_end, attributed_live_pids=[], scan_counts=scan['counts'])
+            managed['history'] = [{'settlement': forged}]
+            self.assertFalse(tasks.placement.verify_lineage_settled(Path('/nonexistent'), managed))
+            forged['evidence_class'] = tasks.placement.SETTLEMENT_EVIDENCE_CLASS
+            self.assertTrue(tasks.placement.verify_lineage_settled(Path('/nonexistent'), managed))
+        # The real legacy settle writes the f7fe2ec record plus the explicit legacy label.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            session = '63203c83-4313-414d-a39a-981ab955448c'
+            task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'needs-user', 'contract': 'legacy',
+                    'quota_policy': 'legacy', 'history': [],
+                    'attempts': [{'number': 1, 'kind': 'claude', 'route': 'herdr1', 'pane': 'w1:p2', 'model': 'opus'}]}
+            tasks.save_task(root, task)
+            try:
+                tasks.run(tasks.parser().parse_args(['settle', task['id'], '--owner', 'controller', '--note', 'stopped',
+                                                     '--evidence', 'pane at shell', '--session-id', session]), root)
+            except ValueError as error:
+                self.fail('legacy settle lost its f7fe2ec contract: ' + str(error))
+            record = tasks.read_task(root, task['id'])['history'][-1]['settlement']
+            self.assertEqual(record, {'attempt': 1, 'native_session': session, 'no_background_work': True,
+                                      'evidence_class': tasks.placement.LEGACY_SETTLEMENT_CLASS})
+
     def test_pruned_index_member_never_proves_zero_execution(self):
         entries = [{'task_id': 'missing', 'request_key': 'request-1', 'action_id': 'action-1',
                     'kind': 'reserve', 'attempt': 1}]

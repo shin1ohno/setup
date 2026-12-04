@@ -3648,5 +3648,28 @@ for line in sys.stdin:
                 '--herdr-session', 'fixture', '--kind', 'agy']), self.root)
         self.assertEqual(len(self.creates(world)), created)
 
+    def test_ledger_reconciled_accepts_labeled_legacy_settlement(self):
+        """Controller amendment answer-2-legacy-settlement.md: displaced legacy groups still reconcile."""
+        import placement
+        placed = {'pane': 'w2:p2', 'terminal_id': 'term2', 'creator_owner': self.owner, 'creation_receipt': 'r',
+                  'creation_sha256': 'a' * 64, 'native_receipt': 'n', 'native_sha256': 'b' * 64, 'allocation_id': 'c' * 32}
+        task = {'id': '0011223344556677', 'state': 'retry', 'attempts': [
+                    {'number': 1, 'placement': dict(placed)}, {'number': 2}],
+                'history': [{'settlement': {'attempt': 1, 'native_session': str(uuid.uuid4()),
+                                            'no_background_work': True,
+                                            'evidence_class': placement.LEGACY_SETTLEMENT_CLASS}}]}
+        directory = self.root / task['id']
+        directory.mkdir()
+        (directory / 'task.json').write_text(json.dumps(task))
+        member = dict(placed, task_id=task['id'], attempt=1, role='worker')
+        try:
+            placement.ledger_reconciled(self.root, member)
+        except ValueError as error:
+            self.fail('labeled legacy settlement was refused by displaced reconciliation: ' + str(error))
+        task['history'] = []
+        (directory / 'task.json').write_text(json.dumps(task))
+        with self.assertRaisesRegex(ValueError, 'explicit native-UUID settlement'):
+            placement.ledger_reconciled(self.root, member)
+
 if __name__ == '__main__':
     unittest.main()
