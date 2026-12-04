@@ -206,9 +206,15 @@ class AgyContractTest(unittest.TestCase):
                     ['update', *common, '--state', 'accepted', '--note', 'x', '--evidence', 'x'],
                 ]
                 for call in calls:
-                    with self.subTest(contract=contract, command=call[0]), \
-                            self.assertRaisesRegex(ValueError, 'requires envelope-v1 and auto-v1'):
-                        tasks.run(tasks.parser().parse_args(call), root)
+                    with self.subTest(contract=contract, command=call[0]):
+                        try:
+                            tasks.run(tasks.parser().parse_args(call), root)
+                        except ValueError as error:
+                            self.assertIn('requires envelope-v1 and auto-v1', str(error))
+                            continue
+                        except Exception as error:  # a later native path must never be reached
+                            self.fail('ingress passed the contract check: ' + repr(error))
+                        self.fail('ingress accepted a non-auto-v1 agy task')
                 self.assertEqual(tasks.read_task(root, task['id']), task)
 
     def test_contract_is_checked_at_real_task_ingresses(self):
