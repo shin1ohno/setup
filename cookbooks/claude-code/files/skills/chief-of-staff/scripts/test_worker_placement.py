@@ -2585,6 +2585,31 @@ for line in sys.stdin:
             self.assertEqual(self.creates(world),before)
             self.assertNotIn('helpers',tasks.read_task(self.root,task)['attempts'][-1])
 
+    def test_displaced_reconcile_accepts_an_ended_attempt_only_with_its_settlement(self):
+        import placement
+        world,task,worker=self.live_worker();member=tasks.read_task(self.root,task)['attempts'][-1]['placement']
+        backend=self.authorization(task)['backend'];group=placement.read_registry(self.root)['groups'][member['group_key']]
+        session='33333333-3333-3333-3333-333333333333'
+        def ledger(*argv):return tasks.run(tasks.parser().parse_args([argv[0],task,'--owner',self.owner,*argv[1:]]),self.root)
+        # criteria ends the live attempt; the run it ended is then re-filed as a later attempt.
+        self.assertEqual(ledger('criteria','--acceptance','changed','--note','owner','--end-attempt')['ended_attempt'],1)
+        record=tasks.read_task(self.root,task);record['attempts'][0]['observed_session']=session
+        record['attempts'].append(dict(record['attempts'][0],number=2,nonce='later'));record['attempts'][1].pop('placement')
+        tasks.save_task(self.root,record)
+        world.panes=[p for p in world.panes if p is not worker]
+        world.tabs[member['workspace_id']]=[t for t in world.tabs[member['workspace_id']] if t['tab_id']!=member['tab_id']]
+        with self.assertRaises(ValueError):placement.ledger_reconciled(self.root,member)
+        with self.assertRaises(ValueError):placement.displaced_inventory(self.root,group,backend,backend.inventory())
+        evidence=self.root/task/'no-background-work.txt';evidence.write_text('transcript inspected')
+        ledger('settle','--attempt','1','--session-id',session,'--evidence',str(evidence),'--note','finished')
+        self.assertEqual(tasks.read_task(self.root,task)['state'],'retry')
+        placement.ledger_reconciled(self.root,member)
+        self.assertTrue(placement.displaced_inventory(self.root,group,backend,backend.inventory()))
+        # A settlement of another attempt never stands in for this member's.
+        record=tasks.read_task(self.root,task);record['history'][-1]['settlement']['attempt']=2
+        tasks.save_task(self.root,record)
+        with self.assertRaises(ValueError):placement.ledger_reconciled(self.root,member)
+
     def test_displaced_reconcile_each_gate_and_absent_active_attempt(self):
         import placement
         world,task,worker=self.live_worker();member=tasks.read_task(self.root,task)['attempts'][-1]['placement']

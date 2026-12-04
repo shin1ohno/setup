@@ -234,7 +234,12 @@ The note may only transcribe an answer the owner gave through the question tool;
 a message in the controller pane is never that answer. This replaces the entire
 list on a nonterminal task. History retains the previous text, envelope and checks.
 If an attempt exists, the command ends it, moves the task to `retry`, and clears the
-current envelope and checks. Reserve a new `attempt` (extend the budget through the
+current envelope and checks. While the task is `starting` or `running`, its worker may
+still be working, so `criteria` refuses and names the live attempt unless you add
+`--end-attempt`; with it the command ends that attempt as above and returns its number
+as `ended_attempt`. Other states ignore the flag. A worker that keeps running after its
+attempt ended needs a past-attempt `settle` (below) before its group can be reconciled.
+Reserve a new `attempt` (extend the budget through the
 usual owner decision if exhausted), issue the updated brief, and re-arm its wait.
 Use the new `<task-dir>/envelope-<n>.json` path and Stop hook marker for that attempt;
 do not rename the old envelope or reuse the old marker. File a new envelope against
@@ -598,6 +603,24 @@ uses `update --state needs-user --supervision-paused` and stays ineligible until
 settle. Idle alone does not prove that background work has finished. While the
 worker remains live, resume supervision with `update --state running`, without
 spending another attempt; after closure use a new resume attempt.
+
+An attempt that ended while its worker still ran (a `criteria --end-attempt`, or a
+retry whose run was later re-filed) has neither a received envelope nor a
+settlement, and `settle` without `--attempt` acts only on the latest attempt. Once
+that worker has finished, record its settlement by attempt number:
+
+```bash
+python3 "$skill/scripts/tasks.py" settle "$task" --owner "$owner" --attempt "$n" \
+  --session-id "$session_id" --evidence "$absolute_evidence_file" \
+  --note 'No unfinished work or background waits remain'
+```
+
+It works in any task state but refuses the latest attempt (use plain `settle`), an
+unknown attempt, a UUID that is neither that attempt's `native_session` nor its
+`observed_session`, an evidence path that is not an existing absolute regular file,
+and an attempt that already has a settlement. It appends one history event whose
+`settlement` names the attempt, the UUID and `no_background_work`; the task state and
+`worker_settled` stay unchanged.
 It includes this owner's tasks and orphan tasks whose owning controller pane
 is absent on that socket. Another live controller, running task, unknown agent,
 ambiguous binding, unrecorded pane, unmatched identity, hc or remote route is
@@ -619,7 +642,7 @@ is an empty positive candidate. The result says
 
 A moved/occupied group stops new allocations. After receipt-bound reconciliation
 of each surviving active attempt with `receive` or explicit `settle` and native
-UUID, the verified creator may run:
+UUID (`settle --attempt <n>` for an ended earlier attempt), the verified creator may run:
 
 ```text
 python3 <skill>/scripts/tasks.py group-reconcile --owner <verified-owner> --herdr-session <s> \

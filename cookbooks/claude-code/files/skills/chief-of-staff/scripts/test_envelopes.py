@@ -280,7 +280,8 @@ class EnvelopeTest(unittest.TestCase):
         task["attempts"][-1].pop("route")
         path.write_text(json.dumps(task))
         self.call("criteria", self.task, "--acceptance", "new", "--note", "change", ok=False)
-        self.mutate("criteria", "--acceptance", "new", "--note", "change")
+        self.mutate("criteria", "--acceptance", "new", "--note", "change", ok=False)
+        self.mutate("criteria", "--acceptance", "new", "--note", "change", "--end-attempt")
         self.mutate("attempt", "--profile", "dev", "--kind", "codex", "--model", "fixture-model",
                     "--reason", "new criteria")
         self.mutate("bind", "--pane", "legacy-pane")

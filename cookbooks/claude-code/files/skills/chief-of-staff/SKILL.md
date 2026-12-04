@@ -187,7 +187,9 @@ the live worker identities and explain that supervision stopped. This does not
 retire the worker: even an idle display can be a wait for background work. Resume monitoring without consuming an attempt if the same worker is live. Before retiring a needs-user worker, independently confirm it has no unfinished
 background work and run `tasks.py settle` with that evidence and its native
 session UUID. Without this explicit settled record, the sweep skips it, even
-if its controller has disappeared. Do not
+if its controller has disappeared. A worker whose attempt already ended (a later
+attempt exists) is settled with `settle --attempt <n>`; `criteria` ends a starting or
+running attempt only with `--end-attempt` (see dispatch.md). Do not
 install cron, native scheduled jobs, or an always-on service implicitly.
 
 ## Evaluate, repair, deliver

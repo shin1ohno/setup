@@ -88,7 +88,8 @@ class RevisionTest(unittest.TestCase):
 
     def test_f2_s3_check_before_new_criteria_envelope_cannot_accept(self):
         self.start()
-        self.mutate("criteria", "--acceptance", "new check", "--note", "owner answer")
+        self.mutate("criteria", "--acceptance", "new check", "--note", "owner answer", ok=False)
+        self.mutate("criteria", "--acceptance", "new check", "--note", "owner answer", "--end-attempt")
         self.start()
         early = self.check(0)["check"]["id"]
         self.mutate("receive", "--file", str(self.envelope(attempt=2, criteria=[dict(
