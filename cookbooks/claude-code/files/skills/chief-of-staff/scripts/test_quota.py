@@ -2264,7 +2264,10 @@ class NewTaskOriginTest(unittest.TestCase):
         digest = hashlib.sha256(screen.read_bytes()).hexdigest()
         args = tasks.parser().parse_args(['policy-dialog', task['id'], '--owner', 'controller',
                                          '--screen-ref', str(screen), '--screen-sha256', digest])
-        with self.assertRaisesRegex(ValueError, 'verification is unavailable'):
+        with self.assertRaisesRegex(ValueError, 'no evidenced native permission dialog shape for codex'):
+            tasks.run(args, self.root)
+        with patch.object(tasks.placement, 'verify_policy_screen', None), \
+             self.assertRaisesRegex(ValueError, 'verification is unavailable'):
             tasks.run(args, self.root)
         proof = {'classification': 'policy_unclassified', 'attempt': 1, 'nonce': 'nonce',
                  'session': 'native-fixture', 'host': socket.gethostname(), 'receipt_sha256': digest, 'line': 1}
