@@ -191,6 +191,7 @@ echo "== the default apply-state is the runner's"
 tool_state=$(sed -n 's/^STATE_FILE="\${APPLY_PVE_LXCS_STATE_FILE:-\(.*\)}"$/\1/p' "$TOOL")
 # shellcheck disable=SC2016
 runner_state_dir=$(sed -n 's/^STATE_DIR="\${AUTO_MITAMAE_STATE_DIR:-\(.*\)}"$/\1/p' "$REPO/cookbooks/auto-mitamae-target/files/mitamae-runner.sh")
+# shellcheck disable=SC2016
 runner_state_file=$(grep -c '^STATE_FILE="\${STATE_DIR}/apply-state"$' "$REPO/cookbooks/auto-mitamae-target/files/mitamae-runner.sh")
 assert_eq "mitamae-runner keeps its state at STATE_DIR/apply-state" 1 "$runner_state_file"
 assert_eq "apply-pve-lxcs default apply-state = mitamae-runner's" "$runner_state_dir/apply-state" "$tool_state"
