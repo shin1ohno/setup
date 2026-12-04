@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run focused quota/agy mutations in private copies and retain their evidence."""
 import argparse
+import concurrent.futures
 import difflib
 import json
 import os
@@ -417,15 +418,25 @@ def run_tests(directory, modules):
     return result.returncode, int(match.group(1)) if match else 0, result.stdout
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', required=True, type=Path)
-    args = parser.parse_args()
-    output = args.output.resolve()
-    if output.exists() and any(output.iterdir()):
-        raise ValueError('mutation output must be empty')
-    output.mkdir(parents=True, exist_ok=True, mode=0o700)
-    output.chmod(0o700)
+def killed(code, count, text):
+    """A kill is a behavioral assertion failure after a nonzero-test run.
+
+    Import, syntax, environment and missing-target errors surface as ERROR and
+    never count; a zero-test run or a passing run is a survivor.
+    """
+    return code != 0 and count > 0 and 'FAIL:' in text and 'ERROR:' not in text
+
+
+def targets(rows):
+    """Every distinct target, so the baseline proves each one passes unmutated."""
+    seen = []
+    for row in rows:
+        if row[4] not in seen:
+            seen.append(row[4])
+    return seen
+
+
+def build_baseline(output):
     baseline = output / 'baseline'
     relative = Path('files/skills/chief-of-staff/scripts')
     scripts = baseline / relative
@@ -440,36 +451,73 @@ def main():
     hooks = baseline / 'files/hooks'
     hooks.mkdir(parents=True)
     shutil.copy2(SOURCE.parents[2] / 'hooks/cos-worker-state.rb', hooks / 'cos-worker-state.rb')
-    code, count, text = run_tests(scripts, ['test_quota', 'test_observe_agy', 'test_agy_dispatch',
-                                              'test_worker_placement.PlacementTest.test_hc_worker_recipe_cannot_change_frozen_prompt',
-                                              'test_worker_placement.PlacementTest.test_hc_legacy_recipe_requires_native_verification'])
+    return baseline, relative
+
+
+def mutate(output, baseline, relative, row):
+    name, filename, old, new, module = row
+    directory = output / name
+    shutil.copytree(baseline, directory, ignore=shutil.ignore_patterns('__pycache__'))
+    directory.chmod(0o700)
+    target = directory / relative / filename
+    original = target.read_text()
+    if original.count(old) != 1:
+        raise ValueError('mutation anchor not unique: ' + name)
+    changed = original.replace(old, new)
+    target.write_text(changed)
+    (output / (name + '.diff')).write_text(''.join(difflib.unified_diff(
+        original.splitlines(keepends=True), changed.splitlines(keepends=True),
+        fromfile=filename, tofile=filename)))
+    code, count, text = run_tests(directory / relative, [module])
+    (output / (name + '.log')).write_text(text)
+    failure = next((line for line in text.splitlines() if line.startswith(('FAIL:', 'ERROR:'))), None)
+    result = {'name': name, 'file': filename, 'module': module, 'tests_run': count,
+              'exit_status': code, 'failure': failure, 'killed': bool(killed(code, count, text))}
+    shutil.rmtree(directory)
+    return result
+
+
+def run(output, rows, jobs):
+    if len({row[0] for row in rows}) != len(rows):
+        raise ValueError('mutation names must be unique')
+    output = output.resolve()
+    if output.exists() and any(output.iterdir()):
+        raise ValueError('mutation output must be empty')
+    output.mkdir(parents=True, exist_ok=True, mode=0o700)
+    output.chmod(0o700)
+    baseline, relative = build_baseline(output)
+    code, count, text = run_tests(baseline / relative, targets(rows))
     (output / 'baseline.log').write_text(text)
     if code or count == 0 or 'OK' not in text:
         raise ValueError('baseline failed or ran no tests')
-    baseline_count = count
-    results = []
-    for name, filename, old, new, module in MUTATIONS:
-        directory = output / name
-        shutil.copytree(baseline, directory, ignore=shutil.ignore_patterns('__pycache__'))
-        directory.chmod(0o700)
-        target = directory / relative / filename
-        original = target.read_text()
-        if original.count(old) != 1:
-            raise ValueError('mutation anchor not unique: ' + name)
-        changed = original.replace(old, new)
-        target.write_text(changed)
-        (output / (name + '.diff')).write_text(''.join(difflib.unified_diff(
-            original.splitlines(keepends=True), changed.splitlines(keepends=True),
-            fromfile=filename, tofile=filename)))
-        code, count, text = run_tests(directory / relative, [module])
-        (output / (name + '.log')).write_text(text)
-        killed = code != 0 and count > 0 and 'FAIL:' in text and 'ERROR:' not in text
-        results.append({'name': name, 'module': module, 'tests_run': count,
-                        'exit_status': code, 'killed': bool(killed)})
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        results = list(pool.map(lambda row: mutate(output, baseline, relative, row), rows))
     (output / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
-    print(json.dumps({'baseline_tests': baseline_count, 'mutants': len(results),
-                      'killed': sum(row['killed'] for row in results)}))
+    summary = {'baseline_tests': count, 'mutants': len(results),
+               'killed': sum(row['killed'] for row in results)}
     if not all(row['killed'] for row in results):
+        summary['survivors'] = [row['name'] for row in results if not row['killed']]
+    return summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--jobs', type=int, default=min(8, os.cpu_count() or 1))
+    parser.add_argument('--only', action='append', default=[],
+                        help='run only the named mutants (development aid; CI runs all)')
+    args = parser.parse_args()
+    if args.jobs < 1:
+        raise ValueError('--jobs must be positive')
+    rows = MUTATIONS
+    if args.only:
+        unknown = sorted(set(args.only) - {row[0] for row in MUTATIONS})
+        if unknown:
+            raise ValueError('unknown mutation: ' + ', '.join(unknown))
+        rows = [row for row in MUTATIONS if row[0] in args.only]
+    summary = run(args.output, rows, args.jobs)
+    print(json.dumps(summary))
+    if summary['killed'] != summary['mutants']:
         raise ValueError('one or more focused mutants survived or failed outside an assertion')
 
 

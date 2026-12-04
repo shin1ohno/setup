@@ -323,5 +323,41 @@ class AgyDispatchTest(unittest.TestCase):
             self.assertEqual(tasks.read_task(root, task['id']), task)
 
 
+class MutationRunnerTest(unittest.TestCase):
+    """B09/T7: the focused runner must reject survivors, import errors, zero-test and missing targets."""
+    ANCHOR = "if len(matches) != 1:\n        raise ValueError('Codex rollout discovery did not find exactly one match')"
+    TARGET = 'test_quota.CodexFrozenSessionTest.test_unique_rollout_and_double_match'
+
+    def test_runner_rejects_surviving_import_zero_test_and_missing_target(self):
+        import test_mutate_quota_agy as runner
+        self.assertFalse(runner.killed(0, 3, 'OK'))
+        self.assertFalse(runner.killed(1, 0, 'FAIL: x'))
+        self.assertFalse(runner.killed(1, 2, 'FAIL: x\nERROR: y'))
+        self.assertTrue(runner.killed(1, 1, 'FAIL: x'))
+        rows = [('meta_kill', 'quota.py', self.ANCHOR,
+                 "if not matches:\n        raise ValueError('Codex rollout discovery did not find exactly one match')", self.TARGET),
+                ('meta_survive', 'quota.py', self.ANCHOR,
+                 "if len(matches) != 1:  # inert\n        raise ValueError('Codex rollout discovery did not find exactly one match')", self.TARGET),
+                ('meta_import_error', 'quota.py', self.ANCHOR, 'if (:', self.TARGET),
+                ('meta_zero_tests', 'quota.py', self.ANCHOR,
+                 "if not matches:\n        raise ValueError('Codex rollout discovery did not find exactly one match')", 'agy')]
+        with tempfile.TemporaryDirectory() as directory:
+            summary = runner.run(Path(directory) / 'out', rows, 2)
+            results = {row['name']: row for row in json.loads((Path(directory) / 'out/results.json').read_text())}
+        self.assertEqual(summary['killed'], 1)
+        self.assertEqual(sorted(summary['survivors']), ['meta_import_error', 'meta_survive', 'meta_zero_tests'])
+        self.assertTrue(results['meta_kill']['killed'])
+        self.assertEqual(results['meta_zero_tests']['tests_run'], 0)
+        self.assertNotEqual(results['meta_import_error']['exit_status'], 0)
+        self.assertFalse(results['meta_import_error']['killed'])
+        with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(ValueError, 'baseline failed'):
+            runner.run(Path(directory) / 'out', [('meta_missing', 'quota.py', self.ANCHOR, 'if True:',
+                                                 'test_quota.CodexFrozenSessionTest.test_no_such_target')], 1)
+        with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(ValueError, 'anchor not unique'):
+            runner.run(Path(directory) / 'out', [('meta_anchor', 'quota.py', 'return', 'return', self.TARGET)], 1)
+        with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(ValueError, 'must be unique'):
+            runner.run(Path(directory) / 'out', [rows[0], rows[0]], 1)
+
+
 if __name__ == '__main__':
     unittest.main()
