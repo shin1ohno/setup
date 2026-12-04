@@ -323,6 +323,139 @@ class AgyDispatchTest(unittest.TestCase):
             self.assertEqual(tasks.read_task(root, task['id']), task)
 
 
+SCRIPTS = Path(__file__).resolve().parent
+SKILL = SCRIPTS.parent
+COOKBOOK = SKILL.parents[2]
+REPO = COOKBOOK.parents[1]
+# f7fe2ec deploy list plus references/procedures.md, which main added in #1329.
+UPSTREAM_DEPLOY = {'SKILL.md', 'agents/openai.yaml', 'references/dispatch.md', 'references/procedures.md',
+                   'references/hc-route.md', 'references/linear.md', 'references/report.md',
+                   'references/supervision-handoff.md', 'scripts/board.rb', 'scripts/inbox.py',
+                   'scripts/placement.py', 'scripts/prune.py', 'scripts/takeover.py', 'scripts/tasks.py'}
+# references/dispatch.md:966-978 at f7fe2ec: the first four cells of every row are frozen.
+F7FE2EC_ROWS = """\
+| CoS itself | Claude | opus / high | none |
+| Implementation, well specified | Codex | sonnet / medium | gpt-6.1-sol / high |
+| Implementation, ambiguous, multi-file or migration | Codex | opus / high (xhigh over 30 min) | plan stage gpt-6.1-sol / xhigh, then build stage gpt-6.1-terra / medium; a fix after a failed check or review gpt-6.1-terra / high |
+| Implementation, exacting | Codex | opus / high (xhigh over 30 min) | gpt-6.1-sol / max |
+| Small edits, extraction | either | haiku / medium | gpt-6-luna / low, raise up to high |
+| Review, security | the harness the author did not use | opus / high | gpt-6.1-sol / high |
+| Research, many sources | Claude | readers haiku / medium; synthesis opus / high | none |
+| Documents, PRDs | Claude | opus / high | none |
+| Operations, infrastructure changes | either | opus / high | gpt-6.1-sol / high |
+| Daily admin (mail, calendar) | Claude | haiku / medium | none |
+| Checkable output (tests, verifier) | either | the row's model at low; re-run failures at high | same |
+"""
+# Plan d2ee6e7745c449f4 section 2 expanded agy column (owner decision 2026-11-30).
+OWNER_AGY = {
+    'CoS itself': 'none (not used)',
+    'Implementation, well specified': 'gemini-4-hydrogen-medium / medium',
+    'Implementation, ambiguous, multi-file or migration': 'plan gemini-4-neon-xhigh / xhigh; build gemini-4-hydrogen-medium / medium; failed-check fix gemini-4-hydrogen-high / high',
+    'Implementation, exacting': 'gemini-4-neon-xhigh / xhigh',
+    'Small edits, extraction': 'gemini-4-hydrogen-medium / medium',
+    'Review, security': 'gemini-4-neon-high / high',
+    'Research, many sources': 'readers gemini-4-hydrogen-medium / medium; synthesis gemini-4-neon-high / high',
+    'Documents, PRDs': 'gemini-4-neon-high / high',
+    'Operations, infrastructure changes': 'gemini-4-hydrogen-high / high',
+    'Daily admin (mail, calendar)': 'gemini-4-hydrogen-medium / medium',
+    'Checkable output (tests, verifier)': 'gemini-4-hydrogen-low / low; failed check gemini-4-hydrogen-high / high',
+}
+
+
+def table_rows(text, header):
+    lines = text.splitlines()
+    start = lines.index(header)
+    rows = []
+    for line in lines[start + 2:]:
+        if not line.startswith('| '):
+            break
+        rows.append([cell.strip() for cell in line.strip().strip('|').split(' | ')])
+    return rows
+
+
+def step_block(workflow, name):
+    lines = workflow.splitlines()
+    start = lines.index('    - name: ' + name)
+    end = next((index for index in range(start + 1, len(lines)) if lines[index].startswith('    - name: ')), len(lines))
+    return '\n'.join(lines[start:end])
+
+
+class DeploymentContractTest(unittest.TestCase):
+    """D01-D03: deployed modules, CI mutation step and dispatch cells come from the actual files."""
+
+    def test_new_quota_modules_are_deployed_without_policy_resources(self):
+        recipe = (COOKBOOK / 'chief-of-staff-skill.rb').read_text()
+        lists = [match.split() for match in __import__('re').findall(r'%w\(([^)]*)\)\.each do \|file_name\|', recipe)]
+        self.assertEqual(len(lists), 1, 'exactly one deployed remote_file allow-list')
+        deployed = lists[0]
+        self.assertEqual(len(deployed), len(set(deployed)))
+        self.assertEqual(set(deployed), UPSTREAM_DEPLOY | {'scripts/quota.py', 'scripts/agy.py'})
+        self.assertFalse([name for name in deployed if name.startswith(('evals/', 'scripts/test_'))])
+        self.assertEqual(recipe.count('remote_file '), 1)
+        self.assertIn('mode "644"', recipe.split('remote_file ', 1)[1].split('end', 1)[0])
+        resources = __import__('re').findall(r'^ {0,2}([a-z_]+) "', recipe, __import__('re').M)
+        self.assertEqual(sorted(set(resources)), ['agents_skill_link', 'directory', 'execute', 'remote_file'])
+        self.assertEqual(resources.count('execute'), 1)
+        self.assertEqual(recipe.count('agents_skill_link "chief-of-staff"'), 1)
+        for word in ('hooks/', 'settings.json', 'auth.json', 'credential', 'permission', 'codex-homes', '.gemini'):
+            self.assertNotIn(word, recipe)
+        distribution = (REPO / 'bin/test-claude-distribution').read_text()
+        listed = distribution.split('expected_cos_files = %w[', 1)[1].split(']', 1)[0].split()
+        self.assertEqual(sorted(listed), sorted(deployed))
+
+    def test_ci_runs_quota_agy_mutations_without_replacing_placement_suite(self):
+        workflow = (REPO / '.github/workflows/test-setup.yml').read_text()
+        step = step_block(workflow, 'Chief of Staff placement gate mutations')
+        self.assertIn("PYTHONDONTWRITEBYTECODE: '1'", step)
+        placement_line = ('python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/'
+                          'test_mutate_worker_placement.py --output "$evidence/mutations"')
+        quota_line = ('python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/'
+                      'test_mutate_quota_agy.py --output "$evidence/quota-agy-mutations"')
+        self.assertIn(placement_line, step)
+        self.assertIn(quota_line, step)
+        self.assertLess(step.index(placement_line), step.index(quota_line))
+        self.assertIn('evidence=$(mktemp -d)', step)
+        ledger = step_block(workflow, 'Chief of Staff task ledger regression suite')
+        self.assertIn('python3 -m unittest discover -s cookbooks/claude-code/files/skills/chief-of-staff/scripts -p "test_*.py"', ledger)
+        for line in workflow.splitlines():
+            if 'uses:' in line and not line.strip().startswith('#'):
+                self.assertRegex(line, r'uses: [^@\s]+@[0-9a-f]{40}(\s|$)', line)
+        job = workflow.split('\n  syntax-check:\n', 1)[1].split('\n  ', 1)[0] + workflow.split('\n  syntax-check:\n', 1)[1][:400]
+        self.assertIn('permissions:\n      contents: read', job)
+
+    def test_dispatch_cells_match_owner_and_f7fe2ec(self):
+        import quota
+        text = (SKILL / 'references/dispatch.md').read_text()
+        rows = table_rows(text, '| Work type | Default harness | Claude | Codex | agy |')
+        frozen = [[cell.strip() for cell in line.strip().strip('|').split(' | ')] for line in F7FE2EC_ROWS.splitlines()]
+        self.assertEqual(len(rows), 11)
+        self.assertEqual([row[:4] for row in rows], frozen)
+        self.assertEqual({row[0]: row[4] for row in rows}, OWNER_AGY)
+        self.assertIn('For a worker fix after a failed check or review, agy uses\n`gemini-4-hydrogen-high` / `high` regardless of the ordinary row.', text)
+        for row in rows[1:]:
+            stages = {'Implementation, ambiguous, multi-file or migration': ['plan', 'build', 'failed-check fix'],
+                      'Research, many sources': ['readers', 'synthesis']}.get(row[0], [None])
+            for stage in stages:
+                cell = quota.agy_cell(row[0], stage=stage)
+                self.assertIn(cell['model'] + ' / ' + cell['effort'], row[4])
+                fixed = quota.agy_cell(row[0], stage=stage, failed_check=True)
+                self.assertEqual((fixed['model'], fixed['effort']), ('gemini-4-hydrogen-high', 'high'))
+                if row[0] == 'Checkable output (tests, verifier)':
+                    cells = quota.work_row(row[0], base_models={'claude': 'opus', 'codex': 'gpt-6.1-sol'})['cells']
+                else:
+                    cells = quota.work_row(row[0], stage=stage, review_author='codex' if row[0] == 'Review, security' else None)['cells']
+                    self.assertIn(cells['claude']['model'] + ' / ' + cells['claude']['effort'], row[2])
+                    if cells['codex']:
+                        self.assertIn(cells['codex']['model'] + ' / ' + cells['codex']['effort'], row[3])
+                    else:
+                        self.assertEqual(row[3], 'none')
+                self.assertEqual(cells['agy']['model'], cell['model'])
+        with self.assertRaises(ValueError):
+            quota.agy_cell('CoS itself')
+        with self.assertRaises(ValueError):
+            quota.agy_cell('CoS itself', failed_check=True)
+
+
 class MutationRunnerTest(unittest.TestCase):
     """B09/T7: the focused runner must reject survivors, import errors, zero-test and missing targets."""
     ANCHOR = "if len(matches) != 1:\n        raise ValueError('Codex rollout discovery did not find exactly one match')"

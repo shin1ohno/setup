@@ -1024,7 +1024,7 @@ availability: validate the installed catalog on every host (`claude --help`,
 
 | Work type | Default harness | Claude | Codex | agy |
 | --- | --- | --- | --- | --- |
-| CoS itself | Claude | opus / high | none | none |
+| CoS itself | Claude | opus / high | none | none (not used) |
 | Implementation, well specified | Codex | sonnet / medium | gpt-6.1-sol / high | gemini-4-hydrogen-medium / medium |
 | Implementation, ambiguous, multi-file or migration | Codex | opus / high (xhigh over 30 min) | plan stage gpt-6.1-sol / xhigh, then build stage gpt-6.1-terra / medium; a fix after a failed check or review gpt-6.1-terra / high | plan gemini-4-neon-xhigh / xhigh; build gemini-4-hydrogen-medium / medium; failed-check fix gemini-4-hydrogen-high / high |
 | Implementation, exacting | Codex | opus / high (xhigh over 30 min) | gpt-6.1-sol / max | gemini-4-neon-xhigh / xhigh |

@@ -407,13 +407,53 @@ MUTATIONS = [
     ('agy_rebind', 'tasks.py', "for h in task['history'] if 'rebind' in h", "for h in task['history'] if False", 'test_observe_agy.NativeEvidenceTest.test_rebind_invalidated_session_cannot_be_observed'),
     ('clear_prior_model', 'tasks.py', "attempt['observed_model'] = attempt['observed_effort'] = None\n            attempt.pop('observed_agy_proof', None)", "pass\n            attempt.pop('observed_agy_proof', None)", 'test_observe_agy'),
     ('turn_prompt_freeze', 'tasks.py', "turn is not None and turn.get('prompt') != prompt", 'False', 'test_agy_dispatch'),
+    # D01-D03 (plan section 7): deployed modules, CI step and dispatch cells.
+    ('d01_deploy_quota_module', 'cookbooks/claude-code/chief-of-staff-skill.rb', ' scripts/quota.py ', ' ', 'test_agy_dispatch.DeploymentContractTest.test_new_quota_modules_are_deployed_without_policy_resources'),
+    ('d01_deploy_agy_module', 'cookbooks/claude-code/chief-of-staff-skill.rb', ' scripts/agy.py ', ' ', 'test_agy_dispatch.DeploymentContractTest.test_new_quota_modules_are_deployed_without_policy_resources'),
+    ('d01_hook_resource', 'cookbooks/claude-code/chief-of-staff-skill.rb', 'agents_skill_link "chief-of-staff"\n', 'agents_skill_link "chief-of-staff"\nremote_file "hooks/extra" do\nend\n', 'test_agy_dispatch.DeploymentContractTest.test_new_quota_modules_are_deployed_without_policy_resources'),
+    ('d01_distribution_list', 'bin/test-claude-distribution', 'scripts/agy.py scripts/board.rb', 'scripts/board.rb', 'test_agy_dispatch.DeploymentContractTest.test_new_quota_modules_are_deployed_without_policy_resources'),
+    ('d02_quota_runner', '.github/workflows/test-setup.yml', '        python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_quota_agy.py --output "$evidence/quota-agy-mutations"\n', '', 'test_agy_dispatch.DeploymentContractTest.test_ci_runs_quota_agy_mutations_without_replacing_placement_suite'),
+    ('d02_placement_runner', '.github/workflows/test-setup.yml', 'test_mutate_worker_placement.py --output "$evidence/mutations"', 'test_mutate_worker_placement.py --help', 'test_agy_dispatch.DeploymentContractTest.test_ci_runs_quota_agy_mutations_without_replacing_placement_suite'),
+    ('d02_action_pin', '.github/workflows/test-setup.yml', 'uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd', 'uses: aws-actions/configure-aws-credentials@v6', 'test_agy_dispatch.DeploymentContractTest.test_ci_runs_quota_agy_mutations_without_replacing_placement_suite'),
+    ('d03_agy_cell', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', '| Documents, PRDs | Claude | opus / high | none | gemini-4-neon-high / high |', '| Documents, PRDs | Claude | opus / high | none | gemini-4-hydrogen-high / high |', 'test_agy_dispatch.DeploymentContractTest.test_dispatch_cells_match_owner_and_f7fe2ec'),
+    ('d03_original_cell', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', '| Implementation, exacting | Codex | opus / high (xhigh over 30 min) | gpt-6.1-sol / max |', '| Implementation, exacting | Codex | opus / high (xhigh over 30 min) | gpt-6.1-sol / high |', 'test_agy_dispatch.DeploymentContractTest.test_dispatch_cells_match_owner_and_f7fe2ec'),
+    ('d03_default_cell', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', '| Daily admin (mail, calendar) | Claude |', '| Daily admin (mail, calendar) | either |', 'test_agy_dispatch.DeploymentContractTest.test_dispatch_cells_match_owner_and_f7fe2ec'),
+    ('d03_cos_unused', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', '| none | none (not used) |', '| none | none |', 'test_agy_dispatch.DeploymentContractTest.test_dispatch_cells_match_owner_and_f7fe2ec'),
+    ('d03_failed_check_override', 'quota.py', "    if failed_check:\n        model = 'gemini-4-hydrogen-high'", "    if False:\n        model = 'gemini-4-hydrogen-high'", 'test_agy_dispatch.DeploymentContractTest.test_dispatch_cells_match_owner_and_f7fe2ec'),
+    ('d03_row_effort', 'quota.py', "'Implementation, exacting': 'gemini-4-neon-xhigh',", "'Implementation, exacting': 'gemini-4-neon-high',", 'test_agy_dispatch.DeploymentContractTest.test_dispatch_cells_match_owner_and_f7fe2ec'),
 ]
 
 
-def run_tests(directory, modules):
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', TMPDIR=str(directory))
-    result = subprocess.run([sys.executable, '-m', 'unittest', *modules], cwd=directory,
-                            env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+REPO = SOURCE.parents[5]
+SCRIPTS = Path('cookbooks/claude-code/files/skills/chief-of-staff/scripts')
+# Repository files the focused tests read besides the scripts directory; each
+# mutant gets a private mirror so doc/recipe/workflow gates can be mutated too.
+MIRROR = [
+    'cookbooks/claude-code/files/skills/chief-of-staff/scripts',
+    'cookbooks/claude-code/files/skills/chief-of-staff/references',
+    'cookbooks/claude-code/files/skills/chief-of-staff/agents',
+    'cookbooks/claude-code/files/skills/chief-of-staff/SKILL.md',
+    'cookbooks/claude-code/files/skills/chief-of-staff/evals/build-fixtures.sh',
+    'cookbooks/claude-code/files/skills/chief-of-staff/evals/blocked-on-dialog/files/state/9911feddbe744168/task.json',
+    'cookbooks/claude-code/files/hooks/cos-worker-state.rb',
+    'cookbooks/claude-code/chief-of-staff-skill.rb',
+    'bin/test-claude-distribution',
+    '.github/workflows/test-setup.yml',
+]
+
+
+def run_tests(root, targets):
+    """Run unittest module targets in the scripts directory, or one `script:PATH[:TEST]` target."""
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', TMPDIR=str(root))
+    if len(targets) == 1 and targets[0].startswith('script:'):
+        _, path, *names = targets[0].split(':')
+        command, cwd = [sys.executable, str(root / path), *names], root
+    else:
+        if any(target.startswith('script:') for target in targets):
+            raise ValueError('script targets run one at a time')
+        command, cwd = [sys.executable, '-m', 'unittest', *targets], root / SCRIPTS
+    result = subprocess.run(command, cwd=cwd, env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     match = re.search(r'Ran (\d+) tests? in ', result.stdout)
     return result.returncode, int(match.group(1)) if match else 0, result.stdout
 
@@ -436,30 +476,30 @@ def targets(rows):
     return seen
 
 
+def private(root):
+    for directory, _, _ in os.walk(root):
+        os.chmod(directory, 0o700)
+
+
 def build_baseline(output):
     baseline = output / 'baseline'
-    relative = Path('files/skills/chief-of-staff/scripts')
-    scripts = baseline / relative
-    shutil.copytree(SOURCE, scripts, ignore=shutil.ignore_patterns('__pycache__'))
-    for directory in (baseline, baseline / 'files', baseline / 'files/skills', scripts.parent, scripts):
-        directory.chmod(0o700)
-    evals = scripts.parent / 'evals'
-    template = Path('blocked-on-dialog/files/state/9911feddbe744168/task.json')
-    (evals / template).parent.mkdir(parents=True)
-    shutil.copy2(SOURCE.parent / 'evals/build-fixtures.sh', evals / 'build-fixtures.sh')
-    shutil.copy2(SOURCE.parent / 'evals' / template, evals / template)
-    hooks = baseline / 'files/hooks'
-    hooks.mkdir(parents=True)
-    shutil.copy2(SOURCE.parents[2] / 'hooks/cos-worker-state.rb', hooks / 'cos-worker-state.rb')
-    return baseline, relative
+    for item in MIRROR:
+        source, target = REPO / item, baseline / item
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if source.is_dir():
+            shutil.copytree(source, target, ignore=shutil.ignore_patterns('__pycache__'))
+        else:
+            shutil.copy2(source, target)
+    private(baseline)
+    return baseline
 
 
-def mutate(output, baseline, relative, row):
+def mutate(output, baseline, row):
     name, filename, old, new, module = row
     directory = output / name
     shutil.copytree(baseline, directory, ignore=shutil.ignore_patterns('__pycache__'))
-    directory.chmod(0o700)
-    target = directory / relative / filename
+    private(directory)
+    target = directory / (filename if '/' in filename else SCRIPTS / filename)
     original = target.read_text()
     if original.count(old) != 1:
         raise ValueError('mutation anchor not unique: ' + name)
@@ -468,7 +508,7 @@ def mutate(output, baseline, relative, row):
     (output / (name + '.diff')).write_text(''.join(difflib.unified_diff(
         original.splitlines(keepends=True), changed.splitlines(keepends=True),
         fromfile=filename, tofile=filename)))
-    code, count, text = run_tests(directory / relative, [module])
+    code, count, text = run_tests(directory, [module])
     (output / (name + '.log')).write_text(text)
     failure = next((line for line in text.splitlines() if line.startswith(('FAIL:', 'ERROR:'))), None)
     result = {'name': name, 'file': filename, 'module': module, 'tests_run': count,
@@ -485,13 +525,16 @@ def run(output, rows, jobs):
         raise ValueError('mutation output must be empty')
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     output.chmod(0o700)
-    baseline, relative = build_baseline(output)
-    code, count, text = run_tests(baseline / relative, targets(rows))
-    (output / 'baseline.log').write_text(text)
-    if code or count == 0 or 'OK' not in text:
+    baseline = build_baseline(output)
+    modules = [target for target in targets(rows) if not target.startswith('script:')]
+    runs = ([run_tests(baseline, modules)] if modules else []) + [
+        run_tests(baseline, [target]) for target in targets(rows) if target.startswith('script:')]
+    (output / 'baseline.log').write_text('\n'.join(text for _, _, text in runs))
+    count = sum(run[1] for run in runs)
+    if any(code or tests == 0 or 'OK' not in text for code, tests, text in runs):
         raise ValueError('baseline failed or ran no tests')
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        results = list(pool.map(lambda row: mutate(output, baseline, relative, row), rows))
+        results = list(pool.map(lambda row: mutate(output, baseline, row), rows))
     (output / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
     summary = {'baseline_tests': count, 'mutants': len(results),
                'killed': sum(row['killed'] for row in results)}
