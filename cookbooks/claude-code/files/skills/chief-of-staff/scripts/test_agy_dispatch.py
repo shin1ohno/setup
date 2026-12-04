@@ -902,6 +902,46 @@ class BuildEvidenceTest(unittest.TestCase):
         except subprocess.CalledProcessError as error:
             self.fail('a foreign baseline reached git diff instead of the ancestry refusal: ' + str(error))
 
+
+# Plan F28-F38 (plus the F22 placement suite): fixtures migrated to the explicit contract.
+MIGRATED_SUITES = ('test_tasks.py', 'test_takeover.py', 'test_checklist.py', 'test_envelopes.py', 'test_inbox.py',
+                   'test_ledger_revisions.py', 'test_linear.py', 'test_observe.py', 'test_observe_herdr.py',
+                   'test_pane_lifecycle.py', 'test_remote_dispatch.py', 'test_worker_placement.py')
+# Gate verifiers a legacy fixture must not blanket-mock to make its old assertions pass.
+POLICY_GATES = ('verify_quota_plan', 'verify_claude_plan', 'codex_trust_evidence', 'verify_workspace_binding',
+                'verify_lineage_settled', 'verify_legacy_reroute', 'require_agy_contract', 'dispatch_gate')
+
+
+class FixtureMigrationTest(unittest.TestCase):
+    def test_explicit_policy_fixture_migration_keeps_old_assertions(self):
+        import contextlib
+        import io
+        import re
+        import test_quota
+        argv = test_quota.legacy_new_args(Path(tempfile.mkdtemp(dir=os.environ.get('TMPDIR'))), 'controller')
+        options = dict(zip(argv[::2], argv[1::2]))
+        self.assertEqual(options['--quota-policy'], 'legacy')
+        self.assertTrue(options['--legacy-reason'].strip())
+        self.assertEqual(json.loads(Path(options['--owner-request-ref']).read_text())['schema'], 'owner-request-v1')
+        self.assertEqual(options['--workspace-mode'], 'no_repository')
+        self.assertTrue(options['--action-id'])
+        for name in MIGRATED_SUITES:
+            text = (SCRIPTS / name).read_text()
+            with self.subTest(suite=name):
+                self.assertNotRegex(text, r'@unittest\.skip|\.skipTest\(|@skip')
+                self.assertGreater(len(re.findall(r'^    def test_', text, re.M)), 0)
+                for gate in POLICY_GATES:
+                    self.assertNotRegex(text, r"patch(?:\.object)?\([^)]*'" + gate + r"'[^)]*return_value=True",
+                                        'blanket mock of ' + gate)
+        # The historical remote observation target stays a real test in its suite.
+        self.assertIn('def test_hc_remote_branch_and_exact_start_cwd(self', (SCRIPTS / 'test_tasks.py').read_text())
+        # No wrapper auto-fills the contract: the real parser still refuses an omitted policy.
+        base = ['new', '--owner', 'controller', '--topic', 't', '--cwd', '/tmp', '--scope', 's', '--acceptance', 'a',
+                '--linear-waiver', 'w', *argv]
+        index = base.index('--quota-policy')
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            tasks.parser().parse_args(base[:index] + base[index + 2:])
+
 class MutationRunnerTest(unittest.TestCase):
     """B09/T7: the focused runner must reject survivors, import errors, zero-test and missing targets."""
     ANCHOR = "if len(matches) != 1:\n        raise ValueError('Codex rollout discovery did not find exactly one match')"

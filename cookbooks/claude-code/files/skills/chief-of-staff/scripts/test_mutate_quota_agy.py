@@ -542,6 +542,10 @@ MUTATIONS = [
     ('q13_digest', 'tasks.py', "            if hashlib.sha256(raw).hexdigest() != args.selection_sha256:\n                raise ValueError('selection request digest changed')", "            if False:\n                raise ValueError('selection request digest changed')", 'test_quota.NewTaskOriginTest.test_quota_files_refuse_nonregular_oversized_and_replaced_inputs'),
     ('q13_regular', 'agy.py', '        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:', '        if before.st_size > limit:', 'test_quota.NewTaskOriginTest.test_quota_files_refuse_nonregular_oversized_and_replaced_inputs'),
     ('q13_size', 'agy.py', '        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:', '        if not stat.S_ISREG(before.st_mode):', 'test_quota.NewTaskOriginTest.test_quota_files_refuse_nonregular_oversized_and_replaced_inputs'),
+    ('d05_legacy_reason', 'test_quota.py', "    return ['--quota-policy', 'legacy', '--legacy-reason', 'synthetic fixture',", "    return ['--quota-policy', 'legacy', '--legacy-reason', ' ',", 'test_agy_dispatch.FixtureMigrationTest.test_explicit_policy_fixture_migration_keeps_old_assertions'),
+    ('d05_skipped_suite', 'test_tasks.py', 'class RemoteHcObserveTest(unittest.TestCase):', "@unittest.skip('migration')\nclass RemoteHcObserveTest(unittest.TestCase):", 'test_agy_dispatch.FixtureMigrationTest.test_explicit_policy_fixture_migration_keeps_old_assertions'),
+    ('d05_blanket_mock', 'test_envelopes.py', '    def localized(self, task):', "    def localized(self, task, _gate=patch.object(placement, 'codex_trust_evidence', return_value=True)):", 'test_agy_dispatch.FixtureMigrationTest.test_explicit_policy_fixture_migration_keeps_old_assertions'),
+    ('d05_parser_autofill', 'tasks.py', 'new.add_argument("--quota-policy", choices=("auto-v1", "legacy"), required=True)', 'new.add_argument("--quota-policy", choices=("auto-v1", "legacy"), default="legacy")', 'test_agy_dispatch.FixtureMigrationTest.test_explicit_policy_fixture_migration_keeps_old_assertions'),
 ]
 
 
