@@ -45,6 +45,21 @@ shape() {
            and (.labels.job | type == "string" and startswith("node-"))
            and (.labels.host | type == "string"))' "$1/sd/node.json" >/dev/null
 }
+# The scrape jobs that keep the file_sd targets honest (parsed, not grepped):
+# `node` reads sd/node.json and keeps its labels and series as they are (no
+# relabel, no drop, so job/host/instance stay those of the old static jobs);
+# fleet-sd-self keeps fleet_sd_* only; no shadow job is left.
+jobs_shape() {
+  ruby -ryaml -e '
+    jobs = YAML.load_file(ARGV[0])["scrape_configs"].to_h { |j| [j["job_name"], j] }
+    node, self_job = jobs["node"], jobs["fleet-sd-self"]
+    ok = node && node["file_sd_configs"] == [{ "files" => ["/etc/prometheus/sd/node.json"], "refresh_interval" => "1m" }] &&
+         node["honor_labels"] == true && !node.key?("relabel_configs") && !node.key?("metric_relabel_configs") &&
+         !jobs.key?("node-sd") && self_job &&
+         self_job["static_configs"] == [{ "targets" => ["host.docker.internal:9100"] }] &&
+         self_job["metric_relabel_configs"] == [{ "source_labels" => ["__name__"], "regex" => "fleet_sd_.*", "action" => "keep" }]
+    exit(ok ? 0 : 1)' "$1/prometheus.yml"
+}
 test_rules() {
   # rule_files in the test are relative: ../../files/alerts/fleet-sd.yml
   mkdir -p "$1/files" && rm -rf "$1/files/alerts" && cp -r "$1/alerts" "$1/files/alerts" && chmod -R a+rX "$1"
@@ -70,7 +85,7 @@ mutant() { # <name> <check> <file under the stage> <n> <old> <new>
   : >"$T/out"
   if "$check" "$d"; then
     ng "mutant '$name' passes $check"
-  elif [ "$check" != shape ] && ! grep -q 'FAILED' "$T/out"; then
+  elif [ "$check" != shape ] && [ "$check" != jobs_shape ] && ! grep -q 'FAILED' "$T/out"; then
     # promtool must reject the content, not fail to start
     ng "mutant '$name' failed $check for another reason"; cat "$T/out"
   else
@@ -88,18 +103,27 @@ grep -qx '  - job_name: node' "$real/prometheus.yml" && grep -q '/etc/prometheus
   && ok "T11 node-nrt-router is the only static node-* job" || ng "T11 node-nrt-router is the only static node-* job"
 grep -q '\./sd:/etc/prometheus/sd:ro' "$repo/cookbooks/lxc-monitoring/files/docker-compose.yml" \
   && ok "T11 docker-compose mounts ./sd read-only" || ng "T11 docker-compose mounts ./sd read-only"
+jobs_shape "$real" && ok "T11 node keeps the file's labels and series; fleet-sd-self keeps fleet_sd_* only" \
+  || ng "T11 node keeps the file's labels and series; fleet-sd-self keeps fleet_sd_* only"
 test_rules "$real" && ok "T15 promtool test rules fleet-sd.test.yml" || { ng "T15 promtool test rules"; cat "$T/out"; }
 
 mutant "file_sd_configs renamed to file_sd_config" check_config prometheus.yml 1 "file_sd_configs:" "file_sd_config:"
 mutant "drop labels.job from the rendered file" shape sd/node.json 1 '"labels":{"job":"node-host-a",' '"labels":{'
-mutant "FleetSdRenderFailed (status) severity warning" test_rules alerts/fleet-sd.yml 1 "severity: critical" "severity: warning"
-mutant "FleetSdRenderFailed (stale) severity warning" test_rules alerts/fleet-sd.yml 3 "severity: critical" "severity: warning"
-mutant "FleetSdPushSetUnscraped severity warning" test_rules alerts/fleet-sd.yml 4 "severity: critical" "severity: warning"
-mutant "FleetSdPushSetUnscraped without notify email" test_rules alerts/fleet-sd.yml 4 "notify: email" "notify: none"
+mutant "FleetSdRenderFailed (status) severity warning" test_rules alerts/fleet-sd.yml 1 "          severity: critical" "          severity: warning"
+mutant "FleetSdRenderFailed (absent) severity warning" test_rules alerts/fleet-sd.yml 2 "          severity: critical" "          severity: warning"
+mutant "FleetSdRenderFailed (stale) severity warning" test_rules alerts/fleet-sd.yml 3 "          severity: critical" "          severity: warning"
+mutant "FleetSdPushSetUnscraped severity warning" test_rules alerts/fleet-sd.yml 4 "          severity: critical" "          severity: warning"
+mutant "FleetSdRenderFailed (status) without notify email" test_rules alerts/fleet-sd.yml 1 "          notify: email" "          notify: none"
+mutant "FleetSdPushSetUnscraped without notify email" test_rules alerts/fleet-sd.yml 4 "          notify: email" "          notify: none"
 mutant "status expr on a job that never exists" test_rules alerts/fleet-sd.yml 1 'job="fleet-sd-self"' 'job="no-such-job"'
 mutant "absent expr on a job that never exists" test_rules alerts/fleet-sd.yml 2 'job="fleet-sd-self"' 'job="no-such-job"'
 mutant "stale expr on a job that never exists" test_rules alerts/fleet-sd.yml 3 'job="fleet-sd-self"' 'job="no-such-job"'
 mutant "unscraped expr on a job that never exists" test_rules alerts/fleet-sd.yml 4 'job="fleet-sd-self"' 'job="no-such-job"'
+mutant "node drops every scraped series" jobs_shape prometheus.yml 1 $'        refresh_interval: 1m\n' \
+  $'        refresh_interval: 1m\n    metric_relabel_configs:\n      - source_labels: [__name__]\n        regex: .+\n        action: drop\n'
+mutant "node prefixes its job label" jobs_shape prometheus.yml 1 $'        refresh_interval: 1m\n' \
+  $'        refresh_interval: 1m\n    relabel_configs:\n      - source_labels: [job]\n        target_label: job\n        replacement: sd-$1\n'
+mutant "fleet-sd-self keeps every series" jobs_shape prometheus.yml 1 "regex: fleet_sd_.*" "regex: .+"
 
 echo "passed=$pass failed=$fail"
 [ "$fail" = 0 ]
