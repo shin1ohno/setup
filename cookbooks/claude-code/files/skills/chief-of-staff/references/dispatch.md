@@ -694,6 +694,12 @@ the previous generation, or drops the empty record. A group that was created
 (receipt, live terminal or labelled space) is never discarded: recover it with
 the next allocation, or reconcile it as above.
 
+An `auto-v1` task runs without helpers in this build: `helper-delegate`,
+`helper-open`, `helper` and `helper-start` refuse with
+`auto_v1_helper_scope_unavailable` before any native change, because no
+helper-scoped quota decision or managed helper start exists yet. Legacy helpers
+keep the behavior below.
+
 The controller may issue `helper-delegate TASK --owner OWNER --attempt A --nonce N`
 with the task's route selector for a legacy worker or after handoff/process
 replacement. This only writes an immutable identity/authorization receipt; it
@@ -1079,6 +1085,13 @@ For a worker fix after a failed check or review, agy uses
 `gemini-4-hydrogen-high` / `high` regardless of the ordinary row. agy is not
 used for CoS itself. Its supported models are exactly the five IDs in this
 table; its default profile is not isolated.
+
+Daily-admin work that needs the claude.ai mail or calendar connectors stays on
+`legacy` dispatch. `auto-v1` counts a required tool only as `mcp:<server>`
+declared in each candidate's own setup-managed config (the prepared Codex
+home's `config.toml`, or `~/.claude.json` for Claude). The selection records
+that the declaration was read, not that the server connects or is
+authenticated; agy, connector names and a CLI on `PATH` never count.
 
 Classify an implementation task top-down; the first row that fits wins, so the
 same task gets the same row every time:

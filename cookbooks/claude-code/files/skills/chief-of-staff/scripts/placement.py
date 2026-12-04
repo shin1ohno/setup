@@ -1908,6 +1908,17 @@ def prepared_worker_argv(plan, attempt):
     return prefix
 
 
+def verify_auto_helper_scope(root, task, args):
+    """Owner decision decision-sh1-336-auto-helpers.json (answer-3-auto-helpers.md, option A).
+
+    An auto-v1 agent helper needs its own controller-registered quota decision bound to its
+    ordinal, recipe, model, host, nonce and owner epoch, plus a managed helper-start. Neither
+    exists in this build, so every auto-v1 helper ingress refuses before any native mutation;
+    legacy #1304 helpers are unaffected because this is only called for auto-v1 tasks.
+    """
+    raise ValueError('auto_v1_helper_scope_unavailable: no helper-scoped quota decision or managed helper-start')
+
+
 def verify_legacy_recipe(root, task, attempt, recipe):
     """Plan line 231 / L13: a legacy-native argv is the documented construction and nothing else.
 
