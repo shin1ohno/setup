@@ -70,6 +70,51 @@ execution-host coverage adapter: a provider change after it is refused and
 reported as `coverage_unverified`, not as a policy hold or an empty quota. The
 controller and workers never answer a native dialog to get past it.
 
+### auto-v1 command flow
+
+Create the task from its source repository with the `new` command's
+`--quota-policy auto-v1`, a task-local owner-request receipt, `--action-id` and
+`--workspace-mode`. A Codex writer then gets its own worktree from the
+controller, attached with `tasks.py workspace <task> --owner <owner> --receipt
+<task-dir>/<workspace>.json`, before any quota step.
+
+Codex fallback cwd is decided per row before quota. Implementation, small
+edits, operations and checkable output use the task's declared repository
+(`repository_write`: the attached worktree; `repository_read`: the declared
+checkout or a validated worktree). Review and research use the repository
+under review; documents use that repository's write worktree or read its
+declared source. Daily admin, non-repository work and CoS itself have no Codex
+fallback. A missing repository is an eligibility skip, not exhausted quota. A
+failed trust, auth, profile or worktree check stops the round with its reason
+(`codex_trust_converge_required` means converge is required), never a
+provider change.
+
+- Quota: `quota <task> --owner <owner> --plan <task-dir>/<codex-plan>.json
+  --plan-sha256 <hash>` runs the fixed read-only status RPC and registers its
+  bytes; `quota ... --selection-file <task-dir>/<selection>.json
+  --selection-sha256 <hash>` recomputes and registers the 60-second selection
+  that `attempt`, `worker-open` and `worker-start` must still match.
+- Policy holds: `policy-scan` reads the bound transcript; `policy-dialog
+  --screen-ref <file> --screen-sha256 <hash>` records a live Claude permission
+  dialog; `policy-question --request-file --request-sha256` records the
+  question prepared before the question tool; `policy-release --decision-file
+  --decision-sha256 --decision-key` applies the owner's decision file. Released
+  operations stay excluded; `continuation-plan --file --sha256` binds the
+  allowed remainder for the next attempt, which must not replay the rejected
+  turn.
+- Post-start interruption: `interruption-inspect` reads the stopped Codex or
+  agy screen; `quota-interrupt ... --remainder <text>` prepares the one composed
+  question (`question_delivery_pending` until the question tool is used);
+  `quota-resolve --decision-file --decision-sha256 --decision-key` applies the
+  owner's `wait_same` or `authorize_claude_remainder`; `quota-clear
+  --inspection-file --inspection-sha256` accepts only a later registered
+  positive Codex status for an unknown reset.
+- Reruns: a successor with the same request and action inherits the lineage's
+  spent attempts, open quota episode and exclusions; work that started before
+  cutover names `--predecessor-task <id>`. More attempts need `extend
+  --max-attempts <n> --decision-file --decision-sha256 --decision-key` with an
+  owner decision file.
+
 ## Ledger operations
 
 Run the helper from the loaded skill directory; do not assume a checkout path.
