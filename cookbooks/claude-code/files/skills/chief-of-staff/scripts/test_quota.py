@@ -1706,6 +1706,92 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual((outcome['selected'], outcome['launch_basis'], outcome['skipped']), ('codex', 'preferred_unknown', []))
         self.assertEqual(selected['signals']['codex']['reason'], 'no_verified_native_quota')
 
+    def test_required_tools_need_declared_mcp_server_in_each_candidate_config(self):
+        """Q11 + controller amendment Z1: a declaration in the candidate's own config, never a CLI or a name."""
+        task, receipt, prepared, executable = self.registered_exhausted_codex()
+        home = self.root / 'home'
+        directory = self.root / task['id']
+        claude_plan = directory / 'claude-plan.json'
+        claude_plan.write_text(json.dumps({'harness': 'claude', 'model': 'sonnet', 'effort': 'medium',
+                                           'profile': 'dev', 'route': 'herdr1'}))
+        agy_plan = directory / 'agy-plan.json'
+        agy_plan.write_text('{}')
+        codex_config = prepared / 'config.toml'
+        claude_config = home / '.claude.json'
+        def declare(codex_servers, claude_servers, mode=0o600):
+            codex_config.write_text(''.join('[mcp_servers.%s]\ncommand = "fixture"\n' % name for name in codex_servers))
+            claude_config.write_text(json.dumps({'mcpServers': {name: {'type': 'http', 'url': 'https://fixture.invalid'}
+                                                                for name in claude_servers}}))
+            codex_config.chmod(0o600)
+            claude_config.chmod(mode)
+        def document(tools, allowed=('codex', 'claude'), codex_plan=None):
+            plans = {'codex': codex_plan or self.codex_plan_path, 'claude': claude_plan, 'agy': agy_plan}
+            return {'schema': 'quota-selection-request-v1', 'task_id': task['id'],
+                'owner_epoch': tasks.placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
+                'work_type': 'Implementation, well specified', 'stage': None, 'review_author': None,
+                'failed_check': False, 'long_work': False, 'base_models': None, 'profile': 'dev', 'route': 'herdr1',
+                'allowed_harnesses': list(allowed), 'required_tools': list(tools),
+                'plans': {name: {'path': str(plans[name]), 'sha256': hashlib.sha256(plans[name].read_bytes()).hexdigest()}
+                          for name in allowed}}
+        at = int(tasks.datetime.now(tasks.timezone.utc).timestamp())
+        def select(doc):
+            with patch.object(tasks.Path, 'home', return_value=home), \
+                 patch.object(tasks.placement, 'verify_quota_plan', return_value=True, create=True), \
+                 patch.object(tasks.placement, 'verify_claude_plan', return_value=True, create=True), \
+                 patch.object(tasks.shutil, 'which', return_value=str(executable)):
+                return tasks.selection_inputs(self.root, task, doc, at)
+        declare(['aws-knowledge'], ['aws-knowledge', 'gmail'])
+        try:
+            selected = select(document(['mcp:aws-knowledge']))
+        except ValueError as error:
+            self.fail('declared MCP servers on both candidates were refused: ' + str(error))
+        recorded = selected['context']['required_tools']
+        self.assertEqual(recorded['evidence_class'], 'declared in deployed config; connection and auth not verified')
+        self.assertEqual({(item['harness'], item['path']) for item in recorded['declarations']},
+                         {('codex', str(codex_config)), ('claude', str(claude_config))})
+        files = {item['harness']: item['file_sha256'] for item in selected['tool_evidence']['declarations']}
+        self.assertEqual(files['claude'], hashlib.sha256(claude_config.read_bytes()).hexdigest())
+        self.assertNotRegex(json.dumps(selected['tool_evidence']).lower(), 'available|connected')
+        self.assertEqual(selected['decision']['outcome']['selected'], 'claude')
+        # Negatives: an undeclared server (even with a same-named CLI on PATH), a bare name, agy.
+        foreign = directory / 'codex-foreign-home.json'
+        foreign.write_text(json.dumps(dict(json.loads(self.codex_plan_path.read_text()), codex_home='/foreign/codex-home')))
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'roon').write_text('#!/bin/sh\n')
+        (bin_dir / 'roon').chmod(0o700)
+        with patch.dict(os.environ, {'PATH': str(bin_dir) + os.pathsep + os.environ.get('PATH', '')}):
+            for name, doc in (('undeclared server', document(['mcp:roon'])),
+                              ('declared name without the mcp grammar', document(['gmail'], allowed=('claude',))),
+                              ('one candidate lacks it', document(['mcp:gmail'])),
+                              ('plan names another Codex home', document(['mcp:aws-knowledge'], codex_plan=foreign))):
+                with self.subTest(case=name), self.assertRaisesRegex(ValueError, 'required tool availability is unverified'):
+                    select(doc)
+        with self.assertRaisesRegex(ValueError, 'unverifiable for agy'):
+            select(document(['mcp:aws-knowledge'], allowed=('claude', 'agy')))
+        # Tightening 1: a shared-writable or symlinked declaration file is not evidence.
+        declare(['aws-knowledge'], ['aws-knowledge'], mode=0o664)
+        with self.assertRaisesRegex(ValueError, 'private regular file'):
+            select(document(['mcp:aws-knowledge']))
+        declare(['aws-knowledge'], ['aws-knowledge'])
+        real = home / 'claude-real.json'
+        claude_config.rename(real)
+        claude_config.symlink_to(real)
+        with self.assertRaisesRegex(ValueError, 'private regular file'):
+            select(document(['mcp:aws-knowledge']))
+        claude_config.unlink()
+        real.rename(claude_config)
+        # The call site refuses a missing verifier and a record that claims more than a declaration.
+        with patch.object(tasks.placement, 'verify_required_tools', None), \
+             self.assertRaisesRegex(ValueError, 'required tool availability is unverified'):
+            select(document(['mcp:aws-knowledge']))
+        forged = {'schema': 'required-tools-declaration-v1', 'evidence_class': 'available',
+                  'declarations': [{'harness': name, 'tool': 'mcp:aws-knowledge', 'path': '/x', 'file_sha256': '0' * 64,
+                                    'declaration_sha256': '0' * 64} for name in ('codex', 'claude')]}
+        with patch.object(tasks.placement, 'verify_required_tools', return_value=forged), \
+             self.assertRaisesRegex(ValueError, 'required tool availability is unverified'):
+            select(document(['mcp:aws-knowledge']))
+
     def test_codex_prestart_native_exhaustion_falls_back_without_prior_execution(self):
         task, receipt, prepared, executable = self.registered_exhausted_codex()
         at = int(tasks.datetime.now(tasks.timezone.utc).timestamp())

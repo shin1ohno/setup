@@ -1576,10 +1576,19 @@ def selection_inputs(root, task, document, at, *, allow_reserved=False, pending_
         raise ValueError('exclusion_violation_needs_owner')
     directory = task_path(root, task['id']).parent
     proposal = quota.selection_request(document, task, directory, placement.owner_epoch(task))
+    tool_declarations = None
     if proposal['required_tools']:
         verifier = getattr(placement, 'verify_required_tools', None)
-        if verifier is None or verifier(root, task, proposal) is not True:
+        evidence = verifier(root, task, proposal, document) if verifier is not None else None
+        if (not isinstance(evidence, dict) or evidence.get('schema') != 'required-tools-declaration-v1'
+                or evidence.get('evidence_class') != placement.REQUIRED_TOOL_EVIDENCE_CLASS
+                or {(item.get('harness'), item.get('tool')) for item in evidence.get('declarations') or []}
+                != {(name, tool) for name in proposal['candidates'] for tool in proposal['required_tools']}):
             raise ValueError('required tool availability is unverified')
+        # The file hash moves with unrelated config writes; the lease binds the declarations themselves.
+        tool_declarations = {'evidence_class': evidence['evidence_class'], 'declarations': [
+            {key: item[key] for key in ('harness', 'tool', 'path', 'declaration_sha256')}
+            for item in evidence['declarations']]}
     snapshot = lineage_snapshot(root, task)
     if snapshot['spent'] > task['max_attempts'] or (snapshot['spent'] == task['max_attempts'] and not allow_reserved):
         raise ValueError('attempt budget exhausted over request lineage')
@@ -1672,9 +1681,14 @@ def selection_inputs(root, task, document, at, *, allow_reserved=False, pending_
                          for name, item in verified_plans.items()},
                'lineage_digest': snapshot['digest'], 'index_head': snapshot['index_head'],
                'hold': task.get('policy_hold'), 'quota_episode': task.get('quota_episode')}
+    if tool_declarations is not None:
+        context['required_tools'] = tool_declarations
     decision = quota.selection_proposal(context, candidates, signals, at)
-    return {'authority': 'proposal_only', 'context': context, 'decision': decision,
-            'signals': signals, 'excluded': proposal['excluded']}
+    result = {'authority': 'proposal_only', 'context': context, 'decision': decision,
+              'signals': signals, 'excluded': proposal['excluded']}
+    if tool_declarations is not None:
+        result['tool_evidence'] = evidence
+    return result
 
 
 def verify_current_selection(root, task, *, allow_reserved=False, pending_allocation=None, pending_start=None):
@@ -2480,6 +2494,8 @@ def run(args, root):
                 task['quota_selection'] = {'source': {'path': str(args.selection_file), 'sha256': args.selection_sha256},
                                            'context': proposal['context'], 'decision': proposal['decision'],
                                            'signals': proposal['signals'], 'excluded': proposal['excluded']}
+                if proposal.get('tool_evidence'):
+                    task['quota_selection']['tool_evidence'] = proposal['tool_evidence']
                 if continuing and outcome.get('selected') == attempt.get('kind'):
                     task['quota_selection']['reservation'] = reservation
             else:

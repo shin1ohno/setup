@@ -458,6 +458,68 @@ def verify_floor_options(root, task, options):
     return True
 
 
+# Controller amendment Z1 (answer-3-required-tools.md): only a declaration is checked, never a connection.
+REQUIRED_TOOL_EVIDENCE_CLASS = 'declared in deployed config; connection and auth not verified'
+
+
+def private_config_bytes(path):
+    """Read a setup-managed config the candidate runs with; it must be an owned private regular file."""
+    path = Path(path)
+    if not path.is_absolute():
+        raise ValueError('tool declaration file must be absolute')
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise ValueError('tool declaration file must be a private regular file')
+    return read_bytes(path)
+
+
+def verify_required_tools(root, task, proposal, document):
+    """Each required `mcp:<server>` must be declared in every eligible candidate's own config."""
+    tools = proposal.get('required_tools') if isinstance(proposal, dict) else None
+    if not isinstance(tools, list) or not tools or not isinstance(document, dict):
+        return False
+    servers = []
+    for tool in tools:
+        match = re.fullmatch(r'mcp:([A-Za-z0-9_.-]{1,64})', str(tool))
+        if not match:
+            return False
+        servers.append(match.group(1))
+    home = Path.home()
+    declarations = []
+    for name in proposal.get('candidates') or []:
+        if name == 'codex':
+            reference = (document.get('plans') or {}).get('codex') or {}
+            raw = read_bytes(reference.get('path') or '', limit=DOC_LIMIT)
+            if hashlib.sha256(raw).hexdigest() != reference.get('sha256'):
+                return False
+            plan = json.loads(raw)
+            codex_home = home / '.agents' / 'codex-homes' / str(proposal.get('profile'))
+            if not isinstance(plan, dict) or plan.get('codex_home') != str(codex_home):
+                return False
+            path = codex_home / 'config.toml'
+            raw = private_config_bytes(path)
+            declared = tomllib.loads(raw.decode('utf-8')).get('mcp_servers')
+        elif name == 'claude':
+            path = home / '.claude.json'
+            raw = private_config_bytes(path)
+            declared = json.loads(raw).get('mcpServers')
+        else:
+            raise ValueError('required tool declarations are unverifiable for agy')
+        if not isinstance(declared, dict):
+            return False
+        for tool, server in zip(tools, servers):
+            entry = declared.get(server)
+            if not isinstance(entry, dict) or not entry:
+                return False
+            declarations.append({'harness': name, 'tool': tool, 'path': str(path),
+                                 'file_sha256': hashlib.sha256(raw).hexdigest(),
+                                 'declaration_sha256': hashlib.sha256(compact(entry).encode()).hexdigest()})
+    if not declarations:
+        return False
+    return {'schema': 'required-tools-declaration-v1', 'evidence_class': REQUIRED_TOOL_EVIDENCE_CLASS,
+            'declarations': declarations}
+
+
 def verify_installed_codex_executable(executable):
     return inspect_installed_codex(Path.home())['native_executable'] == str(executable)
 
