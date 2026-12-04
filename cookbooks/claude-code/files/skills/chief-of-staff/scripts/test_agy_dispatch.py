@@ -562,6 +562,67 @@ class DeploymentContractTest(unittest.TestCase):
             quota.agy_cell('CoS itself', failed_check=True)
 
 
+def deployed_new_examples():
+    """Every `tasks.py new` command in a fenced block of a deployed Markdown file."""
+    import re
+    recipe = (COOKBOOK / 'chief-of-staff-skill.rb').read_text()
+    deployed = re.findall(r'%w\(([^)]*)\)\.each do \|file_name\|', recipe)[0].split()
+    found = []
+    for name in deployed:
+        if not name.endswith('.md'):
+            continue
+        text = (SKILL / name).read_text()
+        for block in re.findall(r'```[a-z]*\n(.*?)```', text, re.S):
+            joined = block.replace('\\\n', ' ')
+            for line in joined.splitlines():
+                match = re.search(r'tasks\.py"? new (.*)$|\$ledger"? new (.*)$', line)
+                if match:
+                    found.append((name, (match.group(1) or match.group(2)).strip()))
+    return found
+
+
+def expand_example(command):
+    """Placeholders become inert fixture values; documented optional repeats are dropped."""
+    import re
+    import shlex
+    command = re.sub(r'\[[^\]]*\.\.\.\]', '', command)
+    command = re.sub(r'<([a-z_]+(?:\|[a-z_]+)+)>', lambda m: m.group(1).split('|')[0], command)
+    command = re.sub(r'<[^>]+>', 'fixture-value', command)
+    return ['new', *shlex.split(command)]
+
+
+class DeployedExampleTest(unittest.TestCase):
+    def test_all_deployed_new_examples_parse_explicit_contract(self):
+        import contextlib
+        import io
+        examples = deployed_new_examples()
+        sources = {name for name, _ in examples}
+        self.assertIn('references/linear.md', sources)
+        self.assertIn('references/dispatch.md', sources)
+        for name, command in examples:
+            argv = expand_example(command)
+            with self.subTest(source=name, command=command):
+                try:
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        args = tasks.parser().parse_args(argv)
+                except SystemExit:
+                    self.fail('deployed new example does not parse: ' + name + ': ' + command)
+                self.assertIn(args.quota_policy, {'auto-v1', 'legacy'})
+                self.assertTrue(str(args.owner_request_ref))
+                self.assertTrue(args.action_id)
+                self.assertIn(args.workspace_mode, {'repository_read', 'repository_write', 'no_repository'})
+                if args.quota_policy == 'legacy':
+                    self.assertTrue((args.legacy_reason or '').strip())
+        # The parser itself refuses an example that omits any required contract option.
+        base = expand_example(dict(examples)['references/linear.md'])
+        for option in ('--quota-policy', '--owner-request-ref', '--action-id', '--workspace-mode'):
+            if option not in base:
+                continue  # already reported by the example assertions above
+            index = base.index(option)
+            with self.subTest(missing=option), self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                tasks.parser().parse_args(base[:index] + base[index + 2:])
+
 class MutationRunnerTest(unittest.TestCase):
     """B09/T7: the focused runner must reject survivors, import errors, zero-test and missing targets."""
     ANCHOR = "if len(matches) != 1:\n        raise ValueError('Codex rollout discovery did not find exactly one match')"
