@@ -401,6 +401,11 @@ while IFS= read -r r; do
     out=$(run_cmd "$r $SHA_B")
     assert_eq "s5 hosts.json role $r → would_refuse 0" 0 "$(would_refuse)"
     assert_eq "s5 hosts.json role $r → still converges" success "$(status_of "$out")"
+    # A second same-SHA call must throttle: the state-file role sanitizer
+    # accepts every live role (else that host converges every cycle).
+    out=$(run_cmd "$r $SHA_B")
+    assert_eq "s5 hosts.json role $r → second call up_to_date" up_to_date "$(status_of "$out")"
+    assert_eq "s5 hosts.json role $r → up_to_date verified for the SHA" "$SHA_B" "$(grep -oE 'verified_sha=[a-f0-9]+' <<<"$out" | cut -d= -f2)"
     ts_v=$(grammar_ts)
     if [[ "$ts_v" =~ ^[0-9]+$ && "$ts_v" -ge "$t0" ]]; then ok "s5 $r timestamp is fresh"; else bad "s5 $r timestamp [$ts_v] older than $t0"; fi
     roles_checked=$((roles_checked+1))

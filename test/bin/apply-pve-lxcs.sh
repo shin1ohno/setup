@@ -148,11 +148,12 @@ cp "$T/hosts.json.bak" "$T/hosts.json"
 echo "== the runner's lock is honoured"
 (
   exec 9>"$T/auto-mitamae.lock"; flock -n 9
-  : > "$LOG"
+  : > "$LOG"; echo recorded > "$T/apply-state"
   APPLY_PVE_LXCS_LOCK_WAIT_SEC=1 PATH="$T/bin:$PATH" bash "$TOOL" --sha "$SHA" alpha >"$T/out" 2>"$T/err"; echo $? > "$T/rc"
 )
 assert_eq "lock held → the host fails" 1 "$(rc)"
 assert_eq "lock held → mitamae not run" 0 "$(grep -c '^mitamae ' "$LOG")"
+assert_eq "lock held → the runner's apply-state is untouched (deleted only inside the lock)" recorded "$(cat "$T/apply-state" 2>/dev/null)"
 
 echo "== a terminal on stdin never reaches mitamae (require_external_auth's TTY path)"
 if command -v script >/dev/null 2>&1; then
@@ -184,6 +185,15 @@ tool_lock=$(sed -n 's/^LOCK_FILE="\${APPLY_PVE_LXCS_LOCK_FILE:-\(.*\)}"$/\1/p' "
 runner_lock=$(sed -n 's/^lock_file="\${AUTO_MITAMAE_LOCK_FILE:-\(.*\)}"$/\1/p' "$REPO/cookbooks/auto-mitamae-target/files/mitamae-runner.sh")
 assert_eq "apply-pve-lxcs default lock = mitamae-runner default lock" "$runner_lock" "$tool_lock"
 if [[ -n "$tool_lock" ]]; then ok "default lock path found ($tool_lock)"; else bad "default lock path not found in $TOOL"; fi
+
+echo "== the default apply-state is the runner's"
+# shellcheck disable=SC2016  # the $ in the sed patterns is literal
+tool_state=$(sed -n 's/^STATE_FILE="\${APPLY_PVE_LXCS_STATE_FILE:-\(.*\)}"$/\1/p' "$TOOL")
+# shellcheck disable=SC2016
+runner_state_dir=$(sed -n 's/^STATE_DIR="\${AUTO_MITAMAE_STATE_DIR:-\(.*\)}"$/\1/p' "$REPO/cookbooks/auto-mitamae-target/files/mitamae-runner.sh")
+runner_state_file=$(grep -c '^STATE_FILE="\${STATE_DIR}/apply-state"$' "$REPO/cookbooks/auto-mitamae-target/files/mitamae-runner.sh")
+assert_eq "mitamae-runner keeps its state at STATE_DIR/apply-state" 1 "$runner_state_file"
+assert_eq "apply-pve-lxcs default apply-state = mitamae-runner's" "$runner_state_dir/apply-state" "$tool_state"
 
 echo "== the committed hosts.json parses (positive control on the real push set)"
 unset APPLY_PVE_LXCS_HOSTS_JSON APPLY_PVE_LXCS_SOURCE_REPO
