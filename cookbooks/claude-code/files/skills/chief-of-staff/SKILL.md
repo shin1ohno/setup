@@ -83,9 +83,13 @@ their own Linear children and a controller check between them (dispatch.md,
 
 After compaction, restart or a long gap, and before launching or monitoring a worker, read `references/procedures.md`, section Dispatch and monitor.
 
-Prepare the candidate plans, register the `auto-v1` selection, reserve the
-selected harness/model/effort/profile, then use `tasks.py
-worker-open` with the verified controller and target. New workers, reviewers,
+Worker CLIs are Claude Code, Codex and agy. For `auto-v1` tasks, check quota
+before dispatch: prepare the candidate plans, register the `auto-v1` selection
+(unknown quota starts the first feasible preferred harness; only native exhaustion
+skips it), reserve the selected harness/model/effort/profile, then use `tasks.py
+worker-open` with the verified controller and target. agy runs only on local
+Herdr 1 with its native default profile, which is not instruction-isolated; hc,
+Agent and remote routes refuse it. New workers, reviewers,
 resumes and authorized helpers receive separate tabs in the recorded dedicated
 workspace/space for that controller and target. Both routes preserve the
 controller and owner's current focus, geometry and zoom. Never split an existing
