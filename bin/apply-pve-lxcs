@@ -28,8 +28,17 @@
 # `git ls-remote` (no ref of the local checkout changes). Hosts run one at a
 # time; the exit status is non-zero if any host failed.
 #
+# The converge runs with stdin from /dev/null, as the runner's forced command
+# does: on a terminal, require_external_auth would take its TTY path and, when
+# a gate fails under pve-bootstrap-ssm, switch to another configured profile
+# (on CT 104 the admin one) or wait on stdin while holding the runner's lock.
+# Inside the lock it first deletes /var/lib/auto-mitamae/apply-state, so a
+# failed or interrupted run here is never reported as verified by the runner;
+# the next orchestrator cycle converges again and reports the real result.
+#
 # Test hooks (test/bin/apply-pve-lxcs.sh): APPLY_PVE_LXCS_HOSTS_JSON,
-# APPLY_PVE_LXCS_REPO_PATH, APPLY_PVE_LXCS_LOCK_FILE, APPLY_PVE_LXCS_SOURCE_REPO.
+# APPLY_PVE_LXCS_REPO_PATH, APPLY_PVE_LXCS_LOCK_FILE, APPLY_PVE_LXCS_SOURCE_REPO,
+# APPLY_PVE_LXCS_STATE_FILE, APPLY_PVE_LXCS_PVE_DIR.
 
 set -euo pipefail
 
@@ -39,10 +48,13 @@ HOSTS_JSON="${APPLY_PVE_LXCS_HOSTS_JSON:-$SOURCE_REPO/cookbooks/auto-mitamae-orc
 REPO_PATH="${APPLY_PVE_LXCS_REPO_PATH:-/root/setup}"
 LOCK_FILE="${APPLY_PVE_LXCS_LOCK_FILE:-/var/lock/auto-mitamae.lock}"
 LOCK_WAIT_SEC="${APPLY_PVE_LXCS_LOCK_WAIT_SEC:-900}"
+STATE_FILE="${APPLY_PVE_LXCS_STATE_FILE:-/var/lib/auto-mitamae/apply-state}"
+PVE_DIR="${APPLY_PVE_LXCS_PVE_DIR:-/etc/pve}"
 
 [[ "$REPO_PATH" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "apply-pve-lxcs: bad REPO_PATH [$REPO_PATH]" >&2; exit 2; }
 [[ "$LOCK_FILE" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "apply-pve-lxcs: bad LOCK_FILE [$LOCK_FILE]" >&2; exit 2; }
 [[ "$LOCK_WAIT_SEC" =~ ^[0-9]+$ ]] || { echo "apply-pve-lxcs: bad LOCK_WAIT_SEC [$LOCK_WAIT_SEC]" >&2; exit 2; }
+[[ "$STATE_FILE" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "apply-pve-lxcs: bad STATE_FILE [$STATE_FILE]" >&2; exit 2; }
 
 usage() {
   sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
@@ -77,6 +89,10 @@ if [[ "$all" -eq 1 ]]; then
 fi
 [[ ${#labels[@]} -gt 0 ]] || usage
 
+# Only on the PVE host: elsewhere the null-ct_id row (pve-host) would converge
+# the hypervisor role locally on whatever machine this runs on.
+command -v pct >/dev/null 2>&1 && [[ -d "$PVE_DIR" ]] || die "run this on the PVE host (no pct or no $PVE_DIR here)"
+
 if [[ -z "$sha" ]]; then
   sha=$(git -C "$SOURCE_REPO" ls-remote origin refs/heads/main | awk 'NR == 1 {print $1}')
 fi
@@ -89,6 +105,7 @@ remote_script() { # role
 set -euo pipefail
 exec 9>"$LOCK_FILE"
 flock -w $LOCK_WAIT_SEC 9 || { echo "apply-pve-lxcs: lock $LOCK_FILE busy for ${LOCK_WAIT_SEC}s" >&2; exit 75; }
+rm -f "$STATE_FILE"
 cd "$REPO_PATH"
 git fetch --quiet origin main
 git checkout --quiet --detach $sha
@@ -109,10 +126,10 @@ for label in "${labels[@]}"; do
 
   if [[ -z "$ct_id" ]]; then
     echo "==> $label (local) $role @ $sha"
-    if bash -c "$(remote_script "$role")"; then rc=0; else rc=$?; fi
+    if bash -c "$(remote_script "$role")" </dev/null; then rc=0; else rc=$?; fi
   else
     echo "==> $label (CT $ct_id) $role @ $sha"
-    if pct exec "$ct_id" -- bash -c "$(remote_script "$role")"; then rc=0; else rc=$?; fi
+    if pct exec "$ct_id" -- bash -c "$(remote_script "$role")" </dev/null; then rc=0; else rc=$?; fi
   fi
   if [[ "$rc" -eq 0 ]]; then
     echo "<== $label ok"

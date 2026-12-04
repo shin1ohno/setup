@@ -18,14 +18,15 @@
 #      success / verified up_to_date → fleet host IS contacted
 #   4. A verified same-SHA host is NOT re-applied inside the reconcile window
 #      (mitamae call count stays flat = the ADR 0006 load throttle survives)
-#   5. T1 (role split step 1.1a): the narrow role grammar
-#      ^pve/[a-z0-9-]+\.rb <40-hex>$ runs in report-only mode. Every role of
-#      the committed hosts.json gives would_refuse 0; traversal, absolute,
-#      non-pve, upper-case and SHA-less commands give would_refuse 1; the old
-#      check still decides, so a would-refuse command that the old check
-#      accepts still converges; the metric is written on every invocation.
+#   5. T1 (role split step 1.1b): the role grammar ^pve/[a-z0-9-]+\.rb <40-hex>$
+#      is enforced. Every role of the committed hosts.json is accepted and
+#      gives would_refuse 0; traversal, absolute, non-pve, upper-case,
+#      underscore and SHA-less commands are refused with invalid_command
+#      before any git or mitamae step and give would_refuse 1; the metric is
+#      written on every invocation.
 #   6. T13 (role split phase 2, J2): two hostnames with one role path get
-#      different reconcile_due (the jitter is seeded from the machine).
+#      different reconcile_due (the jitter is seeded from the machine: the
+#      production `hostname -s` call, stubbed through PATH).
 #
 # Exit 0 when every assertion passes; non-zero otherwise. Output is one
 # PASS/FAIL line per assertion plus a final summary — paste it into the PR.
@@ -382,7 +383,7 @@ assert_eq "s3/D5 duplicate host → refused" 1 "$ORC"
 mv "$O/hosts.json.bak" "$O/hosts.json"
 
 # ---------------------------------------------------------------- scenario 5
-echo "== scenario 5 (T1): narrow role grammar in report-only mode"
+echo "== scenario 5 (T1): narrow role grammar, enforced"
 RT="$AUTO_MITAMAE_RUNNER_TEXTFILE_DIR"
 PROM="$RT/auto-mitamae-runner.prom"
 HOSTS_JSON="$REPO/cookbooks/auto-mitamae-orchestrator/files/hosts.json"
@@ -415,18 +416,20 @@ assert_eq "s5 hosts.json includes the PVE host role" 1 "$saw_pve_host"
 assert_eq "s5 metric file is world-readable for node_exporter" 644 "$(stat -c %a "$PROM")"
 assert_eq "s5 no temp file left beside the metric" 0 "$(find "$RT" -name '*.tmp.*' | wc -l | tr -d ' ')"
 
-# Commands the old check accepts but the narrow grammar refuses: report-only,
-# so each still converges and records would_refuse 1.
-for r in ../x.rb /tmp/x.rb pve/../x.rb cookbooks/x.rb pve/Lxc-A.rb pve/lxc_a.rb; do
+# Role paths outside pve/<lower-case-name>.rb: refused before any git or
+# mitamae step, and counted.
+for r in ../x.rb /tmp/x.rb pve/../x.rb cookbooks/x.rb pve/Lxc-A.rb pve/lxc_a.rb pve/sub/x.rb ../pve/lxc-a.rb x/pve/lxc-a.rb; do
     rm -f "$PROM"
-    before=$(calls)
+    before=$(calls); head_before=$(git -C "$T/target" rev-parse HEAD)
     out=$(run_cmd "$r $SHA_B")
+    assert_eq "s5 '$r <sha>' → invalid_command" invalid_command "$(status_of "$out")"
+    assert_eq "s5 '$r <sha>' → exit 1" 1 "$(rc_last)"
     assert_eq "s5 '$r <sha>' → would_refuse 1" 1 "$(would_refuse)"
-    assert_eq "s5 '$r <sha>' still runs in report-only mode" success "$(status_of "$out")"
-    assert_eq "s5 '$r <sha>' ran mitamae" $((before+1)) "$(calls)"
+    assert_eq "s5 '$r <sha>' did not run mitamae" "$before" "$(calls)"
+    assert_eq "s5 '$r <sha>' did not touch the checkout" "$head_before" "$(git -C "$T/target" rev-parse HEAD)"
 done
 
-# Commands the old check refuses: still refused, and still counted.
+# Malformed commands: refused, and counted.
 for c in "pve/lxc-a.rb" "pve/lxc-a.rb ${SHA_B:0:39}" "pve/lxc-a.rb $SHA_B extra" ""; do
     rm -f "$PROM"
     before=$(calls)
@@ -442,6 +445,18 @@ rm -f "$PROM"
 out=$( exec 9>"$T/runner.lock"; flock -n 9; SSH_ORIGINAL_COMMAND="pve/lxc-test.rb $SHA_B" bash "$RUNNER" 2>/dev/null )
 assert_eq "s5 lock_held run" lock_held "$(status_of "$out")"
 assert_eq "s5 lock_held run still writes would_refuse 0" 0 "$(would_refuse)"
+
+# A metric write that fails after mktemp (a full /var: chmod or mv fails)
+# never costs the status line, and leaves no temp file behind.
+for tool in chmod mv; do
+    mkdir -p "$T/fail-$tool"; printf '#!/bin/bash\nexit 1\n' > "$T/fail-$tool/$tool"; chmod +x "$T/fail-$tool/$tool"
+    out=$(PATH="$T/fail-$tool:$PATH" run_cmd "pve/lxc-test.rb $SHA_B")
+    case "$(status_of "$out")" in
+        success|up_to_date) ok "s5 failing $tool in the metric write → runner still answers (= $(status_of "$out"))" ;;
+        *) bad "s5 failing $tool in the metric write broke the runner: [$out]" ;;
+    esac
+    assert_eq "s5 failing $tool → no temp file left" 0 "$(find "$RT" -name '*.tmp.*' | wc -l | tr -d ' ')"
+done
 
 # A missing textfile directory never costs the status line.
 out=$(AUTO_MITAMAE_RUNNER_TEXTFILE_DIR="$T/no-such-dir" run_cmd "pve/lxc-test.rb $SHA_B")
@@ -466,9 +481,11 @@ D=$(( (lo + hi) / 2 ))
 seed_state() { printf 'last_success_sha=%s\nlast_success_role=%s\nlast_success_epoch=%s\nlast_attempt_sha=%s\nlast_attempt_status=success\nlast_attempt_epoch=1\n' "$SHA_B" "$ROLE" "$(( $(date +%s) - D ))" "$SHA_B" > "$T/state/apply-state"; }
 echo success > "$VERDICT"
 seed_state
-out_a=$(AUTO_MITAMAE_HOSTNAME=$HA AUTO_MITAMAE_RECONCILE_INTERVAL_SEC=0 AUTO_MITAMAE_RECONCILE_JITTER_SEC=$JSPAN run_runner "$SHA_B")
+# The production path runs `hostname -s`; a stub on PATH answers per host.
+for h in "$HA" "$HB"; do mkdir -p "$T/host-$h"; printf '#!/bin/bash\n[ "$1" = -s ] || exit 64\necho %s\n' "$h" > "$T/host-$h/hostname"; chmod +x "$T/host-$h/hostname"; done
+out_a=$(PATH="$T/host-$HA:$PATH" AUTO_MITAMAE_RECONCILE_INTERVAL_SEC=0 AUTO_MITAMAE_RECONCILE_JITTER_SEC=$JSPAN run_runner "$SHA_B")
 seed_state
-out_b=$(AUTO_MITAMAE_HOSTNAME=$HB AUTO_MITAMAE_RECONCILE_INTERVAL_SEC=0 AUTO_MITAMAE_RECONCILE_JITTER_SEC=$JSPAN run_runner "$SHA_B")
+out_b=$(PATH="$T/host-$HB:$PATH" AUTO_MITAMAE_RECONCILE_INTERVAL_SEC=0 AUTO_MITAMAE_RECONCILE_JITTER_SEC=$JSPAN run_runner "$SHA_B")
 exp_a=success; [[ "$D" -lt "$ja" ]] && exp_a=up_to_date
 exp_b=success; [[ "$D" -lt "$jb" ]] && exp_b=up_to_date
 assert_eq "s6 $HA (jitter $ja, success ${D}s ago)" "$exp_a" "$(status_of "$out_a")"

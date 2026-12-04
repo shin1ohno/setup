@@ -389,6 +389,154 @@ class TasksTest(unittest.TestCase):
         self.assertNotIn("waiting_on", task)
         self.assertEqual(task["history"][-1]["cleared_wait"]["task"], other)
 
+    OWNER = "/socket#w1:p1"
+    FIRST = "11111111-1111-1111-1111-111111111111"
+    SECOND = "22222222-2222-2222-2222-222222222222"
+
+    def ledger(self, change=None):
+        path = Path(self.env["COS_STATE_DIR"]) / self.task / "task.json"
+        task = json.loads(path.read_text())
+        if change:
+            change(task)
+            path.write_text(json.dumps(task))
+        return task
+
+    def criteria(self, *extra, ok=True):
+        return self.call("criteria", self.task, "--owner", self.OWNER, "--acceptance", "Changed check",
+                         "--note", "Owner changed the goal", *extra, ok=ok)
+
+    def three_attempts(self):
+        """Attempts 1 and 2 end by criteria; attempt 3 is live, as after a re-filed run."""
+        self.attempt()
+        self.update("running")
+        self.criteria("--end-attempt")
+        self.attempt()
+        self.criteria("--end-attempt")
+        self.attempt()
+        self.update("running")
+
+        def sessions(task):
+            task["attempts"][0]["native_session"] = self.FIRST
+            task["attempts"][1]["observed_session"] = self.SECOND
+        self.ledger(sessions)
+        evidence = Path(self.tmp.name) / "no-background-work.txt"
+        evidence.write_text("worker transcript shows no background waits")
+        return str(evidence)
+
+    def settle(self, number, session, evidence, *extra, ok=True):
+        return self.call("settle", self.task, "--owner", self.OWNER, "--attempt", str(number),
+                         "--session-id", session, "--evidence", evidence,
+                         "--note", "Transcript shows the run finished", *extra, ok=ok)
+
+    def test_criteria_refuses_a_live_attempt_without_end_attempt(self):
+        self.attempt()
+        for state in ("starting", "running"):
+            if state == "running":
+                self.update("running")
+            before = self.ledger()
+            error = self.criteria(ok=False)["error"]
+            self.assertIn("attempt 1", error)
+            self.assertIn(state, error)
+            self.assertIn("--end-attempt", error)
+            self.assertEqual(self.ledger(), before)
+        result = self.criteria("--end-attempt")
+        self.assertEqual(result["ended_attempt"], 1)
+        task = result["task"]
+        self.assertEqual(task["state"], "retry")
+        self.assertIn("ended_at", task["attempts"][0])
+        self.assertEqual(task["acceptance"], ["Changed check"])
+        self.assertEqual(task["history"][-1]["criteria_change"]["attempt"], 1)
+        self.attempt()
+        result = self.criteria("--end-attempt")
+        self.assertEqual(result["ended_attempt"], 2)
+        self.assertEqual(result["task"]["state"], "retry")
+
+    def test_criteria_outside_a_live_attempt_is_unchanged(self):
+        result = self.criteria()
+        self.assertNotIn("ended_attempt", result)
+        self.assertEqual(result["task"]["state"], "queued")
+        self.attempt()
+        self.update("running")
+        self.update("reviewing")
+        result = self.criteria()
+        self.assertNotIn("ended_attempt", result)
+        self.assertEqual(result["task"]["state"], "retry")
+        self.assertIn("ended_at", result["task"]["attempts"][0])
+        self.attempt()
+        self.needs_user(self.task)
+        result = self.criteria("--end-attempt")
+        self.assertNotIn("ended_attempt", result)
+        self.assertEqual(result["task"]["state"], "retry")
+        result = self.criteria()
+        self.assertNotIn("ended_attempt", result)
+        self.call("update", self.task, "--state", "cancelled", "--note", "Dropped")
+        self.assertIn("completed task", self.criteria(ok=False)["error"])
+        self.assertIn("completed task", self.criteria("--end-attempt", ok=False)["error"])
+
+    def test_settle_records_an_ended_earlier_attempt_only(self):
+        evidence = self.three_attempts()
+        before = self.ledger()
+        refusals = [
+            ((3, self.FIRST, evidence), "latest attempt"),
+            ((4, self.FIRST, evidence), "no such attempt"),
+            ((1, self.SECOND, evidence), "matches neither"),
+            ((2, self.FIRST, evidence), "matches neither"),
+            ((1, "not-a-uuid", evidence), "session UUID"),
+            ((1, self.FIRST, "no-background-work.txt"), "absolute regular file"),
+            ((1, self.FIRST, evidence + ".missing"), "absolute regular file"),
+            ((1, self.FIRST, self.tmp.name), "absolute regular file"),
+        ]
+        for argv, message in refusals:
+            with self.subTest(argv=argv):
+                self.assertIn(message, self.settle(*argv, ok=False)["error"])
+                self.assertEqual(self.ledger(), before)
+        link = Path(self.tmp.name) / "evidence-link.txt"
+        link.symlink_to(evidence)
+        self.assertIn("regular file", self.settle(1, self.FIRST, str(link), ok=False)["error"])
+        self.assertIn("--session-id", self.call(
+            "settle", self.task, "--owner", self.OWNER, "--attempt", "1", "--evidence", evidence,
+            "--note", "No session", ok=False)["error"])
+        self.assertIn("owner", self.call(
+            "settle", self.task, "--attempt", "1", "--session-id", self.FIRST,
+            "--evidence", evidence, "--note", "No owner", ok=False)["error"])
+        self.assertEqual(self.ledger(), before)
+
+        result = self.settle(1, self.FIRST, evidence)
+        self.assertEqual(result["settled_attempt"], 1)
+        task = result["task"]
+        self.assertEqual(task["state"], "running")
+        self.assertNotIn("worker_settled", task)
+        self.assertEqual(task["attempts"], before["attempts"])
+        self.assertEqual(task["history"][:-1], before["history"])
+        self.assertEqual(task["history"][-1]["settlement"],
+                         {"attempt": 1, "native_session": self.FIRST, "no_background_work": True})
+        self.assertEqual(task["history"][-1]["evidence"], [evidence])
+        self.assertIn("already settled", self.settle(1, self.FIRST, evidence, ok=False)["error"])
+        # The observed session also identifies an attempt, in any task state.
+        self.call("update", self.task, "--state", "cancelled", "--note", "Dropped")
+        task = self.settle(2, self.SECOND, evidence)["task"]
+        self.assertEqual(task["state"], "cancelled")
+        self.assertNotIn("worker_settled", task)
+        self.assertEqual(task["history"][-1]["settlement"]["attempt"], 2)
+        self.assertEqual(len([e for e in task["history"] if e.get("settlement")]), 2)
+
+    def test_settle_without_attempt_keeps_the_latest_attempt_path(self):
+        self.three_attempts()
+        self.assertIn("needs-user/cancelled", self.call(
+            "settle", self.task, "--owner", self.OWNER, "--session-id", self.FIRST,
+            "--evidence", "relative evidence", "--note", "Running", ok=False)["error"])
+        self.needs_user(self.task)
+        task = self.call("settle", self.task, "--owner", self.OWNER, "--session-id", self.SECOND,
+                         "--evidence", "relative evidence", "--note", "Settled")["task"]
+        self.assertTrue(task["worker_settled"])
+        self.assertEqual(task["attempts"][-1]["native_session"], self.SECOND)
+        self.assertEqual(task["history"][-1]["settlement"]["attempt"], 3)
+        # An earlier attempt settles separately even after the latest one did.
+        self.assertIn("latest attempt", self.call(
+            "settle", self.task, "--owner", self.OWNER, "--attempt", "3", "--session-id", self.SECOND,
+            "--evidence", str(Path(self.tmp.name) / "no-background-work.txt"), "--note", "x",
+            ok=False)["error"])
+
 
 class RemoteHcObserveTest(unittest.TestCase):
     def setUp(self):
