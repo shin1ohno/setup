@@ -230,7 +230,7 @@ class AgyContractTest(unittest.TestCase):
                 with self.subTest(command=call[0]), self.assertRaisesRegex(ValueError, 'requires envelope-v1 and auto-v1'):
                     tasks.run(tasks.parser().parse_args(call), root)
 
-    def test_agy_reservation_without_quota_selection_fails(self):
+    def test_auto_v1_attempt_requires_current_matching_decision(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             task = {'id': '0011223344556677', 'owner': 'controller', 'contract': 'envelope-v1',
@@ -324,7 +324,7 @@ class NativeQuotaTest(unittest.TestCase):
         evidence['codex'] = {'status': 'infeasible'}
         with self.assertRaises(ValueError):
             quota.eligible_candidates(order, evidence)
-    def test_selection_proposal_expires_and_binds_context_and_native_signals(self):
+    def test_decision_is_recomputed_from_registered_native_evidence(self):
         context = {'task': 'fixture', 'owner_epoch': 'epoch', 'lineage': 'lineage'}
         candidates = ['codex', 'claude']
         signals = {'codex': {'status': 'unknown', 'reason': 'no_positive'}}
@@ -1095,7 +1095,7 @@ class QuotaDecisionTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'avoid rejected operation'):
                 check()
 
-    def test_interruption_question_discloses_scope_and_is_not_consent(self):
+    def test_poststart_codex_agy_exhaustion_asks_once_and_has_all_exits(self):
         question = quota.interruption_question('agy', reset=None, exclusions=[{'digest': 'excluded'}],
                                                remainder='残った検証', unverified=True, hold_generation=2)
         self.assertEqual(question['authority'], 'question_intent_only')
@@ -1388,7 +1388,7 @@ class LineageExecutionTest(unittest.TestCase):
 
 
 class NewTaskOriginTest(unittest.TestCase):
-    def test_read_scope_captures_git_and_untracked_changes_without_attribution(self):
+    def test_codex_writer_uses_task_worktree_and_reader_has_scope_receipt(self):
         repo = self.root / 'read-scope'
         repo.mkdir()
         subprocess.run(['git', 'init', '-q', str(repo)], check=True)
@@ -1493,7 +1493,7 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual(third['quota_episode_history'], [done])
         self.assertEqual(third['quota_episode'], active)
 
-    def test_workspace_attach_binds_real_worktree_and_refuses_foreign_scope(self):
+    def test_task_worktree_owner_receipt_precedes_codex_reserve(self):
         home = self.root / 'home'
         repo = home / 'ManagedProjects' / 'repo'
         repo.mkdir(parents=True)
@@ -1706,7 +1706,7 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'execution cwd changed'):
             tasks.run(launch, self.root)
 
-    def test_historical_evidence_uses_attempt_cwd_not_current_workspace(self):
+    def test_workspace_attach_uses_attempt_frozen_cwd_and_evidence_roots(self):
         old = self.root / 'old-checkout'
         new = self.root / 'new-checkout'
         old.mkdir()
@@ -1747,7 +1747,7 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'historical_context_unverified'):
             tasks.check_file(old_file, task, self.root)
 
-    def test_policy_screen_requires_bound_inspection_and_never_invents_quota(self):
+    def test_spoofed_exhaustion_text_never_authorizes_fallback(self):
         task = tasks.run(self.args(), self.root)['task']
         task['state'] = 'running'
         task['attempts'] = [{'number': 1, 'nonce': 'nonce', 'kind': 'codex',
@@ -3307,7 +3307,7 @@ class ClaudePolicyScanTest(unittest.TestCase):
         self.assertEqual(result['events'][0]['operation_status'], 'unresolved')
         self.assertEqual(result['coverage'], 'coverage_unverified')
 
-    def test_policy_event_holds_only_affected_task_and_deduplicates(self):
+    def test_task_hold_pins_harness_until_question_tool_release(self):
         attempt = {'number': 1, 'kind': 'claude', 'execution_context': {'execution_cwd': '/work/a'}}
         task = {'id': '0011223344556677', 'state': 'running', 'origin': {'request_key': 'r'},
                 'quota_selection': {'selected': 'codex'}, 'quota_episode': {'owner_grant': {'fixture': True}}}
@@ -3328,7 +3328,7 @@ class ClaudePolicyScanTest(unittest.TestCase):
         self.assertEqual(task['policy_hold']['generation'], 2)
         self.assertIsNone(quota.dispatch_gate({'id': 'independent'}, 'codex', 0))
 
-    def test_actual_policy_scan_uses_bound_child_and_persists_hold(self):
+    def test_policy_hold_survives_retry_handoff_and_quota_refresh(self):
         root = self.root / 'ledger'
         root.mkdir()
         attempt = {'number': 1, 'kind': 'claude', 'nonce': 'fixture',
@@ -3409,7 +3409,7 @@ class ClaudePolicyScanTest(unittest.TestCase):
         self.assertEqual(newer['policy_hold']['state'], 'active')
         self.assertEqual(newer['policy_hold']['generation'], 2)
 
-    def test_native_release_cannot_switch_contract(self):
+    def test_question_tool_release_has_exact_task_hold_provenance(self):
         exclusions = [{'category': 'unresolved', 'digest': 'a' * 64}]
         expected = {'task': '0011223344556677', 'path': '/private/request.json', 'native_event_key': 'e' * 64,
                     'generation': 1, 'owner_epoch': 'b' * 64, 'lineage_digest': 'c' * 64,
