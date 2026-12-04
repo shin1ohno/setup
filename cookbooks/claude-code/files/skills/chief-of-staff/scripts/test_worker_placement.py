@@ -319,7 +319,8 @@ class PlacementTest(unittest.TestCase):
         self.addCleanup(shell.stdin.close)
         self.addCleanup(shell.wait)
         self.addCleanup(shell.terminate)
-        worker = {'process': None, 'inject_hold': False, 'wrong_argv': False, 'wrong_pid': False}
+        worker = {'process': None, 'inject_hold': False, 'wrong_argv': False, 'wrong_pid': False,
+                  'screen': 'Rate limit reached; try again later.\n'}
         expected = ['claude', '--model', 'opus', '--effort', 'high', '--append-system-prompt-file',
                     str(self.home / '.agents/profiles/dev.claude.md'), '--session-id',
                     tasks.read_task(self.root, task)['attempts'][-1]['launch_plan']['native_session_id'], 'fixture prompt']
@@ -342,7 +343,7 @@ class PlacementTest(unittest.TestCase):
             if args[:2] == ['agent', 'read']:
                 world.calls.append(copy.deepcopy(argv))
                 self.assertEqual(args[2], expected_name[0])
-                return 'Rate limit reached; try again later.\n'
+                return worker['screen']
             if args[:2] == ['agent', 'start']:
                 world.calls.append(copy.deepcopy(argv))
                 self.assertEqual(args[args.index('--') + 1:], expected[1:])
@@ -438,6 +439,50 @@ class PlacementTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'receipt changed'):
                 placement.verify_policy_binding(self.root, saved, saved['attempts'][-1], binding)
             receipt_path.write_bytes(receipt_bytes)
+            # N12: a pending permission dialog is re-read from the bound live terminal; the
+            # controller's saved file must equal it, and only the evidenced Claude shape counts.
+            dialog = ('Bash command\n  git push -u origin fix/x\nDo you want to proceed?\n'
+                      '\u276f 1. Yes\n  2. Yes, and don\'t ask again\n  3. No, and tell Claude what to do differently (esc)\n')
+            before_dialog = tasks.read_task(self.root, task)
+            screens = iter(range(100))
+            def policy_dialog(text):
+                screen_file = self.root / task / ('policy-screen-%d.txt' % next(screens))
+                screen_file.write_text(text)
+                return tasks.run(tasks.parser().parse_args(['policy-dialog', task, '--owner', self.owner,
+                    '--screen-ref', str(screen_file),
+                    '--screen-sha256', hashlib.sha256(screen_file.read_bytes()).hexdigest()]), self.root)
+            worker['screen'] = dialog
+            with self.assertRaisesRegex(ValueError, 'differs from the bound native terminal'):
+                policy_dialog(dialog.replace('git push', 'git status'))
+            refusals = (('rate dialog', 'Approaching rate limits. Switch models?\nDo you want to proceed?\n'
+                         '\u276f 1. Yes\n  2. No\n', 'never a policy screen'),
+                        ('generic error', 'Error: connection reset by peer\n', 'no recognized native permission dialog'),
+                        ('question in prose', 'I will ask: Do you want to proceed?\nDone.\n',
+                         'no recognized native permission dialog'))
+            for name, text, message in refusals:
+                worker['screen'] = text
+                with self.subTest(screen=name), self.assertRaisesRegex(ValueError, message):
+                    policy_dialog(text)
+            worker['screen'] = dialog
+            worker['wrong_argv'] = True
+            with self.assertRaisesRegex(ValueError, 'argv differs'):
+                policy_dialog(dialog)
+            worker['wrong_argv'] = False
+            self.assertNotIn('policy_hold', tasks.read_task(self.root, task))
+            codex = dict(saved['attempts'][-1], kind='codex')
+            with self.assertRaisesRegex(ValueError, 'no evidenced native permission dialog shape for codex'):
+                placement.verify_policy_screen(self.root, saved, codex, self.root / task / 'policy-screen-0.txt', '0' * 64)
+            try:
+                recorded = policy_dialog(dialog)
+            except ValueError as error:
+                self.fail('the live Claude permission dialog was refused: ' + str(error))
+            self.assertTrue(recorded['recorded'])
+            held = tasks.read_task(self.root, task)
+            self.assertEqual((held['policy_hold']['classification'], held['policy_hold']['source_receipt']['line']),
+                             ('policy_unclassified', 3))
+            self.assertEqual(held['state'], 'needs-user')
+            tasks.save_task(self.root, before_dialog)
+            worker['screen'] = 'Rate limit reached; try again later.\n'
             raw = native_log.read_bytes()
             native_log.write_bytes(raw.replace(b'"opus"', b'"fake"'))
             with self.assertRaisesRegex(ValueError, 'prefix changed'):

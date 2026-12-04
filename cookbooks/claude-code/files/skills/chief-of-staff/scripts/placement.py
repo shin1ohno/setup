@@ -3656,6 +3656,46 @@ def verify_hc_stopped_attempt(root, task, attempt):
             'process_group': process['process_group'], 'session': process['session'], 'attribution_scan': scan}
 
 
+# The only evidenced native permission dialog shape: Claude Code's prompt with numbered
+# Yes/No options (evals/blocked-on-dialog/files/pane-tail.txt). Codex and agy have none.
+CLAUDE_PERMISSION_DIALOG = 'Do you want to proceed?'
+LIMIT_SCREEN_TOKENS = ('usage limit', 'rate limit', 'quota exceeded', 'limit reached')
+
+
+def verify_policy_screen(root, task, attempt, path, digest):
+    """N12: re-read the bound live native terminal; caller text alone never creates a hold."""
+    from types import SimpleNamespace
+    if attempt.get('kind') != 'claude':
+        raise ValueError('no evidenced native permission dialog shape for ' + str(attempt.get('kind')))
+    member = attempt.get('placement') or {}
+    target = member.get('target') or {}
+    session = attempt.get('native_session') or attempt.get('observed_session')
+    if (target.get('machine_id') or target.get('route') != 'herdr1' or not member.get('terminal_id')
+            or not attempt.get('native_started') or not isinstance(session, str) or not session):
+        raise ValueError('policy screen requires a started local Herdr native worker')
+    if verify_started_attempt(root, task, attempt) is not True:
+        raise ValueError('policy screen worker process is not verified')
+    backend = adapter(task['owner'], SimpleNamespace(hc_session=None, herdr_session=target['session'], machine=None))
+    if backend.target != target:
+        raise ValueError('policy screen target changed')
+    validate_binding(root, task, attempt, member.get('pane'), member.get('terminal_id'), backend=backend)
+    live = backend.call('agent', 'read', attempt['agent'], '--source', 'recent-unwrapped', '--lines', '40', raw=True)
+    raw = read_bytes(path, limit=DOC_LIMIT)
+    if not isinstance(live, str) or live.encode('utf-8') != raw or hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError('policy screen differs from the bound native terminal')
+    if any(token in live.lower() for token in LIMIT_SCREEN_TOKENS):
+        raise ValueError('a usage or rate-limit dialog is never a policy screen')
+    lines = live.splitlines()
+    for index, line in enumerate(lines):
+        if CLAUDE_PERMISSION_DIALOG in line:
+            options = '\n'.join(lines[index + 1:index + 6])
+            if re.search(r'\b1\. Yes\b', options) and re.search(r'\b\d\. No\b', options):
+                return {'classification': 'policy_unclassified', 'attempt': attempt['number'],
+                        'nonce': attempt['nonce'], 'host': socket.gethostname(), 'session': session,
+                        'receipt_sha256': digest, 'line': index + 1}
+    raise ValueError('screen shows no recognized native permission dialog')
+
+
 def capture_interruption_screen(root, task, attempt):
     """Read the bound native terminal; callers cannot supply screen bytes."""
     from types import SimpleNamespace
