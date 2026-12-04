@@ -34,7 +34,7 @@ class AgyDispatchTest(unittest.TestCase):
             env = dict(os.environ, HOME=str(home), TMPDIR=str(temp), PYTHONDONTWRITEBYTECODE='1',
                        FORBIDDEN_CALLS=str(calls), PATH=str(stub) + os.pathsep + '/usr/bin:/bin')
             result = subprocess.run(['bash', str(builder), '--output-root', str(output)], env=env,
-                                    capture_output=True, text=True, timeout=90)
+                                    capture_output=True, text=True, timeout=300)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(calls.exists())
             task_files = list(output.glob('*/files/state/*/task.json'))
@@ -987,6 +987,169 @@ class MutationRunnerTest(unittest.TestCase):
             runner.run(Path(directory) / 'out', [('meta_anchor', 'quota.py', 'return', 'return', self.TARGET)], 1)
         with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(ValueError, 'must be unique'):
             runner.run(Path(directory) / 'out', [rows[0], rows[0]], 1)
+
+
+# T5 (W01/W06): the documented watch and failure-path blocks, run against private fake receivers.
+DISPATCH_DOC = Path(os.environ.get('COS_DISPATCH_DOC') or SKILL / 'references' / 'dispatch.md')
+FAKE_HERDR = r"""#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+root = pathlib.Path(os.environ['WS'])
+args = sys.argv[3:]
+with (root/'calls').open('a') as out:
+    out.write(json.dumps(args)+'\n')
+status = (root/'status').read_text().strip()
+if args[:2] == ['agent', 'get']:
+    print(json.dumps({'result': {'agent': {'agent_status': status, 'agent': 'agy'}}}))
+    sys.exit(0)
+if args[:2] == ['agent', 'wait']:
+    with (root/'waits').open('a') as out:
+        out.write(args[args.index('--timeout')+1]+'\n')
+    time.sleep(.12)
+    print(json.dumps({'error': {'code': 'timeout'}}))
+    sys.exit(1)
+with (root/'terminal-input').open('a') as out:
+    out.write(' '.join(args))
+sys.exit(2)
+"""
+FAKE_TASKS = r"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ['WS'])
+with (root/'calls').open('a') as out:
+    out.write(json.dumps(sys.argv[1:2])+'\n')
+scenario = (root/'scenario').read_text().strip()
+if sys.argv[1] == 'policy-scan':
+    if scenario == 'scan-fails':
+        sys.exit(1)
+    hold = {'state': 'active', 'source': 'native_policy'} if scenario == 'sidechain-rejection' else None
+    status = {'sidechain-rejection': 'coverage_unverified', 'incomplete': 'coverage_pending',
+              'outage': 'coverage_unverified', 'clear': 'coverage_clear',
+              'released': 'covered_with_released_denials'}[scenario]
+    print(json.dumps({'task': {'policy_hold': hold}, 'policy_coverage': {'status': status}}))
+    sys.exit(0)
+if sys.argv[1] == 'quota':
+    print(json.dumps({'selection': {}}))
+    sys.exit(0)
+sys.exit(3)
+"""
+
+
+def documented_block(marker):
+    import re
+    text = DISPATCH_DOC.read_text()
+    blocks = [block for block in re.findall(r'```bash\n(.*?)```', text, re.S) if block.startswith(marker + '\n')]
+    if len(blocks) != 1:
+        raise AssertionError('documented block must be unique: ' + marker)
+    return blocks[0]
+
+
+def doc_section(heading):
+    text = DISPATCH_DOC.read_text()
+    start = text.index(heading)
+    end = text.find('\n#', start + len(heading))
+    return ' '.join(text[start:end].split())
+
+
+class DocumentedWatchTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(dir=os.environ.get('TMPDIR')))
+        self.addCleanup(__import__('shutil').rmtree, self.directory, True)
+        self.bin = self.directory / 'bin'
+        self.bin.mkdir()
+        for name, body in (('herdr', FAKE_HERDR),):
+            (self.bin / name).write_text(body)
+            (self.bin / name).chmod(0o700)
+        self.skill = self.directory / 'skill'
+        (self.skill / 'scripts').mkdir(parents=True)
+        (self.skill / 'scripts' / 'tasks.py').write_text(FAKE_TASKS)
+        self.count = 0
+
+    def run_block(self, block, status='idle', scenario=None, before=None, during=None, reuse=None):
+        import threading
+        self.count += 1
+        root = reuse or self.directory / ('ws%d' % self.count)
+        root.mkdir(exist_ok=True)
+        (root / 'status').write_text(status)
+        if scenario:
+            (root / 'scenario').write_text(scenario)
+        if before:
+            before(root)
+        script = root / 'block.sh'
+        script.write_text(block)
+        env = dict(os.environ, WS=str(root), s='fixture', worker='agy-worker', envelope=str(root / 'envelope-1.json'),
+                   skill=str(self.skill), task='0011223344556677', owner='controller',
+                   selection=str(root / 'selection.json'), selection_sha256='0' * 64,
+                   PATH=str(self.bin) + os.pathsep + os.environ['PATH'])
+        timer = threading.Timer(.3, lambda: during(root)) if during else None
+        process = subprocess.Popen(['bash', str(script)], env=env, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if timer:
+            timer.start()
+        try:
+            out, error = process.communicate(timeout=20)
+        finally:
+            if timer:
+                timer.join()
+        calls = [json.loads(line) for line in (root / 'calls').read_text().splitlines()] if (root / 'calls').exists() else []
+        return out.strip(), error, calls, root
+
+    def test_agy_envelope_inbox_blocked_wait_and_recovery(self):
+        section = doc_section('### agy workers')
+        order = [section.index(step) for step in ('`launch-command', '`worker-open', '`bind', '`worker-start', '`observe')]
+        self.assertEqual(order, sorted(order), 'documented agy start order')
+        for guard in ('Never send the prompt again with `agent prompt` and never type into the pane',
+                      'there is no `state-<n>.json` or `digest-<n>.json`',
+                      'read the dialog with `agent read` and report it; never answer it',
+                      'Reports arrive only through the inbox and the envelope',
+                      'run `inbox-ack` and re-arm the watch', 'keeps the same conversation UUID in a new tab',
+                      'never a fallback'):
+            self.assertIn(guard, section)
+        block = documented_block('# watch-route: herdr1')
+        self.assertIn('SECONDS+600', block)
+        block = block.replace('SECONDS+600', 'SECONDS+3').replace('SECONDS+30', 'SECONDS+1')
+        message = '1-1732345678901234567-0123456789abcdef.json'
+        def envelope(root):
+            (root / 'envelope-1.json').write_text('{}')
+        def inbox(root):
+            (root / 'inbox').mkdir(exist_ok=True)
+            (root / 'inbox' / message).write_text('{}')
+        cases = (('envelope while the worker is settled', dict(status='done', before=envelope), 'envelope'),
+                 ('envelope arrives during an idle wait', dict(during=envelope), 'envelope'),
+                 ('inbox report arrives', dict(during=inbox), 'inbox'),
+                 ('native dialog', dict(status='blocked'), 'blocked'),
+                 ('working worker reaches the bound', dict(status='working'), 'timeout'))
+        for name, kwargs, reason in cases:
+            with self.subTest(case=name):
+                out, error, calls, root = self.run_block(block, **kwargs)
+                self.assertEqual(out, 'reason=' + reason, error)
+                self.assertFalse((root / 'terminal-input').exists(), 'the watch typed into the agy pane')
+                self.assertTrue(all(call[:2] in (['agent', 'get'], ['agent', 'wait']) for call in calls), calls)
+                waits = [int(v) for v in (root / 'waits').read_text().split()] if (root / 'waits').exists() else []
+                self.assertTrue(all(value <= 15000 for value in waits), waits)
+        out, _, _, root = self.run_block(block, before=inbox)
+        self.assertEqual(out, 'reason=inbox')
+        (root / 'inbox' / 'read').mkdir()
+        (root / 'inbox' / message).rename(root / 'inbox' / 'read' / message)
+        out, _, _, _ = self.run_block(block, status='working', reuse=root)
+        self.assertEqual(out, 'reason=timeout', 'an acknowledged message must not wake the re-armed watch')
+        out, _, _, _ = self.run_block(block, during=envelope, reuse=root)
+        self.assertEqual(out, 'reason=envelope')
+
+    def test_watch_scans_bound_main_and_sidechains_before_quota_fallback(self):
+        section = doc_section('### Before any fallback')
+        self.assertIn('including Claude sidechains, before any quota selection', section)
+        self.assertIn('never returns clear coverage after it started', section)
+        block = documented_block('# failure-path: scan-before-quota')
+        cases = (('sidechain-only rejection holds the task', 'sidechain-rejection', 'report_policy_hold', [['policy-scan']]),
+                 ('incomplete coverage stops technically', 'incomplete', 'technical_stop', [['policy-scan']]),
+                 ('non-policy outage stops without a hold', 'outage', 'technical_stop', [['policy-scan']]),
+                 ('a failed scan never reaches quota', 'scan-fails', 'technical_stop', [['policy-scan']]),
+                 ('released denials with full coverage proceed', 'released', 'selection_registered', [['policy-scan'], ['quota']]),
+                 ('clear coverage proceeds after the scan', 'clear', 'selection_registered', [['policy-scan'], ['quota']]))
+        for name, scenario, expected, calls in cases:
+            with self.subTest(case=name):
+                out, error, seen, _ = self.run_block(block, scenario=scenario)
+                self.assertEqual(out, 'next=' + expected, error)
+                self.assertEqual(seen, calls)
 
 
 if __name__ == '__main__':

@@ -1387,6 +1387,64 @@ A route that cannot carry the profile text, the model and the effort together
 cannot meet a profile-isolated acceptance; use another route or report that
 blocker. The same rendered artifact supplies every route.
 
+### agy workers
+
+agy runs only as an `auto-v1` worker on local `herdr1`, with one of the five
+model IDs in the model table and the matching effort. Its native default is not
+profile-isolated (`profile_isolated: false`). Prepare the task-local default
+plan with `worker-profile prepare --harness agy --route herdr1`, register the
+quota selection, then reserve with `tasks.py attempt <task> --owner <owner>
+--kind agy --route herdr1 --default-plan <task-dir>/<plan>.json --model <id>
+--effort <level>`. Start it through the ledger in this order:
+
+1. `launch-command --prompt <launch-prompt>` freezes the first request; the
+   prompt is in the frozen argv once.
+2. `worker-open --herdr-session <s> --launch-file <task-dir>/<launch>.json`
+   allocates a shell tab only.
+3. `bind --pane <id> --terminal-id <id>` records the allocation as
+   `allocated_not_started`.
+4. `worker-start` journals the start intent, starts the frozen argv and reads
+   back the live argv and executable.
+5. `observe` reads the native transcript and cache; only a completed model
+   response counts.
+
+Never send the prompt again with `agent prompt` and never type into the pane.
+A resumed agy worker (`attempt --reuse-agent`) keeps the same conversation UUID
+in a new tab and freezes a new turn request; `settle --session-id <uuid>` comes
+first. The `herdr1` watch block (`# watch-route: herdr1`) applies unchanged. agy has no Claude
+hooks, so there is no `state-<n>.json` or `digest-<n>.json`: on
+`reason=blocked` read the dialog with `agent read` and report it; never answer
+it. Reports arrive only through the inbox and the envelope; after acting on an
+inbox message run `inbox-ack` and re-arm the watch. After a stop, a quota or
+usage screen goes through `interruption-inspect` and the owner question with
+quota unknown, never a fallback; agy has no read-only status, so only a known
+reset or the owner's answer ends that wait. An `auto-v1` agy task has no
+helpers.
+
+### Before any fallback
+
+Before a quota step after a watch ends (`idle`, `gone`, `transport`, a worker
+report of a stop) run this block with `skill`, `task`, `owner`, `selection` and
+`selection_sha256` set. It scans the bound native transcript, including Claude
+sidechains, before any quota selection; a policy hold or incomplete coverage
+stops it. A Codex or agy attempt never returns clear coverage after it started:
+use the post-start interruption question instead.
+
+```bash
+# failure-path: scan-before-quota
+scan=$(python3 "$skill/scripts/tasks.py" policy-scan "$task" --owner "$owner") || { echo 'next=technical_stop'; exit 0; }
+if [ "$(printf '%s' "$scan" | jq -r '.task.policy_hold.state // empty')" = active ]; then
+  echo 'next=report_policy_hold'; exit 0
+fi
+case "$(printf '%s' "$scan" | jq -r '.policy_coverage.status // empty')" in
+  coverage_clear|covered_with_released_denials) ;;
+  *) echo 'next=technical_stop'; exit 0 ;;
+esac
+python3 "$skill/scripts/tasks.py" quota "$task" --owner "$owner" \
+  --selection-file "$selection" --selection-sha256 "$selection_sha256" > /dev/null || { echo 'next=technical_stop'; exit 0; }
+echo 'next=selection_registered'
+```
+
 ## Remote worker through a saved Herdr machine
 
 Check host classification in `docs/design/claude-session-search.md` first:
