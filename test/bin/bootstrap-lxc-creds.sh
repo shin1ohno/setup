@@ -81,7 +81,7 @@ if [[ -n "$name" ]]; then
   echo "An error occurred (AccessDeniedException) when calling the GetParameter operation: User: $FAKE_ARN is not authorized" >&2; exit 254
 fi
 [[ -f "$FAKE_DIR/sts-fail" ]] && { echo "An error occurred (InvalidClientTokenId)" >&2; exit 254; }
-[[ -f "$FAKE_DIR/sts-sleep" ]] && sleep "$(cat "$FAKE_DIR/sts-sleep")"
+[[ -f "$FAKE_DIR/sts-sleep" ]] && { touch "$FAKE_DIR/sts-started"; sleep "$(cat "$FAKE_DIR/sts-sleep")"; }
 echo "$FAKE_ARN"
 STUB
 chmod +x "$T/bin/"* "$T/target-bin/"*
@@ -102,7 +102,7 @@ reset_fs() {
   cp "$T/target-bin/"* "$T/fs/usr/local/bin/"
   printf '[alertmanager]\naws_access_key_id = AKIAALERTMANAGER0001\naws_secret_access_key = am-secret\n[pve-bootstrap-ssm]\naws_access_key_id = AKIASHAREDKEYRMED001\naws_secret_access_key = %s\n' "$OLD_SAK" > "$T/fs/root/.aws/credentials"
   printf '[profile alertmanager]\nregion = ap-northeast-1\n[profile pve-bootstrap-ssm]\nregion = ap-northeast-1\n[profile default]\nregion = us-west-2\n' > "$T/fs/root/.aws/config"
-  rm -f "$T/stopped" "$T/sts-fail" "$T/sts-sleep"
+  rm -f "$T/stopped" "$T/sts-fail" "$T/sts-sleep" "$T/sts-started"
   cp "$T/fs/root/.aws/config" "$T/config.before"
 }
 run() { : > "$FAKE_LOG"; printf '%s\n%s\n' "$AKID" "$SAK" | PATH="$T/bin:$PATH" bash "$TOOL" "$@" > "$T/out" 2>&1; echo $? > "$T/rc"; }
@@ -213,12 +213,13 @@ echo "== two runs on one CT, home and profile never interleave"
 reset_fs; echo 3 > "$T/sts-sleep"
 ( printf '%s\n%s\n' "$AKID" "$SAK" | PATH="$T/bin:$PATH" bash "$TOOL" --profile pve-bootstrap-ssm --stdin --expect-arn user/fleet/pro-dev 104 > "$T/outA" 2>&1; echo $? > "$T/rcA" ) &
 pidA=$!
-for _ in $(seq 1 50); do ls "$T/fs/var/lock/"*.lease >/dev/null 2>&1 && break; sleep 0.1; done
-rm -f "$T/sts-sleep"
+for _ in $(seq 1 50); do [[ -f "$T/sts-started" ]] && break; sleep 0.1; done
 printf '%s\n%s\n' AKIAOTHERPAIR0000002 other-secret | PATH="$T/bin:$PATH" bash "$TOOL" --profile pve-bootstrap-ssm --stdin --expect-arn user/fleet/pro-dev 104 > "$T/outB" 2>&1; echo $? > "$T/rcB"
 wait "$pidA"
+rm -f "$T/sts-sleep"
 assert_eq "second run while the first holds the lease → refused" 75 "$(cat "$T/rcB")"
-assert_has "the refusal names the other run" "another seed of [pve-bootstrap-ssm] for root is in progress" "$T/outB"
+assert_has "the refusal names the other run" "another seed of [pve-bootstrap-ssm] for root holds the lease" "$T/outB"
+assert_has "the refusal says when the lease may be stale" "the lease is stale: it expires after 900s" "$T/outB"
 assert_eq "the first run completes" 0 "$(cat "$T/rcA")"
 assert_has "the first run's pair is the one in place" "aws_access_key_id = $AKID" "$T/fs/root/.aws/credentials"
 assert_lacks "the second run's pair was never written" "AKIAOTHERPAIR0000002" "$T/fs/root/.aws/credentials"
@@ -228,12 +229,47 @@ echo "== promote refuses when its staging section is gone"
 reset_fs; echo 3 > "$T/sts-sleep"
 ( printf '%s\n%s\n' "$AKID" "$SAK" | PATH="$T/bin:$PATH" bash "$TOOL" --profile pve-bootstrap-ssm --stdin --expect-arn user/fleet/pro-dev 104 > "$T/outA" 2>&1; echo $? > "$T/rcA" ) &
 pidA=$!
-for _ in $(seq 1 50); do grep -qE -- '-seed-[0-9a-f]{8}\]' "$T/fs/root/.aws/credentials" && break; sleep 0.1; done
+for _ in $(seq 1 50); do [[ -f "$T/sts-started" ]] && break; sleep 0.1; done
 awk '/^\[/{skip=($0 ~ /-seed-[0-9a-f]+\]$/)} !skip' "$T/fs/root/.aws/credentials" > "$T/cred.tmp" && cat "$T/cred.tmp" > "$T/fs/root/.aws/credentials"
 wait "$pidA"
 assert_eq "promote without its staging section → exit 70" 70 "$(cat "$T/rcA")"
 assert_eq "[pve-bootstrap-ssm] untouched (the previous pair)" 1 "$(grep -c "$OLD_SAK" "$T/fs/root/.aws/credentials")"
 assert_has "the operator is told nothing was replaced" "was not replaced" "$T/outA"
+
+echo "== promote refuses when another run took the lease over"
+reset_fs; echo 3 > "$T/sts-sleep"
+( printf '%s\n%s\n' "$AKID" "$SAK" | PATH="$T/bin:$PATH" bash "$TOOL" --profile pve-bootstrap-ssm --stdin --expect-arn user/fleet/pro-dev 104 > "$T/outA" 2>&1; echo $? > "$T/rcA" ) &
+pidA=$!
+for _ in $(seq 1 50); do [[ -f "$T/sts-started" ]] && break; sleep 0.1; done
+echo feedface > "$T/fs/var/lock/aws-creds-bootstrap.root.pve-bootstrap-ssm.lease"
+wait "$pidA"
+assert_eq "promote after a lease takeover → exit 70" 70 "$(cat "$T/rcA")"
+assert_eq "lease takeover: [pve-bootstrap-ssm] untouched" 1 "$(grep -c "$OLD_SAK" "$T/fs/root/.aws/credentials")"
+assert_eq "lease takeover: the other run's lease is left alone" feedface "$(cat "$T/fs/var/lock/aws-creds-bootstrap.root.pve-bootstrap-ssm.lease")"
+
+echo "== an interrupted run releases its lease and removes its staging section"
+reset_fs; echo 3 > "$T/sts-sleep"
+printf '%s\n%s\n' "$AKID" "$SAK" | PATH="$T/bin:$PATH" bash "$TOOL" --profile pve-bootstrap-ssm --stdin --expect-arn user/fleet/pro-dev 104 > "$T/outA" 2>&1 &
+pidA=$!
+for _ in $(seq 1 50); do [[ -f "$T/sts-started" ]] && break; sleep 0.1; done
+kill -TERM "$pidA"; wait "$pidA"; echo $? > "$T/rcA"
+rm -f "$T/sts-sleep"
+assert_eq "interrupted run exits 143" 143 "$(cat "$T/rcA")"
+assert_eq "interrupted run: lease released" 0 "$(find "$T/fs/var/lock" -name '*.lease' | wc -l | tr -d ' ')"
+assert_eq "interrupted run: no staging section left" 0 "$(grep -cE -- '-seed-[0-9a-f]{8}\]' "$T/fs/root/.aws/credentials")"
+assert_eq "interrupted run: previous pair kept" 1 "$(grep -c "$OLD_SAK" "$T/fs/root/.aws/credentials")"
+run --profile pve-bootstrap-ssm --stdin --expect-arn user/fleet/pro-dev 104
+assert_eq "the next seed is not blocked" 0 "$(rc)"
+
+echo "== a seed sweeps staging sections left by runs whose lease expired"
+reset_fs
+printf '[pve-bootstrap-ssm-seed-deadbeef]\naws_access_key_id = AKIALEFTOVER00000001\naws_secret_access_key = leftover\n' >> "$T/fs/root/.aws/credentials"
+printf '[profile pve-bootstrap-ssm-seed-deadbeef]\nregion = ap-northeast-1\n' >> "$T/fs/root/.aws/config"
+run --profile pve-bootstrap-ssm --stdin --expect-arn user/fleet/pro-dev 104
+assert_eq "seed with a leftover staging section" 0 "$(rc)"
+assert_lacks "the leftover credentials section is gone" "AKIALEFTOVER00000001" "$T/fs/root/.aws/credentials"
+assert_lacks "the leftover config section is gone" "seed-deadbeef" "$T/fs/root/.aws/config"
+assert_has "[alertmanager] untouched by the sweep" "aws_secret_access_key = am-secret" "$T/fs/root/.aws/credentials"
 
 echo "== a stale lease (older than 15 minutes) does not block"
 reset_fs; mkdir -p "$T/fs/var/lock"; echo deadbeef > "$T/fs/var/lock/aws-creds-bootstrap.root.pve-bootstrap-ssm.lease"; touch -d '-20 minutes' "$T/fs/var/lock/aws-creds-bootstrap.root.pve-bootstrap-ssm.lease"

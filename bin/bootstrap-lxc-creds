@@ -80,7 +80,8 @@ if [[ "$LOGIN" == root ]]; then home="$ROOT/root"; else home="$ROOT/home/$LOGIN"
 [[ -d "$home" ]] || { echo "no home directory for $LOGIN" >&2; exit 66; }
 mkdir -p "$ROOT/var/lock"
 exec 9>"$ROOT/var/lock/aws-creds-bootstrap.lock"
-flock -n 9 || { echo "another bootstrap in progress" >&2; exit 75; }
+# Each rewrite is short; wait for another one rather than fail (the seed lease, not this lock, keeps runs apart).
+flock -w 30 9 || { echo "another bootstrap held the file lock for 30s" >&2; exit 75; }
 umask 077
 mkdir -p "$home/.aws"
 chmod 700 "$home/.aws"
@@ -96,6 +97,12 @@ drop_section() { # <file> <header>...: the file without those sections
     /^[[:space:]]*\[/ { skip = ($0 in want) }
     !skip' "$f"
 }
+drop_stale_staging() { # <file> <header prefix>: drop every "<prefix>-seed-<8 hex>]" section (no live lease)
+  [ -f "$1" ] || return 0
+  awk -v pre="$2" '
+    /^[[:space:]]*\[/ { skip = (index($0, pre "-seed-") == 1 && $0 ~ /-seed-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]\]$/) }
+    !skip' "$1"
+}
 rename_section() { # stdin -> stdout, with the <from> header line replaced by <to>
   awk -v from="$1" -v to="$2" '$0 == from { print to; next } { print }'
 }
@@ -103,10 +110,19 @@ cred="$home/.aws/credentials" conf="$home/.aws/config"
 case "$ACTION" in
   stage)
     owner=$(lease_owner)
-    if [[ -n "$owner" && "$owner" != "$RUN" ]] && [ "$(( $(date +%s) - $(stat -c %Y "$lease") ))" -lt 900 ]; then
-      echo "another seed of [$PROFILE] for $LOGIN is in progress (run $owner); nothing changed" >&2; exit 75
+    if [[ -n "$owner" && "$owner" != "$RUN" ]]; then
+      age=$(( $(date +%s) - $(stat -c %Y "$lease") ))
+      if [ "$age" -lt 900 ]; then
+        echo "another seed of [$PROFILE] for $LOGIN holds the lease (run $owner, ${age}s old); nothing changed." >&2
+        echo "If no other seed is running (for example a run killed with SIGKILL), the lease is stale: it expires after 900s, or remove $lease." >&2
+        exit 75
+      fi
     fi
     printf '%s\n' "$RUN" > "$lease"
+    # With the lease ours, any other run's staging section is a leftover of a run that did not finish: sweep it.
+    drop_stale_staging "$cred" "[$PROFILE" > "$cred.sweep" && cat "$cred.sweep" > "$cred" 2>/dev/null || true
+    drop_stale_staging "$conf" "[profile $PROFILE" > "$conf.sweep" && cat "$conf.sweep" > "$conf" 2>/dev/null || true
+    rm -f "$cred.sweep" "$conf.sweep"
     IFS= read -r AKID
     IFS= read -r SAK
     [[ "$AKID" =~ ^[A-Z0-9]{16,128}$ ]] || { echo "access key id has an unexpected shape" >&2; exit 65; }
@@ -255,6 +271,21 @@ writer() { # action -> base64 of the writer script
 run=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 [[ "$run" =~ ^[0-9a-f]{8}$ ]] || die "could not make a run id"
 stage="${profile}-seed-${run}"
+# From here on, any exit before a successful promote removes this run's
+# staging section and releases its lease (discard), so an interrupted run
+# neither blocks the next seed for 15 minutes nor leaves a stray section.
+settled=0
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  if (( ! settled )); then
+    run_on_target "$(writer discard)" < /dev/null > /dev/null 2>&1 || echo "WARN: could not discard [${stage}] on $(where)" >&2
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if ! printf '%s\n%s\n' "$akid" "$sak" | run_on_target "$(writer stage)"; then
   akid="" sak=""
   echo "staging failed on $(where); [${profile}] unchanged" >&2
@@ -270,6 +301,7 @@ result=$(run_on_target "$b64" < /dev/null) || true
 # fail <code> <message>: remove the staging profile, keep [profile] as it was
 fail() {
   echo "$2" >&2
+  settled=1
   if run_on_target "$(writer discard)" < /dev/null; then
     echo "discarded the staged pair; [${profile}] on $(where) is unchanged" >&2
   else
@@ -302,7 +334,9 @@ fi
 
 if ! run_on_target "$(writer promote)" < /dev/null; then
   echo "promote refused on $(where): [${profile}] was not replaced; run again when no other seed of it is running" >&2
+  settled=1
   run_on_target "$(writer discard)" < /dev/null || true
   exit 70
 fi
+settled=1
 echo "OK: [${profile}] on $(where) is ${arn##*:} (replaced only after the checks)${check_file:+, reads as listed in ${check_file}}"
