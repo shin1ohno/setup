@@ -1,6 +1,6 @@
 # Runbook: pve-bootstrap-ssm IAM Access Key Rotation
 
-**Status**: Active (Phase B-1, 30-day soak in progress)
+**Status**: Being retired by role split phase 1 (SH1-486). Do not rotate the shared key while phase 1 runs; see "Phase 1: per-machine principals and retirement" below.
 **Owner**: operator (`sh1admn` admin profile required)
 **Frequency**: every 30 days, or on suspicion of credential leak
 **Cross-references**:
@@ -10,9 +10,17 @@
 - `~/ManagedProjects/home-monitor/pve-bootstrap-iam.tf` (Terraform definition of the two-key set)
 - `~/ManagedProjects/setup/bin/bootstrap-lxc-creds` (consumer-side lazy re-seed)
 
+## Phase 1: per-machine principals and retirement
+
+Every LXC and the PVE host move from the shared `pve-bootstrap-ssm` user to their own `user/fleet/<key>` (home-monitor `fleet-principals.tf`). The profile name on each machine stays `pve-bootstrap-ssm`, so no cookbook changes.
+
+- **Seeding (step 1.4, operator, from the pro-dev seat).** For each machine the pair is read with `sh1admn` from `/home-monitor/iam/fleet/<key>/{access-key-id,secret-access-key}` and piped to `bin/bootstrap-lxc-creds --profile pve-bootstrap-ssm --stdin --expect-arn user/fleet/<key> --check-reads <reads file> <CT>` (`--pve-host` for the PVE host, `--user shin1ohno` for the CT 104 user, `--profile default` for the `[default]` sections on CT 109 and CT 111). The read file is generated from home-monitor `scripts/fleet-access-matrix.json`: every name the machine reads (expected `OK`) and one it must not read (expected `DENIED`). `bin/bootstrap-lxc-creds` no longer copies the PVE host's profile into a CT (after seeding that profile is `fleet/pve-host`, which reads the `pro` device key).
+- **Rotating one machine's key.** `terraform apply -replace='aws_iam_access_key.fleet["<key>"]'` in home-monitor, then seed that machine again with the same pipe.
+- **Retiring the shared key.** After every machine is seeded and passed its gates, PR D narrows the shared user (step 1.5); the daily `scripts/fleet-key-usage.sh --access-key-suffix RMED --user pve-bootstrap-ssm` soak (step 1.6) runs 7 days with no event or until the fixed date; PR G sets both shared keys `Inactive` through Terraform (step 1.7). The rotation procedure below is not used during phase 1, and the `aws-credentials` cookbook it names is gone.
+
 ## Overview
 
-The `pve-bootstrap-ssm` IAM user holds two access keys at all times — labelled `primary` and `secondary` in Terraform state, exposed at `/home-monitor/iam/pve-bootstrap-ssm/{primary,secondary}/{access-key-id,secret-access-key}` SSM SecureString. Consumer cookbooks (mitamae `cookbooks/aws-credentials`, `bin/bootstrap-lxc-creds`) read the **legacy alias** `/home-monitor/iam/pve-bootstrap-ssm/{access-key-id,secret-access-key}` which points at whichever key is currently active. Rotation flips which key the alias references and disables the old one.
+The `pve-bootstrap-ssm` IAM user holds two access keys at all times — labelled `primary` and `secondary` in Terraform state, exposed at `/home-monitor/iam/pve-bootstrap-ssm/{primary,secondary}/{access-key-id,secret-access-key}` SSM SecureString. Consumers read the **legacy alias** (historically `cookbooks/aws-credentials`, removed in phase 1, and the operator's seeding) `/home-monitor/iam/pve-bootstrap-ssm/{access-key-id,secret-access-key}` which points at whichever key is currently active. Rotation flips which key the alias references and disables the old one.
 
 The two-key shape is required because AWS limits each IAM user to 2 access keys; rotating with only 1 key would leave a window with zero valid credentials.
 
@@ -87,7 +95,7 @@ ssh root@pve.home.local "pct exec 109 -- aws sts get-caller-identity --profile p
 #   - CreateAccessKey (terraform apply creating new secondary)
 ```
 
-If any consumer in (c) returns `InvalidClientTokenId`, run `bin/bootstrap-lxc-creds <CT>` from the PVE host to force-re-seed that LXC. The orchestrator's lazy re-seed typically catches this within 5 min, but a manual force is the immediate remedy.
+If any consumer in (c) returns `InvalidClientTokenId`, re-seed that machine from the operator seat with the pipe in "Phase 1: per-machine principals and retirement" above (`bin/bootstrap-lxc-creds --profile <NAME> --stdin --expect-arn <arn> <CT>`, pair read with `sh1admn`). The bare `bin/bootstrap-lxc-creds <CT>` form, which copied the PVE host's profile, no longer exists, and nothing re-seeds a machine automatically.
 
 ## Post-rotation logging
 

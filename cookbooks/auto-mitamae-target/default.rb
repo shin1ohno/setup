@@ -37,10 +37,10 @@ aws_region  = ssh_keys_config["aws_region"]
 # `/home-monitor/iam/pve-bootstrap-ssm/*` paths (intentional — preventing
 # self-rotation as a privilege-escalation surface). aws-credentials with
 # that bootstrap_profile fails with AccessDeniedException, so it is not
-# included on the fleet path. The `bin/bootstrap-lxc-creds <CT>` operator
-# script is the systematic-化 of the bootstrap step instead — it copies
-# the profile from the PVE host (which has the creds via initial admin
-# bootstrap) into a fresh LXC via `pct exec`, one-shot per host.
+# included on the fleet path (and the cookbook is gone since role split
+# phase 1). The operator seeds each machine's own fleet/<key> principal as
+# the pve-bootstrap-ssm profile with `bin/bootstrap-lxc-creds --profile
+# pve-bootstrap-ssm --stdin --expect-arn user/fleet/<key> ... <CT>` instead.
 
 ORCHESTRATOR_SSM_PATH = "/ssh-keys/orchestrator/public"
 BREAK_GLASS_SSM_PATH  = "/ssh-keys/break-glass/public"

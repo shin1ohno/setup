@@ -57,8 +57,9 @@ require_external_auth(
                 "on the SSM EncryptionContext in #{aws_region}. " \
                 "Refresh via `aws login` or `aws configure --profile <name>`. " \
                 "On TTY (darwin): auto-discovery will pick it up. " \
-                "On fleet LXC: re-run bin/bootstrap-lxc-creds from the PVE " \
-                "host to seed the pve-bootstrap-ssm profile. Then press Enter.",
+                "On a fleet machine: the operator seeds its own fleet/<key> " \
+                "principal as the pve-bootstrap-ssm profile with " \
+                "bin/bootstrap-lxc-creds --stdin (role split runbook). Then press Enter.",
 )
 
 # Helper: fetch a parameter from SSM. Defined here (after auth gate) so

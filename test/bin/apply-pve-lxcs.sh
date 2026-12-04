@@ -9,7 +9,10 @@
 # `git fetch origin main` (never `git pull`); AWS_PROFILE=pve-bootstrap-ssm
 # exported for mitamae; the row's role applied; refusals for unknown labels,
 # bad SHAs and roles outside pve/<name>.rb; a failed host fails the run
-# without stopping the others; the runner's lock is honoured.
+# without stopping the others; the runner's lock is honoured (and is the
+# runner's default lock path); mitamae never gets a terminal on stdin; the
+# tool refuses to run off the PVE host; a failed git step stops the host;
+# the runner's apply-state is deleted inside the lock.
 #
 # APPLY_PVE_LXCS points the harness at another copy of the script (used by
 # the mutation runs recorded in the PR).
@@ -47,6 +50,7 @@ cat > "$T/bin/git" <<'STUB'
 # git stand-in: record argv; answer ls-remote with a fixed SHA.
 echo "git $*" >> "$FAKE_LOG"
 for a in "$@"; do [[ "$a" == ls-remote ]] && { printf '%s\trefs/heads/main\n' "$FAKE_REMOTE_SHA"; exit 0; }; done
+for a in "$@"; do [[ -n "${FAKE_GIT_FAIL:-}" && "$a" == "$FAKE_GIT_FAIL" ]] && { echo "fatal: fake $a failure" >&2; exit 128; }; done
 exit 0
 STUB
 cat > "$T/bin/ssh" <<'STUB'
@@ -56,7 +60,9 @@ exit 255
 STUB
 cat > "$T/root-setup/bin/mitamae" <<'STUB'
 #!/bin/bash
+if [ -t 0 ]; then tty=yes; else tty=no; fi
 echo "mitamae ct=${FAKE_CT:-local} AWS_PROFILE=${AWS_PROFILE:-unset} cwd=$PWD $*" >> "$FAKE_LOG"
+echo "probe stdin-tty=$tty state-file-present=$([ -e "$FAKE_STATE_FILE" ] && echo yes || echo no)" >> "$FAKE_LOG"
 [[ -f "$FAKE_FAIL_DIR/${FAKE_CT:-local}" ]] && exit 7
 exit 0
 STUB
@@ -76,7 +82,9 @@ export APPLY_PVE_LXCS_HOSTS_JSON="$T/hosts.json"
 export APPLY_PVE_LXCS_REPO_PATH="$T/root-setup"
 export APPLY_PVE_LXCS_LOCK_FILE="$T/auto-mitamae.lock"
 export APPLY_PVE_LXCS_SOURCE_REPO="$T/root-setup"
-run_tool() { : > "$LOG"; PATH="$T/bin:$PATH" bash "$TOOL" "$@" >"$T/out" 2>"$T/err"; echo $? > "$T/rc"; }
+export APPLY_PVE_LXCS_STATE_FILE="$T/apply-state" FAKE_STATE_FILE="$T/apply-state"
+mkdir -p "$T/etc-pve"; export APPLY_PVE_LXCS_PVE_DIR="$T/etc-pve"
+run_tool() { : > "$LOG"; echo recorded > "$T/apply-state"; PATH="$T/bin:$PATH" bash "$TOOL" "$@" >"$T/out" 2>"$T/err"; echo $? > "$T/rc"; }
 rc() { cat "$T/rc"; }
 
 echo "== CT row goes through pct exec with a detached checkout and the fleet profile"
@@ -92,6 +100,9 @@ assert_has "alpha mitamae ran in CT 201 with AWS_PROFILE=pve-bootstrap-ssm and t
 assert_eq "alpha: exactly one mitamae run" 1 "$(grep -c '^mitamae ' "$LOG")"
 assert_eq "fetch precedes checkout precedes mitamae" "fetch checkout mitamae" \
   "$(grep -oE '^(git fetch|git checkout|mitamae)' "$LOG" | awk '{print $NF}' | tr '\n' ' ' | sed 's/ $//')"
+
+assert_has "alpha mitamae ran with stdin off the terminal" "probe stdin-tty=no" "$LOG"
+assert_has "alpha deleted the runner's apply-state before mitamae" "state-file-present=no" "$LOG"
 
 echo "== the PVE host row (ct_id null) runs locally"
 run_tool --sha "$SHA" pve-host
@@ -137,11 +148,53 @@ cp "$T/hosts.json.bak" "$T/hosts.json"
 echo "== the runner's lock is honoured"
 (
   exec 9>"$T/auto-mitamae.lock"; flock -n 9
-  : > "$LOG"
+  : > "$LOG"; echo recorded > "$T/apply-state"
   APPLY_PVE_LXCS_LOCK_WAIT_SEC=1 PATH="$T/bin:$PATH" bash "$TOOL" --sha "$SHA" alpha >"$T/out" 2>"$T/err"; echo $? > "$T/rc"
 )
 assert_eq "lock held → the host fails" 1 "$(rc)"
 assert_eq "lock held → mitamae not run" 0 "$(grep -c '^mitamae ' "$LOG")"
+assert_eq "lock held → the runner's apply-state is untouched (deleted only inside the lock)" recorded "$(cat "$T/apply-state" 2>/dev/null)"
+
+echo "== a terminal on stdin never reaches mitamae (require_external_auth's TTY path)"
+if command -v script >/dev/null 2>&1; then
+  : > "$LOG"; echo recorded > "$T/apply-state"
+  script -qec "PATH='$T/bin:$PATH' bash '$TOOL' --sha $SHA alpha pve-host" /dev/null > "$T/out" 2>&1
+  assert_eq "under a pty: mitamae ran twice" 2 "$(grep -c '^mitamae ' "$LOG")"
+  assert_eq "under a pty: mitamae never saw a terminal" 0 "$(grep -c 'probe stdin-tty=yes' "$LOG")"
+  assert_eq "under a pty: the fixture itself has a terminal" yes "$(script -qec 'if [ -t 0 ]; then echo yes; else echo no; fi' /dev/null | tr -d '\r')"
+else
+  bad "script(1) missing: the TTY case cannot run"
+fi
+
+echo "== a failed git step stops that host before mitamae"
+for step in fetch checkout; do
+  FAKE_GIT_FAIL=$step run_tool --sha "$SHA" alpha
+  assert_eq "git $step failure → exit 1" 1 "$(rc)"
+  assert_eq "git $step failure → mitamae not run" 0 "$(grep -c '^mitamae ' "$LOG")"
+done
+
+echo "== only on the PVE host"
+APPLY_PVE_LXCS_PVE_DIR="$T/no-such-dir" run_tool --sha "$SHA" pve-host
+assert_eq "no /etc/pve → refused" 2 "$(rc)"
+assert_eq "no /etc/pve → nothing ran" 0 "$(grep -cE '^(pct|mitamae|git checkout)' "$LOG")"
+
+echo "== the default lock is the runner's lock"
+# shellcheck disable=SC2016  # the $ in the sed patterns is literal
+tool_lock=$(sed -n 's/^LOCK_FILE="\${APPLY_PVE_LXCS_LOCK_FILE:-\(.*\)}"$/\1/p' "$TOOL")
+# shellcheck disable=SC2016
+runner_lock=$(sed -n 's/^lock_file="\${AUTO_MITAMAE_LOCK_FILE:-\(.*\)}"$/\1/p' "$REPO/cookbooks/auto-mitamae-target/files/mitamae-runner.sh")
+assert_eq "apply-pve-lxcs default lock = mitamae-runner default lock" "$runner_lock" "$tool_lock"
+if [[ -n "$tool_lock" ]]; then ok "default lock path found ($tool_lock)"; else bad "default lock path not found in $TOOL"; fi
+
+echo "== the default apply-state is the runner's"
+# shellcheck disable=SC2016  # the $ in the sed patterns is literal
+tool_state=$(sed -n 's/^STATE_FILE="\${APPLY_PVE_LXCS_STATE_FILE:-\(.*\)}"$/\1/p' "$TOOL")
+# shellcheck disable=SC2016
+runner_state_dir=$(sed -n 's/^STATE_DIR="\${AUTO_MITAMAE_STATE_DIR:-\(.*\)}"$/\1/p' "$REPO/cookbooks/auto-mitamae-target/files/mitamae-runner.sh")
+# shellcheck disable=SC2016
+runner_state_file=$(grep -c '^STATE_FILE="\${STATE_DIR}/apply-state"$' "$REPO/cookbooks/auto-mitamae-target/files/mitamae-runner.sh")
+assert_eq "mitamae-runner keeps its state at STATE_DIR/apply-state" 1 "$runner_state_file"
+assert_eq "apply-pve-lxcs default apply-state = mitamae-runner's" "$runner_state_dir/apply-state" "$tool_state"
 
 echo "== the committed hosts.json parses (positive control on the real push set)"
 unset APPLY_PVE_LXCS_HOSTS_JSON APPLY_PVE_LXCS_SOURCE_REPO

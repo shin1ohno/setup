@@ -1,200 +1,342 @@
 #!/usr/bin/env bash
-# bin/bootstrap-lxc-creds — seed the pve-bootstrap-ssm AWS profile on a
-# fresh LXC by copying it from the PVE host's existing profile.
+# bin/bootstrap-lxc-creds — seed ONE named AWS profile onto a fleet machine
+# from a key pair given on stdin, prove whose key it is, and check by name
+# which parameters it can and cannot read.
+#
+# Role split phase 1 (SH1-486): every fleet machine gets its own principal
+# user/fleet/<key>; the operator reads its pair from SSM with sh1admn and
+# pipes it here (runbook "step 1.4 seeding"):
+#
+#   { aws ssm get-parameter --name /home-monitor/iam/fleet/<key>/access-key-id     --with-decryption --query Parameter.Value --output text --profile sh1admn
+#     aws ssm get-parameter --name /home-monitor/iam/fleet/<key>/secret-access-key --with-decryption --query Parameter.Value --output text --profile sh1admn
+#   } | bin/bootstrap-lxc-creds --profile pve-bootstrap-ssm --stdin \
+#         --expect-arn user/fleet/<key> --check-reads reads/<key>.txt <CT_ID>
 #
 # Usage:
-#   bin/bootstrap-lxc-creds <CT_ID>
+#   bin/bootstrap-lxc-creds --profile <NAME> --stdin [--expect-arn <user/...>]
+#       [--check-reads <FILE>] [--user <LOGIN>] (<CT_ID> | --pve-host)
 #
-# Environment overrides:
-#   PVE_HOST     default 192.168.1.10
-#   AWS_PROFILE  default pve-bootstrap-ssm
-#   AWS_REGION   default ap-northeast-1
+#   --profile NAME  the profile to replace; every other profile stays. NAME
+#                   "default" writes [default] in both credentials and config
+#                   (config takes no "profile " prefix for default).
+#   --stdin         the key pair: two lines, access key id then secret (prompted
+#                   without echo on a TTY). It is the only source: the old mode
+#                   that copied the PVE host's own profile into a CT is gone,
+#                   because after seeding the PVE host's profile is
+#                   fleet/pve-host, which reads the pro device key.
+#   --expect-arn S  `aws sts get-caller-identity` with the new profile must
+#                   return an ARN ending in ":S" (exit 2 otherwise). sts is
+#                   tried 3 times, 5 s apart (IAM propagation).
+#   --check-reads F lines "OK <name>" or "DENIED <name>" ('#' comments). Each
+#                   name is read on the target with the new profile through
+#                   `--query Parameter.Name`, so only names are ever printed;
+#                   any result other than the expected one exits 3.
+#   --user LOGIN    write /home/LOGIN/.aws (owned by LOGIN) instead of /root/.aws,
+#                   and run sts and the reads as LOGIN.
+#   --pve-host      the target is the PVE host itself, not a CT.
 #
-# Prerequisites:
-#   - SSH access to the PVE host as root
-#   - PVE host has the pve-bootstrap-ssm profile configured (~/.aws/credentials)
+# Environment: PVE_HOST (default 192.168.1.10), AWS_REGION (default
+# ap-northeast-1). BOOTSTRAP_LXC_CREDS_TARGET_ROOT is a test hook only
+# (test/bin/bootstrap-lxc-creds.sh): a directory prefixed to every path the
+# target-side script writes.
 #
-# Idempotent: re-running with the same CT_ID overwrites the file with the
-# same content, which is safe. Use this after provisioning a fresh LXC
-# (terraform / pct create) and before the first mitamae apply, so that
-# auto-mitamae-target's SSM-gated block can fetch the orchestrator and
-# break-glass public keys on the first run instead of the second.
-#
-# Single-profile mode (adds or replaces ONE named profile, leaves every other
-# profile in /root/.aws/{credentials,config} untouched):
-#
-#   bin/bootstrap-lxc-creds --profile <NAME> [--stdin] <CT_ID>
-#
-#   --stdin   read the key pair from this script's stdin (two lines: access key
-#             id, then secret access key; prompted without echo on a TTY)
-#             instead of from the PVE host's own <NAME> profile. Use it for a
-#             profile the PVE host does not (and should not) hold, e.g. the
-#             CT 119-only es-memory-ct119-bootstrap principal (design spec
-#             docs/design/claude-session-search.md §10):
-#               aws ssm get-parameter ... | bin/bootstrap-lxc-creds \
-#                 --profile es-memory-ct119-bootstrap --stdin 119
-#
-#   The key pair travels to the CT on ssh stdin only — never in an argv on the
-#   operator host, the PVE host or the CT — and is never printed. The CT-side
-#   rewrite runs under the same /var/lock/aws-creds-bootstrap.lock (exit 75
-#   when held) and writes 0600 files through a temp file + rename. Afterwards
-#   `aws sts get-caller-identity --profile <NAME>` is run on the CT and its
-#   result (OK / not usable) is reported. The default mode below is unchanged.
+# The key pair travels to the target on ssh stdin only — never in an argv on
+# the operator host, the PVE host or the target — and is never printed. It is
+# first written to this run's staging profile "<NAME>-seed-<run id>"; sts, the ARN and
+# the reads are checked with that profile, and only if all pass does it
+# replace <NAME>. On any failure the staging profile is removed and <NAME> is
+# left exactly as it was (a failed seed keeps the previous pair). The
+# target-side rewrites run under /var/lock/aws-creds-bootstrap.lock (exit 75
+# when held), write 0600 files through a temp file + rename, and put
+# /usr/local/bin (awscli v2) on PATH, which `pct exec` does not.
+# Exit: 0 ok; 1 target not running / no pair; 2 sts failed or ARN mismatch;
+# 3 a read check did not match; 64 usage; 70 promote refused (the staging
+# section is gone or another run holds the seed lease; <NAME> untouched);
+# 75 lock held or another seed of the same home and profile in progress.
 
 set -euo pipefail
 
-# The CT-side half of single-profile mode. Reads AKID and SAK from stdin, drops
-# only the [<NAME>] / [profile <NAME>] sections and appends the new ones.
-# PROFILE and REGION are prepended by the caller after validation.
-read -r -d '' CT_ADD_PROFILE_SCRIPT <<'CTEOF' || true
+usage() { sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 64; }
+die() { echo "bootstrap-lxc-creds: $*" >&2; exit 64; }
+
+# Target-side writer. PROFILE, REGION, LOGIN, ROOT, ACTION and RUN (a random
+# id of this run) are prepended by the caller after validation. The new pair is
+# first written to this run's own staging profile "<PROFILE>-seed-<RUN>"
+# (ACTION=stage, the pair on stdin); the caller then checks identity and reads
+# against it, and only on success replaces <PROFILE> with it (ACTION=promote).
+# On any failure it removes its staging profile (ACTION=discard), so the
+# machine keeps its previous <PROFILE> section untouched.
+#
+# One run at a time per home and profile: stage takes a lease
+# (/var/lock/aws-creds-bootstrap.<login>.<profile>.lease, holding RUN) and
+# refuses (exit 75) while another run's lease is younger than 15 minutes;
+# promote and discard act only for the lease holder, and promote refuses
+# (exit 70, <PROFILE> untouched) if its staging section is gone.
+read -r -d '' TARGET_WRITE_SCRIPT <<'TEOF' || true
 set -euo pipefail
-IFS= read -r AKID
-IFS= read -r SAK
-[[ "$AKID" =~ ^[A-Z0-9]{16,128}$ ]] || { echo "access key id has an unexpected shape" >&2; exit 65; }
-[[ -n "$SAK" && "$SAK" != *[[:space:]]* ]] || { echo "secret access key is empty or has whitespace" >&2; exit 65; }
-exec 9>/var/lock/aws-creds-bootstrap.lock
-flock -n 9 || { echo "another bootstrap in progress" >&2; exit 75; }
-mkdir -p /root/.aws && chmod 700 /root/.aws
+# pct exec runs with /sbin:/bin:/usr/sbin:/usr/bin; awscli v2 is in /usr/local/bin.
+export PATH="$ROOT/usr/local/sbin:$ROOT/usr/local/bin:$PATH"
+if [[ "$LOGIN" == root ]]; then home="$ROOT/root"; else home="$ROOT/home/$LOGIN"; fi
+[[ -d "$home" ]] || { echo "no home directory for $LOGIN" >&2; exit 66; }
+mkdir -p "$ROOT/var/lock"
+exec 9>"$ROOT/var/lock/aws-creds-bootstrap.lock"
+# Each rewrite is short; wait for another one rather than fail (the seed lease, not this lock, keeps runs apart).
+flock -w 30 9 || { echo "another bootstrap held the file lock for 30s" >&2; exit 75; }
 umask 077
-drop_section() { # <file> <exact header line>: the file without that section
+mkdir -p "$home/.aws"
+chmod 700 "$home/.aws"
+STAGE="${PROFILE}-seed-${RUN}"
+lease="$ROOT/var/lock/aws-creds-bootstrap.${LOGIN}.${PROFILE}.lease"
+lease_owner() { [ -f "$lease" ] && cat "$lease" || true; }
+cfg_header() { if [[ "$1" == default ]]; then echo "[default]"; else echo "[profile $1]"; fi; }
+drop_section() { # <file> <header>...: the file without those sections
   [ -f "$1" ] || return 0
-  awk -v h="$2" '/^[[:space:]]*\[/ { skip = ($0 == h) } !skip' "$1"
+  local f="$1"; shift
+  awk -v hs="$(printf '%s\n' "$@")" '
+    BEGIN { n = split(hs, h, "\n"); for (i = 1; i <= n; i++) if (h[i] != "") want[h[i]] = 1 }
+    /^[[:space:]]*\[/ { skip = ($0 in want) }
+    !skip' "$f"
 }
-{
-  drop_section /root/.aws/credentials "[${PROFILE}]"
-  printf '[%s]\naws_access_key_id = %s\naws_secret_access_key = %s\n' "$PROFILE" "$AKID" "$SAK"
-} > /root/.aws/credentials.new
-{
-  drop_section /root/.aws/config "[profile ${PROFILE}]"
-  printf '[profile %s]\nregion = %s\n' "$PROFILE" "$REGION"
-} > /root/.aws/config.new
-chmod 600 /root/.aws/credentials.new /root/.aws/config.new
-mv /root/.aws/credentials.new /root/.aws/credentials
-mv /root/.aws/config.new /root/.aws/config
-CTEOF
+drop_stale_staging() { # <file> <header prefix>: drop every "<prefix>-seed-<8 hex>]" section (no live lease)
+  [ -f "$1" ] || return 0
+  awk -v pre="$2" '
+    /^[[:space:]]*\[/ { skip = (index($0, pre "-seed-") == 1 && $0 ~ /-seed-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]\]$/) }
+    !skip' "$1"
+}
+rename_section() { # stdin -> stdout, with the <from> header line replaced by <to>
+  awk -v from="$1" -v to="$2" '$0 == from { print to; next } { print }'
+}
+cred="$home/.aws/credentials" conf="$home/.aws/config"
+case "$ACTION" in
+  stage)
+    owner=$(lease_owner)
+    if [[ -n "$owner" && "$owner" != "$RUN" ]]; then
+      age=$(( $(date +%s) - $(stat -c %Y "$lease") ))
+      if [ "$age" -lt 900 ]; then
+        echo "another seed of [$PROFILE] for $LOGIN holds the lease (run $owner, ${age}s old); nothing changed." >&2
+        echo "If no other seed is running (for example a run killed with SIGKILL), the lease is stale: it expires after 900s, or remove $lease." >&2
+        exit 75
+      fi
+    fi
+    printf '%s\n' "$RUN" > "$lease"
+    # With the lease ours, any other run's staging section is a leftover of a run that did not finish: sweep it.
+    drop_stale_staging "$cred" "[$PROFILE" > "$cred.sweep" && cat "$cred.sweep" > "$cred" 2>/dev/null || true
+    drop_stale_staging "$conf" "[profile $PROFILE" > "$conf.sweep" && cat "$conf.sweep" > "$conf" 2>/dev/null || true
+    rm -f "$cred.sweep" "$conf.sweep"
+    IFS= read -r AKID
+    IFS= read -r SAK
+    [[ "$AKID" =~ ^[A-Z0-9]{16,128}$ ]] || { echo "access key id has an unexpected shape" >&2; exit 65; }
+    [[ -n "$SAK" && "$SAK" != *[[:space:]]* ]] || { echo "secret access key is empty or has whitespace" >&2; exit 65; }
+    { drop_section "$cred" "[$STAGE]"; printf '[%s]\naws_access_key_id = %s\naws_secret_access_key = %s\n' "$STAGE" "$AKID" "$SAK"; } > "$cred.new"
+    { drop_section "$conf" "[profile $STAGE]"; printf '[profile %s]\nregion = %s\n' "$STAGE" "$REGION"; } > "$conf.new" ;;
+  promote)
+    [[ "$(lease_owner)" == "$RUN" ]] || { echo "the seed lease is not this run's; [$PROFILE] untouched" >&2; exit 70; }
+    grep -qxF "[$STAGE]" "$cred" 2>/dev/null || { echo "staging section [$STAGE] is gone; [$PROFILE] untouched" >&2; exit 70; }
+    # The previous section is dropped only now, after the staged pair passed.
+    # A [profile default] header (what earlier versions wrote) is dropped too.
+    drop_section "$cred" "[$PROFILE]" | rename_section "[$STAGE]" "[$PROFILE]" > "$cred.new"
+    drop_section "$conf" "$(cfg_header "$PROFILE")" "[profile $PROFILE]" | rename_section "[profile $STAGE]" "$(cfg_header "$PROFILE")" > "$conf.new" ;;
+  discard)
+    drop_section "$cred" "[$STAGE]" > "$cred.new"
+    if [[ "$(lease_owner)" == "$RUN" ]]; then rm -f "$lease"; fi
+    drop_section "$conf" "[profile $STAGE]" > "$conf.new" ;;
+  *) echo "bad ACTION" >&2; exit 64 ;;
+esac
+chmod 600 "$cred.new" "$conf.new"
+if [[ "$LOGIN" != root ]]; then
+  chown "$LOGIN:" "$home/.aws" "$cred.new" "$conf.new"
+fi
+mv "$cred.new" "$cred"
+mv "$conf.new" "$conf"
+if [[ "$ACTION" == promote ]]; then rm -f "$lease"; fi
+TEOF
 
-add_profile_mode() {
-  local name="${1:?Usage: bootstrap-lxc-creds --profile <NAME> [--stdin] <CT_ID>}"
-  shift
-  local from_stdin=0
-  if [[ "${1:-}" == "--stdin" ]]; then
-    from_stdin=1
-    shift
+# Target-side identity and read checks. PROFILE, LOGIN, ROOT, NAMES (one per
+# line) are prepended by the caller. Prints "ARN <arn>" or "STS_FAIL", then
+# "<OK|DENIED|MISSING|ERROR> <name>" per name — never a value.
+read -r -d '' TARGET_CHECK_SCRIPT <<'TEOF' || true
+set -uo pipefail
+export PATH="$ROOT/usr/local/sbin:$ROOT/usr/local/bin:$PATH"
+if [[ "$LOGIN" == root ]]; then as=(); export HOME="$ROOT/root"
+else as=(runuser -u "$LOGIN" -- env HOME="$ROOT/home/$LOGIN"); fi
+arn=""
+for attempt in 1 2 3; do
+  arn=$("${as[@]}" timeout 15 aws sts get-caller-identity --profile "$PROFILE" --query Arn --output text 2>/dev/null) && break
+  arn=""
+  [[ "$attempt" -lt 3 ]] && sleep "${STS_RETRY_SLEEP:-5}"
+done
+if [[ -n "$arn" ]]; then echo "ARN $arn"; else echo "STS_FAIL"; exit 0; fi
+while IFS= read -r n; do
+  [[ -n "$n" ]] || continue
+  if err=$("${as[@]}" timeout 15 aws ssm get-parameter --name "$n" --with-decryption \
+        --query Parameter.Name --output text --profile "$PROFILE" 2>&1 >/dev/null); then
+    echo "OK $n"
+  else
+    case "$err" in
+      *AccessDenied*) echo "DENIED $n" ;;
+      *ParameterNotFound*) echo "MISSING $n" ;;
+      *) echo "ERROR $n" ;;
+    esac
   fi
-  local ct_id="${1:?Usage: bootstrap-lxc-creds --profile <NAME> [--stdin] <CT_ID>}"
-  local pve_host="${PVE_HOST:-192.168.1.10}"
-  local region="${AWS_REGION:-ap-northeast-1}"
-  [[ "$name" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || { echo "invalid profile name: $name" >&2; exit 64; }
-  [[ "$region" =~ ^[a-z0-9-]{1,32}$ ]] || { echo "invalid region: $region" >&2; exit 64; }
-  [[ "$ct_id" =~ ^[0-9]{1,6}$ ]] || { echo "invalid CT id: $ct_id" >&2; exit 64; }
+done <<< "$NAMES"
+TEOF
 
-  local status
-  status=$(ssh -n "root@${pve_host}" "pct status ${ct_id}" 2>&1)
+profile="" from_stdin=0 expect_arn="" check_file="" login=root target="" pve_host_mode=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile) [[ $# -ge 2 ]] || usage; profile="$2"; shift 2 ;;
+    --stdin) from_stdin=1; shift ;;
+    --expect-arn) [[ $# -ge 2 ]] || usage; expect_arn="$2"; shift 2 ;;
+    --check-reads) [[ $# -ge 2 ]] || usage; check_file="$2"; shift 2 ;;
+    --user) [[ $# -ge 2 ]] || usage; login="$2"; shift 2 ;;
+    --pve-host) pve_host_mode=1; shift ;;
+    -h|--help) usage ;;
+    -*) die "unknown option $1" ;;
+    *) [[ -z "$target" ]] || die "one target only"; target="$1"; shift ;;
+  esac
+done
+
+pve_host="${PVE_HOST:-192.168.1.10}"
+region="${AWS_REGION:-ap-northeast-1}"
+root_prefix="${BOOTSTRAP_LXC_CREDS_TARGET_ROOT:-}"
+if [[ -z "$profile" ]]; then
+  die "a bare <CT> call no longer copies the PVE host's profile; give --profile <NAME> --stdin (see the header)"
+fi
+(( from_stdin )) || die "--stdin is required: the key pair comes only from stdin"
+[[ "$profile" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || die "invalid profile name: $profile"
+[[ "$region" =~ ^[a-z0-9-]{1,32}$ ]] || die "invalid region: $region"
+[[ "$login" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "invalid login: $login"
+[[ -z "$expect_arn" || "$expect_arn" =~ ^(user|role)/[A-Za-z0-9+=,.@_/-]{1,128}$ ]] || die "invalid --expect-arn: $expect_arn"
+[[ -z "$root_prefix" || "$root_prefix" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "invalid BOOTSTRAP_LXC_CREDS_TARGET_ROOT"
+if (( pve_host_mode )); then
+  [[ -z "$target" ]] || die "--pve-host takes no CT id"
+else
+  [[ "$target" =~ ^[0-9]{1,6}$ ]] || die "give a CT id or --pve-host"
+fi
+
+# Expected read results, validated before anything is written.
+names="" expect=()
+if [[ -n "$check_file" ]]; then
+  [[ -r "$check_file" ]] || die "cannot read $check_file"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"; line="${line%"${line##*[![:space:]]}"}"
+    [[ -n "$line" ]] || continue
+    [[ "$line" =~ ^(OK|DENIED)\ (/[A-Za-z0-9_.:/-]+)$ ]] || die "bad line in $check_file: $line"
+    expect+=("${BASH_REMATCH[1]} ${BASH_REMATCH[2]}")
+    names+="${BASH_REMATCH[2]}"$'\n'
+  done < "$check_file"
+  [[ ${#expect[@]} -gt 0 ]] || die "$check_file lists no name"
+fi
+
+where() { if (( pve_host_mode )); then echo "the PVE host"; else echo "CT $target"; fi; }
+# Run a base64-encoded script on the target; this process's stdin is passed on.
+# shellcheck disable=SC2029  # the base64 script and the CT id expand here on purpose
+run_on_target() { # b64
+  if (( pve_host_mode )); then
+    ssh "root@${pve_host}" "bash -c 'eval \"\$(printf %s $1 | base64 -d)\"'"
+  else
+    ssh "root@${pve_host}" "pct exec ${target} -- bash -c 'eval \"\$(printf %s $1 | base64 -d)\"'"
+  fi
+}
+
+if (( ! pve_host_mode )); then
+  status=$(ssh -n "root@${pve_host}" "pct status ${target}" 2>&1) || true
   case "$status" in
     *running*) ;;
-    *) echo "CT ${ct_id} is not running on ${pve_host}: ${status}" >&2; exit 1 ;;
+    *) echo "CT ${target} is not running on ${pve_host}: ${status}" >&2; exit 1 ;;
   esac
-
-  local akid sak
-  if (( from_stdin )); then
-    if [[ -t 0 ]]; then
-      read -r -p "aws_access_key_id for ${name}: " akid
-      read -r -s -p "aws_secret_access_key for ${name}: " sak
-      echo >&2
-    else
-      IFS= read -r akid || true
-      IFS= read -r sak || true
-    fi
-  else
-    akid=$(ssh -n "root@${pve_host}" "aws configure get aws_access_key_id --profile ${name}")
-    sak=$(ssh -n "root@${pve_host}" "aws configure get aws_secret_access_key --profile ${name}")
-  fi
-  if [[ -z "$akid" || -z "$sak" ]]; then
-    echo "no key pair for ${name} (stdin empty, or the PVE host lacks the profile)" >&2
-    exit 1
-  fi
-
-  # The script travels as base64 in argv (it holds no secret; its alphabet is
-  # inert at every shell layer); the key pair travels on stdin.
-  local script b64
-  script=$(printf 'PROFILE=%s\nREGION=%s\n%s\n' "$name" "$region" "$CT_ADD_PROFILE_SCRIPT")
-  b64=$(printf '%s' "$script" | base64 | tr -d '\n')
-  printf '%s\n%s\n' "$akid" "$sak" |
-    ssh "root@${pve_host}" "pct exec ${ct_id} -- bash -c 'eval \"\$(printf %s ${b64} | base64 -d)\"'"
-  akid=""
-  sak=""
-
-  if ssh -n "root@${pve_host}" \
-       "pct exec ${ct_id} -- timeout 10 aws sts get-caller-identity --profile ${name}" \
-       >/dev/null 2>&1; then
-    echo "OK: ${name} profile placed on CT ${ct_id} and usable (other profiles untouched)"
-  else
-    echo "WARN: ${name} profile placed on CT ${ct_id}, but sts get-caller-identity failed with it" >&2
-    exit 2
-  fi
-}
-
-if [[ "${1:-}" == "--profile" ]]; then
-  shift
-  add_profile_mode "$@"
-  exit 0
 fi
 
-CT_ID="${1:?Usage: bootstrap-lxc-creds <CT_ID>}"
-PVE_HOST="${PVE_HOST:-192.168.1.10}"
-AWS_PROFILE="${AWS_PROFILE:-pve-bootstrap-ssm}"
-AWS_REGION="${AWS_REGION:-ap-northeast-1}"
-
-# Verify CT is running before any creds I/O
-status=$(ssh -n "root@${PVE_HOST}" "pct status ${CT_ID}" 2>&1)
-case "$status" in
-  *running*) ;;
-  *) echo "CT ${CT_ID} is not running on ${PVE_HOST}: ${status}" >&2; exit 1 ;;
-esac
-
-# Phase B-2: skip if creds already valid (lazy re-seed). Avoids re-writing
-# /root/.aws/credentials on every orchestrator cycle when the LXC already
-# has working creds. Only re-seeds when the existing creds are missing,
-# expired, or revoked (e.g. after B-1 IAM key rotation).
-if ssh -n "root@${PVE_HOST}" \
-     "pct exec ${CT_ID} -- timeout 5 aws sts get-caller-identity --profile ${AWS_PROFILE}" \
-     >/dev/null 2>&1; then
-  echo "OK: ${AWS_PROFILE} profile already valid on CT ${CT_ID}, skipping seed"
-  exit 0
+akid="" sak=""
+if [[ -t 0 ]]; then
+  read -r -p "aws_access_key_id for ${profile}: " akid
+  read -r -s -p "aws_secret_access_key for ${profile}: " sak
+  echo >&2
+else
+  IFS= read -r akid || true
+  IFS= read -r sak || true
 fi
-
-# Read source creds from PVE host's profile
-AKID=$(ssh -n "root@${PVE_HOST}" "aws configure get aws_access_key_id --profile ${AWS_PROFILE}")
-SAK=$(ssh -n "root@${PVE_HOST}" "aws configure get aws_secret_access_key --profile ${AWS_PROFILE}")
-if [[ -z "$AKID" || -z "$SAK" ]]; then
-  echo "PVE host ${PVE_HOST} is missing the ${AWS_PROFILE} profile" >&2
+if [[ -z "$akid" || -z "$sak" ]]; then
+  echo "no key pair on stdin" >&2
   exit 1
 fi
 
-# Write the profile inside the target LXC (root home, 0600).
-# Using `pct exec` keeps the operation host-internal — no need to
-# distribute creds over SSH back to the LXC's own network address.
-#
-# Phase B-2: LXC-internal flock guards against concurrent invocations
-# on the same CT (e.g. orchestrator + manual run from a different host).
-# The lock lives inside the LXC filesystem so it works regardless of who
-# the caller is (PVE host orchestrator / a different operator's Mac).
-# Exit 75 (EAGAIN) signals "another bootstrap in progress" — orchestrator
-# treats this as warn-and-continue (not a fatal error).
-ssh -n "root@${PVE_HOST}" "pct exec ${CT_ID} -- bash -lc '
-  flock -n /var/lock/aws-creds-bootstrap.lock bash -c \"
-    mkdir -p /root/.aws && chmod 700 /root/.aws
-    cat > /root/.aws/credentials <<EOF
-[${AWS_PROFILE}]
-aws_access_key_id = ${AKID}
-aws_secret_access_key = ${SAK}
-EOF
-    cat > /root/.aws/config <<EOF
-[profile ${AWS_PROFILE}]
-region = ${AWS_REGION}
-EOF
-    chmod 600 /root/.aws/credentials /root/.aws/config
-  \" || { echo \"another bootstrap in progress for CT ${CT_ID}\" >&2; exit 75; }
-'"
+# The scripts travel as base64 in argv (no secret; the alphabet is inert at
+# every shell layer); the key pair travels on stdin.
+q() { printf '%q' "$1"; }
+writer() { # action -> base64 of the writer script
+  printf 'PROFILE=%s\nREGION=%s\nLOGIN=%s\nROOT=%s\nACTION=%s\nRUN=%s\n%s\n' \
+    "$(q "$profile")" "$(q "$region")" "$(q "$login")" "$(q "$root_prefix")" "$1" "$run" "$TARGET_WRITE_SCRIPT" | base64 | tr -d '\n'
+}
+run=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+[[ "$run" =~ ^[0-9a-f]{8}$ ]] || die "could not make a run id"
+stage="${profile}-seed-${run}"
+# From here on, any exit before a successful promote removes this run's
+# staging section and releases its lease (discard), so an interrupted run
+# neither blocks the next seed for 15 minutes nor leaves a stray section.
+settled=0
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  if (( ! settled )); then
+    run_on_target "$(writer discard)" < /dev/null > /dev/null 2>&1 || echo "WARN: could not discard [${stage}] on $(where)" >&2
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if ! printf '%s\n%s\n' "$akid" "$sak" | run_on_target "$(writer stage)"; then
+  akid="" sak=""
+  echo "staging failed on $(where); [${profile}] unchanged" >&2
+  exit 75
+fi
+akid="" sak=""
+echo "staged: [${stage}] for ${login} on $(where); [${profile}] not touched yet"
 
-echo "OK: ${AWS_PROFILE} profile seeded on CT ${CT_ID}"
+b64=$(printf 'PROFILE=%s\nLOGIN=%s\nROOT=%s\nNAMES=%s\n%s\n' \
+        "$(q "$stage")" "$(q "$login")" "$(q "$root_prefix")" "$(q "$names")" "$TARGET_CHECK_SCRIPT" | base64 | tr -d '\n')
+result=$(run_on_target "$b64" < /dev/null) || true
+
+# fail <code> <message>: remove the staging profile, keep [profile] as it was
+fail() {
+  echo "$2" >&2
+  settled=1
+  if run_on_target "$(writer discard)" < /dev/null; then
+    echo "discarded the staged pair; [${profile}] on $(where) is unchanged" >&2
+  else
+    echo "WARN: could not remove [${stage}] on $(where); [${profile}] is unchanged" >&2
+  fi
+  exit "$1"
+}
+
+arn=$(sed -n 's/^ARN //p' <<<"$result" | head -1)
+[[ -n "$arn" ]] || fail 2 "not usable: sts get-caller-identity failed 3 times with the staged pair on $(where)"
+echo "identity: $arn"
+if [[ -n "$expect_arn" && "$arn" != *":${expect_arn}" ]]; then
+  fail 2 "ARN mismatch: expected *:${expect_arn}"
+fi
+
+if [[ ${#expect[@]} -gt 0 ]]; then
+  bad=0
+  for e in "${expect[@]}"; do
+    want="${e%% *}" n="${e#* }"
+    got=$(awk -v n="$n" '$2 == n {print $1; exit}' <<<"$result")
+    if [[ "$got" == "$want" ]]; then
+      echo "read $want $n"
+    else
+      echo "read MISMATCH $n: expected $want, got ${got:-nothing}" >&2
+      bad=1
+    fi
+  done
+  (( bad == 0 )) || fail 3 "read check failed"
+fi
+
+if ! run_on_target "$(writer promote)" < /dev/null; then
+  echo "promote refused on $(where): [${profile}] was not replaced; run again when no other seed of it is running" >&2
+  settled=1
+  run_on_target "$(writer discard)" < /dev/null || true
+  exit 70
+fi
+settled=1
+echo "OK: [${profile}] on $(where) is ${arn##*:} (replaced only after the checks)${check_file:+, reads as listed in ${check_file}}"

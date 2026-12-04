@@ -7,20 +7,17 @@
 # Allowed input form:
 #   <role-path> <expected-sha>
 # where:
-#   role-path matches ^[A-Za-z0-9._/-]+\.rb$
+#   role-path matches ^pve/[a-z0-9-]+\.rb$  (no "..", no absolute path, no
+#             recipe outside pve/, lower case only)
 #   expected-sha matches ^[a-f0-9]{40}$
+# Anything else is refused with status=invalid_command before any git or
+# mitamae step (role split phase 1, step 1.1b; the report-only window of
+# step 1.1a showed would_refuse 0 on all 18 hosts).
 #
-# Grammar narrowing, report-only phase (role split phase 1, step 1.1a): the
-# check above still decides. The narrower grammar
-#   ^(pve/[a-z0-9-]+\.rb) ([a-f0-9]{40})$
-# is evaluated as well, and every invocation writes the outcome to the
-# node-exporter textfile auto-mitamae-runner.prom:
-#   auto_mitamae_runner_grammar_would_refuse 0|1
+# Every invocation still writes the node-exporter textfile
+# auto-mitamae-runner.prom:
+#   auto_mitamae_runner_grammar_would_refuse 0|1   (1 = this command was refused)
 #   auto_mitamae_runner_grammar_timestamp_seconds <epoch>
-# The metric is written whether or not the command is accepted, so its
-# ABSENCE on a host means the runner never ran there (the live gate treats
-# absence as a failure). Step 1.1b enforces the narrow grammar once one full
-# reconcile window showed would_refuse 0 on every host.
 #
 # Single output line on stdout for the orchestrator to parse:
 #   status=<state> sha=<new-head> drift=<count> duration=<sec> old=<old-sha> verified_sha=<sha> ts=<utc-iso>
@@ -56,7 +53,7 @@
 #         once per RECONCILE_INTERVAL_SEC (+ per-host jitter), otherwise emit
 #         status=up_to_date and exit without running mitamae. The reconcile
 #         still catches on-host config drift, just on a calm cadence instead
-#         of every cycle. Jitter (seeded from the role path) de-syncs the
+#         of every cycle. Jitter (seeded from the machine's short hostname) de-syncs the
 #         fleet so a commit-triggered synchronized apply does not resync all
 #         hosts' next reconcile into a single cycle (thundering herd).
 #     The orchestrator still SSHes every host every cycle and still gets a
@@ -107,10 +104,11 @@ if [[ -n "${SSH_CONNECTION:-}" ]]; then
           AUTO_MITAMAE_RUNNER_TEXTFILE_DIR
 fi
 
-# Report-only grammar metric (see header). Written before the deciding check
-# so that a refused command is counted too. Never fatal: a missing or
-# read-only textfile directory skips the write, and every step is checked
-# explicitly because errexit is suspended inside `if !` callers.
+# Grammar metric (see header). Written on every invocation, refused or not.
+# Never fatal: it runs with errexit active (plain calls below), so every step
+# is checked explicitly and the function always returns 0 — a missing or
+# read-only directory skips the write, and a failed printf/chmod/mv (a full
+# /var after mktemp) removes the temp file. The status line must follow.
 runner_textfile_dir="${AUTO_MITAMAE_RUNNER_TEXTFILE_DIR:-/var/lib/node_exporter/textfile}"
 write_grammar_metric() {
     local would_refuse="$1" out tmp
@@ -133,18 +131,14 @@ write_grammar_metric() {
     fi
     return 0
 }
-if [[ "$cmd" =~ ^(pve/[a-z0-9-]+\.rb)\ ([a-f0-9]{40})$ ]]; then
-    write_grammar_metric 0
-else
+if [[ ! "$cmd" =~ ^(pve/[a-z0-9-]+\.rb)\ ([a-f0-9]{40})$ ]]; then
     write_grammar_metric 1
-fi
-
-if [[ ! "$cmd" =~ ^([A-Za-z0-9._/-]+\.rb)\ ([a-f0-9]{40})$ ]]; then
     echo "status=invalid_command ts=$(ts)"
     exit 1
 fi
 role="${BASH_REMATCH[1]}"
 expected_sha="${BASH_REMATCH[2]}"
+write_grammar_metric 0
 setup_dir="${AUTO_MITAMAE_SETUP_DIR:-/root/setup}"
 apply_log="${AUTO_MITAMAE_APPLY_LOG:-/tmp/auto-mitamae.log}"
 lock_file="${AUTO_MITAMAE_LOCK_FILE:-/var/lock/auto-mitamae.lock}"
@@ -292,7 +286,7 @@ if [[ -f "$STATE_FILE" ]]; then
     done < "$STATE_FILE"
 fi
 [[ "$last_success_sha" =~ ^[a-f0-9]{40}$ ]] || last_success_sha=""
-[[ "$last_success_role" =~ ^[A-Za-z0-9._/-]+\.rb$ ]] || last_success_role=""
+[[ "$last_success_role" =~ ^pve/[a-z0-9-]+\.rb$ ]] || last_success_role=""
 [[ "$last_attempt_sha" =~ ^[a-f0-9]{40}$ ]] || last_attempt_sha=""
 # Decimal, no leading zero (bash would read 09 as octal and abort the
 # arithmetic below BEFORE the status line), at most 12 digits (year 33658).
@@ -320,10 +314,14 @@ if [[ -n "$last_success_sha" && "$last_success_sha" == "$expected_sha" \
       && "$last_attempt_status" == "success" ]]; then
     verified=1
 fi
-# Seed the jitter from the role path (unique per fleet entry) so the offset
-# is deterministic per host but spread across the fleet.
+# Seed the jitter from the machine (its short hostname), so the offset is
+# deterministic per host, spread across the fleet, and does not depend on
+# which role the orchestrator sends: two machines with one role get
+# different offsets (role split phase 2, J2).
+jitter_seed="$(hostname -s 2>/dev/null || true)"
+[[ -n "$jitter_seed" ]] || jitter_seed="$role"
 jitter_span=$((RECONCILE_JITTER_SEC + 1))
-host_jitter=$(($(printf '%s' "$role" | cksum | cut -d' ' -f1) % jitter_span))
+host_jitter=$(($(printf '%s' "$jitter_seed" | cksum | cut -d' ' -f1) % jitter_span))
 reconcile_due=$((last_success_epoch + RECONCILE_INTERVAL_SEC + host_jitter))
 if [[ "$drift" -eq 0 && "$verified" -eq 1 && "$now_epoch" -lt "$reconcile_due" ]]; then
     new_sha=$(git rev-parse HEAD)
