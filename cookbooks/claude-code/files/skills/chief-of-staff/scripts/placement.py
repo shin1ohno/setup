@@ -48,7 +48,7 @@ def validate_install_tree(installs_root, executable):
         current = current / component
         parts.append(current)
     for index, path in enumerate(parts):
-        info = path.lstat()
+        info = os.lstat(path)
         expected_type = stat.S_ISREG(info.st_mode) if index == len(parts) - 1 else stat.S_ISDIR(info.st_mode)
         private_group = False
         if info.st_gid == primary_gid:
@@ -445,7 +445,10 @@ def verify_floor_options(root, task, options):
     if name not in {'docs.json', 'impl.json'} or Path(options[1]) != floor / name:
         raise ValueError('Claude worker floor suffix names an unknown floor')
     deployed = floor / name
-    info = os.lstat(deployed)
+    try:
+        info = os.lstat(deployed)
+    except OSError as error:
+        raise ValueError('deployed Claude worker floor is unavailable') from error
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
         raise ValueError('deployed Claude worker floor must be a private regular file')
     source = home / 'ManagedProjects' / 'setup' / 'cookbooks/claude-code/files/worker-floor' / name

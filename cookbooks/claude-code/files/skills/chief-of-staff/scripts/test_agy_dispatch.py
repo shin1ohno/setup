@@ -107,12 +107,23 @@ class AgyDispatchTest(unittest.TestCase):
                 {'pid': shell.pid, 'argv': ['/bin/bash']}]})
 
     def test_live_process_proof_brackets_exact_native_argv(self):
-        executable = str(Path(sys.executable).resolve(strict=True))
+        # A user-owned copy of `sleep` is the native process (CI interpreters are root-owned).
+        import shutil
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, True)
+        executable = str(directory / 'native-sleep')
+        shutil.copy2(shutil.which('sleep'), executable)
+        os.chmod(executable, 0o700)
+        child = subprocess.Popen([executable, '60'])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.terminate)
+        import time
+        time.sleep(.05)
         digest = agy.executable_digest(executable)
-        argv = [item.decode() for item in Path('/proc/self/cmdline').read_bytes().split(b'\0') if item]
-        native = {'pid': os.getpid(), 'argv': argv}
+        argv = [executable, '60']
+        native = {'pid': child.pid, 'argv': argv}
         proof = placement.attest_live_process(executable, digest, argv, lambda: dict(native))
-        self.assertEqual(proof['pid'], os.getpid())
+        self.assertEqual(proof['pid'], child.pid)
         self.assertTrue(proof['start_identity'])
         self.assertEqual(proof['process_group'], os.getpgrp())
         self.assertEqual(proof['session'], os.getsid(0))
@@ -134,7 +145,7 @@ class AgyDispatchTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'executable differs'):
                     placement.attest_live_process(executable, digest, expected, lambda: dict(native))
                 self.assertEqual(placement.attest_live_process(executable, digest, expected, lambda: dict(native),
-                                                               launcher=str(launcher))['pid'], os.getpid())
+                                                               launcher=str(launcher))['pid'], child.pid)
                 with self.assertRaisesRegex(ValueError, 'executable differs'):
                     placement.attest_live_process(executable, digest, expected, lambda: dict(native),
                                                   launcher='/foreign/codex')

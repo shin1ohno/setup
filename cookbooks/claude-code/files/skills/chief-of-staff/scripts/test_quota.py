@@ -15,6 +15,7 @@ import subprocess
 import sys
 from unittest.mock import patch
 import tempfile
+import time
 import types
 from pathlib import Path
 import tasks
@@ -812,7 +813,8 @@ class NativeInstallTest(unittest.TestCase):
                         return types.SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid + 1,
                                                      st_gid=info.st_gid)
                     return info
-                with patch.object(tasks.placement.os, 'stat', side_effect=changed):
+                with patch.object(tasks.placement.os, 'stat', side_effect=changed), \
+                        patch.object(tasks.placement.os, 'lstat', side_effect=lambda path: changed(path, follow_symlinks=False)):
                     with self.assertRaisesRegex(ValueError, 'codex.*0775'):
                         tasks.placement.validate_install_tree(root, binary)
                 def foreign_group(path, *args, **kwargs):
@@ -821,7 +823,8 @@ class NativeInstallTest(unittest.TestCase):
                         return types.SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid,
                                                      st_gid=info.st_gid + 1)
                     return info
-                with patch.object(tasks.placement.os, 'stat', side_effect=foreign_group):
+                with patch.object(tasks.placement.os, 'stat', side_effect=foreign_group), \
+                        patch.object(tasks.placement.os, 'lstat', side_effect=lambda path: foreign_group(path, follow_symlinks=False)):
                     with self.assertRaisesRegex(ValueError, 'codex.*0775'):
                         tasks.placement.validate_install_tree(root, binary)
                 parent = root / 'package'
@@ -1088,10 +1091,20 @@ class StatusTransportTest(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in root.iterdir()), ['home'])
 
     def test_live_rpc_process_verifier_checks_own_executable_without_model_cli(self):
-        executable = os.readlink('/proc/self/exe')
+        # A user-owned copy of `sleep` stands in for the native binary (CI interpreters are root-owned).
+        import shutil
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, True)
+        executable = str(directory / 'native-sleep')
+        shutil.copy2(shutil.which('sleep'), executable)
+        os.chmod(executable, 0o700)
+        child = subprocess.Popen([executable, '60'])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.terminate)
+        time.sleep(.05)
         digest = quota.executable_digest(executable)
-        proof = quota.verify_codex_rpc_process(os.getpid(), executable, digest)
-        self.assertEqual(proof['pid'], os.getpid())
+        proof = quota.verify_codex_rpc_process(child.pid, executable, digest)
+        self.assertEqual(proof['pid'], child.pid)
         with self.assertRaises(ValueError):
             quota.verify_codex_rpc_process(os.getpid(), executable, '0' * 64)
         real_stat = os.stat
@@ -2554,7 +2567,8 @@ class NewTaskOriginTest(unittest.TestCase):
             with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, 'not an approved worker floor'):
                 tasks.validate_launch_options(self.root, task, 'claude', suffix)
         approved = ['--settings', str(Path.home() / '.claude' / 'worker-floor' / 'docs.json')]
-        with self.assertRaisesRegex(ValueError, 'floor verification is unavailable'):
+        with patch.object(tasks.placement, 'verify_floor_options', None), \
+                self.assertRaisesRegex(ValueError, 'floor verification is unavailable'):
             tasks.validate_launch_options(self.root, task, 'claude', approved)
         with patch.object(tasks.placement, 'verify_floor_options', return_value=True, create=True):
             tasks.validate_launch_options(self.root, task, 'claude', approved)
