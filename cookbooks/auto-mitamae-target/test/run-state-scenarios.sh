@@ -24,6 +24,9 @@
 #      underscore and SHA-less commands are refused with invalid_command
 #      before any git or mitamae step and give would_refuse 1; the metric is
 #      written on every invocation.
+#   6. T13 (role split phase 2, J2): two hostnames with one role path get
+#      different reconcile_due (the jitter is seeded from the machine: the
+#      production `hostname -s` call, stubbed through PATH).
 #
 # Exit 0 when every assertion passes; non-zero otherwise. Output is one
 # PASS/FAIL line per assertion plus a final summary — paste it into the PR.
@@ -461,6 +464,33 @@ case "$(status_of "$out")" in
     success|up_to_date) ok "s5 missing textfile dir → runner still answers (= $(status_of "$out"))" ;;
     *) bad "s5 missing textfile dir broke the runner: [$out]" ;;
 esac
+
+# ---------------------------------------------------------------- scenario 6
+echo "== scenario 6 (T13): reconcile jitter is seeded from the machine, not the role"
+# One role, two hostnames. With RECONCILE_INTERVAL_SEC=0 and a recorded
+# success D seconds ago, the runner answers up_to_date iff D < jitter(host).
+# The test computes each host's jitter the way the runner documents it and
+# picks D between the two, so the hosts must answer differently.
+JSPAN=100000
+jit() { echo $(( $(printf '%s' "$1" | cksum | cut -d' ' -f1) % (JSPAN + 1) )); }
+HA=fleet-host-a HB=fleet-host-b
+ja=$(jit "$HA"); jb=$(jit "$HB")
+if [[ "$ja" -eq "$jb" ]]; then bad "s6 fixture hostnames collide ($ja)"; fi
+lo=$(( ja < jb ? ja : jb )); hi=$(( ja < jb ? jb : ja ))
+D=$(( (lo + hi) / 2 ))
+seed_state() { printf 'last_success_sha=%s\nlast_success_role=%s\nlast_success_epoch=%s\nlast_attempt_sha=%s\nlast_attempt_status=success\nlast_attempt_epoch=1\n' "$SHA_B" "$ROLE" "$(( $(date +%s) - D ))" "$SHA_B" > "$T/state/apply-state"; }
+echo success > "$VERDICT"
+seed_state
+# The production path runs `hostname -s`; a stub on PATH answers per host.
+for h in "$HA" "$HB"; do mkdir -p "$T/host-$h"; printf '#!/bin/bash\n[ "$1" = -s ] || exit 64\necho %s\n' "$h" > "$T/host-$h/hostname"; chmod +x "$T/host-$h/hostname"; done
+out_a=$(PATH="$T/host-$HA:$PATH" AUTO_MITAMAE_RECONCILE_INTERVAL_SEC=0 AUTO_MITAMAE_RECONCILE_JITTER_SEC=$JSPAN run_runner "$SHA_B")
+seed_state
+out_b=$(PATH="$T/host-$HB:$PATH" AUTO_MITAMAE_RECONCILE_INTERVAL_SEC=0 AUTO_MITAMAE_RECONCILE_JITTER_SEC=$JSPAN run_runner "$SHA_B")
+exp_a=success; [[ "$D" -lt "$ja" ]] && exp_a=up_to_date
+exp_b=success; [[ "$D" -lt "$jb" ]] && exp_b=up_to_date
+assert_eq "s6 $HA (jitter $ja, success ${D}s ago)" "$exp_a" "$(status_of "$out_a")"
+assert_eq "s6 $HB (jitter $jb, success ${D}s ago)" "$exp_b" "$(status_of "$out_b")"
+[[ "$exp_a" != "$exp_b" ]] && ok "s6 one role, two machines → different reconcile_due" || bad "s6 fixture does not separate the hosts"
 
 # ---------------------------------------------------------------- summary
 echo

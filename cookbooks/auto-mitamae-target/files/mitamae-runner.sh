@@ -53,7 +53,7 @@
 #         once per RECONCILE_INTERVAL_SEC (+ per-host jitter), otherwise emit
 #         status=up_to_date and exit without running mitamae. The reconcile
 #         still catches on-host config drift, just on a calm cadence instead
-#         of every cycle. Jitter (seeded from the role path) de-syncs the
+#         of every cycle. Jitter (seeded from the machine's short hostname) de-syncs the
 #         fleet so a commit-triggered synchronized apply does not resync all
 #         hosts' next reconcile into a single cycle (thundering herd).
 #     The orchestrator still SSHes every host every cycle and still gets a
@@ -314,10 +314,14 @@ if [[ -n "$last_success_sha" && "$last_success_sha" == "$expected_sha" \
       && "$last_attempt_status" == "success" ]]; then
     verified=1
 fi
-# Seed the jitter from the role path (unique per fleet entry) so the offset
-# is deterministic per host but spread across the fleet.
+# Seed the jitter from the machine (its short hostname), so the offset is
+# deterministic per host, spread across the fleet, and does not depend on
+# which role the orchestrator sends: two machines with one role get
+# different offsets (role split phase 2, J2).
+jitter_seed="$(hostname -s 2>/dev/null || true)"
+[[ -n "$jitter_seed" ]] || jitter_seed="$role"
 jitter_span=$((RECONCILE_JITTER_SEC + 1))
-host_jitter=$(($(printf '%s' "$role" | cksum | cut -d' ' -f1) % jitter_span))
+host_jitter=$(($(printf '%s' "$jitter_seed" | cksum | cut -d' ' -f1) % jitter_span))
 reconcile_due=$((last_success_epoch + RECONCILE_INTERVAL_SEC + host_jitter))
 if [[ "$drift" -eq 0 && "$verified" -eq 1 && "$now_epoch" -lt "$reconcile_due" ]]; then
     new_sha=$(git rev-parse HEAD)
