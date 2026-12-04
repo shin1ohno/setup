@@ -18,12 +18,12 @@
 #      success / verified up_to_date → fleet host IS contacted
 #   4. A verified same-SHA host is NOT re-applied inside the reconcile window
 #      (mitamae call count stays flat = the ADR 0006 load throttle survives)
-#   5. T1 (role split step 1.1a): the narrow role grammar
-#      ^pve/[a-z0-9-]+\.rb <40-hex>$ runs in report-only mode. Every role of
-#      the committed hosts.json gives would_refuse 0; traversal, absolute,
-#      non-pve, upper-case and SHA-less commands give would_refuse 1; the old
-#      check still decides, so a would-refuse command that the old check
-#      accepts still converges; the metric is written on every invocation.
+#   5. T1 (role split step 1.1b): the role grammar ^pve/[a-z0-9-]+\.rb <40-hex>$
+#      is enforced. Every role of the committed hosts.json is accepted and
+#      gives would_refuse 0; traversal, absolute, non-pve, upper-case,
+#      underscore and SHA-less commands are refused with invalid_command
+#      before any git or mitamae step and give would_refuse 1; the metric is
+#      written on every invocation.
 #
 # Exit 0 when every assertion passes; non-zero otherwise. Output is one
 # PASS/FAIL line per assertion plus a final summary — paste it into the PR.
@@ -380,7 +380,7 @@ assert_eq "s3/D5 duplicate host → refused" 1 "$ORC"
 mv "$O/hosts.json.bak" "$O/hosts.json"
 
 # ---------------------------------------------------------------- scenario 5
-echo "== scenario 5 (T1): narrow role grammar in report-only mode"
+echo "== scenario 5 (T1): narrow role grammar, enforced"
 RT="$AUTO_MITAMAE_RUNNER_TEXTFILE_DIR"
 PROM="$RT/auto-mitamae-runner.prom"
 HOSTS_JSON="$REPO/cookbooks/auto-mitamae-orchestrator/files/hosts.json"
@@ -413,18 +413,20 @@ assert_eq "s5 hosts.json includes the PVE host role" 1 "$saw_pve_host"
 assert_eq "s5 metric file is world-readable for node_exporter" 644 "$(stat -c %a "$PROM")"
 assert_eq "s5 no temp file left beside the metric" 0 "$(find "$RT" -name '*.tmp.*' | wc -l | tr -d ' ')"
 
-# Commands the old check accepts but the narrow grammar refuses: report-only,
-# so each still converges and records would_refuse 1.
-for r in ../x.rb /tmp/x.rb pve/../x.rb cookbooks/x.rb pve/Lxc-A.rb pve/lxc_a.rb; do
+# Role paths outside pve/<lower-case-name>.rb: refused before any git or
+# mitamae step, and counted.
+for r in ../x.rb /tmp/x.rb pve/../x.rb cookbooks/x.rb pve/Lxc-A.rb pve/lxc_a.rb pve/sub/x.rb; do
     rm -f "$PROM"
-    before=$(calls)
+    before=$(calls); head_before=$(git -C "$T/target" rev-parse HEAD)
     out=$(run_cmd "$r $SHA_B")
+    assert_eq "s5 '$r <sha>' → invalid_command" invalid_command "$(status_of "$out")"
+    assert_eq "s5 '$r <sha>' → exit 1" 1 "$(rc_last)"
     assert_eq "s5 '$r <sha>' → would_refuse 1" 1 "$(would_refuse)"
-    assert_eq "s5 '$r <sha>' still runs in report-only mode" success "$(status_of "$out")"
-    assert_eq "s5 '$r <sha>' ran mitamae" $((before+1)) "$(calls)"
+    assert_eq "s5 '$r <sha>' did not run mitamae" "$before" "$(calls)"
+    assert_eq "s5 '$r <sha>' did not touch the checkout" "$head_before" "$(git -C "$T/target" rev-parse HEAD)"
 done
 
-# Commands the old check refuses: still refused, and still counted.
+# Malformed commands: refused, and counted.
 for c in "pve/lxc-a.rb" "pve/lxc-a.rb ${SHA_B:0:39}" "pve/lxc-a.rb $SHA_B extra" ""; do
     rm -f "$PROM"
     before=$(calls)

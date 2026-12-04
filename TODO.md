@@ -234,18 +234,6 @@
   root needs it at all (the interactive user already has admin), then remove
   it through the owning cookbook, not by hand.
 
-## mitamae-runner's role-name check lets `..` and a leading `/` through (Low)
-
-- **Failure class**: `cookbooks/auto-mitamae-target/files/mitamae-runner.sh:79`
-  validates the role path with a regex that accepts `..` segments and an
-  absolute path, so the forced-command entry could be pointed at a recipe
-  outside `pve/`. The caller is the orchestrator's key, so this is defence in
-  depth, not an open hole.
-- **Why**: X-1 from the F1 review (review-f1.md §5).
-- **First step**: tighten the regex to `^pve/lxc-[a-z0-9-]+\.rb$` (plus the
-  PVE host's entry), with a run-state scenario that feeds `../x.rb` and
-  `/tmp/x.rb` and expects a refusal.
-
 ## The orchestrator key's `from="192.168.1.76"` may be spoofable on the LXC bridge (Low, unverified)
 
 - **Failure class**: `pve-firewall` is disabled, so another LXC on the same

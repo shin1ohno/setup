@@ -7,20 +7,17 @@
 # Allowed input form:
 #   <role-path> <expected-sha>
 # where:
-#   role-path matches ^[A-Za-z0-9._/-]+\.rb$
+#   role-path matches ^pve/[a-z0-9-]+\.rb$  (no "..", no absolute path, no
+#             recipe outside pve/, lower case only)
 #   expected-sha matches ^[a-f0-9]{40}$
+# Anything else is refused with status=invalid_command before any git or
+# mitamae step (role split phase 1, step 1.1b; the report-only window of
+# step 1.1a showed would_refuse 0 on all 18 hosts).
 #
-# Grammar narrowing, report-only phase (role split phase 1, step 1.1a): the
-# check above still decides. The narrower grammar
-#   ^(pve/[a-z0-9-]+\.rb) ([a-f0-9]{40})$
-# is evaluated as well, and every invocation writes the outcome to the
-# node-exporter textfile auto-mitamae-runner.prom:
-#   auto_mitamae_runner_grammar_would_refuse 0|1
+# Every invocation still writes the node-exporter textfile
+# auto-mitamae-runner.prom:
+#   auto_mitamae_runner_grammar_would_refuse 0|1   (1 = this command was refused)
 #   auto_mitamae_runner_grammar_timestamp_seconds <epoch>
-# The metric is written whether or not the command is accepted, so its
-# ABSENCE on a host means the runner never ran there (the live gate treats
-# absence as a failure). Step 1.1b enforces the narrow grammar once one full
-# reconcile window showed would_refuse 0 on every host.
 #
 # Single output line on stdout for the orchestrator to parse:
 #   status=<state> sha=<new-head> drift=<count> duration=<sec> old=<old-sha> verified_sha=<sha> ts=<utc-iso>
@@ -107,8 +104,7 @@ if [[ -n "${SSH_CONNECTION:-}" ]]; then
           AUTO_MITAMAE_RUNNER_TEXTFILE_DIR
 fi
 
-# Report-only grammar metric (see header). Written before the deciding check
-# so that a refused command is counted too. Never fatal: a missing or
+# Grammar metric (see header). Written on every invocation, refused or not. Never fatal: a missing or
 # read-only textfile directory skips the write, and every step is checked
 # explicitly because errexit is suspended inside `if !` callers.
 runner_textfile_dir="${AUTO_MITAMAE_RUNNER_TEXTFILE_DIR:-/var/lib/node_exporter/textfile}"
@@ -133,18 +129,14 @@ write_grammar_metric() {
     fi
     return 0
 }
-if [[ "$cmd" =~ ^(pve/[a-z0-9-]+\.rb)\ ([a-f0-9]{40})$ ]]; then
-    write_grammar_metric 0
-else
+if [[ ! "$cmd" =~ ^(pve/[a-z0-9-]+\.rb)\ ([a-f0-9]{40})$ ]]; then
     write_grammar_metric 1
-fi
-
-if [[ ! "$cmd" =~ ^([A-Za-z0-9._/-]+\.rb)\ ([a-f0-9]{40})$ ]]; then
     echo "status=invalid_command ts=$(ts)"
     exit 1
 fi
 role="${BASH_REMATCH[1]}"
 expected_sha="${BASH_REMATCH[2]}"
+write_grammar_metric 0
 setup_dir="${AUTO_MITAMAE_SETUP_DIR:-/root/setup}"
 apply_log="${AUTO_MITAMAE_APPLY_LOG:-/tmp/auto-mitamae.log}"
 lock_file="${AUTO_MITAMAE_LOCK_FILE:-/var/lock/auto-mitamae.lock}"
@@ -292,7 +284,7 @@ if [[ -f "$STATE_FILE" ]]; then
     done < "$STATE_FILE"
 fi
 [[ "$last_success_sha" =~ ^[a-f0-9]{40}$ ]] || last_success_sha=""
-[[ "$last_success_role" =~ ^[A-Za-z0-9._/-]+\.rb$ ]] || last_success_role=""
+[[ "$last_success_role" =~ ^pve/[a-z0-9-]+\.rb$ ]] || last_success_role=""
 [[ "$last_attempt_sha" =~ ^[a-f0-9]{40}$ ]] || last_attempt_sha=""
 # Decimal, no leading zero (bash would read 09 as octal and abort the
 # arithmetic below BEFORE the status line), at most 12 digits (year 33658).
