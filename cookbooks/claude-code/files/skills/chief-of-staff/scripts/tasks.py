@@ -2297,7 +2297,8 @@ def run(args, root):
             log = task_path(root, task['id']).parent / ('agy-cli-%s.log' % attempt['number'])
             argv = agy.launch_argv(plan['argv'][0], attempt['model'], attempt['effort'], log,
                                    args.prompt, attempt.get('resume_session'))
-            env_unset = list(dict.fromkeys([*plan['env_unset'], *sorted(placement.CONTROLLER_ENV)]))
+            # Distinct spelling from the profile branch below, whose expression the placement runner mutates.
+            env_unset = list(dict.fromkeys(list(plan['env_unset']) + sorted(placement.CONTROLLER_ENV)))
             env_set = {k: v for k, v in plan['env_set'].items() if k not in placement.CONTROLLER_ENV}
             env = ['/usr/bin/env']
             for key in env_unset:
