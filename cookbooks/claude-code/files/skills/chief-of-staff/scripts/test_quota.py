@@ -702,6 +702,33 @@ class QuotaPlanGateTest(unittest.TestCase):
                             proposal['signals_sha256'])
         self.assertFalse(quota.proposal_still_matches(proposal, {'task': 'fixture'}, ['codex', 'claude', 'agy'], changed, 101))
 
+    def test_frozen_task_hold_survives_pruned_worktree(self):
+        import takeover
+        with tempfile.TemporaryDirectory() as directory:
+            worktree = Path(directory) / 'wt'
+            worktree.mkdir()
+            source = Path(directory) / 'transcript.jsonl'
+            source.write_text('{}\n')
+            task = {'id': '0011223344556677', 'state': 'running', 'quota_policy': 'auto-v1',
+                    'origin': {'request_key': 'r', 'action_id': 'a', 'receipt_sha256': 'a' * 64}, 'history': []}
+            attempt = {'number': 1, 'kind': 'codex', 'execution_context': {'execution_cwd': str(worktree)}}
+            event = {'classification': 'policy_rejected', 'operation': None,
+                     'source': {'path': str(source), 'sha256': hashlib.sha256(b'{}\n').hexdigest(), 'line': 1}}
+            self.assertTrue(quota.record_policy_event(task, attempt, event))
+            worktree.rmdir()  # the prune path removes the checkout; the frozen hold does not depend on it
+            hold = task['policy_hold']
+            self.assertEqual((hold.get('cwd'), hold.get('harness'), hold.get('task')), (str(worktree), 'codex', task['id']))
+            self.assertEqual(hold['origin']['request_key'], 'r')
+            self.assertEqual(quota.dispatch_gate(task, 'claude', self.NOW), 'policy_hold')
+            self.assertIsNone(quota.dispatch_gate(task, 'codex', self.NOW))
+            self.assertEqual(takeover.summary(Path(directory), task)['policy_hold'], hold)
+            # An unrelated task in the same repository is not pinned by this hold.
+            other = {'id': 'ffffffffffffffff', 'state': 'queued', 'cwd': str(worktree.parent)}
+            self.assertIsNone(quota.dispatch_gate(other, 'claude', self.NOW))
+            # Replaying the same native event never re-holds or bumps the generation.
+            self.assertFalse(quota.record_policy_event(task, attempt, event))
+            self.assertEqual(task['policy_hold']['generation'], hold['generation'])
+
 class QuotaProposalCliTest(unittest.TestCase):
     def run_cli(self, *args):
         return subprocess.run([sys.executable, str(Path(quota.__file__)), *map(str, args)],

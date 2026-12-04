@@ -548,6 +548,9 @@ MUTATIONS = [
     ('d05_parser_autofill', 'tasks.py', 'new.add_argument("--quota-policy", choices=("auto-v1", "legacy"), required=True)', 'new.add_argument("--quota-policy", choices=("auto-v1", "legacy"), default="legacy")', 'test_agy_dispatch.FixtureMigrationTest.test_explicit_policy_fixture_migration_keeps_old_assertions'),
     ('w02_controller_input', 'placement.py', "        backend.call('pane', 'run', member['native_pane'], command)", "        backend.call('pane', 'run', task['owner'].rpartition('#')[2], command)", 'test_worker_placement.PlacementTest.test_inbox_only_no_controller_input_and_no_dialog_answers'),
     ('w03_controller_env_unset', 'tasks.py', "            env_unset = list(dict.fromkeys([*plan['env_unset'], *sorted(placement.CONTROLLER_ENV)]))\n            env_set = {k: v for k, v in plan['env_set'].items() if k not in placement.CONTROLLER_ENV}", "            env_unset = list(plan['env_unset'])\n            env_set = {k: v for k, v in plan['env_set'].items() if k not in placement.CONTROLLER_ENV}", 'test_worker_placement.PlacementTest.test_agy_uses_inbox_only_and_preserves_placement_watches'),
+    ('q34_frozen_cwd', 'quota.py', "            'origin': dict(task.get('origin') or {}), 'cwd': (attempt.get('execution_context') or {}).get('execution_cwd')}", "            'origin': dict(task.get('origin') or {})}", 'test_quota.QuotaPlanGateTest.test_frozen_task_hold_survives_pruned_worktree'),
+    ('q34_pin_other_harness', 'quota.py', "        if hold.get('harness') != harness:\n            return 'policy_hold'", "        if False:\n            return 'policy_hold'", 'test_quota.QuotaPlanGateTest.test_frozen_task_hold_survives_pruned_worktree'),
+    ('q34_event_dedup', 'quota.py', "    if any(event.get('native_event_key') == key for event in events):\n        return False", '    if False:\n        return False', 'test_quota.QuotaPlanGateTest.test_frozen_task_hold_survives_pruned_worktree'),
 ]
 
 
