@@ -252,14 +252,25 @@ class NativeEvidenceTest(unittest.TestCase):
             agy.completed(self.identity(), SINCE, 'gemini-4-hydrogen-high', 'medium')
 
     def test_native_transcript_and_metadata_file_guards(self):
+        def refused():
+            try:
+                self.identity()
+            except ValueError:
+                return
+            except OSError as error:
+                self.fail('non-regular native evidence escaped the bounded-file guard: ' + str(error))
+            self.fail('non-regular native evidence was accepted')
         self.metadata.unlink()
         os.mkfifo(self.metadata)
-        with self.assertRaises(ValueError):
-            self.identity()
+        refused()
         self.metadata.unlink()
         self.metadata.mkdir()
-        with self.assertRaises(ValueError):
-            self.identity()
+        refused()
+        self.metadata.rmdir()
+        self.write()
+        self.transcript.unlink()
+        self.transcript.mkdir()
+        refused()
 
     def test_agy_resume_requires_matching_current_turn_before_new_response(self):
         self.rows.append(dict(self.rows[0], created_at='2026-11-29T06:08:30Z',
@@ -477,6 +488,9 @@ class NativeEvidenceTest(unittest.TestCase):
             self.assertNotIn('observed_agy_proof', attempt)
             self.assertEqual(attempt['original_launch_request']['prompt'], 'hello')
         self.setUpFixtureData()
+        with self.assertRaisesRegex(ValueError, 'does not match frozen turn'):
+            self.observe(root, task, '--launch-prompt', 'other')
+        self.assertIsNone(tasks.read_task(root, task['id'])['attempts'][0]['observed_model'])
         self.assertEqual(self.observed(root, task, '--launch-prompt', 'hello')['observed']['effort'], 'high')
         # Resume: the original first prompt stays A while the distinct current turn must match.
         resumed = tasks.read_task(root, task['id'])

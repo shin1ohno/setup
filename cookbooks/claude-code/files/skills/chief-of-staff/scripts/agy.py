@@ -164,10 +164,15 @@ def read_regular(path, limit=LIMIT):
 def read_json_lines(path, limit=LIMIT):
     """Read a stable transcript with a per-record, not per-session, limit."""
     fd = _open_regular(path)
+    try:
+        # Check before fdopen: FileIO raises IsADirectoryError, an uncontrolled refusal.
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('native transcript must be a regular file')
+    except BaseException:
+        os.close(fd)
+        raise
     with os.fdopen(fd, 'rb') as stream:
         before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode):
-            raise ValueError('native transcript must be a regular file')
         records, digest = [], hashlib.sha256()
         while True:
             line = stream.readline(limit + 1)

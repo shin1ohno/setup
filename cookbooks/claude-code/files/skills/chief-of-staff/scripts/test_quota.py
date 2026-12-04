@@ -180,6 +180,35 @@ class AgyContractTest(unittest.TestCase):
                                  ('envelope-v1', None)):
             with self.subTest(contract=contract, policy=policy), self.assertRaises(ValueError):
                 tasks.require_agy_contract({'contract': contract, 'quota_policy': policy})
+        # Real ingresses: a legacy-contract or legacy-policy task with an agy attempt refuses
+        # every dispatch, observation and acceptance command before any state change.
+        for contract, policy in (('legacy', 'auto-v1'), ('envelope-v1', 'legacy')):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                task = {'id': '0011223344556677', 'owner': 'controller', 'contract': contract,
+                        'quota_policy': policy, 'state': 'starting', 'fresh_worker': False, 'history': [],
+                        'attempts': [{'number': 1, 'kind': 'agy', 'pane': None, 'session': None, 'route': 'herdr1'}]}
+                tasks.save_task(root, task)
+                common = ['0011223344556677', '--owner', 'controller']
+                calls = [
+                    ['attempt', *common, '--kind', 'agy', '--model', 'gemini-4-hydrogen-medium', '--effort',
+                     'medium', '--reason', 'x', '--route', 'herdr1', '--profile', 'dev', '--reuse-agent'],
+                    ['launch-command', *common, '--prompt', 'x'],
+                    ['worker-open', *common, '--herdr-session', 'fixture'],
+                    ['worker-start', *common],
+                    ['helper-start', *common, '--attempt', '1', '--nonce', 'x', '--ordinal', '1'],
+                    ['helper-open', *common, '--herdr-session', 'fixture'],
+                    ['bind', *common, '--pane', 'pane', '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium'],
+                    ['observe', *common, '--transcript', '/safe/transcript'],
+                    ['receive', *common, '--file', '/safe/envelope'],
+                    ['settle', *common, '--evidence', 'x', '--note', 'x'],
+                    ['update', *common, '--state', 'accepted', '--note', 'x', '--evidence', 'x'],
+                ]
+                for call in calls:
+                    with self.subTest(contract=contract, command=call[0]), \
+                            self.assertRaisesRegex(ValueError, 'requires envelope-v1 and auto-v1'):
+                        tasks.run(tasks.parser().parse_args(call), root)
+                self.assertEqual(tasks.read_task(root, task['id']), task)
 
     def test_contract_is_checked_at_real_task_ingresses(self):
         with tempfile.TemporaryDirectory() as directory:
