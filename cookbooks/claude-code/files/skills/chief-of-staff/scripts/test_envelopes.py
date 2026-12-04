@@ -9,6 +9,8 @@ import tempfile
 import unittest
 import secrets
 
+import placement
+
 SCRIPT = Path(__file__).with_name("tasks.py")
 
 
@@ -53,19 +55,30 @@ class EnvelopeTest(unittest.TestCase):
     def mutate(self, command, *args, **kwargs):
         return self.call(command, self.task, "--owner", self.owner, *args, **kwargs)
 
-    def start(self, route="agent"):
+    def localized(self, task):
+        """Move a historical attempt onto local herdr1 with the frozen trust facts Codex now requires."""
+        home = Path(self.env['HOME'])
+        attempt = task['attempts'][-1]
+        attempt.update(route='herdr1', pane='old-pane')
+        attempt.setdefault('execution_context', {})['codex_trust'] = placement.codex_trust_evidence(
+            self.repo, home, home / '.agents/codex-homes/dev/config.toml')
+        return task
+
+    def start(self, route="agent", kind='codex'):
         if route != 'agent':
             raise ValueError('this fixture represents a historical Agent transcript')
         # Existing historical Agent records remain observable; new Codex Agent
         # launches are deliberately not created by this fixture.
         source = Path(__file__).parent.parent / 'evals/blocked-on-dialog/files/state/9911feddbe744168/task.json'
         old_attempt = json.loads(source.read_text())['attempts'][0]
-        old_attempt.update(number=1, kind='codex', model='fixture-model', requested_model='fixture-model',
-                           effort='medium', profile='dev', route='agent', session='fixture-worker', pane=None,
-                           nonce=secrets.token_hex(8), execution_context={'execution_cwd': str(self.repo)})
         task_path = self.directory / 'task.json'
         task = json.loads(task_path.read_text())
-        task['attempts'], task['state'] = [old_attempt], 'starting'
+        # Each historical attempt keeps its own number, as the old ledger serializer did.
+        old_attempt.update(number=len(task['attempts']) + 1, kind=kind, model='fixture-model',
+                           requested_model='fixture-model', effort='medium', profile='dev', route='agent',
+                           session='fixture-worker', pane=None, nonce=secrets.token_hex(8),
+                           execution_context={'execution_cwd': str(self.repo)})
+        task['attempts'], task['state'] = task['attempts'] + [old_attempt], 'starting'
         task_path.write_text(json.dumps(task))
         log = self.directory / "agent-fixture-worker.jsonl"
         log.write_text(json.dumps({"type": "assistant", "message": {"model": "fixture-model"},
@@ -113,8 +126,7 @@ class EnvelopeTest(unittest.TestCase):
         self.mutate("receive", "--file", str(self.envelope()))
         self.check(0)
         path = self.directory / "task.json"
-        task = json.loads(path.read_text())
-        task["attempts"][-1].update(route="herdr1", pane="old-pane")
+        task = self.localized(json.loads(path.read_text()))
         path.write_text(json.dumps(task))
         task = self.mutate("bind", "--pane", "replacement", "--rebind",
                            "--evidence", "replacement observed")["task"]
@@ -318,15 +330,8 @@ class EnvelopeTest(unittest.TestCase):
         self.mutate("receive", "--file", str(self.envelope()))
         check = self.check(0)["check"]["id"]
         self.mutate("update", "--state", "retry", "--note", "fixture", "--evidence", "fixture")
-        self.mutate("attempt", "--profile", "dev", "--kind", "codex", "--model", "fixture-model",
-                    "--effort", "medium", "--reason", "fixture", "--route", "agent")
-        self.mutate("bind", "--session", "fixture-worker-2")
-        log = self.directory / "agent-fixture-worker-2.jsonl"
-        log.write_text(json.dumps({"type": "assistant", "message": {"model": "fixture-model"},
-                                   "effort": "medium"}) + "\n")
-        self.mutate("observe", "--transcript", str(log))
-        self.mutate("update", "--state", "running", "--note", "fixture",
-                    "--evidence", str(self.evidence))
+        # A second historical Agent attempt (new Agent Codex launches are disabled).
+        self.start()
         self.mutate("receive", "--file", str(self.envelope(attempt=2)))
         self.accept("--check", check, ok=False)
 
@@ -529,8 +534,7 @@ class EnvelopeTest(unittest.TestCase):
         self.mutate("receive", "--file", str(self.deferred_envelope()),
                     "--deferred-by-owner", "Owner deferral")
         path = self.directory / "task.json"
-        task = json.loads(path.read_text())
-        task["attempts"][-1].update(route="herdr1", pane="old-pane")
+        task = self.localized(json.loads(path.read_text()))
         path.write_text(json.dumps(task))
         task = self.mutate("bind", "--pane", "replacement", "--rebind",
                            "--evidence", "replacement observed")["task"]

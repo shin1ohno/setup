@@ -7,6 +7,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -62,6 +63,34 @@ else: sys.exit(17)
         self.native_patch.start(); self.addCleanup(self.native_patch.stop)
         self.resolver_patch=patch.object(placement,'_helper_resolver',lambda action:copy.deepcopy(self.world.proof))
         self.resolver_patch.start(); self.addCleanup(self.resolver_patch.stop)
+
+    def trusted_repo(self):
+        """A trusted ManagedProjects repository under a private HOME, as local Codex now requires."""
+        home = self.root / 'home'
+        repo = home / 'ManagedProjects' / 'repo'
+        if not (repo / '.git').exists():
+            repo.mkdir(parents=True)
+            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            trust = '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(repo))
+            for config in [home / '.codex/config.toml'] + [home / '.agents/codex-homes' / name / 'config.toml'
+                                                           for name in ('common', 'dev', 'writing')]:
+                config.parent.mkdir(parents=True, exist_ok=True)
+                config.write_text(trust)
+            patcher = patch.object(Path, 'home', return_value=home)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return repo
+
+    def codex_record(self, record):
+        """Give a historical Codex record the profile and frozen trust facts local dispatch now checks."""
+        repo = self.trusted_repo()
+        home = Path.home()
+        record['cwd'] = str(repo)
+        attempt = record['attempts'][0]
+        attempt['profile'] = 'dev'
+        attempt['execution_context'] = {'execution_cwd': str(repo), 'codex_trust': placement.codex_trust_evidence(
+            repo, home, home / '.agents/codex-homes/dev/config.toml')}
+        return record
 
     def select(self, record=None, panes=None, others=()):
         for path in self.root.glob('*/task.json'): path.unlink()
@@ -124,7 +153,7 @@ else: sys.exit(17)
         def run(*args):
             if args[0] == 'new': args += tuple(legacy_new_args(self.root, self.owner))
             return tasks.run(tasks.parser().parse_args(args), self.root)
-        t=run('new','--linear-waiver','Owner fixture waiver','--owner',self.owner,'--cwd',str(self.root),'--topic','resume',
+        t=run('new','--linear-waiver','Owner fixture waiver','--owner',self.owner,'--cwd',str(self.trusted_repo()),'--topic','resume',
               '--scope','test','--acceptance','works')['task']['id']
         plan=self.root/'plan.json'
         original=dict(route='herdr1',harness='codex',profile='dev',launch_ready=True,
@@ -162,7 +191,7 @@ else: sys.exit(17)
         # Same session, but only this attempt's turns are model evidence.
         def log(session, at='2100-01-01T00:00:00Z'):
             p=self.root/('rollout-test-'+session+'.jsonl')
-            rows=[dict(type='session_meta',payload=dict(id=session,cwd=str(self.root))),
+            rows=[dict(type='session_meta',payload=dict(id=session,cwd=str(self.trusted_repo()))),
                   dict(type='event_msg',payload=dict(type='item_completed',item=dict(
                       type='UserMessage',content=[dict(type='text',text='original')]))),
                   dict(type='turn_context',timestamp=at,payload=dict(model='model',effort='low'))]
@@ -282,7 +311,7 @@ else: sys.exit(17)
         def run(*args):
             if args[0] == 'new': args += tuple(legacy_new_args(self.root, self.owner))
             return tasks.run(tasks.parser().parse_args(args),self.root)
-        t=run('new','--linear-waiver','Owner fixture waiver','--owner',self.owner,'--cwd',str(self.root),'--topic','fixture',
+        t=run('new','--linear-waiver','Owner fixture waiver','--owner',self.owner,'--cwd',str(self.trusted_repo()),'--topic','fixture',
               '--scope','test','--acceptance','works')['task']['id']
         plan=self.root/'hc-plan.json'
         plan.write_text(json.dumps(dict(route='hc',harness='codex',profile='common',
@@ -293,9 +322,11 @@ else: sys.exit(17)
         original=tasks.read_task(self.root,t); original['state']='retry'
         a=original['attempts'][0]
         a.update(observed_session='11111111-1111-1111-1111-111111111111',
-                 observed_model='model',observed_effort='low')
+                 observed_model='model',observed_effort='low',
+                 original_launch_request={'prompt':'original'})
         tasks.save_task(self.root,original)
-        with self.assertRaisesRegex(ValueError,'launch options'):
+        # Plan line 231 / L13: the closed suffix grammar refuses a Codex suffix at every ingress.
+        with self.assertRaisesRegex(ValueError,'launch suffixes must be empty'):
             run('attempt',t,*common,'--reuse-agent','--launch-options','["--other"]')
         # M12: a refused observation's session is not valid resume evidence.
         for field,value in [('observed_model',None),('observed_effort','high')]:
@@ -334,7 +365,7 @@ else: sys.exit(17)
         self.assertIsNone(run('attempt',t,*changed,'--reuse-agent')['attempt']['profile'])
 
     def test_helper_cannot_claim_existing_pane_or_controller(self):
-        r=copy.deepcopy(self.record);r['state']='running'
+        r=self.codex_record(copy.deepcopy(self.record));r['state']='running'
         r['attempts'][0]['helpers']=[dict(pane=p,terminal_id=t,kind='shell',
             creation_receipt={'result':{'pane':{'pane_id':p,'terminal_id':t}}})
             for p,t in [('w1:p1','term1'),('w1:p2','term2'),('w1:p5','term5')]]
@@ -393,10 +424,10 @@ else: sys.exit(17)
         def run(*args):
             if args[0] == 'new': args += tuple(legacy_new_args(self.root, self.owner))
             return tasks.run(tasks.parser().parse_args(args),self.root)
-        t=run('new','--linear-waiver','Owner fixture waiver','--owner',self.owner,'--cwd',str(self.root),'--topic','fixture',
+        t=run('new','--linear-waiver','Owner fixture waiver','--owner',self.owner,'--cwd',str(self.trusted_repo()),'--topic','fixture',
               '--scope','test','--acceptance','works')['task']['id']
         common=['--owner',self.owner,'--kind','codex','--model','model','--effort','low',
-                '--profile','common','--reason','test']
+                '--profile','common','--route','herdr1','--reason','test']
         run('attempt',t,*common)
         run('update',t,'--owner',self.owner,'--state','needs-user','--note','pause')
         run('settle',t,'--owner',self.owner,'--session-id','11111111-1111-1111-1111-111111111111',
@@ -411,7 +442,7 @@ else: sys.exit(17)
             return tasks.run(tasks.parser().parse_args([command,self.record['id'],'--owner',self.owner,
                 *(['--herdr-session','fixture'] if command=='helper-open' else
                   ['--session-id','11111111-1111-1111-1111-111111111111','--note','finished','--evidence','checked'])]),self.root)
-        r=copy.deepcopy(self.record); r.update(state='running',cwd=str(self.root)); self.select(r)
+        r=self.codex_record(copy.deepcopy(self.record)); r.update(state='running'); self.select(r)
         with self.assertRaisesRegex(ValueError,'settle requires'): run('settle')
         (self.root/'socket').write_text('/different/socket')
         with self.assertRaises(ValueError): run('helper-open')
@@ -431,7 +462,7 @@ else: sys.exit(17)
         def run(*args):
             if args[0] == 'new': args += tuple(legacy_new_args(self.root, self.owner))
             return tasks.run(tasks.parser().parse_args(args),self.root)
-        t=run('new','--linear-waiver','Owner fixture waiver','--owner',self.owner,'--cwd',str(self.root),'--topic','fixture',
+        t=run('new','--linear-waiver','Owner fixture waiver','--owner',self.owner,'--cwd',str(self.trusted_repo()),'--topic','fixture',
               '--scope','test','--acceptance','works')['task']['id']
         plan=self.root/'plan.json'
         good=dict(route='herdr1',harness='codex',launch_ready=True,
