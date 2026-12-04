@@ -1706,6 +1706,82 @@ class NewTaskOriginTest(unittest.TestCase):
         self.assertEqual((outcome['selected'], outcome['launch_basis'], outcome['skipped']), ('codex', 'preferred_unknown', []))
         self.assertEqual(selected['signals']['codex']['reason'], 'no_verified_native_quota')
 
+    def test_unknown_reset_codex_clears_only_by_a_later_registered_positive_rpc(self):
+        """Y5 quota_reset_wait: a bound read-only inspection, never readiness, a stale or a foreign receipt."""
+        task, first, prepared, executable = self.registered_exhausted_codex()
+        home = self.root / 'home'
+        plan = json.loads(self.codex_plan_path.read_text())
+        def register(used):
+            raw = json.dumps({'id': 2, 'result': {'accountId': 'synthetic-account', 'ordinaryUsageAllowed': used < 100,
+                'rateLimits': {'limitId': 'codex', 'spendControlReached': False,
+                               'primary': {'usedPercent': used, 'resetsAt': 4102444800}, 'secondary': None}}}).encode()
+            def fake_rpc(directory, codex_home, actual_exe, actual_hash, *, deadline):
+                return {'status': 'received', 'reason': 'registered_transport_required',
+                        'process_proof': {'pid': 1, 'start_identity': 'fixture', 'executable_sha256': actual_hash}}, raw
+            argv = ['quota', task['id'], '--owner', 'controller', '--plan', str(self.codex_plan_path),
+                    '--plan-sha256', hashlib.sha256(self.codex_plan_path.read_bytes()).hexdigest()]
+            with patch.dict(os.environ, {'COS_STATE_DIR': str(self.root)}), patch.object(tasks.Path, 'home', return_value=home), \
+                 patch.object(tasks.quota, 'codex_status_rpc', side_effect=fake_rpc), \
+                 patch.object(tasks.placement, 'verify_quota_plan', return_value=True, create=True), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tasks.main(argv), 0)
+            return tasks.read_task(self.root, task['id'])['quota_rpc_history'][-1]
+        early = register(10)
+        current = tasks.read_task(self.root, task['id'])
+        current.update(state='needs-user', attempts=[{'number': 1, 'kind': 'codex', 'nonce': 'a' * 16, 'route': 'herdr1',
+                                                      'plan': str(self.codex_plan_path), 'launch_plan': plan}])
+        tasks.save_task(self.root, current)
+        episode = {'state': 'quota_reset_wait', 'task': task['id'], 'harness': 'codex', 'attempt': 1, 'reset': None,
+                   'generation': 1, 'owner_epoch': tasks.placement.owner_epoch(current),
+                   'lineage_digest': tasks.lineage_snapshot(self.root, current)['digest'],
+                   'exclusions_digest': quota.exclusion_digest([]), 'hold_generation': None,
+                   'observed_at': early['observed_at']}
+        current['quota_episode'] = episode
+        tasks.save_task(self.root, current)
+        def clear(receipt, path=None, **changes):
+            saved = tasks.read_task(self.root, task['id'])
+            saved['quota_episode'] = dict(episode, **changes)
+            tasks.save_task(self.root, saved)
+            target = path or Path(receipt['path'])
+            argv = ['quota-clear', task['id'], '--owner', 'controller', '--inspection-file', str(target),
+                    '--inspection-sha256', hashlib.sha256(target.read_bytes()).hexdigest()]
+            with patch.object(tasks.Path, 'home', return_value=home):
+                return tasks.run(tasks.parser().parse_args(argv), self.root)
+        refused = 'quota clearance requires a bound native inspection'
+        with self.subTest(case='positive observed before the interruption'), self.assertRaisesRegex(ValueError, refused):
+            clear(early)
+        exhausted = register(100)
+        with self.subTest(case='later receipt still exhausted'), self.assertRaisesRegex(ValueError, refused):
+            clear(exhausted)
+        positive = register(10)
+        copy = self.root / task['id'] / 'unregistered-copy.json'
+        copy.write_bytes(Path(positive['path']).read_bytes())
+        copy.chmod(0o600)
+        with self.subTest(case='same bytes, unregistered path'), self.assertRaisesRegex(ValueError, refused):
+            clear(positive, path=copy)
+        with self.subTest(case='agy has no read-only status source'), self.assertRaisesRegex(ValueError, refused):
+            clear(positive, harness='agy')
+        with self.subTest(case='known reset waits for its time'), self.assertRaisesRegex(ValueError, refused):
+            clear(positive, reset=4102444800)
+        foreign = self.root / task['id'] / 'other-plan.json'
+        foreign.write_text(json.dumps(dict(plan, model='gpt-6-luna')))
+        saved = tasks.read_task(self.root, task['id'])
+        saved['attempts'][0]['plan'] = str(foreign)
+        saved['attempts'][0]['launch_plan'] = json.loads(foreign.read_text())
+        tasks.save_task(self.root, saved)
+        with self.subTest(case='receipt for another prepared plan'), self.assertRaisesRegex(ValueError, refused):
+            clear(positive)
+        saved['attempts'][0]['plan'] = str(self.codex_plan_path)
+        saved['attempts'][0]['launch_plan'] = plan
+        tasks.save_task(self.root, saved)
+        try:
+            cleared = clear(positive)['task']['quota_episode']
+        except ValueError as error:
+            self.fail('a later registered positive RPC for the same prepared home must clear: ' + str(error))
+        self.assertTrue(cleared['inspection_cleared'])
+        self.assertEqual(cleared['clearance_receipts'][-1]['path'], positive['path'])
+        self.assertEqual(cleared['harness'], 'codex')
+
     def test_required_tools_need_declared_mcp_server_in_each_candidate_config(self):
         """Q11 + controller amendment Z1: a declaration in the candidate's own config, never a CLI or a name."""
         task, receipt, prepared, executable = self.registered_exhausted_codex()

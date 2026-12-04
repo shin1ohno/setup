@@ -3808,6 +3808,43 @@ def verify_quota_interruption(root, task, attempt, evidence):
             'front_available': False, 'front_owner': task['owner']}
 
 
+def verify_quota_clearance(root, task, episode, path, sha256):
+    """Y5: an unknown-reset Codex interruption clears only by a later registered read-only RPC.
+
+    The inspection must be the task's own fixed-RPC receipt for the interrupted attempt's
+    prepared home and binary, observed after the interruption, and still a fresh positive.
+    agy has no read-only status source (no generation probes, no usage keys), so it never
+    clears this way and keeps waiting for the owner.
+    """
+    import tasks
+    if episode.get('reset') is not None or episode.get('harness') != 'codex':
+        return False
+    matches = [item for item in task.get('quota_rpc_history', [])
+               if item.get('path') == str(path) and item.get('sha256') == sha256]
+    if len(matches) != 1:
+        return False
+    receipt = matches[0]
+    attempt = next((item for item in task.get('attempts', []) if item.get('number') == episode.get('attempt')), None)
+    if not attempt or attempt.get('kind') != 'codex':
+        return False
+    plan = attempt.get('launch_plan') or {}
+    plan_path = Path(attempt.get('plan') or '')
+    if not plan_path.is_absolute() or not plan_path.is_relative_to(Path(root) / task['id']):
+        return False
+    plan_raw = read_bytes(plan_path, limit=DOC_LIMIT)
+    if (hashlib.sha256(plan_raw).hexdigest() != receipt.get('plan_sha256') or json.loads(plan_raw) != plan
+            or receipt.get('codex_home') != plan.get('codex_home')):
+        return False
+    interrupted = datetime.fromisoformat(str(episode.get('observed_at')).replace('Z', '+00:00'))
+    observed = datetime.fromisoformat(str(receipt.get('observed_at')).replace('Z', '+00:00'))
+    if interrupted.tzinfo is None or observed.tzinfo is None or observed <= interrupted:
+        return False
+    signal = tasks.registered_codex_signal(root, task, receipt, codex_home=plan['codex_home'],
+                                           executable=plan['native_executable'],
+                                           at=int(datetime.now(timezone.utc).timestamp()))
+    return signal.get('status') == 'available'
+
+
 def native_file_identity(path):
     """Identity and content digest of one owned native record file, read without following links."""
     import quota
