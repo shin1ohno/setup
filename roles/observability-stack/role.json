@@ -1,0 +1,6 @@
+{
+  "name": "observability-stack",
+  "platforms": ["lxc"],
+  "cardinality": 1,
+  "consumes": [{"service": "node-metrics", "alias": "node_targets", "scope": "fleet"}]
+}

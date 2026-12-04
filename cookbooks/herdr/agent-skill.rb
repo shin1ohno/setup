@@ -35,6 +35,13 @@ skill_dir = "#{node[:setup][:home]}/.agents/skills/herdr"
   end
 end
 
+remote_file "#{skill_dir}/local-reference.md" do
+  source "files/skill-reference.md"
+  owner node[:setup][:user]
+  group node[:setup][:group]
+  mode "644"
+end
+
 remote_file "#{skill_dir}/caller-context.py" do
   source "files/caller-context.py"
   owner node[:setup][:user]

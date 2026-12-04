@@ -152,8 +152,8 @@ groups:
       #      pve_disk_*_bytes{id="storage/pro/local-zfs"}
       #   2. /mnt/data (Crucial X8 USB): node_exporter from PVE host
       #   3. /mnt/Media (Crucial X6 USB): same source
-      # ES storage will land on /mnt/data subdirs — that disk is the
-      # primary watch target for the rtx-logs Phase B rollout.
+      # ES data now lives on rpool (rpool/data/es-data-es-*), not /mnt/data;
+      # on 2026-12-03 it filled rpool to 95% and ES went read-only.
 
       - alert: PveStorageRpoolHigh
         expr: |
@@ -173,6 +173,26 @@ groups:
             rootfs of every LXC backed by rpool. Check per-LXC subvol size
             via `node_filesystem_size_bytes{mountpoint=~"/rpool/data/subvol-.+"}`
             and shrink the heaviest, or relocate to /mnt/data.
+
+      - alert: PveStorageRpoolCritical
+        # rpool holds the ES datasets and every LXC rootfs. At 93% the ES
+        # nodes are close to their own 95% flood-stage watermark.
+        expr: |
+          max(
+            pve_disk_usage_bytes{id="storage/pro/local-zfs"}
+            /
+            pve_disk_size_bytes{id="storage/pro/local-zfs"}
+          ) > 0.93
+        for: 10m
+        labels:
+          severity: critical
+          component: pve-capacity
+          notify: email
+        annotations:
+          summary: "PVE rpool (local-zfs) usage > 93%"
+          description: |
+            rpool is nearly full. Elasticsearch will turn read-only at its 95%
+            flood-stage watermark, and LXC rootfs writes will start to fail.
 
       - alert: PveStorageMntDataHigh
         expr: |
@@ -212,6 +232,7 @@ groups:
         labels:
           severity: critical
           component: pve-capacity
+          notify: email
         annotations:
           summary: "PVE /mnt/data (Crucial X8 USB) usage > 95%"
           description: |

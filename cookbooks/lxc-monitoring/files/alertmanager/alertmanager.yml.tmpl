@@ -1,0 +1,54 @@
+# Alertmanager on CT 111. Rendered by render-alertmanager.sh, which fills in
+# the account and region: the topic ARNs carry the account id, so they are
+# never committed to this public repo. AWS credentials come from the
+# [alertmanager] profile in AWS_SHARED_CREDENTIALS_FILE, never from this file.
+#
+# Only two things leave the host:
+#   - the heartbeat (AlertPathHeartbeat) every 15 minutes, to a topic with no
+#     subscribers that a CloudWatch alarm watches;
+#   - an allowlisted alert carrying notify="email", to the owner's email topic.
+# The allowlist matches alertname, which Prometheus takes from the rule and a
+# scraped series cannot set. Everything else goes to the null receiver.
+route:
+  receiver: "null"
+  group_by: [alertname]
+  group_wait: 1m
+  group_interval: 10m
+  repeat_interval: 12h
+  routes:
+    - matchers:
+        - alertname="AlertPathHeartbeat"
+      receiver: heartbeat
+      group_wait: 0s
+      group_interval: 1m
+      repeat_interval: 15m
+    - matchers:
+        - notify="email"
+        - alertname=~"ESClusterStatusRed|ESClusterUnreachable|ESClusterHealthAbsent|ESDiskAboveHighWatermark|ESWriteBlocked|PveStorageRpoolCritical|PveStorageMntDataCritical|FleetSdRenderFailed|FleetSdPushSetUnscraped"
+      receiver: email
+
+receivers:
+  - name: "null"
+  - name: email
+    sns_configs:
+      - topic_arn: arn:aws:sns:@@REGION@@:@@ACCOUNT@@:home-monitoring-alerts
+        sigv4:
+          region: @@REGION@@
+          profile: alertmanager
+        # SNS rejects a subject of 100 characters or more, and Alertmanager
+        # does not truncate it, so keep it to the status and the alertname.
+        subject: '[{{ .Status | toUpper }}] {{ .GroupLabels.alertname }}'
+        message: '{{ template "home.email.message" . }}'
+        send_resolved: true
+  - name: heartbeat
+    sns_configs:
+      - topic_arn: arn:aws:sns:@@REGION@@:@@ACCOUNT@@:home-monitoring-alertmanager-heartbeat
+        sigv4:
+          region: @@REGION@@
+          profile: alertmanager
+        subject: "alertmanager heartbeat"
+        message: "heartbeat"
+        send_resolved: false
+
+templates:
+  - /etc/alertmanager/email.tmpl

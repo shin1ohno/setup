@@ -1,0 +1,94 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#
+# Fleet resolver v0 front end (Linear SH1-487). Reads the host registry, the
+# role files (roles/*/role.json) and the push set (hosts.json) and prints what
+# the resolver derives. Pure: no network unless --ssm.
+#
+#   bin/fleet-plan table                          machines that are targets, with roles
+#   bin/fleet-plan where <service>                providers of a service
+#   bin/fleet-plan targets <service> [--file-sd]  scrape targets (file_sd JSON with --file-sd)
+#   bin/fleet-plan check-scrape                   push-set hosts no scrape job covers; exit 1 if any
+#
+# Inputs: --registry <file> or --ssm (aws ssm get-parameter /host-registry/devices,
+# 30 s limit); --push-set <hosts.json> (default: the orchestrator's);
+# --roles-dir, --prometheus, --policy, --alerts-dir default to this repo.
+# The ignored-entry count goes to stderr so stdout stays machine-readable.
+require "json"
+require "optparse"
+require "yaml"
+
+# The alert and config files carry UTF-8 comments; do not depend on the locale.
+Encoding.default_external = Encoding::UTF_8
+
+REPO = File.expand_path("..", __dir__)
+require_relative "../lib/fleet/resolver"
+require_relative "../lib/fleet/sd_render"
+
+opts = {
+  push_set: "#{REPO}/cookbooks/auto-mitamae-orchestrator/files/hosts.json",
+  roles_dir: "#{REPO}/roles",
+  prometheus: "#{REPO}/cookbooks/lxc-monitoring/files/prometheus.yml",
+  policy: "#{REPO}/config/host-policy.json",
+  alerts_dir: "#{REPO}/cookbooks/lxc-monitoring/files/alerts",
+}
+parser = OptionParser.new do |o|
+  o.banner = "usage: bin/fleet-plan (table | where <service> | targets <service> [--file-sd] | check-scrape) " \
+             "(--registry <file> | --ssm) [--push-set <hosts.json>]"
+  o.on("--registry FILE") { |v| opts[:registry] = v }
+  o.on("--ssm") { opts[:ssm] = true }
+  o.on("--push-set FILE") { |v| opts[:push_set] = v }
+  o.on("--roles-dir DIR") { |v| opts[:roles_dir] = v }
+  o.on("--prometheus FILE") { |v| opts[:prometheus] = v }
+  o.on("--policy FILE") { |v| opts[:policy] = v }
+  o.on("--alerts-dir DIR") { |v| opts[:alerts_dir] = v }
+  o.on("--file-sd") { opts[:file_sd] = true }
+end
+args = parser.parse(ARGV)
+cmd = args.shift
+abort parser.banner unless %w[table where targets check-scrape].include?(cmd) && (opts[:registry].nil? ^ opts[:ssm].nil?)
+service = args.shift || "node-metrics"
+
+registry_text =
+  if opts[:ssm]
+    region = JSON.parse(File.read("#{REPO}/cookbooks/ssh-keys/files/aws-config.json"))["aws_region"]
+    out = IO.popen(["timeout", "30", "aws", "ssm", "get-parameter", "--name", "/host-registry/devices",
+                    "--query", "Parameter.Value", "--output", "text", "--region", region], &:read)
+    abort "fleet-plan: aws ssm get-parameter /host-registry/devices failed (exit #{$?.exitstatus})" unless $?.success?
+    out
+  else
+    File.read(opts[:registry])
+  end
+inputs = Fleet::SdRender.inputs(roles_dir: opts[:roles_dir], push_set: opts[:push_set], alerts_dir: opts[:alerts_dir],
+                                 prometheus_yml: opts[:prometheus], policy: opts[:policy])
+registry = JSON.parse(registry_text)
+strict = cmd != "check-scrape"
+begin
+  plan = Fleet::Resolver.plan(registry: registry, roles: inputs[:roles], push_set: inputs[:push_set], strict: strict)
+rescue Fleet::Resolver::Error => e
+  abort "fleet-plan: #{e.message}"
+end
+warn "fleet-plan: #{plan["ignored"]} registry entries ignored (no role for their kind, or not in the push set)"
+
+case cmd
+when "table"
+  plan["machines"].each { |m| puts [m["key"], m["kind"], m["ip"], m["roles"].join(",")].join("\t") }
+when "where", "targets"
+  if cmd == "targets" && opts[:file_sd]
+    print Fleet::Resolver.file_sd(plan, service)
+  else
+    (plan["providers"][service] || []).each { |p| puts "#{p["key"]}\t#{p["ip"]}:#{p["port"]}" }
+  end
+when "check-scrape"
+  plan["invalid"].each { |i| warn "fleet-plan: invalid target: #{i["problem"]}" }
+  list = Fleet::Resolver.unscraped(plan, push_set: inputs[:push_set], static_jobs: inputs[:static_jobs],
+                                         opt_out: inputs[:opt_out], service: service)
+  list.each { |u| puts "unscraped\t#{u["label"]}\t#{u["reason"]}" }
+  if list.empty?
+    puts "OK: every push-set host is scraped (#{inputs[:push_set].size} hosts)"
+  else
+    warn "FAIL: #{list.size} push-set host(s) not scraped; fix the registry or hosts.json, " \
+         "or list the host in config/host-policy.json unmonitored_by_node_exporter with a reason"
+    exit 1
+  end
+end

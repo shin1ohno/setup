@@ -1,0 +1,6 @@
+[
+{"targets":["198.51.100.11:9100"],"labels":{"job":"node-host-a","host":"host-a"}},
+{"targets":["198.51.100.12:9100"],"labels":{"job":"node-host-b","host":"host-b"}},
+{"targets":["198.51.100.13:9100"],"labels":{"job":"node-host-c","host":"host-c"}},
+{"targets":["198.51.100.10:9100"],"labels":{"job":"node-host-d","host":"host-d"}}
+]

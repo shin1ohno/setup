@@ -1,3 +1,7 @@
+---
+paths:
+  - "**/.mcp.json"
+---
 # MCP Server Configuration
 
 MCP server configurations belong in **`.mcp.json`** at the project root — NOT in `.claude/settings.local.json` or `.claude/settings.json`.

@@ -102,7 +102,7 @@ remote_file "#{home}/.config/edge-agent/config.toml" do
   source "files/config-#{variant}.toml"
   # Skip when config exists AND no longer references the pre-PVE weave-server
   # endpoint (pro:3101). Hosts still pinned to the old endpoint get the file
-  # re-deployed on next mitamae apply. Once neo / air have been migrated, this
+  # re-deployed on next mitamae apply. Once neo has been migrated, this
   # guard can revert to the simple `test -f` form.
   not_if "test -f #{home}/.config/edge-agent/config.toml && " \
          "! grep -q '192.168.1.20:3101' #{home}/.config/edge-agent/config.toml"

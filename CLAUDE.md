@@ -16,7 +16,7 @@ This repository configures:
 | Proxmox VE host | the host that runs the LXCs | `pve/pve-host.rb` |
 | Developer workstation LXC | `pro-dev` (CT 104), future `*-dev` | `pve/lxc-pro-dev.rb` (delegates to the `lxc-dev-workstation` cookbook; future LXCs reuse it with their own `node[:lxc_dev][:*]` overrides) |
 | Service LXC | `lxc-hydra`, `lxc-memory`, `lxc-monitoring`, `lxc-roon`, `lxc-roon-mcp`, `lxc-weave`, `lxc-samba`, `lxc-housekeeping`, `lxc-consent`, `lxc-pro-router`, `lxc-es-0/1/2` (Elasticsearch cluster), `lxc-kibana`, `lxc-apm-server` | matching `pve/lxc-<service>.rb` (apply all in parallel via `bin/apply-pve-lxcs`) |
-| macOS | `air`, `ohnos-macbook` | `darwin.rb` |
+| macOS | `work-pro`, `ohnos-macbook` | `darwin.rb` |
 
 `linux.rb` is bare-metal-only: MCP servers (ai-memory, hydra, hydra-consent), Roon Server / MCP and the Elastic stack (`docs/adr/0005-rtx-logs-loki-to-elasticsearch.md`) run in dedicated LXCs, NOT on bare-metal pro.
 
@@ -54,7 +54,7 @@ Roles: `core` (CLI tools), `programming` (languages), `llm` (MCP servers, Claude
 
 - Test cookbook changes with `--dry-run` first. `.claude/hooks/guard-mitamae-dry-run.rb` blocks **`sudo mitamae`** without `--dry-run`; bare `./bin/mitamae local <recipe>.rb` is allowed (cookbooks elevate per resource via `execute "sudo ..."`, prompting each time) — add `--dry-run` whenever the apply must NOT actually run. `remind-cookbook-dry-run.rb` reminds after cookbook edits.
 - **sudo context by host type**: resources use `execute "sudo install …"` and mitamae runs without sudo (`.claude/rules/ruby.md`); for the OUTER invocation, infer from the recipe path and never prepend `sudo` "to be safe":
-  - Bare-metal Linux + macOS (`pro`, `air`, `ohnos-macbook`): `./bin/mitamae local <platform>.rb` as the regular user — `sudo` sets `$HOME` to `/root` and breaks rbenv/mise/pyenv path resolution.
+  - Bare-metal Linux + macOS (`pro`, `work-pro`, `ohnos-macbook`): `./bin/mitamae local <platform>.rb` as the regular user — `sudo` sets `$HOME` to `/root` and breaks rbenv/mise/pyenv path resolution.
   - Service LXCs (`pve/lxc-*.rb`): run inside the CT, already root — no `sudo`. `pve/pve-host.rb` runs as root on the PVE host anyway.
   - Origin 2026-05-09: `sudo ./bin/mitamae local pve/lxc-pro-dev.rb` broke rbenv path resolution.
 - `run_command("command", error: false)` for status-code checks; profile scripts load from `~/.setup_shin1ohno/profile.d/` by priority.

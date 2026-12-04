@@ -314,3 +314,17 @@ end
 directory "#{node[:setup][:home]}/.claude/skills/audit-claudemd" do
   action :delete
 end
+
+# Remove skills left behind after their source and Cognee backend were retired.
+%w(verify-cognee verify-data-integrity ingest-batch).each do |skill_name|
+  file "#{node[:setup][:home]}/.claude/skills/#{skill_name}/SKILL.md" do
+    action :delete
+  end
+  directory "#{node[:setup][:home]}/.claude/skills/#{skill_name}" do
+    action :delete
+  end
+end
+
+file "#{node[:setup][:home]}/.claude/skills/ingest-pdf.md" do
+  action :delete
+end

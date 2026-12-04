@@ -18,6 +18,12 @@
 #      success / verified up_to_date → fleet host IS contacted
 #   4. A verified same-SHA host is NOT re-applied inside the reconcile window
 #      (mitamae call count stays flat = the ADR 0006 load throttle survives)
+#   5. T1 (role split step 1.1a): the narrow role grammar
+#      ^pve/[a-z0-9-]+\.rb <40-hex>$ runs in report-only mode. Every role of
+#      the committed hosts.json gives would_refuse 0; traversal, absolute,
+#      non-pve, upper-case and SHA-less commands give would_refuse 1; the old
+#      check still decides, so a would-refuse command that the old check
+#      accepts still converges; the metric is written on every invocation.
 #
 # Exit 0 when every assertion passes; non-zero otherwise. Output is one
 # PASS/FAIL line per assertion plus a final summary — paste it into the PR.
@@ -72,6 +78,8 @@ export AUTO_MITAMAE_SETUP_DIR="$T/target"
 export AUTO_MITAMAE_STATE_DIR="$T/state"
 export AUTO_MITAMAE_LOCK_FILE="$T/runner.lock"
 export AUTO_MITAMAE_APPLY_LOG="$T/apply.log"
+export AUTO_MITAMAE_RUNNER_TEXTFILE_DIR="$T/runner-textfile"
+mkdir -p "$AUTO_MITAMAE_RUNNER_TEXTFILE_DIR"
 ROLE="pve/lxc-test.rb"
 
 run_runner() { # sha -> prints status line; exit code lands in $T/rc
@@ -370,6 +378,75 @@ printf '[{"host":"canary.invalid","user":"root","role":"pve/lxc-canary.rb","labe
 run_orch "status=success sha=$EXP drift=1 duration=4 old=$SHA_A verified_sha=$EXP ts=now" 0
 assert_eq "s3/D5 duplicate host → refused" 1 "$ORC"
 mv "$O/hosts.json.bak" "$O/hosts.json"
+
+# ---------------------------------------------------------------- scenario 5
+echo "== scenario 5 (T1): narrow role grammar in report-only mode"
+RT="$AUTO_MITAMAE_RUNNER_TEXTFILE_DIR"
+PROM="$RT/auto-mitamae-runner.prom"
+HOSTS_JSON="$REPO/cookbooks/auto-mitamae-orchestrator/files/hosts.json"
+would_refuse() { awk '$1 == "auto_mitamae_runner_grammar_would_refuse" {print $2}' "$PROM" 2>/dev/null; }
+grammar_ts() { awk '$1 == "auto_mitamae_runner_grammar_timestamp_seconds" {print $2}' "$PROM" 2>/dev/null; }
+run_cmd() { # raw SSH_ORIGINAL_COMMAND -> prints status line; exit code lands in $T/rc
+    local out
+    out=$(SSH_ORIGINAL_COMMAND="$1" bash "$RUNNER" 2>"$T/runner.err"); echo $? > "$T/rc"
+    echo "$out"
+}
+echo success > "$VERDICT"
+
+# Every role the orchestrator sends today passes the narrow grammar.
+roles_checked=0; saw_pve_host=0
+while IFS= read -r r; do
+    rm -f "$PROM"
+    t0=$(date +%s)
+    out=$(run_cmd "$r $SHA_B")
+    assert_eq "s5 hosts.json role $r → would_refuse 0" 0 "$(would_refuse)"
+    assert_eq "s5 hosts.json role $r → still converges" success "$(status_of "$out")"
+    ts_v=$(grammar_ts)
+    if [[ "$ts_v" =~ ^[0-9]+$ && "$ts_v" -ge "$t0" ]]; then ok "s5 $r timestamp is fresh"; else bad "s5 $r timestamp [$ts_v] older than $t0"; fi
+    roles_checked=$((roles_checked+1))
+    [[ "$r" == pve/pve-host.rb ]] && saw_pve_host=1
+done < <(jq -r '.[].role' "$HOSTS_JSON")
+# Positive control on the fixture itself: an empty or wrong hosts.json read
+# would make the loop above vacuous.
+if [[ "$roles_checked" -ge 18 ]]; then ok "s5 checked $roles_checked hosts.json roles"; else bad "s5 only $roles_checked hosts.json roles checked"; fi
+assert_eq "s5 hosts.json includes the PVE host role" 1 "$saw_pve_host"
+assert_eq "s5 metric file is world-readable for node_exporter" 644 "$(stat -c %a "$PROM")"
+assert_eq "s5 no temp file left beside the metric" 0 "$(find "$RT" -name '*.tmp.*' | wc -l | tr -d ' ')"
+
+# Commands the old check accepts but the narrow grammar refuses: report-only,
+# so each still converges and records would_refuse 1.
+for r in ../x.rb /tmp/x.rb pve/../x.rb cookbooks/x.rb pve/Lxc-A.rb pve/lxc_a.rb; do
+    rm -f "$PROM"
+    before=$(calls)
+    out=$(run_cmd "$r $SHA_B")
+    assert_eq "s5 '$r <sha>' → would_refuse 1" 1 "$(would_refuse)"
+    assert_eq "s5 '$r <sha>' still runs in report-only mode" success "$(status_of "$out")"
+    assert_eq "s5 '$r <sha>' ran mitamae" $((before+1)) "$(calls)"
+done
+
+# Commands the old check refuses: still refused, and still counted.
+for c in "pve/lxc-a.rb" "pve/lxc-a.rb ${SHA_B:0:39}" "pve/lxc-a.rb $SHA_B extra" ""; do
+    rm -f "$PROM"
+    before=$(calls)
+    out=$(run_cmd "$c")
+    assert_eq "s5 '$c' → invalid_command" invalid_command "$(status_of "$out")"
+    assert_eq "s5 '$c' → exit 1" 1 "$(rc_last)"
+    assert_eq "s5 '$c' → would_refuse 1" 1 "$(would_refuse)"
+    assert_eq "s5 '$c' did not run mitamae" "$before" "$(calls)"
+done
+
+# The metric is written on every invocation, also when the lock is held.
+rm -f "$PROM"
+out=$( exec 9>"$T/runner.lock"; flock -n 9; SSH_ORIGINAL_COMMAND="pve/lxc-test.rb $SHA_B" bash "$RUNNER" 2>/dev/null )
+assert_eq "s5 lock_held run" lock_held "$(status_of "$out")"
+assert_eq "s5 lock_held run still writes would_refuse 0" 0 "$(would_refuse)"
+
+# A missing textfile directory never costs the status line.
+out=$(AUTO_MITAMAE_RUNNER_TEXTFILE_DIR="$T/no-such-dir" run_cmd "pve/lxc-test.rb $SHA_B")
+case "$(status_of "$out")" in
+    success|up_to_date) ok "s5 missing textfile dir → runner still answers (= $(status_of "$out"))" ;;
+    *) bad "s5 missing textfile dir broke the runner: [$out]" ;;
+esac
 
 # ---------------------------------------------------------------- summary
 echo

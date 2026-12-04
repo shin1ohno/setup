@@ -5,7 +5,7 @@
 # Fetches the canonical host registry from AWS SSM Parameter Store
 # (/host-registry/devices, managed by home-monitor Terraform), then:
 # - Places the current device's private key from /ssh-keys/devices/<key>/private
-# - Builds authorized_keys with public keys from all devices
+# - Builds authorized_keys with public keys from operator-seat devices
 # - Generates SSH config entries for peer devices
 #
 # Prerequisites:
@@ -104,8 +104,8 @@ devices = config["devices"]                 # Hash<key, device>
 # Identify current device by hostname-s. Registry entries can override
 # matching with an explicit `hostname_override` field when the device's
 # OS-level hostname differs from its conceptual key — e.g. a Mac whose
-# factory serial-format short hostname (`XMHTM6QVQX`) is unrelated to
-# the human label (`air`) used in SSH config / authorized_keys comments.
+# factory serial-format short hostname (`DGYK09TW31`) is unrelated to
+# the human label (`work-pro`) used in SSH config / authorized_keys comments.
 current_device_name = run_command("hostname -s").stdout.strip.downcase
 current_device_key, current_device = devices.find do |k, d|
   (d["hostname_override"] || k).downcase == current_device_name
@@ -168,7 +168,8 @@ MANAGED_END = "# END ssh-keys-managed"
 # key_data] so authorized_keys never carries two visually-different
 # lines that resolve to the same key.
 #
-# Every SSM public value lands in EVERY host's authorized_keys. Three shapes
+# Only operator seats are trusted (see operator_seat below). Every operator
+# seat's SSM public value lands in EVERY host's authorized_keys. Three shapes
 # that are obviously not one public key line are skipped, with one warning
 # naming the SSM path (never the value, which could be a pasted private key):
 #   - the value starts with "placeholder" (an unfilled ios-client slot),
@@ -224,12 +225,37 @@ public_value_skip_reason = ->(raw) {
   nil
 }
 
+# Operator seats: the devices a person logs in FROM. Only their keys are
+# trusted in the managed section. Derived from the registry entry alone, so
+# no device is named here:
+#   - an entry whose ssh block names both a login user (ssh.user) and the key
+#     file this cookbook places on it (ssh.key_file): a workstation or other
+#     machine an operator works on, or
+#   - a client_only entry (a phone/tablet/app client key slot; such a device
+#     only logs in to the fleet and never runs this cookbook).
+# Any other entry with an SSM key (a service host whose ssh block carries only
+# key_name + ssm_prefix) is not an operator seat: its key is not fetched and
+# not trusted, so a compromised service host cannot log in to the other hosts
+# with its device key. Lines outside the managed section are left untouched.
+# Test: cookbooks/ssh-keys/test/test-operator-seats.rb.
+operator_seat = ->(dev) {
+  return true if dev["client_only"] == true
+
+  ssh = dev["ssh"] || {}
+  !ssh["user"].to_s.strip.empty? && !ssh["key_file"].to_s.strip.empty?
+}
+
 managed_keys = []
 managed_key_data = [] # [key_type, key_data] pairs for dedup
 seen_keys = {} # "<key_type> <key_data>" => index in managed_keys
 devices.each do |k, dev|
   ssm_prefix = dev.dig("ssh", "ssm_prefix")
   next unless ssm_prefix # skip entries lacking SSH data
+
+  unless operator_seat.call(dev)
+    MItamae.logger.info("ssh-keys: #{k} is not an operator seat; its key is not added to authorized_keys")
+    next
+  end
 
   raw_pub = fetch_ssm_raw.call("#{ssm_prefix}/public")
   next unless raw_pub

@@ -148,6 +148,15 @@ puts JSON.generate(capture.configs)
         with self.assertRaises(ValueError):
             PROFILE["render"](self.root, "codex", "dev")
 
+    def test_claude_profiles_can_reach_scoped_rules(self):
+        for profile in PROFILE["PROFILES"]:
+            data = PROFILE["render"](PROFILE["SOURCES"], "claude", profile).decode("utf-8")
+            rows = [line for line in data.splitlines() if "~/.claude/rules/mcp-config.md" in line]
+            self.assertEqual(len(rows), 1, profile)
+            self.assertTrue(rows[0].startswith("|"), profile)
+        cos = PROFILE["render"](PROFILE["SOURCES"], "claude", "cos").decode("utf-8")
+        self.assertIn("~/.claude/rules/rule-placement.md", cos)
+
     def test_real_profiles_render_without_weakening_the_cap(self):
         for profile in PROFILE["PROFILES"]:
             data = PROFILE["render"](PROFILE["SOURCES"], "codex", profile)

@@ -10,6 +10,18 @@
 #   role-path matches ^[A-Za-z0-9._/-]+\.rb$
 #   expected-sha matches ^[a-f0-9]{40}$
 #
+# Grammar narrowing, report-only phase (role split phase 1, step 1.1a): the
+# check above still decides. The narrower grammar
+#   ^(pve/[a-z0-9-]+\.rb) ([a-f0-9]{40})$
+# is evaluated as well, and every invocation writes the outcome to the
+# node-exporter textfile auto-mitamae-runner.prom:
+#   auto_mitamae_runner_grammar_would_refuse 0|1
+#   auto_mitamae_runner_grammar_timestamp_seconds <epoch>
+# The metric is written whether or not the command is accepted, so its
+# ABSENCE on a host means the runner never ran there (the live gate treats
+# absence as a failure). Step 1.1b enforces the narrow grammar once one full
+# reconcile window showed would_refuse 0 on every host.
+#
 # Single output line on stdout for the orchestrator to parse:
 #   status=<state> sha=<new-head> drift=<count> duration=<sec> old=<old-sha> verified_sha=<sha> ts=<utc-iso>
 # (sha/drift/duration/old/verified_sha fields may be omitted on early-exit states.)
@@ -50,8 +62,13 @@
 #     The orchestrator still SSHes every host every cycle and still gets a
 #     status= line back, so apply-timestamp freshness (AutoMitamaeApplyStale)
 #     is unaffected; only the expensive converge is throttled.
-#     Operators forcing a full converge use bin/apply-pve-lxcs, which runs
-#     mitamae directly and bypasses this runner entirely.
+#     Operators forcing a converge through this runner delete
+#     /var/lib/auto-mitamae/apply-state, so the next orchestrator cycle
+#     cannot answer up_to_date. bin/apply-pve-lxcs is the recovery tool for a
+#     host whose runner refuses valid commands: run on the PVE host, it enters
+#     the CT with `pct exec` (locally for pve-host), checks out a given SHA
+#     detached and runs mitamae for the hosts.json role, bypassing this
+#     runner.
 #   - Per-SHA apply state (ADR 0009): the throttle above used to key off a
 #     bare success TIMESTAMP. Because the working tree is re-anchored to
 #     expected_sha BEFORE the throttle decision, a NEW sha whose apply FAILED
@@ -76,12 +93,6 @@ export AWS_PROFILE=pve-bootstrap-ssm
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 cmd="${SSH_ORIGINAL_COMMAND:-}"
-if [[ ! "$cmd" =~ ^([A-Za-z0-9._/-]+\.rb)\ ([a-f0-9]{40})$ ]]; then
-    echo "status=invalid_command ts=$(ts)"
-    exit 1
-fi
-role="${BASH_REMATCH[1]}"
-expected_sha="${BASH_REMATCH[2]}"
 # Path overrides exist ONLY for the hermetic regression harness
 # (cookbooks/auto-mitamae-target/test/run-state-scenarios.sh). They are
 # honoured only when this process is NOT an ssh session: sshd sets
@@ -92,8 +103,48 @@ expected_sha="${BASH_REMATCH[2]}"
 # same rule.
 if [[ -n "${SSH_CONNECTION:-}" ]]; then
     unset AUTO_MITAMAE_SETUP_DIR AUTO_MITAMAE_APPLY_LOG AUTO_MITAMAE_LOCK_FILE \
-          AUTO_MITAMAE_STATE_DIR AUTO_MITAMAE_RECONCILE_INTERVAL_SEC AUTO_MITAMAE_RECONCILE_JITTER_SEC
+          AUTO_MITAMAE_STATE_DIR AUTO_MITAMAE_RECONCILE_INTERVAL_SEC AUTO_MITAMAE_RECONCILE_JITTER_SEC \
+          AUTO_MITAMAE_RUNNER_TEXTFILE_DIR
 fi
+
+# Report-only grammar metric (see header). Written before the deciding check
+# so that a refused command is counted too. Never fatal: a missing or
+# read-only textfile directory skips the write, and every step is checked
+# explicitly because errexit is suspended inside `if !` callers.
+runner_textfile_dir="${AUTO_MITAMAE_RUNNER_TEXTFILE_DIR:-/var/lib/node_exporter/textfile}"
+write_grammar_metric() {
+    local would_refuse="$1" out tmp
+    out="${runner_textfile_dir}/auto-mitamae-runner.prom"
+    [[ -d "$runner_textfile_dir" && -w "$runner_textfile_dir" ]] || return 0
+    tmp=$(mktemp "${out}.tmp.XXXXXX" 2>/dev/null) || return 0
+    # HELP text carries no backslash: the textfile parser rejects unknown
+    # escapes and would then drop the whole file.
+    if ! {
+            printf '# HELP auto_mitamae_runner_grammar_would_refuse 1 when the last command fails the narrow grammar pve/<name>.rb <40-hex sha>\n'
+            printf '# TYPE auto_mitamae_runner_grammar_would_refuse gauge\n'
+            printf 'auto_mitamae_runner_grammar_would_refuse %s\n' "$would_refuse"
+            printf '# HELP auto_mitamae_runner_grammar_timestamp_seconds when the runner last evaluated the grammar\n'
+            printf '# TYPE auto_mitamae_runner_grammar_timestamp_seconds gauge\n'
+            printf 'auto_mitamae_runner_grammar_timestamp_seconds %s\n' "$(date +%s)"
+         } > "$tmp" \
+       || ! chmod 0644 "$tmp" \
+       || ! mv -f "$tmp" "$out"; then
+        rm -f "$tmp"
+    fi
+    return 0
+}
+if [[ "$cmd" =~ ^(pve/[a-z0-9-]+\.rb)\ ([a-f0-9]{40})$ ]]; then
+    write_grammar_metric 0
+else
+    write_grammar_metric 1
+fi
+
+if [[ ! "$cmd" =~ ^([A-Za-z0-9._/-]+\.rb)\ ([a-f0-9]{40})$ ]]; then
+    echo "status=invalid_command ts=$(ts)"
+    exit 1
+fi
+role="${BASH_REMATCH[1]}"
+expected_sha="${BASH_REMATCH[2]}"
 setup_dir="${AUTO_MITAMAE_SETUP_DIR:-/root/setup}"
 apply_log="${AUTO_MITAMAE_APPLY_LOG:-/tmp/auto-mitamae.log}"
 lock_file="${AUTO_MITAMAE_LOCK_FILE:-/var/lock/auto-mitamae.lock}"

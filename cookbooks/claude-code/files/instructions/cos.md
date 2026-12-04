@@ -10,49 +10,31 @@ Every ambiguity → AskUserQuestion; analysis ends with a question, not a propos
 
 Full discipline: rules/ask-user-question.md（常時ロード）。probe gates は `~/.agents/AGENTS.md` の Probe Discipline
 
+<!-- section id=claude-cr-general-plan-mode file=CLAUDE.md order=0050 harness=claude lazy=n -->
+- **Non-trivial → plan mode**: 2+ files, 2+ repos, deploy steps, new agent/hook/skill. Exception: hardware/protocol debugging with unknown root cause → iterate hypotheses until the cause is found, then plan mode
+<!-- section id=claude-cr-general-misclassified-trivial file=CLAUDE.md order=0060 harness=claude lazy=n -->
+- **Misclassified as trivial — still need plan mode**: cross-crate enum variant, UI fix requiring contract sibling, fix requiring service restart, hardware verification loops, plugin lockfile bumps with runtime steps (`:Lazy sync`, `npm install`, parser rebuild). Detail: see `~/.claude/docs/claude-md-detail.md#plan-mode-misclassified`.
+<!-- section id=claude-cr-general-not-plan-triggers file=CLAUDE.md order=0070 harness=claude lazy=n -->
+- **Inverse — NOT new plan triggers**: a mechanical sweep of a validated fix shape across N files in one repo — unless the first instance is unvalidated, or the sweep crosses repos / adds behavior
 <!-- section id=claude-cr-general-first-turn-ambiguity file=CLAUDE.md order=0100 harness=claude lazy=n -->
 - **First turn ambiguity → AskUserQuestion**. Background launch ≠ clarified intent
 <!-- section id=claude-rule-placement file=CLAUDE.md order=0150 harness=claude lazy=n -->
 ## Rule placement
 
-| Target | Use when |
-|---|---|
-| `~/.claude/CLAUDE.md` (always) | Every conversation; 1-3 sentences; or a navigational pointer |
-| `~/.agents/AGENTS.md` (always — Claude via `@`, Codex via `~/.codex/AGENTS.md`) | Tool-agnostic rule for both agents; no Claude-only tool names. Permission-boundary text stays in CLAUDE.md / `rules/` (classifier input) |
-| `~/.claude/rules/<topic>.md` (always — all auto-loaded) | Core rule or safety gate that fires in most sessions; >3 sentences; multiple sub-cases |
-| Path-scoped rule (`rules/` file with `paths:` frontmatter; loads when a matching file is Read/Edited; globs relative to session cwd) | Matters only while working on matching files |
-| `~/.claude/docs/<topic>.md` (on-demand via Read) | Task playbook or the detail/origin half of a split rule; reached via a playbooks row or `Detail: see …`; opens with `Load when …` |
-| Project-scoped rules (`<repo>/.claude/rules/` + project `CLAUDE.md` からの `@` import) | その repo のセッションのみ常時ロード |
+Before adding or moving a rule (CLAUDE.md / AGENTS.md / `rules/` / `docs/`): Read `~/.claude/rules/rule-placement.md` (target table; the generated files are edited through `~/ManagedProjects/setup/cookbooks/claude-code/files/instructions/{cos,dev,common,writing}.md` and `bin/build-instructions`).
 
-The global CLAUDE.md, AGENTS.md and `rules/` targets are generated: a new or moved rule goes into the layer file of its audience (`~/ManagedProjects/setup/cookbooks/claude-code/files/instructions/{cos,dev,common,writing}.md`) as a section whose `file=` is the target (a new target file first joins `LEGACY_FILES` in `bin/build-instructions` and the rules deploy list in `cookbooks/claude-code/default.rb`), followed by `bin/build-instructions`.
-
-`docs/knowledge-persistence.md` is the one `@`-imported (always-loaded) `docs/` file. An agent definition with `omitClaudeMd: true` inherits no CLAUDE.md or rules, so it must carry its own discipline.
-
-Default to `docs/`; promote to `rules/` only if it fires in most sessions, to CLAUDE.md only for 1-3 sentence steering rules. Split a rule past ~10 lines or with 3+ task-divergent sub-cases into `docs/<name>-detail.md` (summary keeps rule + `Detail: see …`).
-
-Rule text is classifier input — permission-boundary の文言は実行時設定。実測と改訂規律: docs/rule-placement-detail.md
-
-<!-- section id=claude-japanese-output-pointer file=CLAUDE.md order=0160 harness=neutral lazy=n -->
-## Japanese Output Discipline
-
-canon は `~/.agents/AGENTS.md` の Japanese Output Discipline。git commit・source comment・spec は英語。
+Permission-boundary text stays in CLAUDE.md / `rules/` (classifier input), never in AGENTS.md or `docs/`. Rule text is classifier input — permission-boundary の文言は実行時設定。実測と改訂規律: docs/rule-placement-detail.md
 
 <!-- section id=claude-bp-completion-signal-probe file=CLAUDE.md order=0190 harness=claude lazy=n -->
 - **User-reported completion signal requires probe**: "merged" / "マージした" / "実行した", or a `!` command returned with no execution output, is not evidence. Probe before advancing or writing "done" (`gh pr view <n> --json state --jq .state`; else the resource the command creates). PR still `OPEN` → complete per `git-commit.md` **Merge Execution Default** (self-execute `gh pr merge` when plan-scoped or explicitly authorized + CI green; `!` form only when `gh pr merge` is denied). Detail: see `~/.claude/docs/claude-md-detail.md#user-reported-completion-probe`.
 <!-- section id=claude-bp-blocked-on-manual file=CLAUDE.md order=0210 harness=claude lazy=n -->
 - **Blocked on manual → immediate background**: on "読んでいる" / "確認する" / "試してみる" / "待って", presenting `! sudo`, asking restart, delivering spec → fire a background Agent in the same response (retro / memory save / TODO cleanup)
-<!-- section id=claude-bp-background-batch-progress file=CLAUDE.md order=0250 harness=claude lazy=n -->
-- **Background workflow / agent batch — no fire-and-forget**: >10 min launches → never close with "完了時に通知が来ます"; poll `journal.jsonl` / TaskList every 5-10 min with a 1-line note (done N/M, latest stream, last activity). Answer "status?" / "止まってませんか" with concrete progress first. Completion notifications are unreliable. See `~/.claude/rules/sub-agents.md`; Detail: see `~/.claude/docs/claude-md-detail.md#background-batch-progress`.
+<!-- section id=claude-planning-execution file=CLAUDE.md order=0260 harness=claude lazy=n -->
+## Planning and Execution Model — Claude Code specifics
 
-<!-- section id=claude-sub-agent-pointer file=CLAUDE.md order=0280 harness=claude lazy=n -->
-## Sub-agent Design Principles
-
-See `~/.claude/rules/sub-agents.md` (always-loaded).
-
-<!-- section id=claude-plugins file=CLAUDE.md order=0290 harness=claude lazy=n -->
-## Claude Code Plugins
-
-Official plugins auto-register. Integration rules: `~/.claude/docs/claude-code-plugins.md`.
+- `/plan` mode + user confirmation before proceeding
+- **Batch plan-phase questions** into one AskUserQuestion (multiSelect when non-exclusive) at the end of the draft. **Partial-answer guard**: re-ask any unaddressed question in one AskUserQuestion. **Size-reduction tasks** (「大きい」「削減」): the first ask MUST offer both inline-removal AND architectural-split (move sections to on-demand `docs/*.md` or path-scoped `rules/*.md`); price the saving as moved bytes minus text that must stay plus added pointers, measured with `wc -c` before and after, and label any figure given before review an estimate. Detail: see `~/.claude/docs/claude-md-detail.md#plan-question-batching`.
+- **Auto mode ≠ skipping plan** for non-trivial work
 
 <!-- section id=agents-japanese-output-intro file=AGENTS.md order=0030 harness=neutral lazy=n -->
 ## Japanese Output Discipline
@@ -138,6 +120,25 @@ Detail: see `~/.claude/docs/ask-user-question-detail.md#option-label-accuracy`.
 **5+ issues**: group by user-goal theme (not file, not severity), make themes the options. Prevents post-question re-framing.
 
 **選択肢の description には pros/cons・コスト・推奨根拠を整理して含め、推奨案の label に「(推奨)」を付ける**。
+<!-- section id=planning-intro file=rules/planning.md order=0010 harness=claude lazy=n -->
+# Plan-Phase Rules
+
+Examples, origins and the UX / IA plan structure: `~/.claude/docs/planning-detail.md` (on-demand).
+
+<!-- section id=planning-design-to-plan file=rules/planning.md order=0020 harness=claude lazy=n -->
+## Design-to-Plan Transition
+
+An exploratory conversation ("考えてみてください", "どう思う？") converging on a direction ("この方向でやろう", "いい案だ", proposal accepted) is the plan-mode entry trigger, not a chat consent question. **Banned closings for non-trivial tasks** — 「この方針で X 実装していいですか？」「X に進んでいいですか？」「実装に入っていいですか？」 (or English equivalents): call EnterPlanMode instead.
+
+<!-- section id=planning-research-to-plan file=rules/planning.md order=0040 harness=claude lazy=n -->
+## Research-to-Plan Pipeline
+
+When research precedes planning, run both in parallel: launch background research, **immediately** draft in plan mode, fold results in as they land, then present. Waiting for results before planning is a violation.
+
+<!-- section id=planning-ux-plan-structure file=rules/planning.md order=0110 harness=claude lazy=n -->
+## UX / IA / Frontend Plan File Structure
+
+For UX revision, IA redesign, or a frontend feature with multiple user-facing behaviors, the plan file MUST use the fixed section order: use-case flows FIRST, and Verification split into **Claude-runnable tests** (mandatory) + numbered **User hardware verification** (device-only steps). Detail: see `~/.claude/docs/planning-detail.md#ux-ia-plan-file-structure`.
 <!-- section id=sub-agents-principles file=rules/sub-agents.md order=0010 harness=claude lazy=n -->
 
 # Sub-agent Design Principles
@@ -152,7 +153,7 @@ Always-loaded summary. Examples and origins: `~/.claude/docs/sub-agents-detail.m
 <!-- section id=sub-agents-file-exclusivity file=rules/sub-agents.md order=0020 harness=claude lazy=n -->
 ## Parallel Stream File-Exclusivity Declaration
 
-Before launching 3+ parallel sub-agents over one repository: (1) list each stream's planned file edits in its prompt; (2) cross-reference both ways — a file in 2+ streams' scopes, and a manifest entry (module list, INTERFACES file, scaffold listing) owned by zero streams, are both plan defects; a registration test catching the latter takes its expected list from that same manifest; (3) for a file with 2+ owners choose explicitly: serialize (B rebases after A merges), merge the two scopes into one agent, or split the file; (4) state the decision in each prompt: "You will write to FILES X, Y, Z. DO NOT modify any file under cookbooks/foo/ — Stream <name> owns it." Detail: see `~/.claude/docs/sub-agents-detail.md#parallel-stream-file-exclusivity`.
+Before launching 3+ parallel sub-agents over one repository: list each stream's planned file edits, resolve every file owned by 2+ streams or by none, and state the ownership in each prompt. Detail: see `~/.claude/docs/sub-agents-detail.md#parallel-stream-file-exclusivity`.
 
 <!-- section id=sub-agents-destructive-scope file=rules/sub-agents.md order=0030 harness=claude lazy=n -->
 ## Sub-agent Destructive-Operation Scope Boundary
@@ -167,20 +168,12 @@ An agent whose task is **analysis, design, or review** MUST NOT edit, create, or
 <!-- section id=sub-agents-team-messaging file=rules/sub-agents.md order=0060 harness=claude lazy=n -->
 ## Agent-Team Messaging Contract — SendMessage delivery, single-send, inbox probe, shutdown
 
-Teammates (TeamCreate / SendMessage) deliver results ONLY via `SendMessage` — their plain-text output never reaches the lead (the opposite of Task-tool sub-agents, so never put the Analysis-only "Return your findings as text…" sentence in a teammate prompt). Fan-out prompts MUST state: 「完了＝findings 全文を SendMessage で <lead の named agent id> 宛に 1 回だけ送る。ToolSearch select:SendMessage で schema を先にロード」.
-
-- **Lead**: `to:"main"` is rejected as self-address — address a named agent. Probe your own inbox before nudging; a nudge is a short resend request, NEVER the full task prompt.
-- **Worker**: an identical prompt for a completed task → resend the finished report, do not re-execute.
-- **Lead**: shut down a teammate in the same turn its deliverable is collected and no more work is planned.
-- **Lead**: judge completion by the artifact, never by `idle`; an idle agent with no file and no message gets one short resend request, and after a second silent round probe that section yourself (know the fallback source at fan-out time).
-- **Lead**: before blaming the environment for a silent stream, check whether a sibling under the same conditions succeeded.
-
-Backstop: `hooks/warn-background-launch-no-progress.rb` (Stop, non-blocking). Detail: see `~/.claude/docs/sub-agents-detail.md#agent-team-messaging-contract`.
+Teammates (TeamCreate / SendMessage) deliver results ONLY via `SendMessage` — their plain-text output never reaches the lead. Before a team fan-out, and whenever a teammate goes silent, Read `~/.claude/docs/sub-agents-detail.md#agent-team-messaging-contract` (the sentence every fan-out prompt carries, single-send, inbox probe, shutdown).
 
 <!-- section id=sub-agents-auto-review-agent file=rules/sub-agents.md order=0070 harness=claude lazy=n -->
 ## Auto-Launched Review Agent — Dedupe + Completion by Findings Return
 
-For auto-launched security/code-review agents (claude.ai-side, not a repo hook): (1) skip a re-launch when a review with the same prompt/diff hash returned findings or is in flight within ~10 min; (2) a review is done ONLY when it returned findings via `ReportFindings` / `StructuredOutput` — a session with zero assistant entries or one that died mid-`tool_use` is NOT reviewed and must not count for dedupe; re-run it or leave a WARN. Detail: see `~/.claude/docs/sub-agents-detail.md#auto-launched-review-agent`.
+An auto-launched review is done ONLY when it returned findings; a session that died without them is not reviewed and does not count for dedupe. Detail: see `~/.claude/docs/sub-agents-detail.md#auto-launched-review-agent`.
 
 <!-- section id=sub-agents-fleet-status file=rules/sub-agents.md order=0090 harness=neutral lazy=n -->
 ## Fleet Status Verification — Functional Probe in the Agent Prompt
@@ -208,7 +201,7 @@ Detail (origins): see `~/.claude/docs/sub-agents-detail.md#mandatory-delegation-
 <!-- section id=sub-agents-bulk-research file=rules/sub-agents.md order=0130 harness=claude lazy=n -->
 ## Bulk Research Pattern
 
-For multi-source collection, **proactively** split by independence (1 agent = 1 brand / category / theme), launch all in background in one message, have each WebFetch and save to the memory MCP (`remember` / `ingest`), and show a live progress table. For cited output, the collector never judges its own citations: a separate verifier's completion requirements say "do not let a status code end the check on a PMID / DOI / URL — assert three things (`curl -f` succeeds; content-type and magic match what was expected; the body contains the expected token), because pages that return 2xx while saying 'not found' exist. Then confirm the author, year, journal and title on the page match the record — not merely that the citation is plausible." The verifier leaves rejected items in place with their reason. Detail: see `~/.claude/docs/sub-agents-detail.md#bulk-research-pattern`.
+For multi-source collection, **proactively** split by independence (1 agent = 1 brand / category / theme), launch all in background in one message, and show a live progress table. For cited output the collector never judges its own citations: before launching, Read `~/.claude/docs/sub-agents-detail.md#bulk-research-pattern` (the separate verifier's completion requirements).
 
 <!-- section id=sub-agents-verify-dedup file=rules/sub-agents.md order=0140 harness=neutral lazy=n -->
 ## Verify / Dedup Criteria Must Match the Data Model
@@ -218,21 +211,10 @@ Before dispatching a verify/dedup agent that may flag "duplicates" or "orphans" 
 <!-- section id=sub-agents-synthesis file=rules/sub-agents.md order=0150 harness=neutral lazy=n -->
 ## Synthesis Stage — Pass Data by Path, Split the Output
 
-Pass the merged upstream data to a synthesis agent by file PATH plus the jq/Read commands for the columns it needs — never interpolated into the prompt, and tell it not to `cat` the whole file. Split a large deliverable (catalog, inventory, long report) into disjoint section ranges across agents and concatenate. Symptom: synthesis returns `null` / empty with a mid-response server error while every upstream succeeded — resume with data in a file and output split (upstream replays from cache). Detail: see `~/.claude/docs/sub-agents-detail.md#synthesis-stage-data-by-path`.
+Pass merged upstream data to a synthesis agent by file PATH, never interpolated into the prompt, and split a large deliverable into disjoint ranges across agents. Detail: see `~/.claude/docs/sub-agents-detail.md#synthesis-stage-data-by-path`.
 
 <!-- section id=sub-agents-background-progress file=rules/sub-agents.md order=0170 harness=claude lazy=n -->
 ## Background Agent Progress Tracking
 
 **A launch and its observation loop are ONE unit.** Any background start expected to exceed ~10 min (workflow batch, Ultraplan, remote research, multi-agent fan-out) must, in the SAME turn, state the expected duration in one line and establish an observation loop (`Monitor`, an until-loop, or `ScheduleWakeup`). Closing the turn with "完了時に通知が来ます" is a violation — completion notifications are unreliable. **Emit it before being asked**: one done N/M line (done N/M, latest completed stream, last-activity time) on every pass; a user "status?" / "止まってませんか" means the discipline already failed — answer with concrete progress before other work. A dead watcher (Monitor timeout, failed notification) means re-probe in the same turn and keep the obligation until a re-armed watch confirms it started. Observe before you kill: no `TaskStop` until tool activity is zero across 2 consecutive probes and the transcript tail is read. Backstop: `hooks/warn-background-launch-no-progress.rb` (Stop, non-blocking). Detail: see `~/.claude/docs/sub-agents-detail.md#background-agent-deadline-tracking`.
-
-<!-- section id=sub-agents-tool-selection file=rules/sub-agents.md order=0180 harness=claude lazy=n -->
-## Tool Selection Guide
-
-| Situation | Tool |
-|-----------|------|
-| One-off research / exploration | Agent tool (Explore) |
-| Simple code search | Glob / Grep directly |
-| 3+ step non-standard task | /plan → implement |
-| 2+ independent research tasks | Background sub-agents (parallel) |
-| Multi-brand/category survey | 1 agent per category (background) |
 

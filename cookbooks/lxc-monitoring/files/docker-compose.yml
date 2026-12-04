@@ -30,7 +30,49 @@ services:
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./alerts:/etc/prometheus/alerts:ro
+      # file_sd targets rendered by cookbooks/lxc-monitoring/fleet_sd.rb
+      - ./sd:/etc/prometheus/sd:ro
       - /data/monitoring/prometheus:/prometheus
+      # basic-auth password for Alertmanager (render-alertmanager.sh, 0400 uid 65534)
+      - ./alertmanager-client:/etc/prometheus/alertmanager-client:ro
+    # fleet-sd-self scrapes this LXC's own node_exporter through the bridge
+    # gateway, so the render status does not depend on sd/node.json.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - default
+      - alerting
+
+  # Alertmanager sends an allowlist of critical alerts and a heartbeat to SNS
+  # (home-monitor alertmanager.tf). It is the alert path that does not go
+  # through Elasticsearch. Started only with `--profile alerting`, which
+  # cookbooks/lxc-monitoring passes once the operator has placed the
+  # [alertmanager] AWS profile on this host.
+  #
+  # Its API has no authentication of its own, so it sits on the internal
+  # `alerting` network shared only with prometheus (Grafana, which is
+  # reachable from the internet, cannot reach it), requires basic auth, and
+  # reaches SNS through a separate egress network. HA gossip is off.
+  alertmanager:
+    image: prom/alertmanager:v0.29.0
+    container_name: monitoring-alertmanager
+    restart: unless-stopped
+    profiles: [alerting]
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --web.config.file=/etc/alertmanager/web.yml
+      - --cluster.listen-address=
+    environment:
+      AWS_SHARED_CREDENTIALS_FILE: /etc/alertmanager/aws-credentials
+    volumes:
+      - ./alertmanager:/etc/alertmanager:ro
+      # silences and the notification log stay on this LXC's rootfs, not
+      # on /mnt/data, which other LXCs can mount
+      - alertmanager-data:/alertmanager
+    networks:
+      - alerting
+      - alertmanager-egress
 
   grafana:
     image: grafana/grafana:11.6.14
@@ -176,3 +218,11 @@ services:
       # Elasticsearch CA certificate (Terraform-generated, distributed via
       # SSM /monitoring/elastic/ca/cert). Read-only inside the container.
       - /data/monitoring/vector/elastic-ca.crt:/etc/vector/elastic-ca.crt:ro
+
+networks:
+  alerting:
+    internal: true
+  alertmanager-egress: {}
+
+volumes:
+  alertmanager-data: {}

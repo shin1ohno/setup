@@ -1,9 +1,10 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# SessionStart hook: inject one short paragraph telling Claude to load the
-# memory recall tool (deferred, so it needs ToolSearch) and recall once before
-# the first reply. Origin: SH1-230 measured that Claude sessions subject to the
+# SessionStart hook: inject one short paragraph naming the memory recall tool
+# and telling Claude to recall once before the first reply. The tool is loaded
+# from the start (alwaysLoad, SH1-248), so the paragraph says nothing about
+# ToolSearch. Origin: SH1-230 measured that Claude sessions subject to the
 # "recall at conversation start" rule mostly did not recall it; SH1-242 / SH1-229
 # stage 1 moves the instruction from the long CLAUDE.md to the session start.
 #
@@ -37,7 +38,6 @@ end
 
 def message(tool)
   "Memory recall at session start: the personal memory store's search tool is #{tool}. " \
-    "It is deferred, so its schema loads with ToolSearch query \"select:#{tool}\". " \
     "The session rules ask for one recall on the task's key terms before the first reply. " \
     "Task instructions that forbid memory tools, or that ask only for a fixed reply, take precedence."
 end

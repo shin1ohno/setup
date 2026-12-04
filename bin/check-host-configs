@@ -37,6 +37,7 @@ by_label = hosts.to_h { |h| [h["label"], h["host"]] }
 prom = File.read("cookbooks/lxc-monitoring/files/prometheus.yml")
 jobs = []
 prom.scan(/- job_name: (node-[\w-]+)\n(.*?)(?=\n  - job_name:|\z)/m) do |name, body|
+  next unless body.include?("static_configs:") # file_sd jobs (node-sd) carry no host table
   ip    = body[/- "?(\d+\.\d+\.\d+\.\d+):9100"?/, 1]
   label = body[/^\s+host: ([\w-]+)/, 1]
   jobs << { job: name, ip: ip, label: label }

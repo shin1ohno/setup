@@ -46,7 +46,8 @@
       "mcp__claude_ai_memory__memory_stats"
     ],
     "ask": [
-      "Bash(git push)"
+      "Bash(git push)",
+      "Bash(git -C * push)"
     ],
     "deny": [
       "Bash(sudo:*)",
@@ -75,7 +76,27 @@
       "Read(~/.config/memory-mirror/**)",
       "Read(id_rsa)",
       "Read(id_ed25519)",
-      "Edit(.env*)"
+      "Edit(.env*)",
+      "Bash(git -C * push --force*)",
+      "Bash(git -C * push -f*)",
+      "Bash(git -C * push --mirror*)",
+      "Bash(git -C * push --delete*)",
+      "Bash(git -C * push origin --force*)",
+      "Bash(git -C * push origin -f*)",
+      "Bash(git -C * push origin --mirror*)",
+      "Bash(git -C * push origin --delete*)",
+      "Bash(git -C * push origin -d*)",
+      "Bash(git -C * push -u origin --force*)",
+      "Bash(git -C * push -u origin -f*)",
+      "Bash(git -C * push origin main)",
+      "Bash(git -C * push -u origin main)",
+      "Bash(git -C * push origin HEAD:main)",
+      "Bash(git -C * reset)",
+      "Bash(git -C * reset *)",
+      "Bash(git -C * rebase)",
+      "Bash(git -C * rebase *)",
+      "Bash(git -C * push origin HEAD)",
+      "Bash(git -C * push origin HEAD *)"
     ]
   },
   "hooks": {
@@ -155,6 +176,11 @@
             "type": "command",
             "command": "~/.claude/hooks/ruby-shim ~/.claude/hooks/mirror-file-memory.rb",
             "timeout": 60
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/ruby-shim ~/.claude/hooks/warn-memory-index-line.rb",
+            "timeout": 5
           }
         ]
       },
@@ -197,6 +223,15 @@
             "type": "command",
             "command": "~/.claude/hooks/ruby-shim ~/.claude/hooks/mirror-file-memory.rb --sweep --session-start",
             "timeout": 75
+          }
+        ]
+      },
+      {
+        "matcher": "clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/ruby-shim ~/.claude/hooks/recall-at-start.rb"
           }
         ]
       },
@@ -268,8 +303,8 @@
     "security-guidance@claude-plugins-official": true,
     "commit-commands@claude-plugins-official": true,
     "skill-creator@claude-plugins-official": true,
-    "plugin-dev@claude-plugins-official": true,
-    "hookify@claude-plugins-official": true,
+    "plugin-dev@claude-plugins-official": false,
+    "hookify@claude-plugins-official": false,
     "claude-code-setup@claude-plugins-official": true,
     "mcp-server-dev@claude-plugins-official": true,
     "feature-dev@claude-plugins-official": true,
@@ -283,6 +318,7 @@
     "crit@crit": true,
     "fractal@plasma": true
   },
+  "skillListingBudgetFraction": 0.005,
   "enableAllProjectMcpServers": true,
   "skipDangerousModePermissionPrompt": true,
   "theme": "auto",

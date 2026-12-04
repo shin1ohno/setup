@@ -8,7 +8,7 @@ When and how to search + save durable knowledge (`@`-imported by CLAUDE.md, so a
 
 ## Connector timeout ≠ service down — curl the endpoint before declaring an outage
 
-When an MCP connector call (`recall` / `remember` / `browse`) hangs or times out, probe the endpoint first: `curl -si --max-time 8 <endpoint URL>`. Any HTTP response (401 / 406 / 200) = service alive, fault is connector-local — continue via a fallback path and retry the connector later. No response / connection refused = genuine outage. Detail: see `~/.claude/docs/knowledge-persistence-detail.md#connector-timeout-origin`.
+A connector call that hangs or times out is not an outage until `curl -si --max-time 8 <endpoint URL>` gets no HTTP response. Detail: see `~/.claude/docs/knowledge-persistence-detail.md#connector-timeout-origin`.
 
 ## "local" is NOT air-gapped — verify egress before routing work-sensitive data
 
@@ -42,4 +42,4 @@ Each `knowledge` note is a self-contained block: Topic / Context / Problem / Sol
 
 ### Documents / PDFs
 
-Whole documents: `ingest(document, dataset, doc_key)` — upserts by `(dataset, doc_key)`, so re-ingesting supersedes. PDFs: extract text first (PyPDF2 for text PDFs; render and read pages for image PDFs), then `ingest`.
+Whole documents and PDFs: `ingest(document, dataset, doc_key)`. Detail: see `~/.claude/docs/knowledge-persistence-detail.md#documents-pdfs`.

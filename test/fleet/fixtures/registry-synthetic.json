@@ -1,0 +1,19 @@
+{
+  "aws_profile": "example-profile",
+  "aws_region": "ap-northeast-1",
+  "version": 2,
+  "devices": {
+    "host-c": {"ip": "198.51.100.13", "kind": "lxc", "lxc": {"bridge": "vmbr0", "cores": 1, "ct_id": 903, "memory": 1024}, "ssh": {"key_name": "host-c"}},
+    "host-l": {"kind": "linux-bare-metal", "ssh": {"key_name": "host-l", "ssh_host": "host-l", "user": "root"}},
+    "host-g": {"ip": "198.51.100.20", "kind": "appliance"},
+    "host-a": {"ip": "198.51.100.11", "kind": "lxc", "lxc": {"bridge": "vmbr0", "cores": 2, "ct_id": 901, "memory": 2048}, "ssh": {"key_name": "host-a"}},
+    "host-h": {"client_only": true, "kind": "ios-client", "ssh": {"ssm_prefix": "/ssh-keys/devices/host-h"}},
+    "host-f": {"kind": "lxc", "lxc": {"bridge": "vmbr0", "cores": 1, "ct_id": 906, "memory": 512}, "ssh": {"key_name": "host-f"}},
+    "host-d": {"ip": "198.51.100.10", "kind": "pve-host", "ssh": {"key_name": "host-d"}},
+    "host-k": {"kind": "ec2-tailscale", "ssh": {"key_name": "host-k", "ssh_host": "host-k", "user": "ec2-user"}},
+    "host-b": {"ip": "198.51.100.12", "kind": "lxc", "lxc": {"bridge": "vmbr1", "cores": 1, "ct_id": 902, "memory": 1024}, "ssh": {"key_name": "host-b"}},
+    "host-i": {"kind": "macos", "ssh": {"key_name": "host-i", "ssh_host": "host-i", "user": "example"}},
+    "host-e": {"ip": "198.51.100.11", "kind": "lxc", "lxc": {"bridge": "vmbr0", "cores": 2, "ct_id": 905, "memory": 2048}, "ssh": {"key_name": "host-e"}},
+    "host-j": {"client_only": true, "kind": "app-client", "ssh": {"ssm_prefix": "/ssh-keys/devices/host-j"}}
+  }
+}

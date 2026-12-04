@@ -25,6 +25,8 @@ from datetime import datetime, timezone
 
 LIMIT = 2 * 1024 * 1024
 DOC_LIMIT = 1024 * 1024
+# How long an unanswered group creation must stay quiet before group-settle.
+SETTLE_QUIET_SECONDS = 30
 CONTROLLER_ENV = {'COS_CONTROLLER_PANE', 'COS_CONTROLLER_SESSION'}
 SETTLEMENT_EVIDENCE_CLASS = 'group/session empty and attribution scan clean; detached unattributable descendants not observable (cooperative policy residual)'
 
@@ -1933,6 +1935,17 @@ def history_group(registry, key, generation):
     return old[0]
 
 
+def allocator_labels(labels):
+    """Project an hc label set onto the keys the allocator owns.
+
+    The allocator writes herdr.space, herdr.tab and cos.* labels; a consuming
+    app may add labels of its own (herdr-app 0.1.15 adds `where`), and those
+    say nothing about which allocation a terminal belongs to.
+    """
+    return {key: value for key, value in labels.items()
+            if key in {'herdr.space', 'herdr.tab'} or key.startswith('cos.')}
+
+
 def validate_record(root, backend, record):
     path = Path(record.get('creation_receipt') or '/')
     if not path.is_relative_to(Path(root).absolute()):
@@ -1946,7 +1959,11 @@ def validate_record(root, backend, record):
     response = check_receipt(record)
     if isinstance(backend, Hc):
         facts=backend.creation_facts(response,record)
-        if facts.get('labels') != record.get('labels') or facts.get('notify') is not False:
+        native_labels, owned = facts.get('labels'), record.get('labels')
+        # Only the allocator-owned keys must equal the creation labels: a
+        # missing, changed or unexpected owned key fails, foreign keys do not.
+        if (not isinstance(native_labels, dict) or not isinstance(owned, dict) or not owned
+                or allocator_labels(native_labels) != owned or facts.get('notify') is not False):
             raise ValueError('creation receipt labels/notify disagree')
     identity = backend.identities(response, record)
     for field in ('workspace_id', 'tab_id', 'pane', 'terminal_id', 'created_ms'):
@@ -2148,8 +2165,15 @@ def discard_empty_intent(root, registry, group, backend):
     current=inventory_fingerprint(backend.inventory(),group)
     if not before or (before != current and not group.get('pre_dispatch_refused')):
         return False
-    rejected=copy.deepcopy(group);rejected['state']='rejected';rejected['verified_inventory_sha256']=current
-    write_json(path.parent/('rejected-'+secrets.token_hex(16)+'.json'),rejected,exclusive=True)
+    retire_intent(root,registry,group,path,verified_inventory_sha256=current)
+    return True
+
+
+def retire_intent(root, registry, group, path, **audit):
+    """Keep an audit copy of a never-created generation, then restore the previous one."""
+    rejected=copy.deepcopy(group);rejected['state']='rejected';rejected.update(audit)
+    record=path.parent/('rejected-'+secrets.token_hex(16)+'.json')
+    write_json(record,rejected,exclusive=True)
     history=group.get('history',[])
     if history:
         previous=copy.deepcopy(history[-1]);previous['history']=copy.deepcopy(history[:-1])
@@ -2157,7 +2181,67 @@ def discard_empty_intent(root, registry, group, backend):
     else:
         del registry['groups'][group['key']]
     save_registry(root,registry)
-    return True
+    return record
+
+
+def intent_objects(inventory, group):
+    """Native objects an unanswered creation of this generation could have made."""
+    historical={old.get('workspace_id') for old in group.get('history',[])}
+    anchor,space_id=group['anchor'],group.get('workspace_id')
+    found=set()
+    for wid,space in inventory['spaces'].items():
+        if wid not in historical and ((space_id is not None and wid==space_id)
+                or any(space['native'].get(key)==group['name'] for key in ('label','name'))):
+            found.add('space:'+str(wid))
+    for address,item in [*inventory.get('terminals',{}).items(),*inventory['panes'].items()]:
+        labels=item.get('labels') or {}
+        if (item.get('name')==anchor['agent_name']
+                or (space_id is not None and labels.get('herdr.space')==space_id)):
+            found.add('terminal:'+str(address))
+    return sorted(found)
+
+
+def settle_ambiguous_group(root, args, clock=time.time):
+    """Controller-confirmed exit from an ambiguous creation that left nothing behind.
+
+    An unclassified native failure (plain-text stderr, timeout, lost response)
+    cannot tell a refusal from a lost answer, so allocation never settles it on
+    its own. The verified creator settles it here once it has waited out a late
+    creation and checked the native side itself: the call still refuses while any
+    creation receipt exists or complete native readback shows any object the
+    intent could have made, so a group that really was created is never dropped.
+    """
+    backend=adapter(args.owner,args)
+    registry=read_registry(root)
+    group=registry['groups'].get(args.group_key)
+    if not group or group['creator_owner']!=args.owner or args.group_key!=group['key'] or group['key']!=group_key(args.owner,backend.target):
+        raise ValueError('only the verified creator/controller can settle this group')
+    if group['target']!=backend.target or group['generation']!=args.generation or group['state']!='ambiguous':
+        raise ValueError('settlement requires this exact ambiguous target/generation')
+    anchor=group['anchor']
+    path=creation_path(root,anchor)
+    if (any(item.exists() or item.is_symlink() for item in (path,path.with_suffix('.native.json')))
+            or any(anchor.get(key) for key in ('creation_receipt','native_receipt','pane','terminal_id'))
+            or group.get('creation_receipt') or anchor.get('publication_state') not in (None,'not-started')):
+        raise ValueError('creation receipt exists; recover the created group, never discard it')
+    ambiguous_at=group.get('ambiguous_at')
+    if isinstance(ambiguous_at,(int,float)) and clock()-ambiguous_at<SETTLE_QUIET_SECONDS:
+        raise ValueError('a late native creation may still land; wait before settling')
+    evidence=Path(args.evidence)
+    if not evidence.is_absolute() or not evidence.is_relative_to(Path(root)):
+        raise ValueError('settlement evidence must be a contained absolute regular artifact')
+    digest=hashlib.sha256(read_bytes(evidence)).hexdigest()
+    found=intent_objects(backend.inventory(),group)
+    if found:
+        raise ValueError('native readback shows this creation intent; never discard a created group: '+', '.join(found))
+    record=retire_intent(root,registry,group,path,settlement=dict(
+        purpose='ambiguous-creation-settlement',owner=args.owner,target=backend.target,
+        settled_at=datetime.now(timezone.utc).isoformat(),evidence=dict(path=str(evidence),sha256=digest),
+        native_readback='no intent space or terminal'))
+    restored=registry['groups'].get(args.group_key)
+    return dict(settled=True,group_key=args.group_key,generation=args.generation,
+                rejected=dict(path=str(record),sha256=hashlib.sha256(read_bytes(record)).hexdigest()),
+                restored_generation=restored['generation'] if restored else None)
 
 
 def new_group(root, registry, key, task, backend, previous=None):
@@ -2222,6 +2306,7 @@ def new_group(root, registry, key, task, backend, previous=None):
         return group
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         group['state'] = 'ambiguous'
+        group['ambiguous_at']=time.time()
         group['creation_rejected']=isinstance(error,NativeRejected)
         group['pre_dispatch_refused']=isinstance(error,NativeRejected) and error.pre_dispatch
         save_registry(root, registry)

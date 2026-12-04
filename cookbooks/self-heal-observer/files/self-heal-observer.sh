@@ -234,11 +234,11 @@ main() {
   # runs AFTER the stale-guard on purpose: that guard asks Kibana whether a rule
   # still exists, which is meaningless for a Prometheus rule.
   #
-  # Why here at all: prometheus.yml carries no `alerting:` block and the fleet
-  # runs no Alertmanager, so 55 rules (17 critical) have reached nobody since
-  # the day they shipped. Folding them into the state index this observer
-  # already owns gives them the issue path — and its notification — instead of
-  # standing up a second delivery stack that would need its own watchdog.
+  # Why here at all: most Prometheus rules reach nobody otherwise. Folding them
+  # into the state index this observer already owns gives them the issue path
+  # and its notification. Since ADR 0017 an Alertmanager on this host also
+  # mails a short allowlist of critical alerts through SNS, with its own
+  # heartbeat watchdog, because this path stops when ES turns read-only.
   local prom_reached=1 prom_count=0 prom_tsv=""
   if [ -n "$SELF_HEAL_PROM_URL" ]; then
     if prom_tsv=$(prom_active_tsv); then
@@ -284,6 +284,11 @@ main() {
   fi
 
   local ts; ts=$(now_iso)
+  # A state write that fails (for example ES read-only at the flood-stage
+  # watermark, 2026-12-03) must make the cycle an error: before this, every
+  # write failed while the cycle still reported ok, so SelfHealObserverErroring
+  # stayed silent through the outage it exists to report.
+  local write_failures=0
 
   # Upsert NEW open issues into self-heal-state. Notification is downstream
   # (self-heal-create on pro-dev reads this state and opens GitHub issues).
@@ -319,7 +324,7 @@ main() {
       first_seen:$fs, last_seen:$ls, occurrences:1, dedup_key:$dk,
       status:"open", auto_remediation_allowed:false }')
     es_req PUT "/${SELF_HEAL_STATE_INDEX}/_doc/${id}" "$doc" >/dev/null \
-      || log "WARN: failed to upsert self-heal-state doc for: $dk"
+      || { log "WARN: failed to upsert self-heal-state doc for: $dk"; write_failures=$((write_failures + 1)); }
   done <<< "$new_keys"
 
   # RESOLVED: mark resolved in self-heal-state (self-heal-create closes the
@@ -330,7 +335,7 @@ main() {
     id=$(sha1_id "$dk")
     es_req POST "/${SELF_HEAL_STATE_INDEX}/_update/${id}" \
       "$(jq -n --arg ls "$ts" '{doc:{status:"resolved", resolved_at:$ls, last_seen:$ls}}')" >/dev/null \
-      || log "WARN: failed to mark resolved: $dk"
+      || { log "WARN: failed to mark resolved: $dk"; write_failures=$((write_failures + 1)); }
   done <<< "$resolved_keys"
 
   # CONTINUING: bump last_seen (no notify — dedup).
@@ -339,14 +344,18 @@ main() {
     local id
     id=$(sha1_id "$dk")
     es_req POST "/${SELF_HEAL_STATE_INDEX}/_update/${id}" \
-      "$(jq -n --arg ls "$ts" '{doc:{last_seen:$ls}}')" >/dev/null 2>&1 || true
+      "$(jq -n --arg ls "$ts" '{doc:{last_seen:$ls}}')" >/dev/null 2>&1 \
+      || write_failures=$((write_failures + 1))
   done <<< "$(comm -12 <(printf '%s\n' "$active_keys" | grep -v '^$') <(printf '%s\n' "$state_keys" | grep -v '^$'))"
 
   log "cycle ok: active=${active_count} prom=${prom_count} prom_reached=${prom_reached} stale_excluded=${stale_excluded} open_before=${state_open_count} new=$(printf '%s\n' "$new_keys" | grep -c . || true) resolved=$(printf '%s\n' "$resolved_keys" | grep -c . || true)"
   # An unreachable Prometheus is a partial cycle: the ES half completed, but one
   # detector family produced no state. Reporting ok would make that invisible,
   # which is the same defect the create loop had when its STOP exited 0.
-  if [ "$prom_reached" = "0" ]; then
+  if [ "$write_failures" -gt 0 ]; then
+    log "ERROR: ${write_failures} self-heal-state write(s) failed this cycle"
+    write_textfile error "$active_count"
+  elif [ "$prom_reached" = "0" ]; then
     write_textfile error "$active_count"
   else
     write_textfile ok "$active_count"

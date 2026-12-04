@@ -54,7 +54,7 @@ jobs:
         persist-credentials: false
 
     - name: Set up Ruby
-      uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
+      uses: ruby/setup-ruby@78c62f2208e480ce3d5ae4dfd9b9e181acf48b63 # v1.344.0
       with:
         ruby-version: '4.0'
 
@@ -577,7 +577,7 @@ jobs:
         persist-credentials: false
 
     - name: Set up Ruby
-      uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
+      uses: ruby/setup-ruby@78c62f2208e480ce3d5ae4dfd9b9e181acf48b63 # v1.344.0
       with:
         ruby-version: '4.0'
 
@@ -643,6 +643,19 @@ jobs:
         # must agree, or disagree only where config/host-policy.json says why.
         ./bin/check-host-configs
 
+    - name: Fleet resolver v0 and file_sd render (SH1-487 T7-T10, T12, T14)
+      run: |
+        # lib/fleet, bin/fleet-plan and roles/*/role.json on synthetic data
+        # only (test/fleet/fixtures). T8 runs the render under mitamae's mruby,
+        # the runtime CT 111 uses, so ./bin/setup fetches the pinned binary.
+        # Each suite ends with positive controls: every listed mutant of the
+        # library, the glue or a fixture must make a case fail.
+        mkdir -p "$HOME/tmp"
+        ./bin/setup
+        ruby test/fleet/resolver_test.rb
+        ruby test/fleet/sd_render_test.rb
+        ruby test/fleet/render_under_mitamae_test.rb
+
     - name: auto-mitamae per-SHA apply-state scenarios (ADR 0009)
       run: |
         # Runs the PRODUCTION runner + orchestrator unmodified in a tmpdir with
@@ -651,6 +664,14 @@ jobs:
         # same-SHA reconcile failure retried; canary hold on
         # unreachable/lock/mismatch/unverified; verified same-SHA throttled).
         bash cookbooks/auto-mitamae-target/test/run-state-scenarios.sh
+
+    - name: apply-pve-lxcs recovery tool scenarios (role split T8a)
+      run: |
+        # Runs the PRODUCTION bin/apply-pve-lxcs with pct / git stand-ins:
+        # pct exec per CT (local for the PVE host row), a detached checkout
+        # of the given SHA (never git pull), AWS_PROFILE=pve-bootstrap-ssm for
+        # mitamae, refusals, per-host failure, the runner's lock.
+        bash test/bin/apply-pve-lxcs.sh
 
     - name: mac-block-tracker scenarios
       run: |
@@ -720,6 +741,16 @@ jobs:
         # sensitive. Positive controls: six mutants (guard removed, each check
         # removed, sensitive removed, value unstripped) must fail.
         ruby cookbooks/ssh-keys/test/test-public-key-validation.rb
+
+    - name: ssh-keys authorized_keys trusts only operator-seat keys
+      run: |
+        # Evaluates the PRODUCTION ssh-keys recipe through a stub DSL with an
+        # in-memory registry: only entries with ssh.user + ssh.key_file, or
+        # client_only ones, reach the managed section; every other entry's key
+        # is neither fetched nor written. Positive controls: four mutants
+        # (filter removed, client_only clause removed, user or key_file check
+        # dropped) must fail.
+        ruby cookbooks/ssh-keys/test/test-operator-seats.rb
 
     - name: hr shell function regression suite
       run: |
@@ -1033,6 +1064,29 @@ jobs:
         bash cookbooks/claude-code/files/hooks/test-warn-loop-repo-shared-tree.sh \
           cookbooks/claude-code/files/hooks
 
+    - name: Monitoring alert rules and Alertmanager render
+      run: |
+        # Every rule file must parse; the alerts that reach email or drive the
+        # Alertmanager heartbeat have firing and quiet unit cases (every
+        # test/alerts/*.test.yml); the render script keeps the SNS key out of
+        # the config, writes 0400 files, produces a config amtool accepts and
+        # routes the email allowlist (amtool config routes test). SH1-487
+        # T11/T15: promtool check config with a rendered sd/node.json, and
+        # mutants (severity, expr, notify, file_sd key) that must fail.
+        # Images match docker-compose.yml.
+        set -euo pipefail
+        alerts=cookbooks/lxc-monitoring/files/alerts
+        rules=()
+        for f in "$alerts"/*.yml; do rules+=("/a/$(basename "$f")"); done
+        docker run --rm --entrypoint promtool -v "$PWD/$alerts:/a:ro" prom/prometheus:v2.55.1 \
+          check rules "${rules[@]}"
+        tests=()
+        for f in cookbooks/lxc-monitoring/test/alerts/*.test.yml; do tests+=("$(basename "$f")"); done
+        docker run --rm --entrypoint promtool -v "$PWD/cookbooks/lxc-monitoring:/c:ro" \
+          -w /c/test/alerts prom/prometheus:v2.55.1 test rules "${tests[@]}"
+        bash cookbooks/lxc-monitoring/test/test-render-alertmanager.sh
+        bash cookbooks/lxc-monitoring/test/test-fleet-sd.sh
+
     - name: Format-on-edit hook regression suite
       run: |
         # hooks/format-on-edit.rb (PostToolUse Edit|Write) runs rustfmt /
@@ -1041,6 +1095,11 @@ jobs:
         # are paired; formatter cases SKIP when the tool is absent on the runner.
         bash cookbooks/claude-code/files/hooks/test-format-on-edit.sh \
           cookbooks/claude-code/files/hooks/format-on-edit.rb
+
+    - name: Memory index line warning hook regression suite
+      run: |
+        bash cookbooks/claude-code/files/hooks/test-warn-memory-index-line.sh \
+          cookbooks/claude-code/files/hooks/warn-memory-index-line.rb
 
     - name: Validate JSON files
       run: |
@@ -1072,7 +1131,7 @@ jobs:
         persist-credentials: false
 
     - name: Set up Ruby
-      uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
+      uses: ruby/setup-ruby@78c62f2208e480ce3d5ae4dfd9b9e181acf48b63 # v1.344.0
       with:
         ruby-version: '4.0'
 

@@ -563,7 +563,44 @@ def report(number, name, failures)
   failures.empty?
 end
 
+# Check the shipped tree, independently of the generator's own freshness check.
+def shipped_tree_failures(root)
+  files = File.join(root, FILES_DIR)
+  script = File.read(File.join(root, SCRIPT), encoding: "UTF-8")
+  legacy = script.match(/LEGACY_FILES = %w\[\n(.*?)\]/m)[1].split
+  failures = []
+  scoped = Dir.glob(File.join(files, "rules-scoped", "*.md"))
+  failures << "no scoped rules" if scoped.empty?
+  scoped.each do |path|
+    failures << "scoped rule frontmatter: #{path}" unless File.read(path, encoding: "UTF-8").match?(/\A---\npaths:\n(?:  - .+\n)+---\n/)
+  end
+  actual = Dir.glob(File.join(files, "rules", "*.md")).map { |p| "rules/#{File.basename(p)}" }.sort
+  failures << "stale generated rule files: #{actual.inspect}" unless actual == legacy.grep(%r{\Arules/}).sort
+  total = legacy.sum { |f| File.size(File.join(files, f)) }
+  generated = File.join(files, "instructions", "generated")
+  dev = File.size(File.join(generated, "common.claude.md")) + 1 + File.size(File.join(generated, "dev.claude.md"))
+  failures << "interactive size #{total} exceeds 88543" if total > 88_543
+  failures << "dev Claude size #{dev} exceeds 64590" if dev > 64_590
+  %w[cos dev common writing].each do |layer|
+    text = File.read(File.join(files, "instructions", "#{layer}.md"), encoding: "UTF-8")
+    text.scan(%r{~/\.claude/docs/([A-Za-z0-9._-]+\.md)(?:#([A-Za-z0-9._-]+))?}) do |name, anchor|
+      path = File.join(files, "docs", name)
+      failures << "missing doc #{name}" unless File.file?(path)
+      if anchor && File.file?(path) && !File.read(path, encoding: "UTF-8").match?(/^\#+ +#{Regexp.escape(anchor)}\s*$/)
+        failures << "missing anchor #{name}##{anchor}"
+      end
+    end
+    text.scan(%r{~/\.claude/rules/([A-Za-z0-9._*{},<>-]+\.md)}).flatten.each do |name|
+      next if name.match?(/[*{}<>]/)
+      failures << "missing rule #{name}" unless %w[rules rules-scoped].any? { |d| File.file?(File.join(files, d, name)) }
+    end
+  end
+  failures.uniq
+end
+
 def main
+  shipped_failures = shipped_tree_failures(REPO_ROOT)
+  return 1 unless report(0, "shipped tree gates", shipped_failures)
   results = []
   Dir.mktmpdir("test-build-instructions-") do |tmp|
     template = File.join(tmp, "template")

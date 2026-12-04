@@ -26,6 +26,18 @@ global:
 rule_files:
   - /etc/prometheus/alerts/*.yml
 
+# Alertmanager (docker-compose profile `alerting`) delivers an allowlist of
+# critical alerts to SNS without going through Elasticsearch. While it is not
+# running (the [alertmanager] AWS profile not yet placed on this host),
+# Prometheus only logs failed sends; rule evaluation is unaffected.
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+      basic_auth:
+        username: prometheus
+        password_file: /etc/prometheus/alertmanager-client/password
+
 scrape_configs:
   - job_name: node-monitoring
     honor_labels: true
@@ -211,6 +223,51 @@ scrape_configs:
           - "192.168.1.10:9100"
         labels:
           host: pve-host
+
+  # Shadow of the registry-generated targets (Linear SH1-487, phase 2).
+  # sd/node.json is rendered on this LXC by cookbooks/lxc-monitoring/
+  # fleet_sd.rb from SSM /host-registry/devices, roles/*/role.json and the
+  # auto-mitamae push set. Until the switch-over replaces the static node-*
+  # jobs above, this job only proves the target set: job, host and instance
+  # get an `sd-` prefix, so no existing selector (NodeExporterDown's
+  # job=~"node-.*", PveHostNodeExporterDown's instance, dashboards' host)
+  # matches it, and every scraped series is dropped, so only
+  # up{job="sd-node-<key>"} and the other synthetic scrape series are
+  # stored and the Elasticsearch federation volume does not double.
+  - job_name: node-sd
+    honor_labels: true
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/sd/node.json
+        refresh_interval: 1m
+    relabel_configs:
+      - source_labels: [job]
+        target_label: job
+        replacement: sd-$1
+      - source_labels: [host]
+        target_label: host
+        replacement: sd-$1
+      - source_labels: [__address__]
+        target_label: instance
+        replacement: sd-$1
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: .+
+        action: drop
+
+  # The render's own status (fleet_sd_* textfile metrics from fleet_sd.rb),
+  # scraped from this LXC's node_exporter through the Docker bridge gateway
+  # (docker-compose.yml extra_hosts), not through sd/node.json: the alerts
+  # in alerts/fleet-sd.yml must see a render failure even when the file
+  # they guard is missing. Keeps only fleet_sd_* series.
+  - job_name: fleet-sd-self
+    static_configs:
+      - targets:
+          - "host.docker.internal:9100"
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: fleet_sd_.*
+        action: keep
 
   # Proxmox-specific metrics (VM/CT counts, storage IO, cluster status,
   # backup history) via prometheus-pve-exporter (sibling container in
