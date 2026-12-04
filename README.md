@@ -14,7 +14,7 @@ Pick the column that matches the target. Each step assumes you start in the repo
 
 **Prereq for any host**: the device's public key must already be registered to GitHub via `home-monitor/` Terraform (`github_user_ssh_key.device[*]`) — `ssh-keys` cookbook fetches the matching private key from SSM during step 2.
 
-**LXC fleet** (dev workstation + service LXCs): provision each CT via `home-monitor/` Terraform, seed AWS creds with `./bin/bootstrap-lxc-creds <CT>` from the PVE host, then apply all `pve/lxc-*.rb` in parallel with `./bin/apply-pve-lxcs`. Per-LXC details in the table below.
+**LXC fleet** (dev workstation + service LXCs): provision each CT via `home-monitor/` Terraform, seed the machine's own `fleet/<key>` principal with `./bin/bootstrap-lxc-creds --profile pve-bootstrap-ssm --stdin --expect-arn user/fleet/<key> --check-reads <file> <CT>` (the pair comes from `/home-monitor/iam/fleet/<key>/*`, read with `sh1admn`), then let auto-mitamae converge it; `./bin/apply-pve-lxcs <label>` on the PVE host is the `pct exec` recovery path. Per-LXC details in the table below.
 
 ### Preflight / fresh machine
 
@@ -33,7 +33,7 @@ any container — so the right one matters.
 | Physical Linux workstation | `pro` (Mac Pro 5,1) | `linux.rb` | Standard roles + physical-hardware cookbooks (arp-flux, bluez, zeroconf, broadcom-wifi, edge-agent) + elastic-agent. MCP servers and Roon are NOT here — they live in their own LXCs |
 | Proxmox VE host | the PVE host that hosts the LXCs | `pve/pve-host.rb` | Minimal hypervisor stack: `pve-host` (bridges + arp-flux), `ssh-keys`, `lxc-core` (node-exporter + auto-mitamae-target), elastic-agent |
 | Developer workstation LXC | `pro-dev` (CT 104), future `*-dev` | `pve/lxc-pro-dev.rb` (delegates to `lxc-dev-workstation` cookbook) | Standard roles minus hardware cookbooks. New dev LXCs follow the same shape — set `node[:lxc_dev][:hostname]` / `:tailscale_ssm_key` and include the cookbook |
-| Service LXC | `lxc-hydra`, `lxc-memory`, `lxc-monitoring`, `lxc-roon`, `lxc-roon-mcp`, `lxc-weave`, `lxc-samba`, `lxc-housekeeping`, `lxc-consent`, `lxc-pro-router`, `lxc-es-0`/`lxc-es-1`/`lxc-es-2` (Elasticsearch cluster), `lxc-kibana`, `lxc-apm-server` | matching `pve/lxc-<service>.rb` | Service-specific (existing). Apply all PVE-virtualized LXCs in parallel via `bin/apply-pve-lxcs` |
+| Service LXC | `lxc-hydra`, `lxc-memory`, `lxc-monitoring`, `lxc-roon`, `lxc-roon-mcp`, `lxc-weave`, `lxc-samba`, `lxc-housekeeping`, `lxc-consent`, `lxc-pro-router`, `lxc-es-0`/`lxc-es-1`/`lxc-es-2` (Elasticsearch cluster), `lxc-kibana`, `lxc-apm-server` | matching `pve/lxc-<service>.rb` | Service-specific (existing). Converged by auto-mitamae; `bin/apply-pve-lxcs <label>` is the recovery path |
 | macOS | `work-pro`, `ohnos-macbook` | `darwin.rb` | macOS dev environment + mac-settings, mac-apps, macism, herdr-app, altserver, gpg-backup, edge-agent, elastic-agent, macos-hub |
 
 Override the `linux.rb` container guard with `MITAMAE_FORCE_BARE_METAL=1`

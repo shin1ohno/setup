@@ -56,34 +56,17 @@ end
 # Common LXC user provisioning (shin1ohno + sudo + ssh authorized_keys).
 include_cookbook "lxc-shared-user"
 
-# Default AWS profile config for ssh-keys cookbook. Per-host role files
-# can override via reverse_merge before this include — e.g. to add a
-# 2nd profile, point at different SSM paths, or set a bootstrap_profile
-# for the initial fetch on a fresh LXC.
-#
-# This block must come BEFORE `include_role "core"` because the core
-# role pulls in ssh-keys, which in turn requires the AWS profile to be
-# configured at the require_external_auth gate.
-node.reverse_merge!(
-  aws_credentials: {
-    profiles: {
-      "pve-bootstrap-ssm" => {
-        access_key_id_ssm:     "/home-monitor/iam/pve-bootstrap-ssm/access-key-id",
-        secret_access_key_ssm: "/home-monitor/iam/pve-bootstrap-ssm/secret-access-key",
-        region:                "ap-northeast-1",
-      },
-    },
-  }
-)
-# Bootstrap pve-bootstrap-ssm to ~/.aws/credentials before ssh-keys runs.
-# On a fresh LXC the operator passes admin creds via env vars once; this
-# cookbook fetches the limited credentials from SSM and persists them.
-include_cookbook "aws-credentials"
+# The pve-bootstrap-ssm profile this machine's cookbooks read through is
+# seeded by the operator (bin/bootstrap-lxc-creds --stdin, role split phase 1:
+# this machine's own fleet/pro-dev principal). The former aws-credentials
+# include fetched the shared user's key from SSM with that same profile, which
+# the shared user may not read: under the runner it only produced an hourly
+# AccessDenied on /home-monitor/iam/pve-bootstrap-ssm/access-key-id.
 
 # Full development environment, mirrors linux.rb's modular role set
 # minus server/mcp-server/edge-agent/roon-server/roon-mcp which live
-# in their own LXCs. The core role pulls in ssh-keys, which now finds
-# the pve-bootstrap-ssm profile already configured by aws-credentials.
+# in their own LXCs. The core role pulls in ssh-keys, which finds the
+# operator-seeded pve-bootstrap-ssm profile.
 include_role "core"
 include_role "programming"
 include_role "llm"

@@ -102,11 +102,15 @@ installed it, so a fresh machine always needs TWO applies of the same recipe."
   fi
   pass "aws identity ($profile) = $arn"
 
-  # One parameter per grant prefix the fleet actually reads. --query keeps the
-  # value out of stdout; a SecureString still needs kms:Decrypt, so probing
-  # with --with-decryption is what the cookbooks themselves do.
-  for param in /host-registry/devices /hydra/google-client-id \
-    /memory/aurora-endpoint /monitoring/elastic/ca/cert; do
+  # Parameters every fleet principal reads (fleet-common-read in home-monitor's
+  # fleet-principals.tf). /hydra and /memory are granted per machine and by
+  # exact name since role split phase 1 (B2), so no one name is readable
+  # everywhere: a denial there is the boundary working, not a missing grant,
+  # and they are not probed here. --query keeps the value out of stdout; a
+  # SecureString still needs kms:Decrypt, so probing with --with-decryption is
+  # what the cookbooks themselves do.
+  for param in /host-registry/devices /ssh-keys/orchestrator/public \
+    /monitoring/elastic/ca/cert; do
     if aws ssm get-parameter --name "$param" --with-decryption \
       --profile "$profile" --region "$region" \
       --query 'Parameter.Name' --output text >/dev/null 2>&1; then
