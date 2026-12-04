@@ -83,13 +83,10 @@ their own Linear children and a controller check between them (dispatch.md,
 
 After compaction, restart or a long gap, and before launching or monitoring a worker, read `references/procedures.md`, section Dispatch and monitor.
 
-Worker CLIs are Claude Code, Codex and agy. For `auto-v1` tasks, check quota
-before dispatch: prepare the candidate plans, register the `auto-v1` selection
-(unknown quota starts the first feasible preferred harness; only native exhaustion
-skips it), reserve the selected harness/model/effort/profile, then use `tasks.py
-worker-open` with the verified controller and target. agy runs only on local
-Herdr 1 with its native default profile, which is not instruction-isolated; hc,
-Agent and remote routes refuse it. New workers, reviewers,
+Worker CLIs: Claude Code, Codex, agy (local Herdr 1 only). For `auto-v1`,
+register the quota selection before dispatch, reserve the selected
+harness/model/effort/profile, then use `tasks.py worker-open` with the verified
+controller and target. New workers, reviewers,
 resumes and authorized helpers receive separate tabs in the recorded dedicated
 workspace/space for that controller and target. Both routes preserve the
 controller and owner's current focus, geometry and zoom. Never split an existing
@@ -98,12 +95,8 @@ the unused shell anchor. Running legacy workers remain in their original places.
 
 Prepare a launch plan with `bin/worker-profile prepare --route <hc|agent|herdr1>`
 and use it when `launch_ready: true`; preserve the documented native fallback
-and record its reason. On Herdr 1, a bound shell is only pending until
-`tasks.py worker-start` attests the native process. On hc, `worker-open` journals
-intent before the combined creation/start and attests its process before bind;
-use `reconcile-start` for a lost response and never retry an unknown start.
-Follow dispatch.md for receipt-bound startup, `bind` and
-model/session observation. Workers receive a self-contained brief and must **not**
+and record its reason. Herdr 1 starts only via `tasks.py worker-start`; never
+retry an unknown start. Workers receive a self-contained brief and must **not**
 invoke Chief of Staff or create worker trees unless explicitly authorized. Every
 brief carries the task directory, nonce, file ownership and test budget, and
 specifies `notification_mode: inbox-only`. Reports and the Stop hook write files;
@@ -217,12 +210,10 @@ under one lifecycle owner. Reviewers must not edit the worker's checkout.
 Preserve all unrelated/uncommitted work. Stop or explicitly retire the previous
 writer before transferring ownership; uncertain delivery must be resolved first.
 
-Default limit: **three execution/repair attempts per request/action lineage**,
-including same-agent corrections and attempts spent by predecessor tasks. A
-rerun does not reset the count. After exhaustion, report `needs-user` with attempted approaches,
+Default limit: **three execution/repair attempts per request/action lineage**
+(reruns do not reset it), including same-agent corrections. After exhaustion, report `needs-user` with attempted approaches,
 remaining failures, useful partial artifacts, and the smallest needed decision.
-The user may explicitly extend the budget through `tasks.py extend` with the
-owner decision file. Do not loop indefinitely, conceal
+The user may extend the budget through `tasks.py extend` with a decision file. Do not loop indefinitely, conceal
 failures, or represent partial completion as a pass. Model/permission/cost limits
 do not become solvable just by repeatedly switching providers.
 
