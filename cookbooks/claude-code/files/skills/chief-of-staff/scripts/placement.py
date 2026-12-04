@@ -435,6 +435,26 @@ def inspect_installed_codex(owner_home, *, deadline=None):
         raise ValueError('unsupported_codex_installation: ' + str(error)) from error
 
 
+def verify_floor_options(root, task, options):
+    """Plan line 231 / L13: a Claude worker-floor suffix needs the deployed floor to equal its setup source."""
+    if not isinstance(options, list) or len(options) < 2 or options[0] != '--settings':
+        raise ValueError('Claude worker floor suffix is not a floor settings file')
+    home = Path.home()
+    floor = home / '.claude' / 'worker-floor'
+    name = Path(options[1]).name
+    if name not in {'docs.json', 'impl.json'} or Path(options[1]) != floor / name:
+        raise ValueError('Claude worker floor suffix names an unknown floor')
+    deployed = floor / name
+    info = os.lstat(deployed)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise ValueError('deployed Claude worker floor must be a private regular file')
+    source = home / 'ManagedProjects' / 'setup' / 'cookbooks/claude-code/files/worker-floor' / name
+    if hashlib.sha256(read_bytes(deployed, limit=DOC_LIMIT)).digest() != hashlib.sha256(
+            read_bytes(source, limit=DOC_LIMIT)).digest():
+        raise ValueError('deployed Claude worker floor differs from its setup source')
+    return True
+
+
 def verify_installed_codex_executable(executable):
     return inspect_installed_codex(Path.home())['native_executable'] == str(executable)
 

@@ -1685,6 +1685,47 @@ class NewTaskOriginTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             propose()
 
+    def test_all_harness_suffixes_refuse_policy_overrides_on_reuse_and_helpers(self):
+        task = tasks.run(self.args(), self.root)['task']
+        home = self.root / 'floor-home'
+        floor = home / '.claude/worker-floor'
+        source = home / 'ManagedProjects/setup/cookbooks/claude-code/files/worker-floor'
+        floor.mkdir(parents=True)
+        source.mkdir(parents=True)
+        for name in ('docs.json', 'impl.json'):
+            for directory in (floor, source):
+                (directory / name).write_text('{"permissions": {"deny": ["Bash(rm -rf *)"]}}\n')
+                (directory / name).chmod(0o600)
+        tools = 'Bash,Read,Edit,Write,Skill,ToolSearch,Agent,AskUserQuestion'
+        with patch.object(tasks.Path, 'home', return_value=home):
+            known = [['--settings', str(floor / 'docs.json')], ['--settings', str(floor / 'impl.json'), '--tools', tools]]
+            for options in known:
+                try:
+                    tasks.validate_launch_options(self.root, task, 'claude', options)
+                except ValueError as error:
+                    self.fail('a row-specific Claude worker floor was refused: ' + str(error))
+            smuggled = [['--settings', str(self.root / 'arbitrary.json')], ['--settings=' + str(floor / 'docs.json')],
+                        ['--dangerously-skip-permissions'], ['--permission-mode', 'bypassPermissions'],
+                        ['--settings', str(floor / 'docs.json'), '--settings', str(floor / 'impl.json')],
+                        ['--settings', str(floor / 'impl.json'), '--tools', tools + ',WebFetch'],
+                        ['--disallowedTools', 'Bash'], ['-c', 'approval_policy="never"']]
+            for options in smuggled:
+                with self.subTest(claude=options), self.assertRaises(ValueError):
+                    tasks.validate_launch_options(self.root, task, 'claude', options)
+            for harness in ('codex', 'agy'):
+                for options in (['-c', 'model=x'], ['--config', 'a=b'], ['--dangerously-bypass-approvals-and-sandbox'],
+                                ['--mode', 'auto'], ['resume', 'last']):
+                    with self.subTest(harness=harness, options=options), self.assertRaisesRegex(ValueError, 'must be empty'):
+                        tasks.validate_launch_options(self.root, task, harness, options)
+            # A tampered deployed floor no longer matches its setup source.
+            (floor / 'docs.json').write_text('{"permissions": {"allow": ["Bash(*)"]}}\n')
+            with self.assertRaisesRegex(ValueError, 'differs from its setup source'):
+                tasks.validate_launch_options(self.root, task, 'claude', known[0])
+            (floor / 'docs.json').write_text('{"permissions": {"deny": ["Bash(rm -rf *)"]}}\n')
+            (floor / 'docs.json').chmod(0o666)
+            with self.assertRaisesRegex(ValueError, 'private regular file'):
+                tasks.validate_launch_options(self.root, task, 'claude', known[0])
+
     def trusted_codex_repository(self):
         home = self.root / 'trusted-home'
         repo = home / 'ManagedProjects' / 'repo'
