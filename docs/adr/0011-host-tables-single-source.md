@@ -83,3 +83,31 @@ setup 固有のポリシー（監視のみのホスト、適用のみのホス�
 | F5 | snapshot（SSM schema 未確認）と file_sd（移行コスト）の延期理由が同一に書かれており、「一元化」というタイトルと実装範囲が不一致 | 採用（文書） | 両延期理由を分けて明記（本 ADR の該当節を参照）。file_sd は既存 static job のままでも今回の検証 (1)〜(4) を強化できるため、今回は F1〜F4 の静的検査強化を優先する |
 
 FLEET/Prometheus の 3 表照合そのもの（既存検証 (1)〜(4)、`node-memory` 削除・3 job 追加）は継続して green（`./bin/check-host-configs` は現行入力に対し OK — この結果は F1〜F4 の反例が現行入力に存在しないことを意味しない、レビュー本文の実行結果節を参照）。呼び出し側 OS 選択・platform-purity・薄い LXC entry・role 所有・home-monitor との IAM 境界は変更なし。
+
+## 更新: 役割分担 phase 2（Linear SH1-487、2026-12）
+
+「次の段」の 2 は、commit 済み snapshot ではなく CT 111 上の生成で実装した。
+
+- node-exporter の scrape 先は `file_sd` の `node` job 1 本になった。`cookbooks/lxc-monitoring/fleet_sd.rb`
+  が converge のたびに SSM `/host-registry/devices`、`roles/*/role.json`、hosts.json（push set）から
+  `sd/node.json` を描画する。target は「kind に `node-metrics` の provider を持つ role がある」かつ
+  「push set にある」マシンで（owner 決定 Q6-A）、job/host/instance は従来の static job と同じ
+  （PVE ホストだけ `node-pve` → `node-pve-host`、Q7-A）。静的に残る `node-*` job は `node-nrt-router` だけ。
+- 描画は失敗時に直前のファイルを残し、空のリストを書かない。結果は textfile 指標 `fleet_sd_*` として、
+  `sd/node.json` に依存しない static job `fleet-sd-self` で取得する（Q9-A）。
+- `bin/check-host-configs` の規則 1〜3 は廃止した。生成された target は退役ホストや誤った label を
+  持ち得ない。規則 1 が守っていた「push set にあるのに scrape されないホスト」は、理由
+  （missing / kind / no_ip / ip_mismatch）付きで次の 2 か所が報告する。どちらも
+  `unmonitored_by_node_exporter` を除外として読む。
+  - setup の変更: ssm-validation job の `bin/fleet-plan check-scrape --ssm`（任意チェックのまま、Q10-A）。
+  - home-monitor での registry 再公開: CT 111 の指標 `fleet_sd_unscraped` と alert
+    `FleetSdPushSetUnscraped`（critical、Alertmanager の email 経路）。再公開は setup の commit ではないので
+    CT 111 の次の reconcile（最悪約 7,800 s）で描画され、`for: 30m` を足して約 9,600 s で通知される。
+    canary が fleet を止めている間は CT 111 も converge しないので上限はなく、14,400 s + 30 分後に
+    `FleetSdRenderFailed`（stale）が出る。公開時点での検査は `TODO.md` に記録した。
+- `config/host-policy.json` から `prometheus_only` と `prometheus_job_label_aliases` を削除した
+  （規則 2・3 とともに不要）。設計レビューの F1・F2 はこれで閉じ、F3・F4 は `TODO.md` に残る。
+- SH1-477（setup `main` の ruleset）の状態（2026-12-04 04:32Z、読み取りで確認）: home-monitor `main` に
+  `github-guards.tf` が merge 済み（`140a8fc`、required checks は `syntax-check` と `supply-chain`）だが
+  未 apply で、setup の ruleset は 0 件、setup PR #1333 は open。ssm-validation を required にする案
+  （Q10-B）は、その merge 済みファイルの変更になる。

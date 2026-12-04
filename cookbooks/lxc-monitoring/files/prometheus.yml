@@ -39,156 +39,22 @@ alerting:
         password_file: /etc/prometheus/alertmanager-client/password
 
 scrape_configs:
-  - job_name: node-monitoring
+  # node_exporter on every registry machine whose kind has a node-metrics
+  # provider (roles/*/role.json) and that auto-mitamae converges (hosts.json):
+  # sd/node.json, rendered on this LXC by cookbooks/lxc-monitoring/fleet_sd.rb
+  # from SSM /host-registry/devices (Linear SH1-487, phase 2). Each target
+  # carries its own labels job="node-<key>" and host="<key>", so the series
+  # keep the job/host/instance of the per-host static jobs this replaces
+  # (the PVE host's job is node-pve-host). fleet_sd.rb never deletes or
+  # empties the file, and FleetSdRenderFailed / FleetSdPushSetUnscraped
+  # (alerts/fleet-sd.yml) report a render that kept it or a push-set host it
+  # does not cover. honor_labels: the textfile metrics carry their own host.
+  - job_name: node
     honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.76:9100"
-        labels:
-          host: monitoring
-
-  - job_name: node-weave
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.74:9100"
-        labels:
-          host: weave
-
-  # Phase 3a service LXCs. Order: hydra → consent reflects the apply-time
-  # dependency consent has on hydra's admin API (4445). memory /
-  # roon-mcp have no apply-time deps on their siblings here.
-  - job_name: node-hydra
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.71:9100"
-        labels:
-          host: hydra
-
-  - job_name: node-consent
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.75:9100"
-        labels:
-          host: consent
-
-  - job_name: node-roon-mcp
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.73:9100"
-        labels:
-          host: roon-mcp
-
-  # Phase 3b: Roon Server (CT 100), Samba (CT 101), housekeeping
-  # personal-sync timers (CT 103), and the pro-dev SSH workspace (CT 104).
-  # All apply-independent; no inter-host ordering at apply time.
-  - job_name: node-roon
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.20:9100"
-        labels:
-          host: roon
-
-  - job_name: node-samba
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.62:9100"
-        labels:
-          host: samba
-
-  - job_name: node-housekeeping
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.63:9100"
-        labels:
-          host: housekeeping
-
-  - job_name: node-pro-dev
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.64:9100"
-        labels:
-          host: pro-dev
-
-  # Phase 3b ADR-0005: Elasticsearch cluster (CT 112-114) + Kibana (CT 115).
-  # Node-exporter installed via roles/lxc-core, port 9100. ES native
-  # /_prometheus/metrics requires X-Pack monitoring license (paid); skipped
-  # for now. Cluster-level ES + Kibana app metrics deferred to a follow-up.
-  - job_name: node-es-0
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.77:9100"
-        labels:
-          host: es-0
-
-  - job_name: node-es-1
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.78:9100"
-        labels:
-          host: es-1
-
-  - job_name: node-es-2
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.79:9100"
-        labels:
-          host: es-2
-
-  - job_name: node-kibana
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.80:9100"
-        labels:
-          host: kibana
-
-  # Phase 3c: pro-router (CT 102) Tailscale subnet-router. Distinct from
-  # the bare-metal PVE host's `node-pve` job further below.
-  # dns-resolver / homebridge / es-memory: fleet apply targets (hosts.json)
-  # that had no scrape job — found by bin/check-host-configs (ADR 0011), which
-  # also retired the node-memory job for CT 107 (lxc-memory, removed in #616).
-  - job_name: node-dns-resolver
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.61:9100"
-        labels:
-          host: dns-resolver
-
-  - job_name: node-homebridge
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.84:9100"
-        labels:
-          host: homebridge
-
-  - job_name: node-es-memory
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.83:9100"
-        labels:
-          host: es-memory
-
-  - job_name: node-pro-router
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.60:9100"
-        labels:
-          host: pro-router
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/sd/node.json
+        refresh_interval: 1m
 
   # nrt-subnet-router EC2 (AWS Tokyo, AL2023 arm64). Reached over
   # pro-router's Tailscale subnet route to AWS VPC (10.33.128.0/18) — see
@@ -210,50 +76,6 @@ scrape_configs:
           - "nrt-router.home.local:9100"
         labels:
           host: nrt-router
-
-  # Bare-metal PVE host (`pro` = 192.168.1.10) OS-level metrics.
-  # node_exporter installed via cookbooks/node-exporter, included from
-  # pve/pve-host.rb. Same systemd unit + textfile collector pattern as
-  # CT 111 / CT 109 — appears in Node Exporter Full dashboard's host
-  # selector as `host=pve-host`.
-  - job_name: node-pve
-    honor_labels: true
-    static_configs:
-      - targets:
-          - "192.168.1.10:9100"
-        labels:
-          host: pve-host
-
-  # Shadow of the registry-generated targets (Linear SH1-487, phase 2).
-  # sd/node.json is rendered on this LXC by cookbooks/lxc-monitoring/
-  # fleet_sd.rb from SSM /host-registry/devices, roles/*/role.json and the
-  # auto-mitamae push set. Until the switch-over replaces the static node-*
-  # jobs above, this job only proves the target set: job, host and instance
-  # get an `sd-` prefix, so no existing selector (NodeExporterDown's
-  # job=~"node-.*", PveHostNodeExporterDown's instance, dashboards' host)
-  # matches it, and every scraped series is dropped, so only
-  # up{job="sd-node-<key>"} and the other synthetic scrape series are
-  # stored and the Elasticsearch federation volume does not double.
-  - job_name: node-sd
-    honor_labels: true
-    file_sd_configs:
-      - files:
-          - /etc/prometheus/sd/node.json
-        refresh_interval: 1m
-    relabel_configs:
-      - source_labels: [job]
-        target_label: job
-        replacement: sd-$1
-      - source_labels: [host]
-        target_label: host
-        replacement: sd-$1
-      - source_labels: [__address__]
-        target_label: instance
-        replacement: sd-$1
-    metric_relabel_configs:
-      - source_labels: [__name__]
-        regex: .+
-        action: drop
 
   # The render's own status (fleet_sd_* textfile metrics from fleet_sd.rb),
   # scraped from this LXC's node_exporter through the Docker bridge gateway

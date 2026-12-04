@@ -404,41 +404,42 @@
   module is one of mcp/starlette/httpx/uvicorn, and re-emits each as a
   standalone one-line import statement for the existing `python3 -I -` pipe.
   Delete this entry in the resolving commit.
-## bin/check-host-configs's static-analysis checks have coverage gaps a well-formed config can exploit (Medium)
+## bin/check-host-configs: the FLEET read and the policy schema still accept inputs they should reject (Low)
 
-- **Failure class**: the FAIL-tier checker added for ADR 0011 (`bin/check-host-configs`)
-  reads Prometheus's `node-*` scrape jobs and the FLEET table with regexes and
-  string matching rather than a structural parser, so it can report OK against
-  inputs its own design intends to catch. Surfaced by the ADR 0011/0012
-  adversarial design review (`docs/adr/0011-0012-review-design.md`, F1/F2/F4):
-  (F1) the regex reads only the FIRST `- targets:` entry and the FIRST `host:`
-  label per job, so a second static target or a re-quoted job name is invisible
-  to the checker; (F2) any job whose target the checker cannot parse as IPv4 is
-  treated as "DNS" and passed on host-label presence alone, without validating
-  the target string or its port; (F4) the FLEET extraction depends on the exact
-  quoting style of the Ruby literal (`'ip' => '...'`  vs a re-quoted or
-  reformatted line), so a changed IP that also changes quoting style drops out
-  of the extracted set instead of being compared.
-- **When it triggers**: any future edit to `prometheus.yml` that adds a second
-  static target to an existing job, uses double quotes on a job name, points a
-  job at a wrong host while keeping its label, or reformats the FLEET hash
-  literal in `cookbooks/host-profile/default.rb` — the checker stays green
-  while the drift it exists to catch goes uncaught.
-- **Why not fixed in the PR that found them**: closing F1/F2/F4 needs the
-  checker to parse the real Prometheus YAML (Ruby's stdlib `YAML` module)
-  rather than regex over lines, plus a target-syntax validator and an explicit
-  DNS-name allowlist keyed by policy (not by host-label presence) — a
-  structural rewrite of the checker, not a one-line patch. F3 (the
-  `config/host-policy.json` exception schema accepts an empty `reason` and
-  conflates job-name aliases with host-label aliases) needs a typed exception
-  schema. All four need review before landing so the rewritten checker does
-  not itself acquire new blind spots.
-- **First step**: rewrite the Prometheus-side read using `YAML.safe_load_file`
-  and walk `scrape_configs[].static_configs[].targets` exhaustively (not just
-  index 0), FAILing on any static target the walk cannot classify as IPv4 or an
-  explicitly policy-allowlisted DNS name. Add the F1/F2/F4 examples from
-  `docs/adr/0011-0012-review-design.md` as regression fixtures before touching
-  the implementation. Delete this entry in the resolving commit.
+- **Failure class**: the ADR 0011/0012 design review (`docs/adr/0011-0012-review-design.md`)
+  found four gaps. F1 and F2 (the regex read of Prometheus `node-*` jobs) closed
+  when Linear SH1-487 retired rules 1-3: node_exporter targets are generated from
+  the registry and the push set (`cookbooks/lxc-monitoring/fleet_sd.rb`), and
+  "a push-set host nothing scrapes" is reported by `bin/fleet-plan check-scrape
+  --ssm` (ssm-validation) and the CT 111 alert `FleetSdPushSetUnscraped`. Two
+  remain: (F3) `config/host-policy.json` exceptions are checked by key only, so
+  an empty or null reason passes; (F4) the FLEET extraction depends on the exact
+  quoting of the Ruby literal in `cookbooks/host-profile/default.rb`, so a
+  re-quoted line with a changed IP drops out of the comparison.
+- **When it triggers**: an exception added without a reason, or a FLEET entry
+  reformatted while its IP changes.
+- **First step**: make each policy value `{"reason": "<non-empty>"}` and FAIL on
+  an empty reason or an unknown key; move the FLEET IPs into a data file that
+  host-profile and the checker both read. Add the F3/F4 examples from the review
+  as fixtures first. Delete this entry in the resolving commit.
+## A registry republish is checked against the push set only at CT 111's next converge (Low)
+
+- **Failure class**: `bin/fleet-plan check-scrape --ssm` runs in setup's
+  advisory ssm-validation job (owner decision Q10-A, SH1-487), so it never runs
+  when home-monitor republishes `/host-registry/devices`. The CT 111 render
+  catches such a change at its next converge: a republish is not a setup
+  commit, so that is the next reconcile (last success + 3,600 s + jitter, up to
+  about 7,800 s with the 5-minute orchestrator cycle), and
+  `FleetSdPushSetUnscraped` adds `for: 30m`: about 9,600 s from republish to
+  mail. While the canary holds the fleet, CT 111 does not converge at all, so
+  there is no bound; `FleetSdRenderFailed` (stale) fires after 14,400 s + 30 min.
+- **When it triggers**: a home-monitor change to `contracts/devices.json` that
+  drops or re-addresses a pushed machine.
+- **First step**: in home-monitor, add an apply-time check (a `check` block
+  in `host-registry-ssm.tf`, or a script the apply runbook calls) that runs the
+  same intersection against setup's `hosts.json` before the parameter is
+  published; feasibility not yet probed. Delete this entry in the resolving
+  commit.
 ## auto-mitamae runner has no remote-side apply deadline; a stuck mitamae holds the flock and the canary gate (Medium)
 
 - **Failure class**: orchestrator.sh bounds only the LOCAL `ssh` with `timeout 300`.

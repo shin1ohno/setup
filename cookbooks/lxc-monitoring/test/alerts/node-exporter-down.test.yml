@@ -1,0 +1,38 @@
+# promtool test rules for NodeExporterDown (alerts/auto-mitamae.yml) on the
+# series the registry-generated `node` job produces (Linear SH1-487): the
+# job label comes from sd/node.json (job="node-<key>"), not from the scrape
+# config's job_name, and must still match job=~"node-.*". The old shadow
+# prefix (sd-node-*) must not. Synthetic labels only.
+rule_files:
+- ../../files/alerts/auto-mitamae.yml
+evaluation_interval: 1m
+tests:
+- interval: 1m
+  input_series:
+  - series: up{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 0x10
+  - series: up{job="node-host-b",host="host-b",instance="198.51.100.12:9100"}
+    values: 1x10
+  - series: up{job="sd-node-host-c",host="sd-host-c",instance="sd-198.51.100.13:9100"}
+    values: 0x10
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: NodeExporterDown
+    exp_alerts: []
+  - eval_time: 7m
+    alertname: NodeExporterDown
+    exp_alerts:
+    - exp_labels:
+        job: node-host-a
+        host: host-a
+        instance: 198.51.100.11:9100
+        severity: critical
+        component: auto-mitamae
+      exp_annotations:
+        summary: node-exporter down on node-host-a (198.51.100.11:9100)
+        description: |
+          Prometheus has been unable to scrape node-exporter at 198.51.100.11:9100 for 5+ minutes.
+          All node-level metrics from this host (incl. auto-mitamae textfile metrics on monitoring)
+          are unavailable. cookbooks/node-exporter ships Restart=always — investigate why systemd
+          cannot restart, or whether the host itself is down.
+          Runbook: ssh root@192.168.1.10 'pct exec <ct> -- systemctl status node-exporter; journalctl -u node-exporter -n 50'

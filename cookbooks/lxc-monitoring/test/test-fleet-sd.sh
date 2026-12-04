@@ -81,8 +81,11 @@ mutant() { # <name> <check> <file under the stage> <n> <old> <new>
 real=$T/real && stage "$real"
 check_config "$real" && ok "T11 promtool check config with sd/node.json in place" || { ng "T11 promtool check config"; cat "$T/out"; }
 shape "$real" && ok "T11 sd/node.json shape (targets, labels.job node-*, labels.host)" || ng "T11 sd/node.json shape"
-grep -q 'job_name: node-sd' "$real/prometheus.yml" && grep -q '/etc/prometheus/sd/node.json' "$real/prometheus.yml" \
-  && ok "T11 node-sd reads /etc/prometheus/sd/node.json" || ng "T11 node-sd reads /etc/prometheus/sd/node.json"
+grep -qx '  - job_name: node' "$real/prometheus.yml" && grep -q '/etc/prometheus/sd/node.json' "$real/prometheus.yml" \
+  && ok "T11 the node job reads /etc/prometheus/sd/node.json" || ng "T11 the node job reads /etc/prometheus/sd/node.json"
+# AC2-3: node-nrt-router is the only static node-* job left.
+[ "$(grep -c '^  - job_name: node-' "$real/prometheus.yml")" = 1 ] && grep -qx '  - job_name: node-nrt-router' "$real/prometheus.yml" \
+  && ok "T11 node-nrt-router is the only static node-* job" || ng "T11 node-nrt-router is the only static node-* job"
 grep -q '\./sd:/etc/prometheus/sd:ro' "$repo/cookbooks/lxc-monitoring/files/docker-compose.yml" \
   && ok "T11 docker-compose mounts ./sd read-only" || ng "T11 docker-compose mounts ./sd read-only"
 test_rules "$real" && ok "T15 promtool test rules fleet-sd.test.yml" || { ng "T15 promtool test rules"; cat "$T/out"; }
