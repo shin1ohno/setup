@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""skill-usage: inventory and last-use regressions on a synthetic home."""
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+BIN = Path(__file__).resolve().parent / "skill-usage"
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def skill(root, name, description="d"):
+    write(root / name / "SKILL.md", f"---\nname: other-{name}\ndescription: {description}\n---\nbody\n")
+
+
+def jsonl(path, events):
+    write(path, "".join(json.dumps(e) + "\n" for e in events))
+
+
+def tool_use(ts, name, tool_input, sidechain=False):
+    return dict(type="assistant", timestamp=ts, isSidechain=sidechain, message=dict(
+        role="assistant", content=[dict(type="tool_use", id="t", name=name, input=tool_input)]))
+
+
+class SkillUsageTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        home = self.home
+        skill(home / ".agents/skills", "shared-used")
+        skill(home / ".agents/skills", "shared-unused", "x" * 40)
+        (home / ".claude/skills").mkdir(parents=True)
+        (home / ".claude/skills/shared-used").symlink_to(home / ".agents/skills/shared-used")
+        skill(home / ".claude/skills", "claude-old")
+        skill(home / ".claude/skills", "read-only")
+        skill(home / ".codex/skills", "codex-only")
+        skill(home / "ManagedProjects/repo/.claude/skills", "proj-skill")
+        install = home / ".claude/plugins/cache/mkt/plug/1.0"
+        skill(install / "skills", "pskill")
+        write(install / "commands/pcmd.md", "---\ndescription: c\n---\n")
+        write(home / ".claude/plugins/installed_plugins.json", json.dumps(
+            dict(version=2, plugins={"plug@mkt": [dict(scope="user", installPath=str(install))]})))
+        write(home / ".claude/settings.json", json.dumps(dict(enabledPlugins={"plug@mkt": False})))
+
+        listing = "- shared-used: d\n- builtin-thing (alias): built in\n- name-only\n"
+        jsonl(home / ".claude/projects/p/s1.jsonl", [
+            dict(type="attachment", timestamp="2026-11-30T00:00:00Z",
+                 attachment=dict(type="skill_listing", content=listing, skillCount=3)),
+            tool_use("2026-11-30T01:00:00Z", "Skill", dict(skill="shared-used")),
+            tool_use("2026-11-30T01:05:00Z", "Skill", dict(skill="shared-used")),
+            dict(type="user", timestamp="2026-11-30T02:00:00Z", message=dict(
+                role="user", content="<command-message>x</command-message>\n<command-name>/plug:pcmd</command-name>")),
+            tool_use("2026-11-30T03:00:00Z", "Read", dict(file_path=f"{home}/.claude/skills/read-only/SKILL.md")),
+            tool_use("2026-11-30T03:01:00Z", "Edit", dict(file_path=f"{home}/.claude/skills/claude-old/SKILL.md")),
+        ])
+        jsonl(home / ".claude/projects/p/s0/subagents/agent-1.jsonl", [
+            tool_use("2026-08-01T00:00:00Z", "Skill", dict(skill="claude-old"), sidechain=True),
+        ])
+        jsonl(home / ".agents/codex-homes/dev/sessions/2026/11/29/rollout-1.jsonl", [
+            dict(timestamp="2026-11-29T00:00:00Z", type="event_msg",
+                 payload=dict(type="user_message", message="use $codex-only and pay $5")),
+            dict(timestamp="2026-11-29T00:01:00Z", type="response_item", payload=dict(
+                type="function_call", name="exec_command",
+                arguments=json.dumps(dict(cmd="sed -n 1,80p ~/.agents/skills/shared-used/SKILL.md")))),
+        ])
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_tool(self):
+        result = subprocess.run([str(BIN), "--home", str(self.home), "--json", "--now", "2026-12-01T00:00:00Z"],
+                                capture_output=True, text=True, check=True)
+        return {row["skill"]: row for row in json.loads(result.stdout)}, result.stderr
+
+    def test_inventory_keys_by_directory_and_dedupes_symlinked_shared_skills(self):
+        rows, _ = self.run_tool()
+        self.assertEqual(rows["shared-used"]["source"], "shared")
+        self.assertNotIn("other-shared-used", rows)
+        self.assertEqual(rows["shared-unused"]["desc_chars"], 40)
+        self.assertEqual(rows["codex-only"]["source"], "codex")
+        self.assertEqual(rows["proj-skill"]["source"], "project:repo")
+        self.assertEqual(rows["plug:pskill"]["enabled"], "no")
+        self.assertEqual(rows["plug:pcmd"]["source"], "plugin-command:plug@mkt")
+        self.assertEqual(rows["builtin-thing"]["source"], "listing-only")
+        self.assertIn("name-only", rows)
+
+    def test_sessions_count_once_and_kinds_are_recorded(self):
+        rows, _ = self.run_tool()
+        used = rows["shared-used"]
+        self.assertEqual(used["sessions"], 2)  # one Claude session, one Codex rollout
+        self.assertEqual(used["last_used"], "2026-11-30")
+        self.assertEqual(used["kinds"], "codex-read,tool")
+        self.assertEqual(rows["plug:pcmd"]["kinds"], "slash")
+        self.assertEqual(rows["read-only"]["kinds"], "read")
+        self.assertEqual(rows["codex-only"]["kinds"], "codex-mention")
+
+    def test_edits_are_not_use_and_windows_split_old_sidechain_use(self):
+        rows, _ = self.run_tool()
+        old = rows["claude-old"]
+        self.assertEqual((old["last_used"], old["s30"], old["s90"], old["sessions"]), ("2026-08-01", 0, 0, 1))
+        self.assertEqual(rows["shared-unused"]["sessions"], 0)
+
+    def test_dollar_amounts_are_not_skills_and_unused_sort_first(self):
+        rows, stderr = self.run_tool()
+        self.assertNotIn("5", rows)
+        order = list(rows)
+        self.assertLess(order.index("shared-unused"), order.index("claude-old"))
+        self.assertLess(order.index("claude-old"), order.index("shared-used"))
+        self.assertIn("2026-08-01..2026-11-30", stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

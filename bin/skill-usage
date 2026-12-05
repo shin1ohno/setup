@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Report installed skills with their last use, from this host's local transcripts.
+
+Read-only: walks the skill directories, the Claude plugin cache and the local
+Claude Code / Codex session JSONL, and prints one row per skill, least recently
+used first. Claude Code prunes local transcripts after cleanupPeriodDays
+(default 30), so the coverage line on stderr says how far back "never" reaches.
+"""
+import argparse
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import re
+import sys
+
+READ_PATH = re.compile(
+    r"(?:\.claude/skills|\.agents/skills|\.codex/skills|plugins/cache/[^\"'\s]+?/skills)/([A-Za-z0-9_.:-]+)/SKILL\.md")
+CODEX_MENTION = re.compile(r"(?<![\w$])\$([A-Za-z0-9][A-Za-z0-9_:-]*)")
+COMMAND_NAME = re.compile(r"<command-name>/?([^<\s]+)</command-name>")
+PATH_TOOLS = {"Read", "Bash"}
+
+
+def frontmatter(path):
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    if not text.startswith("---"):
+        return {}
+    fields = {}
+    for line in text.split("\n")[1:]:
+        if line.strip() == "---":
+            break
+        key, sep, value = line.partition(":")
+        if sep and not line.startswith((" ", "\t")):
+            fields[key.strip()] = value.strip().strip("\"'")
+    return fields
+
+
+def add(inventory, name, source, path=None, enabled="yes", desc=""):
+    if name in inventory:
+        return
+    inventory[name] = dict(skill=name, source=source, enabled=enabled,
+                           desc_chars=len(desc), path=str(path or ""))
+
+
+def skill_dirs(root):
+    if not root.is_dir():
+        return
+    for entry in sorted(root.iterdir()):
+        skill_md = entry / "SKILL.md"
+        if skill_md.is_file():
+            yield entry, skill_md
+
+
+def collect_inventory(home, projects):
+    inventory = {}
+    seen_real = {}
+    for label, root in (("claude", home / ".claude/skills"), ("shared", home / ".agents/skills"),
+                        ("codex", home / ".codex/skills"), ("codex-system", home / ".codex/skills/.system")):
+        for entry, skill_md in skill_dirs(root):
+            real = skill_md.resolve()
+            fields = frontmatter(skill_md)
+            # Claude lists and invokes a skill by its directory name, not its frontmatter name.
+            name = entry.name
+            if real in seen_real:
+                # ~/.claude/skills/<n> -> ~/.agents/skills/<n>: one shared skill.
+                inventory[seen_real[real]]["source"] = "shared"
+                continue
+            source = "shared" if label == "claude" and str(real).startswith(str(home / ".agents/skills")) else label
+            seen_real[real] = name
+            add(inventory, name, source, skill_md, desc=fields.get("description", ""))
+
+    for project in projects:
+        for entry, skill_md in skill_dirs(project / ".claude/skills"):
+            fields = frontmatter(skill_md)
+            add(inventory, entry.name, f"project:{project.name}",
+                skill_md, desc=fields.get("description", ""))
+
+    plugins_file = home / ".claude/plugins/installed_plugins.json"
+    settings_file = home / ".claude/settings.json"
+    enabled_map = {}
+    try:
+        enabled_map = json.loads(settings_file.read_text()).get("enabledPlugins", {}) or {}
+    except (OSError, ValueError):
+        pass
+    try:
+        installed = json.loads(plugins_file.read_text())
+    except (OSError, ValueError):
+        installed = {}
+    plugins = installed.get("plugins", installed) if isinstance(installed, dict) else {}
+    for key, entries in sorted(plugins.items()):
+        if not isinstance(entries, list):
+            entries = [entries]
+        plugin = key.split("@", 1)[0]
+        state = enabled_map.get(key)
+        enabled = "yes" if state is True else "no" if state is False else "unset"
+        for item in entries:
+            install = Path(str(item.get("installPath", ""))) if isinstance(item, dict) else None
+            if not install or not install.is_dir():
+                continue
+            for entry, skill_md in skill_dirs(install / "skills"):
+                fields = frontmatter(skill_md)
+                add(inventory, f"{plugin}:{entry.name}", f"plugin:{key}",
+                    skill_md, enabled, fields.get("description", ""))
+            commands = install / "commands"
+            if commands.is_dir():
+                for command in sorted(commands.glob("*.md")):
+                    add(inventory, f"{plugin}:{command.stem}", f"plugin-command:{key}", command,
+                        enabled, frontmatter(command).get("description", ""))
+    return inventory
+
+
+def parse_ts(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def claude_events(event):
+    """Yield (skill, kind) for one Claude Code JSONL event."""
+    if event.get("type") == "attachment":
+        return
+    message = event.get("message") or {}
+    content = message.get("content")
+    if isinstance(content, str):
+        if event.get("type") == "user":
+            for name in COMMAND_NAME.findall(content):
+                yield name, "slash"
+        return
+    for item in content or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "text" and event.get("type") == "user":
+            for name in COMMAND_NAME.findall(item.get("text", "")):
+                yield name, "slash"
+        if item.get("type") != "tool_use":
+            continue
+        tool_input = item.get("input") or {}
+        if item.get("name") == "Skill" and isinstance(tool_input.get("skill"), str):
+            yield tool_input["skill"].lstrip("/"), "tool"
+        elif item.get("name") in PATH_TOOLS:
+            for name in READ_PATH.findall(json.dumps(tool_input)):
+                yield name, "read"
+
+
+def codex_events(event):
+    """Yield (skill, kind) for one Codex rollout JSONL event."""
+    payload = event.get("payload") or {}
+    kind = payload.get("type")
+    if event.get("type") == "response_item" and kind in ("function_call", "custom_tool_call", "local_shell_call"):
+        for name in READ_PATH.findall(json.dumps(payload)):
+            yield name, "codex-read"
+    elif event.get("type") == "event_msg" and kind == "user_message":
+        for name in CODEX_MENTION.findall(payload.get("message") or ""):
+            yield name, "codex-mention"
+
+
+def latest_listing(event, best):
+    attachment = event.get("attachment") or {}
+    if attachment.get("type") != "skill_listing" or event.get("isSidechain"):
+        return best
+    ts = parse_ts(event.get("timestamp"))
+    if ts and (best is None or ts > best[0]):
+        return ts, attachment.get("content", "")
+    return best
+
+
+def scan(files, harness, usage, coverage, listing=None):
+    prefilter = ("Skill", "command-name", "SKILL.md", "skill_listing") if harness == "claude" else ("SKILL.md", "$")
+    for path in files:
+        session = str(path)
+        try:
+            stream = path.open(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with stream:
+            for line in stream:
+                if '"timestamp"' in line[:200] or '"timestamp"' in line:
+                    match = re.search(r'"timestamp":\s*"([^"]+)"', line)
+                    ts = parse_ts(match.group(1)) if match else None
+                    if ts:
+                        coverage[0] = min(coverage[0], ts) if coverage[0] else ts
+                        coverage[1] = max(coverage[1], ts) if coverage[1] else ts
+                if not any(token in line for token in prefilter):
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if harness == "claude" and listing is not None:
+                    listing[0] = latest_listing(event, listing[0])
+                ts = parse_ts(event.get("timestamp"))
+                for name, kind in (claude_events if harness == "claude" else codex_events)(event):
+                    record = usage.setdefault(name, dict(sessions={}, kinds=set()))
+                    record["kinds"].add(kind)
+                    previous = record["sessions"].get(session)
+                    if ts and (previous is None or ts > previous):
+                        record["sessions"][session] = ts
+                    elif previous is None:
+                        record["sessions"][session] = None
+
+
+def listing_names(content):
+    for line in content.splitlines():
+        if not line.startswith("- "):
+            continue
+        body = line[2:]
+        name, sep, desc = body.partition(": ")
+        name = re.sub(r"\s*\([^)]*\)$", "", name.strip())
+        yield name, desc if sep else ""
+
+
+def build_rows(inventory, usage, now):
+    rows = []
+    names = set(inventory) | {n for n in usage if n in inventory or ":" in n}
+    for name in sorted(names):
+        meta = inventory.get(name) or dict(skill=name, source="not-installed", enabled="-", desc_chars=0)
+        stamps = list((usage.get(name) or {}).get("sessions", {}).values())
+        dated = [s for s in stamps if s]
+        last = max(dated) if dated else None
+        rows.append(dict(
+            last_used=last.date().isoformat() if last else "-",
+            s30=sum(1 for s in dated if s >= now - timedelta(days=30)),
+            s90=sum(1 for s in dated if s >= now - timedelta(days=90)),
+            sessions=len(stamps),
+            skill=name, source=meta["source"], enabled=meta["enabled"], desc_chars=meta["desc_chars"],
+            kinds=",".join(sorted((usage.get(name) or {}).get("kinds", ()))) or "-"))
+    rows.sort(key=lambda r: (r["last_used"] != "-", r["last_used"], r["sessions"], r["skill"]))
+    return rows
+
+
+COLUMNS = ("last_used", "s30", "s90", "sessions", "skill", "source", "enabled", "desc_chars", "kinds")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--home", type=Path, default=Path.home())
+    parser.add_argument("--project", type=Path, action="append", default=[],
+                        help="repo whose .claude/skills to include (default: every ~/ManagedProjects/*)")
+    parser.add_argument("--json", action="store_true", help="emit JSON (one object per row)")
+    parser.add_argument("--now", help="ISO timestamp to measure 30/90-day windows from (tests)")
+    args = parser.parse_args()
+
+    home = args.home
+    projects = args.project or sorted(p for p in (home / "ManagedProjects").glob("*") if (p / ".claude/skills").is_dir())
+    inventory = collect_inventory(home, projects)
+
+    usage, coverage, listing = {}, [None, None], [None]
+    claude_files = sorted((home / ".claude/projects").rglob("*.jsonl"))
+    codex_roots = [home / ".codex/sessions", home / ".codex/archived_sessions"]
+    codex_roots += sorted((home / ".agents/codex-homes").glob("*/sessions"))
+    codex_files = sorted(f for root in codex_roots if root.is_dir() for f in root.rglob("*.jsonl"))
+    scan(claude_files, "claude", usage, coverage, listing)
+    claude_coverage = list(coverage)
+    codex_coverage = [None, None]
+    scan(codex_files, "codex", usage, codex_coverage)
+
+    if listing[0]:
+        for name, desc in listing_names(listing[0][1]):
+            add(inventory, name, "listing-only", enabled="yes", desc=desc)
+
+    now = parse_ts(args.now) if args.now else datetime.now(timezone.utc)
+    rows = build_rows(inventory, usage, now)
+
+    def span(c):
+        return f"{c[0].date()}..{c[1].date()}" if c[0] else "none"
+    print(f"# host scan: {len(claude_files)} Claude JSONL ({span(claude_coverage)}), "
+          f"{len(codex_files)} Codex JSONL ({span(codex_coverage)}); "
+          f"{len(inventory)} installed, {sum(r['sessions'] == 0 for r in rows)} with no use in coverage",
+          file=sys.stderr)
+    if args.json:
+        json.dump(rows, sys.stdout, ensure_ascii=False, indent=0)
+        print()
+    else:
+        print("\t".join(COLUMNS))
+        for row in rows:
+            print("\t".join(str(row[c]) for c in COLUMNS))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
