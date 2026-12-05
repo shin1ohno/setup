@@ -839,9 +839,10 @@ found that recalls in S23, S24 and S28 only repeated what the brief had said.
 You are the execution worker for task <id>, attempt <n>.
 The Chief of Staff controller handles the user and final acceptance. Do not
 activate chief-of-staff, spawn supervisors, or create other workers unless
-explicitly required below. Follow applicable AGENTS.md/CLAUDE.md and task
-skills; where they conflict with this brief, including their merge and
-question-tool rules, this brief wins.
+explicitly required below. Follow applicable AGENTS.md/CLAUDE.md, any appended
+instruction profile and task skills; where any of them conflicts with this
+brief, including merge, rebase/force-push and question-tool rules, this brief
+wins.
 
 User request: <faithful request>
 Desired outcome: <deliverable and destination>
@@ -926,14 +927,17 @@ worker, never bulk-close a workspace/tab, and never move/rebind a bound worker.
 Worker rules:
 - Never call a question tool (AskUserQuestion, ExitPlanMode,
   request_user_input). Ask only with an inbox `question`.
-- Post `question` (or `blocked` when no independent work remains) for an
-  ambiguity this brief does not settle, a destructive step, or three failed
-  hypothesis cycles on one cause. Widening and spec conflicts follow their own
-  rules in this brief.
-- Decide reversible implementation details inside File ownership yourself and
-  record each decision and its reason in an artifact.
-- Do not merge a pull request, push to the default branch, rewrite pushed
-  history, or delete branches or worktrees unless Authorized actions names it.
+- Post `question` for an ambiguity this brief does not settle, a destructive
+  step, or three failed hypothesis cycles on one cause. Keep working on
+  independent work; when none remains, post `wait --on controller` and end
+  your turn. Widening, spec conflicts and gaps in an accepted plan follow their
+  own rules in this brief.
+- Decide reversible implementation details inside File ownership that neither
+  this brief nor an accepted plan settles yourself, and record each decision
+  and its reason in an artifact.
+- Never merge a pull request or rewrite pushed history; the controller merges.
+  Do not push to the default branch or delete branches or worktrees unless
+  Authorized actions names it.
 - In-process subagents (the Agent tool, Codex spawn_agent) count as other
   workers: start none unless this brief grants it. A skill step that delegates
   to a sub-agent when one is available runs in this session instead. Helpers
@@ -1127,11 +1131,12 @@ launch plans"):
   table. The table is the skill's explicit effort instruction for the tool.
 - Herdr Claude worker: `-- --model <model> --effort <level>`. Implementation and
   document workers add `--settings ~/.claude/worker-floor/<impl|docs>.json`.
-  Implementation workers also add
-  `--tools Bash,Read,Edit,Write,Skill,ToolSearch`. Keep
-  `ToolSearch`: without it first-call usage rose by about 72k on pro-dev. Leave
-  out `Agent` and `AskUserQuestion`: the Worker rules allow no in-process
-  subagent and no question tool. Daily admin workers add neither.
+  That floor denies `gh pr merge` and `+` refspec pushes; the controller keeps
+  PR merges. Implementation workers also add
+  `--tools Bash,Read,Edit,Write,Skill,ToolSearch`, plus `,Agent` only when the
+  brief grants in-process subagents. Keep `ToolSearch`: without it first-call
+  usage rose by about 72k on pro-dev. Never add `AskUserQuestion`: the Worker
+  rules forbid question tools. Daily admin workers add neither.
 - Herdr Codex worker: `-- -m <model> -c model_reasoning_effort="<level>"
   -c check_for_update_on_startup=false`. This launch-only update setting keeps
   the owner's interactive update notices; profile workers carry it in their
@@ -1279,7 +1284,7 @@ generates reserved COS metadata. Pass the resulting fields as argv arrays.
 Never build a shell string from them. The route's own additions stay as today
 and come after the plan argv: the prompt, then for implementation and document
 Claude workers `--settings ~/.claude/worker-floor/<impl|docs>.json`, then for
-implementation workers `--tools Bash,Read,Edit,Write,Skill,ToolSearch`
+implementation workers `--tools Bash,Read,Edit,Write,Skill,ToolSearch` (plus `,Agent` when the brief grants in-process subagents)
 (last, because it is variadic). The plan argv already carries the model and
 effort flags. After the first turn, run `observe --transcript <log>
 --launch-prompt <prompt>` as on every Herdr route. The Claude session log

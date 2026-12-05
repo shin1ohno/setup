@@ -8,9 +8,11 @@
   "permissions": {
     "deny": [
       "Bash(gh pr merge:*)",
-      "Bash(gh * pr merge*)",
-      "Bash(git push origin +:*)",
-      "Bash(git push -u origin +:*)",
+      "Bash(gh -R * pr merge*)",
+      "Bash(gh --repo * pr merge*)",
+      "Bash(gh --repo=* pr merge*)",
+      "Bash(git push origin +*)",
+      "Bash(git push -u origin +*)",
       "Bash(git -C * push origin +*)",
       "Bash(git -C * push -u origin +*)"
     ]
