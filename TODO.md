@@ -1,5 +1,37 @@
 # TODO
 
+## role-equivalence compares a block guard only by its presence (Low)
+
+- **Failure class**: `test/fleet/dump-node.rb` records an `only_if`/`not_if`
+  written as a Ruby block as the constant `"<block>"`, so check (e) of
+  `test/fleet/equivalence.sh compare` sees that a block guard exists but not
+  what it does; a changed or inverted block guard compares EQUAL. String
+  guards are compared in full (re-review of setup PR 1356, low 1).
+- **Why**: a shim that moves a resource with a block guard could change the
+  guard unnoticed.
+- **First step**: list the block guards the two reference entries compile
+  (`jq '.resources[] | select(.meta.only_if == "<block>" or .meta.not_if ==
+  "<block>")'` on a dump), then record each block's source location
+  (`Proc#source_location` where mruby provides it, else the declaring
+  recipe and line) and a digest of that source text in the dump. Close when
+  a mutant that inverts one block guard is reported by compare.
+
+## role-equivalence runs the PR's own harness on both trees (Low)
+
+- **Failure class**: the job steps come from the PR's merge commit, the base
+  tree receives head's dump-node.rb and fake-ssh, and compare, fake-aws and
+  order-exceptions.json come from the head checkout. A phase 4 PR that also
+  edits test/fleet/** or the role-equivalence job could make its own shim
+  change compare EQUAL; the Q17 merge rule ("green run") puts no condition on
+  such edits (re-review of setup PR 1356, low 2). The controller makes "no
+  harness edits in a shim PR" part of the phase 4 merge rule.
+- **Why**: the gate a shim PR must pass should not be editable by that PR.
+- **First step**: in the filter step, fail the job when the diff touches both
+  a converted entry (pve/*.rb with fleet_legacy_entry) or roles/ and any of
+  test/fleet/(equivalence.sh|fake-aws|fake-ssh|dump-node.rb|order-exceptions.json)
+  or the role-equivalence job block; or run compare from the base tree's
+  harness. Close when a shim PR that edits the harness cannot go green.
+
 ## role-equivalence control 2 will miss a heredoc that a shim moves into a role (Low)
 
 - **Failure class**: `test/fleet/equivalence.sh control` changes one byte of

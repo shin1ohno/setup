@@ -1258,17 +1258,28 @@ jobs:
       run: |
         base="$(git merge-base "$BASE_SHA" HEAD)"
         changed="$(git diff --name-only "$base" HEAD)"
-        entries="$(printf '%s\n' "$changed" | grep -E '^pve/[^/]+\.rb$' | while read -r f; do [ -f "$f" ] && echo "$f"; done)"
-        if printf '%s\n' "$changed" | grep -qE '^(roles/|converge\.rb$|lib/fleet/|cookbooks/functions/)'; then
-          entries="$entries
-        $(grep -l 'fleet_legacy_entry(' pve/*.rb 2>/dev/null)"
+        reference="pve/lxc-monitoring.rb
+        pve/lxc-pro-dev.rb"
+        entries="$(printf '%s\n' "$changed" | grep -E '^pve/[^/]+\.rb$' | while read -r f; do [ -f "$f" ] && echo "$f"; done || true)"
+        # The engine every shim compiles through: roles, the role engine and
+        # the cookbooks converge.rb includes first (functions, host-profile)
+        # or for every machine (gate-report).
+        if printf '%s\n' "$changed" | grep -qE '^(roles/|converge\.rb$|lib/fleet/|cookbooks/(functions|host-profile|gate-report)/)'; then
+          shims="$(grep -l 'fleet_legacy_entry(' pve/*.rb 2>/dev/null || true)"
+          if [ -n "$shims" ]; then
+            entries="$entries
+        $shims"
+          else
+            echo "No converted shims yet; comparing the reference entries."
+            entries="$entries
+        $reference"
+          fi
         fi
         if printf '%s\n' "$changed" | grep -qE '^(test/fleet/(equivalence\.sh|fake-aws|fake-ssh|dump-node\.rb|order-exceptions\.json)|\.github/workflows/test-setup\.yml)$'; then
           entries="$entries
-        pve/lxc-monitoring.rb
-        pve/lxc-pro-dev.rb"
+        $reference"
         fi
-        entries="$(printf '%s\n' "$entries" | sed 's/^ *//' | grep -E '^pve/' | sort -u | tr '\n' ' ')"
+        entries="$(printf '%s\n' "$entries" | sed 's/^ *//' | { grep -E '^pve/' || true; } | sort -u | tr '\n' ' ')"
         echo "base=$base" >> "$GITHUB_OUTPUT"
         echo "entries=$entries" >> "$GITHUB_OUTPUT"
         if [ -n "${entries// /}" ]; then
