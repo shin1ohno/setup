@@ -7,6 +7,14 @@
   "movable": false,
   "order": 130,
   "params": {},
+  "consumes": [
+    {
+      "kind": "appliance",
+      "lines": [
+        "cookbooks/mac-block-tracker/files/mac-block-tracker.sh:49"
+      ]
+    }
+  ],
   "secrets": {
     "operator_profile": [
       "/mac-block-tracker/access-key-id",

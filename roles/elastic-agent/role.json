@@ -32,9 +32,7 @@
   "secrets": {
     "fleet": [
       "/monitoring/elastic/elastic-agent-password",
-      "/monitoring/elastic/ca/cert",
-      "/monitoring/elastic/aws-billing/access-key-id",
-      "/monitoring/elastic/aws-billing/secret-access-key"
+      "/monitoring/elastic/ca/cert"
     ]
   }
 }

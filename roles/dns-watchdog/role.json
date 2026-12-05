@@ -11,7 +11,7 @@
     {
       "service": "dns",
       "lines": [
-        "cookbooks/unbound-watchdog/default.rb"
+        "cookbooks/unbound-watchdog/files/unbound-watchdog.sh:32-33"
       ]
     }
   ]

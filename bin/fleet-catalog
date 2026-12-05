@@ -31,16 +31,18 @@
 #                attribute path the value lands in (dotted). derive (no
 #                default, never required) computes the value from the
 #                inventory: "key", "ip", "ct_id", "ip_of:<role>" (the active
-#                holder's ip), "format:<template with <key>>" — these are
+#                holder's ip), "format:<template>" whose only placeholder is
+#                <key> (Fleet::Resolver.format_template) — these are
 #                derived facts, which win over an instance value and are not
 #                exported as entry parameters — or "agent_tags", a computed
 #                default ([kind, key] + observe.agent_tags of the co-held
 #                roles in (order, name) order) that an instance value replaces
 #   provides     [{service, port, probe?}]
 #   consumes     [{service, alias?, scope?, lines?}] for a declared service,
-#                or [{role, lines}] for a role that declares no service: the
-#                code lines that reach that role's holder by address or name,
-#                recorded until phase 7 derives them
+#                [{role, lines}] for a role that declares no service, or
+#                [{kind, lines}] for a machine no role describes (an
+#                appliance): the code lines that reach that holder or machine
+#                by address or name, recorded until phase 7 derives them
 #   needs        {nesting, privileged, mounts, tun}; tun is checked from phase 7
 #   observe      {agent_inputs, agent_tags} contributed to elastic-agent
 #   secrets      {fleet, own_user, operator_profile}: SSM names the role
@@ -154,7 +156,7 @@ module Fleet
             errs << "#{at}: a derived param has no default" if pd.key?("default")
             errs << "#{at}: a derived param is never required" if pd["required"] == true
             errs << "#{at}: ip_of names an unknown role" if d.start_with?("ip_of:") && !names.include?(d.sub("ip_of:", ""))
-            errs << "#{at}: unknown placeholder in #{d}" if d.start_with?("format:") && !placeholders_ok?(d)
+            errs << "#{at}: a format: template may use only <key>" if d.start_with?("format:") && !(d.scan(/<[^>]*>/) - ["<key>"]).empty?
             errs << "#{at}: agent_tags derives a string-list" if d == "agent_tags" && pd["type"] != "string-list"
           end
         end
@@ -187,10 +189,13 @@ module Fleet
               ok = (c.keys - %w[role lines]).empty? && c.key?("lines") && lines_ok
               errs << "#{where}: consumes {role, lines} needs exactly role and a non-empty lines list" unless ok
               errs << "#{where}: consumes names unknown role #{c["role"]}" unless names.include?(c["role"])
+            elsif c.is_a?(Hash) && c.key?("kind")
+              ok = (c.keys - %w[kind lines]).empty? && c.key?("lines") && lines_ok && KINDS.include?(c["kind"])
+              errs << "#{where}: consumes {kind, lines} needs a known kind and a non-empty lines list" unless ok
             elsif c.is_a?(Hash) && c["service"].is_a?(String)
               errs << "#{where}: consumes {service} allows alias, scope, lines" unless (c.keys - %w[service alias scope lines]).empty? && lines_ok
             else
-              errs << "#{where}: consumes entries are {service, ...} or {role, lines}"
+              errs << "#{where}: consumes entries are {service, ...}, {role, lines} or {kind, lines}"
             end
           end
         end
