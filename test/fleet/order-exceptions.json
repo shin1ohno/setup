@@ -1,0 +1,6 @@
+{
+  "comment": "Resources whose position may differ between an entry recipe and its shim (role split plan section 2.4). The bootstrap-deps execute ran before include_recipe functions in six entries; under converge.rb it follows the directory resources functions declares. A listed resource is left out of the order comparison only; it still counts in the resource multiset, the node attributes and the content digests.",
+  "order_exceptions": [
+    {"resource": "execute[install bootstrap deps]", "action": "run"}
+  ]
+}

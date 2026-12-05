@@ -1191,6 +1191,102 @@ jobs:
   # OIDC trust + permission: arn:aws:iam::384858471975:role/system/setup-ci-ssm-reader
   # Permission: ssm:GetParameter on /host-registry/devices ONLY
   # Setup: GitHub Actions secret AWS_OIDC_ROLE_ARN (home-monitor terraform output)
+  role-equivalence:
+    # Role split phase 4 (plan section 5.1 C6, T4-7, T4-13). Advisory, not a
+    # required check (owner decision Q17); the merge rule for a phase 4 PR is a
+    # green run of this job. Runs only when the entry recipes, the role files,
+    # the role engine or this job's own files change, and on every push to
+    # main. For each listed entry recipe it dry-runs the base tree (the PR's
+    # merge base) and the head tree in a debian:13 container whose hostname is
+    # the machine key, with a stub aws that opens every auth gate, then
+    # compares resources, order, node attributes and content digests; it runs
+    # the head tree twice (determinism) and once without aws (the first
+    # converge of a rebuilt CT), and the negative controls (one parameter, one
+    # content byte) must report a difference. Dependabot PRs get no secrets.
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      EQUIV_ENTRIES: pve/lxc-monitoring.rb pve/lxc-pro-dev.rb
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        fetch-depth: 0
+
+    - name: Decide whether entries, roles or the role engine changed
+      id: filter
+      env:
+        EVENT: ${{ github.event_name }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        if [ "$EVENT" != "pull_request" ]; then
+          base="$(git rev-parse HEAD^1 2>/dev/null || git rev-parse HEAD)"
+          echo "run=true" >> "$GITHUB_OUTPUT"
+        else
+          base="$(git merge-base "$BASE_SHA" HEAD)"
+          if git diff --name-only "$base" HEAD | grep -qE '^(pve/|roles/|converge\.rb$|lib/fleet/|cookbooks/functions/|test/fleet/(equivalence\.sh|fake-aws|dump-node\.rb|order-exceptions\.json)$|\.github/workflows/test-setup\.yml$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "No entry recipe, role or role-engine file changed; nothing to compare."
+          fi
+        fi
+        echo "base=$base" >> "$GITHUB_OUTPUT"
+
+    - name: Configure AWS credentials via OIDC (reads /host-registry/* only)
+      if: steps.filter.outputs.run == 'true'
+      uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      with:
+        role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
+        aws-region: ap-northeast-1
+
+    - name: Base and head trees, mitamae, registry values for the stub
+      if: steps.filter.outputs.run == 'true'
+      env:
+        BASE: ${{ steps.filter.outputs.base }}
+      run: |
+        ./bin/setup
+        git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+        cp -a bin/mitamae* "$RUNNER_TEMP/base/bin/"
+        # The base tree runs with the head's harness (dump-node.rb, fake-aws):
+        # the comparison must not depend on which side brought it.
+        mkdir -p "$RUNNER_TEMP/base/test/fleet"
+        cp test/fleet/dump-node.rb "$RUNNER_TEMP/base/test/fleet/"
+        test/fleet/equivalence.sh fetch-registry "$RUNNER_TEMP/values"
+
+    - name: Equivalence of each entry (base vs head, head vs head, no-aws compile)
+      if: steps.filter.outputs.run == 'true'
+      env:
+        FLEET_EQUIV_VALUES: ${{ runner.temp }}/values
+      run: |
+        rc=0
+        for e in $EQUIV_ENTRIES; do
+          out="$RUNNER_TEMP/equiv/$(basename "$e" .rb)"
+          mkdir -p "$out"
+          echo "::group::$e"
+          test/fleet/equivalence.sh entry "$RUNNER_TEMP/base" "$PWD" "$e" "$out" || rc=1
+          echo "::endgroup::"
+        done
+        exit "$rc"
+
+    - name: Negative controls (one parameter, one content byte) must differ
+      if: steps.filter.outputs.run == 'true'
+      env:
+        FLEET_EQUIV_VALUES: ${{ runner.temp }}/values
+      run: |
+        rc=0
+        for e in $EQUIV_ENTRIES; do
+          out="$RUNNER_TEMP/equiv/$(basename "$e" .rb)"
+          echo "::group::$e"
+          test/fleet/equivalence.sh control "$PWD" "$e" "$out" || rc=1
+          echo "::endgroup::"
+        done
+        exit "$rc"
+
   ssm-validation:
     # Dependabot PRs receive no repository secrets, so AWS_OIDC_ROLE_ARN is
     # empty there and the job could only fail. Push, manual and owner PR runs

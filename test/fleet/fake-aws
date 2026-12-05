@@ -1,0 +1,43 @@
+#!/bin/sh
+# Stub `aws` for the role-equivalence job (role split phase 4). First on PATH
+# in the container, it opens every auth gate (require_external_auth runs a
+# check_command such as `aws sts get-caller-identity` or `aws ssm
+# get-parameter ...`) and answers every fetch with a fixed value derived from
+# the parameter name, so both trees compile the gated resources with the
+# same inputs. A parameter that has a file in $FLEET_FAKE_AWS_VALUES (the
+# name with every / replaced by __; equivalence.sh fetch-registry fills it
+# with the String parameters under /host-registry/, which cookbooks parse
+# as JSON) is answered with that file's bytes. It never reaches AWS. Calls
+# are logged to $FLEET_FAKE_AWS_LOG.
+[ -n "${FLEET_FAKE_AWS_LOG:-}" ] && printf '%s\n' "$*" >> "$FLEET_FAKE_AWS_LOG"
+name=""
+query=""
+prev=""
+for a in "$@"; do
+  case "$prev" in
+    --name) name="$a" ;;
+    --query) query="$a" ;;
+  esac
+  prev="$a"
+done
+case "$1 $2" in
+  "sts get-caller-identity")
+    case "$query" in
+      Arn) echo "arn:aws:iam::123456789012:user/fleet/equivalence" ;;
+      Account) echo "123456789012" ;;
+      *) echo '{"UserId":"AIDAEQUIVALENCE","Account":"123456789012","Arn":"arn:aws:iam::123456789012:user/fleet/equivalence"}' ;;
+    esac ;;
+  "ssm get-parameter")
+    f="${FLEET_FAKE_AWS_VALUES:-/nonexistent}/$(printf '%s' "$name" | sed 's|/|__|g')"
+    if [ -f "$f" ]; then v="$(cat "$f")"; else v="equivalence-value-for${name}"; fi
+    case "$query" in
+      *Value*) printf '%s\n' "$v" ;;
+      *) esc="$(printf '%s' "$v" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk 'BEGIN{ORS="\\n"} {print}')"
+         printf '{"Parameter":{"Name":"%s","Type":"String","Value":"%s","Version":1}}\n' "$name" "$esc" ;;
+    esac ;;
+  "ssm get-parameters-by-path") echo '{"Parameters":[]}' ;;
+  "configure get") echo "equivalence" ;;
+  "--version"*) echo "aws-cli/2.0.0 Python/3 Linux/equivalence" ;;
+  *) echo "{}" ;;
+esac
+exit 0
