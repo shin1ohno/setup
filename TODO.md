@@ -1,5 +1,25 @@
 # TODO
 
+## Removing the es-memory journald opt-out needs a paired home-monitor data commit (Low)
+
+- **Failure class**: `pve/lxc-es-memory.rb` sets
+  `node.reverse_merge!(lxc_journald: { enabled: false })`, and its comment
+  schedules the line for removal in the third journald PR. Since role split
+  phase 3, home-monitor `contracts/devices.json` (version 3) carries the same
+  value as an instance parameter of es-memory (`lxc-base` `params`
+  `journald_enabled: false`). Removing only the setup line leaves the
+  published inventory asserting the opt-out; `bin/fleet-plan check-mirror`
+  then reports `es-memory: lxc_journald.enabled false differs from
+  lxc-es-memory.rb's true`, and after phase 5 the inventory value would win.
+- **Why**: found by the review of home-monitor PR 199 (H3-B); out of that
+  PR's scope.
+- **First step**: in the same change that drops the line, open a home-monitor
+  data commit that removes es-memory's `lxc-base` `params` entry (apply it
+  through the runbook in home-monitor `contracts/README.md`), and run
+  `bin/fleet-plan check-mirror --pinned` (or `--inventory` on the rendered
+  body) before merging the setup PR. Close when both have landed and
+  check-mirror reports OK.
+
 ## McpAuthFailing and McpInitializeFailing can never fire: their metrics are not emitted (Medium)
 
 - **Failure class**: `cookbooks/lxc-monitoring/files/alerts/mcp.yml` selects
