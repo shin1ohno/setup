@@ -710,6 +710,14 @@ jobs:
         # fallback identification, malformed MAC, dry run, ambiguous pi.
         bash cookbooks/mac-block-tracker/test/run-scenarios.sh
 
+    - name: self-heal resize wrapper is confined to one CT's memory and cores (role split T3-10)
+      run: |
+        # The wrapper's own hermetic self-test: the resize validation, and on a
+        # throwaway git clone the refusal of an uncommitted or staged change to
+        # contracts/devices.json, the refusal of an edit outside
+        # .devices[<ct>].lxc.memory/cores, and a commit of that one path only.
+        bash cookbooks/self-heal-loops/files/self-heal-infra-apply.sh --self-test
+
     - name: memory proxy allow-list generator scenarios (SSM to EnvironmentFile)
       run: |
         # Runs the PRODUCTION generator unmodified with an aws stand-in: the
