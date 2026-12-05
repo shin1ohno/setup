@@ -11,7 +11,7 @@
 # selects the right asset per host. (The ubi backend also works but mise has
 # deprecated it in favour of github, removal slated for mise 2027.1.0.) The
 # companion Claude Code plugin (crit@crit) is registered by the claude-code
-# cookbook and enabled via enabledPlugins.
+# cookbook and disabled by default in its enabledPlugins.
 include_cookbook "mise"
 
 mise_tool "tomasz-tomczyk/crit" do

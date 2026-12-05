@@ -95,7 +95,7 @@ end
 
 # crit — local-first code review tool (crit.md). The `crit` binary is installed
 # by the crit cookbook (mise ubi); this registers its Claude Code plugin, which
-# is enabled via enabledPlugins in files/settings.json (crit@crit).
+# files/settings.json leaves disabled (crit@crit: false) until a session needs it.
 execute "register crit marketplace" do
   user node[:setup][:user]
   command "#{claude_path} plugin marketplace add tomasz-tomczyk/crit"

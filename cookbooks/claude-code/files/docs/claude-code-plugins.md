@@ -4,6 +4,10 @@ Load when integrating a Claude Code plugin (skill / command / agent / hook) with
 
 Official plugins from `claude-plugins-official` and `anthropic-agent-skills` are registered via the cookbook. Each plugin self-describes its triggers via skill/command frontmatter — Claude auto-invokes them when the user's request matches. The rules below codify integration points where an explicit default differs from the plugin's own suggestion, or where a workflow habit should change.
 
+## Disabled by default
+
+Registered but disabled in `files/settings.json`, because sessions rarely used them and every enabled plugin adds its skills and commands to each session's listing: `claude-code-setup`, `claude-md-management`, `commit-commands`, `feature-dev`, `hookify`, `mcp-server-dev`, `playground`, `plugin-dev`, `skill-creator` (`claude-plugins-official`), `document-skills` (`anthropic-agent-skills`), `design-md`, `roundtable` (`saladdays-skills`), `codex` (`openai-codex`) and `crit` (`crit`). To use one, run `claude plugin enable <plugin>@<marketplace> --scope user` and start a new session; the next cookbook apply restores the default. The sections below mark each of these "(disabled by default)".
+
 ## Skill Availability Check
 
 Before invoking a plugin skill (e.g. `/roundtable:start`, `/feature-dev:feature-dev`, `/plugin-dev:create-plugin`), verify it is actually listed in the session's available-skills reminder. If the user requests a skill that is not present:
@@ -29,17 +33,17 @@ Applies equally to **MCP tools / tool-groups the user explicitly asked for** (e.
 
 ## Skill Creation
 
-When the user asks to create a new skill (model-invocable behavior, not plain slash-command), **invoke the `skill-creator` skill** rather than hand-writing a `SKILL.md`. `skill-creator` runs evals, comparisons, and description-tuning — outputs higher-quality skills than a draft-then-commit loop.
+When the user asks to create a new skill (model-invocable behavior, not plain slash-command), **invoke the `skill-creator` skill** (disabled by default) rather than hand-writing a `SKILL.md`. `skill-creator` runs evals, comparisons, and description-tuning — outputs higher-quality skills than a draft-then-commit loop.
 
 Exception: this repo's skills are cookbook-managed. After `skill-creator` produces a validated skill directory, move the contents into `cookbooks/claude-code/files/skills/<name>/` and add `<name>` to the skills list in `cookbooks/claude-code/default.rb`.
 
 ## Plugin Development
 
-`plugin-dev` is disabled by default; when needed, run `claude plugin enable plugin-dev@claude-plugins-official --scope user` and start a new session (the next cookbook apply restores the default). When building a new Claude Code plugin (manifest + components), use its skills: `agent-development`, `command-development`, `hook-development`, `mcp-integration`, `plugin-settings`, `plugin-structure`, `skill-development`. These encode Anthropic's official structure and avoid the common mistake of placing `skills/` / `commands/` inside `.claude-plugin/`.
+`plugin-dev` is disabled by default (see above). When building a new Claude Code plugin (manifest + components), use its skills: `agent-development`, `command-development`, `hook-development`, `mcp-integration`, `plugin-settings`, `plugin-structure`, `skill-development`. These encode Anthropic's official structure and avoid the common mistake of placing `skills/` / `commands/` inside `.claude-plugin/`.
 
 ## Hook Generation
 
-`hookify` is disabled by default; when needed, run `claude plugin enable hookify@claude-plugins-official --scope user` and start a new session (the next cookbook apply restores the default). When the user asks to create a new Claude Code hook based on a conversation pattern ("whenever X happens, warn me"), use it. Hookify rules live in `.claude/hookify.{rule-name}.local.md` and are distinct from the Ruby hook scripts in `cookbooks/claude-code/files/hooks/` — the Ruby hooks enforce hard guards (pre-commit checks, co-authored-by blocking), hookify rules emit soft reminders.
+`hookify` is disabled by default (see above). When the user asks to create a new Claude Code hook based on a conversation pattern ("whenever X happens, warn me"), use it. Hookify rules live in `.claude/hookify.{rule-name}.local.md` and are distinct from the Ruby hook scripts in `cookbooks/claude-code/files/hooks/` — the Ruby hooks enforce hard guards (pre-commit checks, co-authored-by blocking), hookify rules emit soft reminders.
 
 Do NOT use hookify for scenarios that belong in a Ruby hook script. Ruby hooks are mandatory for: commit gating, tool-input mutation, whitespace/newline enforcement.
 
@@ -47,31 +51,31 @@ Do NOT use hookify for scenarios that belong in a Ruby hook script. Ruby hooks a
 
 These plugins self-advertise their own triggers via frontmatter — Claude auto-invokes on match. Use:
 
-- `mcp-server-dev` skills — building/designing an MCP server (deployment models, tool design, auth, interactive apps); invoke before writing server code
+- `mcp-server-dev` skills (disabled by default) — building/designing an MCP server (deployment models, tool design, auth, interactive apps); invoke before writing server code
 - `frontend-design` skill — non-trivial UI implementation (new component, page redesign, visual system); invoke before writing CSS/component code
-- `playground` skill — quick interactive HTML exploration (single-file live-controls playground)
-- `claude-automation-recommender` skill (`claude-code-setup` plugin) — onboarding an unfamiliar repo for Claude Code setup guidance; read-only, recommends 1-2 of each automation type
-- `document-skills` (`anthropic-agent-skills`) — create/edit Office formats (DOCX/PDF/PPTX/XLSX)
-- `/design-md:generate` (`design-md`, `saladdays-skills`) — generate a `DESIGN.md` design-system rulebook for a product with 3+ AI-generated screens needing visual cohesion
-- `/roundtable:start` (`roundtable`, `saladdays-skills`) — structured multi-expert deliberation on cross-domain judgment calls ("レビューして" / "多角的に評価" / "専門家に聞きたい" / "議論して")
-- `hookify` plugin (disabled by default; enable as above) — create a soft-reminder hook from a conversation pattern ("whenever X happens, warn me"). Rules live in `.claude/hookify.{rule-name}.local.md`. Do NOT use hookify for hard guards (commit gating, tool-input mutation, whitespace/newline enforcement) — those are mandatory Ruby hooks in `cookbooks/claude-code/files/hooks/`
-- `plugin-dev` plugin skills (disabled by default; enable as above) (`agent-development`, `command-development`, `hook-development`, `mcp-integration`, `plugin-settings`, `plugin-structure`, `skill-development`) — building a new Claude Code plugin; avoids placing `skills/`/`commands/` inside `.claude-plugin/`
+- `playground` skill (disabled by default) — quick interactive HTML exploration (single-file live-controls playground)
+- `claude-automation-recommender` skill (`claude-code-setup` plugin, disabled by default) — onboarding an unfamiliar repo for Claude Code setup guidance; read-only, recommends 1-2 of each automation type
+- `document-skills` (`anthropic-agent-skills`, disabled by default) — create/edit Office formats (DOCX/PDF/PPTX/XLSX)
+- `/design-md:generate` (`design-md`, `saladdays-skills`, disabled by default) — generate a `DESIGN.md` design-system rulebook for a product with 3+ AI-generated screens needing visual cohesion
+- `/roundtable:start` (`roundtable`, `saladdays-skills`, disabled by default) — structured multi-expert deliberation on cross-domain judgment calls ("レビューして" / "多角的に評価" / "専門家に聞きたい" / "議論して")
+- `hookify` plugin (disabled by default) — create a soft-reminder hook from a conversation pattern ("whenever X happens, warn me"). Rules live in `.claude/hookify.{rule-name}.local.md`. Do NOT use hookify for hard guards (commit gating, tool-input mutation, whitespace/newline enforcement) — those are mandatory Ruby hooks in `cookbooks/claude-code/files/hooks/`
+- `plugin-dev` plugin skills (disabled by default) (`agent-development`, `command-development`, `hook-development`, `mcp-integration`, `plugin-settings`, `plugin-structure`, `skill-development`) — building a new Claude Code plugin; avoids placing `skills/`/`commands/` inside `.claude-plugin/`
 
 ## CLAUDE.md Maintenance
 
-For capturing session learnings into CLAUDE.md, the `claude-md-management` plugin provides `/revise-claude-md` (command) and `claude-md-improver` (skill). Use `claude-md-improver` for multi-CLAUDE.md audit across a repo; use `/revise-claude-md` for single-session additions.
+For capturing session learnings into CLAUDE.md, the `claude-md-management` plugin (disabled by default) provides `/revise-claude-md` (command) and `claude-md-improver` (skill). Use `claude-md-improver` for multi-CLAUDE.md audit across a repo; use `/revise-claude-md` for single-session additions.
 
 In this repo, the global CLAUDE.md (`cookbooks/claude-code/files/CLAUDE.md`) and the shared instruction layer both agents read (`cookbooks/claude-code/files/AGENTS.md`, deployed to `~/.agents/AGENTS.md`) are generated by `bin/build-instructions`; their source of truth is the layer files `cookbooks/claude-code/files/instructions/{cos,dev,common,writing}.md`. When `claude-md-management` modifies `~/.claude/CLAUDE.md` or `~/.agents/AGENTS.md`, carry the change into the layer-file section whose `file=` names that target, run `bin/build-instructions`, and `diff` the deployed copy against the generated file to verify.
 
 ## Commit / Push / PR Workflow
 
-The `commit-commands` plugin provides `/commit`, `/commit-push-pr`, `/clean_gone`. These are shortcuts — they do NOT follow the branch-hygiene rule in `@~/.claude/rules/git-commit.md` (branch check before first commit, PR-branch default, no direct push to `main`).
+The `commit-commands` plugin (disabled by default) provides `/commit`, `/commit-push-pr`, `/clean_gone`. These are shortcuts — they do NOT follow the branch-hygiene rule in `@~/.claude/rules/git-commit.md` (branch check before first commit, PR-branch default, no direct push to `main`).
 
 Default behavior: follow the manual workflow in `git-commit.md`. Use `/commit-commands:*` only when the user explicitly requests it OR when the current state already satisfies the branch-hygiene rule (descriptive branch name, diverged from `origin/main`, no scope bleed).
 
 ## Feature Development Workflow
 
-The `feature-dev` plugin offers a 7-phase workflow with specialized agents. This is an ALTERNATIVE to the EnterPlanMode + AskUserQuestion workflow in the main CLAUDE.md.
+The `feature-dev` plugin (disabled by default) offers a 7-phase workflow with specialized agents. This is an ALTERNATIVE to the EnterPlanMode + AskUserQuestion workflow in the main CLAUDE.md.
 
 Default: use EnterPlanMode for non-trivial tasks (per CLAUDE.md). Invoke `feature-dev` only when the user explicitly requests its structured flow OR when the task is greenfield and the user has no existing scope constraints.
 

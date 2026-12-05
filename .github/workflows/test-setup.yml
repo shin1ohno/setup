@@ -609,6 +609,9 @@ jobs:
     - name: Test first-call instruction usage
       run: bin/test-instruction-usage
 
+    - name: Test skill usage report
+      run: bin/test-skill-usage
+
     - name: Check for common issues
       run: |
         # Check for syntax errors in main files
