@@ -74,6 +74,33 @@ sentinel disappears with max_bytes=0. The regression also tests the complete
 rendered development profile. The conservative 32 KiB artifact guard stays even
 where global discovery is not bounded by the project-doc limit.
 
+## Codex trust, managed start and agy (SH1-336)
+
+Codex project trust has one source: `cookbooks/codex-cli/files/generate_config.sh`
+emits the `[projects."…"]` tables for the main config and, through
+`--project-trust`, for every worker profile config written by
+`cookbooks/claude-code/worker-profiles.rb`. `bin/worker-profile prepare` no
+longer passes an inline trust override. At runtime a Codex worker starts only in a
+trusted `~/ManagedProjects` repository or a validated worktree of one, and the
+profile's trusted set must be a subset of the main config's, with the effective
+cwd trusted in both. A home or task directory is refused before any write. A new
+clone that the configs do not list yet reports `codex_trust_converge_required`:
+converge the cookbook, never repair trust at runtime. Remote and Agent Codex
+starts and resumes are disabled; use remote Claude.
+
+`auto-v1` tasks start workers only through `tasks.py worker-start`, which journals
+a start intent, rechecks the quota lease after the shell wait and reads back the
+live argv, executable and PID before the worker counts as running. No generation
+prompt is ever used as a quota probe; the only Codex status read is the fixed
+app-server RPC inside `tasks.py quota`.
+
+agy runs only on local Herdr 1 with its native default profile: the plan records
+`profile_isolated: false`, the five owner variants (Hydrogen low/medium/high, Neon
+high/xhigh) and the existing `AGY_CLI_DISABLE_AUTO_UPDATE` knob, and writes no
+agy profile, credential home or CLI configuration. hc does not support agy.
+Live agy and Codex canaries (plan step S8, T10) are not run yet; no live result is
+claimed here until they are.
+
 ## Worker update-dialog canary (2026-11-09)
 
 Codex 0.167.0, Herdr 1, `gpt-6-luna` / `low`: three isolated test homes

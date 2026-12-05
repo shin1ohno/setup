@@ -1,3 +1,4 @@
+from test_quota import legacy_new_args
 """Worker task checklist: inbox.py tasks writes <task-dir>/checklist-<attempt>.json."""
 
 import json
@@ -41,6 +42,8 @@ class ChecklistTest(unittest.TestCase):
                               capture_output=True, timeout=20, input=stdin)
 
     def tasks(self, *args):
+        if args[0] == 'new':
+            args += tuple(legacy_new_args(self.state, args[args.index('--owner') + 1]))
         result = self.run_script(TASKS, *args)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)

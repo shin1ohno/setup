@@ -2,10 +2,13 @@
 """Render and prepare explicit worker profiles; never dispatch or copy credentials."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import sys
+import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = ROOT / "cookbooks/claude-code/files/instructions/generated"
@@ -55,11 +58,16 @@ def render(sources, harness, profile):
 
 
 def catalog_supports(path, model, effort):
-    catalog = json.loads(path.read_text(encoding="utf-8"))
+    evidence_path = ROOT / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/agy.py'
+    spec = importlib.util.spec_from_file_location('cos_catalog_evidence', evidence_path)
+    evidence = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(evidence)
+    raw = evidence.read_regular(path, limit=1024 * 1024)
+    catalog = json.loads(raw)
     for item in catalog["models"]:
         if item["slug"] == model:
             if effort in [level["effort"] for level in item["supported_reasoning_levels"]]:
-                return
+                return hashlib.sha256(raw).hexdigest()
             raise ValueError("effort is not supported by the supplied catalog")
     raise ValueError("model is not in the supplied catalog")
 
@@ -77,14 +85,6 @@ def toml_string(text):
     return '"' + "".join(out) + '"'
 
 
-def trust_override(cwd):
-    # Codex 0.167.0 ignores the dotted form projects."<path>".trust_level=...
-    # (the TUI still asks "Trust this folder?"); an inline table is honored and
-    # is never written back to config.toml, which the cookbook owns. It replaces
-    # any projects table, and the cookbook's config.toml has none.
-    return "projects={" + toml_string(str(cwd)) + '={trust_level="trusted"}}'
-
-
 def deployed(path, expected, what):
     """Read a cookbook-deployed artifact and require it to match the source."""
     try:
@@ -96,14 +96,60 @@ def deployed(path, expected, what):
     return data
 
 
+def task_scope(args):
+    values = (args.task_id, args.owner_epoch, args.origin_receipt_sha256)
+    if not any(values):
+        return {}
+    if (not all(isinstance(value, str) for value in values)
+            or not re.fullmatch(r'[a-f0-9]{16}', args.task_id)
+            or not re.fullmatch(r'[a-f0-9]{64}', args.owner_epoch)
+            or not re.fullmatch(r'[a-f0-9]{64}', args.origin_receipt_sha256)):
+        raise ValueError('task, owner epoch and origin receipt must be supplied together')
+    return {'task_id': args.task_id, 'owner_epoch': args.owner_epoch,
+            'origin_receipt_sha256': args.origin_receipt_sha256}
+
+
+def prepare_agy(args):
+    if args.route != 'herdr1':
+        raise ValueError('agy requires the local herdr1 route')
+    if args.catalog is None:
+        raise ValueError('agy preparation requires a saved native catalog')
+    if (not args.directory.is_absolute() or args.directory.exists() or args.directory.is_symlink()
+            or not args.cwd.is_absolute() or not args.cwd.is_dir() or args.cwd.resolve(strict=True) != args.cwd):
+        raise ValueError('agy requires a new private directory and canonical existing cwd')
+    if not args.reason.strip():
+        raise ValueError('agy native-default reason must not be blank')
+    path = ROOT / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/agy.py'
+    spec = importlib.util.spec_from_file_location('cos_agy_evidence', path)
+    agy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agy)
+    evidence = agy.catalog(args.catalog, args.model, args.effort)
+    plan = dict(harness='agy', profile=args.profile, route=args.route, model=args.model, effort=args.effort,
+                reason=args.reason, cwd=str(args.cwd), argv=['agy', '--model', args.model, '--effort', args.effort],
+                env_set={'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}, env_unset=['CLAUDE_CODE_EFFORT_LEVEL'],
+                profile_isolated=False, profile_file=None, instruction_bytes=None, instruction_sha256=None,
+                native_route_supported=True, launch_ready=False, observed_model=None, observed_effort=None,
+                note='Native-default agy profile is not instruction-isolated or live-canary verified.',
+                **evidence, **task_scope(args))
+    args.directory.mkdir(mode=0o700)
+    plan_file = args.directory / 'launch-plan.json'
+    plan_file.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    os.chmod(plan_file, 0o600)
+    return {key: value for key, value in plan.items() if key not in {'argv', 'env_set', 'env_unset'}} | {
+        'plan_file': str(plan_file)}
+
+
 def prepare(args):
+    if args.harness == 'agy':
+        return prepare_agy(args)
+    scope = task_scope(args)
     data = render(args.sources, args.harness, args.profile)
     if args.model == "default" or not args.model.strip():
         raise ValueError("model must be selected explicitly")
     if args.harness == "codex":
         if args.catalog is None:
             raise ValueError("Codex preparation requires an observed model catalog")
-        catalog_supports(args.catalog, args.model, args.effort)
+        catalog_digest = catalog_supports(args.catalog, args.model, args.effort)
     elif args.effort not in {"low", "medium", "high", "xhigh", "max"}:
         raise ValueError("effort is not listed by the observed Claude CLI help")
     directory = args.directory
@@ -123,13 +169,24 @@ def prepare(args):
             raise ValueError(f"Codex home is not deployed at {worker_home}; apply claude-code::worker-profiles")
         profile = worker_home / "AGENTS.md"
         deployed(profile, data, "Codex profile")
+        placement_path = ROOT / "cookbooks/claude-code/files/skills/chief-of-staff/scripts/placement.py"
+        spec = importlib.util.spec_from_file_location("cos_worker_placement", placement_path)
+        placement = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(placement)
+        trust = placement.codex_trust_evidence(args.cwd, Path.home(), worker_home / "config.toml")
+        installed = placement.inspect_installed_codex(Path.home())
+        if args.native_executable is not None and str(args.native_executable) != installed['native_executable']:
+            raise ValueError('caller-supplied Codex binary differs from the installed native binary')
         env_set["CODEX_HOME"] = str(worker_home)
         env_unset += ["OPENAI_API_KEY", "CODEX_API_KEY"]
         argv = ["codex", "--no-daemon", "-C", str(args.cwd), "-m", args.model,
                 "-c", "model_reasoning_effort=" + toml_string(args.effort),
-                "-c", "project_doc_max_bytes=0",
-                "-c", trust_override(args.cwd)]
+                "-c", "project_doc_max_bytes=0"]
         extra["codex_home"] = str(worker_home)
+        extra["codex_trust"] = trust
+        extra.update(native_executable=installed['native_executable'],
+                     native_executable_sha256=installed['native_executable_sha256'], installed_codex=installed,
+                     catalog_path=str(args.catalog), catalog_sha256=catalog_digest)
     else:
         profile = args.profiles_dir / f"{args.profile}.claude.md"
         if not profile.is_absolute():
@@ -138,15 +195,21 @@ def prepare(args):
         # Drops memory files, rules and their imports (SH1-69); the profile is
         # appended so the built-in system prompt stays.
         env_set["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] = "1"
+        config_home = Path(os.environ.get('CLAUDE_CONFIG_DIR') or (Path.home() / '.claude'))
+        if not config_home.is_absolute() or os.path.normpath(str(config_home)) != str(config_home):
+            raise ValueError('Claude config home must be an absolute normalized path')
+        extra['claude_config_home'] = str(config_home)
+        extra['native_session_id'] = str(uuid.uuid4())
         argv = ["claude", "--model", args.model, "--effort", args.effort,
-                "--append-system-prompt-file", str(profile)]
+                "--append-system-prompt-file", str(profile), '--session-id', extra['native_session_id']]
     ready, note = readiness(args.harness, args.route)
     directory.mkdir(mode=0o700)
     plan = dict(harness=args.harness, profile=args.profile, route=args.route, model=args.model,
                 effort=args.effort, reason=args.reason, cwd=str(args.cwd), argv=argv, env_set=env_set,
-                env_unset=env_unset, profile_file=str(profile), **extra, instruction_bytes=len(data),
+                env_unset=env_unset, profile_file=str(profile), source_root=str(args.sources.resolve()),
+                **extra, instruction_bytes=len(data),
                 instruction_sha256=hashlib.sha256(data).hexdigest(),
-                launch_ready=ready, observed_model=None, observed_effort=None, note=note)
+                launch_ready=ready, observed_model=None, observed_effort=None, note=note, **scope)
     plan_file = directory / "launch-plan.json"
     plan_file.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.chmod(plan_file, 0o600)
@@ -164,7 +227,7 @@ def main():
     prep = sub.add_parser("prepare")
     for command in [build, prep]:
         command.add_argument("--sources", type=Path, default=SOURCES)
-        command.add_argument("--harness", choices=("claude", "codex"), required=True)
+        command.add_argument("--harness", choices=("claude", "codex", "agy") if command is prep else ("claude", "codex"), required=True)
         command.add_argument("--profile", choices=PROFILES, required=True)
     build.add_argument("--output", type=Path, required=True)
     prep.add_argument("--directory", type=Path, required=True)
@@ -173,6 +236,11 @@ def main():
     prep.add_argument("--model", required=True)
     prep.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"), required=True)
     prep.add_argument("--catalog", type=Path)
+    prep.add_argument('--native-executable', type=Path,
+                      help='canonical native Codex binary, not a launcher or shim')
+    prep.add_argument('--task-id')
+    prep.add_argument('--owner-epoch')
+    prep.add_argument('--origin-receipt-sha256')
     prep.add_argument("--route", choices=ROUTES,
                       help="launch route; launch_ready is true only for canaried harness/route pairs")
     prep.add_argument("--profiles-dir", type=Path, default=CLAUDE_PROFILES,

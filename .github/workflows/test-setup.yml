@@ -830,6 +830,7 @@ jobs:
         evidence=$(mktemp -d)
         export COS_STATE_DIR="$evidence/state"
         python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_worker_placement.py --output "$evidence/mutations"
+        python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_quota_agy.py --output "$evidence/quota-agy-mutations"
 
     - name: Herdr caller identity and delegation policy regressions
       run: |

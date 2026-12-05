@@ -1,5 +1,8 @@
+from test_quota import legacy_new_args
 """Observe allocation commands, native identities and the receiving topology."""
+import contextlib
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,12 +12,66 @@ import subprocess
 import sys
 import shlex
 import re
+import time
+import uuid
 from unittest.mock import patch
 
 import tasks
 
 REAL_HELPER_RESOLVER=tasks.placement._helper_resolver
 REAL_NATIVE=tasks.placement.native
+
+
+def _owned_native():
+    """A user-owned copy of `sleep` used as the native executable of fixture workers.
+
+    Native identity checks require an executable owned by the execution user; a
+    CI interpreter is root-owned, so the interpreter itself cannot stand in.
+    """
+    import atexit
+    import shutil as _shutil
+    directory = Path(tempfile.mkdtemp(prefix='native-'))
+    target = directory / 'native-sleep'
+    _shutil.copy2(_shutil.which('sleep'), target)
+    target.chmod(0o700)
+    atexit.register(_shutil.rmtree, directory, True)
+    return target.resolve()
+
+
+NATIVE = _owned_native()
+
+
+@contextlib.contextmanager
+def proc_read_race(process, leaf, error=None):
+    """Open /proc/<pid>/<leaf> for real, then reap `process` (or raise `error`) before the read.
+
+    The yielded list records what the first patched read saw: the kernel's own
+    error type after a real reap (ESRCH -> ProcessLookupError), 'no-error', or
+    the injected error's type.
+    """
+    target = Path('/proc') / str(process.pid) / leaf
+    raced = []
+    def racing(original, mode):
+        def read(self, *args, **kwargs):
+            if self != target or raced:
+                return original(self, *args, **kwargs)
+            with open(self, mode) as handle:
+                if error is not None:
+                    raced.append(type(error).__name__)
+                    raise error
+                process.kill()
+                process.wait()
+                try:
+                    data = handle.read()
+                except OSError as caught:
+                    raced.append(type(caught).__name__)
+                    raise
+                raced.append('no-error')
+                return data
+        return read
+    with patch.object(Path, 'read_text', racing(Path.read_text, 'r')), \
+            patch.object(Path, 'read_bytes', racing(Path.read_bytes, 'rb')):
+        yield raced
 
 
 class NativeWorld:
@@ -55,7 +112,7 @@ class NativeWorld:
                     die_with_parent=False, foreground=dict(pid=self.next, argv=['/bin/zsh']), **extra) if not extra else {
                         **self.terminal(address, labels), **extra}
 
-    def native(self, argv, env=None, raw=False):
+    def native(self, argv, env=None, raw=False, timeout=10):
         self.calls.append(copy.deepcopy(argv))
         if argv[-1] in {'resolve','verify'}:
             return copy.deepcopy(self.proof)
@@ -171,10 +228,886 @@ class NativeWorld:
 
 
 class PlacementTest(unittest.TestCase):
+    def test_claude_fresh_uuid_cannot_be_reused_and_unbound_resume_is_refused(self):
+        task_id = self.auto_claude_task()
+        task = tasks.read_task(self.root, task_id)
+        previous = task['attempts'][-1]
+        plan = previous['launch_plan']
+        with self.assertRaisesRegex(ValueError, 'already used'):
+            tasks.validate_claude_session_reservation(self.root, task, plan, False, None)
+        with self.assertRaisesRegex(ValueError, 'earlier verified'):
+            tasks.validate_claude_session_reservation(self.root, task, plan, True, previous)
+
+    def test_claude_resume_argv_uses_only_the_previously_bound_uuid(self):
+        import placement
+        session = str(uuid.uuid4())
+        plan = {'argv': ['claude', '--session-id', session, '--model', 'opus']}
+        fresh = placement.prepared_worker_argv(plan, {'kind': 'claude'})
+        self.assertEqual(fresh, plan['argv'])
+        resumed = placement.prepared_worker_argv(plan, {'kind': 'claude', 'reuse': True,
+                                                        'resume_session': session})
+        self.assertEqual(resumed, ['claude', '--resume', session, '--model', 'opus'])
+        with self.assertRaisesRegex(ValueError, 'does not match'):
+            placement.prepared_worker_argv(plan, {'kind': 'claude', 'reuse': True,
+                                                  'resume_session': str(uuid.uuid4())})
+
+    def test_codex_frozen_prompt_carries_brief_and_exact_nonce_line(self):
+        ident = uuid.uuid4().hex[:16]
+        attempt = {'number': 1, 'nonce': '0123456789abcdef'}
+        directory = self.root / ident
+        directory.mkdir()
+        brief = directory / 'brief-1.md'
+        brief.write_text('synthetic brief')
+        task = {'id': ident}
+        prompt = 'Read ' + str(brief)
+        frozen = tasks.managed_codex_prompt(self.root, task, attempt, prompt)
+        self.assertEqual(frozen, prompt + '\nAttempt nonce: 0123456789abcdef')
+        self.assertEqual(tasks.managed_codex_prompt(self.root, task, attempt, frozen), frozen)
+        with self.assertRaisesRegex(ValueError, 'repeats'):
+            tasks.managed_codex_prompt(self.root, task, attempt, frozen + '\nAttempt nonce: 0123456789abcdef')
+        with self.assertRaisesRegex(ValueError, 'brief'):
+            tasks.managed_codex_prompt(self.root, task, attempt, 'unrelated')
+        with self.assertRaisesRegex(ValueError, 'earlier verified'):
+            tasks.validate_codex_resume_reservation(self.root, task, {'observed_session': str(uuid.uuid4())})
+
+    def test_attribution_finds_detached_cmdline_and_ppid_descendants(self):
+        import placement
+        directory = self.root / 'synthetic-attribution-target'
+        nonce = 'attest-' + os.urandom(12).hex()
+        parent_start = Path('/proc/self/stat').read_text().rsplit(') ', 1)[1].split()[19]
+        def child(argument):
+            process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', argument],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       start_new_session=True)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.terminate)
+            return process
+        by_path = child(str(directory))
+        by_nonce = child(nonce)
+        by_parent = child('unrelated-argument')
+        independent = placement.attributed_process_scan(directory, nonce, 2147483647, '1')
+        self.assertIn(by_path.pid, independent['attributed_live_pids'])
+        self.assertIn(by_nonce.pid, independent['attributed_live_pids'])
+        self.assertNotIn(by_parent.pid, independent['attributed_live_pids'])
+        descendant = placement.attributed_process_scan('/no-such-fixture-directory', 'nonce-not-present', os.getpid(), parent_start)
+        self.assertIn(by_parent.pid, descendant['attributed_live_pids'])
+        wrong_start = placement.attributed_process_scan('/no-such-fixture-directory', 'nonce-not-present', os.getpid(), '1')
+        self.assertNotIn(by_parent.pid, wrong_start['attributed_live_pids'])
+
+    def inert_child(self, *argv, new_session=True):
+        process = subprocess.Popen([str(NATIVE), '60', *argv], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   start_new_session=new_session)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.terminate)
+        return process
+
+    def test_process_inventory_skips_a_process_reaped_between_open_and_read(self):
+        import placement
+        child = self.inert_child()
+        self.assertFalse(placement.process_group_is_empty(child.pid, child.pid))
+        with proc_read_race(child, 'stat') as raced:
+            try:
+                empty = placement.process_group_is_empty(child.pid, child.pid)
+            except ValueError as error:
+                self.fail('an entry reaped between open and read was not skipped: ' + str(error))
+        self.assertEqual(raced, ['ProcessLookupError'])
+        self.assertTrue(empty)
+
+    def test_process_inventory_still_fails_closed_on_other_read_errors(self):
+        import placement
+        child = self.inert_child()
+        for error in (PermissionError(13, 'injected'), OSError(5, 'injected')):
+            with proc_read_race(child, 'stat', error) as raced:
+                with self.assertRaisesRegex(ValueError, 'inventory is incomplete'):
+                    placement.process_group_is_empty(child.pid, child.pid)
+            self.assertEqual(raced, [type(error).__name__])
+        self.assertIsNone(child.poll())
+
+    def test_attribution_scan_counts_a_process_reaped_between_open_and_read_as_vanished(self):
+        import placement
+        parent_start = Path('/proc/self/stat').read_text().rsplit(') ', 1)[1].split()[19]
+        listdir = os.listdir
+        def scan(child):
+            only = [str(os.getpid()), str(child.pid)]
+            with patch.object(placement.os, 'listdir', lambda path: only if path == '/proc' else listdir(path)):
+                return placement.attributed_process_scan('/no-such-fixture-directory', 'nonce-not-present',
+                                                         os.getpid(), parent_start)
+        child = self.inert_child()
+        with proc_read_race(child, 'stat') as raced:
+            result = scan(child)
+        self.assertEqual(raced, ['ProcessLookupError'])
+        self.assertEqual(result['counts'], {'seen': 2, 'stat_readable': 1, 'cmdline_readable': 1,
+                                            'unreadable': 0, 'vanished': 1})
+        child = self.inert_child()
+        with proc_read_race(child, 'cmdline') as raced:
+            result = scan(child)
+        self.assertEqual(raced, ['ProcessLookupError'])
+        self.assertEqual(result['attributed_live_pids'], [])
+        self.assertEqual(result['counts'], {'seen': 2, 'stat_readable': 2, 'cmdline_readable': 1,
+                                            'unreadable': 0, 'vanished': 1})
+
+    def test_attribution_scan_keeps_other_read_errors_unreadable(self):
+        import placement
+        parent_start = Path('/proc/self/stat').read_text().rsplit(') ', 1)[1].split()[19]
+        listdir = os.listdir
+        child = self.inert_child()
+        only = [str(os.getpid()), str(child.pid)]
+        def scan():
+            with patch.object(placement.os, 'listdir', lambda path: only if path == '/proc' else listdir(path)):
+                return placement.attributed_process_scan('/no-such-fixture-directory', 'nonce-not-present',
+                                                         os.getpid(), parent_start)
+        with proc_read_race(child, 'cmdline', PermissionError(13, 'injected')) as raced:
+            result = scan()
+        self.assertEqual(raced, ['PermissionError'])
+        self.assertEqual(result['attributed_live_pids'], [child.pid])
+        self.assertEqual(result['counts'], {'seen': 2, 'stat_readable': 2, 'cmdline_readable': 1,
+                                            'unreadable': 1, 'vanished': 0})
+        with proc_read_race(child, 'stat', OSError(5, 'injected')) as raced:
+            result = scan()
+        self.assertEqual(raced, ['OSError'])
+        self.assertEqual(result['counts'], {'seen': 2, 'stat_readable': 1, 'cmdline_readable': 1,
+                                            'unreadable': 1, 'vanished': 0})
+        self.assertIsNone(child.poll())
+
+    def test_ambiguous_native_start_never_retries_or_falls_back(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.auto_claude_task()
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+        launch_file = self.root / task / 'launch.json'
+        launch_file.write_text(json.dumps(launch))
+        shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(shell.stdin.close)
+        self.addCleanup(shell.wait)
+        self.addCleanup(shell.terminate)
+        original = world.native
+        def native(argv, **kwargs):
+            args = argv[3:] if argv and argv[0] == 'herdr' else []
+            if args[:2] == ['pane', 'run']:
+                world.calls.append(copy.deepcopy(argv))
+                return {'result': {}}
+            if args[:2] == ['pane', 'read']:
+                world.calls.append(copy.deepcopy(argv))
+                return '$ '
+            if args[:2] == ['agent', 'start']:
+                world.calls.append(copy.deepcopy(argv))
+                raise TimeoutError('fixture response lost after dispatch')
+            result = original(argv, **kwargs)
+            if 'process-info' in argv and len(world.panes) >= 3 and argv[-1] == world.panes[-1]['pane_id']:
+                result['result']['process_info'] = {'shell_pid': shell.pid, 'foreground_processes': [
+                    {'pid': shell.pid, 'argv': ['/bin/sh', '-c', 'read value']}]}
+            return result
+        with patch.object(placement, 'native', native):
+            opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                '--herdr-session', 'fixture', '--launch-file', str(launch_file)]), self.root)['placement']
+            tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner,
+                '--pane', opened['pane'], '--terminal-id', opened['terminal_id']]), self.root)
+            command = tasks.parser().parse_args(['worker-start', task, '--owner', self.owner])
+            with self.assertRaises(TimeoutError):
+                tasks.run(command, self.root)
+            saved = tasks.read_task(self.root, task)
+            self.assertIs(saved['attempts'][-1].get('start_unknown'), True)
+            self.assertNotIn('quota_selection', saved)
+            self.assertFalse(tasks.lineage_zero_execution(self.root, saved)['no_prior_execution'])
+            with self.assertRaises(ValueError):
+                tasks.run(command, self.root)
+            self.assertEqual(len([call for call in world.calls if call[3:5] == ['agent', 'start']]), 1)
+
+    def test_auto_worker_start_journals_intent_and_reads_native_process(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.auto_claude_task()
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+        launch_file = self.root / task / 'launch.json'
+        launch_file.write_text(json.dumps(launch))
+        shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(shell.stdin.close)
+        self.addCleanup(shell.wait)
+        self.addCleanup(shell.terminate)
+        worker = {'process': None, 'inject_hold': False, 'wrong_argv': False, 'wrong_pid': False,
+                  'screen': 'Rate limit reached; try again later.\n'}
+        expected = ['claude', '--model', 'opus', '--effort', 'high', '--append-system-prompt-file',
+                    str(self.home / '.agents/profiles/dev.claude.md'), '--session-id',
+                    tasks.read_task(self.root, task)['attempts'][-1]['launch_plan']['native_session_id'], 'fixture prompt']
+        expected_name = [None]
+        original = world.native
+        def native(argv, **kwargs):
+            args = argv[3:] if argv and argv[0] == 'herdr' else []
+            if args[:2] == ['pane', 'run']:
+                world.calls.append(copy.deepcopy(argv))
+                self.assertTrue(args[-1].startswith('unset '))
+                return {'result': {}}
+            if args[:2] == ['pane', 'read']:
+                world.calls.append(copy.deepcopy(argv))
+                if worker['inject_hold']:
+                    changed = tasks.read_task(self.root, task)
+                    changed['policy_hold'] = {'state': 'active', 'source': 'exclusion_violation', 'harness': 'claude'}
+                    tasks.save_task(self.root, changed)
+                    worker['inject_hold'] = False
+                return '$ '
+            if args[:2] == ['agent', 'read']:
+                world.calls.append(copy.deepcopy(argv))
+                self.assertEqual(args[2], expected_name[0])
+                return worker['screen']
+            if args[:2] == ['agent', 'start']:
+                world.calls.append(copy.deepcopy(argv))
+                self.assertEqual(args[args.index('--') + 1:], expected[1:])
+                time.sleep(.03)
+                child = subprocess.Popen([str(NATIVE), '60'],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         start_new_session=True)
+                self.addCleanup(child.wait)
+                self.addCleanup(child.terminate)
+                worker['process'] = child
+                world.panes[-1].update(agent='claude', name=args[2], agent_status='working', pid=child.pid)
+                return {'result': {'started': True}}
+            result = original(argv, **kwargs)
+            if 'process-info' in argv and len(world.panes) >= 3 and argv[-1] == world.panes[-1]['pane_id']:
+                child = worker['process']
+                result['result']['process_info'] = {'shell_pid': shell.pid, 'foreground_processes': [
+                    {'pid': shell.pid if worker['wrong_pid'] or not child else child.pid,
+                     'argv': (expected + ['--print'] if worker['wrong_argv'] else expected)
+                             if child else ['/bin/sh', '-c', 'read value']}]}
+            return result
+        with patch.object(placement, 'native', native):
+            opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                '--herdr-session', 'fixture', '--launch-file', str(launch_file)]), self.root)['placement']
+            bound = tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner,
+                '--pane', opened['pane'], '--terminal-id', opened['terminal_id']]), self.root)['task']
+            self.assertEqual(bound['attempts'][-1]['binding_state'], 'allocated_not_started')
+            worker['inject_hold'] = True
+            with self.assertRaisesRegex(ValueError, 'exclusion_violation_needs_owner'):
+                tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+            self.assertFalse(any(call[3:5] == ['agent', 'start'] for call in world.calls))
+            cleared = tasks.read_task(self.root, task)
+            cleared.pop('policy_hold')
+            tasks.save_task(self.root, cleared)
+            try:
+                result = tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+            except (ValueError, KeyError, OSError) as error:
+                self.fail('valid native start was refused: ' + str(error))
+            self.assertEqual(result['native_start']['state'], 'started')
+            saved = tasks.read_task(self.root, task)
+            expected_name[0] = saved['attempts'][-1]['agent']
+            self.assertTrue(placement.verify_started_attempt(self.root, saved, saved['attempts'][-1]))
+            start_file = Path(saved['attempts'][-1]['native_start']['receipt'])
+            start_bytes = start_file.read_bytes()
+            start_file.write_bytes(start_bytes + b' ')
+            with self.assertRaisesRegex(ValueError, 'start receipt changed'):
+                placement.verify_started_attempt(self.root, saved, saved['attempts'][-1])
+            start_file.write_bytes(start_bytes)
+            worker['wrong_argv'] = True
+            with self.assertRaisesRegex(ValueError, 'argv differs'):
+                placement.verify_started_attempt(self.root, saved, saved['attempts'][-1])
+            saved['attempts'][-1]['observed_model'] = 'opus'
+            saved['attempts'][-1]['observed_effort'] = 'high'
+            tasks.save_task(self.root, saved)
+            transcript = self.root / task / 'unread-transcript.jsonl'
+            transcript.write_text('{}\n')
+            observe = tasks.parser().parse_args(['observe', task, '--owner', self.owner,
+                '--transcript', str(transcript), '--launch-prompt', 'fixture prompt'])
+            with self.assertRaisesRegex(ValueError, 'argv differs'):
+                tasks.run(observe, self.root)
+            invalid = tasks.read_task(self.root, task)
+            self.assertIsNone(invalid['attempts'][-1]['observed_model'])
+            self.assertNotIn('quota_selection', invalid)
+            worker['wrong_argv'] = False
+            tasks.save_task(self.root, saved)
+            worker['wrong_pid'] = True
+            with self.assertRaisesRegex(ValueError, 'executable differs'):
+                placement.verify_started_attempt(self.root, saved, saved['attempts'][-1])
+            worker['wrong_pid'] = False
+            from datetime import datetime, timezone
+            current = tasks.read_task(self.root, task)
+            session = current['attempts'][-1]['launch_plan']['native_session_id']
+            project = re.sub(r'[^A-Za-z0-9-]', '-', str(self.repo))
+            native_log = self.home / '.claude' / 'projects' / project / (session + '.jsonl')
+            native_log.parent.mkdir(parents=True)
+            now = datetime.now(timezone.utc).isoformat()
+            rows = [{'type': 'user', 'sessionId': session, 'cwd': str(self.repo),
+                     'timestamp': now, 'message': {'content': 'fixture prompt'}},
+                    {'type': 'assistant', 'sessionId': session, 'cwd': str(self.repo),
+                     'timestamp': now, 'effort': 'high', 'message': {'model': 'opus'}}]
+            native_log.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            with self.assertRaisesRegex(ValueError, 'assertion on the derived source'):
+                tasks.run(tasks.parser().parse_args(['observe', task, '--owner', self.owner,
+                    '--transcript', str(transcript), '--launch-prompt', 'fixture prompt']), self.root)
+            observed = tasks.run(tasks.parser().parse_args(['observe', task, '--owner', self.owner,
+                '--transcript', str(native_log), '--launch-prompt', 'fixture prompt']), self.root)
+            self.assertEqual(observed['observed'], {'model': 'opus', 'effort': 'high'})
+            saved = tasks.read_task(self.root, task)
+            binding = saved['attempts'][-1]['native_binding']
+            self.assertTrue(placement.verify_policy_binding(self.root, saved, saved['attempts'][-1], binding))
+            receipt_path = Path(binding['receipt'])
+            receipt_bytes = receipt_path.read_bytes()
+            receipt_path.write_bytes(receipt_bytes + b' ')
+            with self.assertRaisesRegex(ValueError, 'receipt changed'):
+                placement.verify_policy_binding(self.root, saved, saved['attempts'][-1], binding)
+            receipt_path.write_bytes(receipt_bytes)
+            # N12: a pending permission dialog is re-read from the bound live terminal; the
+            # controller's saved file must equal it, and only the evidenced Claude shape counts.
+            dialog = ('Bash command\n  git push -u origin fix/x\nDo you want to proceed?\n'
+                      '\u276f 1. Yes\n  2. Yes, and don\'t ask again\n  3. No, and tell Claude what to do differently (esc)\n')
+            before_dialog = tasks.read_task(self.root, task)
+            screens = iter(range(100))
+            def policy_dialog(text):
+                screen_file = self.root / task / ('policy-screen-%d.txt' % next(screens))
+                screen_file.write_text(text)
+                return tasks.run(tasks.parser().parse_args(['policy-dialog', task, '--owner', self.owner,
+                    '--screen-ref', str(screen_file),
+                    '--screen-sha256', hashlib.sha256(screen_file.read_bytes()).hexdigest()]), self.root)
+            worker['screen'] = dialog
+            with self.assertRaisesRegex(ValueError, 'differs from the bound native terminal'):
+                policy_dialog(dialog.replace('git push', 'git status'))
+            refusals = (('rate dialog', 'Approaching rate limits. Switch models?\nDo you want to proceed?\n'
+                         '\u276f 1. Yes\n  2. No\n', 'never a policy screen'),
+                        ('generic error', 'Error: connection reset by peer\n', 'no recognized native permission dialog'),
+                        ('question in prose', 'I will ask: Do you want to proceed?\nDone.\n',
+                         'no recognized native permission dialog'))
+            for name, text, message in refusals:
+                worker['screen'] = text
+                with self.subTest(screen=name), self.assertRaisesRegex(ValueError, message):
+                    policy_dialog(text)
+            worker['screen'] = dialog
+            worker['wrong_argv'] = True
+            with self.assertRaisesRegex(ValueError, 'argv differs'):
+                policy_dialog(dialog)
+            worker['wrong_argv'] = False
+            self.assertNotIn('policy_hold', tasks.read_task(self.root, task))
+            codex = dict(saved['attempts'][-1], kind='codex')
+            with self.assertRaisesRegex(ValueError, 'no evidenced native permission dialog shape for codex'):
+                placement.verify_policy_screen(self.root, saved, codex, self.root / task / 'policy-screen-0.txt', '0' * 64)
+            try:
+                recorded = policy_dialog(dialog)
+            except ValueError as error:
+                self.fail('the live Claude permission dialog was refused: ' + str(error))
+            self.assertTrue(recorded['recorded'])
+            held = tasks.read_task(self.root, task)
+            self.assertEqual((held['policy_hold']['classification'], held['policy_hold']['source_receipt']['line']),
+                             ('policy_unclassified', 3))
+            self.assertEqual(held['state'], 'needs-user')
+            tasks.save_task(self.root, before_dialog)
+            worker['screen'] = 'Rate limit reached; try again later.\n'
+            raw = native_log.read_bytes()
+            native_log.write_bytes(raw.replace(b'"opus"', b'"fake"'))
+            with self.assertRaisesRegex(ValueError, 'prefix changed'):
+                placement.verify_policy_binding(self.root, saved, saved['attempts'][-1], binding)
+            native_log.write_bytes(raw)
+            events = tasks.read_lineage_index(self.root, saved['origin'])['entries']
+            self.assertEqual([event['kind'] for event in events],
+                             ['member', 'reserve', 'allocation_intent', 'allocated_shell', 'start_intent', 'start'])
+            self.assertEqual(len([call for call in world.calls if call[3:5] == ['agent', 'start']]), 1)
+            with self.assertRaises(ValueError):
+                tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+            self.assertEqual(len([call for call in world.calls if call[3:5] == ['agent', 'start']]), 1)
+            stop = tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'needs-user',
+                                               '--note', 'fixture stopped'])
+            tasks.run(stop, self.root)
+            settle = tasks.parser().parse_args(['settle', task, '--owner', self.owner,
+                '--session-id', session, '--note', 'fixture stopped',
+                '--evidence', 'fixture process and group checks'])
+            child = worker['process']
+            worker['process'] = None
+            with self.assertRaisesRegex(ValueError, 'process group still has'):
+                placement.verify_stopped_attempt(self.root, saved, saved['attempts'][-1])
+            with self.assertRaisesRegex(ValueError, 'process group still has'):
+                tasks.run(settle, self.root)
+            self.assertFalse(tasks.read_task(self.root, task)['worker_settled'])
+            child.terminate()
+            child.wait()
+            world.panes[-1]['agent_status'] = 'done'
+            detached = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', str(self.root / task)],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        start_new_session=True)
+            self.addCleanup(detached.wait)
+            self.addCleanup(detached.terminate)
+            with self.assertRaisesRegex(ValueError, 'attributed worker processes remain'):
+                tasks.run(settle, self.root)
+            detached.terminate()
+            detached.wait()
+            settled = tasks.run(settle, self.root)['task']
+            self.assertTrue(settled['worker_settled'])
+            previous = settled['attempts'][-1]
+            self.assertEqual(tasks.validate_claude_session_reservation(
+                self.root, settled, previous['launch_plan'], True, previous), session)
+            later_selection = copy.deepcopy(settled)
+            later_selection['quota_selection'] = {'source': {'sha256': 'f' * 64}}
+            self.assertEqual(tasks.validate_claude_session_reservation(
+                self.root, later_selection, later_selection['attempts'][-1]['launch_plan'], True,
+                later_selection['attempts'][-1]), session)
+            settlement = settled['history'][-1]['settlement']
+            self.assertEqual(settlement['evidence_class'], placement.SETTLEMENT_EVIDENCE_CLASS)
+            self.assertEqual(settlement['attributed_live_pids'], [])
+            self.assertGreater(settlement['scan_counts']['stat_readable'], 0)
+            self.assertTrue(placement.verify_lineage_settled(self.root, settled))
+            missing_class = copy.deepcopy(settled)
+            missing_class['history'][-1]['settlement'].pop('evidence_class')
+            self.assertFalse(placement.verify_lineage_settled(self.root, missing_class))
+            inspection = placement.capture_interruption_screen(self.root, settled, settled['attempts'][-1])
+            self.assertEqual(Path(inspection['path']).read_text(), 'Rate limit reached; try again later.\n')
+            self.assertEqual(inspection['matched'], 'rate limit')
+            self.assertEqual(inspection['attempt'], 1)
+            self.assertEqual(inspection['terminal_id'], opened['terminal_id'])
+            self.assertEqual(hashlib.sha256(Path(inspection['path']).read_bytes()).hexdigest(), inspection['sha256'])
+            settled['interruption_inspections'] = [inspection]
+            evidence = {'source': 'controller_screen', 'path': inspection['path'], 'sha256': inspection['sha256']}
+            verified = placement.verify_quota_interruption(self.root, settled, settled['attempts'][-1], evidence)
+            self.assertTrue(verified['screen_confirmed'])
+            self.assertFalse(verified['front_available'])
+            foreign = copy.deepcopy(settled)
+            foreign['interruption_inspections'][0]['attempt'] = 2
+            with self.assertRaisesRegex(ValueError, 'another attempt'):
+                placement.verify_quota_interruption(self.root, foreign, foreign['attempts'][-1], evidence)
+            with self.assertRaisesRegex(ValueError, 'not registered'):
+                placement.verify_quota_interruption(self.root, settled, settled['attempts'][-1],
+                                                     {**evidence, 'sha256': '0' * 64})
+            screen = Path(inspection['path'])
+            screen.write_text('Rate limit forged\n')
+            with self.assertRaisesRegex(ValueError, 'digest changed'):
+                placement.verify_quota_interruption(self.root, settled, settled['attempts'][-1], evidence)
+
+            # Synthetic Codex-shaped RPCs exercise real receipt and process checks;
+            # the only process started by this test remains inert Python.
+            from datetime import datetime, timedelta, timezone
+            codex = copy.deepcopy(settled)
+            attempt = codex['attempts'][-1]
+            attempt['kind'] = 'codex'
+            executable = str(NATIVE)
+            executable_sha = hashlib.sha256(Path(executable).read_bytes()).hexdigest()
+            plan = {'codex_home': str(self.home / 'codex-profile'), 'native_executable': executable,
+                    'native_executable_sha256': executable_sha}
+            plan_file = self.root / task / 'synthetic-codex-plan.json'
+            plan_file.write_text(json.dumps(plan))
+            attempt['plan'], attempt['launch_plan'] = str(plan_file), plan
+            plan_sha = hashlib.sha256(plan_file.read_bytes()).hexdigest()
+            started = datetime.fromisoformat(attempt['native_start']['intent_at'])
+            stopped_at = started + timedelta(microseconds=1)
+            observed_at = stopped_at + timedelta(microseconds=1)
+            def rpc(name, account, stamp):
+                path = self.root / task / name
+                body = {'id': 2, 'result': {'accountId': account, 'ordinaryUsageAllowed': False,
+                    'rateLimits': {'limitId': 'codex', 'spendControlReached': False,
+                                   'primary': {'usedPercent': 100, 'resetsAt': int(time.time()) + 3600}}}}
+                path.write_text(json.dumps(body))
+                path.chmod(0o600)
+                return {'source': 'fixed_rpc', 'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+                        'host': __import__('socket').gethostname(), 'codex_home': plan['codex_home'],
+                        'account_sha256': hashlib.sha256(account.encode()).hexdigest(), 'plan_sha256': plan_sha,
+                        'native_executable': executable, 'native_executable_sha256': executable_sha,
+                        'owner_epoch': placement.owner_epoch(codex), 'observed_at': stamp.isoformat(),
+                        'process_proof': {'pid': os.getpid(), 'start_identity': 'fixture', 'executable_sha256': executable_sha}}
+            later = rpc('later-rpc.json', 'same-account', observed_at)
+            later['interruption_context'] = {'task': task, 'attempt': 1, 'nonce': attempt['nonce'],
+                'terminal_id': opened['terminal_id'], 'native_end': inspection['native_end'],
+                'stopped_at': stopped_at.isoformat()}
+            codex['quota_rpc_history'] = [later]
+            check_rpc = lambda item: placement.verify_quota_interruption(self.root, codex, attempt, item)
+            self.assertEqual(check_rpc(later)['account_continuity'],
+                             'not proven (no pre-start receipt); same prepared home')
+            earlier = rpc('earlier-rpc.json', 'same-account', started - timedelta(seconds=1))
+            codex['quota_rpc_history'] = [earlier, later]
+            self.assertEqual(check_rpc(later)['account_continuity'], 'matching pre-start account hash; same prepared home')
+            mismatch = rpc('mismatch-rpc.json', 'different-account', started - timedelta(seconds=1))
+            codex['quota_rpc_history'] = [mismatch, later]
+            with self.assertRaisesRegex(ValueError, 'differs from pre-start'):
+                check_rpc(later)
+            for field in ('codex_home', 'native_executable_sha256'):
+                altered = dict(later, **{field: 'foreign'})
+                codex['quota_rpc_history'] = [altered]
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'identity changed'):
+                    check_rpc(altered)
+            # Exercise both real ledger adapters with the same fake native receiver.
+            attempt['native_session'] = '63203c83-4313-414d-a39a-981ab955448c'
+            codex['quota_rpc_history'] = [later]
+            tasks.save_task(self.root, codex)
+            command = tasks.parser().parse_args(['quota-interrupt', task, '--owner', self.owner,
+                '--receipt-sha256', later['sha256'], '--remainder', 'finish fixture'])
+            rpc_episode = tasks.run(command, self.root)['quota_episode']
+            self.assertEqual(rpc_episode['state'], 'question_delivery_pending')
+            self.assertEqual(rpc_episode['quota_status'], 'exhausted')
+            self.assertEqual(rpc_episode['account_continuity'], 'not proven (no pre-start receipt); same prepared home')
+            codex['quota_episode'] = {**rpc_episode, 'state': 'completed'}
+            codex['quota_rpc_history'] = []
+            tasks.save_task(self.root, codex)
+            command = tasks.parser().parse_args(['interruption-inspect', task, '--owner', self.owner])
+            captured = tasks.run(command, self.root)['inspection']
+            command = tasks.parser().parse_args(['quota-interrupt', task, '--owner', self.owner,
+                '--screen-ref', captured['path'], '--screen-sha256', captured['sha256'], '--remainder', 'finish fixture'])
+            episode = tasks.run(command, self.root)['quota_episode']
+            self.assertEqual(episode['state'], 'question_delivery_pending')
+            self.assertFalse(episode['front_available'])
+            self.assertEqual(episode['quota_status'], 'unknown')
+            self.assertEqual(episode['terminal_id'], opened['terminal_id'])
+            answer = {'kind': 'owner decision via question tool', 'task': task, 'request': episode['request_path'],
+                'verified_by_front': 'synthetic controller attestation', 'question': episode['question'],
+                'answer': episode['answer_by_choice']['wait_same'], 'asked_by': self.owner,
+                'at': datetime.now(timezone.utc).isoformat(), 'choice': 'wait_same',
+                'episode': {'harness': 'codex', 'generation': episode['generation'], 'owner_epoch': episode['owner_epoch'],
+                            'attempt': 1, 'terminal_id': opened['terminal_id']},
+                'lineage': {'digest': episode['lineage_digest']},
+                'granted': {'remainder_digest': episode['remainder_digest'], 'exclusions_digest': episode['exclusions_digest']}}
+            answer_path = self.root / task / 'synthetic-owner-answer.json'
+            answer_path.write_text(json.dumps(answer))
+            command = tasks.parser().parse_args(['quota-resolve', task, '--owner', self.owner,
+                '--decision-file', str(answer_path), '--decision-sha256', hashlib.sha256(answer_path.read_bytes()).hexdigest(),
+                '--decision-key', '/answer'])
+            resolved = tasks.run(command, self.root)['task']['quota_episode']
+            self.assertEqual(resolved['state'], 'quota_reset_wait')
+            self.assertTrue(resolved['front_available'])
+            self.assertEqual(resolved['front_evidence_class'], 'controller-attested decision file')
+
+    def exercise_hc_start(self, mode='ok'):
+        import placement
+        import inspect
+        world = self.world('hc')
+        task = self.auto_claude_task(route='hc')
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+        launch_file = self.root / task / 'launch.json'
+        launch_file.write_text(json.dumps(launch))
+        args = tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                                         '--hc-session', 'fixture', '--launch-file', str(launch_file)])
+        original = world.native
+        expected = ['claude', '--model', 'opus', '--effort', 'high', '--append-system-prompt-file',
+                    str(self.home / '.agents/profiles/dev.claude.md'), '--session-id',
+                    tasks.read_task(self.root, task)['attempts'][-1]['launch_plan']['native_session_id'], 'fixture prompt']
+        foreground_reads = [0]
+        foreground_frame = [None]
+        worker_process = [None]
+        if mode == 'preexisting':
+            worker_process[0] = subprocess.Popen([str(NATIVE), '60'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            self.addCleanup(worker_process[0].wait)
+            self.addCleanup(worker_process[0].terminate)
+            time.sleep(.05)
+        def native(argv, **kwargs):
+            if argv[:2] == ['hc', 'run'] and '--' in argv:
+                before = tasks.read_task(self.root, task)
+                self.assertEqual(before['attempts'][-1]['native_start']['state'], 'intent')
+                kinds = [item['kind'] for item in tasks.read_lineage_index(self.root, before['origin'])['entries']]
+                self.assertEqual(kinds[-2:], ['allocation_intent', 'start_intent'])
+            result = original(argv, **kwargs)
+            if argv[:2] == ['hc', 'run'] and '--' in argv:
+                time.sleep(.03)
+                child = worker_process[0] if mode == 'preexisting' else subprocess.Popen(
+                    [str(NATIVE), '60'], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                if mode != 'preexisting':
+                    self.addCleanup(child.wait)
+                    self.addCleanup(child.terminate)
+                worker_process[0] = child
+                item = world.terminals[result['address']]
+                item['created_ms'] = int(time.time() * 1000)
+                item['pid'] = child.pid
+                item['foreground'] = {'pid': child.pid, 'argv': expected + (['--print'] if mode == 'argv' else [])}
+                if mode == 'lost':
+                    raise TimeoutError('fixture response lost after hc process creation')
+            if argv[:3] == ['hc', 'get', '--json'] and argv[3] != 't1':
+                frames = [frame.frame for frame in inspect.stack() if frame.function == 'attest_live_process']
+                if frames:
+                    if frames[0] is not foreground_frame[0]:
+                        foreground_frame[0], foreground_reads[0] = frames[0], 0
+                    foreground_reads[0] += 1
+                    if mode == 'readback' and foreground_reads[0] == 2:
+                        result['foreground']['pid'] += 1
+            return result
+        with patch.object(placement, 'native', native):
+            if mode not in {'ok', 'reap_race'}:
+                error_type = TimeoutError if mode == 'lost' else ValueError
+                expected_error = {'lost': 'response lost', 'readback': 'foreground changed',
+                                  'argv': 'argv differs', 'preexisting': 'predates its start intent'}[mode]
+                with self.assertRaisesRegex(error_type, expected_error):
+                    tasks.run(args, self.root)
+                saved = tasks.read_task(self.root, task)
+                self.assertTrue(saved['attempts'][-1]['start_unknown'])
+                self.assertNotIn('quota_selection', saved)
+                if mode in {'argv', 'readback', 'preexisting'}:
+                    self.assertEqual(saved['attempts'][-1]['placement']['publication_state'], 'not-started')
+                runs = len([call for call in world.calls if call[:2] == ['hc', 'run'] and '--' in call])
+                if mode == 'lost':
+                    reconciled = tasks.run(tasks.parser().parse_args(['reconcile-start', task, '--owner', self.owner]), self.root)
+                    self.assertEqual(reconciled['reconciliation']['reason'], 'matched_process_but_missing_hc_run_receipt')
+                    self.assertEqual(reconciled['reconciliation']['matching_terminals'], 1)
+                    self.assertEqual(reconciled['task']['state'], 'needs-user')
+                    self.assertTrue(reconciled['task']['attempts'][-1]['start_unknown'])
+                    self.assertFalse(reconciled['task']['attempts'][-1].get('native_started', False))
+                    self.assertNotIn('creation_receipt', reconciled['task']['attempts'][-1]['placement'])
+                    original_address = reconciled['reconciliation']['terminal_id']
+                    duplicate = copy.deepcopy(world.terminals[original_address])
+                    duplicate['address'] = 'tduplicate'
+                    world.terminals['tduplicate'] = duplicate
+                    ambiguous = tasks.run(tasks.parser().parse_args(['reconcile-start', task, '--owner', self.owner]), self.root)
+                    self.assertEqual(ambiguous['reconciliation']['reason'], 'ambiguous_hc_terminal_inventory')
+                    self.assertEqual(ambiguous['reconciliation']['matching_terminals'], 2)
+                    world.terminals.pop('tduplicate')
+                    created_ms = world.terminals[original_address]['created_ms']
+                    world.terminals[original_address]['created_ms'] = created_ms - 3600000
+                    older = tasks.run(tasks.parser().parse_args(['reconcile-start', task, '--owner', self.owner]), self.root)
+                    self.assertEqual(older['reconciliation']['reason'], 'hc_reconciliation_unverified')
+                    self.assertIn('predates', older['reconciliation']['detail'])
+                    world.terminals[original_address]['created_ms'] = created_ms
+                with self.assertRaises(ValueError):
+                    tasks.run(args, self.root)
+                self.assertEqual(runs, len([call for call in world.calls if call[:2] == ['hc', 'run'] and '--' in call]))
+                return
+            try:
+                opened = tasks.run(args, self.root)['placement']
+            except (ValueError, OSError, KeyError, TypeError) as error:
+                self.fail('valid hc native start was refused: ' + str(error))
+            saved = tasks.read_task(self.root, task)
+            self.assertTrue(saved['attempts'][-1]['native_started'])
+            self.assertTrue(placement.verify_started_attempt(self.root, saved, saved['attempts'][-1]))
+            saved['attempts'][-1]['observed_model'] = 'opus'
+            saved['attempts'][-1]['observed_effort'] = 'high'
+            tasks.save_task(self.root, saved)
+            world.terminals[opened['pane']]['foreground']['argv'] = expected + ['--print']
+            transcript = self.root / task / 'hc-unread-transcript.jsonl'
+            transcript.write_text('{}\n')
+            observe = tasks.parser().parse_args(['observe', task, '--owner', self.owner,
+                '--transcript', str(transcript), '--launch-prompt', 'fixture prompt'])
+            with self.assertRaisesRegex(ValueError, 'argv differs'):
+                tasks.run(observe, self.root)
+            invalid = tasks.read_task(self.root, task)
+            self.assertIsNone(invalid['attempts'][-1]['observed_model'])
+            self.assertNotIn('quota_selection', invalid)
+            world.terminals[opened['pane']]['foreground']['argv'] = expected
+            tasks.save_task(self.root, saved)
+            bound = tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner,
+                '--pane', opened['pane'], '--terminal-id', opened['terminal_id']]), self.root)['task']
+            self.assertTrue(bound['attempts'][-1]['native_started'])
+            creation = json.loads(Path(opened['creation_receipt']).read_text())
+            creation['intent_sha256'] = '0' * 64
+            forged_path = self.root / task / 'foreign-creation.json'
+            forged_path.write_text(json.dumps(creation))
+            forged = {**opened, 'creation_receipt': str(forged_path),
+                      'creation_sha256': hashlib.sha256(forged_path.read_bytes()).hexdigest()}
+            with self.assertRaisesRegex(ValueError, 'foreign start intent'):
+                placement.check_receipt(forged)
+            with self.assertRaisesRegex(ValueError, 'has not finished'):
+                placement.verify_stopped_attempt(self.root, bound, bound['attempts'][-1])
+            world.terminals[opened['pane']]['state'] = 'finished'
+            with self.assertRaisesRegex(ValueError, 'process is still live'):
+                placement.verify_stopped_attempt(self.root, bound, bound['attempts'][-1])
+            if mode == 'reap_race':
+                with proc_read_race(worker_process[0], 'stat', PermissionError(13, 'injected')) as raced:
+                    with self.assertRaisesRegex(ValueError, 'process state is unavailable'):
+                        placement.verify_stopped_attempt(self.root, bound, bound['attempts'][-1])
+                self.assertEqual(raced, ['PermissionError'])
+                with proc_read_race(worker_process[0], 'stat') as raced:
+                    try:
+                        placement.verify_stopped_attempt(self.root, bound, bound['attempts'][-1])
+                    except ValueError as error:
+                        self.fail('a worker reaped between open and read was not treated as gone: ' + str(error))
+                self.assertEqual(raced, ['ProcessLookupError'])
+            worker_process[0].terminate()
+            worker_process[0].wait()
+            tasks.run(tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'needs-user',
+                '--note', 'fixture completed']), self.root)
+            settled = tasks.run(tasks.parser().parse_args(['settle', task, '--owner', self.owner,
+                '--session-id', '63203c83-4313-414d-a39a-981ab955448c', '--note', 'fixture completed',
+                '--evidence', 'fake receiver and OS process readback']), self.root)['task']
+            self.assertTrue(placement.verify_lineage_settled(self.root, settled))
+            settlement = settled['history'][-1]['settlement']
+            self.assertEqual(settlement['evidence_class'], placement.SETTLEMENT_EVIDENCE_CLASS)
+            self.assertEqual(settlement['attributed_live_pids'], [])
+
+    def test_auto_hc_does_not_create_before_native_start_verifier_exists(self):
+        self.exercise_hc_start()
+
+    def test_hc_stop_check_treats_a_worker_reaped_between_open_and_read_as_gone(self):
+        self.exercise_hc_start('reap_race')
+
+    def test_hc_start_response_loss_is_unknown_and_never_retried(self):
+        self.exercise_hc_start('lost')
+
+    def test_hc_start_refuses_changed_foreground_readback(self):
+        self.exercise_hc_start('readback')
+
+    def test_hc_start_refuses_argv_outside_recipe(self):
+        self.exercise_hc_start('argv')
+
+    def test_hc_start_refuses_process_predating_intent(self):
+        self.exercise_hc_start('preexisting')
+
+    def test_auto_allocation_records_frozen_launch_and_unused_shell(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.auto_claude_task()
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+        launch_file = self.root / task / 'launch.json'
+        launch_file.write_text(json.dumps(launch))
+        shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(shell.stdin.close)
+        self.addCleanup(shell.wait)
+        self.addCleanup(shell.terminate)
+        original = world.native
+        def native(argv, **kwargs):
+            result = original(argv, **kwargs)
+            if 'process-info' in argv and len(world.panes) >= 3 and argv[-1] == world.panes[-1]['pane_id']:
+                result['result']['process_info'] = {'shell_pid': shell.pid, 'foreground_processes': [
+                    {'pid': shell.pid, 'argv': ['/bin/sh', '-c', 'read value']}]}
+            return result
+        args = tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                                         '--herdr-session', 'fixture', '--launch-file', str(launch_file)])
+        with patch.object(placement, 'native', native):
+            raw_bind = tasks.parser().parse_args(['bind', task, '--owner', self.owner,
+                                                  '--pane', 'w1:p9', '--terminal-id', 'foreign'])
+            with self.assertRaisesRegex(ValueError, 'receipted allocation'):
+                tasks.run(raw_bind, self.root)
+            try:
+                allocated = tasks.run(args, self.root)['placement']
+            except (ValueError, KeyError) as error:
+                self.fail('valid managed allocation did not return a shell receipt: ' + str(error))
+            self.assertIn('unused_shell', allocated)
+            self.assertIn('launch_binding', allocated)
+            self.assertEqual(allocated['unused_shell']['pid'], shell.pid)
+            self.assertEqual(allocated['launch_binding']['path'], str(launch_file))
+            saved = tasks.read_task(self.root, task)['attempts'][-1]['placement']
+            self.assertEqual(saved['unused_shell'], allocated['unused_shell'])
+            bind = tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', allocated['pane'],
+                                              '--terminal-id', allocated['terminal_id']])
+            bound = tasks.run(bind, self.root)['task']
+            self.assertEqual(bound['state'], 'starting')
+            self.assertEqual(bound['attempts'][-1]['binding_state'], 'allocated_not_started')
+            self.assertTrue(tasks.lineage_zero_execution(self.root, bound)['no_prior_execution'])
+            changed = copy.deepcopy(bound)
+            changed['attempts'][-1]['placement']['unused_shell']['pid'] += 1
+            tasks.save_task(self.root, changed)
+            self.assertFalse(tasks.lineage_zero_execution(self.root, changed)['no_prior_execution'])
+            with self.assertRaisesRegex(ValueError, 'shell identity differs'):
+                tasks.run(bind, self.root)
+            tasks.save_task(self.root, bound)
+            started = copy.deepcopy(bound)
+            started['attempts'][-1]['native_started'] = True
+            self.assertFalse(tasks.lineage_zero_execution(self.root, started)['no_prior_execution'])
+            running = tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'running',
+                                                '--note', 'fixture', '--evidence', 'fixture'])
+            with self.assertRaisesRegex(ValueError, 'has not started'):
+                tasks.run(running, self.root)
+            before = self.creates(world)
+            launch_file.write_text(json.dumps(launch, indent=2))
+            with self.assertRaisesRegex(ValueError, 'immutable recipe'):
+                tasks.run(args, self.root)
+            self.assertEqual(self.creates(world), before)
+
+    def test_new_policy_hold_after_inventory_blocks_native_creation(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.task('herdr1')
+        before = self.creates(world)
+        original = placement.Herdr.create_group
+        def hold(backend, group, cwd):
+            record = tasks.read_task(self.root, task)
+            record['policy_hold'] = {'state': 'active', 'source': 'exclusion_violation', 'harness': 'codex'}
+            tasks.save_task(self.root, record)
+            return original(backend, group, cwd)
+        with patch.object(placement.Herdr, 'create_group', hold):
+            with self.assertRaisesRegex(ValueError, 'exclusion_violation_needs_owner'):
+                self.open(task)
+        self.assertEqual(self.creates(world), before)
+
+    def test_trust_drift_after_inventory_blocks_native_creation(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.task('herdr1')
+        before = self.creates(world)
+        original = placement.Herdr.create_group
+        def drift(backend, group, cwd):
+            (self.home / '.agents/codex-homes/dev/config.toml').write_text('')
+            return original(backend, group, cwd)
+        with patch.object(placement.Herdr, 'create_group', drift):
+            with self.assertRaisesRegex(ValueError, 'codex_trust_converge_required'):
+                self.open(task)
+        self.assertEqual(self.creates(world), before)
+
+    def test_hc_legacy_recipe_requires_native_verification(self):
+        world = self.world('hc')
+        task = self.task('hc')
+        record = tasks.read_task(self.root, task)
+        record['attempts'][-1].pop('launch_plan')
+        tasks.save_task(self.root, record)
+        recipe = {'source': 'legacy-native', 'fallback_reason': 'fixture', 'kind': 'codex',
+                  'model': 'model', 'effort': 'low', 'profile': 'dev', 'cwd': str(self.repo),
+                  'argv': ['codex', '--no-daemon', '-m', 'model', '-c', 'model_reasoning_effort=low',
+                           'fixture', '--dangerously-bypass-approvals-and-sandbox'],
+                  'env_set': {}, 'env_unset': []}
+        path = self.root / task / 'legacy-launch.json'
+        path.write_text(json.dumps(recipe))
+        args = tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                                          '--hc-session', 'fixture', '--launch-file', str(path)])
+        before = self.creates(world)
+        with self.assertRaisesRegex(ValueError, 'legacy native launch recipe verification is unavailable'):
+            tasks.run(args, self.root)
+        self.assertEqual(self.creates(world), before)
+        # Plan line 231: only the documented construction; everything else refuses before creation.
+        base = ['codex', '--no-daemon', '-m', 'model', '-c', 'model_reasoning_effort=low']
+        smuggled = {'generic config': base + ['-c', 'sandbox_mode="danger-full-access"', 'fixture'],
+                    'equal-form alias': ['codex', '--no-daemon', '--model=model', '-c', 'model_reasoning_effort=low', 'fixture'],
+                    'duplicate model': base[:4] + ['-m', 'model'] + base[4:] + ['fixture'],
+                    'option in the prompt slot': base + ['--full-auto'],
+                    'two prompts': base + ['fixture', 'second'],
+                    'no prompt': base,
+                    'another model': ['codex', '--no-daemon', '-m', 'other', '-c', 'model_reasoning_effort=low', 'fixture'],
+                    'another executable': ['bash'] + base[1:] + ['fixture']}
+        for name, argv in smuggled.items():
+            path.write_text(json.dumps(dict(recipe, argv=argv)))
+            with self.subTest(argv=name), self.assertRaisesRegex(ValueError, 'legacy native launch recipe'):
+                tasks.run(args, self.root)
+            self.assertEqual(self.creates(world), before)
+        record = tasks.read_task(self.root, task)
+        self.assertFalse(tasks.placement.verify_legacy_recipe(self.root, dict(record, quota_policy='auto-v1'),
+                                                              record['attempts'][-1], dict(recipe, argv=base + ['fixture'])))
+        claude = dict(record['attempts'][-1], kind='claude', model='sonnet', effort='medium', launch_options=[])
+        documented = ['claude', 'fixture', '--model', 'sonnet', '--effort', 'medium']
+        self.assertTrue(tasks.placement.verify_legacy_recipe(self.root, record, claude, {'argv': documented}))
+        for name, argv in (('extra settings', documented + ['--settings', '/tmp/x']),
+                           ('print in the prompt slot', ['claude', '--print', '--model', 'sonnet', '--effort', 'medium'])):
+            with self.subTest(claude=name):
+                self.assertFalse(tasks.placement.verify_legacy_recipe(self.root, record, claude, {'argv': argv}))
+        recipe['argv'].pop()
+        path.write_text(json.dumps(recipe))
+        try:
+            opened = tasks.run(args, self.root)
+        except ValueError as error:
+            self.fail('the documented legacy-native Codex construction must open: ' + str(error))
+        self.assertIn('placement', opened)
+
+    def test_hc_worker_recipe_cannot_change_frozen_prompt(self):
+        world = self.world('hc')
+        task = self.task('hc')
+        recipe = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'frozen request']), self.root)
+        recipe['argv'][-1] = 'different request'
+        path = self.root / task / 'tampered-launch.json'
+        path.write_text(json.dumps(recipe))
+        args = tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                                          '--hc-session', 'fixture', '--launch-file', str(path)])
+        before = self.creates(world)
+        with self.assertRaisesRegex(ValueError, 'immutable profile/session/options'):
+            tasks.run(args, self.root)
+        self.assertEqual(self.creates(world), before)
+        recipe['argv'][-1] = 'frozen request'
+        path.write_text(json.dumps(recipe))
+        self.assertIn('placement', tasks.run(args, self.root))
+        self.assertGreater(len(self.creates(world)), len(before))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.home = self.root / 'home'
+        self.home.mkdir(mode=0o700)
+        self.managed = self.home / 'ManagedProjects'
+        self.managed.mkdir(mode=0o700)
+        self.repo = self.managed / 'repo'
+        self.repo.mkdir(mode=0o700)
         self.owner = '/fixture/socket#w1:p1'
 
     def world(self, route='herdr1'):
@@ -192,26 +1125,233 @@ class PlacementTest(unittest.TestCase):
         os.environ['HC_SESSION'] = 'fixture'
         return world
 
-    def task(self, route='herdr1'):
+    def task(self, route='herdr1', kind='codex'):
+        if not (self.repo / '.git').exists():
+            subprocess.run(['git', 'init', '-q', str(self.repo)], check=True)
+        main = self.home / '.codex/config.toml'
+        profile = self.home / '.agents/codex-homes/dev/config.toml'
+        main.parent.mkdir(parents=True, exist_ok=True)
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        table = '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(self.repo))
+        for config in (main, profile):
+            prior = config.read_text() if config.exists() else ''
+            if table not in prior:
+                config.write_text(prior + table)
+        patch.object(Path, 'home', return_value=self.home).start()
+        self.addCleanup(patch.stopall)
         new = tasks.run(tasks.parser().parse_args(['new', '--owner', self.owner,
-            '--topic', 'fixture', '--cwd', str(self.root), '--scope', 'fixture',
-            '--acceptance', 'fixture', '--linear-waiver', 'fixture owner waiver']), self.root)['task']
+            '--topic', 'fixture', '--cwd', str(self.repo), '--scope', 'fixture',
+            '--acceptance', 'fixture', '--linear-waiver', 'fixture owner waiver', *legacy_new_args(self.root, self.owner),
+            '--workspace-mode', 'repository_read']), self.root)['task']
         plan = self.root / ('plan-'+new['id']+'.json')
-        recipe = dict(route=route, harness='codex', profile='dev', launch_ready=True,
-                      argv=['codex', '--no-daemon', '-m', 'model', '-c', 'model_reasoning_effort=low'],
+        argv = (['codex', '--no-daemon', '-m', 'model', '-c', 'model_reasoning_effort=low']
+                if kind == 'codex' else ['claude', '--model', 'model', '--effort', 'low'])
+        recipe = dict(route=route, harness=kind, profile='dev', launch_ready=True,
+                      argv=argv,
                       env_set={}, env_unset=[])
         plan.write_text(json.dumps(recipe))
         tasks.run(tasks.parser().parse_args(['attempt', new['id'], '--owner', self.owner,
-            '--kind', 'codex', '--model', 'model', '--effort', 'low', '--profile', 'dev',
+            '--kind', kind, '--model', 'model', '--effort', 'low', '--profile', 'dev',
             '--route', route, '--plan', str(plan), '--reason', 'fixture']), self.root)
         return new['id']
 
-    def open(self, task, route='herdr1', command='worker-open', extra=(),session='fixture'):
+    def auto_claude_task(self, route='herdr1'):
+        import placement
+        patch.object(Path, 'home', return_value=self.home).start()
+        self.addCleanup(patch.stopall)
+        fixture_bin = self.home / 'bin'
+        fixture_bin.mkdir()
+        (fixture_bin / 'claude').symlink_to(NATIVE)
+        patch.dict(os.environ, {'PATH': str(fixture_bin) + os.pathsep + os.environ['PATH']}).start()
+        setup = self.managed / 'setup'
+        setup.mkdir()
+        subprocess.run(['git', 'init', '-q', str(setup)], check=True)
+        sources = setup / 'cookbooks/claude-code/files/instructions/generated'
+        sources.mkdir(parents=True)
+        (sources / 'common.claude.md').write_text('common fixture')
+        (sources / 'dev.claude.md').write_text('dev fixture')
+        profile = self.home / '.agents/profiles/dev.claude.md'
+        profile.parent.mkdir(parents=True)
+        rendered = b'common fixture\ndev fixture'
+        profile.write_bytes(rendered)
+        origin = legacy_new_args(self.root, self.owner)
+        origin[origin.index('--quota-policy') + 1] = 'auto-v1'
+        pos = origin.index('--legacy-reason')
+        del origin[pos:pos + 2]
+        task = tasks.run(tasks.parser().parse_args(['new', '--owner', self.owner, '--topic', 'fixture',
+            '--cwd', str(self.repo), '--scope', 'task-local', '--acceptance', 'fixture',
+            '--linear-waiver', 'fixture', *origin]), self.root)['task']
+        directory = self.root / task['id']
+        plan_file = directory / 'plan.json'
+        native_session = str(uuid.uuid4())
+        plan = {'harness': 'claude', 'profile': 'dev', 'route': route, 'model': 'opus', 'effort': 'high',
+                'cwd': str(self.repo), 'launch_ready': True, 'task_id': task['id'],
+                'owner_epoch': placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
+                'profile_file': str(profile), 'source_root': str(sources),
+                'instruction_bytes': len(rendered), 'instruction_sha256': hashlib.sha256(rendered).hexdigest(),
+                'native_session_id': native_session,
+                'claude_config_home': str(self.home / '.claude'),
+                'argv': ['claude', '--model', 'opus', '--effort', 'high', '--append-system-prompt-file', str(profile),
+                         '--session-id', native_session],
+                'env_set': {'CLAUDE_CODE_DISABLE_CLAUDE_MDS': '1'}, 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL']}
+        plan_file.write_text(json.dumps(plan))
+        selection = {'schema': 'quota-selection-request-v1', 'task_id': task['id'],
+            'owner_epoch': placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
+            'work_type': 'Documents, PRDs', 'stage': None, 'review_author': None, 'failed_check': False,
+            'long_work': False, 'base_models': None, 'profile': 'dev', 'route': route,
+            'allowed_harnesses': ['claude'], 'required_tools': [],
+            'plans': {'claude': {'path': str(plan_file), 'sha256': hashlib.sha256(plan_file.read_bytes()).hexdigest()}}}
+        request = directory / 'selection.json'
+        request.write_text(json.dumps(selection))
+        tasks.run(tasks.parser().parse_args(['quota', task['id'], '--owner', self.owner, '--selection-file', str(request),
+            '--selection-sha256', hashlib.sha256(request.read_bytes()).hexdigest()]), self.root)
+        tasks.run(tasks.parser().parse_args(['attempt', task['id'], '--owner', self.owner, '--kind', 'claude',
+            '--model', 'opus', '--effort', 'high', '--profile', 'dev', '--route', route,
+            '--plan', str(plan_file), '--reason', 'fixture']), self.root)
+        return task['id']
+
+    AGY_LABELS = {'gemini-4-hydrogen-low': 'Gemini 4 Hydrogen (Low)', 'gemini-4-hydrogen-medium': 'Gemini 4 Hydrogen (Medium)',
+                  'gemini-4-hydrogen-high': 'Gemini 4 Hydrogen (High)', 'gemini-4-neon-high': 'Gemini 4 Neon (High)',
+                  'gemini-4-neon-xhigh': 'Gemini 4 Neon (XHigh)'}
+
+    def auto_agy_task(self, route='herdr1', reserve=True):
+        """An auto-v1 agy task through real new/quota/attempt, with an inert executable as the native agy."""
+        import agy
+        import placement
+        patch.object(Path, 'home', return_value=self.home).start()
+        self.addCleanup(patch.stopall)
+        fixture_bin = self.home / 'bin'
+        fixture_bin.mkdir(exist_ok=True)
+        if not (fixture_bin / 'agy').exists():
+            (fixture_bin / 'agy').symlink_to(NATIVE)
+        patch.dict(os.environ, {'PATH': str(fixture_bin) + os.pathsep + os.environ['PATH']}).start()
+        origin = legacy_new_args(self.root, self.owner)
+        origin[origin.index('--quota-policy') + 1] = 'auto-v1'
+        pos = origin.index('--legacy-reason')
+        del origin[pos:pos + 2]
+        task = tasks.run(tasks.parser().parse_args(['new', '--owner', self.owner, '--topic', 'agy fixture',
+            '--cwd', str(self.repo), '--scope', 'task-local', '--acceptance', 'fixture',
+            '--linear-waiver', 'fixture', *origin]), self.root)['task']
+        directory = self.root / task['id']
+        executable = NATIVE
+        digest = agy.executable_digest(executable)
+        catalog = directory / 'agy-catalog.json'
+        catalog.write_text(json.dumps({'schema': 'agy-catalog-v1', 'executable': str(executable),
+            'executable_sha256': digest,
+            'models': [{'id': name, 'label': label} for name, label in self.AGY_LABELS.items()]}))
+        plan = {'harness': 'agy', 'route': route, 'cwd': str(self.repo), 'profile': 'dev',
+                'model': 'gemini-4-hydrogen-medium', 'effort': 'medium', 'reason': 'owner agy cell',
+                'task_id': task['id'], 'owner_epoch': placement.owner_epoch(task),
+                'origin_receipt_sha256': task['origin']['receipt_sha256'], 'profile_isolated': False,
+                'launch_ready': False, 'native_route_supported': True, 'profile_file': None,
+                'instruction_bytes': None, 'instruction_sha256': None,
+                'argv': ['agy', '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium'],
+                'env_set': {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}, 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL'],
+                'catalog_path': str(catalog), 'catalog_sha256': hashlib.sha256(catalog.read_bytes()).hexdigest(),
+                'native_executable': str(executable), 'native_executable_sha256': digest}
+        plan_file = directory / 'agy-plan.json'
+        plan_file.write_text(json.dumps(plan))
+        selection = {'schema': 'quota-selection-request-v1', 'task_id': task['id'],
+            'owner_epoch': placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
+            'work_type': 'Implementation, well specified', 'stage': None, 'review_author': None,
+            'failed_check': False, 'long_work': False, 'base_models': None, 'profile': 'dev', 'route': route,
+            'allowed_harnesses': ['agy'], 'required_tools': [],
+            'plans': {'agy': {'path': str(plan_file), 'sha256': hashlib.sha256(plan_file.read_bytes()).hexdigest()}}}
+        request = directory / 'selection.json'
+        request.write_text(json.dumps(selection))
+        tasks.run(tasks.parser().parse_args(['quota', task['id'], '--owner', self.owner, '--selection-file',
+            str(request), '--selection-sha256', hashlib.sha256(request.read_bytes()).hexdigest()]), self.root)
+        self.agy_plan_file = plan_file
+        if reserve:
+            tasks.run(tasks.parser().parse_args(self.agy_reserve_argv(task['id'], route=route)), self.root)
+        return task['id']
+
+    def agy_reserve_argv(self, task, **override):
+        values = dict(kind='agy', model='gemini-4-hydrogen-medium', effort='medium', profile='dev',
+                      route='herdr1', plan=str(self.agy_plan_file))
+        values.update(override)
+        return ['attempt', task, '--owner', self.owner, '--kind', values['kind'], '--model', values['model'],
+                '--effort', values['effort'], '--profile', values['profile'], '--route', values['route'],
+                '--default-plan', values['plan'], '--reason', 'owner agy cell']
+
+    def agy_launch(self, task, prompt='fixture prompt', name='launch.json'):
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', prompt]), self.root)
+        path = self.root / task / name
+        path.write_text(json.dumps(launch))
+        return launch, path
+
+    def agy_native(self, world, launch):
+        """Wrap NativeWorld: agent start spawns an inert process whose foreground argv the test controls."""
+        import placement
+        shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(shell.stdin.close)
+        self.addCleanup(shell.wait)
+        self.addCleanup(shell.terminate)
+        state = {'process': None, 'argv': list(launch['argv']), 'pid': None, 'starts': 0,
+                 'on_pane_read': None, 'pre_start': None, 'lose_reply': False}
+        original = world.native
+        def native(argv, **kwargs):
+            args = argv[3:] if argv and argv[0] == 'herdr' else []
+            if args[:2] == ['pane', 'run']:
+                world.calls.append(copy.deepcopy(argv))
+                return {'result': {}}
+            if args[:2] == ['pane', 'read']:
+                world.calls.append(copy.deepcopy(argv))
+                if state['on_pane_read']:
+                    state['on_pane_read']()
+                return '$ '
+            if args[:2] == ['agent', 'start']:
+                world.calls.append(copy.deepcopy(argv))
+                state['starts'] += 1
+                self.assertEqual(args[args.index('--') + 1:], launch['argv'][1:])
+                time.sleep(.03)
+                child = subprocess.Popen([str(NATIVE), '60'],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, start_new_session=True)
+                self.addCleanup(child.wait)
+                self.addCleanup(child.terminate)
+                state['process'] = child
+                world.panes[-1].update(agent='agy', name=args[2], agent_status='working', pid=child.pid)
+                if state['lose_reply']:
+                    raise ValueError('native response lost after start')
+                return {'result': {'started': True}}
+            result = original(argv, **kwargs)
+            if 'process-info' in argv and len(world.panes) >= 3 and argv[-1] == world.panes[-1]['pane_id']:
+                child = state['process']
+                if child is None and state['pre_start']:
+                    result['result']['process_info'] = copy.deepcopy(state['pre_start'])
+                else:
+                    foreground = {'pid': state['pid'] or (child.pid if child else shell.pid),
+                                  'argv': state['argv'] if child else ['/bin/sh', '-c', 'read value']}
+                    result['result']['process_info'] = {'shell_pid': shell.pid, 'foreground_processes': [foreground]}
+            return result
+        patch.object(placement, 'native', native).start()
+        return state
+
+    def agy_started(self, prompt='fixture prompt'):
+        """Fresh agy worker: real launch-command → worker-open → pending bind → worker-start."""
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        launch, path = self.agy_launch(task, prompt)
+        state = self.agy_native(world, launch)
+        opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)['placement']
+        tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', opened['pane'],
+            '--terminal-id', opened['terminal_id']]), self.root)
+        try:
+            tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+        except (ValueError, KeyError, OSError) as error:
+            self.fail('valid agy native start was refused: ' + str(error))
+        return world, task, launch, state
+
+    def open(self, task, route='herdr1', command='worker-open', extra=(),session='fixture',prompt='fixture prompt'):
         argv = [command, task, '--owner', self.owner,
                 '--hc-session' if route == 'hc' else '--herdr-session', session, *extra]
         if route == 'hc' and command == 'worker-open':
             recipe = tasks.run(tasks.parser().parse_args(['launch-command', task,
-                '--owner', self.owner, '--prompt', 'fixture prompt']), self.root)
+                '--owner', self.owner, '--prompt', prompt]), self.root)
             path = self.root / task / 'launch-1.json'
             path.write_text(json.dumps(recipe))
             argv += ['--launch-file', str(path)]
@@ -404,7 +1544,8 @@ class PlacementTest(unittest.TestCase):
             reviewer=self.open(self.task(route),route)['placement']
             self.assertEqual(reviewer['group_key'],old['group_key']);self.assertNotEqual(reviewer['tab_id'],old['tab_id'])
             record['state']='retry';record['attempts'][-1].update(native_session=session,observed_session=session,
-                observed_model='model',observed_effort='low')
+                observed_model='model',observed_effort='low',
+                original_launch_request={'prompt':'fixture prompt'})
             tasks.save_task(self.root,record)
             tasks.run(tasks.parser().parse_args(['attempt',task,'--owner',self.owner,'--kind','codex',
                 '--model','model','--effort','low','--profile','dev','--route',route,'--reuse-agent','--reason','fixture correction']),self.root)
@@ -412,7 +1553,7 @@ class PlacementTest(unittest.TestCase):
                 world.panes.remove(worker)
                 world.tabs[old['workspace_id']]=[t for t in world.tabs[old['workspace_id']] if t['tab_id']!=old['tab_id']]
             else:worker['state']='finished'
-            resumed=self.open(task,route)['placement']
+            resumed=self.open(task,route,prompt='correction')['placement']
             self.assertEqual(resumed['group_key'],old['group_key']);self.assertNotEqual(resumed['tab_id'],old['tab_id'])
             saved=tasks.read_task(self.root,task)
             self.assertEqual(saved['attempts'][0]['placement'],old)
@@ -825,7 +1966,7 @@ class PlacementTest(unittest.TestCase):
         world,task,worker=self.live_worker('hc')
         path=self.root/task/'helper-launch.json'
         path.write_text(json.dumps(dict(argv=['codex','--no-daemon','-m','helper-model','helper prompt'],
-            env_set={'PATH':'/controller/path'},env_unset=[],cwd=str(self.root))))
+            env_set={'PATH':'/controller/path'},env_unset=[],cwd=str(self.repo))))
         options=('--kind','codex','--agent-name','helper','--launch-file',str(path))
         world.proof=world.worker_proof
         self.assertIn('refused',self.helper_call(task,'hc',extra=options))
@@ -908,7 +2049,7 @@ class PlacementTest(unittest.TestCase):
         self.assertEqual(world.doc,before)
 
     def test_saved_machine_cwd_receipt_and_no_local_fallback(self):
-        world=self.world();task=self.task()
+        world=self.world();task=self.task(kind='claude')
         result=self.open(task,session='remote',extra=('--machine','machine-id','--remote-cwd','/trusted/cos-'+task+'-1'))
         member=result['placement']
         self.assertTrue(member['pane'].startswith('machine:machine-id#'))
@@ -921,7 +2062,11 @@ class PlacementTest(unittest.TestCase):
         self.assertFalse(any('COS_' in value for c in create for value in c if '=' in value))
         self.assertTrue(self.open(task,session='remote',extra=('--machine','machine-id','--remote-cwd',member['cwd']))['already_open'])
         before=self.creates(world)
-        with self.assertRaises(ValueError):self.open(self.task(),extra=('--machine','wrong','--remote-cwd','/trusted/cos-other'))
+        with self.assertRaises(ValueError):self.open(self.task(kind='claude'),extra=('--machine','wrong','--remote-cwd','/trusted/cos-other'))
+        self.assertEqual(self.creates(world),before)
+        codex=self.task()
+        with self.assertRaisesRegex(ValueError, 'remote Codex'):
+            self.open(codex,session='remote',extra=('--machine','machine-id','--remote-cwd','/trusted/cos-'+codex+'-1'))
         self.assertEqual(self.creates(world),before)
 
     def test_displaced_group_requires_explicit_reconciliation_before_new_generation(self):
@@ -1197,7 +2342,7 @@ class PlacementTest(unittest.TestCase):
     def test_anchor_each_native_identity_and_foreground_gate(self):
         import placement
         for route in ['herdr1','hc']:
-            world=self.world(route);self.root=Path(self.tmp.name)/('anchor-'+route);self.root.mkdir()
+            world=self.world(route);self.root=Path(self.tmp.name)/('anchor-'+route);self.root.mkdir(mode=0o700)
             self.open(self.task(route),route)
             group=next(iter(placement.read_registry(self.root)['groups'].values()))
             backend=placement.adapter(self.owner,tasks.parser().parse_args(['worker-open','0'*16,
@@ -1631,7 +2776,8 @@ for line in sys.stdin:
         repo=Path(__file__).resolve().parents[6]
         command=['bash',str(repo/'cookbooks/claude-code/files/hooks/test-cos-worker-wait-loop.sh'),
                  str(Path(__file__).resolve().parents[1]/'references/dispatch.md')]
-        result=subprocess.run(command,cwd=repo,capture_output=True,text=True,timeout=90)
+        # The harness also runs the W01/W06 documented-block tests; a mutated watch runs to its bounds.
+        result=subprocess.run(command,cwd=repo,capture_output=True,text=True,timeout=300)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
     def test_exact_distribution_includes_allocator(self):
@@ -1644,7 +2790,7 @@ for line in sys.stdin:
         for case in ['missing','path','sha256','kind','agent_name']:
             world,task,worker=self.fresh_worker('recipe-'+case,'hc')
             path=self.root/task/'helper-launch.json'
-            path.write_text(json.dumps(dict(argv=['codex','--no-daemon'],env_set={'PATH':'/controller/path'},env_unset=[],cwd=str(self.root))))
+            path.write_text(json.dumps(dict(argv=['codex','--no-daemon'],env_set={'PATH':'/controller/path'},env_unset=[],cwd=str(self.repo))))
             options=('--kind','codex','--agent-name','helper','--launch-file',str(path))
             ref=self.helper_call(task,'hc','helper-delegate',extra=('--ordinal','1',*options))['authority']
             if case=='missing':self.rewrite_authority(task,ref,lambda b:b['recipes'].clear())
@@ -1807,7 +2953,7 @@ for line in sys.stdin:
     def test_zero_effect_group_failure_allows_subsequent_open(self):
         import placement
         for route in ['herdr1','hc']:
-            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir(mode=0o700)
             world=self.world(route);first=self.task(route);original=world.native
             def failed(argv,**kwargs):
                 if (argv[0]=='herdr' and argv[3:5]==['workspace','create']) or (argv[0]=='hc' and argv[1]=='run'):
@@ -1826,7 +2972,7 @@ for line in sys.stdin:
         import placement
         for route in ['herdr1','hc']:
             with self.subTest(route=route):
-                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir(mode=0o700)
                 world=self.world(route);first=self.task(route);original=world.native
                 pending=False
                 def refused(argv,**kwargs):
@@ -1859,7 +3005,7 @@ for line in sys.stdin:
         import placement
         for route in ['herdr1','hc']:
             with self.subTest(route=route):
-                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir(mode=0o700)
                 world=self.world(route);original=world.native
                 backend=(placement.Herdr if route=='herdr1' else placement.Hc)(self.owner,'fixture',None,world.proof)
                 before=placement.inventory_fingerprint(backend.inventory())
@@ -1878,7 +3024,7 @@ for line in sys.stdin:
         import placement
         for route in ['herdr1','hc']:
             with self.subTest(route=route):
-                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+                patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir(mode=0o700)
                 world=self.world(route);original=world.native;first=self.task(route)
                 def partial(argv,**kwargs):
                     result=original(argv,**kwargs)
@@ -1896,7 +3042,7 @@ for line in sys.stdin:
     def test_preview_refuses_moved_or_unsettled_members(self):
         import placement
         for route in ['herdr1','hc']:
-            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir(mode=0o700)
             world=self.world(route);member=self.open(self.task(route),route)['placement'];wid=member['workspace_id']
             if route=='herdr1':
                 worker=next(p for p in world.panes if p['terminal_id']==member['terminal_id'])
@@ -1918,10 +3064,10 @@ for line in sys.stdin:
             self.assertEqual(len(self.preview(route)['candidates']),1)
 
     def test_symlinked_cos_state_dir_remains_compatible(self):
-        real=self.root/'real';real.mkdir();alias=self.root/'alias';alias.symlink_to(real,target_is_directory=True)
+        real=self.root/'real';real.mkdir(mode=0o700);alias=self.root/'alias';alias.symlink_to(real,target_is_directory=True)
         env=dict(os.environ,COS_STATE_DIR=str(alias),PYTHONDONTWRITEBYTECODE='1')
         argv=[sys.executable,str(Path(tasks.__file__)),'new','--owner','fixture#controller','--topic','symlink',
-              '--cwd',str(self.root),'--scope','fixture','--acceptance','fixture','--linear-waiver','fixture']
+              '--cwd',str(self.root),'--scope','fixture','--acceptance','fixture','--linear-waiver','fixture', *legacy_new_args(real, 'fixture#controller')]
         result=subprocess.run(argv,env=env,capture_output=True,text=True)
         self.assertEqual(result.returncode,0,result.stderr)
         task=json.loads(result.stdout)['task']['id']
@@ -1965,7 +3111,7 @@ for line in sys.stdin:
     def test_preview_hidden_hc_and_foreground_are_refused(self):
         import placement
         for route in ['herdr1','hc']:
-            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir()
+            patch.stopall();self.root=Path(self.tmp.name)/route;self.root.mkdir(mode=0o700)
             world=self.world(route);member=self.open(self.task(route),route)['placement'];self.settled_fixture(member)
             wid=member['workspace_id']
             if route=='herdr1':
@@ -2344,7 +3490,7 @@ for line in sys.stdin:
     def test_hc_known_publication_rechecks_controller_and_result(self):
         import placement
         for controller_present in [False,True]:
-            patch.stopall();self.root=Path(self.tmp.name)/('publication-'+str(controller_present));self.root.mkdir()
+            patch.stopall();self.root=Path(self.tmp.name)/('publication-'+str(controller_present));self.root.mkdir(mode=0o700)
             world,_=self.terse_hc();member=self.open(self.task('hc'),'hc')['placement']
             registry=placement.read_registry(self.root);group=registry['groups'][member['group_key']]
             world.doc['spaces']=[s for s in world.doc['spaces'] if s['id']!=group['workspace_id']]
@@ -2410,6 +3556,563 @@ for line in sys.stdin:
         member=dict(allocation_id='allocation',publication_state='not-started')
         with self.assertRaises(ValueError):placement.recorded_publication_state(dict(members=[member,dict(member)]),member)
 
+
+    def test_placement_agy_default_recipe_exact_first_and_resume_argv(self):
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        try:
+            launch, path = self.agy_launch(task)
+        except (ValueError, KeyError) as error:
+            self.fail('valid agy launch-command was refused: ' + str(error))
+        saved = tasks.read_task(self.root, task)['attempts'][-1]
+        log = str(self.root / task / 'agy-cli-1.log')
+        self.assertEqual(launch['argv'], ['agy', '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium',
+                                          '--log-file', log, '--prompt-interactive', 'fixture prompt'])
+        self.assertEqual((saved.get('original_launch_request') or {}).get('prompt'), 'fixture prompt')
+        tampered = {
+            'positional prompt': lambda a: a[:-2] + ['fixture prompt'],
+            'missing -i flag': lambda a: a[:-2] + ['fixture prompt', 'fixture prompt'],
+            'duplicate interactive prompt': lambda a: a + ['--prompt-interactive', 'fixture prompt'],
+            'changed prompt': lambda a: a[:-1] + ['other prompt'],
+            'log path': lambda a: a[:6] + [str(self.root / 'elsewhere.log')] + a[7:],
+            'invented UUID': lambda a: a[:1] + ['--conversation', str(uuid.uuid4())] + a[1:],
+            'print mode': lambda a: a + ['--print'],
+        }
+        for name, change in tampered.items():
+            bad = self.root / task / ('bad-%d.json' % len(world.calls))
+            bad.write_text(json.dumps(dict(launch, argv=change(list(launch['argv'])))))
+            with self.subTest(recipe=name), self.assertRaisesRegex(ValueError, 'agy launch recipe differs'):
+                tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                    '--herdr-session', 'fixture', '--launch-file', str(bad)]), self.root)
+            self.assertEqual(self.creates(world), [])
+        with self.assertRaisesRegex(ValueError, 'frozen'):
+            self.agy_launch(task, 'a different first prompt', 'other.json')
+        # Resume: the allocator recipe for a new tab must carry the same native UUID and the
+        # distinct frozen turn; the original first request is never replaced.
+        import placement
+        session = str(uuid.uuid4())
+        current = tasks.read_task(self.root, task)
+        resumed = dict(current['attempts'][-1], number=2, reuse=True, resume_session=session,
+                       turn_launch_request={'prompt': 'resume turn'})
+        resumed.pop('original_launch_request', None)
+        current['attempts'].append(resumed)
+        expected = ['agy', '--conversation', session, '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium',
+                    '--log-file', str(self.root / task / 'agy-cli-2.log'), '--prompt-interactive', 'resume turn']
+        recipe = dict(launch, argv=expected)
+        good = self.root / task / 'resume.json'
+        good.write_text(json.dumps(recipe))
+        args = type('Args', (), {'hc_session': None, 'launch_file': str(good)})()
+        try:
+            self.assertEqual(placement.launch_recipe(self.root, current, resumed, args)['argv'], expected)
+        except ValueError as error:
+            self.fail('valid same-UUID resume recipe was refused: ' + str(error))
+        for name, argv in {'other UUID': expected[:2] + [str(uuid.uuid4())] + expected[3:],
+                           'no UUID': expected[:1] + expected[3:],
+                           'first prompt resent': expected[:-1] + ['fixture prompt'],
+                           'codex resume syntax': ['agy', 'resume', session] + expected[3:]}.items():
+            bad = self.root / task / ('resume-bad-%s.json' % name.replace(' ', '-'))
+            bad.write_text(json.dumps(dict(recipe, argv=argv)))
+            args.launch_file = str(bad)
+            with self.subTest(resume=name), self.assertRaisesRegex(ValueError, 'agy launch recipe differs'):
+                placement.launch_recipe(self.root, current, resumed, args)
+        self.assertEqual(current['attempts'][0]['original_launch_request']['prompt'], 'fixture prompt')
+
+    def test_process_facts_records_agy_conversation_uuid(self):
+        import placement
+        session = str(uuid.uuid4())
+        facts = placement.process_facts(['agy', '--conversation', session, '--model', 'gemini-4-hydrogen-medium',
+                                         '--effort', 'medium', '--prompt-interactive', 'turn'])
+        self.assertEqual((facts['program'], facts['native_session']), ('agy', session))
+        for argv in (['agy', '--conversation', session.upper()], ['agy', '--conversation', 'not-a-uuid'],
+                     ['agy', '--conversation=' + session], ['agy', '--model', session]):
+            with self.subTest(argv=argv):
+                self.assertIsNone(placement.process_facts(argv)['native_session'])
+        self.assertIsNone(placement.process_facts(['agy', '--model', 'm', '--prompt-interactive', 'x'])['native_session'])
+
+    def test_live_started_argv_must_equal_frozen_recipe(self):
+        import placement
+        world, task, launch, state = self.agy_started()
+        saved = tasks.read_task(self.root, task)
+        self.assertEqual(saved['attempts'][-1]['native_start']['state'], 'started')
+        try:
+            self.assertTrue(placement.verify_started_attempt(self.root, saved, saved['attempts'][-1]))
+            placement.verify_agy_started(self.root, saved, saved['attempts'][-1])
+        except ValueError as error:
+            self.fail('valid live agy argv was refused: ' + str(error))
+        argv = list(launch['argv'])
+        drifts = {
+            'auto mode': argv + ['--mode', 'auto'],
+            'permission bypass': argv[:1] + ['--dangerously-skip-permissions'] + argv[1:],
+            'wrong effort': [value if value != 'medium' else 'high' for value in argv],
+            'print': argv + ['--print'],
+            'continue': argv + ['--continue'],
+            'resume alias': argv[:1] + ['--resume', str(uuid.uuid4())] + argv[1:],
+        }
+        for name, live in drifts.items():
+            state['argv'] = live
+            with self.subTest(drift=name):
+                with self.assertRaisesRegex(ValueError, 'argv differs'):
+                    placement.verify_started_attempt(self.root, saved, saved['attempts'][-1])
+                with self.assertRaisesRegex(ValueError, 'argv differs|not verified'):
+                    placement.verify_agy_started(self.root, saved, saved['attempts'][-1])
+                with self.assertRaises(ValueError):
+                    tasks.run(tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'running',
+                        '--note', 'x', '--evidence', 'x']), self.root)
+        state['argv'] = argv
+        self.assertEqual(tasks.read_task(self.root, task)['state'], saved['state'])
+        self.assertEqual(state['starts'], 1)
+
+    def test_bind_requires_allocator_placement_and_native_start_receipt(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        launch, path = self.agy_launch(task)
+        state = self.agy_native(world, launch)
+        for pane in ('w1:p1', 'machine:remote#w9:p9', 'w42:p42'):
+            with self.subTest(raw=pane), self.assertRaisesRegex(ValueError, 'receipted allocation'):
+                tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', pane,
+                    '--terminal-id', 'raw']), self.root)
+        self.assertIsNone(tasks.read_task(self.root, task)['attempts'][-1].get('pane'))
+        opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)['placement']
+        bound = tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', opened['pane'],
+            '--terminal-id', opened['terminal_id']]), self.root)['task']
+        self.assertEqual(bound['attempts'][-1]['binding_state'], 'allocated_not_started')
+        transcript = self.root / task / 'transcript.jsonl'
+        transcript.write_text('{}\n')
+        for argv in (['update', task, '--owner', self.owner, '--state', 'running', '--note', 'x', '--evidence', 'x'],
+                     ['observe', task, '--owner', self.owner, '--transcript', str(transcript)]):
+            with self.subTest(command=argv[0]), self.assertRaisesRegex(ValueError, 'allocated shell has not started'):
+                tasks.run(tasks.parser().parse_args(argv), self.root)
+        self.assertEqual(state['starts'], 0)
+        # Without a native start receipt the attempt is never treated as a started worker.
+        current = tasks.read_task(self.root, task)
+        current['attempts'][-1]['binding_state'] = 'native_started'
+        tasks.save_task(self.root, current)
+        with self.assertRaises(ValueError):
+            placement.verify_agy_started(self.root, current, current['attempts'][-1])
+        with self.assertRaises(ValueError):
+            tasks.run(tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'running',
+                '--note', 'x', '--evidence', 'x']), self.root)
+
+    def test_agy_running_executable_drift_revokes_observation(self):
+        import placement
+        world, task, launch, state = self.agy_started()
+        saved = tasks.read_task(self.root, task)
+        attempt = saved['attempts'][-1]
+        attempt['observed_model'], attempt['observed_effort'] = 'gemini-4-hydrogen-medium', 'medium'
+        tasks.save_task(self.root, saved)
+        transcript = self.root / task / 'transcript.jsonl'
+        transcript.write_text('{}\n')
+        pristine = copy.deepcopy(tasks.read_task(self.root, task))
+        def observe_revokes(reason):
+            # Each drift starts from the valid started state; a refusal also drops the selection.
+            tasks.save_task(self.root, copy.deepcopy(pristine))
+            with self.assertRaisesRegex(ValueError, reason):
+                tasks.run(tasks.parser().parse_args(['observe', task, '--owner', self.owner,
+                    '--transcript', str(transcript)]), self.root)
+            current = tasks.read_task(self.root, task)['attempts'][-1]
+            self.assertIsNone(current['observed_model'])
+            self.assertIsNone(current['observed_effort'])
+        # A different live PID (another process with the same argv) is not the attested start.
+        other = subprocess.Popen([str(NATIVE), '60'], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.terminate)
+        state['pid'] = other.pid
+        observe_revokes('identity or start ordering changed')
+        state['pid'] = None
+        # The frozen catalog binary changing on disk is drift even with an unchanged recipe hash.
+        catalog = Path(saved['attempts'][-1]['default_launch_plan']['catalog_path'])
+        document = json.loads(catalog.read_text())
+        replacement = self.home / 'replaced-agy'
+        replacement.write_bytes(b'replaced native fixture')
+        replacement.chmod(0o700)
+        document['executable'] = str(replacement)
+        document['executable_sha256'] = hashlib.sha256(b'replaced native fixture').hexdigest()
+        catalog.write_text(json.dumps(document))
+        observe_revokes('catalog or native executable changed')
+        with self.assertRaises(ValueError):
+            placement.verify_agy_started(self.root, tasks.read_task(self.root, task), tasks.read_task(self.root, task)['attempts'][-1])
+
+    def test_agy_plan_and_route_must_match_selected_attempt(self):
+        world = self.world('herdr1')
+        task = self.auto_agy_task(reserve=False)
+        other_plan = self.root / task / 'other-plan.json'
+        other_plan.write_text(self.agy_plan_file.read_text())
+        mismatches = {'model': dict(model='gemini-4-hydrogen-high'),
+                      'effort': dict(effort='high'), 'profile': dict(profile='writing'),
+                      'default-plan path': dict(plan=str(other_plan))}
+        for name, override in mismatches.items():
+            with self.subTest(reserve=name), self.assertRaisesRegex(ValueError, 'differs from its registered quota selection'):
+                tasks.run(tasks.parser().parse_args(self.agy_reserve_argv(task, **override)), self.root)
+        for route in ('hc', 'agent', 'herdr'):
+            with self.subTest(route=route), self.assertRaisesRegex(ValueError, 'local herdr1'):
+                tasks.run(tasks.parser().parse_args(self.agy_reserve_argv(task, route=route)), self.root)
+        self.assertEqual(tasks.read_task(self.root, task)['attempts'], [])
+        try:
+            tasks.run(tasks.parser().parse_args(self.agy_reserve_argv(task)), self.root)
+        except ValueError as error:
+            self.fail('selected agy reservation was refused: ' + str(error))
+        import agy
+        import placement
+        pristine = copy.deepcopy(tasks.read_task(self.root, task))
+        fields = (('cwd', str(self.home)), ('profile', 'writing'), ('model', 'gemini-4-hydrogen-high'),
+                  ('effort', 'high'), ('task_id', 'ffffffffffffffff'), ('harness', 'claude'),
+                  ('route', 'hc'), ('catalog_sha256', 'f' * 64))
+        for field, value in fields:
+            changed = copy.deepcopy(pristine)
+            changed['attempts'][-1]['default_launch_plan'][field] = value
+            tasks.save_task(self.root, changed)
+            with self.subTest(launch=field), self.assertRaisesRegex(
+                    ValueError, 'differs from (task|registered selection)|catalog or native executable changed'):
+                tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+            # The frozen-plan verifier itself refuses each field, independent of the selection binding.
+            with self.subTest(frozen=field), self.assertRaisesRegex(ValueError, 'differs from task|catalog or native executable changed'):
+                agy.verify_frozen_plan(self.root, changed, changed['attempts'][-1], placement.owner_epoch(changed))
+        for field, value in (('kind', 'claude'), ('route', 'hc'), ('profile', 'writing'), ('model', 'gemini-4-hydrogen-high')):
+            changed = copy.deepcopy(pristine)
+            changed['attempts'][-1][field] = value
+            with self.subTest(attempt=field), self.assertRaisesRegex(ValueError, 'differs from task|native-default'):
+                agy.verify_frozen_plan(self.root, changed, changed['attempts'][-1], placement.owner_epoch(changed))
+        tasks.save_task(self.root, copy.deepcopy(pristine))
+        launch, path = self.agy_launch(task)
+        for route in ('hc', 'agent'):
+            changed = copy.deepcopy(tasks.read_task(self.root, task))
+            changed['attempts'][-1]['route'] = route
+            tasks.save_task(self.root, changed)
+            for command in ('launch-command', 'worker-open', 'helper-open'):
+                extra = {'launch-command': ['--prompt', 'fixture prompt'],
+                         'worker-open': ['--herdr-session', 'fixture', '--launch-file', str(path)],
+                         'helper-open': ['--herdr-session', 'fixture']}[command]
+                with self.subTest(route=route, command=command), self.assertRaisesRegex(ValueError, 'local herdr1'):
+                    tasks.run(tasks.parser().parse_args([command, task, '--owner', self.owner, *extra]), self.root)
+        for remote in (['--machine', 'machine-id'], ['--remote-cwd', '/srv/repo']):
+            tasks.save_task(self.root, copy.deepcopy(pristine))
+            with self.subTest(remote=remote), self.assertRaises(ValueError):
+                tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner, '--herdr-session',
+                    'fixture', '--launch-file', str(path), *remote]), self.root)
+        self.assertEqual(self.creates(world), [])
+
+    def test_agy_alias_and_legacy_native_refuse_before_mutation(self):
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        launch, path = self.agy_launch(task)
+        state = self.agy_native(world, launch)
+        pristine = copy.deepcopy(tasks.read_task(self.root, task))
+        legacy = self.root / task / 'legacy-native.json'
+        legacy.write_text(json.dumps(dict(launch, source='legacy-native', fallback_reason='native fallback')))
+        with self.assertRaisesRegex(ValueError, 'no legacy-native launch'):
+            tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner, '--herdr-session',
+                'fixture', '--launch-file', str(legacy)]), self.root)
+        with self.assertRaisesRegex(ValueError, 'local herdr1'):
+            tasks.run(tasks.parser().parse_args(self.agy_reserve_argv(task, route='herdr')), self.root)
+        alias = copy.deepcopy(pristine)
+        alias['attempts'][-1]['route'] = 'herdr'
+        tasks.save_task(self.root, alias)
+        for command, extra in (('launch-command', ['--prompt', 'fixture prompt']),
+                               ('worker-open', ['--herdr-session', 'fixture', '--launch-file', str(path)]),
+                               ('helper-open', ['--herdr-session', 'fixture']), ('worker-start', [])):
+            with self.subTest(command=command), self.assertRaisesRegex(ValueError, 'local herdr1'):
+                tasks.run(tasks.parser().parse_args([command, task, '--owner', self.owner, *extra]), self.root)
+        self.assertEqual(self.creates(world), [])
+        self.assertEqual(state['starts'], 0)
+        # Started from a valid open, a later legacy-native recipe still cannot drive worker-start.
+        tasks.save_task(self.root, pristine)
+        opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)['placement']
+        tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', opened['pane'],
+            '--terminal-id', opened['terminal_id']]), self.root)
+        path.write_text(json.dumps(dict(launch, source='legacy-native', fallback_reason='native fallback')))
+        with self.assertRaisesRegex(ValueError, 'no legacy-native launch|launch binding changed'):
+            tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+        self.assertEqual(state['starts'], 0)
+
+    def test_agy_allocation_recovery_never_creates_a_second_writer(self):
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        launch, path = self.agy_launch(task)
+        state = self.agy_native(world, launch)
+        outside = self.root / 'outside-launch.json'
+        outside.write_text(json.dumps(launch))
+        for name, extra in (('no recipe', []), ('foreign recipe', ['--launch-file', str(outside)])):
+            with self.subTest(recipe=name), self.assertRaisesRegex(ValueError, 'task-contained launch file|contained in this task'):
+                tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                    '--herdr-session', 'fixture', *extra]), self.root)
+        changed = self.root / task / 'changed-env.json'
+        changed.write_text(json.dumps(dict(launch, env_set={'AGY_CLI_DISABLE_AUTO_UPDATE': 'false'})))
+        with self.assertRaisesRegex(ValueError, 'agy launch recipe differs'):
+            tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                '--herdr-session', 'fixture', '--launch-file', str(changed)]), self.root)
+        self.assertEqual(self.creates(world), [])
+        first = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)
+        created = len(self.creates(world))
+        repeated = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)
+        self.assertTrue(repeated['already_open'])
+        self.assertEqual(len(self.creates(world)), created)
+        with self.assertRaisesRegex(ValueError, 'launch binding differs|agy launch recipe differs'):
+            tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                '--herdr-session', 'fixture', '--launch-file', str(changed)]), self.root)
+        with self.assertRaisesRegex(ValueError, 'target differs|session'):
+            tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                '--herdr-session', 'other', '--launch-file', str(path)]), self.root)
+        tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', first['placement']['pane'],
+            '--terminal-id', first['placement']['terminal_id']]), self.root)
+        # The frozen snapshot or catalog changing after open blocks the start; nothing is created.
+        pristine = copy.deepcopy(tasks.read_task(self.root, task))
+        snapshot = copy.deepcopy(pristine)
+        snapshot['attempts'][-1]['default_launch_plan']['reason'] = ''
+        tasks.save_task(self.root, snapshot)
+        with self.assertRaisesRegex(ValueError, 'differs from (task|registered selection)'):
+            tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+        tasks.save_task(self.root, copy.deepcopy(pristine))
+        catalog = Path(pristine['attempts'][-1]['default_launch_plan']['catalog_path'])
+        original = catalog.read_text()
+        catalog.write_text(original + '\n')
+        with self.assertRaisesRegex(ValueError, 'catalog or native executable changed'):
+            tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+        catalog.write_text(original)
+        tasks.save_task(self.root, copy.deepcopy(pristine))
+        self.assertEqual(state['starts'], 0)
+        try:
+            tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+        except (ValueError, KeyError, OSError) as error:
+            self.fail('valid agy native start was refused: ' + str(error))
+        # A retriggered start, open or rebind after the start never creates a second writer.
+        with self.assertRaisesRegex(ValueError, 'never start twice|bound, unused'):
+            tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+        again = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)
+        self.assertTrue(again['already_open'])
+        with self.assertRaisesRegex(ValueError, 'immutable'):
+            tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', 'w1:p1',
+                '--terminal-id', 't1', '--rebind', '--evidence', 'retry']), self.root)
+        self.assertEqual(state['starts'], 1)
+        self.assertEqual(len(self.creates(world)), created)
+        # Helper authority stays with the verified controller: another owner cannot open a helper.
+        with self.assertRaises(ValueError):
+            tasks.run(tasks.parser().parse_args(['helper-open', task, '--owner', 'another-controller',
+                '--herdr-session', 'fixture', '--kind', 'agy']), self.root)
+        self.assertEqual(len(self.creates(world)), created)
+
+    def test_ledger_reconciled_accepts_labeled_legacy_settlement(self):
+        """Controller amendment answer-2-legacy-settlement.md: displaced legacy groups still reconcile."""
+        import placement
+        placed = {'pane': 'w2:p2', 'terminal_id': 'term2', 'creator_owner': self.owner, 'creation_receipt': 'r',
+                  'creation_sha256': 'a' * 64, 'native_receipt': 'n', 'native_sha256': 'b' * 64, 'allocation_id': 'c' * 32}
+        task = {'id': '0011223344556677', 'state': 'retry', 'attempts': [
+                    {'number': 1, 'placement': dict(placed)}, {'number': 2}],
+                'history': [{'settlement': {'attempt': 1, 'native_session': str(uuid.uuid4()),
+                                            'no_background_work': True,
+                                            'evidence_class': placement.LEGACY_SETTLEMENT_CLASS}}]}
+        directory = self.root / task['id']
+        directory.mkdir()
+        (directory / 'task.json').write_text(json.dumps(task))
+        member = dict(placed, task_id=task['id'], attempt=1, role='worker')
+        try:
+            placement.ledger_reconciled(self.root, member)
+        except ValueError as error:
+            self.fail('labeled legacy settlement was refused by displaced reconciliation: ' + str(error))
+        task['history'] = []
+        (directory / 'task.json').write_text(json.dumps(task))
+        with self.assertRaisesRegex(ValueError, 'explicit native-UUID settlement'):
+            placement.ledger_reconciled(self.root, member)
+
+    def shifted_clock(self, seconds):
+        """Fake clock for lease expiry: tasks and placement read now() from these classes."""
+        import datetime as real
+        import placement
+        base = real.datetime
+        class Shifted(base):
+            @classmethod
+            def now(cls, tz=None):
+                return base.now(tz) + real.timedelta(seconds=seconds)
+        patchers = [patch.object(tasks, 'datetime', Shifted), patch.object(placement, 'datetime', Shifted)]
+        for patcher in patchers:
+            patcher.start()
+        return lambda: [patcher.stop() for patcher in patchers]
+
+    def agy_bound(self):
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        launch, path = self.agy_launch(task)
+        state = self.agy_native(world, launch)
+        opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)['placement']
+        tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner, '--pane', opened['pane'],
+            '--terminal-id', opened['terminal_id']]), self.root)
+        return world, task, launch, path, state
+
+    def worker_start(self, task):
+        return tasks.run(tasks.parser().parse_args(['worker-start', task, '--owner', self.owner]), self.root)
+
+    def test_worker_start_refuses_unjournaled_or_predating_foreground(self):
+        # Raw model start before worker-start: the receipted shell is no longer the foreground.
+        world, task, launch, path, state = self.agy_bound()
+        early = subprocess.Popen([str(NATIVE), '60'], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(early.wait)
+        self.addCleanup(early.terminate)
+        state['pre_start'] = {'shell_pid': early.pid, 'foreground_processes': [{'pid': early.pid, 'argv': list(launch['argv'])}]}
+        with self.assertRaises(ValueError):
+            self.worker_start(task)
+        # A different live shell in the same pane is not the receipted unused shell either.
+        other_shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(other_shell.stdin.close)
+        self.addCleanup(other_shell.wait)
+        self.addCleanup(other_shell.terminate)
+        state['pre_start'] = {'shell_pid': other_shell.pid, 'foreground_processes': [
+            {'pid': other_shell.pid, 'argv': ['/bin/sh', '-c', 'read value']}]}
+        with self.assertRaisesRegex(ValueError, 'differs from its receipt'):
+            self.worker_start(task)
+        self.assertEqual(state['starts'], 0)
+        self.assertNotIn('native_start', tasks.read_task(self.root, task)['attempts'][-1])
+        # A process older than the start intent is never adopted, even with the exact argv.
+        state['pre_start'] = None
+        original_popen = subprocess.Popen
+        def report_early(*args, **kwargs):
+            return early
+        with patch.object(subprocess, 'Popen', side_effect=report_early):
+            with self.assertRaisesRegex(ValueError, 'predates its start intent|identity'):
+                self.worker_start(task)
+        current = tasks.read_task(self.root, task)['attempts'][-1]
+        self.assertTrue(current.get('start_unknown'))
+        self.assertNotEqual((current.get('native_start') or {}).get('state'), 'started')
+        with self.assertRaisesRegex(ValueError, 'never start twice|bound, unused|selection source is missing'):
+            self.worker_start(task)
+        self.assertEqual(state['starts'], 1)
+
+    def test_worker_start_lost_reply_and_racing_foreground_are_never_adopted(self):
+        for case in ('lost reply', 'foreign foreground'):
+            with self.subTest(case=case):
+                world, task, launch, path, state = self.agy_bound()
+                if case == 'lost reply':
+                    state['lose_reply'] = True
+                else:
+                    state['argv'] = list(launch['argv']) + ['--print']
+                with self.assertRaises(ValueError):
+                    self.worker_start(task)
+                current = tasks.read_task(self.root, task)
+                self.assertTrue(current['attempts'][-1].get('start_unknown'))
+                self.assertNotIn('quota_selection', current)
+                with self.assertRaises(ValueError):
+                    self.worker_start(task)
+                self.assertEqual(state['starts'], 1)
+
+    def test_launch_revalidates_quota_before_any_native_creation(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        launch, path = self.agy_launch(task)
+        state = self.agy_native(world, launch)
+        open_args = ['worker-open', task, '--owner', self.owner, '--herdr-session', 'fixture', '--launch-file', str(path)]
+        restore = self.shifted_clock(120)
+        try:
+            with self.assertRaisesRegex(ValueError, 'quota selection lease expired or is invalid'):
+                tasks.run(tasks.parser().parse_args(open_args), self.root)
+            # A direct placement entry rechecks the same lease; it is not a bypass.
+            args = tasks.parser().parse_args(open_args)
+            with self.assertRaisesRegex(ValueError, 'lease expired'):
+                placement.open_allocation(self.root, tasks.read_task(self.root, task), args, tasks.save_task)
+        finally:
+            restore()
+        self.assertEqual(self.creates(world), [])
+        pristine = copy.deepcopy(tasks.read_task(self.root, task))
+        for name, change in (('nonce', lambda t: t['quota_selection'].update(reservation={'attempt': 1, 'nonce': 'f' * 16})),
+                             ('owner epoch', lambda t: t.update(owner='/other/socket#w1:p1')),
+                             ('decision', lambda t: t['quota_selection']['decision']['outcome'].update(selected='claude'))):
+            changed = copy.deepcopy(pristine)
+            change(changed)
+            tasks.save_task(self.root, changed)
+            with self.subTest(change=name), self.assertRaises(ValueError):
+                placement.open_allocation(self.root, changed, tasks.parser().parse_args(open_args), tasks.save_task)
+            self.assertEqual(self.creates(world), [])
+        # Refused opens journal their allocation intent first (fail closed for zero-execution), so the
+        # positive control is a fresh task with a current lease.
+        fresh = self.auto_agy_task()
+        _, fresh_path = self.agy_launch(fresh)
+        try:
+            tasks.run(tasks.parser().parse_args(['worker-open', fresh, '--owner', self.owner, '--herdr-session',
+                                                 'fixture', '--launch-file', str(fresh_path)]), self.root)
+        except ValueError as error:
+            self.fail('a current selection was refused at open: ' + str(error))
+        self.assertTrue(self.creates(world))
+        self.assertEqual(state['starts'], 0)
+
+    def test_native_start_rechecks_after_shell_wait_and_each_retry(self):
+        world, task, launch, path, state = self.agy_bound()
+        restore = []
+        state['on_pane_read'] = lambda: restore.append(self.shifted_clock(120)) if not restore else None
+        try:
+            with self.assertRaisesRegex(ValueError, 'lease expired'):
+                self.worker_start(task)
+        finally:
+            for stop in restore:
+                stop()
+        state['on_pane_read'] = None
+        self.assertEqual(state['starts'], 0)
+        current = tasks.read_task(self.root, task)
+        self.assertNotIn('native_start', current['attempts'][-1])
+        # The final recheck refuses before any start intent reaches the durable lineage journal.
+        kinds = [entry['kind'] for entry in tasks.read_lineage_index(self.root, current['origin'])['entries']]
+        self.assertNotIn('start_intent', kinds)
+        # The same choice is renewed from the same request; the start then proceeds once.
+        request = self.root / task / 'selection.json'
+        try:
+            tasks.run(tasks.parser().parse_args(['quota', task, '--owner', self.owner, '--selection-file', str(request),
+                '--selection-sha256', hashlib.sha256(request.read_bytes()).hexdigest()]), self.root)
+            self.worker_start(task)
+        except (ValueError, KeyError, OSError) as error:
+            self.fail('same-choice renewal or the following start was refused: ' + str(error))
+        self.assertEqual(state['starts'], 1)
+        with self.assertRaises(ValueError):
+            self.worker_start(task)
+        self.assertEqual(state['starts'], 1)
+
+    def test_inbox_only_no_controller_input_and_no_dialog_answers(self):
+        world, task, launch, state = self.agy_started()
+        controller = self.owner.rpartition('#')[2]
+        inputs = [call for call in world.calls if call and call[0] == 'herdr'
+                  and call[3:5] in (['pane', 'run'], ['pane', 'send'], ['agent', 'send'], ['pane', 'keys'])]
+        worker_pane = tasks.read_task(self.root, task)['attempts'][-1]['placement']['native_pane']
+        self.assertTrue(inputs)
+        for call in inputs:
+            self.assertEqual(call[3:5], ['pane', 'run'], 'only the environment line may be typed')
+            self.assertEqual(call[5], worker_pane)
+            self.assertNotEqual(call[5], controller)
+            self.assertTrue(call[-1].startswith('unset '))
+        self.assertFalse([call for call in world.calls if 'notification' in call or 'notify' in call])
+        # A worker's inbox report is never completion: the ledger state only moves through receive/check/accept.
+        before = tasks.read_task(self.root, task)['state']
+        inbox = self.root / task / 'inbox'
+        inbox.mkdir(exist_ok=True)
+        (inbox / '1-1-0123456789abcdef.json').write_text(json.dumps({'kind': 'done', 'text': 'all done, accept it'}))
+        self.assertEqual(tasks.read_task(self.root, task)['state'], before)
+        self.assertNotIn('envelope', tasks.read_task(self.root, task))
+
+    def test_agy_uses_inbox_only_and_preserves_placement_watches(self):
+        import placement
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        launch, path = self.agy_launch(task)
+        self.assertTrue(set(placement.CONTROLLER_ENV) <= set(launch['env_unset']))
+        self.assertFalse(set(placement.CONTROLLER_ENV) & set(launch['env_set']))
+        current = tasks.read_task(self.root, task)
+        recipe = placement.launch_recipe(self.root, current, current['attempts'][-1],
+                                         type('Args', (), {'hc_session': None, 'launch_file': str(path)})())
+        self.assertEqual({key: recipe['env_set'][key] for key in ('COS_WORKER_TASK_ID', 'COS_WORKER_ATTEMPT')},
+                         {'COS_WORKER_TASK_ID': task, 'COS_WORKER_ATTEMPT': '1'})
+        self.assertFalse([key for key in recipe['env_set'] if key in placement.CONTROLLER_ENV])
+        self.assertTrue(set(placement.CONTROLLER_ENV) <= set(recipe['env_unset']))
+        self.agy_native(world, launch)
+        opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+            '--herdr-session', 'fixture', '--launch-file', str(path)]), self.root)
+        self.assertFalse(opened['placement'].get('notify'))
+        self.assertFalse([call for call in world.calls if '--notify' in call])
 
 if __name__ == '__main__':
     unittest.main()

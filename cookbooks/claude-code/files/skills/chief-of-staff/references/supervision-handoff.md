@@ -136,6 +136,41 @@ The stand-in cites the decision file in the `extend`, `criteria` or
 `--waived-by-owner` note. A request with no decision file is not approved, however
 long it has waited.
 
+### Quota, policy and violation decisions
+
+Quota fallback is the worker selection's job, never the stand-in's: the stand-in
+relays the registered selection, placement and start receipts unchanged and starts
+only what `tasks.py` admits. A new helper needs a fresh ownership epoch; inherited
+file-aware watches are all re-armed after the takeover.
+
+The owner decisions this build adds use the same synchronous question-tool call,
+made after the preparation in `SKILL.md` ("Before any question-tool call ..."), and
+the same decision-file schema as above, plus three fields:
+
+```json
+{
+  "choice": "wait_same | authorize_claude_remainder | release_to_auto_v1 | cancel | stop",
+  "episode": {"generation": 2, "owner_epoch": "<epoch>"},
+  "lineage": {"digest": "<lineage digest>", "violation_id": "<only for a violation>"}
+}
+```
+
+`tasks.py quota-resolve` (post-start interruption), the policy-hold release and the
+exclusion-violation resolution read that file by path, SHA-256 and JSON pointer.
+`question_delivery_pending` means only that the front controller is unavailable or
+a stand-in is active, so the request file waits for the front controller; there is
+no asynchronous delivery and no returned question reference.
+
+An exclusion violation (a denied operation reissued by another harness) moves the
+task to `needs-user`: no harness, continuation, helper or reuse of the violating
+worker is dispatched until an owner decision resolves it (controller resolution of
+Y3, derived from decision-v2-release.json and an extension of decisions-1615 r1).
+The only choices are `release_to_auto_v1`, which returns the task to ordinary
+auto-v1 selection while every denied-operation exclusion, the violation record and
+the invalidated acceptance stay, and `cancel`. A later violation needs a new
+decision. An excluded operation can only be done by the owner outside this
+mechanism.
+
 ### Linear while the stand-in runs
 
 `references/linear.md` applies unchanged to Linear-tracked tasks: every
