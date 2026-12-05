@@ -91,7 +91,7 @@ module FleetTest
           true
         end
         next unless applied
-        out, status = Open3.capture2e({ "FLEET_ROOT" => dir, "FLEET_REPO" => REPO }, RbConfig.ruby, test_file.sub(REPO, dir))
+        out, status = Open3.capture2e({ "FLEET_ROOT" => dir, "FLEET_REPO" => REPO }, RbConfig.ruby, File.expand_path(test_file).sub(REPO, dir))
         failing = out.lines.grep(/^FAIL /).map { |l| l.sub(/^FAIL /, "").strip }
         check("mutant '#{name}' is caught by: #{failing.empty? ? "nothing" : failing.join("; ")}") do
           !status.success? && !failing.empty?
