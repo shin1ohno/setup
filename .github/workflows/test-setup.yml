@@ -688,7 +688,12 @@ jobs:
         # after role split phase 1 no cookbook or bin script reads it (the
         # aws-credentials include in lxc-dev-workstation was the last reader).
         # Comment lines are ignored; the claude-code docs may name the path.
-        if git grep -n -E "^[[:space:]]*[^#[:space:]].*/home-monitor/iam/pve-bootstrap-ssm" -- cookbooks bin ':!cookbooks/claude-code/files/docs'; then
+        # The first -e is the regex's own literal tail, so the --and changes
+        # no match; it only keeps the regex off lines without the path. Alone,
+        # the regex is quadratic in line length under the runner's C.UTF-8
+        # locale and took 10-49 minutes on the 1 MB lines of
+        # cookbooks/lxc-es-memory/.../session_redact_r1.jsonl.
+        if git grep -n -E -e "/home-monitor/iam/pve-bootstrap-ssm" --and -e "^[[:space:]]*[^#[:space:]].*/home-monitor/iam/pve-bootstrap-ssm" -- cookbooks bin ':!cookbooks/claude-code/files/docs'; then
           echo "::error::setup code reads /home-monitor/iam/pve-bootstrap-ssm/* again"
           exit 1
         fi
