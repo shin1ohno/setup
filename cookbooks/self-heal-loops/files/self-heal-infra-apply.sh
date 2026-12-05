@@ -171,10 +171,12 @@ publish_devices_edit() {
 
 # record_resize <ct> <mb> <cores> <workdir>: publish_devices_edit, and on a
 # refusal fetch again, re-prepare (and so re-check) on the new base and
-# retry, PUBLISH_TRIES times in all. Echoes the pushed commit; rc 0 recorded,
-# 1 not.
+# retry, PUBLISH_TRIES times in all. A retry first compares the CT's
+# lxc {ct_id, memory, cores} on the fresh base with the first base: when
+# someone changed them meanwhile, the wrapper does not overwrite that change
+# and gives up (rc 1). Echoes the pushed commit; rc 0 recorded, 1 not.
 record_resize() {
-  local ct="$1" mb="$2" cores="$3" work="$4" try=1 dir="$4" v
+  local ct="$1" mb="$2" cores="$3" work="$4" try=1 dir="$4" v was now
   while :; do
     if publish_devices_edit "${ct}" "${mb}" "${cores}" "${dir}"; then return 0; fi
     [ "${try}" -lt "${PUBLISH_TRIES}" ] || return 1
@@ -182,6 +184,12 @@ record_resize() {
     log "devices.json: push refused or failed; re-preparing on a fresh origin/main (try ${try}/${PUBLISH_TRIES})" >&2
     dir="${work}/try${try}"; mkdir -p "${dir}"
     v=$(prepare_devices_edit "${ct}" "${mb}" "${cores}" "${dir}") || { log "devices.json: re-prepare refused: ${v#refuse:}" >&2; return 1; }
+    was=$(jq -c --arg c "${ct}" '.devices[$c].lxc | {ct_id, memory, cores}' "${work}/base.json" 2>/dev/null)
+    now=$(jq -c --arg c "${ct}" '.devices[$c].lxc | {ct_id, memory, cores}' "${dir}/base.json" 2>/dev/null)
+    if [ -z "${was}" ] || [ "${was}" != "${now}" ]; then
+      log "devices.json: ${ct}'s lxc changed on main since the first fetch (${was} -> ${now}); not overwriting it" >&2
+      return 1
+    fi
   done
 }
 
@@ -260,7 +268,9 @@ do_resize() {
   resp=$(_pve_curl "${tok}" GET "/api2/json/nodes/${PVE_NODE}/lxc/${ct_id}/config")
   live_mb=$(jq -r '.data.memory // empty' <<<"${resp}" 2>/dev/null)
   live_cores=$(jq -r '.data.cores // empty' <<<"${resp}" 2>/dev/null)
-  case "${live_mb}${live_cores}" in ''|*[!0-9]*) unset tok; refuse "cannot read CT ${ct_id} config via scoped token (ACL? reachability?)" 3 ;; esac
+  for v in "${live_mb}" "${live_cores}"; do
+    case "${v}" in ''|*[!0-9]*) unset tok; refuse "cannot read CT ${ct_id} memory and cores via scoped token (ACL? reachability?); got '${live_mb}'/'${live_cores}'" 3 ;; esac
+  done
   if [ "${mb}" -lt "${live_mb}" ] || [ "${cores}" -lt "${live_cores}" ]; then
     unset tok; refuse "decrease against the live CT not allowed (live ${live_mb}MB/${live_cores}c -> ${mb}MB/${cores}c)" 5
   fi
@@ -516,11 +526,50 @@ SH
     _b "$(cat "${pve}/199.json")" '{"memory":5120,"cores":4}' "(14e) the CT was resized"
     _b "$(grep -c 're-preparing' "${tmp}/r14.log")" 2 "(14e) two retries before giving up"
     git -C "${c2}" remote set-url --push origin "${o2}"
+    # (14f) the cores half of the live floor: live cores above the request.
+    printf '{"memory":5120,"cores":6}\n' > "${pve}/199.json"
+    before=$(git -C "${o2}" rev-parse refs/heads/main)
+    r14 "foo 6144 4"; rc=$?
+    _b "${rc}" 5 "(14f) fewer cores than live -> refuse 5"
+    _b "$(puts)" 3 "(14f) no PUT"
+    _b "$(git -C "${o2}" rev-parse refs/heads/main)" "${before}" "(14f) a refused run leaves main unchanged"
+    # (14g) a live GET that lacks one key (or fails) refuses with 3, no PUT.
+    printf '{"memory":5120}\n' > "${pve}/199.json"
+    r14 "foo 6144 6"; rc=$?
+    _b "${rc}" 3 "(14g) a live config without cores -> refuse 3"
+    _b "$(puts)" 3 "(14g) no PUT"
+    rm -f "${pve}/199.json"
+    r14 "foo 6144 6"; rc=$?
+    _b "${rc}" 3 "(14g) a failed live GET -> refuse 3"
+    printf '{"memory":5120,"cores":4}\n' > "${pve}/199.json"
+    # (14h) a dry run changes neither the CT nor main.
+    ( export PATH="${stub}:${PATH}" SELF_HEAL_ALLOW_INSECURE_PVE=1; HM_DIR="${c2}" DEVICES="${c2}/contracts/devices.json" ALLOWLIST="${tmp}/allow14.json" \
+        STATE_DIR="${tmp}/st14" LOCK_WAIT=1 do_resize 1 foo 6144 6 ) >"${tmp}/r14.log" 2>&1; rc=$?
+    _b "${rc}" 0 "(14h) dry run exits 0"
+    _b "$(puts) $(git -C "${o2}" rev-parse refs/heads/main)" "3 ${before}" "(14h) a dry run makes no PUT and leaves main unchanged"
+    # (14i) during the PUT someone changes this CT's size on main: the retry
+    # does not overwrite it and the run exits 6.
+    git -C "${x2}" pull -q --ff-only origin main 2>/dev/null
+    r14 "foo 6144 6" "cd ${x2} && jq -c '.devices.foo.lxc.memory = 7168' contracts/devices.json > ../d14 && cp ../d14 contracts/devices.json && git commit -q -am mem7168 && git push -q origin HEAD:refs/heads/main"; rc=$?
+    _b "${rc}" 6 "(14i) the CT's size changed on main during the PUT -> exit 6"
+    _b "$(m2 '[.devices.foo.lxc.memory, .devices.foo.lxc.cores]')" '[7168,4]' "(14i) main keeps the concurrent change"
+    _b "$(grep -c 'not overwriting' "${tmp}/r14.log")" 1 "(14i) the refusal says why"
+    # (14j) the lease pins the explicit base: main moved and the shared clone
+    # fetched it (so origin/main there is the moved main) -> still refused.
+    git -C "${x2}" pull -q --ff-only origin main 2>/dev/null
+    wd="${tmp}/case14/wj"; mkdir -p "${wd}"
+    _b "$( HM_DIR="${c2}" prepare_devices_edit foo 7168 6 "${wd}")" ok "(14j) prepare"
+    jq -c '.devices.foo.roles += [{"role":"r3"}]' "${x2}/contracts/devices.json" > "${tmp}/d" && cp "${tmp}/d" "${x2}/contracts/devices.json"
+    git -C "${x2}" commit -q -am r3 && git -C "${x2}" push -q origin HEAD:refs/heads/main 2>/dev/null
+    git -C "${c2}" fetch -q origin main
+    moved=$(git -C "${o2}" rev-parse refs/heads/main)
+    ( HM_DIR="${c2}" publish_devices_edit foo 7168 6 "${wd}" ) >/dev/null; rc=$?
+    _b "${rc} $(git -C "${o2}" rev-parse refs/heads/main)" "1 ${moved}" "(14j) the push is refused and main keeps the moved commit"
     # (15) a second run while one holds the lock refuses with 2.
     mkdir -p "${tmp}/st14"
     ( flock 9; sleep 4 ) 9>>"${tmp}/st14/infra-apply.lock" &
     sleep 1
-    r14 "foo 6144 4"; rc=$?
+    r14 "foo 8192 8"; rc=$?
     wait
     _b "${rc}" 2 "(15) a concurrent run is refused by the lock"
     _b "$(grep -c 'holds' "${tmp}/r14.log")" 1 "(15) the refusal names the lock"

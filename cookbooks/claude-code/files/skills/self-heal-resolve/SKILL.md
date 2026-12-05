@@ -333,16 +333,22 @@ es_get "/self-heal-state/_doc/<sha1>"   # status / first_seen / flap_count / occ
   `infra-resize-allowlist.json` に載っていて **increase（増加）** の場合に限る。**PVE API も terraform も自分で
   叩かず**、必要な目標値を決めて **非LLM wrapper に委譲する**:
   ```bash
-  /usr/local/bin/self-heal-infra-apply.sh --dry-run <ct> <target_mb> <target_cores>   # scoped token で read 確認
-  /usr/local/bin/self-heal-infra-apply.sh <ct> <target_mb> <target_cores>             # PVE API PUT + devices.json sync
+  timeout 900 /usr/local/bin/self-heal-infra-apply.sh --dry-run <ct> <target_mb> <target_cores>   # scoped token で read 確認
+  timeout 900 /usr/local/bin/self-heal-infra-apply.sh <ct> <target_mb> <target_cores>             # PVE API PUT + devices.json sync
   ```
+  Bash ツールの timeout は 960000 ms（16 分）を指定する。wrapper の最悪時間は lock 待ち 300 s + fetch 60 s +
+  live GET / PUT / 再 GET 各 20 s + 記録の push・再 fetch 最大 3 回分 約 360 s ≈ 780 s（aws 呼び出し分を除く）。
   wrapper が allowlist∩[min,max]∩increase-only∩budget∩least-priv(pve-resize, admin 拒否) を強制し、scoped PVE
   token（memory/cpu 以外・allowlist 外 CT を物理的に触れない）で resize、PUT 後に config を re-read して検証、
   devices.json の変更を home-monitor main に記録（drift 防止）。exit 2=off-list/least-priv 不成立・base 取得不能・
   別 run が lock 保持、3=API/verify 失敗、4=budget、5=decrease/floor（devices.json または live CT に対して）、
-  6=**resize 済みだが main に未記録**（retry 後も push できない。CT と devices.json が乖離）→ いずれも
-  **needs-human**（wrapper が拒否 = 自律 envelope 外。6 は issue に「live は <mb>MB/<cores>c、devices.json 未記録」
-  と書いて人間に記録を渡す）。exit 0 で resize 成功（記録済み）。
+  6=**resize 済みだが main に未記録**（retry 後も push できない、または同じ CT の値が main で並行に変わった。CT と
+  devices.json が乖離）、124/137 などの **timeout・kill**（どこで止まったか不明）→ いずれも **needs-human**
+  （wrapper が拒否 = 自律 envelope 外）。6 と timeout・kill では照合を 1 回だけ行う: `timeout 900
+  /usr/local/bin/self-heal-infra-apply.sh --dry-run <ct> <target_mb> <target_cores>` が出す live の
+  memory/cores（`live=<mb>MB/<cores>c`、拒否時は exit 5 の文言）と、`git -C ~/ManagedProjects/home-monitor fetch
+  origin main && git -C ~/ManagedProjects/home-monitor show origin/main:contracts/devices.json | jq '.devices["<ct>"].lxc'`
+  の値を issue に並べて書き、記録（devices.json の commit）は人間に渡す。exit 0 で resize 成功（記録済み）。
   後は機能検証（Step 5、対象サービス復帰 + `pct config <ct_id> | grep memory`）。allowlist 外 CT / decrease /
   rootfs / CT create-destroy / IAM 等は **D**。
 - **D**: 修正を auto-apply せず、調査結果を残して人間に渡す。**実装 PR を作ってもよい（propose）**が、
