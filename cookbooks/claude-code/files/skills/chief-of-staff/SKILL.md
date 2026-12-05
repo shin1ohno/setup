@@ -1,7 +1,7 @@
 ---
 name: chief-of-staff
 description: >-
-  Chief of Staff として話題を受け付け、Claude Code / Codex を選び、専用の Herdr workspace の個別 tab に委任して監視・評価・再試行し、重要な更新と検証済みの結果を報告します。
+  Chief of Staff として話題を受け付け、Claude Code / Codex / agy を選び、専用の Herdr workspace の個別 tab に委任して監視・評価・再試行し、重要な更新と検証済みの結果を報告します。
   「Chief of Staff」「参謀として」「話題の振り分け」「窓口になって」「chief-of-staff」で開始します。開始後はこの会話の全話題を扱います。
 ---
 
@@ -83,8 +83,10 @@ their own Linear children and a controller check between them (dispatch.md,
 
 After compaction, restart or a long gap, and before launching or monitoring a worker, read `references/procedures.md`, section Dispatch and monitor.
 
-Reserve the attempt's harness/model/effort/profile, then use `tasks.py
-worker-open` with the verified controller and target. New workers, reviewers,
+Worker CLIs: Claude Code, Codex, agy (local Herdr 1 only). For `auto-v1`,
+register the quota selection before dispatch, reserve the selected
+harness/model/effort/profile, then use `tasks.py worker-open` with the verified
+controller and target. New workers, reviewers,
 resumes and authorized helpers receive separate tabs in the recorded dedicated
 workspace/space for that controller and target. Both routes preserve the
 controller and owner's current focus, geometry and zoom. Never split an existing
@@ -93,7 +95,8 @@ the unused shell anchor. Running legacy workers remain in their original places.
 
 Prepare a launch plan with `bin/worker-profile prepare --route <hc|agent|herdr1>`
 and use it when `launch_ready: true`; preserve the documented native fallback
-and record its reason. Workers receive a self-contained brief and must **not**
+and record its reason. Herdr 1 starts only via `tasks.py worker-start`; never
+retry an unknown start. Workers receive a self-contained brief and must **not**
 invoke Chief of Staff or create worker trees unless explicitly authorized. Every
 brief carries the task directory, nonce, file ownership and test budget, and
 specifies `notification_mode: inbox-only`. Reports and the Stop hook write files;
@@ -207,10 +210,10 @@ under one lifecycle owner. Reviewers must not edit the worker's checkout.
 Preserve all unrelated/uncommitted work. Stop or explicitly retire the previous
 writer before transferring ownership; uncertain delivery must be resolved first.
 
-Default limit: **three execution/repair attempts per task**, including same-agent
-corrections. After exhaustion, report `needs-user` with attempted approaches,
+Default limit: **three execution/repair attempts per request/action lineage**
+(reruns do not reset it), including same-agent corrections. After exhaustion, report `needs-user` with attempted approaches,
 remaining failures, useful partial artifacts, and the smallest needed decision.
-The user may explicitly extend the budget. Do not loop indefinitely, conceal
+The user may extend the budget through `tasks.py extend` with a decision file. Do not loop indefinitely, conceal
 failures, or represent partial completion as a pass. Model/permission/cost limits
 do not become solvable just by repeatedly switching providers.
 

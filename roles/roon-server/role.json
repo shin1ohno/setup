@@ -1,0 +1,22 @@
+{
+  "name": "roon-server",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 100,
+  "params": {},
+  "needs": {
+    "privileged": true,
+    "mounts": [
+      "/opt/RoonServer",
+      "/mnt/Media"
+    ]
+  },
+  "observe": {
+    "agent_tags": [
+      "privileged"
+    ]
+  }
+}

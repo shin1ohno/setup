@@ -660,6 +660,25 @@ jobs:
         ruby test/fleet/sd_render_test.rb
         ruby test/fleet/render_under_mitamae_test.rb
 
+    - name: Role catalogue, slice and audit roots (role split phase 4, T4-1 to T4-3, T4-5, T4-6, T4-11)
+      run: |
+        # roles/*/role.json, the generated roles/catalog.json that home-monitor
+        # locks by digest, lib/fleet/{inventory,slice}.rb, bin/fleet-plan's
+        # inventory subcommands and the reachability audit's role roots, on
+        # synthetic data (test/fleet/fixtures/inventory-synthetic.json and
+        # trees built in temporary directories); tags_test reads the pve/
+        # entry recipes of this tree. Each suite ends with positive controls.
+        # The parity suite (T4-6) runs the slice under the mitamae binary the
+        # previous step fetched with ./bin/setup.
+        ruby bin/fleet-catalog --check
+        ruby test/fleet/role_schema_test.rb
+        ruby test/fleet/partition_test.rb
+        ruby test/fleet/slice_test.rb
+        ruby test/fleet/tags_test.rb
+        ruby test/fleet/slice_parity_test.rb
+        ruby test/fleet/check_mirror_test.rb
+        ruby test/fleet/audit_test.rb
+
     - name: auto-mitamae per-SHA apply-state scenarios (ADR 0009)
       run: |
         # Runs the PRODUCTION runner + orchestrator unmodified in a tmpdir with
@@ -811,6 +830,7 @@ jobs:
         evidence=$(mktemp -d)
         export COS_STATE_DIR="$evidence/state"
         python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_worker_placement.py --output "$evidence/mutations"
+        python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_quota_agy.py --output "$evidence/quota-agy-mutations"
 
     - name: Herdr caller identity and delegation policy regressions
       run: |

@@ -38,7 +38,7 @@ class RevisionTest(unittest.TestCase):
     def terminal_log(self, session):
         log = self.directory / ("rollout-2026-11-09T00-00-00-" + session + ".jsonl")
         records = [
-            {"type": "session_meta", "payload": {"id": session, "cwd": str(self.root)}},
+            {"type": "session_meta", "payload": {"id": session, "cwd": str(self.repo)}},
             {"type": "event_msg", "payload": {"type": "item_completed", "item": {
                 "type": "UserMessage", "content": [{"type": "text", "text": "read brief"}]}}},
             {"type": "turn_context", "timestamp": "2100-01-01T00:00:00Z",
@@ -135,7 +135,8 @@ class RevisionTest(unittest.TestCase):
         self.accept("--check", self.check(0)["check"]["id"])
 
     def test_f4_agent_cannot_hand_bind_before_or_after_refused_observe(self):
-        self.mutate("attempt", "--profile", "dev", "--kind", "codex", "--model", "fixture-model",
+        # Legacy Agent remains a Claude route; new Agent Codex launches are disabled (plan B08/Q20).
+        self.mutate("attempt", "--profile", "dev", "--kind", "claude", "--model", "fixture-model",
                     "--effort", "medium", "--reason", "fixture", "--route", "agent")
         self.mutate("bind", "--session", "fixture-worker")
         log = self.directory / "agent-fixture-worker.jsonl"
@@ -234,7 +235,7 @@ class RevisionTest(unittest.TestCase):
         self.mutate("bind", "--pane", "new-pane", "--rebind", "--evidence", "move")
 
     def test_f6_m08_rebind_requires_pane_not_session(self):
-        self.start()
+        self.start(kind='claude')
         self.assertIn("--pane", self.mutate("bind", "--session", "fixture-worker", "--rebind",
                       "--evidence", "move", ok=False)["error"])
 

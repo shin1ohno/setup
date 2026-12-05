@@ -1,0 +1,16 @@
+{
+  "name": "memory-mirror-client",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "n",
+  "movable": false,
+  "order": 120,
+  "params": {},
+  "secrets": {
+    "fleet": [
+      "/memory/mirror-client-id",
+      "/memory/mirror-client-secret"
+    ]
+  }
+}

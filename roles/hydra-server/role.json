@@ -1,0 +1,53 @@
+{
+  "name": "hydra-server",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 100,
+  "params": {
+    "admin_bind_host": {
+      "type": "string",
+      "node": "hydra_server.admin_bind_host",
+      "required": false,
+      "default": "0.0.0.0"
+    },
+    "consent_ip": {
+      "type": "string",
+      "node": "hydra_server.consent_ip",
+      "derive": "ip_of:consent-app"
+    },
+    "monitoring_ip": {
+      "type": "string",
+      "node": "hydra_server.monitoring_ip",
+      "derive": "ip_of:observability-stack"
+    },
+    "self_ip": {
+      "type": "string",
+      "node": "hydra_server.self_ip",
+      "derive": "ip"
+    }
+  },
+  "consumes": [
+    {
+      "role": "consent-app",
+      "lines": [
+        "cookbooks/lxc-hydra/default.rb:46"
+      ]
+    },
+    {
+      "role": "observability-stack",
+      "lines": [
+        "cookbooks/lxc-hydra/default.rb:48"
+      ]
+    }
+  ],
+  "secrets": {
+    "fleet": [
+      "/hydra/aurora-password",
+      "/hydra/system-secret",
+      "/memory/aurora-endpoint"
+    ]
+  }
+}

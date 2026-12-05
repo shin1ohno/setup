@@ -1,0 +1,30 @@
+{
+  "name": "mac-block-tracker",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 130,
+  "params": {},
+  "consumes": [
+    {
+      "kind": "appliance",
+      "lines": [
+        "cookbooks/mac-block-tracker/files/mac-block-tracker.sh:49"
+      ]
+    }
+  ],
+  "secrets": {
+    "operator_profile": [
+      "/mac-block-tracker/access-key-id",
+      "/mac-block-tracker/secret-access-key"
+    ],
+    "own_user": [
+      "/rtx-routers/hnd/ssh/private_key",
+      "/rtx-routers/hnd/sftp/username",
+      "/rtx-routers/hnd/admin_password",
+      "/home-monitor/mac-blocks/ann/slot"
+    ]
+  }
+}

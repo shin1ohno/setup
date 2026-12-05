@@ -1,0 +1,15 @@
+{
+  "name": "obsidian-sync",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 101,
+  "params": {},
+  "needs": {
+    "mounts": [
+      "/data/obsidian-vault"
+    ]
+  }
+}
