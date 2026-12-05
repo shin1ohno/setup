@@ -1,0 +1,35 @@
+{
+  "name": "apm-server",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 100,
+  "params": {},
+  "consumes": [
+    {
+      "service": "es-http",
+      "lines": [
+        "cookbooks/lxc-apm-server/default.rb:58-60"
+      ]
+    },
+    {
+      "role": "kibana",
+      "lines": [
+        "cookbooks/lxc-apm-server/default.rb:61"
+      ]
+    }
+  ],
+  "needs": {
+    "nesting": true
+  },
+  "secrets": {
+    "fleet": [
+      "/monitoring/apm/ca/cert",
+      "/monitoring/apm/server/cert",
+      "/monitoring/apm/server/key",
+      "/monitoring/elastic/apm-server-password"
+    ]
+  }
+}

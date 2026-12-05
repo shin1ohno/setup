@@ -4,7 +4,14 @@
 # Guardrail (Phase 0 of docs/refactoring/plan.md): fail when a cookbook under
 # cookbooks/ is unreachable from any apply entry point via the include graph.
 #
-# Entry roots:  darwin.rb, linux.rb, test-cookbook.rb, pve/*.rb
+# Entry roots:  darwin.rb, linux.rb, test-cookbook.rb, claude-cloud.rb, pve/*.rb,
+#               converge.rb, and every roles/<name>/default.rb whose directory
+#               has a role.json (an assignable role, role split phase 4):
+#               converge.rb and the pve/ shims include roles by name at run
+#               time, which a static walk cannot follow, so each assignable
+#               role body is a root of its own. A roles/ directory without
+#               role.json (a bundle such as roles/core) is not a root; it is
+#               reached only through a literal include_role.
 # Graph edges:  include_role "X"            -> roles/X/default.rb
 #               include_cookbook "X"        -> cookbooks/X/default.rb
 #               include_platform_cookbook "X" -> cookbooks/X/{darwin,linux}.rb
@@ -45,6 +52,9 @@
 # the CI dry-run (#817).
 #
 # Usage:  bin/audit-cookbook-reachability   # exit 1 on any FAIL condition
+#         [--root DIR]               audit another tree (tests use synthetic trees)
+#         [--exclude-entries pve]    leave pve/*.rb out of the roots (rehearses
+#                                    phase 6, which deletes the entry recipes)
 #
 # This is a static approximation: variable / node-driven includes
 # (e.g. test-cookbook.rb's `include_cookbook ENV["COOKBOOK"]`) cannot be
@@ -53,7 +63,23 @@
 
 require "set"
 
-REPO_ROOT = File.expand_path("..", __dir__)
+# Recipes carry UTF-8 comments; do not depend on the caller's locale.
+Encoding.default_external = Encoding::UTF_8
+
+root_arg = nil
+exclude_pve = false
+args = ARGV.dup
+until args.empty?
+  a = args.shift
+  case a
+  when "--root" then root_arg = args.shift or abort "usage: --root DIR"
+  when "--exclude-entries"
+    abort "usage: --exclude-entries pve" unless args.shift == "pve"
+    exclude_pve = true
+  else abort "usage: bin/audit-cookbook-reachability [--root DIR] [--exclude-entries pve]"
+  end
+end
+REPO_ROOT = File.expand_path(root_arg || File.expand_path("..", __dir__))
 Dir.chdir(REPO_ROOT)
 
 # Cookbooks intentionally allowed to be unreachable. Empty as of Phase 1 (all
@@ -68,7 +94,9 @@ LXC_ENTRY_ROLE      = "lxc-core"
 LXC_ENTRY_COOKBOOK  = "elastic-agent"
 LXC_ENTRY_TAIL      = "gate-report"
 
-ENTRY_FILES = (["darwin.rb", "linux.rb", "test-cookbook.rb", "claude-cloud.rb"] + Dir["pve/*.rb"]).select { |f| File.file?(f) }
+ROLE_ROOTS = Dir["roles/*/role.json"].sort.map { |f| File.join(File.dirname(f), "default.rb") }
+ENTRY_FILES = (["darwin.rb", "linux.rb", "test-cookbook.rb", "claude-cloud.rb", "converge.rb"] +
+               (exclude_pve ? [] : Dir["pve/*.rb"].sort) + ROLE_ROOTS).select { |f| File.file?(f) }
 
 # A cookbook is a directory under cookbooks/ with at least one top-level
 # recipe (*.rb). Per-OS split cookbooks (stream B) ship {darwin,linux}.rb
@@ -290,6 +318,7 @@ missing_targets  = missing_targets.uniq.sort # one edge can be walked from sever
 per_os_orphans = Dir["cookbooks/*/{darwin,linux}.rb"].reject { |p| visited_files.include?(p) }.sort
 
 puts "cookbook reachability audit"
+puts "  roots           : #{ENTRY_FILES.size} (#{ROLE_ROOTS.count { |f| File.file?(f) }} assignable role bodies#{exclude_pve ? ", pve/ excluded" : ""})"
 puts "  cookbooks total : #{all_cookbooks.size}"
 puts "  reachable       : #{reached_cookbooks.size}"
 puts "  unreachable     : #{unreachable.size} (#{unreachable.join(", ")})" unless unreachable.empty?

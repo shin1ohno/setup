@@ -46,14 +46,16 @@ class Graph
 
   def run_command(command)
     generator = File.join(ROOT, "cookbooks/codex-cli/files/generate_config.sh")
-    expected = ["env", "-u", "CODEX_CONFIG_PREAMBLE", "HOME=#{@home}",
-                "bash", generator, "--permission-policy"]
-    raise ArgumentError, "unexpected graph command" unless Shellwords.split(command) == expected
+    prefix = ["env", "-u", "CODEX_CONFIG_PREAMBLE", "HOME=#{@home}", "bash", generator]
+    argv = Shellwords.split(command)
+    mode = argv.last
+    raise ArgumentError, "unexpected graph command" unless argv == prefix + [mode] &&
+      %w(--permission-policy --project-trust).include?(mode)
 
     # Execute fixed argv, never the supplied shell text. Use only the fixture
     # home and omit an ambient preamble override, just as the recipe does.
     output, status = Open3.capture2({"HOME" => @home, "CODEX_CONFIG_PREAMBLE" => nil},
-                                   "bash", generator, "--permission-policy")
+                                   "bash", generator, mode)
     raise "permission generator failed" unless status.success?
 
     Struct.new(:stdout).new(output)
@@ -180,8 +182,8 @@ Dir.mktmpdir("distribution-graph-") do |home|
   raise "cloud missed shared skill" unless cloud.rows.any? { |_, name, _| name.include?("chief-of-staff/SKILL.md") }
   [current, cloud].each do |graph|
     expected_cos_files = %w[SKILL.md agents/openai.yaml references/dispatch.md references/procedures.md references/hc-route.md
-      references/linear.md references/report.md references/supervision-handoff.md scripts/board.rb
-      scripts/inbox.py scripts/placement.py scripts/prune.py scripts/takeover.py scripts/tasks.py]
+      references/linear.md references/report.md references/supervision-handoff.md scripts/agy.py scripts/board.rb
+      scripts/inbox.py scripts/placement.py scripts/prune.py scripts/quota.py scripts/takeover.py scripts/tasks.py]
     cos_files = graph.rows.select { |kind, name, _|
       kind == "remote_file" && name.start_with?("#{home}/.agents/skills/chief-of-staff/")
     }

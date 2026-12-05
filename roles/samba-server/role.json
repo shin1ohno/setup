@@ -1,0 +1,15 @@
+{
+  "name": "samba-server",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 100,
+  "params": {},
+  "needs": {
+    "mounts": [
+      "/mnt/Media"
+    ]
+  }
+}

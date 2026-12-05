@@ -1,3 +1,4 @@
+from test_quota import legacy_new_args
 """Worker inbox: inbox.py post and the controller's tasks.py inbox / inbox-ack."""
 
 import concurrent.futures
@@ -45,6 +46,8 @@ class InboxTest(unittest.TestCase):
                               capture_output=True, timeout=timeout)
 
     def tasks(self, *args, ok=True):
+        if args[0] == 'new':
+            args += tuple(legacy_new_args(self.state, args[args.index('--owner') + 1]))
         result = self.run_script(TASKS, *args)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
         return json.loads(result.stdout if ok else result.stderr)

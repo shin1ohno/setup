@@ -1,0 +1,380 @@
+{
+  "catalog_schema": 1,
+  "inventory_schemas": [
+    3
+  ],
+  "roles": {
+    "apm-server": {
+      "cardinality": "1",
+      "movable": false,
+      "needs": {
+        "nesting": true
+      },
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "consent-app": {
+      "cardinality": "1",
+      "movable": false,
+      "needs": {
+        "nesting": true
+      },
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "dev-workstation": {
+      "cardinality": "n",
+      "movable": false,
+      "needs": {
+        "mounts": [
+          "/mnt/data/workspace"
+        ],
+        "nesting": true,
+        "tun": true
+      },
+      "params": {
+        "codex_remote_control": {
+          "default": true,
+          "required": false,
+          "type": "bool"
+        },
+        "herdr_manage_history": {
+          "default": true,
+          "required": false,
+          "type": "bool"
+        },
+        "tailscale_tag": {
+          "default": "tag:dev-host",
+          "required": false,
+          "type": "string"
+        }
+      },
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "dns-resolver": {
+      "cardinality": "1",
+      "movable": false,
+      "params": {},
+      "platforms": [
+        "lxc"
+      ],
+      "provides": [
+        {
+          "port": 53,
+          "service": "dns"
+        }
+      ]
+    },
+    "dns-watchdog": {
+      "cardinality": "1",
+      "movable": false,
+      "params": {},
+      "platforms": [
+        "pve-host"
+      ]
+    },
+    "elastic-agent": {
+      "baseline": {
+        "kind": [
+          "lxc",
+          "pve-host"
+        ]
+      },
+      "cardinality": "n",
+      "movable": true,
+      "params": {
+        "tags": {
+          "required": false,
+          "type": "string-list"
+        }
+      },
+      "platforms": [
+        "lxc",
+        "pve-host"
+      ]
+    },
+    "elasticsearch-node": {
+      "cardinality": "n",
+      "movable": false,
+      "needs": {
+        "mounts": [
+          "/data/elasticsearch"
+        ],
+        "nesting": true
+      },
+      "params": {},
+      "platforms": [
+        "lxc"
+      ],
+      "provides": [
+        {
+          "port": 9200,
+          "service": "es-http"
+        },
+        {
+          "port": 9300,
+          "service": "es-transport"
+        }
+      ]
+    },
+    "fleet-orchestrator": {
+      "cardinality": "1",
+      "movable": false,
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "homebridge": {
+      "cardinality": "1",
+      "movable": false,
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "hydra-server": {
+      "cardinality": "1",
+      "movable": false,
+      "params": {
+        "admin_bind_host": {
+          "default": "0.0.0.0",
+          "required": false,
+          "type": "string"
+        }
+      },
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "kibana": {
+      "cardinality": "1",
+      "movable": false,
+      "needs": {
+        "nesting": true
+      },
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "lxc-base": {
+      "baseline": {
+        "kind": [
+          "lxc"
+        ]
+      },
+      "cardinality": "n",
+      "movable": true,
+      "params": {
+        "journald_enabled": {
+          "default": true,
+          "required": false,
+          "type": "bool"
+        },
+        "journald_runtime_max_use": {
+          "default": "32M",
+          "required": false,
+          "type": "string"
+        },
+        "journald_system_keep_free": {
+          "default": "512M",
+          "required": false,
+          "type": "string"
+        },
+        "journald_system_max_use": {
+          "default": "128M",
+          "required": false,
+          "type": "string"
+        }
+      },
+      "platforms": [
+        "lxc"
+      ],
+      "provides": [
+        {
+          "port": 9100,
+          "probe": "http",
+          "service": "node-metrics"
+        }
+      ]
+    },
+    "mac-block-tracker": {
+      "cardinality": "1",
+      "movable": false,
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "memory-mirror-client": {
+      "cardinality": "n",
+      "movable": false,
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "memory-store": {
+      "cardinality": "1",
+      "movable": false,
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "observability-stack": {
+      "cardinality": "1",
+      "movable": false,
+      "needs": {
+        "mounts": [
+          "/data/monitoring"
+        ],
+        "nesting": true
+      },
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "obsidian-sync": {
+      "cardinality": "1",
+      "movable": false,
+      "needs": {
+        "mounts": [
+          "/data/obsidian-vault"
+        ]
+      },
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "pve-hypervisor": {
+      "baseline": {
+        "kind": [
+          "pve-host"
+        ]
+      },
+      "cardinality": "n",
+      "movable": true,
+      "params": {
+        "data_mounts": {
+          "hardware": true,
+          "required": true,
+          "type": "object-list"
+        },
+        "service_nic": {
+          "hardware": true,
+          "required": true,
+          "type": "string"
+        }
+      },
+      "platforms": [
+        "pve-host"
+      ],
+      "provides": [
+        {
+          "port": 9100,
+          "probe": "http",
+          "service": "node-metrics"
+        }
+      ]
+    },
+    "roon-mcp": {
+      "cardinality": "1",
+      "movable": false,
+      "needs": {
+        "nesting": true
+      },
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "roon-server": {
+      "cardinality": "1",
+      "movable": false,
+      "needs": {
+        "mounts": [
+          "/opt/RoonServer",
+          "/mnt/Media"
+        ],
+        "privileged": true
+      },
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "s3-backup": {
+      "cardinality": "1",
+      "movable": false,
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "samba-server": {
+      "cardinality": "1",
+      "movable": false,
+      "needs": {
+        "mounts": [
+          "/mnt/Media"
+        ]
+      },
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "self-heal-loops": {
+      "cardinality": "1",
+      "movable": false,
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "self-heal-observer": {
+      "cardinality": "1",
+      "movable": false,
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "subnet-router": {
+      "cardinality": "1",
+      "movable": false,
+      "needs": {
+        "nesting": true,
+        "tun": true
+      },
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
+    "weave": {
+      "cardinality": "1",
+      "movable": false,
+      "needs": {
+        "mounts": [
+          "/data/weave"
+        ],
+        "nesting": true
+      },
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    }
+  }
+}

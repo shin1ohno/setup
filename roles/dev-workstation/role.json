@@ -1,0 +1,71 @@
+{
+  "name": "dev-workstation",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "n",
+  "movable": false,
+  "order": 100,
+  "params": {
+    "codex_remote_control": {
+      "type": "bool",
+      "node": "codex_cli.remote_control",
+      "required": false,
+      "default": true
+    },
+    "herdr_manage_history": {
+      "type": "bool",
+      "node": "herdr_core.manage_history",
+      "required": false,
+      "default": true
+    },
+    "hostname": {
+      "type": "string",
+      "node": "lxc_dev.hostname",
+      "derive": "key"
+    },
+    "tailscale_ssm_key": {
+      "type": "string",
+      "node": "lxc_dev.tailscale_ssm_key",
+      "derive": "format:/tailscale/<key>-auth-key"
+    },
+    "tailscale_tag": {
+      "type": "string",
+      "node": "lxc_dev.tailscale_tag",
+      "required": false,
+      "default": "tag:dev-host"
+    },
+    "unit_prefix": {
+      "type": "string",
+      "node": "lxc_dev.unit_prefix",
+      "derive": "format:lxc-<key>"
+    }
+  },
+  "needs": {
+    "nesting": true,
+    "mounts": [
+      "/mnt/data/workspace"
+    ],
+    "tun": true
+  },
+  "observe": {
+    "agent_tags": [
+      "dev-workstation"
+    ]
+  },
+  "secrets": {
+    "fleet": [
+      "<own ssm_prefix>/private",
+      "/ssh-keys/devices/<seat>/public",
+      "/host-registry/devices",
+      "/host-registry/outputs/ssm-paths",
+      "/memory/session-search-client-secret-<key>",
+      "/memory/session-redact-hmac-key"
+    ],
+    "operator_profile": [
+      "/tailscale/<key>-auth-key",
+      "/rtx-routers/<router>/admin_password",
+      "/rtx-routers/<router>/user_password/<user>"
+    ]
+  }
+}

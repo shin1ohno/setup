@@ -1,6 +1,74 @@
 {
   "name": "lxc-base",
-  "baseline": {"kind": ["lxc"]},
-  "platforms": ["lxc"],
-  "provides": [{"service": "node-metrics", "port": 9100, "probe": "http"}]
+  "platforms": [
+    "lxc"
+  ],
+  "baseline": {
+    "kind": [
+      "lxc"
+    ]
+  },
+  "cardinality": "n",
+  "movable": true,
+  "order": 200,
+  "params": {
+    "journald_enabled": {
+      "type": "bool",
+      "node": "lxc_journald.enabled",
+      "required": false,
+      "default": true
+    },
+    "journald_system_max_use": {
+      "type": "string",
+      "node": "lxc_journald.system_max_use",
+      "required": false,
+      "default": "128M"
+    },
+    "journald_system_keep_free": {
+      "type": "string",
+      "node": "lxc_journald.system_keep_free",
+      "required": false,
+      "default": "512M"
+    },
+    "journald_runtime_max_use": {
+      "type": "string",
+      "node": "lxc_journald.runtime_max_use",
+      "required": false,
+      "default": "32M"
+    }
+  },
+  "provides": [
+    {
+      "service": "node-metrics",
+      "port": 9100,
+      "probe": "http"
+    }
+  ],
+  "consumes": [
+    {
+      "role": "fleet-orchestrator",
+      "lines": [
+        "cookbooks/auto-mitamae-target/default.rb:47",
+        "cookbooks/auto-mitamae-target/default.rb:166"
+      ]
+    },
+    {
+      "role": "subnet-router",
+      "lines": [
+        "cookbooks/lan-vpc-route/files/vpc-route.service:59-63"
+      ]
+    },
+    {
+      "service": "dns",
+      "lines": [
+        "cookbooks/resolv-options/default.rb:119"
+      ]
+    }
+  ],
+  "secrets": {
+    "fleet": [
+      "/ssh-keys/orchestrator/public",
+      "/ssh-keys/break-glass/public"
+    ]
+  }
 }

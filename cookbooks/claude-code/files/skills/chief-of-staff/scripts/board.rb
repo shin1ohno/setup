@@ -640,10 +640,47 @@ module Board
                { label: "Status", value: "#{status || 'unknown'}, file updated", at: iso(status_at) }
              elsif str(attempt["kind"], 20) == "codex"
                { label: "Status", value: "no state file (Codex worker)" }
+             elsif str(attempt["kind"], 20) == "agy"
+               { label: "Status", value: "no Claude state file (agy worker)" }
              else
                { label: "Status", value: "no state file" }
              end
     facts << { label: "Ledger", value: "#{state}, attempt #{number} of #{task['max_attempts'].is_a?(Integer) ? task['max_attempts'] : '?'}" }
+    selection = task["quota_selection"]
+    if selection.is_a?(Hash)
+      context = selection["context"].is_a?(Hash) ? selection["context"] : {}
+      row = context["row"].is_a?(Hash) ? context["row"] : {}
+      decision = selection["decision"].is_a?(Hash) ? selection["decision"] : {}
+      outcome = decision["outcome"].is_a?(Hash) ? decision["outcome"] : {}
+      facts << { label: "Quota selection", value: "#{str(row['default'], 40) || '?'} → #{str(outcome['selected'], 40) || 'none'} (#{str(outcome['launch_basis'], 60) || str(outcome['status'], 60) || '?'})" }
+      skipped = outcome['skipped'].is_a?(Array) ? outcome['skipped'].filter_map { |item| str(item, 40) } : []
+      facts << { label: "Quota skips", value: skipped.join(', ') } unless skipped.empty?
+      source = selection['source'].is_a?(Hash) ? selection['source'] : {}
+      facts << { label: "Quota evidence", value: str(source['path'], 300) } if str(source['path'], 300)
+      signals = selection["signals"].is_a?(Hash) ? selection["signals"] : {}
+      signals.each do |harness, signal|
+        next unless harness.is_a?(String) && signal.is_a?(Hash)
+        parts = [str(signal['status'], 40), str(signal['reason'], 200)]
+        parts << "reset #{signal['reset']}" if signal['reset'].is_a?(Integer)
+        parts << "observed #{signal['observed_at']}" if signal['observed_at'].is_a?(Integer)
+        facts << { label: "Quota #{str(harness, 40)}", value: parts.compact.join(', ') }
+      end
+    end
+    episode = task["quota_episode"]
+    if episode.is_a?(Hash)
+      parts = [str(episode['harness'], 40), str(episode['state'], 80), str(episode['reason'], 200)]
+      parts << "reset #{episode['reset']}" if episode['reset'].is_a?(Integer)
+      parts << "evidence #{str(episode['trigger_path'], 300)}" if str(episode['trigger_path'], 300)
+      parts << "question #{str(episode['request_path'], 300)}" if str(episode['request_path'], 300)
+      choices = episode['decisions'].is_a?(Array) ? episode['decisions'] : []
+      choice = choices.last.is_a?(Hash) ? str(choices.last['choice'], 80) : nil
+      parts << "decision #{choice}" if choice
+      facts << { label: "Quota interruption", value: parts.compact.join(', ') }
+    end
+    hold = task["policy_hold"]
+    facts << { label: "Policy hold", value: [str(hold['state'], 40), str(hold['source'], 80)].compact.join(', ') } if hold.is_a?(Hash)
+    audit = task['exclusion_audit'].is_a?(Array) ? task['exclusion_audit'].last : nil
+    facts << { label: "Exclusion audit", value: str(audit['status'], 80) || '?' } if audit.is_a?(Hash)
     facts << { label: "Waiting on", value: "task #{depends[:id]} (#{depends[:state]})" } if depends
     facts << { label: "Controller", value: owner || "(no controller key)" }
     placement = placement_fact(attempt, registry)
