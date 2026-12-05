@@ -69,6 +69,7 @@ opts = {
   policy: "#{REPO}/config/host-policy.json",
   alerts_dir: "#{REPO}/cookbooks/lxc-monitoring/files/alerts",
   entries_dir: "#{REPO}/pve",
+  cookbooks_dir: "#{REPO}/cookbooks",
   pin: "#{REPO}/fleet/pin.json",
 }
 parser = OptionParser.new do |o|
@@ -86,6 +87,7 @@ parser = OptionParser.new do |o|
   o.on("--push-set FILE") { |v| opts[:push_set] = v }
   o.on("--roles-dir DIR") { |v| opts[:roles_dir] = v }
   o.on("--entries-dir DIR") { |v| opts[:entries_dir] = v }
+  o.on("--cookbooks-dir DIR") { |v| opts[:cookbooks_dir] = v }
   o.on("--prometheus FILE") { |v| opts[:prometheus] = v }
   o.on("--policy FILE") { |v| opts[:policy] = v }
   o.on("--alerts-dir DIR") { |v| opts[:alerts_dir] = v }
@@ -155,26 +157,111 @@ end
 # every non-derived parameter of the machine's roles whose node path is
 # <hash>.<key>, the entry's literal `<hash>: { ... <key>: <literal> ... }`
 # (a string, true, false or an integer) when it has one, else the role
-# default. {node path => [entry value, slice value]}; parameters with
-# neither (hardware facts kept as cookbook defaults) are skipped.
-def entry_params(text, idx, slice)
+# default, else the cookbook default the recipe falls back to
+# (`node.dig(:<hash>, :<key>) || <literal>` in cookbooks/, the hardware
+# facts kept there until phase 7, such as the PVE host's data_mounts).
+# {node path => [expected value, slice value]}; a parameter with none of the
+# three is skipped.
+def entry_params(text, idx, slice, cookbooks_dir)
   text = text.lines.reject { |l| l =~ /\A\s*#/ }.join
   out = {}
+  unreadable = []
   slice["roles"].each do |r|
     ((idx[r["name"]] || {})["params"] || {}).each_value do |pd|
       next if pd["derive"] && pd["derive"] != "agent_tags"
       hash, key = pd["node"].split(".", 2)
       next if key.nil? || key.include?(".")
-      body = text[/\b#{Regexp.escape(hash)}:\s*\{([^{}]*)\}/m, 1]
-      lit = body && body[/(?:\A|[\s,{])#{Regexp.escape(key)}:\s*("(?:[^"\\]|\\.)*"|true|false|-?\d+)/, 1]
+      lit, problem = entry_literal(text, hash, key)
+      if problem
+        unreadable << problem
+        next
+      end
       want = if lit then JSON.parse(lit)
              elsif pd.key?("default") then pd["default"]
-             else next
+             else
+               fallback = cookbook_default(cookbooks_dir, hash, key)
+               if fallback.equal?(NO_DEFAULT)
+                 # Fail closed: a parameter with no entry literal and no role
+                 # default must have a readable cookbook fallback (unless it
+                 # is derived), or the comparison would silently skip it.
+                 unreadable << "cannot read the cookbook fallback of #{pd["node"]} (node.dig(:#{hash}, :#{key}) || <literal> in cookbooks/)" unless pd["derive"]
+                 next
+               end
+               fallback
              end
       out[pd["node"]] = [want, slice["params"][pd["node"]]]
     end
   end
-  out
+  [out, unreadable]
+end
+
+# The entry's literal for <hash>.<key>: [json literal or nil, problem or nil].
+# Each `<hash>: { ... }` is read with balanced braces. A scalar value (a
+# string, true, false or an integer) is returned; a key whose value is not a
+# scalar, or a key inside a hash the reader cannot take apart, is a problem
+# rather than a silent fallback to the role or cookbook default.
+def entry_literal(text, hash, key)
+  pos = 0
+  while (m = text.match(/\b#{Regexp.escape(hash)}:\s*\{/, pos))
+    start = m.end(0) - 1
+    depth = 0
+    stop = nil
+    (start...text.size).each do |n|
+      c = text[n]
+      depth += 1 if c == "{"
+      depth -= 1 if c == "}"
+      if depth.zero?
+        stop = n
+        break
+      end
+    end
+    return [nil, "cannot read the entry's #{hash}: { ... } (unbalanced braces)"] unless stop
+    body = text[(start + 1)...stop]
+    if body =~ /(?:\A|[\s,{])#{Regexp.escape(key)}:\s*/
+      value_at = Regexp.last_match.end(0)
+      scalar = body[value_at..][/\A("(?:[^"\\]|\\.)*"|true|false|-?\d+)\s*(?:,|\z)/, 1]
+      return [scalar, nil] if scalar
+      return [nil, "cannot read the entry's #{hash}.#{key} (not a string, boolean or integer literal)"]
+    end
+    pos = stop + 1
+  end
+  [nil, nil]
+end
+
+NO_DEFAULT = Object.new.freeze
+
+# The literal after `node.dig(:<hash>, :<key>) ||` in a cookbook recipe:
+# a string, integer, boolean, or a bracketed Ruby array/hash of those
+# (symbol keys, comments, trailing commas), parsed as JSON. NO_DEFAULT when
+# no recipe has one or it is not such a literal.
+def cookbook_default(dir, hash, key)
+  Dir.glob("#{dir}/*/*.rb").sort.each do |f|
+    text = File.read(f)
+    i = text.index(/node\.dig\(:#{Regexp.escape(hash)}, :#{Regexp.escape(key)}\)\s*\|\|\s*/) or next
+    rest = text[(i + Regexp.last_match(0).size)..]
+    if (m = rest.match(/\A("(?:[^"\\]|\\.)*"|true|false|-?\d+)/))
+      return JSON.parse(m[1])
+    end
+    next unless rest.start_with?("[", "{")
+    depth = 0
+    lit = nil
+    rest.each_char.with_index do |c, n|
+      depth += 1 if "[{".include?(c)
+      depth -= 1 if "]}".include?(c)
+      if depth.zero?
+        lit = rest[0..n]
+        break
+      end
+    end
+    next unless lit
+    json = lit.gsub(/#[^\n"]*$/, "").gsub(/([A-Za-z_][A-Za-z0-9_]*):\s/) { "\"#{Regexp.last_match(1)}\": " }.gsub(/,(\s*[\]}])/) { Regexp.last_match(1) }
+    begin
+      return JSON.parse(json)
+    rescue JSON::ParserError
+      next
+    end
+  end
+  NO_DEFAULT
 end
 
 def short(v)
@@ -281,7 +368,9 @@ if opts[:inventory] || opts[:pinned]
       rescue Fleet::Resolver::Error => e
         next problems << "#{key}: #{e.message}"
       end
-      entry_params(File.read(path), idx, s).each do |node_path, (want_v, have_v)|
+      compared, unreadable = entry_params(File.read(path), idx, s, opts[:cookbooks_dir])
+      unreadable.each { |u| problems << "#{key}: #{u}" }
+      compared.each do |node_path, (want_v, have_v)|
         problems << "#{key}: #{node_path} #{have_v.inspect} differs from #{file}'s #{want_v.inspect}" unless want_v == have_v
       end
       tags = s["params"]["elastic_agent.tags"]
