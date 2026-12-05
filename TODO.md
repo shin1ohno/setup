@@ -1,5 +1,133 @@
 # TODO
 
+## role-equivalence compares a block guard only by its presence (Low)
+
+- **Failure class**: `test/fleet/dump-node.rb` records an `only_if`/`not_if`
+  written as a Ruby block as the constant `"<block>"`, so check (e) of
+  `test/fleet/equivalence.sh compare` sees that a block guard exists but not
+  what it does; a changed or inverted block guard compares EQUAL. String
+  guards are compared in full (re-review of setup PR 1356, low 1).
+- **Why**: a shim that moves a resource with a block guard could change the
+  guard unnoticed.
+- **First step**: list the block guards the two reference entries compile
+  (`jq '.resources[] | select(.meta.only_if == "<block>" or .meta.not_if ==
+  "<block>")'` on a dump), then record each block's source location
+  (`Proc#source_location` where mruby provides it, else the declaring
+  recipe and line) and a digest of that source text in the dump. Close when
+  a mutant that inverts one block guard is reported by compare.
+
+## role-equivalence runs the PR's own harness on both trees (Low)
+
+- **Failure class**: the job steps come from the PR's merge commit, the base
+  tree receives head's dump-node.rb and fake-ssh, and compare, fake-aws and
+  order-exceptions.json come from the head checkout. A phase 4 PR that also
+  edits test/fleet/** or the role-equivalence job could make its own shim
+  change compare EQUAL; the Q17 merge rule ("green run") puts no condition on
+  such edits (re-review of setup PR 1356, low 2). The controller makes "no
+  harness edits in a shim PR" part of the phase 4 merge rule.
+- **Why**: the gate a shim PR must pass should not be editable by that PR.
+- **First step**: in the filter step, fail the job when the diff touches both
+  a converted entry (pve/*.rb with fleet_legacy_entry) or roles/ and any of
+  test/fleet/(equivalence.sh|fake-aws|fake-ssh|dump-node.rb|order-exceptions.json)
+  or the role-equivalence job block; or run compare from the base tree's
+  harness. Close when a shim PR that edits the harness cannot go green.
+
+## role-equivalence control 2 will miss a heredoc that a shim moves into a role (Low)
+
+- **Failure class**: `test/fleet/equivalence.sh control` changes one byte of
+  the entry's first heredoc, or else appends a byte to the first
+  remote_file source. Once S4-4 moves the heredocs out of
+  `pve/lxc-pro-dev.rb` into `roles/dev-workstation/default.rb`, the entry
+  has no heredoc and control 2 falls back to a cookbook remote_file, so it
+  never changes a moved heredoc, which is the control plan 5.3 (step 4.2,
+  T4-7) names (review of setup PR 1356; shim shape from plan C5).
+- **Why**: the control must prove that a changed byte inside the moved
+  content is caught.
+- **First step**: in the S4-4 PR, make control 2 take the first heredoc of
+  the entry or, for a shim, of the role files its fleet_legacy_entry names
+  (roles/<role>/default.rb), and fall back to remote_file only when neither
+  has one. Close when a control run on a converted shim reports the
+  heredoc byte.
+
+## self-heal resize: a run cut by the session cap or ending in a post-PUT exit 3 leaves no needs-human signal (Low)
+
+- **Failure class**: the resolve session is capped at 1800 s
+  (`cookbooks/self-heal-loops/files/self-heal-resolve-run.sh:36`, rc only
+  logged at :181-188), and SKILL.md lets a non-dry `self-heal-infra-apply.sh`
+  run (worst case 482 s) start in the session's last minutes with no marker
+  before the PUT. A cap that lands between the PUT and the record leaves the
+  CT resized and `contracts/devices.json` unrecorded with no exit 6 and no
+  label (lows 1 and 12 of the fourth review of setup PR 1352). Exit 3 can
+  also follow a PUT that applied (post-PUT verify), but SKILL.md files it
+  under the generic "API/verify" path without the label-first --show-live
+  reconcile (low 2). SKILL.md shows the dry run and the real run in one code
+  block without saying to run them in separate Bash calls; together their
+  bound (240 + 482 s) exceeds the 600 s call cap (low 4).
+- **Why**: the next `terraform apply` from devices.json would shrink a CT
+  that the wrapper resized if a human closes the issue or the next cycle
+  does not re-request the same size.
+- **First step**: in `cookbooks/claude-code/files/skills/self-heal-resolve/SKILL.md`,
+  (1) add `self-heal-needs-human` (or a "resize in progress: <ct> <mb>
+  <cores>" bot comment) before the non-dry run and remove it only on exit 0;
+  (2) skip a resize when less than about 600 s of the session remains;
+  (3) put exit 3 after the PUT ("post-PUT verify failed") in the label-first
+  `--show-live` set; (4) say that the dry run and the real run each go in
+  their own Bash call with timeout 600000. Optionally have
+  `self-heal-resolve-run.sh` label the issue it was working on when the
+  session exits 124. Close when each of the four is in SKILL.md.
+
+## self-heal resize: the reconcile read can name the wrong CT or endpoint (Low)
+
+- **Failure class**: `--show-live <ct>` resolves the key to a ct_id from the
+  clone's origin/main, which a retry has already fetched; when main
+  reassigned the CT's ct_id during the run, it reads the new CT, not the one
+  that was resized (lows 3 and 10a). `show_live` also takes the PVE endpoint
+  from the shared clone's working copy (DEVICES), while do_resize takes it
+  from origin/main (low 10b).
+- **Why**: fourth review of setup PR 1352; the label is already set, but the
+  reconcile comment can describe the wrong CT or fail on a feature-branch IP.
+- **First step**: SKILL.md passes the ct_id from the exit-6 ERROR line
+  (`<ct>(<ct_id>)`) or the dry-run line to `--show-live <ct_id>`, and
+  `show_live` sets DEVICES from `origin/main:contracts/devices.json` before
+  `_pve_curl`; add a self_test case with a moved ct_id. Close when both hold.
+
+## self-heal resize wrapper: a zero bound and the final try's lost ack (Low)
+
+- **Failure class**: GNU `timeout 0` means no limit, so
+  `SELF_HEAL_INFRA_GIT_TIMEOUT=0` (WORST_CASE 242 s), `AWS_TIMEOUT=0` (422 s)
+  or both (182 s) pass the 540 s check while git or aws run unbounded
+  (low 7).
+  The landed-push-with-lost-ack fix covers tries 1 and 2 only: on the final
+  try record_resize returns 1 without fetching, and the run exits 6 with a
+  false "main does not record it" (low 9).
+- **Why**: fourth review of setup PR 1352; both end in needs-human, not in a
+  silent divergence, but one is a misconfiguration hole and one a false alarm.
+- **First step**: in `self-heal-infra-apply.sh`, refuse (exit 2) any of
+  LOCK_WAIT, GIT_TIMEOUT, AWS_TIMEOUT or PUBLISH_TRIES below 1 next to the
+  WORST_CASE check; after the final failed push, fetch once and return 0
+  when the fresh base already records the request. Add a self_test case for
+  each (GIT_TIMEOUT=0 refuses; a git shim that lands the third push and
+  exits 1). Close when both cases pass and their mutants are caught.
+
+## self-heal resize self-test: (16) and (17) do not set up what they claim (Low)
+
+- **Failure class**: (16) never makes main disagree with live (the x2 clone
+  is behind main, so its push is rejected with stderr discarded), holds the
+  lock for less time than the read could wait, and its "no PUT" assertion
+  compares a count with itself; a show-live that reports origin/main's
+  values, fetches or waits on the lock still passes (lows 6 and 8). (17)
+  matches one spelling of each network call (`git -C "${HM_DIR}"
+  fetch|push`, `aws sts|ssm `, `curl -s`), so a respelled unbounded call
+  passes (lows 5 and 11).
+- **Why**: fourth review of setup PR 1352; nothing guards the R3-M2 fix.
+- **First step**: in (16), `git -C "${x2}" pull -q --ff-only origin main`
+  before the push and assert main moved; run show-live under `timeout 3`
+  while the lock is held longer; capture the PUT count before (16); add
+  one-key bodies. In (17), match `\bgit\b.*\b(fetch|push|pull|ls-remote)\b`
+  and any curl without `--max-time`, or add a dynamic test with a hanging
+  stub git and small bounds. Close when each defect named above has a
+  mutant that the self-test catches.
+
 ## 8 of 18 CTs run on apt lists so old that the mirror no longer has their candidates (Medium)
 
 - **Failure class**: on 2026-12-05, 8 of the 9 CTs without jq (100, 101,

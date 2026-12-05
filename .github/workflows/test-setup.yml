@@ -1222,6 +1222,124 @@ jobs:
   # OIDC trust + permission: arn:aws:iam::384858471975:role/system/setup-ci-ssm-reader
   # Permission: ssm:GetParameter on /host-registry/devices ONLY
   # Setup: GitHub Actions secret AWS_OIDC_ROLE_ARN (home-monitor terraform output)
+  role-equivalence:
+    # Role split phase 4 (plan section 5.1 C6, T4-7, T4-13). Advisory, not a
+    # required check (owner decision Q17); the merge rule for a phase 4 PR is a
+    # green run of this job. Pull requests only: a push to main would compare
+    # the previous main with the new one and fail on any ordinary change. The
+    # entries compared are the pve/*.rb files the PR changes, plus every
+    # converted shim (an entry that calls fleet_legacy_entry) when roles/,
+    # lib/fleet/, converge.rb or cookbooks/functions/ change, plus the two
+    # reference entries (pve/lxc-monitoring.rb, pve/lxc-pro-dev.rb) when the
+    # job's own files change. For each it dry-runs the base tree (the PR's
+    # merge base) and the head tree in a debian:13 container whose hostname is
+    # the machine key, with stubs (aws, ssh) that open every credential gate,
+    # then compares resources, order, node attributes, content digests,
+    # guards, notifications and permissions; it runs the head tree twice
+    # (determinism) and once without aws (the first converge of a rebuilt
+    # CT), and the negative controls (one parameter, one content byte) must
+    # report a difference. Dependabot PRs get no secrets.
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        fetch-depth: 0
+
+    - name: Decide which entries to compare
+      id: filter
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        base="$(git merge-base "$BASE_SHA" HEAD)"
+        changed="$(git diff --name-only "$base" HEAD)"
+        reference="pve/lxc-monitoring.rb
+        pve/lxc-pro-dev.rb"
+        entries="$(printf '%s\n' "$changed" | grep -E '^pve/[^/]+\.rb$' | while read -r f; do [ -f "$f" ] && echo "$f"; done || true)"
+        # The engine every shim compiles through: roles, the role engine and
+        # the cookbooks converge.rb includes first (functions, host-profile)
+        # or for every machine (gate-report).
+        if printf '%s\n' "$changed" | grep -qE '^(roles/|converge\.rb$|lib/fleet/|cookbooks/(functions|host-profile|gate-report)/)'; then
+          shims="$(grep -l 'fleet_legacy_entry(' pve/*.rb 2>/dev/null || true)"
+          if [ -n "$shims" ]; then
+            entries="$entries
+        $shims"
+          else
+            echo "No converted shims yet; comparing the reference entries."
+            entries="$entries
+        $reference"
+          fi
+        fi
+        if printf '%s\n' "$changed" | grep -qE '^(test/fleet/(equivalence\.sh|fake-aws|fake-ssh|dump-node\.rb|order-exceptions\.json)|\.github/workflows/test-setup\.yml)$'; then
+          entries="$entries
+        $reference"
+        fi
+        entries="$(printf '%s\n' "$entries" | sed 's/^ *//' | { grep -E '^pve/' || true; } | sort -u | tr '\n' ' ')"
+        echo "base=$base" >> "$GITHUB_OUTPUT"
+        echo "entries=$entries" >> "$GITHUB_OUTPUT"
+        if [ -n "${entries// /}" ]; then
+          echo "run=true" >> "$GITHUB_OUTPUT"; echo "Entries to compare: $entries"
+        else
+          echo "run=false" >> "$GITHUB_OUTPUT"; echo "No entry recipe, converted shim or harness file changed; nothing to compare."
+        fi
+
+    - name: Configure AWS credentials via OIDC (reads /host-registry/* only)
+      if: steps.filter.outputs.run == 'true'
+      uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      with:
+        role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
+        aws-region: ap-northeast-1
+
+    - name: Base and head trees, mitamae, registry values for the stub
+      if: steps.filter.outputs.run == 'true'
+      env:
+        BASE: ${{ steps.filter.outputs.base }}
+      run: |
+        ./bin/setup
+        git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+        cp -a bin/mitamae* "$RUNNER_TEMP/base/bin/"
+        # The base tree runs with the head's harness (dump-node.rb, fake-aws):
+        # the comparison must not depend on which side brought it.
+        mkdir -p "$RUNNER_TEMP/base/test/fleet"
+        cp test/fleet/dump-node.rb test/fleet/fake-ssh "$RUNNER_TEMP/base/test/fleet/"
+        test/fleet/equivalence.sh fetch-registry "$RUNNER_TEMP/values"
+
+    - name: Equivalence of each entry (base vs head, head vs head, no-aws compile)
+      if: steps.filter.outputs.run == 'true'
+      env:
+        FLEET_EQUIV_VALUES: ${{ runner.temp }}/values
+        EQUIV_ENTRIES: ${{ steps.filter.outputs.entries }}
+      run: |
+        rc=0
+        for e in $EQUIV_ENTRIES; do
+          out="$RUNNER_TEMP/equiv/$(basename "$e" .rb)"
+          mkdir -p "$out"
+          echo "::group::$e"
+          test/fleet/equivalence.sh entry "$RUNNER_TEMP/base" "$PWD" "$e" "$out" || rc=1
+          echo "::endgroup::"
+        done
+        exit "$rc"
+
+    - name: Negative controls (one parameter, one content byte) must differ
+      if: steps.filter.outputs.run == 'true'
+      env:
+        FLEET_EQUIV_VALUES: ${{ runner.temp }}/values
+        EQUIV_ENTRIES: ${{ steps.filter.outputs.entries }}
+      run: |
+        rc=0
+        for e in $EQUIV_ENTRIES; do
+          out="$RUNNER_TEMP/equiv/$(basename "$e" .rb)"
+          echo "::group::$e"
+          test/fleet/equivalence.sh control "$PWD" "$e" "$out" || rc=1
+          echo "::endgroup::"
+        done
+        exit "$rc"
+
   ssm-validation:
     # Dependabot PRs receive no repository secrets, so AWS_OIDC_ROLE_ARN is
     # empty there and the job could only fail. Push, manual and owner PR runs
