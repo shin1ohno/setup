@@ -96,6 +96,26 @@
   stub git and small bounds. Close when each defect named above has a
   mutant that the self-test catches.
 
+## 8 of 18 CTs run on apt lists so old that the mirror no longer has their candidates (Medium)
+
+- **Failure class**: on 2026-12-05, 8 of the 9 CTs without jq (100, 101,
+  102, 103, 106, 108, 110, 119) resolved jq/libjq1 to 1.7.1-6+deb13u3,
+  whose .debs now return 404 from deb.debian.org; a fresh list resolves
+  deb13u4 (200). CT 100's Debian lists date from 2026-07 to 2026-09. Nothing
+  in the fleet runs a periodic `apt-get update`, so these CTs likely receive
+  no security updates, and any new `package` resource fails there until
+  something refreshes the lists.
+- **Why**: found by the controller while reviewing setup PR 1357 (role split
+  step 4.3), which refreshes the lists only for jq and only while jq is
+  missing; the general gap is out of that PR's scope.
+- **First step**: measure the lists' age on every CT read-only
+  (`pct exec <ct> -- ls -l --time-style=+%F /var/lib/apt/lists`) and check
+  whether apt-daily.timer / unattended-upgrades exist and run in the LXCs
+  (`systemctl list-timers apt-daily*`). Then decide between enabling
+  apt-daily (and unattended security upgrades) through lxc-core and an
+  explicit freshness-guarded `apt-get update` there. Close when every CT's
+  lists are younger than a stated bound and something keeps them so.
+
 ## check-mirror's entry reader: no mutant covers the search past the first hash, or the unbalanced-brace report (Low)
 
 - **Failure class**: `entry_literal` in `bin/fleet-plan` reads every
