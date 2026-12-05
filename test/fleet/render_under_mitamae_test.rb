@@ -126,6 +126,41 @@ FleetTest.check("T8 (6b) with the allow-shrink file, two targets fewer are writt
     r[:exit].zero? && r[:file] != six && JSON.parse(r[:file]).size == 4 && status_of.call(r, "ok")
   end
 end
+FleetTest.check("T8 (7) a SystemStackError (neither StandardError nor ScriptError) keeps the file, exit 0") do
+  case_dir do |dir|
+    extra = "\nmodule ::Fleet\n  module SdRender\n    def self.inputs(**k)\n      inputs(**k)\n    end\n  end\nend\n"
+    r = mitamae(dir, lib_dir: lib_variant(dir, "sd_render.rb", extra), current: KEEP)
+    explain.call(r) unless r[:exit].zero?
+    r[:exit].zero? && r[:file] == KEEP && status_of.call(r, "resolver_error") && r[:log].include?("SystemStackError")
+  end
+end
+
+# T8 (8): the production defaults of the recipe, with no node[:fleet_sd] at all.
+# A stub `timeout` first on PATH records the fetch command and fails, so no
+# AWS call is made; the status write to the production textfile path fails
+# for a non-root user, which the log names. Refuses to run where that path is
+# writable, so the test never touches a real node_exporter.
+textfile = "/var/lib/node_exporter/textfile"
+FleetTest.check("T8 (8) production defaults: sd/ under the deploy dir, the textfile path, timeout 30 on the fetch") do
+  next (puts("     #{textfile} is writable here; refusing to run") || false) if File.writable?(textfile)
+  aws = JSON.parse(File.read("#{ROOT}/cookbooks/ssh-keys/files/aws-config.json"))
+  case_dir do |dir|
+    FileUtils.mkdir_p(["#{dir}/stub", "#{dir}/deploy/monitoring/sd"])
+    File.open("#{dir}/deploy/monitoring/sd/node.json", "w") { |f| f.write(KEEP) }
+    File.open("#{dir}/stub/timeout", "w") { |f| f.write("#!/bin/sh\nprintf '%s ' \"$@\" > #{dir}/fetch-args\nexit 1\n") }
+    File.chmod(0o755, "#{dir}/stub/timeout")
+    File.open("#{dir}/attrs.json", "w") { |f| f.write(JSON.generate("setup" => { "home" => dir })) }
+    log, st = Open3.capture2e({ "PATH" => "#{dir}/stub:#{ENV["PATH"]}" }, ENV["MITAMAE"], "local", "-j", "#{dir}/attrs.json",
+                              "#{ROOT}/test/fleet/render-under-mitamae.rb", chdir: dir)
+    args = File.exist?("#{dir}/fetch-args") ? File.read("#{dir}/fetch-args").strip : ""
+    want = "30 aws ssm get-parameter --name /host-registry/devices --query Parameter.Value --output text " \
+           "--profile #{aws["aws_profile"]} --region #{aws["aws_region"]}"
+    puts "     fetch args: #{args}" unless args == want
+    puts log.lines.last(3).map { |l| "     | #{l}" }.join unless st.success?
+    st.success? && args == want && File.read("#{dir}/deploy/monitoring/sd/node.json") == KEEP &&
+      log.include?("#{dir}/deploy/monitoring/sd/node.json kept") && log.include?("#{textfile}/fleet-sd.prom")
+  end
+end
 
 glue = "cookbooks/lxc-monitoring/fleet_sd.rb"
 load_lines = "      eval(File.read(\"\#{t[:lib_dir]}/resolver.rb\"))\n      eval(File.read(\"\#{t[:lib_dir]}/sd_render.rb\"))\n"
@@ -134,6 +169,12 @@ FleetTest.positive_controls(__FILE__, [
    "\"ignored\" => devices.size", "\"ignored\" => devices.sum { |_k, _v| 1 }"],
   ["remove the rescue from the glue", glue, "    rescue Exception => glue_error", "    rescue NoMemoryError => glue_error"],
   ["narrow the glue's rescue to a bare rescue", glue, "    rescue Exception => glue_error", "    rescue => glue_error"],
+  ["narrow the glue's rescue to StandardError, ScriptError", glue, "    rescue Exception => glue_error",
+   "    rescue StandardError, ScriptError => glue_error"],
+  ["drop the 30 s timeout from the fetch", glue, "fetch_command: [\"timeout\", \"30\", \"aws\",", "fetch_command: [\"aws\","],
+  ["move sd_path out of the ./sd mount", glue, "/deploy/monitoring/sd/node.json\",", "/deploy/monitoring/node.json\","],
+  ["move status_path out of the textfile dir", glue, "status_path: \"/var/lib/node_exporter/textfile/fleet-sd.prom\",",
+   "status_path: \"/var/lib/node_exporter/fleet-sd.prom\","],
   ["drop the allow-shrink wiring", glue, "allow_shrink: File.exist?(t[:allow_shrink_file])", "allow_shrink: false"],
   ["narrow every rescue to StandardError", [["lib/fleet/sd_render.rb", "rescue Exception", "rescue StandardError", :all],
                                             [glue, "rescue Exception", "rescue StandardError", :all]]],
