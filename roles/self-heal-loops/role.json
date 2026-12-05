@@ -1,0 +1,32 @@
+{
+  "name": "self-heal-loops",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 110,
+  "params": {},
+  "consumes": [
+    {
+      "service": "es-http",
+      "lines": [
+        "cookbooks/self-heal-loops/files/self-heal-create.sh:50"
+      ]
+    },
+    {
+      "role": "pve-hypervisor",
+      "lines": [
+        "cookbooks/self-heal-loops/files/self-heal-infra-apply.sh:96"
+      ]
+    }
+  ],
+  "secrets": {
+    "fleet": [
+      "/monitoring/elastic/elastic-password"
+    ],
+    "operator_profile": [
+      "/pve/resize-token"
+    ]
+  }
+}

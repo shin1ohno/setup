@@ -1,0 +1,27 @@
+{
+  "name": "memory-store",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 100,
+  "params": {},
+  "consumes": [
+    {
+      "service": "es-http"
+    }
+  ],
+  "secrets": {
+    "fleet": [
+      "/memory/voyage-api-key",
+      "/memory/proxy-allowed-subs",
+      "/monitoring/elastic/elastic-password"
+    ],
+    "own_user": [
+      "/<key>-ct<ct_id>/session-archive/bucket-name",
+      "/<key>-ct<ct_id>/session-archive/access-key-id",
+      "/<key>-ct<ct_id>/session-archive/secret-access-key"
+    ]
+  }
+}

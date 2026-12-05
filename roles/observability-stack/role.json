@@ -1,6 +1,101 @@
 {
   "name": "observability-stack",
-  "platforms": ["lxc"],
-  "cardinality": 1,
-  "consumes": [{"service": "node-metrics", "alias": "node_targets", "scope": "fleet"}]
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 100,
+  "params": {},
+  "consumes": [
+    {
+      "service": "node-metrics",
+      "alias": "node_targets",
+      "scope": "fleet"
+    },
+    {
+      "service": "es-http",
+      "lines": [
+        "cookbooks/lxc-monitoring/files/vector.toml:587"
+      ]
+    },
+    {
+      "role": "hydra-server",
+      "lines": [
+        "cookbooks/lxc-monitoring/files/prometheus.yml:250"
+      ]
+    },
+    {
+      "role": "weave",
+      "lines": [
+        "cookbooks/lxc-monitoring/files/prometheus.yml:214"
+      ]
+    },
+    {
+      "role": "roon-mcp",
+      "lines": [
+        "cookbooks/lxc-monitoring/files/prometheus.yml:213"
+      ]
+    },
+    {
+      "role": "pve-hypervisor",
+      "lines": [
+        "cookbooks/lxc-monitoring/files/alerts/auto-mitamae.yml:19"
+      ]
+    },
+    {
+      "role": "consent-app",
+      "lines": [
+        "cookbooks/elastic-agent/files/elastic-agent.synthetics-input.yml:127"
+      ]
+    },
+    {
+      "role": "homebridge",
+      "lines": [
+        "cookbooks/elastic-agent/files/elastic-agent.synthetics-input.yml:163"
+      ]
+    },
+    {
+      "role": "kibana",
+      "lines": [
+        "cookbooks/elastic-agent/files/elastic-agent.synthetics-input.yml:230",
+        "cookbooks/elastic-agent/files/elastic-agent.stack-monitoring-input.yml:163-203"
+      ]
+    },
+    {
+      "role": "dev-workstation",
+      "lines": [
+        "cookbooks/elastic-agent/files/elastic-agent.synthetics-input.yml:299"
+      ]
+    }
+  ],
+  "needs": {
+    "nesting": true,
+    "mounts": [
+      "/data/monitoring"
+    ]
+  },
+  "observe": {
+    "agent_inputs": [
+      "prometheus",
+      "synthetics",
+      "stack_monitoring",
+      "aws_billing"
+    ]
+  },
+  "secrets": {
+    "fleet": [
+      "/monitoring/grafana-admin-password",
+      "/monitoring/pve-exporter-token",
+      "/monitoring/rtx-snmp-community",
+      "/monitoring/mcp-prober-client-id",
+      "/monitoring/mcp-prober-client-secret",
+      "/monitoring/elastic/vector-password",
+      "/monitoring/elastic/ca/cert",
+      "/host-registry/devices"
+    ],
+    "operator_profile": [
+      "/home-monitor/iam/alertmanager/*"
+    ]
+  }
 }

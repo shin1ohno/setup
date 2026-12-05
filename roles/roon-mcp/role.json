@@ -1,0 +1,45 @@
+{
+  "name": "roon-mcp",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 100,
+  "params": {},
+  "consumes": [
+    {
+      "role": "roon-server",
+      "lines": [
+        "cookbooks/lxc-roon-mcp/default.rb:41"
+      ]
+    },
+    {
+      "role": "hydra-server",
+      "lines": [
+        "cookbooks/lxc-roon-mcp/default.rb:54"
+      ]
+    },
+    {
+      "role": "apm-server",
+      "lines": [
+        "cookbooks/lxc-roon-mcp/default.rb:168"
+      ]
+    },
+    {
+      "service": "dns",
+      "lines": [
+        "cookbooks/lxc-roon-mcp/default.rb:204"
+      ]
+    }
+  ],
+  "needs": {
+    "nesting": true
+  },
+  "secrets": {
+    "fleet": [
+      "/monitoring/apm/api-keys/roon-mcp",
+      "/monitoring/apm/ca/cert"
+    ]
+  }
+}

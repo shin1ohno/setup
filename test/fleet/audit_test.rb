@@ -1,0 +1,89 @@
+# frozen_string_literal: true
+#
+# T4-11 of the role split plan (phase 4, section 5.4): the reachability
+# audit (bin/audit-cookbook-reachability) takes converge.rb and every
+# assignable role body (roles/<name>/default.rb beside a role.json) as roots,
+# and a roles/ directory without role.json is not a root. Runs the audit on
+# synthetic trees built in a temporary directory, and on the repository.
+# Positive controls at the end.
+#
+#   ruby test/fleet/audit_test.rb
+require_relative "helper"
+
+AUDIT = "bin/audit-cookbook-reachability"
+
+def write(dir, rel, text)
+  FileUtils.mkdir_p(File.dirname("#{dir}/#{rel}"))
+  File.write("#{dir}/#{rel}", text)
+end
+
+# cb-entry: only the pve/ entry reaches it; cb-role: only the assignable role
+# role-a; cb-bundle: only the bundle bundle-b, which the entry includes;
+# cb-engine: only converge.rb.
+def tree(dir)
+  %w[functions cb-entry cb-role cb-bundle cb-engine].each { |c| write(dir, "cookbooks/#{c}/default.rb", "# #{c}\n") }
+  write(dir, "pve/lxc-x.rb", "include_recipe \"../cookbooks/functions/default\"\ninclude_cookbook \"cb-entry\"\ninclude_role \"bundle-b\"\n")
+  write(dir, "roles/role-a/role.json", "{}\n")
+  write(dir, "roles/role-a/default.rb", "include_cookbook \"cb-role\"\n")
+  write(dir, "roles/bundle-b/default.rb", "include_cookbook \"cb-bundle\"\n")
+  write(dir, "converge.rb", "include_recipe \"cookbooks/cb-engine/default\"\n")
+end
+
+# [exit status success?, unreachable cookbook names]
+def audit(dir, *args)
+  out, err, st = FleetTest.run(AUDIT, "--root", dir, *args)
+  line = out[/unreachable\s+: \d+ \(([^)]*)\)/, 1]
+  [st.success?, line ? line.split(", ") : [], out + err]
+end
+
+def with_tree
+  Dir.mktmpdir("fleet-audit") do |dir|
+    tree(dir)
+    yield dir
+  end
+end
+
+FleetTest.check("T4-11 positive control: the synthetic tree is fully reachable") do
+  with_tree { |d| audit(d)[0] }
+end
+FleetTest.check("T4-11 with pve/ excluded, the role root and converge.rb still reach their cookbooks") do
+  with_tree do |d|
+    ok, unreachable, = audit(d, "--exclude-entries", "pve")
+    !ok && unreachable.sort == %w[cb-bundle cb-entry functions] && !unreachable.include?("cb-role")
+  end
+end
+FleetTest.check("T4-11 a role with no role.json is not a root (pve/ excluded, the phase 6 rehearsal)") do
+  with_tree do |d|
+    File.delete("#{d}/roles/role-a/role.json")
+    ok, unreachable, = audit(d, "--exclude-entries", "pve")
+    !ok && unreachable.include?("cb-role")
+  end
+end
+FleetTest.check("T4-11 a role body without role.json is not a root even with pve/ present") do
+  with_tree do |d|
+    File.delete("#{d}/roles/role-a/role.json")
+    ok, unreachable, = audit(d)
+    !ok && unreachable == ["cb-role"]
+  end
+end
+FleetTest.check("T4-11 converge.rb is a root") do
+  with_tree do |d|
+    File.delete("#{d}/converge.rb")
+    ok, unreachable, = audit(d)
+    !ok && unreachable == ["cb-engine"]
+  end
+end
+FleetTest.check("T4-11 the repository passes the audit with pve/*.rb and role roots") do
+  out, err, st = FleetTest.run(AUDIT, "--root", FleetTest::REPO)
+  puts err.lines.first(5).map { |l| "     #{l}" }.join unless st.success?
+  st.success? && out.include?("OK: every cookbook is reachable")
+end
+
+FleetTest.positive_controls(__FILE__, [
+  ["drop the role roots", AUDIT, "(exclude_pve ? [] : Dir[\"pve/*.rb\"].sort) + ROLE_ROOTS)", "(exclude_pve ? [] : Dir[\"pve/*.rb\"].sort))"],
+  ["treat every roles/*/default.rb as a root", AUDIT, "ROLE_ROOTS = Dir[\"roles/*/role.json\"].sort.map { |f| File.join(File.dirname(f), \"default.rb\") }",
+   "ROLE_ROOTS = Dir[\"roles/*/default.rb\"].sort"],
+  ["drop the converge.rb root", AUDIT, "\"claude-cloud.rb\", \"converge.rb\"]", "\"claude-cloud.rb\"]"],
+  ["ignore --exclude-entries", AUDIT, "(exclude_pve ? [] : Dir[\"pve/*.rb\"].sort)", "Dir[\"pve/*.rb\"].sort"],
+])
+FleetTest.finish
