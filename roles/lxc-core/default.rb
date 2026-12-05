@@ -42,6 +42,11 @@ unless node[:platform] == "darwin"
   include_cookbook "resolv-options"
   include_cookbook "lan-vpc-route"
   include_cookbook "apt-no-keep-downloads"
+  # jq: the role split's phase 5 runner and bin/fleet-verify parse
+  # fleet/pin.json with it on every LXC and the PVE host; 9 of the 18 CTs
+  # lacked it on 2026-12-05. Some entries also list it in their bootstrap-deps
+  # execute, which is fine: an installed package is a no-op here.
+  package "jq"
 end
 
 include_cookbook "timezone"
