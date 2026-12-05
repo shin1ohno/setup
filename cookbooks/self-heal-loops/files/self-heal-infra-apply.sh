@@ -22,12 +22,18 @@
 #
 # That file also carries the role assignment from role split phase 3 on
 # (home-monitor decides which machine holds which role), so the wrapper is
-# confined to its own edit [C7]: it refuses, before any PVE call, when the
-# home-monitor clone has an uncommitted change to contracts/devices.json, or
-# when its jq edit, compared with HEAD's file (jq -S, minus
-# .devices[<ct>].lxc.memory and .cores), changes anything else; and it commits
-# only that path (git commit --only), leaving every other change in the clone
-# as it found it.
+# confined to its own edit [C7] and never uses the shared clone's working
+# tree, index or HEAD, where interactive sessions keep feature branches and
+# unpushed commits. Before any PVE call it fetches origin main, takes the
+# base from origin/main:contracts/devices.json, applies the jq edit to that
+# base and refuses unless the result, compared with the base (jq -S, minus
+# .devices[<ct>].lxc.memory and .cores), changes nothing else and carries
+# the requested values. After the resize it writes the edit as a commit
+# whose only parent is that base and which changes only that path (a
+# temporary index: read-tree, update-index --cacheinfo, write-tree,
+# commit-tree), and pushes that commit to refs/heads/main. The push is a
+# fast-forward or nothing: if main moved since the fetch, it is refused and
+# logged as drift, never overwritten.
 #
 # Usage:
 #   self-heal-infra-apply.sh [--dry-run] <ct> <target_mb> <target_cores>
@@ -89,13 +95,13 @@ validate_resize() {
 }
 
 # --- devices.json confinement [C7] -----------------------------------------
-# check_devices_edit <ct> <mb> <cores> <HEAD file text> <candidate file>
-# echoes "ok" or "refuse:<reason>": the candidate equals HEAD's file except
+# check_devices_edit <ct> <mb> <cores> <base file text> <candidate file>
+# echoes "ok" or "refuse:<reason>": the candidate equals the base file except
 # .devices[<ct>].lxc.memory and .cores, which carry the requested values.
 check_devices_edit() {
   local ct="$1" mb="$2" cores="$3" head="$4" cand="$5" strip a b got
   strip='del(.devices[$c].lxc.memory, .devices[$c].lxc.cores)'
-  a=$(jq -S --arg c "${ct}" "${strip}" <<<"${head}" 2>/dev/null) || { echo "refuse:HEAD ${DEVICES_REL} does not parse"; return 2; }
+  a=$(jq -S --arg c "${ct}" "${strip}" <<<"${head}" 2>/dev/null) || { echo "refuse:base ${DEVICES_REL} does not parse"; return 2; }
   b=$(jq -S --arg c "${ct}" "${strip}" "${cand}" 2>/dev/null) || { echo "refuse:edited ${DEVICES_REL} does not parse"; return 2; }
   if [ -z "${a}" ] || [ "${a}" != "${b}" ]; then
     echo "refuse:the edit changes ${DEVICES_REL} outside .devices[${ct}].lxc.memory/cores"; return 2
@@ -105,39 +111,43 @@ check_devices_edit() {
   echo "ok"; return 0
 }
 
-# prepare_devices_edit <ct> <mb> <cores>: writes ${DEVICES}.new; echoes "ok" or
-# "refuse:<reason>". Runs before any PVE call, so a refusal resizes nothing.
+# prepare_devices_edit <ct> <mb> <cores> <workdir>: fetches origin main and
+# writes <workdir>/base.sha (the origin/main commit), <workdir>/base.json (its
+# contracts/devices.json) and <workdir>/edit.json (the checked edit). Echoes
+# "ok" or "refuse:<reason>". Runs before any PVE call, so a refusal resizes
+# nothing; nothing in HM_DIR changes but its remote-tracking ref.
 prepare_devices_edit() {
-  local ct="$1" mb="$2" cores="$3" head v rc
-  [ "${DEVICES}" = "${HM_DIR}/${DEVICES_REL}" ] || { echo "refuse:devices.json ${DEVICES} is not ${HM_DIR}/${DEVICES_REL}"; return 2; }
-  if ! git -C "${HM_DIR}" diff --quiet HEAD -- "${DEVICES_REL}" 2>/dev/null ||
-     ! git -C "${HM_DIR}" diff --cached --quiet HEAD -- "${DEVICES_REL}" 2>/dev/null; then
-    echo "refuse:${DEVICES_REL} has uncommitted changes in ${HM_DIR} (or HEAD is unreadable); the wrapper commits only its own memory/cores edit"
-    return 2
-  fi
-  head=$(git -C "${HM_DIR}" show "HEAD:${DEVICES_REL}" 2>/dev/null) || { echo "refuse:cannot read HEAD:${DEVICES_REL}"; return 2; }
+  local ct="$1" mb="$2" cores="$3" work="$4" base v rc
+  timeout 60 git -C "${HM_DIR}" fetch -q origin main 2>/dev/null || { echo "refuse:git fetch origin main failed in ${HM_DIR}"; return 2; }
+  base=$(git -C "${HM_DIR}" rev-parse --verify -q "refs/remotes/origin/main^{commit}") || { echo "refuse:no origin/main in ${HM_DIR}"; return 2; }
+  git -C "${HM_DIR}" show "${base}:${DEVICES_REL}" > "${work}/base.json" 2>/dev/null || { echo "refuse:cannot read origin/main:${DEVICES_REL}"; return 2; }
   jq --arg c "${ct}" --argjson mb "${mb}" --argjson cores "${cores}" \
-    '.devices[$c].lxc.memory = $mb | .devices[$c].lxc.cores = $cores' "${DEVICES}" > "${DEVICES}.new" 2>/dev/null \
-    || { rm -f "${DEVICES}.new"; echo "refuse:jq edit of ${DEVICES_REL} failed"; return 2; }
-  v=$(check_devices_edit "${ct}" "${mb}" "${cores}" "${head}" "${DEVICES}.new"); rc=$?
-  [ "${v}" = "ok" ] || rm -f "${DEVICES}.new"
+    '.devices[$c].lxc.memory = $mb | .devices[$c].lxc.cores = $cores' "${work}/base.json" > "${work}/edit.json" 2>/dev/null \
+    || { echo "refuse:jq edit of ${DEVICES_REL} failed"; return 2; }
+  v=$(check_devices_edit "${ct}" "${mb}" "${cores}" "$(cat "${work}/base.json")" "${work}/edit.json"); rc=$?
+  [ "${v}" = "ok" ] && echo "${base}" > "${work}/base.sha"
   echo "${v}"; return "${rc}"
 }
 
-# commit_devices_edit <ct> <mb> <cores>: puts the prepared file in place and
-# commits that one path; any other change in the clone stays as it was.
-commit_devices_edit() {
-  local ct="$1" mb="$2" cores="$3"
-  if ! git -C "${HM_DIR}" diff --quiet HEAD -- "${DEVICES_REL}" 2>/dev/null ||
-     ! git -C "${HM_DIR}" diff --cached --quiet HEAD -- "${DEVICES_REL}" 2>/dev/null; then
-    rm -f "${DEVICES}.new"
-    log "WARN: ${DEVICES_REL} changed in ${HM_DIR} during the resize; not committing (live resize applied; drift until reconciled)"
-    return 1
-  fi
-  mv "${DEVICES}.new" "${DEVICES}" || return 1
-  git -C "${HM_DIR}" add -- "${DEVICES_REL}" 2>/dev/null &&
-    git -C "${HM_DIR}" commit --only -m "self-heal: resize ${ct} -> ${mb}MB/${cores}c (autonomous, PVE-API + devices.json sync)" \
-      -- "${DEVICES_REL}" >/dev/null 2>&1
+# publish_devices_edit <ct> <mb> <cores> <workdir>: commits <workdir>/edit.json
+# as contracts/devices.json on top of <workdir>/base.sha alone, refuses unless
+# that commit changes only that path, and pushes it to refs/heads/main
+# (fast-forward only). Echoes the commit; rc 0 pushed, 1 not.
+publish_devices_edit() {
+  local ct="$1" mb="$2" cores="$3" work="$4" base mode blob tree commit changed
+  base=$(cat "${work}/base.sha" 2>/dev/null) || return 1
+  mode=$(git -C "${HM_DIR}" ls-tree "${base}" -- "${DEVICES_REL}" | cut -d' ' -f1)
+  [ -n "${mode}" ] || mode=100644
+  blob=$(git -C "${HM_DIR}" hash-object -w "${work}/edit.json") || return 1
+  GIT_INDEX_FILE="${work}/index" git -C "${HM_DIR}" read-tree "${base}" || return 1
+  GIT_INDEX_FILE="${work}/index" git -C "${HM_DIR}" update-index --cacheinfo "${mode},${blob},${DEVICES_REL}" || return 1
+  tree=$(GIT_INDEX_FILE="${work}/index" git -C "${HM_DIR}" write-tree) || return 1
+  commit=$(git -C "${HM_DIR}" commit-tree "${tree}" -p "${base}" \
+    -m "self-heal: resize ${ct} -> ${mb}MB/${cores}c (autonomous, PVE-API + devices.json sync)") || return 1
+  changed=$(git -C "${HM_DIR}" diff-tree --no-commit-id --name-only -r "${base}" "${commit}")
+  [ "${changed}" = "${DEVICES_REL}" ] || { log "WARN: built commit ${commit} changes '${changed}', not only ${DEVICES_REL}; not pushing"; return 1; }
+  echo "${commit}"
+  timeout 60 git -C "${HM_DIR}" push -q origin "${commit}:refs/heads/main" >/dev/null 2>&1
 }
 
 # --- least-privilege identity assertion (fail-closed) ----------------------
@@ -183,10 +193,16 @@ _pve_curl() {
 
 # --- main resize flow (PVE-API-direct) -------------------------------------
 do_resize() {
-  local dry="$1" ct="$2" mb="$3" cores="$4" v rc ct_id tok resp new_mb new_cores
-  v=$(validate_resize "${ct}" "${mb}" "${cores}"); rc=$?
+  local dry="$1" ct="$2" mb="$3" cores="$4" v rc ct_id tok resp new_mb new_cores work commit
+  work=$(mktemp -d) || refuse "mktemp failed" 2
+  # shellcheck disable=SC2064  # expand now: work is local to this function
+  trap "rm -rf '${work}'" EXIT
+  v=$(prepare_devices_edit "${ct}" "${mb}" "${cores}" "${work}"); rc=$?
   [ "${v}" = "ok" ] || refuse "${v#refuse:}" "${rc}"
-  v=$(prepare_devices_edit "${ct}" "${mb}" "${cores}"); rc=$?
+  # Validate and resolve the CT against origin/main's file, the base the
+  # commit will have, not the shared clone's working copy.
+  DEVICES="${work}/base.json"
+  v=$(validate_resize "${ct}" "${mb}" "${cores}"); rc=$?
   [ "${v}" = "ok" ] || refuse "${v#refuse:}" "${rc}"
 
   assert_least_privilege
@@ -205,7 +221,6 @@ do_resize() {
     resp=$(_pve_curl "${tok}" GET "/api2/json/nodes/${PVE_NODE}/lxc/${ct_id}/config")
     unset tok
     new_mb=$(jq -r '.data.memory // empty' <<<"${resp}" 2>/dev/null)
-    rm -f "${DEVICES}.new"
     [ -n "${new_mb}" ] || refuse "dry-run: cannot read CT ${ct_id} config via scoped token (ACL? reachability?)" 3
     log "dry-run: ${ct}(${ct_id}) readable=${new_mb}MB, would PUT ${mb}MB/${cores}c"
     exit 0
@@ -222,13 +237,13 @@ do_resize() {
     refuse "post-PUT verify failed: CT ${ct_id} reports ${new_mb}MB/${new_cores}c, wanted ${mb}MB/${cores}c" 3
   fi
 
-  # drift consistency: put the edit prepared (and checked) before the PUT in
-  # place and commit that one path, so a later human `terraform apply` does not
-  # revert the resize.
-  if commit_devices_edit "${ct}" "${mb}" "${cores}"; then
-    git -C "${HM_DIR}" push origin HEAD:main >/dev/null 2>&1 || log "WARN: devices.json push failed (live resize applied; drift until reconciled)"
+  # drift consistency: publish the edit prepared (and checked) before the PUT
+  # as one commit on the fetched origin/main, so a later human `terraform
+  # apply` does not revert the resize. A refused push (main moved) is drift.
+  if commit=$(publish_devices_edit "${ct}" "${mb}" "${cores}" "${work}"); then
+    log "devices.json: pushed ${commit} to home-monitor main"
   else
-    log "WARN: devices.json commit failed (live resize applied; drift until reconciled)"
+    log "WARN: devices.json commit ${commit:-<none>} not pushed (main moved or push failed; live resize applied; drift until reconciled)"
   fi
 
   mkdir -p "${STATE_DIR}"; echo "$(date -u +%Y-%m-%d) $(date -u +%FT%TZ) ${mb}MB/${cores}c" >> "${STATE_DIR}/${ct}.applies"
@@ -236,7 +251,7 @@ do_resize() {
   exit 0
 }
 
-# --- self-test (hermetic: pure validate with fixtures) ---------------------
+# --- self-test (hermetic: fixtures, a throwaway bare origin and clones) -----
 self_test() {
   local fail=0 tmp; tmp=$(mktemp -d)
   _a() { [ "$1" = "$2" ] || { echo "FAIL: $3 (got '$1' want '$2')"; fail=1; }; }
@@ -257,62 +272,113 @@ JSON
   printf '%s x\n%s y\n' "${today}" "${today}" > "${tmp}/state/foo.applies"
   _a "$(validate_resize foo 3072 2 | cut -c1-6)" refuse          "daily budget exhausted -> refuse"
 
-  # devices.json confinement [C7], on a throwaway git clone. Identity and
-  # signing come from GIT_CONFIG_* so the operator's config is never read.
-  local hm="${tmp}/hm" v head before after
+  # devices.json confinement [C7]: a bare origin and the shared clone, both
+  # throwaway. Identity and signing come from GIT_CONFIG_* so the operator's
+  # config is never read.
   (
-    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_COUNT=3 \
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_COUNT=4 \
       GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=self-test \
       GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1=self-test@example.invalid \
-      GIT_CONFIG_KEY_2=commit.gpgsign GIT_CONFIG_VALUE_2=false
+      GIT_CONFIG_KEY_2=commit.gpgsign GIT_CONFIG_VALUE_2=false \
+      GIT_CONFIG_KEY_3=init.defaultBranch GIT_CONFIG_VALUE_3=main
     sub_fail=0
     _b() { [ "$1" = "$2" ] || { echo "FAIL: $3 (got '$1' want '$2')"; sub_fail=1; }; }
+    origin="${tmp}/origin.git" hm="${tmp}/hm" other="${tmp}/other"
+    git init -q --bare "${origin}"
+    git clone -q "${origin}" "${hm}" 2>/dev/null
     mkdir -p "${hm}/contracts"
     cat > "${hm}/contracts/devices.json" <<'JSON'
 {"version":3,"devices":{"foo":{"kind":"lxc","lxc":{"ct_id":199,"memory":2048,"cores":2},"roles":[{"role":"r1"}]},"bar":{"kind":"lxc","lxc":{"ct_id":198,"memory":1024,"cores":1}}}}
 JSON
+    printf '{"other":1}\n' > "${hm}/contracts/other.json"
     printf 'notes\n' > "${hm}/README"
-    git -C "${hm}" init -q && git -C "${hm}" add -A && git -C "${hm}" commit -q -m init || { echo "FAIL: self-test git repo"; exit 1; }
-    HM_DIR="${hm}" DEVICES="${hm}/contracts/devices.json"
-    head=$(git -C "${hm}" show HEAD:contracts/devices.json)
+    git -C "${hm}" add -A && git -C "${hm}" commit -q -m init && git -C "${hm}" push -q origin HEAD:refs/heads/main 2>/dev/null \
+      || { echo "FAIL: self-test git repos"; exit 1; }
+    git clone -q "${origin}" "${other}" 2>/dev/null
+    HM_DIR="${hm}"
+    om() { git -C "${origin}" rev-parse refs/heads/main; }
+    w() { local d; d=$(mktemp -d "${tmp}/w.XXXX"); echo "${d}"; }
 
-    # (8) an uncommitted change to devices.json in the clone (here a role
-    # edit someone has not committed) -> refuse before any PVE call.
-    jq -c '.devices.foo.roles += [{"role":"r2"}]' "${DEVICES}" > "${tmp}/d" && cp "${tmp}/d" "${DEVICES}"
-    v=$(prepare_devices_edit foo 3072 2)
-    _b "${v%%:*}" refuse "uncommitted devices.json change in the clone -> refuse"
-    _b "$(test -e "${DEVICES}.new" && echo left || echo none)" none "a refusal leaves no prepared file"
-    git -C "${hm}" checkout -q -- contracts/devices.json
-    # (8b) the same for a change that is only staged (the working file equals
-    # HEAD): committing the path would silently drop it.
-    jq -c '.devices.foo.roles += [{"role":"r2"}]' "${DEVICES}" > "${tmp}/d" && cp "${tmp}/d" "${DEVICES}"
-    git -C "${hm}" add contracts/devices.json && printf '%s\n' "${head}" > "${DEVICES}"
-    v=$(prepare_devices_edit foo 3072 2)
-    _b "${v%%:*}" refuse "staged-only devices.json change in the clone -> refuse"
-    git -C "${hm}" reset -q -- contracts/devices.json && git -C "${hm}" checkout -q -- contracts/devices.json
-
-    # (9) an edit that differs from HEAD outside .devices[ct].lxc.memory/cores
-    # (a role, another CT's size) -> refuse; the plain edit -> ok.
-    jq -c '.devices.foo.lxc.memory = 3072 | .devices.foo.roles = []' "${DEVICES}" > "${tmp}/c1"
-    jq -c '.devices.foo.lxc.memory = 3072 | .devices.bar.lxc.memory = 4096' "${DEVICES}" > "${tmp}/c2"
-    jq -c '.devices.foo.lxc.memory = 3072' "${DEVICES}" > "${tmp}/c3"
-    _b "$(check_devices_edit foo 3072 2 "${head}" "${tmp}/c1" | cut -c1-6)" refuse "edit that drops a role -> refuse"
-    _b "$(check_devices_edit foo 3072 2 "${head}" "${tmp}/c2" | cut -c1-6)" refuse "edit that resizes another CT -> refuse"
-    _b "$(check_devices_edit foo 3072 2 "${head}" "${tmp}/c3")" ok "memory-only edit -> ok"
-
-    # (10) a normal resize commits only contracts/devices.json; an unrelated
-    # unstaged edit and an untracked file stay as they were.
+    # (8) the shared clone sits on a feature branch with an unpushed commit
+    # that changes devices.json (a role) and adds a file, a staged edit of
+    # another path, a staged edit of devices.json and an untracked file. The
+    # resize publishes one commit on origin/main that changes only
+    # memory/cores of the CT; none of the clone's own changes reach main, and
+    # the clone's HEAD, index and working tree are as before.
+    git -C "${hm}" checkout -q -b feature/roles
+    jq -c '.devices.bar.roles = [{"role":"r9"}]' "${hm}/contracts/devices.json" > "${tmp}/d" && cp "${tmp}/d" "${hm}/contracts/devices.json"
+    printf 'resource "x" "y" {}\n' > "${hm}/new.tf"
+    git -C "${hm}" add -A && git -C "${hm}" commit -q -m "unreviewed: bar gains r9"
+    printf '{"other":2}\n' > "${hm}/contracts/other.json" && git -C "${hm}" add contracts/other.json
+    jq -c '.devices.foo.roles = []' "${hm}/contracts/devices.json" > "${tmp}/d" && cp "${tmp}/d" "${hm}/contracts/devices.json" && git -C "${hm}" add contracts/devices.json
     printf 'local edit\n' >> "${hm}/README"
     printf 'scratch\n' > "${hm}/untracked.txt"
-    before=$(git -C "${hm}" rev-parse HEAD)
-    v=$(prepare_devices_edit foo 3072 3)
-    _b "${v}" ok "prepare a clean resize"
-    commit_devices_edit foo 3072 3 || { echo "FAIL: commit_devices_edit returned nonzero"; sub_fail=1; }
-    after=$(git -C "${hm}" rev-parse HEAD)
-    _b "$(git -C "${hm}" rev-list --count "${before}..${after}")" 1 "one new commit"
-    _b "$(git -C "${hm}" show --name-only --format= HEAD | tr '\n' ' ')" "contracts/devices.json " "the commit touches only contracts/devices.json"
-    _b "$(git -C "${hm}" show HEAD:contracts/devices.json | jq -c '.devices.foo.lxc')" '{"ct_id":199,"memory":3072,"cores":3}' "committed size"
-    _b "$(git -C "${hm}" status --porcelain | sort | tr '\n' ' ')" " M README ?? untracked.txt " "unrelated changes untouched and unstaged"
+    state_before="$(git -C "${hm}" rev-parse HEAD) $(git -C "${hm}" status --porcelain | sort | tr '\n' ' ')"
+    base=$(om); wd=$(w)
+    _b "$(prepare_devices_edit foo 3072 3 "${wd}")" ok "(8) prepare on origin/main while the clone is on a feature branch"
+    commit=$(publish_devices_edit foo 3072 3 "${wd}"); rc=$?
+    _b "${rc}" 0 "(8) the commit is pushed"
+    _b "$(om)" "${commit}" "(8) origin main is the wrapper's commit"
+    _b "$(git -C "${origin}" rev-parse "${commit}^")" "${base}" "(8) its only parent is the fetched origin/main"
+    _b "$(git -C "${origin}" rev-list --count "${base}..$(om)")" 1 "(8) exactly one commit reached main"
+    _b "$(git -C "${origin}" diff-tree --no-commit-id --name-only -r "${base}" "$(om)" | tr '\n' ' ')" "contracts/devices.json " "(8) main gains a change to contracts/devices.json only"
+    _b "$(git -C "${origin}" show "$(om):contracts/devices.json" | jq -c '[.devices.foo.lxc, .devices.foo.roles, .devices.bar.roles]')" \
+      '[{"ct_id":199,"memory":3072,"cores":3},[{"role":"r1"}],null]' "(8) main has the new size and none of the clone's role edits"
+    _b "$(git -C "${hm}" rev-parse HEAD) $(git -C "${hm}" status --porcelain | sort | tr '\n' ' ')" "${state_before}" "(8) the clone's HEAD, index and working tree are untouched"
+
+    # (9) check_devices_edit refuses an edit outside .devices[ct].lxc.memory
+    # and .cores (a role, another CT's size, another field of the same CT)
+    # and an edit whose memory/cores differ from the request.
+    head=$(git -C "${origin}" show "$(om):contracts/devices.json")
+    printf '%s\n' "${head}" > "${tmp}/h"
+    jq -c '.devices.foo.lxc.memory = 4096 | .devices.foo.roles = []' "${tmp}/h" > "${tmp}/c1"
+    jq -c '.devices.foo.lxc.memory = 4096 | .devices.bar.lxc.memory = 4096' "${tmp}/h" > "${tmp}/c2"
+    jq -c '.devices.foo.lxc.memory = 4096 | .devices.foo.lxc.ct_id = 200' "${tmp}/h" > "${tmp}/c4"
+    jq -c '.devices.foo.lxc.memory = 3584' "${tmp}/h" > "${tmp}/c5"
+    jq -c '.devices.foo.lxc.memory = 4096' "${tmp}/h" > "${tmp}/c3"
+    _b "$(check_devices_edit foo 4096 3 "${head}" "${tmp}/c1" | cut -c1-6)" refuse "(9) edit that drops a role -> refuse"
+    _b "$(check_devices_edit foo 4096 3 "${head}" "${tmp}/c2" | cut -c1-6)" refuse "(9) edit that resizes another CT -> refuse"
+    _b "$(check_devices_edit foo 4096 3 "${head}" "${tmp}/c4" | cut -c1-6)" refuse "(9) edit of the CT's ct_id -> refuse"
+    _b "$(check_devices_edit foo 4096 3 "${head}" "${tmp}/c5" | cut -c1-6)" refuse "(9) memory other than requested -> refuse"
+    _b "$(check_devices_edit foo 4096 3 "${head}" "${tmp}/c3")" ok "(9) the requested memory-only edit -> ok"
+
+    # (10) main moves between prepare and publish (another clone pushes a
+    # role change during the PVE window): the push is refused, main keeps
+    # the other change, nothing is reverted.
+    wd=$(w)
+    _b "$(prepare_devices_edit foo 4096 3 "${wd}")" ok "(10) prepare"
+    git -C "${other}" pull -q --ff-only origin main 2>/dev/null
+    jq -c '.devices.foo.roles += [{"role":"r2"}]' "${other}/contracts/devices.json" > "${tmp}/d" && cp "${tmp}/d" "${other}/contracts/devices.json"
+    git -C "${other}" commit -q -am "roles: foo gains r2" && git -C "${other}" push -q origin HEAD:refs/heads/main 2>/dev/null
+    moved=$(om)
+    publish_devices_edit foo 4096 3 "${wd}" >/dev/null; rc=$?
+    _b "${rc}" 1 "(10) a moved main refuses the push"
+    _b "$(om)" "${moved}" "(10) main stays at the other clone's commit"
+    _b "$(git -C "${origin}" show "$(om):contracts/devices.json" | jq -c '[.devices.foo.lxc.memory, .devices.foo.roles]')" \
+      '[3072,[{"role":"r1"},{"role":"r2"}]]' "(10) the other change is kept"
+
+    # (11) the clone's own HEAD moves between prepare and publish (a commit
+    # or a pull in the shared clone): the commit is still built on the
+    # prepared base, and the clone's commit does not reach main.
+    wd=$(w)
+    _b "$(prepare_devices_edit foo 4096 3 "${wd}")" ok "(11) prepare"
+    git -C "${hm}" commit -q -m "unreviewed: drop foo's roles"
+    base=$(cat "${wd}/base.sha")
+    commit=$(publish_devices_edit foo 4096 3 "${wd}"); rc=$?
+    _b "${rc}" 0 "(11) pushed"
+    _b "$(git -C "${origin}" rev-parse "$(om)^")" "${base}" "(11) parent is the prepared base, not the clone's HEAD"
+    _b "$(git -C "${origin}" show "$(om):contracts/devices.json" | jq -c '[.devices.foo.lxc.memory, .devices.foo.roles]')" \
+      '[4096,[{"role":"r1"},{"role":"r2"}]]' "(11) main has the resize and keeps foo's roles"
+
+    # (12) do_resize prepares before anything else: with origin unreachable
+    # it refuses without calling aws (a stub that records any call).
+    mkdir -p "${tmp}/bin"
+    printf '#!/bin/sh\necho "$*" >> %s/aws-calls\nexit 1\n' "${tmp}" > "${tmp}/bin/aws"; chmod 755 "${tmp}/bin/aws"
+    git -C "${hm}" remote set-url origin "${tmp}/no-such-origin.git"
+    out=$(PATH="${tmp}/bin:${PATH}" ALLOWLIST="${tmp}/allow.json" STATE_DIR="${tmp}/state12" do_resize 1 foo 4096 3 2>&1); rc=$?
+    _b "${rc}" 2 "(12) do_resize refuses when origin main cannot be fetched"
+    _b "$(test -e "${tmp}/aws-calls" && echo called || echo none)" none "(12) no AWS (or PVE) call before the base is prepared"
+    _b "$(printf '%s' "${out}" | grep -c 'git fetch origin main failed')" 1 "(12) the refusal is the fetch of the base"
     exit "${sub_fail}"
   ) || fail=1
   rm -rf "${tmp}"
