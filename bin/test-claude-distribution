@@ -125,6 +125,19 @@ Dir.mktmpdir("distribution-graph-") do |home|
     old.rows << ["directory", "#{home}/.claude/skills/#{skill}", {"action" => [:delete]}]
   end
   old.rows << ["file", "#{home}/.claude/skills/ingest-pdf.md", {"action" => [:delete]}]
+  # Skills retired by the 2026-12 usage audit: the fixture no longer deploys
+  # them, and these deletes are the only resources allowed to name them.
+  %w[interview research-domains load-test web-crawl setup-release-plz].each do |skill|
+    claude = "#{home}/.claude/skills/#{skill}"
+    shared = "#{home}/.agents/skills/#{skill}"
+    old.rows << ["file", "#{shared}/SKILL.md", {"action" => [:delete]}]
+    old.rows << ["file", "#{claude}/SKILL.md", {"action" => [:delete]}]
+    old.rows << ["directory", claude, {"action" => [:delete],
+                 "only_if" => [%{test -L #{claude} || test -z "$(ls -A #{claude} 2>/dev/null)"}]}]
+    old.rows << ["directory", shared, {"action" => [:delete],
+                 "only_if" => [%{test -z "$(ls -A #{shared} 2>/dev/null)"}]}]
+  end
+  old.rows << ["directory", "#{home}/.claude/skills/bootstrap-docs-hub", {"action" => [:delete]}]
   expected_profile_resources = %w[.agents .agents/profiles .claude .claude/agents .agents/codex-homes]
     .map { |dir| ["directory", "#{home}/#{dir}"] }
   %w[common dev cos writing].each do |profile|

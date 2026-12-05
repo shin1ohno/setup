@@ -417,7 +417,7 @@ end
   end
 end
 
-shared_skills = %w(writing interview verify research research-domains load-test check-services security-review feature-parity verify-mise-backend pr-ci-medic morning-triage self-heal-create self-heal-resolve network-log-audit web-crawl setup-release-plz session-search)
+shared_skills = %w(writing verify research check-services security-review feature-parity verify-mise-backend pr-ci-medic morning-triage self-heal-create self-heal-resolve network-log-audit session-search)
 
 shared_skills.each do |skill_name|
   directory "#{node[:setup][:home]}/.agents/skills/#{skill_name}" do
@@ -438,7 +438,7 @@ end
 
 include_recipe "chief-of-staff-skill.rb"
 
-%w(retro bootstrap-docs-hub mcp-auth todo-reconcile todo-collect todo-approve linear-resolve).each do |skill_name|
+%w(retro mcp-auth todo-reconcile todo-collect todo-approve linear-resolve).each do |skill_name|
   directory "#{node[:setup][:home]}/.claude/skills/#{skill_name}" do
     owner node[:setup][:user]
     group node[:setup][:group]
@@ -614,41 +614,6 @@ end
 # in ~/.claude/skills. Runs after every helper file above is in place.
 shared_skills.each do |skill_name|
   agents_skill_link skill_name
-end
-
-# Deploy bootstrap-docs-hub skill templates
-%w(
-  templates
-  templates/rules
-  templates/skills
-  templates/skills/sync-bundled-tools
-).each do |dir_name|
-  directory "#{node[:setup][:home]}/.claude/skills/bootstrap-docs-hub/#{dir_name}" do
-    owner node[:setup][:user]
-    group node[:setup][:group]
-    mode "755"
-    action :create
-  end
-end
-
-%w(
-  templates/README.md.tmpl
-  templates/CLAUDE.md.tmpl
-  templates/gitignore.tmpl
-  templates/rules/communication-style.md
-  templates/rules/work-discipline.md
-  templates/rules/external-tools.md
-  templates/rules/content-freshness.md
-  templates/rules/parallel-execution.md
-  templates/skills/sync-bundled-tools/SKILL.md
-).each do |file_name|
-  remote_file "#{node[:setup][:home]}/.claude/skills/bootstrap-docs-hub/#{file_name}" do
-    source "files/skills/bootstrap-docs-hub/#{file_name}"
-    owner node[:setup][:user]
-    group node[:setup][:group]
-    mode "644"
-    action :create
-  end
 end
 
 # Deploy the todo-collect helper script. The skills loop above ships SKILL.md
