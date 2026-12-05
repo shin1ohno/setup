@@ -1,0 +1,34 @@
+{
+  "name": "consent-app",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 100,
+  "params": {},
+  "consumes": [
+    {
+      "role": "hydra-server",
+      "lines": [
+        "cookbooks/lxc-consent/default.rb:96"
+      ]
+    },
+    {
+      "service": "dns",
+      "lines": [
+        "cookbooks/lxc-consent/default.rb:103-104"
+      ]
+    }
+  ],
+  "needs": {
+    "nesting": true
+  },
+  "secrets": {
+    "fleet": [
+      "/hydra/allowed-emails",
+      "/hydra/google-client-id",
+      "/hydra/google-client-secret"
+    ]
+  }
+}

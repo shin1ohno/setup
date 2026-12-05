@@ -7,7 +7,7 @@
 
 set -euo pipefail
 
-if [ "${1:-}" = "--permission-policy" ]; then
+if [ "${1:-}" = "--permission-policy" ] || [ "${1:-}" = "--project-trust" ]; then
   YAML_FILE=""
   OUTPUT_FILE=""
 else
@@ -16,6 +16,45 @@ else
 fi
 HOME_DIR="${HOME}"
 MANAGED_PROJECTS_DIR="${HOME_DIR}/ManagedProjects"
+
+toml_project_key() {
+  local LC_ALL=C input="$1" char code escaped="" i
+  for ((i = 0; i < ${#input}; i++)); do
+    char="${input:i:1}"
+    printf -v code '%d' "'${char}"
+    if [ "$char" = '"' ] || [ "$char" = '\' ]; then
+      escaped+="\\${char}"
+    elif (( code < 32 || code == 127 )); then
+      printf -v char '\\u%04x' "$code"
+      escaped+="$char"
+    else
+      escaped+="$char"
+    fi
+  done
+  printf '%s' "$escaped"
+}
+
+emit_project_trust() {
+  local dir
+  printf '[projects."%s"]\n' "$(toml_project_key "$HOME_DIR")"
+  echo 'trust_level = "trusted"'
+  echo ""
+  if [ -d "$MANAGED_PROJECTS_DIR" ]; then
+    for dir in "$MANAGED_PROJECTS_DIR"/*/; do
+      if [ -d "$dir" ]; then
+        dir="${dir%/}"
+        printf '[projects."%s"]\n' "$(toml_project_key "$dir")"
+        echo 'trust_level = "trusted"'
+        echo ""
+      fi
+    done
+  fi
+}
+
+if [ "${1:-}" = "--project-trust" ]; then
+  emit_project_trust
+  exit 0
+fi
 
 # Default AWS region for SSM
 AWS_REGION="${AWS_REGION:-ap-northeast-1}"
@@ -113,21 +152,8 @@ fetch_ssm() {
     echo ""
   fi
 
-  # Add trusted projects
-  echo "[projects.\"${HOME_DIR}\"]"
-  echo 'trust_level = "trusted"'
-  echo ""
-
-  if [ -d "$MANAGED_PROJECTS_DIR" ]; then
-    for dir in "$MANAGED_PROJECTS_DIR"/*/; do
-      if [ -d "$dir" ]; then
-        dir="${dir%/}"  # Remove trailing slash
-        echo "[projects.\"${dir}\"]"
-        echo 'trust_level = "trusted"'
-        echo ""
-      fi
-    done
-  fi
+  # Add trusted projects from the same source used by worker profiles.
+  emit_project_trust
 
   # Convert YAML to JSON and process MCP servers
   json_config=$(yaml_to_json "$YAML_FILE")

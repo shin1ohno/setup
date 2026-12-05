@@ -4,6 +4,11 @@ Load when the owner approves the Herdr 2 (`hc` / `herdr-core`) route for this
 session. Everything below was observed on pro-dev on 2026-11-07. Check the
 installed `hc --help` and the `herdr-core` skill before relying on any flag.
 
+`agy` is unsupported on this route: agy's OSC 7501 strings and hc's OSC
+consumption are source evidence, not a passed lifecycle canary. Refuse it before creating a
+space, tab, or terminal; do not substitute a raw launch. Use a supported route
+only after the normal selection and placement checks.
+
 ## Approval and identity
 
 The `hc` route is not a default. The owner approves it in each session; without
@@ -50,6 +55,13 @@ selects/restores focus, starts another core or invents `hc tab/workspace` comman
 Prepare the task's launch-command JSON in the controller with its actual PATH,
 then open it through the ledger. The file must be a regular contained task
 artifact; the allocator uses argv/env_set/env_unset/cwd, never its command string.
+For `auto-v1`, register the current quota selection first. The allocator writes
+an allocation-linked start intent before `hc run`, then binds its creation
+receipt and two live foreground/process readbacks to the same intent and frozen
+recipe before `bind` or `observe`. A lost response is `start_unknown`: use
+`tasks.py reconcile-start <task> --owner <owner>` to inspect the same
+allocation; do not retry or invent a missing creation receipt. A matched
+process without the original response remains `needs-user`.
 A missing ready profile retains the documented `source: legacy-native` fallback:
 record its reason, kind/model/effort/profile, explicit native flags, cwd and the
 same four launch fields. That fallback cannot satisfy a profile-isolation criterion.
@@ -83,7 +95,9 @@ Codex includes `--no-daemon`. The allocator strips inherited/profile controller
 notification variables before applying env_unset, then supplies its own reserved
 worker metadata. `run --json` returns top-level address/created_ms/labels/argv/cwd/
 state/parent/notify. Fresh get verifies the core, full native creation identity,
-exact placement labels/name/parent and notify=false; PID is a process diagnostic.
+exact placement labels/name/parent and notify=false. For a managed start the
+foreground PID, start time, executable hash and full argv are checked twice and
+bound to the receipt; a PID alone is not proof.
 One raw-shell anchor uses run with no ARGV, cos.role=anchor, outlive-parent and
 no-notify. It is never a worker or a place to start a harness.
 

@@ -1,0 +1,61 @@
+{
+  "name": "elasticsearch-node",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "n",
+  "movable": false,
+  "order": 100,
+  "params": {
+    "node_name": {
+      "type": "string",
+      "node": "elasticsearch.node_name",
+      "derive": "key"
+    },
+    "transport_host": {
+      "type": "string",
+      "node": "elasticsearch.transport_host",
+      "derive": "ip"
+    }
+  },
+  "provides": [
+    {
+      "service": "es-http",
+      "port": 9200
+    },
+    {
+      "service": "es-transport",
+      "port": 9300
+    }
+  ],
+  "needs": {
+    "nesting": true,
+    "mounts": [
+      "/data/elasticsearch"
+    ]
+  },
+  "observe": {
+    "agent_inputs": [
+      "es_node_monitoring"
+    ]
+  },
+  "secrets": {
+    "fleet": [
+      "/monitoring/elastic/elastic-password",
+      "/monitoring/elastic/kibana-password",
+      "/monitoring/elastic/analyst-password",
+      "/monitoring/elastic/apm-server-password",
+      "/monitoring/elastic/elastalert-password",
+      "/monitoring/elastic/grafana-password",
+      "/monitoring/elastic/monitor-password",
+      "/monitoring/elastic/vector-password",
+      "/monitoring/elastic/elastic-agent-password",
+      "/monitoring/elastic/s3-snapshot/access-key-id",
+      "/monitoring/elastic/s3-snapshot/secret-access-key",
+      "/monitoring/elastic/s3-snapshot/bucket-name",
+      "/monitoring/elastic/nodes/<key>/cert",
+      "/monitoring/elastic/nodes/<key>/key",
+      "/monitoring/elastic/ca/cert"
+    ]
+  }
+}

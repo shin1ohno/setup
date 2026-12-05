@@ -1,0 +1,36 @@
+{
+  "name": "weave",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 100,
+  "params": {},
+  "consumes": [
+    {
+      "role": "roon-server",
+      "lines": [
+        "cookbooks/lxc-weave/default.rb:26"
+      ]
+    },
+    {
+      "role": "apm-server",
+      "lines": [
+        "cookbooks/lxc-weave/default.rb:163"
+      ]
+    }
+  ],
+  "needs": {
+    "nesting": true,
+    "mounts": [
+      "/data/weave"
+    ]
+  },
+  "secrets": {
+    "fleet": [
+      "/monitoring/apm/api-keys/weave-server",
+      "/monitoring/apm/ca/cert"
+    ]
+  }
+}

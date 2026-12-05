@@ -27,6 +27,12 @@ TASKS = Path(__file__).with_name("tasks.py")
 CALLER = Path(os.environ.get(
     "COS_CALLER_CONTEXT", "~/.agents/skills/herdr/caller-context.py")).expanduser()
 TERMINAL = {"accepted", "cancelled"}
+HANDOFF_FIELDS = ("quota_policy", "quota_selection", "quota_selection_history", "quota_rpc_history", "quota_episode",
+                  "quota_episode_history", "policy_hold", "policy_events", "policy_releases",
+                  "denied_operations", "origin", "lineage", "continuation_receipt",
+                  "exclusion_audit", "exclusion_violations", "audit_unverified", "audit_invalidated",
+                  "violating_workers", "source_cwd", "workspace_mode", "workspace_receipt",
+                  "hc_start_reconciliations", "interruption_inspections")
 
 
 class Refused(Exception):
@@ -94,12 +100,14 @@ def summary(root, task):
                 allocation_id=placement.get('allocation_id'), creator_owner=placement.get('creator_owner'),
                 creation_receipt=placement.get('creation_receipt'), creation_sha256=placement.get('creation_sha256'),
                 requires_identity_inventory=True, armed=False))
-    return {"id": task["id"], "state": task["state"], "topic": task.get("topic", "")[:160],
+    result = {"id": task["id"], "state": task["state"], "topic": task.get("topic", "")[:160],
             "attempt": number, "max_attempts": task.get("max_attempts"),
             "pane": last.get("pane"), "agent": last.get("agent"),
             "envelope": str(root / task["id"] / f"envelope-{number}.json") if number else None,
             "placement": last.get('placement'), "watches": watches,
             "supervision": "Verify every recorded target and receipt, arm each inherited file-aware watch before yielding; creator receipts and group-close rights do not transfer."}
+    result.update({key: task[key] for key in HANDOFF_FIELDS if key in task})
+    return result
 
 
 def parse(argv):
@@ -152,9 +160,11 @@ def takeover(args):
                     result = ledger(args.timeout, "handoff", item["id"], "--owner", args.source,
                                     "--to", args.target, "--note", args.note)
                     inherited = summary(root, result['task'])
-                    receipts.append({"id": item["id"], "owner": result["task"]["owner"],
+                    receipt = {"id": item["id"], "owner": result["task"]["owner"],
                                      "at": result["task"]["history"][-1]["at"],
-                                     "placement": inherited['placement'], "watches": inherited['watches']})
+                                     "placement": inherited['placement'], "watches": inherited['watches']}
+                    receipt.update({key: inherited[key] for key in HANDOFF_FIELDS if key in inherited})
+                    receipts.append(receipt)
                 except (Refused, KeyError, TypeError, IndexError) as error:
                     # A timed-out handoff may still have landed; the ledger history is the truth.
                     failure = {"id": item["id"], "error": str(error),
