@@ -44,11 +44,29 @@
 # requested size (a resize whose record failed earlier), it skips the PUT and
 # only records it. Runs are serialised by a lock in STATE_DIR.
 #
+# Time bound: every step that can block has its own limit, so a run ends
+# within WORST_CASE seconds (computed below and checked at start): the lock
+# wait (LOCK_WAIT 120), the first fetch (GIT_TIMEOUT 40), sts and the token
+# read (AWS_TIMEOUT 30 each), the live GET, the PUT and the re-GET (curl
+# --max-time 20 each) with sleep 2, the first push (40) and up to
+# PUBLISH_TRIES-1 = 2 retries of fetch + push (80 each):
+#   120 + 40 + 2*30 + 3*20 + 2 + 40 + 2*80 = 482 s.
+# self-heal-resolve calls the wrapper under `timeout 570` inside a Bash call
+# of 600000 ms, the most Claude Code allows without BASH_MAX_TIMEOUT_MS, so
+# the wrapper finishes, or `timeout` kills it with 124, before the Bash call
+# would be moved to the background with no exit code.
+#
 # Usage:
 #   self-heal-infra-apply.sh [--dry-run] <ct> <target_mb> <target_cores>
+#   self-heal-infra-apply.sh --show-live <ct|ct_id>
 #   self-heal-infra-apply.sh --self-test
-# Exit: 0 resized and recorded / would resize | 2 refuse (off-list / not
-#       least-priv / usage / base unreadable / another run holds the lock)
+# --show-live is the read-only reconcile read: the scoped GET of the CT's
+# config, printed as "live <ct_id> memory=<mb> cores=<cores>". It takes no
+# lock, fetches nothing, validates nothing and writes nothing; a CT key is
+# resolved to its ct_id from the clone's existing origin/main.
+# Exit: 0 resized and recorded / would resize / live size shown
+#       | 2 refuse (off-list / not least-priv / usage / base unreadable /
+#       another run holds the lock / time bound over budget)
 #       | 3 abort (API/verify failed) | 4 refuse (budget)
 #       | 5 refuse (decrease/floor, against devices.json or the live CT)
 #       | 6 resized but not recorded in home-monitor main (needs a human)
@@ -69,7 +87,13 @@ PVE_NODE="${SELF_HEAL_PVE_NODE:-pro}"
 # (bootstrap-only opt-in; production runs must have the CA and verify).
 PVE_CA="${SELF_HEAL_PVE_CA:-/etc/self-heal/pve-ca.pem}"
 PUBLISH_TRIES="${SELF_HEAL_INFRA_PUBLISH_TRIES:-3}"
-LOCK_WAIT="${SELF_HEAL_INFRA_LOCK_WAIT:-300}"
+LOCK_WAIT="${SELF_HEAL_INFRA_LOCK_WAIT:-120}"
+GIT_TIMEOUT="${SELF_HEAL_INFRA_GIT_TIMEOUT:-40}"
+AWS_TIMEOUT="${SELF_HEAL_INFRA_AWS_TIMEOUT:-30}"
+# Worst-case run time (see "Time bound" above) and the most it may be:
+# self-heal-resolve's `timeout 570` minus a margin for jq and local git.
+WORST_CASE=$(( LOCK_WAIT + GIT_TIMEOUT + 2 * AWS_TIMEOUT + 3 * 20 + 2 + GIT_TIMEOUT + (PUBLISH_TRIES - 1) * 2 * GIT_TIMEOUT ))
+WORST_CASE_MAX=540
 # The one path the wrapper may commit, relative to HM_DIR.
 DEVICES_REL="contracts/devices.json"
 
@@ -132,7 +156,7 @@ check_devices_edit() {
 # nothing; nothing in HM_DIR changes but its remote-tracking ref.
 prepare_devices_edit() {
   local ct="$1" mb="$2" cores="$3" work="$4" base v rc
-  timeout 60 git -C "${HM_DIR}" fetch -q origin main 2>/dev/null || { echo "refuse:git fetch origin main failed in ${HM_DIR}"; return 2; }
+  timeout "${GIT_TIMEOUT}" git -C "${HM_DIR}" fetch -q origin main 2>/dev/null || { echo "refuse:git fetch origin main failed in ${HM_DIR}"; return 2; }
   base=$(git -C "${HM_DIR}" rev-parse --verify -q "refs/remotes/origin/main^{commit}") || { echo "refuse:no origin/main in ${HM_DIR}"; return 2; }
   git -C "${HM_DIR}" show "${base}:${DEVICES_REL}" > "${work}/base.json" 2>/dev/null || { echo "refuse:cannot read origin/main:${DEVICES_REL}"; return 2; }
   jq --arg c "${ct}" --argjson mb "${mb}" --argjson cores "${cores}" \
@@ -166,15 +190,18 @@ publish_devices_edit() {
   changed=$(git -C "${HM_DIR}" diff-tree --no-commit-id --name-only -r "${base}" "${commit}")
   [ "${changed}" = "${DEVICES_REL}" ] || { log "WARN: built commit ${commit} changes '${changed}', not only ${DEVICES_REL}; not pushing"; return 1; }
   echo "${commit}"
-  timeout 60 git -C "${HM_DIR}" push -q --force-with-lease="refs/heads/main:${base}" origin "${commit}:refs/heads/main" >/dev/null 2>&1
+  timeout "${GIT_TIMEOUT}" git -C "${HM_DIR}" push -q --force-with-lease="refs/heads/main:${base}" origin "${commit}:refs/heads/main" >/dev/null 2>&1
 }
 
 # record_resize <ct> <mb> <cores> <workdir>: publish_devices_edit, and on a
 # refusal fetch again, re-prepare (and so re-check) on the new base and
-# retry, PUBLISH_TRIES times in all. A retry first compares the CT's
-# lxc {ct_id, memory, cores} on the fresh base with the first base: when
-# someone changed them meanwhile, the wrapper does not overwrite that change
-# and gives up (rc 1). Echoes the pushed commit; rc 0 recorded, 1 not.
+# retry, PUBLISH_TRIES times in all. When the fresh base already records
+# exactly the request (an earlier push landed although git reported a
+# failure, or someone recorded the same size), it is done. Otherwise a retry
+# compares the CT's lxc {ct_id, memory, cores} on the fresh base with the
+# first base: when someone changed them meanwhile, the wrapper does not
+# overwrite that change and gives up (rc 1). Echoes the commit that records
+# the size; rc 0 recorded, 1 not.
 record_resize() {
   local ct="$1" mb="$2" cores="$3" work="$4" try=1 dir="$4" v was now
   while :; do
@@ -184,6 +211,10 @@ record_resize() {
     log "devices.json: push refused or failed; re-preparing on a fresh origin/main (try ${try}/${PUBLISH_TRIES})" >&2
     dir="${work}/try${try}"; mkdir -p "${dir}"
     v=$(prepare_devices_edit "${ct}" "${mb}" "${cores}" "${dir}") || { log "devices.json: re-prepare refused: ${v#refuse:}" >&2; return 1; }
+    if cmp -s "${dir}/base.json" "${dir}/edit.json"; then
+      log "devices.json: origin/main already records ${ct} ${mb}MB/${cores}c" >&2
+      cat "${dir}/base.sha"; return 0
+    fi
     was=$(jq -c --arg c "${ct}" '.devices[$c].lxc | {ct_id, memory, cores}' "${work}/base.json" 2>/dev/null)
     now=$(jq -c --arg c "${ct}" '.devices[$c].lxc | {ct_id, memory, cores}' "${dir}/base.json" 2>/dev/null)
     if [ -z "${was}" ] || [ "${was}" != "${now}" ]; then
@@ -196,7 +227,7 @@ record_resize() {
 # --- least-privilege identity assertion (fail-closed) ----------------------
 assert_least_privilege() {
   local arn
-  arn=$(aws sts get-caller-identity --profile "${AWS_PROFILE_RESIZE}" --query Arn --output text 2>/dev/null)
+  arn=$(timeout "${AWS_TIMEOUT}" aws sts get-caller-identity --profile "${AWS_PROFILE_RESIZE}" --query Arn --output text 2>/dev/null)
   [ -n "${arn}" ] && [ "${arn}" != "None" ] || refuse "AWS profile '${AWS_PROFILE_RESIZE}' unusable (unprovisioned?) — fail-closed" 2
   case "${arn}" in
     *:user/sh1admin|*:root|*[Aa]dmin*) refuse "identity ${arn} looks admin — refusing (resize path must be least-priv ${AWS_PROFILE_RESIZE})" 2 ;;
@@ -234,9 +265,42 @@ _pve_curl() {
   return "${rc}"
 }
 
+# _resize_token: the scoped PVE token from SSM (never printed).
+_resize_token() {
+  timeout "${AWS_TIMEOUT}" aws ssm get-parameter --name "${RESIZE_TOKEN_SSM}" --with-decryption \
+    --profile "${AWS_PROFILE_RESIZE}" --region "${AWS_REGION_RESIZE}" \
+    --query 'Parameter.Value' --output text 2>/dev/null
+}
+
+# --- read-only reconcile read ----------------------------------------------
+# show_live <ct|ct_id>: prints the live memory and cores of the CT with the
+# scoped token. No lock, no fetch, no validation, no write.
+show_live() {
+  local ct="$1" ct_id tok resp live_mb live_cores v
+  case "${ct}" in
+    ''|*[!0-9]*)
+      ct_id=$(git -C "${HM_DIR}" show "refs/remotes/origin/main:${DEVICES_REL}" 2>/dev/null \
+                | jq -r --arg c "${ct}" '.devices[$c].lxc.ct_id // empty' 2>/dev/null) ;;
+    *) ct_id="${ct}" ;;
+  esac
+  case "${ct_id}" in ''|*[!0-9]*) refuse "no numeric ct_id for ${ct} in the clone's origin/main:${DEVICES_REL}" 2 ;; esac
+  assert_least_privilege >&2
+  tok=$(_resize_token)
+  [ -n "${tok}" ] && [ "${tok}" != "None" ] || refuse "could not fetch ${RESIZE_TOKEN_SSM} via ${AWS_PROFILE_RESIZE} — fail-closed" 2
+  resp=$(_pve_curl "${tok}" GET "/api2/json/nodes/${PVE_NODE}/lxc/${ct_id}/config"); unset tok
+  live_mb=$(jq -r '.data.memory // empty' <<<"${resp}" 2>/dev/null)
+  live_cores=$(jq -r '.data.cores // empty' <<<"${resp}" 2>/dev/null)
+  for v in "${live_mb}" "${live_cores}"; do
+    case "${v}" in ''|*[!0-9]*) refuse "cannot read CT ${ct_id} memory and cores via scoped token; got '${live_mb}'/'${live_cores}'" 3 ;; esac
+  done
+  echo "live ${ct_id} memory=${live_mb} cores=${live_cores}"
+  exit 0
+}
+
 # --- main resize flow (PVE-API-direct) -------------------------------------
 do_resize() {
   local dry="$1" ct="$2" mb="$3" cores="$4" v rc ct_id tok resp new_mb new_cores work commit live_mb live_cores
+  [ "${WORST_CASE}" -le "${WORST_CASE_MAX}" ] || refuse "worst-case run time ${WORST_CASE}s exceeds ${WORST_CASE_MAX}s (LOCK_WAIT/GIT_TIMEOUT/AWS_TIMEOUT/PUBLISH_TRIES)" 2
   mkdir -p "${STATE_DIR}" || refuse "cannot create ${STATE_DIR}" 2
   # One resize at a time: two overlapping runs would prepare on the same
   # origin/main and the second record would be refused.
@@ -258,9 +322,7 @@ do_resize() {
   ct_id=$(jq -r --arg c "${ct}" '.devices[$c].lxc.ct_id' "${DEVICES}" 2>/dev/null)
   case "${ct_id}" in ''|*[!0-9]*) refuse "no numeric ct_id for ${ct} in devices.json" 2 ;; esac
 
-  tok=$(aws ssm get-parameter --name "${RESIZE_TOKEN_SSM}" --with-decryption \
-          --profile "${AWS_PROFILE_RESIZE}" --region "${AWS_REGION_RESIZE}" \
-          --query 'Parameter.Value' --output text 2>/dev/null)
+  tok=$(_resize_token)
   [ -n "${tok}" ] && [ "${tok}" != "None" ] || refuse "could not fetch ${RESIZE_TOKEN_SSM} via ${AWS_PROFILE_RESIZE} — fail-closed" 2
 
   # The live CT is the floor (VM.Audit read with the scoped token): devices.json
@@ -306,7 +368,7 @@ do_resize() {
   if commit=$(record_resize "${ct}" "${mb}" "${cores}" "${work}"); then
     log "devices.json: ${ct} ${mb}MB/${cores}c recorded in home-monitor main (${commit})"
   else
-    log "ERROR: ${ct}(${ct_id}) is ${new_mb}MB/${new_cores}c live but home-monitor main does not record it after ${PUBLISH_TRIES} tries; reconcile contracts/devices.json by hand"
+    log "ERROR: ${ct}(${ct_id}) is ${new_mb}MB/${new_cores}c live but home-monitor main does not record it (see the lines above); reconcile contracts/devices.json by hand"
     exit 6
   fi
   log "resized ${ct}(${ct_id}) -> ${new_mb}MB/${new_cores}c (verified)"
@@ -554,6 +616,13 @@ SH
     _b "${rc}" 6 "(14i) the CT's size changed on main during the PUT -> exit 6"
     _b "$(m2 '[.devices.foo.lxc.memory, .devices.foo.lxc.cores]')" '[7168,4]' "(14i) main keeps the concurrent change"
     _b "$(grep -c 'not overwriting' "${tmp}/r14.log")" 1 "(14i) the refusal says why"
+    # (14i) the same for a concurrent cores change and a ct_id change.
+    git -C "${x2}" pull -q --ff-only origin main 2>/dev/null
+    r14 "foo 7168 6" "cd ${x2} && jq -c '.devices.foo.lxc.cores = 8' contracts/devices.json > ../d14 && cp ../d14 contracts/devices.json && git commit -q -am cores8 && git push -q origin HEAD:refs/heads/main"; rc=$?
+    _b "${rc} $(m2 '[.devices.foo.lxc.memory, .devices.foo.lxc.cores]')" '6 [7168,8]' "(14i) a concurrent cores change -> exit 6, main keeps it"
+    git -C "${x2}" pull -q --ff-only origin main 2>/dev/null
+    r14 "foo 8192 8" "cd ${x2} && jq -c '.devices.foo.lxc.ct_id = 200' contracts/devices.json > ../d14 && cp ../d14 contracts/devices.json && git commit -q -am ct200 && git push -q origin HEAD:refs/heads/main"; rc=$?
+    _b "${rc} $(m2 '.devices.foo.lxc')" '6 {"ct_id":200,"memory":7168,"cores":8}' "(14i) a concurrent ct_id change -> exit 6, main keeps it"
     # (14j) the lease pins the explicit base: main moved and the shared clone
     # fetched it (so origin/main there is the moved main) -> still refused.
     git -C "${x2}" pull -q --ff-only origin main 2>/dev/null
@@ -573,6 +642,47 @@ SH
     wait
     _b "${rc}" 2 "(15) a concurrent run is refused by the lock"
     _b "$(grep -c 'holds' "${tmp}/r14.log")" 1 "(15) the refusal names the lock"
+    # (14k) the push lands but git reports a failure: the retry finds main
+    # already recording the request and the run exits 0 (not 6).
+    git -C "${x2}" pull -q --ff-only origin main 2>/dev/null
+    jq -c '.devices.foo.lxc.ct_id = 199' "${x2}/contracts/devices.json" > "${tmp}/d" && cp "${tmp}/d" "${x2}/contracts/devices.json"
+    git -C "${x2}" commit -q -am ct199 && git -C "${x2}" push -q origin HEAD:refs/heads/main 2>/dev/null
+    gstub="${tmp}/case14/gitstub"; mkdir -p "${gstub}"
+    printf '#!/bin/sh\n%s "$@"; rc=$?\ncase " $* " in *" push "*) exit 1 ;; esac\nexit $rc\n' "$(command -v git)" > "${gstub}/git"
+    chmod 755 "${gstub}/git"
+    ( export PATH="${gstub}:${stub}:${PATH}" SELF_HEAL_ALLOW_INSECURE_PVE=1; HM_DIR="${c2}" DEVICES="${c2}/contracts/devices.json" ALLOWLIST="${tmp}/allow14.json" \
+        STATE_DIR="${tmp}/st14" LOCK_WAIT=1 do_resize 0 foo 8192 8 ) >"${tmp}/r14.log" 2>&1; rc=$?
+    _b "${rc} $(m2 '.devices.foo.lxc')" '0 {"ct_id":199,"memory":8192,"cores":8}' "(14k) a push that landed but reported failure -> exit 0, recorded once"
+    _b "$(grep -c 'already records' "${tmp}/r14.log")" 1 "(14k) the retry sees the record on main"
+    # (16) --show-live: the live size only, with no lock, fetch or write,
+    # even while main disagrees and another run holds the lock.
+    printf '{"memory":8192,"cores":8}\n' > "${pve}/199.json"
+    before=$(git -C "${o2}" rev-parse refs/heads/main)
+    jq -c '.devices.foo.lxc.memory = 1024' "${x2}/contracts/devices.json" > "${tmp}/d" && cp "${tmp}/d" "${x2}/contracts/devices.json"
+    git -C "${x2}" commit -q -am mem1024 && git -C "${x2}" push -q origin HEAD:refs/heads/main 2>/dev/null
+    moved=$(git -C "${o2}" rev-parse refs/heads/main)
+    ( flock 9; sleep 4 ) 9>>"${tmp}/st14/infra-apply.lock" &
+    sleep 1
+    sl() { ( export PATH="${stub}:${PATH}" SELF_HEAL_ALLOW_INSECURE_PVE=1; HM_DIR="${c2}" STATE_DIR="${tmp}/st14" show_live "$1" ) 2>/dev/null; }
+    out=$(sl foo); rc=$?
+    _b "${rc} ${out}" "0 live 199 memory=8192 cores=8" "(16) --show-live foo prints the live size while the lock is held"
+    _b "$(sl 199)" "live 199 memory=8192 cores=8" "(16) --show-live takes a numeric ct_id"
+    wait
+    _b "$(git -C "${c2}" rev-parse refs/remotes/origin/main) $(git -C "${o2}" rev-parse refs/heads/main)" "${before} ${moved}" "(16) --show-live fetches nothing and writes nothing"
+    _b "$(puts)" "$(grep -c '^PUT' "${pve}/log")" "(16) no PUT"
+    rm -f "${pve}/199.json"
+    sl foo >/dev/null; rc=$?
+    _b "${rc}" 3 "(16) a failed live GET -> 3"
+    # (17) the default limits fit the time bound; a larger LOCK_WAIT refuses.
+    _b "${WORST_CASE}" 482 "(17) the default worst case is 482 s"
+    ( LOCK_WAIT=300; WORST_CASE=$(( LOCK_WAIT + GIT_TIMEOUT + 2 * AWS_TIMEOUT + 3 * 20 + 2 + GIT_TIMEOUT + (PUBLISH_TRIES - 1) * 2 * GIT_TIMEOUT )); do_resize 1 foo 8192 8 ) >"${tmp}/r14.log" 2>&1; rc=$?
+    _b "${rc} $(grep -c 'exceeds' "${tmp}/r14.log")" "2 1" "(17) a worst case over 540 s refuses with 2"
+    # Every blocking network call outside self_test carries the bound the
+    # arithmetic assumes (git fetch/push, aws, curl).
+    unbounded=$(sed '/^self_test() {/,$d' "${BASH_SOURCE[0]}" | grep -vE '^\s*#' \
+      | grep -E 'git -C "\$\{HM_DIR\}" (fetch|push)|\baws (sts|ssm) |\bcurl -s' \
+      | grep -vE 'timeout "\$\{GIT_TIMEOUT\}" git -C|timeout "\$\{AWS_TIMEOUT\}" aws|curl -s --max-time 20 ' | wc -l)
+    _b "${unbounded}" 0 "(17) every git fetch/push, aws and curl call has its bound"
     exit "${sub_fail}"
   ) || fail=1
   rm -rf "${tmp}"
@@ -583,6 +693,7 @@ SH
 case "${1:-}" in
   --self-test) self_test ;;
   --dry-run)   shift; [ $# -eq 3 ] || refuse "usage: --dry-run <ct> <target_mb> <target_cores>"; do_resize 1 "$1" "$2" "$3" ;;
-  '' )         refuse "usage: self-heal-infra-apply.sh [--dry-run] <ct> <target_mb> <target_cores> | --self-test" ;;
+  --show-live) shift; [ $# -eq 1 ] || refuse "usage: --show-live <ct|ct_id>"; show_live "$1" ;;
+  '' )         refuse "usage: self-heal-infra-apply.sh [--dry-run] <ct> <target_mb> <target_cores> | --show-live <ct|ct_id> | --self-test" ;;
   * )          [ $# -eq 3 ] || refuse "usage: self-heal-infra-apply.sh <ct> <target_mb> <target_cores>"; do_resize 0 "$1" "$2" "$3" ;;
 esac
