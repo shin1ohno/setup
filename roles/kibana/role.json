@@ -1,0 +1,28 @@
+{
+  "name": "kibana",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 100,
+  "params": {},
+  "consumes": [
+    {
+      "service": "es-http"
+    }
+  ],
+  "needs": {
+    "nesting": true
+  },
+  "secrets": {
+    "fleet": [
+      "/monitoring/elastic/elastic-password",
+      "/monitoring/elastic/kibana-password",
+      "/monitoring/elastic/kibana/encryption-key/security",
+      "/monitoring/elastic/kibana/encryption-key/reporting",
+      "/monitoring/elastic/kibana/encryption-key/encrypted-saved-objects",
+      "/monitoring/elastic/ca/cert"
+    ]
+  }
+}

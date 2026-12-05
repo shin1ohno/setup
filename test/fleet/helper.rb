@@ -15,13 +15,15 @@ require "yaml"
 Encoding.default_external = Encoding::UTF_8
 
 module FleetTest
-  REPO = File.expand_path("../..", __dir__)
+  # The repository; a mutant run gets it through FLEET_REPO, since its own
+  # copy of this file sits inside the copied tree.
+  REPO = ENV["FLEET_REPO"] || File.expand_path("../..", __dir__)
   # The tree under test: the repository, or a mutant copy of it.
   ROOT = ENV["FLEET_ROOT"] || REPO
   FIXTURES = "#{ROOT}/test/fleet/fixtures".freeze
-  COPIED = %w[bin/fleet-plan lib/fleet test/fleet roles cookbooks/lxc-monitoring
-              cookbooks/auto-mitamae-orchestrator/files/hosts.json config/host-policy.json
-              cookbooks/ssh-keys/files/aws-config.json].freeze
+  COPIED = %w[bin/fleet-plan bin/fleet-catalog bin/audit-cookbook-reachability lib/fleet test/fleet roles pve
+              cookbooks/lxc-monitoring cookbooks/functions cookbooks/auto-mitamae-orchestrator/files/hosts.json
+              config/host-policy.json cookbooks/ssh-keys/files/aws-config.json].freeze
   @failed = []
 
   def self.check(name)
@@ -39,6 +41,13 @@ module FleetTest
   def self.load_lib
     load "#{ROOT}/lib/fleet/resolver.rb"
     load "#{ROOT}/lib/fleet/sd_render.rb"
+    load "#{ROOT}/lib/fleet/inventory.rb"
+    load "#{ROOT}/lib/fleet/slice.rb"
+  end
+
+  # Runs a tool of the tree under test with CRuby: [stdout, stderr, status].
+  def self.run(tool, *args)
+    Open3.capture3(RbConfig.ruby, "#{ROOT}/#{tool}", *args)
   end
 
   def self.fixture(name)
@@ -60,6 +69,7 @@ module FleetTest
   # mutants: [[name, relative path, from, to], ...] or
   # [[name, [[relative path, from, to, :all?], ...]], ...] for several edits.
   # Each edit must match exactly once unless marked :all (then at least once).
+  # from = nil creates the file with the content `to` (it must not exist yet).
   def self.positive_controls(test_file, mutants)
     return if ENV["FLEET_ROOT"]
     mutants.each do |name, *rest|
@@ -68,6 +78,12 @@ module FleetTest
         copy_tree(dir)
         applied = edits.all? do |rel, from, to, all|
           path = "#{dir}/#{rel}"
+          if from.nil?
+            next check("mutant '#{name}' creates #{rel}, which must not exist") { false } if File.exist?(path)
+            FileUtils.mkdir_p(File.dirname(path))
+            File.open(path, "w") { |f| f.write(to) }
+            next true
+          end
           text = File.read(path)
           hits = text.scan(from).size
           next check("mutant '#{name}' edit of #{rel} matches #{all ? "at least" : "exactly"} once (#{hits} found)") { false } unless all ? hits >= 1 : hits == 1
@@ -75,7 +91,7 @@ module FleetTest
           true
         end
         next unless applied
-        out, status = Open3.capture2e({ "FLEET_ROOT" => dir }, RbConfig.ruby, test_file.sub(REPO, dir))
+        out, status = Open3.capture2e({ "FLEET_ROOT" => dir, "FLEET_REPO" => REPO }, RbConfig.ruby, test_file.sub(REPO, dir))
         failing = out.lines.grep(/^FAIL /).map { |l| l.sub(/^FAIL /, "").strip }
         check("mutant '#{name}' is caught by: #{failing.empty? ? "nothing" : failing.join("; ")}") do
           !status.success? && !failing.empty?
