@@ -1,5 +1,39 @@
 # TODO
 
+## check-mirror's entry reader: no mutant covers the search past the first hash, or the unbalanced-brace report (Low)
+
+- **Failure class**: `entry_literal` in `bin/fleet-plan` reads every
+  `<hash>: { ... }` of an entry recipe with balanced braces and moves on
+  (`pos = stop + 1`) when the key is not in the first one; it reports
+  "unbalanced braces" when a hash never closes. No test fails if the loop
+  stops after the first hash or if the unbalanced case falls back silently.
+- **Why**: the review of setup PR 1354 (role split phase 3, before live
+  check 3.3b) found both paths untested; neither shape is in today's entry
+  recipes.
+- **First step**: in `test/fleet/check_mirror_test.rb`, add an entry whose
+  first `pve_host: { ... }` lacks the key and a second one sets it to a
+  wrong value (expect a mismatch), and an entry with an unclosed
+  `pve_host: {` (expect "unbalanced braces"); add the two mutants
+  (`pos = stop + 1` -> `break`; the unbalanced `return` -> `return [nil, nil]`).
+  Close when both mutants are caught.
+
+## check-mirror ignores a data_mounts override written in a form the reader does not parse (Low)
+
+- **Failure class**: `check-mirror` reads an entry's parameter only as
+  `<hash>: { <key>: <scalar> }`. An override written as
+  `node[:pve_host][:data_mounts] = [...]`, with a string key
+  (`"data_mounts":`), or as `:pve_host => { ... }` is not seen, so the
+  check compares the cookbook fallback and passes while the host uses the
+  override.
+- **Why**: the review of setup PR 1354 (role split phase 3); the
+  `cookbooks/pve-host` comment documents the entry override as the way to
+  change data_mounts.
+- **First step**: in `entry_params`, after the literal lookup, search the
+  comment-stripped entry text for the key in any form
+  (`/[:"']#{key}\b/`) inside a mention of the hash; when it is there but no
+  literal was read, report "cannot read the entry's <hash>.<key>". Add one
+  case and one mutant per form. Close when all three forms are reported.
+
 ## Removing the es-memory journald opt-out needs a paired home-monitor data commit (Low)
 
 - **Failure class**: `pve/lxc-es-memory.rb` sets

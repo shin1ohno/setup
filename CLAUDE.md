@@ -18,6 +18,8 @@ This repository configures:
 | Service LXC | `lxc-hydra`, `lxc-memory`, `lxc-monitoring`, `lxc-roon`, `lxc-roon-mcp`, `lxc-weave`, `lxc-samba`, `lxc-housekeeping`, `lxc-consent`, `lxc-pro-router`, `lxc-es-0/1/2` (Elasticsearch cluster), `lxc-kibana`, `lxc-apm-server` | matching `pve/lxc-<service>.rb` (converged by auto-mitamae; `bin/apply-pve-lxcs <label>` is the pct-exec recovery path) |
 | macOS | `work-pro`, `ohnos-macbook` | `darwin.rb` |
 
+Which machine holds which role is decided in home-monitor `contracts/devices.json`; setup defines the roles (`roles/<name>/role.json`) and how each is converged. Until the role split's phase 5 switches a machine to the pinned inventory, its `pve/` entry recipe still carries the binding.
+
 `linux.rb` is bare-metal-only: MCP servers (ai-memory, hydra, hydra-consent), Roon Server / MCP and the Elastic stack (`docs/adr/0005-rtx-logs-loki-to-elasticsearch.md`) run in dedicated LXCs, NOT on bare-metal pro.
 
 Not configured here: AWS-managed EC2 (Amazon Linux 2023, `nrt-subnet-router`) — `~/ManagedProjects/home-monitor/scripts/tailscale-setup/`; physical network devices (YAMAHA RTX) — `~/ManagedProjects/home-monitor/`.
