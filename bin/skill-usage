@@ -27,13 +27,21 @@ def frontmatter(path):
         return {}
     if not text.startswith("---"):
         return {}
-    fields = {}
+    fields, block = {}, None
     for line in text.split("\n")[1:]:
         if line.strip() == "---":
             break
+        if line.startswith((" ", "\t")):
+            # Continuation of a block scalar (description: >) or a wrapped plain value.
+            if block:
+                fields[block] = (fields[block] + " " + line.strip()).strip()
+            continue
         key, sep, value = line.partition(":")
-        if sep and not line.startswith((" ", "\t")):
-            fields[key.strip()] = value.strip().strip("\"'")
+        if not sep:
+            continue
+        key, value = key.strip(), value.strip()
+        block = key if value in ("", "|", ">", "|-", ">-", "|+", ">+") or not value.startswith(("\"", "'")) else None
+        fields[key] = "" if value in ("|", ">", "|-", ">-", "|+", ">+") else value.strip("\"'")
     return fields
 
 

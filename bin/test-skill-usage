@@ -39,6 +39,8 @@ class SkillUsageTest(unittest.TestCase):
         skill(home / ".claude/skills", "claude-old")
         skill(home / ".claude/skills", "read-only")
         skill(home / ".codex/skills", "codex-only")
+        write(home / ".agents/skills/folded/SKILL.md",
+              "---\nname: folded\ndescription: >\n  first line\n  second line\nlicense: MIT\n---\nbody\n")
         skill(home / "ManagedProjects/repo/.claude/skills", "proj-skill")
         install = home / ".claude/plugins/cache/mkt/plug/1.0"
         skill(install / "skills", "pskill")
@@ -82,6 +84,7 @@ class SkillUsageTest(unittest.TestCase):
         self.assertEqual(rows["shared-used"]["source"], "shared")
         self.assertNotIn("other-shared-used", rows)
         self.assertEqual(rows["shared-unused"]["desc_chars"], 40)
+        self.assertEqual(rows["folded"]["desc_chars"], len("first line second line"))
         self.assertEqual(rows["codex-only"]["source"], "codex")
         self.assertEqual(rows["proj-skill"]["source"], "project:repo")
         self.assertEqual(rows["plug:pskill"]["enabled"], "no")
