@@ -712,10 +712,13 @@ jobs:
 
     - name: self-heal resize wrapper is confined to one CT's memory and cores (role split T3-10)
       run: |
-        # The wrapper's own hermetic self-test: the resize validation, and on a
-        # throwaway git clone the refusal of an uncommitted or staged change to
-        # contracts/devices.json, the refusal of an edit outside
-        # .devices[<ct>].lxc.memory/cores, and a commit of that one path only.
+        # The wrapper's own hermetic self-test, on a throwaway bare origin and
+        # clones: the resize validation; the base taken from origin/main, never
+        # the shared clone's HEAD, index or working tree; the refusal of an edit
+        # outside .devices[<ct>].lxc.memory/cores; a commit of that one path on
+        # that base, pushed compare-and-swap; and do_resize end to end with stub
+        # aws and PVE API (live floor, record after the verified PUT, retry on
+        # a moved main, exit 6 when unrecorded, the lock).
         bash cookbooks/self-heal-loops/files/self-heal-infra-apply.sh --self-test
 
     - name: memory proxy allow-list generator scenarios (SSM to EnvironmentFile)

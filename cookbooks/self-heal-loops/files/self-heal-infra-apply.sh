@@ -31,15 +31,27 @@
 # the requested values. After the resize it writes the edit as a commit
 # whose only parent is that base and which changes only that path (a
 # temporary index: read-tree, update-index --cacheinfo, write-tree,
-# commit-tree), and pushes that commit to refs/heads/main. The push is a
-# fast-forward or nothing: if main moved since the fetch, it is refused and
-# logged as drift, never overwritten.
+# commit-tree), and pushes that commit to refs/heads/main as a
+# compare-and-swap: the push succeeds only while remote main still is that
+# base. When it is refused (main moved, or the push failed), the wrapper
+# fetches again, rebuilds and re-checks the edit on the new base and pushes
+# again, up to PUBLISH_TRIES times; if the resize is still unrecorded it
+# exits 6, which self-heal-resolve treats as needs-human.
+#
+# The increase-only rule also holds against the live CT: before the PUT the
+# wrapper reads the CT's config with the scoped token and refuses a request
+# below the live memory or cores (exit 5). When the live CT already has the
+# requested size (a resize whose record failed earlier), it skips the PUT and
+# only records it. Runs are serialised by a lock in STATE_DIR.
 #
 # Usage:
 #   self-heal-infra-apply.sh [--dry-run] <ct> <target_mb> <target_cores>
 #   self-heal-infra-apply.sh --self-test
-# Exit: 0 resized/would-resize | 2 refuse (off-list / not least-priv / usage)
-#       | 3 abort (API/verify failed) | 4 refuse (budget) | 5 refuse (decrease/floor)
+# Exit: 0 resized and recorded / would resize | 2 refuse (off-list / not
+#       least-priv / usage / base unreadable / another run holds the lock)
+#       | 3 abort (API/verify failed) | 4 refuse (budget)
+#       | 5 refuse (decrease/floor, against devices.json or the live CT)
+#       | 6 resized but not recorded in home-monitor main (needs a human)
 
 set -uo pipefail
 
@@ -56,6 +68,8 @@ PVE_NODE="${SELF_HEAL_PVE_NODE:-pro}"
 # if the CA is absent, UNLESS SELF_HEAL_ALLOW_INSECURE_PVE=1 is explicitly set
 # (bootstrap-only opt-in; production runs must have the CA and verify).
 PVE_CA="${SELF_HEAL_PVE_CA:-/etc/self-heal/pve-ca.pem}"
+PUBLISH_TRIES="${SELF_HEAL_INFRA_PUBLISH_TRIES:-3}"
+LOCK_WAIT="${SELF_HEAL_INFRA_LOCK_WAIT:-300}"
 # The one path the wrapper may commit, relative to HM_DIR.
 DEVICES_REL="contracts/devices.json"
 
@@ -132,10 +146,15 @@ prepare_devices_edit() {
 # publish_devices_edit <ct> <mb> <cores> <workdir>: commits <workdir>/edit.json
 # as contracts/devices.json on top of <workdir>/base.sha alone, refuses unless
 # that commit changes only that path, and pushes it to refs/heads/main
-# (fast-forward only). Echoes the commit; rc 0 pushed, 1 not.
+# only while remote main is still that base (compare-and-swap with
+# --force-with-lease=<ref>:<base>; the commit's parent is the base, so the
+# update is a fast-forward of exactly that commit). Echoes the commit when
+# it builds one; rc 0 pushed or already recorded, 1 not.
 publish_devices_edit() {
   local ct="$1" mb="$2" cores="$3" work="$4" base mode blob tree commit changed
   base=$(cat "${work}/base.sha" 2>/dev/null) || return 1
+  # Already recorded on this base (an earlier run's record landed): nothing to do.
+  cmp -s "${work}/base.json" "${work}/edit.json" && { echo "${base}"; return 0; }
   mode=$(git -C "${HM_DIR}" ls-tree "${base}" -- "${DEVICES_REL}" | cut -d' ' -f1)
   [ -n "${mode}" ] || mode=100644
   blob=$(git -C "${HM_DIR}" hash-object -w "${work}/edit.json") || return 1
@@ -147,7 +166,23 @@ publish_devices_edit() {
   changed=$(git -C "${HM_DIR}" diff-tree --no-commit-id --name-only -r "${base}" "${commit}")
   [ "${changed}" = "${DEVICES_REL}" ] || { log "WARN: built commit ${commit} changes '${changed}', not only ${DEVICES_REL}; not pushing"; return 1; }
   echo "${commit}"
-  timeout 60 git -C "${HM_DIR}" push -q origin "${commit}:refs/heads/main" >/dev/null 2>&1
+  timeout 60 git -C "${HM_DIR}" push -q --force-with-lease="refs/heads/main:${base}" origin "${commit}:refs/heads/main" >/dev/null 2>&1
+}
+
+# record_resize <ct> <mb> <cores> <workdir>: publish_devices_edit, and on a
+# refusal fetch again, re-prepare (and so re-check) on the new base and
+# retry, PUBLISH_TRIES times in all. Echoes the pushed commit; rc 0 recorded,
+# 1 not.
+record_resize() {
+  local ct="$1" mb="$2" cores="$3" work="$4" try=1 dir="$4" v
+  while :; do
+    if publish_devices_edit "${ct}" "${mb}" "${cores}" "${dir}"; then return 0; fi
+    [ "${try}" -lt "${PUBLISH_TRIES}" ] || return 1
+    try=$((try + 1))
+    log "devices.json: push refused or failed; re-preparing on a fresh origin/main (try ${try}/${PUBLISH_TRIES})" >&2
+    dir="${work}/try${try}"; mkdir -p "${dir}"
+    v=$(prepare_devices_edit "${ct}" "${mb}" "${cores}" "${dir}") || { log "devices.json: re-prepare refused: ${v#refuse:}" >&2; return 1; }
+  done
 }
 
 # --- least-privilege identity assertion (fail-closed) ----------------------
@@ -193,7 +228,12 @@ _pve_curl() {
 
 # --- main resize flow (PVE-API-direct) -------------------------------------
 do_resize() {
-  local dry="$1" ct="$2" mb="$3" cores="$4" v rc ct_id tok resp new_mb new_cores work commit
+  local dry="$1" ct="$2" mb="$3" cores="$4" v rc ct_id tok resp new_mb new_cores work commit live_mb live_cores
+  mkdir -p "${STATE_DIR}" || refuse "cannot create ${STATE_DIR}" 2
+  # One resize at a time: two overlapping runs would prepare on the same
+  # origin/main and the second record would be refused.
+  exec 8>>"${STATE_DIR}/infra-apply.lock" || refuse "cannot open ${STATE_DIR}/infra-apply.lock" 2
+  flock -w "${LOCK_WAIT}" 8 || refuse "another self-heal-infra-apply run holds ${STATE_DIR}/infra-apply.lock" 2
   work=$(mktemp -d) || refuse "mktemp failed" 2
   # shellcheck disable=SC2064  # expand now: work is local to this function
   trap "rm -rf '${work}'" EXIT
@@ -215,38 +255,50 @@ do_resize() {
           --query 'Parameter.Value' --output text 2>/dev/null)
   [ -n "${tok}" ] && [ "${tok}" != "None" ] || refuse "could not fetch ${RESIZE_TOKEN_SSM} via ${AWS_PROFILE_RESIZE} — fail-closed" 2
 
+  # The live CT is the floor (VM.Audit read with the scoped token): devices.json
+  # on main can lag behind it after a resize whose record failed.
+  resp=$(_pve_curl "${tok}" GET "/api2/json/nodes/${PVE_NODE}/lxc/${ct_id}/config")
+  live_mb=$(jq -r '.data.memory // empty' <<<"${resp}" 2>/dev/null)
+  live_cores=$(jq -r '.data.cores // empty' <<<"${resp}" 2>/dev/null)
+  case "${live_mb}${live_cores}" in ''|*[!0-9]*) unset tok; refuse "cannot read CT ${ct_id} config via scoped token (ACL? reachability?)" 3 ;; esac
+  if [ "${mb}" -lt "${live_mb}" ] || [ "${cores}" -lt "${live_cores}" ]; then
+    unset tok; refuse "decrease against the live CT not allowed (live ${live_mb}MB/${live_cores}c -> ${mb}MB/${cores}c)" 5
+  fi
+
   if [ "${dry}" = 1 ]; then
-    # confirm the token can READ the target (VM.Audit) — proves reachability +
-    # that the CT is within the token's per-CT ACL — without mutating anything.
-    resp=$(_pve_curl "${tok}" GET "/api2/json/nodes/${PVE_NODE}/lxc/${ct_id}/config")
     unset tok
-    new_mb=$(jq -r '.data.memory // empty' <<<"${resp}" 2>/dev/null)
-    [ -n "${new_mb}" ] || refuse "dry-run: cannot read CT ${ct_id} config via scoped token (ACL? reachability?)" 3
-    log "dry-run: ${ct}(${ct_id}) readable=${new_mb}MB, would PUT ${mb}MB/${cores}c"
+    log "dry-run: ${ct}(${ct_id}) live=${live_mb}MB/${live_cores}c, would PUT ${mb}MB/${cores}c and record it"
     exit 0
   fi
 
-  # PUT the new memory/cores (VM.Config.Memory / VM.Config.CPU).
-  _pve_curl "${tok}" PUT "/api2/json/nodes/${PVE_NODE}/lxc/${ct_id}/config" "memory=${mb}&cores=${cores}" >/dev/null
-  sleep 2
-  resp=$(_pve_curl "${tok}" GET "/api2/json/nodes/${PVE_NODE}/lxc/${ct_id}/config")
-  unset tok
-  new_mb=$(jq -r '.data.memory // empty' <<<"${resp}")
-  new_cores=$(jq -r '.data.cores // empty' <<<"${resp}")
-  if [ "${new_mb}" != "${mb}" ] || [ "${new_cores}" != "${cores}" ]; then
-    refuse "post-PUT verify failed: CT ${ct_id} reports ${new_mb}MB/${new_cores}c, wanted ${mb}MB/${cores}c" 3
-  fi
-
-  # drift consistency: publish the edit prepared (and checked) before the PUT
-  # as one commit on the fetched origin/main, so a later human `terraform
-  # apply` does not revert the resize. A refused push (main moved) is drift.
-  if commit=$(publish_devices_edit "${ct}" "${mb}" "${cores}" "${work}"); then
-    log "devices.json: pushed ${commit} to home-monitor main"
+  if [ "${mb}" = "${live_mb}" ] && [ "${cores}" = "${live_cores}" ]; then
+    # Already this size live (an earlier run resized but did not record):
+    # no PUT, only the record below.
+    unset tok
+    new_mb="${live_mb}" new_cores="${live_cores}"
+    log "CT ${ct_id} already ${live_mb}MB/${live_cores}c live; recording only"
   else
-    log "WARN: devices.json commit ${commit:-<none>} not pushed (main moved or push failed; live resize applied; drift until reconciled)"
+    # PUT the new memory/cores (VM.Config.Memory / VM.Config.CPU).
+    _pve_curl "${tok}" PUT "/api2/json/nodes/${PVE_NODE}/lxc/${ct_id}/config" "memory=${mb}&cores=${cores}" >/dev/null
+    sleep 2
+    resp=$(_pve_curl "${tok}" GET "/api2/json/nodes/${PVE_NODE}/lxc/${ct_id}/config")
+    unset tok
+    new_mb=$(jq -r '.data.memory // empty' <<<"${resp}")
+    new_cores=$(jq -r '.data.cores // empty' <<<"${resp}")
+    if [ "${new_mb}" != "${mb}" ] || [ "${new_cores}" != "${cores}" ]; then
+      refuse "post-PUT verify failed: CT ${ct_id} reports ${new_mb}MB/${new_cores}c, wanted ${mb}MB/${cores}c" 3
+    fi
+    mkdir -p "${STATE_DIR}"; echo "$(date -u +%Y-%m-%d) $(date -u +%FT%TZ) ${mb}MB/${cores}c" >> "${STATE_DIR}/${ct}.applies"
   fi
 
-  mkdir -p "${STATE_DIR}"; echo "$(date -u +%Y-%m-%d) $(date -u +%FT%TZ) ${mb}MB/${cores}c" >> "${STATE_DIR}/${ct}.applies"
+  # drift consistency: record the size in home-monitor main, so a later
+  # human `terraform apply` does not revert the resize.
+  if commit=$(record_resize "${ct}" "${mb}" "${cores}" "${work}"); then
+    log "devices.json: ${ct} ${mb}MB/${cores}c recorded in home-monitor main (${commit})"
+  else
+    log "ERROR: ${ct}(${ct_id}) is ${new_mb}MB/${new_cores}c live but home-monitor main does not record it after ${PUBLISH_TRIES} tries; reconcile contracts/devices.json by hand"
+    exit 6
+  fi
   log "resized ${ct}(${ct_id}) -> ${new_mb}MB/${new_cores}c (verified)"
   exit 0
 }
@@ -379,6 +431,99 @@ JSON
     _b "${rc}" 2 "(12) do_resize refuses when origin main cannot be fetched"
     _b "$(test -e "${tmp}/aws-calls" && echo called || echo none)" none "(12) no AWS (or PVE) call before the base is prepared"
     _b "$(printf '%s' "${out}" | grep -c 'git fetch origin main failed')" 1 "(12) the refusal is the fetch of the base"
+    git -C "${hm}" remote set-url origin "${origin}"
+
+    # (13) compare-and-swap: main rewound (force-pushed back to an ancestor
+    # of the prepared base) between prepare and publish -> the push is
+    # refused, so the rewound commits are not republished.
+    wd=$(w)
+    _b "$(prepare_devices_edit foo 4096 4 "${wd}")" ok "(13) prepare"
+    rewound=$(git -C "${origin}" rev-parse "$(om)~1")
+    git -C "${origin}" update-ref refs/heads/main "${rewound}"
+    publish_devices_edit foo 4096 4 "${wd}" >/dev/null; rc=$?
+    _b "${rc}" 1 "(13) a rewound main refuses the push"
+    _b "$(om)" "${rewound}" "(13) main stays where it was rewound to"
+
+    # (14) do_resize end to end, with stubs for aws (identity, token), curl
+    # (the PVE API: GET and PUT of one CT's config, kept in files) and a
+    # shared clone whose working copy names another ct_id: the run reads the
+    # CT from origin/main, checks the live CT, PUTs, verifies and only then
+    # records the size on main.
+    o2="${tmp}/case14/origin.git" c2="${tmp}/case14/shared" x2="${tmp}/case14/other" pve="${tmp}/case14/pve" stub="${tmp}/case14/stub"
+    git init -q --bare "${o2}"; git clone -q "${o2}" "${c2}" 2>/dev/null; mkdir -p "${c2}/contracts" "${pve}" "${stub}"
+    printf '%s\n' '{"version":3,"devices":{"foo":{"kind":"lxc","lxc":{"ct_id":199,"memory":2048,"cores":2},"roles":[{"role":"r1"}]}}}' > "${c2}/contracts/devices.json"
+    git -C "${c2}" add -A && git -C "${c2}" commit -q -m init && git -C "${c2}" push -q origin HEAD:refs/heads/main 2>/dev/null
+    git clone -q "${o2}" "${x2}" 2>/dev/null
+    jq -c '.devices.foo.lxc.ct_id = 777' "${c2}/contracts/devices.json" > "${tmp}/d" && cp "${tmp}/d" "${c2}/contracts/devices.json"
+    printf '%s\n' '{"resizable":[{"ct":"foo","ct_id":199,"allow_fields":["memory","cores"],"min_memory_mb":1024,"max_memory_mb":8192,"min_cores":1,"max_cores":8,"per_ct_daily_budget":10}]}' > "${tmp}/allow14.json"
+    printf '{"memory":2048,"cores":2}\n' > "${pve}/199.json"
+    cat > "${stub}/aws" <<'SH'
+#!/bin/sh
+case "$1 $2" in
+  "sts get-caller-identity") echo "arn:aws:iam::123456789012:user/system/pve-resize" ;;
+  "ssm get-parameter") echo "self-test-token" ;;
+  *) exit 1 ;;
+esac
+SH
+    cat > "${stub}/curl" <<SH
+#!/bin/sh
+m=GET d="" u=""
+while [ \$# -gt 0 ]; do
+  case "\$1" in -X) m="\$2"; shift ;; --data) d="\$2"; shift ;; -K|--cacert|--max-time) shift ;; -*) ;; *) u="\$1" ;; esac
+  shift
+done
+id=\$(echo "\$u" | sed -n 's|.*/lxc/\([0-9]*\)/config\$|\1|p')
+f="${pve}/\${id}.json"
+[ -f "\$f" ] || { echo '{"data":null}'; exit 0; }
+if [ "\$m" = PUT ]; then
+  echo "PUT \$id \$d main=\$(git -C ${o2} rev-parse refs/heads/main)" >> "${pve}/log"
+  mem=\$(echo "\$d" | sed -n 's/.*memory=\([0-9]*\).*/\1/p'); cor=\$(echo "\$d" | sed -n 's/.*cores=\([0-9]*\).*/\1/p')
+  printf '{"memory":%s,"cores":%s}\n' "\$mem" "\$cor" > "\$f"
+  [ -n "\${PVE_PUT_HOOK:-}" ] && sh -c "\$PVE_PUT_HOOK"
+  echo '{"data":null}'
+else
+  printf '{"data":%s}\n' "\$(cat "\$f")"
+fi
+SH
+    chmod 755 "${stub}/aws" "${stub}/curl"
+    # DEVICES is the production default, the shared clone's working copy.
+    r14() { ( export PATH="${stub}:${PATH}" SELF_HEAL_ALLOW_INSECURE_PVE=1 PVE_PUT_HOOK="${2:-}"; HM_DIR="${c2}" DEVICES="${c2}/contracts/devices.json" ALLOWLIST="${tmp}/allow14.json" STATE_DIR="${tmp}/st14" \
+             LOCK_WAIT=1 do_resize 0 $1 ) >"${tmp}/r14.log" 2>&1; }
+    m2() { git -C "${o2}" show refs/heads/main:contracts/devices.json | jq -c "$1"; }
+    puts() { grep -c '^PUT' "${pve}/log" 2>/dev/null || echo 0; }
+    base14=$(git -C "${o2}" rev-parse refs/heads/main)
+    r14 "foo 3072 3"; rc=$?
+    _b "${rc}" 0 "(14a) resize exits 0"
+    _b "$(cat "${pve}/199.json")" '{"memory":3072,"cores":3}' "(14a) the live CT is resized (ct_id from origin/main, not the clone's 777)"
+    _b "$(head -1 "${pve}/log")" "PUT 199 memory=3072&cores=3 main=${base14}" "(14a) the PUT ran before main recorded anything"
+    _b "$(m2 '.devices.foo.lxc')" '{"ct_id":199,"memory":3072,"cores":3}' "(14a) main records the new size after the verified PUT"
+    _b "$(jq -c .devices.foo.lxc.ct_id "${c2}/contracts/devices.json")" 777 "(14a) the clone's working copy is untouched"
+    printf '{"memory":4096,"cores":3}\n' > "${pve}/199.json"
+    r14 "foo 3584 3"; rc=$?
+    _b "${rc}" 5 "(14b) below the live memory (main lags behind) -> refuse 5"
+    _b "$(puts)" 1 "(14b) no PUT"
+    r14 "foo 4096 3"; rc=$?
+    _b "${rc}" 0 "(14c) the live CT already has the size -> exit 0"
+    _b "$(puts)" 1 "(14c) no PUT, record only"
+    _b "$(m2 '[.devices.foo.lxc.memory, .devices.foo.lxc.cores]')" '[4096,3]' "(14c) main now records the live size"
+    git -C "${x2}" pull -q --ff-only origin main 2>/dev/null
+    r14 "foo 4096 4" "cd ${x2} && jq -c '.devices.foo.roles += [{\"role\":\"r2\"}]' contracts/devices.json > ../d14 && cp ../d14 contracts/devices.json && git commit -q -am r2 && git push -q origin HEAD:refs/heads/main"; rc=$?
+    _b "${rc}" 0 "(14d) main moved during the PUT -> the record is retried on the new base"
+    _b "$(m2 '[.devices.foo.lxc.cores, .devices.foo.roles]')" '[4,[{"role":"r1"},{"role":"r2"}]]' "(14d) main has the new cores and keeps the concurrent role change"
+    git -C "${c2}" remote set-url --push origin "${tmp}/no-such-push.git"
+    r14 "foo 5120 4"; rc=$?
+    _b "${rc}" 6 "(14e) resized but not recorded after the retries -> exit 6"
+    _b "$(cat "${pve}/199.json")" '{"memory":5120,"cores":4}' "(14e) the CT was resized"
+    _b "$(grep -c 're-preparing' "${tmp}/r14.log")" 2 "(14e) two retries before giving up"
+    git -C "${c2}" remote set-url --push origin "${o2}"
+    # (15) a second run while one holds the lock refuses with 2.
+    mkdir -p "${tmp}/st14"
+    ( flock 9; sleep 4 ) 9>>"${tmp}/st14/infra-apply.lock" &
+    sleep 1
+    r14 "foo 6144 4"; rc=$?
+    wait
+    _b "${rc}" 2 "(15) a concurrent run is refused by the lock"
+    _b "$(grep -c 'holds' "${tmp}/r14.log")" 1 "(15) the refusal names the lock"
     exit "${sub_fail}"
   ) || fail=1
   rm -rf "${tmp}"

@@ -338,8 +338,11 @@ es_get "/self-heal-state/_doc/<sha1>"   # status / first_seen / flap_count / occ
   ```
   wrapper が allowlist∩[min,max]∩increase-only∩budget∩least-priv(pve-resize, admin 拒否) を強制し、scoped PVE
   token（memory/cpu 以外・allowlist 外 CT を物理的に触れない）で resize、PUT 後に config を re-read して検証、
-  devices.json を更新 commit（drift 防止）。exit 2=off-list/least-priv 不成立、3=API/verify 失敗、4=budget、
-  5=decrease/floor → いずれも **needs-human**（wrapper が拒否 = 自律 envelope 外）。exit 0 で resize 成功。
+  devices.json の変更を home-monitor main に記録（drift 防止）。exit 2=off-list/least-priv 不成立・base 取得不能・
+  別 run が lock 保持、3=API/verify 失敗、4=budget、5=decrease/floor（devices.json または live CT に対して）、
+  6=**resize 済みだが main に未記録**（retry 後も push できない。CT と devices.json が乖離）→ いずれも
+  **needs-human**（wrapper が拒否 = 自律 envelope 外。6 は issue に「live は <mb>MB/<cores>c、devices.json 未記録」
+  と書いて人間に記録を渡す）。exit 0 で resize 成功（記録済み）。
   後は機能検証（Step 5、対象サービス復帰 + `pct config <ct_id> | grep memory`）。allowlist 外 CT / decrease /
   rootfs / CT create-destroy / IAM 等は **D**。
 - **D**: 修正を auto-apply せず、調査結果を残して人間に渡す。**実装 PR を作ってもよい（propose）**が、
