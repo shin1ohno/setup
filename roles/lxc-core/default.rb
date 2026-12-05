@@ -46,6 +46,14 @@ unless node[:platform] == "darwin"
   # fleet/pin.json with it on every LXC and the PVE host; 9 of the 18 CTs
   # lacked it on 2026-12-05. Some entries also list it in their bootstrap-deps
   # execute, which is fine: an installed package is a no-op here.
+  # Refresh the apt lists first, only while jq is missing: on 8 of those 9
+  # CTs the lists were so old that their candidate (1.7.1-6+deb13u3) was
+  # gone from the mirror (404), so a bare install would fail the converge.
+  # With jq present both resources are no-ops.
+  execute "apt-get update for jq" do
+    command "apt-get update -qq"
+    not_if "dpkg -s jq >/dev/null 2>&1"
+  end
   package "jq"
 end
 
