@@ -65,21 +65,23 @@ end
 FleetTest.load_lib
 
 # Runs check-mirror on a variant: the block may edit the body, the entries
-# hash and the hosts.json rows. Returns [success?, stdout].
+# hash, the hosts.json rows and the cookbook text (cb[:text]); cb[:dir] set
+# to a directory uses that cookbooks tree instead. Returns [success?, stdout].
 def mirror
   Dir.mktmpdir("fleet-mirror") do |dir|
     body = JSON.parse(JSON.generate(BODY))
     entries = ENTRIES.dup
     rows = hosts_rows(body)
-    yield(body, entries, rows) if block_given?
+    cb = { text: COOKBOOK.dup, dir: nil }
+    yield(body, entries, rows, cb) if block_given?
     FileUtils.mkdir_p(["#{dir}/pve", "#{dir}/cookbooks/hv-base"])
-    File.write("#{dir}/cookbooks/hv-base/default.rb", COOKBOOK)
+    File.write("#{dir}/cookbooks/hv-base/default.rb", cb[:text])
     entries.each { |f, text| File.write("#{dir}/pve/#{f}", HEAD + text) }
     File.write("#{dir}/hosts.json", JSON.generate(rows))
     File.write("#{dir}/inv.json", JSON.generate(body))
     out, err, st = FleetTest.run("bin/fleet-plan", "check-mirror", "--inventory", "#{dir}/inv.json",
                                  "--push-set", "#{dir}/hosts.json", "--entries-dir", "#{dir}/pve",
-                                 "--cookbooks-dir", "#{dir}/cookbooks")
+                                 "--cookbooks-dir", cb[:dir] || "#{dir}/cookbooks")
     [st.success?, out + err]
   end
 end
@@ -137,6 +139,39 @@ end
 FleetTest.check("check-mirror: a data mount missing from the inventory is reported") do
   reported("host-d: pve_host.data_mounts [] differs") { |b, _e, _r| b["machines"]["host-d"]["roles"][0]["params"]["data_mounts"] = [] }
 end
+FleetTest.check("check-mirror: data_mounts that differ from the fallback only in path, options or fstype are reported") do
+  %w[path options fstype].all? do |field|
+    reported("host-d: pve_host.data_mounts") do |b, _e, _r|
+      b["machines"]["host-d"]["roles"][0]["params"]["data_mounts"][0][field] += "x"
+    end
+  end
+end
+FleetTest.check("check-mirror: a fallback the reader cannot parse is reported, not skipped (constant extracted)") do
+  reported("host-d: cannot read the cookbook fallback of pve_host.data_mounts") do |_b, _e, _r, cb|
+    cb[:text] = cb[:text].sub("data_mounts = node.dig(:pve_host, :data_mounts) || [", "DATA_MOUNTS = [")
+                         .sub(/\]\n\z/, "]\ndata_mounts = node.dig(:pve_host, :data_mounts) || DATA_MOUNTS\n")
+  end
+end
+FleetTest.check("check-mirror: a fallback with hash-rocket keys is reported, not skipped") do
+  reported("host-d: cannot read the cookbook fallback of pve_host.data_mounts") do |_b, _e, _r, cb|
+    cb[:text] = cb[:text].gsub(/^(\s+)(path|uuid|fstype|options): /) { "#{Regexp.last_match(1)}#{Regexp.last_match(2)} => " }
+  end
+end
+FleetTest.check("check-mirror: an entry override of data_mounts that is not a scalar is reported, not ignored") do
+  reported("host-d: cannot read the entry's pve_host.data_mounts") do |_b, e, _r|
+    e["hv.rb"] = e["hv.rb"].sub("service_nic: \"nic1\" }", "service_nic: \"nic1\", data_mounts: [{ path: \"/srv/disk1\" }] }")
+  end
+end
+FleetTest.check("check-mirror: a scalar beside a nested hash in the entry is still read") do
+  ok, out = mirror { |_b, e, _r| e["hv.rb"] = e["hv.rb"].sub("service_nic: \"nic1\" }", "service_nic: \"nic1\", extra: { a: 1 } }") }
+  puts out unless ok
+  ok
+end
+FleetTest.check("check-mirror: the repository's pve-host cookbook fallback is readable (a mismatch, not 'cannot read')") do
+  ok, out = mirror { |_b, _e, _r, cb| cb[:dir] = "#{FleetTest::REPO}/cookbooks" }
+  puts out.lines.grep(/host-d/).map { |l| "     | #{l[0, 160]}" }.join unless !ok && out.include?("host-d: pve_host.data_mounts") && !out.include?("cannot read")
+  !ok && out.include?("host-d: pve_host.data_mounts") && !out.include?("cannot read")
+end
 FleetTest.check("check-mirror: without the entry's literal the cookbook fallback is expected (eth9, not the inventory's nic1)") do
   reported("host-d: pve_host.service_nic \"nic1\" differs from hv.rb's \"eth9\"") do |_b, e, _r|
     e["hv.rb"] = e["hv.rb"].sub("node.reverse_merge!(pve_host: { service_nic: \"nic1\" })\n", "")
@@ -156,7 +191,13 @@ FleetTest.positive_controls(__FILE__, [
   ["skip the ip comparison", "bin/fleet-plan", "unless m[\"ip\"] == r[\"host\"]", "if false"],
   ["skip the tags comparison", "bin/fleet-plan", "unless tags == bind[:tags]", "if false"],
   ["skip the instance-parameter comparison", "bin/fleet-plan", "unless want_v == have_v", "if false"],
-  ["skip the cookbook fallbacks", "bin/fleet-plan", "next if fallback.equal?(NO_DEFAULT)", "next"],
+  ["skip the cookbook fallbacks", "bin/fleet-plan", "               if fallback.equal?(NO_DEFAULT)\n", "               next\n               if fallback.equal?(NO_DEFAULT)\n"],
+  ["skip an unreadable fallback silently (fail open)", "bin/fleet-plan", "in cookbooks/)\" unless pd[\"derive\"]", "in cookbooks/)\" if false"],
+  ["ignore a non-scalar entry override", "bin/fleet-plan",
+   "      return [nil, \"cannot read the entry's \#{hash}.\#{key} (not a string, boolean or integer literal)\"]",
+   "      return [nil, nil]"],
+  ["compare lists of objects by uuid only", "bin/fleet-plan", "unless want_v == have_v",
+   "unless (want_v.is_a?(Array) ? want_v.map { |x| x[\"uuid\"] } : want_v) == (have_v.is_a?(Array) ? have_v.map { |x| x[\"uuid\"] } : have_v)"],
   ["compare only parameters the entry sets (no role-default fallback)", "bin/fleet-plan", "elsif pd.key?(\"default\") then pd[\"default\"]\n", ""],
   ["keep comment lines in the entry recipe", "bin/fleet-plan", "text = File.read(path).lines.reject { |l| l =~ /\\A\\s*#/ }.join", "text = File.read(path)"],
 ])
