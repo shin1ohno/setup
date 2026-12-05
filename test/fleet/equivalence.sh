@@ -87,7 +87,11 @@ run() { # tree entry outdir label [--no-aws]
   [[ "$noaws" == "--no-aws" ]] && path='/ct:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
   mkdir -p "$out/values"
   [[ -n "${FLEET_EQUIV_VALUES:-}" ]] && cp "$FLEET_EQUIV_VALUES"/* "$out/values/" 2>/dev/null
-  docker run --rm --hostname "$key" --network none --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  # CAP_SYS_ADMIN, seccomp and AppArmor unconfined: an Ubuntu 24.04 runner
+  # restricts user namespaces for processes without CAP_SYS_ADMIN
+  # (kernel.apparmor_restrict_unprivileged_userns), which leaves the inner
+  # process unable to write its uid_map.
+  docker run --rm --hostname "$key" --network none --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
     -e USER=root -e LOGNAME=root -e HOME=/root -e AWS_PROFILE=pve-bootstrap-ssm -e FLEET_EQUIV_ENTRY="$entry" -e "FLEET_EQUIV_OUT=/out/$label.json" \
     -e "FLEET_FAKE_AWS_LOG=/out/$label.aws.log" -e FLEET_FAKE_AWS_VALUES=/values -e "PATH=$path" \
     -v "$tree:/src:ro" -v "$out:/out" -v "$out/stub:/stub:ro" -v "$out/ct:/ct:ro" -v "$out/values:/values:ro" -w /src "$IMAGE" \
@@ -97,6 +101,7 @@ run() { # tree entry outdir label [--no-aws]
   # The container writes as root; hand the files back to the caller.
   docker run --rm -v "$out:/out" "$IMAGE" chown -R "$(id -u):$(id -g)" /out >/dev/null 2>&1 || true
   echo "run $label: $entry as $key, exit $(cat "$out/$label.exit"), $(jq '.resources | length' "$out/$label.json" 2>/dev/null || echo '?') resources"
+  [[ "$(cat "$out/$label.exit")" == "0" ]] || grep -vE '^ *DEBUG' "$out/$label.log" | tail -8 | sed 's/^/  | /'
   [[ "$(cat "$out/$label.exit")" == "0" && -s "$out/$label.json" ]]
 }
 
