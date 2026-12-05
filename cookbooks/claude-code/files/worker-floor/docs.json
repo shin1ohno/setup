@@ -4,5 +4,17 @@
     "plugin-dev@claude-plugins-official": false,
     "feature-dev@claude-plugins-official": false,
     "hookify@claude-plugins-official": false
+  },
+  "permissions": {
+    "deny": [
+      "Bash(gh pr merge:*)",
+      "Bash(gh -R * pr merge*)",
+      "Bash(gh --repo * pr merge*)",
+      "Bash(gh --repo=* pr merge*)",
+      "Bash(git push origin +*)",
+      "Bash(git push -u origin +*)",
+      "Bash(git -C * push origin +*)",
+      "Bash(git -C * push -u origin +*)"
+    ]
   }
 }

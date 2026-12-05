@@ -185,8 +185,10 @@ calls; it is not proof of first-API-call input. The helper stops at the first
 reported usage event, so duplicate blocks and later output do not inflate it.
 Retain a separate first-call runtime trace before comparing initial API costs. Byte lengths and prompt JSON lengths are not token measurements.
 
-Record one fresh reading per profile, host, CLI version, applied commit and
-connector state. Preserve source transcript references outside the repository.
+Record one fresh reading per profile, host, CLI version, applied commit,
+connector state and `--tools` list. Readings taken before December 2026 include
+the `Agent` and `AskUserQuestion` definitions, which implementation workers no
+longer get. Preserve source transcript references outside the repository.
 SH1-68's November 4 measurements remain historical evidence; before/after floor
 tables, owner reduction targets and numerical delegation thresholds are
 unmeasured/unset. Do not replace them with estimates.
