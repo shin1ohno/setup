@@ -1,6 +1,23 @@
 # TODO
 
-## self-heal resize: a run cut by the session cap or ending in a post-PUT exit 3 leaves no needs-human signal (Medium)
+## role-equivalence control 2 will miss a heredoc that a shim moves into a role (Low)
+
+- **Failure class**: `test/fleet/equivalence.sh control` changes one byte of
+  the entry's first heredoc, or else appends a byte to the first
+  remote_file source. Once S4-4 moves the heredocs out of
+  `pve/lxc-pro-dev.rb` into `roles/dev-workstation/default.rb`, the entry
+  has no heredoc and control 2 falls back to a cookbook remote_file, so it
+  never changes a moved heredoc, which is the control plan 5.3 (step 4.2,
+  T4-7) names (review of setup PR 1356; shim shape from plan C5).
+- **Why**: the control must prove that a changed byte inside the moved
+  content is caught.
+- **First step**: in the S4-4 PR, make control 2 take the first heredoc of
+  the entry or, for a shim, of the role files its fleet_legacy_entry names
+  (roles/<role>/default.rb), and fall back to remote_file only when neither
+  has one. Close when a control run on a converted shim reports the
+  heredoc byte.
+
+## self-heal resize: a run cut by the session cap or ending in a post-PUT exit 3 leaves no needs-human signal (Low)
 
 - **Failure class**: the resolve session is capped at 1800 s
   (`cookbooks/self-heal-loops/files/self-heal-resolve-run.sh:36`, rc only
@@ -45,8 +62,9 @@
 ## self-heal resize wrapper: a zero bound and the final try's lost ack (Low)
 
 - **Failure class**: GNU `timeout 0` means no limit, so
-  `SELF_HEAL_INFRA_GIT_TIMEOUT=0` or `AWS_TIMEOUT=0` lowers WORST_CASE to
-  182 s and passes the 540 s check while git and aws run unbounded (low 7).
+  `SELF_HEAL_INFRA_GIT_TIMEOUT=0` (WORST_CASE 242 s), `AWS_TIMEOUT=0` (422 s)
+  or both (182 s) pass the 540 s check while git or aws run unbounded
+  (low 7).
   The landed-push-with-lost-ack fix covers tries 1 and 2 only: on the final
   try record_resize returns 1 without fetching, and the run exits 6 with a
   false "main does not record it" (low 9).

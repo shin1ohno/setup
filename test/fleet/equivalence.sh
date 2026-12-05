@@ -17,16 +17,25 @@
 #       /host-registry/* only). Without them the stub answers a placeholder,
 #       which the JSON-parsing readers (ssh-keys) refuse.
 #   test/fleet/equivalence.sh compare <a.json> <b.json>
-#       (a) the resource multiset `type[name] action`, (b) their order, minus
-#       the resources test/fleet/order-exceptions.json lists, (c) the node
-#       attributes, (d) a SHA-256 per file, template, remote_file and execute
-#       content. A Unix time in seconds inside a name or a content is
-#       masked. Prints every difference; exit 1 when there is one.
+#       (a) the resource multiset `type[name] action`, (b) their order; a
+#       resource test/fleet/order-exceptions.json lists may move only across
+#       the resources its may_cross names, (c) the node attributes, (d) a
+#       SHA-256 per file, template, remote_file and execute content, (e) per
+#       resource its guards (only_if, not_if), notifications, subscriptions
+#       and mode, owner, group, user and cwd. A Unix time in seconds inside
+#       a name or a content is masked. Prints every difference; exit 1 when
+#       there is one.
 #   test/fleet/equivalence.sh gates <a.json> (with-aws | no-aws)
-#       with-aws: some gate answered ok and none recorded tool_missing,
-#       auth_unavailable or user_skip (a stub that stopped answering would
-#       hide the gated resources in both trees and compare equal).
+#       with-aws: every gate answered ok (a stub that stopped answering, or a
+#       gate skipped as already satisfied, would hide the gated resources in
+#       both trees and compare equal).
 #       no-aws: every gate event is tool_missing or satisfied.
+#   test/fleet/equivalence.sh branch <a.json> <a.log>
+#       the run took the unprivileged-CT path: uid_map is not the identity
+#       map and lxc-mask-unsupported-units did not log its privileged branch.
+#   test/fleet/equivalence.sh list <label>.log
+#       the distinct `type[name]` the run executed, sorted (the input of
+#       count), for the comparison with a live dry run.
 #   test/fleet/equivalence.sh count <label>.log
 #       distinct `type[name]` the run executed (the debug header mitamae logs
 #       per resource), for the comparison with a live dry run.
@@ -45,9 +54,17 @@
 # entry, else the entry's file name without lxc-. The container stands in
 # for a fleet CT the way a login over the runner's ssh would see it: USER,
 # LOGNAME and HOME are root's, /run/systemd/system exists (a systemd CT;
-# codex-cli's remote-control recipe refuses without it), and
+# codex-cli's remote-control recipe refuses without it),
 # systemd-detect-virt answers lxc (lxc-mask-unsupported-units acts only in a
-# container it detects). It has no network. Docker is required.
+# container it detects), the workstation user shin1ohno (uid 1000, as on
+# pro-dev) exists, so the recipes that resolve it from a root apply
+# (memory-mirror, session-search, codex-cli::remote_control) compile, and
+# mitamae runs in a user namespace mapping 0-65535 like an unprivileged CT
+# (on a plain docker host the container sees the identity map, which
+# lxc-mask-unsupported-units reads as the privileged CT 100). test/fleet/
+# fake-ssh answers managed-projects' GitHub probe as an authenticated key.
+# It has no network. Docker is required (seccomp and AppArmor unconfined for
+# the user namespace).
 set -uo pipefail
 IMAGE="${FLEET_EQUIV_IMAGE:-debian:13@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2}"
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -64,16 +81,18 @@ run() { # tree entry outdir label [--no-aws]
   key="$(key_for "$tree" "$entry")"
   mkdir -p "$out/stub" "$out/ct"
   cp "$here/fake-aws" "$out/stub/aws"; chmod 755 "$out/stub/aws"
+  cp "$here/fake-ssh" "$out/stub/ssh"; chmod 755 "$out/stub/ssh"
   printf '#!/bin/sh\necho lxc\n' > "$out/ct/systemd-detect-virt"; chmod 755 "$out/ct/systemd-detect-virt"
   path='/stub:/ct:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
   [[ "$noaws" == "--no-aws" ]] && path='/ct:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
   mkdir -p "$out/values"
   [[ -n "${FLEET_EQUIV_VALUES:-}" ]] && cp "$FLEET_EQUIV_VALUES"/* "$out/values/" 2>/dev/null
-  docker run --rm --hostname "$key" --network none \
+  docker run --rm --hostname "$key" --network none --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
     -e USER=root -e LOGNAME=root -e HOME=/root -e AWS_PROFILE=pve-bootstrap-ssm -e FLEET_EQUIV_ENTRY="$entry" -e "FLEET_EQUIV_OUT=/out/$label.json" \
     -e "FLEET_FAKE_AWS_LOG=/out/$label.aws.log" -e FLEET_FAKE_AWS_VALUES=/values -e "PATH=$path" \
     -v "$tree:/src:ro" -v "$out:/out" -v "$out/stub:/stub:ro" -v "$out/ct:/ct:ro" -v "$out/values:/values:ro" -w /src "$IMAGE" \
-    sh -c 'mkdir -p /run/systemd/system && ./bin/mitamae local --dry-run --log-level debug test/fleet/dump-node.rb </dev/null' >"$out/$label.log" 2>&1
+    sh -c 'useradd -m -u 1000 -s /bin/bash shin1ohno && mkdir -p /run/systemd/system &&
+      exec unshare --user --map-users=0:0:65536 --map-groups=0:0:65536 ./bin/mitamae local --dry-run --log-level debug test/fleet/dump-node.rb </dev/null' >"$out/$label.log" 2>&1
   echo $? > "$out/$label.exit"
   # The container writes as root; hand the files back to the caller.
   docker run --rm -v "$out:/out" "$IMAGE" chown -R "$(id -u):$(id -g)" /out >/dev/null 2>&1 || true
@@ -84,7 +103,8 @@ run() { # tree entry outdir label [--no-aws]
 compare() { # a.json b.json
   ruby -EUTF-8:UTF-8 -rjson -rdigest - "$1" "$2" "$here/order-exceptions.json" <<'RUBY'
 a, b = ARGV[0, 2].map { |f| JSON.parse(File.read(f)) }
-skip = JSON.parse(File.read(ARGV[2]))["order_exceptions"].map { |e| "#{e["resource"]} #{e["action"]}" }
+exc = JSON.parse(File.read(ARGV[2]))["order_exceptions"]
+skip = exc.map { |e| "#{e["resource"]} #{e["action"]}" }
 # Volatile: a Unix time in seconds that a recipe builds into a name or a
 # command (rbenv's backup path) differs on every run.
 vol = ->(t) { t.to_s.gsub(/\b1[0-9]{9}\b/, "<epoch>") }
@@ -100,13 +120,29 @@ if diffs.empty? && oa != ob
   i = (0...[oa.size, ob.size].min).find { |n| oa[n] != ob[n] } || [oa.size, ob.size].min
   diffs << "(b) order differs at position #{i}: #{oa[i].inspect} vs #{ob[i].inspect}"
 end
+# A listed resource may move only across the resources its may_cross names:
+# the resources before it differ, in either direction, by those alone.
+if diffs.empty?
+  exc.each do |e|
+    id = "#{e["resource"]} #{e["action"]}"
+    pa, pb = [[a, ia], [b, ib]].map { |d, ids_| n = ids_.index(id); n ? d["resources"][0, n].each_with_index.map { |r, j| [ids_[j], r["type"], r["recipe"]] } : nil }
+    next if pa.nil? || pb.nil?
+    moved = (pa - pb) + (pb - pa)
+    cross = e["may_cross"] || {}
+    bad = moved.reject { |_, t, rec| t == cross["type"] && rec == cross["recipe"] }
+    diffs << "(b) #{id} moved across #{bad.map(&:first).first(3).join(", ")} (only #{cross["type"]} resources of #{cross["recipe"]} are allowed)" unless bad.empty?
+  end
+end
 flat = ->(h, pre = "") { h.is_a?(Hash) ? h.flat_map { |k, v| flat.(v, "#{pre}#{k}.") } : [[pre.chomp("."), JSON.generate(h)]] }
 na, nb = flat.(a["node"]).to_h, flat.(b["node"]).to_h
 (na.keys | nb.keys).sort.each { |k| diffs << "(c) node #{k}: #{na[k] || "-"} vs #{nb[k] || "-"}" unless na[k] == nb[k] }
 dig = ->(d) { d["resources"].select { |r| r.key?("content") }.map { |r| [vol.("#{r["type"]}[#{r["name"]}]"), Digest::SHA256.hexdigest(vol.(r["content"]))] }.tally }
 da, db = dig.(a), dig.(b)
 (da.keys | db.keys).each { |k| diffs << "(d) content #{k[0]}: #{k[1][0, 12]} #{da[k] || 0} vs #{db[k] || 0}" unless da[k] == db[k] }
-puts "compare: #{ia.size} vs #{ib.size} resources, #{na.size} node paths, #{da.size} contents"
+meta = ->(d) { d["resources"].map { |r| [vol.("#{r["type"]}[#{r["name"]}]"), vol.(JSON.generate(r["meta"] || {}))] }.tally }
+ma, mb = meta.(a), meta.(b)
+(ma.keys | mb.keys).each { |k| diffs << "(e) guards/notifications/permissions #{k[0]}: #{k[1][0, 160]} #{ma[k] || 0} vs #{mb[k] || 0}" unless ma[k] == mb[k] }
+puts "compare: #{ia.size} vs #{ib.size} resources, #{na.size} node paths, #{da.size} contents, #{ma.size} guard/permission sets"
 diffs.each { |d| puts "DIFF #{d}" }
 puts(diffs.empty? ? "EQUAL" : "DIFFERENT: #{diffs.size}")
 exit(diffs.empty? ? 0 : 1)
@@ -116,7 +152,7 @@ RUBY
 gates() { # a.json with-aws|no-aws
   jq -e --arg m "$2" '
     (.gates | map(.reason)) as $r
-    | if $m == "with-aws" then ($r | index("ok")) != null and ($r - ["ok", "satisfied"] | length) == 0
+    | if $m == "with-aws" then ($r | index("ok")) != null and ($r - ["ok"] | length) == 0
       else ($r - ["tool_missing", "satisfied"] | length) == 0 end' "$1" >/dev/null
   local rc=$?
   echo "gates $2: $(jq -c '[.gates[].reason] | group_by(.) | map({(.[0]): length}) | add // {}' "$1") -> $([[ $rc -eq 0 ]] && echo OK || echo FAIL)"
@@ -136,7 +172,17 @@ fetch_registry() { # dir
   done
 }
 
-count() { grep -E '^DEBUG : +[a-z_]+\[.*\]$' "$1" | sed -E 's/^DEBUG : +//' | sort -u | wc -l; }
+list() { grep -E '^DEBUG : +[a-z_]+\[.*\]$' "$1" | sed -E 's/^DEBUG : +//' | sort -u; }
+count() { list "$1" | wc -l; }
+
+branch() { # a.json a.log
+  local m; m="$(jq -r '.uid_map // ""' "$1")"
+  if [[ -n "$m" && "$m" != "0 0 4294967295" ]] && ! grep -q 'lxc-mask-unsupported-units: privileged CT' "$2"; then
+    echo "branch: unprivileged CT (uid_map $m) -> OK"
+  else
+    echo "branch: uid_map '$m' or the privileged-CT log line -> FAIL (the run took CT 100's privileged branch)"; return 1
+  fi
+}
 
 entry() { # base head entry outdir
   local base="$1" head="$2" e="$3" out="$4" fail=0
@@ -148,9 +194,12 @@ entry() { # base head entry outdir
   gates "$out/base.json" with-aws || fail=1
   gates "$out/head.json" with-aws || fail=1
   gates "$out/head-no-aws.json" no-aws || fail=1
+  branch "$out/base.json" "$out/base.log" || fail=1
+  branch "$out/head.json" "$out/head.log" || fail=1
   echo "== base vs head ($e)"; compare "$out/base.json" "$out/head.json" || fail=1
   echo "== head vs head ($e)"; compare "$out/head.json" "$out/head-again.json" || fail=1
   echo "distinct resources executed: base $(count "$out/base.log"), head $(count "$out/head.log")"
+  echo "::group::distinct resources executed by head ($e)"; list "$out/head.log"; echo "::endgroup::"
   return $fail
 }
 
@@ -194,7 +243,7 @@ RUBY
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
-  run|compare|gates|entry|control) "$cmd" "$@" ;;
+  run|compare|gates|branch|list|entry|control) "$cmd" "$@" ;;
   fetch-registry) fetch_registry "$@" ;;
   count) count "$@" ;;
   *) sed -n '2,40p' "$0"; exit 2 ;;

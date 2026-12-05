@@ -7,7 +7,10 @@
 # same inputs. A parameter that has a file in $FLEET_FAKE_AWS_VALUES (the
 # name with every / replaced by __; equivalence.sh fetch-registry fills it
 # with the String parameters under /host-registry/, which cookbooks parse
-# as JSON) is answered with that file's bytes. It never reaches AWS. Calls
+# as JSON) is answered with that file's bytes. A name ending in /public is
+# answered with a fixed ed25519 public key (generated for this stub; its
+# private half was discarded), so ssh-keys accepts it as a device key and
+# declares authorized_keys as on a fleet host. It never reaches AWS. Calls
 # are logged to $FLEET_FAKE_AWS_LOG.
 [ -n "${FLEET_FAKE_AWS_LOG:-}" ] && printf '%s\n' "$*" >> "$FLEET_FAKE_AWS_LOG"
 name=""
@@ -29,7 +32,13 @@ case "$1 $2" in
     esac ;;
   "ssm get-parameter")
     f="${FLEET_FAKE_AWS_VALUES:-/nonexistent}/$(printf '%s' "$name" | sed 's|/|__|g')"
-    if [ -f "$f" ]; then v="$(cat "$f")"; else v="equivalence-value-for${name}"; fi
+    if [ -f "$f" ]; then v="$(cat "$f")"
+    else
+      case "$name" in
+        */public) v="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJXRJ44Hgr93btqmhbBvM6+ZdFuyeuNyQqcc+/MRdm9G" ;;
+        *) v="equivalence-value-for${name}" ;;
+      esac
+    fi
     case "$query" in
       *Value*) printf '%s\n' "$v" ;;
       *) esc="$(printf '%s' "$v" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk 'BEGIN{ORS="\\n"} {print}')"
