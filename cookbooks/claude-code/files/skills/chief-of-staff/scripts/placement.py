@@ -3528,7 +3528,8 @@ def process_group_is_empty(group, session, allowed_pids=()):
             continue
         try:
             data = (Path('/proc') / name / 'stat').read_text().rsplit(') ', 1)
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # Exited before open (ENOENT) or between open and read (ESRCH).
             continue
         except OSError as error:
             raise ValueError('native process group inventory is incomplete') from error
@@ -3563,19 +3564,19 @@ def attributed_process_scan(task_directory, nonce, worker_pid, worker_start):
             fields = raw[1].split()
             parent, start = int(fields[1]), fields[19]
             counts['stat_readable'] += 1
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             counts['vanished'] += 1
             continue
-        except (PermissionError, ProcessLookupError, ValueError, OSError):
+        except (PermissionError, ValueError, OSError):
             counts['unreadable'] += 1
             continue
         try:
             command = (Path('/proc') / name / 'cmdline').read_bytes()
             counts['cmdline_readable'] += 1
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             counts['vanished'] += 1
             continue
-        except (PermissionError, ProcessLookupError, OSError):
+        except (PermissionError, OSError):
             counts['unreadable'] += 1
             command = b''
         processes[int(name)] = {'parent': parent, 'start': start, 'state': fields[0], 'cmdline': command}
@@ -3685,7 +3686,7 @@ def verify_hc_stopped_attempt(root, task, attempt):
         raise ValueError('stopped hc terminal is absent or moved')
     try:
         fields = (Path('/proc') / str(process['pid']) / 'stat').read_text().rsplit(') ', 1)[1].split()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         fields = None
     except (OSError, IndexError) as error:
         raise ValueError('hc worker process state is unavailable') from error

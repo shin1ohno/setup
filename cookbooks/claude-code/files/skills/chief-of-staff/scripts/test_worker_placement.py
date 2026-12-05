@@ -1,5 +1,6 @@
 from test_quota import legacy_new_args
 """Observe allocation commands, native identities and the receiving topology."""
+import contextlib
 import copy
 import hashlib
 import json
@@ -38,6 +39,39 @@ def _owned_native():
 
 
 NATIVE = _owned_native()
+
+
+@contextlib.contextmanager
+def proc_read_race(process, leaf, error=None):
+    """Open /proc/<pid>/<leaf> for real, then reap `process` (or raise `error`) before the read.
+
+    The yielded list records what the first patched read saw: the kernel's own
+    error type after a real reap (ESRCH -> ProcessLookupError), 'no-error', or
+    the injected error's type.
+    """
+    target = Path('/proc') / str(process.pid) / leaf
+    raced = []
+    def racing(original, mode):
+        def read(self, *args, **kwargs):
+            if self != target or raced:
+                return original(self, *args, **kwargs)
+            with open(self, mode) as handle:
+                if error is not None:
+                    raced.append(type(error).__name__)
+                    raise error
+                process.kill()
+                process.wait()
+                try:
+                    data = handle.read()
+                except OSError as caught:
+                    raced.append(type(caught).__name__)
+                    raise
+                raced.append('no-error')
+                return data
+        return read
+    with patch.object(Path, 'read_text', racing(Path.read_text, 'r')), \
+            patch.object(Path, 'read_bytes', racing(Path.read_bytes, 'rb')):
+        yield raced
 
 
 class NativeWorld:
@@ -259,6 +293,82 @@ class PlacementTest(unittest.TestCase):
         self.assertIn(by_parent.pid, descendant['attributed_live_pids'])
         wrong_start = placement.attributed_process_scan('/no-such-fixture-directory', 'nonce-not-present', os.getpid(), '1')
         self.assertNotIn(by_parent.pid, wrong_start['attributed_live_pids'])
+
+    def inert_child(self, *argv, new_session=True):
+        process = subprocess.Popen([str(NATIVE), '60', *argv], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   start_new_session=new_session)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.terminate)
+        return process
+
+    def test_process_inventory_skips_a_process_reaped_between_open_and_read(self):
+        import placement
+        child = self.inert_child()
+        self.assertFalse(placement.process_group_is_empty(child.pid, child.pid))
+        with proc_read_race(child, 'stat') as raced:
+            try:
+                empty = placement.process_group_is_empty(child.pid, child.pid)
+            except ValueError as error:
+                self.fail('an entry reaped between open and read was not skipped: ' + str(error))
+        self.assertEqual(raced, ['ProcessLookupError'])
+        self.assertTrue(empty)
+
+    def test_process_inventory_still_fails_closed_on_other_read_errors(self):
+        import placement
+        child = self.inert_child()
+        for error in (PermissionError(13, 'injected'), OSError(5, 'injected')):
+            with proc_read_race(child, 'stat', error) as raced:
+                with self.assertRaisesRegex(ValueError, 'inventory is incomplete'):
+                    placement.process_group_is_empty(child.pid, child.pid)
+            self.assertEqual(raced, [type(error).__name__])
+        self.assertIsNone(child.poll())
+
+    def test_attribution_scan_counts_a_process_reaped_between_open_and_read_as_vanished(self):
+        import placement
+        parent_start = Path('/proc/self/stat').read_text().rsplit(') ', 1)[1].split()[19]
+        listdir = os.listdir
+        def scan(child):
+            only = [str(os.getpid()), str(child.pid)]
+            with patch.object(placement.os, 'listdir', lambda path: only if path == '/proc' else listdir(path)):
+                return placement.attributed_process_scan('/no-such-fixture-directory', 'nonce-not-present',
+                                                         os.getpid(), parent_start)
+        child = self.inert_child()
+        with proc_read_race(child, 'stat') as raced:
+            result = scan(child)
+        self.assertEqual(raced, ['ProcessLookupError'])
+        self.assertEqual(result['counts'], {'seen': 2, 'stat_readable': 1, 'cmdline_readable': 1,
+                                            'unreadable': 0, 'vanished': 1})
+        child = self.inert_child()
+        with proc_read_race(child, 'cmdline') as raced:
+            result = scan(child)
+        self.assertEqual(raced, ['ProcessLookupError'])
+        self.assertEqual(result['attributed_live_pids'], [])
+        self.assertEqual(result['counts'], {'seen': 2, 'stat_readable': 2, 'cmdline_readable': 1,
+                                            'unreadable': 0, 'vanished': 1})
+
+    def test_attribution_scan_keeps_other_read_errors_unreadable(self):
+        import placement
+        parent_start = Path('/proc/self/stat').read_text().rsplit(') ', 1)[1].split()[19]
+        listdir = os.listdir
+        child = self.inert_child()
+        only = [str(os.getpid()), str(child.pid)]
+        def scan():
+            with patch.object(placement.os, 'listdir', lambda path: only if path == '/proc' else listdir(path)):
+                return placement.attributed_process_scan('/no-such-fixture-directory', 'nonce-not-present',
+                                                         os.getpid(), parent_start)
+        with proc_read_race(child, 'cmdline', PermissionError(13, 'injected')) as raced:
+            result = scan()
+        self.assertEqual(raced, ['PermissionError'])
+        self.assertEqual(result['attributed_live_pids'], [child.pid])
+        self.assertEqual(result['counts'], {'seen': 2, 'stat_readable': 2, 'cmdline_readable': 1,
+                                            'unreadable': 1, 'vanished': 0})
+        with proc_read_race(child, 'stat', OSError(5, 'injected')) as raced:
+            result = scan()
+        self.assertEqual(raced, ['OSError'])
+        self.assertEqual(result['counts'], {'seen': 2, 'stat_readable': 1, 'cmdline_readable': 1,
+                                            'unreadable': 1, 'vanished': 0})
+        self.assertIsNone(child.poll())
 
     def test_ambiguous_native_start_never_retries_or_falls_back(self):
         import placement
@@ -707,7 +817,7 @@ class PlacementTest(unittest.TestCase):
                         result['foreground']['pid'] += 1
             return result
         with patch.object(placement, 'native', native):
-            if mode != 'ok':
+            if mode not in {'ok', 'reap_race'}:
                 error_type = TimeoutError if mode == 'lost' else ValueError
                 expected_error = {'lost': 'response lost', 'readback': 'foreground changed',
                                   'argv': 'argv differs', 'preexisting': 'predates its start intent'}[mode]
@@ -783,6 +893,17 @@ class PlacementTest(unittest.TestCase):
             world.terminals[opened['pane']]['state'] = 'finished'
             with self.assertRaisesRegex(ValueError, 'process is still live'):
                 placement.verify_stopped_attempt(self.root, bound, bound['attempts'][-1])
+            if mode == 'reap_race':
+                with proc_read_race(worker_process[0], 'stat', PermissionError(13, 'injected')) as raced:
+                    with self.assertRaisesRegex(ValueError, 'process state is unavailable'):
+                        placement.verify_stopped_attempt(self.root, bound, bound['attempts'][-1])
+                self.assertEqual(raced, ['PermissionError'])
+                with proc_read_race(worker_process[0], 'stat') as raced:
+                    try:
+                        placement.verify_stopped_attempt(self.root, bound, bound['attempts'][-1])
+                    except ValueError as error:
+                        self.fail('a worker reaped between open and read was not treated as gone: ' + str(error))
+                self.assertEqual(raced, ['ProcessLookupError'])
             worker_process[0].terminate()
             worker_process[0].wait()
             tasks.run(tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'needs-user',
@@ -797,6 +918,9 @@ class PlacementTest(unittest.TestCase):
 
     def test_auto_hc_does_not_create_before_native_start_verifier_exists(self):
         self.exercise_hc_start()
+
+    def test_hc_stop_check_treats_a_worker_reaped_between_open_and_read_as_gone(self):
+        self.exercise_hc_start('reap_race')
 
     def test_hc_start_response_loss_is_unknown_and_never_retried(self):
         self.exercise_hc_start('lost')
