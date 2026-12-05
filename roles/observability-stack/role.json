@@ -40,7 +40,7 @@
     {
       "role": "pve-hypervisor",
       "lines": [
-        "cookbooks/lxc-monitoring/files/alerts/auto-mitamae.yml:19"
+        "cookbooks/lxc-monitoring/files/prometheus.yml:105-109"
       ]
     },
     {
@@ -92,7 +92,9 @@
       "/monitoring/mcp-prober-client-secret",
       "/monitoring/elastic/vector-password",
       "/monitoring/elastic/ca/cert",
-      "/host-registry/devices"
+      "/host-registry/devices",
+      "/monitoring/elastic/aws-billing/access-key-id",
+      "/monitoring/elastic/aws-billing/secret-access-key"
     ],
     "operator_profile": [
       "/home-monitor/iam/alertmanager/*"

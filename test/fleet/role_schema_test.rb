@@ -85,6 +85,18 @@ end
 FleetTest.check("T4-2 a consumes {role} entry without lines is refused (B7 form)") do
   refused(roles, names, "weave", "consumes {role, lines}") { |r| r["consumes"] << { "role" => "kibana" } }
 end
+FleetTest.check("T4-2 a consumes {kind, lines} entry (an appliance) is accepted, an unknown kind refused") do
+  C.validate_role("mac-block-tracker", roles["mac-block-tracker"], names).empty? &&
+    roles["mac-block-tracker"]["consumes"] == [{ "kind" => "appliance", "lines" => ["cookbooks/mac-block-tracker/files/mac-block-tracker.sh:49"] }] &&
+    refused(roles, names, "mac-block-tracker", "consumes {kind, lines} needs a known kind") { |r| r["consumes"] = [{ "kind" => "toaster", "lines" => ["x"] }] }
+end
+FleetTest.check("T4-2 a format: template with a placeholder other than <key> is refused (the slice replaces only <key>)") do
+  refused(roles, names, "dev-workstation", "a format: template may use only <key>") { |r| r["params"]["unit_prefix"]["derive"] = "format:ct-<ct_id>" }
+end
+FleetTest.check("T4-2 the aws-billing names belong to observability-stack, not the elastic-agent baseline") do
+  bill = ["/monitoring/elastic/aws-billing/access-key-id", "/monitoring/elastic/aws-billing/secret-access-key"]
+  (roles["elastic-agent"]["secrets"]["fleet"] & bill).empty? && (roles["observability-stack"]["secrets"]["fleet"] & bill) == bill
+end
 FleetTest.check("T4-2 a secret name with an unknown placeholder is refused") do
   refused(roles, names, "dev-workstation", "unknown placeholder") { |r| r["secrets"]["fleet"] << "/tailscale/<host>-auth-key" }
 end
@@ -156,5 +168,7 @@ FleetTest.positive_controls(__FILE__, [
   ["accept an integer cardinality", fc, "unless %w[1 n].include?(r[\"cardinality\"])", "unless [1, \"1\", \"n\"].include?(r[\"cardinality\"])"],
   ["stop requiring node", fc, "unless pd[\"node\"].is_a?(String) && pd[\"node\"].match?(NODE_PATH)", "if false"],
   ["generate without sorting keys", fc, "JSON.pretty_generate(sorted(cat))", "JSON.pretty_generate(cat)"],
+  ["accept any placeholder in a format: template", fc, "!(d.scan(/<[^>]*>/) - [\"<key>\"]).empty?", "false"],
+  ["accept any kind in a consumes {kind} entry", fc, " && KINDS.include?(c[\"kind\"])\n", "\n"],
 ])
 FleetTest.finish

@@ -23,7 +23,9 @@
 #                                                        the inventory against today's binding: the
 #                                                        push set equals the hosts.json rows (ip,
 #                                                        ct_id, canary), each entry recipe's explicit
-#                                                        roles and lxc_entry tags and inputs equal the
+#                                                        roles, lxc_entry tags and inputs, and the
+#                                                        instance parameters it sets (or the role
+#                                                        defaults it does not override) equal the
 #                                                        machine's; exit 1 on any difference
 #   bin/fleet-plan diff --from <file> --to <file>        per machine: roles and parameters, hostnames,
 #                                                        ip, converge, state, ring; push set and canary
@@ -106,10 +108,8 @@ end
 def load_inventory(opts)
   if opts[:pinned]
     abort "fleet-plan: --pinned needs #{opts[:pin]}" unless File.exist?(opts[:pin])
-    pin = JSON.parse(File.read(opts[:pin]))
-    inv = pin["inventory"] || {}
-    abort "fleet-plan: the pin names parameter #{inv["parameter"].inspect}" unless inv["parameter"] == Fleet::Inventory::PARAMETER
-    decoded = Fleet::Inventory.decode_envelope(ssm_value("#{Fleet::Inventory::PARAMETER}:#{inv["version"]}"))
+    pin = Fleet::Inventory.check_pin_shape(JSON.parse(File.read(opts[:pin])))
+    decoded = Fleet::Inventory.decode_envelope(ssm_value("#{Fleet::Inventory::PARAMETER}:#{pin["inventory"]["version"]}"))
     Fleet::Inventory.verify_pin(decoded, pin)
   else
     Fleet::Inventory.load(opts[:inventory])
@@ -149,6 +149,32 @@ def entry_binding(path)
   tags = call && call[/tags:\s*\[([^\]]*)\]/, 1]&.scan(/"([^"]+)"/)&.flatten
   inputs = call ? call.scan(/enable_([a-z_]+)_integration:\s*true/).flatten.sort : []
   { roles: roles, unknown: unknown, lxc_entry: !call.nil?, tags: tags, inputs: inputs }
+end
+
+# Instance parameters an entry recipe sets today, against the slice: for
+# every non-derived parameter of the machine's roles whose node path is
+# <hash>.<key>, the entry's literal `<hash>: { ... <key>: <literal> ... }`
+# (a string, true, false or an integer) when it has one, else the role
+# default. {node path => [entry value, slice value]}; parameters with
+# neither (hardware facts kept as cookbook defaults) are skipped.
+def entry_params(text, idx, slice)
+  text = text.lines.reject { |l| l =~ /\A\s*#/ }.join
+  out = {}
+  slice["roles"].each do |r|
+    ((idx[r["name"]] || {})["params"] || {}).each_value do |pd|
+      next if pd["derive"] && pd["derive"] != "agent_tags"
+      hash, key = pd["node"].split(".", 2)
+      next if key.nil? || key.include?(".")
+      body = text[/\b#{Regexp.escape(hash)}:\s*\{([^{}]*)\}/m, 1]
+      lit = body && body[/(?:\A|[\s,{])#{Regexp.escape(key)}:\s*("(?:[^"\\]|\\.)*"|true|false|-?\d+)/, 1]
+      want = if lit then JSON.parse(lit)
+             elsif pd.key?("default") then pd["default"]
+             else next
+             end
+      out[pd["node"]] = [want, slice["params"][pd["node"]]]
+    end
+  end
+  out
 end
 
 def short(v)
@@ -254,6 +280,9 @@ if opts[:inventory] || opts[:pinned]
         s = Fleet::Resolver.slice(inventory: body, roles: roles, machine: key)
       rescue Fleet::Resolver::Error => e
         next problems << "#{key}: #{e.message}"
+      end
+      entry_params(File.read(path), idx, s).each do |node_path, (want_v, have_v)|
+        problems << "#{key}: #{node_path} #{have_v.inspect} differs from #{file}'s #{want_v.inspect}" unless want_v == have_v
       end
       tags = s["params"]["elastic_agent.tags"]
       problems << "#{key}: elastic-agent tags #{tags.inspect} differ from #{file}'s #{bind[:tags].inspect}" unless tags == bind[:tags]

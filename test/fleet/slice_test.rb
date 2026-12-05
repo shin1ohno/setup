@@ -114,6 +114,15 @@ FleetTest.check("T4-5 one active plus one draining holder: both get the role, th
   g["roles"].any? { |r| r["name"] == "move-me" } && j["roles"].any? { |r| r["name"] == "move-me" } &&
     k["params"]["use_me.peer_ip"] == "198.51.100.16" && k["facts"]["peers"] == { "move-me" => [{ "key" => "host-g", "ip" => "198.51.100.16" }] }
 end
+FleetTest.check("T4-5 a \"1\" role with two draining holders -> error") do
+  b = inv
+  %w[host-g host-j].each do |k|
+    b["machines"][k]["roles"] = [{ "role" => "move-me" }]
+    b["machines"][k]["state"] = "draining"
+  end
+  b["machines"]["host-k"]["roles"] << { "role" => "move-me" }
+  raises("move-me has cardinality 1 but 1 active and 2 draining") { slice(b, "host-k", ROLES + [MOVE_ROLE]) }
+end
 FleetTest.check("T4-5 a draining holder of a movable: false role -> error") do
   b = inv
   b["machines"]["host-g"]["state"] = "draining"
@@ -208,12 +217,21 @@ FleetTest.check("inventory: a body/envelope digest mismatch, an unknown format o
   end
   kinds == %w[DigestMismatch FormatError FormatError SchemaUnsupported]
 end
+FleetTest.check("inventory: an envelope whose schema differs from the body's is refused") do
+  begin
+    I.decode_envelope(envelope(COMPACT, schema: 4))
+    false
+  rescue I::FormatError => e
+    e.message.include?("envelope schema 4 differs from the body's 3")
+  end
+end
 FleetTest.check("inventory: ACCEPTED_SCHEMAS is [3] and equals the catalogue's inventory_schemas") do
   I::ACCEPTED_SCHEMAS == [3] && JSON.parse(File.read("#{FleetTest::ROOT}/roles/catalog.json"))["inventory_schemas"] == [3]
 end
 FleetTest.check("inventory: verify_pin refuses a digest or byte length that differs from the pin") do
   d = I.decode_envelope(envelope(COMPACT))
-  pin = { "inventory" => { "sha256" => d["sha256"], "bytes" => COMPACT.bytesize, "schema" => 3 } }
+  pin = { "format" => "fleet-pin", "pin_schema" => 1,
+          "inventory" => { "parameter" => I::PARAMETER, "sha256" => d["sha256"], "bytes" => COMPACT.bytesize, "schema" => 3 } }
   ok = I.verify_pin(d, pin)
   wrong = [pin.merge("inventory" => pin["inventory"].merge("sha256" => "f" * 64)),
            pin.merge("inventory" => pin["inventory"].merge("bytes" => COMPACT.bytesize + 1))].map do |p|
@@ -223,6 +241,58 @@ FleetTest.check("inventory: verify_pin refuses a digest or byte length that diff
     true
   end
   ok && wrong.all?
+end
+FleetTest.check("inventory: verify_pin refuses a schema other than the body's, pin_schema 2, another parameter, another format") do
+  d = I.decode_envelope(envelope(COMPACT))
+  pin = { "format" => "fleet-pin", "pin_schema" => 1,
+          "inventory" => { "parameter" => I::PARAMETER, "sha256" => d["sha256"], "bytes" => COMPACT.bytesize, "schema" => 3 } }
+  bad = [pin.merge("inventory" => pin["inventory"].merge("schema" => 4)), pin.merge("pin_schema" => 2),
+         pin.merge("inventory" => pin["inventory"].merge("parameter" => "/host-registry/devices")), pin.merge("format" => "x")]
+  kinds = bad.map do |p|
+    I.verify_pin(d, p)
+    nil
+  rescue I::Error => e
+    e.class.name.split("::").last
+  end
+  I.verify_pin(d, pin) && kinds == %w[SchemaUnsupported SchemaUnsupported FormatError FormatError]
+end
+
+# bin/fleet-plan --pinned with a stub aws first on PATH: it fetches
+# /host-registry/inventory:<version> and checks the pin before any use.
+def pinned(pin_edit = nil, env_edit = nil)
+  Dir.mktmpdir("fleet-pinned") do |dir|
+    env = envelope(COMPACT)
+    env = env_edit.call(env) if env_edit
+    File.write("#{dir}/envelope.json", env)
+    File.write("#{dir}/aws", "#!/bin/sh\necho \"$*\" > #{dir}/aws-args\ncat #{dir}/envelope.json\n")
+    File.chmod(0o755, "#{dir}/aws")
+    pin = { "format" => "fleet-pin", "pin_schema" => 1,
+            "inventory" => { "parameter" => I::PARAMETER, "version" => 7, "schema" => 3,
+                             "sha256" => Digest::SHA256.hexdigest(COMPACT), "bytes" => COMPACT.bytesize } }
+    pin = pin_edit.call(pin) if pin_edit
+    File.write("#{dir}/pin.json", JSON.generate(pin))
+    out, err, st = Open3.capture3({ "PATH" => "#{dir}:#{ENV["PATH"]}" }, RbConfig.ruby, "#{FleetTest::ROOT}/bin/fleet-plan",
+                                  "table", "--pinned", "--pin", "#{dir}/pin.json")
+    args = File.exist?("#{dir}/aws-args") ? File.read("#{dir}/aws-args") : ""
+    [st.success?, out + err, args]
+  end
+end
+FleetTest.check("fleet-plan --pinned reads the pinned version and lists the machines") do
+  ok, out, args = pinned
+  puts "     #{out.lines.first(3).join}" unless ok
+  ok && out.include?("host-h\tlxc\tactive") && args.include?("--name /host-registry/inventory:7")
+end
+FleetTest.check("fleet-plan --pinned refuses pin_schema 2 before fetching") do
+  ok, out, args = pinned(->(p) { p.merge("pin_schema" => 2) })
+  !ok && out.include?("pin_schema 2 is not 1") && args.empty?
+end
+FleetTest.check("fleet-plan --pinned refuses a pin that names another parameter") do
+  ok, out, = pinned(->(p) { p.merge("inventory" => p["inventory"].merge("parameter" => "/host-registry/devices")) })
+  !ok && out.include?("not /host-registry/inventory")
+end
+FleetTest.check("fleet-plan --pinned refuses bytes whose digest differs from the pin") do
+  ok, out, = pinned(->(p) { p.merge("inventory" => p["inventory"].merge("sha256" => "f" * 64)) })
+  !ok && out.include?("DigestMismatch")
 end
 FleetTest.check("inventory: push set = managed active/draining push machines; planned and manual are not pushed") do
   b = inv
@@ -262,6 +332,12 @@ FleetTest.positive_controls(__FILE__, [
    "          if pd.key?(\"default\")\n            params[pd[\"node\"]] = pd[\"default\"]\n          end\n          if inst.key?(pn)\n            params[pd[\"node\"]] = inst[pn]\n          end\n",
    "          if inst.key?(pn)\n            params[pd[\"node\"]] = inst[pn]\n          end\n          if pd.key?(\"default\")\n            params[pd[\"node\"]] = pd[\"default\"]\n          end\n"],
   ["drop the cardinality check", "lib/fleet/slice.rb", "if r[\"cardinality\"] == \"1\" && (active > 1 || draining > 1)", "if false"],
+  ["drop the draining half of the cardinality check", "lib/fleet/slice.rb", "(active > 1 || draining > 1)", "(active > 1)"],
+  ["drop the envelope/body schema check", "lib/fleet/inventory.rb", "unless env[\"schema\"] == body[\"schema\"]", "if false"],
+  ["drop verify_pin's schema check", "lib/fleet/inventory.rb", "unless inv[\"schema\"] == decoded[\"body\"][\"schema\"]", "if false"],
+  ["accept any pin_schema", "lib/fleet/inventory.rb", "unless pin[\"pin_schema\"] == 1", "if false"],
+  ["accept any parameter in the pin", "lib/fleet/inventory.rb", "unless inv.is_a?(Hash) && inv[\"parameter\"] == PARAMETER", "unless inv.is_a?(Hash)"],
+  ["skip the pin shape in fleet-plan --pinned", "bin/fleet-plan", "pin = Fleet::Inventory.check_pin_shape(JSON.parse(File.read(opts[:pin])))", "pin = JSON.parse(File.read(opts[:pin]))"],
   ["validate the whole inventory per machine", "lib/fleet/slice.rb", "      return nil if m[\"state\"] == \"planned\"\n",
    "      return nil if m[\"state\"] == \"planned\"\n      machines.each_value { |x| held_names(idx, x).each { |n| raise Error, \"\#{machine}: unknown role \#{n}\" unless idx[n] } }\n"],
   ["sort by name only", "lib/fleet/slice.rb", "oa == ob ? a <=> b : oa <=> ob", "a <=> b"],

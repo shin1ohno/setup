@@ -76,9 +76,20 @@ module ::Fleet
       end
     end
 
-    # Bytes against a fleet/pin.json hash: digest, byte length and schema.
+    # The pin's own shape: every reader accepts pin_schema 1 only (plan 1.4,
+    # "Pin shape"), and the pin names this parameter.
+    def self.check_pin_shape(pin)
+      raise FormatError, "fleet/pin.json is not a fleet-pin (format #{pin["format"].inspect})" unless pin.is_a?(Hash) && pin["format"] == "fleet-pin"
+      raise SchemaUnsupported, "fleet/pin.json pin_schema #{pin["pin_schema"].inspect} is not 1" unless pin["pin_schema"] == 1
+      inv = pin["inventory"]
+      raise FormatError, "fleet/pin.json names parameter #{(inv || {})["parameter"].inspect}, not #{PARAMETER}" unless inv.is_a?(Hash) && inv["parameter"] == PARAMETER
+      pin
+    end
+
+    # Bytes against a fleet/pin.json hash: shape, digest, byte length and schema.
     def self.verify_pin(decoded, pin)
-      inv = pin["inventory"] || {}
+      check_pin_shape(pin)
+      inv = pin["inventory"]
       raise DigestMismatch, "inventory sha256 #{decoded["sha256"]} differs from the pin's #{inv["sha256"]}" unless decoded["sha256"] == inv["sha256"]
       raise DigestMismatch, "inventory is #{decoded["bytes"].bytesize} bytes, the pin says #{inv["bytes"]}" unless decoded["bytes"].bytesize == inv["bytes"]
       raise SchemaUnsupported, "pin schema #{inv["schema"]} differs from the body's #{decoded["body"]["schema"]}" unless inv["schema"] == decoded["body"]["schema"]

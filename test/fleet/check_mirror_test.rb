@@ -12,7 +12,8 @@ FIX = "#{FleetTest::FIXTURES}/inventory-synthetic.json"
 BODY = JSON.parse(File.read(FIX)).freeze
 HEAD = "include_recipe \"../cookbooks/functions/default\"\n"
 ENTRIES = {
-  "lxc-host-a.rb" => "include_cookbook \"lxc-dev-workstation\"\ninclude_cookbook \"self-heal-loops\"\n" \
+  "lxc-host-a.rb" => "node.reverse_merge!(\n  lxc_dev: { tailscale_tag: \"tag:dev-host\" },\n  lxc_journald: { system_max_use: \"512M\" },\n)\n" \
+                     "include_cookbook \"lxc-dev-workstation\"\ninclude_cookbook \"self-heal-loops\"\n" \
                      "lxc_entry(tags: [\"lxc\", \"host-a\", \"dev-workstation\"])\n",
   "lxc-host-b.rb" => "include_cookbook \"lxc-elasticsearch\"\n# (a comment that ends in a parenthesis)\n" \
                      "lxc_entry(\n  tags: [\"lxc\", \"elasticsearch\", \"host-b\"],\n" \
@@ -28,7 +29,8 @@ ENTRIES = {
                      "  enable_prometheus_integration: true,\n  enable_synthetics_integration: true,\n" \
                      "  enable_stack_monitoring_integration: true,\n  enable_aws_billing_integration: true,\n})\n" \
                      "include_cookbook \"auto-mitamae-orchestrator\"\ninclude_cookbook \"self-heal-observer\"\n",
-  "lxc-host-j.rb" => "include_cookbook \"lxc-es-memory\"\nlxc_entry(tags: [\"lxc\", \"host-j\"])\n",
+  "lxc-host-j.rb" => "include_cookbook \"lxc-es-memory\"\nnode.reverse_merge!(lxc_journald: { enabled: false })\n" \
+                     "lxc_entry(tags: [\"lxc\", \"host-j\"])\n",
   "lxc-host-k.rb" => "include_cookbook \"lxc-roon\"\ninclude_cookbook \"lxc-systemd-hardening-fix\"\nlxc_entry(tags: [\"lxc\", \"host-k\", \"privileged\"])\n",
   "lxc-host-l.rb" => "include_cookbook \"lxc-pro-router\"\nlxc_entry(tags: [\"lxc\", \"host-l\", \"tailscale\"])\n",
   "lxc-host-m.rb" => "include_cookbook \"lxc-apm-server\"\ninclude_cookbook \"gate-report\"\n",
@@ -99,6 +101,17 @@ end
 FleetTest.check("check-mirror: tags that differ from the lxc_entry literal are reported") do
   reported("host-b: elastic-agent tags") { |b, _e, _r| b["machines"]["host-b"]["roles"][1]["params"]["tags"] = ["lxc", "host-b"] }
 end
+FleetTest.check("check-mirror: a baseline-role instance parameter the inventory lacks is reported (journald opt-out)") do
+  reported("host-j: lxc_journald.enabled true differs from lxc-host-j.rb's false") { |b, _e, _r| b["machines"]["host-j"]["roles"].pop }
+end
+FleetTest.check("check-mirror: a baseline-role instance parameter the inventory lacks is reported (journald cap)") do
+  reported("host-a: lxc_journald.system_max_use \"128M\" differs from lxc-host-a.rb's \"512M\"") { |b, _e, _r| b["machines"]["host-a"]["roles"].pop }
+end
+FleetTest.check("check-mirror: an instance parameter the entry does not set must be the role default") do
+  reported("host-g: lxc_journald.system_max_use \"256M\" differs from lxc-host-g.rb's \"128M\"") do |b, _e, _r|
+    b["machines"]["host-g"]["roles"] << { "role" => "lxc-base", "params" => { "journald_system_max_use" => "256M" } }
+  end
+end
 FleetTest.check("check-mirror: an elastic-agent input the entry does not enable is reported") do
   reported("host-h: elastic-agent inputs") { |_b, e, _r| e["lxc-host-h.rb"] = e["lxc-host-h.rb"].sub("  enable_aws_billing_integration: true,\n", "") }
 end
@@ -112,6 +125,8 @@ end
 FleetTest.positive_controls(__FILE__, [
   ["skip the ip comparison", "bin/fleet-plan", "unless m[\"ip\"] == r[\"host\"]", "if false"],
   ["skip the tags comparison", "bin/fleet-plan", "unless tags == bind[:tags]", "if false"],
+  ["skip the instance-parameter comparison", "bin/fleet-plan", "unless want_v == have_v", "if false"],
+  ["compare only parameters the entry sets (no role-default fallback)", "bin/fleet-plan", "elsif pd.key?(\"default\") then pd[\"default\"]\n", ""],
   ["keep comment lines in the entry recipe", "bin/fleet-plan", "text = File.read(path).lines.reject { |l| l =~ /\\A\\s*#/ }.join", "text = File.read(path)"],
 ])
 FleetTest.finish
