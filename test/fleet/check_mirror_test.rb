@@ -20,7 +20,7 @@ ENTRIES = {
                      "  # comment (inside the call)\n  elastic_agent_extra: { enable_es_node_monitoring_integration: true },\n)\n",
   "lxc-host-c.rb" => "include_cookbook \"lxc-elasticsearch\"\nlxc_entry(\n  tags: [\"lxc\", \"elasticsearch\", \"host-c\"],\n" \
                      "  elastic_agent_extra: { enable_es_node_monitoring_integration: true },\n)\n",
-  "hv.rb" => "include_cookbook \"pve-host\"\ninclude_cookbook \"ssh-keys\"\nlxc_entry(tags: [\"pve-host\", \"hypervisor\"])\n" \
+  "hv.rb" => "node.reverse_merge!(pve_host: { service_nic: \"nic1\" })\ninclude_cookbook \"pve-host\"\ninclude_cookbook \"ssh-keys\"\nlxc_entry(tags: [\"pve-host\", \"hypervisor\"])\n" \
              "include_cookbook \"unbound-watchdog\"\n",
   "lxc-host-e.rb" => "include_cookbook \"lxc-homebridge\"\nlxc_entry(tags: [\"lxc\", \"host-e\"])\n",
   "lxc-host-f.rb" => "include_cookbook \"lxc-hydra\"\nlxc_entry(tags: [\"lxc\", \"host-f\"])\n",
@@ -35,6 +35,21 @@ ENTRIES = {
   "lxc-host-l.rb" => "include_cookbook \"lxc-pro-router\"\nlxc_entry(tags: [\"lxc\", \"host-l\", \"tailscale\"])\n",
   "lxc-host-m.rb" => "include_cookbook \"lxc-apm-server\"\ninclude_cookbook \"gate-report\"\n",
 }.freeze
+
+# A recipe whose fallback holds the hypervisor's data mounts, as the real
+# pve-host cookbook keeps them until phase 7 (symbol keys, a comment, a
+# trailing comma).
+COOKBOOK = <<~RUBY
+  service_nic = node.dig(:pve_host, :service_nic) || "eth9"
+  data_mounts = node.dig(:pve_host, :data_mounts) || [
+    {
+      path: "/srv/disk1",
+      uuid: "00000000-0000-4000-8000-000000000001", # the synthetic disk
+      fstype: "ext4",
+      options: "defaults,nofail",
+    },
+  ]
+RUBY
 
 def hosts_rows(body)
   Fleet::Inventory.push_set(body).map do |k|
@@ -57,12 +72,14 @@ def mirror
     entries = ENTRIES.dup
     rows = hosts_rows(body)
     yield(body, entries, rows) if block_given?
-    FileUtils.mkdir_p("#{dir}/pve")
+    FileUtils.mkdir_p(["#{dir}/pve", "#{dir}/cookbooks/hv-base"])
+    File.write("#{dir}/cookbooks/hv-base/default.rb", COOKBOOK)
     entries.each { |f, text| File.write("#{dir}/pve/#{f}", HEAD + text) }
     File.write("#{dir}/hosts.json", JSON.generate(rows))
     File.write("#{dir}/inv.json", JSON.generate(body))
     out, err, st = FleetTest.run("bin/fleet-plan", "check-mirror", "--inventory", "#{dir}/inv.json",
-                                 "--push-set", "#{dir}/hosts.json", "--entries-dir", "#{dir}/pve")
+                                 "--push-set", "#{dir}/hosts.json", "--entries-dir", "#{dir}/pve",
+                                 "--cookbooks-dir", "#{dir}/cookbooks")
     [st.success?, out + err]
   end
 end
@@ -112,6 +129,19 @@ FleetTest.check("check-mirror: an instance parameter the entry does not set must
     b["machines"]["host-g"]["roles"] << { "role" => "lxc-base", "params" => { "journald_system_max_use" => "256M" } }
   end
 end
+FleetTest.check("check-mirror: data_mounts with another UUID than the cookbook's fallback are reported") do
+  reported("host-d: pve_host.data_mounts") do |b, _e, _r|
+    b["machines"]["host-d"]["roles"][0]["params"]["data_mounts"][0]["uuid"] = "00000000-0000-4000-8000-000000000009"
+  end
+end
+FleetTest.check("check-mirror: a data mount missing from the inventory is reported") do
+  reported("host-d: pve_host.data_mounts [] differs") { |b, _e, _r| b["machines"]["host-d"]["roles"][0]["params"]["data_mounts"] = [] }
+end
+FleetTest.check("check-mirror: without the entry's literal the cookbook fallback is expected (eth9, not the inventory's nic1)") do
+  reported("host-d: pve_host.service_nic \"nic1\" differs from hv.rb's \"eth9\"") do |_b, e, _r|
+    e["hv.rb"] = e["hv.rb"].sub("node.reverse_merge!(pve_host: { service_nic: \"nic1\" })\n", "")
+  end
+end
 FleetTest.check("check-mirror: an elastic-agent input the entry does not enable is reported") do
   reported("host-h: elastic-agent inputs") { |_b, e, _r| e["lxc-host-h.rb"] = e["lxc-host-h.rb"].sub("  enable_aws_billing_integration: true,\n", "") }
 end
@@ -126,6 +156,7 @@ FleetTest.positive_controls(__FILE__, [
   ["skip the ip comparison", "bin/fleet-plan", "unless m[\"ip\"] == r[\"host\"]", "if false"],
   ["skip the tags comparison", "bin/fleet-plan", "unless tags == bind[:tags]", "if false"],
   ["skip the instance-parameter comparison", "bin/fleet-plan", "unless want_v == have_v", "if false"],
+  ["skip the cookbook fallbacks", "bin/fleet-plan", "next if fallback.equal?(NO_DEFAULT)", "next"],
   ["compare only parameters the entry sets (no role-default fallback)", "bin/fleet-plan", "elsif pd.key?(\"default\") then pd[\"default\"]\n", ""],
   ["keep comment lines in the entry recipe", "bin/fleet-plan", "text = File.read(path).lines.reject { |l| l =~ /\\A\\s*#/ }.join", "text = File.read(path)"],
 ])
