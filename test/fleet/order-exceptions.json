@@ -1,0 +1,7 @@
+{
+  "comment": "Resources whose position may differ between an entry recipe and its shim (role split plan section 2.4). The bootstrap-deps execute ran before include_recipe functions in six entries; under converge.rb it follows the directory resources functions declares. A listed resource is compared in order like any other except that the resources before it may differ by exactly the resources 'may_cross' names (type, and the recipe that declares them), in either direction; it still counts in the resource multiset, the node attributes, the content digests and the guards.",
+  "order_exceptions": [
+    {"resource": "execute[install bootstrap deps]", "action": "run",
+     "may_cross": {"type": "directory", "recipe": "cookbooks/functions/default.rb"}}
+  ]
+}
