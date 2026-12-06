@@ -19,6 +19,8 @@ pstack_vendor_md.split("\n").each do |line|
     pstack_revision = $1
   elsif line =~ /\ARetired: ([0-9a-f]{12}-r[0-9]+)\z/
     pstack_retired << $1
+  elsif line.start_with?("Retired:")
+    raise "pstack VENDOR.md line #{line.inspect} is not Retired: <12 hex>-r<n>"
   elsif line =~ /\A100644 blob [0-9a-f]{40} +[0-9]+\tpstack\/([A-Za-z0-9._\/-]+)\z/
     pstack_files << $1
   end
