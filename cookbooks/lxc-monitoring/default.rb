@@ -394,6 +394,19 @@ remote_file "#{deploy_dir}/alerts/fleet-sd.yml" do
   notifies :run, "execute[restart monitoring]"
 end
 
+# Package updates on the fleet (cookbooks/apt-upgrades): failed, stuck or
+# missing unattended-upgrade runs, broken dpkg, old pending security and
+# manual-origin updates, stale lists, stale metrics, a kill-switch left on.
+# Fed by each lxc-core machine's apt-upgrades.prom textfile; mailed through
+# the Alertmanager email allowlist.
+remote_file "#{deploy_dir}/alerts/apt-upgrades.yml" do
+  source "files/alerts/apt-upgrades.yml"
+  owner user
+  group group
+  mode "0644"
+  notifies :run, "execute[restart monitoring]"
+end
+
 # Heartbeat for the Alertmanager -> SNS path; see files/alerts/alert-path.yml.
 remote_file "#{deploy_dir}/alerts/alert-path.yml" do
   source "files/alerts/alert-path.yml"

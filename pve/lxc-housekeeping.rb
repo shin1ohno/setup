@@ -21,4 +21,11 @@ include_recipe "../cookbooks/functions/default"
 include_cookbook "s3-backup"
 include_cookbook "obsidian_file_sync"
 
+# The unattended-upgrades canary (cookbooks/apt-upgrades, owner decision Q9 a):
+# auto here while every other machine is observe. Its first run is started by
+# the owner after the live wiring checks; until then the owner's kill-switch
+# (/etc/apt/apt.conf.d/99zz-apt-upgrades-disabled) holds it. Must stay before
+# lxc_entry: node.reverse_merge! is first-wins.
+node.reverse_merge!(apt_upgrades: { mode: "auto" })
+
 lxc_entry(tags: ["lxc", "housekeeping"])
