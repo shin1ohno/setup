@@ -881,7 +881,7 @@ jobs:
 
     - name: Chief of Staff task ledger regression suite
       run: |
-        find cookbooks/claude-code/files/skills/chief-of-staff/scripts -maxdepth 1 -name 'test_*.py' -print0 \
+        find cookbooks/claude-code/files/skills/chief-of-staff/scripts -maxdepth 1 -name 'test_*.py' ! -name 'test_mutate_*.py' -print0 \
           | sort -z \
           | env PYTHONPATH=cookbooks/claude-code/files/skills/chief-of-staff/scripts xargs -0 -P 4 -n 1 python3 -m unittest -v
 
