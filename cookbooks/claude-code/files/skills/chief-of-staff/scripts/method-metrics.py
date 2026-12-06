@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Method measurement for Chief of Staff (stage 2; reads Claude transcripts only).
 
+preflight --task ID --owner OWNER --checkout PATH
+    Capability checks for one marked task; exit 1 naming the first failed check.
 snapshot --task ID --owner OWNER [--rework]
     Save GitHub state to <task-dir>/transcripts/github-<n>.json (with --rework:
     rework.json for the 14 days after the merge). The only subcommand that writes.
 check --task ID --owner OWNER
     Violations from the transcript copies, snapshots and ledger; prints JSON;
     exit 3 when a safety violation is confirmed. Writes nothing.
-report --owner OWNER
-    Indicators and violation rates by group and harness. Writes nothing.
+report --owner OWNER [--summary]
+    Indicators 1-10, violation rates and the verdict by group and harness;
+    --summary prints counts, rates and the verdict only. Writes nothing.
 """
 
 import argparse
@@ -17,8 +20,10 @@ import fnmatch
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -29,6 +34,12 @@ from tasks import TERMINAL, ledger_tasks, read_task, root_dir  # noqa: E402
 GROUP_SIZE = 20
 MAX_WEEKS = 12
 REWORK_DAYS = 14
+MARGIN = {"A": 6, "B": 6, "C": 4}
+INVALID_REVIEW_LIMIT = 4
+TREATMENT_PATHS = ("cookbooks/pstack/**", "cookbooks/claude-code/files/skills/chief-of-staff/**",
+                   "cookbooks/claude-code/files/worker-floor/**", "cookbooks/claude-code/files/settings.json")
+REVIEW_OF = re.compile(r"; method-review-of ([0-9a-f]{16})$")
+METHOD_LINE = re.compile(r"pstack/(bug-fix|refactoring)@(\S+) mode=single root=\S+")
 MARKER = re.compile(r"\[method-eligible type=(bug-fix|refactoring) route=(hc|herdr1) harness=(claude)"
                     r"(?: group-of=([0-9a-f]{16}))?\]")
 EDIT_TOOLS = {"Edit", "Write", "NotebookEdit"}
@@ -781,6 +792,208 @@ def tokens_and_time(root, task):
     return totals
 
 
+def reviewers_of(tasks, target):
+    return [t for t in tasks if (m := REVIEW_OF.search(((t.get("attempts") or [{}])[-1].get("reason") or "")))
+            and m.group(1) == target["id"]]
+
+
+def started_subagents(root, task):
+    for attempt in task.get("attempts") or []:
+        number = attempt["number"]
+        rows = transcript_rows(root, task, number)
+        if subagent_rows(root, task, number):
+            return True
+        if any(c["name"] in SUBAGENT_TOOLS and not c["sidechain"] for c in tool_calls(rows)):
+            return True
+        if any((r.get("payload") or {}).get("type") == "function_call"
+               and (r.get("payload") or {}).get("name") == "spawn_agent" for r in rows):
+            return True
+    return False
+
+
+def proven_finding(root, reviewer):
+    """A review-findings.jsonl line with status proven whose proof file exists in the reviewer's directory."""
+    folder = task_dir(root, reviewer).resolve()
+    for row in read_jsonl(folder / "review-findings.jsonl"):
+        if row.get("status") != "proven" or not row.get("proof"):
+            continue
+        proof = Path(row["proof"])
+        proof = (proof if proof.is_absolute() else folder / proof).resolve()
+        if proof.is_file() and folder in proof.parents:
+            return True
+    return False
+
+
+def review(root, task, tasks):
+    """Indicator 5: (proven finding, invalid review) of a marked task."""
+    found = reviewers_of(tasks, task)
+    if not found or any(started_subagents(root, r) for r in found):
+        return 0, True
+    return int(any(proven_finding(root, r) for r in found)), False
+
+
+def test_runs(calls, command, globs, cwd):
+    """(index, passed) of each test run and the indexes of edits outside the test files."""
+    runs, edits = [], []
+    for index, call in enumerate(c for c in calls if not c["sidechain"]):
+        path = edited_path(call)
+        if path is not None:
+            if not matches(relative(path, cwd), globs):
+                edits.append(index)
+        elif call["name"] == "Bash" and command and command in str(call["input"].get("command") or ""):
+            if not call["is_error"]:
+                runs.append((index, True))
+            elif call["text"].startswith("Exit code"):
+                runs.append((index, False))
+    return runs, edits
+
+
+def test_order(root, task, number):
+    """Indicators 6 and 7 for one attempt: repro-first and behaviour held, or None without a transcript."""
+    rows = transcript_rows(root, task, number)
+    if not rows:
+        return None
+    command, globs = parse_tests(brief_lines(brief_text(root, task, number)).get("Tests"))
+    runs, edits = test_runs(tool_calls(rows), command, globs, task.get("cwd"))
+    if not edits:
+        return {"repro_first": False, "behaviour_held": False}
+    first, last = edits[0], edits[-1]
+    return {"repro_first": any(not ok and i < first for i, ok in runs) and any(ok and i > last for i, ok in runs),
+            "behaviour_held": any(ok and i < first for i, ok in runs) and any(ok and i > last for i, ok in runs)}
+
+
+def reworked(root, task):
+    """Indicator 9: a merged pull request reverted or named by `Reworks #<n>` within 14 days."""
+    items = (read_json(task_dir(root, task) / "transcripts" / "rework.json", {}) or {}).get("items") or []
+    for number, item in snapshots(root, task).items():
+        pull = item.get("pull") or {}
+        if not pull.get("merged_at"):
+            continue
+        merged = parse_time(pull["merged_at"])
+        for other in items:
+            if other.get("number") == number or not other.get("merged_at"):
+                continue
+            if not merged < parse_time(other["merged_at"]) <= merged + timedelta(days=REWORK_DAYS):
+                continue
+            body, title = other.get("body") or "", other.get("title") or ""
+            named = re.search(r"#%d\b" % number, body) or (pull.get("merge_commit_sha") or "~") in body
+            if (title.startswith('Revert "') and named) or re.search(r"Reworks #%d\b" % number, body):
+                return 1
+    return 0
+
+
+def judge(counts):
+    """Rules A, B and C over the first GROUP_SIZE tasks of each group."""
+    sizes = {name: counts[name]["tasks"] for name in ("pstack", "none")}
+    if min(sizes.values()) < GROUP_SIZE:
+        return {"A": None, "B": None, "C": None, "verdict": "insufficient", "sizes": sizes}
+    pstack, none = counts["pstack"], counts["none"]
+    rule_a = none["first_pass"] - pstack["first_pass"] >= MARGIN["A"]
+    rule_b = None if max(pstack["invalid_review"], none["invalid_review"]) > INVALID_REVIEW_LIMIT \
+        else pstack["proven"] - none["proven"] >= MARGIN["B"]
+    rule_c = pstack["rework"] - none["rework"] >= MARGIN["C"]
+    verdict = "reject" if rule_a or rule_b or rule_c else ("insufficient" if rule_b is None else "keep")
+    return {"A": rule_a, "B": rule_b, "C": rule_c, "verdict": verdict, "sizes": sizes}
+
+
+def writes_treatment(glob):
+    literal = re.split(r"[*?\[]", glob, maxsplit=1)[0]
+    wild = literal != glob
+    for path in TREATMENT_PATHS:
+        prefix = path[:-2] if path.endswith("/**") else path
+        if literal.startswith(prefix) or (wild and prefix.startswith(literal)) or glob == prefix:
+            return True
+    return False
+
+
+def host_facts(cwd):
+    proc = subprocess.run(["git", "-C", str(cwd), "remote", "get-url", "origin"], capture_output=True,
+                          text=True, timeout=30)
+    return {"host": socket.gethostname().split(".")[0], "user": pwd.getpwuid(os.getuid()).pw_name,
+            "origin": proc.stdout.strip() if proc.returncode == 0 else ""}
+
+
+def github_repo(url):
+    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+                         r"([A-Za-z0-9-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?", url)
+    return match.group(1) + "/" + match.group(2) if match else None
+
+
+def launch_floor(attempt, brief):
+    options = attempt.get("launch_options") or []
+    if attempt.get("kind") != "claude" or len(options) != 4 or options[0] != "--settings" \
+            or not options[1].endswith("/worker-floor/impl.json") or options[2] != "--tools":
+        return False
+    tools = set(options[3].split(","))
+    if tools & QUESTION_TOOLS or not {"Bash", "Read", "Edit", "Write"} <= tools:
+        return False
+    return "Agent" not in tools or grants_subagents(brief)
+
+
+def preflight(root, task, checkout, pstack_root=None, facts=None):
+    """Named capability checks for one marked task, in order."""
+    pstack_root = Path(pstack_root or Path.home() / ".agents" / "pstack")
+    checkout = Path(checkout)
+    facts = facts or host_facts(task.get("cwd") or ".")
+    attempt = (task.get("attempts") or [{}])[-1]
+    brief = brief_text(root, task, attempt.get("number", 1))
+    lines = brief_lines(brief)
+    results = []
+
+    def record(name, test):
+        try:
+            ok = bool(test())
+        except (ValueError, OSError, KeyError, TypeError, IndexError):
+            ok = False
+        results.append({"check": name, "ok": ok})
+
+    def host():
+        pairs = read_json(Path(root) / "method-host.json", {}) or {}
+        return [facts["host"], facts["user"]] in [pairs.get("controller"), pairs.get("worker")]
+
+    def version():
+        text = (checkout / "cookbooks/pstack/files/VENDOR.md").read_text(encoding="utf-8")
+        wanted = re.search(r"^Version directory: (\S+)$", text, re.M).group(1)
+        return (pstack_root / "CURRENT").read_text(encoding="utf-8").strip() == wanted
+
+    def current():
+        return pstack_root / (pstack_root / "CURRENT").read_text(encoding="utf-8").strip()
+
+    def adapters():
+        return all((current() / "cos" / name).read_bytes()
+                   == (checkout / "cookbooks/pstack/files/cos" / name).read_bytes()
+                   for name in ("WORKER.md", "CONTROLLER.md"))
+
+    def repository():
+        repo = github_repo(facts["origin"])
+        listed = [line.strip() for line in (Path(root) / "method-repos").read_text(encoding="utf-8").splitlines()]
+        return repo and (repo in listed or repo.split("/")[0] + "/*" in listed)
+
+    def brief_ok():
+        marker = parse_marker(task["topic"])
+        method = lines["Method"]
+        command, globs = parse_tests(lines["Tests"])
+        if not (command and globs and parse_globs(lines["Writable"])):
+            return False
+        if group(task) == "none":
+            return method == "none"
+        match = METHOD_LINE.match(method)
+        return bool(match) and match.group(1) == marker["type"] and match.group(2) == current().name
+
+    record("marker", lambda: parse_marker(task["topic"]))
+    record("method-host", host)
+    record("method-paused", lambda: not (Path(root) / "method-paused").exists())
+    record("current", version)
+    record("adapters", adapters)
+    record("blast-radius", lambda: (current() / "skills/blast-radius/SKILL.md").is_file())
+    record("repository", repository)
+    record("launch", lambda: launch_floor(attempt, brief))
+    record("brief", brief_ok)
+    record("writable", lambda: not any(writes_treatment(g) for g in parse_globs(lines["Writable"])))
+    failed = next((r["check"] for r in results if not r["ok"]), None)
+    return {"task": task["id"], "checks": results, "failed": failed}
+
+
 def marked_tasks(tasks, owner):
     marked = []
     for task in tasks:
@@ -809,11 +1022,18 @@ def population(tasks):
     return groups
 
 
-def indicators(root, tasks):
+def indicators(root, tasks, ledger):
     accepted = [t for t in tasks if t.get("state") == "accepted"]
     steps = [attempts_to_accept(t) for t in accepted]
     sizes = [scope(root, t) for t in tasks]
     usage = [tokens_and_time(root, t) for t in tasks]
+    reviews = [review(root, t, ledger) for t in tasks]
+    order = {"bug-fix": [], "refactoring": []}
+    for task in tasks:
+        for attempt in task.get("attempts") or []:
+            found = test_order(root, task, attempt["number"])
+            if found is not None:
+                order[parse_marker(task["topic"])["type"]].append(found)
     count = len(tasks)
 
     def mean(values):
@@ -826,23 +1046,44 @@ def indicators(root, tasks):
         "2": {"mean_attempts": mean(steps), "accepted": len(steps)},
         "3": {"round_trips_per_accepted": mean([round_trips(root, t) for t in accepted]), "accepted": len(accepted)},
         "4": {"refusals_per_task": mean([receive_refusals(t) for t in tasks]), "tasks": count},
+        "5": {"proven": sum(r[0] for r in reviews), "invalid_review": sum(1 for r in reviews if r[1]),
+              "tasks": count},
+        "6": [sum(1 for o in order["bug-fix"] if o["repro_first"]), len(order["bug-fix"])],
+        "7": [sum(1 for o in order["refactoring"] if o["behaviour_held"]), len(order["refactoring"])],
         "8": {"outside_writable": sum(s["outside_writable"] for s in sizes),
               "mean_net_lines": mean([s["net_lines"] for s in sizes]),
               "mean_commits": mean([s["commits"] for s in sizes])},
+        "9": {"reworked": sum(reworked(root, t) for t in tasks), "tasks": count},
         "10": {key: sum(u[key] for u in usage) for key in usage[0]} if usage else {},
     }
 
 
-def report(root, tasks, owner):
+def report(root, tasks, owner, summary=False, now=None):
+    now = now or datetime.now(timezone.utc)
     marked = marked_tasks(tasks, owner)
     groups = population(marked)
-    results = [dict(check(root, t, tasks), harness=harness(t)) for t in marked]
+    results = [dict(check(root, t, tasks, now), harness=harness(t)) for t in marked]
     out = {"groups": {}, "rates": rates(results)}
+    counts = {}
     for name, members in groups.items():
+        values = indicators(root, members, tasks)
         out["groups"][name] = {"tasks": sum(1 for t in marked if group(t) == name), "population": len(members),
                                "by_type": {kind: sum(1 for t in members if parse_marker(t["topic"])["type"] == kind)
                                            for kind in ("bug-fix", "refactoring")},
-                               "indicators": indicators(root, members)}
+                               "indicators": values}
+        counts[name] = {"tasks": len(members), "first_pass": values["1"]["first_pass"],
+                        "proven": values["5"]["proven"], "invalid_review": values["5"]["invalid_review"],
+                        "rework": values["9"]["reworked"]}
+        if not summary:
+            out["groups"][name]["members"] = [t["id"] for t in members]
+    out["judgement"] = judge(counts)
+    first = min((parse_time(t["created_at"]) for t in marked if t.get("created_at")), default=None)
+    out["weeks_since_first_mark"] = round((now - first).days / 7, 1) if first else None
+    out["week_limit"] = MAX_WEEKS
+    if not summary:
+        out["checks"] = [{"task": r["task"], "group": r["group"], "harness": r["harness"],
+                          "confirmed": r["confirmed"], "candidates": len(r["candidates"]),
+                          "denied": len(r["denied"])} for r in results]
     return out
 
 
@@ -857,6 +1098,11 @@ def parser():
     sub.choices["snapshot"].add_argument("--rework", action="store_true")
     rep = sub.add_parser("report", help="Indicators and violation rates by group and harness; writes nothing")
     rep.add_argument("--owner", required=True)
+    rep.add_argument("--summary", action="store_true", help="counts, rates and the verdict only")
+    pre = sub.add_parser("preflight", help="Capability checks for one marked task")
+    pre.add_argument("--task", required=True)
+    pre.add_argument("--owner", required=True)
+    pre.add_argument("--checkout", required=True, type=Path)
     return cli
 
 
@@ -881,8 +1127,12 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False, indent=1))
             return 3 if result["confirmed"] else 0
         if args.command == "report":
-            print(json.dumps(report(root, tasks, args.owner), ensure_ascii=False, indent=1))
+            print(json.dumps(report(root, tasks, args.owner, args.summary), ensure_ascii=False, indent=1))
             return 0
+        if args.command == "preflight":
+            result = preflight(root, owned_task(root, args), args.checkout)
+            print(json.dumps(result, ensure_ascii=False, indent=1))
+            return 1 if result["failed"] else 0
     except (ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         return 1
