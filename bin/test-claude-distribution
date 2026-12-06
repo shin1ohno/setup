@@ -285,6 +285,24 @@ def pstack_violations(cookbook, home)
   placed.each { |_, name, a| violations << "#{name}: not 644 with owner and group" unless owned.call(a, "644") }
   created = rows.select { |kind, _, a| kind == "directory" && a["action"] != [:delete] }
   created.each { |_, name, a| violations << "#{name}: not 755 with owner and group" unless owned.call(a, "755") }
+  # The recipe may create only the pstack root, the version directory and
+  # the parents of the files it places, write only CURRENT, and delete only
+  # a version directory that VENDOR.md retires.
+  wanted_dirs = ["#{home}/.agents", "#{home}/.agents/pstack", dest]
+  (manifest.map(&:first) + ["cos/WORKER.md"]).each do |path|
+    parts = path.split("/")[0...-1]
+    parts.each_index { |i| wanted_dirs << "#{dest}/#{parts[0..i].join('/')}" }
+  end
+  violations << "created directories differ from the manifest prefixes" unless
+    created.map { |_, name, _| name }.sort == wanted_dirs.uniq.sort
+  written = rows.select { |kind, _, _| kind == "file" }.map { |_, name, _| name }
+  violations << "file resources other than CURRENT: #{written}" unless written == ["#{home}/.agents/pstack/CURRENT"]
+  retired = vendor.scan(/^Retired: (\S+)$/).flatten
+  rows.select { |_, _, a| a["action"] == [:delete] }.each do |kind, name, _|
+    gone = name.delete_prefix("#{home}/.agents/pstack/")
+    violations << "#{kind}[#{name}]: delete outside a retired version directory" unless
+      kind == "directory" && gone != name && retired.include?(gone) && gone != version
+  end
   placed.each do |_, name, _|
     index = rows.index { |kind, n, _| kind == "remote_file" && n == name }
     parent = File.dirname(name)
@@ -364,6 +382,15 @@ Dir.mktmpdir("pstack-graph-") do |tmp|
       pstack_edit(File.join(d, "files/VENDOR.md")) { |t| t.sub(/^Adapter revision: .*\n/, "") } }],
     "N21 Principles line missing" => [/Principles lines differ/, ->(d) {
       pstack_edit(File.join(d, "files/cos/WORKER.md")) { |t| t.sub(/^- \*\*principle-.*\n/, "") } }],
+    "N22 extra file outside .agents/pstack" => [/file resources other than CURRENT/, ->(d) {
+      File.open(File.join(d, "default.rb"), "a") { |f|
+        f.write(%(file "\#{node[:setup][:home]}/.profile" do\n  content "x\\n"\n  owner node[:setup][:user]\n  group node[:setup][:group]\n  mode "644"\nend\n)) } }],
+    "N23 delete outside .agents/pstack" => [/delete outside a retired version directory/, ->(d) {
+      File.open(File.join(d, "default.rb"), "a") { |f|
+        f.write(%(directory "\#{node[:setup][:home]}/.claude" do\n  action :delete\nend\n)) } }],
+    "N24 extra directory" => [/created directories differ from the manifest prefixes/, ->(d) {
+      File.open(File.join(d, "default.rb"), "a") { |f|
+        f.write(%(directory "\#{pstack_root}/extra" do\n  owner node[:setup][:user]\n  group node[:setup][:group]\n  mode "755"\n  action :create\nend\n)) } }],
   }
   controls.each_with_index do |(name, (patterns, mutate)), index|
     copy = File.join(tmp, format("control-%02d", index + 1))
