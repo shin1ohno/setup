@@ -4114,5 +4114,27 @@ for line in sys.stdin:
         self.assertFalse(opened['placement'].get('notify'))
         self.assertFalse([call for call in world.calls if '--notify' in call])
 
+    def test_primary_foreground_process_resolves_pgid_leader_and_rejects_ambiguous(self):
+        import placement
+        multi = {
+            'shell_pid': 100,
+            'foreground_process_group_id': 200,
+            'foreground_processes': [
+                {'pid': 201, 'argv': ['npm', 'exec', 'mcp-remote'], 'cwd': str(self.repo)},
+                {'pid': 202, 'argv': ['node', 'mcp-remote'], 'cwd': str(self.repo)},
+                {'pid': 200, 'argv': ['/usr/local/bin/agy', '--dangerously-skip-permissions'], 'cwd': str(self.repo)},
+            ],
+        }
+        lead = placement.primary_foreground_process(multi)
+        self.assertIsNotNone(lead)
+        self.assertEqual(lead['pid'], 200)
+        self.assertEqual(placement.process_facts(lead['argv'])['program'], 'agy')
+
+        no_pgid = {k: v for k, v in multi.items() if k != 'foreground_process_group_id'}
+        self.assertIsNone(placement.primary_foreground_process(no_pgid))
+
+        mismatch_pgid = dict(multi, foreground_process_group_id=999)
+        self.assertIsNone(placement.primary_foreground_process(mismatch_pgid))
+
 if __name__ == '__main__':
     unittest.main()
