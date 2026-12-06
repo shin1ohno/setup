@@ -6,7 +6,7 @@ background-task notification over a small ledger built with `scripts/tasks.py`,
 and graders check one observable behavior each. An LLM grader with `focus: trace`
 sees a run of more than 24 messages only as its first 12 and last 12 (claude
 2.1.337), so a check that depends on where a command falls uses `tool_used`, which
-counts every tool call, or `focus: last_message`.
+counts every tool call.
 
 | Case | What it checks |
 | --- | --- |
