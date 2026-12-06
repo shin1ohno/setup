@@ -506,7 +506,7 @@ class DeploymentContractTest(unittest.TestCase):
         self.assertEqual(len(lists), 1, 'exactly one deployed remote_file allow-list')
         deployed = lists[0]
         self.assertEqual(len(deployed), len(set(deployed)))
-        self.assertEqual(set(deployed), UPSTREAM_DEPLOY | {'scripts/quota.py', 'scripts/agy.py'})
+        self.assertEqual(set(deployed), UPSTREAM_DEPLOY | {'scripts/quota.py', 'scripts/agy.py', 'scripts/watch.py'})
         self.assertFalse([name for name in deployed if name.startswith(('evals/', 'scripts/test_'))])
         self.assertEqual(recipe.count('remote_file '), 1)
         self.assertIn('mode "644"', recipe.split('remote_file ', 1)[1].split('end', 1)[0])
