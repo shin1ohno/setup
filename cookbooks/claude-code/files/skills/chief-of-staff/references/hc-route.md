@@ -204,7 +204,10 @@ Use the reason table in dispatch.md. `reason=error` requires reading the worker'
 state/digest and native error before any retry. A valid file wake is a cue to
 revalidate the nonce/envelope and current terminal identity, then act on the
 untrusted report. Acknowledge messages on a later turn after relay and re-arm
-before yielding. A blocked worker remains under a bounded watch until the
+before yielding. `inbox-ack` is its own Bash call, issued on a later wake after
+the message was relayed or acted on. Never put `inbox-ack` in a script that also
+retires a worker, accepts a task or runs the relay. Ack only message ids named
+in an earlier report. A blocked worker remains under a bounded watch until the
 owner answers; never answer its dialog through terminal input.
 
 Dispatch is complete only after allocation, started/observed execution and an
@@ -228,6 +231,18 @@ that creation identity is still readable, run `tasks.py placement-prune TASK
 allocation leaf/tab, preserves every foreign field/tab and refuses a moved or
 shared tree. It never kills anything. Save/read its receipt before considering
 retirement complete. Never kill an anchor or run server.stop.
+
+If `placement-prune` refuses or fails, stop: do not run `hc rm`. A removed
+terminal with an unpruned allocation leaves a stale tab, so the next
+`worker-open` dies on `hc get <address>` not_found and a retry then refuses with
+'publication remains ambiguous'. Fix the refusal first (a failed `receive`
+leaves the task outside reviewing, needs-user, accepted and cancelled; repair
+the envelope or record `settle`), keep the terminal `finished`, then prune, then
+`hc rm`. Use `scripts/retire-worker.sh`, run as
+`bash <skill>/scripts/retire-worker.sh TASK OWNER NAMESPACE ADDRESS`: it refuses
+a terminal that is not settled or not named `cos-TASK-`, and stops before
+`hc rm` when the prune fails. Never join kill, prune and rm with `;` or a pipe
+that discards the prune exit status.
 
 `closable --containers --owner OWNER --hc-session NAMESPACE` is read-only. Every
 live agent in any state, controller, foreign/unreceipted/mod object, non-anchor

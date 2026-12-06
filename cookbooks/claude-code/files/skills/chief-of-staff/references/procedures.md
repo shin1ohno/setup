@@ -176,6 +176,9 @@ watcher in the turn that dispatches, and re-arm it after each wake; it
 derives its watch list from the ledger. `watch.py status` shows the live,
 unguarded and armed state that the Stop hook and the post-compaction reminder use.
 
+On every wake, run `watch.py status --owner <owner>` first, and re-arm until
+`armed` is true whenever `unguarded` is not empty.
+
 Only the watch.py record counts as armed for the Stop hook; a `Monitor`, another
 background wait or `ScheduleWakeup` does not.
 
@@ -236,3 +239,7 @@ plan environment/options.
 
 The same lifecycle applies to hc terminals (`hc kill`
 then `hc rm`); see hc-route.md and dispatch.md for resume commands.
+
+Retire an hc worker with `scripts/retire-worker.sh` (hc-route.md, "Cleanup"),
+which runs kill, the wait for `finished`, `placement-prune` and `hc rm` in order
+and stops before `hc rm` when the prune fails.

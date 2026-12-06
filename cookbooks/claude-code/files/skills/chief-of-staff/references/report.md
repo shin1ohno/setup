@@ -89,3 +89,11 @@ a1b2c3d4 SH1-298 #40 on CI: test-linux 実行中 12m
 3f9a2c1e の PR #42 は `.github/workflows/` を変更しており、gh の token に
 `workflow` scope が無いため、web UI での merge をお願いします。merge を確認して
 から後片付けを進めます。
+
+## Times
+
+`tasks.py journal` already starts each line with the host time. Do not type a
+clock time into `--text`. When a time belongs in a journal line, a check file
+or a brief, take it from `date -u` in the same command (`$(date -u +%H:%MZ)`,
+`$(date -u +%FT%TZ)`). A time not read from the clock is written `unknown`. A
+correction line takes its time from `date -u` too.
