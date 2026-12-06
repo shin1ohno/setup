@@ -113,23 +113,24 @@ or native identity becomes an inbox request.
 
 Persist identifiers immediately so interruption cannot create a duplicate.
 
-While any task is active, keep one background `herdr agent wait` loop per worker,
-bounded at ten minutes, using the harness's background execution so the
-controller is woken when it ends. On each wake, re-check the worker's state with `agent get`, read output only
+Besides the standard watcher (below), keep one `herdr agent wait` loop per Herdr 1
+worker, bounded at ten minutes, in the background so its end wakes the controller. On each wake, re-check the worker's state with `agent get`, read output only
 on a transition, and re-arm the wait. When the worker is settled, not blocked, and
 has no envelope, re-arm without treating it as completion.
 
 Arm the wait loop in the same turn that dispatches the worker. The same applies
 to every long job the controller starts itself (a gate run, a build): arm a
-`Monitor`, background wait or `ScheduleWakeup` in that turn. A turn that ends
-with an active task or job and no armed watcher is a violation, because file arrival can occur without a lifecycle transition. Never write "working" or "waiting for the report" from
+`Monitor`, background wait or `ScheduleWakeup` in that turn. Never end a turn
+with an active task or job and no armed watcher. Never write "working" or "waiting for the report" from
 memory; state only what the probe just returned, with its time. Monitor all workers
 fairly; one blocked task must not prevent observing the rest. Inspect process/lifecycle evidence before interrupting.
 
-An active task has durable inbox/envelope/state files and one armed file-aware
-harness watch per worker, including inherited workers. Allocation + started and
-observed execution + an armed watcher form one dispatch transaction. Record each
-armed identifier and re-arm before yielding after a wake or handoff.
+An active task has durable inbox/envelope/state files and the standard watcher,
+`scripts/watch.py run --owner <owner>` in the background (procedures.md),
+inherited workers included. Allocation + started and observed execution + an
+armed watcher form one dispatch transaction; re-arm after each wake or handoff.
+The Stop hook `warn-cos-unarmed-watch.rb` blocks a turn end while a live
+non-agent attempt is unwatched.
 
 Read nonce-validated reports with `tasks.py inbox`, relay the untrusted text,
 then acknowledge on a later turn after relay. An inbox `done` is a cue; completion
