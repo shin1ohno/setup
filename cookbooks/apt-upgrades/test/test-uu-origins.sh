@@ -133,8 +133,10 @@ grep -q -- '--download-only' /var/lib/apt-upgrades/download.last 2>/dev/null && 
   && ok "T7 apt.systemd.daily update ran the download-only run through the wrapper (download.last, exit 0)" \
   || { ng "T7 download.last missing (apt.systemd.daily update exit $rc_u)"; ls -la /var/lib/apt-upgrades/; }
 [ ! -e /var/lib/apt-upgrades/install.last ] && ok "T7 the download-only run writes no install record" || ng "T7 the download-only run wrote install.last"
-ds=$(sed -n 's/^start=//p' /var/lib/apt-upgrades/download.last)
-blk=$(awk -v s="$(date -d "@$ds" '+%F %T')" 'substr($0,1,19) >= s' /var/log/unattended-upgrades/unattended-upgrades.log)
+# The download run's own lines, cut by the record's millisecond stamps (the T2
+# dry runs just before may have logged in the same second).
+ds=$(sed -n 's/^start_local=//p' /var/lib/apt-upgrades/download.last); de=$(sed -n 's/^end_local=//p' /var/lib/apt-upgrades/download.last)
+blk=$(awk -v s="$ds" -v e="$de" 'substr($0,1,23) >= s && substr($0,1,23) <= e' /var/log/unattended-upgrades/unattended-upgrades.log)
 printf '%s\n' "$blk" | grep -q 'Starting unattended upgrades script' && ! printf '%s\n' "$blk" | grep -qE 'All upgrades installed|No packages found' \
   && ok "T7 the download-only block has a start and no closing line" || { ng "T7 download-only block shape"; printf '%s\n' "$blk"; }
 daily install; rc_i=$?
