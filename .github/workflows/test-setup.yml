@@ -1059,19 +1059,6 @@ jobs:
         bash cookbooks/claude-code/files/hooks/test-cos-worker-state.sh \
           cookbooks/claude-code/files/hooks/cos-worker-state.rb
 
-    - name: Chief of Staff watcher guard hook regression suite
-      run: |
-        # hooks/warn-cos-unarmed-watch.rb (Stop) blocks a controller's turn end
-        # while a live hc / Herdr 1 worker has no armed watch.py watcher, and
-        # post-compact-remind.rb adds a CoS section in the same case. Both run
-        # the real watch.py status under a private HOME; both stay silent with
-        # no hc/Herdr env, a worker env, stop_hook_active, or a failing,
-        # hanging or garbage status.
-        bash cookbooks/claude-code/files/hooks/test-warn-cos-unarmed-watch.sh \
-          cookbooks/claude-code/files/hooks/warn-cos-unarmed-watch.rb \
-          cookbooks/claude-code/files/hooks/post-compact-remind.rb \
-          cookbooks/claude-code/files/skills/chief-of-staff/scripts/watch.py
-
     - name: File-memory mirror hook regression suite
       run: |
         # hooks/mirror-file-memory.rb talks to a python3 fake token + MCP server on

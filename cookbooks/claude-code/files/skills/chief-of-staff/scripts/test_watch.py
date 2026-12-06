@@ -334,5 +334,17 @@ class StatusTest(WatchCase):
         self.assertEqual(sorted(p.relative_to(self.state) for p in self.state.rglob("*")), before)
 
 
+class HookSuiteTest(unittest.TestCase):
+    """Run the hook-side suite here, so the CI ledger step covers both hooks too."""
+
+    def test_guard_hooks(self):
+        hooks = WATCH.resolve().parents[3] / "hooks"
+        result = subprocess.run(["bash", str(hooks / "test-warn-cos-unarmed-watch.sh"),
+                                 str(hooks / "warn-cos-unarmed-watch.rb"), str(hooks / "post-compact-remind.rb"),
+                                 str(WATCH)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout[-3000:] + result.stderr[-1000:])
+        self.assertRegex(result.stdout, r"passed=\d+ failed=0")
+
+
 if __name__ == "__main__":
     unittest.main()
