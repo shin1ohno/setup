@@ -974,7 +974,8 @@ class ReviewFixTest(Base):
                          + bash("b3", "gh pr merge 15 -R ghe.example.com/example/repo")
                          + bash("b4", "gh pr merge 16 -R HTTPS://WWW.GitHub.com/example/repo/")
                          + bash("b5", "gh api -iXPUT repos/example/repo/pulls/17/merge")
-                         + bash("b6", "gh api repos/example/repo/pulls/18/merge"))
+                         + bash("b6", "gh api repos/example/repo/pulls/18/merge")
+                         + bash("b7", "gh pr merge 19 -R https://WWW.GITHUB.COM/other/repo"))
         calls = []
         mm.snapshot(self.root, task, gh=fake_gh({7: pull()}, calls=calls))
         fetched = {a[0] for a in calls if "/pulls/" in a[0] and a[0].count("/") == 4}
