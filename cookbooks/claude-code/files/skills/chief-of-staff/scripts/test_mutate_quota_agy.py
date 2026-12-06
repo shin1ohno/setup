@@ -3,6 +3,7 @@
 import argparse
 import concurrent.futures
 import difflib
+import errno
 import json
 import os
 from pathlib import Path
@@ -719,16 +720,26 @@ def build_baseline(output):
     return baseline
 
 
+def _link_or_copy(src, dst):
+    try:
+        os.link(src, dst)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        shutil.copy2(src, dst)
+
+
 def mutate(output, baseline, row):
     name, filename, old, new, module = row
     directory = output / name
-    shutil.copytree(baseline, directory, ignore=shutil.ignore_patterns('__pycache__'))
+    shutil.copytree(baseline, directory, ignore=shutil.ignore_patterns('__pycache__'), copy_function=_link_or_copy)
     private(directory)
     target = directory / (filename if '/' in filename else SCRIPTS / filename)
     original = target.read_text()
     if original.count(old) != 1:
         raise ValueError('mutation anchor not unique: ' + name)
     changed = original.replace(old, new)
+    target.unlink()
     target.write_text(changed)
     (output / (name + '.diff')).write_text(''.join(difflib.unified_diff(
         original.splitlines(keepends=True), changed.splitlines(keepends=True),
