@@ -21,7 +21,7 @@ export FZF_DEFAULT_OPTS=$FZF_DEFAULT_OPTS"
 --layout=reverse
 --info=inline
 --border
---margin=1
+--margin=0,1
 --padding=1
 --prompt 'All> '
 --header 'CTRL-D: Directories / CTRL-F: Files'
