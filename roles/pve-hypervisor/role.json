@@ -1,6 +1,55 @@
 {
   "name": "pve-hypervisor",
-  "baseline": {"kind": ["pve-host"]},
-  "platforms": ["pve-host"],
-  "provides": [{"service": "node-metrics", "port": 9100, "probe": "http"}]
+  "platforms": [
+    "pve-host"
+  ],
+  "baseline": {
+    "kind": [
+      "pve-host"
+    ]
+  },
+  "cardinality": "n",
+  "movable": true,
+  "order": 100,
+  "params": {
+    "data_mounts": {
+      "type": "object-list",
+      "node": "pve_host.data_mounts",
+      "required": true,
+      "hardware": true
+    },
+    "service_nic": {
+      "type": "string",
+      "node": "pve_host.service_nic",
+      "required": true,
+      "hardware": true
+    }
+  },
+  "provides": [
+    {
+      "service": "node-metrics",
+      "port": 9100,
+      "probe": "http"
+    }
+  ],
+  "consumes": [
+    {
+      "service": "dns",
+      "lines": [
+        "cookbooks/pve-host/default.rb:228"
+      ]
+    }
+  ],
+  "secrets": {
+    "fleet": [
+      "<own ssm_prefix>/private",
+      "/host-registry/devices",
+      "/ssh-keys/devices/<seat>/public",
+      "/ssh-keys/orchestrator/public",
+      "/ssh-keys/break-glass/public"
+    ],
+    "operator_profile": [
+      "/tailscale/<key>-auth-key"
+    ]
+  }
 }

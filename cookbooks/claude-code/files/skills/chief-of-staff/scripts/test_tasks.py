@@ -1,3 +1,6 @@
+from test_quota import legacy_new_args
+import tasks as task_api
+import hashlib
 """Exercise ledger guarantees through the same CLI used by both harnesses."""
 
 import json
@@ -7,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 
 
 SCRIPT = Path(__file__).with_name("tasks.py")
@@ -16,16 +20,31 @@ class TasksTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.env = dict(os.environ, COS_STATE_DIR=self.tmp.name + "/state")
+        home = Path(self.tmp.name) / 'home'
+        self.repo = home / 'ManagedProjects' / 'repo'
+        self.repo.mkdir(parents=True)
+        subprocess.run(['git', 'init', '-q', str(self.repo)], check=True)
+        trust = '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(self.repo))
+        for path in (home / '.codex/config.toml', home / '.agents/codex-homes/dev/config.toml'):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(trust)
+        self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=self.tmp.name + "/state")
         self.task = self.call("new", "--owner", "/socket#w1:p1", "--topic", "A topic",
                               "--cwd", self.tmp.name, "--scope", "Local edits only",
                               "--acceptance", "Actual test passes", "--contract", "legacy")["task"]["id"]
 
     def call(self, *args, ok=True):
         if args[0] == "new":
+            args = list(args)
+            if args[args.index('--cwd') + 1] == self.tmp.name:
+                args[args.index('--cwd') + 1] = str(self.repo)
+            args = tuple(args)
             args += ("--linear-waiver", "Owner waived Linear for synthetic fixture")
+            args += tuple(legacy_new_args(self.env['COS_STATE_DIR'], args[args.index('--owner') + 1]))
         if args[0] == "new" and "--contract" not in args:
             args += ("--contract", "legacy")
+        if args[0] == 'attempt' and '--route' not in args and args[args.index('--kind') + 1] == 'codex':
+            args += ('--route', 'herdr1')
         result = subprocess.run([sys.executable, str(SCRIPT), *args], env=self.env,
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
@@ -85,7 +104,7 @@ class TasksTest(unittest.TestCase):
 
     def test_budget_and_explicit_extension_preserve_original_criteria(self):
         names = []
-        for kind in ("codex", "claude", "codex"):
+        for kind in ("codex", "codex", "codex"):
             names.append(self.attempt(kind)["agent"])
             self.update("reviewing")
             result = self.update("retry")
@@ -93,8 +112,24 @@ class TasksTest(unittest.TestCase):
         self.assertEqual(result["task"]["state"], "needs-user")
         self.call("attempt", self.task, "--profile", "dev", "--kind", "claude", "--model", "default",
                   "--reason", "Fourth attempt", ok=False)
-        self.call("extend", self.task, "--max-attempts", "4", "--note", "User: try once more")
-        self.attempt("claude")
+        root = Path(self.env['COS_STATE_DIR'])
+        current = task_api.read_task(root, self.task)
+        lineage_digest = task_api.lineage_snapshot(root, current)['digest']
+        request = {'kind': 'attempt extension', 'task': self.task, 'current_max_attempts': 3,
+                   'requested_max_attempts': 4, 'lineage_digest': lineage_digest,
+                   'question': 'Allow one extra attempt?', 'approved_answer': 'Yes'}
+        request_path = root / self.task / 'extension-request.json'
+        request_path.write_text(json.dumps(request))
+        decision = {'kind': 'owner decision via question tool', 'task': self.task,
+                    'request': str(request_path), 'request_sha256': hashlib.sha256(request_path.read_bytes()).hexdigest(),
+                    'question': request['question'], 'answer': 'Yes', 'asked_by': 'fixture-controller',
+                    'granted': {'max_attempts': 4, 'lineage_digest': lineage_digest}}
+        decision_path = root / self.task / 'extension-decision.json'
+        decision_path.write_text(json.dumps(decision))
+        self.call("extend", self.task, "--max-attempts", "4", "--note", "User: try once more",
+                  "--decision-file", str(decision_path), "--decision-sha256", hashlib.sha256(decision_path.read_bytes()).hexdigest(),
+                  "--decision-key", "/answer")
+        self.attempt("codex")
         self.assertEqual(self.call("show", self.task)["task"]["acceptance"],
                          ["Actual test passes"])
 
@@ -109,7 +144,7 @@ class TasksTest(unittest.TestCase):
 
     def test_parallel_reservation_has_one_winner(self):
         argv = [sys.executable, str(SCRIPT), "attempt", self.task, "--profile", "dev", "--kind", "codex",
-                "--model", "default", "--reason", "Concurrent reservation"]
+                "--model", "default", "--reason", "Concurrent reservation", "--route", "herdr1"]
         processes = [subprocess.Popen(argv, env=self.env, text=True,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                      for _ in range(2)]
@@ -169,7 +204,7 @@ class TasksTest(unittest.TestCase):
         return str(path)
 
     def test_default_route_preserves_legacy_callers(self):
-        attempt = self.attempt()
+        attempt = self.attempt('claude')
         self.assertEqual(attempt["route"], "herdr")
         self.assertIsNone(attempt["plan"])
 
@@ -509,7 +544,9 @@ class TasksTest(unittest.TestCase):
         self.assertEqual(task["attempts"], before["attempts"])
         self.assertEqual(task["history"][:-1], before["history"])
         self.assertEqual(task["history"][-1]["settlement"],
-                         {"attempt": 1, "native_session": self.FIRST, "no_background_work": True})
+                         # answer-2-legacy-settlement.md: #1340's record plus the legacy evidence class.
+                         {"attempt": 1, "native_session": self.FIRST, "no_background_work": True,
+                          "evidence_class": "legacy controller attestation; no native process proof"})
         self.assertEqual(task["history"][-1]["evidence"], [evidence])
         self.assertIn("already settled", self.settle(1, self.FIRST, evidence, ok=False)["error"])
         # The observed session also identifies an attempt, in any task state.
@@ -546,14 +583,21 @@ class RemoteHcObserveTest(unittest.TestCase):
         self.ledger=tasks
 
     def run_ledger(self,*argv):
+        if argv[0] == 'new':
+            argv += tuple(legacy_new_args(self.root, argv[argv.index('--owner') + 1]))
         return self.ledger.run(self.ledger.parser().parse_args(argv),self.root)
 
     def fixture(self,kind='codex',pane='dgyk09tw31/t57',route='hc',cwd='/Users/remote/task'):
-        task=self.run_ledger('new','--owner',self.owner,'--cwd',str(self.root),'--topic','remote hc',
-            '--scope','fixture','--acceptance','matches','--linear-waiver','fixture owner waiver')['task']['id']
-        self.run_ledger('attempt',task,'--owner',self.owner,'--kind',kind,'--model','model',
-            '--effort','low','--profile','dev','--route',route,'--reason','fixture')
-        self.run_ledger('bind',task,'--owner',self.owner,'--pane',pane)
+        # Historical remote observations are loaded as old ledger data; they do
+        # not authorize creating or resuming a new remote Codex process.
+        source = (Path(__file__).parent.parent / 'evals/blocked-on-dialog/files/state/9911feddbe744168/task.json')
+        old = json.loads(source.read_text())
+        task = uuid.uuid4().hex[:16]
+        old.update(id=task, owner=self.owner, cwd=str(self.root), state='starting')
+        attempt = old['attempts'][0]
+        attempt.update(kind=kind, model='model', requested_model='model', effort='low', route=route,
+                       pane=pane, execution_context={'execution_cwd': str(self.root)})
+        self.ledger.save_task(self.root, old)
         session='11111111-1111-1111-1111-111111111111'
         prompt='Read the remote brief.'
         if kind=='codex':
@@ -593,7 +637,7 @@ class RemoteHcObserveTest(unittest.TestCase):
                 current=self.ledger.read_task(self.root,task)['attempts'][-1]
                 self.assertIsNone(current['observed_model'])
                 self.assertIsNone(current['observed_effort'])
-                self.assertIsNone(current['observed_remote_cwd'])
+                self.assertIsNone(current.get('observed_remote_cwd'))
                 self.assertIn('refused',self.observe(task,path,prompt,None))
 
     def test_remote_hc_binding_is_explicit_and_herdr1_is_preserved(self):

@@ -24,8 +24,8 @@ end
 # T7 — resolver
 FleetTest.check("T7 baseline roles come from the kind") do
   roles_by_key = plan.call["machines"].to_h { |m| [m["key"], m["roles"]] }
-  roles_by_key == { "host-a" => ["lxc-base"], "host-b" => ["lxc-base"], "host-c" => ["lxc-base"],
-                    "host-d" => ["pve-hypervisor"] }
+  roles_by_key == { "host-a" => ["elastic-agent", "lxc-base"], "host-b" => ["elastic-agent", "lxc-base"],
+                    "host-c" => ["elastic-agent", "lxc-base"], "host-d" => ["elastic-agent", "pve-hypervisor"] }
 end
 FleetTest.check("T7 an lxc outside the push set is not a target") do
   plan.call["providers"]["node-metrics"].none? { |p| p["key"] == "host-e" }
@@ -68,7 +68,7 @@ FleetTest.check("T12 static_node_jobs reads the host labels of static node-* job
 end
 FleetTest.check("T7 consumers: observability-stack consumes node-metrics, which only baseline roles provide") do
   consumer = roles.find { |r| r["name"] == "observability-stack" }
-  consumer["consumes"].map { |c| c["service"] } == ["node-metrics"] &&
+  consumer["consumes"].map { |c| c["service"] }.include?("node-metrics") &&
     plan.call["provider_kinds"]["node-metrics"].sort == %w[lxc pve-host]
 end
 

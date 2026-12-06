@@ -1,0 +1,15 @@
+{
+  "name": "fleet-orchestrator",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 400,
+  "params": {},
+  "secrets": {
+    "fleet": [
+      "/ssh-keys/orchestrator/private"
+    ]
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "name": "subnet-router",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 100,
+  "params": {},
+  "needs": {
+    "nesting": true,
+    "tun": true
+  },
+  "observe": {
+    "agent_tags": [
+      "tailscale"
+    ]
+  },
+  "secrets": {
+    "fleet": [
+      "/host-registry/outputs/tailscale-tags",
+      "/host-registry/outputs/ssm-paths"
+    ],
+    "operator_profile": [
+      "/tailscale/<key>-auth-key"
+    ]
+  }
+}

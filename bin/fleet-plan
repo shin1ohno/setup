@@ -1,18 +1,37 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #
-# Fleet resolver v0 front end (Linear SH1-487). Reads the host registry, the
-# role files (roles/*/role.json) and the push set (hosts.json) and prints what
-# the resolver derives. Pure: no network unless --ssm.
+# Fleet resolver front end. Pure: no network unless --ssm or --pinned.
 #
+# Phase 2 (Linear SH1-487), from the host registry, the role files
+# (roles/*/role.json) and the push set (hosts.json); stays until phase 6:
 #   bin/fleet-plan table                          machines that are targets, with roles
 #   bin/fleet-plan where <service>                providers of a service
 #   bin/fleet-plan targets <service> [--file-sd]  scrape targets (file_sd JSON with --file-sd)
 #   bin/fleet-plan check-scrape                   push-set hosts no scrape job covers; exit 1 if any
+#   Inputs: --registry <file> or --ssm (aws ssm get-parameter /host-registry/devices,
+#   30 s limit); --push-set <hosts.json> (default: the orchestrator's);
+#   --roles-dir, --prometheus, --policy, --alerts-dir default to this repo.
 #
-# Inputs: --registry <file> or --ssm (aws ssm get-parameter /host-registry/devices,
-# 30 s limit); --push-set <hosts.json> (default: the orchestrator's);
-# --roles-dir, --prometheus, --policy, --alerts-dir default to this repo.
+# Phase 4 (role split, plan section 5.1 C1), from the schema-3 inventory:
+#   bin/fleet-plan table --inventory <file>|--pinned     managed machines: kind, state, ring,
+#                                                        converge mode, ip, roles in converge order
+#   bin/fleet-plan slice <key> --inventory <file>|--pinned
+#                                                        the machine's slice as canonical JSON
+#                                                        (lib/fleet/slice.rb); null when planned
+#   bin/fleet-plan check-mirror --inventory <file>|--pinned [--push-set F] [--entries-dir D]
+#                                                        the inventory against today's binding: the
+#                                                        push set equals the hosts.json rows (ip,
+#                                                        ct_id, canary), each entry recipe's explicit
+#                                                        roles, lxc_entry tags and inputs, and the
+#                                                        instance parameters it sets (or the role
+#                                                        defaults it does not override) equal the
+#                                                        machine's; exit 1 on any difference
+#   bin/fleet-plan diff --from <file> --to <file>        per machine: roles and parameters, hostnames,
+#                                                        ip, converge, state, ring; push set and canary
+#   --inventory takes an envelope or a plain body. --pinned reads fleet/pin.json
+#   (--pin FILE), fetches /host-registry/inventory:<version> (aws, 30 s limit) and
+#   refuses unless its digest, byte length and schema equal the pin's.
 # The ignored-entry count goes to stderr so stdout stays machine-readable.
 require "json"
 require "optparse"
@@ -24,6 +43,24 @@ Encoding.default_external = Encoding::UTF_8
 REPO = File.expand_path("..", __dir__)
 require_relative "../lib/fleet/resolver"
 require_relative "../lib/fleet/sd_render"
+require_relative "../lib/fleet/inventory"
+require_relative "../lib/fleet/slice"
+
+# Top-level cookbooks of an entry recipe -> the role that now holds them
+# (plan section 2.2). Cookbook names only; the binding itself is read from
+# the entry recipes and hosts.json. Dependencies an entry includes beside its
+# service cookbook map to nil (part of the role, not a role of their own).
+ENTRY_COOKBOOK_ROLES = {
+  "lxc-monitoring" => "observability-stack", "auto-mitamae-orchestrator" => "fleet-orchestrator",
+  "self-heal-observer" => "self-heal-observer", "lxc-elasticsearch" => "elasticsearch-node", "lxc-kibana" => "kibana",
+  "lxc-apm-server" => "apm-server", "lxc-es-memory" => "memory-store", "lxc-hydra" => "hydra-server",
+  "lxc-consent" => "consent-app", "lxc-weave" => "weave", "lxc-roon-mcp" => "roon-mcp", "lxc-roon" => "roon-server",
+  "lxc-samba" => "samba-server", "s3-backup" => "s3-backup", "obsidian_file_sync" => "obsidian-sync",
+  "lxc-homebridge" => "homebridge", "unbound" => "dns-resolver", "unbound-watchdog" => "dns-watchdog",
+  "lxc-pro-router" => "subnet-router", "lxc-dev-workstation" => "dev-workstation", "self-heal-loops" => "self-heal-loops",
+  "memory-mirror" => "memory-mirror-client", "mac-block-tracker" => "mac-block-tracker", "pve-host" => "pve-hypervisor",
+  "awscli" => nil, "ssh-keys" => nil, "lxc-systemd-hardening-fix" => nil, "gate-report" => nil,
+}.freeze
 
 opts = {
   push_set: "#{REPO}/cookbooks/auto-mitamae-orchestrator/files/hosts.json",
@@ -31,14 +68,26 @@ opts = {
   prometheus: "#{REPO}/cookbooks/lxc-monitoring/files/prometheus.yml",
   policy: "#{REPO}/config/host-policy.json",
   alerts_dir: "#{REPO}/cookbooks/lxc-monitoring/files/alerts",
+  entries_dir: "#{REPO}/pve",
+  cookbooks_dir: "#{REPO}/cookbooks",
+  pin: "#{REPO}/fleet/pin.json",
 }
 parser = OptionParser.new do |o|
   o.banner = "usage: bin/fleet-plan (table | where <service> | targets <service> [--file-sd] | check-scrape) " \
-             "(--registry <file> | --ssm) [--push-set <hosts.json>]"
+             "(--registry <file> | --ssm) [--push-set <hosts.json>]\n" \
+             "       bin/fleet-plan (table | slice <key> | check-mirror) (--inventory <file> | --pinned)\n" \
+             "       bin/fleet-plan diff --from <inventory> --to <inventory>"
   o.on("--registry FILE") { |v| opts[:registry] = v }
   o.on("--ssm") { opts[:ssm] = true }
+  o.on("--inventory FILE") { |v| opts[:inventory] = v }
+  o.on("--pinned") { opts[:pinned] = true }
+  o.on("--pin FILE") { |v| opts[:pin] = v }
+  o.on("--from FILE") { |v| opts[:from] = v }
+  o.on("--to FILE") { |v| opts[:to] = v }
   o.on("--push-set FILE") { |v| opts[:push_set] = v }
   o.on("--roles-dir DIR") { |v| opts[:roles_dir] = v }
+  o.on("--entries-dir DIR") { |v| opts[:entries_dir] = v }
+  o.on("--cookbooks-dir DIR") { |v| opts[:cookbooks_dir] = v }
   o.on("--prometheus FILE") { |v| opts[:prometheus] = v }
   o.on("--policy FILE") { |v| opts[:policy] = v }
   o.on("--alerts-dir DIR") { |v| opts[:alerts_dir] = v }
@@ -46,19 +95,309 @@ parser = OptionParser.new do |o|
 end
 args = parser.parse(ARGV)
 cmd = args.shift
-abort parser.banner unless %w[table where targets check-scrape].include?(cmd) && (opts[:registry].nil? ^ opts[:ssm].nil?)
-service = args.shift || "node-metrics"
 
-registry_text =
-  if opts[:ssm]
-    region = JSON.parse(File.read("#{REPO}/cookbooks/ssh-keys/files/aws-config.json"))["aws_region"]
-    out = IO.popen(["timeout", "30", "aws", "ssm", "get-parameter", "--name", "/host-registry/devices",
-                    "--query", "Parameter.Value", "--output", "text", "--region", region], &:read)
-    abort "fleet-plan: aws ssm get-parameter /host-registry/devices failed (exit #{$?.exitstatus})" unless $?.success?
-    out
+def region
+  JSON.parse(File.read("#{REPO}/cookbooks/ssh-keys/files/aws-config.json"))["aws_region"]
+end
+
+def ssm_value(name)
+  out = IO.popen(["timeout", "30", "aws", "ssm", "get-parameter", "--name", name,
+                  "--query", "Parameter.Value", "--output", "text", "--region", region], &:read)
+  abort "fleet-plan: aws ssm get-parameter #{name} failed (exit #{$?.exitstatus})" unless $?.success?
+  out.chomp
+end
+
+def load_inventory(opts)
+  if opts[:pinned]
+    abort "fleet-plan: --pinned needs #{opts[:pin]}" unless File.exist?(opts[:pin])
+    pin = Fleet::Inventory.check_pin_shape(JSON.parse(File.read(opts[:pin])))
+    decoded = Fleet::Inventory.decode_envelope(ssm_value("#{Fleet::Inventory::PARAMETER}:#{pin["inventory"]["version"]}"))
+    Fleet::Inventory.verify_pin(decoded, pin)
   else
-    File.read(opts[:registry])
+    Fleet::Inventory.load(opts[:inventory])
   end
+rescue Fleet::Inventory::Error, JSON::ParserError, Errno::ENOENT => e
+  abort "fleet-plan: #{e.class.name.split("::").last}: #{e.message}"
+end
+
+def load_roles(dir)
+  Dir.glob("#{dir}/*/role.json").sort.map { |f| JSON.parse(File.read(f)) }
+end
+
+def role_order(idx, names)
+  names.sort_by { |n| [idx[n] ? idx[n]["order"].to_i : 0, n] }
+end
+
+# Explicit roles, lxc_entry tags and elastic_agent_extra inputs of one entry
+# recipe, read statically (top-level lines only; comments and method bodies
+# are skipped). Unknown cookbooks are reported, never guessed.
+def entry_binding(path)
+  roles = []
+  unknown = []
+  # Comment lines go first: a comment inside the lxc_entry call may end in ")".
+  text = File.read(path).lines.reject { |l| l =~ /\A\s*#/ }.join
+  text.each_line do |line|
+    line.scan(/\binclude_cookbook\s+"([^"]+)"/) do |m|
+      cb = m[0].split("::").first
+      if ENTRY_COOKBOOK_ROLES.key?(cb)
+        r = ENTRY_COOKBOOK_ROLES[cb]
+        roles << r if r && !roles.include?(r)
+      else
+        unknown << cb
+      end
+    end
+  end
+  call = text[/^lxc_entry\((.*?)\)\s*$/m, 1]
+  tags = call && call[/tags:\s*\[([^\]]*)\]/, 1]&.scan(/"([^"]+)"/)&.flatten
+  inputs = call ? call.scan(/enable_([a-z_]+)_integration:\s*true/).flatten.sort : []
+  { roles: roles, unknown: unknown, lxc_entry: !call.nil?, tags: tags, inputs: inputs }
+end
+
+# Instance parameters an entry recipe sets today, against the slice: for
+# every non-derived parameter of the machine's roles whose node path is
+# <hash>.<key>, the entry's literal `<hash>: { ... <key>: <literal> ... }`
+# (a string, true, false or an integer) when it has one, else the role
+# default, else the cookbook default the recipe falls back to
+# (`node.dig(:<hash>, :<key>) || <literal>` in cookbooks/, the hardware
+# facts kept there until phase 7, such as the PVE host's data_mounts).
+# {node path => [expected value, slice value]}; a parameter with none of the
+# three is skipped.
+def entry_params(text, idx, slice, cookbooks_dir)
+  text = text.lines.reject { |l| l =~ /\A\s*#/ }.join
+  out = {}
+  unreadable = []
+  slice["roles"].each do |r|
+    ((idx[r["name"]] || {})["params"] || {}).each_value do |pd|
+      next if pd["derive"] && pd["derive"] != "agent_tags"
+      hash, key = pd["node"].split(".", 2)
+      next if key.nil? || key.include?(".")
+      lit, problem = entry_literal(text, hash, key)
+      if problem
+        unreadable << problem
+        next
+      end
+      want = if lit then JSON.parse(lit)
+             elsif pd.key?("default") then pd["default"]
+             else
+               fallback = cookbook_default(cookbooks_dir, hash, key)
+               if fallback.equal?(NO_DEFAULT)
+                 # Fail closed: a parameter with no entry literal and no role
+                 # default must have a readable cookbook fallback (unless it
+                 # is derived), or the comparison would silently skip it.
+                 unreadable << "cannot read the cookbook fallback of #{pd["node"]} (node.dig(:#{hash}, :#{key}) || <literal> in cookbooks/)" unless pd["derive"]
+                 next
+               end
+               fallback
+             end
+      out[pd["node"]] = [want, slice["params"][pd["node"]]]
+    end
+  end
+  [out, unreadable]
+end
+
+# The entry's literal for <hash>.<key>: [json literal or nil, problem or nil].
+# Each `<hash>: { ... }` is read with balanced braces. A scalar value (a
+# string, true, false or an integer) is returned; a key whose value is not a
+# scalar, or a key inside a hash the reader cannot take apart, is a problem
+# rather than a silent fallback to the role or cookbook default.
+def entry_literal(text, hash, key)
+  pos = 0
+  while (m = text.match(/\b#{Regexp.escape(hash)}:\s*\{/, pos))
+    start = m.end(0) - 1
+    depth = 0
+    stop = nil
+    (start...text.size).each do |n|
+      c = text[n]
+      depth += 1 if c == "{"
+      depth -= 1 if c == "}"
+      if depth.zero?
+        stop = n
+        break
+      end
+    end
+    return [nil, "cannot read the entry's #{hash}: { ... } (unbalanced braces)"] unless stop
+    body = text[(start + 1)...stop]
+    if body =~ /(?:\A|[\s,{])#{Regexp.escape(key)}:\s*/
+      value_at = Regexp.last_match.end(0)
+      scalar = body[value_at..][/\A("(?:[^"\\]|\\.)*"|true|false|-?\d+)\s*(?:,|\z)/, 1]
+      return [scalar, nil] if scalar
+      return [nil, "cannot read the entry's #{hash}.#{key} (not a string, boolean or integer literal)"]
+    end
+    pos = stop + 1
+  end
+  [nil, nil]
+end
+
+NO_DEFAULT = Object.new.freeze
+
+# The literal after `node.dig(:<hash>, :<key>) ||` in a cookbook recipe:
+# a string, integer, boolean, or a bracketed Ruby array/hash of those
+# (symbol keys, comments, trailing commas), parsed as JSON. NO_DEFAULT when
+# no recipe has one or it is not such a literal.
+def cookbook_default(dir, hash, key)
+  Dir.glob("#{dir}/*/*.rb").sort.each do |f|
+    text = File.read(f)
+    i = text.index(/node\.dig\(:#{Regexp.escape(hash)}, :#{Regexp.escape(key)}\)\s*\|\|\s*/) or next
+    rest = text[(i + Regexp.last_match(0).size)..]
+    if (m = rest.match(/\A("(?:[^"\\]|\\.)*"|true|false|-?\d+)/))
+      return JSON.parse(m[1])
+    end
+    next unless rest.start_with?("[", "{")
+    depth = 0
+    lit = nil
+    rest.each_char.with_index do |c, n|
+      depth += 1 if "[{".include?(c)
+      depth -= 1 if "]}".include?(c)
+      if depth.zero?
+        lit = rest[0..n]
+        break
+      end
+    end
+    next unless lit
+    json = lit.gsub(/#[^\n"]*$/, "").gsub(/([A-Za-z_][A-Za-z0-9_]*):\s/) { "\"#{Regexp.last_match(1)}\": " }.gsub(/,(\s*[\]}])/) { Regexp.last_match(1) }
+    begin
+      return JSON.parse(json)
+    rescue JSON::ParserError
+      next
+    end
+  end
+  NO_DEFAULT
+end
+
+def short(v)
+  v.is_a?(String) ? v : JSON.generate(v)
+end
+
+case cmd
+when "slice", "check-mirror"
+  abort parser.banner unless opts[:inventory].nil? ^ opts[:pinned].nil?
+when "diff"
+  abort parser.banner unless opts[:from] && opts[:to]
+when "table"
+  abort parser.banner unless [opts[:registry], opts[:ssm], opts[:inventory], opts[:pinned]].compact.size == 1
+when "where", "targets", "check-scrape"
+  abort parser.banner unless opts[:registry].nil? ^ opts[:ssm].nil?
+else
+  abort parser.banner
+end
+
+if cmd == "diff"
+  a = load_inventory(opts.merge(inventory: opts[:from], pinned: nil))["body"]["machines"]
+  b = load_inventory(opts.merge(inventory: opts[:to], pinned: nil))["body"]["machines"]
+  changes = 0
+  (a.keys | b.keys).sort.each do |k|
+    x = a[k]
+    y = b[k]
+    if x.nil? || y.nil?
+      puts "#{k}\t#{x.nil? ? "added" : "removed"}"
+      changes += 1
+      next
+    end
+    %w[kind managed state ring ip hostnames converge roles].each do |f|
+      next if x[f] == y[f]
+      puts "#{k}\t#{f}\t#{x[f].nil? ? "-" : short(x[f])} -> #{y[f].nil? ? "-" : short(y[f])}"
+      changes += 1
+    end
+  end
+  pa = Fleet::Inventory.push_set("machines" => a)
+  pb = Fleet::Inventory.push_set("machines" => b)
+  puts "push-set\t+#{(pb - pa).join(",")}\t-#{(pa - pb).join(",")}" unless pa == pb
+  ca = Fleet::Inventory.canaries("machines" => a)
+  cb = Fleet::Inventory.canaries("machines" => b)
+  puts "canary\t#{ca.join(",")} -> #{cb.join(",")}" unless ca == cb
+  puts "no changes" if changes.zero? && pa == pb && ca == cb
+  exit 0
+end
+
+if opts[:inventory] || opts[:pinned]
+  decoded = load_inventory(opts)
+  body = decoded["body"]
+  roles = load_roles(opts[:roles_dir])
+  idx = Fleet::Resolver.role_index(roles)
+  machines = body["machines"]
+  case cmd
+  when "table"
+    machines.keys.sort.each do |k|
+      m = machines[k]
+      next unless m["managed"] == true
+      names = role_order(idx, Fleet::Resolver.held_names(idx, m))
+      names = [] if m["state"] == "planned" && !m["roles"]
+      mode = (m["converge"] || {})["mode"]
+      puts [k, m["kind"], m["state"], m["ring"], mode, m["ip"] || "-", names.join(",")].join("\t")
+    end
+  when "slice"
+    key = args.shift or abort "fleet-plan: slice needs a machine key"
+    begin
+      s = Fleet::Resolver.slice(inventory: body, roles: roles, machine: key)
+    rescue Fleet::Resolver::Error => e
+      abort "fleet-plan: #{e.message}"
+    end
+    puts Fleet::Resolver.canonical_json(s)
+  when "check-mirror"
+    problems = []
+    rows = JSON.parse(File.read(opts[:push_set]))
+    labels = rows.map { |r| r["label"] }.sort
+    push = Fleet::Inventory.push_set(body)
+    problems << "push set #{push.join(",")} differs from the hosts.json labels #{labels.join(",")}" unless push == labels
+    rows.each do |r|
+      m = machines[r["label"]]
+      next problems << "#{r["label"]}: hosts.json row has no inventory entry" unless m
+      problems << "#{r["label"]}: ip #{m["ip"].inspect} differs from hosts.json #{r["host"].inspect}" unless m["ip"] == r["host"]
+      problems << "#{r["label"]}: ct_id #{m["ct_id"].inspect} differs from hosts.json #{r["ct_id"].inspect}" unless m["ct_id"] == r["ct_id"]
+    end
+    canary_rows = rows.select { |r| r["canary"] == true }.map { |r| r["label"] }.sort
+    canary_inv = Fleet::Inventory.canaries(body)
+    problems << "canary #{canary_inv.join(",")} differs from hosts.json #{canary_rows.join(",")}" unless canary_inv == canary_rows
+    by_entry = {}
+    rows.each { |r| by_entry[File.basename(r["role"].to_s)] = r["label"] }
+    entries = Dir.glob("#{opts[:entries_dir]}/*.rb").sort
+    entries.each do |path|
+      file = File.basename(path)
+      key = by_entry[file] || file.sub(/\.rb\z/, "").sub(/\Alxc-/, "")
+      m = machines[key]
+      next problems << "#{file}: no inventory entry #{key}" unless m
+      bind = entry_binding(path)
+      bind[:unknown].each { |cb| problems << "#{file}: cookbook #{cb} maps to no role (bin/fleet-plan ENTRY_COOKBOOK_ROLES)" }
+      base = Fleet::Resolver.baselines(idx, m["kind"])
+      want = (bind[:roles] - base).sort
+      have = ((m["roles"] || []).map { |e| e["role"] } - base).sort
+      problems << "#{key}: explicit roles #{have.join(",")} differ from #{file}'s #{want.join(",")}" unless want == have
+      next unless bind[:lxc_entry] && push.include?(key)
+      begin
+        s = Fleet::Resolver.slice(inventory: body, roles: roles, machine: key)
+      rescue Fleet::Resolver::Error => e
+        next problems << "#{key}: #{e.message}"
+      end
+      compared, unreadable = entry_params(File.read(path), idx, s, opts[:cookbooks_dir])
+      unreadable.each { |u| problems << "#{key}: #{u}" }
+      compared.each do |node_path, (want_v, have_v)|
+        problems << "#{key}: #{node_path} #{have_v.inspect} differs from #{file}'s #{want_v.inspect}" unless want_v == have_v
+      end
+      tags = s["params"]["elastic_agent.tags"]
+      problems << "#{key}: elastic-agent tags #{tags.inspect} differ from #{file}'s #{bind[:tags].inspect}" unless tags == bind[:tags]
+      inputs = s["params"].keys.grep(/\Aelastic_agent\.enable_(.+)_integration\z/) { Regexp.last_match(1) }.sort
+      problems << "#{key}: elastic-agent inputs #{inputs.inspect} differ from #{file}'s #{bind[:inputs].inspect}" unless inputs == bind[:inputs]
+    end
+    (machines.keys.sort - entries.map { |p| by_entry[File.basename(p)] || File.basename(p, ".rb").sub(/\Alxc-/, "") }).each do |k|
+      m = machines[k]
+      next unless m["managed"] == true && %w[lxc pve-host].include?(m["kind"])
+      problems << "#{k}: managed #{m["kind"]} entry has no entry recipe"
+    end
+    if problems.empty?
+      puts "OK: push set (#{push.size}), ip, ct_id, canary and the roles of #{entries.size} entry recipes equal the inventory"
+    else
+      problems.each { |p| puts "mismatch\t#{p}" }
+      warn "FAIL: #{problems.size} difference(s) between the inventory and hosts.json / the entry recipes"
+      exit 1
+    end
+  else
+    abort parser.banner
+  end
+  exit 0
+end
+
+service = args.shift || "node-metrics"
+registry_text = opts[:ssm] ? ssm_value("/host-registry/devices") : File.read(opts[:registry])
 inputs = Fleet::SdRender.inputs(roles_dir: opts[:roles_dir], push_set: opts[:push_set], alerts_dir: opts[:alerts_dir],
                                  prometheus_yml: opts[:prometheus], policy: opts[:policy])
 registry = JSON.parse(registry_text)

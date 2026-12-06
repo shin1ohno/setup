@@ -1,3 +1,4 @@
+from test_quota import legacy_new_args
 """Execute the documented remote blocks against local, isolated host-shaped fakes."""
 import json
 import copy
@@ -209,7 +210,7 @@ except OSError:sys.exit(1)
         def reserve():
             task=tasks.run(tasks.parser().parse_args(['new','--owner',world.owner,'--topic','remote',
                 '--cwd',str(self.root),'--scope','fixture','--acceptance','fixture',
-                '--linear-waiver','fixture']),state)['task']
+                '--linear-waiver','fixture', *legacy_new_args(state, world.owner)]),state)['task']
             tasks.run(tasks.parser().parse_args(['attempt',task['id'],'--owner',world.owner,
                 '--kind','claude','--model','haiku','--effort','low','--profile','common','--reason','fixture']),state)
             return tasks.read_task(state,task['id'])

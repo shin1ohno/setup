@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
 """Owned worker allocations. The caller holds tasks.py's ledger lock."""
 import copy
+import grp
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path, PurePosixPath
 import pwd
 import re
 import secrets
 import selectors
+import shlex
+import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
+import uuid
 from datetime import datetime, timezone
 
 LIMIT = 2 * 1024 * 1024
@@ -21,6 +28,635 @@ DOC_LIMIT = 1024 * 1024
 # How long an unanswered group creation must stay quiet before group-settle.
 SETTLE_QUIET_SECONDS = 30
 CONTROLLER_ENV = {'COS_CONTROLLER_PANE', 'COS_CONTROLLER_SESSION'}
+SETTLEMENT_EVIDENCE_CLASS = 'group/session empty and attribution scan clean; detached unattributable descendants not observable (cooperative policy residual)'
+# Controller amendment answer-2-legacy-settlement.md: a legacy (no native start) settle keeps
+# its f7fe2ec record and says what it is; no managed consumer may accept this class.
+LEGACY_SETTLEMENT_CLASS = 'legacy controller attestation; no native process proof'
+
+
+def validate_install_tree(installs_root, executable):
+    """Require user-owned, non-world-writable native installation components."""
+    root = Path(installs_root).resolve(strict=True)
+    binary = Path(executable).resolve(strict=True)
+    if not root.is_absolute() or not binary.is_relative_to(root) or binary == root:
+        raise ValueError('unsupported_codex_installation: native executable escapes mise installs')
+    uid, primary_gid = os.getuid(), os.getgid()
+    username = pwd.getpwuid(uid).pw_name
+    parts = [root]
+    current = root
+    for component in binary.relative_to(root).parts:
+        current = current / component
+        parts.append(current)
+    for index, path in enumerate(parts):
+        info = os.lstat(path)
+        expected_type = stat.S_ISREG(info.st_mode) if index == len(parts) - 1 else stat.S_ISDIR(info.st_mode)
+        private_group = False
+        if info.st_gid == primary_gid:
+            try:
+                group = grp.getgrgid(info.st_gid)
+            except KeyError:
+                group = None
+            private_group = bool(group and group.gr_name == username and not group.gr_mem)
+        if (not expected_type or info.st_uid != uid or info.st_mode & 0o002
+                or (info.st_mode & 0o020 and not private_group)):
+            raise ValueError(f'unsupported_codex_installation: unsafe {path} mode {stat.S_IMODE(info.st_mode):04o}')
+    if not parts[-1].stat().st_mode & 0o111:
+        raise ValueError(f'unsupported_codex_installation: not executable {binary}')
+    return binary
+
+
+def codex_repository(cwd, owner_home, *, deadline=None):
+    """Validate the selected local repository and any worktree backlinks."""
+    cwd, owner_home = Path(cwd), Path(owner_home)
+    if not cwd.is_absolute() or not owner_home.is_absolute() or cwd.resolve(strict=True) != cwd:
+        raise ValueError('Codex cwd must be an existing canonical absolute directory')
+    if not cwd.is_dir():
+        raise ValueError('Codex cwd is not a directory')
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')
+    for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'):
+        env.pop(key, None)
+    def git(*args):
+        try:
+            timeout = 10 if deadline is None else min(10, deadline - time.monotonic())
+            if timeout <= 0:
+                raise ValueError('repository verification deadline exceeded')
+            result = subprocess.run(['git', '-C', str(cwd), *args], env=env, check=True,
+                                    capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError('Codex cwd is not a valid local repository') from error
+        return result.stdout.removesuffix('\n')
+    if git('rev-parse', '--is-bare-repository') != 'false':
+        raise ValueError('Codex cwd cannot be a bare repository')
+    root = Path(git('rev-parse', '--show-toplevel')).resolve(strict=True)
+    if not cwd.is_relative_to(root):
+        raise ValueError('Codex cwd is outside its reported worktree')
+    gitdir = Path(git('rev-parse', '--path-format=absolute', '--git-dir')).resolve(strict=True)
+    common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve(strict=True)
+    managed = (owner_home / 'ManagedProjects').resolve(strict=True)
+    main = common.parent
+    if (common.name != '.git' or not common.is_dir() or main.parent != managed
+            or (main / '.git').is_symlink() or (main / '.git').resolve(strict=True) != common):
+        raise ValueError('Codex repository main checkout is not under ManagedProjects')
+    if root != main:
+        marker = root / '.git'
+        if marker.is_symlink() or not marker.is_file():
+            raise ValueError('Codex worktree marker is missing or unsafe')
+        content = marker.read_text(encoding='utf-8').removesuffix('\n')
+        if not content.startswith('gitdir: '):
+            raise ValueError('Codex worktree marker is malformed')
+        marker_target = Path(content[len('gitdir: '):])
+        if not marker_target.is_absolute():
+            marker_target = marker.parent / marker_target
+        backlink = (gitdir / 'gitdir').read_text(encoding='utf-8').removesuffix('\n')
+        common_link = (gitdir / 'commondir').read_text(encoding='utf-8').removesuffix('\n')
+        if (marker_target.resolve(strict=True) != gitdir or Path(backlink).resolve(strict=True) != marker
+                or (gitdir / common_link).resolve(strict=True) != common
+                or gitdir.parent != common / 'worktrees'):
+            raise ValueError('Codex worktree backlinks do not match its main repository')
+    elif gitdir != common:
+        raise ValueError('Codex main checkout Git metadata differs')
+    return {'cwd': str(cwd), 'root': str(root), 'gitdir': str(gitdir),
+            'common_dir': str(common), 'main_root': str(main), 'managed_root': str(managed)}
+
+
+def codex_trust_evidence(cwd, owner_home, profile_config, *, deadline=None):
+    """Compare source-owned main/profile trust without adding runtime grants."""
+    facts = codex_repository(cwd, owner_home, deadline=deadline)
+    def project_tables(path, label):
+        try:
+            data = read_bytes(path, limit=1024 * 1024)
+            document = tomllib.loads(data.decode('utf-8'))
+            projects = document.get('projects', {})
+            if not isinstance(projects, dict) or any(not isinstance(value, dict) for value in projects.values()):
+                raise ValueError('invalid project table')
+            return projects
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            raise ValueError(f'codex_trust_converge_required: {label} {cwd}; converge required') from error
+    main = project_tables(Path(owner_home) / '.codex' / 'config.toml', 'main')
+    profile = project_tables(profile_config, 'profile')
+    trusted = lambda projects: {key for key, value in projects.items() if value.get('trust_level') == 'trusted'}
+    if not trusted(profile).issubset(trusted(main)):
+        raise ValueError(f'codex_trust_converge_required: profile subset {cwd}; converge required')
+    main_key = str(cwd) if str(cwd) in main else facts['main_root']
+    profile_key = str(cwd) if str(cwd) in profile else facts['main_root']
+    if main.get(main_key, {}).get('trust_level') != 'trusted':
+        raise ValueError(f'codex_trust_converge_required: main {main_key}; converge required')
+    if profile.get(profile_key, {}).get('trust_level') != 'trusted':
+        raise ValueError(f'codex_trust_converge_required: profile {profile_key}; converge required')
+    facts['main_projects_sha256'] = hashlib.sha256(compact(main).encode()).hexdigest()
+    facts['profile_projects_sha256'] = hashlib.sha256(compact(profile).encode()).hexdigest()
+    return facts
+
+
+def workspace_facts(cwd, owner_home, base_commit, *, require_clean=True, deadline=None):
+    facts = codex_repository(cwd, owner_home, deadline=deadline)
+    if facts['root'] == facts['main_root']:
+        raise ValueError('repository_write requires a dedicated worktree')
+    if not isinstance(base_commit, str) or not re.fullmatch(r'(?:[a-f0-9]{40}|[a-f0-9]{64})', base_commit):
+        raise ValueError('workspace base commit is invalid')
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')
+    for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'):
+        env.pop(key, None)
+    def git(*args):
+        try:
+            timeout = 10 if deadline is None else min(10, deadline - time.monotonic())
+            if timeout <= 0:
+                raise ValueError('workspace verification deadline exceeded')
+            return subprocess.run(['git', '-C', facts['root'], *args], env=env, check=True,
+                                  capture_output=True, timeout=timeout).stdout
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError('workspace Git facts cannot be verified') from error
+    branch = git('symbolic-ref', '--quiet', '--short', 'HEAD').decode('utf-8').removesuffix('\n')
+    head = git('rev-parse', '--verify', 'HEAD').decode('ascii').strip()
+    if branch in {'main', 'master'} or not branch:
+        raise ValueError('workspace requires a dedicated task branch')
+    git('merge-base', '--is-ancestor', base_commit, head)
+    if require_clean and git('status', '--porcelain=v1', '-z', '--untracked-files=all'):
+        raise ValueError('workspace ownership requires a clean worktree')
+    facts.update(branch=branch, head=head, base_commit=base_commit)
+    return facts
+
+
+def read_scope_snapshot(cwd):
+    """Capture Git status and untracked identities without modifying the checkout."""
+    cwd = Path(cwd)
+    if not cwd.is_absolute() or cwd.resolve(strict=True) != cwd:
+        raise ValueError('read-only scope cwd is not canonical')
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0')
+    for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'):
+        env.pop(key, None)
+    def git(*args):
+        try:
+            return subprocess.run(['git', '-C', str(cwd), *args], env=env, check=True,
+                                  capture_output=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError('read-only scope Git status is unavailable') from error
+    root_raw = git('rev-parse', '--show-toplevel').removesuffix(b'\n')
+    root = Path(os.fsdecode(root_raw))
+    if not root.is_absolute() or root.resolve(strict=True) != root or not cwd.is_relative_to(root):
+        raise ValueError('read-only scope repository identity changed')
+    def status():
+        raw = git('status', '--porcelain=v1', '-z', '--untracked-files=all')
+        records = raw.split(b'\0')
+        if records[-1] != b'':
+            raise ValueError('read-only scope status is incomplete')
+        entries, index = {}, 0
+        while index < len(records) - 1:
+            entry = records[index]
+            if len(entry) < 4 or entry[2:3] != b' ':
+                raise ValueError('read-only scope status is malformed')
+            code, name = entry[:2], os.fsdecode(entry[3:])
+            if not name or name in entries:
+                raise ValueError('read-only scope status has ambiguous paths')
+            entries[name] = os.fsdecode(code)
+            index += 1
+            if b'R' in code or b'C' in code:
+                if index >= len(records) - 1:
+                    raise ValueError('read-only scope rename is incomplete')
+                prior = os.fsdecode(records[index])
+                if not prior or prior in entries:
+                    raise ValueError('read-only scope rename is ambiguous')
+                entries[prior] = 'rename-source'
+                index += 1
+        return raw, entries
+    before, entries = status()
+    untracked = {}
+    for name, code in entries.items():
+        if code != '??':
+            continue
+        path = root / name
+        if not path.is_relative_to(root) or '..' in Path(name).parts:
+            raise ValueError('untracked path leaves read-only scope')
+        info = path.lstat()
+        identity = {'device': info.st_dev, 'inode': info.st_ino, 'mode': info.st_mode,
+                    'size': info.st_size, 'mtime_ns': info.st_mtime_ns}
+        if stat.S_ISREG(info.st_mode):
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                opened = os.fstat(descriptor)
+                if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != (
+                        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns):
+                    raise ValueError('untracked scope entry was replaced')
+                digest = hashlib.sha256()
+                while chunk := os.read(descriptor, 1024 * 1024):
+                    digest.update(chunk)
+                ended = os.fstat(descriptor)
+                if (ended.st_dev, ended.st_ino, ended.st_size, ended.st_mtime_ns) != (
+                        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns):
+                    raise ValueError('untracked scope entry changed while hashing')
+                identity['sha256'] = digest.hexdigest()
+            finally:
+                os.close(descriptor)
+        elif stat.S_ISLNK(info.st_mode):
+            identity['link'] = os.readlink(path)
+        else:
+            raise ValueError('untracked scope entry is not a file or symlink')
+        current = path.lstat()
+        if (current.st_dev, current.st_ino, current.st_mode, current.st_size, current.st_mtime_ns) != (
+                info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns):
+            raise ValueError('untracked scope entry changed while reading')
+        untracked[name] = identity
+    unstaged = git('diff', '--binary', '--no-ext-diff', '--no-color')
+    staged = git('diff', '--cached', '--binary', '--no-ext-diff', '--no-color')
+    after, _ = status()
+    if before != after:
+        raise ValueError('read-only scope status changed during capture')
+    return {'root': str(root), 'cwd': str(cwd), 'entries': entries, 'untracked': untracked,
+            'status_sha256': hashlib.sha256(before).hexdigest(),
+            'unstaged_sha256': hashlib.sha256(unstaged).hexdigest(),
+            'staged_sha256': hashlib.sha256(staged).hexdigest()}
+
+
+def compare_read_scope(before, after):
+    if not isinstance(before, dict) or not isinstance(after, dict) or before.get('root') != after.get('root') \
+            or before.get('cwd') != after.get('cwd'):
+        raise ValueError('read-only scope snapshots are foreign')
+    if before == after:
+        return {'status': 'scope_clean', 'changed_paths': []}
+    old, new = before.get('entries') or {}, after.get('entries') or {}
+    changed = {name for name in set(old) | set(new) if old.get(name) != new.get(name)}
+    old_untracked, new_untracked = before.get('untracked') or {}, after.get('untracked') or {}
+    changed.update(name for name in set(old_untracked) | set(new_untracked)
+                   if old_untracked.get(name) != new_untracked.get(name))
+    if any(before.get(key) != after.get(key) for key in ('unstaged_sha256', 'staged_sha256')):
+        changed.update(old)
+        changed.update(new)
+    return {'status': 'scope_changed_unattributed', 'changed_paths': sorted(changed)}
+
+
+def verify_workspace_binding(root, task, owner_home, *, deadline=None):
+    """Re-read the owner receipt and real branch/worktree facts before dispatch."""
+    saved = task.get('workspace_receipt') or {}
+    path = Path(saved.get('path') or '')
+    if not path.is_absolute() or path.parent != Path(root) / task['id']:
+        raise ValueError('workspace ownership is missing or belongs to another owner epoch')
+    raw = read_bytes(path, limit=1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != saved.get('sha256'):
+        raise ValueError('workspace ownership receipt changed')
+    receipt = json.loads(raw)
+    origin = task.get('origin') or {}
+    if (receipt.get('schema') != 'workspace-ownership-v1' or receipt.get('task') != task['id']
+            or receipt.get('owner_epoch') != saved.get('owner_epoch')
+            or receipt.get('action_id') != origin.get('action_id')
+            or receipt.get('source_receipt_sha256') != origin.get('receipt_sha256')
+            or receipt.get('authorization') not in {'task_created', 'owner_authorized_preexisting'}):
+        raise ValueError('workspace ownership receipt scope changed')
+    handoffs = [entry['handoff'] for entry in task.get('history', []) if 'handoff' in entry]
+    offset = saved.get('handoff_count')
+    if offset is None and receipt.get('owner') == task.get('owner') and receipt.get('owner_epoch') == owner_epoch(task):
+        offset = len(handoffs)
+    if type(offset) is not int or not 0 <= offset <= len(handoffs):
+        raise ValueError('workspace ownership handoff origin is unavailable')
+    current_owner = receipt.get('owner')
+    def epoch(owner, count):
+        return owner_epoch({'owner': owner, 'history': [{'handoff': item} for item in handoffs[:count]]})
+    if epoch(current_owner, offset) != receipt.get('owner_epoch'):
+        raise ValueError('workspace original owner epoch changed')
+    transfers = saved.get('transfers') or []
+    if not isinstance(transfers, list) or len(transfers) != len(handoffs) - offset:
+        raise ValueError('workspace ownership transfer chain is incomplete')
+    previous = saved['sha256']
+    frozen_hash = hashlib.sha256(compact(saved.get('facts') or {}).encode()).hexdigest()
+    for index, reference in enumerate(transfers, start=offset):
+        transfer_path = Path(reference.get('path') or '') if isinstance(reference, dict) else Path('')
+        if not transfer_path.is_absolute() or transfer_path.parent != path.parent:
+            raise ValueError('workspace transfer receipt is foreign')
+        transfer_raw = read_bytes(transfer_path, limit=1024 * 1024)
+        digest = hashlib.sha256(transfer_raw).hexdigest()
+        if digest != reference.get('sha256'):
+            raise ValueError('workspace transfer receipt changed')
+        change = handoffs[index]
+        expected = {'schema': 'workspace-transfer-v1', 'task': task['id'],
+                    'action_id': origin.get('action_id'), 'source_receipt_sha256': origin.get('receipt_sha256'),
+                    'workspace_receipt_sha256': saved['sha256'], 'previous_sha256': previous,
+                    'from_owner': current_owner, 'to_owner': change.get('to'),
+                    'from_epoch': epoch(current_owner, index), 'to_epoch': epoch(change.get('to'), index + 1),
+                    'facts_sha256': frozen_hash}
+        if change.get('from') != current_owner or json.loads(transfer_raw) != expected:
+            raise ValueError('workspace ownership transfer scope changed')
+        current_owner, previous = change['to'], digest
+    if current_owner != task.get('owner') or epoch(current_owner, len(handoffs)) != owner_epoch(task):
+        raise ValueError('workspace ownership belongs to another owner epoch')
+    facts = workspace_facts(task['cwd'], owner_home, receipt.get('base_commit'), require_clean=False, deadline=deadline)
+    source = codex_repository(task['source_cwd'], owner_home, deadline=deadline)
+    frozen = saved.get('facts') or {}
+    keys = ('cwd', 'root', 'gitdir', 'common_dir', 'main_root', 'managed_root', 'branch', 'base_commit')
+    if (receipt.get('worktree_path') != task['cwd'] or receipt.get('branch') != facts['branch']
+            or facts['common_dir'] != source['common_dir']
+            or any(facts.get(key) != frozen.get(key) for key in keys)):
+        raise ValueError('workspace ownership or Git metadata changed')
+    return facts
+
+
+def native_executable_digest(path, *, deadline=None):
+    path = Path(path)
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise ValueError('native executable is not canonical')
+    directory(path.parent)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid() or not before.st_mode & 0o111:
+            raise ValueError('native executable is not owned and executable')
+        digest = hashlib.sha256()
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ValueError('native executable verification deadline exceeded')
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        after = os.fstat(fd)
+        current = os.stat(path, follow_symlinks=False)
+        identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns)
+        if identity(before) != identity(after) or identity(before) != identity(current):
+            raise ValueError('native executable changed while hashing')
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def inspect_installed_codex(owner_home, *, deadline=None):
+    """Derive the native binary from the owner's mise and npm metadata, without executing Codex."""
+    home = Path(owner_home)
+    installs = (home / '.local/share/mise/installs').resolve(strict=True)
+    mise = home / '.local/bin/mise'
+    try:
+        if not mise.is_file() or mise.is_symlink():
+            raise ValueError('mise is missing or is a symlink')
+        validate_install_tree(mise.parent, mise)
+        env = dict(os.environ, HOME=str(home))
+        timeout = 10 if deadline is None else min(10, deadline - time.monotonic())
+        if timeout <= 0:
+            raise ValueError('installed identity verification deadline exceeded')
+        result = subprocess.run([str(mise), 'which', 'codex'], env=env, check=True,
+                                capture_output=True, text=True, timeout=timeout)
+        lines = result.stdout.splitlines()
+        if len(lines) != 1 or len(lines[0]) > 4096:
+            raise ValueError('mise returned an invalid launcher path')
+        launcher = Path(lines[0]).resolve(strict=True)
+        if not launcher.is_relative_to(installs) or not launcher.is_file():
+            raise ValueError('launcher escapes mise installs')
+        package_root = launcher.parent.parent
+        package_raw = read_bytes(package_root / 'package.json', limit=1024 * 1024)
+        package = json.loads(package_raw)
+        version = package.get('version')
+        if (package.get('name') != '@openai/codex' or not isinstance(version, str) or not version
+                or (package_root / package.get('bin', {}).get('codex', '')).resolve(strict=True) != launcher):
+            raise ValueError('launcher package metadata differs')
+        machine = platform.machine().lower()
+        variants = {('linux', 'x86_64'): ('linux-x64', 'x86_64-unknown-linux-musl', 'x64'),
+                    ('linux', 'aarch64'): ('linux-arm64', 'aarch64-unknown-linux-musl', 'arm64')}
+        if (sys.platform, machine) not in variants:
+            raise ValueError('platform or architecture has no reviewed layout')
+        suffix, triple, cpu = variants[(sys.platform, machine)]
+        key = '@openai/codex-' + suffix
+        spec = (package.get('optionalDependencies') or {}).get(key)
+        match = re.fullmatch(r'npm:(@[^/]+/[^@]+)@([^@]+)', spec) if isinstance(spec, str) else None
+        if not match or not match.group(2).startswith(version + '-' + suffix):
+            raise ValueError('platform dependency is not the expected npm alias')
+        platform_root = (package_root / 'node_modules' / key).resolve(strict=True)
+        if not platform_root.is_relative_to(installs):
+            raise ValueError('platform package escapes mise installs')
+        platform_raw = read_bytes(platform_root / 'package.json', limit=1024 * 1024)
+        native_package = json.loads(platform_raw)
+        if (native_package.get('name') != match.group(1) or native_package.get('version') != match.group(2)
+                or 'linux' not in native_package.get('os', []) or cpu not in native_package.get('cpu', [])):
+            raise ValueError('platform package name, version or architecture differs from its alias')
+        binary = validate_install_tree(installs, platform_root / 'vendor' / triple / 'bin' / 'codex')
+        digest = native_executable_digest(binary, deadline=deadline)
+        validate_install_tree(installs, binary)
+        return {'native_executable': str(binary), 'native_executable_sha256': digest,
+                'launcher': str(launcher), 'launcher_version': version, 'platform_package': key,
+                'platform_name': native_package['name'], 'platform_version': native_package['version'],
+                'launcher_package_sha256': hashlib.sha256(package_raw).hexdigest(),
+                'platform_package_sha256': hashlib.sha256(platform_raw).hexdigest()}
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError) as error:
+        raise ValueError('unsupported_codex_installation: ' + str(error)) from error
+
+
+def verify_floor_options(root, task, options):
+    """Plan line 231 / L13: a Claude worker-floor suffix needs the deployed floor to equal its setup source."""
+    if not isinstance(options, list) or len(options) < 2 or options[0] != '--settings':
+        raise ValueError('Claude worker floor suffix is not a floor settings file')
+    home = Path.home()
+    floor = home / '.claude' / 'worker-floor'
+    name = Path(options[1]).name
+    if name not in {'docs.json', 'impl.json'} or Path(options[1]) != floor / name:
+        raise ValueError('Claude worker floor suffix names an unknown floor')
+    deployed = floor / name
+    try:
+        info = os.lstat(deployed)
+    except OSError as error:
+        raise ValueError('deployed Claude worker floor is unavailable') from error
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise ValueError('deployed Claude worker floor must be a private regular file')
+    source = home / 'ManagedProjects' / 'setup' / 'cookbooks/claude-code/files/worker-floor' / name
+    if hashlib.sha256(read_bytes(deployed, limit=DOC_LIMIT)).digest() != hashlib.sha256(
+            read_bytes(source, limit=DOC_LIMIT)).digest():
+        raise ValueError('deployed Claude worker floor differs from its setup source')
+    return True
+
+
+# Controller amendment Z1 (answer-3-required-tools.md): only a declaration is checked, never a connection.
+REQUIRED_TOOL_EVIDENCE_CLASS = 'declared in deployed config; connection and auth not verified'
+
+
+def private_config_bytes(path):
+    """Read a setup-managed config the candidate runs with; it must be an owned private regular file."""
+    path = Path(path)
+    if not path.is_absolute():
+        raise ValueError('tool declaration file must be absolute')
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise ValueError('tool declaration file must be a private regular file')
+    return read_bytes(path)
+
+
+def verify_required_tools(root, task, proposal, document):
+    """Each required `mcp:<server>` must be declared in every eligible candidate's own config."""
+    tools = proposal.get('required_tools') if isinstance(proposal, dict) else None
+    if not isinstance(tools, list) or not tools or not isinstance(document, dict):
+        return False
+    servers = []
+    for tool in tools:
+        match = re.fullmatch(r'mcp:([A-Za-z0-9_.-]{1,64})', str(tool))
+        if not match:
+            return False
+        servers.append(match.group(1))
+    home = Path.home()
+    declarations = []
+    for name in proposal.get('candidates') or []:
+        if name == 'codex':
+            reference = (document.get('plans') or {}).get('codex') or {}
+            raw = read_bytes(reference.get('path') or '', limit=DOC_LIMIT)
+            if hashlib.sha256(raw).hexdigest() != reference.get('sha256'):
+                return False
+            plan = json.loads(raw)
+            codex_home = home / '.agents' / 'codex-homes' / str(proposal.get('profile'))
+            if not isinstance(plan, dict) or plan.get('codex_home') != str(codex_home):
+                return False
+            path = codex_home / 'config.toml'
+            raw = private_config_bytes(path)
+            declared = tomllib.loads(raw.decode('utf-8')).get('mcp_servers')
+        elif name == 'claude':
+            path = home / '.claude.json'
+            raw = private_config_bytes(path)
+            declared = json.loads(raw).get('mcpServers')
+        else:
+            raise ValueError('required tool declarations are unverifiable for agy')
+        if not isinstance(declared, dict):
+            return False
+        for tool, server in zip(tools, servers):
+            entry = declared.get(server)
+            if not isinstance(entry, dict) or not entry:
+                return False
+            declarations.append({'harness': name, 'tool': tool, 'path': str(path),
+                                 'file_sha256': hashlib.sha256(raw).hexdigest(),
+                                 'declaration_sha256': hashlib.sha256(compact(entry).encode()).hexdigest()})
+    if not declarations:
+        return False
+    return {'schema': 'required-tools-declaration-v1', 'evidence_class': REQUIRED_TOOL_EVIDENCE_CLASS,
+            'declarations': declarations}
+
+
+def verify_installed_codex_executable(executable):
+    return inspect_installed_codex(Path.home())['native_executable'] == str(executable)
+
+
+def verify_quota_plan(root, task, plan, plan_sha256, *, deadline=None):
+    """Validate a prepared, task-bound Codex status identity before the fixed RPC."""
+    if (not re.fullmatch(r'[a-f0-9]{64}', str(plan_sha256)) or not isinstance(plan, dict)
+            or plan.get('task_id') != task['id'] or plan.get('owner_epoch') != owner_epoch(task)
+            or plan.get('origin_receipt_sha256') != (task.get('origin') or {}).get('receipt_sha256')
+            or plan.get('harness') != 'codex' or plan.get('route') not in {'hc', 'herdr1'}
+            or plan.get('launch_ready') is not True or plan.get('cwd') != task.get('cwd')):
+        return False
+    profile, model, effort = plan.get('profile'), plan.get('model'), plan.get('effort')
+    if (profile not in {'common', 'dev', 'cos', 'writing'} or not isinstance(model, str) or not model
+            or effort not in {'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}):
+        return False
+    home = Path.home()
+    profile_home = home / '.agents' / 'codex-homes' / profile
+    profile_path = profile_home / 'AGENTS.md'
+    if (plan.get('profile_file') != str(profile_path) or plan.get('codex_home') != str(profile_home)
+            or plan.get('env_set') != {'CODEX_HOME': str(profile_home)}
+            or plan.get('env_unset') != ['CLAUDE_CODE_EFFORT_LEVEL', 'OPENAI_API_KEY', 'CODEX_API_KEY']
+            or plan.get('argv') != ['codex', '--no-daemon', '-C', task['cwd'], '-m', model,
+                                    '-c', 'model_reasoning_effort="' + effort + '"',
+                                    '-c', 'project_doc_max_bytes=0']):
+        return False
+    if task.get('workspace_mode') == 'repository_write':
+        verify_workspace_binding(root, task, home, deadline=deadline)
+    elif task.get('workspace_mode') != 'repository_read':
+        return False
+    source_repo = codex_repository(task['source_cwd'], home, deadline=deadline)
+    trust = codex_trust_evidence(task['cwd'], home, profile_home / 'config.toml', deadline=deadline)
+    if trust != plan.get('codex_trust') or source_repo['common_dir'] != trust['common_dir']:
+        return False
+    source = Path(plan.get('source_root') or '')
+    source_facts = codex_repository(source, home, deadline=deadline)
+    expected_source = Path(source_facts['root']) / 'cookbooks/claude-code/files/instructions/generated'
+    if (source != expected_source or source_facts['main_root'] != str(home / 'ManagedProjects/setup')):
+        return False
+    layers = ['common'] if profile == 'common' else ['common', profile]
+    rendered = b'\n'.join(read_bytes(source / (layer + '.codex.md'), limit=32768) for layer in layers)
+    if (len(rendered) > 32768 or len(rendered) != plan.get('instruction_bytes')
+            or hashlib.sha256(rendered).hexdigest() != plan.get('instruction_sha256')
+            or read_bytes(profile_path, limit=32768) != rendered):
+        return False
+    catalog = Path(plan.get('catalog_path') or '')
+    task_dir = Path(root) / task['id']
+    if not catalog.is_absolute() or not catalog.is_relative_to(task_dir):
+        return False
+    raw = read_bytes(catalog, limit=1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != plan.get('catalog_sha256'):
+        return False
+    document = json.loads(raw)
+    models = document.get('models') if isinstance(document, dict) else None
+    if not isinstance(models, list) or not any(isinstance(item, dict) and item.get('slug') == model
+            and any(isinstance(level, dict) and level.get('effort') == effort
+                    for level in item.get('supported_reasoning_levels', [])) for item in models):
+        return False
+    executable = Path(plan.get('native_executable') or '')
+    installed = inspect_installed_codex(home, deadline=deadline)
+    return (executable.name == 'codex' and plan.get('installed_codex') == installed
+            and str(executable) == installed['native_executable']
+            and plan.get('native_executable_sha256') == installed['native_executable_sha256'])
+
+
+def verify_claude_plan(root, task, plan):
+    """Re-render the deployed Claude profile and enforce the task-bound recipe."""
+    if (not isinstance(plan, dict) or plan.get('task_id') != task['id']
+            or plan.get('owner_epoch') != owner_epoch(task)
+            or plan.get('origin_receipt_sha256') != (task.get('origin') or {}).get('receipt_sha256')
+            or plan.get('harness') != 'claude' or plan.get('route') not in {'hc', 'herdr1'}
+            or plan.get('launch_ready') is not True or plan.get('cwd') != task.get('cwd')):
+        return False
+    profile, model, effort = plan.get('profile'), plan.get('model'), plan.get('effort')
+    if (profile not in {'common', 'dev', 'cos', 'writing'} or not isinstance(model, str) or not model
+            or effort not in {'low', 'medium', 'high', 'xhigh', 'max'}):
+        return False
+    home = Path.home()
+    deployed = home / '.agents/profiles' / (profile + '.claude.md')
+    config_home = os.environ.get('CLAUDE_CONFIG_DIR') or str(home / '.claude')
+    session = plan.get('native_session_id')
+    try:
+        valid_session = isinstance(session, str) and str(uuid.UUID(session, version=4)) == session and uuid.UUID(session).version == 4
+    except (ValueError, AttributeError):
+        valid_session = False
+    if (not os.path.isabs(config_home) or os.path.normpath(config_home) != config_home
+            or plan.get('claude_config_home') != config_home or plan.get('profile_file') != str(deployed)
+            or plan.get('env_set') != {'CLAUDE_CODE_DISABLE_CLAUDE_MDS': '1'}
+            or plan.get('env_unset') != ['CLAUDE_CODE_EFFORT_LEVEL']
+            or not valid_session
+            or plan.get('argv') != ['claude', '--model', model, '--effort', effort,
+                                    '--append-system-prompt-file', str(deployed), '--session-id', session]):
+        return False
+    if task.get('workspace_mode') == 'repository_write':
+        verify_workspace_binding(root, task, home)
+    elif task.get('workspace_mode') not in {'repository_read', 'no_repository'}:
+        return False
+    source = Path(plan.get('source_root') or '')
+    source_facts = codex_repository(source, home)
+    expected_source = Path(source_facts['root']) / 'cookbooks/claude-code/files/instructions/generated'
+    if source != expected_source or source_facts['main_root'] != str(home / 'ManagedProjects/setup'):
+        return False
+    layers = ['common'] if profile == 'common' else ['common', profile]
+    rendered = b'\n'.join(read_bytes(source / (layer + '.claude.md')) for layer in layers)
+    return (len(rendered) == plan.get('instruction_bytes')
+            and hashlib.sha256(rendered).hexdigest() == plan.get('instruction_sha256')
+            and read_bytes(deployed) == rendered)
+
+
+def verify_auto_dispatch(root, task, attempt, args):
+    """Recompute the registered lease and bind it to this reserved attempt."""
+    import tasks
+    if attempt.get('native_started') and verify_started_attempt(root, task, attempt) is not True:
+        raise ValueError('native worker process is not verified')
+    if ((attempt.get('native_start') or {}).get('state') == 'intent'
+            and ((attempt.get('placement') or {}).get('target') or {}).get('route') == 'hc'
+            and (attempt.get('placement') or {}).get('state') == 'started'):
+        verify_pending_hc_start(root, task, attempt)
+    document, verified = tasks.verify_current_selection(root, task, allow_reserved=True,
+        pending_allocation=getattr(args, '_pending_allocation', None), pending_start=getattr(args, '_pending_start', None))
+    reservation = (task.get('quota_selection') or {}).get('reservation') or {}
+    if reservation != {'attempt': attempt.get('number'), 'nonce': attempt.get('nonce')}:
+        raise ValueError('quota selection is not bound to this attempt and nonce')
+    outcome = verified['decision']['outcome']
+    reference = document['plans'].get(attempt.get('kind')) or {}
+    frozen_path = attempt.get('default_plan') if attempt.get('kind') == 'agy' else attempt.get('plan')
+    cell = verified['context']['row']['cells'].get(attempt.get('kind'))
+    if attempt.get('kind') == 'codex' and cell is None:
+        cell = verified['context']['row'].get('codex_quota_fallback')
+    frozen_plan = attempt.get('default_launch_plan') if attempt.get('kind') == 'agy' else attempt.get('launch_plan')
+    current_plan = json.loads(read_bytes(reference.get('path') or '', limit=1024 * 1024))
+    if (outcome.get('selected') != attempt.get('kind') or reference.get('path') != frozen_path
+            or attempt.get('route') != document.get('route') or attempt.get('profile') != document.get('profile')
+            or not isinstance(cell, dict) or attempt.get('model') != cell.get('model')
+            or attempt.get('effort') != cell.get('effort') or frozen_plan != current_plan):
+        raise ValueError('reserved worker differs from registered selection')
+    return True
 
 
 class Conflict(ValueError):
@@ -68,9 +704,15 @@ def read_bytes(path, limit=LIMIT):
     except OSError as error:
         raise ValueError('cannot read regular record: '+str(path)) from error
     with os.fdopen(fd, 'rb') as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
             raise ValueError('record is not a regular file: '+str(path))
         data = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+        current = os.stat(path, follow_symlinks=False)
+        identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns)
+        if identity(before) != identity(after) or identity(before) != identity(current):
+            raise ValueError('record changed during read: '+str(path))
     if len(data) > limit:
         raise ValueError('record exceeds size limit: '+str(path))
     return data
@@ -135,13 +777,22 @@ def check_receipt(record):
     raw = read_bytes(path)
     if hashlib.sha256(raw).hexdigest() != expected:
         raise ValueError('creation receipt hash changed')
-    return json.loads(raw)
+    document = json.loads(raw)
+    if isinstance(document, dict) and document.get('schema') == 'hc-creation-v1':
+        intent = record.get('hc_start_intent') or {}
+        intent_path = Path(intent.get('path') or '')
+        if (not intent_path.is_absolute() or document.get('intent_sha256') != intent.get('sha256')
+                or hashlib.sha256(read_bytes(intent_path)).hexdigest() != intent.get('sha256')
+                or not isinstance(document.get('native_response'), dict)):
+            raise ValueError('hc creation receipt cites a foreign start intent')
+        return document['native_response']
+    return document
 
 
-def native(argv, env=None, raw=False):
+def native(argv, env=None, raw=False, timeout=10):
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
         result = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL,
-                                stdout=output, stderr=errors, timeout=10)
+                                stdout=output, stderr=errors, timeout=timeout)
         output.seek(0); errors.seek(0)
         data = output.read(LIMIT + 1)
         error = errors.read(1000)
@@ -222,6 +873,8 @@ def process_facts(argv):
     session=None
     for index,value in enumerate(argv[:-1]):
         if value in {'resume','--resume','--session-id'} and re.fullmatch(r'[0-9a-f-]{36}',argv[index+1]):
+            session=argv[index+1]
+        elif value == '--conversation' and re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', argv[index+1]):
             session=argv[index+1]
     return dict(argv_sha256=original,program=program,native_session=session)
 
@@ -306,6 +959,8 @@ def current_attempt(task, args, required=True):
 def verify_attempt_worker(root, task, worker, target, proof=None, expected=None, allow_recovery=False):
     """Validate this task's worker receipt and the freshly observed native worker."""
     attempt = task['attempts'][-1]
+    if task.get('quota_policy') == 'auto-v1' and verify_started_attempt(root, task, attempt) is not True:
+        raise ValueError('managed worker process proof is unavailable')
     if not attempt.get('pane'):
         raise ValueError('delegation requires a bound worker')
     member = attempt.get('placement')
@@ -806,8 +1461,10 @@ class Herdr:
         self.target = dict(route='herdr1', session=session, socket_or_core=endpoint, machine_id=machine)
         self.controller = pane if not machine else None
 
-    def call(self, *args, raw=False):
-        return native([*self.prefix, *args], raw=raw)
+    def call(self, *args, raw=False, timeout=10):
+        if timeout == 10:
+            return native([*self.prefix, *args], raw=raw)
+        return native([*self.prefix, *args], raw=raw, timeout=timeout)
 
     def inventory(self):
         status = self.call('status', 'server', raw=True)
@@ -847,6 +1504,9 @@ class Herdr:
         return self.call(*args)
 
     def before_mutation(self):
+        recheck = getattr(self, 'dispatch_recheck', None)
+        if recheck:
+            recheck()
         context = getattr(self,'authorization',None)
         if context:
             context.recheck()
@@ -990,6 +1650,9 @@ class Hc:
         return response
 
     def before_mutation(self):
+        recheck = getattr(self, 'dispatch_recheck', None)
+        if recheck:
+            recheck()
         context = getattr(self,'authorization',None)
         if context:
             context.recheck()
@@ -1227,6 +1890,75 @@ def sanitized(recipe, task, attempt, root, hc=False, controller_path=None):
     return result
 
 
+def prepared_worker_argv(plan, attempt):
+    """Build a resume from the immutable plan without allocating a new session."""
+    prefix = list(plan['argv'])
+    if attempt.get('reuse'):
+        session = attempt.get('resume_session')
+        if not session or not re.fullmatch(r'[0-9a-f-]{36}', session):
+            raise ValueError('resume requires its observed native UUID')
+        if attempt['kind'] == 'claude' and '--session-id' in prefix:
+            if prefix.count('--session-id') != 1:
+                raise ValueError('Claude plan has ambiguous session options')
+            position = prefix.index('--session-id')
+            if position + 1 >= len(prefix) or prefix[position + 1] != session:
+                raise ValueError('Claude resume does not match the bound session')
+            del prefix[position:position + 2]
+        prefix[1:1] = ['--resume', session] if attempt['kind'] == 'claude' else ['resume', session]
+    return prefix
+
+
+def verify_auto_helper_scope(root, task, args):
+    """Owner decision decision-sh1-336-auto-helpers.json (answer-3-auto-helpers.md, option A).
+
+    An auto-v1 agent helper needs its own controller-registered quota decision bound to its
+    ordinal, recipe, model, host, nonce and owner epoch, plus a managed helper-start. Neither
+    exists in this build, so every auto-v1 helper ingress refuses before any native mutation;
+    legacy #1304 helpers are unaffected because this is only called for auto-v1 tasks.
+    """
+    raise ValueError('auto_v1_helper_scope_unavailable: no helper-scoped quota decision or managed helper-start')
+
+
+def verify_legacy_recipe(root, task, attempt, recipe):
+    """Plan line 231 / L13: a legacy-native argv is the documented construction and nothing else.
+
+    Claude: claude [--resume S] PROMPT --model M --effort E [approved floor suffix].
+    Codex:  codex [resume S] [--no-daemon] -m M -c model_reasoning_effort=E
+            [-c check_for_update_on_startup=false] PROMPT.
+    Any other token (aliases, equal forms, duplicates, generic -c, permission, sandbox,
+    trust, print or remote options) refuses; auto-v1 never uses this fallback.
+    """
+    kind, argv = attempt.get('kind'), list(recipe.get('argv') or [])
+    if task.get('quota_policy') == 'auto-v1' or kind not in {'claude', 'codex'} or not argv:
+        return False
+    if Path(argv.pop(0)).name != kind:
+        return False
+    if attempt.get('reuse'):
+        expected = ['--resume' if kind == 'claude' else 'resume', attempt.get('resume_session')]
+        if argv[:2] != expected:
+            return False
+        del argv[:2]
+    options = list(attempt.get('launch_options') or [])
+    if kind == 'claude':
+        if options and verify_floor_options(root, task, options) is not True:
+            return False
+        if not argv or argv[0].startswith('-'):
+            return False
+        constructed = [argv[0], '--model', attempt['model'], '--effort', attempt['effort'], *options]
+        return argv == constructed
+    if options:
+        return False
+    if argv[:1] == ['--no-daemon']:
+        del argv[0]
+    base = ['-m', attempt['model'], '-c', 'model_reasoning_effort=' + attempt['effort']]
+    if argv[:4] != base:
+        return False
+    del argv[:4]
+    if argv[:2] == ['-c', 'check_for_update_on_startup=false']:
+        del argv[:2]
+    return len(argv) == 1 and not argv[0].startswith('-')
+
+
 def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
     path = getattr(args, 'launch_file', None)
     hc = bool(args.hc_session)
@@ -1268,18 +2000,32 @@ def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
                 or not all(isinstance(arg, str) and '\0' not in arg for arg in recipe['argv'])
                 or recipe.get('cwd') != task['cwd']):
             raise ValueError('launch recipe has invalid argv/cwd')
+        if attempt.get('kind') == 'agy':
+            import agy
+            if recipe.get('source') is not None or 'fallback_reason' in recipe:
+                raise ValueError('agy has no legacy-native launch; only its frozen default recipe')
+            agy.verify_frozen_plan(root, task, attempt, owner_epoch(task))
+            plan = attempt['default_launch_plan']
+            turn = attempt.get('turn_launch_request') or {}
+            log = task_dir / ('agy-cli-%s.log' % attempt['number'])
+            expected_argv = agy.launch_argv(plan['argv'][0], attempt['model'], attempt['effort'], log,
+                                            turn.get('prompt'), attempt.get('resume_session'))
+            expected_env = {key: value for key, value in plan['env_set'].items() if key not in CONTROLLER_ENV}
+            expected_unset = list(dict.fromkeys([*plan['env_unset'], *sorted(CONTROLLER_ENV)]))
+            if (hc or recipe['argv'] != expected_argv or recipe.get('env_set') != expected_env
+                    or recipe.get('env_unset') != expected_unset):
+                raise ValueError('agy launch recipe differs from frozen native-default request')
+            return sanitized(recipe, task, attempt, root)
         plan = attempt.get('launch_plan')
         if plan and plan.get('launch_ready'):
-            prefix = list(plan['argv'])
-            if attempt.get('reuse'):
-                session = attempt.get('resume_session')
-                if not session or not re.fullmatch(r'[0-9a-f-]{36}', session):
-                    raise ValueError('resume requires its observed native UUID')
-                prefix[1:1] = ['--resume', session] if attempt['kind'] == 'claude' else ['resume', session]
+            prefix = prepared_worker_argv(plan, attempt)
             wanted = sanitized(plan, task, attempt, root, hc)
             actual = sanitized(recipe, task, attempt, root, hc)
+            turn = attempt.get('turn_launch_request') or {}
             if (recipe['argv'][:len(prefix)] != prefix
                     or len(recipe['argv']) != len(prefix)+1+len(attempt.get('launch_options', []))
+                    or not isinstance(turn.get('prompt'), str)
+                    or recipe['argv'][len(prefix)] != turn['prompt']
                     or (attempt.get('launch_options') and recipe['argv'][-len(attempt['launch_options']):] != attempt['launch_options'])
                     or actual['env_set'] != wanted['env_set'] or actual['env_unset'] != wanted['env_unset']):
                 raise ValueError('launch recipe differs from immutable profile/session/options')
@@ -1287,6 +2033,9 @@ def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
                 or any(recipe.get(field) != attempt.get(field) for field in ('kind', 'model', 'effort', 'profile'))):
             raise ValueError('legacy native launch requires its recorded fallback and model/profile/effort')
         else:
+            verifier = globals().get('verify_legacy_recipe')
+            if verifier is None or verifier(root, task, attempt, recipe) is not True:
+                raise ValueError('legacy native launch recipe verification is unavailable')
             argv = recipe['argv']
             executable = Path(argv[0]).name
             def flag_value(names, value):
@@ -1304,6 +2053,10 @@ def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
         if hc and attempt['kind'] == 'codex' and '--no-daemon' not in recipe['argv']:
             raise ValueError('hc Codex requires --no-daemon')
         return sanitized(recipe, task, attempt, root, hc)
+    if attempt.get('kind') == 'agy':
+        raise ValueError('agy worker-open requires its task-contained launch file')
+    if task.get('quota_policy') == 'auto-v1':
+        raise ValueError('auto-v1 allocation requires its task-contained launch file')
     if hc:
         if helper:
             return None
@@ -1727,6 +2480,328 @@ def record_controller_authority(root,task,member,backend):
     member['controller_authority']=dict(path=str(path),sha256=hashlib.sha256(read_bytes(path)).hexdigest())
 
 
+def attest_unused_shell(process_info):
+    """Bind an unused local shell to one live PID and Linux start identity."""
+    if not isinstance(process_info, dict):
+        raise ValueError('shell process info is unavailable')
+    pid, foreground = process_info.get('shell_pid'), process_info.get('foreground_processes')
+    if (type(pid) is not int or pid <= 0 or not isinstance(foreground, list) or len(foreground) != 1
+            or not isinstance(foreground[0], dict) or foreground[0].get('pid') != pid):
+        raise ValueError('unused shell must be the sole foreground process')
+    argv = foreground[0].get('argv')
+    if (not isinstance(argv, list) or not argv or not isinstance(argv[0], str)
+            or Path(argv[0]).name.lstrip('-') not in {'sh', 'bash', 'zsh', 'fish', 'nu', 'dash'}):
+        raise ValueError('unused foreground is not a recognized shell')
+    proc = Path('/proc') / str(pid)
+    before = (proc / 'stat').read_text().rsplit(') ', 1)
+    if len(before) != 2 or len(before[1].split()) <= 19 or proc.stat().st_uid != os.getuid():
+        raise ValueError('unused shell start identity is unavailable')
+    executable = os.readlink(proc / 'exe')
+    shell = shutil.which(argv[0].lstrip('-')) if not os.path.isabs(argv[0]) else argv[0]
+    if (executable.endswith(' (deleted)') or not shell
+            or str(Path(shell).resolve(strict=True)) != executable):
+        raise ValueError('unused shell executable differs from foreground')
+    after = (proc / 'stat').read_text().rsplit(') ', 1)
+    started = before[1].split()[19]
+    if len(after) != 2 or len(after[1].split()) <= 19 or after[1].split()[19] != started:
+        raise ValueError('unused shell PID changed during verification')
+    return {'pid': pid, 'start_identity': started, 'executable': executable,
+            'argv_sha256': hashlib.sha256(compact(argv).encode()).hexdigest()}
+
+
+def capture_unused_shell(backend, member):
+    """Re-read the allocated pane around the OS proof before persisting it."""
+    pane = member.get('native_pane')
+    if not pane or not member.get('terminal_id'):
+        raise ValueError('unused shell requires a receipted native allocation')
+    def current():
+        return backend.call('pane', 'process-info', '--pane', pane)['result']['process_info']
+    first = current()
+    proof = attest_unused_shell(first)
+    if current() != first:
+        raise ValueError('allocated shell changed during process verification')
+    return {**proof, 'pane': pane, 'terminal_id': member['terminal_id'],
+            'allocation_id': member['allocation_id']}
+
+
+def attest_live_process(executable, digest, expected_argv, foreground, *, launcher=None):
+    """Bracket Linux PID/inode/hash proof with exact native foreground reads."""
+    import quota
+    if (not isinstance(expected_argv, list) or not expected_argv
+            or not all(isinstance(item, str) for item in expected_argv)):
+        raise ValueError('native expected argv is invalid')
+    first = foreground()
+    if (not isinstance(first, dict) or type(first.get('pid')) is not int or first['pid'] <= 0
+            or not isinstance(first.get('argv'), list) or not first['argv']
+            or not all(isinstance(item, str) for item in first['argv'])
+            or first['argv'][1:] != expected_argv[1:]):
+        raise ValueError('native foreground argv differs from the frozen recipe')
+    program = first['argv'][0]
+    resolved = shutil.which(program) if not os.path.isabs(program) else program
+    expected_program = expected_argv[0]
+    expected_resolved = shutil.which(expected_program) if not os.path.isabs(expected_program) else expected_program
+    expected_path = str(Path(expected_resolved).resolve(strict=True)) if expected_resolved else None
+    allowed_expected = {str(executable)}
+    if launcher is not None and expected_program == 'codex':
+        allowed_expected.add(str(launcher))
+    if (not resolved or not expected_resolved
+            or str(Path(resolved).resolve(strict=True)) != str(executable)
+            or expected_path not in allowed_expected):
+        raise ValueError('native foreground executable differs from the frozen recipe')
+    proof = quota.verify_codex_rpc_process(first['pid'], executable, digest)
+    stat_data = (Path('/proc') / str(first['pid']) / 'stat').read_text().rsplit(') ', 1)
+    if len(stat_data) != 2 or len(stat_data[1].split()) <= 19:
+        raise ValueError('native process group identity is unavailable')
+    fields = stat_data[1].split()
+    if fields[19] != proof['start_identity'] or not fields[2].isdigit() or not fields[3].isdigit():
+        raise ValueError('native process group or start identity changed')
+    proof.update(process_group=int(fields[2]), session=int(fields[3]))
+    if foreground() != first:
+        raise ValueError('native foreground changed during process verification')
+    return {**proof, 'argv_sha256': hashlib.sha256(compact(first['argv']).encode()).hexdigest()}
+
+
+def hc_worker_foreground(backend, member):
+    """Read the exact registered hc terminal and its current foreground."""
+    item = backend.verify_terminal(member)
+    if item.get('state') != 'live':
+        raise ValueError('hc worker is not live')
+    foreground = item.get('foreground') or {}
+    return {'pid': foreground.get('pid'), 'argv': foreground.get('argv')}
+
+
+def hc_intent_record(root, task, attempt, member, token, ticks, at):
+    """Persist the allocation-linked intent before hc starts any process."""
+    import tasks
+    entries = tasks.read_lineage_index(root, task['origin'])['entries']
+    allocations = [entry for entry in entries if entry.get('kind') == 'allocation_intent'
+                   and entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
+                   and entry.get('nonce') == attempt['nonce'] and entry.get('allocation_id') == member['allocation_id']]
+    if len(allocations) != 1:
+        raise ValueError('hc start needs exactly one prior allocation intent')
+    allocation_sha = hashlib.sha256(compact(allocations[0]).encode()).hexdigest()
+    binding = member.get('launch_binding') or {}
+    native_identity = ((task.get('quota_selection') or {}).get('context', {}).get('plans') or {}).get(attempt['kind']) or {}
+    document = {'schema': 'hc-start-intent-v1', 'task': task['id'], 'attempt': attempt['number'],
+                'nonce': attempt['nonce'], 'owner': task['owner'], 'owner_epoch': owner_epoch(task),
+                'allocation_id': member['allocation_id'], 'allocation_sha256': allocation_sha,
+                'target': member['target'], 'labels': member['labels'], 'recipe_sha256': binding.get('recipe_sha256'),
+                'selection_source_sha256': (task.get('quota_selection') or {}).get('source', {}).get('sha256'),
+                'native_executable': native_identity.get('native_executable'),
+                'native_executable_sha256': native_identity.get('native_executable_sha256'),
+                'intent_token_sha256': hashlib.sha256(token.encode()).hexdigest(), 'intent_boot_ticks': ticks,
+                'intent_at': at}
+    path = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / (member['allocation_id'] + '.intent.json')
+    receipt_path, receipt_sha = receipt(path, document)
+    member['hc_start_intent'] = {'path': receipt_path, 'sha256': receipt_sha}
+    event_item = {'kind': 'start_intent', 'task_id': task['id'], 'attempt': attempt['number'],
+                  'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
+                  'intent_token_sha256': document['intent_token_sha256'], 'intent_boot_ticks': ticks,
+                  'intent_at': at, 'intent_receipt_sha256': receipt_sha,
+                  'selection_source_sha256': document['selection_source_sha256'],
+                  'recipe_sha256': document['recipe_sha256'], 'allocation_sha256': allocation_sha}
+    task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'], event_item,
+                                                               expected_head=task['lineage']['index_head'])
+    attempt['native_start'] = {'state': 'intent', 'intent_token_sha256': document['intent_token_sha256'],
+                               'intent_boot_ticks': ticks, 'intent_at': at,
+                               'selection_source_sha256': document['selection_source_sha256'],
+                               'intent_receipt_sha256': receipt_sha}
+    return document
+
+
+def verify_pending_hc_start(root, task, attempt):
+    """Check a just-created hc process before publishing its terminal."""
+    from types import SimpleNamespace
+    import tasks
+    member, start = attempt.get('placement') or {}, attempt.get('native_start') or {}
+    reference = member.get('hc_start_intent') or {}
+    directory_path = Path(root) / task['id'] / ('placement-' + str(attempt['number']))
+    path = Path(reference.get('path') or '')
+    if path != directory_path / (member['allocation_id'] + '.intent.json'):
+        raise ValueError('pending hc intent belongs to another allocation')
+    raw = read_bytes(path)
+    if hashlib.sha256(raw).hexdigest() != reference.get('sha256'):
+        raise ValueError('pending hc intent changed')
+    intent = json.loads(raw)
+    expected = {'schema': 'hc-start-intent-v1', 'task': task['id'], 'attempt': attempt['number'],
+                'nonce': attempt['nonce'], 'owner': task['owner'], 'owner_epoch': owner_epoch(task),
+                'allocation_id': member['allocation_id'], 'target': member['target'], 'labels': member['labels'],
+                'recipe_sha256': member['launch_binding']['recipe_sha256'],
+                'selection_source_sha256': start.get('selection_source_sha256'),
+                'intent_token_sha256': start.get('intent_token_sha256'), 'intent_boot_ticks': start.get('intent_boot_ticks'),
+                'intent_at': start.get('intent_at')}
+    if any(intent.get(key) != value for key, value in expected.items()) or reference['sha256'] != start.get('intent_receipt_sha256'):
+        raise ValueError('pending hc intent scope changed')
+    entries = tasks.read_lineage_index(root, task['origin'])['entries']
+    allocations = [entry for entry in entries if entry.get('kind') == 'allocation_intent'
+                   and entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
+                   and entry.get('nonce') == attempt['nonce'] and entry.get('allocation_id') == member['allocation_id']]
+    intents = [entry for entry in entries if entry.get('kind') == 'start_intent'
+               and entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
+               and entry.get('nonce') == attempt['nonce'] and entry.get('allocation_id') == member['allocation_id']
+               and entry.get('intent_token_sha256') == start.get('intent_token_sha256')
+               and entry.get('intent_boot_ticks') == start.get('intent_boot_ticks')
+               and entry.get('intent_receipt_sha256') == reference['sha256']]
+    if (len(allocations) != 1 or len(intents) != 1
+            or hashlib.sha256(compact(allocations[0]).encode()).hexdigest() != intent.get('allocation_sha256')
+            or entries.index(allocations[0]) >= entries.index(intents[0])):
+        raise ValueError('pending hc intent is not ordered after its allocation')
+    check_receipt(member)
+    target = member['target']
+    args = SimpleNamespace(hc_session=target['session'], herdr_session=None, machine=None,
+                           launch_file=Path(member['launch_binding']['path']))
+    backend = adapter(task['owner'], args)
+    if backend.target != target:
+        raise ValueError('pending hc target changed')
+    launch = launch_recipe(root, task, attempt, args)
+    binding = member['launch_binding']
+    if (hashlib.sha256(read_bytes(args.launch_file)).hexdigest() != binding['sha256']
+            or hashlib.sha256(compact(launch).encode()).hexdigest() != binding['recipe_sha256']):
+        raise ValueError('pending hc recipe changed')
+    identity = ((task.get('quota_selection') or {}).get('context', {}).get('plans') or {}).get(attempt['kind']) or {}
+    if (intent.get('native_executable') != identity.get('native_executable')
+            or intent.get('native_executable_sha256') != identity.get('native_executable_sha256')):
+        raise ValueError('pending hc executable identity changed')
+    launcher = None
+    if attempt['kind'] == 'codex':
+        installed = (attempt.get('launch_plan') or {}).get('installed_codex')
+        if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
+            raise ValueError('pending Codex launcher installation changed')
+        launcher = installed['launcher']
+    process = attest_live_process(identity.get('native_executable'), identity.get('native_executable_sha256'),
+                                 launch['argv'], lambda: hc_worker_foreground(backend, member), launcher=launcher)
+    if int(process['start_identity']) <= start['intent_boot_ticks']:
+        raise ValueError('pending hc process predates its start intent')
+    return process
+
+
+def inspect_hc_unknown_start(root, task, attempt):
+    """Inspect a lost hc response without adopting or retrying a worker."""
+    from types import SimpleNamespace
+    import tasks
+    member, start = attempt.get('placement') or {}, attempt.get('native_start') or {}
+    target, reference = member.get('target') or {}, member.get('hc_start_intent') or {}
+    if (target.get('route') != 'hc' or not attempt.get('start_unknown') or start.get('state') != 'unknown'
+            or member.get('creation_receipt') or member.get('native_receipt')):
+        raise ValueError('reconciliation requires an hc start with a lost creation response')
+    path = Path(reference.get('path') or '')
+    expected_path = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / (member['allocation_id'] + '.intent.json')
+    if path != expected_path:
+        raise ValueError('unknown hc start intent path is foreign')
+    raw = read_bytes(path)
+    if hashlib.sha256(raw).hexdigest() != reference.get('sha256') or reference.get('sha256') != start.get('intent_receipt_sha256'):
+        raise ValueError('unknown hc start intent changed')
+    intent = json.loads(raw)
+    wanted = {'schema': 'hc-start-intent-v1', 'task': task['id'], 'attempt': attempt['number'],
+              'nonce': attempt['nonce'], 'owner': task['owner'], 'owner_epoch': owner_epoch(task),
+              'allocation_id': member['allocation_id'], 'target': target, 'labels': member['labels'],
+              'intent_token_sha256': start.get('intent_token_sha256'), 'intent_boot_ticks': start.get('intent_boot_ticks'),
+              'intent_at': start.get('intent_at'), 'recipe_sha256': (member.get('launch_binding') or {}).get('recipe_sha256')}
+    if any(intent.get(key) != value for key, value in wanted.items()):
+        raise ValueError('unknown hc start intent scope changed')
+    entries = tasks.read_lineage_index(root, task['origin'])['entries']
+    relevant = [item for item in entries if item.get('task_id') == task['id']
+                and item.get('attempt') == attempt['number'] and item.get('nonce') == attempt['nonce']
+                and item.get('allocation_id') == member['allocation_id']]
+    allocations = [item for item in relevant if item.get('kind') == 'allocation_intent']
+    intents = [item for item in relevant if item.get('kind') == 'start_intent'
+               and item.get('intent_receipt_sha256') == reference['sha256']]
+    unknowns = [item for item in relevant if item.get('kind') == 'ambiguous_start']
+    if (len(allocations) != 1 or len(intents) != 1 or len(unknowns) != 1
+            or hashlib.sha256(compact(allocations[0]).encode()).hexdigest() != intent.get('allocation_sha256')
+            or not entries.index(allocations[0]) < entries.index(intents[0]) < entries.index(unknowns[0])):
+        raise ValueError('unknown hc start has no ordered allocation and intent journal')
+    result = {'status': 'needs-user', 'reason': 'missing_hc_run_receipt', 'intent_sha256': reference['sha256'],
+              'task': task['id'], 'attempt': attempt['number'], 'allocation_id': member['allocation_id']}
+    try:
+        args = SimpleNamespace(hc_session=target['session'], herdr_session=None, machine=None,
+                               launch_file=Path(member['launch_binding']['path']))
+        backend = adapter(task['owner'], args)
+        if backend.target != target:
+            raise ValueError('hc target changed')
+        inventory = backend.inventory()
+        matches = [item for item in inventory['terminals'].values()
+                   if all(item.get('labels', {}).get(key) == value for key, value in member['labels'].items())]
+        result['matching_terminals'] = len(matches)
+        if len(matches) != 1:
+            result['reason'] = 'ambiguous_hc_terminal_inventory'
+        else:
+            item = matches[0]
+            started = datetime.fromisoformat(intent['intent_at'])
+            if (started.tzinfo is None or type(item.get('created_ms')) is not int
+                    or item['created_ms'] < int(started.timestamp() * 1000)):
+                raise ValueError('hc terminal creation time predates or cannot bind the intent')
+            observed = {**member, 'pane': item['address'], 'terminal_id': item['address'],
+                        'created_ms': item['created_ms'], 'core_id': target['socket_or_core'],
+                        'parent': backend.controller}
+            recipe = launch_recipe(root, task, attempt, args)
+            if hashlib.sha256(compact(recipe).encode()).hexdigest() != intent['recipe_sha256']:
+                raise ValueError('hc reconciliation recipe changed')
+            launcher = None
+            if attempt['kind'] == 'codex':
+                installed = (attempt.get('launch_plan') or {}).get('installed_codex')
+                if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
+                    raise ValueError('hc reconciliation Codex launcher changed')
+                launcher = installed['launcher']
+            process = attest_live_process(intent['native_executable'], intent['native_executable_sha256'],
+                                         recipe['argv'], lambda: hc_worker_foreground(backend, observed), launcher=launcher)
+            if int(process['start_identity']) <= intent['intent_boot_ticks']:
+                raise ValueError('hc reconciliation process predates intent')
+            result.update(terminal_id=item['address'], created_ms=item['created_ms'], process=process,
+                          reason='matched_process_but_missing_hc_run_receipt')
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        result['reason'] = 'hc_reconciliation_unverified'
+        result['detail'] = str(error)[:400]
+    result['at'] = datetime.now(timezone.utc).isoformat()
+    receipt_path = Path(root) / task['id'] / ('hc-reconciliation-' + secrets.token_hex(16) + '.json')
+    result['receipt'], result['receipt_sha256'] = receipt(receipt_path, result)
+    return result
+
+
+def recheck_dispatch(root, original, attempt, args):
+    """Re-read current ledger authority immediately before a native mutation."""
+    import quota
+    current = json.loads(read_bytes(Path(root) / original['id'] / 'task.json'))
+    if current.get('owner') != original.get('owner') or owner_epoch(current) != owner_epoch(original):
+        raise ValueError('dispatch owner or epoch changed')
+    attempts = current.get('attempts') or []
+    if (not attempts or attempts[-1].get('number') != attempt.get('number')
+            or attempts[-1].get('nonce') != attempt.get('nonce')):
+        raise ValueError('dispatch attempt or nonce changed')
+    actual = attempts[-1]
+    kind = getattr(args, 'kind', None) or actual.get('kind')
+    if kind == 'shell':
+        kind = actual.get('kind')
+    stop = quota.dispatch_gate(current, kind, int(datetime.now(timezone.utc).timestamp()))
+    if stop:
+        raise ValueError(stop)
+    context = actual.get('execution_context') or {}
+    if context.get('execution_cwd') != current.get('cwd'):
+        raise ValueError('active attempt execution cwd changed')
+    if current.get('workspace_mode') == 'repository_write':
+        verify_workspace_binding(root, current, Path.home())
+    if kind == 'codex':
+        profile = actual.get('profile')
+        if profile not in {'common', 'dev', 'cos', 'writing'}:
+            raise ValueError('Codex dispatch requires a recorded profile')
+        config = Path.home() / '.agents/codex-homes' / profile / 'config.toml'
+        trust = codex_trust_evidence(Path(current['cwd']), Path.home(), config)
+        if actual.get('kind') == 'codex' and trust != context.get('codex_trust'):
+            raise ValueError('Codex trust or repository facts changed since reservation')
+    if kind == 'agy':
+        import agy
+        agy.verify_frozen_plan(root, current, actual, owner_epoch(current))
+    if current.get('quota_policy') == 'auto-v1':
+        verifier = globals().get('verify_auto_dispatch')
+        if verifier is None or verifier(root, current, actual, args) is not True:
+            raise ValueError('current quota selection verification is unavailable')
+    if current.get('denied_operations'):
+        verifier = globals().get('verify_continuation_dispatch')
+        if verifier is None or verifier(root, current, args) is not True:
+            raise ValueError('continuation dispatch requires current exclusion and scope verification')
+    return True
+
+
 def open_allocation(root, task, args, save_task):
     attempt = task['attempts'][-1]
     helper = args.command == 'helper-open'
@@ -1735,10 +2810,21 @@ def open_allocation(root, task, args, save_task):
         backend,authorization=authorize_helper_caller(root,task,args,'helper-open')
     else:
         backend = adapter(task['owner'], args)
+    backend.dispatch_recheck = lambda: recheck_dispatch(root, task, attempt, args)
     route = 'herdr1' if attempt.get('route', 'herdr') == 'herdr' else attempt['route']
     if route != backend.target['route']:
         raise ValueError('allocation route differs from reserved attempt')
+    if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Hc) and helper:
+        raise ValueError('hc helper native-start verification is unavailable')
     recipe = launch_recipe(root, task, attempt, args, helper, authorization)
+    launch_binding = None
+    if task.get('quota_policy') == 'auto-v1':
+        raw = read_bytes(args.launch_file, limit=1024 * 1024)
+        if (launch_recipe(root, task, attempt, args, helper, authorization) != recipe
+                or read_bytes(args.launch_file, limit=1024 * 1024) != raw):
+            raise ValueError('allocation launch file changed during verification')
+        launch_binding = {'path': str(args.launch_file), 'sha256': hashlib.sha256(raw).hexdigest(),
+                          'recipe_sha256': hashlib.sha256(compact(recipe).encode()).hexdigest()}
     allocation_cwd=task['cwd']
     remote_cwd=getattr(args,'remote_cwd',None)
     if backend.target['machine_id']:
@@ -1792,6 +2878,8 @@ def open_allocation(root, task, args, save_task):
     else:
         record = attempt
     member = record.get('placement')
+    if member and task.get('quota_policy') == 'auto-v1' and member.get('launch_binding') != launch_binding:
+        raise ValueError('allocation launch binding differs from its immutable recipe')
     if member and member.get('generation') is not None:
         if member['target'] != backend.target:
             raise ValueError('allocation target differs from immutable placement')
@@ -1808,11 +2896,16 @@ def open_allocation(root, task, args, save_task):
             save_registry(root, registry)
             if isinstance(backend, Hc):
                 inventory=reconcile_publication(root,registry,group,member,backend,backend.inventory())
+            elif task.get('quota_policy') == 'auto-v1':
+                member['unused_shell'] = capture_unused_shell(backend, member)
             member['state'] = 'ready'
             save_task(root, task)
             save_registry(root, registry)
         if member.get('pane'):
             validate_record(root, backend, member)
+            if (task.get('quota_policy') == 'auto-v1' and isinstance(backend, Herdr)
+                    and not member.get('unused_shell')):
+                raise ValueError('allocated shell receipt is missing; reconcile before reuse')
             try:
                 state = reconcile_group(root, registry, group, backend, inventory)
             except ValueError:
@@ -1836,7 +2929,16 @@ def open_allocation(root, task, args, save_task):
             label=task['id']+'-'+str(attempt['number'])+('-helper'+str(record['ordinal']) if helper else '-worker'),
             agent_name=(record.get('agent') or ('cos-h-'+secrets.token_hex(8))) if helper else attempt['agent'],
             kind=record['kind'])
+        if launch_binding:
+            member['launch_binding'] = launch_binding
         record['placement'] = member
+        if task.get('quota_policy') == 'auto-v1' and not helper:
+            import tasks
+            task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'],
+                {'kind': 'allocation_intent', 'task_id': task['id'], 'attempt': attempt['number'],
+                 'nonce': attempt['nonce'], 'allocation_id': member['allocation_id']},
+                expected_head=task['lineage']['index_head'])
+            tasks.advance_selection(root, task)
         if helper:
             member['creation_audit']=record.get('helper_audit')
         else:
@@ -1859,6 +2961,9 @@ def open_allocation(root, task, args, save_task):
                     group = new_group(root, registry, key, task, backend, group)
     else:
         group = new_group(root, registry, key, task, backend)
+    if task.get('quota_policy') == 'auto-v1' and not helper:
+        import tasks
+        tasks.verify_current_selection(root, task, allow_reserved=True)
     member.update(generation=group['generation'], workspace_id=group['workspace_id'])
     if isinstance(backend, Hc):
         member.update(tab_id='cos-tab-'+member['allocation_id'], doc_pane='cos-pane-'+member['allocation_id'])
@@ -1875,12 +2980,27 @@ def open_allocation(root, task, args, save_task):
     member['state'] = 'creating'
     group['state'] = 'ready'
     group['members'].append(member)
+    if task.get('quota_policy') == 'auto-v1' and not helper:
+        tasks.advance_selection(root, task, pending_allocation=member['allocation_id'])
+        args._pending_allocation = member['allocation_id']
     save_task(root, task)
     save_registry(root, registry)
     path = Path(root) / task['id'] / ('placement-'+str(attempt['number'])) / (member['allocation_id']+'.json')
+    hc_token = None
+    if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Hc) and not helper:
+        recheck_dispatch(root, task, attempt, args)
+        hc_token = secrets.token_hex(32)
+        ticks = int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf('SC_CLK_TCK'))
+        hc_intent_record(root, task, attempt, member, hc_token, ticks, datetime.now(timezone.utc).isoformat())
+        tasks.advance_selection(root, task, pending_allocation=member['allocation_id'], pending_start=hc_token)
+        args._pending_start = hc_token
+        save_task(root, task)
+        save_registry(root, registry)
     try:
         response = backend.create_member(group, member, allocation_cwd, recipe)
-        member['creation_receipt'], member['creation_sha256'] = receipt(path, response)
+        creation = ({'schema': 'hc-creation-v1', 'intent_sha256': member['hc_start_intent']['sha256'],
+                     'native_response': response} if hc_token else response)
+        member['creation_receipt'], member['creation_sha256'] = receipt(path, creation)
         member.update(created_identity(backend,response,member))
         member['state'] = 'started'
         record.update(creation_receipt=member['creation_receipt']) if helper else None
@@ -1888,12 +3008,60 @@ def open_allocation(root, task, args, save_task):
             record.update(pane=member['pane'], terminal_id=member['terminal_id'], watch_required=True)
         save_task(root, task)
         save_registry(root, registry)
+        if hc_token:
+            verify_pending_hc_start(root, task, attempt)
+            tasks.advance_selection(root, task, pending_allocation=member['allocation_id'], pending_start=hc_token)
+            save_task(root, task)
         member['publication_receipt'] = publish_created(root,registry,group,member,backend)
         validate_record(root, backend, member)
         item = backend.locate(member, backend.inventory())
         if item is None or item.get('workspace_id') != member['workspace_id'] or item.get('tab_id') != member['tab_id']:
             raise ValueError('allocation native location readback differs')
+        if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Herdr):
+            member['unused_shell'] = capture_unused_shell(backend, member)
         member['state'] = 'ready'
+        if hc_token:
+            identity = task['quota_selection']['context']['plans'][attempt['kind']]
+            launcher = None
+            if attempt['kind'] == 'codex':
+                installed = (attempt.get('launch_plan') or {}).get('installed_codex')
+                if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
+                    raise ValueError('Codex launcher installation changed before hc process verification')
+                launcher = installed['launcher']
+            process = attest_live_process(identity['native_executable'], identity['native_executable_sha256'],
+                                         recipe['argv'], lambda: hc_worker_foreground(backend, member), launcher=launcher)
+            if int(process['start_identity']) <= ticks:
+                raise ValueError('hc native process predates its start intent')
+            start_doc = {'schema': 'hc-native-start-v1', 'task': task['id'], 'attempt': attempt['number'],
+                         'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
+                         'terminal_id': member['terminal_id'], 'created_ms': member['created_ms'],
+                         'intent_sha256': member['hc_start_intent']['sha256'], 'creation_sha256': member['creation_sha256'],
+                         'recipe_sha256': member['launch_binding']['recipe_sha256'],
+                         'selection_source_sha256': attempt['native_start']['selection_source_sha256'],
+                         'native_executable': identity['native_executable'],
+                         'native_executable_sha256': identity['native_executable_sha256'], 'process': process}
+            start_path = path.with_suffix('.start.json')
+            start_receipt, start_sha = receipt(start_path, start_doc)
+            task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'],
+                {'kind': 'start', 'task_id': task['id'], 'attempt': attempt['number'], 'nonce': attempt['nonce'],
+                 'allocation_id': member['allocation_id'], 'start_receipt_sha256': start_sha},
+                expected_head=task['lineage']['index_head'])
+            attempt['native_start'].update(state='started', receipt=start_receipt, receipt_sha256=start_sha)
+            attempt['native_started'] = True
+            attempt['binding_state'] = 'native_started'
+            save_task(root, task)
+            save_registry(root, registry)
+            args._pending_allocation = None
+            args._pending_start = None
+            tasks.advance_selection(root, task)
+        if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Herdr) and not helper:
+            task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'],
+                {'kind': 'allocated_shell', 'task_id': task['id'], 'attempt': attempt['number'],
+                 'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
+                 'proof_sha256': hashlib.sha256(compact(member['unused_shell']).encode()).hexdigest()},
+                expected_head=task['lineage']['index_head'])
+            tasks.advance_selection(root, task)
+            args._pending_allocation = None
         if helper:
             record.update(pane=member['pane'], terminal_id=member['terminal_id'])
         save_task(root, task)
@@ -1901,6 +3069,18 @@ def open_allocation(root, task, args, save_task):
         return dict(placement=member, helper=record if helper else None, already_open=False,
                     process_created=isinstance(backend, Hc), env_unset=(recipe or {}).get('env_unset', []))
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        if hc_token and (attempt.get('native_start') or {}).get('state') != 'started':
+            attempt['start_unknown'] = True
+            attempt['native_start']['state'] = 'unknown'
+            task.pop('quota_selection', None)
+            task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'],
+                {'kind': 'ambiguous_start', 'task_id': task['id'], 'attempt': attempt['number'],
+                 'nonce': attempt['nonce'], 'allocation_id': member['allocation_id']},
+                expected_head=task['lineage']['index_head'])
+        if hasattr(args, '_pending_allocation'):
+            args._pending_allocation = None
+        if hasattr(args, '_pending_start'):
+            args._pending_start = None
         record['watch_required'] = bool(member.get('pane') and isinstance(backend, Hc))
         save_task(root, task)
         save_registry(root, registry)
@@ -1995,6 +3175,1062 @@ def validate_binding(root, task, record, pane, terminal_id, kind=None, name=None
                 raise ValueError('helper live kind/name/terminal differs')
         elif item.get('name') != name or member['kind'] != kind:
             raise ValueError('hc helper live name/kind differs')
+
+
+def verify_allocated_shell(root, task, attempt, pane, terminal_id):
+    from types import SimpleNamespace
+    member = attempt.get('placement') or {}
+    target = member.get('target') or {}
+    if target.get('route') != 'herdr1' or target.get('machine_id'):
+        raise ValueError('unused shell binding requires local Herdr1 placement')
+    args = SimpleNamespace(hc_session=None, herdr_session=target.get('session'), machine=None)
+    backend = adapter(task['owner'], args)
+    validate_binding(root, task, attempt, pane, terminal_id, backend=backend)
+    current = capture_unused_shell(backend, member)
+    if current != member.get('unused_shell'):
+        raise ValueError('allocated shell identity differs from its receipt')
+    return current
+
+
+def native_worker_foreground(backend, member):
+    pane = member['native_pane']
+    agent = backend.call('agent', 'get', pane)['result']['agent']
+    if (agent.get('agent') != member.get('kind') or agent.get('name') != member.get('agent_name')
+            or agent.get('terminal_id') != member.get('terminal_id')):
+        raise ValueError('native worker agent identity changed')
+    process = backend.call('pane', 'process-info', '--pane', pane)['result']['process_info']
+    foreground = process.get('foreground_processes')
+    if not isinstance(foreground, list) or len(foreground) != 1 or not isinstance(foreground[0], dict):
+        raise ValueError('native worker foreground is ambiguous')
+    return {'pid': foreground[0].get('pid'), 'argv': foreground[0].get('argv')}
+
+
+def read_started_receipt(root, task, attempt):
+    """Validate the immutable start receipt and ordered lineage entries."""
+    import tasks
+    member, start = attempt.get('placement') or {}, attempt.get('native_start') or {}
+    target = member.get('target') or {}
+    if (target.get('route') != 'herdr1' or target.get('machine_id') or start.get('state') != 'started'
+            or attempt.get('native_started') is not True or attempt.get('start_unknown')
+            or type(start.get('intent_boot_ticks')) is not int or start['intent_boot_ticks'] <= 0
+            or not re.fullmatch(r'[a-f0-9]{64}', str(start.get('intent_token_sha256') or ''))):
+        raise ValueError('native start is not a verified local Herdr worker')
+    try:
+        intent_at = datetime.fromisoformat(start['intent_at'])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError('native start intent time is invalid') from error
+    if intent_at.tzinfo is None:
+        raise ValueError('native start intent time lacks timezone')
+    path = Path(start.get('receipt') or '')
+    expected_path = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / (member['allocation_id'] + '.start.json')
+    if path != expected_path:
+        raise ValueError('native start receipt belongs to another allocation')
+    raw = read_bytes(path, limit=1024 * 1024)
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != start.get('receipt_sha256'):
+        raise ValueError('native start receipt changed')
+    document = json.loads(raw)
+    binding = member.get('launch_binding') or {}
+    selection_hash = start.get('selection_source_sha256')
+    if not re.fullmatch(r'[a-f0-9]{64}', str(selection_hash or '')):
+        raise ValueError('native start selection source is invalid')
+    wanted = {'schema': 'native-start-v1', 'task': task['id'], 'attempt': attempt['number'],
+              'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
+              'intent_token_sha256': start.get('intent_token_sha256'),
+              'intent_boot_ticks': start.get('intent_boot_ticks'),
+              'intent_at': start.get('intent_at'),
+              'selection_source_sha256': selection_hash,
+              'recipe_sha256': binding.get('recipe_sha256'),
+              'shell_proof_sha256': hashlib.sha256(compact(member.get('unused_shell')).encode()).hexdigest()}
+    if any(document.get(key) != value for key, value in wanted.items()):
+        raise ValueError('native start receipt scope changed')
+    events = tasks.read_lineage_index(root, task['origin'])['entries']
+    intents = [item for item in events if item.get('kind') == 'start_intent'
+               and item.get('task_id') == task['id'] and item.get('attempt') == attempt['number']
+               and item.get('nonce') == attempt['nonce'] and item.get('allocation_id') == member['allocation_id']
+               and item.get('intent_token_sha256') == start.get('intent_token_sha256')
+               and item.get('intent_boot_ticks') == start.get('intent_boot_ticks')
+               and item.get('intent_at') == start.get('intent_at')
+               and item.get('selection_source_sha256') == wanted['selection_source_sha256']
+               and item.get('recipe_sha256') == wanted['recipe_sha256']
+               and item.get('shell_proof_sha256') == wanted['shell_proof_sha256']]
+    starts = [item for item in events if item.get('kind') == 'start' and item.get('task_id') == task['id']
+              and item.get('attempt') == attempt['number'] and item.get('nonce') == attempt['nonce']
+              and item.get('allocation_id') == member['allocation_id'] and item.get('start_receipt_sha256') == digest]
+    if len(intents) != 1 or len(starts) != 1 or events.index(intents[0]) >= events.index(starts[0]):
+        raise ValueError('native start has no ordered intent and start journal')
+    return document
+
+
+def read_hc_started_receipt(root, task, attempt):
+    import tasks
+    member, start = attempt.get('placement') or {}, attempt.get('native_start') or {}
+    if ((member.get('target') or {}).get('route') != 'hc' or start.get('state') != 'started'
+            or attempt.get('native_started') is not True or attempt.get('start_unknown')):
+        raise ValueError('hc native start is not verified')
+    reference = member.get('hc_start_intent') or {}
+    intent_path = Path(reference.get('path') or '')
+    expected_dir = Path(root) / task['id'] / ('placement-' + str(attempt['number']))
+    if intent_path != expected_dir / (member['allocation_id'] + '.intent.json'):
+        raise ValueError('hc intent belongs to another allocation')
+    intent_raw = read_bytes(intent_path)
+    if hashlib.sha256(intent_raw).hexdigest() != reference.get('sha256'):
+        raise ValueError('hc start intent changed')
+    intent = json.loads(intent_raw)
+    expected = {'schema': 'hc-start-intent-v1', 'task': task['id'], 'attempt': attempt['number'],
+                'nonce': attempt['nonce'], 'owner': member['creator_owner'], 'owner_epoch': attempt['owner_epoch'],
+                'allocation_id': member['allocation_id'], 'target': member['target'], 'labels': member['labels'],
+                'recipe_sha256': (member.get('launch_binding') or {}).get('recipe_sha256'),
+                'selection_source_sha256': start.get('selection_source_sha256'),
+                'intent_token_sha256': start.get('intent_token_sha256'), 'intent_boot_ticks': start.get('intent_boot_ticks'),
+                'intent_at': start.get('intent_at')}
+    if any(intent.get(key) != value for key, value in expected.items()) or start.get('intent_receipt_sha256') != reference['sha256']:
+        raise ValueError('hc start intent scope changed')
+    check_receipt(member)
+    path = Path(start.get('receipt') or '')
+    if path != expected_dir / (member['allocation_id'] + '.start.json'):
+        raise ValueError('hc start receipt belongs to another allocation')
+    raw = read_bytes(path)
+    if hashlib.sha256(raw).hexdigest() != start.get('receipt_sha256'):
+        raise ValueError('hc start receipt changed')
+    document = json.loads(raw)
+    wanted = {'schema': 'hc-native-start-v1', 'task': task['id'], 'attempt': attempt['number'],
+              'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
+              'terminal_id': member.get('terminal_id'), 'created_ms': member.get('created_ms'),
+              'intent_sha256': reference['sha256'], 'creation_sha256': member.get('creation_sha256'),
+              'recipe_sha256': expected['recipe_sha256'], 'selection_source_sha256': expected['selection_source_sha256'],
+              'native_executable': intent.get('native_executable'), 'native_executable_sha256': intent.get('native_executable_sha256')}
+    if any(document.get(key) != value for key, value in wanted.items()):
+        raise ValueError('hc start receipt does not bind its intent and creation')
+    entries = tasks.read_lineage_index(root, task['origin'])['entries']
+    allocations = [entry for entry in entries if entry.get('kind') == 'allocation_intent'
+                   and entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
+                   and entry.get('nonce') == attempt['nonce'] and entry.get('allocation_id') == member['allocation_id']]
+    intents = [entry for entry in entries if entry.get('kind') == 'start_intent'
+               and entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
+               and entry.get('nonce') == attempt['nonce'] and entry.get('allocation_id') == member['allocation_id']
+               and entry.get('intent_token_sha256') == start.get('intent_token_sha256')
+               and entry.get('intent_boot_ticks') == start.get('intent_boot_ticks')
+               and entry.get('intent_receipt_sha256') == reference['sha256']
+               and entry.get('allocation_sha256') == intent.get('allocation_sha256')]
+    starts = [entry for entry in entries if entry.get('kind') == 'start'
+              and entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
+              and entry.get('allocation_id') == member['allocation_id'] and entry.get('start_receipt_sha256') == start['receipt_sha256']]
+    if (len(allocations) != 1 or len(intents) != 1 or len(starts) != 1
+            or hashlib.sha256(compact(allocations[0]).encode()).hexdigest() != intent.get('allocation_sha256')
+            or not entries.index(allocations[0]) < entries.index(intents[0]) < entries.index(starts[0])):
+        raise ValueError('hc start has no ordered allocation, intent and start journal')
+    return document
+
+
+def verify_hc_started_attempt(root, task, attempt):
+    from types import SimpleNamespace
+    document = read_hc_started_receipt(root, task, attempt)
+    current_selection_hash = ((task.get('quota_selection') or {}).get('source') or {}).get('sha256')
+    if current_selection_hash is not None and current_selection_hash != (attempt.get('native_start') or {}).get('selection_source_sha256'):
+        raise ValueError('live hc native start selection source changed')
+    member = attempt['placement']
+    target, binding = member['target'], member['launch_binding']
+    args = SimpleNamespace(hc_session=target['session'], herdr_session=None, machine=None,
+                           launch_file=Path(binding['path']))
+    backend = adapter(task['owner'], args)
+    validate_binding(root, task, attempt, member['pane'], member['terminal_id'], backend=backend)
+    launch = launch_recipe(root, task, attempt, args)
+    if (hashlib.sha256(read_bytes(args.launch_file, limit=1024 * 1024)).hexdigest() != binding.get('sha256')
+            or hashlib.sha256(compact(launch).encode()).hexdigest() != binding.get('recipe_sha256')):
+        raise ValueError('hc start launch binding changed')
+    identity = ((task.get('quota_selection') or {}).get('context', {}).get('plans') or {}).get(attempt['kind']) or {}
+    if (document.get('native_executable') != identity.get('native_executable')
+            or document.get('native_executable_sha256') != identity.get('native_executable_sha256')):
+        raise ValueError('hc native executable identity changed')
+    launcher = None
+    if attempt['kind'] == 'codex':
+        installed = (attempt.get('launch_plan') or {}).get('installed_codex')
+        if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
+            raise ValueError('Codex launcher installation changed since reservation')
+        launcher = installed['launcher']
+    proof = attest_live_process(identity.get('native_executable'), identity.get('native_executable_sha256'),
+                               launch['argv'], lambda: hc_worker_foreground(backend, member), launcher=launcher)
+    if proof != document.get('process') or int(proof['start_identity']) <= attempt['native_start']['intent_boot_ticks']:
+        raise ValueError('hc foreground process identity or start ordering changed')
+    return True
+
+
+def policy_original_prompt(task, attempt):
+    original = attempt.get('original_launch_request')
+    if attempt.get('reuse'):
+        original = next((item.get('original_launch_request') for item in task.get('attempts', [])
+                         if item is not attempt and item.get('kind') == attempt.get('kind')
+                         and item.get('agent') == attempt.get('agent') and item.get('original_launch_request')), None)
+    if not isinstance(original, dict) or not isinstance(original.get('prompt'), str) or not original['prompt']:
+        raise ValueError('native session has no frozen original prompt')
+    return original['prompt']
+
+
+def policy_session_identity(root, task, attempt, deadline):
+    import quota
+    plan = attempt.get('launch_plan') or {}
+    cwd = (attempt.get('execution_context') or {}).get('execution_cwd')
+    start = (attempt.get('native_start') or {}).get('intent_at')
+    prompt = policy_original_prompt(task, attempt)
+    if attempt.get('kind') == 'claude':
+        session = plan.get('native_session_id')
+        if attempt.get('reuse') and attempt.get('resume_session') != session:
+            raise ValueError('Claude resumed session differs from frozen plan')
+        identity = quota.claude_session_identity(plan.get('claude_config_home') or '', cwd, session,
+                                                  prompt, start, resume=bool(attempt.get('reuse')))
+        identity['evidence_class'] = 'native session UUID in frozen launch argv'
+        return identity
+    if attempt.get('kind') == 'codex' and not attempt.get('reuse'):
+        return quota.codex_session_identity(plan.get('codex_home') or '', cwd, prompt,
+                                             attempt.get('nonce'), start, deadline)
+    if attempt.get('kind') == 'codex' and attempt.get('reuse'):
+        prior = [item for item in task.get('attempts', []) if item.get('number', 0) < attempt['number']
+                 and item.get('kind') == 'codex' and item.get('agent') == attempt.get('agent')
+                 and item.get('observed_session') == attempt.get('resume_session')]
+        if not prior:
+            raise ValueError('Codex resume requires an earlier observed native binding')
+        previous = prior[-1]
+        binding = previous.get('native_binding')
+        if not isinstance(binding, dict) or verify_policy_binding(root, task, previous, binding) is not True:
+            raise ValueError('Codex resume requires an earlier verified native binding')
+        return quota.codex_resume_identity(binding, cwd, prompt,
+            (attempt.get('turn_launch_request') or {}).get('prompt'), attempt.get('nonce'), start)
+    raise ValueError('native policy session discovery is unavailable for this attempt')
+
+
+def verify_policy_binding(root, task, attempt, binding):
+    import quota
+    if not isinstance(binding, dict):
+        raise ValueError('native policy binding is missing')
+    directory = Path(root) / task['id'] / ('placement-' + str(attempt['number']))
+    reference = Path(binding.get('receipt') or '')
+    if reference != directory / 'policy-binding.json':
+        raise ValueError('native policy binding receipt belongs to another attempt')
+    raw = read_bytes(reference, limit=1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != binding.get('receipt_sha256'):
+        raise ValueError('native policy binding receipt changed')
+    document = json.loads(raw)
+    expected = {'schema': 'native-policy-binding-v1', 'task': task['id'], 'attempt': attempt['number'],
+                'nonce': attempt.get('nonce'), 'host': socket.gethostname(), 'harness': attempt.get('kind'),
+                'cwd': (attempt.get('execution_context') or {}).get('execution_cwd'),
+                'started_at': (attempt.get('native_start') or {}).get('intent_at'),
+                'start_receipt_sha256': (attempt.get('native_start') or {}).get('receipt_sha256')}
+    if any(document.get(key) != value or binding.get(key) != value for key, value in expected.items()):
+        raise ValueError('native policy binding scope changed')
+    if {key: value for key, value in binding.items() if key not in {'receipt', 'receipt_sha256'}} != document:
+        raise ValueError('native policy binding differs from its receipt')
+    member = attempt.get('placement') or {}
+    if (member.get('target') or {}).get('route') == 'hc':
+        read_hc_started_receipt(root, task, attempt)
+    else:
+        read_started_receipt(root, task, attempt)
+    identity = policy_session_identity(root, task, attempt, document['deadline'])
+    for key in ('path', 'native_root', 'session', 'cwd', 'device', 'inode', 'started_at', 'evidence_class'):
+        if identity.get(key) != document.get(key):
+            raise ValueError('native policy transcript identity changed')
+    fd = quota._open_native_stream(document['path'])
+    try:
+        stat_result = os.fstat(fd)
+        remaining = document['size']
+        if type(remaining) is not int or remaining < 0 or stat_result.st_size < remaining:
+            raise ValueError('native policy transcript was truncated')
+        digest = hashlib.sha256()
+        while remaining:
+            chunk = os.read(fd, min(remaining, 1024 * 1024))
+            if not chunk:
+                raise ValueError('native policy transcript was truncated')
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if digest.hexdigest() != document.get('sha256'):
+            raise ValueError('native policy transcript prefix changed')
+    finally:
+        os.close(fd)
+    return True
+
+
+def register_policy_binding(root, task, attempt, asserted_path):
+    if verify_started_attempt(root, task, attempt) is not True:
+        raise ValueError('native worker process is not verified')
+    existing = attempt.get('native_binding')
+    if existing:
+        verify_policy_binding(root, task, attempt, existing)
+        if str(asserted_path) != existing['path']:
+            raise ValueError('transcript is only an assertion on the registered source')
+        return existing
+    deadline = datetime.now(timezone.utc).isoformat()
+    identity = policy_session_identity(root, task, attempt, deadline)
+    if str(asserted_path) != identity['path']:
+        raise ValueError('transcript is only an assertion on the derived source')
+    if verify_started_attempt(root, task, attempt) is not True:
+        raise ValueError('native worker process changed during session discovery')
+    document = {**identity, 'schema': 'native-policy-binding-v1', 'task': task['id'],
+                'attempt': attempt['number'], 'nonce': attempt['nonce'], 'host': socket.gethostname(),
+                'harness': attempt['kind'], 'deadline': deadline,
+                'start_receipt_sha256': attempt['native_start']['receipt_sha256']}
+    destination = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / 'policy-binding.json'
+    path, digest = receipt(destination, document)
+    binding = {**document, 'receipt': path, 'receipt_sha256': digest}
+    attempt['native_binding'] = binding
+    return binding
+
+
+def verify_started_attempt(root, task, attempt):
+    """Recheck a journaled Herdr native start against live process and receipt."""
+    from types import SimpleNamespace
+    if ((attempt.get('placement') or {}).get('target') or {}).get('route') == 'hc':
+        return verify_hc_started_attempt(root, task, attempt)
+    document = read_started_receipt(root, task, attempt)
+    member, start = attempt['placement'], attempt['native_start']
+    target, binding = member['target'], member['launch_binding']
+    selection = task.get('quota_selection') or {}
+    current_selection_hash = (selection.get('source') or {}).get('sha256')
+    if current_selection_hash is not None and current_selection_hash != start.get('selection_source_sha256'):
+        raise ValueError('live native start selection source changed')
+    args = SimpleNamespace(hc_session=None, herdr_session=target['session'], machine=None,
+                           launch_file=Path(binding.get('path') or ''))
+    backend = adapter(task['owner'], args)
+    validate_binding(root, task, attempt, member['pane'], member['terminal_id'], backend=backend)
+    launch = launch_recipe(root, task, attempt, args)
+    if (hashlib.sha256(read_bytes(args.launch_file, limit=1024 * 1024)).hexdigest() != binding.get('sha256')
+            or hashlib.sha256(compact(launch).encode()).hexdigest() != binding.get('recipe_sha256')):
+        raise ValueError('native start launch binding changed')
+    identity = ((selection.get('context') or {}).get('plans') or {}).get(attempt['kind']) or {}
+    launcher = None
+    if attempt['kind'] == 'codex':
+        installed = (attempt.get('launch_plan') or {}).get('installed_codex')
+        if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
+            raise ValueError('Codex launcher installation changed since reservation')
+        launcher = installed['launcher']
+    proof = attest_live_process(identity.get('native_executable'), identity.get('native_executable_sha256'),
+                               launch['argv'], lambda: native_worker_foreground(backend, member), launcher=launcher)
+    if proof != document.get('process') or int(proof['start_identity']) <= int(start.get('intent_boot_ticks') or 0):
+        raise ValueError('native process identity or start ordering changed')
+    return True
+
+
+def verify_agy_started(root, task, attempt):
+    if attempt.get('kind') != 'agy' or verify_started_attempt(root, task, attempt) is not True:
+        raise ValueError('agy native start is not verified')
+    start = attempt['native_start']
+    document = json.loads(read_bytes(start['receipt'], limit=1024 * 1024))
+    return {'receipt_sha256': start['receipt_sha256'], 'process': document['process']}
+
+
+def process_group_is_empty(group, session, allowed_pids=()):
+    """Scan the worker's Linux group/session, with a positive control."""
+    if type(group) is not int or group <= 0 or type(session) is not int or session <= 0:
+        raise ValueError('native process group identity is invalid')
+    seen_self = False
+    occupied = []
+    for name in os.listdir('/proc'):
+        if not name.isdigit():
+            continue
+        try:
+            data = (Path('/proc') / name / 'stat').read_text().rsplit(') ', 1)
+        except (FileNotFoundError, ProcessLookupError):
+            # Exited before open (ENOENT) or between open and read (ESRCH).
+            continue
+        except OSError as error:
+            raise ValueError('native process group inventory is incomplete') from error
+        if len(data) != 2 or len(data[1].split()) <= 19:
+            raise ValueError('native process group inventory is malformed')
+        fields = data[1].split()
+        if int(name) == os.getpid():
+            seen_self = True
+        if (fields[2] == str(group) or fields[3] == str(session)) and int(name) not in allowed_pids:
+            occupied.append(int(name))
+    if not seen_self:
+        raise ValueError('native process group inventory failed its positive control')
+    return not occupied
+
+
+def attributed_process_scan(task_directory, nonce, worker_pid, worker_start):
+    """Inventory readable Linux processes and attribute only observable matches."""
+    directory = str(task_directory)
+    if (not Path(directory).is_absolute() or not isinstance(nonce, str) or not nonce
+            or type(worker_pid) is not int or worker_pid <= 0 or not str(worker_start).isdigit()):
+        raise ValueError('attribution scan identity is invalid')
+    counts = {'seen': 0, 'stat_readable': 0, 'cmdline_readable': 0, 'unreadable': 0, 'vanished': 0}
+    processes = {}
+    for name in os.listdir('/proc'):
+        if not name.isdigit():
+            continue
+        counts['seen'] += 1
+        try:
+            raw = (Path('/proc') / name / 'stat').read_text().rsplit(') ', 1)
+            if len(raw) != 2 or len(raw[1].split()) <= 19:
+                raise ValueError('malformed stat')
+            fields = raw[1].split()
+            parent, start = int(fields[1]), fields[19]
+            counts['stat_readable'] += 1
+        except (FileNotFoundError, ProcessLookupError):
+            counts['vanished'] += 1
+            continue
+        except (PermissionError, ValueError, OSError):
+            counts['unreadable'] += 1
+            continue
+        try:
+            command = (Path('/proc') / name / 'cmdline').read_bytes()
+            counts['cmdline_readable'] += 1
+        except (FileNotFoundError, ProcessLookupError):
+            counts['vanished'] += 1
+            continue
+        except (PermissionError, OSError):
+            counts['unreadable'] += 1
+            command = b''
+        processes[int(name)] = {'parent': parent, 'start': start, 'state': fields[0], 'cmdline': command}
+    if os.getpid() not in processes:
+        raise ValueError('attribution scan failed its positive control')
+    worker = processes.get(worker_pid)
+    worker_valid = bool(worker and worker['start'] == str(worker_start))
+    attributed = []
+    for pid, process in processes.items():
+        if process['state'] in {'Z', 'X'}:
+            continue
+        command = process['cmdline']
+        matched = directory.encode() in command or nonce.encode() in command
+        parent, visited = process['parent'], set()
+        while not matched and worker_valid and parent in processes and parent not in visited:
+            if parent == worker_pid:
+                matched = True
+                break
+            visited.add(parent)
+            parent = processes[parent]['parent']
+        if matched:
+            attributed.append(pid)
+    return {'evidence_class': SETTLEMENT_EVIDENCE_CLASS, 'attributed_live_pids': sorted(attributed), 'counts': counts}
+
+
+def same_stopped_proof(first, second):
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return False
+    for value in (first, second):
+        scan = value.get('attribution_scan') or {}
+        counts = scan.get('counts')
+        if (scan.get('evidence_class') != SETTLEMENT_EVIDENCE_CLASS or scan.get('attributed_live_pids') != []
+                or not isinstance(counts, dict)
+                or set(counts) != {'seen', 'stat_readable', 'cmdline_readable', 'unreadable', 'vanished'}
+                or any(type(value) is not int or value < 0 for value in counts.values())
+                or counts['seen'] < 1 or counts['stat_readable'] < 1 or counts['cmdline_readable'] < 1):
+            return False
+    return {k: v for k, v in first.items() if k != 'attribution_scan'} == {
+        k: v for k, v in second.items() if k != 'attribution_scan'}
+
+
+def verify_stopped_attempt(root, task, attempt):
+    """Check a started worker's receipt, current shell and empty process group."""
+    from types import SimpleNamespace
+    if ((attempt.get('placement') or {}).get('target') or {}).get('route') == 'hc':
+        return verify_hc_stopped_attempt(root, task, attempt)
+    document = read_started_receipt(root, task, attempt)
+    member, process = attempt['placement'], document.get('process') or {}
+    target = member['target']
+    if (type(process.get('pid')) is not int or type(process.get('process_group')) is not int
+            or type(process.get('session')) is not int or not str(process.get('start_identity') or '').isdigit()):
+        raise ValueError('native start receipt lacks process group identity')
+    args = SimpleNamespace(hc_session=None, herdr_session=target['session'], machine=None)
+    backend = adapter(task['owner'], args)
+    if backend.target != target:
+        raise ValueError('stopped worker target changed')
+    validate_record(root, backend, member)
+    group = history_group(read_registry(root), member['group_key'], member['generation'])
+    matching = [item for item in group['members'] if item.get('allocation_id') == member['allocation_id']]
+    if len(matching) != 1 or any(matching[0].get(key) != member.get(key) for key in
+            ('task_id', 'attempt', 'role', 'creation_receipt', 'creation_sha256', 'pane', 'terminal_id')):
+        raise ValueError('stopped worker allocation receipt changed')
+    item = backend.locate(member, backend.inventory())
+    if (item is None or item.get('workspace_id') != member['workspace_id'] or item.get('tab_id') != member['tab_id']):
+        raise ValueError('stopped worker allocation is absent or moved')
+    shell = capture_unused_shell(backend, member)
+    if shell != member.get('unused_shell') or shell['pid'] == process['pid']:
+        raise ValueError('stopped worker did not return to its recorded shell')
+    if not process_group_is_empty(process['process_group'], process['session'], {shell['pid']}):
+        raise ValueError('worker process group still has live or unreaped processes')
+    if capture_unused_shell(backend, member) != shell or not process_group_is_empty(
+            process['process_group'], process['session'], {shell['pid']}):
+        raise ValueError('stopped worker changed during settlement verification')
+    scan = attributed_process_scan(Path(root) / task['id'], attempt['nonce'], process['pid'], process['start_identity'])
+    if scan['attributed_live_pids']:
+        raise ValueError('attributed worker processes remain: ' + ', '.join(map(str, scan['attributed_live_pids'])))
+    return {'start_receipt_sha256': attempt['native_start']['receipt_sha256'], 'shell': shell,
+            'process_group': process['process_group'], 'session': process['session'],
+            'attribution_scan': scan}
+
+
+def verify_hc_stopped_attempt(root, task, attempt):
+    """Verify the receipt-bound hc terminal ended and scan its process lineage."""
+    from types import SimpleNamespace
+    document = read_hc_started_receipt(root, task, attempt)
+    member, process = attempt['placement'], document.get('process') or {}
+    if (type(process.get('pid')) is not int or type(process.get('process_group')) is not int
+            or type(process.get('session')) is not int or not str(process.get('start_identity') or '').isdigit()):
+        raise ValueError('hc start receipt lacks process group identity')
+    target = member['target']
+    args = SimpleNamespace(hc_session=target['session'], herdr_session=None, machine=None)
+    backend = adapter(task['owner'], args)
+    if backend.target != target:
+        raise ValueError('stopped hc target changed')
+    validate_record(root, backend, member)
+    group = history_group(read_registry(root), member['group_key'], member['generation'])
+    matching = [item for item in group['members'] if item.get('allocation_id') == member['allocation_id']]
+    if len(matching) != 1 or any(matching[0].get(key) != member.get(key) for key in
+            ('task_id', 'attempt', 'role', 'creation_receipt', 'creation_sha256', 'pane', 'terminal_id')):
+        raise ValueError('stopped hc allocation receipt changed')
+    item = backend.verify_terminal(member)
+    if item.get('state') != 'finished':
+        raise ValueError('hc terminal has not finished')
+    inventory = backend.inventory()
+    location = inventory['panes'].get(member['pane']) or {}
+    if location.get('workspace_id') != member['workspace_id'] or location.get('tab_id') != member['tab_id']:
+        raise ValueError('stopped hc terminal is absent or moved')
+    try:
+        fields = (Path('/proc') / str(process['pid']) / 'stat').read_text().rsplit(') ', 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        fields = None
+    except (OSError, IndexError) as error:
+        raise ValueError('hc worker process state is unavailable') from error
+    if fields is not None and len(fields) <= 19:
+        raise ValueError('hc worker process state is malformed')
+    if fields and fields[19] == str(process['start_identity']) and fields[0] not in {'Z', 'X'}:
+        raise ValueError('hc worker process is still live')
+    if not process_group_is_empty(process['process_group'], process['session']):
+        raise ValueError('hc worker process group still has live or unreaped processes')
+    again = backend.verify_terminal(member)
+    if (again.get('state') != 'finished' or again.get('created_ms') != member['created_ms']
+            or not process_group_is_empty(process['process_group'], process['session'])):
+        raise ValueError('stopped hc terminal changed during verification')
+    scan = attributed_process_scan(Path(root) / task['id'], attempt['nonce'], process['pid'], process['start_identity'])
+    if scan['attributed_live_pids']:
+        raise ValueError('attributed worker processes remain: ' + ', '.join(map(str, scan['attributed_live_pids'])))
+    return {'start_receipt_sha256': attempt['native_start']['receipt_sha256'], 'shell': None,
+            'terminal_id': member['terminal_id'], 'created_ms': member['created_ms'],
+            'process_group': process['process_group'], 'session': process['session'], 'attribution_scan': scan}
+
+
+# The only evidenced native permission dialog shape: Claude Code's prompt with numbered
+# Yes/No options (evals/blocked-on-dialog/files/pane-tail.txt). Codex and agy have none.
+CLAUDE_PERMISSION_DIALOG = 'Do you want to proceed?'
+LIMIT_SCREEN_TOKENS = ('usage limit', 'rate limit', 'quota exceeded', 'limit reached')
+
+
+def verify_policy_screen(root, task, attempt, path, digest):
+    """N12: re-read the bound live native terminal; caller text alone never creates a hold."""
+    from types import SimpleNamespace
+    if attempt.get('kind') != 'claude':
+        raise ValueError('no evidenced native permission dialog shape for ' + str(attempt.get('kind')))
+    member = attempt.get('placement') or {}
+    target = member.get('target') or {}
+    session = attempt.get('native_session') or attempt.get('observed_session')
+    if (target.get('machine_id') or target.get('route') != 'herdr1' or not member.get('terminal_id')
+            or not attempt.get('native_started') or not isinstance(session, str) or not session):
+        raise ValueError('policy screen requires a started local Herdr native worker')
+    if verify_started_attempt(root, task, attempt) is not True:
+        raise ValueError('policy screen worker process is not verified')
+    backend = adapter(task['owner'], SimpleNamespace(hc_session=None, herdr_session=target['session'], machine=None))
+    if backend.target != target:
+        raise ValueError('policy screen target changed')
+    validate_binding(root, task, attempt, member.get('pane'), member.get('terminal_id'), backend=backend)
+    live = backend.call('agent', 'read', attempt['agent'], '--source', 'recent-unwrapped', '--lines', '40', raw=True)
+    raw = read_bytes(path, limit=DOC_LIMIT)
+    if not isinstance(live, str) or live.encode('utf-8') != raw or hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError('policy screen differs from the bound native terminal')
+    if any(token in live.lower() for token in LIMIT_SCREEN_TOKENS):
+        raise ValueError('a usage or rate-limit dialog is never a policy screen')
+    lines = live.splitlines()
+    for index, line in enumerate(lines):
+        if CLAUDE_PERMISSION_DIALOG in line:
+            options = '\n'.join(lines[index + 1:index + 6])
+            if re.search(r'\b1\. Yes\b', options) and re.search(r'\b\d\. No\b', options):
+                return {'classification': 'policy_unclassified', 'attempt': attempt['number'],
+                        'nonce': attempt['nonce'], 'host': socket.gethostname(), 'session': session,
+                        'receipt_sha256': digest, 'line': index + 1}
+    raise ValueError('screen shows no recognized native permission dialog')
+
+
+def capture_interruption_screen(root, task, attempt):
+    """Read the bound native terminal; callers cannot supply screen bytes."""
+    from types import SimpleNamespace
+    member = attempt.get('placement') or {}
+    target = member.get('target') or {}
+    if (target.get('machine_id') or target.get('route') not in {'herdr1', 'hc'}
+            or not isinstance(member.get('terminal_id'), str) or not member['terminal_id']):
+        raise ValueError('interruption inspection requires a local native target')
+    stopped = verify_stopped_attempt(root, task, attempt)
+    stopped_at = datetime.now(timezone.utc).isoformat()
+    session = target.get('session')
+    args = SimpleNamespace(hc_session=session if target['route'] == 'hc' else None,
+                           herdr_session=session if target['route'] == 'herdr1' else None, machine=None)
+    backend = adapter(task['owner'], args)
+    if backend.target != target:
+        raise ValueError('interruption inspection target changed')
+    if target['route'] == 'hc':
+        if backend.verify_terminal(member).get('state') != 'finished':
+            raise ValueError('interruption inspection hc terminal is not finished')
+    else:
+        validate_binding(root, task, attempt, member.get('pane'), member.get('terminal_id'), backend=backend)
+    if target['route'] == 'herdr1':
+        raw = backend.call('agent', 'read', attempt['agent'], '--source', 'recent-unwrapped', '--lines', '40', raw=True)
+    else:
+        raw = native(['hc', 'read', '--json', member['terminal_id']], env=backend.env, raw=True)
+    if not isinstance(raw, str):
+        raise ValueError('native interruption screen is not text')
+    data = raw.encode('utf-8')
+    matched = next((token for token in ('usage limit', 'rate limit', 'quota exceeded', 'limit reached')
+                    if token in raw.lower()), None)
+    if not matched:
+        raise ValueError('native screen has no recognized quota or limit text')
+    if not same_stopped_proof(verify_stopped_attempt(root, task, attempt), stopped):
+        raise ValueError('worker stop proof changed during inspection')
+    observed = datetime.now(timezone.utc).isoformat()
+    directory_path = Path(root) / task['id']
+    path = directory_path / ('interruption-screen-' + secrets.token_hex(16) + '.txt')
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'wb') as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    record = {'schema': 'native-interruption-screen-v1', 'task': task['id'], 'attempt': attempt['number'],
+              'nonce': attempt['nonce'], 'owner': task['owner'], 'owner_epoch': owner_epoch(task),
+              'terminal_id': member.get('terminal_id'), 'pane': member.get('pane'), 'target': target,
+              'path': str(path), 'sha256': hashlib.sha256(data).hexdigest(), 'matched': matched,
+              'stopped_at': stopped_at, 'observed_at': observed, 'native_end': stopped}
+    receipt_path = path.with_suffix('.json')
+    record['receipt'], record['receipt_sha256'] = receipt(receipt_path, record)
+    return record
+
+
+def verify_quota_interruption(root, task, attempt, evidence):
+    """Verify registered post-stop native evidence against the frozen attempt."""
+    if evidence.get('source') == 'fixed_rpc':
+        import tasks
+        if attempt.get('kind') != 'codex':
+            raise ValueError('post-stop RPC requires a Codex attempt')
+        if sum(item == evidence for item in task.get('quota_rpc_history', [])) != 1:
+            raise ValueError('post-stop quota status is not registered')
+        context = evidence.get('interruption_context') or {}
+        member = attempt.get('placement') or {}
+        plan = attempt.get('launch_plan') or {}
+        plan_path = Path(attempt.get('plan') or '')
+        if not plan_path.is_absolute() or not plan_path.is_relative_to(Path(root) / task['id']):
+            raise ValueError('post-stop quota plan is foreign')
+        plan_raw = read_bytes(plan_path, limit=1024 * 1024)
+        if (hashlib.sha256(plan_raw).hexdigest() != evidence.get('plan_sha256')
+                or json.loads(plan_raw) != plan
+                or evidence.get('codex_home') != plan.get('codex_home')
+                or evidence.get('native_executable') != plan.get('native_executable')
+                or evidence.get('native_executable_sha256') != plan.get('native_executable_sha256')):
+            raise ValueError('post-stop quota prepared home, plan or binary identity changed')
+        expected = {'task': task['id'], 'attempt': attempt['number'], 'nonce': attempt['nonce'],
+                    'terminal_id': member.get('terminal_id')}
+        if (any(context.get(key) != value for key, value in expected.items())
+                or not member.get('terminal_id') or evidence.get('owner_epoch') != owner_epoch(task)
+                or not same_stopped_proof(verify_stopped_attempt(root, task, attempt), context.get('native_end'))):
+            raise ValueError('post-stop quota status scope or stop proof changed')
+        stopped = datetime.fromisoformat(context['stopped_at'].replace('Z', '+00:00'))
+        observed = datetime.fromisoformat(evidence['observed_at'].replace('Z', '+00:00'))
+        started = datetime.fromisoformat(attempt['native_start']['intent_at'].replace('Z', '+00:00'))
+        if any(value.tzinfo is None for value in (started, stopped, observed)) or not started <= stopped <= observed:
+            raise ValueError('post-stop quota status ordering changed')
+        tasks.registered_codex_signal(root, task, evidence, codex_home=plan['codex_home'],
+                                      executable=plan['native_executable'], at=int(observed.timestamp()))
+        earlier = []
+        for item in task.get('quota_rpc_history', []):
+            if item.get('plan_sha256') != evidence['plan_sha256'] or item == evidence:
+                continue
+            try:
+                at = datetime.fromisoformat(item['observed_at'].replace('Z', '+00:00'))
+            except (KeyError, TypeError, ValueError):
+                raise ValueError('pre-start quota account receipt has invalid time')
+            if at.tzinfo is None:
+                raise ValueError('pre-start quota account receipt lacks timezone')
+            if at <= started:
+                tasks.registered_codex_signal(root, task, item, codex_home=plan['codex_home'],
+                                              executable=plan['native_executable'], at=int(at.timestamp()))
+                earlier.append((at, item))
+        continuity = 'not proven (no pre-start receipt); same prepared home'
+        if earlier:
+            prior = max(earlier, key=lambda pair: pair[0])[1]
+            if prior.get('account_sha256') != evidence.get('account_sha256'):
+                raise ValueError('post-stop quota account differs from pre-start receipt')
+            continuity = 'matching pre-start account hash; same prepared home'
+        return {'stopped': True, 'attempt': attempt['number'], 'nonce': attempt['nonce'],
+                'session': attempt.get('native_session') or attempt.get('observed_session'),
+                'host': __import__('socket').gethostname(), 'receipt_sha256': evidence['sha256'],
+                'started_at': started.isoformat(), 'stopped_at': context['stopped_at'],
+                'observed_at': evidence['observed_at'], 'account_continuity': continuity,
+                'front_available': False, 'front_owner': task['owner']}
+    if evidence.get('source') != 'controller_screen':
+        raise ValueError('native interruption source verification is unavailable')
+    matches = [item for item in task.get('interruption_inspections', [])
+               if item.get('path') == evidence.get('path') and item.get('sha256') == evidence.get('sha256')]
+    if len(matches) != 1:
+        raise ValueError('native interruption inspection is not registered')
+    record = matches[0]
+    member = attempt.get('placement') or {}
+    expected = {'schema': 'native-interruption-screen-v1', 'task': task['id'], 'attempt': attempt['number'],
+                'nonce': attempt['nonce'], 'owner': task['owner'], 'owner_epoch': owner_epoch(task),
+                'terminal_id': member.get('terminal_id'), 'pane': member.get('pane'), 'target': member.get('target')}
+    if any(record.get(key) != value for key, value in expected.items()):
+        raise ValueError('native interruption inspection belongs to another attempt or terminal')
+    path, receipt_path = Path(record.get('path') or ''), Path(record.get('receipt') or '')
+    directory_path = Path(root) / task['id']
+    if path.parent != directory_path or receipt_path != path.with_suffix('.json'):
+        raise ValueError('native interruption inspection path is foreign')
+    raw, saved = read_bytes(path), read_bytes(receipt_path)
+    if (hashlib.sha256(raw).hexdigest() != record.get('sha256')
+            or hashlib.sha256(saved).hexdigest() != record.get('receipt_sha256')):
+        raise ValueError('native interruption inspection digest changed')
+    document = json.loads(saved)
+    if document != {key: value for key, value in record.items() if key not in {'receipt', 'receipt_sha256'}}:
+        raise ValueError('native interruption inspection receipt changed')
+    matched = record.get('matched')
+    if matched not in {'usage limit', 'rate limit', 'quota exceeded', 'limit reached'} or matched not in raw.decode('utf-8').lower():
+        raise ValueError('native interruption screen match changed')
+    if not same_stopped_proof(verify_stopped_attempt(root, task, attempt), record.get('native_end')):
+        raise ValueError('native interruption stop proof changed')
+    stopped = datetime.fromisoformat(record['stopped_at'])
+    observed = datetime.fromisoformat(record['observed_at'])
+    if stopped.tzinfo is None or observed.tzinfo is None or stopped > observed:
+        raise ValueError('native interruption inspection ordering changed')
+    return {'screen_confirmed': True, 'stopped': True, 'attempt': attempt['number'], 'nonce': attempt['nonce'],
+            'session': attempt.get('native_session') or attempt.get('observed_session'),
+            'host': __import__('socket').gethostname(), 'receipt_sha256': record['sha256'],
+            'started_at': attempt['created_at'], 'stopped_at': record['stopped_at'], 'observed_at': record['observed_at'],
+            'front_available': False, 'front_owner': task['owner']}
+
+
+REMOTE_HC_PANE = re.compile(r'[a-z0-9][a-z0-9_-]{0,31}/t[0-9a-z]+')
+
+
+def verify_legacy_reroute(root, task, attempt, kind):
+    """D04/Q40 (plan V5/N7): a provider change after an attempt needs that attempt's own proof.
+
+    Only a local Claude attempt qualifies: its bound main+sidechain transcript is complete
+    with no policy event, its writer is settled, and it holds a structured quotaLimits
+    exhaustion with a future reset. Codex/agy post-start coverage is never clear; remote and
+    Agent-tool attempts have no execution-host coverage adapter (coverage_unverified). Pane,
+    dialog or error text is never read here, so it can never route.
+    """
+    import quota
+    if attempt.get('kind') != 'claude':
+        return False
+    member = attempt.get('placement') or {}
+    pane = str(attempt.get('pane') or '')
+    if (attempt.get('route', 'herdr') not in {'herdr', 'herdr1', 'hc'}
+            or (member.get('target') or {}).get('machine_id') or attempt.get('observed_remote_cwd')
+            or pane.startswith('machine:') or REMOTE_HC_PANE.fullmatch(pane)):
+        return False
+    path, session = attempt.get('observed_source'), attempt.get('observed_session')
+    cwd = (attempt.get('execution_context') or {}).get('execution_cwd')
+    if not path or not session or not cwd or not attempt.get('created_at'):
+        return False
+    settlements = [item.get('settlement') for item in task.get('history', [])
+                   if (item.get('settlement') or {}).get('attempt') == attempt.get('number')]
+    if (not settlements or settlements[-1].get('no_background_work') is not True
+            or settlements[-1].get('native_session') != session):
+        return False
+    if attempt.get('native_started') or task.get('quota_policy') == 'auto-v1':
+        if (settlements[-1].get('evidence_class') != SETTLEMENT_EVIDENCE_CLASS or not same_stopped_proof(
+                settlements[-1].get('native_end'), verify_stopped_attempt(root, task, attempt))):
+            return False
+    elif settlements[-1].get('evidence_class') != LEGACY_SETTLEMENT_CLASS:
+        return False
+    scan = quota.scan_claude(path, session, cwd, attempt['created_at'], settled=True)
+    if scan['coverage'] != 'coverage_clear':
+        return False
+    return any(item['signal'].get('status') == 'exhausted' for item in scan['quota_observations'])
+
+
+def verify_quota_clearance(root, task, episode, path, sha256):
+    """Y5: an unknown-reset Codex interruption clears only by a later registered read-only RPC.
+
+    The inspection must be the task's own fixed-RPC receipt for the interrupted attempt's
+    prepared home and binary, observed after the interruption, and still a fresh positive.
+    agy has no read-only status source (no generation probes, no usage keys), so it never
+    clears this way and keeps waiting for the owner.
+    """
+    import tasks
+    if episode.get('reset') is not None or episode.get('harness') != 'codex':
+        return False
+    matches = [item for item in task.get('quota_rpc_history', [])
+               if item.get('path') == str(path) and item.get('sha256') == sha256]
+    if len(matches) != 1:
+        return False
+    receipt = matches[0]
+    attempt = next((item for item in task.get('attempts', []) if item.get('number') == episode.get('attempt')), None)
+    if not attempt or attempt.get('kind') != 'codex':
+        return False
+    plan = attempt.get('launch_plan') or {}
+    plan_path = Path(attempt.get('plan') or '')
+    if not plan_path.is_absolute() or not plan_path.is_relative_to(Path(root) / task['id']):
+        return False
+    plan_raw = read_bytes(plan_path, limit=DOC_LIMIT)
+    if (hashlib.sha256(plan_raw).hexdigest() != receipt.get('plan_sha256') or json.loads(plan_raw) != plan
+            or receipt.get('codex_home') != plan.get('codex_home')):
+        return False
+    interrupted = datetime.fromisoformat(str(episode.get('observed_at')).replace('Z', '+00:00'))
+    observed = datetime.fromisoformat(str(receipt.get('observed_at')).replace('Z', '+00:00'))
+    if interrupted.tzinfo is None or observed.tzinfo is None or observed <= interrupted:
+        return False
+    signal = tasks.registered_codex_signal(root, task, receipt, codex_home=plan['codex_home'],
+                                           executable=plan['native_executable'],
+                                           at=int(datetime.now(timezone.utc).timestamp()))
+    return signal.get('status') == 'available'
+
+
+def native_file_identity(path):
+    """Identity and content digest of one owned native record file, read without following links."""
+    import quota
+    fd = quota._open_native_stream(path)
+    try:
+        before = os.fstat(fd)
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns)
+    if identity(before) != identity(after):
+        raise ValueError('native record changed while it was read')
+    return {'path': str(path), 'device': before.st_dev, 'inode': before.st_ino, 'size': before.st_size,
+            'mtime_ns': before.st_mtime_ns, 'sha256': digest.hexdigest()}
+
+
+def verify_audit_end(root, task, attempt):
+    """End-of-interval proof for an exclusion audit: the bound native files and their exact bytes.
+
+    The caller takes it before and after the scan; any append, replacement or new Claude
+    sidechain in between makes the two proofs differ, so the audit stays unverified.
+    """
+    import quota
+    # audit_attempt has already required a codex/claude kind, a source path and a session.
+    path, session = Path(attempt['observed_source']), attempt['observed_session']
+    binding = attempt.get('native_binding')
+    if isinstance(binding, dict) and (binding.get('path') != str(path) or binding.get('session') != session):
+        raise ValueError('exclusion audit source differs from the native binding')
+    files = [path]
+    if attempt['kind'] == 'claude':
+        files += quota._claude_children(path.parent / session / 'subagents')
+    return {'attempt': attempt.get('number'), 'session': session,
+            'files': [native_file_identity(item) for item in files]}
+
+
+def released_rejection(root, task):
+    """The owner-released hold whose frozen turn request is the rejected work (Q35/Q49)."""
+    import tasks
+    hold = task.get('policy_hold') or {}
+    if hold.get('state') != 'released':
+        released = [item for item in task.get('policy_events', []) if item.get('state') == 'released']
+        hold = max(released, key=lambda item: item.get('generation', 0)) if released else {}
+    if hold.get('state') != 'released' or not isinstance(hold.get('resolution'), dict):
+        raise ValueError('exclusion_scope_unavailable: no owner-released hold names the rejected turn')
+    owner = task if hold.get('task') in {None, task['id']} else tasks.read_task(root, hold['task'])
+    attempt = next((item for item in owner.get('attempts', []) if item.get('number') == hold.get('attempt')), None)
+    turn = ((attempt or {}).get('turn_launch_request') or {}).get('prompt')
+    if not isinstance(turn, str) or not turn:
+        raise ValueError('exclusion_scope_unavailable: the rejected turn request was not frozen')
+    return hold, turn
+
+
+def verify_continuation_source(root, task, path, sha256):
+    """Bind a continuation plan to the rejected attempt's frozen turn request, never to caller text."""
+    import agy
+    raw = agy.read_regular(path, limit=DOC_LIMIT)
+    if hashlib.sha256(raw).hexdigest() != sha256:
+        raise ValueError('continuation plan changed')
+    document = json.loads(raw)
+    if not isinstance(document, dict) or document.get('task') != task['id']:
+        raise ValueError('continuation plan belongs to another task')
+    hold, turn = released_rejection(root, task)
+    return {'task': task['id'], 'owner_epoch': owner_epoch(task), 'target': document.get('target'),
+            'rejected_turn': turn, 'rejected_turn_sha256': hashlib.sha256(turn.encode()).hexdigest()}
+
+
+def verify_continuation_launch(root, task, attempt, prompt):
+    """The first attempt after a recorded continuation launches only its allowed, disjoint work."""
+    import quota
+    receipt = task.get('continuation_receipt') or {}
+    exclusions = task.get('denied_operations') or []
+    if (receipt.get('target') != attempt.get('kind') or receipt.get('task') != task['id']
+            or receipt.get('owner_epoch') != owner_epoch(task)
+            or receipt.get('exclusions_digest') != quota.exclusion_digest(exclusions)
+            or receipt.get('hold_generation') != (task.get('policy_hold') or {}).get('generation')
+            or receipt.get('episode_generation') != (task.get('quota_episode') or {}).get('generation')
+            or attempt.get('number') != receipt.get('attempts_at', -1) + 1):
+        return False
+    proof = verify_continuation_source(root, task, Path(receipt['path']), receipt['sha256'])
+    if proof['rejected_turn_sha256'] != receipt.get('source_sha256'):
+        return False
+    document = json.loads(read_bytes(receipt['path'], limit=DOC_LIMIT))
+    allowed, scope = document['allowed_remaining_work'], document['excluded_scope']
+    if (not isinstance(prompt, str) or allowed not in prompt or proof['rejected_turn'] in prompt
+            or (isinstance(scope, str) and scope in prompt)
+            or any(ref and ref in prompt for ref in document['excluded_refs'])):
+        return False
+    return True
+
+
+def verify_continuation_dispatch(root, task, args):
+    """Open or helper work under exclusions only for the attempt whose turn passed the launch binding."""
+    attempt = (task.get('attempts') or [{}])[-1]
+    prompt = (attempt.get('turn_launch_request') or {}).get('prompt')
+    return prompt is not None and verify_continuation_launch(root, task, attempt, prompt) is True
+
+
+def verify_lineage_settled(root, task):
+    """Require live receiving-state checks for every prior worker and helper."""
+    for attempt in task.get('attempts', []):
+        if attempt.get('start_unknown'):
+            return False
+        if attempt.get('helpers'):
+            return False
+        if attempt.get('native_started'):
+            evidence = [item.get('settlement') for item in task.get('history', [])
+                        if (item.get('settlement') or {}).get('attempt') == attempt.get('number')]
+            if (not evidence or evidence[-1].get('no_background_work') is not True
+                    or evidence[-1].get('evidence_class') != SETTLEMENT_EVIDENCE_CLASS
+                    or evidence[-1].get('attributed_live_pids') != []
+                    or evidence[-1].get('scan_counts') != (evidence[-1].get('native_end') or {}).get('attribution_scan', {}).get('counts')):
+                return False
+            if not same_stopped_proof(evidence[-1].get('native_end'), verify_stopped_attempt(root, task, attempt)):
+                return False
+        elif attempt.get('placement'):
+            return False
+        elif any(attempt.get(field) for field in ('pane', 'terminal_id', 'session', 'native_session', 'observed_session')):
+            return False
+        elif task.get('state') in {'starting', 'running', 'reviewing', 'needs-user'}:
+            return False
+    return True
+
+
+def verify_settled_helpers(root, task, attempt):
+    return not bool(attempt.get('helpers'))
+
+
+def verify_quota_stop_settled(root, task):
+    return bool(task.get('worker_settled')) and verify_lineage_settled(root, task)
+
+
+def verify_agy_settlement(root, task, attempt, session):
+    if attempt.get('kind') != 'agy' or not re.fullmatch(
+            r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', str(session)):
+        raise ValueError('agy settlement session identity is invalid')
+    return verify_stopped_attempt(root, task, attempt)
+
+
+def start_worker(root, task, args, save_task):
+    """Start only a receipted shell, journaling intent before sending a native launch."""
+    import tasks
+    from types import SimpleNamespace
+    if task.get('quota_policy') != 'auto-v1':
+        raise ValueError('legacy managed native-start verification is unavailable')
+    attempt = task['attempts'][-1]
+    member = attempt.get('placement') or {}
+    target = member.get('target') or {}
+    if (attempt.get('binding_state') != 'allocated_not_started' or target.get('route') != 'herdr1'
+            or target.get('machine_id') or member.get('state') != 'ready'):
+        raise ValueError('worker-start requires a bound, unused local Herdr shell')
+    if attempt.get('native_start') or attempt.get('native_started') or attempt.get('start_unknown'):
+        raise ValueError('native start already exists or is ambiguous; never start twice')
+    native_args = SimpleNamespace(hc_session=None, herdr_session=target['session'], machine=None,
+                                  launch_file=Path((member.get('launch_binding') or {}).get('path') or ''))
+    backend = adapter(task['owner'], native_args)
+    backend.dispatch_recheck = lambda: recheck_dispatch(root, task, attempt, args)
+    shell = verify_allocated_shell(root, task, attempt, member['pane'], member['terminal_id'])
+    launch = launch_recipe(root, task, attempt, native_args)
+    binding = member['launch_binding']
+    if (hashlib.sha256(read_bytes(native_args.launch_file, limit=1024 * 1024)).hexdigest() != binding['sha256']
+            or hashlib.sha256(compact(launch).encode()).hexdigest() != binding['recipe_sha256']):
+        raise ValueError('worker-start launch binding changed')
+    names = launch.get('env_unset') or []
+    if any(not isinstance(name, str) or not re.fullmatch(r'[A-Z_][A-Z0-9_]*', name) for name in names):
+        raise ValueError('worker-start environment unset name is invalid')
+    if names:
+        command = shlex.join(['unset', *names])
+        backend.before_mutation()
+        backend.call('pane', 'run', member['native_pane'], command)
+        deadline = time.monotonic() + 60
+        while True:
+            visible = backend.call('pane', 'read', member['native_pane'], '--source', 'recent-unwrapped',
+                                   '--lines', '5', raw=True)
+            lines = [line for line in visible.splitlines() if line.strip()]
+            if lines and command not in lines[-1]:
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError('worker shell did not return to its prompt after environment setup')
+            time.sleep(.1)
+    if verify_allocated_shell(root, task, attempt, member['pane'], member['terminal_id']) != shell:
+        raise ValueError('worker shell changed after environment setup')
+    recheck_dispatch(root, task, attempt, args)
+    ticks = int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf('SC_CLK_TCK'))
+    token = secrets.token_hex(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    intent_at = datetime.now(timezone.utc).isoformat()
+    selection_hash = (task.get('quota_selection') or {}).get('source', {}).get('sha256')
+    shell_hash = hashlib.sha256(compact(shell).encode()).hexdigest()
+    intent = {'kind': 'start_intent', 'task_id': task['id'], 'attempt': attempt['number'],
+              'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
+              'intent_token_sha256': token_hash, 'intent_boot_ticks': ticks,
+              'intent_at': intent_at,
+              'selection_source_sha256': selection_hash, 'recipe_sha256': binding['recipe_sha256'],
+              'shell_proof_sha256': shell_hash}
+    task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'], intent,
+                                                               expected_head=task['lineage']['index_head'])
+    attempt['native_start'] = {'state': 'intent', 'intent_token_sha256': token_hash, 'intent_boot_ticks': ticks,
+                               'intent_at': intent_at,
+                               'selection_source_sha256': selection_hash}
+    tasks.advance_selection(root, task, pending_start=token)
+    save_task(root, task)
+    args._pending_start = token
+    try:
+        backend.before_mutation()
+        response = backend.call('agent', 'start', member['agent_name'], '--kind', attempt['kind'],
+                                '--pane', member['native_pane'], '--', *launch['argv'][1:], timeout=35)
+        identity = task['quota_selection']['context']['plans'][attempt['kind']]
+        launcher = None
+        if attempt['kind'] == 'codex':
+            installed = (attempt.get('launch_plan') or {}).get('installed_codex')
+            if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
+                raise ValueError('Codex launcher installation changed before process verification')
+            launcher = installed['launcher']
+        process = attest_live_process(identity['native_executable'], identity['native_executable_sha256'],
+                                     launch['argv'], lambda: native_worker_foreground(backend, member), launcher=launcher)
+        if int(process['start_identity']) <= ticks:
+            raise ValueError('native process predates its start intent')
+        doc = {'schema': 'native-start-v1', 'task': task['id'], 'attempt': attempt['number'],
+               'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
+               'intent_token_sha256': token_hash, 'intent_boot_ticks': ticks,
+               'intent_at': intent_at,
+               'selection_source_sha256': selection_hash, 'recipe_sha256': binding['recipe_sha256'],
+               'shell_proof_sha256': shell_hash, 'response': response, 'process': process}
+        path = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / (member['allocation_id'] + '.start.json')
+        receipt_path, receipt_sha = receipt(path, doc)
+        task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'],
+            {'kind': 'start', 'task_id': task['id'], 'attempt': attempt['number'], 'nonce': attempt['nonce'],
+             'allocation_id': member['allocation_id'], 'start_receipt_sha256': receipt_sha},
+            expected_head=task['lineage']['index_head'])
+        attempt['native_start'].update(state='started', receipt=receipt_path, receipt_sha256=receipt_sha)
+        attempt['native_started'] = True
+        attempt['binding_state'] = 'native_started'
+        tasks.advance_selection(root, task)
+        save_task(root, task)
+        return {'native_start': {'state': 'started', 'receipt': receipt_path, 'sha256': receipt_sha}}
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        attempt['start_unknown'] = True
+        attempt['native_start']['state'] = 'unknown'
+        task.pop('quota_selection', None)
+        task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'],
+            {'kind': 'ambiguous_start', 'task_id': task['id'], 'attempt': attempt['number'], 'nonce': attempt['nonce'],
+             'allocation_id': member['allocation_id']}, expected_head=task['lineage']['index_head'])
+        save_task(root, task)
+        raise
+    finally:
+        args._pending_start = None
 
 
 def record_helper_observation(root,helper):

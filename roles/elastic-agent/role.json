@@ -1,0 +1,38 @@
+{
+  "name": "elastic-agent",
+  "platforms": [
+    "lxc",
+    "pve-host"
+  ],
+  "baseline": {
+    "kind": [
+      "lxc",
+      "pve-host"
+    ]
+  },
+  "cardinality": "n",
+  "movable": true,
+  "order": 300,
+  "params": {
+    "tags": {
+      "type": "string-list",
+      "node": "elastic_agent.tags",
+      "required": false,
+      "derive": "agent_tags"
+    }
+  },
+  "consumes": [
+    {
+      "service": "es-http",
+      "lines": [
+        "cookbooks/elastic-agent/files/elastic-agent.linux.yml.tmpl:39-41"
+      ]
+    }
+  ],
+  "secrets": {
+    "fleet": [
+      "/monitoring/elastic/elastic-agent-password",
+      "/monitoring/elastic/ca/cert"
+    ]
+  }
+}

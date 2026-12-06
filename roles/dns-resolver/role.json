@@ -1,0 +1,22 @@
+{
+  "name": "dns-resolver",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 100,
+  "params": {},
+  "provides": [
+    {
+      "service": "dns",
+      "port": 53
+    }
+  ],
+  "secrets": {
+    "fleet": [
+      "/host-registry/home-local-records",
+      "/host-registry/home-local-records-v6"
+    ]
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "name": "self-heal-observer",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "1",
+  "movable": false,
+  "order": 410,
+  "params": {},
+  "consumes": [
+    {
+      "service": "es-http"
+    },
+    {
+      "role": "kibana",
+      "lines": [
+        "cookbooks/self-heal-observer/default.rb:101",
+        "cookbooks/self-heal-observer/files/self-heal-observer.sh:36"
+      ]
+    }
+  ],
+  "secrets": {
+    "fleet": [
+      "/monitoring/elastic/elastic-password"
+    ]
+  }
+}
