@@ -17,10 +17,19 @@ include_recipe "../cookbooks/functions/default"
 # match a FLEET es-* entry rather than binding ES transport to nil.
 es_ip = node[:profile][:ip]
 raise "lxc-es-2: node[:profile][:ip] nil for hostname '#{node[:profile][:hostname]}' — add an es-2 entry to cookbooks/host-profile FLEET" unless es_ip
+# apt_upgrades (cookbooks/apt-upgrades): this node's apt-daily-upgrade window,
+# distinct from the other two ES nodes (04:00 / 05:30 / 07:00, 15 min random
+# delay), and the gate's cluster check: a run starts only while the cluster is
+# green with a scrape newer than this CT's boot. Inert while the node is in
+# observe mode. Must stay before lxc_entry (first-wins).
 node.reverse_merge!(
   elasticsearch: {
     node_name: "es-2",
     transport_host: es_ip,
+  },
+  apt_upgrades: {
+    timer: { on_calendar: "*-*-* 07:00", randomized_delay: "15m" },
+    es_gate: true,
   }
 )
 

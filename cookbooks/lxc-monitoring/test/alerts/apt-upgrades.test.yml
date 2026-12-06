@@ -1,0 +1,490 @@
+# promtool test rules for alerts/apt-upgrades.yml (cookbooks/apt-upgrades,
+# plan test T8). Every rule has a firing and a quiet case; exp_labels pin
+# severity and notify email, which the Alertmanager email route needs, and
+# the expected annotations are the rule text with the labels filled in.
+# Synthetic labels only (host-a, 198.51.100.0/24). Generated from the rule
+# file; regenerate when its text changes.
+rule_files:
+- ../../files/alerts/apt-upgrades.yml
+evaluation_interval: 1m
+tests:
+- interval: 1m
+  input_series:
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="ok",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="error",notify="none"}
+    values: 1x30
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="lock",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="incomplete",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="running",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="skipped_gate",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="never",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-b",host="host-b",instance="198.51.100.12:9100",result="ok",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-b",host="host-b",instance="198.51.100.12:9100",result="error",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-b",host="host-b",instance="198.51.100.12:9100",result="lock",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-b",host="host-b",instance="198.51.100.12:9100",result="incomplete",notify="none"}
+    values: 1x30
+  - series: apt_unattended_last_result{job="node-host-b",host="host-b",instance="198.51.100.12:9100",result="running",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-b",host="host-b",instance="198.51.100.12:9100",result="skipped_gate",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-b",host="host-b",instance="198.51.100.12:9100",result="never",notify="none"}
+    values: '0x30'
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: AptUnattendedUpgradeFailed
+    exp_alerts:
+    - exp_labels:
+        host: host-a
+        instance: 198.51.100.11:9100
+        result: error
+        severity: critical
+        notify: email
+        component: apt-upgrades
+      exp_annotations:
+        summary: 'host-a: unattended-upgrade install run error'
+        description: 'Read /var/lib/apt-upgrades/install.last and the log lines between its start and end in /var/log/unattended-upgrades/ on the machine (dpkg output: unattended-upgrades-dpkg.log). Stop further runs with the kill-switch if needed (owner runbook).
+
+          '
+    - exp_labels:
+        host: host-b
+        instance: 198.51.100.12:9100
+        result: incomplete
+        severity: critical
+        notify: email
+        component: apt-upgrades
+      exp_annotations:
+        summary: 'host-b: unattended-upgrade install run incomplete'
+        description: 'Read /var/lib/apt-upgrades/install.last and the log lines between its start and end in /var/log/unattended-upgrades/ on the machine (dpkg output: unattended-upgrades-dpkg.log). Stop further runs with the kill-switch if needed (owner runbook).
+
+          '
+- interval: 1m
+  input_series:
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="ok",notify="none"}
+    values: 1x30
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="error",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="lock",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="incomplete",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="running",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="skipped_gate",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="never",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-b",host="host-b",instance="198.51.100.12:9100",result="ok",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-b",host="host-b",instance="198.51.100.12:9100",result="error",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-b",host="host-b",instance="198.51.100.12:9100",result="lock",notify="none"}
+    values: 1x30
+  - series: apt_unattended_last_result{job="node-host-b",host="host-b",instance="198.51.100.12:9100",result="incomplete",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-b",host="host-b",instance="198.51.100.12:9100",result="running",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-b",host="host-b",instance="198.51.100.12:9100",result="skipped_gate",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-b",host="host-b",instance="198.51.100.12:9100",result="never",notify="none"}
+    values: '0x30'
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: AptUnattendedUpgradeFailed
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="ok",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="error",notify="none"}
+    values: 1x30
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="lock",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="incomplete",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="running",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="skipped_gate",notify="none"}
+    values: '0x30'
+  - series: apt_unattended_last_result{job="node-host-a",host="host-a",instance="198.51.100.11:9100",result="never",notify="none"}
+    values: '0x30'
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AptUnattendedUpgradeFailed
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: apt_unattended_running_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 3000x300
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AptUnattendedUpgradeStuck
+    exp_alerts:
+    - exp_labels:
+        host: host-a
+        instance: 198.51.100.11:9100
+        severity: critical
+        notify: email
+        component: apt-upgrades
+      exp_annotations:
+        summary: 'host-a: unattended-upgrade or dpkg running for 3000 s'
+        description: 'Look at the process tree and the tail of /var/log/unattended-upgrades/unattended-upgrades-dpkg.log before touching it; killing dpkg mid-run breaks the package database.
+
+          '
+- interval: 1m
+  input_series:
+  - series: apt_unattended_running_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 2600x300
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AptUnattendedUpgradeStuck
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: apt_unattended_last_run_timestamp_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: '0x3100'
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="auto"}
+    values: 1x3100
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="observe"}
+    values: '0x3100'
+  - series: apt_upgrades_kill_switch{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: '0x3100'
+  alert_rule_test:
+  - eval_time: 50h
+    alertname: AptUnattendedUpgradeNotRun
+    exp_alerts:
+    - exp_labels:
+        host: host-a
+        instance: 198.51.100.11:9100
+        severity: warning
+        notify: email
+        component: apt-upgrades
+      exp_annotations:
+        summary: 'host-a: no unattended-upgrade install run for 2 days'
+        description: 'Check /run/apt-upgrades/gate-reason and /var/lib/apt-upgrades/gate.last (gate refusals), `systemctl list-timers apt-daily-upgrade.timer` and `journalctl -u apt-daily-upgrade.service` on the machine.
+
+          '
+- interval: 1m
+  input_series:
+  - series: apt_unattended_last_run_timestamp_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: '0x3100'
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="auto"}
+    values: 1x3100
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="observe"}
+    values: '0x3100'
+  - series: apt_upgrades_kill_switch{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 1x3100
+  alert_rule_test:
+  - eval_time: 50h
+    alertname: AptUnattendedUpgradeNotRun
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: apt_unattended_last_run_timestamp_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: '0x3100'
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="auto"}
+    values: '0x3100'
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="observe"}
+    values: 1x3100
+  - series: apt_upgrades_kill_switch{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: '0x3100'
+  alert_rule_test:
+  - eval_time: 50h
+    alertname: AptUnattendedUpgradeNotRun
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: apt_unattended_last_run_timestamp_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: '0x3100'
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="auto"}
+    values: 1x3100
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="observe"}
+    values: '0x3100'
+  - series: apt_upgrades_kill_switch{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: '0x3100'
+  alert_rule_test:
+  - eval_time: 47h
+    alertname: AptUnattendedUpgradeNotRun
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: apt_dpkg_audit_broken{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 1x3100
+  alert_rule_test:
+  - eval_time: 40m
+    alertname: AptDpkgBroken
+    exp_alerts:
+    - exp_labels:
+        host: host-a
+        instance: 198.51.100.11:9100
+        severity: critical
+        notify: email
+        component: apt-upgrades
+      exp_annotations:
+        summary: 'host-a: dpkg --audit reports broken packages'
+        description: 'Run `dpkg --audit` and read the unattended-upgrades logs on the machine, then `dpkg --configure -a` by hand. Set the kill-switch first if more runs could follow.
+
+          '
+- interval: 1m
+  input_series:
+  - series: apt_dpkg_audit_broken{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: '0x3100'
+  alert_rule_test:
+  - eval_time: 40m
+    alertname: AptDpkgBroken
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: apt_upgrades_security_oldest_pending_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 300000x200
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="auto"}
+    values: 1x200
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="observe"}
+    values: '0x200'
+  alert_rule_test:
+  - eval_time: 2h
+    alertname: AptSecurityUpdatesPendingOld
+    exp_alerts:
+    - exp_labels:
+        host: host-a
+        instance: 198.51.100.11:9100
+        severity: warning
+        notify: email
+        component: apt-upgrades
+      exp_annotations:
+        summary: 'host-a: a Debian-Security update pending for more than 3 days'
+        description: '`apt-get -s dist-upgrade | grep Debian-Security` shows what is pending; the install record and the gate refusals show why it was not installed.
+
+          '
+- interval: 1m
+  input_series:
+  - series: apt_upgrades_security_oldest_pending_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 300000x200
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="auto"}
+    values: '0x200'
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="observe"}
+    values: 1x200
+  alert_rule_test:
+  - eval_time: 2h
+    alertname: AptSecurityUpdatesPendingOld
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: apt_upgrades_security_oldest_pending_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 200000x200
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="auto"}
+    values: 1x200
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="observe"}
+    values: '0x200'
+  alert_rule_test:
+  - eval_time: 2h
+    alertname: AptSecurityUpdatesPendingOld
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: apt_lists_age_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 300000x200
+  alert_rule_test:
+  - eval_time: 2h
+    alertname: AptListsStale
+    exp_alerts:
+    - exp_labels:
+        host: host-a
+        instance: 198.51.100.11:9100
+        severity: warning
+        notify: email
+        component: apt-upgrades
+      exp_annotations:
+        summary: 'host-a: apt lists older than 3 days'
+        description: 'apt-daily.service refreshes them (APT::Periodic::Update-Package-Lists), on the PVE host pve-daily-update.timer. Check that unit''s journal and `apt-get update` errors on the machine.
+
+          '
+- interval: 1m
+  input_series:
+  - series: apt_lists_age_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 100000x200
+  alert_rule_test:
+  - eval_time: 2h
+    alertname: AptListsStale
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: apt_upgrades_metrics_timestamp_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: '0x300'
+  - series: up{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 1x300
+  alert_rule_test:
+  - eval_time: 4h
+    alertname: AptUpgradeMetricsStale
+    exp_alerts:
+    - exp_labels:
+        host: host-a
+        instance: 198.51.100.11:9100
+        severity: warning
+        notify: email
+        component: apt-upgrades
+        check: stale
+      exp_annotations:
+        summary: 'host-a: apt-upgrades metrics not written for 3 h'
+        description: '`systemctl status apt-upgrades-metrics.timer apt-upgrades-metrics.service` on the machine; the writer is /usr/local/sbin/apt-upgrades-metrics.
+
+          '
+- interval: 1m
+  input_series:
+  - series: apt_upgrades_metrics_timestamp_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 0+60x300
+  - series: up{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 1x300
+  alert_rule_test:
+  - eval_time: 4h
+    alertname: AptUpgradeMetricsStale
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: up{job="node-host-b",host="host-b",instance="198.51.100.12:9100"}
+    values: 1x300
+  - series: up{job="node-nrt-router",host="nrt-router",instance="198.51.100.20:9100"}
+    values: 1x300
+  - series: up{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 1x300
+  - series: apt_upgrades_metrics_timestamp_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 0+60x300
+  alert_rule_test:
+  - eval_time: 4h
+    alertname: AptUpgradeMetricsStale
+    exp_alerts:
+    - exp_labels:
+        host: host-b
+        instance: 198.51.100.12:9100
+        severity: warning
+        notify: email
+        component: apt-upgrades
+        check: absent
+      exp_annotations:
+        summary: 'host-b: node_exporter up but no apt-upgrades metrics'
+        description: 'The machine converges lxc-core but /var/lib/node_exporter/textfile/apt-upgrades.prom is missing: check that the converge reached cookbooks/apt-upgrades and that apt-upgrades-metrics.timer is active.
+
+          '
+- interval: 1m
+  input_series:
+  - series: up{job="node-host-b",host="host-b",instance="198.51.100.12:9100"}
+    values: 1x300
+  - series: apt_upgrades_metrics_timestamp_seconds{job="node-host-b",host="host-b",instance="198.51.100.12:9100"}
+    values: 0+60x300
+  - series: up{job="node-nrt-router",host="nrt-router",instance="198.51.100.20:9100"}
+    values: 1x300
+  alert_rule_test:
+  - eval_time: 4h
+    alertname: AptUpgradeMetricsStale
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: apt_upgrades_kill_switch{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 1x10300
+  alert_rule_test:
+  - eval_time: 170h
+    alertname: AptUpgradesKillSwitchOn
+    exp_alerts:
+    - exp_labels:
+        host: host-a
+        instance: 198.51.100.11:9100
+        severity: warning
+        notify: email
+        component: apt-upgrades
+      exp_annotations:
+        summary: 'host-a: apt-upgrades kill-switch on for 7 days'
+        description: '/etc/apt/apt.conf.d/99zz-apt-upgrades-disabled still exists, so no unattended upgrade runs there. Remove it when the reason is gone (owner runbook).
+
+          '
+- interval: 1m
+  input_series:
+  - series: apt_upgrades_kill_switch{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 1x10300
+  alert_rule_test:
+  - eval_time: 160h
+    alertname: AptUpgradesKillSwitchOn
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: apt_upgrades_kill_switch{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: '0x10300'
+  alert_rule_test:
+  - eval_time: 170h
+    alertname: AptUpgradesKillSwitchOn
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: apt_upgrades_security_oldest_pending_seconds{job="node-pve-host",host="pve-host",instance="198.51.100.10:9100"}
+    values: 3000000x200
+  - series: apt_upgrades_mode{job="node-pve-host",host="pve-host",instance="198.51.100.10:9100",mode="observe"}
+    values: 1x200
+  - series: apt_upgrades_mode{job="node-pve-host",host="pve-host",instance="198.51.100.10:9100",mode="auto"}
+    values: '0x200'
+  - series: apt_upgrades_security_oldest_pending_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 3000000x200
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="observe"}
+    values: 1x200
+  - series: apt_upgrades_mode{job="node-host-a",host="host-a",instance="198.51.100.11:9100",mode="auto"}
+    values: '0x200'
+  alert_rule_test:
+  - eval_time: 2h
+    alertname: AptPveSecurityPendingOld
+    exp_alerts:
+    - exp_labels:
+        host: pve-host
+        instance: 198.51.100.10:9100
+        severity: warning
+        notify: email
+        component: apt-upgrades
+      exp_annotations:
+        summary: 'PVE host: a Debian-Security update pending for more than 30 days'
+        description: 'Run the Proxmox upgrade (apt full-upgrade, then a reboot for a new kernel in a chosen window).
+
+          '
+- interval: 1m
+  input_series:
+  - series: apt_upgrades_security_oldest_pending_seconds{job="node-pve-host",host="pve-host",instance="198.51.100.10:9100"}
+    values: 2000000x200
+  - series: apt_upgrades_mode{job="node-pve-host",host="pve-host",instance="198.51.100.10:9100",mode="observe"}
+    values: 1x200
+  - series: apt_upgrades_mode{job="node-pve-host",host="pve-host",instance="198.51.100.10:9100",mode="auto"}
+    values: '0x200'
+  alert_rule_test:
+  - eval_time: 2h
+    alertname: AptPveSecurityPendingOld
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: apt_upgrades_manual_oldest_pending_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 3000000x200
+  alert_rule_test:
+  - eval_time: 2h
+    alertname: AptManualUpdatesPendingOld
+    exp_alerts:
+    - exp_labels:
+        host: host-a
+        instance: 198.51.100.11:9100
+        severity: warning
+        notify: email
+        component: apt-upgrades
+      exp_annotations:
+        summary: 'host-a: an update from a manual origin pending for more than 30 days'
+        description: '`apt-get -s dist-upgrade` on the machine lists it; Docker, Tailscale, homebridge and et follow their manual runbooks.
+
+          '
+- interval: 1m
+  input_series:
+  - series: apt_upgrades_manual_oldest_pending_seconds{job="node-host-a",host="host-a",instance="198.51.100.11:9100"}
+    values: 2000000x200
+  alert_rule_test:
+  - eval_time: 2h
+    alertname: AptManualUpdatesPendingOld
+    exp_alerts: []
