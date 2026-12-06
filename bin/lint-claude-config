@@ -18,7 +18,7 @@ for f in ~/.claude/settings.json ~/.claude/settings.local.json; do
 done
 
 # 2. Denylist completeness
-for pattern in "Bash(rm -rf:*)" "Bash(rm -r :*)"; do
+for pattern in "Bash(rm -rf:*)" "Bash(rm -r:*)"; do
   if ! jq -e --arg p "$pattern" '.permissions.deny | index($p)' ~/.claude/settings.json > /dev/null 2>&1; then
     echo "WARN: '$pattern' missing from denylist in ~/.claude/settings.json"
     errors=$((errors + 1))
