@@ -219,7 +219,7 @@ PSTACK_COOKBOOK = File.join(ROOT, "cookbooks/pstack")
 # changes content in place; a change at the same Commit raises the revision.
 PSTACK_CONTENT = {
   "a0ddd1a6e4d5-r1" => "36f94d4d78a1d58fe1ac36c82a9f4ac2fb7468cd372717d73bba6d87edddd873",
-  "a0ddd1a6e4d5-r2" => "493a082bbc06a2c53408b6124058732c81ab063becc47d2bf6419c7b8299acdc",
+  "a0ddd1a6e4d5-r2" => "bc0d75b3d8703c92d5d4588b29b9d98822d776e62f42512883b2244f7a9b0016",
 }.freeze
 
 def pstack_content_digest(files_dir, manifest_lines)
@@ -294,6 +294,11 @@ def pstack_violations(cookbook, home)
       flat.include?("append `; method-skip <check>` to the attempt reason")
     violations << "cos/CONTROLLER.md must name the invalid-review limit of rule B" unless
       flat.include?("more than 4 tasks of a group have no valid review")
+    violations << "cos/CONTROLLER.md must say how grants are read" unless
+      flat.include?("one clause per `;`, `.` or bullet") &&
+      flat.include?("the default branch is never a granted branch")
+    violations << "cos/CONTROLLER.md must say what to do with incomplete rework searches" unless
+      flat.include?("When `incomplete_searches` is above 0, run `snapshot --rework` again")
   end
   # One Principles line in cos/WORKER.md per vendored principle, each once.
   if File.file?(worker)
@@ -492,6 +497,10 @@ Dir.mktmpdir("pstack-graph-") do |tmp|
       pstack_edit(File.join(d, "default.rb")) { |t| t.sub(/^pstack_placements << \["cos\/CONTROLLER\.md".*\n/, "") } }],
     "N40 CONTROLLER.md marking stops at the first group" => [/must mark until both groups have 20 tasks/, ->(d) {
       pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("either group still has", "both groups still have") } }],
+    "N41 CONTROLLER.md grants read without bullets" => [/must say how grants are read/, ->(d) {
+      pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("one clause per\n`;`, `.` or bullet", "one clause per\n`;` or `.`") } }],
+    "N42 CONTROLLER.md silent on incomplete rework" => [/what to do with incomplete rework searches/, ->(d) {
+      pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("When `incomplete_searches` is above 0, run\n`snapshot --rework` again", "Then") } }],
   }
   controls.each_with_index do |(name, (patterns, mutate)), index|
     copy = File.join(tmp, format("control-%02d", index + 1))

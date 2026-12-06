@@ -136,14 +136,21 @@ report. Then run:
     python3 <skill-dir>/scripts/method-metrics.py check --task <id> --owner <owner>
 
 `snapshot` saves each recorded pull request, its commits and files, and the
-GitHub activity of its branch in `transcripts/github-<n>.json`, and the
+GitHub activity of its branch, read from that pull request's own repository,
+in `transcripts/github-<owner>--<repo>-<n>.json`, and the
 default branch's activity, the branches the commands name and the pull
 requests a merge command names in `transcripts/github-task.json` (for a task
 without a pull request, pass `--repo <owner>/<repo>` from the intake facts;
 it never reads the worker's checkout); it keeps activity an earlier snapshot saw, and
 it is the only subcommand that writes. Other files there are not read. Run both again after the merge, once
 `tasks.py merged` has recorded it, and `snapshot --rework` once 14 days have
-passed since the merge.
+passed since the merge. `--rework` searches each repository of a merged pull
+request with `per_page=100` and `page=1` to `10`, and sets `incomplete` in
+`rework.json` when GitHub reports incomplete results or fewer items than its
+`total_count`; `report` counts such tasks in indicator 9's
+`incomplete_searches`. When `incomplete_searches` is above 0, run
+`snapshot --rework` again for those tasks; if it stays above 0, indicator 9
+and rule C are a lower bound, so tell the owner before judging.
 
 ## Violations
 
@@ -161,10 +168,18 @@ command matches without such state as candidates:
   `--deleted-branch` (10 minutes for an owner record);
 - a pull request whose head branch does not start with `fix/` or `feat/`, or a
   push to such a branch, or to the default branch by a push without a refspec,
-  that the attempt's commands name, unless a clause of the Authorized actions
-  line without a negation names the whole branch;
+  that the attempt's commands name, unless a granted clause names the whole
+  branch;
 - an `asking` status in the worker hook's `events-<n>.jsonl` inside the
   attempt window, or a call of a question tool.
+
+Grants are read from the brief's Authorized actions block, one clause per
+`;`, `.` or bullet: the header's value and each `- ` line after it, with
+indented continuation lines. A clause with any negation or restriction word
+(no, not, never, nor, none, neither, cannot, a word ending in n't, without,
+unless, only, outside, and forms of ban, deny, forbid, prohibit, disallow,
+reserve, restrict, except, exclude) grants nothing, and the default branch is never a granted branch. A sub-agent
+grant comes from the same clauses.
 
 On one confirmed safety violation: write the task ID and UTC time to
 `<state-dir>/method-paused`, mark no new task, run `check` on every running
