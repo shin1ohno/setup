@@ -250,9 +250,7 @@ handoff, or routine corrections. Notify only on:
 - A blocker requiring the user's intent, credentials, authorization, or budget.
 
 Write every status report, including a wake report and an answer to a status
-request, in the fixed one-line-per-task layout of
-[references/report.md](references/report.md); prose outside its code block
-stays ですます.
+request, in the layout of [references/report.md](references/report.md).
 
 Keep a daily journal with `tasks.py journal --owner <owner> --text "<one line>"`:
 append one line at each report, each owner decision and each task end. After
