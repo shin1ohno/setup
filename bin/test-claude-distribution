@@ -3,6 +3,7 @@
 
 # Evaluate resource declarations; only the read-only policy generator may run.
 require "digest"
+require "fileutils"
 require "json"
 require "open3"
 require "shellwords"
@@ -206,4 +207,171 @@ Dir.mktmpdir("distribution-graph-") do |home|
   end
   puts "Local resource declarations match the pre-split fixture (including every hook) plus the #{profiles.rows.size} worker-profile resources and explicit additions."
   puts "Cloud declares only instruction, skill and agent distribution."
+end
+
+# pstack (cookbooks/pstack): the vendored copy must match VENDOR.md byte for
+# byte, and the recipe must place exactly that list. Each check has a negative
+# control below that must report it, so removing a check fails this test.
+PSTACK_COOKBOOK = File.join(ROOT, "cookbooks/pstack")
+
+def pstack_files_under(dir)
+  Dir.glob("**/*", File::FNM_DOTMATCH, base: dir).select { |p| File.file?(File.join(dir, p)) }.sort
+end
+
+def pstack_violations(cookbook, home)
+  violations = []
+  files_dir = File.join(cookbook, "files")
+  vendor = File.read(File.join(files_dir, "VENDOR.md"))
+  manifest = []
+  vendor.split("\n").grep(/\A100644 blob /).each do |line|
+    if line =~ /\A100644 blob ([0-9a-f]{40}) +([0-9]+)\tpstack\/([A-Za-z0-9._\/-]+)\z/
+      manifest << [$3, $1, $2.to_i]
+    else
+      violations << "VENDOR.md manifest line is malformed: #{line}"
+    end
+  end
+  commit = vendor[/^Commit: ([0-9a-f]{40})$/, 1]
+  revision = vendor[/^Adapter revision: (r[0-9]+)$/, 1]
+  violations << "VENDOR.md must name Commit and Adapter revision" unless commit && revision
+  version = commit && revision ? "#{commit[0, 12]}-#{revision}" : nil
+  listed = manifest.map(&:first).sort
+
+  # C-09: the vendored tree is exactly the manifest, so an extra path fails.
+  upstream = File.join(files_dir, "upstream")
+  present = pstack_files_under(upstream)
+  violations << "files/upstream differs from the VENDOR.md manifest: #{(present - listed) + (listed - present)}" unless present == listed
+  violations << "LICENSE is not vendored" unless listed.include?("LICENSE")
+  manifest.each do |path, sha, size|
+    full = File.join(upstream, path)
+    next unless File.file?(full)
+    data = File.binread(full)
+    violations << "#{path}: blob SHA or size differs from VENDOR.md" unless
+      data.bytesize == size && Digest::SHA1.hexdigest("blob #{data.bytesize}\0" + data) == sha
+  end
+  pstack_files_under(files_dir).each do |path|
+    violations << "#{path}: executable" if File.executable?(File.join(files_dir, path))
+    violations << "#{path}: a scripts/ directory is never vendored" if path.split("/").include?("scripts")
+  end
+  violations << "files/cos must hold only WORKER.md" unless pstack_files_under(File.join(files_dir, "cos")) == ["WORKER.md"]
+  worker = File.join(files_dir, "cos", "WORKER.md")
+  violations << "cos/WORKER.md is over 6656 bytes" if File.file?(worker) && File.size(worker) > 6656
+  # One Principles line in cos/WORKER.md per vendored principle, each once.
+  if File.file?(worker)
+    section = File.read(worker)[/^## Principles\n(.*?)(?=^## )/m, 1].to_s
+    indexed = section.scan(/^- \*\*(principle-[a-z0-9-]+)\*\*: /).flatten
+    principles = listed.map { |path| path[%r{\Askills/(principle-[^/]+)/SKILL\.md\z}, 1] }.compact
+    violations << "cos/WORKER.md Principles lines differ from the vendored principles" unless
+      indexed.sort == principles.sort && indexed.uniq.size == indexed.size
+  end
+
+  graph = Graph.new(home)
+  recipe = File.join(cookbook, "default.rb")
+  begin
+    graph.evaluate(File.read(recipe), recipe)
+  rescue StandardError => e
+    return violations << "recipe raised: #{e.message}"
+  end
+  return violations if version.nil?
+  rows = graph.rows
+  extra_kinds = rows.map(&:first).uniq - %w[directory remote_file file]
+  violations << "recipe declares #{extra_kinds}" unless extra_kinds.empty?
+  dest = "#{home}/.agents/pstack/#{version}"
+  placed = rows.select { |kind, _, _| kind == "remote_file" }
+  wanted = manifest.map { |path, _, _| ["#{dest}/#{path}", "files/upstream/#{path}"] } +
+    [["#{dest}/cos/WORKER.md", "files/cos/WORKER.md"]]
+  violations << "placed files differ from the VENDOR.md manifest" unless
+    placed.map { |_, name, a| [name, Array(a["source"]).first] }.sort == wanted.sort
+  owned = ->(a, mode) { a["mode"] == [mode] && a["owner"] == ["fixture-user"] && a["group"] == ["fixture-group"] }
+  placed.each { |_, name, a| violations << "#{name}: not 644 with owner and group" unless owned.call(a, "644") }
+  created = rows.select { |kind, _, a| kind == "directory" && a["action"] != [:delete] }
+  created.each { |_, name, a| violations << "#{name}: not 755 with owner and group" unless owned.call(a, "755") }
+  placed.each do |_, name, _|
+    index = rows.index { |kind, n, _| kind == "remote_file" && n == name }
+    parent = File.dirname(name)
+    violations << "#{name}: parent directory not declared first" unless
+      rows[0...index].any? { |kind, n, a| kind == "directory" && n == parent && a["action"] != [:delete] }
+  end
+  current = rows.index { |kind, name, _| kind == "file" && name == "#{home}/.agents/pstack/CURRENT" }
+  last_file = rows.rindex { |kind, _, _| kind == "remote_file" }
+  violations << "CURRENT must hold #{version}, be 644 and come after every file" unless
+    current && rows[current][2]["content"] == ["#{version}\n"] && owned.call(rows[current][2], "644") &&
+    last_file && current > last_file
+  violations
+end
+
+def pstack_edit(path)
+  File.write(path, yield(File.read(path)))
+end
+
+Dir.mktmpdir("pstack-graph-") do |tmp|
+  home = File.join(tmp, "home")
+  found = pstack_violations(PSTACK_COOKBOOK, home)
+  raise "pstack: #{found.join('; ')}" unless found.empty?
+
+  current_block = /^# CURRENT goes last.*?^end\n/m
+  upstream = "files/upstream"
+  controls = {
+    "N1 blob SHA" => [/tdd\/SKILL\.md: blob SHA/, ->(d) {
+      File.open(File.join(d, upstream, "skills/tdd/SKILL.md"), "a") { |f| f.write("x") } }],
+    "N2 extra upstream file" => [/files\/upstream differs/, ->(d) {
+      FileUtils.mkdir_p(File.join(d, upstream, "skills/arena"))
+      File.write(File.join(d, upstream, "skills/arena/SKILL.md"), "x\n") }],
+    "N3 missing upstream file" => [/files\/upstream differs/, ->(d) {
+      File.delete(File.join(d, upstream, "skills/why/SKILL.md")) }],
+    "N4 executable bit" => [/tdd\/SKILL\.md: executable/, ->(d) {
+      File.chmod(0o755, File.join(d, upstream, "skills/tdd/SKILL.md")) }],
+    "N5 scripts directory" => [/scripts\/ directory is never vendored/, ->(d) {
+      path = "skills/poteto-mode/scripts/notes.md"
+      body = "x\n"
+      FileUtils.mkdir_p(File.dirname(File.join(d, upstream, path)))
+      File.write(File.join(d, upstream, path), body)
+      sha = Digest::SHA1.hexdigest("blob #{body.bytesize}\0" + body)
+      pstack_edit(File.join(d, "files/VENDOR.md")) { |t| t.sub("```text\n", "```text\n100644 blob #{sha}       2\tpstack/#{path}\n") } }],
+    "N6 WORKER.md over 6656 B" => [/over 6656 bytes/, ->(d) {
+      File.write(File.join(d, "files/cos/WORKER.md"), "x" * 6657) }],
+    "N7 LICENSE dropped" => [/LICENSE is not vendored/, ->(d) {
+      File.delete(File.join(d, upstream, "LICENSE"))
+      pstack_edit(File.join(d, "files/VENDOR.md")) { |t| t.lines.reject { |l| l.end_with?("\tpstack/LICENSE\n") }.join } }],
+    "N8 version directory derivation" => [/placed files differ/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t| t.sub("pstack_commit[0, 12]", "pstack_commit[0, 10]") } }],
+    "N9 CURRENT before the files" => [/come after every file/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t|
+        block = t[current_block]
+        t.sub(block, "").sub("pstack_placements.each do |path, src|") { block + "pstack_placements.each do |path, src|" } } }],
+    "N10 execute resource" => [/recipe declares \["execute"\]/, ->(d) {
+      File.open(File.join(d, "default.rb"), "a") { |f| f.write("execute \"true\" do\n  command \"true\"\nend\n") } }],
+    "N11 current version retired" => [/recipe raised: .*cannot be retired/, ->(d) {
+      pstack_edit(File.join(d, "files/VENDOR.md")) { |t|
+        t.sub("Retired versions: none\n", "Retired versions: none\nRetired: #{t[/^Version directory: (\S+)$/, 1]}\n") } }],
+    "N12 path leaves the version directory" => [/recipe raised: .*leaves the version directory/, ->(d) {
+      pstack_edit(File.join(d, "files/VENDOR.md")) { |t| t.sub("```text\n", "```text\n100644 blob #{'0' * 40}       1\tpstack/skills/../../x.md\n") } }],
+    "N13 Commit line missing" => [[/must name Commit and Adapter revision/, /recipe raised: .*must name one Commit/], ->(d) {
+      pstack_edit(File.join(d, "files/VENDOR.md")) { |t| t.sub(/^Commit: .*\n/, "") } }],
+    "N14 file mode 600" => [/not 644 with owner and group/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t|
+        t.sub(%(    mode "644"\n    action :create\n  end\nend\n\n# CURRENT), %(    mode "600"\n    action :create\n  end\nend\n\n# CURRENT)) } }],
+    "N15 malformed manifest line" => [/manifest line is malformed/, ->(d) {
+      pstack_edit(File.join(d, "files/VENDOR.md")) { |t| t.sub("```text\n", "```text\n100644 blob notahexsha 1\tpstack/x.md\n") } }],
+    "N16 extra file in cos/" => [/files\/cos must hold only WORKER\.md/, ->(d) {
+      File.write(File.join(d, "files/cos/CONTROLLER.md"), "x\n") }],
+    "N17 directory mode 700" => [/not 755 with owner and group/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t| t.sub(%(    mode "755"\n), %(    mode "700"\n)) } }],
+    "N18 parent directories not declared" => [/parent directory not declared first/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t| t.sub("    pstack_dirs << prefix\n", "    prefix\n") } }],
+    "N19 manifest empty" => [/recipe raised: .*lists no vendored file/, ->(d) {
+      pstack_edit(File.join(d, "files/VENDOR.md")) { |t| t.lines.reject { |l| l.start_with?("100644 blob ") }.join } }],
+    "N20 Adapter revision missing" => [[/must name Commit and Adapter revision/, /recipe raised: .*Adapter revision/], ->(d) {
+      pstack_edit(File.join(d, "files/VENDOR.md")) { |t| t.sub(/^Adapter revision: .*\n/, "") } }],
+    "N21 Principles line missing" => [/Principles lines differ/, ->(d) {
+      pstack_edit(File.join(d, "files/cos/WORKER.md")) { |t| t.sub(/^- \*\*principle-.*\n/, "") } }],
+  }
+  controls.each_with_index do |(name, (patterns, mutate)), index|
+    copy = File.join(tmp, format("control-%02d", index + 1))
+    FileUtils.cp_r(PSTACK_COOKBOOK, copy)
+    mutate.call(copy)
+    got = pstack_violations(copy, home)
+    raise "pstack negative control #{name} did not report its check: #{got.inspect}" unless
+      Array(patterns).all? { |pattern| got.any? { |v| v =~ pattern } }
+  end
+  puts "pstack: the vendored copy matches VENDOR.md, and all #{controls.size} negative controls report their check."
 end
