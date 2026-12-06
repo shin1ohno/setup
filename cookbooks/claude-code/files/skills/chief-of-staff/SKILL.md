@@ -113,9 +113,8 @@ or native identity becomes an inbox request.
 
 Persist identifiers immediately so interruption cannot create a duplicate.
 
-While any task is active, keep one background `herdr agent wait` loop per worker,
-bounded at ten minutes, using the harness's background execution so the
-controller is woken when it ends. On each wake, re-check the worker's state with `agent get`, read output only
+Besides the standard watcher (below), keep one `herdr agent wait` loop per Herdr 1
+worker, bounded at ten minutes, in the background so its end wakes the controller. On each wake, re-check the worker's state with `agent get`, read output only
 on a transition, and re-arm the wait. When the worker is settled, not blocked, and
 has no envelope, re-arm without treating it as completion.
 

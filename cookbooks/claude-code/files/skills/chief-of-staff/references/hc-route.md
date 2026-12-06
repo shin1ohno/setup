@@ -150,12 +150,15 @@ nor the Stop hook sends controller input. Remove `COS_CONTROLLER_PANE` and
 before applying env_unset. Every native child uses `--no-notify`; leave unrelated
 global notification settings alone.
 
-Arm one file-aware watch for each active worker and each inherited worker on
-its verified namespace, including workers whose parent is the previous
-controller. Set `s`, `worker` (address), and `envelope` first. Run this exact loop
-through the harness's background-job facility and record its armed identifier.
-If the harness cannot wake on job completion, use bounded foreground waits and
-record that limitation. A children-only wait can miss a file posted while idle.
+Arm the standard watcher, `scripts/watch.py run --owner <owner>` in the
+background (procedures.md). It covers every active and inherited hc worker of the
+owner, including workers whose parent is the previous controller, and its record
+is the only watcher the Stop hook counts as armed. To also wake on an idle or
+error state, or for a worker on another verified namespace, run this per-worker
+loop through the harness's background-job facility after setting `s`, `worker`
+(address), and `envelope`. If the harness cannot wake on job completion, use
+bounded foreground waits and record that limitation. A children-only wait can
+miss a file posted while idle.
 
 ```bash
 # watch-route: hc

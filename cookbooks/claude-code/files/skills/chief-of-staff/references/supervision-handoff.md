@@ -226,8 +226,10 @@ Tasks created before the Linear rule carry no Linear fields and are unaffected.
 }
 ```
 
-3. Wait for the file with the bounded file-aware harness watch. Preserve each
-   armed identifier; re-arm on every wake before yielding.
+3. Wait for the file with a bounded file-aware harness watch, re-armed after
+   each wake. Once the tasks are under your owner key, arm the standard watcher
+   `scripts/watch.py run --owner <owner>` (procedures.md); only its record counts
+   as armed for the Stop hook.
 4. Verify before acting, with the Route checks of each side:
    - `python3 ~/.agents/skills/herdr/caller-context.py resolve` is verified and
      its owner key is the one you pass as `--to`.

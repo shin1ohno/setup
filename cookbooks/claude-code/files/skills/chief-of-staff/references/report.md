@@ -3,7 +3,9 @@ This fixed one-line-per-task layout is a Chief of Staff-only exception to the Ja
 # Status report layout
 
 Use it for every status report to the owner: a milestone report, a wake report,
-and an answer to a status request. The status lines go inside one `text` code
+and an answer to a status request. Its "Owner-facing wording" section covers
+every message to the owner: a question, an owner step, a login and a
+verification gate as well. The status lines go inside one `text` code
 fence; any explanation goes outside the fence as ですます prose. A decision the
 owner must make still goes through the question tool (`SKILL.md`); the report
 names it, it does not replace the question.
