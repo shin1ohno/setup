@@ -275,6 +275,20 @@ def pstack_violations(cookbook, home)
   rows = graph.rows
   extra_kinds = rows.map(&:first).uniq - %w[directory remote_file file]
   violations << "recipe declares #{extra_kinds}" unless extra_kinds.empty?
+  # Every resource must run each time: a placed path carries exactly its
+  # pinned attributes with action :create, a delete carries only action
+  # :delete, and no resource has a guard or a notification.
+  pinned_keys = {"directory" => %w[action group mode owner], "remote_file" => %w[action group mode owner source],
+                 "file" => %w[action content group mode owner]}
+  rows.each do |kind, name, a|
+    next unless pinned_keys.key?(kind)
+    runs = if a["action"] == [:delete]
+      a.keys == ["action"]
+    else
+      a["action"] == [:create] && a.keys.sort == pinned_keys[kind]
+    end
+    violations << "#{kind}[#{name}]: attributes or action differ from the pinned set: #{a.keys.sort}" unless runs
+  end
   dest = "#{home}/.agents/pstack/#{version}"
   placed = rows.select { |kind, _, _| kind == "remote_file" }
   wanted = manifest.map { |path, _, _| ["#{dest}/#{path}", "files/upstream/#{path}"] } +
@@ -391,6 +405,18 @@ Dir.mktmpdir("pstack-graph-") do |tmp|
     "N24 extra directory" => [/created directories differ from the manifest prefixes/, ->(d) {
       File.open(File.join(d, "default.rb"), "a") { |f|
         f.write(%(directory "\#{pstack_root}/extra" do\n  owner node[:setup][:user]\n  group node[:setup][:group]\n  mode "755"\n  action :create\nend\n)) } }],
+    "N25 guard on CURRENT" => [/file\[.*CURRENT\]: attributes or action differ/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t|
+        t.sub(/^file ".*CURRENT" do\n/) { "#{$&}  not_if \"test -f \#{pstack_root}/CURRENT\"\n" } } }],
+    "N26 guard on the placed files" => [/remote_file\[.*\]: attributes or action differ/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t|
+        t.sub(/^  remote_file .* do\n/) { "#{$&}    only_if \"false\"\n" } } }],
+    "N27 directory action :nothing" => [/directory\[.*\]: attributes or action differ/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t|
+        t.sub(%(    mode "755"\n    action :create\n), %(    mode "755"\n    action :nothing\n)) } }],
+    "N28 placed files action :nothing" => [/remote_file\[.*\]: attributes or action differ/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t|
+        t.sub(%(    mode "644"\n    action :create\n  end\nend\n\n# CURRENT), %(    mode "644"\n    action :nothing\n  end\nend\n\n# CURRENT)) } }],
   }
   controls.each_with_index do |(name, (patterns, mutate)), index|
     copy = File.join(tmp, format("control-%02d", index + 1))
