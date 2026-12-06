@@ -162,6 +162,7 @@ class RunWakeTest(WatchCase):
             "x1-2-00000001.json": {},                                  # not an inbox file name
             "1-2-00000002.json": {"attempt": 1, "nonce": "1" * 16},    # an earlier attempt's message
             "2-1-00000003.json": {"attempt": 1},                       # body and name disagree
+            "1-3-0000000b.json": {},                                   # name and body disagree
             "2-1-00000004.json": {"nonce": "f" * 16},                  # wrong nonce
             "2-1-00000005.json": {"task_id": "d" * 16},                # foreign task
             "2-1-00000006.json": {"extra": 1},                         # invalid fields
