@@ -350,6 +350,8 @@ Origin: 2026-06-24〜29 — the same instruction 「マージしたので git pu
 
 Worktree teardown origins: 2026-07-24〜08-06 — 4 sessions repeated 「ブランチを掃除してmainに戻りたい」「worktreeは削除できますか？」; setup / work-repo default to worktrees to avoid the shared tree, so reading guard (b) literally left teardown structurally undone. 2026-09 — in the same message that fast-forwarded the primary checkout's main, the agent wrote 「セッション内からは削除できません」 and handed `worktree remove` to the user; the inability claim is a capability claim and needs one attempt first.
 
+`--delete-branch` in a worktree session: 2026-12-07 — yebisu #327, merged from an `EnterWorktree` session while the primary checkout had `main` checked out. `gh pr merge 327 --squash --delete-branch` printed `failed to run git: fatal: 'main' is already used by worktree at '<primary>'`; `gh pr view` showed MERGED (4911f99), but the remote head branch stayed, next to two provisional branches pushed before a re-stack. `git push --delete` is denied by settings; the owner chose, via AskUserQuestion, deletion with `gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>`, verified afterwards with `git ls-remote --heads`.
+
 ## commit-message-glob-chars
 
 zsh globs them and `git commit -m "…"` aborts with `no matches found` (the mangled one-line echo points at quoting, not globbing). Use `git commit -F <path>`; `-m` only for a single line with no glob characters.
