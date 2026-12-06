@@ -884,6 +884,14 @@ the file is being read and the addendum is genuinely absent.
 - Recovery already done (2026-05-30): cron re-enabled, fleet converged 18/18,
   ES RED cluster fixed; resilience hardening in setup PR #394.
 
+Status 2026-12-06: two delivery paths are on main now — self-heal-observer turns
+Prometheus alerts into issues (bbc434d8, #964) and Alertmanager mails through SNS
+(6093fad3, #1331) — but `AutoMitamaeApplyStale` is not in the email allowlist
+(`cookbooks/lxc-monitoring/files/alertmanager/alertmanager.yml.tmpl:27`), and
+Alertmanager stays off until an operator places the `[alertmanager]` creds on CT 111
+(`cookbooks/lxc-monitoring/default.rb:419-430`). Live delivery still needs a check on
+CT 111.
+
 ## auto-mitamae self-deadlock — disabled cron cannot self-heal
 
 - The monitoring apply that recreates `/etc/cron.d/auto-mitamae-orchestrator`
@@ -892,21 +900,6 @@ the file is being read and the addendum is genuinely absent.
   fix is detection, not auto-recreation: the staleness alert above + a working
   delivery pipeline is the correct backstop. No code change until alert
   delivery (above) is confirmed working.
-
-## self-heal-loops headless auth — OAuth token expiry on pro-dev
-
-- The self-heal cron loops (`cookbooks/self-heal-loops`, CT 104) run headless
-  `claude -p` as shin1ohno using `/home/shin1ohno/.claude/.credentials.json`.
-  If that OAuth token expires and needs interactive re-auth, the cron silently
-  starts failing (logged in `~/.claude/logs/self-heal-{create,resolve}.log`,
-  `rc!=0`).
-- Reason: headless cron has no way to complete an interactive `claude` login.
-- First step for permanent unattended operation: decide whether to switch the
-  loops to an `ANTHROPIC_API_KEY` (set in the cron env / wrapper) instead of the
-  interactive OAuth token — a billing/account-policy decision. Until then,
-  monitor the loop logs and re-auth `claude` on pro-dev when a run logs an auth
-  failure. Consider a node_exporter textfile metric off `…/self-heal-*.last`
-  (last-run age) + a Prometheus staleness alert, mirroring SelfHealObserverStale.
 
 ## Automate elastic-billing-reader key rotation (AWS billing → Kibana)
 
@@ -944,25 +937,6 @@ idempotent enforce-execute in `cookbooks/mac-settings/default.rb`, so a
   `mitamae local darwin.rb`, per `~/ManagedProjects/setup/.claude/rules/ruby.md` "automating mitamae"),
   or (b) a tiny standalone launchd job that re-asserts `pmset -c sleep 0` on load.
   (a) is broader but keeps mini current with all cookbooks; (b) is minimal.
-
-## available-skills list diet — gws-*/recipe-*/persona-* occupy the session skill listing (Low)
-
-From the 2026-07-06 claude-md-audit critic pass: the per-session available-skills
-reminder lists ~100 deployed skills, dominated by the gws-generated families
-(`gws-*`, `recipe-*`, `persona-*`). Their descriptions consume always-loaded
-context the same way rules/ files did before #639/#666, but they were out of
-scope for the rules diet.
-
-- Reason deferred: the skills come from `cookbooks/gws` (`files/sync-skills.sh`
-  generates them into ~/.agents/skills and links them into ~/.claude/skills), not
-  from plugins, so `enabledPlugins` cannot trim them and deleted links return
-  through the cookbook's link-count guard.
-- First step: see SH1-78. Any trim goes into `cookbooks/gws`, and only after the
-  skill listing is under its budget: while skills are collapsed to name-only, a
-  removed description is refilled by another one and the session saves nothing.
-
-Status 2026-09-06: unchanged — a fresh headless session on sh1-cloud still lists the
-full `gws-*` / `recipe-*` / `persona-*` set in its available-skills block.
 
 ## auto-memory stale review — Cognee-referencing memories post-#656 (Low)
 
@@ -1141,6 +1115,11 @@ NOT defects.
   template input so the notify fires, and by applying to a fresh CT for the
   `ensure … exists` pair.
 
+Status 2026-12-06: the count is now 10 code sites, all still a bare
+`command <<~SH.strip` opening with `pipefail`: lxc-elasticsearch 269/295, lxc-kibana
+343/359/375/396, lxc-monitoring 561/704/738/756 (536 is a comment). lxc-kibana:375
+(`install network-fault rules`) is new and not in the table above.
+
 ## sh1-cloud — every owner/group resource re-chowns on every apply (Low)
 
 On the GCE OS Login box `sh1-cloud`, mitamae reports `owner will change from
@@ -1182,6 +1161,11 @@ Status 2026-09-06: the blast-radius count is still unrun, and the target is not 
 this repo — sh1-cloud is built by the `gcp-*` cookbooks in the work-repo overlay
 (`projects/work-overlay/cookbooks/gcp-{aws-federation,cli-tools,es-memory,
 metadata-route-guard,ssh-keys,tailscale,ubuntu-slim}`), so the grep has to run there.
+
+Status 2026-12-06: narrowed — owner now resolves (`/etc/passwd` has a
+`sh1_mercari_com:` line), but `/etc/group` has none, so a `--dry-run` of a
+`directory` with `group "sh1_mercari_com"` still prints `group will change from
+'UNKNOWN' to 'sh1_mercari_com'`. The repo-wide policy decision is still open.
 
 ## Vector drops 94% of RTX DHCP lease events on the floor (Low)
 
@@ -1544,6 +1528,12 @@ load-bearing and would have read as a setting with no surviving reason.
   `https://mcp.ohno.be/oauth2/token`, and re-register the prober's audience;
   verify the textfile metric turns 1.
 
+Status 2026-12-06: the path half is fixed — `cookbooks/mcp-probe/files/probe.py:65`
+is `/memory/mcp` (comment at :54-58 re-verified 2026-11-28). Still open: the token URL
+is plaintext LAN HTTP (`cookbooks/mcp-probe/files/fetch-secrets.sh:35`,
+`probe.py:426`), and the Hydra audience re-registration cannot be checked from
+sh1-cloud.
+
 ## claude-code's settings.json merge drops live-only `env` and `hooks` entries on every apply (Low)
 
 - **Failure class**: `cookbooks/claude-code` writes `existing.merge(managed)`,
@@ -1612,6 +1602,11 @@ load-bearing and would have read as a setting with no surviving reason.
 - **First step**: make the default mode reuse the section-preserving `drop_section` path that `--profile` mode
   already has (drop only `[pve-bootstrap-ssm]` / `[profile pve-bootstrap-ssm]`, append the new sections), and
   correct the `generate_env_v2.sh` comment to "ingest answers 503".
+
+Status 2026-12-06: the script half is resolved — 1c9b0e42 (#1338) makes a bare `<CT>`
+call die (`bin/bootstrap-lxc-creds:203`). Still open: the comment at
+`cookbooks/lxc-es-memory/default.rb:345` still says the server answers
+`archive:"skipped"`.
 
 ## Chief-of-staff polling reduction after PR #1165 is unmeasured (Low)
 
