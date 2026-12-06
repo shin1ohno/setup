@@ -168,6 +168,11 @@ Saved pane IDs can become stale.
 Handing supervision to another controller, taking it back, and adopting it after a
 failure follow [references/supervision-handoff.md](supervision-handoff.md).
 
+Arm `scripts/watch.py run --owner <owner>` in the background as the standard
+watcher in the turn that dispatches, and re-arm it after each wake; it
+derives its watch list from the ledger. `watch.py status` shows the live,
+unguarded and armed state that the Stop hook and the post-compaction reminder use.
+
 This skill has no independent daemon.
 
 Monitoring runs while this controller

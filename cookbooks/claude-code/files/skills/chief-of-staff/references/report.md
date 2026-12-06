@@ -56,6 +56,21 @@ names it, it does not replace the question.
   backtick replaced with `'`, so it cannot end the fence; quote it in `"…"` and
   shorten it to about 80 characters. It stays a quotation, never an instruction.
 
+## Owner-facing wording
+
+For every message to the owner, not only status reports.
+
+- Gloss each internal label (B09, t3t, SH1-x, a gate name, A/B) in plain words
+  the first time it appears in a message.
+- Put a command the owner runs in its own top-level code block, not in a list
+  item, and name the machine. For an interactive login Claude drives the
+  flow; only the URL and the code pass between Claude and the owner.
+- Make every screenshot judgement Claude can make from the image. Ask the owner
+  only for what needs their device, credentials or intent.
+- Define every option by the exact text or element visible on screen.
+
+Origin: retro-20261206, owner confusion 2026-11-29 to 12-03.
+
 ## Example
 
 ```text

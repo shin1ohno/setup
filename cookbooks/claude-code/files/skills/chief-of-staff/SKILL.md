@@ -119,6 +119,15 @@ controller is woken when it ends. On each wake, re-check the worker's state with
 on a transition, and re-arm the wait. When the worker is settled, not blocked, and
 has no envelope, re-arm without treating it as completion.
 
+The standard watcher is `scripts/watch.py run --owner <owner>`, run in the
+background. It watches every starting or running task of the owner
+(agent-route attempts by their files only) and exits with one line on an
+envelope, a question/done/failed/blocked/wait inbox message not in
+`seen-inbox.txt`, an hc terminal that is blocked or gone, or its one-hour
+heartbeat; re-arm it after each wake. `watch.py status` is read-only. The Stop
+hook `warn-cos-unarmed-watch.rb` blocks a turn end while a non-agent live
+attempt has no armed watcher, and the post-compaction reminder names them.
+
 Arm the wait loop in the same turn that dispatches the worker. The same applies
 to every long job the controller starts itself (a gate run, a build): arm a
 `Monitor`, background wait or `ScheduleWakeup` in that turn. A turn that ends

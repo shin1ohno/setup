@@ -99,11 +99,14 @@ Dir.mktmpdir("distribution-graph-") do |home|
   old = Graph.new(home)
   old.evaluate(File.read(File.join(COOKBOOK, "testdata/default-before-distribution-split.rb")),
                File.join(COOKBOOK, "default.rb"))
-  # The memory index warning hook is an explicit post-split addition.
-  old.rows << ["remote_file", "#{home}/.claude/hooks/warn-memory-index-line.rb", {
-    "source" => ["files/hooks/warn-memory-index-line.rb"], "owner" => ["fixture-user"],
-    "group" => ["fixture-group"], "mode" => ["755"], "action" => [:create],
-  }]
+  # The memory index warning hook and the CoS watcher guard (Stop hook plus its
+  # shared status helper) are explicit post-split additions.
+  %w[warn-memory-index-line.rb cos-watch-status.rb warn-cos-unarmed-watch.rb].each do |hook|
+    old.rows << ["remote_file", "#{home}/.claude/hooks/#{hook}", {
+      "source" => ["files/hooks/#{hook}"], "owner" => ["fixture-user"],
+      "group" => ["fixture-group"], "mode" => ["755"], "action" => [:create],
+    }]
+  end
   current = Graph.new(home)
   current.evaluate(File.read(File.join(COOKBOOK, "default.rb")), File.join(COOKBOOK, "default.rb"))
 

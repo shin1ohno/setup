@@ -238,8 +238,9 @@ end
 # git-command.rb is not a hook: it is the Bash-command parser that
 # pre-commit-test.rb and block-co-authored-by.rb load with require_relative, so
 # it ships next to them (listed first, ahead of its users) and is not wired in
-# settings.json.
-%w(git-command.rb pre-commit-test.rb format-on-edit.rb block-co-authored-by.rb post-compact-remind.rb mcp-health-check.rb detect-prose-menu.rb warn-loop-repo-shared-tree.rb warn-untracked-before-pull.rb warn-background-launch-no-progress.rb session-ingest.rb cos-worker-stop-notify.rb cos-worker-state.rb recall-at-start.rb warn-memory-index-line.rb).each do |file_name|
+# settings.json. cos-watch-status.rb is likewise the watch.py status reader that
+# post-compact-remind.rb and warn-cos-unarmed-watch.rb load.
+%w(git-command.rb pre-commit-test.rb format-on-edit.rb block-co-authored-by.rb cos-watch-status.rb post-compact-remind.rb mcp-health-check.rb detect-prose-menu.rb warn-loop-repo-shared-tree.rb warn-untracked-before-pull.rb warn-background-launch-no-progress.rb session-ingest.rb cos-worker-stop-notify.rb cos-worker-state.rb recall-at-start.rb warn-memory-index-line.rb warn-cos-unarmed-watch.rb).each do |file_name|
   remote_file "#{node[:setup][:home]}/.claude/hooks/#{file_name}" do
     source "files/hooks/#{file_name}"
     owner node[:setup][:user]
