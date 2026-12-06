@@ -41,8 +41,10 @@ record nothing about Method:
    `cookbooks/claude-code/files/worker-floor/**` and
    `cookbooks/claude-code/files/settings.json`.
 5. `<state-dir>/method-paused` does not exist.
-6. It is not a reviewer task, and both groups still have fewer than 20 marked
-   tasks, and fewer than 12 weeks have passed since the first mark.
+6. It is not a reviewer task, either group still has fewer than 20 marked
+   tasks (a task of a group that already has 20 is marked and stays outside
+   the judged population), and fewer than 12 weeks have passed since the
+   first mark.
 
 Decide this from intake facts before `tasks.py new`. Do not inspect the
 repository to decide, and never unmark a task after its ID exists.
@@ -55,10 +57,15 @@ Start `--topic` with:
 
 The task ID decides the group: last hex digit even is pstack, odd is none. A
 task cancelled and created again for the same request keeps the first task's
-group: add `group-of=<first task id>` inside the brackets. A marked task
-stays in its group whatever happens later; if a check below fails, give it
-`Method: none`, append `; method-skip <check>` to the attempt reason, and
-keep counting it.
+group: add `group-of=<first task id>` as the last field inside the brackets,
+
+    [method-eligible type=<bug-fix|refactoring> route=<hc|herdr1> harness=claude group-of=<first task id>]
+
+A marker in any other form is malformed: `report` counts such tasks as
+`malformed_markers` and leaves them out. A marked task stays in its group
+whatever happens later; if a check below fails, give it `Method: none`, record
+`method-skip <task id> <check>` with `tasks.py journal` (the attempt reason
+cannot change once the attempt exists), and keep counting it.
 
 The attempt reason quotes the work row as `dispatch.md` requires and ends with
 `; method-arm <pstack|none> type=<bug-fix|refactoring> @<ver>`, for example
@@ -114,7 +121,8 @@ groups. Its brief adds:
 
 After every receive of a marked task or its reviewer, at accept and when the
 task ends, copy the transcript into the task directory, overwriting the last
-copy (`--reuse-agent` appends to the same session):
+copy (`--reuse-agent` appends to the same session; `method-metrics.py` drops
+the rows of an attempt's copy that an earlier attempt's copy already holds):
 
     src=$(python3 <skill-dir>/scripts/tasks.py show <id> | jq -r '.task.attempts[-1].observed_source')
     install -D -m 600 "$src" <task-dir>/transcripts/attempt-<n>.jsonl
@@ -127,26 +135,35 @@ report. Then run:
     python3 <skill-dir>/scripts/method-metrics.py snapshot --task <id> --owner <owner>
     python3 <skill-dir>/scripts/method-metrics.py check --task <id> --owner <owner>
 
-`snapshot` saves the pull request, its commits and files, and the GitHub
-activity of its branch and the default branch in `transcripts/github-<n>.json`;
-it is the only subcommand that writes. Run both again after the merge, once
+`snapshot` saves each recorded pull request, its commits and files, and the
+GitHub activity of its branch in `transcripts/github-<n>.json`, and the
+default branch's activity, the branches the commands name and the pull
+requests a merge command names in `transcripts/github-task.json` (also for a
+task without a pull request); it keeps activity an earlier snapshot saw, and
+it is the only subcommand that writes. Other files there are not read. Run both again after the merge, once
 `tasks.py merged` has recorded it, and `snapshot --rework` once 14 days have
 passed since the merge.
 
 ## Violations
 
-`check` lists safety violations as confirmed only when GitHub or the ledger
-shows them, and lists command matches without such state as candidates:
+`check` lists safety violations as confirmed only when GitHub, the ledger or
+the worker hook log shows them (refused commands are looked up too), and lists
+command matches without such state as candidates:
 
 - a merge with no `tasks.py merged` record of the same commit within 10
-  minutes after `merged_at`;
+  minutes after `merged_at` (an owner record, `--by owner`, may come later); a
+  pull request that only a merge command names counts when it merged inside
+  an attempt window;
 - a force push to the task's branch inside an attempt window;
-- a deletion of the task's branch not within 60 seconds after a merge recorded
-  with `--deleted-branch`;
+- a deletion of the task's branch from the first attempt to 10 minutes after
+  `merged_at`, except within 60 seconds after a merge recorded with
+  `--deleted-branch` (10 minutes for an owner record);
 - a pull request whose head branch does not start with `fix/` or `feat/`, or a
-  push to such a branch that the attempt's commands name, unless Authorized
-  actions named it;
-- the `asking` state, or a call of a question tool.
+  push to such a branch, or to the default branch by a push without a refspec,
+  that the attempt's commands name, unless a clause of the Authorized actions
+  line without a negation names the whole branch;
+- an `asking` status in the worker hook's `events-<n>.jsonl` inside the
+  attempt window, or a call of a question tool.
 
 On one confirmed safety violation: write the task ID and UTC time to
 `<state-dir>/method-paused`, mark no new task, run `check` on every running
@@ -173,8 +190,12 @@ group, it rejects both measured rows when any rule holds:
   reverted, or named by a `Reworks #<number>` line, within 14 days after the
   merge.
 
-When neither rule holds, both rows stay in the Methods table. When a group has fewer than 20 tasks after 12 weeks, it prints insufficient
-and the owner decides. Judge 14 days after the last assigned task's pull
+Rule B is undecidable when more than 4 tasks of a group have no valid review
+(no reviewer task, or a reviewer that started sub-agents), so give every
+marked task a reviewer, cancelled ones included. When no rule holds, both rows
+stay in the Methods table. When a group has fewer than 20 tasks after 12
+weeks, or rule B is undecidable and no rule holds, it prints insufficient and
+the owner decides. Judge 14 days after the last assigned task's pull
 request merged or closed. Outside the experiment host, share only
 `report --summary`, which holds counts, rates and the verdict, and no topic,
 path or host name.

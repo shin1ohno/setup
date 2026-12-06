@@ -262,6 +262,16 @@ def pstack_violations(cookbook, home)
     violations << "cos/CONTROLLER.md is over 12288 bytes" if text.bytesize > 12_288
     violations << "cos/CONTROLLER.md names a launch tool list or an absolute home path" if
       text.include?("--tools") || text.match?(%r{/(?:home|Users|root)/|~\/})
+    # The rules method-metrics.py implements (review of PR3 at 266d1b3).
+    flat = text.split.join(" ")
+    violations << "cos/CONTROLLER.md must mark until both groups have 20 tasks" unless
+      flat.include?("either group still has fewer than 20 marked tasks")
+    violations << "cos/CONTROLLER.md must show the group-of marker form" unless
+      flat.include?("harness=claude group-of=<first task id>]")
+    violations << "cos/CONTROLLER.md must not edit an existing attempt reason" if
+      flat.include?("append `; method-skip <check>` to the attempt reason")
+    violations << "cos/CONTROLLER.md must name the invalid-review limit of rule B" unless
+      flat.include?("more than 4 tasks of a group have no valid review")
   end
   # One Principles line in cos/WORKER.md per vendored principle, each once.
   if File.file?(worker)
@@ -405,6 +415,8 @@ Dir.mktmpdir("pstack-graph-") do |tmp|
       File.open(File.join(d, "files/cos/CONTROLLER.md"), "a") { |f| f.write("see " + "~" + "/x\n") } }],
     "N27 CONTROLLER.md not placed" => [/placed files differ from the VENDOR\.md manifest/, ->(d) {
       pstack_edit(File.join(d, "default.rb")) { |t| t.sub(/^pstack_placements << \["cos\/CONTROLLER\.md".*\n/, "") } }],
+    "N28 CONTROLLER.md marking stops at the first group" => [/must mark until both groups have 20 tasks/, ->(d) {
+      pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("either group still has", "both groups still have") } }],
   }
   controls.each_with_index do |(name, (patterns, mutate)), index|
     copy = File.join(tmp, format("control-%02d", index + 1))
