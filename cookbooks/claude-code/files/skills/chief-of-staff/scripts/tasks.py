@@ -611,7 +611,11 @@ MERGE_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 def record_merge(task, url, sha, deleted_branch, by):
-    """Record the controller's or owner's merge of a recorded pull request."""
+    """Record the controller's or owner's merge of a recorded pull request.
+
+    The same merge may be recorded again; the only change allowed then is setting deleted_branch when the branch
+    was deleted after the first record. A different SHA or a different `by` is refused.
+    """
     if not MERGE_SHA.fullmatch(sha):
         raise ValueError("--sha must be the 40-hex merge commit")
     entry = next((e for e in task.get("pr", []) if e["url"] == url), None)
@@ -619,9 +623,15 @@ def record_merge(task, url, sha, deleted_branch, by):
         raise ValueError("record the pull request with `pr` before `merged`")
     merge = {"sha": sha, "by": by, "deleted_branch": bool(deleted_branch)}
     if "merge" in entry:
-        if {key: entry["merge"].get(key) for key in merge} != merge:
+        stored = {key: entry["merge"].get(key) for key in merge}
+        if stored == merge:
+            return False
+        if stored["sha"] != sha or stored["by"] != by or stored["deleted_branch"]:
             raise ValueError("a different merge is already recorded for " + url)
-        return False
+        entry["merge"] = dict(entry["merge"], deleted_branch=True, amended_at=now())
+        event(task, ("Owner" if by == "owner" else "Controller") + " merge amended: " + url)
+        task["history"][-1]["merge"] = dict(merge, url=url)
+        return True
     entry["merge"] = dict(merge, recorded_at=now())
     event(task, ("Owner" if by == "owner" else "Controller") + " merge recorded: " + url)
     task["history"][-1]["merge"] = dict(merge, url=url)

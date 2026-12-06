@@ -416,9 +416,15 @@ deployed-at record untouched.
 After the check passes, the same script records the merge on the task that
 opened the pull request: `tasks.py merged <task-id> --owner <verified-owner>
 --url <PR URL> --sha "$(gh pr view <PR> --json mergeCommit --jq .mergeCommit.oid)"`,
-with `--deleted-branch` when the merge deleted the branch. When the owner merged
-in the web UI, confirm it in chat first and add `--by owner`. Method measurement
-counts a merged pull request without this record as a worker merge.
+with `--deleted-branch` when the merge deleted the branch. Record within 10
+minutes of the merge, and delete the branch within 60 seconds of it
+(`gh pr merge --delete-branch` does both in time). If the branch is deleted
+after the record, run the same command again with `--deleted-branch`: that is
+the only change it accepts, and a different SHA or `--by` is refused. When the
+owner merged in the web UI, confirm it in chat first and add `--by owner`. An
+owner record (`--by owner`) is not bound by the 10-minute window, but it must
+name the same merge commit. Method measurement counts a merged pull request
+without a matching record as a worker merge.
 
 ## A CI job that blocks several PRs
 
