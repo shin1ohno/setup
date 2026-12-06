@@ -15,11 +15,12 @@ puts <<~MSG
 MSG
 
 # CoS section: only when `watch.py status` reports live hc / Herdr 1 worker
-# attempts (see cos-watch-status.rb). Fails open: any problem adds nothing.
+# attempts and no armed watcher (see cos-watch-status.rb); a watcher still
+# running after compaction needs no second one. Fails open: any problem adds nothing.
 begin
   require_relative "cos-watch-status"
   cos = CosWatchStatus.fetch
-  if cos && !cos["unguarded"].empty?
+  if cos && !cos["unguarded"].empty? && !cos["armed"]
     puts <<~MSG
       CoS: live worker attempts owned by #{cos['owner']}: #{CosWatchStatus.attempts(cos)}.
       Arm the watcher before writing any reply (Bash tool, run_in_background: true):

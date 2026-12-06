@@ -12,8 +12,8 @@
 #
 # Never blocks when stop_hook_active is true. Worker sessions own no tasks and
 # stay silent. Fails open: any error, a 5 s timeout or bad JSON -> exit 0, no output.
-
-require_relative "cos-watch-status"
+# That includes a missing helper (a partial deploy): the require below sits inside
+# the rescue, and LoadError is a ScriptError, not a StandardError.
 
 def main
   return unless CosWatchStatus.controller_environment?
@@ -36,8 +36,9 @@ def main
 end
 
 begin
+  require_relative "cos-watch-status"
   main
-rescue StandardError
+rescue StandardError, ScriptError
   nil
 end
 exit 0

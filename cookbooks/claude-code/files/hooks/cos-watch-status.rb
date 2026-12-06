@@ -6,8 +6,9 @@
 #
 # nil (the callers then stay silent) when: no hc or Herdr environment, a worker
 # session (COS_WORKER_TASK_ID), no state directory, no watch.py, a non-zero
-# exit, more than COS_WATCH_STATUS_TIMEOUT seconds, or output that is not the
-# expected JSON. Local processes only: watch.py reads the ledger and the
+# exit, more than TIMEOUT_SECONDS, output that is not the expected JSON, or a
+# null owner (no owner has a live non-agent attempt, so watch.py skipped the
+# owner resolution). Local processes only: watch.py reads the ledger and the
 # caller-context helper asks the local hc/herdr server; nothing goes on the network.
 
 require "json"

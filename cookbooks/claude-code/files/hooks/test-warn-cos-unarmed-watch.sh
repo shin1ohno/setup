@@ -25,7 +25,8 @@ cleanup() {
 trap cleanup EXIT
 pass=0; fail=0
 OWNER="hc:space-9#t1"
-KEY=$(printf '%s' "$OWNER" | sha256sum | cut -c1-16)
+# Portable digest: sha256sum is not on a stock macOS.
+key_of() { "$PYTHON" -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "$1"; }
 
 mkdir -p "$D/bin"
 ln -s "$PYTHON" "$D/bin/python3"
@@ -58,7 +59,7 @@ arm() { # arm <expires-in-seconds> ; a watcher record naming a live pid
   local expires
   expires=$("$PYTHON" -c 'import datetime,sys; print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(seconds=int(sys.argv[1]))).isoformat())' "$1")
   printf '{"owner":"%s","pid":%s,"started_at":"x","expires_at":"%s","tasks":[]}' \
-    "$OWNER" "${SLEEPERS[-1]}" "$expires" > "$STATE/watchers/$KEY.json"
+    "$OWNER" "${SLEEPERS[-1]}" "$expires" > "$STATE/watchers/$(key_of "$OWNER").json"
 }
 
 payload() { # payload [stop_hook_active]
@@ -181,6 +182,29 @@ new_case; task $T running hc
 run_hook "$STOP_HOOK" "not json" HC_TERMINAL_ID=t1
 expect_silent "fails open: bad hook payload"
 
+# A partial deploy: the hook without its cos-watch-status.rb helper.
+PARTIAL="$D/partial"; mkdir -p "$PARTIAL"
+cp "$STOP_HOOK" "$PARTIAL/warn-cos-unarmed-watch.rb"; cp "$COMPACT_HOOK" "$PARTIAL/post-compact-remind.rb"
+new_case; task $T running hc
+run_hook "$PARTIAL/warn-cos-unarmed-watch.rb" "$(payload)" HC_TERMINAL_ID=t1
+expect_silent "fails open: helper file missing"
+
+new_case; OWNER="hc:other#t7"; task $T running hc; OWNER="hc:space-9#t1"
+run_hook "$STOP_HOOK" "$(payload)" HC_TERMINAL_ID=t1
+expect_silent "silent: only another owner's attempt is unguarded"
+
+# The arm command shell-quotes the owner: a single quote becomes '\''.
+SAVED_OWNER="$OWNER"; OWNER="hc:sp'ace#t1"
+new_case; task $T running hc
+run_hook "$STOP_HOOK" "$(payload)" HC_TERMINAL_ID=t1
+printf '%s' "$OUT" | "$PYTHON" -c '
+import json, sys
+reason = json.load(sys.stdin)["reason"]
+assert "watch.py run --owner '"'"'hc:sp'"'"'\\'"'"''"'"'ace#t1'"'"'\n" in reason, reason
+'
+check "blocks: owner with a single quote is shell-quoted" $? "rc=$RC out=$OUT"
+OWNER="$SAVED_OWNER"
+
 # --- post-compact CoS section --------------------------------------------------
 
 new_case
@@ -194,6 +218,16 @@ run_hook "$COMPACT_HOOK" "" HC_TERMINAL_ID=t1
   && printf '%s' "$OUT" | grep -q 'Arm the watcher before writing any reply' \
   && printf '%s' "$OUT" | grep -qF "python3 ~/.agents/skills/chief-of-staff/scripts/watch.py run --owner '$OWNER'"; }
 check "post-compact: CoS section when unguarded" $? "$OUT"
+
+new_case; task $T running hc; arm 600
+run_hook "$COMPACT_HOOK" "" HC_TERMINAL_ID=t1
+[ "$RC" = 0 ] && [ "$OUT" = "$BASE" ]
+check "post-compact: base text only (watcher armed)" $? "rc=$RC out=$OUT"
+
+new_case; task $T running hc
+run_hook "$PARTIAL/post-compact-remind.rb" "" HC_TERMINAL_ID=t1
+[ "$RC" = 0 ] && [ "$OUT" = "$BASE" ]
+check "post-compact: base text only (helper file missing)" $? "rc=$RC out=$OUT"
 
 for spec in "agent-only:running agent:" "needs-user:needs-user hc:" "no-env:running hc:none" \
             "fail:running hc:$FAIL_WATCH" "hang:running hc:$HANG_WATCH" "junk:running hc:$JUNK_WATCH"; do
