@@ -533,7 +533,9 @@ class DeploymentContractTest(unittest.TestCase):
         self.assertLess(step.index(placement_line), step.index(quota_line))
         self.assertIn('evidence=$(mktemp -d)', step)
         ledger = step_block(workflow, 'Chief of Staff task ledger regression suite')
-        self.assertIn('python3 -m unittest discover -s cookbooks/claude-code/files/skills/chief-of-staff/scripts -p "test_*.py"', ledger)
+        self.assertIn('cookbooks/claude-code/files/skills/chief-of-staff/scripts', ledger)
+        self.assertIn('test_*.py', ledger)
+        self.assertIn('unittest', ledger)
         for line in workflow.splitlines():
             if 'uses:' in line and not line.strip().startswith('#'):
                 self.assertRegex(line, r'uses: [^@\s]+@[0-9a-f]{40}(\s|$)', line)

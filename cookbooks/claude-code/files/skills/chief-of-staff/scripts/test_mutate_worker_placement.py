@@ -334,7 +334,7 @@ def main():
     if not rows:raise ValueError('no selected gates')
     template=args.output/'_template'
     for cookbook in ['claude-code','codex-cli','herdr']:
-        shutil.copytree(repo/'cookbooks'/cookbook,template/'cookbooks'/cookbook,ignore=shutil.ignore_patterns('__pycache__','evals'))
+        shutil.copytree(repo/'cookbooks'/cookbook,template/'cookbooks'/cookbook,ignore=shutil.ignore_patterns('__pycache__'))
     pin=template/'cookbooks/lxc-es-memory/files/ai-memory.pin';pin.parent.mkdir(parents=True)
     shutil.copy2(repo/'cookbooks/lxc-es-memory/files/ai-memory.pin',pin)
     (template/'bin').mkdir()
