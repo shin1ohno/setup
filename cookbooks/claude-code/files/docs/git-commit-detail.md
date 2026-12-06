@@ -181,14 +181,14 @@ Origin: 2026-05-03 LXC bootstrap — edited 14 files in `~/setup-main/` (no `.gi
 
 Mechanics behind the summary in `rules/git-commit.md`.
 
-Permission rules are evaluated deny → ask → allow, and a matching `ask` beats even a more specific `allow` — which is why the broad `Bash(git push:*)` ask entry had to go for branch pushes to run at all. Bash patterns are prefix matches with the wildcard only at the end: `Bash(git push -u origin fix/*)` never matches; write `fix/:*`.
+Permission rules are evaluated deny → ask → allow, and a matching `ask` beats even a more specific `allow` — which is why the broad `Bash(git push:*)` ask entry had to go for branch pushes to run at all. A rule ending in `:*` is a prefix rule that matches only when the command equals the prefix or the prefix is followed by a space (with or without a leading `xargs `) — observed on Claude Code 2.1.337 with `claude -p --permission-mode dontAsk`, one command per session. So the former allow rules `Bash(git push origin fix/:*)` and `Bash(git push -u origin fix/:*)` (and their `feat/` twins) never matched `git push origin fix/x`, and a rule with a space before `:*` (`Bash(gh pr :*)`) needed two spaces. The wildcard form `Bash(git push origin fix/*)` does match, but it also auto-allowed `git push origin fix/x --force`, `git push origin fix/x:main` and `git push origin fix/x main`, so it was rejected. settings.json therefore carries no allow rule for branch pushes (removed 2026-12-06); under `defaultMode: auto` the auto mode classifier decides them, and the deny and ask entries still apply before it.
 
 Because the match is a prefix, **a flag only reaches a deny entry when it sits where that entry spells it**. `git push --force X` is denied, and so are the `git push origin --force …` and `-u origin --force …` orderings — those were added after `git push origin --delete …` was observed running unblocked against a `Bash(git push --delete:*)` entry.
 
 The three residual holes, spelled out:
 
-- A rewrite flag **trailing** the branch (`git push origin fix/x --force`) matches the allow pattern and is never seen by any deny entry.
-- A multi-branch push whose first branch matches an allow pattern (`git push -u origin fix/a main`) is allowed wholesale.
+- A rewrite flag **trailing** the branch (`git push origin fix/x --force`) is never seen by any deny entry, so only the auto mode classifier and this rule stand in its way.
+- A multi-branch push that starts with a branch (`git push -u origin fix/a main`) matches no deny entry, so its `main` refspec reaches only the auto mode classifier.
 - A non-canonical `main` spelling (`git push origin main:main`) matches no deny entry.
 
 Non-`origin` remotes are covered by no entry at all — the deny-list scope note below governs them.
