@@ -57,6 +57,15 @@ judgment and armed harness watches remain the controller's responsibility.
 Once at controller start, run [scripts/prune.py](scripts/prune.py) `--terminal --apply`
 in the background. It reclaims clones and caches of terminal tasks that an earlier
 controller left behind.
+Also at controller start and before each owner report, run
+[scripts/reconcile-scan.py](scripts/reconcile-scan.py) `--owner <verified-owner>`. It is read-only and
+reports non-terminal tasks whose pull requests are all merged (`merged-pr`), `needs-user` tasks
+idle for 72 hours (`stale`) and `linear-audit` lag. Put each finding to the owner in one question
+(cancel / restart a worker for a normal accept / keep waiting); a waiver needs that answer.
+Close in this order, one step per call: closing comment, Linear state, `linear-state`, then
+`update` (`needs-user` cannot reach `accepted` without a live worker's `observe`; `cancelled` can).
+When only owner device checks remain after a merge, file them as a separate task instead of
+leaving the merged task in `needs-user`.
 For the owner-approved Herdr 2 (`hc`) route, read [references/hc-route.md](references/hc-route.md) first.
 
 ## Intake and routing
