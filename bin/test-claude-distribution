@@ -342,7 +342,7 @@ Dir.mktmpdir("pstack-graph-") do |tmp|
       File.open(File.join(d, "default.rb"), "a") { |f| f.write("execute \"true\" do\n  command \"true\"\nend\n") } }],
     "N11 current version retired" => [/recipe raised: .*cannot be retired/, ->(d) {
       pstack_edit(File.join(d, "files/VENDOR.md")) { |t|
-        t.sub("Retired versions: none\n", "Retired versions: none\nRetired: #{t[/^Version directory: (\S+)$/, 1]}\n") } }],
+        t.sub(/^Version directory: (\S+)\n/) { "#{$&}Retired: #{$1}\n" } } }],
     "N12 path leaves the version directory" => [/recipe raised: .*leaves the version directory/, ->(d) {
       pstack_edit(File.join(d, "files/VENDOR.md")) { |t| t.sub("```text\n", "```text\n100644 blob #{'0' * 40}       1\tpstack/skills/../../x.md\n") } }],
     "N13 Commit line missing" => [[/must name Commit and Adapter revision/, /recipe raised: .*must name one Commit/], ->(d) {

@@ -16,7 +16,6 @@ Upstream version: 0.15.51 (`pstack/plugin.json`)
 pstack tree: defc4895e1ba72b7192d051a9560ee9d0c6ad363
 Adapter revision: r1
 Version directory: a0ddd1a6e4d5-r1
-Retired versions: none
 
 ## Deployment
 
@@ -143,5 +142,7 @@ references in `blast-radius`.
    `Version directory:` and the manifest, and set `Adapter revision:` to r1.
    A change to `cos/WORKER.md` alone raises the revision by one.
 7. In a later pull request, once no brief names the old version directory,
-   add `Retired: <old version directory>`. Until then the old directory stays
-   deployed, and reverting the bump restores it.
+   add `Retired: <old version directory>` on its own line at column 0, right
+   after `Version directory:`. Each retired version is its own `Retired:`
+   line; no other line names retired versions. Until then the old directory
+   stays deployed, and reverting the bump restores it.
