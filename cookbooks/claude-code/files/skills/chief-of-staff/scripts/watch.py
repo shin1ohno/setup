@@ -6,8 +6,10 @@ running whose latest attempt has no ended_at, all routes included. It polls and
 exits 0 with one line naming the cause when one of these appears:
 
 - envelope-<attempt>.json in the task directory;
-- an inbox message of kind question, done, failed, blocked or wait whose file
-  name is not listed in the task's seen-inbox.txt (step and note never wake);
+- an unread inbox message of kind question, done, failed, blocked or wait that
+  `tasks.py inbox` would list as a message: the same file name, attempt, nonce
+  and field checks (step and note never wake; a rejected or ignored file never
+  wakes; a message acknowledged with `tasks.py inbox-ack` has left inbox/);
 - an hc-route terminal that `hc get --json` reports blocked, or confirms absent
   (exit 3 with error kind not_found, or a terminal no longer live);
 - the time limit (heartbeat).
@@ -23,43 +25,47 @@ While it runs, <state>/watchers/<key>.json (key: the first 16 hex digits of
 sha256(owner)) holds {owner, pid, started_at, expires_at, tasks}, written
 atomically and removed on every exit path, SIGTERM included.
 
-`watch.py status [--owner OWNER]` is read-only. Without --owner it resolves this
-terminal's owner with the Herdr skill's `caller-context.py resolve`. It prints
-{owner, live, unguarded, armed}: live attempts, the non-agent ones among them
-(the harness notifies the controller when an agent-route worker finishes), and
-whether a watcher record for the owner names a live pid and an unexpired time.
+`watch.py status [--owner OWNER]` is read-only. It prints {owner, live,
+unguarded, armed}: live attempts, the non-agent ones among them (the harness
+notifies the controller when an agent-route worker finishes), and whether a
+watcher record for the owner names a live pid and an unexpired time. Without
+--owner it first checks whether any owner has a live non-agent attempt; only
+then does it resolve this terminal's owner with the Herdr skill's
+`caller-context.py resolve` (about 0.7 s). When none has, it prints owner, live
+and armed as null and unguarded as [], so the Stop and post-compaction hooks
+stay silent without paying for the resolution.
 """
 
-import argparse
-from datetime import datetime, timedelta, timezone
-import hashlib
 import json
 import os
-from pathlib import Path
-import signal
-import subprocess
 import sys
-import tempfile
-import time
 
 
 LIVE_STATES = ("starting", "running")
 WAKE_KINDS = ("question", "done", "failed", "blocked", "wait")
 HC_TIMEOUT = 10
 CALLER_TIMEOUT = 4
+# tasks.py writes task.json with json.dump(indent=2): the top-level keys, and only
+# they, sit on lines that start with exactly two spaces and a quote.
+LAYOUT = b'{\n  "'
+STATE_LINE = b'\n  "state": "'
+LIVE_VALUES = tuple(state.encode() for state in LIVE_STATES)
 
 
 def state_root():
+    from pathlib import Path
     return Path(os.environ.get(
         "COS_STATE_DIR", "~/.local/state/chief-of-staff")).expanduser().resolve()
 
 
 def caller_context():
+    from pathlib import Path
     return Path(os.environ.get(
         "COS_CALLER_CONTEXT", "~/.agents/skills/herdr/caller-context.py")).expanduser()
 
 
 def owner_key(owner):
+    import hashlib
     return hashlib.sha256(owner.encode("utf-8")).hexdigest()[:16]
 
 
@@ -75,15 +81,49 @@ def iso(moment):
     return moment.isoformat(timespec="seconds")
 
 
-def live_attempts(root, owner):
-    """Tasks of owner in a live state whose latest attempt has not ended."""
+def may_be_live(raw):
+    """False only when the raw task.json shows a top-level state outside LIVE_STATES.
+
+    Decides from the bytes for files in the layout tasks.py writes; any other
+    layout, an escaped state value or no state line means "parse it". It never
+    answers False for a file whose parsed state is starting or running.
+    """
+    if not raw.startswith(LAYOUT):
+        return True
+    start = raw.find(STATE_LINE)
+    if start < 0:
+        return True
+    while start >= 0:
+        begin = start + len(STATE_LINE)
+        end = raw.find(b'"', begin)
+        value = raw[begin:end]
+        if end < 0 or b"\\" in value or value in LIVE_VALUES:
+            return True
+        start = raw.find(STATE_LINE, end)
+    return False
+
+
+def scan(root):
+    """Every task, of any owner, in a live state whose latest attempt has not ended."""
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return []
     found = []
-    for path in sorted(root.glob("*/task.json")):
+    for name in names:
+        path = os.path.join(root, name, "task.json")
         try:
-            task = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            with open(path, "rb") as stream:
+                raw = stream.read()
+        except OSError:
             continue
-        if not isinstance(task, dict) or task.get("owner") != owner:
+        if not may_be_live(raw):
+            continue
+        try:
+            task = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(task, dict):
             continue
         attempts = task.get("attempts")
         if task.get("state") not in LIVE_STATES or not isinstance(attempts, list) or not attempts:
@@ -91,11 +131,19 @@ def live_attempts(root, owner):
         last = attempts[-1]
         if not isinstance(last, dict) or last.get("ended_at"):
             continue
-        found.append({"task": task.get("id") or path.parent.name,
+        found.append({"task": task.get("id") or name,
                       "attempt": last.get("number") or len(attempts),
                       "route": last.get("route") or "herdr",
-                      "terminal": last.get("terminal_id") or last.get("pane")})
+                      "terminal": last.get("terminal_id") or last.get("pane"),
+                      "owner": task.get("owner"),
+                      "count": len(attempts),
+                      "nonce": last.get("nonce")})
     return found
+
+
+def live_attempts(root, owner):
+    """Tasks of owner in a live state whose latest attempt has not ended."""
+    return [item for item in scan(root) if item["owner"] == owner]
 
 
 def public(item):
@@ -104,6 +152,7 @@ def public(item):
 
 def write_json(path, data):
     """Atomic private write."""
+    import tempfile
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
     try:
@@ -123,26 +172,69 @@ def read_json(path, default):
         return default
 
 
-def seed_seen(task_dir):
+def inbox_contract():
+    """The worker-side inbox.py beside this file, as tasks.py loads it."""
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().with_name("inbox.py")
+    spec = importlib.util.spec_from_file_location("cos_inbox", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def inbox_kind(inbox, name, item, box):
+    """The kind of a message `tasks.py inbox` would list (its inbox_item checks), else None."""
+    import stat
+    if not box.NAME.fullmatch(name) or int(name.split("-", 1)[0]) != item["count"]:
+        return None
     try:
-        return set(task_dir.joinpath("seen-inbox.txt").read_text(encoding="utf-8").split())
+        descriptor = os.open(inbox / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
+                             os.O_CLOEXEC | os.O_NOCTTY)
     except OSError:
-        return set()
-
-
-def inbox_wake(task_dir, seen):
-    """Kind of the first unseen waking message, marking each message seen."""
+        return None
     try:
-        names = sorted(n for n in os.listdir(task_dir / "inbox")
-                       if n.endswith(".json") and not n.startswith("."))
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        data = os.read(descriptor, box.FILE_LIMIT + 1)
+    finally:
+        os.close(descriptor)
+    if len(data) > box.FILE_LIMIT:
+        return None
+    try:
+        body = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(body, dict) or set(body) != box.KEYS or body["kind"] not in box.KINDS:
+        return None
+    if type(body["attempt"]) is not int or not all(
+            isinstance(body[key], str) for key in ("task_id", "nonce", "kind", "text", "at")):
+        return None
+    if any(body[key] is not None and not isinstance(body[key], str) for key in ("on", "step")):
+        return None
+    if body["task_id"] != item["task"] or body["attempt"] != item["count"]:
+        return None
+    if not item["nonce"] or body["nonce"] != item["nonce"]:
+        return None
+    if body["step"] is not None and not box.STEP.fullmatch(body["step"]):
+        return None
+    if not box.clean(body["text"], box.TEXT_LIMIT):
+        return None
+    return body["kind"]
+
+
+def inbox_wake(task_dir, item, seen, box):
+    """Kind of the first unseen waking message, marking each message seen."""
+    inbox = task_dir / "inbox"
+    try:
+        names = sorted(os.listdir(inbox))
     except OSError:
         return None
     for name in names:
         if name in seen:
             continue
         seen.add(name)
-        message = read_json(task_dir / "inbox" / name, {})
-        kind = message.get("kind") if isinstance(message, dict) else None
+        kind = inbox_kind(inbox, name, item, box)
         if kind in WAKE_KINDS:
             return kind
     return None
@@ -150,6 +242,7 @@ def inbox_wake(task_dir, seen):
 
 def terminal_condition(terminal):
     """'blocked', 'gone', 'ok', or None when hc cannot tell (no wake)."""
+    import subprocess
     try:
         result = subprocess.run(["hc", "get", "--json", terminal], capture_output=True, text=True,
                                 stdin=subprocess.DEVNULL, timeout=HC_TIMEOUT)
@@ -175,12 +268,16 @@ def terminal_condition(terminal):
 
 
 def run(args):
+    from datetime import datetime, timedelta, timezone
+    import signal
+    import time
     root = state_root()
     owner = args.owner
     items = live_attempts(root, owner)
     if not items:
         print("wake: no live attempts for " + owner)
         return 0
+    box = inbox_contract()
     record = record_path(root, owner)
     started = datetime.now(timezone.utc)
     pid = os.getpid()
@@ -220,10 +317,7 @@ def run(args):
                 if (task_dir / ("envelope-%s.json" % item["attempt"])).exists():
                     print("wake: envelope " + label)
                     return 0
-                if item["task"] not in seen_inbox:
-                    seen_inbox[item["task"]] = seed_seen(task_dir)
-                seen = seen_inbox[item["task"]]
-                kind = inbox_wake(task_dir, seen)
+                kind = inbox_wake(task_dir, item, seen_inbox.setdefault(item["task"], set()), box)
                 if kind:
                     print("wake: %s from %s" % (kind, label))
                     return 0
@@ -252,6 +346,7 @@ def run(args):
 
 
 def resolve_owner():
+    import subprocess
     result = subprocess.run([sys.executable, str(caller_context()), "resolve"], capture_output=True,
                             text=True, stdin=subprocess.DEVNULL, timeout=CALLER_TIMEOUT)
     found = json.loads(result.stdout) if result.returncode == 0 else {}
@@ -276,6 +371,7 @@ def pid_alive(pid):
 
 
 def armed(root, owner):
+    from datetime import datetime, timezone
     record = read_json(record_path(root, owner), None)
     if not isinstance(record, dict) or record.get("owner") != owner:
         return False
@@ -290,8 +386,13 @@ def armed(root, owner):
 
 def status(args):
     root = state_root()
+    items = scan(root) if root.is_dir() else []
+    if not args.owner and all(item["route"] == "agent" for item in items):
+        # Nothing of any owner could need guarding: skip the owner resolution.
+        print(json.dumps({"owner": None, "live": None, "unguarded": [], "armed": None}))
+        return 0
     owner = args.owner or resolve_owner()
-    live = [public(item) for item in live_attempts(root, owner)] if root.is_dir() else []
+    live = [public(item) for item in items if item["owner"] == owner]
     unguarded = [item for item in live if item["route"] != "agent"]
     print(json.dumps({"owner": owner, "live": live, "unguarded": unguarded,
                       "armed": armed(root, owner)}))
@@ -299,6 +400,7 @@ def status(args):
 
 
 def positive(value):
+    import argparse
     number = float(value)
     if number <= 0:
         raise argparse.ArgumentTypeError("must be positive")
@@ -306,6 +408,8 @@ def positive(value):
 
 
 def main(argv=None):
+    import argparse
+    import subprocess
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     run_parser = sub.add_parser("run", help="Wait until a live worker needs the controller")
