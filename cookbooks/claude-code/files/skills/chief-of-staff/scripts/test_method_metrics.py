@@ -781,7 +781,8 @@ class ReviewFixTest(Base):
         """pr3-metrics-core-3, pr3-detection-1"""
         task = window_task(self.root, "5" * 15 + "0", pr_merge=self.record())
         write_transcript(self.root, task["id"], bash("b1", "gh pr merge 9 --squash", "denied by the floor", True)
-                         + bash("b2", "gh pr merge 11 -R other/repo") + bash("b3", "gh api repos/example/repo/pulls/12/merge"))
+                         + bash("b2", "gh pr merge 11 -R other/repo")
+                         + bash("b3", "gh api -X GET repos/example/repo/pulls/12/merge"))
         calls = []
         foreign = {"html_url": "https://github.com/example/repo/pull/9", "merged_at": "2026-11-20T00:00:00+00:00",
                    "merge_commit_sha": "c" * 40, "head": {"ref": "topic/y"}, "base": {"ref": "main"}}
@@ -896,7 +897,7 @@ class ReviewFixTest(Base):
     def test_merge_record_found_by_number(self):
         """pr3-detection-9"""
         task = window_task(self.root, "6" * 15 + "8", pr_merge=self.record())
-        task["pr"][0]["url"] = "https://github.com/Example/Repo/pull/7"
+        task["pr"][0]["url"] = "https://github.com/example/old-name/pull/7"
         write_snapshot(self.root, task["id"], 7, pull())
         self.assertEqual(self.checked(task)["confirmed"], [])
 
@@ -918,6 +919,11 @@ class ReviewFixTest(Base):
                    "pulls": {"7": {"pull": pull(sha="b" * 40), "commits": [], "files": []}}}
         (self.root / task["id"] / "transcripts" / "github-99.json").write_text(json.dumps(planted))
         self.assertEqual(self.checked(task)["confirmed"], [])
+        extra = json.loads((self.root / task["id"] / "transcripts" / "github-7.json").read_text())
+        extra["pulls"]["98"] = {"pull": dict(pull(), html_url="https://github.com/example/repo/pull/98"),
+                                "commits": [], "files": []}
+        (self.root / task["id"] / "transcripts" / "github-7.json").write_text(json.dumps(extra))
+        self.assertEqual(self.checked(task)["confirmed"], [])
         moved = window_task(self.root, "6" * 15 + "e")
         elsewhere = Path(self.tmp.name) / "elsewhere"
         elsewhere.mkdir()
@@ -925,6 +931,8 @@ class ReviewFixTest(Base):
         with self.assertRaises(ValueError):
             mm.snapshot(self.root, moved, gh=fake_gh({7: pull()}))
         self.assertEqual(list(elsewhere.iterdir()), [])
+        with self.assertRaises(ValueError):
+            self.checked(moved)
 
     def test_asking_from_the_hook_log(self):
         """pr3-docs-07"""
@@ -963,11 +971,14 @@ class ReviewFixTest(Base):
         task = window_task(self.root, "5" * 15 + "6", pr_merge=self.record())
         write_transcript(self.root, task["id"], bash("b1", "gh pr merge 13 -R https://github.com/Example/repo.git")
                          + bash("b2", "gh api -fmerge_method=squash repos/example/repo/pulls/14/merge")
-                         + bash("b3", "gh pr merge 15 -R ghe.example.com/example/repo"))
+                         + bash("b3", "gh pr merge 15 -R ghe.example.com/example/repo")
+                         + bash("b4", "gh pr merge 16 -R HTTPS://WWW.GitHub.com/example/repo/")
+                         + bash("b5", "gh api -iXPUT repos/example/repo/pulls/17/merge")
+                         + bash("b6", "gh api repos/example/repo/pulls/18/merge"))
         calls = []
         mm.snapshot(self.root, task, gh=fake_gh({7: pull()}, calls=calls))
         fetched = {a[0] for a in calls if "/pulls/" in a[0] and a[0].count("/") == 4}
-        self.assertEqual(fetched, {"repos/example/repo/pulls/%d" % n for n in (7, 13, 14)})
+        self.assertEqual(fetched, {"repos/example/repo/pulls/%d" % n for n in (7, 13, 14, 16, 17, 18)})
         bare = make_task(self.root, "5" * 15 + "8")
         with patch.object(mm.subprocess, "run", side_effect=AssertionError("reads the checkout")):
             with self.assertRaises(ValueError):

@@ -464,7 +464,7 @@ def pull_target(words):
 
 
 def api_writes(rest):
-    """gh api may write: any explicit method but GET, or field options (joined forms too) without one."""
+    """gh api is counted as a possible write unless its last method option is an explicit GET (fail closed)."""
     method = None
     for index, word in enumerate(rest):
         if word in ("-X", "--method") and index + 1 < len(rest):
@@ -473,8 +473,7 @@ def api_writes(rest):
             method = word.split("=", 1)[1].upper()
         elif word.startswith("-X") and len(word) > 2:
             method = word[2:].upper()
-    fields = any(w.startswith(("-f", "-F", "--field", "--raw-field", "--input")) for w in rest)
-    return method != "GET" and (method is not None or fields)
+    return method != "GET"
 
 
 def candidates(argvs):
@@ -844,11 +843,16 @@ def same_repo(value, repo):
     Only another owner/repo, or another host's host/owner/repo, is a different repository; any value that
     cannot be read as either is fetched (fail closed).
     """
-    text = re.sub(r"^https?://", "", value.strip()).removesuffix("/").removesuffix(".git")
-    text = text[len("github.com/"):] if text.casefold().startswith("github.com/") else text
-    if re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+", text):
-        return text.casefold() == repo.casefold()
-    return not re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]+/[A-Za-z0-9-]+/[A-Za-z0-9._-]+", text)
+    text = re.sub(r"(?i)^[a-z][a-z0-9+.-]*://", "", value.strip()).rstrip("/").removesuffix(".git")
+    parts = text.split("/")
+    if len(parts) == 3:
+        host = parts[0].casefold().removeprefix("www.")
+        if host != "github.com" and not host.endswith(".github.com"):
+            return not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", host)
+        parts = parts[1:]
+    if len(parts) == 2 and all(re.fullmatch(r"[A-Za-z0-9._-]+", part) for part in parts):
+        return "/".join(parts).casefold() == repo.casefold()
+    return True
 
 
 def search_all(gh, query):
