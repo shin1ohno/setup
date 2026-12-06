@@ -24,7 +24,7 @@ route:
       repeat_interval: 15m
     - matchers:
         - notify="email"
-        - alertname=~"ESClusterStatusRed|ESClusterUnreachable|ESClusterHealthAbsent|ESDiskAboveHighWatermark|ESWriteBlocked|PveStorageRpoolCritical|PveStorageMntDataCritical|FleetSdRenderFailed|FleetSdPushSetUnscraped"
+        - alertname=~"ESClusterStatusRed|ESClusterUnreachable|ESClusterHealthAbsent|ESDiskAboveHighWatermark|ESWriteBlocked|PveStorageRpoolCritical|PveStorageMntDataCritical|FleetSdRenderFailed|FleetSdPushSetUnscraped|AptUnattendedUpgradeFailed|AptUnattendedUpgradeStuck|AptUnattendedUpgradeNotRun|AptDpkgBroken|AptSecurityUpdatesPendingOld|AptListsStale|AptUpgradeMetricsStale|AptUpgradesKillSwitchOn|AptPveSecurityPendingOld|AptManualUpdatesPendingOld"
       receiver: email
 
 receivers:

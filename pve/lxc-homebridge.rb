@@ -16,4 +16,10 @@ include_recipe "../cookbooks/functions/default"
 # and ships a systemd unit, so the stack is native (features_nesting=false on
 # the container spec in home-monitor/contracts/devices.json).
 include_cookbook "lxc-homebridge"
+# apt_upgrades (cookbooks/apt-upgrades, owner decision Q10 a): homebridge is
+# upgraded by hand (UPDATE_HOMEBRIDGE_FORCE=1 apt-get install --only-upgrade
+# homebridge, then the CT 120 check); the blacklist keeps a later origin
+# pattern from picking it up and needrestart from restarting it. Must stay
+# before lxc_entry (first-wins).
+node.reverse_merge!(apt_upgrades: { package_blacklist: ["homebridge"] })
 lxc_entry(tags: ["lxc", "homebridge"])

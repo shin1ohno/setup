@@ -26,6 +26,13 @@
 #   a full root filesystem aborts the whole mitamae run at
 #   `execute[update_package_index]`, before any cookbook's own resources
 #   are reached — which is how CT 108 sat undeployed for five days (#913).
+# - apt-upgrades: Debian security and point-release updates through
+#   unattended-upgrades, restricted to Debian origins, with a recording
+#   wrapper, a gate on the apt-daily units, textfile metrics and the owner's
+#   kill-switch. Every machine starts in observe mode (lists refreshed,
+#   nothing installed unattended); an entry sets node[:apt_upgrades] before
+#   lxc_entry to differ (housekeeping auto as the canary, the PVE host observe
+#   only, es-0/1/2 windows, homebridge blacklisted). See that cookbook.
 #
 # Add a primitive here only if it applies to ALL hosts in this role pool.
 # Host-specific primitives (docker-engine, awscli, tailscale, ssh-keys)
@@ -42,6 +49,7 @@ unless node[:platform] == "darwin"
   include_cookbook "resolv-options"
   include_cookbook "lan-vpc-route"
   include_cookbook "apt-no-keep-downloads"
+  include_cookbook "apt-upgrades"
   # jq: the role split's phase 5 runner and bin/fleet-verify parse
   # fleet/pin.json with it on every LXC and the PVE host; 9 of the 18 CTs
   # lacked it on 2026-12-05. Some entries also list it in their bootstrap-deps

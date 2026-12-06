@@ -1,0 +1,13 @@
+# Managed by setup cookbooks/apt-upgrades. Writes
+# /var/lib/node_exporter/textfile/apt-upgrades.prom; run by
+# apt-upgrades-metrics.timer and, in auto mode, after each
+# apt-daily-upgrade.service run (its ExecStartPost).
+[Unit]
+Description=apt-upgrades node_exporter textfile metrics
+After=apt-daily-upgrade.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/apt-upgrades-metrics
+Nice=10
+IOSchedulingClass=idle

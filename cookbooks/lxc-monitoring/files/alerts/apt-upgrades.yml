@@ -1,0 +1,202 @@
+# Package updates on the fleet (cookbooks/apt-upgrades). Input: the
+# apt-upgrades.prom textfile each lxc-core machine's metric writer
+# (apt-upgrades-metrics.timer, every 15 min, and after each
+# apt-daily-upgrade run) leaves for node_exporter.
+#
+# Delivery: every rule carries notify: email and is on the alertname
+# allowlist of alertmanager/alertmanager.yml.tmpl, which mails the owner
+# through SNS (self-heal's Prometheus family stays off, owner decision Q7 a).
+# Each aggregates by (host, instance), so a label a scraped series carries
+# cannot reach the route. CI: test/alerts/apt-upgrades.test.yml has a firing
+# and a quiet case per rule; test/test-render-alertmanager.sh routes each name.
+#
+# A gate skip is not an alert by itself (skipped_gate is normal while the ES
+# cluster is yellow); skips that repeat surface through
+# AptUnattendedUpgradeNotRun and AptSecurityUpdatesPendingOld.
+groups:
+  - name: apt-upgrades
+    rules:
+      # The last install run exited non-zero, logged an ERROR between its
+      # start and end, or has a start but no end and its process is gone.
+      # Only the install record counts: the daily download-only run writes
+      # download.last and cannot trigger this.
+      - alert: AptUnattendedUpgradeFailed
+        expr: max by (host, instance, result) (apt_unattended_last_result{result=~"error|incomplete"}) == 1
+        for: 15m
+        labels:
+          severity: critical
+          notify: email
+          component: apt-upgrades
+        annotations:
+          summary: "{{ $labels.host }}: unattended-upgrade install run {{ $labels.result }}"
+          description: >
+            Read /var/lib/apt-upgrades/install.last and the log lines between
+            its start and end in /var/log/unattended-upgrades/ on the machine
+            (dpkg output: unattended-upgrades-dpkg.log). Stop further runs
+            with the kill-switch if needed (owner runbook).
+
+      # An unattended-upgrade or dpkg alive for more than 45 min.
+      # TimeoutStartSec does not end it: apt-daily-upgrade.service has
+      # KillMode=process.
+      - alert: AptUnattendedUpgradeStuck
+        expr: max by (host, instance) (apt_unattended_running_seconds) > 2700
+        for: 5m
+        labels:
+          severity: critical
+          notify: email
+          component: apt-upgrades
+        annotations:
+          summary: "{{ $labels.host }}: unattended-upgrade or dpkg running for {{ $value }} s"
+          description: >
+            Look at the process tree and the tail of
+            /var/log/unattended-upgrades/unattended-upgrades-dpkg.log before
+            touching it; killing dpkg mid-run breaks the package database.
+
+      # An auto machine whose install run has not started for 2 days while
+      # its kill-switch is off: the stamp logic, apt-get check failing in
+      # apt.systemd.daily, or the gate skipping every day. With no run yet the
+      # writer reports when it first saw auto mode instead.
+      - alert: AptUnattendedUpgradeNotRun
+        expr: >
+          (time() - max by (host, instance) (apt_unattended_last_run_timestamp_seconds)) > 2 * 86400
+          and on (instance) max by (instance) (apt_upgrades_mode{mode="auto"}) == 1
+          and on (instance) max by (instance) (apt_upgrades_kill_switch) == 0
+        for: 1h
+        labels:
+          severity: warning
+          notify: email
+          component: apt-upgrades
+        annotations:
+          summary: "{{ $labels.host }}: no unattended-upgrade install run for 2 days"
+          description: >
+            Check /run/apt-upgrades/gate-reason and /var/lib/apt-upgrades/gate.last
+            (gate refusals), `systemctl list-timers apt-daily-upgrade.timer`
+            and `journalctl -u apt-daily-upgrade.service` on the machine.
+
+      # Half-installed or half-configured packages after a failed run. It also
+      # breaks mitamae package resources (on CT 104: the fleet canary).
+      - alert: AptDpkgBroken
+        expr: max by (host, instance) (apt_dpkg_audit_broken) == 1
+        for: 30m
+        labels:
+          severity: critical
+          notify: email
+          component: apt-upgrades
+        annotations:
+          summary: "{{ $labels.host }}: dpkg --audit reports broken packages"
+          description: >
+            Run `dpkg --audit` and read the unattended-upgrades logs on the
+            machine, then `dpkg --configure -a` by hand. Set the kill-switch
+            first if more runs could follow.
+
+      # Security updates that an auto machine has not installed for 3 days:
+      # lock, gate, a conffile prompt, an origin missing from the pattern.
+      - alert: AptSecurityUpdatesPendingOld
+        expr: >
+          max by (host, instance) (apt_upgrades_security_oldest_pending_seconds) > 3 * 86400
+          and on (instance) max by (instance) (apt_upgrades_mode{mode="auto"}) == 1
+        for: 1h
+        labels:
+          severity: warning
+          notify: email
+          component: apt-upgrades
+        annotations:
+          summary: "{{ $labels.host }}: a Debian-Security update pending for more than 3 days"
+          description: >
+            `apt-get -s dist-upgrade | grep Debian-Security` shows what is
+            pending; the install record and the gate refusals show why it was
+            not installed.
+
+      # The lists stopped refreshing (Debian sources, server Last-Modified).
+      - alert: AptListsStale
+        expr: max by (host, instance) (apt_lists_age_seconds) > 3 * 86400
+        for: 1h
+        labels:
+          severity: warning
+          notify: email
+          component: apt-upgrades
+        annotations:
+          summary: "{{ $labels.host }}: apt lists older than 3 days"
+          description: >
+            apt-daily.service refreshes them (APT::Periodic::Update-Package-Lists),
+            on the PVE host pve-daily-update.timer. Check that unit's journal
+            and `apt-get update` errors on the machine.
+
+      # The writer stopped: its timestamp is old, or a scraped node_exporter
+      # has no apt-upgrades metrics at all (writer never ran or file gone).
+      - alert: AptUpgradeMetricsStale
+        expr: (time() - max by (host, instance) (apt_upgrades_metrics_timestamp_seconds)) > 3 * 3600
+        for: 10m
+        labels:
+          severity: warning
+          notify: email
+          component: apt-upgrades
+          check: stale
+        annotations:
+          summary: "{{ $labels.host }}: apt-upgrades metrics not written for 3 h"
+          description: >
+            `systemctl status apt-upgrades-metrics.timer apt-upgrades-metrics.service`
+            on the machine; the writer is /usr/local/sbin/apt-upgrades-metrics.
+      - alert: AptUpgradeMetricsStale
+        expr: >
+          max by (host, instance) (up{job=~"node-.*", job!="node-nrt-router"}) == 1
+          unless on (instance) apt_upgrades_metrics_timestamp_seconds
+        for: 3h
+        labels:
+          severity: warning
+          notify: email
+          component: apt-upgrades
+          check: absent
+        annotations:
+          summary: "{{ $labels.host }}: node_exporter up but no apt-upgrades metrics"
+          description: >
+            The machine converges lxc-core but /var/lib/node_exporter/textfile/apt-upgrades.prom
+            is missing: check that the converge reached cookbooks/apt-upgrades
+            and that apt-upgrades-metrics.timer is active.
+
+      # A kill-switch left behind for a week.
+      - alert: AptUpgradesKillSwitchOn
+        expr: max by (host, instance) (apt_upgrades_kill_switch) == 1
+        for: 7d
+        labels:
+          severity: warning
+          notify: email
+          component: apt-upgrades
+        annotations:
+          summary: "{{ $labels.host }}: apt-upgrades kill-switch on for 7 days"
+          description: >
+            /etc/apt/apt.conf.d/99zz-apt-upgrades-disabled still exists, so no
+            unattended upgrade runs there. Remove it when the reason is gone
+            (owner runbook).
+
+      # PVE host maintenance overdue: it stays observe (owner decision Q2 a),
+      # upgraded by the owner's monthly apt full-upgrade.
+      - alert: AptPveSecurityPendingOld
+        expr: >
+          max by (host, instance) (apt_upgrades_security_oldest_pending_seconds{host="pve-host"}) > 30 * 86400
+          and on (instance) max by (instance) (apt_upgrades_mode{mode="observe"}) == 1
+        for: 1h
+        labels:
+          severity: warning
+          notify: email
+          component: apt-upgrades
+        annotations:
+          summary: "PVE host: a Debian-Security update pending for more than 30 days"
+          description: >
+            Run the Proxmox upgrade (apt full-upgrade, then a reboot for a new
+            kernel in a chosen window).
+
+      # Updates from manual origins (Docker, Tailscale, homebridge, et,
+      # Proxmox, Debian -updates) forgotten for 30 days.
+      - alert: AptManualUpdatesPendingOld
+        expr: max by (host, instance) (apt_upgrades_manual_oldest_pending_seconds) > 30 * 86400
+        for: 1h
+        labels:
+          severity: warning
+          notify: email
+          component: apt-upgrades
+        annotations:
+          summary: "{{ $labels.host }}: an update from a manual origin pending for more than 30 days"
+          description: >
+            `apt-get -s dist-upgrade` on the machine lists it; Docker, Tailscale,
+            homebridge and et follow their manual runbooks.

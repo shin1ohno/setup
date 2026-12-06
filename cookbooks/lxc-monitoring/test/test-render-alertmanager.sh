@@ -109,7 +109,10 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
       config routes test --config.file=/etc/alertmanager/alertmanager.yml --verify.receivers="$want" "$@" \
       >"$T/route" 2>&1
   }
-  for a in FleetSdRenderFailed FleetSdPushSetUnscraped; do
+  for a in FleetSdRenderFailed FleetSdPushSetUnscraped \
+    AptUnattendedUpgradeFailed AptUnattendedUpgradeStuck AptUnattendedUpgradeNotRun AptDpkgBroken \
+    AptSecurityUpdatesPendingOld AptListsStale AptUpgradeMetricsStale AptUpgradesKillSwitchOn \
+    AptPveSecurityPendingOld AptManualUpdatesPendingOld; do
     route "$chk" email alertname=$a notify=email severity=critical && ok "route $a -> email" || { ng "route $a -> email"; cat "$T/route"; }
     route "$chk" null alertname=$a severity=critical && ok "route $a without notify -> null" || { ng "route $a without notify -> null"; cat "$T/route"; }
   done
@@ -125,7 +128,16 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   else
     ng "mutant allowlist without FleetSdRenderFailed is caught"
   fi
-  rm -rf "$chk" "$mut"
+  # The same for the apt-upgrades names (cookbooks/apt-upgrades, plan T8).
+  mut2=$(mktemp -d) && chmod 0755 "$mut2"
+  sed 's/|AptUnattendedUpgradeFailed//' "$chk/alertmanager.yml" > "$mut2/alertmanager.yml"
+  cp "$chk/email.tmpl" "$mut2/" && chmod 0644 "$mut2"/*
+  if ! grep -q 'AptUnattendedUpgradeFailed' "$mut2/alertmanager.yml" && ! route "$mut2" email alertname=AptUnattendedUpgradeFailed notify=email severity=critical; then
+    ok "mutant allowlist without AptUnattendedUpgradeFailed is caught"
+  else
+    ng "mutant allowlist without AptUnattendedUpgradeFailed is caught"
+  fi
+  rm -rf "$chk" "$mut" "$mut2"
 else
   echo "skip amtool check-config (no docker)"
 fi

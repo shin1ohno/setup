@@ -20,9 +20,22 @@ include_recipe "../cookbooks/functions/default"
 # install exposes the onboard Intel NIC pair as `nic0` (UP, used by the
 # installer-created vmbr0 management bridge) and `nic1` (DOWN, claimed
 # here as vmbr1's LXC service LAN parent).
+#
+# apt_upgrades (cookbooks/apt-upgrades, owner decision Q2 a): the PVE host
+# stays observe only, also once the cookbook default turns auto: no
+# unattended-upgrades or needrestart package, Unattended-Upgrade "0", no list
+# refresh of its own (pve-daily-update.timer already refreshes daily); the
+# metric writer reports what is pending. Upgrades stay the owner's monthly
+# `apt full-upgrade`. Must stay before lxc_entry (first-wins).
 node.reverse_merge!(
   pve_host: {
     service_nic: "nic1",
+  },
+  apt_upgrades: {
+    mode: "observe",
+    update_lists: false,
+    needrestart: false,
+    unattended_upgrades: false,
   }
 )
 
