@@ -187,6 +187,11 @@ Three ledger pitfalls (2026-11-16: about 15 wasted calls):
 - To resume a live `needs-user` worker, run `update --state running --evidence`,
   then `observe`, then `receive`; mark `needs-user` only after `receive`.
 
+`receive` compares the envelope's criteria with the ledger's `--acceptance`
+strings verbatim. Never put a placeholder (`<task dir>`, `<n>`, `<id>`) in an
+`--acceptance` string: name artifacts by basename ('aggregate-result-1.json in
+the task directory') or by the absolute path `tasks.py new` returned.
+
 Use the same route vocabulary in `prepare` and `attempt`: `hc` for Herdr 2,
 `herdr1` for Herdr 1, and `agent` for the Agent tool. Pass the route explicitly
 for every new dispatch; omission retains legacy `herdr` for old callers.
@@ -1135,6 +1140,11 @@ Worker rules:
   `--no-rebase`; commit in review order and update the branch with
   `git fetch origin` and `git merge origin/<base branch>`.
 
+Operation limits: do not run `rm`, `rm -rf` or any script or `bash -c` string that
+contains them; the worker floor denies them and the pane stops at a dialog nobody
+answers. Clean up with new file names or `git worktree remove`, or ask in the
+envelope's open_questions.
+
 Complete the authorized work and perform the relevant checks. Distinguish facts
 from assumptions; report concrete blockers rather than answering permission
 dialogs on behalf of the user. Preserve other agents' changes. Do not weaken
@@ -1142,6 +1152,8 @@ the acceptance criteria. Do not send messages to third parties without explicit
 authorization. Write full results and actual check output to artifact files inside the supplied
 task directory or checkout. Write the envelope below to
 `<task directory>/envelope-<n>.json` (at most 16 KiB) and return only that.
+Copy every criterion byte for byte; expand paths only inside artifacts and
+evidence fields.
 Envelope limits: at most 12 artifacts; at most 8 open questions, each at most
 600 UTF-8 bytes; summary at most 1200 UTF-8 bytes. Cite a single log or index file
 instead of listing more than 12 paths; all cited paths must be regular files.
@@ -1169,6 +1181,22 @@ positive behavior.
 
 When the task's purpose is to change one of these, such as a default output, the
 criteria state the intended change instead.
+
+A brief that has a worker write into an externally visible artifact (PR body,
+issue, Linear comment) states only facts backed by an accepted check or a ledger
+id. Do not write intent or a future state while a diagnosis or decision task it
+depends on is running: dispatch the edit after that task is accepted, or write
+`pending: task <id>`.
+
+### Plugin eval tasks
+
+(1) Before a full matrix, the brief requires a one-case smoke run (`--runs 1`)
+from the same worktree and environment; the worker stops with `blocked` if any
+case is refused. (2) The envelope reports per-arm API-error and refusal counts.
+A run set with more than 10 percent API errors or any refused case is not
+evidence: the controller records it invalid, settles the attempt and starts a
+new one after the quota resets. (3) The controller reads these counts before
+pass rates.
 
 ## Reviewer brief
 
