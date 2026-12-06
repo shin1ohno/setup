@@ -399,7 +399,7 @@ class NativeEvidenceTest(unittest.TestCase):
         executable.write_bytes(b'inert native fixture')
         listing = self.root / 'catalog.json'
         listing.write_text(json.dumps({'schema': 'agy-catalog-v1', 'executable': str(executable),
-                                       'executable_sha256': hashlib.sha256(b'inert native fixture').hexdigest(),
+                                       'executable_stat': agy.stat_identity(executable.stat()),
                                        'models': [{'id': 'gemini-4-hydrogen-xhigh', 'label': 'Gemini 4 Hydrogen (XHigh)'},
                                                   {'id': 'gemini-pro-orchestrator', 'label': 'Orchestrator'}]}))
         for name, effort in (('gemini-4-hydrogen-xhigh', 'xhigh'), ('gemini-pro-orchestrator', 'high')):
@@ -553,6 +553,28 @@ class NativeEvidenceTest(unittest.TestCase):
         except ValueError as error:
             self.fail('valid agy acceptance was refused: ' + str(error))
         self.assertEqual(tasks.read_task(root, task['id'])['state'], 'accepted')
+
+    def test_observe_falls_back_to_conversation_summaries_db(self):
+        import sqlite3
+        self.cache['conversations'] = {}
+        self.write()
+        with self.assertRaisesRegex(ValueError, 'invalid native evidence schema'):
+            self.identity()
+        db_path = self.metadata.parent.parent / 'conversation_summaries.db'
+        conn = sqlite3.connect(db_path)
+        conn.execute('CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, workspace_uris text NOT NULL)')
+        conn.execute('INSERT INTO conversation_summaries VALUES (?, ?)',
+                     (SESSION, json.dumps([self.cwd.as_uri()])))
+        conn.commit()
+        conn.close()
+        result = self.identity()
+        self.assertEqual(result['session'], SESSION)
+        self.assertEqual(result['cwd'], str(self.cwd.resolve()))
+        other_db = self.root / 'foreign.db'
+        db_path.replace(other_db)
+        db_path.symlink_to(other_db)
+        with self.assertRaises((ValueError, OSError)):
+            self.identity()
 
 if __name__ == '__main__':
     unittest.main()

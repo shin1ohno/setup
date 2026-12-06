@@ -83,7 +83,7 @@ their own Linear children and a controller check between them (dispatch.md,
 
 After compaction, restart or a long gap, and before launching or monitoring a worker, read `references/procedures.md`, section Dispatch and monitor.
 
-Worker CLIs: Claude Code, Codex, agy (local Herdr 1 only). For `auto-v1`,
+Worker CLIs: agy (local Herdr 1 / hc), Codex, Claude Code. For `auto-v1`,
 register the quota selection before dispatch, reserve the selected
 harness/model/effort/profile, then use `tasks.py worker-open` with the verified
 controller and target. New workers, reviewers,

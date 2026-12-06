@@ -4,10 +4,15 @@ Load when the owner approves the Herdr 2 (`hc` / `herdr-core`) route for this
 session. Everything below was observed on pro-dev on 2026-11-07. Check the
 installed `hc --help` and the `herdr-core` skill before relying on any flag.
 
-`agy` is unsupported on this route: agy's OSC 7501 strings and hc's OSC
-consumption are source evidence, not a passed lifecycle canary. Refuse it before creating a
-space, tab, or terminal; do not substitute a raw launch. Use a supported route
-only after the normal selection and placement checks.
+`agy` is supported on local `hc` under `auto-v1` (pro-dev canary 2026-12-06):
+`agy` reports OSC 7501 `idle` at startup before `--prompt-interactive`, then
+`working`, `done`, and `blocked` on trust/permission dialogs, exits cleanly on
+`hc kill` with an empty process group, and resumes via `--conversation`.
+`launch-command` includes the controller `PATH`, `worker-open` starts `agy`
+directly via `/usr/bin/env`, and `bind`/`observe` follow; never send prompts
+with `hc send` or answer dialogs. On `reason=blocked`, read the screen with
+`hc read <terminal>` and report it. `agy` keeps `profile_isolated: false` and
+has no `state-<n>.json` or `digest-<n>.json`.
 
 ## Approval and identity
 

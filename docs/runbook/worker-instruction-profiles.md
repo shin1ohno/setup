@@ -94,12 +94,14 @@ live argv, executable and PID before the worker counts as running. No generation
 prompt is ever used as a quota probe; the only Codex status read is the fixed
 app-server RPC inside `tasks.py quota`.
 
-agy runs only on local Herdr 1 with its native default profile: the plan records
-`profile_isolated: false`, the five owner variants (Hydrogen low/medium/high, Neon
-high/xhigh) and the existing `AGY_CLI_DISABLE_AUTO_UPDATE` knob, and writes no
-agy profile, credential home or CLI configuration. hc does not support agy.
-Live agy and Codex canaries (plan step S8, T10) are not run yet; no live result is
-claimed here until they are.
+agy runs on local Herdr 1 and local hc with its native default profile: the
+plan records `profile_isolated: false`, the five owner variants (Hydrogen
+low/medium/high, Neon high/xhigh) and the existing
+`AGY_CLI_DISABLE_AUTO_UPDATE` knob, and writes no agy profile, credential home
+or CLI configuration. The isolated `hc` lifecycle canary ran on 2026-12-06
+(OSC 7501 `idle`/`working`/`done`/`blocked`, `agy.py` transcript observation,
+`hc kill` cleanup, and `--conversation` resume). Live `tasks.py` end-to-end
+verification covers the `agy × hc` route.
 
 ## Worker update-dialog canary (2026-11-09)
 

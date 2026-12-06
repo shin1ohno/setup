@@ -223,29 +223,33 @@ puts JSON.generate(capture.configs)
                     ('gemini-4-hydrogen-high', 'high', 'Gemini 4 Hydrogen (High)'),
                     ('gemini-4-neon-high', 'high', 'Gemini 4 Neon (High)'),
                     ('gemini-4-neon-xhigh', 'xhigh', 'Gemini 4 Neon (XHigh)')]
+        exe_stat = executable.stat()
         doc = {'schema': 'agy-catalog-v1', 'executable': str(executable),
-               'executable_sha256': hashlib.sha256(executable.read_bytes()).hexdigest(),
+               'executable_stat': {'device': exe_stat.st_dev, 'inode': exe_stat.st_ino,
+                                   'size': exe_stat.st_size, 'mtime_ns': exe_stat.st_mtime_ns},
                'models': [{'id': model, 'label': label} for model, _, label in variants] + [
                    {'id': 'gemini-4-hydrogen-xhigh', 'label': 'Gemini 4 Hydrogen (XHigh)'}]}
         catalog = self.root / 'agy-catalog.json'
         def write(): catalog.write_text(json.dumps(doc))
         write()
-        for model, effort, _ in variants:
-            target = self.root / ('plan-' + model)
-            result = self.prepare('agy', target, self.root, model, '--route', 'herdr1',
-                                  '--catalog', str(catalog), '--effort', effort)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            plan = json.loads((target / 'launch-plan.json').read_text())
-            self.assertFalse(plan['launch_ready'])
-            self.assertFalse(plan['profile_isolated'])
-            self.assertTrue(plan['native_route_supported'])
-            self.assertIsNone(plan['instruction_sha256'])
-            self.assertEqual(plan['argv'], ['agy', '--model', model, '--effort', effort])
-            self.assertEqual(plan['env_set'], {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'})
-            self.assertEqual(plan['native_executable_sha256'], doc['executable_sha256'])
-            self.assertEqual(plan['catalog_sha256'], hashlib.sha256(catalog.read_bytes()).hexdigest())
+        for route in ('herdr1', 'hc'):
+            for model, effort, _ in variants:
+                target = self.root / ('plan-' + route + '-' + model)
+                result = self.prepare('agy', target, self.root, model, '--route', route,
+                                      '--catalog', str(catalog), '--effort', effort)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                plan = json.loads((target / 'launch-plan.json').read_text())
+                self.assertFalse(plan['launch_ready'])
+                self.assertFalse(plan['profile_isolated'])
+                self.assertTrue(plan['native_route_supported'])
+                self.assertEqual(plan['route'], route)
+                self.assertIsNone(plan['instruction_sha256'])
+                self.assertEqual(plan['argv'], ['agy', '--model', model, '--effort', effort])
+                self.assertEqual(plan['env_set'], {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'})
+                self.assertEqual(plan['native_executable_stat'], doc['executable_stat'])
+                self.assertEqual(plan['catalog_sha256'], hashlib.sha256(catalog.read_bytes()).hexdigest())
         invalid = self.root / 'invalid-route'
-        self.assertNotEqual(self.prepare('agy', invalid, self.root, variants[0][0], '--route', 'hc',
+        self.assertNotEqual(self.prepare('agy', invalid, self.root, variants[0][0], '--route', 'agent',
                                          '--catalog', str(catalog), '--effort', 'low').returncode, 0)
         self.assertFalse(invalid.exists())
         invalid = self.root / 'invalid-model'
@@ -315,8 +319,10 @@ puts JSON.generate(capture.configs)
         executable = self.root / 'antigravity'
         executable.write_bytes(data)
         executable.chmod(0o700)
+        exe_stat = executable.stat()
         doc = {'schema': 'agy-catalog-v1', 'executable': str(executable),
-               'executable_sha256': hashlib.sha256(data).hexdigest(),
+               'executable_stat': {'device': exe_stat.st_dev, 'inode': exe_stat.st_ino,
+                                   'size': exe_stat.st_size, 'mtime_ns': exe_stat.st_mtime_ns},
                'models': [{'id': 'gemini-4-hydrogen-medium', 'label': 'Gemini 4 Hydrogen (Medium)'}]}
         catalog = self.root / 'agy-catalog.json'
         catalog.write_text(json.dumps(doc))
@@ -367,7 +373,7 @@ puts JSON.generate(capture.configs)
         result = self.prepare('agy', changed, self.root, 'gemini-4-hydrogen-medium', '--route', 'herdr1',
                               '--catalog', str(catalog))
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('digest changed', result.stderr)
+        self.assertIn('stat changed', result.stderr)
         self.assertFalse(changed.exists())
         # The frozen launch recheck also requires the knob; a plan without it is not agy's default.
         agy = runpy.run_path(str(BIN.parent / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/agy.py'))
@@ -399,7 +405,10 @@ puts JSON.generate(capture.configs)
         self.assertEqual(plan['codex_trust']['cwd'], str(cwd))
         self.assertEqual(plan['codex_trust']['main_root'], str(self.repo))
         self.assertEqual(plan['native_executable'], str(self.native_codex))
-        self.assertEqual(plan['native_executable_sha256'], hashlib.sha256(self.native_codex.read_bytes()).hexdigest())
+        codex_stat = self.native_codex.stat()
+        self.assertEqual(plan['native_executable_stat'],
+                         {'device': codex_stat.st_dev, 'inode': codex_stat.st_ino,
+                          'size': codex_stat.st_size, 'mtime_ns': codex_stat.st_mtime_ns})
         self.assertEqual(plan['catalog_sha256'], hashlib.sha256(self.codex_catalog(model).read_bytes()).hexdigest())
         self.assertEqual(plan["instruction_sha256"],
                          hashlib.sha256((home / "AGENTS.md").read_bytes()).hexdigest())
@@ -484,7 +493,7 @@ puts JSON.generate(capture.configs)
                 'owner_epoch': placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
                 'work_type': 'Documents, PRDs', 'stage': None, 'review_author': None,
                 'failed_check': False, 'long_work': False, 'base_models': None, 'profile': 'dev', 'route': 'hc',
-                'allowed_harnesses': ['claude', 'codex', 'agy'], 'required_tools': [],
+                'allowed_harnesses': ['claude', 'codex'], 'required_tools': [],
                 'plans': {'claude': {'path': str(directory / 'launch-plan.json'), 'sha256': hashlib.sha256(raw).hexdigest()}}}
             proposal = tasks.selection_inputs(state, task, request, int(time.time()))
             self.assertEqual(proposal['authority'], 'proposal_only')
@@ -555,7 +564,7 @@ puts JSON.generate(capture.configs)
             'rateLimits': {'limitId': 'codex', 'spendControlReached': False,
                            'primary': {'usedPercent': 100, 'resetsAt': 4102444800}, 'secondary': None}}}).encode()
         status = {'status': 'received', 'process_proof': {'pid': 1, 'start_identity': 'fixture',
-                    'executable_sha256': plan['native_executable_sha256']}}
+                    'executable_stat': plan['native_executable_stat']}}
         command = tasks.parser().parse_args(['quota', task['id'], '--owner', owner, '--plan', str(path),
                                              '--plan-sha256', digest])
         lock_observations = []
@@ -779,7 +788,7 @@ puts JSON.generate(capture.configs)
             altered_install = dict(plan['installed_codex'], launcher_version='9.9.9')
             altered_trust = dict(plan['codex_trust'], main_projects_sha256='0' * 64)
             for field, value in [('native_executable', str(counterfeit)), ('installed_codex', altered_install),
-                                 ('native_executable_sha256', '0' * 64), ('catalog_sha256', '0' * 64),
+                                 ('native_executable_stat', {'device': 0, 'inode': 0, 'size': 0, 'mtime_ns': 0}), ('catalog_sha256', '0' * 64),
                                  ('codex_trust', altered_trust),
                                  ('owner_epoch', '0' * 64), ('origin_receipt_sha256', '0' * 64),
                                  ('profile_file', str(self.root / 'foreign-profile')),

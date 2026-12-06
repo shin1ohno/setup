@@ -7,10 +7,10 @@ These are starting preferences; tool availability and user choice take priority.
 
 | Topic | Initial choice | Reason to switch |
 |---|---|---|
-| Code changes, debugging, tests, reproducible operations | Codex with its configured model | Required integration exists only in Claude, or repeated implementation failure |
-| Research, synthesis, writing, planning, open-ended discussion | Claude with its configured model | Needed source/tool exists only in Codex, or unsupported conclusions persist |
+| Code changes, debugging, tests, reproducible operations | agy with its row model | Required integration/isolation exists only in Codex/Claude, or repeated failure |
+| Research, synthesis, writing, planning, open-ended discussion | agy with its row model | Needed source/tool/isolation exists only in Codex/Claude, or unsupported conclusions persist |
 | Cross-domain request | Split into deliverables with explicit dependencies | One harness has all required tools and splitting would lose necessary context |
-| Review of consequential work | Separate context, often the other harness | Direct observable verification is available and a model review adds no evidence |
+| Review of consequential work | Separate context, often another harness (agy preferred for Codex/Claude work) | Direct observable verification is available and a model review adds no evidence |
 
 Check installed `codex --help`, `claude --help`, and model availability before
 adding launch flags. `codex debug models` is usable only when listed by that
@@ -27,9 +27,9 @@ authentication to complete a retry without the necessary authorization.
 
 For `auto-v1`, first resolve the work row, required tools, author separation,
 data boundary, route and legitimate cwd. Walk feasible candidates in fixed order:
-Codex preference or `either` uses Codex → Claude → agy; Claude preference uses
-Claude → Codex → agy; explicit agy preference uses agy → Codex → Claude. For
-review, remove the author's harness. A known native exhaustion can be skipped;
+agy preference or `either` uses agy → Codex → Claude; Codex preference uses
+Codex → agy → Claude; Claude preference uses Claude → agy → Codex. For
+review, remove the author's harness (preferring agy first when available). A known native exhaustion can be skipped;
 unknown quota starts the first feasible candidate as `preferred_unknown`, never
 as proven available. Runtime trust, authentication, profile or worktree
 integrity failures stop selection rather than changing provider. Codex fallback
@@ -39,8 +39,8 @@ has its own legitimate repository and required tools.
 Use a dedicated attached worktree for repository writes; shared repository
 reads retain a before/after scope receipt. A new clone absent from configured
 main/profile trust reports `codex_trust_converge_required` and requires
-convergence, without runtime trust repair or fallback. agy is local `herdr1`
-only and its native default is not profile-isolated. No generation prompt is a
+convergence, without runtime trust repair or fallback. agy runs on local
+`herdr1` and local `hc`, and its native default is not profile-isolated. No generation prompt is a
 quota probe. A post-start Codex or agy interruption retains its native coverage
 gap and asks one composed owner question: wait on the same harness or authorize
 only the frozen Claude remainder. Without an answer, resume the same harness
@@ -1230,15 +1230,15 @@ availability: validate the installed catalog on every host (`claude --help`,
 | Work type | Default harness | Claude | Codex | agy |
 | --- | --- | --- | --- | --- |
 | CoS itself | Claude | opus / high | none | none (not used) |
-| Implementation, well specified | Codex | sonnet / medium | gpt-6.1-sol / high | gemini-4-hydrogen-medium / medium |
-| Implementation, ambiguous, multi-file or migration | Codex | opus / high (xhigh over 30 min) | plan stage gpt-6.1-sol / xhigh, then build stage gpt-6.1-terra / medium; a fix after a failed check or review gpt-6.1-terra / high | plan gemini-4-neon-xhigh / xhigh; build gemini-4-hydrogen-medium / medium; failed-check fix gemini-4-hydrogen-high / high |
-| Implementation, exacting | Codex | opus / high (xhigh over 30 min) | gpt-6.1-sol / max | gemini-4-neon-xhigh / xhigh |
+| Implementation, well specified | agy | sonnet / medium | gpt-6.1-sol / high | gemini-4-hydrogen-medium / medium |
+| Implementation, ambiguous, multi-file or migration | agy | opus / high (xhigh over 30 min) | plan stage gpt-6.1-sol / xhigh, then build stage gpt-6.1-terra / medium; a fix after a failed check or review gpt-6.1-terra / high | plan gemini-4-neon-xhigh / xhigh; build gemini-4-hydrogen-medium / medium; failed-check fix gemini-4-hydrogen-high / high |
+| Implementation, exacting | agy | opus / high (xhigh over 30 min) | gpt-6.1-sol / max | gemini-4-neon-xhigh / xhigh |
 | Small edits, extraction | either | haiku / medium | gpt-6-luna / low, raise up to high | gemini-4-hydrogen-medium / medium |
 | Review, security | the harness the author did not use | opus / high | gpt-6.1-sol / high | gemini-4-neon-high / high |
-| Research, many sources | Claude | readers haiku / medium; synthesis opus / high | none | readers gemini-4-hydrogen-medium / medium; synthesis gemini-4-neon-high / high |
-| Documents, PRDs | Claude | opus / high | none | gemini-4-neon-high / high |
+| Research, many sources | agy | readers haiku / medium; synthesis opus / high | none | readers gemini-4-hydrogen-medium / medium; synthesis gemini-4-neon-high / high |
+| Documents, PRDs | agy | opus / high | none | gemini-4-neon-high / high |
 | Operations, infrastructure changes | either | opus / high | gpt-6.1-sol / high | gemini-4-hydrogen-high / high |
-| Daily admin (mail, calendar) | Claude | haiku / medium | none | gemini-4-hydrogen-medium / medium |
+| Daily admin (mail, calendar) | agy | haiku / medium | none | gemini-4-hydrogen-medium / medium |
 | Checkable output (tests, verifier) | either | the row's model at low; re-run failures at high | same | gemini-4-hydrogen-low / low; failed check gemini-4-hydrogen-high / high |
 
 For a worker fix after a failed check or review, agy uses
@@ -1249,9 +1249,10 @@ table; its default profile is not isolated.
 Daily-admin work that needs the claude.ai mail or calendar connectors stays on
 `legacy` dispatch. `auto-v1` counts a required tool only as `mcp:<server>`
 declared in each candidate's own setup-managed config (the prepared Codex
-home's `config.toml`, or `~/.claude.json` for Claude). The selection records
+home's `config.toml`, `~/.claude.json` for Claude, or
+`~/.gemini/config/mcp_config.json` for agy). The selection records
 that the declaration was read, not that the server connects or is
-authenticated; agy, connector names and a CLI on `PATH` never count.
+authenticated; connector names and a CLI on `PATH` never count.
 
 Classify an implementation task top-down; the first row that fits wins, so the
 same task gets the same row every time:
@@ -1287,7 +1288,7 @@ has its own `tasks.py new` call and its own Linear child under the request's
 parent (see `linear.md`, "Parent and child creation"); the build task's
 description names the plan task's identifier.
 
-- **Plan stage** (`gpt-6.1-sol` / xhigh). The worker reads the code and writes a
+- **Plan stage** (default agy `gemini-4-neon-xhigh` / xhigh; Codex `gpt-6.1-sol` / xhigh). The worker reads the code and writes a
   plan file `plan.md` in its task directory. It makes no code edits. The plan
   contains: the files to change; the steps in order; the tests to add, including
   a test for each new gate that fails when a mutation removes the gate; a mapping
@@ -1300,26 +1301,26 @@ description names the plan task's identifier.
   task's `check` record and the plan child's closing comment. Open questions go
   to the owner through the question tool. A plan that fails the check goes back
   to a plan-stage worker as a correction; the build does not start.
-- **Build stage** (`gpt-6.1-terra` / medium). The brief carries the original
+- **Build stage** (default agy `gemini-4-hydrogen-medium` / medium; Codex `gpt-6.1-terra` / medium). The brief carries the original
   acceptance criteria and the absolute path of the accepted plan. When a step is
   wrong or incomplete, the build worker stops and sends a `question:`
   notification naming the step and what differs; it never departs from the plan
   silently or fills a gap by guessing.
 - **Escalation.** A fix after a failed check or review runs at
-  `gpt-6.1-terra` / high on the same build worker. Return to the plan stage
-  (a new `gpt-6.1-sol` / xhigh task that revises the plan) when the build worker
+  `gemini-4-hydrogen-high` / high for agy (or `gpt-6.1-terra` / high for Codex) on the same build worker. Return to the plan stage
+  (a new `gemini-4-neon-xhigh` / xhigh or `gpt-6.1-sol` / xhigh task that revises the plan) when the build worker
   reports a plan defect, or when a second fix at high fails for a reason the plan
-  did not foresee. Hand the task to `gpt-6.1-sol` / max when a failure shows the
+  did not foresee. Hand the task to `gemini-4-neon-xhigh` / xhigh (or Codex `gpt-6.1-sol` / max) when a failure shows the
   work is exacting after all (it meets the exacting test above), or when the
   revised plan's build also fails. The three-attempt limit in SKILL.md counts
   the stages together.
 - **`--reason` for each stage.** Quote the one table row both times: the Work
   type cell `Implementation, ambiguous, multi-file or migration` and the Default
-  harness cell `Codex`, then name the stage and its model, for example
-  `Implementation, ambiguous, multi-file or migration / Codex; plan stage
-  gpt-6.1-sol / xhigh` and `Implementation, ambiguous, multi-file or migration /
-  Codex; build stage gpt-6.1-terra / medium from plan <path>`. A fix at high or an
-  escalation to `gpt-6.1-sol` / max adds its trigger to the same quoted row.
+  harness cell `agy`, then name the stage and its model, for example
+  `Implementation, ambiguous, multi-file or migration / agy; plan stage
+  gemini-4-neon-xhigh / xhigh` and `Implementation, ambiguous, multi-file or migration /
+  agy; build stage gemini-4-hydrogen-medium / medium from plan <path>`. A fix at high or an
+  escalation to exacting adds its trigger to the same quoted row.
 
 Compare cost per solved task when tuning. A bundled model catalog establishes
 support, not successful execution.
@@ -1354,7 +1355,7 @@ quotes its row in the table above: the Work type and Default harness cells,
 copied exactly. When the attempt does not use that row's default harness, or the
 profile "Worker profiles and launch plans" gives that work type, the reason also
 says why. A row whose default harness is `either` has no default harness to
-depart from. For example: `--reason "Research, many sources / Claude; using Codex
+depart from. For example: `--reason "Research, many sources / agy; using Codex
 because the source exists only there"`.
 
 Record the choice with `attempt --kind ... --model ... --effort ...
@@ -1552,13 +1553,15 @@ blocker. The same rendered artifact supplies every route.
 
 ### agy workers
 
-agy runs only as an `auto-v1` worker on local `herdr1`, with one of the five
-model IDs in the model table and the matching effort. Its native default is not
-profile-isolated (`profile_isolated: false`). Prepare the task-local default
-plan with `worker-profile prepare --harness agy --route herdr1`, register the
-quota selection, then reserve with `tasks.py attempt <task> --owner <owner>
---kind agy --route herdr1 --default-plan <task-dir>/<plan>.json --model <id>
---effort <level>`. Start it through the ledger in this order:
+agy runs as an `auto-v1` worker on local `herdr1` or local `hc`, with one of
+the five model IDs in the model table and the matching effort. Its native
+default is not profile-isolated (`profile_isolated: false`). Prepare the
+task-local default plan with `worker-profile prepare --harness agy --route
+<hc|herdr1>`, register the quota selection, then reserve with `tasks.py attempt
+<task> --owner <owner> --kind agy --route <hc|herdr1> --default-plan
+<task-dir>/<plan>.json --model <id> --effort <level>`.
+
+On `herdr1`, start it through the ledger in this order:
 
 1. `launch-command --prompt <launch-prompt>` freezes the first request; the
    prompt is in the frozen argv once.
@@ -1571,13 +1574,19 @@ quota selection, then reserve with `tasks.py attempt <task> --owner <owner>
 5. `observe` reads the native transcript and cache; only a completed model
    response counts.
 
+On `hc`, `launch-command` includes the controller `PATH`, `worker-open
+--hc-session <s> --launch-file <task-dir>/<launch>.json` starts `agy` directly
+via `/usr/bin/env`, then `bind` and `observe` run in order (no `worker-start`).
+
 Never send the prompt again with `agent prompt` and never type into the pane.
+(On `hc`, never use `hc send`.)
 A resumed agy worker (`attempt --reuse-agent`) keeps the same conversation UUID
 in a new tab and freezes a new turn request; `settle --session-id <uuid>` comes
-first. The `herdr1` watch block (`# watch-route: herdr1`) applies unchanged. agy has no Claude
+first. The `herdr1` watch block (`# watch-route: herdr1`) or `hc` watch block
+(`# watch-route: hc` in `hc-route.md`) applies unchanged. agy has no Claude
 hooks, so there is no `state-<n>.json` or `digest-<n>.json`: on
 `reason=blocked` read the dialog with `agent read` and report it; never answer
-it. Reports arrive only through the inbox and the envelope; after acting on an
+it. (On `hc`, read it with `hc read`.) Reports arrive only through the inbox and the envelope; after acting on an
 inbox message run `inbox-ack` and re-arm the watch. After a stop, a quota or
 usage screen goes through `interruption-inspect` and the owner question with
 quota unknown, never a fallback; agy has no read-only status, so only a known

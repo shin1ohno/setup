@@ -110,8 +110,8 @@ def task_scope(args):
 
 
 def prepare_agy(args):
-    if args.route != 'herdr1':
-        raise ValueError('agy requires the local herdr1 route')
+    if args.route not in {'hc', 'herdr1'}:
+        raise ValueError('agy requires a local hc or herdr1 route')
     if args.catalog is None:
         raise ValueError('agy preparation requires a saved native catalog')
     if (not args.directory.is_absolute() or args.directory.exists() or args.directory.is_symlink()
@@ -185,7 +185,7 @@ def prepare(args):
         extra["codex_home"] = str(worker_home)
         extra["codex_trust"] = trust
         extra.update(native_executable=installed['native_executable'],
-                     native_executable_sha256=installed['native_executable_sha256'], installed_codex=installed,
+                     native_executable_stat=installed['native_executable_stat'], installed_codex=installed,
                      catalog_path=str(args.catalog), catalog_sha256=catalog_digest)
     else:
         profile = args.profiles_dir / f"{args.profile}.claude.md"

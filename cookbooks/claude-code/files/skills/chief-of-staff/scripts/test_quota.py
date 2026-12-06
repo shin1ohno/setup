@@ -265,12 +265,12 @@ class NativeQuotaTest(unittest.TestCase):
                                            for name in ('codex', 'claude', 'agy')}}
         result = quota.selection_request(document, task, root, 'b' * 64)
         self.assertEqual(result['authority'], 'proposal_only')
-        self.assertEqual(result['candidates'], ['claude', 'agy'])
+        self.assertEqual(result['candidates'], ['agy', 'claude'])
         self.assertEqual(result['excluded'], [{'candidate': 'codex', 'reason': 'repository_not_declared'}])
         document['route'] = 'hc'
         result = quota.selection_request(document, task, root, 'b' * 64)
-        self.assertEqual(result['candidates'], ['claude'])
-        self.assertIn({'candidate': 'agy', 'reason': 'route_unsupported'}, result['excluded'])
+        self.assertEqual(result['candidates'], ['agy', 'claude'])
+        self.assertEqual(result['excluded'], [{'candidate': 'codex', 'reason': 'repository_not_declared'}])
         changed = dict(document, owner_epoch='f' * 64)
         with self.assertRaisesRegex(ValueError, 'scope or schema'):
             quota.selection_request(changed, task, root, 'b' * 64)
@@ -283,18 +283,18 @@ class NativeQuotaTest(unittest.TestCase):
 
     def test_worker_rows_preserve_default_and_existing_model_cells(self):
         cases = [
-            ('Implementation, well specified', None, 'codex', ('sonnet', 'medium'), ('gpt-6.1-sol', 'high')),
-            ('Implementation, ambiguous, multi-file or migration', 'plan', 'codex', ('opus', 'high'), ('gpt-6.1-sol', 'xhigh')),
-            ('Implementation, ambiguous, multi-file or migration', 'build', 'codex', ('opus', 'high'), ('gpt-6.1-terra', 'medium')),
-            ('Implementation, ambiguous, multi-file or migration', 'failed-check fix', 'codex', ('opus', 'high'), ('gpt-6.1-terra', 'high')),
-            ('Implementation, exacting', None, 'codex', ('opus', 'high'), ('gpt-6.1-sol', 'max')),
+            ('Implementation, well specified', None, 'agy', ('sonnet', 'medium'), ('gpt-6.1-sol', 'high')),
+            ('Implementation, ambiguous, multi-file or migration', 'plan', 'agy', ('opus', 'high'), ('gpt-6.1-sol', 'xhigh')),
+            ('Implementation, ambiguous, multi-file or migration', 'build', 'agy', ('opus', 'high'), ('gpt-6.1-terra', 'medium')),
+            ('Implementation, ambiguous, multi-file or migration', 'failed-check fix', 'agy', ('opus', 'high'), ('gpt-6.1-terra', 'high')),
+            ('Implementation, exacting', None, 'agy', ('opus', 'high'), ('gpt-6.1-sol', 'max')),
             ('Small edits, extraction', None, 'either', ('haiku', 'medium'), ('gpt-6-luna', 'low')),
             ('Review, security', None, 'review', ('opus', 'high'), ('gpt-6.1-sol', 'high')),
-            ('Research, many sources', 'readers', 'claude', ('haiku', 'medium'), None),
-            ('Research, many sources', 'synthesis', 'claude', ('opus', 'high'), None),
-            ('Documents, PRDs', None, 'claude', ('opus', 'high'), None),
+            ('Research, many sources', 'readers', 'agy', ('haiku', 'medium'), None),
+            ('Research, many sources', 'synthesis', 'agy', ('opus', 'high'), None),
+            ('Documents, PRDs', None, 'agy', ('opus', 'high'), None),
             ('Operations, infrastructure changes', None, 'either', ('opus', 'high'), ('gpt-6.1-sol', 'high')),
-            ('Daily admin (mail, calendar)', None, 'claude', ('haiku', 'medium'), None),
+            ('Daily admin (mail, calendar)', None, 'agy', ('haiku', 'medium'), None),
         ]
         for work, stage, default, claude, codex in cases:
             with self.subTest(work=work, stage=stage):
@@ -307,7 +307,8 @@ class NativeQuotaTest(unittest.TestCase):
                     self.assertEqual(row['codex_quota_fallback'], {'model': 'gpt-6.1-sol', 'effort': 'high',
                                                                   'source_row': 'Operations, infrastructure changes'})
                 self.assertEqual(row['cells']['agy'], quota.agy_cell(work, stage=stage))
-        self.assertEqual(quota.work_row('Review, security', review_author='codex')['order'], ['claude', 'agy'])
+        self.assertEqual(quota.work_row('Review, security', review_author='codex')['order'], ['agy', 'claude'])
+        self.assertEqual(quota.work_row('Review, security', review_author='agy')['order'], ['codex', 'claude'])
         self.assertEqual(quota.work_row('Implementation, exacting', long_work=True)['cells']['claude']['effort'], 'xhigh')
         base = {'claude': 'sonnet', 'codex': 'gpt-fixture'}
         check = quota.work_row('Checkable output (tests, verifier)', base_models=base, failed_check=True)
@@ -385,13 +386,13 @@ class NativeQuotaTest(unittest.TestCase):
                 quota.agy_cell(work, stage=stage, failed_check=True)
 
     def test_owner_candidate_order_and_review_author_separation(self):
-        self.assertEqual(quota.candidate_order('codex'), ['codex', 'claude', 'agy'])
-        self.assertEqual(quota.candidate_order('either'), ['codex', 'claude', 'agy'])
-        self.assertEqual(quota.candidate_order('claude'), ['claude', 'codex', 'agy'])
         self.assertEqual(quota.candidate_order('agy'), ['agy', 'codex', 'claude'])
+        self.assertEqual(quota.candidate_order('either'), ['agy', 'codex', 'claude'])
+        self.assertEqual(quota.candidate_order('codex'), ['codex', 'agy', 'claude'])
+        self.assertEqual(quota.candidate_order('claude'), ['claude', 'agy', 'codex'])
         for author in ('codex', 'claude', 'agy'):
             self.assertEqual(quota.candidate_order('review', review_author=author),
-                             [item for item in ('codex', 'claude', 'agy') if item != author])
+                             [item for item in ('agy', 'codex', 'claude') if item != author])
         for preferred, author in (('review', None), ('codex', 'claude'), ('unknown', None)):
             with self.assertRaises(ValueError):
                 quota.candidate_order(preferred, review_author=author)
@@ -675,8 +676,7 @@ class QuotaPlanGateTest(unittest.TestCase):
                                   for name in ('codex', 'claude', 'agy')}}
                     with self.subTest(work=work, mode=mode, route=route):
                         order = quota.work_row(work, stage=stage, review_author=author)['order']
-                        expected = [name for name in order if not (name == 'codex' and mode == 'no_repository')
-                                    and not (name == 'agy' and route != 'herdr1')]
+                        expected = [name for name in order if not (name == 'codex' and mode == 'no_repository')]
                         if not expected:
                             with self.assertRaisesRegex(ValueError, 'no eligible candidate'):
                                 quota.selection_request(document, dict(task, workspace_mode=mode), root, 'b' * 64)
@@ -686,8 +686,6 @@ class QuotaPlanGateTest(unittest.TestCase):
                         reasons = {item['candidate']: item['reason'] for item in result['excluded']}
                         if mode == 'no_repository' and 'codex' in order:
                             self.assertEqual(reasons['codex'], 'repository_not_declared')
-                        if route != 'herdr1' and 'agy' in order:
-                            self.assertEqual(reasons['agy'], 'route_unsupported')
                         self.assertNotIn('exhausted', json.dumps(result))
         # A runtime trust failure on a feasible candidate stops the round; it is not a skip.
         stop = quota.eligible_candidates(['codex', 'claude'], {'codex': {'status': 'technical_block',
@@ -879,18 +877,21 @@ class NativeInstallTest(unittest.TestCase):
                         tasks.placement.inspect_installed_codex(home, deadline=0)
                     process.assert_not_called()
                 with self.assertRaisesRegex(ValueError, 'deadline exceeded'):
-                    tasks.placement.native_executable_digest(binary, deadline=0)
+                    tasks.placement.native_executable_stat(binary, deadline=0)
                 evidence = tasks.placement.inspect_installed_codex(home)
                 self.assertEqual(evidence['native_executable'], str(binary))
-                self.assertEqual(evidence['native_executable_sha256'], hashlib.sha256(binary.read_bytes()).hexdigest())
+                binary_stat = binary.stat()
+                self.assertEqual(evidence['native_executable_stat'],
+                                 {'device': binary_stat.st_dev, 'inode': binary_stat.st_ino,
+                                  'size': binary_stat.st_size, 'mtime_ns': binary_stat.st_mtime_ns})
                 self.assertEqual((evidence['launcher_version'], evidence['platform_version']),
                                  ('1.2.3', '1.2.3-linux-x64'))
                 with patch.object(tasks.Path, 'home', return_value=home):
                     self.assertTrue(tasks.placement.verify_installed_codex_executable(binary))
                     self.assertFalse(tasks.placement.verify_installed_codex_executable(home / 'codex'))
                 binary.write_bytes(b'changed native fixture')
-                self.assertNotEqual(tasks.placement.inspect_installed_codex(home)['native_executable_sha256'],
-                                    evidence['native_executable_sha256'])
+                self.assertNotEqual(tasks.placement.inspect_installed_codex(home)['native_executable_stat'],
+                                    evidence['native_executable_stat'])
                 for bad in ('^1.2.3', None, 'npm:@openai/codex@2.0.0-linux-x64'):
                     if bad is None:
                         package_doc['optionalDependencies'].pop(key, None)
@@ -1009,7 +1010,7 @@ class StatusTransportTest(unittest.TestCase):
             with patch.dict(os.environ, {'OPENAI_API_KEY': 'fixture', 'CODEX_API_KEY': 'fixture'}), \
                  patch.object(quota.subprocess, 'Popen', side_effect=fake_popen), \
                  patch.object(quota, 'verify_codex_rpc_process', return_value={'pid': 1}):
-                result, raw = quota.codex_status_rpc(root, home, '/fixture/codex', 'a' * 64)
+                result, raw = quota.codex_status_rpc(root, home, '/fixture/codex', {'device': 0, 'inode': 0, 'size': 0, 'mtime_ns': 0})
             self.assertEqual(result['status'], 'received')
             self.assertEqual(json.loads(raw)['id'], 2)
             self.assertEqual(seen[0][0], ['codex', 'app-server', '--stdio'])
@@ -1033,7 +1034,7 @@ class StatusTransportTest(unittest.TestCase):
                 return real_popen([sys.executable, '-c', program], **kwargs)
             with patch.object(quota.subprocess, 'Popen', side_effect=fake_popen), \
                  patch.object(quota, 'verify_codex_rpc_process', side_effect=[{'pid': 1}, {'pid': 2}]):
-                result, raw = quota.codex_status_rpc(root, home, '/fixture/codex', 'a' * 64)
+                result, raw = quota.codex_status_rpc(root, home, '/fixture/codex', {'device': 0, 'inode': 0, 'size': 0, 'mtime_ns': 0})
             self.assertEqual(result['reason'], 'rpc_executable_unverified')
             self.assertIsNone(raw)
 
@@ -1051,7 +1052,7 @@ class StatusTransportTest(unittest.TestCase):
                 return real_popen([sys.executable, '-c', program], **kwargs)
             with patch.object(quota.subprocess, 'Popen', side_effect=fake_popen), \
                  patch.object(quota, 'verify_codex_rpc_process', return_value={'pid': 1}):
-                result, raw = quota.codex_status_rpc(root, home, '/fixture/codex', 'a' * 64)
+                result, raw = quota.codex_status_rpc(root, home, '/fixture/codex', {'device': 0, 'inode': 0, 'size': 0, 'mtime_ns': 0})
             self.assertEqual(result['reason'], 'rpc_unexpected_method')
             self.assertIsNone(raw)
 
@@ -1069,7 +1070,7 @@ class StatusTransportTest(unittest.TestCase):
                     return real_popen([sys.executable, '-c', program], **kwargs)
                 with patch.object(quota.subprocess, 'Popen', side_effect=fake_popen), \
                      patch.object(quota, 'verify_codex_rpc_process', return_value={'pid': 1}):
-                    result, raw = quota.codex_status_rpc(root, home, '/fixture/codex', 'a' * 64)
+                    result, raw = quota.codex_status_rpc(root, home, '/fixture/codex', {'device': 0, 'inode': 0, 'size': 0, 'mtime_ns': 0})
                 self.assertEqual(result['reason'], 'rpc_invalid_response_id')
                 self.assertIsNone(raw)
 
@@ -1087,7 +1088,7 @@ class StatusTransportTest(unittest.TestCase):
                 return child
             with patch.object(quota.subprocess, 'Popen', side_effect=fake_popen), \
                  patch.object(quota.selectors.DefaultSelector, 'select', return_value=[]) as select_mock:
-                result, raw = quota.codex_status_rpc(root, home, '/fixture/codex', 'a' * 64)
+                result, raw = quota.codex_status_rpc(root, home, '/fixture/codex', {'device': 0, 'inode': 0, 'size': 0, 'mtime_ns': 0})
             self.assertLessEqual(select_mock.call_args.args[0], 13)
             self.assertEqual(result['reason'], 'rpc_timeout_or_closed')
             self.assertIsNone(raw)
@@ -1108,11 +1109,11 @@ class StatusTransportTest(unittest.TestCase):
         self.addCleanup(child.wait)
         self.addCleanup(child.terminate)
         time.sleep(.05)
-        digest = quota.executable_digest(executable)
-        proof = quota.verify_codex_rpc_process(child.pid, executable, digest)
+        expected_stat = quota.executable_stat(executable)
+        proof = quota.verify_codex_rpc_process(child.pid, executable, expected_stat)
         self.assertEqual(proof['pid'], child.pid)
         with self.assertRaises(ValueError):
-            quota.verify_codex_rpc_process(os.getpid(), executable, '0' * 64)
+            quota.verify_codex_rpc_process(os.getpid(), executable, {'device': 0, 'inode': 0, 'size': 0, 'mtime_ns': 0})
         real_stat = os.stat
         def replaced(path, *args, **kwargs):
             info = real_stat(path, *args, **kwargs)
@@ -1122,7 +1123,7 @@ class StatusTransportTest(unittest.TestCase):
             return info
         with patch.object(quota.os, 'stat', side_effect=replaced):
             with self.assertRaisesRegex(ValueError, 'path changed'):
-                quota.executable_digest(executable)
+                quota.executable_stat(executable)
 
     def test_status_rpc_rejects_group_writable_ancestor(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1133,7 +1134,7 @@ class StatusTransportTest(unittest.TestCase):
             child = parent / 'private'
             child.mkdir(mode=0o700)
             with self.assertRaisesRegex(ValueError, 'group/world writable'):
-                quota.codex_status_rpc(child, child, '/fixture/codex', 'a' * 64)
+                quota.codex_status_rpc(child, child, '/fixture/codex', {'device': 0, 'inode': 0, 'size': 0, 'mtime_ns': 0})
 
 
 class QuotaDecisionTest(unittest.TestCase):
@@ -1632,19 +1633,19 @@ class NewTaskOriginTest(unittest.TestCase):
         executable = self.root / 'fake-codex-binary'
         executable.write_bytes(b'synthetic executable fixture')
         executable.chmod(0o700)
-        digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+        exe_stat = quota.executable_stat(executable)
         plan = {'harness': 'codex', 'route': 'herdr1', 'cwd': str(repo), 'profile': 'dev',
                 'model': 'gpt-6.1-sol', 'effort': 'high', 'codex_home': str(prepared),
                 'env_set': {'CODEX_HOME': str(prepared)}, 'native_executable': str(executable),
-                'native_executable_sha256': digest}
+                'native_executable_stat': exe_stat}
         path = self.root / task['id'] / 'plan.json'
         path.write_text(json.dumps(plan))
         raw = json.dumps({'id': 2, 'result': {'accountId': 'synthetic-account', 'ordinaryUsageAllowed': False,
             'rateLimits': {'limitId': 'codex', 'spendControlReached': False,
                            'primary': {'usedPercent': 100, 'resetsAt': 4102444800}, 'secondary': None}}}).encode()
-        def fake_rpc(directory, codex_home, actual_exe, actual_hash, *, deadline):
+        def fake_rpc(directory, codex_home, actual_exe, actual_stat, *, deadline):
             return {'status': 'received', 'reason': 'registered_transport_required',
-                    'process_proof': {'pid': 1, 'start_identity': 'fixture', 'executable_sha256': actual_hash}}, raw
+                    'process_proof': {'pid': 1, 'start_identity': 'fixture', 'executable_stat': actual_stat}}, raw
         argv = ['quota', task['id'], '--owner', 'controller', '--plan', str(path),
                 '--plan-sha256', hashlib.sha256(path.read_bytes()).hexdigest()]
         with patch.dict(os.environ, {'COS_STATE_DIR': str(self.root)}), patch.object(tasks.Path, 'home', return_value=home), \
@@ -1715,9 +1716,9 @@ class NewTaskOriginTest(unittest.TestCase):
             raw = json.dumps({'id': 2, 'result': {'accountId': 'synthetic-account', 'ordinaryUsageAllowed': used < 100,
                 'rateLimits': {'limitId': 'codex', 'spendControlReached': False,
                                'primary': {'usedPercent': used, 'resetsAt': 4102444800}, 'secondary': None}}}).encode()
-            def fake_rpc(directory, codex_home, actual_exe, actual_hash, *, deadline):
+            def fake_rpc(directory, codex_home, actual_exe, actual_stat, *, deadline):
                 return {'status': 'received', 'reason': 'registered_transport_required',
-                        'process_proof': {'pid': 1, 'start_identity': 'fixture', 'executable_sha256': actual_hash}}, raw
+                        'process_proof': {'pid': 1, 'start_identity': 'fixture', 'executable_stat': actual_stat}}, raw
             argv = ['quota', task['id'], '--owner', 'controller', '--plan', str(self.codex_plan_path),
                     '--plan-sha256', hashlib.sha256(self.codex_plan_path.read_bytes()).hexdigest()]
             with patch.dict(os.environ, {'COS_STATE_DIR': str(self.root)}), patch.object(tasks.Path, 'home', return_value=home), \
@@ -1790,16 +1791,36 @@ class NewTaskOriginTest(unittest.TestCase):
         claude_plan = directory / 'claude-plan.json'
         claude_plan.write_text(json.dumps({'harness': 'claude', 'model': 'sonnet', 'effort': 'medium',
                                            'profile': 'dev', 'route': 'herdr1'}))
+        agy_stat = tasks.agy.executable_stat(executable)
+        agy_catalog = directory / 'agy-catalog.json'
+        agy_catalog.write_text(json.dumps({'schema': 'agy-catalog-v1', 'executable': str(executable),
+            'executable_stat': agy_stat,
+            'models': [{'id': 'gemini-4-hydrogen-medium', 'label': 'Gemini 4 Hydrogen (Medium)'}]}))
         agy_plan = directory / 'agy-plan.json'
-        agy_plan.write_text('{}')
+        agy_plan.write_text(json.dumps({'harness': 'agy', 'route': 'herdr1', 'cwd': task['cwd'], 'profile': 'dev',
+            'model': 'gemini-4-hydrogen-medium', 'effort': 'medium', 'reason': 'fixture', 'task_id': task['id'],
+            'owner_epoch': tasks.placement.owner_epoch(task),
+            'origin_receipt_sha256': task['origin']['receipt_sha256'], 'profile_isolated': False,
+            'launch_ready': False, 'native_route_supported': True, 'profile_file': None,
+            'instruction_bytes': None, 'instruction_sha256': None,
+            'argv': ['agy', '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium'],
+            'env_set': {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}, 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL'],
+            'catalog_path': str(agy_catalog),
+            'catalog_sha256': hashlib.sha256(agy_catalog.read_bytes()).hexdigest(),
+            'native_executable': str(executable), 'native_executable_stat': agy_stat}))
         codex_config = prepared / 'config.toml'
         claude_config = home / '.claude.json'
-        def declare(codex_servers, claude_servers, mode=0o600):
+        agy_config = home / '.gemini' / 'config' / 'mcp_config.json'
+        agy_config.parent.mkdir(parents=True, exist_ok=True)
+        def declare(codex_servers, claude_servers, agy_servers=('aws-knowledge',), mode=0o600):
             codex_config.write_text(''.join('[mcp_servers.%s]\ncommand = "fixture"\n' % name for name in codex_servers))
             claude_config.write_text(json.dumps({'mcpServers': {name: {'type': 'http', 'url': 'https://fixture.invalid'}
                                                                 for name in claude_servers}}))
+            agy_config.write_text(json.dumps({'mcpServers': {name: {'serverUrl': 'https://fixture.invalid'}
+                                                             for name in agy_servers}}))
             codex_config.chmod(0o600)
             claude_config.chmod(mode)
+            agy_config.chmod(mode)
         def document(tools, allowed=('codex', 'claude'), codex_plan=None):
             plans = {'codex': codex_plan or self.codex_plan_path, 'claude': claude_plan, 'agy': agy_plan}
             return {'schema': 'quota-selection-request-v1', 'task_id': task['id'],
@@ -1816,20 +1837,24 @@ class NewTaskOriginTest(unittest.TestCase):
                  patch.object(tasks.placement, 'verify_claude_plan', return_value=True, create=True), \
                  patch.object(tasks.shutil, 'which', return_value=str(executable)):
                 return tasks.selection_inputs(self.root, task, doc, at)
-        declare(['aws-knowledge'], ['aws-knowledge', 'gmail'])
+        declare(['aws-knowledge'], ['aws-knowledge', 'gmail'], ['aws-knowledge'])
         try:
             selected = select(document(['mcp:aws-knowledge']))
+            selected_agy = select(document(['mcp:aws-knowledge'], allowed=('agy', 'codex', 'claude')))
         except ValueError as error:
-            self.fail('declared MCP servers on both candidates were refused: ' + str(error))
+            self.fail('declared MCP servers on candidates were refused: ' + str(error))
         recorded = selected['context']['required_tools']
         self.assertEqual(recorded['evidence_class'], 'declared in deployed config; connection and auth not verified')
         self.assertEqual({(item['harness'], item['path']) for item in recorded['declarations']},
                          {('codex', str(codex_config)), ('claude', str(claude_config))})
+        self.assertEqual({(item['harness'], item['path']) for item in selected_agy['context']['required_tools']['declarations']},
+                         {('agy', str(agy_config)), ('codex', str(codex_config)), ('claude', str(claude_config))})
         files = {item['harness']: item['file_sha256'] for item in selected['tool_evidence']['declarations']}
         self.assertEqual(files['claude'], hashlib.sha256(claude_config.read_bytes()).hexdigest())
         self.assertNotRegex(json.dumps(selected['tool_evidence']).lower(), 'available|connected')
         self.assertEqual(selected['decision']['outcome']['selected'], 'claude')
-        # Negatives: an undeclared server (even with a same-named CLI on PATH), a bare name, agy.
+        self.assertEqual(selected_agy['decision']['outcome']['selected'], 'agy')
+        # Negatives: an undeclared server (even with a same-named CLI on PATH), a bare name, agy missing server.
         foreign = directory / 'codex-foreign-home.json'
         foreign.write_text(json.dumps(dict(json.loads(self.codex_plan_path.read_text()), codex_home='/foreign/codex-home')))
         bin_dir = self.root / 'bin'
@@ -1840,16 +1865,17 @@ class NewTaskOriginTest(unittest.TestCase):
             for name, doc in (('undeclared server', document(['mcp:roon'])),
                               ('declared name without the mcp grammar', document(['gmail'], allowed=('claude',))),
                               ('one candidate lacks it', document(['mcp:gmail'])),
+                              ('agy lacks it', document(['mcp:gmail'], allowed=('claude', 'agy'))),
                               ('plan names another Codex home', document(['mcp:aws-knowledge'], codex_plan=foreign))):
                 with self.subTest(case=name), self.assertRaisesRegex(ValueError, 'required tool availability is unverified'):
                     select(doc)
-        with self.assertRaisesRegex(ValueError, 'unverifiable for agy'):
-            select(document(['mcp:aws-knowledge'], allowed=('claude', 'agy')))
         # Tightening 1: a shared-writable or symlinked declaration file is not evidence.
-        declare(['aws-knowledge'], ['aws-knowledge'], mode=0o664)
+        declare(['aws-knowledge'], ['aws-knowledge'], ['aws-knowledge'], mode=0o664)
         with self.assertRaisesRegex(ValueError, 'private regular file'):
             select(document(['mcp:aws-knowledge']))
-        declare(['aws-knowledge'], ['aws-knowledge'])
+        with self.assertRaisesRegex(ValueError, 'private regular file'):
+            select(document(['mcp:aws-knowledge'], allowed=('agy',)))
+        declare(['aws-knowledge'], ['aws-knowledge'], ['aws-knowledge'])
         real = home / 'claude-real.json'
         claude_config.rename(real)
         claude_config.symlink_to(real)
@@ -1857,6 +1883,13 @@ class NewTaskOriginTest(unittest.TestCase):
             select(document(['mcp:aws-knowledge']))
         claude_config.unlink()
         real.rename(claude_config)
+        agy_real = home / 'agy-real.json'
+        agy_config.rename(agy_real)
+        agy_config.symlink_to(agy_real)
+        with self.assertRaisesRegex(ValueError, 'private regular file'):
+            select(document(['mcp:aws-knowledge'], allowed=('agy',)))
+        agy_config.unlink()
+        agy_real.rename(agy_config)
         # The call site refuses a missing verifier and a record that claims more than a declaration.
         with patch.object(tasks.placement, 'verify_required_tools', None), \
              self.assertRaisesRegex(ValueError, 'required tool availability is unverified'):
@@ -3281,23 +3314,23 @@ class NewTaskOriginTest(unittest.TestCase):
         executable = self.root / 'fake-codex-binary'
         executable.write_bytes(b'synthetic executable fixture')
         executable.chmod(0o700)
-        executable_hash = hashlib.sha256(executable.read_bytes()).hexdigest()
+        exe_stat = quota.executable_stat(executable)
         plan = {'harness': 'codex', 'route': 'herdr1', 'cwd': str(repo), 'profile': 'dev',
                 'env_set': {'CODEX_HOME': str(prepared)}, 'native_executable': str(executable),
-                'native_executable_sha256': executable_hash}
+                'native_executable_stat': exe_stat}
         path = self.root / task['id'] / 'plan.json'
         path.write_text(json.dumps(plan))
         raw = json.dumps({'id': 2, 'result': {'accountId': 'synthetic-account', 'ordinaryUsageAllowed': False,
             'rateLimits': {'limitId': 'codex', 'spendControlReached': False,
                            'primary': {'usedPercent': 100, 'resetsAt': 4102444800}, 'secondary': None}}}).encode()
         called = []
-        def fake_rpc(directory, codex_home, actual_exe, actual_hash, *, deadline):
+        def fake_rpc(directory, codex_home, actual_exe, actual_stat, *, deadline):
             with (self.root / '.lock').open('r') as lock:
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            called.append((directory, codex_home, actual_exe, actual_hash))
+            called.append((directory, codex_home, actual_exe, actual_stat))
             return {'status': 'received', 'reason': 'registered_transport_required',
-                    'process_proof': {'pid': 1, 'start_identity': 'fixture', 'executable_sha256': actual_hash}}, raw
+                    'process_proof': {'pid': 1, 'start_identity': 'fixture', 'executable_stat': actual_stat}}, raw
         argv = ['quota', task['id'], '--owner', 'controller', '--plan', str(path),
                 '--plan-sha256', hashlib.sha256(path.read_bytes()).hexdigest()]
         with patch.dict(os.environ, {'COS_STATE_DIR': str(self.root)}), patch.object(tasks.Path, 'home', return_value=home), \

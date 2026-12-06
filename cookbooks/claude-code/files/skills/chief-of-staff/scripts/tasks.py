@@ -1517,9 +1517,10 @@ def registered_codex_signal(root, task, receipt, *, codex_home, executable, at):
     if hashlib.sha256(raw).hexdigest() != receipt.get('sha256'):
         raise ValueError('registered quota evidence changed')
     proof = receipt.get('process_proof') or {}
-    digest = receipt.get('native_executable_sha256')
+    expected_stat = receipt.get('native_executable_stat')
     if (type(proof.get('pid')) is not int or proof['pid'] <= 0 or not proof.get('start_identity')
-            or proof.get('executable_sha256') != digest or quota.executable_digest(executable) != digest):
+            or not agy.is_stat_identity(expected_stat)
+            or proof.get('executable_stat') != expected_stat or quota.executable_stat(executable) != expected_stat):
         raise ValueError('registered quota executable proof changed')
     try:
         observed = datetime.fromisoformat(receipt['observed_at'].replace('Z', '+00:00'))
@@ -1643,11 +1644,11 @@ def selection_inputs(root, task, document, at, *, allow_reserved=False, pending_
             if not executable:
                 raise ValueError('Claude native executable is unavailable')
             executable = str(Path(executable).resolve(strict=True))
-            executable_sha256 = agy.executable_digest(executable)
+            executable_stat = agy.executable_stat(executable)
         else:
-            executable, executable_sha256 = plan['native_executable'], plan['native_executable_sha256']
+            executable, executable_stat = plan['native_executable'], plan['native_executable_stat']
         verified_plans[name] = {'path': reference['path'], 'sha256': reference['sha256'], 'plan': plan,
-                                'native_executable': executable, 'native_executable_sha256': executable_sha256}
+                                'native_executable': executable, 'native_executable_stat': executable_stat}
         signals[name] = quota.unknown('no_verified_native_quota')
     if 'codex' in candidates:
         codex = verified_plans['codex']
@@ -2211,8 +2212,8 @@ def run(args, root):
                 'attempt', 'launch-command', 'bind', 'worker-open', 'helper-open',
                 'helper-delegate', 'helper', 'worker-start', 'helper-start'}:
         route = args.route if args.command == 'attempt' else (task.get('attempts') or [{}])[-1].get('route')
-        if route != 'herdr1' or getattr(args, 'machine', None) or getattr(args, 'remote_cwd', None):
-            raise ValueError('agy requires local herdr1 at every dispatch ingress')
+        if route not in {'hc', 'herdr1'} or getattr(args, 'machine', None) or getattr(args, 'remote_cwd', None):
+            raise ValueError('agy requires a local hc or herdr1 route at every dispatch ingress')
     if task.get('quota_policy') == 'auto-v1' and args.command in {
             'attempt', 'launch-command', 'bind', 'worker-open', 'helper-open', 'helper-delegate',
             'helper', 'worker-start', 'helper-start'}:
@@ -2316,6 +2317,8 @@ def run(args, root):
             # Distinct spelling from the profile branch below, whose expression the placement runner mutates.
             env_unset = list(dict.fromkeys(list(plan['env_unset']) + sorted(placement.CONTROLLER_ENV)))
             env_set = {k: v for k, v in plan['env_set'].items() if k not in placement.CONTROLLER_ENV}
+            if attempt.get('route') == 'hc':
+                env_set['PATH'] = os.environ['PATH']
             env = ['/usr/bin/env']
             for key in env_unset:
                 env += ['-u', key]
@@ -2537,11 +2540,11 @@ def run(args, root):
         if not isinstance(env_set, dict) or env_set.get('CODEX_HOME') != str(prepared_home):
             raise ValueError('prepared Codex identity does not match the profile')
         executable = plan.get('native_executable')
-        expected_digest = plan.get('native_executable_sha256')
+        expected_stat = plan.get('native_executable_stat')
         if not isinstance(executable, str) or not Path(executable).is_absolute():
             raise ValueError('prepared Codex executable is absent')
-        if quota.executable_digest(executable, deadline=deadline - 2) != expected_digest:
-            raise ValueError('prepared Codex executable digest changed')
+        if not agy.is_stat_identity(expected_stat) or quota.executable_stat(executable, deadline=deadline - 2) != expected_stat:
+            raise ValueError('prepared Codex executable stat changed')
         interruption_context = None
         current_attempt = (task.get('attempts') or [None])[-1]
         if current_attempt and current_attempt.get('native_started') and current_attempt.get('kind') == 'codex' and task.get('worker_settled'):
@@ -2554,12 +2557,12 @@ def run(args, root):
                 interruption_context = {'task': task['id'], 'attempt': current_attempt['number'],
                     'nonce': current_attempt['nonce'], 'terminal_id': member.get('terminal_id'),
                     'native_end': settlements[-1]['settlement']['native_end'], 'stopped_at': settlements[-1]['at']}
-        status, raw = quota.codex_status_rpc(directory, prepared_home, executable, expected_digest, deadline=deadline)
+        status, raw = quota.codex_status_rpc(directory, prepared_home, executable, expected_stat, deadline=deadline)
         evidence = None
         if raw is not None:
             proof = status.get('process_proof') if isinstance(status, dict) else None
             if (not isinstance(proof, dict) or type(proof.get('pid')) is not int or proof['pid'] <= 0
-                    or not proof.get('start_identity') or proof.get('executable_sha256') != expected_digest):
+                    or not proof.get('start_identity') or proof.get('executable_stat') != expected_stat):
                 raise ValueError('registered status requires the live executable proof')
             account = None
             try:
@@ -2580,7 +2583,7 @@ def run(args, root):
             evidence = {'path': str(evidence_path), 'sha256': hashlib.sha256(raw).hexdigest(),
                         'source': 'fixed_rpc', 'host': socket_module.gethostname(), 'codex_home': str(prepared_home),
                         'account_sha256': hashlib.sha256(account.encode()).hexdigest() if isinstance(account, str) and account else None,
-                        'native_executable': executable, 'native_executable_sha256': expected_digest,
+                        'native_executable': executable, 'native_executable_stat': expected_stat,
                         'plan_sha256': args.plan_sha256, 'owner_epoch': placement.owner_epoch(task),
                         'process_proof': proof,
                         'observed_at': datetime.now(timezone.utc).isoformat(), 'signal': signal}
@@ -3418,8 +3421,8 @@ def run(args, root):
             attempt['observed_model'] = attempt['observed_effort'] = None
             attempt.pop('observed_agy_proof', None)
             save_task(root, task)
-            if args.remote_cwd is not None or attempt.get('route') != 'herdr1':
-                raise ValueError('agy observation requires local herdr1')
+            if args.remote_cwd is not None or attempt.get('route') not in {'hc', 'herdr1'}:
+                raise ValueError('agy observation requires a local hc or herdr1 route')
             if not hasattr(placement, 'verify_agy_started'):
                 raise ValueError('agy native process proof is unavailable')
             first = next((a.get('original_launch_request') for a in task['attempts']

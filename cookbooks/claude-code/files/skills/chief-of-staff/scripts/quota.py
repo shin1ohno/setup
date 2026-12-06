@@ -116,12 +116,12 @@ def codex_rollout(record, now):
 
 def candidate_order(preferred, *, review_author=None):
     """Return the owner's fixed preference order before feasibility filtering."""
-    orders = {'codex': ('codex', 'claude', 'agy'), 'either': ('codex', 'claude', 'agy'),
-              'claude': ('claude', 'codex', 'agy'), 'agy': ('agy', 'codex', 'claude')}
+    orders = {'agy': ('agy', 'codex', 'claude'), 'either': ('agy', 'codex', 'claude'),
+              'codex': ('codex', 'agy', 'claude'), 'claude': ('claude', 'agy', 'codex')}
     if preferred == 'review':
         if review_author not in {'codex', 'claude', 'agy'}:
             raise ValueError('review requires a known author harness')
-        return [item for item in orders['codex'] if item != review_author]
+        return [item for item in orders['agy'] if item != review_author]
     if preferred not in orders or review_author is not None:
         raise ValueError('unknown or inconsistent preferred harness')
     return list(orders[preferred])
@@ -166,24 +166,24 @@ def work_row(work_type, *, stage=None, review_author=None, failed_check=False, l
             or type(failed_check) is not bool or type(long_work) is not bool):
         raise ValueError('work classification flags must be boolean')
     rows = {
-        'Implementation, well specified': ('codex', ('sonnet', 'medium'), ('gpt-6.1-sol', 'high')),
-        'Implementation, exacting': ('codex', ('opus', 'xhigh' if long_work else 'high'), ('gpt-6.1-sol', 'max')),
+        'Implementation, well specified': ('agy', ('sonnet', 'medium'), ('gpt-6.1-sol', 'high')),
+        'Implementation, exacting': ('agy', ('opus', 'xhigh' if long_work else 'high'), ('gpt-6.1-sol', 'max')),
         'Small edits, extraction': ('either', ('haiku', 'medium'), ('gpt-6-luna', 'low')),
         'Review, security': ('review', ('opus', 'high'), ('gpt-6.1-sol', 'high')),
-        'Documents, PRDs': ('claude', ('opus', 'high'), None),
+        'Documents, PRDs': ('agy', ('opus', 'high'), None),
         'Operations, infrastructure changes': ('either', ('opus', 'high'), ('gpt-6.1-sol', 'high')),
-        'Daily admin (mail, calendar)': ('claude', ('haiku', 'medium'), None),
+        'Daily admin (mail, calendar)': ('agy', ('haiku', 'medium'), None),
     }
     if work_type == 'Implementation, ambiguous, multi-file or migration':
         choices = {'plan': ('gpt-6.1-sol', 'xhigh'), 'build': ('gpt-6.1-terra', 'medium'),
                    'failed-check fix': ('gpt-6.1-terra', 'high')}
         if stage not in choices:
             raise ValueError('ambiguous implementation requires a supported stage')
-        row = ('codex', ('opus', 'xhigh' if long_work else 'high'), choices[stage])
+        row = ('agy', ('opus', 'xhigh' if long_work else 'high'), choices[stage])
     elif work_type == 'Research, many sources':
         if stage not in {'readers', 'synthesis'}:
             raise ValueError('research requires a supported stage')
-        row = ('claude', ('haiku', 'medium') if stage == 'readers' else ('opus', 'high'), None)
+        row = ('agy', ('haiku', 'medium') if stage == 'readers' else ('opus', 'high'), None)
     elif work_type == 'Checkable output (tests, verifier)':
         if stage is not None or not isinstance(base_models, dict) or set(base_models) != {'claude', 'codex'} \
                 or any(not isinstance(value, str) or not value.strip() for value in base_models.values()):
@@ -239,7 +239,6 @@ def selection_request(document, task, task_dir, owner_epoch):
     eligible, excluded = [], []
     for name in row['order']:
         reason = ('owner_data_boundary' if name not in allowed else
-                  'route_unsupported' if name == 'agy' and route != 'herdr1' else
                   'repository_not_declared' if name == 'codex' and mode == 'no_repository' else None)
         if reason:
             excluded.append({'candidate': name, 'reason': reason})
@@ -482,14 +481,14 @@ def _private_parent(path):
     return path
 
 
-def codex_status_rpc(evidence_root, codex_home, executable, executable_sha256, *, deadline=None):
+def codex_status_rpc(evidence_root, codex_home, executable, executable_stat_expected, *, deadline=None):
     """Run the one fixed no-generation RPC; acquisition alone grants no authority."""
     root = _private_parent(evidence_root)
     home = Path(codex_home)
     if not home.is_absolute() or not home.is_dir() or home.is_symlink():
         raise ValueError('prepared CODEX_HOME must be an absolute real directory')
-    if not isinstance(executable, str) or not Path(executable).is_absolute() or not isinstance(executable_sha256, str) or not re.fullmatch(r'[a-f0-9]{64}', executable_sha256):
-        raise ValueError('status RPC requires a bound executable path and digest')
+    if not isinstance(executable, str) or not Path(executable).is_absolute() or not agy.is_stat_identity(executable_stat_expected):
+        raise ValueError('status RPC requires a bound executable path and stat')
     requests = [
         {'id': 1, 'method': 'initialize', 'params': {'clientInfo': {'name': 'chief-of-staff', 'version': '1'}}},
         {'method': 'initialized', 'params': {}},
@@ -550,7 +549,7 @@ def codex_status_rpc(evidence_root, codex_home, executable, executable_sha256, *
                                 result = unknown('rpc_invalid_initialize')
                                 break
                             try:
-                                process_proof = verify_codex_rpc_process(process.pid, executable, executable_sha256, deadline=deadline - 2)
+                                process_proof = verify_codex_rpc_process(process.pid, executable, executable_stat_expected, deadline=deadline - 2)
                             except (OSError, ValueError):
                                 result = unknown('rpc_executable_unverified')
                                 break
@@ -560,7 +559,7 @@ def codex_status_rpc(evidence_root, codex_home, executable, executable_sha256, *
                                 result = unknown('rpc_invalid_response')
                             else:
                                 try:
-                                    final_proof = verify_codex_rpc_process(process.pid, executable, executable_sha256, deadline=deadline - 2)
+                                    final_proof = verify_codex_rpc_process(process.pid, executable, executable_stat_expected, deadline=deadline - 2)
                                     if final_proof != process_proof:
                                         raise ValueError('RPC process identity changed')
                                 except (OSError, ValueError):
@@ -2053,37 +2052,37 @@ def native_policy_decision(path, digest, pointer, expected, exclusions, policy):
             'native_event_key': doc['native_event_key'], 'exclusions_digest': exclusion_digest(exclusions)}
 
 
-def executable_digest(path, *, deadline=None):
-    """Hash a real owned executable without trusting a version directory name."""
+def executable_stat(path, *, deadline=None):
+    """Inspect a real owned executable via stat without trusting a version directory name."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ValueError('executable stat deadline exceeded')
     fd = _open_native_stream(path)
     try:
         before = os.fstat(fd)
         if not before.st_mode & 0o111:
             raise ValueError('prepared executable is not executable')
-        digest = hashlib.sha256()
-        while True:
-            if deadline is not None and time.monotonic() >= deadline:
-                raise ValueError('executable digest deadline exceeded')
-            chunk = os.read(fd, 1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
         after = os.fstat(fd)
         if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
-            raise ValueError('prepared executable changed while hashing')
+            raise ValueError('prepared executable changed while inspecting')
         current = os.stat(path, follow_symlinks=False)
         if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
                 current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns):
-            raise ValueError('prepared executable path changed while hashing')
-        return digest.hexdigest()
+            raise ValueError('prepared executable path changed while inspecting')
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ValueError('executable stat deadline exceeded')
+        return agy.stat_identity(before)
     finally:
         os.close(fd)
 
 
-def verify_codex_rpc_process(pid, executable, expected_digest, *, deadline=None):
-    """Bind a live Linux status process to the actual native inode and start identity."""
+def verify_codex_rpc_process(pid, executable, expected_stat, *, deadline=None):
+    """Bind a live Linux status process to the actual native inode, stat and start identity."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ValueError('RPC process proof deadline exceeded')
     if type(pid) is not int or pid <= 0:
         raise ValueError('invalid RPC process ID')
+    if not agy.is_stat_identity(expected_stat):
+        raise ValueError('RPC process executable stat is invalid')
     proc = Path('/proc') / str(pid)
     stat_data = (proc / 'stat').read_text()
     tail = stat_data.rsplit(') ', 1)
@@ -2099,22 +2098,14 @@ def verify_codex_rpc_process(pid, executable, expected_digest, *, deadline=None)
         expected = os.stat(executable, follow_symlinks=False)
         if (live.st_dev, live.st_ino) != (expected.st_dev, expected.st_ino):
             raise ValueError('RPC process executable inode changed')
-        digest = hashlib.sha256()
-        while True:
-            if deadline is not None and time.monotonic() >= deadline:
-                raise ValueError('RPC process proof deadline exceeded')
-            part = os.read(fd, 1024 * 1024)
-            if not part:
-                break
-            digest.update(part)
-        if digest.hexdigest() != expected_digest or executable_digest(executable, deadline=deadline) != expected_digest:
-            raise ValueError('RPC process executable digest changed')
+        if agy.stat_identity(live) != expected_stat or executable_stat(executable, deadline=deadline) != expected_stat:
+            raise ValueError('RPC process executable stat changed')
     finally:
         os.close(fd)
     tail_after = (proc / 'stat').read_text().rsplit(') ', 1)
     if len(tail_after) != 2 or len(tail_after[1].split()) <= 19 or tail_after[1].split()[19] != started:
         raise ValueError('RPC process identity changed')
-    return {'pid': pid, 'start_identity': started, 'executable_sha256': expected_digest}
+    return {'pid': pid, 'start_identity': started, 'executable_stat': expected_stat}
 
 
 def main(argv=None):

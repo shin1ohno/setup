@@ -6,8 +6,9 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 VARIANTS = {
     'gemini-4-hydrogen-low': 'low',
@@ -20,25 +21,32 @@ UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 LIMIT = 16 * 1024 * 1024
 
 
-def executable_digest(path):
-    """Hash a direct native binary without executing a model or its wrapper."""
+def stat_identity(info):
+    """Return bounded stat identity fields for a verified regular file."""
+    return {'device': info.st_dev, 'inode': info.st_ino,
+            'size': info.st_size, 'mtime_ns': info.st_mtime_ns}
+
+
+def is_stat_identity(value):
+    """Check whether value is an un-spoofed stat identity dictionary."""
+    keys = ('device', 'inode', 'size', 'mtime_ns')
+    return (isinstance(value, dict) and set(value) == set(keys)
+            and all(type(value[key]) is int and value[key] >= 0 for key in keys))
+
+
+def executable_stat(path):
+    """Inspect a direct native binary via stat without executing or hashing bytes."""
     fd = _open_regular(path)
     try:
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or not before.st_mode & 0o111:
             raise ValueError('native executable must be a regular executable')
-        digest = hashlib.sha256()
-        while True:
-            chunk = os.read(fd, 1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
         after = os.fstat(fd)
         current = os.stat(path, follow_symlinks=False)
         identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns)
         if identity(before) != identity(after) or identity(before) != identity(current):
-            raise ValueError('native executable changed during hashing')
-        return digest.hexdigest()
+            raise ValueError('native executable changed during stat')
+        return stat_identity(before)
     finally:
         os.close(fd)
 
@@ -51,20 +59,21 @@ def catalog(path, model, effort):
         doc = json.loads(raw)
     except (ValueError, UnicodeDecodeError) as error:
         raise ValueError('agy catalog is not valid JSON') from error
-    if (not isinstance(doc, dict) or set(doc) != {'schema', 'executable', 'executable_sha256', 'models'}
+    if (not isinstance(doc, dict) or set(doc) != {'schema', 'executable', 'executable_stat', 'models'}
             or doc['schema'] != 'agy-catalog-v1' or not isinstance(doc['executable'], str)
-            or not Path(doc['executable']).is_absolute() or not isinstance(doc['models'], list)):
+            or not Path(doc['executable']).is_absolute() or not is_stat_identity(doc['executable_stat'])
+            or not isinstance(doc['models'], list)):
         raise ValueError('agy catalog metadata is invalid')
     expected_label = 'Gemini 4 ' + ('Hydrogen' if 'hydrogen' in model else 'Neon') + ' (' + (
         'XHigh' if effort == 'xhigh' else effort.capitalize()) + ')'
     matches = [row for row in doc['models'] if isinstance(row, dict) and row.get('id') == model]
     if len(matches) != 1 or matches[0].get('label') != expected_label:
         raise ValueError('agy model or label is not in the saved native catalog')
-    binary_hash = executable_digest(doc['executable'])
-    if binary_hash != doc['executable_sha256']:
-        raise ValueError('agy catalog executable digest changed')
+    binary_stat = executable_stat(doc['executable'])
+    if binary_stat != doc['executable_stat']:
+        raise ValueError('agy catalog executable stat changed')
     return {'catalog_path': str(path), 'catalog_sha256': hashlib.sha256(raw).hexdigest(),
-            'native_executable': doc['executable'], 'native_executable_sha256': binary_hash}
+            'native_executable': doc['executable'], 'native_executable_stat': binary_stat}
 
 
 def verify_frozen_plan(root, task, attempt, owner_epoch):
@@ -73,7 +82,8 @@ def verify_frozen_plan(root, task, attempt, owner_epoch):
     origin = task.get('origin') or {}
     if not isinstance(plan, dict):
         raise ValueError('agy requires a frozen native-default plan')
-    expected = {'harness': 'agy', 'route': 'herdr1', 'cwd': task.get('cwd'),
+    route = attempt.get('route')
+    expected = {'harness': 'agy', 'route': route, 'cwd': task.get('cwd'),
                 'profile': attempt.get('profile'), 'model': attempt.get('model'),
                 'effort': attempt.get('effort'), 'task_id': task.get('id'),
                 'owner_epoch': owner_epoch, 'origin_receipt_sha256': origin.get('receipt_sha256'),
@@ -81,7 +91,7 @@ def verify_frozen_plan(root, task, attempt, owner_epoch):
                 'profile_file': None, 'instruction_bytes': None, 'instruction_sha256': None,
                 'env_set': {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'},
                 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL']}
-    if (attempt.get('kind', 'agy') != 'agy' or attempt.get('route') != 'herdr1' or not origin.get('receipt_sha256')
+    if (attempt.get('kind', 'agy') != 'agy' or route not in {'hc', 'herdr1'} or not origin.get('receipt_sha256')
             or any(type(plan.get(key)) is not bool for key in
                    ('profile_isolated', 'launch_ready', 'native_route_supported'))
             or any(plan.get(key) != value for key, value in expected.items())
@@ -232,6 +242,48 @@ def workspace(uri, cwd):
     return str(resolved)
 
 
+def _validated_db_path(path):
+    """Validate that an active SQLite summary store and WAL sidecars are un-symlinked user files."""
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('native summary database path is invalid')
+    fd = _open_regular(path)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 256 * 1024 * 1024:
+            raise ValueError('native summary database is invalid')
+    finally:
+        os.close(fd)
+    for suffix in ('-wal', '-shm'):
+        sidecar = Path(str(path) + suffix)
+        try:
+            sidecar_info = sidecar.lstat()
+        except FileNotFoundError:
+            continue
+        if (stat.S_ISLNK(sidecar_info.st_mode) or not stat.S_ISREG(sidecar_info.st_mode)
+                or sidecar_info.st_uid != os.getuid()):
+            raise ValueError('native summary database sidecar is invalid')
+    return path
+
+
+def _sqlite_summary(db_path, session):
+    """Read live session summary workspace URIs when conversation_metadata.json has not flushed."""
+    if not UUID.fullmatch(session):
+        return None
+    validated = _validated_db_path(db_path)
+    conn = sqlite3.connect(f'file:{quote(str(validated))}?mode=ro', uri=True, timeout=2.0)
+    try:
+        row = conn.execute(
+            'SELECT conversation_id, workspace_uris FROM conversation_summaries WHERE conversation_id = ?',
+            (session,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return None
+    return {'ID': row[0], 'WorkspaceURIs': json.loads(row[1])}
+
+
 def native_identity(transcript, metadata, cwd, original_prompt, turn_prompt, since, *, reuse=False):
     transcript = Path(transcript)
     if transcript.name != 'transcript.jsonl' or transcript.parent.name != 'logs' or transcript.parent.parent.name != '.system_generated':
@@ -246,11 +298,27 @@ def native_identity(transcript, metadata, cwd, original_prompt, turn_prompt, sin
     try:
         records, transcript_digest = read_json_lines(transcript)
         cache = json.loads(metadata_bytes)
-        summary = cache['conversations'][session]['summary']
+        conversations = cache['conversations']
+        if not isinstance(conversations, dict):
+            raise TypeError('conversations cache must be an object')
+        if session in conversations:
+            summary = conversations[session]['summary']
+            evidence_bytes = metadata_bytes
+        else:
+            summaries_db = expected_metadata.parent.parent / 'conversation_summaries.db'
+            try:
+                summaries_db.lstat()
+            except FileNotFoundError:
+                summary = None
+            else:
+                summary = _sqlite_summary(summaries_db, session)
+            if not isinstance(summary, dict):
+                raise KeyError(session)
+            evidence_bytes = json.dumps(summary, sort_keys=True).encode()
         if summary['ID'] != session:
             raise ValueError('cache session mismatch')
         native_cwd = workspace(summary['WorkspaceURIs'][0], cwd)
-    except (KeyError, IndexError, TypeError, json.JSONDecodeError) as error:
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError, sqlite3.Error) as error:
         raise ValueError('invalid native evidence schema') from error
     inputs = [(i, row) for i, row in enumerate(records) if isinstance(row, dict) and row.get('source') == 'USER_EXPLICIT' and row.get('type') == 'USER_INPUT']
     if not inputs or request(inputs[0][1].get('content')) != original_prompt:
@@ -267,7 +335,7 @@ def native_identity(transcript, metadata, cwd, original_prompt, turn_prompt, sin
         turn_index = turns[0][0]
     return {'session': session, 'cwd': native_cwd, 'records': records, 'turn_index': turn_index,
             'transcript_sha256': transcript_digest,
-            'metadata_sha256': hashlib.sha256(metadata_bytes).hexdigest()}
+            'metadata_sha256': hashlib.sha256(evidence_bytes).hexdigest()}
 
 
 def completed(identity, since, model, effort):
