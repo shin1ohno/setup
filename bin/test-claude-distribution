@@ -214,6 +214,22 @@ end
 # control below that must report it, so removing a check fails this test.
 PSTACK_COOKBOOK = File.join(ROOT, "cookbooks/pstack")
 
+# The content each deployed version name stands for: a digest of the
+# manifest lines and of every file under files/cos. A version name never
+# changes content in place; a change at the same Commit raises the revision.
+PSTACK_CONTENT = {
+  "a0ddd1a6e4d5-r1" => "36f94d4d78a1d58fe1ac36c82a9f4ac2fb7468cd372717d73bba6d87edddd873",
+  "a0ddd1a6e4d5-r2" => "493a082bbc06a2c53408b6124058732c81ab063becc47d2bf6419c7b8299acdc",
+}.freeze
+
+def pstack_content_digest(files_dir, manifest_lines)
+  digest = Digest::SHA256.new
+  digest << manifest_lines.join("\n") << "\n"
+  cos = File.join(files_dir, "cos")
+  pstack_files_under(cos).each { |path| digest << path << "\0" << File.binread(File.join(cos, path)) << "\0" }
+  digest.hexdigest
+end
+
 def pstack_files_under(dir)
   Dir.glob("**/*", File::FNM_DOTMATCH, base: dir).select { |p| File.file?(File.join(dir, p)) }.sort
 end
@@ -234,7 +250,13 @@ def pstack_violations(cookbook, home)
   revision = vendor[/^Adapter revision: (r[0-9]+)$/, 1]
   violations << "VENDOR.md must name Commit and Adapter revision" unless commit && revision
   version = commit && revision ? "#{commit[0, 12]}-#{revision}" : nil
+  vendor.split("\n").grep(/\ARetired:/).each do |line|
+    violations << "VENDOR.md Retired line is malformed: #{line}" unless line =~ /\ARetired: [0-9a-f]{12}-r[0-9]+\z/
+  end
   listed = manifest.map(&:first).sort
+  pinned = version && PSTACK_CONTENT[version]
+  violations << "#{version}: content changed without raising Adapter revision" if pinned &&
+    pinned != pstack_content_digest(files_dir, vendor.split("\n").grep(/\A100644 blob /))
 
   # C-09: the vendored tree is exactly the manifest, so an extra path fails.
   upstream = File.join(files_dir, "upstream")
@@ -293,6 +315,20 @@ def pstack_violations(cookbook, home)
   rows = graph.rows
   extra_kinds = rows.map(&:first).uniq - %w[directory remote_file file]
   violations << "recipe declares #{extra_kinds}" unless extra_kinds.empty?
+  # Every resource must run each time: a placed path carries exactly its
+  # pinned attributes with action :create, a delete carries only action
+  # :delete, and no resource has a guard or a notification.
+  pinned_keys = {"directory" => %w[action group mode owner], "remote_file" => %w[action group mode owner source],
+                 "file" => %w[action content group mode owner]}
+  rows.each do |kind, name, a|
+    next unless pinned_keys.key?(kind)
+    runs = if a["action"] == [:delete]
+      a.keys == ["action"]
+    else
+      a["action"] == [:create] && a.keys.sort == pinned_keys[kind]
+    end
+    violations << "#{kind}[#{name}]: attributes or action differ from the pinned set: #{a.keys.sort}" unless runs
+  end
   dest = "#{home}/.agents/pstack/#{version}"
   placed = rows.select { |kind, _, _| kind == "remote_file" }
   wanted = manifest.map { |path, _, _| ["#{dest}/#{path}", "files/upstream/#{path}"] } +
@@ -321,6 +357,10 @@ def pstack_violations(cookbook, home)
     violations << "#{kind}[#{name}]: delete outside a retired version directory" unless
       kind == "directory" && gone != name && retired.include?(gone) && gone != version
   end
+  # Every retired version is deleted, so a Retired: line the recipe skips fails.
+  deleted = rows.select { |kind, _, a| kind == "directory" && a["action"] == [:delete] }.map { |_, name, _| name }
+  missing = retired.reject { |v| deleted.include?("#{home}/.agents/pstack/#{v}") }
+  violations << "retired versions not deleted: #{missing}" unless missing.empty?
   placed.each do |_, name, _|
     index = rows.index { |kind, n, _| kind == "remote_file" && n == name }
     parent = File.dirname(name)
@@ -409,13 +449,48 @@ Dir.mktmpdir("pstack-graph-") do |tmp|
     "N24 extra directory" => [/created directories differ from the manifest prefixes/, ->(d) {
       File.open(File.join(d, "default.rb"), "a") { |f|
         f.write(%(directory "\#{pstack_root}/extra" do\n  owner node[:setup][:user]\n  group node[:setup][:group]\n  mode "755"\n  action :create\nend\n)) } }],
-    "N25 CONTROLLER.md over 12288 B" => [/CONTROLLER\.md is over 12288 bytes/, ->(d) {
+    "N25 guard on CURRENT" => [/file\[.*CURRENT\]: attributes or action differ/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t|
+        t.sub(/^file ".*CURRENT" do\n/) { "#{$&}  not_if \"test -f \#{pstack_root}/CURRENT\"\n" } } }],
+    "N26 guard on the placed files" => [/remote_file\[.*\]: attributes or action differ/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t|
+        t.sub(/^  remote_file .* do\n/) { "#{$&}    only_if \"false\"\n" } } }],
+    "N27 directory action :nothing" => [/directory\[.*\]: attributes or action differ/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t|
+        t.sub(%(    mode "755"\n    action :create\n), %(    mode "755"\n    action :nothing\n)) } }],
+    "N28 placed files action :nothing" => [/remote_file\[.*\]: attributes or action differ/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t|
+        t.sub(%(    mode "644"\n    action :create\n  end\nend\n\n# CURRENT), %(    mode "644"\n    action :nothing\n  end\nend\n\n# CURRENT)) } }],
+    "N29 malformed Retired line" => [[/Retired line is malformed/, /recipe raised: .*is not Retired: /], ->(d) {
+      pstack_edit(File.join(d, "files/VENDOR.md")) { |t|
+        t.sub(/^Version directory: \S+\n/) { "#{$&}Retired: 0123456789AB-r1\n" } } }],
+    "N30 retired version not deleted" => [/retired versions not deleted/, ->(d) {
+      pstack_edit(File.join(d, "files/VENDOR.md")) { |t|
+        t.sub(/^Version directory: \S+\n/) { "#{$&}Retired: 0123456789ab-r1\n" } }
+      pstack_edit(File.join(d, "default.rb")) { |t| t.sub(/^pstack_retired\.each do \|version\|\n.*?^end\n/m, "") } }],
+    "N31 CURRENT without the revision" => [/CURRENT must hold/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t|
+        t.sub('content "#{pstack_version}\n"', 'content "#{pstack_commit[0, 12]}\n"') } }],
+    "N32 CURRENT mode 600" => [/CURRENT must hold/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t|
+        t.sub(%(  mode "644"\n  action :create\nend\n\n# A retired), %(  mode "600"\n  action :create\nend\n\n# A retired)) } }],
+    "N33 delete of a version not retired" => [/delete outside a retired version directory/, ->(d) {
+      File.open(File.join(d, "default.rb"), "a") { |f|
+        f.write(%(directory "\#{pstack_root}/0123456789ab-r1" do\n  action :delete\nend\n)) } }],
+    "N34 same-size edit of a vendored file" => [/tdd\/SKILL\.md: blob SHA/, ->(d) {
+      pstack_edit(File.join(d, upstream, "skills/tdd/SKILL.md")) { |t| t.sub("a", "b") } }],
+    "N35 file dropped at the same revision" => [/content changed without raising Adapter revision/, ->(d) {
+      File.delete(File.join(d, upstream, "skills/architect/SKILL.md"))
+      pstack_edit(File.join(d, "files/VENDOR.md")) { |t| t.lines.reject { |l| l.end_with?("\tpstack/skills/architect/SKILL.md\n") }.join } }],
+    "N36 WORKER.md changed at the same revision" => [/content changed without raising Adapter revision/, ->(d) {
+      File.open(File.join(d, "files/cos/WORKER.md"), "a") { |f| f.write("\n") } }],
+    "N37 CONTROLLER.md over 12288 B" => [/CONTROLLER\.md is over 12288 bytes/, ->(d) {
       File.open(File.join(d, "files/cos/CONTROLLER.md"), "a") { |f| f.write(" " * 12_289) } }],
-    "N26 CONTROLLER.md names a home path" => [/CONTROLLER\.md names a launch tool list/, ->(d) {
+    "N38 CONTROLLER.md names a home path" => [/CONTROLLER\.md names a launch tool list/, ->(d) {
       File.open(File.join(d, "files/cos/CONTROLLER.md"), "a") { |f| f.write("see " + "~" + "/x\n") } }],
-    "N27 CONTROLLER.md not placed" => [/placed files differ from the VENDOR\.md manifest/, ->(d) {
+    "N39 CONTROLLER.md not placed" => [/placed files differ from the VENDOR\.md manifest/, ->(d) {
       pstack_edit(File.join(d, "default.rb")) { |t| t.sub(/^pstack_placements << \["cos\/CONTROLLER\.md".*\n/, "") } }],
-    "N28 CONTROLLER.md marking stops at the first group" => [/must mark until both groups have 20 tasks/, ->(d) {
+    "N40 CONTROLLER.md marking stops at the first group" => [/must mark until both groups have 20 tasks/, ->(d) {
       pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("either group still has", "both groups still have") } }],
   }
   controls.each_with_index do |(name, (patterns, mutate)), index|
@@ -426,5 +501,13 @@ Dir.mktmpdir("pstack-graph-") do |tmp|
     raise "pstack negative control #{name} did not report its check: #{got.inspect}" unless
       Array(patterns).all? { |pattern| got.any? { |v| v =~ pattern } }
   end
-  puts "pstack: the vendored copy matches VENDOR.md, and all #{controls.size} negative controls report their check."
+  # A valid retirement must pass: the retired directory is deleted and
+  # nothing else changes.
+  copy = File.join(tmp, "positive-retired")
+  FileUtils.cp_r(PSTACK_COOKBOOK, copy)
+  pstack_edit(File.join(copy, "files/VENDOR.md")) { |t|
+    t.sub(/^Version directory: \S+\n/) { "#{$&}Retired: 0123456789ab-r1\n" } }
+  got = pstack_violations(copy, home)
+  raise "pstack positive control (valid Retired line) reported: #{got.inspect}" unless got.empty?
+  puts "pstack: the vendored copy matches VENDOR.md, all #{controls.size} negative controls report their check, and a valid Retired line passes."
 end

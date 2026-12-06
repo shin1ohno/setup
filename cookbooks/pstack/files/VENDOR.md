@@ -131,7 +131,7 @@ references in `blast-radius`.
    directory.
 2. In a clone of the upstream repository outside this repository, compare
    `git rev-parse <new commit>:pstack` with the pstack tree above. If they are
-   equal, nothing changed.
+   equal, upstream did not change.
 3. Run `git ls-tree -r -l <new commit> -- <paths>` and compare each blob SHA
    with the manifest. Compare blob SHAs, not a compare API listing.
 4. Copy each file with `git cat-file blob <new commit>:pstack/<path>`. Never
@@ -140,7 +140,11 @@ references in `blast-radius`.
    `cos/WORKER.md` and the section above.
 6. Rewrite `Commit:`, `Commit date:`, `Upstream version:`, `pstack tree:`,
    `Version directory:` and the manifest, and set `Adapter revision:` to r1.
-   A change to `cos/WORKER.md` or `cos/CONTROLLER.md` alone raises the revision by one.
+   At the same Commit, any change to the manifest or to the files under
+   `cos/` raises the revision by one instead: a version directory never
+   changes content in place. Add the new version's content digest to
+   `PSTACK_CONTENT` in the distribution test, which fails when the
+   content of a pinned version changes.
 7. In a later pull request, once no brief names the old version directory,
    add `Retired: <old version directory>` on its own line at column 0, right
    after `Version directory:`. Each retired version is its own `Retired:`
