@@ -831,18 +831,6 @@ jobs:
         python3 bin/test-worker-profiles-recipe
         python3 bin/test-git-instruction-canary
 
-    - name: Chief of Staff task ledger regression suite
-      run: python3 -m unittest discover -s cookbooks/claude-code/files/skills/chief-of-staff/scripts -p "test_*.py"
-
-    - name: Chief of Staff placement gate mutations
-      env:
-        PYTHONDONTWRITEBYTECODE: '1'
-      run: |
-        evidence=$(mktemp -d)
-        export COS_STATE_DIR="$evidence/state"
-        python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_worker_placement.py --output "$evidence/mutations"
-        python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_quota_agy.py --output "$evidence/quota-agy-mutations"
-
     - name: Herdr caller identity and delegation policy regressions
       run: |
         python3 cookbooks/herdr/files/test-caller-context.py
@@ -862,29 +850,6 @@ jobs:
         python3 -m venv /tmp/memory-mcp-venv
         /tmp/memory-mcp-venv/bin/pip install -q -r cookbooks/lxc-es-memory/files/requirements-v2.txt
         MEMORY_MCP_PYTHON=/tmp/memory-mcp-venv/bin/python ./bin/check-memory-v2-manifest
-
-    # Manifest checks must precede suites that import source files and create
-    # __pycache__; the production manifest gate intentionally rejects extras.
-    - name: session-search read-only attestation authentication (Linux)
-      env:
-        GH_TOKEN: ${{ github.token }}
-      shell: bash
-      run: bash cookbooks/session-search/test/test-attestation-auth.sh 2>&1 | tee /tmp/ccs-attestation.log
-
-    - name: session-search binary deployment and rollback (Linux)
-      shell: bash
-      run: |
-        set -o pipefail
-        gh --version
-        gh attestation verify --help | grep -- --source-digest
-        cookbooks/session-search/test/test-deploy-binary.sh 2>&1 | tee /tmp/ccs-deploy-binary.log
-        MEMORY_MCP_PYTHON=/tmp/memory-mcp-venv/bin/python cookbooks/session-search/test/test-rollback.sh 2>&1 | tee /tmp/ccs-rollback.log
-
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      if: always()
-      with:
-        name: ccs-foundation-linux
-        path: /tmp/ccs-*.log
 
     - name: pinned ai-memory — on main, distribution contract, equals setup's copies (ADR 0013)
       env:
@@ -1027,102 +992,6 @@ jobs:
         /tmp/es-memory-proxy-venv/bin/pip install -q -r cookbooks/lxc-es-memory/files/requirements.txt
         /tmp/es-memory-proxy-venv/bin/python -B cookbooks/lxc-es-memory/files/auth-proxy/test_proxy.py
 
-    - name: Background-launch Stop hook regression suite
-      run: |
-        # hooks/warn-background-launch-no-progress.rb is the mechanical backstop
-        # for rules/sub-agents.md "Background Agent Progress Tracking". The suite
-        # feeds synthetic Stop transcripts and asserts both polarities (fires on
-        # an unobserved launch, stays quiet on an observed / completed one), so
-        # neither an always-fire nor a no-op version passes.
-        bash cookbooks/claude-code/files/hooks/test-warn-background-launch-no-progress.sh \
-          cookbooks/claude-code/files/hooks/warn-background-launch-no-progress.rb
-
-    - name: Chief of Staff worker Stop hook regression suite
-      run: |
-        # The envelope branch sends zero terminal bytes, including inherited
-        # old controller env; a receiving PTY keeps an unfinished owner message.
-        # Before the envelope, a stub claude checks the detached digest (argv,
-        # untrusted-material prompt, cleaning, five-minute limit, refusals). It
-        # also runs the settings.json command under hostile PATH and RUBY* values.
-        bash cookbooks/claude-code/files/hooks/test-cos-worker-stop-notify.sh \
-          cookbooks/claude-code/files/hooks/cos-worker-stop-notify.rb
-        # Execute both routes' documented file-aware loops, including idle arrivals.
-        bash cookbooks/claude-code/files/hooks/test-cos-worker-wait-loop.sh \
-          cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md
-
-    - name: Chief of Staff worker state hook regression suite
-      run: |
-        # hooks/cos-worker-state.rb records a worker's dialog, error, end and
-        # milestones for the controller: inert without its variables or task
-        # directory, worker text cleaned and cut, symlinks refused, the event log
-        # capped, and the settings.json / default.rb wiring checked.
-        bash cookbooks/claude-code/files/hooks/test-cos-worker-state.sh \
-          cookbooks/claude-code/files/hooks/cos-worker-state.rb
-
-    - name: File-memory mirror hook regression suite
-      run: |
-        # hooks/mirror-file-memory.rb talks to a python3 fake token + MCP server on
-        # 127.0.0.1: the old server-name config (work overlay), the
-        # client_credentials config (Bearer, https-only, token failure surfaced
-        # as additionalContext), the SessionStart first-bulk guard and time
-        # budget, per-item state, and a Japanese payload under an empty locale.
-        bash cookbooks/claude-code/files/hooks/test-mirror-file-memory.sh \
-          cookbooks/claude-code/files/hooks/mirror-file-memory.rb
-
-    - name: Session-ingest hook regression suite
-      run: |
-        # hooks/session-ingest.rb (session search C4) is fed the captured real
-        # Stop / SessionEnd payloads under a throwaway HOME with a recording fake
-        # ccs: exact argv, detached process group, exit 0, silent stdout, under
-        # 200 ms; and no spawn for malformed JSON, a path outside
-        # ~/.claude/projects/ (incl. '..' and symlink escapes), a missing file or
-        # a missing ccs, which must leave one log line.
-        bash cookbooks/claude-code/files/hooks/test-session-ingest.sh \
-          cookbooks/claude-code/files/hooks/session-ingest.rb
-
-    - name: MCP health hook regression suite
-      run: |
-        # hooks/mcp-health-check.rb (SessionStart) reports the NEEDS-AUTH /
-        # PENDING / DOWN connectors of a `claude mcp list` fixture. The suite
-        # asserts both polarities of the ignore list
-        # (~/.claude/mcp-health-ignore.txt / MCP_HEALTH_IGNORE_FILE): every name
-        # reported without one, ignored names dropped with one while the cache
-        # keeps them, and a missing or unreadable list behaving like none.
-        bash cookbooks/claude-code/files/hooks/test-mcp-health-check.sh \
-          cookbooks/claude-code/files/hooks/mcp-health-check.rb
-
-    - name: Recall-at-start hook regression suite
-      run: |
-        # hooks/recall-at-start.rb (SessionStart) injects the recall-once
-        # paragraph only when ~/.claude/recall-at-start.json is enabled; every
-        # missing / disabled / malformed config stays silent with exit 0. The
-        # suite also fails when the settings.json registration, the default.rb
-        # distribution or the memory-mirror config placement is removed.
-        bash cookbooks/claude-code/files/hooks/test-recall-at-start.sh           cookbooks/claude-code/files/hooks/recall-at-start.rb
-
-    - name: Commit guard hooks regression suite
-      run: |
-        # hooks/block-co-authored-by.rb and hooks/pre-commit-test.rb find every
-        # git commit in a Bash command through hooks/git-command.rb (git -C /
-        # -c, add/commit chains, env / command wrappers, bash -c, heredoc
-        # stdin, $HOME / $TMPDIR / $(mktemp) message paths, -F <(...), group
-        # output, $(git rev-parse --show-toplevel)) — SH1-79. Each
-        # Co-Authored-By message source runs as a pair
-        # (trailer blocks, clean line allows) plus the trailer outside any
-        # commit; pre-commit-test must run a failing repo's tests from another
-        # cwd and call no make when the command has no commit.
-        bash cookbooks/claude-code/files/hooks/test-commit-hooks.sh \
-          cookbooks/claude-code/files/hooks
-
-    - name: Loop-repo shared-tree hook regression suite
-      run: |
-        # hooks/warn-loop-repo-shared-tree.rb resolves each git mutation's
-        # directory through hooks/git-command.rb, so -C through a variable the
-        # command assigns and the committing wrapper bin/bump-* warn, while
-        # worktree paths, non-mutations and git text inside data stay silent.
-        bash cookbooks/claude-code/files/hooks/test-warn-loop-repo-shared-tree.sh \
-          cookbooks/claude-code/files/hooks
-
     - name: Monitoring alert rules and Alertmanager render
       run: |
         # Every rule file must parse; the alerts that reach email or drive the
@@ -1146,20 +1015,6 @@ jobs:
         bash cookbooks/lxc-monitoring/test/test-render-alertmanager.sh
         bash cookbooks/lxc-monitoring/test/test-fleet-sd.sh
 
-    - name: Format-on-edit hook regression suite
-      run: |
-        # hooks/format-on-edit.rb (PostToolUse Edit|Write) runs rustfmt /
-        # terraform fmt, empties whitespace-only lines and adds the final
-        # newline, then reports what it changed. Fixing and leave-alone cases
-        # are paired; formatter cases SKIP when the tool is absent on the runner.
-        bash cookbooks/claude-code/files/hooks/test-format-on-edit.sh \
-          cookbooks/claude-code/files/hooks/format-on-edit.rb
-
-    - name: Memory index line warning hook regression suite
-      run: |
-        bash cookbooks/claude-code/files/hooks/test-warn-memory-index-line.sh \
-          cookbooks/claude-code/files/hooks/warn-memory-index-line.rb
-
     - name: Validate JSON files
       run: |
         # Check if any JSON files exist and validate them
@@ -1177,6 +1032,151 @@ jobs:
 
     - name: session-search deploy-pinned.sh hermetic test
       run: cookbooks/session-search/test/test-deploy-pinned.sh
+
+  cos-ledger-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Chief of Staff task ledger regression suite
+      run: python3 -m unittest discover -s cookbooks/claude-code/files/skills/chief-of-staff/scripts -p "test_*.py"
+
+  cos-placement-mutations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Chief of Staff placement gate mutations
+      env:
+        PYTHONDONTWRITEBYTECODE: '1'
+      run: |
+        evidence=$(mktemp -d)
+        export COS_STATE_DIR="$evidence/state"
+        python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_worker_placement.py --output "$evidence/mutations"
+        python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_quota_agy.py --output "$evidence/quota-agy-mutations"
+
+  session-search-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@78c62f2208e480ce3d5ae4dfd9b9e181acf48b63 # v1.344.0
+      with:
+        ruby-version: '4.0'
+
+    - name: Set up memory-mcp venv
+      run: |
+        python3 -m venv /tmp/memory-mcp-venv
+        /tmp/memory-mcp-venv/bin/pip install -q -r cookbooks/lxc-es-memory/files/requirements-v2.txt
+
+    - name: session-search read-only attestation authentication (Linux)
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: bash cookbooks/session-search/test/test-attestation-auth.sh 2>&1 | tee /tmp/ccs-attestation.log
+
+    - name: session-search binary deployment and rollback (Linux)
+      shell: bash
+      run: |
+        set -o pipefail
+        gh --version
+        gh attestation verify --help | grep -- --source-digest
+        cookbooks/session-search/test/test-deploy-binary.sh 2>&1 | tee /tmp/ccs-deploy-binary.log
+        MEMORY_MCP_PYTHON=/tmp/memory-mcp-venv/bin/python cookbooks/session-search/test/test-rollback.sh 2>&1 | tee /tmp/ccs-rollback.log
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: always()
+      with:
+        name: ccs-foundation-linux
+        path: /tmp/ccs-*.log
+
+  hooks-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@78c62f2208e480ce3d5ae4dfd9b9e181acf48b63 # v1.344.0
+      with:
+        ruby-version: '4.0'
+
+    - name: Background-launch Stop hook regression suite
+      run: |
+        bash cookbooks/claude-code/files/hooks/test-warn-background-launch-no-progress.sh \
+          cookbooks/claude-code/files/hooks/warn-background-launch-no-progress.rb
+
+    - name: Chief of Staff worker Stop hook regression suite
+      run: |
+        bash cookbooks/claude-code/files/hooks/test-cos-worker-stop-notify.sh \
+          cookbooks/claude-code/files/hooks/cos-worker-stop-notify.rb
+        bash cookbooks/claude-code/files/hooks/test-cos-worker-wait-loop.sh \
+          cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md
+
+    - name: Chief of Staff worker state hook regression suite
+      run: |
+        bash cookbooks/claude-code/files/hooks/test-cos-worker-state.sh \
+          cookbooks/claude-code/files/hooks/cos-worker-state.rb
+
+    - name: File-memory mirror hook regression suite
+      run: |
+        bash cookbooks/claude-code/files/hooks/test-mirror-file-memory.sh \
+          cookbooks/claude-code/files/hooks/mirror-file-memory.rb
+
+    - name: Session-ingest hook regression suite
+      run: |
+        bash cookbooks/claude-code/files/hooks/test-session-ingest.sh \
+          cookbooks/claude-code/files/hooks/session-ingest.rb
+
+    - name: MCP health hook regression suite
+      run: |
+        bash cookbooks/claude-code/files/hooks/test-mcp-health-check.sh \
+          cookbooks/claude-code/files/hooks/mcp-health-check.rb
+
+    - name: Recall-at-start hook regression suite
+      run: |
+        bash cookbooks/claude-code/files/hooks/test-recall-at-start.sh \
+          cookbooks/claude-code/files/hooks/recall-at-start.rb
+
+    - name: Commit guard hooks regression suite
+      run: |
+        bash cookbooks/claude-code/files/hooks/test-commit-hooks.sh \
+          cookbooks/claude-code/files/hooks
+
+    - name: Loop-repo shared-tree hook regression suite
+      run: |
+        bash cookbooks/claude-code/files/hooks/test-warn-loop-repo-shared-tree.sh \
+          cookbooks/claude-code/files/hooks
+
+    - name: Format-on-edit hook regression suite
+      run: |
+        bash cookbooks/claude-code/files/hooks/test-format-on-edit.sh \
+          cookbooks/claude-code/files/hooks/format-on-edit.rb
+
+    - name: Memory index line warning hook regression suite
+      run: |
+        bash cookbooks/claude-code/files/hooks/test-warn-memory-index-line.sh \
+          cookbooks/claude-code/files/hooks/warn-memory-index-line.rb
 
 
   error-simulation:

@@ -104,7 +104,7 @@ for unit in memory-mcp memory-keeper; do
     fi
   fi
   # 4. unit tests against the installed copy
-  if [[ "$unit" == memory-keeper ]]; then
+  if [[ "$unit" == memory-keeper && "${CHECK_MEMORY_V2_SKIP_STATIC_SUITES:-0}" != "1" ]]; then
     if (cd "$inst" && cp "$dir"/test_*.py . && python3 -I test_merge_rules.py >"$T/keeper-tests.log" 2>&1); then
       echo "PASS  $unit: test_merge_rules.py against the installed copy"
     else
@@ -195,7 +195,9 @@ fi
 [[ $fail -eq 0 ]] || { echo 'FAIL: distribution checks failed above'; exit 1; }
 # S0 corpora are test artifacts, never MANIFEST runtime files. Older pinned
 # server trees predate them; a partial import must not silently skip a suite.
-if [[ -d "$BASE/memory-mcp/conformance" ]]; then
+if [[ "${CHECK_MEMORY_V2_SKIP_STATIC_SUITES:-0}" == "1" ]]; then
+  echo "SKIP  session_redact/session_codex static server conformance suites"
+elif [[ -d "$BASE/memory-mcp/conformance" ]]; then
   for suite in redact codex; do
     if "${MEMORY_MCP_PYTHON:-python3}" -B -I "$BASE/memory-mcp/test_session_${suite}_conformance.py"; then
       echo "PASS  session_${suite}: server conformance corpus"

@@ -1,11 +1,13 @@
 """RT1: actual archive tree, fake origin/release, real recipe and CI gates."""
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -19,8 +21,36 @@ NATIVE = "aarch64-apple-darwin" if os.uname().sysname == "Darwin" else ("aarch64
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["all", "cache", "python-gate", "manifest-guards", "manifest-corpus-redact", "manifest-corpus-codex", "manifest-ruleset", "manifest-commit", "manifest-target", "manifest-emit", "manifest-conformance-redact", "manifest-conformance-codex", "manifest-conformance-emit"], default="all")
+    parser.add_argument("--case", choices=["all", "main", "cache", "python-gate", "manifest-guards", "manifest-baseline", "manifest-corpus-redact", "manifest-corpus-codex", "manifest-ruleset", "manifest-commit", "manifest-target", "manifest-emit", "manifest-conformance-redact", "manifest-conformance-codex", "manifest-conformance-emit"], default="all")
     selected = parser.parse_args().case
+    if selected == "all":
+        cases = [
+            "main",
+            "manifest-baseline",
+            "manifest-corpus-redact",
+            "manifest-corpus-codex",
+            "manifest-ruleset",
+            "manifest-commit",
+            "manifest-target",
+            "manifest-emit",
+            "manifest-conformance-redact",
+            "manifest-conformance-codex",
+            "manifest-conformance-emit",
+        ]
+        def run_case(case):
+            proc = subprocess.run([sys.executable, "-B", "-u", __file__, "--case", case],
+                                  capture_output=True, text=True)
+            return case, proc.returncode, proc.stdout, proc.stderr
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+            for case, rc, out, err in pool.map(run_case, cases):
+                if out:
+                    print(out, end="", flush=True)
+                if err:
+                    print(err, end="", file=sys.stderr, flush=True)
+                if rc != 0:
+                    raise SystemExit(rc)
+        print("OK RT1 rollback + manifest: " + os.uname().sysname)
+        return
     with tempfile.TemporaryDirectory(prefix="ccs-rollback-") as tmp:
         work = Path(tmp); origin = work / "origin"; origin.mkdir()
         home = work / "home"; home.mkdir(); (home / ".fixture-home").touch()
@@ -128,7 +158,7 @@ esac
         def checks(label, code=0, contains=None):
             print("BEGIN RT1 manifest + pin:", label, flush=True)
             print(call(["/bin/bash", REPO / "cookbooks/session-search/test/check-pin.sh", pinfile], code, contains), flush=True)
-            print(call(["/bin/bash", REPO / "bin/check-memory-v2-manifest"], code, contains), flush=True)
+            print(call(["/bin/bash", REPO / "bin/check-memory-v2-manifest"], code, contains, {"CHECK_MEMORY_V2_SKIP_STATIC_SUITES": "1"}), flush=True)
             print("PASS RT1 manifest + pin:", label)
 
         def converge(code=0, contains=None, extra=None):
@@ -146,11 +176,14 @@ esac
         def manifest_guards(selection="guards"):
             def verify(label, code=0, reason=None, extra=None):
                 print("BEGIN manifest guard", label, flush=True)
-                output = call(["/bin/bash", REPO / "bin/check-memory-v2-manifest"], code, reason, extra)
+                merged_extra = {"CHECK_MEMORY_V2_SKIP_STATIC_SUITES": "1", **(extra or {})}
+                output = call(["/bin/bash", REPO / "bin/check-memory-v2-manifest"], code, reason, merged_extra)
                 print("\n".join(line for line in output.splitlines() if "FAIL" in line or "PASS cross-check" in line), flush=True)
                 print("PASS manifest guard", label, flush=True)
-            if selection == "guards":
+            if selection in ("guards", "baseline"):
                 manifest(x); verify("baseline")
+            if selection == "baseline":
+                return
             # Change only serialized corpus bytes at the pin, keeping valid JSON
             # and the vector checksum; all other gates have valid inputs.
             for suite in ("redact", "codex"):
@@ -294,7 +327,8 @@ esac
         corpus.write_bytes(b"\n".join(corpus.read_bytes().splitlines()[:100]) + b"\n")
         call([python, "-B", "-I", base / "memory-mcp/test_session_redact_conformance.py"], 1, "vector count mismatch")
         print("N10 PASS truncated corpus rejected")
-        manifest_guards()
+        if selected != "main":
+            manifest_guards()
         print("OK RT1 rollback + manifest: " + os.uname().sysname)
 
 

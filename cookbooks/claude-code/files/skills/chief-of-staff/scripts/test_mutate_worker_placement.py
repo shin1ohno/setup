@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Exercise one production placement guard per private copy, serially."""
+"""Exercise one production placement guard per private copy, in parallel."""
 import argparse
 import ast
+import concurrent.futures
 import difflib
+import errno
 import json
 import os
 from pathlib import Path
@@ -309,28 +311,42 @@ def mutate(source,row):
     return result
 
 
+def _link_or_copy(src, dst):
+    try:
+        os.link(src, dst)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        shutil.copy2(src, dst)
+
+
 def main():
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--output',required=True,type=Path)
     cli.add_argument('--gate',action='append',help='Run selected gate prefixes during diagnosis.')
+    cli.add_argument('--jobs',type=int,default=min(8,os.cpu_count() or 1))
     args=cli.parse_args();args.output.mkdir(parents=True,exist_ok=False,mode=0o700)
+    if args.jobs < 1:
+        raise ValueError('--jobs must be positive')
     skill=Path(__file__).resolve().parents[1]
     repo=skill.parents[4]
     rows=[r for r in GATES if not args.gate or any(r['id'].startswith(g) for g in args.gate)]
     if not rows:raise ValueError('no selected gates')
+    template=args.output/'_template'
+    for cookbook in ['claude-code','codex-cli','herdr']:
+        shutil.copytree(repo/'cookbooks'/cookbook,template/'cookbooks'/cookbook,ignore=shutil.ignore_patterns('__pycache__','evals'))
+    pin=template/'cookbooks/lxc-es-memory/files/ai-memory.pin';pin.parent.mkdir(parents=True)
+    shutil.copy2(repo/'cookbooks/lxc-es-memory/files/ai-memory.pin',pin)
+    (template/'bin').mkdir()
+    shutil.copy2(repo/'bin/test-claude-distribution',template/'bin/test-claude-distribution')
     def run(name,tests,row=None):
         directory=args.output/name
         copied=directory/'repo'
-        for cookbook in ['claude-code','codex-cli','herdr']:
-            shutil.copytree(repo/'cookbooks'/cookbook,copied/'cookbooks'/cookbook,ignore=shutil.ignore_patterns('__pycache__'))
-        pin=copied/'cookbooks/lxc-es-memory/files/ai-memory.pin';pin.parent.mkdir(parents=True)
-        shutil.copy2(repo/'cookbooks/lxc-es-memory/files/ai-memory.pin',pin)
-        (copied/'bin').mkdir()
-        shutil.copy2(repo/'bin/test-claude-distribution',copied/'bin/test-claude-distribution')
+        shutil.copytree(template,copied,copy_function=_link_or_copy)
         scripts=copied/'cookbooks/claude-code/files/skills/chief-of-staff/scripts'
         if row:
             file=(copied/row['module']) if '/' in row['module'] else scripts/row['module']
-            source=file.read_text();changed=mutate(source,row);file.write_text(changed)
+            source=file.read_text();changed=mutate(source,row);file.unlink();file.write_text(changed)
             (directory/'mutation.diff').write_text(''.join(difflib.unified_diff(source.splitlines(True),changed.splitlines(True),fromfile=row['module'],tofile=row['id'])))
         env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1',COS_STATE_DIR=str(directory/'state'))
         result=subprocess.run([sys.executable,'-m','unittest','-v',*tests],cwd=scripts,env=env,
@@ -339,8 +355,7 @@ def main():
         return result.returncode,output
     code,output=run('baseline',sorted({r['test'] for r in rows}))
     if code:raise RuntimeError('behavioral baseline failed; see baseline/output.txt')
-    results=[]
-    for row in rows:
+    def run_row(row):
         try:
             code,output=run(row['id'],[row['test']],row)
             killed=(code!=0 and 'FAILED (failures=' in output and '\nERROR:' not in output
@@ -351,9 +366,12 @@ def main():
                         exit_code=code,killed=killed,log=str(args.output/row['id']/'output.txt'))
         except (ValueError,subprocess.TimeoutExpired) as error:
             result=dict(gate=row['id'],killed=False,invalid=str(error))
-        results.append(result)
-        (args.output/'summary.json').write_text(json.dumps(results,indent=2)+'\n')
-        print(row['id'],'KILLED' if result['killed'] else 'SURVIVED/INVALID',flush=True)
+        return result
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        results=list(pool.map(run_row,rows))
+    (args.output/'summary.json').write_text(json.dumps(results,indent=2)+'\n')
+    for result in results:
+        print(result['gate'],'KILLED' if result['killed'] else 'SURVIVED/INVALID',flush=True)
     return 0 if all(r['killed'] for r in results) else 1
 
 
