@@ -20,11 +20,11 @@
 #   4. the keeper's own unit tests run against the INSTALLED copy.
 #
 # Usage: bin/check-memory-v2-manifest [BASE]     # exit 1 on any failure
-#        BASE defaults to cookbooks/lxc-es-memory/files
+#        BASE defaults to the pinned shin1ohno/ai-memory checkout
 #        MEMORY_MCP_PYTHON=.venv/bin/python bin/check-memory-v2-manifest
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BASE="$(cd "${1:-$REPO/cookbooks/lxc-es-memory/files}" && pwd)"
+BASE="$(cd "${1:-$("$REPO/bin/ai-memory-checkout")}" && pwd)"
 fail=0
 T=$(mktemp -d "${TMPDIR:-/tmp}/memory-v2-artifact.XXXXXX"); trap 'rm -rf "$T"' EXIT
 

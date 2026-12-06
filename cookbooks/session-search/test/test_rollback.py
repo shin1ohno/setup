@@ -57,10 +57,11 @@ def main():
         recipe = work / "recipe"; shutil.copytree(HERE.parent, recipe)
         release = work / "release"; release.mkdir()
         tools = work / "tools"; tools.mkdir(); curl_fixture(tools / "curl")
+        server_dir = os.environ.get("SESSION_SEARCH_SERVER") or str(Path(subprocess.check_output([str(REPO / "bin/ai-memory-checkout")], text=True).strip()) / "memory-mcp")
         env = dict(os.environ, HOME=str(home), PYTHONDONTWRITEBYTECODE="1", GIT_CONFIG_GLOBAL="/dev/null",
                    GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="0", GIT_TERMINAL_PROMPT="0",
                    PATH=str(tools) + os.pathsep + os.environ["PATH"], SESSION_SEARCH_ORIGIN=str(origin),
-                   SESSION_SEARCH_SERVER=str(REPO / "cookbooks/lxc-es-memory/files/memory-mcp"),
+                   SESSION_SEARCH_SERVER=server_dir,
                    FIXTURE_RELEASE=str(release), FIXTURE_EMITTER=str(HERE / "fixture_emit.py"))
         # Resolve tool-manager shims before changing HOME.
         python = subprocess.check_output(["python3", "-I", "-c", "import sys; print(sys.executable)"], text=True).strip()
@@ -318,7 +319,7 @@ esac
         print("PASS bump command commits pin/hashes together; engine-off changes only hosts")
         # N9 and N10 use copies of authoritative server files; no vendor edits.
         manifest(py)
-        base = work / "server-copy"; shutil.copytree(REPO / "cookbooks/lxc-es-memory/files", base)
+        base = work / "server-copy"; shutil.copytree(Path(env["SESSION_SEARCH_SERVER"]).parent, base, ignore=shutil.ignore_patterns(".git", ".checked-out"))
         sr = base / "memory-mcp/session_redact.py"; original = sr.read_bytes(); sr.write_bytes(original + b"\n")
         call([python, "-B", "-I", base / "memory-mcp/test_session_redact_conformance.py"], 1, "source_blob mismatch")
         print("N9 PASS source edit rejected")

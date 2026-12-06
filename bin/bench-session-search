@@ -43,6 +43,7 @@ import json
 import os
 import random
 import statistics
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -51,8 +52,9 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MCP = os.path.join(REPO, "cookbooks", "lxc-es-memory", "files", "memory-mcp")
-INDICES = os.path.join(REPO, "cookbooks", "lxc-es-memory", "files", "es-indices-v2")
+AI_MEMORY_DIR = os.environ.get("AI_MEMORY_DIR") or subprocess.check_output([os.path.join(REPO, "bin", "ai-memory-checkout")], text=True).strip()
+MCP = os.path.join(AI_MEMORY_DIR, "memory-mcp")
+INDICES = os.path.join(AI_MEMORY_DIR, "es-indices-v2")
 sys.path.insert(0, MCP)
 sys.dont_write_bytecode = True  # keep __pycache__ out of the MANIFEST unit
 

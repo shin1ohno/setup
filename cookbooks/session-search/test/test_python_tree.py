@@ -17,8 +17,9 @@ def main():
     case = parser.parse_args().case
     with tempfile.TemporaryDirectory(prefix="ccs-python-tree-") as tmp:
         work = Path(tmp); origin = work / "origin"; origin.mkdir()
+        ai_mem = Path(subprocess.check_output([str(REPO / "bin/ai-memory-checkout")], text=True).strip())
         base = work / "files"
-        shutil.copytree(REPO / "cookbooks/lxc-es-memory/files", base)
+        shutil.copytree(ai_mem, base, ignore=shutil.ignore_patterns(".git", ".checked-out"))
         server = base / "memory-mcp"
         pinfile = work / "session-search.pin"; rustfile = work / "session-search.rust"
         env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="0",
