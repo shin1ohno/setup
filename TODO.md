@@ -1,5 +1,17 @@
 # TODO
 
+## chief-of-staff ledger: a merged needs-user task cannot be accepted (Low)
+
+- **Failure class**: `tasks.py update` refuses `needs-user -> accepted`, and
+  `reviewing` needs observed evidence from a live worker. A task whose pull
+  request merged but whose owner device checks never ran can only end as
+  `cancelled`, so Linear goes Done -> Canceled (2026-12-06, SH1-350/226/231/179).
+- **Why**: the ledger records a finished piece of work as a cancelled one.
+- **First step**: in `tasks.py`, allow `needs-user -> accepted` when every
+  recorded pull request is MERGED and `--waived-by-owner` carries an owner
+  answer, with a test beside `test_tasks.py`. Close when such a task reaches
+  `accepted` without a worker.
+
 ## role-equivalence compares a block guard only by its presence (Low)
 
 - **Failure class**: `test/fleet/dump-node.rb` records an `only_if`/`not_if`
