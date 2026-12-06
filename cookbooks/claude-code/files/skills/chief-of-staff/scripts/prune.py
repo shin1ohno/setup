@@ -82,9 +82,14 @@ def borrowed_object_dirs(root):
     path, which fetches missing blobs from it on demand.
     """
     for _ in range(2):  # a directory removed mid-walk fails find once
-        proc = subprocess.run(["find", str(root), "-type", "f", "(",
-                               "-path", "*/objects/info/alternates", "-o",
-                               "-path", "*.git/config", ")"], capture_output=True, text=True)
+        proc = subprocess.run([
+            "find", str(root),
+            "(", "-name", "node_modules", "-o", "-path", "*/objects/pack",
+            "-o", "-path", "*/objects/[0-9a-f][0-9a-f]", ")", "-type", "d", "-prune",
+            "-o", "-type", "f", "(",
+            "-path", "*/objects/info/alternates", "-o", "-path", "*.git/config", ")",
+            "-print",
+        ], capture_output=True, text=True)
         if proc.returncode == 0:
             break
     else:

@@ -8,6 +8,9 @@ constraints/authorization, output destination, and observable acceptance criteri
 Derive reasonable defaults from conversation context and prepare the worker brief
 while any necessary intent question is pending.
 
+Word that question, like every message to the owner, by report.md ("Owner-facing
+wording").
+
 Write each criterion as plain text with no list number, letter or other prefix inside it,
 and give it to the worker as a dash item the worker copies without the dash; the envelope
 check compares the text exactly (dispatch.md brief template).
@@ -168,6 +171,17 @@ Saved pane IDs can become stale.
 Handing supervision to another controller, taking it back, and adopting it after a
 failure follow [references/supervision-handoff.md](supervision-handoff.md).
 
+Arm `scripts/watch.py run --owner <owner>` in the background as the standard
+watcher in the turn that dispatches, and re-arm it after each wake; it
+derives its watch list from the ledger. `watch.py status` shows the live,
+unguarded and armed state that the Stop hook and the post-compaction reminder use.
+
+Only the watch.py record counts as armed for the Stop hook; a `Monitor`, another
+background wait or `ScheduleWakeup` does not.
+
+Acknowledge a relayed message with `tasks.py inbox-ack` (on the turn after the
+relay, dispatch.md) before arming the watcher again: an unacknowledged message wakes it.
+
 This skill has no independent daemon.
 
 Monitoring runs while this controller
@@ -184,6 +198,9 @@ full outputs as artifact files from the start.
 Re-run an appropriate independent
 check when the result depends on behavior, following dispatch.md ("Writing an
 independent check").
+
+An owner question, a verification gate on the owner's device, an owner step and a
+login all follow report.md ("Owner-facing wording") before they reach the owner.
 
 For research/writing/decisions, check
 primary-source support, dates, scope, contradictions, uncertainty, and usefulness

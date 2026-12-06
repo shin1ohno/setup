@@ -879,6 +879,25 @@ def process_facts(argv):
     return dict(argv_sha256=original,program=program,native_session=session)
 
 
+def primary_foreground_process(process):
+    """Return the sole foreground process, or the PGID leader when children share it."""
+    if not isinstance(process, dict):
+        return None
+    foreground = process.get('foreground_processes')
+    if not isinstance(foreground, list) or not foreground:
+        return None
+    if len(foreground) == 1:
+        item = foreground[0]
+        return item if isinstance(item, dict) and item.get('pid') else None
+    pgid = process.get('foreground_process_group_id')
+    if type(pgid) is not int or pgid <= 0:
+        return None
+    leaders = [p for p in foreground if isinstance(p, dict) and p.get('pid') == pgid]
+    if len(leaders) != 1:
+        return None
+    return leaders[0]
+
+
 def native_identity(target, pane):
     """Identity and process facts only; never store terminal text or environments."""
     if target['route'] == 'hc':
@@ -907,15 +926,15 @@ def native_identity(target, pane):
     item = target_native(target, 'pane', 'get', raw_pane)['result']['pane']
     agent = target_native(target, 'agent', 'get', raw_pane)['result']['agent']
     process = target_native(target, 'pane', 'process-info', '--pane', raw_pane)['result']['process_info']
-    foreground = process.get('foreground_processes')
-    if (not isinstance(foreground, list) or len(foreground) != 1 or not foreground[0].get('pid')
+    lead = primary_foreground_process(process)
+    if (lead is None
             or item.get('pane_id') != raw_pane or not item.get('terminal_id')
             or agent.get('terminal_id') != item.get('terminal_id') or agent.get('agent') != item.get('agent')):
         raise ValueError('incomplete or conflicting native agent/process identity')
     return dict(route='herdr1', pane=pane, native_pane=raw_pane, terminal_id=item['terminal_id'],
         name=agent.get('name'), kind=agent.get('agent'), workspace_id=item.get('workspace_id'),
-        tab_id=item.get('tab_id'), pid=process.get('shell_pid'), foreground_pid=foreground[0]['pid'],
-        foreground=process_facts(foreground[0].get('argv')), cwd=foreground[0].get('cwd') or item.get('cwd'))
+        tab_id=item.get('tab_id'), pid=process.get('shell_pid'), foreground_pid=lead['pid'],
+        foreground=process_facts(lead.get('argv')), cwd=lead.get('cwd') or item.get('cwd'))
 
 
 def snapshot_identity(snapshot):
@@ -3199,10 +3218,10 @@ def native_worker_foreground(backend, member):
             or agent.get('terminal_id') != member.get('terminal_id')):
         raise ValueError('native worker agent identity changed')
     process = backend.call('pane', 'process-info', '--pane', pane)['result']['process_info']
-    foreground = process.get('foreground_processes')
-    if not isinstance(foreground, list) or len(foreground) != 1 or not isinstance(foreground[0], dict):
+    lead = primary_foreground_process(process)
+    if lead is None:
         raise ValueError('native worker foreground is ambiguous')
-    return {'pid': foreground[0].get('pid'), 'argv': foreground[0].get('argv')}
+    return {'pid': lead.get('pid'), 'argv': lead.get('argv')}
 
 
 def read_started_receipt(root, task, attempt):
@@ -4292,8 +4311,8 @@ def displaced_inventory(root,group,backend,inventory):
                 observed.append(dict(allocation_id=member['allocation_id'],state='absent'));continue
             item=found[0]
             process=backend.call('pane','process-info','--pane',item['pane_id'])['result']['process_info']
-            foreground=process.get('foreground_processes')
-            if not isinstance(foreground,list) or len(foreground)!=1 or not foreground[0].get('pid'):
+            lead=primary_foreground_process(process)
+            if lead is None:
                 raise ValueError('incomplete displaced foreground identity')
             if member['role']!='anchor':
                 if item.get('agent'):
@@ -4303,11 +4322,11 @@ def displaced_inventory(root,group,backend,inventory):
                             or agent.get('name')!=member.get('observed_agent_name',member.get('agent_name'))
                             or agent.get('agent_status') not in {'idle','done'}):
                         raise ValueError('displaced native agent is unsettled or replaced')
-                elif foreground[0]['pid']!=process.get('shell_pid'):
+                elif lead['pid']!=process.get('shell_pid'):
                     raise ValueError('displaced foreground is not a settled shell')
             observed.append(dict(allocation_id=member['allocation_id'],state='live',pane=item['pane_id'],
                 terminal_id=item['terminal_id'],workspace_id=item['workspace_id'],tab_id=item.get('tab_id'),
-                foreground_pid=foreground[0]['pid'],foreground=process_facts(foreground[0].get('argv'))))
+                foreground_pid=lead['pid'],foreground=process_facts(lead.get('argv'))))
         else:
             item=inventory['terminals'].get(member['pane'])
             if item is None:

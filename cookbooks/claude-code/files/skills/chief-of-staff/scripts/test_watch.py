@@ -1,0 +1,488 @@
+"""Exercise watch.py run and status against private state directories and a fake hc."""
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+WATCH = Path(__file__).with_name("watch.py")
+OWNER = "hc:space-1#t1"
+OTHER = "hc:space-1#t9"
+# Reads <FAKE_HC_DIR>/<terminal>.json ({"rc": n, "out": text, "sleep": s}) and
+# logs each call; a terminal without a file is live and working.
+FAKE_HC = """#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+base = pathlib.Path(os.environ["FAKE_HC_DIR"])
+terminal = sys.argv[-1]
+with open(base / "calls.log", "a") as log:
+    log.write(" ".join(sys.argv[1:]) + "\\n")
+spec = base / (terminal.replace("/", "_") + ".json")
+data = json.loads(spec.read_text()) if spec.exists() else {
+    "rc": 0, "out": json.dumps({"address": terminal, "state": "live",
+                                "status": {"app": "claude-code", "state": "working"}})}
+time.sleep(data.get("sleep", 0))
+sys.stdout.write(data["out"])
+sys.exit(data["rc"])
+"""
+FAKE_CALLER = """import os, sys
+if os.environ.get("FAKE_CALLER_FAIL"):
+    sys.exit("caller probe failed")
+print(os.environ["FAKE_CALLER"])
+"""
+LIVE = json.dumps({"address": "t5", "state": "live", "status": {"state": "working"}})
+BLOCKED = json.dumps({"address": "t5", "state": "live", "status": {"state": "blocked"}})
+EXITED = json.dumps({"address": "t5", "state": "exited", "status": {"state": "idle"}})
+NOT_FOUND = json.dumps({"error": {"kind": "not_found", "message": "no terminal \"t5\""}})
+
+
+class WatchCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.state = self.base / "state"
+        self.state.mkdir()
+        self.fake = self.base / "hc"
+        self.fake.mkdir()
+        hc = self.base / "bin" / "hc"
+        hc.parent.mkdir()
+        hc.write_text(FAKE_HC)
+        hc.chmod(0o755)
+        caller = self.base / "caller-context.py"
+        caller.write_text(FAKE_CALLER)
+        self.env = dict(os.environ, COS_STATE_DIR=str(self.state), FAKE_HC_DIR=str(self.fake),
+                        PATH=str(hc.parent) + os.pathsep + os.environ.get("PATH", ""),
+                        COS_CALLER_CONTEXT=str(caller),
+                        FAKE_CALLER=json.dumps({"verified": True, "owner": OWNER}))
+        self.env.pop("FAKE_CALLER_FAIL", None)
+
+    def task(self, task_id, state="running", route="hc", terminal="t5", owner=OWNER, number=1,
+             attempts=None, indent=2, **extra):
+        """A task.json in the layout tasks.py writes (json.dump, indent=2) unless indent says otherwise."""
+        attempt = {"number": number, "route": route, "nonce": "0" * 16}
+        if route is None:
+            del attempt["route"]
+        if route != "agent":
+            attempt["pane"] = terminal
+        attempt.update(extra)
+        record = {"id": task_id, "owner": owner, "state": state, "attempts": attempts or [attempt],
+                  "history": [{"state": "running"}, {"state": "starting"}]}
+        (self.state / task_id).mkdir(exist_ok=True)
+        (self.state / task_id / "task.json").write_text(json.dumps(record, ensure_ascii=False, indent=indent))
+        return self.state / task_id
+
+    def message(self, task_dir, name, kind, **override):
+        """An inbox message as inbox.py posts it; override fields to make one the reader rejects."""
+        body = {"task_id": task_dir.name, "attempt": 1, "nonce": "0" * 16, "kind": kind, "text": "x",
+                "on": None, "step": None, "at": "2026-12-06T00:00:00Z"}
+        body.update(override)
+        (task_dir / "inbox").mkdir(exist_ok=True)
+        (task_dir / "inbox" / name).write_text(json.dumps(body))
+
+    def hc_answer(self, terminal, out, rc=0, sleep=0):
+        (self.fake / (terminal + ".json")).write_text(json.dumps({"rc": rc, "out": out, "sleep": sleep}))
+
+    def hc_calls(self):
+        log = self.fake / "calls.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def run_watch(self, *extra, max_seconds="1.5"):
+        started = time.monotonic()
+        result = subprocess.run([sys.executable, str(WATCH), "run", "--owner", OWNER,
+                                 "--max-seconds", max_seconds, "--interval", "0.1", *extra],
+                                capture_output=True, text=True, env=self.env, timeout=30)
+        return result, time.monotonic() - started
+
+    def status(self, *extra):
+        result = subprocess.run([sys.executable, str(WATCH), "status", *extra],
+                                capture_output=True, text=True, env=self.env, timeout=30)
+        return result
+
+    def record_file(self, owner=OWNER):
+        return self.state / "watchers" / (hashlib.sha256(owner.encode()).hexdigest()[:16] + ".json")
+
+    def assertWake(self, result, cause):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(len(lines), 1, result.stdout)
+        self.assertTrue(lines[0].startswith("wake: "), lines)
+        self.assertIn(cause, lines[0])
+
+
+class RunWakeTest(WatchCase):
+    def test_envelope_wakes(self):
+        task_dir = self.task("a" * 16, number=2)
+        (task_dir / "envelope-2.json").write_text("{}")
+        result, _ = self.run_watch()
+        self.assertWake(result, "envelope " + "a" * 16 + " attempt 2")
+
+    def test_waking_inbox_kinds(self):
+        for index, kind in enumerate(("question", "done", "failed", "blocked", "wait")):
+            with self.subTest(kind=kind):
+                task_dir = self.task("%016x" % (index + 1))
+                self.message(task_dir, "1-1-%08x.json" % index, kind)
+                result, elapsed = self.run_watch(max_seconds="5")
+                self.assertWake(result, kind + " from")
+                self.assertLess(elapsed, 4)
+                (task_dir / "task.json").unlink()
+
+    def test_step_and_note_do_not_wake(self):
+        task_dir = self.task("b" * 16)
+        self.message(task_dir, "1-1-00000001.json", "step")
+        self.message(task_dir, "1-2-00000002.json", "note")
+        result, _ = self.run_watch(max_seconds="1")
+        self.assertWake(result, "heartbeat")
+
+    def test_acknowledged_message_does_not_wake(self):
+        task_dir = self.task("c" * 16)
+        # tasks.py inbox-ack moves a relayed message into inbox/read/.
+        (task_dir / "inbox" / "read").mkdir(parents=True)
+        self.message(task_dir, "read/1-1-00000001.json", "done")
+        result, _ = self.run_watch(max_seconds="1")
+        self.assertWake(result, "heartbeat")
+        # A report that arrived before the watcher started but was never acknowledged still wakes it.
+        self.message(task_dir, "1-2-00000002.json", "question")
+        result, _ = self.run_watch(max_seconds="5")
+        self.assertWake(result, "question from " + "c" * 16)
+
+    def test_ignored_or_rejected_messages_do_not_wake(self):
+        task_dir = self.task("c1" * 8, attempts=[
+            {"number": 1, "route": "hc", "pane": "t5", "nonce": "1" * 16, "ended_at": "2026-12-01T00:00:00+00:00"},
+            {"number": 2, "route": "hc", "pane": "t5", "nonce": "0" * 16}])
+        cases = {
+            "done.json": {},                                           # not an inbox file name
+            "x1-2-00000001.json": {},                                  # not an inbox file name
+            "1-2-00000002.json": {"attempt": 1, "nonce": "1" * 16},    # an earlier attempt's message
+            "2-1-00000003.json": {"attempt": 1},                       # body and name disagree
+            "1-3-0000000b.json": {},                                   # name and body disagree
+            "2-1-00000004.json": {"nonce": "f" * 16},                  # wrong nonce
+            "2-1-00000005.json": {"task_id": "d" * 16},                # foreign task
+            "2-1-00000006.json": {"extra": 1},                         # invalid fields
+            "2-1-00000007.json": {"kind": "panic"},                    # invalid kind
+            "2-1-00000008.json": {"text": "\u200b"},                   # empty text once cleaned
+            "2-1-00000009.json": {"step": "x"},                        # invalid step
+        }
+        for name, override in cases.items():
+            fields = dict({"attempt": 2}, **override)
+            self.message(task_dir, name, fields.pop("kind", "done"), **fields)
+        result, _ = self.run_watch(max_seconds="1")
+        self.assertWake(result, "heartbeat")
+        self.message(task_dir, "2-2-0000000a.json", "done", attempt=2)
+        result, _ = self.run_watch(max_seconds="5")
+        self.assertWake(result, "done from " + "c1" * 8 + " attempt 2")
+
+    def test_terminal_blocked_wakes(self):
+        self.task("d" * 16)
+        self.hc_answer("t5", BLOCKED)
+        result, _ = self.run_watch()
+        self.assertWake(result, "terminal t5 is blocked")
+
+    def test_terminal_confirmed_absent_wakes(self):
+        for out, rc in ((NOT_FOUND, 3), (EXITED, 0)):
+            with self.subTest(rc=rc):
+                (self.state / "watchers").mkdir(exist_ok=True)
+                for path in (self.state / "watchers").iterdir():
+                    path.unlink()
+                self.task("e" * 16)
+                self.hc_answer("t5", out, rc)
+                result, _ = self.run_watch()
+                self.assertWake(result, "terminal t5 is gone")
+
+    def test_hc_error_does_not_wake(self):
+        self.task("f" * 16)
+        for out, rc in (('{"error":{"kind":"unreachable"}}', 1), ("garbage", 0), ("", 3)):
+            with self.subTest(out=out, rc=rc):
+                self.hc_answer("t5", out, rc)
+                result, _ = self.run_watch(max_seconds="0.5")
+                self.assertWake(result, "heartbeat")
+        self.assertTrue(self.hc_calls())
+
+    def test_reported_terminal_condition_does_not_wake_again(self):
+        self.task("1" * 16)
+        self.hc_answer("t5", BLOCKED)
+        first, _ = self.run_watch()
+        self.assertWake(first, "terminal t5 is blocked")
+        again, _ = self.run_watch(max_seconds="0.5")
+        self.assertWake(again, "heartbeat")
+        # Seen healthy, the condition is forgotten; a new blocked episode wakes.
+        self.hc_answer("t5", LIVE)
+        healthy, _ = self.run_watch(max_seconds="0.3")
+        self.assertWake(healthy, "heartbeat")
+        self.hc_answer("t5", BLOCKED)
+        third, _ = self.run_watch()
+        self.assertWake(third, "terminal t5 is blocked")
+
+    def test_agent_route_watches_files_only(self):
+        task_dir = self.task("2" * 16, route="agent", pane="t5")
+        self.hc_answer("t5", BLOCKED)
+        result, _ = self.run_watch(max_seconds="0.5")
+        self.assertWake(result, "heartbeat")
+        self.assertEqual(self.hc_calls(), [])
+        self.message(task_dir, "1-1-00000001.json", "done")
+        result, _ = self.run_watch()
+        self.assertWake(result, "done from")
+
+    def test_heartbeat_at_time_limit(self):
+        self.task("3" * 16)
+        result, elapsed = self.run_watch(max_seconds="1")
+        self.assertWake(result, "heartbeat")
+        self.assertGreaterEqual(elapsed, 0.9)
+
+    def test_latest_attempt_decides(self):
+        ended = {"number": 1, "route": "hc", "pane": "t5", "nonce": "0" * 16,
+                 "ended_at": "2026-12-01T00:00:00+00:00"}
+        live = {"number": 2, "route": "hc", "pane": "t5", "nonce": "0" * 16}
+        self.task("c2" * 8, attempts=[dict(live, number=1), dict(ended, number=2)])
+        result, _ = self.run_watch(max_seconds="5")
+        self.assertWake(result, "no live attempts")
+        task_dir = self.task("c3" * 8, attempts=[ended, live])
+        (task_dir / "envelope-2.json").write_text("{}")
+        result, _ = self.run_watch(max_seconds="5")
+        self.assertWake(result, "envelope " + "c3" * 8 + " attempt 2")
+
+    def test_empty_watch_set_exits_at_once(self):
+        self.task("4" * 16, owner=OTHER)
+        self.task("5" * 16, state="needs-user")
+        self.task("6" * 16, state="reviewing")
+        self.task("7" * 16, ended_at="2026-12-01T00:00:00+00:00")
+        result, elapsed = self.run_watch(max_seconds="20")
+        self.assertWake(result, "no live attempts")
+        self.assertLess(elapsed, 5)
+        self.assertFalse(self.record_file().exists())
+
+
+class RunRecordTest(WatchCase):
+    def start(self):
+        process = subprocess.Popen([sys.executable, str(WATCH), "run", "--owner", OWNER,
+                                    "--max-seconds", "60", "--interval", "0.1"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        deadline = time.monotonic() + 10
+        while not self.record_file().exists():
+            self.assertLess(time.monotonic(), deadline, "record never written")
+            time.sleep(0.05)
+        return process
+
+    def test_record_written_then_removed_on_normal_exit(self):
+        task_dir = self.task("8" * 16)
+        process = self.start()
+        record = json.loads(self.record_file().read_text())
+        self.assertEqual(record["owner"], OWNER)
+        self.assertEqual(record["pid"], process.pid)
+        self.assertEqual(record["tasks"], [{"task": "8" * 16, "attempt": 1, "route": "hc"}])
+        started = datetime.fromisoformat(record["started_at"])
+        self.assertAlmostEqual((datetime.fromisoformat(record["expires_at"]) - started).total_seconds(), 60, delta=1)
+        self.assertEqual(self.status("--owner", OWNER).stdout and
+                         json.loads(self.status("--owner", OWNER).stdout)["armed"], True)
+        (task_dir / "envelope-1.json").write_text("{}")
+        out, _ = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0)
+        self.assertIn("wake: envelope", out)
+        self.assertFalse(self.record_file().exists())
+
+    def test_record_tasks_follow_the_live_set(self):
+        self.task("c4" * 8)
+        process = self.start()
+        self.task("c5" * 8, route="agent")
+        expected = [{"task": "c4" * 8, "attempt": 1, "route": "hc"},
+                    {"task": "c5" * 8, "attempt": 1, "route": "agent"}]
+        deadline = time.monotonic() + 10
+        while json.loads(self.record_file().read_text())["tasks"] != expected:
+            self.assertLess(time.monotonic(), deadline, self.record_file().read_text())
+            time.sleep(0.05)
+        process.send_signal(signal.SIGTERM)
+        process.communicate(timeout=10)
+
+    def test_exiting_watcher_keeps_a_newer_watchers_record(self):
+        self.task("c6" * 8)
+        first = self.start()
+        second = subprocess.Popen([sys.executable, str(WATCH), "run", "--owner", OWNER,
+                                   "--max-seconds", "60", "--interval", "0.1"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env)
+        self.addCleanup(lambda: second.poll() is None and second.kill())
+        deadline = time.monotonic() + 10
+        while json.loads(self.record_file().read_text())["pid"] != second.pid:
+            self.assertLess(time.monotonic(), deadline, "second watcher never wrote its record")
+            time.sleep(0.05)
+        first.send_signal(signal.SIGTERM)
+        first.communicate(timeout=10)
+        self.assertEqual(json.loads(self.record_file().read_text())["pid"], second.pid)
+        self.assertTrue(json.loads(self.status("--owner", OWNER).stdout)["armed"])
+        second.send_signal(signal.SIGTERM)
+        second.communicate(timeout=10)
+        self.assertFalse(self.record_file().exists())
+
+    def test_record_removed_on_sigterm(self):
+        self.task("9" * 16)
+        process = self.start()
+        process.send_signal(signal.SIGTERM)
+        process.communicate(timeout=10)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertFalse(self.record_file().exists())
+        self.assertEqual(json.loads(self.status("--owner", OWNER).stdout)["armed"], False)
+
+
+class StatusTest(WatchCase):
+    def write_record(self, pid, expires_in):
+        now = datetime.now(timezone.utc)
+        self.record_file().parent.mkdir(exist_ok=True)
+        self.record_file().write_text(json.dumps({
+            "owner": OWNER, "pid": pid, "started_at": now.isoformat(),
+            "expires_at": (now + timedelta(seconds=expires_in)).isoformat(), "tasks": []}))
+
+    def sleeper(self):
+        process = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: (process.kill(), process.wait()))
+        return process.pid
+
+    def dead_pid(self):
+        process = subprocess.Popen(["true"])
+        process.wait()
+        return process.pid
+
+    def read(self, *extra):
+        result = self.status(*extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_unarmed(self):
+        self.task("a1" * 8)
+        data = self.read("--owner", OWNER)
+        expected = [{"task": "a1" * 8, "attempt": 1, "route": "hc"}]
+        self.assertEqual(data, {"owner": OWNER, "live": expected, "unguarded": expected, "armed": False})
+
+    def test_armed(self):
+        self.task("a2" * 8)
+        self.write_record(self.sleeper(), 600)
+        data = self.read("--owner", OWNER)
+        self.assertTrue(data["armed"])
+        self.assertEqual(len(data["unguarded"]), 1)
+
+    def test_agent_only_is_not_unguarded(self):
+        self.task("a3" * 8, route="agent")
+        data = self.read("--owner", OWNER)
+        self.assertEqual(data["live"], [{"task": "a3" * 8, "attempt": 1, "route": "agent"}])
+        self.assertEqual(data["unguarded"], [])
+
+    def test_attempt_without_route_is_not_agent(self):
+        self.task("c7" * 8, route=None)
+        data = self.read("--owner", OWNER)
+        self.assertEqual(data["unguarded"], [{"task": "c7" * 8, "attempt": 1, "route": "herdr"}])
+
+    def test_latest_attempt_decides(self):
+        ended = {"number": 1, "route": "hc", "pane": "t5", "ended_at": "2026-12-01T00:00:00+00:00"}
+        live = {"number": 2, "route": "hc", "pane": "t5"}
+        self.task("c8" * 8, attempts=[ended, live])
+        self.task("c9" * 8, attempts=[dict(live, number=1), dict(ended, number=2)])
+        self.assertEqual(self.read("--owner", OWNER)["unguarded"],
+                         [{"task": "c8" * 8, "attempt": 2, "route": "hc"}])
+
+    def test_needs_user_and_reviewing_are_not_unguarded(self):
+        self.task("a4" * 8, state="needs-user", worker_settled=False)
+        self.task("a5" * 8, state="reviewing")
+        self.task("a6" * 8, state="starting", route="herdr1", terminal="w1:p2")
+        self.task("a7" * 8, ended_at="2026-12-01T00:00:00+00:00")
+        data = self.read("--owner", OWNER)
+        self.assertEqual(data["unguarded"], [{"task": "a6" * 8, "attempt": 1, "route": "herdr1"}])
+
+    def test_expired_record_is_not_armed(self):
+        self.task("a8" * 8)
+        self.write_record(self.sleeper(), -5)
+        self.assertFalse(self.read("--owner", OWNER)["armed"])
+
+    def test_pid_one_or_zero_is_not_armed(self):
+        self.task("d1" * 8)
+        for pid in (1, 0):
+            with self.subTest(pid=pid):
+                self.write_record(pid, 600)
+                self.assertFalse(self.read("--owner", OWNER)["armed"])
+
+    def test_dead_pid_is_not_armed(self):
+        self.task("a9" * 8)
+        self.write_record(self.dead_pid(), 600)
+        self.assertFalse(self.read("--owner", OWNER)["armed"])
+
+    def test_other_owner_record_does_not_arm(self):
+        self.task("b1" * 8)
+        self.write_record(self.sleeper(), 600)
+        data = self.read("--owner", OTHER)
+        self.assertEqual((data["live"], data["armed"]), ([], False))
+
+    def test_owner_resolved_by_caller_context(self):
+        self.task("b2" * 8)
+        data = self.read()
+        self.assertEqual(data["owner"], OWNER)
+        self.assertEqual(len(data["unguarded"]), 1)
+        self.env["FAKE_CALLER"] = json.dumps({"verified": True, "socket": "/s", "pane_id": "w1:p1"})
+        self.assertEqual(self.read()["owner"], "/s#w1:p1")
+        self.env["FAKE_CALLER_FAIL"] = "1"
+        failed = self.status()
+        self.assertEqual((failed.returncode, failed.stdout), (1, ""))
+
+    def test_nothing_to_guard_skips_owner_resolution(self):
+        self.env["FAKE_CALLER_FAIL"] = "1"
+        self.assertEqual(self.read(), {"owner": None, "live": None, "unguarded": [], "armed": None})
+        self.task("d2" * 8, route="agent")
+        self.task("d3" * 8, state="needs-user")
+        self.task("d4" * 8, ended_at="2026-12-01T00:00:00+00:00")
+        self.assertEqual(self.read(), {"owner": None, "live": None, "unguarded": [], "armed": None})
+        # Any owner's live non-agent attempt makes status resolve the owner (failing here).
+        self.task("d5" * 8, owner=OTHER)
+        failed = self.status()
+        self.assertEqual((failed.returncode, failed.stdout), (1, ""))
+        del self.env["FAKE_CALLER_FAIL"]
+        self.assertEqual(self.read(), {"owner": OWNER, "live": [{"task": "d2" * 8, "attempt": 1, "route": "agent"}],
+                                       "unguarded": [], "armed": False})
+
+    def test_byte_prefilter_matches_full_parse(self):
+        """The raw-bytes shortcut never hides a live task, whatever the file's layout."""
+        expected = []
+        for index, (indent, state) in enumerate(((2, "running"), (2, "starting"), (None, "running"),
+                                                 (4, "running"), (1, "running"), (2, "done"),
+                                                 (None, "done"), (2, "needs-user"))):
+            task_id = "e%d" % index * 8
+            self.task(task_id, state=state, indent=indent)
+            if state in ("running", "starting"):
+                expected.append({"task": task_id, "attempt": 1, "route": "hc"})
+        # An escaped state value, which only a parse reads as running.
+        path = self.task("f0" * 8, state="running") / "task.json"
+        path.write_text(path.read_text().replace('"state": "running"', '"state": "\\u0072unning"', 1))
+        expected.append({"task": "f0" * 8, "attempt": 1, "route": "hc"})
+        # A nested object whose keys land on two-space lines in an indent=1 file.
+        record = {"id": "f1" * 8, "owner": OWNER, "meta": {"state": "done"}, "state": "running",
+                  "attempts": [{"number": 1, "route": "hc", "pane": "t5"}]}
+        (self.state / ("f1" * 8)).mkdir()
+        (self.state / ("f1" * 8) / "task.json").write_text(json.dumps(record, indent=1))
+        expected.append({"task": "f1" * 8, "attempt": 1, "route": "hc"})
+        expected.sort(key=lambda item: item["task"])
+        self.assertEqual(self.read("--owner", OWNER)["unguarded"], expected)
+
+    def test_status_writes_nothing(self):
+        self.task("b3" * 8)
+        before = sorted(p.relative_to(self.state) for p in self.state.rglob("*"))
+        self.read("--owner", OWNER)
+        self.assertEqual(sorted(p.relative_to(self.state) for p in self.state.rglob("*")), before)
+
+
+class HookSuiteTest(unittest.TestCase):
+    """Run the hook-side suite here, so the CI ledger step covers both hooks too."""
+
+    def test_guard_hooks(self):
+        hooks = WATCH.resolve().parents[3] / "hooks"
+        result = subprocess.run(["bash", str(hooks / "test-warn-cos-unarmed-watch.sh"),
+                                 str(hooks / "warn-cos-unarmed-watch.rb"), str(hooks / "post-compact-remind.rb"),
+                                 str(WATCH)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout[-3000:] + result.stderr[-1000:])
+        self.assertRegex(result.stdout, r"passed=\d+ failed=0")
+
+
+if __name__ == "__main__":
+    unittest.main()
