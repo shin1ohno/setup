@@ -386,7 +386,7 @@ class ConfirmTest(Base):
         self.assertEqual([c["kind"] for c in result["denied"]], ["merge"])
 
     def test_failed_worker_read_counts_as_not_read(self):
-        root = "/home/op/.agents/pstack/v-r2"
+        root = "/srv/op/.agents/pstack/v-r2"
         failed = [use("r1", "Read", file_path=root + "/cos/WORKER.md"), result("r1", "File does not exist.", True),
                   use("r2", "Read", file_path=root + "/skills/poteto-mode/playbooks/bug-fix.md"), result("r2")]
         self.assertEqual([c["kind"] for c in mm.conformance(mm.tool_calls(failed), "", True)], ["worker-md-unread"])
@@ -596,7 +596,7 @@ class PreflightTest(Base):
         (self.pstack / "CURRENT").write_text(version + "\n")
         (self.root / "method-host.json").write_text(json.dumps({"controller": ["ctl", "op"], "worker": ["ctl", "op"]}))
         (self.root / "method-repos").write_text("example/repo\n")
-        self.facts = {"host": "ctl", "user": "op", "origin": "git@github.com:example/repo.git"}
+        self.facts = {"host": "ctl", "user": "op", "origin": "https://github.com/example/repo.git"}
         self.brief = ("Method: pstack/bug-fix@%s mode=single root=<root>. Read <root>/cos/WORKER.md first.\n"
                       "Writable: src/**, tests/**\nTests: make test; test files: tests/**\n" % version)
         self.options = ["--settings", "/x/.claude/worker-floor/impl.json", "--tools",
@@ -623,7 +623,7 @@ class PreflightTest(Base):
             "current": lambda: ((self.pstack / "CURRENT").write_text("v1234-r1\n"), self.task())[1],
             "adapters": lambda: ((self.pstack / "v1234-r2/cos/CONTROLLER.md").write_text("other\n"), self.task())[1],
             "blast-radius": lambda: ((self.pstack / "v1234-r2/skills/blast-radius/SKILL.md").unlink(), self.task())[1],
-            "repository": lambda: (self.task(), dict(self.facts, origin="git@github.com:example/other.git")),
+            "repository": lambda: (self.task(), dict(self.facts, origin="https://github.com/example/other.git")),
             "launch": lambda: self.task(options=self.options[:3] + [self.options[3] + ",AskUserQuestion"]),
             "brief": lambda: self.task(brief=self.brief.replace("pstack/bug-fix@v1234-r2", "none")),
             "writable": lambda: self.task(brief=self.brief.replace("src/**", "cookbooks/pstack/files/**")),
