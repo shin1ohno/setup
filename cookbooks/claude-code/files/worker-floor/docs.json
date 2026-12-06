@@ -14,7 +14,9 @@
       "Bash(git push origin +*)",
       "Bash(git push -u origin +*)",
       "Bash(git -C * push origin +*)",
-      "Bash(git -C * push -u origin +*)"
+      "Bash(git -C * push -u origin +*)",
+      "Bash(git push *+*)",
+      "Bash(git -C * push *+*)"
     ]
   }
 }
