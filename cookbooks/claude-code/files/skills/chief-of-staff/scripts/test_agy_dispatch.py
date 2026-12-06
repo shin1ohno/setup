@@ -119,23 +119,25 @@ class AgyDispatchTest(unittest.TestCase):
         self.addCleanup(child.terminate)
         import time
         time.sleep(.05)
-        digest = agy.executable_digest(executable)
+        exe_stat = agy.executable_stat(executable)
         argv = [executable, '60']
         native = {'pid': child.pid, 'argv': argv}
-        proof = placement.attest_live_process(executable, digest, argv, lambda: dict(native))
+        proof = placement.attest_live_process(executable, exe_stat, argv, lambda: dict(native))
         self.assertEqual(proof['pid'], child.pid)
         self.assertTrue(proof['start_identity'])
         self.assertEqual(proof['process_group'], os.getpgrp())
         self.assertEqual(proof['session'], os.getsid(0))
         with self.assertRaisesRegex(ValueError, 'argv differs'):
-            placement.attest_live_process(executable, digest, argv + ['--extra'], lambda: dict(native))
+            placement.attest_live_process(executable, exe_stat, argv + ['--extra'], lambda: dict(native))
         with self.assertRaisesRegex(ValueError, 'executable differs'):
-            placement.attest_live_process(executable, digest, ['/bin/sh', *argv[1:]], lambda: dict(native))
+            placement.attest_live_process(executable, exe_stat, ['/bin/sh', *argv[1:]], lambda: dict(native))
         snapshots = iter([dict(native), {**native, 'pid': native['pid'] + 1}])
         with self.assertRaisesRegex(ValueError, 'changed during'):
-            placement.attest_live_process(executable, digest, argv, lambda: next(snapshots))
-        with self.assertRaisesRegex(ValueError, 'digest changed'):
-            placement.attest_live_process(executable, '0' * 64, argv, lambda: dict(native))
+            placement.attest_live_process(executable, exe_stat, argv, lambda: next(snapshots))
+        with self.assertRaisesRegex(ValueError, 'stat changed'):
+            placement.attest_live_process(executable, {'device': 0, 'inode': 0, 'size': 0, 'mtime_ns': 0}, argv, lambda: dict(native))
+        with self.assertRaisesRegex(ValueError, 'stat is invalid'):
+            placement.attest_live_process(executable, {'device': 0, 'inode': 0, 'size': 0, 'mtime_ns': True}, argv, lambda: dict(native))
         with tempfile.TemporaryDirectory() as temporary:
             launcher = Path(temporary) / 'codex'
             launcher.write_text('# inert launcher fixture\n')
@@ -143,15 +145,15 @@ class AgyDispatchTest(unittest.TestCase):
             expected = ['codex', *argv[1:]]
             with patch.dict(os.environ, {'PATH': temporary + os.pathsep + os.environ['PATH']}):
                 with self.assertRaisesRegex(ValueError, 'executable differs'):
-                    placement.attest_live_process(executable, digest, expected, lambda: dict(native))
-                self.assertEqual(placement.attest_live_process(executable, digest, expected, lambda: dict(native),
+                    placement.attest_live_process(executable, exe_stat, expected, lambda: dict(native))
+                self.assertEqual(placement.attest_live_process(executable, exe_stat, expected, lambda: dict(native),
                                                                launcher=str(launcher))['pid'], child.pid)
                 with self.assertRaisesRegex(ValueError, 'executable differs'):
-                    placement.attest_live_process(executable, digest, expected, lambda: dict(native),
+                    placement.attest_live_process(executable, exe_stat, expected, lambda: dict(native),
                                                   launcher='/foreign/codex')
                 (Path(temporary) / 'claude').symlink_to(launcher)
                 with self.assertRaisesRegex(ValueError, 'executable differs'):
-                    placement.attest_live_process(executable, digest, ['claude', *argv[1:]],
+                    placement.attest_live_process(executable, exe_stat, ['claude', *argv[1:]],
                                                   lambda: dict(native), launcher=str(launcher))
 
     def test_parser_accepts_herdr1_and_default_plan_fields(self):
@@ -180,10 +182,11 @@ class AgyDispatchTest(unittest.TestCase):
             executable = task_dir / 'native-agy'
             executable.write_bytes(b'inert native fixture')
             executable.chmod(0o700)
-            native_hash = hashlib.sha256(executable.read_bytes()).hexdigest()
+            orig_stat = executable.stat()
+            native_stat = agy.executable_stat(executable)
             catalog = task_dir / 'catalog.json'
             catalog.write_text(json.dumps({'schema': 'agy-catalog-v1', 'executable': str(executable),
-                                           'executable_sha256': native_hash, 'models': [
+                                           'executable_stat': native_stat, 'models': [
                                                {'id': 'gemini-4-hydrogen-medium', 'label': 'Gemini 4 Hydrogen (Medium)'}]}))
             attempt = task['attempts'][0]
             attempt['default_launch_plan'] = {'harness': 'agy', 'route': 'herdr1', 'cwd': directory,
@@ -196,7 +199,7 @@ class AgyDispatchTest(unittest.TestCase):
                 'env_set': {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'},
                 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL'], 'catalog_path': str(catalog),
                 'catalog_sha256': hashlib.sha256(catalog.read_bytes()).hexdigest(),
-                'native_executable': str(executable), 'native_executable_sha256': native_hash}
+                'native_executable': str(executable), 'native_executable_stat': native_stat}
             plan_file = task_dir / 'plan.json'
             plan_file.write_text(json.dumps(attempt['default_launch_plan']))
             reservation = SimpleNamespace(plan=None, default_plan=str(plan_file), reuse_agent=False,
@@ -224,9 +227,10 @@ class AgyDispatchTest(unittest.TestCase):
             with patch.object(placement, 'verify_auto_dispatch', return_value=True, create=True):
                 self.assertTrue(placement.recheck_dispatch(root, task, attempt, SimpleNamespace(kind=None)))
                 executable.write_bytes(b'replaced native fixture')
-                with self.assertRaisesRegex(ValueError, 'executable digest changed'):
+                with self.assertRaisesRegex(ValueError, 'executable stat changed'):
                     placement.recheck_dispatch(root, task, attempt, SimpleNamespace(kind=None))
                 executable.write_bytes(b'inert native fixture')
+                os.utime(executable, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
             def call(prompt):
                 with patch.object(placement, 'verify_auto_dispatch', return_value=True, create=True):
                     return tasks.run(tasks.parser().parse_args(['launch-command', task['id'], '--owner',
@@ -252,10 +256,34 @@ class AgyDispatchTest(unittest.TestCase):
                 placement.launch_recipe(root, current, current['attempts'][0], launch_args)
             with self.assertRaisesRegex(ValueError, 'requires its task-contained launch file'):
                 placement.launch_recipe(root, current, current['attempts'][0], SimpleNamespace(hc_session=None, launch_file=None))
+            # On hc, launch-command injects controller PATH and launch_recipe checks it.
+            hc_task = json.loads(json.dumps(current))
+            hc_task['attempts'][0]['route'] = 'hc'
+            hc_task['attempts'][0]['default_launch_plan']['route'] = 'hc'
+            hc_task['attempts'][0].pop('turn_launch_request', None)
+            hc_task['attempts'][0].pop('original_launch_request', None)
+            tasks.save_task(root, hc_task)
+            hc_launch = call('hello')
+            self.assertEqual(hc_launch['env_set'].get('PATH'), os.environ['PATH'])
+            hc_file = task_dir / 'launch-hc.json'
+            hc_file.write_text(json.dumps(hc_launch))
+            hc_current = tasks.read_task(root, task['id'])
+            try:
+                hc_recipe = placement.launch_recipe(root, hc_current, hc_current['attempts'][0],
+                                                    SimpleNamespace(hc_session='fixture', launch_file=str(hc_file)))
+            except ValueError as error:
+                self.fail('valid hc agy launch recipe was refused: ' + str(error))
+            self.assertEqual(hc_recipe['env_set'].get('PATH'), os.environ['PATH'])
+            hc_file.write_text(json.dumps(dict(hc_launch, env_set={**hc_launch['env_set'], 'PATH': '/tampered'})))
+            with self.assertRaisesRegex(ValueError, 'differs from frozen'):
+                placement.launch_recipe(root, hc_current, hc_current['attempts'][0],
+                                        SimpleNamespace(hc_session='fixture', launch_file=str(hc_file)))
+            tasks.save_task(root, current)
             executable.write_bytes(b'replaced native fixture')
-            with self.assertRaisesRegex(ValueError, 'executable digest changed'):
+            with self.assertRaisesRegex(ValueError, 'executable stat changed'):
                 call('hello')
             executable.write_bytes(b'inert native fixture')
+            os.utime(executable, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
             altered = tasks.read_task(root, task['id'])
             altered['attempts'][0]['default_launch_plan']['task_id'] = 'ffffffffffffffff'
             tasks.save_task(root, altered)
@@ -303,16 +331,17 @@ class AgyDispatchTest(unittest.TestCase):
             root = Path(directory)
             task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'starting',
                     'contract': 'envelope-v1', 'quota_policy': 'auto-v1', 'history': [],
-                    'attempts': [{'number': 1, 'kind': 'agy', 'route': 'hc', 'pane': None}]}
+                    'attempts': [{'number': 1, 'kind': 'agy', 'route': 'agent', 'pane': None}]}
             tasks.save_task(root, task)
             args = tasks.parser().parse_args(['bind', task['id'], '--owner', 'controller', '--pane', 'w1:p1'])
-            with self.assertRaisesRegex(ValueError, 'local herdr1'):
+            with self.assertRaisesRegex(ValueError, 'local hc or herdr1'):
                 tasks.run(args, root)
-            task['attempts'][0]['route'] = 'herdr1'
-            tasks.save_task(root, task)
-            with patch.object(placement, 'verify_auto_dispatch', return_value=True, create=True):
-                with self.assertRaisesRegex(ValueError, 'receipted allocation'):
-                    tasks.run(args, root)
+            for route in ('herdr1', 'hc'):
+                task['attempts'][0]['route'] = route
+                tasks.save_task(root, task)
+                with patch.object(placement, 'verify_auto_dispatch', return_value=True, create=True):
+                    with self.assertRaisesRegex(ValueError, 'receipted allocation'):
+                        tasks.run(args, root)
             self.assertIsNone(tasks.read_task(root, task['id'])['attempts'][0]['pane'])
 
     def test_remote_routes_refuse_before_any_dispatch_or_allocation(self):
@@ -320,7 +349,7 @@ class AgyDispatchTest(unittest.TestCase):
             root = Path(directory)
             task = {'id': '0011223344556677', 'owner': 'controller', 'state': 'starting',
                     'contract': 'envelope-v1', 'quota_policy': 'auto-v1', 'history': [],
-                    'attempts': [{'number': 1, 'kind': 'agy', 'route': 'hc', 'pane': None}]}
+                    'attempts': [{'number': 1, 'kind': 'agy', 'route': 'agent', 'pane': None}]}
             tasks.save_task(root, task)
             cases = [('launch-command', ['--prompt', 'hello']),
                      ('bind', ['--pane', 'w1:p1']),
@@ -329,7 +358,14 @@ class AgyDispatchTest(unittest.TestCase):
                      ('helper', ['--pane', 'w1:p2', '--terminal-id', 't2', '--kind', 'shell'])]
             for command, options in cases:
                 args = tasks.parser().parse_args([command, task['id'], '--owner', 'controller', *options])
-                with self.subTest(command=command), self.assertRaisesRegex(ValueError, 'local herdr1'):
+                with self.subTest(command=command), self.assertRaisesRegex(ValueError, 'local hc or herdr1'):
+                    tasks.run(args, root)
+            task['attempts'][0]['route'] = 'hc'
+            tasks.save_task(root, task)
+            for remote_args in (['worker-open', task['id'], '--owner', 'controller', '--hc-session', 'fixture', '--machine', 'm1'],
+                                ['worker-open', task['id'], '--owner', 'controller', '--hc-session', 'fixture', '--remote-cwd', '/srv/repo']):
+                args = tasks.parser().parse_args(remote_args)
+                with self.subTest(remote=remote_args[-2]), self.assertRaisesRegex(ValueError, 'local hc or herdr1'):
                     tasks.run(args, root)
             self.assertEqual(tasks.read_task(root, task['id']), task)
 
@@ -344,10 +380,10 @@ class AgyDispatchTest(unittest.TestCase):
         executable = task_dir / 'native-agy'
         executable.write_bytes(b'inert native fixture')
         executable.chmod(0o700)
-        digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+        exe_stat = agy.executable_stat(executable)
         catalog = task_dir / 'catalog.json'
         catalog.write_text(json.dumps({'schema': 'agy-catalog-v1', 'executable': str(executable),
-            'executable_sha256': digest, 'models': [{'id': 'gemini-4-hydrogen-medium',
+            'executable_stat': exe_stat, 'models': [{'id': 'gemini-4-hydrogen-medium',
                                                      'label': 'Gemini 4 Hydrogen (Medium)'}]}))
         plan = {'harness': 'agy', 'route': 'herdr1', 'cwd': directory, 'profile': 'dev',
                 'model': 'gemini-4-hydrogen-medium', 'effort': 'medium', 'reason': 'owner agy cell',
@@ -357,7 +393,7 @@ class AgyDispatchTest(unittest.TestCase):
                 'argv': ['agy', '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium'],
                 'env_set': {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}, 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL'],
                 'catalog_path': str(catalog), 'catalog_sha256': hashlib.sha256(catalog.read_bytes()).hexdigest(),
-                'native_executable': str(executable), 'native_executable_sha256': digest}
+                'native_executable': str(executable), 'native_executable_stat': exe_stat}
         plan_file = task_dir / 'plan.json'
         plan_file.write_text(json.dumps(plan))
         return root, task, plan, plan_file
@@ -449,18 +485,18 @@ UPSTREAM_DEPLOY = {'SKILL.md', 'agents/openai.yaml', 'references/dispatch.md', '
                    'references/hc-route.md', 'references/linear.md', 'references/report.md',
                    'references/supervision-handoff.md', 'scripts/board.rb', 'scripts/inbox.py',
                    'scripts/placement.py', 'scripts/prune.py', 'scripts/takeover.py', 'scripts/tasks.py'}
-# references/dispatch.md:966-978 at f7fe2ec: the first four cells of every row are frozen.
+# references/dispatch.md work-type rows: agy prioritized on auto-v1, CoS itself stays Claude.
 F7FE2EC_ROWS = """\
 | CoS itself | Claude | opus / high | none |
-| Implementation, well specified | Codex | sonnet / medium | gpt-6.1-sol / high |
-| Implementation, ambiguous, multi-file or migration | Codex | opus / high (xhigh over 30 min) | plan stage gpt-6.1-sol / xhigh, then build stage gpt-6.1-terra / medium; a fix after a failed check or review gpt-6.1-terra / high |
-| Implementation, exacting | Codex | opus / high (xhigh over 30 min) | gpt-6.1-sol / max |
+| Implementation, well specified | agy | sonnet / medium | gpt-6.1-sol / high |
+| Implementation, ambiguous, multi-file or migration | agy | opus / high (xhigh over 30 min) | plan stage gpt-6.1-sol / xhigh, then build stage gpt-6.1-terra / medium; a fix after a failed check or review gpt-6.1-terra / high |
+| Implementation, exacting | agy | opus / high (xhigh over 30 min) | gpt-6.1-sol / max |
 | Small edits, extraction | either | haiku / medium | gpt-6-luna / low, raise up to high |
 | Review, security | the harness the author did not use | opus / high | gpt-6.1-sol / high |
-| Research, many sources | Claude | readers haiku / medium; synthesis opus / high | none |
-| Documents, PRDs | Claude | opus / high | none |
+| Research, many sources | agy | readers haiku / medium; synthesis opus / high | none |
+| Documents, PRDs | agy | opus / high | none |
 | Operations, infrastructure changes | either | opus / high | gpt-6.1-sol / high |
-| Daily admin (mail, calendar) | Claude | haiku / medium | none |
+| Daily admin (mail, calendar) | agy | haiku / medium | none |
 | Checkable output (tests, verifier) | either | the row's model at low; re-run failures at high | same |
 """
 # Plan d2ee6e7745c449f4 section 2 expanded agy column (owner decision 2026-11-30).
@@ -1101,6 +1137,8 @@ class DocumentedWatchTest(unittest.TestCase):
         for guard in ('Never send the prompt again with `agent prompt` and never type into the pane',
                       'there is no `state-<n>.json` or `digest-<n>.json`',
                       'read the dialog with `agent read` and report it; never answer it',
+                      'On `hc`, `launch-command` includes the controller `PATH`',
+                      'On `hc`, read it with `hc read`',
                       'Reports arrive only through the inbox and the envelope',
                       'run `inbox-ack` and re-arm the watch', 'keeps the same conversation UUID in a new tab',
                       'never a fallback'):

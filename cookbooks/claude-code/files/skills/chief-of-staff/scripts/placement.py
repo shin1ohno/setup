@@ -348,7 +348,10 @@ def verify_workspace_binding(root, task, owner_home, *, deadline=None):
     return facts
 
 
-def native_executable_digest(path, *, deadline=None):
+def native_executable_stat(path, *, deadline=None):
+    """Inspect a canonical user-owned native executable via stat without reading binary bytes."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ValueError('native executable verification deadline exceeded')
     path = Path(path)
     if not path.is_absolute() or path.resolve(strict=True) != path:
         raise ValueError('native executable is not canonical')
@@ -358,20 +361,13 @@ def native_executable_digest(path, *, deadline=None):
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid() or not before.st_mode & 0o111:
             raise ValueError('native executable is not owned and executable')
-        digest = hashlib.sha256()
-        while True:
-            if deadline is not None and time.monotonic() >= deadline:
-                raise ValueError('native executable verification deadline exceeded')
-            chunk = os.read(fd, 1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
         after = os.fstat(fd)
         current = os.stat(path, follow_symlinks=False)
         identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns)
         if identity(before) != identity(after) or identity(before) != identity(current):
-            raise ValueError('native executable changed while hashing')
-        return digest.hexdigest()
+            raise ValueError('native executable changed while inspecting')
+        return {'device': before.st_dev, 'inode': before.st_ino,
+                'size': before.st_size, 'mtime_ns': before.st_mtime_ns}
     finally:
         os.close(fd)
 
@@ -424,9 +420,9 @@ def inspect_installed_codex(owner_home, *, deadline=None):
                 or 'linux' not in native_package.get('os', []) or cpu not in native_package.get('cpu', [])):
             raise ValueError('platform package name, version or architecture differs from its alias')
         binary = validate_install_tree(installs, platform_root / 'vendor' / triple / 'bin' / 'codex')
-        digest = native_executable_digest(binary, deadline=deadline)
+        stat_info = native_executable_stat(binary, deadline=deadline)
         validate_install_tree(installs, binary)
-        return {'native_executable': str(binary), 'native_executable_sha256': digest,
+        return {'native_executable': str(binary), 'native_executable_stat': stat_info,
                 'launcher': str(launcher), 'launcher_version': version, 'platform_package': key,
                 'platform_name': native_package['name'], 'platform_version': native_package['version'],
                 'launcher_package_sha256': hashlib.sha256(package_raw).hexdigest(),
@@ -503,8 +499,12 @@ def verify_required_tools(root, task, proposal, document):
             path = home / '.claude.json'
             raw = private_config_bytes(path)
             declared = json.loads(raw).get('mcpServers')
+        elif name == 'agy':
+            path = home / '.gemini' / 'config' / 'mcp_config.json'
+            raw = private_config_bytes(path)
+            declared = json.loads(raw).get('mcpServers')
         else:
-            raise ValueError('required tool declarations are unverifiable for agy')
+            raise ValueError('unexpected candidate harness for tool verification: ' + str(name))
         if not isinstance(declared, dict):
             return False
         for tool, server in zip(tools, servers):
@@ -582,7 +582,7 @@ def verify_quota_plan(root, task, plan, plan_sha256, *, deadline=None):
     installed = inspect_installed_codex(home, deadline=deadline)
     return (executable.name == 'codex' and plan.get('installed_codex') == installed
             and str(executable) == installed['native_executable']
-            and plan.get('native_executable_sha256') == installed['native_executable_sha256'])
+            and plan.get('native_executable_stat') == installed['native_executable_stat'])
 
 
 def verify_claude_plan(root, task, plan):
@@ -2030,11 +2030,13 @@ def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
             expected_argv = agy.launch_argv(plan['argv'][0], attempt['model'], attempt['effort'], log,
                                             turn.get('prompt'), attempt.get('resume_session'))
             expected_env = {key: value for key, value in plan['env_set'].items() if key not in CONTROLLER_ENV}
+            if hc:
+                expected_env['PATH'] = os.environ['PATH']
             expected_unset = list(dict.fromkeys([*plan['env_unset'], *sorted(CONTROLLER_ENV)]))
-            if (hc or recipe['argv'] != expected_argv or recipe.get('env_set') != expected_env
+            if (recipe['argv'] != expected_argv or recipe.get('env_set') != expected_env
                     or recipe.get('env_unset') != expected_unset):
                 raise ValueError('agy launch recipe differs from frozen native-default request')
-            return sanitized(recipe, task, attempt, root)
+            return sanitized(recipe, task, attempt, root, hc)
         plan = attempt.get('launch_plan')
         if plan and plan.get('launch_ready'):
             prefix = prepared_worker_argv(plan, attempt)
@@ -2543,8 +2545,8 @@ def capture_unused_shell(backend, member):
             'allocation_id': member['allocation_id']}
 
 
-def attest_live_process(executable, digest, expected_argv, foreground, *, launcher=None):
-    """Bracket Linux PID/inode/hash proof with exact native foreground reads."""
+def attest_live_process(executable, expected_stat, expected_argv, foreground, *, launcher=None):
+    """Bracket Linux PID/inode/stat proof with exact native foreground reads."""
     import quota
     if (not isinstance(expected_argv, list) or not expected_argv
             or not all(isinstance(item, str) for item in expected_argv)):
@@ -2567,7 +2569,7 @@ def attest_live_process(executable, digest, expected_argv, foreground, *, launch
             or str(Path(resolved).resolve(strict=True)) != str(executable)
             or expected_path not in allowed_expected):
         raise ValueError('native foreground executable differs from the frozen recipe')
-    proof = quota.verify_codex_rpc_process(first['pid'], executable, digest)
+    proof = quota.verify_codex_rpc_process(first['pid'], executable, expected_stat)
     stat_data = (Path('/proc') / str(first['pid']) / 'stat').read_text().rsplit(') ', 1)
     if len(stat_data) != 2 or len(stat_data[1].split()) <= 19:
         raise ValueError('native process group identity is unavailable')
@@ -2607,7 +2609,7 @@ def hc_intent_record(root, task, attempt, member, token, ticks, at):
                 'target': member['target'], 'labels': member['labels'], 'recipe_sha256': binding.get('recipe_sha256'),
                 'selection_source_sha256': (task.get('quota_selection') or {}).get('source', {}).get('sha256'),
                 'native_executable': native_identity.get('native_executable'),
-                'native_executable_sha256': native_identity.get('native_executable_sha256'),
+                'native_executable_stat': native_identity.get('native_executable_stat'),
                 'intent_token_sha256': hashlib.sha256(token.encode()).hexdigest(), 'intent_boot_ticks': ticks,
                 'intent_at': at}
     path = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / (member['allocation_id'] + '.intent.json')
@@ -2679,7 +2681,7 @@ def verify_pending_hc_start(root, task, attempt):
         raise ValueError('pending hc recipe changed')
     identity = ((task.get('quota_selection') or {}).get('context', {}).get('plans') or {}).get(attempt['kind']) or {}
     if (intent.get('native_executable') != identity.get('native_executable')
-            or intent.get('native_executable_sha256') != identity.get('native_executable_sha256')):
+            or intent.get('native_executable_stat') != identity.get('native_executable_stat')):
         raise ValueError('pending hc executable identity changed')
     launcher = None
     if attempt['kind'] == 'codex':
@@ -2687,7 +2689,7 @@ def verify_pending_hc_start(root, task, attempt):
         if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
             raise ValueError('pending Codex launcher installation changed')
         launcher = installed['launcher']
-    process = attest_live_process(identity.get('native_executable'), identity.get('native_executable_sha256'),
+    process = attest_live_process(identity.get('native_executable'), identity.get('native_executable_stat'),
                                  launch['argv'], lambda: hc_worker_foreground(backend, member), launcher=launcher)
     if int(process['start_identity']) <= start['intent_boot_ticks']:
         raise ValueError('pending hc process predates its start intent')
@@ -2762,7 +2764,7 @@ def inspect_hc_unknown_start(root, task, attempt):
                 if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
                     raise ValueError('hc reconciliation Codex launcher changed')
                 launcher = installed['launcher']
-            process = attest_live_process(intent['native_executable'], intent['native_executable_sha256'],
+            process = attest_live_process(intent['native_executable'], intent['native_executable_stat'],
                                          recipe['argv'], lambda: hc_worker_foreground(backend, observed), launcher=launcher)
             if int(process['start_identity']) <= intent['intent_boot_ticks']:
                 raise ValueError('hc reconciliation process predates intent')
@@ -3047,7 +3049,7 @@ def open_allocation(root, task, args, save_task):
                 if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
                     raise ValueError('Codex launcher installation changed before hc process verification')
                 launcher = installed['launcher']
-            process = attest_live_process(identity['native_executable'], identity['native_executable_sha256'],
+            process = attest_live_process(identity['native_executable'], identity['native_executable_stat'],
                                          recipe['argv'], lambda: hc_worker_foreground(backend, member), launcher=launcher)
             if int(process['start_identity']) <= ticks:
                 raise ValueError('hc native process predates its start intent')
@@ -3058,7 +3060,7 @@ def open_allocation(root, task, args, save_task):
                          'recipe_sha256': member['launch_binding']['recipe_sha256'],
                          'selection_source_sha256': attempt['native_start']['selection_source_sha256'],
                          'native_executable': identity['native_executable'],
-                         'native_executable_sha256': identity['native_executable_sha256'], 'process': process}
+                         'native_executable_stat': identity['native_executable_stat'], 'process': process}
             start_path = path.with_suffix('.start.json')
             start_receipt, start_sha = receipt(start_path, start_doc)
             task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'],
@@ -3318,7 +3320,7 @@ def read_hc_started_receipt(root, task, attempt):
               'terminal_id': member.get('terminal_id'), 'created_ms': member.get('created_ms'),
               'intent_sha256': reference['sha256'], 'creation_sha256': member.get('creation_sha256'),
               'recipe_sha256': expected['recipe_sha256'], 'selection_source_sha256': expected['selection_source_sha256'],
-              'native_executable': intent.get('native_executable'), 'native_executable_sha256': intent.get('native_executable_sha256')}
+              'native_executable': intent.get('native_executable'), 'native_executable_stat': intent.get('native_executable_stat')}
     if any(document.get(key) != value for key, value in wanted.items()):
         raise ValueError('hc start receipt does not bind its intent and creation')
     entries = tasks.read_lineage_index(root, task['origin'])['entries']
@@ -3360,7 +3362,7 @@ def verify_hc_started_attempt(root, task, attempt):
         raise ValueError('hc start launch binding changed')
     identity = ((task.get('quota_selection') or {}).get('context', {}).get('plans') or {}).get(attempt['kind']) or {}
     if (document.get('native_executable') != identity.get('native_executable')
-            or document.get('native_executable_sha256') != identity.get('native_executable_sha256')):
+            or document.get('native_executable_stat') != identity.get('native_executable_stat')):
         raise ValueError('hc native executable identity changed')
     launcher = None
     if attempt['kind'] == 'codex':
@@ -3368,7 +3370,7 @@ def verify_hc_started_attempt(root, task, attempt):
         if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
             raise ValueError('Codex launcher installation changed since reservation')
         launcher = installed['launcher']
-    proof = attest_live_process(identity.get('native_executable'), identity.get('native_executable_sha256'),
+    proof = attest_live_process(identity.get('native_executable'), identity.get('native_executable_stat'),
                                launch['argv'], lambda: hc_worker_foreground(backend, member), launcher=launcher)
     if proof != document.get('process') or int(proof['start_identity']) <= attempt['native_start']['intent_boot_ticks']:
         raise ValueError('hc foreground process identity or start ordering changed')
@@ -3521,7 +3523,7 @@ def verify_started_attempt(root, task, attempt):
         if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
             raise ValueError('Codex launcher installation changed since reservation')
         launcher = installed['launcher']
-    proof = attest_live_process(identity.get('native_executable'), identity.get('native_executable_sha256'),
+    proof = attest_live_process(identity.get('native_executable'), identity.get('native_executable_stat'),
                                launch['argv'], lambda: native_worker_foreground(backend, member), launcher=launcher)
     if proof != document.get('process') or int(proof['start_identity']) <= int(start.get('intent_boot_ticks') or 0):
         raise ValueError('native process identity or start ordering changed')
@@ -3838,7 +3840,7 @@ def verify_quota_interruption(root, task, attempt, evidence):
                 or json.loads(plan_raw) != plan
                 or evidence.get('codex_home') != plan.get('codex_home')
                 or evidence.get('native_executable') != plan.get('native_executable')
-                or evidence.get('native_executable_sha256') != plan.get('native_executable_sha256')):
+                or evidence.get('native_executable_stat') != plan.get('native_executable_stat')):
             raise ValueError('post-stop quota prepared home, plan or binary identity changed')
         expected = {'task': task['id'], 'attempt': attempt['number'], 'nonce': attempt['nonce'],
                     'terminal_id': member.get('terminal_id')}
@@ -4217,7 +4219,7 @@ def start_worker(root, task, args, save_task):
             if not isinstance(installed, dict) or inspect_installed_codex(Path.home()) != installed:
                 raise ValueError('Codex launcher installation changed before process verification')
             launcher = installed['launcher']
-        process = attest_live_process(identity['native_executable'], identity['native_executable_sha256'],
+        process = attest_live_process(identity['native_executable'], identity['native_executable_stat'],
                                      launch['argv'], lambda: native_worker_foreground(backend, member), launcher=launcher)
         if int(process['start_identity']) <= ticks:
             raise ValueError('native process predates its start intent')
