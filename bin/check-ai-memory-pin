@@ -5,9 +5,8 @@
 # 2. The SHA can be fetched anonymously and is an ancestor of ai-memory main,
 #    so an unmerged branch SHA cannot reach the fleet.
 # 3. The distribution units at the pin pass bin/check-memory-v2-manifest.
-# 4. While setup still carries its copies, every mapped file equals the pin by
-#    (mode, OID). A pin switch must not change a byte on CT 119. Removed together
-#    with the copies in SH1-48.
+# 4. setup-owned files mirrored in ai-memory (hooks, bin/register-memory-mirror)
+#    equal the pin by (mode, OID).
 # 5. The binary track's hermetic tests pass (working tree, not TREE-ISH):
 #    cookbooks/lxc-es-memory/test/test_ai_memory_bin.py.
 # 6. When cookbooks/lxc-es-memory/files/ai-memory-bin.pin holds a pin (it is empty
@@ -55,17 +54,6 @@ echo "PASS  pin $pin is on ai-memory main"
 "$REPO/bin/check-memory-v2-manifest" "$T"
 
 MAP=(
-  cookbooks/lxc-es-memory/files/memory-mcp/=memory-mcp/
-  cookbooks/lxc-es-memory/files/memory-keeper/=memory-keeper/
-  cookbooks/lxc-es-memory/files/es-indices-v2/=es-indices-v2/
-  cookbooks/lxc-es-memory/files/systemd/=systemd/
-  cookbooks/lxc-es-memory/files/auth-proxy/proxy.py=auth-proxy/proxy.py
-  cookbooks/lxc-es-memory/files/auth-proxy/test_proxy.py=auth-proxy/test_proxy.py
-  cookbooks/lxc-es-memory/files/eval/eval_recall.py=eval/eval_recall.py
-  cookbooks/lxc-es-memory/files/generate_env_v2.sh=generate_env_v2.sh
-  cookbooks/lxc-es-memory/files/memory-keeper-health.sh=memory-keeper-health.sh
-  cookbooks/lxc-es-memory/files/requirements.txt=requirements.txt
-  cookbooks/lxc-es-memory/files/requirements-v2.txt=requirements-v2.txt
   cookbooks/claude-code/files/hooks/mirror-file-memory.rb=hooks/mirror-file-memory.rb
   cookbooks/claude-code/files/hooks/test-mirror-file-memory.sh=hooks/test-mirror-file-memory.sh
   bin/register-memory-mirror=bin/register-memory-mirror

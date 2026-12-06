@@ -26,7 +26,7 @@ REPO="$(cd "$HERE/../../.." && pwd)"
 source "$REPO/bin/lib/session-search-era.sh"
 source "$REPO/bin/lib/session-search-artifact.sh"
 rust_file="${SESSION_SEARCH_RUST_FILE:-$(dirname "$PIN_FILE")/session-search.rust}"
-server="${SESSION_SEARCH_SERVER:-$REPO/cookbooks/lxc-es-memory/files/memory-mcp}"
+server="${SESSION_SEARCH_SERVER:-$("$REPO/bin/ai-memory-checkout")/memory-mcp}"
 
 # Same isolation as deploy-pinned.sh: a url rewrite cannot change the transport.
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0

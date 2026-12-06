@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Print the path to a local checkout of shin1ohno/ai-memory at the SHA pinned
+# in cookbooks/lxc-es-memory/files/ai-memory.pin (cached under TMPDIR).
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PIN_FILE="${1:-$REPO/cookbooks/lxc-es-memory/files/ai-memory.pin}"
+
+pin=$(tr -d '[:space:]' < "$PIN_FILE")
+if ! printf '%s\n' "$pin" | grep -Eqx '[0-9a-f]{40}'; then
+  echo "FAIL  $PIN_FILE is not a 40-hex SHA" >&2
+  exit 1
+fi
+
+CACHE_ROOT="${AI_MEMORY_CACHE_DIR:-${TMPDIR:-/tmp}/ai-memory-pin-cache}"
+DEST="$CACHE_ROOT/$pin"
+MARKER="$DEST/.checked-out"
+
+if [ -f "$MARKER" ]; then
+  printf '%s\n' "$DEST"
+  exit 0
+fi
+
+mkdir -p "$CACHE_ROOT"
+TMP_DIR=$(mktemp -d "$CACHE_ROOT/tmp.XXXXXX")
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0
+git -C "$TMP_DIR" init -q
+git -C "$TMP_DIR" config remote.origin.url https://github.com/shin1ohno/ai-memory.git
+git -C "$TMP_DIR" fetch -q --depth 1 origin "$pin"
+echo '* -text -eol -ident -filter -working-tree-encoding' > "$TMP_DIR/.git/info/attributes"
+git -C "$TMP_DIR" -c advice.detachedHead=false checkout -q --force --detach "$pin"
+touch "$TMP_DIR/.checked-out"
+
+if [ ! -e "$DEST" ]; then
+  mv "$TMP_DIR" "$DEST" 2>/dev/null || true
+fi
+
+printf '%s\n' "$DEST"

@@ -962,8 +962,9 @@ jobs:
 
     - name: Set up memory-mcp venv
       run: |
+        ai_mem=$(./bin/ai-memory-checkout)
         python3 -m venv /tmp/memory-mcp-venv
-        /tmp/memory-mcp-venv/bin/pip install -q -r cookbooks/lxc-es-memory/files/requirements-v2.txt
+        /tmp/memory-mcp-venv/bin/pip install -q -r "$ai_mem/requirements-v2.txt"
 
     - name: session-search read-only attestation authentication (Linux)
       env:
@@ -1076,60 +1077,15 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
+        ai_mem=$(./bin/ai-memory-checkout)
         python3 -m venv /tmp/memory-mcp-venv
-        /tmp/memory-mcp-venv/bin/pip install -q -r cookbooks/lxc-es-memory/files/requirements-v2.txt
+        /tmp/memory-mcp-venv/bin/pip install -q -r "$ai_mem/requirements-v2.txt"
         MEMORY_MCP_PYTHON=/tmp/memory-mcp-venv/bin/python ./bin/check-memory-v2-manifest
 
     - name: pinned ai-memory — on main, distribution contract, equals setup's copies (ADR 0013)
       env:
         GH_TOKEN: ${{ github.token }}
       run: MEMORY_MCP_PYTHON=/tmp/memory-mcp-venv/bin/python ./bin/check-ai-memory-pin
-
-    - name: memory-mcp write-path regression suite
-      run: python3 cookbooks/lxc-es-memory/files/memory-mcp/test_tags_and_ids.py
-
-    - name: memory-mcp tag-preservation regression suite
-      run: python3 cookbooks/lxc-es-memory/files/memory-mcp/test_tag_preservation.py
-
-    - name: memory-mcp recall doc_id suite (hit doc_id, whole-document get)
-      run: python3 cookbooks/lxc-es-memory/files/memory-mcp/test_recall_ids.py
-
-    - name: memory-mcp recall _meta suite (alwaysLoad on recall only, real mcp)
-      run: /tmp/memory-mcp-venv/bin/python cookbooks/lxc-es-memory/files/memory-mcp/test_recall_meta.py
-
-    - name: memory-mcp recall index suite (one hit per document)
-      run: python3 cookbooks/lxc-es-memory/files/memory-mcp/test_recall_index.py
-
-    - name: memory-mcp client policy suite (CLIENT_POLICY decisions)
-      run: python3 cookbooks/lxc-es-memory/files/memory-mcp/test_client_policy.py
-
-    - name: memory-mcp client policy suite (PolicyFastMCP wiring, real mcp)
-      run: /tmp/memory-mcp-venv/bin/python cookbooks/lxc-es-memory/files/memory-mcp/test_client_policy.py --wiring
-
-    - name: memory-keeper merge-rules regression suite
-      run: python3 cookbooks/lxc-es-memory/files/memory-keeper/test_merge_rules.py
-
-    - name: session search — redactor, parser, SigV4, scope policy (stdlib suites)
-      run: |
-        D=cookbooks/lxc-es-memory/files/memory-mcp
-        python3 "$D/test_session_redact.py"
-        python3 "$D/test_sessions_parse.py"
-        python3 "$D/test_session_codex.py"
-        python3 "$D/test_sessions_sigv4.py"
-        python3 "$D/test_sessions_scope.py"
-
-    - name: session search — sessions app over TestClient (gate, ingest, archive)
-      run: /tmp/memory-mcp-venv/bin/python cookbooks/lxc-es-memory/files/memory-mcp/test_sessions_app.py
-
-    - name: session search — search and preview query bodies (stubbed ES)
-      run: /tmp/memory-mcp-venv/bin/python cookbooks/lxc-es-memory/files/memory-mcp/test_sessions_search.py
-
-    - name: session search — C8 maintenance job and auth-proxy body limits (personal infra)
-      run: |
-        /tmp/memory-mcp-venv/bin/python -B cookbooks/lxc-es-memory/files/memory-mcp/test_sessions_maint.py
-        python3 -m venv /tmp/es-memory-proxy-venv
-        /tmp/es-memory-proxy-venv/bin/pip install -q -r cookbooks/lxc-es-memory/files/requirements.txt
-        /tmp/es-memory-proxy-venv/bin/python -B cookbooks/lxc-es-memory/files/auth-proxy/test_proxy.py
 
 
   error-simulation:
