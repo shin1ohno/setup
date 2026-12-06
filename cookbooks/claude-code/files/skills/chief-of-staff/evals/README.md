@@ -3,7 +3,10 @@
 A `claude plugin eval` suite for the controller rules in `../SKILL.md` and
 `../references/dispatch.md`. Each case wakes the controller with a synthetic
 background-task notification over a small ledger built with `scripts/tasks.py`,
-and LLM graders check one observable behavior each on the run's trace.
+and graders check one observable behavior each. An LLM grader with `focus: trace`
+sees a run of more than 24 messages only as its first 12 and last 12 (claude
+2.1.337), so a check that depends on where a command falls uses `tool_used`, which
+counts every tool call.
 
 | Case | What it checks |
 | --- | --- |
