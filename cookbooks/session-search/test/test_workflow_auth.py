@@ -8,7 +8,7 @@ workflow = repo / ".github/workflows/test-setup.yml"
 parsed = json.loads(subprocess.check_output(["ruby", "-ryaml", "-rjson", "-e",
     'puts JSON.generate(YAML.load_file(ARGV[0], aliases: true))', str(workflow)], text=True))
 count = 0
-for name in ("syntax-check", "test-macos"):
+for name in ("syntax-check", "test-macos", "session-search-linux", "memory-session-suites"):
     job = parsed["jobs"][name]
     assert job["permissions"] == {"contents": "read"}, name + " must use only contents:read"
     for step in job["steps"]:
