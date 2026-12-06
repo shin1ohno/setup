@@ -39,6 +39,7 @@ pstack_dir = "#{pstack_root}/#{pstack_version}"
 # [path under the version directory, source under files/ in this cookbook]
 pstack_placements = pstack_files.map { |path| [path, "upstream/#{path}"] }
 pstack_placements << ["cos/WORKER.md", "cos/WORKER.md"]
+pstack_placements << ["cos/CONTROLLER.md", "cos/CONTROLLER.md"]
 
 pstack_dirs = ["#{node[:setup][:home]}/.agents", pstack_root, pstack_dir]
 pstack_placements.each do |path, _src|

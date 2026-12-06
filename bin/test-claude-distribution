@@ -252,9 +252,17 @@ def pstack_violations(cookbook, home)
     violations << "#{path}: executable" if File.executable?(File.join(files_dir, path))
     violations << "#{path}: a scripts/ directory is never vendored" if path.split("/").include?("scripts")
   end
-  violations << "files/cos must hold only WORKER.md" unless pstack_files_under(File.join(files_dir, "cos")) == ["WORKER.md"]
+  violations << "files/cos must hold only CONTROLLER.md and WORKER.md" unless
+    pstack_files_under(File.join(files_dir, "cos")) == ["CONTROLLER.md", "WORKER.md"]
   worker = File.join(files_dir, "cos", "WORKER.md")
   violations << "cos/WORKER.md is over 6656 bytes" if File.file?(worker) && File.size(worker) > 6656
+  controller = File.join(files_dir, "cos", "CONTROLLER.md")
+  if File.file?(controller)
+    text = File.read(controller)
+    violations << "cos/CONTROLLER.md is over 12288 bytes" if text.bytesize > 12_288
+    violations << "cos/CONTROLLER.md names a launch tool list or an absolute home path" if
+      text.include?("--tools") || text.match?(%r{/(?:home|Users|root)/|~\/})
+  end
   # One Principles line in cos/WORKER.md per vendored principle, each once.
   if File.file?(worker)
     section = File.read(worker)[/^## Principles\n(.*?)(?=^## )/m, 1].to_s
@@ -278,7 +286,7 @@ def pstack_violations(cookbook, home)
   dest = "#{home}/.agents/pstack/#{version}"
   placed = rows.select { |kind, _, _| kind == "remote_file" }
   wanted = manifest.map { |path, _, _| ["#{dest}/#{path}", "files/upstream/#{path}"] } +
-    [["#{dest}/cos/WORKER.md", "files/cos/WORKER.md"]]
+    [["#{dest}/cos/WORKER.md", "files/cos/WORKER.md"], ["#{dest}/cos/CONTROLLER.md", "files/cos/CONTROLLER.md"]]
   violations << "placed files differ from the VENDOR.md manifest" unless
     placed.map { |_, name, a| [name, Array(a["source"]).first] }.sort == wanted.sort
   owned = ->(a, mode) { a["mode"] == [mode] && a["owner"] == ["fixture-user"] && a["group"] == ["fixture-group"] }
@@ -370,8 +378,8 @@ Dir.mktmpdir("pstack-graph-") do |tmp|
         t.sub(%(    mode "644"\n    action :create\n  end\nend\n\n# CURRENT), %(    mode "600"\n    action :create\n  end\nend\n\n# CURRENT)) } }],
     "N15 malformed manifest line" => [/manifest line is malformed/, ->(d) {
       pstack_edit(File.join(d, "files/VENDOR.md")) { |t| t.sub("```text\n", "```text\n100644 blob notahexsha 1\tpstack/x.md\n") } }],
-    "N16 extra file in cos/" => [/files\/cos must hold only WORKER\.md/, ->(d) {
-      File.write(File.join(d, "files/cos/CONTROLLER.md"), "x\n") }],
+    "N16 extra file in cos/" => [/files\/cos must hold only CONTROLLER\.md and WORKER\.md/, ->(d) {
+      File.write(File.join(d, "files/cos/NOTES.md"), "x\n") }],
     "N17 directory mode 700" => [/not 755 with owner and group/, ->(d) {
       pstack_edit(File.join(d, "default.rb")) { |t| t.sub(%(    mode "755"\n), %(    mode "700"\n)) } }],
     "N18 parent directories not declared" => [/parent directory not declared first/, ->(d) {
@@ -391,6 +399,12 @@ Dir.mktmpdir("pstack-graph-") do |tmp|
     "N24 extra directory" => [/created directories differ from the manifest prefixes/, ->(d) {
       File.open(File.join(d, "default.rb"), "a") { |f|
         f.write(%(directory "\#{pstack_root}/extra" do\n  owner node[:setup][:user]\n  group node[:setup][:group]\n  mode "755"\n  action :create\nend\n)) } }],
+    "N25 CONTROLLER.md over 12288 B" => [/CONTROLLER\.md is over 12288 bytes/, ->(d) {
+      File.open(File.join(d, "files/cos/CONTROLLER.md"), "a") { |f| f.write(" " * 12_289) } }],
+    "N26 CONTROLLER.md names a home path" => [/CONTROLLER\.md names a launch tool list/, ->(d) {
+      File.open(File.join(d, "files/cos/CONTROLLER.md"), "a") { |f| f.write("see " + "~" + "/x\n") } }],
+    "N27 CONTROLLER.md not placed" => [/placed files differ from the VENDOR\.md manifest/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t| t.sub(/^pstack_placements << \["cos\/CONTROLLER\.md".*\n/, "") } }],
   }
   controls.each_with_index do |(name, (patterns, mutate)), index|
     copy = File.join(tmp, format("control-%02d", index + 1))

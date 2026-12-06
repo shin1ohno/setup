@@ -2,8 +2,8 @@
 
 The files under `upstream/` are a byte-for-byte copy of part of the upstream
 pstack documents, pinned to one commit. They are MIT-licensed (see
-`upstream/LICENSE`), unlike the rest of this repository. `cos/WORKER.md` is
-this repository's worker adapter for them.
+`upstream/LICENSE`), unlike the rest of this repository. `cos/WORKER.md` and
+`cos/CONTROLLER.md` are this repository's worker and controller adapters for them.
 
 The recipe (`default.rb`) reads this file. The `Commit:`, `Adapter revision:`
 and `Retired:` lines and the manifest lines below decide what it deploys; keep
@@ -14,15 +14,15 @@ Commit: a0ddd1a6e4d568ff68fd6a7c3612192808f19c8e
 Commit date: 2026-12-05T00:36:25Z
 Upstream version: 0.15.51 (`pstack/plugin.json`)
 pstack tree: defc4895e1ba72b7192d051a9560ee9d0c6ad363
-Adapter revision: r1
-Version directory: a0ddd1a6e4d5-r1
+Adapter revision: r2
+Version directory: a0ddd1a6e4d5-r2
 
 ## Deployment
 
 The recipe places every file below in `.agents/pstack/<version directory>/`
 under the setup user's home: directories 755, files 644, owner and group the
-setup user. `upstream/<path>` lands at `<path>`, `cos/WORKER.md` at
-`cos/WORKER.md`. `.agents/pstack/CURRENT` holds the version directory name and
+setup user. `upstream/<path>` lands at `<path>`, and `cos/WORKER.md` and
+`cos/CONTROLLER.md` at the same paths. `.agents/pstack/CURRENT` holds the version directory name and
 is written after the files. Nothing here is a skill, a plugin or a command.
 
 ## Manifest
@@ -140,7 +140,7 @@ references in `blast-radius`.
    `cos/WORKER.md` and the section above.
 6. Rewrite `Commit:`, `Commit date:`, `Upstream version:`, `pstack tree:`,
    `Version directory:` and the manifest, and set `Adapter revision:` to r1.
-   A change to `cos/WORKER.md` alone raises the revision by one.
+   A change to `cos/WORKER.md` or `cos/CONTROLLER.md` alone raises the revision by one.
 7. In a later pull request, once no brief names the old version directory,
    add `Retired: <old version directory>` on its own line at column 0, right
    after `Version directory:`. Each retired version is its own `Retired:`
