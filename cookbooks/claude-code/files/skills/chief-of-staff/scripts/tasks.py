@@ -224,6 +224,13 @@ def parser():
         cmd.add_argument("--owner", required=True, type=nonempty)
     ack.add_argument("--message", required=True, type=nonempty, help="Inbox file name")
     pr.add_argument("--url", required=True, type=nonempty, help="https://github.com/<o>/<r>/pull/<n>")
+    merged = sub.add_parser("merged", help="Record the controller's or owner's merge of a recorded pull request (no network)")
+    merged.add_argument("task_id")
+    merged.add_argument("--owner", required=True, type=nonempty)
+    merged.add_argument("--url", required=True, type=nonempty, help="a URL already recorded with pr")
+    merged.add_argument("--sha", required=True, type=nonempty, help="40-hex merge commit")
+    merged.add_argument("--deleted-branch", action="store_true")
+    merged.add_argument("--by", choices=("controller", "owner"), default="controller")
     prs = sub.add_parser("prs", help="Read-only: pull requests of this controller's unfinished tasks")
     prs.add_argument("--owner", required=True, type=nonempty)
     journal = sub.add_parser("journal", help="Append one line to today's controller journal")
@@ -597,6 +604,27 @@ def record_pr(task, url):
     prs.append({"url": url, "repo": match.group(1) + "/" + match.group(2),
                 "number": int(match.group(3)), "added_at": now()})
     event(task, "Pull request recorded: " + url)
+    return True
+
+
+MERGE_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def record_merge(task, url, sha, deleted_branch, by):
+    """Record the controller's or owner's merge of a recorded pull request."""
+    if not MERGE_SHA.fullmatch(sha):
+        raise ValueError("--sha must be the 40-hex merge commit")
+    entry = next((e for e in task.get("pr", []) if e["url"] == url), None)
+    if entry is None:
+        raise ValueError("record the pull request with `pr` before `merged`")
+    merge = {"sha": sha, "by": by, "deleted_branch": bool(deleted_branch)}
+    if "merge" in entry:
+        if {key: entry["merge"].get(key) for key in merge} != merge:
+            raise ValueError("a different merge is already recorded for " + url)
+        return False
+    entry["merge"] = dict(merge, recorded_at=now())
+    event(task, ("Owner" if by == "owner" else "Controller") + " merge recorded: " + url)
+    task["history"][-1]["merge"] = dict(merge, url=url)
     return True
 
 
@@ -2273,6 +2301,8 @@ def run(args, root):
         return ack_inbox(root, task, args.message)
     if args.command == "pr":
         result["added"] = record_pr(task, args.url)
+    if args.command == "merged":
+        result["added"] = record_merge(task, args.url, args.sha, args.deleted_branch, args.by)
     if args.command == "linear-attach":
         attach_linear(root, task, args.child, args.parent)
         event(task, "Linear attached: " + args.note)

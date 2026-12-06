@@ -314,6 +314,39 @@ class TasksTest(unittest.TestCase):
                   "https://github.com/o/r/pull/2", ok=False)
         self.assertEqual([p["url"] for p in self.call("show", self.task)["task"]["pr"]], [url])
 
+    def test_merged_refuses_unrecorded_pull_request(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40, ok=False)
+
+    def test_merged_refuses_malformed_sha(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        self.call("pr", self.task, "--owner", owner, "--url", url)
+        for bad in ("a" * 39, "A" * 40, "g" * 40, "a" * 40 + "\n"):
+            self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", bad, ok=False)
+
+    def test_merged_refuses_a_different_second_merge(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        self.call("pr", self.task, "--owner", owner, "--url", url)
+        self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40)
+        self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "b" * 40, ok=False)
+
+    def test_merged_is_idempotent(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        self.call("pr", self.task, "--owner", owner, "--url", url)
+        first = self.call("merged", self.task, "--owner", owner, "--url", url,
+                          "--sha", "a" * 40, "--deleted-branch")
+        self.assertTrue(first["added"])
+        self.assertEqual(first["task"]["history"][-1]["note"], "Controller merge recorded: " + url)
+        self.assertEqual(first["task"]["pr"][0]["merge"]["deleted_branch"], True)
+        again = self.call("merged", self.task, "--owner", owner, "--url", url,
+                          "--sha", "a" * 40, "--deleted-branch")
+        self.assertFalse(again["added"])
+        self.assertEqual(len(again["task"]["history"]), len(first["task"]["history"]))
+
     def test_pr_keeps_the_envelope_schema(self):
         self.call("pr", self.task, "--owner", "/socket#w1:p1", "--url",
                   "https://github.com/o/r/pull/9")
