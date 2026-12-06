@@ -5,14 +5,14 @@ c9f4122bb7771aed9c2b47525211c820a9bf17af372cd62adad5ffbd6e1beb5b  cookbooks/clau
 b40e87b9d26a19f9c57ab43a4bd25f6a0482192559ccd852287d883c5ab85957  cookbooks/claude-code/files/instructions/generated/common.codex.md
 8cea600c6c61a9b2aa7802a02993a71fd57d10f02e86c65ee1887ae54dcbfd1d  cookbooks/claude-code/files/instructions/generated/cos.claude.md
 e3b1a557d23efb7177933ec9bcf84c5fe33e96b649b2f70c1bf9ba1c81526953  cookbooks/claude-code/files/instructions/generated/cos.codex.md
-5bda721ce332549e27460f2be20238b1cff0f037a43cb764570356bf13936318  cookbooks/claude-code/files/instructions/generated/dev.claude.md
-9ee38b4815f3eb0c781b77cc59ce89cfb3b7b2d154b3ad7eac975f8654e18c0d  cookbooks/claude-code/files/instructions/generated/dev.codex.md
+a79e606ae82c65b42a42096bbc07a29c3d20b27d6b778d9ec410003fabe8c20e  cookbooks/claude-code/files/instructions/generated/dev.claude.md
+acb61362e6381ad7d7c43d4ec73d650a8fd5ecf233d5d3ea7e1b17c67afb29be  cookbooks/claude-code/files/instructions/generated/dev.codex.md
 cc194e84f783f40c88925f7ce1b11810c397a51b53bccce81016e85111711168  cookbooks/claude-code/files/instructions/generated/writing.claude.md
 8d4a017d923cf5ac26dec84d850db267212fb8535df1327290c5cfd1b44ea64a  cookbooks/claude-code/files/instructions/generated/writing.codex.md
 f57343ad47659010b082a1614a19420e19745cf273f2acaed6d9f9baa5c1f3cd  cookbooks/claude-code/files/rules/adversarial-review.md
 2de9f2121b3a27b15ec7d169b5b36b8f2cded9ba2dc4cfaa7f61691bad67dcfc  cookbooks/claude-code/files/rules/ask-user-question.md
 64830d2a5e3f7c9f8f50a7d0608bc645dd75ffb015544ccd553127134a5e1f2d  cookbooks/claude-code/files/rules/debugging.md
-8543291ed001ff14d35c6e1325df7278f3996bda80d04b75d74fa5efda4b841b  cookbooks/claude-code/files/rules/git-commit.md
+d092e9e2822af7fa7944d5f3373730b499ab419361912865e94b8b789209f70f  cookbooks/claude-code/files/rules/git-commit.md
 792cea4c8a43cb6f9500a46afb52641064856aa2cc1cdf957fc4f401f28f9f7e  cookbooks/claude-code/files/rules/planning.md
 209c6c97e98d6e102721f98f0ac81ee22a1388ed5c92460ab5767cada7b45191  cookbooks/claude-code/files/rules/sub-agents.md
 section adversarial-review dev rules/adversarial-review.md 0010 neutral n
@@ -106,30 +106,14 @@ section debugging-suspected-driver-deployed dev rules/debugging.md 0160 neutral 
 section debugging-wire-protocol dev rules/debugging.md 0110 neutral n
 section git-commit-body-file-stdin dev rules/git-commit.md 0220 claude y
 section git-commit-branch-check dev rules/git-commit.md 0060 neutral y
-section git-commit-branch-check-config-edits dev rules/git-commit.md 0070 neutral n
-section git-commit-branch-check-pr-create dev rules/git-commit.md 0080 neutral y
-section git-commit-branch-cleanup dev rules/git-commit.md 0170 neutral y
-section git-commit-branch-overlap dev rules/git-commit.md 0150 claude y
-section git-commit-cherry-pick dev rules/git-commit.md 0140 neutral y
-section git-commit-cross-repo-propagation dev rules/git-commit.md 0100 neutral n
-section git-commit-deferred-stubs dev rules/git-commit.md 0020 neutral y
 section git-commit-format dev rules/git-commit.md 0010 neutral y
 section git-commit-gh-sandbox dev rules/git-commit.md 0240 claude y
 section git-commit-gpg-signing dev rules/git-commit.md 0250 claude y
-section git-commit-index-lock dev rules/git-commit.md 0160 neutral y
 section git-commit-merge-execution dev rules/git-commit.md 0040 claude y
-section git-commit-message-file dev rules/git-commit.md 0120 neutral y
-section git-commit-multi-repo dev rules/git-commit.md 0090 neutral y
 section git-commit-post-merge-cleanup dev rules/git-commit.md 0050 claude y
-section git-commit-pr-body-file dev rules/git-commit.md 0210 neutral y
 section git-commit-pr-branch dev rules/git-commit.md 0030 claude y
-section git-commit-pr-review-comments dev rules/git-commit.md 0180 neutral y
 section git-commit-recheck-after-background dev rules/git-commit.md 0110 claude y
-section git-commit-sibling-worktree dev rules/git-commit.md 0130 claude y
-section git-commit-stacked-pr-guard dev rules/git-commit.md 0190 neutral y
-section git-commit-tag-release dev rules/git-commit.md 0200 neutral y
 section git-commit-tmpdir-isolation dev rules/git-commit.md 0230 claude y
-section git-commit-working-dir-git-check dev rules/git-commit.md 0260 neutral n
 section knowledge-persistence common docs/knowledge-persistence.md 0010 claude n
 section planning-architecture-first dev rules/planning.md 0090 claude n
 section planning-autonomous-execution dev rules/planning.md 0030 claude n

@@ -10,7 +10,7 @@ import os
 
 ROOT = Path(__file__).resolve().parent.parent
 # Keep branch, merge, verification, signing and attribution policy always loaded.
-PROCEDURES = frozenset("message-file sibling-worktree cherry-pick index-lock branch-cleanup pr-review-comments stacked-pr-guard tag-release pr-body-file body-file-stdin tmpdir-isolation gh-sandbox".split())
+PROCEDURES = frozenset("body-file-stdin tmpdir-isolation gh-sandbox".split())
 MARKER = re.compile(r"^<!-- section id=(\S+) file=(\S+) order=\S+ harness=(\S+) lazy=\S+ -->\n", re.M)
 
 

@@ -216,14 +216,9 @@ Detail: see `~/.claude/docs/debugging-detail.md#ancestor-mode-before-owner-only-
 <!-- section id=git-commit-format file=rules/git-commit.md order=0010 harness=neutral lazy=y -->
 # Git Commit Format
 
-Start the summary with a `{component}: ` prefix; explain the "why", not just the "what". Keep the subject within 72 characters including the prefix and move the rest to the body; a PR title obeys the same limit because a squash merge makes it the subject. Shortening techniques: `~/.claude/docs/git-commit-detail.md#commit-subject-length`.
+Subject: `{component}: ` prefix, at most 72 characters; a PR title too, since a squash merge makes it the subject.
 
-Always-loaded summary. Examples and origins: `~/.claude/docs/git-commit-detail.md` (on demand — Read it when a section pointer matches).
-
-<!-- section id=git-commit-deferred-stubs file=rules/git-commit.md order=0020 harness=neutral lazy=y -->
-## Deferred Stubs in PR Description
-
-Detail: see `~/.claude/docs/git-commit-detail.md#deferred-stubs`.
+Examples and origins: `~/.claude/docs/git-commit-detail.md` (on demand — Read it when a section pointer matches).
 
 <!-- section id=git-commit-pr-branch file=rules/git-commit.md order=0030 harness=claude lazy=y -->
 ## Default to PR Branch; Do Not Push to main
@@ -260,39 +255,14 @@ Detail (origins, work-org attempt log): see `~/.claude/docs/git-commit-detail.md
 <!-- section id=git-commit-post-merge-cleanup file=rules/git-commit.md order=0050 harness=claude lazy=y -->
 ### Post-merge cleanup — same turn as the merge
 
-自分の PR の merge 完了（self-execute 後、またはユーザー報告/`!` の merge を `gh pr view <n> --json state` = MERGED で確認後）と同じ turn で、`git fetch --prune` → local main を ff 更新 → 今 merge した PR の head ブランチ（同一 plan 内で merge 済みの兄弟含む）を `-D` で削除します（squash は `--merged` に出ない。MERGED probe が承認根拠）。(a) 対象は今 merge した PR のブランチだけです（全体 sweep は Branch Cleanup Survey、`/clean_gone` は使いません）。(b) 未コミット WIP は削除回避の理由になりません（stash → main checkout → 削除 → stash pop）。loop が working tree を共有するリポでは shared HEAD を checkout せず、別 worktree に checkout 中のブランチとともに削除をスキップしてよいです。(c) 削除しない場合は probe 済みの理由を 1 行で報告します（推測の理由は書きません）。
+自分の PR の merge 完了（self-execute 後、またはユーザー報告/`!` の merge を `gh pr view <n> --json state` = MERGED で確認後）と同じ turn で、`git fetch --prune` → local main を ff 更新 → 今 merge した PR の head ブランチ（同一 plan 内で merge 済みの兄弟含む）を `-D` で削除します（squash は `--merged` に出ない。MERGED probe が承認根拠）。(a) 対象は今 merge した PR のブランチだけです（全体 sweep は `~/.claude/docs/git-commit-detail.md#branch-cleanup-survey`、`/clean_gone` は使いません）。(b) 未コミット WIP は削除回避の理由になりません（stash → main checkout → 削除 → stash pop）。loop が working tree を共有するリポでは shared HEAD を checkout せず、別 worktree に checkout 中のブランチとともに削除をスキップしてよいです。(c) 削除しない場合は probe 済みの理由を 1 行で報告します（推測の理由は書きません）。
 
 cwd が worktree 配下のセッションは由来（`EnterWorktree` / `fractal init` / `git worktree add`）を問わず、MERGED 確認後に `ExitWorktree(action: "remove")` → head ブランチ `-D` → 呼び出し元リポの main を `git fetch --prune` + ff 更新まで完了させます。`ExitWorktree` が通らなければ「セッション内からは削除できません」と断定せず、同 turn に `git -C <primary> worktree remove <path>` を 1 回試します。(b) のスキップは自分が作った worktree には適用しません。撤収しない場合は probe 済みの理由を 1 行で報告します。Detail: see `~/.claude/docs/git-commit-detail.md#post-merge-cleanup`.
 
 <!-- section id=git-commit-branch-check file=rules/git-commit.md order=0060 harness=neutral lazy=y -->
 ## Branch Check Before First Commit
 
-Before writing any file or running `git add` in a task repo, run `git branch --show-current` and `git log --oneline -3`. If the branch is not `main` and was not created for this task (a merged PR branch, unrelated in-flight work, a log with unrelated commits), branch from `origin/main` first — the `&&` is load-bearing (a swallowed fetch failure branches from a stale `origin/main`), so never split the lines:
-
-    git fetch origin && \
-      git checkout -b fix/<topic> origin/main
-
-Detail: see `~/.claude/docs/git-commit-detail.md#branch-check-before-first-commit`.
-
-<!-- section id=git-commit-branch-check-config-edits file=rules/git-commit.md order=0070 harness=neutral lazy=n -->
-### Config-editing tasks — branch check at first Write, not first commit
-
-When the output is edits to `CLAUDE.md`, `~/.claude/rules/*.md`, or other rules/docs files that accumulate Writes before any `git add`, run `git -C /path/to/repo branch --show-current` **before the FIRST Write**, and cut a fresh branch from `origin/main` first if it is wrong. Detail: see `~/.claude/docs/git-commit-detail.md#config-editing-branch-check`.
-
-<!-- section id=git-commit-branch-check-pr-create file=rules/git-commit.md order=0080 harness=neutral lazy=y -->
-### Branch check immediately before `gh pr create`
-
-The branch can drift between commit and PR-create; pass `--head <branch>` so gh ignores the CWD: `gh pr create --base main --head feat/my-branch --title "..." --body-file - <<'EOF' … EOF`. Detail: see `~/.claude/docs/git-commit-detail.md#pr-create-branch-check`.
-
-<!-- section id=git-commit-multi-repo file=rules/git-commit.md order=0090 harness=neutral lazy=y -->
-### Multi-repo tasks
-
-For 2+ repositories, run the branch check **per repository** with `git -C /absolute/path` before the first `git add` in each. Detail: see `~/.claude/docs/git-commit-detail.md#multi-repo-branch-check`.
-
-<!-- section id=git-commit-cross-repo-propagation file=rules/git-commit.md order=0100 harness=neutral lazy=n -->
-### Cross-repo propagation: enumerate first
-
-When propagating a value (hostname, SSH key, config entry, endpoint, env var) across repos, grep every likely-affected repo **before writing any file** and put all K branch/PR pairs in the plan. Detail: see `~/.claude/docs/git-commit-detail.md#cross-repo-propagation`.
+Before the first file write (rules and CLAUDE.md edits included) or `git add` in each task repo, check `git branch --show-current`; on a branch not made for this task, branch first with `git fetch origin && git checkout -b fix/<topic> origin/main` in one call. Detail: see `~/.claude/docs/git-commit-detail.md#branch-check-before-first-commit`.
 
 <!-- section id=git-commit-recheck-after-background file=rules/git-commit.md order=0110 harness=claude lazy=y -->
 ### Re-check after any long-running background operation
@@ -309,58 +279,8 @@ test "$(git -C /Users/sh1/ManagedProjects/setup branch --show-current)" = "fix/X
 
 **EnterWorktree-isolated session: the chained form is refused there — serialize into plain calls.** The harness rejects `git -C` at the shared checkout and any compound git command (this chain, even one git call with a redirect): run `git add <files>`, then `git commit -m …`, from the worktree cwd. The check is textual — a non-git command containing the substring `git` (a `github_pat_` grep pattern, a heredoc mentioning `.git`, a path from a variable) is refused too; pass such text by file (`grep -f patterns.txt`, `python3 script.py`). Elsewhere the chained form stays required. Detail: see `~/.claude/docs/git-commit-detail.md#worktree-isolated-serialization`.
 
-<!-- section id=git-commit-message-file file=rules/git-commit.md order=0120 harness=neutral lazy=y -->
-### A commit message containing `?` / `*` / `[` goes through `-F <file>`, not `-m`
-
-Detail: see `~/.claude/docs/git-commit-detail.md#commit-message-glob-chars`.
-
-<!-- section id=git-commit-sibling-worktree file=rules/git-commit.md order=0130 harness=claude lazy=y -->
-### A worktree in a sibling repo is created with `git worktree add` and driven by absolute paths
-
-Detail: see `~/.claude/docs/git-commit-detail.md#sibling-repo-worktree`.
-
-<!-- section id=git-commit-cherry-pick file=rules/git-commit.md order=0140 harness=neutral lazy=y -->
-### Cherry-pick is a commit operation — branch check applies
-
-Run `git branch --show-current` before `git cherry-pick`; the target must be the intended branch (normally fresh from `origin/main`) — "not main" is not enough. Detail: see `~/.claude/docs/git-commit-detail.md#cherry-pick-branch-check`.
-
-<!-- section id=git-commit-branch-overlap file=rules/git-commit.md order=0150 harness=claude lazy=y -->
-### Branch overlap pre-flight: open PR file scope
-
-Before branching from `origin/main` while a fix-PR is open, cross-check planned file edits against open-PR files. On overlap, ask via AskUserQuestion and **default to branching from the fix-PR's HEAD** (`git checkout -b feat/<topic> origin/<fix-branch>`), rebasing after it merges. Detail: see `~/.claude/docs/git-commit-detail.md#branch-overlap-preflight`.
-
-<!-- section id=git-commit-index-lock file=rules/git-commit.md order=0160 harness=neutral lazy=y -->
-## `index.lock` — 3-point triage before removal
-
-On `index.lock exists`, neither delete it at once nor call it permanent. Remove and retry ONCE only when (a) it is still there after a few seconds, (b) it is 0 bytes with a minutes-old unchanging mtime, and (c) `pgrep -fl git` shows no writer; otherwise wait or use a worktree. For "multiple repos / frequent / cause unknown", suspect a cwd poller (IDE / prompt / statusline) before an autonomous loop. Detail: see `~/.claude/docs/git-commit-detail.md#index-lock-triage`.
-
-<!-- section id=git-commit-branch-cleanup file=rules/git-commit.md order=0170 harness=neutral lazy=y -->
-## Branch Cleanup Survey
-
-Detail: see `~/.claude/docs/git-commit-detail.md#branch-cleanup-survey`.
-
-<!-- section id=git-commit-pr-review-comments file=rules/git-commit.md order=0180 harness=neutral lazy=y -->
-## PR Review Comment Exhaustive Fetch
-
-Detail: see `~/.claude/docs/git-commit-detail.md#pr-review-comment-fetch`.
-
-<!-- section id=git-commit-stacked-pr-guard file=rules/git-commit.md order=0190 harness=neutral lazy=y -->
-## Stacked PR Merge Guard — retarget downstream PRs before `--delete-branch`
-
-Detail: see `~/.claude/docs/git-commit-detail.md#stacked-pr-merge-guard`.
-
-<!-- section id=git-commit-tag-release file=rules/git-commit.md order=0200 harness=neutral lazy=y -->
-## Tag a release immediately when fixing auth/security on a downstream-consumed library
-
-Detail: see `~/.claude/docs/git-commit-detail.md#tag-release-downstream-lib`.
-
-<!-- section id=git-commit-pr-body-file file=rules/git-commit.md order=0210 harness=neutral lazy=y -->
-## `gh pr create` body containing code → use `--body-file`
-
-Detail: see `~/.claude/docs/git-commit-detail.md#pr-body-file`.
-
 <!-- section id=git-commit-body-file-stdin file=rules/git-commit.md order=0220 harness=claude lazy=y -->
-### When `gh pr create --body-file` is denied
+## When `gh pr create --body-file` is denied
 
 The denial `the body content is unverifiable` (seen 2026-05-07, mode not recorded) is a tool-permission denial, so Blocked Command Boundary (`~/ManagedProjects/setup/.claude/rules/infrastructure.md`) applies as for any other denial. Recovery: present the command as a `!` block with the body inline (next section). Never re-send a denied command as `cat <file> | gh pr create --body-file -`: only the `cat` line is added, so the body stays unseen if it never appeared in the transcript, and only the command's shape changes. To prevent the denial, make the body appear in the transcript first; the inline form does that. Detail: see `~/.claude/docs/git-commit-detail.md#body-file-stdin`.
 
@@ -396,10 +316,6 @@ On a GPG signing error or timeout, hand the user both halves as one fenced block
 
 Never bypass signing with `-c commit.gpgsign=false` unless the user asks. Detail: see `~/.claude/docs/git-commit-detail.md#gpg-signing-failures`.
 
-<!-- section id=git-commit-working-dir-git-check file=rules/git-commit.md order=0260 harness=neutral lazy=n -->
-## Working directory `.git` check before first file write
-
-Detail: see `~/.claude/docs/git-commit-detail.md#working-dir-git-check`.
 <!-- section id=planning-autonomous-execution file=rules/planning.md order=0030 harness=claude lazy=n -->
 ## Autonomous Execution Boundary
 
