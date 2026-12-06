@@ -34,8 +34,8 @@ class CanaryTest(unittest.TestCase):
         for row in rows:
             self.assertIn(row[3], procedures if row in removed else profile)
         self.assertIn('Never add a `Co-Authored-By` trailer', profile)
-        for section in ['git-commit-branch-check-config-edits', 'git-commit-merge-execution',
-                        'git-commit-gpg-signing', 'git-commit-working-dir-git-check']:
+        for section in ['git-commit-branch-check', 'git-commit-merge-execution',
+                        'git-commit-gpg-signing', 'git-commit-recheck-after-background']:
             self.assertIn(next(row[3] for row in rows if row[0] == section), profile)
         review = json.loads((self.destination / 'review.json').read_text())
         self.assertFalse(review['applied'])

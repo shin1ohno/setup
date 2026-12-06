@@ -153,74 +153,14 @@ Before a token, cache or credential probe, or a fixture that relies on 0700 dire
 Detail: see `~/.claude/docs/debugging-detail.md#ancestor-mode-before-owner-only-probe`.
 # Git Commit Format
 
-Start the summary with a `{component}: ` prefix; explain the "why", not just the "what". Keep the subject within 72 characters including the prefix and move the rest to the body; a PR title obeys the same limit because a squash merge makes it the subject. Shortening techniques: `~/.claude/docs/git-commit-detail.md#commit-subject-length`.
+Subject: `{component}: ` prefix, at most 72 characters; a PR title too, since a squash merge makes it the subject.
 
-Always-loaded summary. Examples and origins: `~/.claude/docs/git-commit-detail.md` (on demand — Read it when a section pointer matches).
-
-## Deferred Stubs in PR Description
-
-Detail: see `~/.claude/docs/git-commit-detail.md#deferred-stubs`.
+Examples and origins: `~/.claude/docs/git-commit-detail.md` (on demand — Read it when a section pointer matches).
 
 ## Branch Check Before First Commit
 
-Before writing any file or running `git add` in a task repo, run `git branch --show-current` and `git log --oneline -3`. If the branch is not `main` and was not created for this task (a merged PR branch, unrelated in-flight work, a log with unrelated commits), branch from `origin/main` first — the `&&` is load-bearing (a swallowed fetch failure branches from a stale `origin/main`), so never split the lines:
+Before the first file write (rules and CLAUDE.md edits included) or `git add` in each task repo, check `git branch --show-current`; on a branch not made for this task, branch first with `git fetch origin && git checkout -b fix/<topic> origin/main` in one call. Detail: see `~/.claude/docs/git-commit-detail.md#branch-check-before-first-commit`.
 
-    git fetch origin && \
-      git checkout -b fix/<topic> origin/main
-
-Detail: see `~/.claude/docs/git-commit-detail.md#branch-check-before-first-commit`.
-
-### Config-editing tasks — branch check at first Write, not first commit
-
-When the output is edits to `CLAUDE.md`, `~/.claude/rules/*.md`, or other rules/docs files that accumulate Writes before any `git add`, run `git -C /path/to/repo branch --show-current` **before the FIRST Write**, and cut a fresh branch from `origin/main` first if it is wrong. Detail: see `~/.claude/docs/git-commit-detail.md#config-editing-branch-check`.
-
-### Branch check immediately before `gh pr create`
-
-The branch can drift between commit and PR-create; pass `--head <branch>` so gh ignores the CWD: `gh pr create --base main --head feat/my-branch --title "..." --body-file - <<'EOF' … EOF`. Detail: see `~/.claude/docs/git-commit-detail.md#pr-create-branch-check`.
-
-### Multi-repo tasks
-
-For 2+ repositories, run the branch check **per repository** with `git -C /absolute/path` before the first `git add` in each. Detail: see `~/.claude/docs/git-commit-detail.md#multi-repo-branch-check`.
-
-### Cross-repo propagation: enumerate first
-
-When propagating a value (hostname, SSH key, config entry, endpoint, env var) across repos, grep every likely-affected repo **before writing any file** and put all K branch/PR pairs in the plan. Detail: see `~/.claude/docs/git-commit-detail.md#cross-repo-propagation`.
-
-### A commit message containing `?` / `*` / `[` goes through `-F <file>`, not `-m`
-
-Detail: see `~/.claude/docs/git-commit-detail.md#commit-message-glob-chars`.
-
-### Cherry-pick is a commit operation — branch check applies
-
-Run `git branch --show-current` before `git cherry-pick`; the target must be the intended branch (normally fresh from `origin/main`) — "not main" is not enough. Detail: see `~/.claude/docs/git-commit-detail.md#cherry-pick-branch-check`.
-
-## `index.lock` — 3-point triage before removal
-
-On `index.lock exists`, neither delete it at once nor call it permanent. Remove and retry ONCE only when (a) it is still there after a few seconds, (b) it is 0 bytes with a minutes-old unchanging mtime, and (c) `pgrep -fl git` shows no writer; otherwise wait or use a worktree. For "multiple repos / frequent / cause unknown", suspect a cwd poller (IDE / prompt / statusline) before an autonomous loop. Detail: see `~/.claude/docs/git-commit-detail.md#index-lock-triage`.
-
-## Branch Cleanup Survey
-
-Detail: see `~/.claude/docs/git-commit-detail.md#branch-cleanup-survey`.
-
-## PR Review Comment Exhaustive Fetch
-
-Detail: see `~/.claude/docs/git-commit-detail.md#pr-review-comment-fetch`.
-
-## Stacked PR Merge Guard — retarget downstream PRs before `--delete-branch`
-
-Detail: see `~/.claude/docs/git-commit-detail.md#stacked-pr-merge-guard`.
-
-## Tag a release immediately when fixing auth/security on a downstream-consumed library
-
-Detail: see `~/.claude/docs/git-commit-detail.md#tag-release-downstream-lib`.
-
-## `gh pr create` body containing code → use `--body-file`
-
-Detail: see `~/.claude/docs/git-commit-detail.md#pr-body-file`.
-
-## Working directory `.git` check before first file write
-
-Detail: see `~/.claude/docs/git-commit-detail.md#working-dir-git-check`.
 ## Execution-Host Probe Before Approval
 
 When a plan names the host that runs a step, run every side-effect path that step needs once on that host before asking for approval: commit signing (`echo t | gpg --batch --pinentry-mode error --clearsign`), push auth, and each CLI subcommand and flag it calls (`<tool> <sub> --help | grep -- <flag>`). Write the results into the plan; a version check is not this probe.
