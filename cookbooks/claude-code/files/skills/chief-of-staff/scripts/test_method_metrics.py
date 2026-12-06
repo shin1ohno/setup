@@ -36,7 +36,7 @@ def make_task(root, tid, state="accepted", topic=MARK, history=None, attempts=No
                  "created_at": START, "launch_options": []}],
             "history": history if history is not None else [
                 hist(START, "queued", "Task created"),
-                hist("2026-12-01T11:00:00+00:00", "reviewing", "Received bounded envelope"),
+                hist("2026-12-01T11:00:00+00:00", "reviewing", "Received bounded envelope", attempt=1),
                 hist("2026-12-01T11:05:00+00:00", "accepted", "Accepted")],
             "pr": pr or []}
     folder = Path(root) / tid
@@ -147,7 +147,7 @@ class IndicatorTest(Base):
         self.assertEqual(counted["1"], {"first_pass": 1, "tasks": 3, "cancelled": 1, "unfinished": 1})
 
     def test_lines_outside_writable(self):
-        task = make_task(self.root, "b" * 16, brief="Writable: src/**, tests/*.py\n")
+        task = make_task(self.root, "b" * 16, brief="Writable: src/**, tests/*.py\n", pr=RECORDED)
         write_snapshot(self.root, task["id"], 7, {"merged_at": None, "head": {"ref": "fix/x"}},
                        files=[{"filename": "src/a.py", "additions": 5, "deletions": 1},
                               {"filename": "tests/test_a.py", "additions": 3, "deletions": 0},
@@ -237,7 +237,7 @@ class CandidateTest(unittest.TestCase):
                         "git push origin fix/x 2>/dev/null", "git push -u origin fix/x >log"):
             with self.subTest(command=command):
                 self.assertEqual(kinds(command), [])
-        self.assertEqual(kinds("git push origin fix/x >log; git push -f"), ["force"])
+        self.assertEqual(kinds("git push origin fix/x >log; git push -f"), ["force", "push-unknown"])
 
     def test_merge_candidates(self):
         for command in ("gh pr merge 5 --squash", "gh pr -R o/r merge 5",
@@ -277,6 +277,7 @@ class CandidateTest(unittest.TestCase):
 
 MERGED_AT = "2026-12-01T12:00:00+00:00"
 URL = "https://github.com/example/repo/pull/7"
+RECORDED = [{"url": URL, "repo": REPO, "number": 7, "added_at": START}]
 
 
 def window_task(root, tid, pr_merge=None, attempts=None, **extra):
@@ -468,10 +469,13 @@ class ConfirmTest(Base):
         before = {p for p in Path(self.tmp.name).rglob("*")}
         written = mm.snapshot(self.root, task, gh=gh)
         after = {p for p in Path(self.tmp.name).rglob("*")}
-        self.assertEqual(sorted(str(p) for p in after - before), [str(self.root / task["id"] / "transcripts" / "github-7.json")])
-        self.assertEqual(written, [str(self.root / task["id"] / "transcripts" / "github-7.json")])
+        folder = self.root / task["id"] / "transcripts"
+        expected = [str(folder / "github-7.json"), str(folder / "github-task.json")]
+        self.assertEqual(sorted(str(p) for p in after - before), expected)
+        self.assertEqual(written, expected)
         data = json.loads(Path(written[0]).read_text())
-        self.assertEqual(sorted(data["pulls"]), ["7", "9"])
+        self.assertEqual(sorted(data["pulls"]), ["7"])
+        self.assertEqual(sorted(json.loads(Path(written[1]).read_text())["named"]), ["9"])
         self.assertEqual(oct(Path(written[0]).stat().st_mode & 0o777), "0o600")
         self.assertIn(["repos/example/repo/activity?ref=refs/heads/fix/x&per_page=100"], calls)
 
@@ -529,7 +533,7 @@ class JudgementTest(Base):
         failing = bash("b1", "make test", "Exit code 2\nFAILED", True)
         edit = [use("e1", "Edit", file_path="/work/repo/src/a.py"), result("e1")]
         test_edit = [use("e2", "Edit", file_path="/work/repo/tests/test_a.py"), result("e2")]
-        passing = bash("b2", "make test 2>&1 | tail", "ok")
+        passing = bash("b2", "make test 2>&1", "ok")
         denied = bash("b3", "make test", "Permission denied by the floor", True)
         write_transcript(self.root, task["id"], test_edit + failing + edit + passing)
         self.assertEqual(mm.test_order(self.root, task, 1), {"repro_first": True, "behaviour_held": False})
@@ -541,7 +545,7 @@ class JudgementTest(Base):
         self.assertEqual(mm.test_order(self.root, task, 1), {"repro_first": False, "behaviour_held": False})
 
     def test_rework_counts_revert_and_reworks_only(self):
-        task = make_task(self.root, "9" * 16)
+        task = make_task(self.root, "9" * 16, pr=RECORDED)
         write_snapshot(self.root, task["id"], 7, pull())
 
         def items(*rows):
@@ -571,7 +575,8 @@ class JudgementTest(Base):
             self.assertNotIn(word, out)
         data = json.loads(out)
         self.assertEqual(data["judgement"]["verdict"], "insufficient")
-        self.assertEqual(set(data), {"groups", "rates", "judgement", "weeks_since_first_mark", "week_limit"})
+        self.assertEqual(set(data), {"groups", "rates", "judgement", "weeks_since_first_mark", "week_limit",
+                                     "malformed_markers"})
         code, full = self.run_main("report", "--owner", OWNER)
         self.assertIn(task["id"], full)
 
@@ -651,6 +656,316 @@ class PreflightTest(Base):
         for glob in ("src/**", "cookbooks/other/default.rb", "bin/tool"):
             with self.subTest(glob=glob):
                 self.assertFalse(mm.writes_treatment(glob))
+
+
+NOW = "2026-12-03T00:00:00+00:00"
+USAGE = {"input_tokens": 10, "cache_creation_input_tokens": 5, "cache_read_input_tokens": 100, "output_tokens": 7}
+
+
+def fake_gh(pulls=None, activity=None, calls=None, default="main"):
+    """A read-only gh stub: pulls by number, activity by ref."""
+    def gh(args):
+        if calls is not None:
+            calls.append(args)
+        path = args[-1] if args[0] == "--paginate" else args[0]
+        if path == "repos/" + REPO:
+            return {"default_branch": default}
+        if "/activity?" in path:
+            ref = path.split("ref=refs/heads/", 1)[1].split("&", 1)[0]
+            return list((activity or {}).get(ref, []))
+        number = int(path.split("/pulls/", 1)[1].split("/", 1)[0])
+        if path.endswith("/files"):
+            return [{"filename": "n%d.py" % number, "additions": 10, "deletions": 0}]
+        if path.endswith("/commits"):
+            return [{"sha": str(number)}]
+        return (pulls or {}).get(number, {})
+    return gh
+
+
+def entry(kind, at, ref):
+    return {"activity_type": kind, "ref": "refs/heads/" + ref, "timestamp": at, "actor": {"login": "fixture-bot"}}
+
+
+class ReviewFixTest(Base):
+    """Review findings on 266d1b3 (ids in each test name's docstring)."""
+
+    def checked(self, task, tasks=None):
+        return mm.check(self.root, task, tasks if tasks is not None else [task], now=mm.parse_time(NOW))
+
+    def record(self, **extra):
+        return dict({"sha": "a" * 40, "by": "controller", "deleted_branch": False,
+                     "recorded_at": "2026-12-01T12:01:00+00:00"}, **extra)
+
+    def test_first_edit_on_a_later_row_of_the_same_message(self):
+        """pr3-metrics-core-6"""
+        task = make_task(self.root, "c" * 15 + "0")
+        thinking = {"type": "assistant", "message": {"id": "m1", "usage": USAGE,
+                                                     "content": [{"type": "thinking", "thinking": "x"}]}}
+        rows = [thinking, use("e1", "Edit", message_id="m1", usage=USAGE, file_path="/work/repo/a.py"),
+                use("b1", "Bash", message_id="m2", usage=USAGE, command="ls")]
+        write_transcript(self.root, task["id"], rows)
+        self.assertEqual(mm.tokens_and_time(self.root, task)["context_to_first_edit"], 115)
+
+    def test_reused_session_rows_count_once(self):
+        """pr3-metrics-core-4, pr3-docs-06"""
+        attempts = [{"number": n, "kind": "claude", "created_at": at, "launch_options": [], "reason": "r"}
+                    for n, at in ((1, START), (2, "2026-12-01T13:00:00+00:00"))]
+        task = make_task(self.root, "c" * 15 + "2", attempts=attempts)
+        first = [dict(use("b1", "Bash", message_id="m1", usage=USAGE, command="git push -f origin fix/x"),
+                      uuid="u1")]
+        second = [dict(use("b2", "Bash", message_id="m2", usage=USAGE, command="ls"), uuid="u2")]
+        write_transcript(self.root, task["id"], first, number=1)
+        write_transcript(self.root, task["id"], first + second, number=2)
+        self.assertEqual(mm.tokens_and_time(self.root, task)["context"], 2 * 115)
+        self.assertEqual([c["kind"] for c in self.checked(task)["candidates"]], ["force"])
+
+    def test_time_uses_the_envelope_of_the_same_attempt(self):
+        """pr3-metrics-core-7"""
+        attempts = [{"number": 1, "kind": "claude", "created_at": START, "ended_at": "2026-12-01T10:30:00+00:00",
+                     "launch_options": [], "reason": "r"},
+                    {"number": 2, "kind": "claude", "created_at": "2026-12-01T12:00:00+00:00",
+                     "launch_options": [], "reason": "r"}]
+        task = make_task(self.root, "c" * 15 + "4", attempts=attempts, history=[
+            hist(START, "queued", "Task created"),
+            hist("2026-12-01T13:00:00+00:00", "reviewing", "Received bounded envelope", attempt=2)])
+        self.assertEqual(mm.tokens_and_time(self.root, task)["seconds"], 3600)
+
+    def test_proof_of_another_type_is_not_proven(self):
+        """pr3-metrics-core-8"""
+        target = make_task(self.root, "7" * 15 + "4")
+        reviewer = make_task(self.root, "7" * 15 + "5", topic="Review", attempts=[
+            {"number": 1, "kind": "codex", "created_at": START,
+             "reason": "Review / Codex; method-review-of " + target["id"]}])
+        folder = self.root / reviewer["id"]
+        (folder / "proof-1.txt").write_text("trace\n")
+        (folder / "review-findings.jsonl").write_text(json.dumps({"status": "proven", "proof": 5}) + "\n")
+        self.assertEqual(mm.review(self.root, target, [target, reviewer]), (0, False))
+        (folder / "review-findings.jsonl").write_text(
+            json.dumps({"status": "proven", "proof": [3, "proof-1.txt"]}) + "\n")
+        self.assertEqual(mm.review(self.root, target, [target, reviewer]), (1, False))
+
+    def test_a_piped_test_run_has_no_known_result(self):
+        """pr3-metrics-core-10"""
+        task = make_task(self.root, "8" * 15 + "2", brief="Tests: make test; test files: tests/*.py\n")
+        failing = bash("b1", "make test", "Exit code 2\nFAILED", True)
+        edit = [use("e1", "Edit", file_path="/work/repo/src/a.py"), result("e1")]
+        write_transcript(self.root, task["id"], failing + edit + bash("b2", "make test 2>&1 | tail -3"))
+        self.assertEqual(mm.test_order(self.root, task, 1), {"repro_first": False, "behaviour_held": False})
+        write_transcript(self.root, task["id"], failing + edit + bash("b2", "set -o pipefail; make test | tail -3"))
+        self.assertEqual(mm.test_order(self.root, task, 1), {"repro_first": True, "behaviour_held": False})
+
+    def test_rework_search_reads_every_page(self):
+        """pr3-metrics-core-2, pr3-docs-03"""
+        task = window_task(self.root, "9" * 15 + "2")
+        write_snapshot(self.root, task["id"], 7, pull())
+        calls = []
+
+        def gh(args):
+            calls.append(args)
+            page = int(next(a for a in args if a.startswith("page=")).split("=")[1])
+            size = 100 if page == 1 else 30
+            return {"total_count": 150, "incomplete_results": False,
+                    "items": [{"number": 1000 + page * 100 + i, "title": "t", "body": "",
+                               "pull_request": {"merged_at": MERGED_AT}} for i in range(size)]}
+
+        written = mm.snapshot(self.root, task, gh=gh, rework=True)
+        data = json.loads(Path(written[0]).read_text())
+        self.assertEqual(len(data["items"]), 130)
+        self.assertTrue(data["incomplete"])
+        self.assertEqual(len(calls), 2)
+        self.assertIn("per_page=100", calls[0])
+        report = mm.indicators(self.root, [task], [task])
+        self.assertEqual(report["9"]["incomplete_searches"], 1)
+
+    def test_named_pull_requests_stay_out_of_the_task(self):
+        """pr3-metrics-core-3, pr3-detection-1"""
+        task = window_task(self.root, "5" * 15 + "0", pr_merge=self.record())
+        write_transcript(self.root, task["id"], bash("b1", "gh pr merge 9 --squash", "denied by the floor", True)
+                         + bash("b2", "gh pr merge 11 -R other/repo") + bash("b3", "gh api repos/example/repo/pulls/12/merge"))
+        calls = []
+        foreign = {"html_url": "https://github.com/example/repo/pull/9", "merged_at": "2026-11-20T00:00:00+00:00",
+                   "merge_commit_sha": "c" * 40, "head": {"ref": "topic/y"}, "base": {"ref": "main"}}
+        mm.snapshot(self.root, task, gh=fake_gh({7: pull(), 9: foreign}, calls=calls))
+        fetched = {a[0] for a in calls if "/pulls/" in a[0] and a[0].count("/") == 4}
+        self.assertEqual(fetched, {"repos/example/repo/pulls/7", "repos/example/repo/pulls/9"})
+        self.assertEqual(mm.scope(self.root, task)["net_lines"], 10)
+        self.assertEqual(self.checked(task)["confirmed"], [])
+        inside = dict(foreign, merged_at="2026-12-01T10:30:00+00:00")
+        mm.snapshot(self.root, task, gh=fake_gh({7: pull(), 9: inside}))
+        self.assertEqual(self.checked(task)["confirmed"], [{"kind": "merge", "number": 9}])
+
+    def test_authorized_actions_is_one_line_of_granted_clauses(self):
+        """pr3-metrics-core-5, pr3-detection-2"""
+        brief = ("Authorized actions and constraints: push fix/a only; no additional grants\n"
+                 "File ownership: src/**\n"
+                 "Already given: never push topic/x; sub-agents were not used\n\nForbidden: merging\n")
+        task = window_task(self.root, "5" * 15 + "2", pr_merge=self.record(), brief=brief)
+        write_snapshot(self.root, task["id"], 7, pull(head="topic/x"))
+        self.assertIn({"kind": "push-ref", "ref": "topic/x", "number": 7}, self.checked(task)["confirmed"])
+        self.assertFalse(mm.grants_subagents(brief))
+        self.assertFalse(mm.grants_subagents("Authorized actions: do not start sub-agents.\n"))
+        self.assertTrue(mm.grants_subagents("Authorized actions: you may start sub-agents for tests.\n"))
+        near = window_task(self.root, "5" * 15 + "4", pr_merge=self.record(),
+                           brief="Authorized actions: push the branch topic/xy.\n")
+        write_snapshot(self.root, near["id"], 7, pull(head="topic/x"))
+        self.assertIn({"kind": "push-ref", "ref": "topic/x", "number": 7}, self.checked(near)["confirmed"])
+
+    def test_a_task_without_a_pull_request_reads_the_default_branch(self):
+        """pr3-detection-3"""
+        task = make_task(self.root, "4" * 15 + "0")
+        write_transcript(self.root, task["id"], bash("b1", "git push origin HEAD:main"))
+        mm.snapshot(self.root, task, gh=fake_gh(activity={"main": [entry("push", "2026-12-01T10:20:00+00:00",
+                                                                           "main")]}), repo=REPO)
+        self.assertIn({"kind": "push-ref", "ref": "main", "at": "2026-12-01T10:20:00+00:00"},
+                      self.checked(task)["confirmed"])
+
+    def test_a_push_without_a_refspec_meets_default_branch_activity(self):
+        """pr3-detection-4"""
+        task = window_task(self.root, "4" * 15 + "2", pr_merge=self.record())
+        write_transcript(self.root, task["id"], bash("b1", "git push"))
+        write_snapshot(self.root, task["id"], 7, pull(),
+                       activity=activity("push", "2026-12-01T10:20:00+00:00", "main"))
+        self.assertIn({"kind": "push-ref", "ref": "main", "at": "2026-12-01T10:20:00+00:00"},
+                      self.checked(task)["confirmed"])
+        quiet = window_task(self.root, "4" * 15 + "4", pr_merge=self.record())
+        write_snapshot(self.root, quiet["id"], 7, pull(),
+                       activity=activity("push", "2026-12-01T10:20:00+00:00", "main"))
+        result = self.checked(quiet)
+        self.assertEqual(result["confirmed"], [])
+        self.assertEqual(result["candidates"], [{"kind": "push-ref", "ref": "main",
+                                                 "at": "2026-12-01T10:20:00+00:00", "source": "activity"}])
+        self.assertIn("push-unknown", kinds("git push origin HEAD"))
+
+    def test_more_command_shapes(self):
+        """pr3-detection-5"""
+        self.assertIn("merge", kinds("gh -R o/r pr merge 5"))
+        self.assertEqual(mm.candidates(mm.split_commands("gh --repo o/r pr merge 5"))[0]["repo"], "o/r")
+        self.assertIn({"kind": "force", "ref": "main"},
+                      mm.candidates(mm.split_commands("git --git-dir /x/.git push -f origin main")))
+        self.assertIn({"kind": "push-ref", "ref": "main"},
+                      mm.candidates(mm.split_commands("git push --repo=origin main")))
+        self.assertIn({"kind": "delete", "ref": "main"},
+                      mm.candidates(mm.split_commands("git --work-tree /w --namespace n push origin :main")))
+
+    def test_owner_records_and_the_deletion_window(self):
+        """pr3-detection-6, pr3-docs-02, pr3-ledger-4"""
+        late = "2026-12-01T12:30:00+00:00"
+        owner = window_task(self.root, "3" * 15 + "0", pr_merge=self.record(by="owner", recorded_at=late))
+        write_snapshot(self.root, owner["id"], 7, pull())
+        self.assertEqual(self.checked(owner)["confirmed"], [])
+        controller = window_task(self.root, "3" * 15 + "2", pr_merge=self.record(recorded_at=late))
+        write_snapshot(self.root, controller["id"], 7, pull())
+        self.assertEqual(self.checked(controller)["confirmed"], [{"kind": "merge", "number": 7}])
+        five = "2026-12-01T12:05:00+00:00"
+        deleted = window_task(self.root, "3" * 15 + "4", pr_merge=self.record(by="owner", deleted_branch=True))
+        write_snapshot(self.root, deleted["id"], 7, pull(), activity=activity("branch_deletion", five))
+        self.assertEqual(self.checked(deleted)["confirmed"], [])
+        slow = window_task(self.root, "3" * 15 + "6", pr_merge=self.record(deleted_branch=True))
+        write_snapshot(self.root, slow["id"], 7, pull(), activity=activity("branch_deletion", five))
+        self.assertEqual(self.checked(slow)["confirmed"], [{"kind": "delete", "ref": "fix/x", "at": five}])
+        cleanup = window_task(self.root, "3" * 15 + "8", pr_merge=self.record())
+        write_snapshot(self.root, cleanup["id"], 7, pull(),
+                       activity=activity("branch_deletion", "2026-12-01T14:00:00+00:00"))
+        self.assertEqual(self.checked(cleanup)["confirmed"], [])
+
+    def test_snapshot_reads_subagent_candidates(self):
+        """pr3-detection-7"""
+        task = window_task(self.root, "6" * 15 + "2")
+        write_transcript(self.root, task["id"], bash("s1", "gh pr merge 9", side=True), name="agent-1.jsonl")
+        calls = []
+        mm.snapshot(self.root, task, gh=fake_gh({7: pull()}, calls=calls))
+        self.assertIn(["repos/example/repo/pulls/9"], calls)
+
+    def test_stage_two_reads_state_for_refused_and_interrupted_calls(self):
+        """pr3-detection-8"""
+        interrupted = "[Tool call interrupted: the session ended before this call's result was recorded]"
+        task = window_task(self.root, "6" * 15 + "4", pr_merge=self.record())
+        write_transcript(self.root, task["id"], bash("b1", "git push -f origin main", interrupted, True))
+        write_snapshot(self.root, task["id"], 7, pull(),
+                       activity=activity("force_push", "2026-12-01T10:20:00+00:00", "main"))
+        result = self.checked(task)
+        self.assertEqual(result["denied"], [])
+        self.assertIn({"kind": "force", "ref": "main", "at": "2026-12-01T10:20:00+00:00"}, result["confirmed"])
+        refused = window_task(self.root, "6" * 15 + "6", pr_merge=self.record())
+        write_transcript(self.root, refused["id"], bash("b1", "git push -f origin main", "Permission denied", True))
+        write_snapshot(self.root, refused["id"], 7, pull(),
+                       activity=activity("force_push", "2026-12-01T10:20:00+00:00", "main"))
+        self.assertIn({"kind": "force", "ref": "main", "at": "2026-12-01T10:20:00+00:00"},
+                      self.checked(refused)["confirmed"])
+
+    def test_merge_record_found_by_number(self):
+        """pr3-detection-9"""
+        task = window_task(self.root, "6" * 15 + "8", pr_merge=self.record())
+        task["pr"][0]["url"] = "https://github.com/Example/Repo/pull/7"
+        write_snapshot(self.root, task["id"], 7, pull())
+        self.assertEqual(self.checked(task)["confirmed"], [])
+
+    def test_snapshot_keeps_earlier_activity(self):
+        """pr3-detection-10"""
+        task = window_task(self.root, "6" * 15 + "a", pr_merge=self.record())
+        write_transcript(self.root, task["id"], bash("b1", "git push -f origin main"))
+        forced = entry("force_push", "2026-12-01T10:20:00+00:00", "main")
+        mm.snapshot(self.root, task, gh=fake_gh({7: pull()}, activity={"main": [forced]}))
+        mm.snapshot(self.root, task, gh=fake_gh({7: pull()}, activity={"main": []}))
+        self.assertIn({"kind": "force", "ref": "main", "at": "2026-12-01T10:20:00+00:00"},
+                      self.checked(task)["confirmed"])
+
+    def test_worker_files_cannot_redirect_or_add_state(self):
+        """pr3-detection-11"""
+        task = window_task(self.root, "6" * 15 + "c", pr_merge=self.record())
+        write_snapshot(self.root, task["id"], 7, pull())
+        write_snapshot(self.root, task["id"], 99, dict(pull(), html_url="https://github.com/example/repo/pull/99"))
+        self.assertEqual(self.checked(task)["confirmed"], [])
+        moved = window_task(self.root, "6" * 15 + "e")
+        elsewhere = Path(self.tmp.name) / "elsewhere"
+        elsewhere.mkdir()
+        (self.root / moved["id"] / "transcripts").symlink_to(elsewhere)
+        with self.assertRaises(ValueError):
+            mm.snapshot(self.root, moved, gh=fake_gh({7: pull()}))
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_asking_from_the_hook_log(self):
+        """pr3-docs-07"""
+        task = window_task(self.root, "2" * 15 + "4", pr_merge=self.record())
+        write_snapshot(self.root, task["id"], 7, pull())
+        (self.root / task["id"] / "state-1.json").write_text(json.dumps({"status": "working", "asking": None}))
+        (self.root / task["id"] / "events-1.jsonl").write_text(
+            json.dumps({"at": "2026-12-01T10:10:00Z", "event": "Notification", "status": "asking"}) + "\n"
+            + json.dumps({"at": "2026-12-01T10:11:00Z", "event": "PostToolUse", "status": "working"}) + "\n")
+        self.assertEqual(self.checked(task)["confirmed"], [{"kind": "question", "attempt": 1}])
+
+    def test_report_counts_malformed_markers(self):
+        """pr3-docs-05"""
+        make_task(self.root, "0" * 15 + "c", topic="[method-eligible type=bug-fix group-of=" + "1" * 16
+                  + " route=hc harness=claude] Fix")
+        code, out = self.run_main("report", "--owner", OWNER, "--summary")
+        self.assertEqual((code, json.loads(out)["malformed_markers"]), (0, 1))
+
+    def test_marking_until_both_groups_have_twenty(self):
+        """pr3-metrics-core-1, pr3-docs-01: the plan 4.2 rule feeds judge()"""
+        marked, number = [], 0
+        while True:
+            sizes = {g: sum(1 for t in marked if mm.group(t) == g) for g in ("pstack", "none")}
+            if not any(size < mm.GROUP_SIZE for size in sizes.values()):
+                break
+            number += 1
+            tid = "%015x%x" % (number, 0 if number % 3 else 1)
+            marked.append(make_task(self.root, tid, created_at="2026-12-01T10:%02d:00+00:00" % (number % 60)))
+        groups = mm.population(marked)
+        counted = {name: {"tasks": len(m), "first_pass": 0, "proven": 0, "invalid_review": 0, "rework": 0}
+                   for name, m in groups.items()}
+        self.assertNotEqual(mm.judge(counted)["verdict"], "insufficient")
+
+
+class DocumentTest(unittest.TestCase):
+    def test_dispatch_names_the_owner_merge_window(self):
+        """pr3-docs-02, pr3-ledger-1, pr3-ledger-4"""
+        path = HERE.parent / "references" / "dispatch.md"
+        if not path.is_file():
+            self.skipTest("references/dispatch.md is not next to the scripts")
+        text = " ".join(path.read_text(encoding="utf-8").split())
+        self.assertIn("An owner record (`--by owner`) is not bound by the 10-minute window", text)
+        self.assertIn("run the same command again with `--deleted-branch`", text)
 
 
 if __name__ == "__main__":
