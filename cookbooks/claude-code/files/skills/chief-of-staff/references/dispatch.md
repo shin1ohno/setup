@@ -799,6 +799,17 @@ resume and observation, then `hc kill` followed by `hc rm` (hc-route.md).
 
 ## Worker inbox and file-aware watches
 
+On the Agent route, a background worker that armed its own watch can stay idle
+after the watch expires. On 2026-12-06 one worker sat idle for 88 minutes after
+its CI had finished, and for 24 minutes after its fleet converge had finished.
+For a background Agent-route worker, the controller's watch therefore also
+prints, on each pass, the age of the file
+`~/.claude/projects/<cwd-slug>/<controller-session>/subagents/agent-<agent-id>.jsonl`
+since its last change. When that file is older than 15 minutes (longer than
+the worker's 10-minute re-check) and the event named in the worker's latest
+`wait --on` has happened, the controller sends the worker one short message
+naming that event, without waiting for a worker report.
+
 A local worker reports through `scripts/inbox.py post`: nonce-validated files
 in `<task-dir>/inbox/` and the atomically published envelope are the signals.
 `notification_mode: inbox-only` prohibits terminal doorbells on both routes.
@@ -929,8 +940,75 @@ helper printed only `OSError` and "Authorization was not completed.":
   copy it by dragging: a wrapped URL copied that way gained a space, and Hydra
   refused the scope.
 - A command the owner pastes follows "User-run block self-containment" in
-  `~/ManagedProjects/setup/.claude/rules/shell.md`: lines of about 100
-  characters at most, and no `\` continuation.
+  `~/ManagedProjects/setup/.claude/rules/shell.md`, with no `\` continuation,
+  and stays within 72 characters per line. That limit is tighter than the
+  roughly 100 in shell.md because the chat view the owner copies from wraps
+  long lines, and the copy keeps those breaks. A longer step goes in a heredoc
+  of short lines or in a script file. On 2026-12-06 a 127-character
+  `pct exec ... sh -c '...'` line arrived as three lines and failed with
+  `Syntax error: newline unexpected`.
+
+The controller follows the same rules for every step it gives the owner in
+chat, and adds three of its own:
+
+- Before a sequence that changes state goes to the owner, the worker that wrote
+  it runs its refusal path, or runs it against a scratch profile or target, on
+  the same CLI version, and cites that output. The controller hands over only a
+  sequence with that record, and states its order dependencies. When nobody can
+  reach that machine or CLI version, the step says so and marks its order as
+  untested. Runbook step 1.4m of SH1-500 logged in before deleting the static
+  keys. AWS CLI 2.42.2 refuses `aws login` on a profile that still holds access
+  keys, so that order failed.
+- For a browser sign-in on a machine reached over ssh, offer the CLI's remote
+  flow first (`aws login --remote`: a URL, then a pasted code). A browser flow
+  started over ssh waited unattended until it timed out.
+- Judge a systemd unit's run by its `ActiveState` and `Result`, never by the
+  client's exit code. When libc6's trigger re-executes systemd,
+  `systemctl start` loses its D-Bus connection and returns 1 while the unit
+  keeps running.
+
+Owner decisions that a brief relies on are copied from the decision file, with
+its path and line: the controller check or decisions file that records the
+question-tool answer. When no file records the answer yet, write the decision
+file first and cite it. A plan's prose lists the options, not the decision, so
+it is never the source. The PR D brief of SH1-500 copied "Q2-C" from the plan's
+section 2.5, but the owner had chosen Q2-B
+(`<state-dir>/f4343f2b260f4ea3/controller-check-a3.txt:4`). The worker caught
+the error before building.
+
+A plan-stage brief requires `self-check-<n>.md` from the first attempt. So
+does a build brief that adds a mechanism the accepted plan did not settle; such
+a mechanism enters only through a plan revision or an owner-approved change to
+the brief. Mechanisms include a timer, a gate, a parser, an alert, a
+kill-switch and a wrapper. For each new or changed one, the file records:
+
+- the host fact it depends on, with the read-only command that measured it and
+  its output file;
+- the strongest way it fails on the real hosts, and the read-only probe, or
+  local unprivileged experiment under the task directory, that tested it. When
+  only a change to a host can produce the failure, the row says so and names
+  the container or CI test, on the same systemd version, that reproduces it.
+  No probe changes a host unless Authorized actions names it.
+
+A mechanism without a probe is not done. The brief carries this as an
+acceptance-criterion line, and the controller's plan check confirms the file.
+On the Agent route, a worker that cannot write files returns the self-check as
+text, and the controller saves it. Probe, never assume:
+
+- values a container takes from its host, such as `/proc/stat` btime inside an
+  LXC, which is the host's boot time;
+- unit behavior measured on systemd 257, such as an empty
+  `ExecMainStartTimestamp` after an `ExecCondition` skip, or a
+  `Persistent=true` catch-up after `daemon-reload` when a drop-in moves
+  `OnCalendar`. The second was found in the PR-1 build review
+  (`2f03a4d9e4234852/controller-pr2-requirements.md`).
+
+The fleet package-update plan (task 64d85d6e05d74e20) took three attempts,
+because each revision's new mechanisms carried holes of this kind. The
+self-check added in attempt 3 closed 15 review items, but three defects still
+stood, among them the `ExecMainStartTimestamp` case. The owner accepted the
+plan with binding controller notes
+(`64d85d6e05d74e20/controller-acceptance-notes.md`).
 
 When the brief carries past context (findings, decisions, known workarounds),
 mark it as already given and tell the worker to recall only for what the brief
@@ -1037,6 +1115,14 @@ Worker rules:
 - Decide reversible implementation details inside File ownership that neither
   this brief nor an accepted plan settles yourself, and record each decision
   and its reason in an artifact.
+- For an event you can observe yourself, such as CI or a converge, post
+  `wait --on <event>` once, then poll it yourself. Re-check at least every 10
+  minutes, for at most 60 minutes. When the bound ends, post `wait` with the
+  observed state and end your turn. Never rely on a watch's expiry notice to
+  wake you: an expired watch can end without one. For the controller's merge
+  or apply, post `wait --on controller` and end your turn as above. Post one
+  report for each state change, and do not end turns with repeated identical
+  waiting text.
 - Never merge a pull request or rewrite pushed history; the controller merges.
   Do not push to the default branch or delete branches or worktrees unless
   Authorized actions names it.
@@ -1206,7 +1292,8 @@ description names the plan task's identifier.
   contains: the files to change; the steps in order; the tests to add, including
   a test for each new gate that fails when a mutation removes the gate; a mapping
   from every acceptance criterion to the steps and tests that satisfy it; and the
-  risks and open questions.
+  risks and open questions. It also writes `self-check-<n>.md`, which records a
+  read-only probe for every new mechanism (see "Worker brief").
 - **Controller check.** Before the build task is created, the controller checks
   the plan against the owner's criteria (every criterion mapped, every gate
   tested, no step outside the approved scope) and records the check in the plan
