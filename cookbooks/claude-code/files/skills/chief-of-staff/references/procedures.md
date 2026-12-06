@@ -243,3 +243,17 @@ then `hc rm`); see hc-route.md and dispatch.md for resume commands.
 Retire an hc worker with `scripts/retire-worker.sh` (hc-route.md, "Cleanup"),
 which runs kill, the wait for `finished`, `placement-prune` and `hc rm` in order
 and stops before `hc rm` when the prune fails.
+
+## Reconcile ledger drift
+
+At controller start and before each owner report, run
+`python3 scripts/reconcile-scan.py --owner <verified-owner>`. It is read-only and writes
+`reconcile-report.json` under the state directory. It reports non-terminal tasks whose pull
+requests are all merged (`merged-pr`), `needs-user` tasks idle for 72 hours (`stale`) and
+`linear-audit` lag (`linear-lag`).
+
+Put each finding to the owner in one question: cancel, restart a worker for a normal accept, or
+keep waiting. A waiver needs that answer. Close in this order, one step per call: closing
+comment, Linear state, `linear-state`, then `update`. `needs-user` cannot reach `accepted`
+without a live worker's `observe`; `cancelled` can. When only owner device checks remain after a
+merge, file them as a separate task instead of leaving the merged task in `needs-user`.
