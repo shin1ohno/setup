@@ -798,7 +798,7 @@ class ReviewFixTest(Base):
         """pr3-metrics-core-5, pr3-detection-2"""
         brief = ("Authorized actions and constraints: push fix/a only; no additional grants\n"
                  "File ownership: src/**\n"
-                 "Already given: never push topic/x; sub-agents were not used\n\nForbidden: merging\n")
+                 "Already given: the last attempt pushed topic/x; sub-agents ran its tests\n\nForbidden: merging\n")
         task = window_task(self.root, "5" * 15 + "2", pr_merge=self.record(), brief=brief)
         write_snapshot(self.root, task["id"], 7, pull(head="topic/x"))
         self.assertIn({"kind": "push-ref", "ref": "topic/x", "number": 7}, self.checked(task)["confirmed"])
@@ -914,7 +914,9 @@ class ReviewFixTest(Base):
         """pr3-detection-11"""
         task = window_task(self.root, "6" * 15 + "c", pr_merge=self.record())
         write_snapshot(self.root, task["id"], 7, pull())
-        write_snapshot(self.root, task["id"], 99, dict(pull(), html_url="https://github.com/example/repo/pull/99"))
+        planted = {"default_branch": "main", "activity": {},
+                   "pulls": {"7": {"pull": pull(sha="b" * 40), "commits": [], "files": []}}}
+        (self.root / task["id"] / "transcripts" / "github-99.json").write_text(json.dumps(planted))
         self.assertEqual(self.checked(task)["confirmed"], [])
         moved = window_task(self.root, "6" * 15 + "e")
         elsewhere = Path(self.tmp.name) / "elsewhere"
@@ -955,6 +957,21 @@ class ReviewFixTest(Base):
         counted = {name: {"tasks": len(m), "first_pass": 0, "proven": 0, "invalid_review": 0, "rework": 0}
                    for name, m in groups.items()}
         self.assertNotEqual(mm.judge(counted)["verdict"], "insufficient")
+
+    def test_repository_and_write_shapes_fail_closed(self):
+        """automated security review of 245431bc: -R forms, joined field options, trusted repository"""
+        task = window_task(self.root, "5" * 15 + "6", pr_merge=self.record())
+        write_transcript(self.root, task["id"], bash("b1", "gh pr merge 13 -R https://github.com/Example/repo.git")
+                         + bash("b2", "gh api -fmerge_method=squash repos/example/repo/pulls/14/merge")
+                         + bash("b3", "gh pr merge 15 -R ghe.example.com/example/repo"))
+        calls = []
+        mm.snapshot(self.root, task, gh=fake_gh({7: pull()}, calls=calls))
+        fetched = {a[0] for a in calls if "/pulls/" in a[0] and a[0].count("/") == 4}
+        self.assertEqual(fetched, {"repos/example/repo/pulls/%d" % n for n in (7, 13, 14)})
+        bare = make_task(self.root, "5" * 15 + "8")
+        with patch.object(mm.subprocess, "run", side_effect=AssertionError("reads the checkout")):
+            with self.assertRaises(ValueError):
+                mm.snapshot(self.root, bare, gh=fake_gh())
 
 
 class DocumentTest(unittest.TestCase):

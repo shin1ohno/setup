@@ -3,7 +3,7 @@
 
 preflight --task ID --owner OWNER --checkout PATH
     Capability checks for one marked task; exit 1 naming the first failed check.
-snapshot --task ID --owner OWNER [--rework]
+snapshot --task ID --owner OWNER [--rework] [--repo OWNER/REPO]
     Save GitHub state to <task-dir>/transcripts/github-<n>.json per recorded pull
     request and github-task.json (default branch, named pull requests); with
     --rework: rework.json for the 14 days after the merge. The only subcommand
@@ -464,7 +464,7 @@ def pull_target(words):
 
 
 def api_writes(rest):
-    """gh api sends PUT, POST or PATCH: an explicit method, or fields without one (gh then uses POST)."""
+    """gh api may write: any explicit method but GET, or field options (joined forms too) without one."""
     method = None
     for index, word in enumerate(rest):
         if word in ("-X", "--method") and index + 1 < len(rest):
@@ -473,9 +473,8 @@ def api_writes(rest):
             method = word.split("=", 1)[1].upper()
         elif word.startswith("-X") and len(word) > 2:
             method = word[2:].upper()
-    fields = any(w in ("-f", "-F", "--field", "--raw-field", "--input")
-                 or w.startswith(("--field=", "--raw-field=", "--input=")) for w in rest)
-    return method in ("PUT", "POST", "PATCH") or (method is None and fields)
+    fields = any(w.startswith(("-f", "-F", "--field", "--raw-field", "--input")) for w in rest)
+    return method != "GET" and (method is not None or fields)
 
 
 def candidates(argvs):
@@ -839,10 +838,17 @@ def write_private(folder, name, data):
     return folder / name
 
 
-def origin_repo(cwd):
-    proc = subprocess.run(["git", "-C", str(cwd), "remote", "get-url", "origin"], capture_output=True,
-                          text=True, timeout=30)
-    return github_repo(proc.stdout.strip()) if proc.returncode == 0 else None
+def same_repo(value, repo):
+    """A gh -R value may name the task's repository ([https://][github.com/]owner/repo[.git]).
+
+    Only another owner/repo, or another host's host/owner/repo, is a different repository; any value that
+    cannot be read as either is fetched (fail closed).
+    """
+    text = re.sub(r"^https?://", "", value.strip()).removesuffix("/").removesuffix(".git")
+    text = text[len("github.com/"):] if text.casefold().startswith("github.com/") else text
+    if re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+", text):
+        return text.casefold() == repo.casefold()
+    return not re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]+/[A-Za-z0-9-]+/[A-Za-z0-9._-]+", text)
 
 
 def search_all(gh, query):
@@ -876,9 +882,9 @@ def snapshot(root, task, gh=gh_api, rework=False, now=None, repo=None):
         found += command_candidates(tool_calls(transcript_rows(root, task, number))
                                     + tool_calls(subagent_rows(root, task, number)))
     entries = task.get("pr") or []
-    repo = entries[0]["repo"] if entries else (repo or origin_repo(task.get("cwd") or "."))
+    repo = entries[0]["repo"] if entries else repo
     if not repo:
-        raise ValueError("no recorded pull request and no github.com origin for task " + task["id"])
+        raise ValueError("task %s has no recorded pull request: pass --repo <owner>/<repo>" % task["id"])
     if rework:
         merged = [parse_time(p["pull"]["merged_at"]) for p in snapshots(root, task).values()
                   if (p.get("pull") or {}).get("merged_at")]
@@ -914,7 +920,7 @@ def snapshot(root, task, gh=gh_api, rework=False, now=None, repo=None):
         written.append(str(write_private(folder, name, data)))
     recorded = {e["number"] for e in entries}
     numbers = sorted({c["number"] for c in found if c["kind"] == "merge" and c.get("number")
-                      and (not c.get("repo") or c["repo"].casefold() == repo.casefold())} - recorded)
+                      and (not c.get("repo") or same_repo(c["repo"], repo))} - recorded)
     refs = {default} if default else set()
     refs |= {c["ref"] for c in found if c["kind"] in ("push-ref", "force", "delete") and c.get("ref")
              and not str(c["ref"]).startswith("--")}
@@ -1341,6 +1347,7 @@ def parser():
         cmd.add_argument("--task", required=True)
         cmd.add_argument("--owner", required=True)
     sub.choices["snapshot"].add_argument("--rework", action="store_true")
+    sub.choices["snapshot"].add_argument("--repo", help="owner/repo of a task without a recorded pull request")
     rep = sub.add_parser("report", help="Indicators and violation rates by group and harness; writes nothing")
     rep.add_argument("--owner", required=True)
     rep.add_argument("--summary", action="store_true", help="counts, rates and the verdict only")
@@ -1365,7 +1372,7 @@ def main(argv=None):
         tasks = ledger_tasks(root) if root.is_dir() else []
         if args.command == "snapshot":
             task = owned_task(root, args)
-            print(json.dumps({"written": snapshot(root, task, rework=args.rework)}))
+            print(json.dumps({"written": snapshot(root, task, rework=args.rework, repo=args.repo)}))
             return 0
         if args.command == "check":
             result = check(root, owned_task(root, args), tasks)

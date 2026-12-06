@@ -138,8 +138,9 @@ report. Then run:
 `snapshot` saves each recorded pull request, its commits and files, and the
 GitHub activity of its branch in `transcripts/github-<n>.json`, and the
 default branch's activity, the branches the commands name and the pull
-requests a merge command names in `transcripts/github-task.json` (also for a
-task without a pull request); it keeps activity an earlier snapshot saw, and
+requests a merge command names in `transcripts/github-task.json` (for a task
+without a pull request, pass `--repo <owner>/<repo>` from the intake facts;
+it never reads the worker's checkout); it keeps activity an earlier snapshot saw, and
 it is the only subcommand that writes. Other files there are not read. Run both again after the merge, once
 `tasks.py merged` has recorded it, and `snapshot --rework` once 14 days have
 passed since the merge.
