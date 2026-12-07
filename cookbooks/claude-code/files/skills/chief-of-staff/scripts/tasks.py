@@ -204,6 +204,8 @@ def parser():
     new.add_argument("--owner-request-ref", type=Path, required=True)
     new.add_argument("--action-id", type=nonempty, required=True)
     new.add_argument("--workspace-mode", choices=("repository_read", "repository_write", "no_repository"), required=True)
+    new.add_argument("--task-kind", choices=("build", "plan", "ops", "research", "review"), default=None,
+                     help="Optional task kind; read-only review tasks skip the controller check gate")
     new.add_argument("--continues-task", type=nonempty)
     new.add_argument("--predecessor-task", type=nonempty)
     new.add_argument("--max-attempts", type=positive, default=3)
@@ -967,6 +969,31 @@ def check_file(path, task, root):
     finally:
         os.close(descriptor)
     return str(resolved), digest.hexdigest()
+
+
+READ_ONLY_REVIEW_TOPIC_RE = re.compile(
+    r"^(?:adversarial\s+review|re-?review|rereview|merge[- ]gate|code\s+review|pr\s+review|plan\s+review|design\s+review|review\b|sh1-\d+\s+(?:(?:codex|claude|sonnet|opus|agy)\s+)?(?:re-?|adversarial\s+|design\s+|plan\s+|code\s+)?review\b)",
+    re.IGNORECASE,
+)
+READ_ONLY_REVIEW_REASON_RE = re.compile(
+    r'^(?:row:\s*)?(?:review\b|routing\s+row\s+"independent\s+review")',
+    re.IGNORECASE,
+)
+
+
+def is_read_only_review_task(task):
+    """True only for read-only review tasks, never for build, ops, or plan tasks."""
+    if task.get("workspace_mode") != "repository_read":
+        return False
+    task_kind = task.get("task_kind")
+    if task_kind is not None:
+        return task_kind == "review"
+    topic = (task.get("topic") or "").strip()
+    if READ_ONLY_REVIEW_TOPIC_RE.match(topic):
+        return True
+    attempts = task.get("attempts") or []
+    reason = (attempts[-1].get("reason") or "").strip() if attempts else ""
+    return bool(READ_ONLY_REVIEW_REASON_RE.match(reason))
 
 
 def require_passing_check(attempt, check_id, receipt):
@@ -2226,6 +2253,7 @@ def run(args, root):
             "fresh_worker": args.fresh_worker, "contract": args.contract,
             "quota_policy": args.quota_policy, "legacy_reason": args.legacy_reason,
             "source_cwd": str(cwd.resolve()), "workspace_mode": args.workspace_mode,
+            "task_kind": args.task_kind,
             "origin": {"request_key": receipt['request_key'], "action_id": args.action_id,
                        "source_sha256": receipt['source_sha256'], "receipt_sha256": origin['receipt_sha256'],
                        "predecessor": args.predecessor_task},
@@ -3776,7 +3804,8 @@ def run(args, root):
             if (not model_matches(attempt.get("requested_model"), attempt.get("observed_model"))
                     or attempt.get("observed_effort") != attempt.get("effort")):
                 raise ValueError("effective model/effort has not been observed to match the request")
-            require_passing_check(attempt, args.check, task.get("envelope_receipt"))
+            if not is_read_only_review_task(task) or args.check is not None:
+                require_passing_check(attempt, args.check, task.get("envelope_receipt"))
         if args.state == 'accepted' and task.get('attempts'):
             attempt = task['attempts'][-1]
             context = attempt.get('execution_context') or {}
