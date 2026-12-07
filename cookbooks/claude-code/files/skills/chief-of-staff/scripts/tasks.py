@@ -1533,6 +1533,10 @@ def lineage_zero_execution(root, task, *, pending_allocation=None, pending_start
             if attempt.get('native_started'):
                 if member_task['id'] != task['id'] or attempt.get('number') != allow_started_attempt:
                     continue
+                # A handed-off start stays observable, but it never authorizes a selection in a later epoch.
+                current_epoch = placement.owner_epoch(member_task)
+                if (attempt.get('owner_epoch') or current_epoch) != current_epoch:
+                    continue
                 verifier = getattr(placement, 'verify_started_attempt', None)
                 try:
                     if verifier is None or verifier(root, member_task, attempt) is not True:
