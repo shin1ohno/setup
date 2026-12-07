@@ -3869,7 +3869,71 @@ def verify_hc_stopped_attempt(root, task, attempt):
 # The only evidenced native permission dialog shape: Claude Code's prompt with numbered
 # Yes/No options (evals/blocked-on-dialog/files/pane-tail.txt). Codex and agy have none.
 CLAUDE_PERMISSION_DIALOG = 'Do you want to proceed?'
-LIMIT_SCREEN_TOKENS = ('usage limit', 'rate limit', 'quota exceeded', 'limit reached')
+# agy's own words when its AI credits run out (live hc status msg and screen, 2026-12-07).
+AGY_CREDIT_SCREEN_TOKEN = 'your ai credits balance is too low'
+LIMIT_SCREEN_TOKENS = ('usage limit', 'rate limit', 'quota exceeded', 'limit reached', AGY_CREDIT_SCREEN_TOKEN)
+# agy's --log-file line for the same stop. glog prefix: E<MMDD> <HH:MM:SS.micro> <tid> <file:line>]
+# in host local time. Only this exact transport error is quota evidence; other log text never is.
+AGY_LOG_EXHAUSTION_TOKEN = 'resource_exhausted (code 429)'
+AGY_LOG_EXHAUSTION_LINE = re.compile(
+    r'E(?P<month>\d{2})(?P<day>\d{2}) (?P<clock>\d{2}:\d{2}:\d{2}\.\d{6}) +\d+ [\w.]+:\d+\] '
+    r'(?:agent executor error: )?generating and executing: transport error \(ResourceExhausted, HTTP 429\): '
+    r'Resource has been exhausted \(e\.g\. check quota\)\.: RESOURCE_EXHAUSTED \(code 429\)'
+    r'(?:: Resource has been exhausted \(e\.g\. check quota\)\.)?')
+AGY_EXHAUSTION_MATCHES = (AGY_CREDIT_SCREEN_TOKEN, AGY_LOG_EXHAUSTION_TOKEN)
+# A screen that also shows a permission dialog or a sign-in prompt is never quota evidence.
+NOT_QUOTA_SCREEN_TOKENS = (CLAUDE_PERMISSION_DIALOG.lower(), 'not logged in', 'not signed in', 'please log in',
+                           'please sign in', 'log in to continue', 'sign in to continue', 'login required')
+
+
+def interruption_screen_match(harness, text):
+    """Return the recognized quota token in a stopped native screen, or None."""
+    lowered = text.lower()
+    if any(token in lowered for token in NOT_QUOTA_SCREEN_TOKENS):
+        return None
+    tokens = ('usage limit', 'rate limit', 'quota exceeded', 'limit reached')
+    if harness == 'agy':
+        tokens = (AGY_CREDIT_SCREEN_TOKEN,) + tokens
+    return next((token for token in tokens if token in lowered), None)
+
+
+def agy_log_exhaustion(root, task, attempt):
+    """Return this attempt's agy log lines that record RESOURCE_EXHAUSTED after its latest start.
+
+    agy runs in an alternate screen, so once the controller stops it the hc screen keeps only
+    the resume hint and the credit message is gone; the attempt's own --log-file keeps the error.
+    """
+    import agy
+    path = Path(root) / task['id'] / ('agy-cli-%s.log' % attempt['number'])
+    try:
+        raw = agy.read_regular(path, limit=16 * 1024 * 1024)
+    except (OSError, ValueError):
+        return None
+    start = datetime.fromisoformat((attempt.get('native_start') or {}).get('intent_at', '').replace('Z', '+00:00'))
+    if start.tzinfo is None:
+        raise ValueError('agy log evidence requires a timezone-aware native start')
+    local_start = start.astimezone()
+    lines = []
+    for number, line in enumerate(raw.decode('utf-8', errors='replace').splitlines(), 1):
+        found = AGY_LOG_EXHAUSTION_LINE.fullmatch(line.strip())
+        if not found:
+            continue
+        clock = datetime.strptime(found['clock'], '%H:%M:%S.%f').time()
+        at = None
+        for year in (local_start.year, local_start.year + 1):
+            try:
+                candidate = datetime.combine(datetime(year, int(found['month']), int(found['day'])).date(), clock,
+                                             tzinfo=local_start.tzinfo)
+            except ValueError:
+                continue
+            if candidate >= local_start:
+                at = candidate
+                break
+        if at is not None and at <= datetime.now().astimezone():
+            lines.append({'line': number, 'text': line.strip(), 'at': at.isoformat()})
+    if not lines:
+        return None
+    return {'path': str(path), 'sha256': hashlib.sha256(raw).hexdigest(), 'lines': lines}
 
 
 def verify_policy_screen(root, task, attempt, path, digest):
@@ -3934,8 +3998,14 @@ def capture_interruption_screen(root, task, attempt):
     if not isinstance(raw, str):
         raise ValueError('native interruption screen is not text')
     data = raw.encode('utf-8')
-    matched = next((token for token in ('usage limit', 'rate limit', 'quota exceeded', 'limit reached')
-                    if token in raw.lower()), None)
+    matched = interruption_screen_match(attempt.get('kind'), raw)
+    log_evidence = None
+    if not matched and attempt.get('kind') == 'agy' and not any(token in raw.lower() for token in NOT_QUOTA_SCREEN_TOKENS):
+        log_evidence = agy_log_exhaustion(root, task, attempt)
+        if log_evidence:
+            matched = AGY_LOG_EXHAUSTION_TOKEN
+            data += ('\n--- agy log %s (sha256 %s) ---\n' % (log_evidence['path'], log_evidence['sha256'])
+                     + ''.join('%d: %s\n' % (item['line'], item['text']) for item in log_evidence['lines'])).encode()
     if not matched:
         raise ValueError('native screen has no recognized quota or limit text')
     if not same_stopped_proof(verify_stopped_attempt(root, task, attempt), stopped):
@@ -3953,6 +4023,8 @@ def capture_interruption_screen(root, task, attempt):
               'terminal_id': member.get('terminal_id'), 'pane': member.get('pane'), 'target': target,
               'path': str(path), 'sha256': hashlib.sha256(data).hexdigest(), 'matched': matched,
               'stopped_at': stopped_at, 'observed_at': observed, 'native_end': stopped}
+    if log_evidence:
+        record['agy_log'] = log_evidence
     receipt_path = path.with_suffix('.json')
     record['receipt'], record['receipt_sha256'] = receipt(receipt_path, record)
     return record
@@ -4043,7 +4115,12 @@ def verify_quota_interruption(root, task, attempt, evidence):
     if document != {key: value for key, value in record.items() if key not in {'receipt', 'receipt_sha256'}}:
         raise ValueError('native interruption inspection receipt changed')
     matched = record.get('matched')
-    if matched not in {'usage limit', 'rate limit', 'quota exceeded', 'limit reached'} or matched not in raw.decode('utf-8').lower():
+    allowed = {'usage limit', 'rate limit', 'quota exceeded', 'limit reached'}
+    if attempt.get('kind') == 'agy':
+        allowed |= set(AGY_EXHAUSTION_MATCHES)
+    text = raw.decode('utf-8').lower()
+    if (matched not in allowed or matched not in text
+            or any(token in text for token in NOT_QUOTA_SCREEN_TOKENS)):
         raise ValueError('native interruption screen match changed')
     if not same_stopped_proof(verify_stopped_attempt(root, task, attempt), record.get('native_end')):
         raise ValueError('native interruption stop proof changed')
@@ -4055,7 +4132,7 @@ def verify_quota_interruption(root, task, attempt, evidence):
             'session': attempt.get('native_session') or attempt.get('observed_session'),
             'host': __import__('socket').gethostname(), 'receipt_sha256': record['sha256'],
             'started_at': attempt['created_at'], 'stopped_at': record['stopped_at'], 'observed_at': record['observed_at'],
-            'front_available': False, 'front_owner': task['owner']}
+            'matched': matched, 'front_available': False, 'front_owner': task['owner']}
 
 
 REMOTE_HC_PANE = re.compile(r'[a-z0-9][a-z0-9_-]{0,31}/t[0-9a-z]+')

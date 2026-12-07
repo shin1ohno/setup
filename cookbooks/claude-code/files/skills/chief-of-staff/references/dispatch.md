@@ -31,7 +31,8 @@ agy preference or `either` uses agy → Codex → Claude; Codex preference uses
 Codex → agy → Claude; Claude preference uses Claude → agy → Codex. For
 review, remove the author's harness (preferring agy first when available). A known native exhaustion can be skipped;
 unknown quota starts the first feasible candidate as `preferred_unknown`, never
-as proven available. Runtime trust, authentication, profile or worktree
+as proven available. A recorded agy quota stop (below) skips agy for the same
+owner and host (`recorded_agy_quota_exhaustion`); others keep their own signals. Runtime trust, authentication, profile or worktree
 integrity failures stop selection rather than changing provider. Codex fallback
 in a row with no Codex cell uses the operations row's model only when the task
 has its own legitimate repository and required tools.
@@ -103,7 +104,18 @@ provider change.
   allowed remainder for the next attempt, which must not replay the rejected
   turn.
 - Post-start interruption: `interruption-inspect` reads the stopped Codex or
-  agy screen; `quota-interrupt ... --remainder <text>` prepares the one composed
+  agy screen and accepts only `usage limit`, `rate limit`, `quota exceeded`,
+  `limit reached` or, for agy, `Your AI credits balance is too low`; a screen
+  with a permission dialog or sign-in prompt, or other text, is refused. A
+  stopped agy hc screen keeps only the resume hint, so agy then falls back to
+  its own `agy-cli-<n>.log`: only the exact `RESOURCE_EXHAUSTED (code 429)`
+  transport-error line stamped after the attempt's latest start counts.
+  Both record an unknown reset and `trigger_match`. Until that episode's reset,
+  a recorded clearance (`inspection_cleared`, `completed`) or 6 hours
+  (`AGY_EXHAUSTION_SKIP_SECONDS`), auto-v1 skips agy for other tasks of the
+  same owner and host; agy has no read-only clearance, so expiry usually ends
+  it. The skip never proves another harness available or switches provider.
+  `quota-interrupt ... --remainder <text>` prepares the one composed
   question (`question_delivery_pending` until the question tool is used);
   `quota-resolve --decision-file --decision-sha256 --decision-key` applies the
   owner's `wait_same` or `authorize_claude_remainder`; `quota-clear
