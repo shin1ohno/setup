@@ -1,5 +1,22 @@
 # TODO
 
+## chief-of-staff tests: two environment failures in the cos-ledger-tests suite (Low)
+
+- **Failure class**: two pre-existing failures that come from the test
+  environment, not from the code. (1) Subprocess calls with a 10-second
+  timeout run out under load in `test_envelopes.py`, `test_takeover.py` and
+  the quota lease test of `test_worker_placement.py`. (2) The AF_UNIX
+  sockets of `test_envelope_files.py` fail to bind when `TMPDIR` is longer
+  than about 75 characters, because a socket path is limited to 108 bytes.
+  Both reproduce on main and pass in CI (seen during the fix of PR #1383).
+- **Why**: a local run of the suite fails for reasons unrelated to a change,
+  so a real failure is easy to dismiss with them.
+- **First step**: in `test_envelope_files.py`, create the socket directory
+  with `tempfile.mkdtemp(dir="/tmp")` when `len(os.environ.get("TMPDIR",
+  ""))` is over 60, and raise the three 10-second subprocess timeouts to a
+  module constant read from `COS_TEST_TIMEOUT` (default 10). Close when the
+  suite passes with a 98-character `TMPDIR` and under `stress -c <cores>`.
+
 ## chief-of-staff ledger: a merged needs-user task cannot be accepted (Low)
 
 - **Failure class**: `tasks.py update` refuses `needs-user -> accepted`, and
