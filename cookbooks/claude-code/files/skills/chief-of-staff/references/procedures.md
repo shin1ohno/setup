@@ -309,8 +309,28 @@ For research/writing/decisions, check
 primary-source support, dates, scope, contradictions, uncertainty, and usefulness
 to the requested decision.
 
-When another evaluator adds value, start a separate reviewer in a Herdr pane
-with the original brief, criteria, and raw artifacts.
+### Conditional PR and plan review
+
+- Skip the independent code/PR review for PRs with <=3 files and <=150 changed
+  lines (additions + deletions), and for non-exacting PRs (per `dispatch.md`
+  Exacting criteria) with <=10 files and <=600 changed lines. Otherwise, run at
+  most one first-pass independent review per PR.
+- There is no separate merge-gate review step: a reviewed PR gets no second
+  merge-gate pass, and small or medium PRs get none. When a conditional review
+  passes with no blocking finding (or is skipped) and required CI is green,
+  proceed directly to merge (or owner handoff).
+- Re-review after a blocking finding is allowed only for large (>10 files or
+  >600 changed lines) or exacting PRs, at most once.
+- Run an independent plan/design review only for exacting, security-boundary,
+  migration, or multi-PR plans, at most once; routine single-PR plans skip it
+  (the controller's own plan check still runs).
+- Read-only review tasks (`--task-kind review`, `workspace_mode=repository_read`)
+  do not require a controller `tasks.py check` before `accepted` (unless
+  criteria were `--deferred-by-owner`); build, ops, and plan tasks keep
+  `tasks.py check`.
+
+When an independent review is required, start a separate reviewer in a Herdr
+pane with the original brief, criteria, and raw artifacts.
 
 Give it no desired verdict.
 
@@ -330,10 +350,10 @@ Transfer the original brief, artifacts, failed criteria, and verified facts.
 
 See [references/linear.md](linear.md).
 
-Run the
+For build, ops, and plan tasks (and any task with `--deferred-by-owner`), run the
 independent check and save its output, record it with `tasks.py check`, read
 that output and the printed check ID, then run `update --state accepted --check
-<id>` in a later, separate call.
+<id>` in a later, separate call. Read-only review tasks skip `tasks.py check`.
 
 Session logs and artifacts remain.
 

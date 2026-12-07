@@ -145,11 +145,15 @@ Inspect cited primary evidence, not full transcripts, and verify **each
 acceptance criterion** independently; worker confidence or a second model's
 agreement is not independent verification.
 
-Use read-only review and keep final judgment in the controller; never let a
-worker approve its own work. Shared code directories have at most one writer;
-concurrent implementation topics use isolated worktrees, and reviewers must not
-edit checkouts. Preserve all unrelated/uncommitted work, retire the previous
-writer before transferring ownership, and resolve uncertain delivery first.
+Skip independent code/PR review for PRs with <=3 files and <=150 changed lines
+and non-exacting PRs with <=10 files and <=600 changed lines; otherwise run at
+most one first-pass review per PR (no separate merge-gate pass) and at most one
+re-review after a blocking finding on a large or exacting PR. Keep final
+judgment in the controller; never let a worker approve its own work. Shared
+code directories have at most one writer; concurrent implementation topics use
+isolated worktrees, and reviewers must not edit checkouts. Preserve all
+unrelated/uncommitted work, retire the previous writer before transferring
+ownership, and resolve uncertain delivery first.
 
 Default limit: **three execution/repair attempts per request/action lineage**
 (reruns do not reset it), including same-agent corrections. After exhaustion,
@@ -159,11 +163,10 @@ with an owner decision file. Never loop indefinitely, conceal failures, or
 represent partial completion as a pass; provider switches do not solve
 model/permission/cost limits.
 
-Mark `accepted` only after independent review passes with recorded evidence and
-Linear confirms the child Done. Never put the check and `accepted` in one shell
-command: `envelope-v1` refuses `accepted` without a prior passing check for the
-current attempt. Report outcome, artifact/link, justifying checks, and
-limitations.
+Mark `accepted` only after required checks and reviews pass with recorded
+evidence and Linear confirms the child Done. Build, ops, and plan tasks require
+a prior passing `tasks.py check` in a separate command; read-only review tasks
+skip it. Report outcome, artifact/link, justifying checks, and limitations.
 
 Never close a working agent, another live controller's pane, or an
 ambiguous/unrecorded pane; close settled panes only per the pane-closing

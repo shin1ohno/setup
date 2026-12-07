@@ -136,10 +136,11 @@ Acceptance is three steps, never one shell command. (1) Run the independent
 check and save its output to a file. (2) Record it with `check`, which stores
 the file path, its sha256, the exit status and a timestamp on the current
 attempt and prints a check ID. (3) Read the check output, then run
-`update --state accepted --check <id>` in a later call. For envelope-v1 tasks
-`accepted` is refused when the current attempt has no recorded check, when the
-latest recorded check has a non-zero exit status, or when `--check` does not
-name that latest check. A new attempt starts with no checks. Never chain the
+`update --state accepted --check <id>` in a later call. For non-review
+envelope-v1 tasks (build/ops/plan/deferred) `accepted` is refused when the
+current attempt has no recorded check, when the latest recorded check has a
+non-zero exit status, or when `--check` does not name that latest check;
+read-only review tasks (`--task-kind review`, `repository_read`) skip `check`. A new attempt starts with no checks. Never chain the
 check, `check` and `accepted` in one command line: the ID exists so that the
 acceptance follows reading the result.
 

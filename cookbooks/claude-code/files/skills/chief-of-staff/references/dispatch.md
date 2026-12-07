@@ -209,6 +209,10 @@ description names the plan task's identifier.
   task's `check` record and the plan child's closing comment. Open questions go
   to the owner through the question tool. A plan that fails the check goes back
   to a plan-stage worker as a correction; the build does not start.
+- **Independent plan/design review (conditional).** Run an independent
+  plan/design review only for exacting, security-boundary, migration, or
+  multi-PR plans, at most once; routine single-PR plans skip it and rely on the
+  controller check alone.
 - **Build stage** (default agy `gemini-4-hydrogen-medium` / medium; Codex `gpt-6.1-terra` / medium). The brief carries the original
   acceptance criteria and the absolute path of the accepted plan. When a step is
   wrong or incomplete, the build worker stops and sends a `question:`
