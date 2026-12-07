@@ -1037,6 +1037,179 @@ class PlacementTest(unittest.TestCase):
                 '--transcript', str(transcript), '--launch-prompt', 'hc agy fixture']), self.root)
         self.assertNotIn('quota_selection', tasks.read_task(self.root, task))
 
+    def test_auto_hc_agy_mise_shim_and_symlinks_open_bind_and_receive(self):
+        import agy
+        import placement
+        import shutil
+        for mode in ('mise-shim', 'latest-symlink', 'version-symlink'):
+            with self.subTest(mode=mode):
+                patch.stopall()
+                sub_root = Path(self.tmp.name) / ('hc-agy-' + mode)
+                sub_home = sub_root / 'home'
+                state_root = sub_root / 'state'
+                installs = sub_home / '.local/share/mise/installs'
+                shims = sub_home / '.local/share/mise/shims'
+                local_bin = sub_home / '.local/bin'
+                targets = sub_home / '.mise-targets'
+                ver_dir = installs / 'aqua-google-antigravity-antigravity-cli/1.5.25'
+                other_dir = installs / 'aqua-google-antigravity-antigravity-cli/1.5.15'
+                for directory in (sub_root, sub_home, state_root, sub_home / '.local',
+                                  sub_home / '.local/share', sub_home / '.local/share/mise',
+                                  installs, shims, local_bin, targets, ver_dir.parent, ver_dir, other_dir):
+                    directory.mkdir(parents=True, exist_ok=True)
+                    directory.chmod(0o700)
+                # Keep the `native-sleep` basename: Ubuntu 26.04 ships uutils multicall sleep.
+                executable = ver_dir / 'native-sleep'
+                other_exe = other_dir / 'native-sleep'
+                for dst in (executable, other_exe):
+                    shutil.copy2(NATIVE, dst)
+                    dst.chmod(0o700)
+                (ver_dir / 'agy').symlink_to('native-sleep')
+                (other_dir / 'agy').symlink_to('native-sleep')
+                latest_dir = ver_dir.parent / 'latest'
+                latest_dir.symlink_to('./1.5.25')
+                latest_agy = latest_dir / 'agy'
+                mise_bin = local_bin / 'mise'
+                mise_bin.write_text(
+                    '#!/bin/sh\n'
+                    'tool=""\n'
+                    'while [ "$#" -gt 0 ]; do\n'
+                    '  case "$1" in\n'
+                    '    which|--) shift ;;\n'
+                    '    *) tool="$1"; break ;;\n'
+                    '  esac\n'
+                    'done\n'
+                    '[ -n "$tool" ] && [ -f "$HOME/.mise-targets/$tool" ] || exit 1\n'
+                    'cat "$HOME/.mise-targets/$tool"\n'
+                )
+                mise_bin.chmod(0o700)
+                (targets / 'agy').write_text(str(latest_agy) + '\n')
+                (shims / 'agy').symlink_to(mise_bin)
+                mode_path = {
+                    'mise-shim': str(shims),
+                    'latest-symlink': str(latest_dir),
+                    'version-symlink': str(ver_dir),
+                }[mode] + os.pathsep + '/usr/bin:/bin'
+                live_argv0 = {
+                    'mise-shim': str(latest_agy),
+                    'latest-symlink': str(latest_agy),
+                    'version-symlink': 'agy',
+                }[mode]
+                self.root = state_root
+                self.home = sub_home
+                patch.object(Path, 'home', return_value=sub_home).start()
+                patch.dict(os.environ, {'PATH': mode_path}).start()
+                world = self.world('hc')
+                origin = legacy_new_args(state_root, self.owner)
+                origin[origin.index('--quota-policy') + 1] = 'auto-v1'
+                pos = origin.index('--legacy-reason')
+                del origin[pos:pos + 2]
+                task = tasks.run(tasks.parser().parse_args(['new', '--owner', self.owner,
+                    '--topic', 'agy hc ' + mode, '--cwd', str(self.repo), '--scope', 'task-local',
+                    '--acceptance', 'fixture', '--linear-waiver', 'fixture', *origin]), state_root)['task']['id']
+                directory = state_root / task
+                exe_stat = agy.executable_stat(executable)
+                catalog = directory / 'agy-catalog.json'
+                catalog.write_text(json.dumps({'schema': 'agy-catalog-v1', 'executable': str(executable),
+                    'executable_stat': exe_stat,
+                    'models': [{'id': name, 'label': label} for name, label in self.AGY_LABELS.items()]}))
+                saved_task = tasks.read_task(state_root, task)
+                plan = {'harness': 'agy', 'route': 'hc', 'cwd': str(self.repo), 'profile': 'dev',
+                        'model': 'gemini-4-hydrogen-medium', 'effort': 'medium', 'reason': 'owner agy cell',
+                        'task_id': task, 'owner_epoch': placement.owner_epoch(saved_task),
+                        'origin_receipt_sha256': saved_task['origin']['receipt_sha256'], 'profile_isolated': False,
+                        'launch_ready': False, 'native_route_supported': True, 'profile_file': None,
+                        'instruction_bytes': None, 'instruction_sha256': None,
+                        'argv': ['agy', '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium'],
+                        'env_set': {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}, 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL'],
+                        'catalog_path': str(catalog), 'catalog_sha256': hashlib.sha256(catalog.read_bytes()).hexdigest(),
+                        'native_executable': str(executable), 'native_executable_stat': exe_stat}
+                plan_file = directory / 'agy-plan.json'
+                plan_file.write_text(json.dumps(plan))
+                selection = {'schema': 'quota-selection-request-v1', 'task_id': task,
+                    'owner_epoch': placement.owner_epoch(saved_task),
+                    'origin_receipt_sha256': saved_task['origin']['receipt_sha256'],
+                    'work_type': 'Implementation, well specified', 'stage': None, 'review_author': None,
+                    'failed_check': False, 'long_work': False, 'base_models': None, 'profile': 'dev', 'route': 'hc',
+                    'allowed_harnesses': ['agy'], 'required_tools': [],
+                    'plans': {'agy': {'path': str(plan_file), 'sha256': hashlib.sha256(plan_file.read_bytes()).hexdigest()}}}
+                request = directory / 'selection.json'
+                request.write_text(json.dumps(selection))
+                tasks.run(tasks.parser().parse_args(['quota', task, '--owner', self.owner,
+                    '--selection-file', str(request),
+                    '--selection-sha256', hashlib.sha256(request.read_bytes()).hexdigest()]), state_root)
+                tasks.run(tasks.parser().parse_args(['attempt', task, '--owner', self.owner, '--kind', 'agy',
+                    '--model', 'gemini-4-hydrogen-medium', '--effort', 'medium', '--profile', 'dev',
+                    '--route', 'hc', '--default-plan', str(plan_file), '--reason', 'owner agy cell']), state_root)
+                prompt = 'hc agy ' + mode
+                launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                    '--prompt', prompt]), state_root)
+                launch_path = directory / 'launch-1.json'
+                launch_path.write_text(json.dumps(launch))
+                original = world.native
+                def native(argv, **kwargs):
+                    result = original(argv, **kwargs)
+                    if argv[:2] == ['hc', 'run'] and '--' in argv:
+                        time.sleep(.03)
+                        child = subprocess.Popen([str(executable), '60'],
+                                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                        self.addCleanup(child.wait)
+                        self.addCleanup(child.terminate)
+                        item = world.terminals[result['address']]
+                        item['created_ms'] = int(time.time() * 1000)
+                        item['pid'] = child.pid
+                        item['foreground'] = {'pid': child.pid, 'argv': [live_argv0, *launch['argv'][1:]]}
+                    return result
+                with patch.object(placement, 'native', native):
+                    opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                        '--hc-session', 'fixture', '--launch-file', str(launch_path)]), state_root)['placement']
+                    bound = tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner,
+                        '--pane', opened['pane'], '--terminal-id', opened['terminal_id']]), state_root)['task']
+                    self.assertTrue(bound['attempts'][-1]['native_started'])
+                    self.assertEqual(bound['attempts'][-1]['native_start']['state'], 'started')
+                    session = str(uuid.uuid4())
+                    agy_root = sub_home / '.gemini' / 'antigravity-cli'
+                    transcript = agy_root / 'brain' / session / '.system_generated' / 'logs' / 'transcript.jsonl'
+                    transcript.parent.mkdir(parents=True)
+                    metadata = agy_root / 'cache' / 'conversation_metadata.json'
+                    metadata.parent.mkdir(parents=True)
+                    rows = [
+                        {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                         'created_at': bound['attempts'][-1]['created_at'],
+                         'content': f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>'},
+                        {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                         'created_at': '2099-01-01T00:00:00Z', 'model': 'gemini-4-hydrogen-medium'},
+                    ]
+                    transcript.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+                    metadata.write_text(json.dumps({'conversations': {session: {'summary': {
+                        'ID': session, 'WorkspaceURIs': [self.repo.resolve().as_uri()]}}}}))
+                    observed = tasks.run(tasks.parser().parse_args(['observe', task, '--owner', self.owner,
+                        '--transcript', str(transcript), '--launch-prompt', prompt]), state_root)
+                    self.assertEqual(observed['observed'], {'model': 'gemini-4-hydrogen-medium', 'effort': 'medium'})
+                    running = tasks.run(tasks.parser().parse_args(['update', task, '--owner', self.owner,
+                        '--state', 'running', '--note', 'worker running',
+                        '--evidence', 'hc native start verified']), state_root)['task']
+                    self.assertEqual(running['state'], 'running')
+                    evidence = directory / 'evidence.txt'
+                    evidence.write_text('verified hc agy ' + mode + '\n')
+                    envelope = directory / 'envelope-1.json'
+                    envelope.write_text(json.dumps({
+                        'task_id': task, 'attempt': 1, 'status': 'done', 'summary': 'ok',
+                        'artifacts': [str(evidence)],
+                        'criteria': [{'criterion': 'fixture', 'status': 'pass', 'evidence': str(evidence)}],
+                        'open_questions': [],
+                    }))
+                    received = tasks.run(tasks.parser().parse_args(['receive', task, '--owner', self.owner,
+                        '--file', str(envelope)]), state_root)
+                    self.assertEqual(received['state'], 'reviewing')
+                    self.assertTrue(tasks.read_task(state_root, task).get('envelope_receipt'))
+                    if mode == 'mise-shim':
+                        (targets / 'agy').write_text(str(other_dir / 'agy') + '\n')
+                        with self.assertRaisesRegex(ValueError, 'executable differs'):
+                            tasks.run(tasks.parser().parse_args(['observe', task, '--owner', self.owner,
+                                '--transcript', str(transcript), '--launch-prompt', prompt]), state_root)
+
     def test_auto_hc_does_not_create_before_native_start_verifier_exists(self):
         self.exercise_hc_start()
 
