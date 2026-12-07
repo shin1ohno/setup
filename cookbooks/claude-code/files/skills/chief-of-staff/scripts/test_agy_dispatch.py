@@ -218,7 +218,8 @@ class AgyDispatchTest(unittest.TestCase):
         (targets / 'codex').write_text(str(codex_latest) + '\n')
         (shims / 'agy').symlink_to(mise_bin)
         (shims / 'codex').symlink_to(mise_bin)
-        child = subprocess.Popen([str(executable), '60'])
+        # Ubuntu 26.04 ships uutils multicall sleep, which dispatches on argv[0].
+        child = subprocess.Popen(['sleep', '60'], executable=str(executable))
         self.addCleanup(child.wait)
         self.addCleanup(child.terminate)
         time.sleep(.05)
@@ -348,7 +349,7 @@ class AgyDispatchTest(unittest.TestCase):
                 fx['mise_bin'].unlink()
                 real_mise.rename(fx['mise_bin'])
             # Live PID running a different binary is refused even if argv[0] and shim match.
-            other_child = subprocess.Popen([str(fx['other_exe']), '60'])
+            other_child = subprocess.Popen(['sleep', '60'], executable=str(fx['other_exe']))
             self.addCleanup(other_child.wait)
             self.addCleanup(other_child.terminate)
             time.sleep(.05)

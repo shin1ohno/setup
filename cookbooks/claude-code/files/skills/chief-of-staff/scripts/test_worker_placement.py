@@ -1150,9 +1150,9 @@ class PlacementTest(unittest.TestCase):
                     result = original(argv, **kwargs)
                     if argv[:2] == ['hc', 'run'] and '--' in argv:
                         time.sleep(.03)
-                        child = subprocess.Popen([str(executable), '60'], stdin=subprocess.DEVNULL,
-                                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                                 start_new_session=True)
+                        child = subprocess.Popen(['sleep', '60'], executable=str(executable),
+                                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                 stderr=subprocess.DEVNULL, start_new_session=True)
                         self.addCleanup(child.wait)
                         self.addCleanup(child.terminate)
                         item = world.terminals[result['address']]
