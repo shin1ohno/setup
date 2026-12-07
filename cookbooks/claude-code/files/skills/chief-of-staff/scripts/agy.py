@@ -282,7 +282,8 @@ def _sqlite_summary(db_path, session):
         conn.close()
     if not row:
         return None
-    return {'ID': row[0], 'WorkspaceURIs': json.loads(row[1])}
+    # The native store writes an empty string where the JSON cache writes null.
+    return {'ID': row[0], 'WorkspaceURIs': json.loads(row[1]) if row[1] else None}
 
 
 def _row_content_truncated(row):
@@ -370,7 +371,9 @@ def native_identity(transcript, metadata, cwd, original_prompt, turn_prompt, sin
             evidence_bytes = json.dumps(summary, sort_keys=True).encode()
         if summary['ID'] != session:
             raise ValueError('cache session mismatch')
-        native_cwd = workspace(summary['WorkspaceURIs'][0], cwd)
+        uris = summary['WorkspaceURIs']
+        # agy 1.5.25 may record no workspace; the execution cwd then passes the same path checks.
+        native_cwd = workspace(Path(cwd).as_uri() if uris is None or uris == [] else uris[0], cwd)
     except (KeyError, IndexError, TypeError, json.JSONDecodeError, sqlite3.Error) as error:
         raise ValueError('invalid native evidence schema') from error
     records, full_digest = _hydrate_truncated_inputs(transcript, records)

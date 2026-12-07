@@ -825,6 +825,32 @@ def owner_epoch(task):
     return hashlib.sha256(compact(dict(owner=task['owner'], handoffs=handoffs)).encode()).hexdigest()
 
 
+def started_owner_epoch(task, attempt):
+    """Return the epoch that created a started attempt, proven from the handoff chain."""
+    current = owner_epoch(task)
+    recorded = attempt.get('owner_epoch') or current
+    if recorded == current:
+        return current
+    handoffs = [entry['handoff'] for entry in task.get('history', []) if 'handoff' in entry]
+    for index, change in enumerate(handoffs):
+        creator = {'owner': change.get('from'), 'history': [{'handoff': item} for item in handoffs[:index]]}
+        if attempt.get('creator_owner') == change.get('from') and owner_epoch(creator) == recorded:
+            return recorded
+    raise ValueError('attempt creation owner epoch is not in the task handoff chain')
+
+
+def started_native_identity(task, attempt):
+    """Return the executable identity selected for a started attempt.
+
+    Handoff drops the quota selection, so a handed-off agy attempt uses its frozen
+    plan; launch_recipe must have verified that plan before this is called.
+    """
+    selection = task.get('quota_selection')
+    if not selection and attempt.get('kind') == 'agy' and started_owner_epoch(task, attempt) != owner_epoch(task):
+        return attempt['default_launch_plan']
+    return (((selection or {}).get('context') or {}).get('plans') or {}).get(attempt['kind']) or {}
+
+
 def _helper_resolver(action):
     path = Path(pwd.getpwuid(os.getuid()).pw_dir) / '.agents/skills/herdr/caller-context.py'
     return native([sys.executable, str(path), action])
@@ -1984,7 +2010,7 @@ def verify_legacy_recipe(root, task, attempt, recipe):
     return len(argv) == 1 and not argv[0].startswith('-')
 
 
-def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
+def launch_recipe(root, task, attempt, args, helper=False, authorization=None, started=False):
     path = getattr(args, 'launch_file', None)
     hc = bool(args.hc_session)
     if helper and hc:
@@ -2029,7 +2055,9 @@ def launch_recipe(root, task, attempt, args, helper=False, authorization=None):
             import agy
             if recipe.get('source') is not None or 'fallback_reason' in recipe:
                 raise ValueError('agy has no legacy-native launch; only its frozen default recipe')
-            agy.verify_frozen_plan(root, task, attempt, owner_epoch(task))
+            # Only a journaled start may keep its creator's epoch; every dispatch needs the current one.
+            epoch = started_owner_epoch(task, attempt) if started else owner_epoch(task)
+            agy.verify_frozen_plan(root, task, attempt, epoch)
             plan = attempt['default_launch_plan']
             turn = attempt.get('turn_launch_request') or {}
             log = task_dir / ('agy-cli-%s.log' % attempt['number'])
@@ -3362,11 +3390,11 @@ def verify_hc_started_attempt(root, task, attempt):
                            launch_file=Path(binding['path']))
     backend = adapter(task['owner'], args)
     validate_binding(root, task, attempt, member['pane'], member['terminal_id'], backend=backend)
-    launch = launch_recipe(root, task, attempt, args)
+    launch = launch_recipe(root, task, attempt, args, started=True)
     if (hashlib.sha256(read_bytes(args.launch_file, limit=1024 * 1024)).hexdigest() != binding.get('sha256')
             or hashlib.sha256(compact(launch).encode()).hexdigest() != binding.get('recipe_sha256')):
         raise ValueError('hc start launch binding changed')
-    identity = ((task.get('quota_selection') or {}).get('context', {}).get('plans') or {}).get(attempt['kind']) or {}
+    identity = started_native_identity(task, attempt)
     if (document.get('native_executable') != identity.get('native_executable')
             or document.get('native_executable_stat') != identity.get('native_executable_stat')):
         raise ValueError('hc native executable identity changed')
@@ -3518,11 +3546,11 @@ def verify_started_attempt(root, task, attempt):
                            launch_file=Path(binding.get('path') or ''))
     backend = adapter(task['owner'], args)
     validate_binding(root, task, attempt, member['pane'], member['terminal_id'], backend=backend)
-    launch = launch_recipe(root, task, attempt, args)
+    launch = launch_recipe(root, task, attempt, args, started=True)
     if (hashlib.sha256(read_bytes(args.launch_file, limit=1024 * 1024)).hexdigest() != binding.get('sha256')
             or hashlib.sha256(compact(launch).encode()).hexdigest() != binding.get('recipe_sha256')):
         raise ValueError('native start launch binding changed')
-    identity = ((selection.get('context') or {}).get('plans') or {}).get(attempt['kind']) or {}
+    identity = started_native_identity(task, attempt)
     launcher = None
     if attempt['kind'] == 'codex':
         installed = (attempt.get('launch_plan') or {}).get('installed_codex')

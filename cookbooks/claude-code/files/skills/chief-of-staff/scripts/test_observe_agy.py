@@ -576,6 +576,71 @@ class NativeEvidenceTest(unittest.TestCase):
         with self.assertRaises((ValueError, OSError)):
             self.identity()
 
+    def test_observe_accepts_unrecorded_workspace_only_with_other_evidence(self):
+        for uris in (None, []):
+            with self.subTest(uris=uris):
+                self.setUpFixtureData()
+                summary = self.cache['conversations'][SESSION]['summary']
+                summary['WorkspaceURIs'] = uris
+                self.write()
+                try:
+                    identity = self.identity()
+                except ValueError as error:
+                    self.fail('unrecorded native workspace was refused: ' + str(error))
+                self.assertEqual((identity['session'], identity['cwd']), (SESSION, str(self.cwd.resolve())))
+                self.assertEqual(agy.completed(identity, SINCE, 'gemini-4-hydrogen-high', 'high')['response_indexes'], [1])
+                # The fallback still validates the execution cwd itself.
+                alias = self.root / 'cwd-alias'
+                if not alias.is_symlink():
+                    alias.symlink_to(self.cwd, target_is_directory=True)
+                for cwd in (self.root / 'absent', alias, self.cwd / '..' / 'repo', Path('repo')):
+                    with self.subTest(cwd=cwd), self.assertRaises((ValueError, FileNotFoundError)):
+                        agy.native_identity(self.transcript, self.metadata, cwd, 'hello', 'hello', SINCE)
+                with self.assertRaisesRegex(ValueError, 'original native request mismatch'):
+                    agy.native_identity(self.transcript, self.metadata, self.cwd, 'other', 'other', SINCE)
+                with self.assertRaisesRegex(ValueError, 'predates reservation'):
+                    agy.native_identity(self.transcript, self.metadata, self.cwd, 'hello', 'hello',
+                                        '2026-11-29T06:08:24+00:00')
+                summary['ID'] = 'foreign'
+                self.write()
+                with self.assertRaisesRegex(ValueError, 'cache session mismatch'):
+                    self.identity()
+        # Every recorded value is still validated, and a missing or malformed field is not "unrecorded".
+        for uris in ([self.root.as_uri()], ['file://remote' + str(self.cwd)], [None], [''], '', {}, 0, False):
+            self.setUpFixtureData()
+            self.cache['conversations'][SESSION]['summary']['WorkspaceURIs'] = uris
+            self.write()
+            with self.subTest(refused=uris), self.assertRaises(ValueError):
+                self.identity()
+        self.setUpFixtureData()
+        del self.cache['conversations'][SESSION]['summary']['WorkspaceURIs']
+        self.write()
+        with self.assertRaisesRegex(ValueError, 'invalid native evidence schema'):
+            self.identity()
+
+    def test_observe_accepts_unrecorded_workspace_in_conversation_summaries_db(self):
+        import sqlite3
+        self.cache['conversations'] = {}
+        self.write()
+        conn = sqlite3.connect(self.metadata.parent.parent / 'conversation_summaries.db')
+        self.addCleanup(conn.close)
+        conn.execute('CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, workspace_uris text NOT NULL)')
+        conn.execute('INSERT INTO conversation_summaries VALUES (?, ?)', (SESSION, ''))
+        conn.commit()
+        for stored in ('', 'null', '[]'):
+            conn.execute('UPDATE conversation_summaries SET workspace_uris = ?', (stored,))
+            conn.commit()
+            with self.subTest(stored=stored):
+                try:
+                    self.assertEqual(self.identity()['cwd'], str(self.cwd.resolve()))
+                except ValueError as error:
+                    self.fail('unrecorded native workspace was refused: ' + str(error))
+        for stored in (json.dumps([self.root.as_uri()]), 'not json'):
+            conn.execute('UPDATE conversation_summaries SET workspace_uris = ?', (stored,))
+            conn.commit()
+            with self.subTest(stored=stored), self.assertRaises(ValueError):
+                self.identity()
+
     def test_observe_reads_transcript_full_when_compact_truncates_prompt(self):
         long_prompt = 'HEAD ' + ('x' * 3000) + ' MIDDLE ' + ('y' * 3000) + ' TAIL'
         full_content = '<USER_REQUEST>\n' + long_prompt + '\n</USER_REQUEST>'
