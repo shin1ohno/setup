@@ -307,7 +307,13 @@ the table row and any escalation). Record observed values only from evidence:
   message must equal the launch prompt. The last check separates a worker from
   a controller that shares its directory: both logs sit in the same project
   directory and both mention the brief path, but only the worker's log opens
-  with the launch prompt. When several candidate logs exist, a refusal naming
+  with the launch prompt. A Claude worker that runs `cd` writes the new
+  directory as the record cwd, so later Claude records may name the frozen cwd
+  or any directory inside it (compared by path components, with no relative
+  path, no `..` and no existing symlink leading out of it); at least one
+  record must still name the frozen cwd itself. Codex records the session's
+  start cwd, not the shell's directory, and keeps the exact match.
+  When several candidate logs exist, a refusal naming
   the launch prompt means "not this worker"; try the next candidate.
   `observe` cannot prove that the log was written by the process in the bound
   pane. Two workers launched with the same prompt in the same directory during

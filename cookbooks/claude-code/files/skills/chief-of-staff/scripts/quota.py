@@ -1541,6 +1541,36 @@ def violation_decision(path, digest, pointer, expected, exclusions):
             'violation_id': doc['violation_id'], 'exclusions_digest': exclusion_digest(exclusions)}
 
 
+def claude_cwd_within(native, frozen):
+    """Accept a Claude record cwd equal to the frozen cwd or a directory inside it.
+
+    Claude records the shell's current directory, so a worker that runs `cd` into
+    a subdirectory writes that subdirectory as the record cwd. Containment is
+    decided by path components after normalization, so a sibling that shares the
+    frozen cwd as a string prefix does not pass. Relative paths and `..`
+    components are refused outright. When the recorded directory still exists,
+    its resolved path must also stay inside the resolved frozen cwd, so a
+    symlinked subdirectory pointing elsewhere does not pass.
+    """
+    if native == frozen:
+        return True
+    if not isinstance(native, str) or not native or '\x00' in native or not os.path.isabs(native):
+        return False
+    if '..' in native.split('/'):
+        return False
+    normalized = os.path.normpath(native)
+    base = os.path.normpath(frozen)
+    if normalized == base:
+        return True
+    if Path(normalized).parts[:len(Path(base).parts)] != Path(base).parts:
+        return False
+    if os.path.exists(normalized):
+        resolved, resolved_base = os.path.realpath(normalized), os.path.realpath(base)
+        if resolved != resolved_base and not Path(resolved).is_relative_to(resolved_base):
+            return False
+    return True
+
+
 def _open_native_stream(path):
     path = Path(path)
     if not path.is_absolute() or '..' in path.parts:
@@ -1597,7 +1627,7 @@ def claude_session_identity(config_home, cwd, session, first_prompt, started_at,
                     raise ValueError('invalid Claude transcript record') from error
                 if not isinstance(row, dict) or row.get('sessionId') not in (None, session):
                     raise ValueError('Claude transcript session differs from frozen UUID')
-                if row.get('cwd') not in (None, cwd):
+                if row.get('cwd') is not None and not claude_cwd_within(row.get('cwd'), cwd):
                     raise ValueError('Claude transcript cwd differs from frozen cwd')
                 identified |= row.get('sessionId') == session
                 identified_cwd |= row.get('cwd') == cwd
@@ -1885,7 +1915,7 @@ def scan_claude(main, session, cwd, since, *, settled, exclusions=None, decision
                     if child and (row.get('agentId') not in (None, child_id) or row.get('isSidechain') is False):
                         raise ValueError('Claude child identity differs from its path')
                     native_cwd = row.get('cwd')
-                    if native_cwd is not None and native_cwd != cwd:
+                    if native_cwd is not None and not claude_cwd_within(native_cwd, cwd):
                         if not child or not isinstance(native_cwd, str) or not os.path.isabs(native_cwd) or os.path.normpath(native_cwd) != native_cwd:
                             raise ValueError('Claude cwd is invalid for its native session')
                     origin = row.get('origin') or (row.get('attachment') or {}).get('origin') or {}
@@ -1934,7 +1964,7 @@ def scan_claude(main, session, cwd, since, *, settled, exclusions=None, decision
         native_cwd = row.get('cwd')
         if (row.get('sessionId') != session or not isinstance(native_cwd, str)
                 or not os.path.isabs(native_cwd) or os.path.normpath(native_cwd) != native_cwd
-                or (not child_id and native_cwd != cwd) or (child_id and child_id not in parent_links)):
+                or (not child_id and not claude_cwd_within(native_cwd, cwd)) or (child_id and child_id not in parent_links)):
             incomplete = True
             continue
         try:

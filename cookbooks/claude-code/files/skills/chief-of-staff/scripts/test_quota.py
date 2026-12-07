@@ -1,6 +1,7 @@
 """Quota policy ingress regressions; S3 extends these native adapters."""
 import unittest
 import uuid
+import re
 import json
 import hashlib
 import contextlib
@@ -156,6 +157,144 @@ class ClaudeFrozenSessionTest(unittest.TestCase):
                 self.fail('managed stream was refused: ' + str(error))
         self.assertEqual(pairs, [('opus', 'high')])
         self.assertEqual(session, self.session)
+
+
+class ClaudeSubdirectoryCwdTest(unittest.TestCase):
+    """A Claude worker that runs `cd` records its subdirectory as the record cwd."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(os.path.realpath(self.tmp.name))
+        self.config = base / 'config'
+        self.cwd = str(base / 'worktrees' / 'task')
+        self.scripts = Path(self.cwd) / 'cookbooks' / 'skill' / 'scripts'
+        self.references = Path(self.cwd) / 'cookbooks' / 'skill' / 'references'
+        self.scripts.mkdir(parents=True)
+        self.references.mkdir(parents=True)
+        self.outside = base / 'outside'
+        self.outside.mkdir()
+        self.session = str(uuid.uuid4())
+        self.path = (self.config / 'projects' / re.sub(r'[^A-Za-z0-9-]', '-', self.cwd)
+                     / (self.session + '.jsonl'))
+        self.path.parent.mkdir(parents=True)
+        self.start = '2026-01-01T00:00:00+00:00'
+
+    def rows(self, *cwds):
+        """Rows in the record shape of a real Claude worker transcript (2026-12-07)."""
+        common = {'sessionId': self.session, 'session_id': self.session, 'isSidechain': False,
+                  'entrypoint': 'cli', 'gitBranch': 'fix/x', 'userType': 'external', 'version': '2',
+                  'dataFlowOn': True, 'timestamp': '2026-01-01T00:00:01+00:00'}
+        rows = [{'type': 'permission-mode', 'permissionMode': 'auto', 'sessionId': self.session},
+                {**common, 'type': 'user', 'cwd': self.cwd, 'uuid': 'u0', 'parentUuid': None,
+                 'message': {'role': 'user', 'content': 'exact prompt'}},
+                {**common, 'type': 'system', 'cwd': self.cwd, 'uuid': 's0'},
+                {'type': 'api-request-route', 'sessionId': self.session, 'provider': 'x', 'credential': 'shape'}]
+        for index, cwd in enumerate(cwds):
+            rows.append({**common, 'type': 'assistant', 'cwd': cwd, 'uuid': 'a%d' % index,
+                         'effort': 'high', 'message': {'model': 'opus', 'content': []}})
+            rows.append({**common, 'type': 'attachment', 'cwd': cwd, 'uuid': 't%d' % index,
+                         'attachment': {'type': 'note'}})
+            rows.append({**common, 'type': 'user', 'cwd': cwd, 'uuid': 'r%d' % index,
+                         'message': {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'x'}]}})
+        return rows
+
+    def write(self, *cwds):
+        self.path.write_text(''.join(json.dumps(row) + '\n' for row in self.rows(*cwds)))
+
+    def identify(self):
+        return quota.claude_session_identity(self.config, self.cwd, self.session, 'exact prompt', self.start)
+
+    def scan(self):
+        return quota.scan_claude(self.path, self.session, self.cwd, '2026-01-01T00:00:00Z', settled=True)
+
+    def accepted(self, reader):
+        try:
+            return reader()
+        except ValueError as error:
+            self.fail('subdirectory cwd was refused: ' + str(error))
+
+    def refused(self):
+        return [self.cwd + '-other', self.cwd + '2', str(self.outside), '/',
+                'worktrees/task/cookbooks', 'cookbooks/skill/scripts',
+                self.cwd + '/cookbooks/../../task-other', self.cwd + '/cookbooks/..',
+                self.cwd + '/../task/cookbooks', 7, '']
+
+    def test_identity_accepts_frozen_cwd_and_nested_subdirectories(self):
+        self.write(str(self.scripts), str(self.references), self.cwd, str(self.scripts),
+                   str(self.scripts) + '/', self.cwd + '/gone/later')
+        identity = self.accepted(self.identify)
+        self.assertEqual(identity['cwd'], self.cwd)
+        self.assertEqual(identity['path'], str(self.path))
+
+    def test_identity_refuses_other_sibling_relative_and_dotdot_cwds(self):
+        for value in self.refused():
+            with self.subTest(cwd=value):
+                self.write(str(self.scripts), value)
+                with self.assertRaisesRegex(ValueError, 'cwd differs from frozen cwd'):
+                    self.identify()
+
+    def test_identity_refuses_an_existing_symlink_that_leaves_the_frozen_cwd(self):
+        link = Path(self.cwd) / 'escape'
+        link.symlink_to(self.outside, target_is_directory=True)
+        self.write(str(link))
+        with self.assertRaisesRegex(ValueError, 'cwd differs from frozen cwd'):
+            self.identify()
+        self.write(str(link) + '/deeper')
+        self.accepted(self.identify)  # not present on disk: only the lexical rule applies
+        (self.outside / 'deeper').mkdir()
+        with self.assertRaisesRegex(ValueError, 'cwd differs from frozen cwd'):
+            self.identify()
+        inner = Path(self.cwd) / 'inner-link'
+        inner.symlink_to(self.scripts, target_is_directory=True)
+        self.write(str(inner))
+        self.accepted(self.identify)
+
+    def test_identity_still_requires_one_record_at_the_frozen_cwd(self):
+        rows = self.rows(str(self.scripts))
+        for row in rows:
+            if row.get('cwd') == self.cwd:
+                row['cwd'] = str(self.scripts)
+        self.path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        with self.assertRaisesRegex(ValueError, 'does not prove'):
+            self.identify()
+
+    def test_policy_scan_accepts_subdirectories_and_refuses_the_rest(self):
+        self.write(str(self.scripts), str(self.references), self.cwd)
+        self.assertEqual(self.accepted(self.scan)['coverage'], 'coverage_clear')
+        for value in self.refused():
+            with self.subTest(cwd=value):
+                self.write(str(self.scripts), value)
+                with self.assertRaisesRegex(ValueError, 'cwd is invalid'):
+                    self.scan()
+        link = Path(self.cwd) / 'escape'
+        link.symlink_to(self.outside, target_is_directory=True)
+        self.write(str(link))
+        with self.assertRaisesRegex(ValueError, 'cwd is invalid'):
+            self.scan()
+
+    def test_policy_scan_keeps_quota_rows_recorded_in_a_subdirectory(self):
+        rows = self.rows(str(self.scripts))
+        rows.append({'type': 'assistant', 'sessionId': self.session, 'cwd': str(self.scripts),
+                     'timestamp': '2026-01-01T00:00:02Z', 'isApiErrorMessage': True,
+                     'error': 'rate_limit', 'apiErrorStatus': 429, 'quotaLimits': {
+                         'status': 'rejected', 'rateLimitType': 'five_hour', 'isUsingOverage': False,
+                         'resetsAt': 4102444800}})
+        self.path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        at = int(datetime.fromisoformat('2026-01-01T00:00:03+00:00').timestamp())
+        result = quota.scan_claude(self.path, self.session, self.cwd, '2026-01-01T00:00:00Z',
+                                   settled=True, decision_at=at)
+        self.assertEqual(result['coverage'], 'coverage_clear')
+        self.assertEqual(result['quota_observations'][0]['signal']['status'], 'exhausted')
+
+    def test_containment_helper_compares_components(self):
+        self.assertTrue(quota.claude_cwd_within(self.cwd, self.cwd))
+        self.assertTrue(quota.claude_cwd_within(str(self.scripts), self.cwd))
+        self.assertTrue(quota.claude_cwd_within(self.cwd + '/./cookbooks', self.cwd))
+        self.assertTrue(quota.claude_cwd_within(self.cwd + '//cookbooks', self.cwd))
+        for value in self.refused() + [None, self.cwd + '/a\x00b']:
+            with self.subTest(cwd=value):
+                self.assertFalse(quota.claude_cwd_within(value, self.cwd))
 
 
 def legacy_new_args(root, owner):

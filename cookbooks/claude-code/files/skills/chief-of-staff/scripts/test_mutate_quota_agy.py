@@ -673,6 +673,12 @@ MUTATIONS = [
     ('agy_credit_skip_reset', 'quota.py', '                expiry = min(expiry, reset)\n', '                pass\n', 'test_agy_credit_exhaustion.CrossTaskSkipTest.test_skip_ends_on_reset_or_recorded_clearance'),
     ('agy_credit_skip_owner', 'quota.py', "        if not isinstance(task, dict) or task.get('owner') != owner:\n", '        if not isinstance(task, dict):\n', 'test_agy_credit_exhaustion.CrossTaskSkipTest.test_only_same_owner_host_and_recognized_agy_evidence_counts'),
     ('agy_credit_skip_evidence_hash', 'quota.py', "            if (hashlib.sha256(raw).hexdigest() != episode.get('trigger_sha256')\n                    or episode['trigger_match'] not in raw.decode('utf-8', errors='replace').lower()):\n                continue\n", '', 'test_agy_credit_exhaustion.CrossTaskSkipTest.test_only_same_owner_host_and_recognized_agy_evidence_counts'),
+    ('claude_cwd_component_prefix', 'quota.py', 'if Path(normalized).parts[:len(Path(base).parts)] != Path(base).parts:', 'if not normalized.startswith(base):', 'test_quota.ClaudeSubdirectoryCwdTest.test_identity_refuses_other_sibling_relative_and_dotdot_cwds'),
+    ('claude_cwd_dotdot', 'quota.py', "if '..' in native.split('/'):\n        return False", 'if False:\n        return False', 'test_quota.ClaudeSubdirectoryCwdTest.test_identity_refuses_other_sibling_relative_and_dotdot_cwds'),
+    ('claude_cwd_symlink_escape', 'quota.py', 'if os.path.exists(normalized):\n        resolved, resolved_base', 'if False:\n        resolved, resolved_base', 'test_quota.ClaudeSubdirectoryCwdTest.test_identity_refuses_an_existing_symlink_that_leaves_the_frozen_cwd'),
+    ('claude_identity_subdir_cwd', 'quota.py', "if row.get('cwd') is not None and not claude_cwd_within(row.get('cwd'), cwd):", "if row.get('cwd') not in (None, cwd):", 'test_quota.ClaudeSubdirectoryCwdTest.test_identity_accepts_frozen_cwd_and_nested_subdirectories'),
+    ('claude_scan_subdir_cwd', 'quota.py', 'if native_cwd is not None and not claude_cwd_within(native_cwd, cwd):', 'if native_cwd is not None and native_cwd != cwd:', 'test_quota.ClaudeSubdirectoryCwdTest.test_policy_scan_accepts_subdirectories_and_refuses_the_rest'),
+    ('claude_scan_quota_subdir_cwd', 'quota.py', 'or (not child_id and not claude_cwd_within(native_cwd, cwd)) or', 'or (not child_id and native_cwd != cwd) or', 'test_quota.ClaudeSubdirectoryCwdTest.test_policy_scan_keeps_quota_rows_recorded_in_a_subdirectory'),
 ]
 
 
