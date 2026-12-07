@@ -182,15 +182,16 @@ class AgyDispatchTest(unittest.TestCase):
             directory.mkdir(parents=True, exist_ok=True)
             directory.chmod(0o700)
         sleep_bin = shutil.which('sleep')
-        executable = ver_dir / 'antigravity'
-        other_exe = other_dir / 'antigravity'
+        # Keep the `native-sleep` basename: Ubuntu 26.04 ships uutils multicall sleep.
+        executable = ver_dir / 'native-sleep'
+        other_exe = other_dir / 'native-sleep'
         for dst in (executable, other_exe):
             shutil.copy2(sleep_bin, dst)
             dst.chmod(0o700)
         ver_agy = ver_dir / 'agy'
-        ver_agy.symlink_to('antigravity')
+        ver_agy.symlink_to('native-sleep')
         other_agy = other_dir / 'agy'
-        other_agy.symlink_to('antigravity')
+        other_agy.symlink_to('native-sleep')
         latest_dir = ver_dir.parent / 'latest'
         latest_dir.symlink_to('./1.5.25')
         latest_agy = latest_dir / 'agy'
@@ -218,11 +219,11 @@ class AgyDispatchTest(unittest.TestCase):
         (targets / 'codex').write_text(str(codex_latest) + '\n')
         (shims / 'agy').symlink_to(mise_bin)
         (shims / 'codex').symlink_to(mise_bin)
-        # Ubuntu 26.04 ships uutils multicall sleep, which dispatches on argv[0].
-        child = subprocess.Popen(['sleep', '60'], executable=str(executable))
+        child = subprocess.Popen([str(executable), '60'])
         self.addCleanup(child.wait)
         self.addCleanup(child.terminate)
         time.sleep(.05)
+        self.assertIsNone(child.poll(), 'fixture sleep process exited prematurely')
         return {
             'root': root, 'home': home, 'installs': installs, 'shims': shims, 'targets': targets,
             'mise_bin': mise_bin, 'executable': executable, 'exe_stat': agy.executable_stat(executable),
@@ -349,10 +350,11 @@ class AgyDispatchTest(unittest.TestCase):
                 fx['mise_bin'].unlink()
                 real_mise.rename(fx['mise_bin'])
             # Live PID running a different binary is refused even if argv[0] and shim match.
-            other_child = subprocess.Popen(['sleep', '60'], executable=str(fx['other_exe']))
+            other_child = subprocess.Popen([str(fx['other_exe']), '60'])
             self.addCleanup(other_child.wait)
             self.addCleanup(other_child.terminate)
             time.sleep(.05)
+            self.assertIsNone(other_child.poll(), 'fixture other sleep process exited prematurely')
             spoofed = {'pid': other_child.pid, 'argv': [str(fx['latest_agy']), '60']}
             with self.assertRaisesRegex(ValueError, 'executable differs'):
                 placement.attest_live_process(

@@ -1058,13 +1058,14 @@ class PlacementTest(unittest.TestCase):
                                   installs, shims, local_bin, targets, ver_dir.parent, ver_dir, other_dir):
                     directory.mkdir(parents=True, exist_ok=True)
                     directory.chmod(0o700)
-                executable = ver_dir / 'antigravity'
-                other_exe = other_dir / 'antigravity'
+                # Keep the `native-sleep` basename: Ubuntu 26.04 ships uutils multicall sleep.
+                executable = ver_dir / 'native-sleep'
+                other_exe = other_dir / 'native-sleep'
                 for dst in (executable, other_exe):
                     shutil.copy2(NATIVE, dst)
                     dst.chmod(0o700)
-                (ver_dir / 'agy').symlink_to('antigravity')
-                (other_dir / 'agy').symlink_to('antigravity')
+                (ver_dir / 'agy').symlink_to('native-sleep')
+                (other_dir / 'agy').symlink_to('native-sleep')
                 latest_dir = ver_dir.parent / 'latest'
                 latest_dir.symlink_to('./1.5.25')
                 latest_agy = latest_dir / 'agy'
@@ -1150,7 +1151,7 @@ class PlacementTest(unittest.TestCase):
                     result = original(argv, **kwargs)
                     if argv[:2] == ['hc', 'run'] and '--' in argv:
                         time.sleep(.03)
-                        child = subprocess.Popen(['sleep', '60'], executable=str(executable),
+                        child = subprocess.Popen([str(executable), '60'],
                                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                                  stderr=subprocess.DEVNULL, start_new_session=True)
                         self.addCleanup(child.wait)
