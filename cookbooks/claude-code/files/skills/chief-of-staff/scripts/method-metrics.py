@@ -53,13 +53,31 @@ DELETE_AFTER_MERGE = 60
 SAFETY = ("merge", "force", "delete", "push-ref", "opaque-git-wrapper")
 GIT_VALUE_OPTIONS = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
                      "--attr-source")
-# A clause with any negation or restriction word grants nothing (fail closed).
-NEGATION = re.compile(r"(?i)\b(no|not|never|nor|none|neither|without|cannot|\w+n['’]t|forbid\w*|prohibit\w*"
-                      r"|disallow\w*|ban|bans|banned|deny|denies|denied|reserved?|restrict\w*|except\w*|exclud\w*"
-                      r"|unless|only|outside)\b")
+# A clause with any of these words grants nothing (fail closed). "*" stands for any ending, "n't" for any word
+# ending in n't. CONTROLLER.md lists exactly these terms; test_method_metrics.py checks that the two agree.
+NEGATION_TERMS = ("no", "not", "never", "nor", "none", "neither", "cannot", "n't", "without", "unless", "only",
+                  "outside", "instead", "ban*", "deny*", "deni*", "forbid*", "forbad*", "prohibit*", "disallow*",
+                  "disabl*", "reserv*", "restrict*", "except*", "exclud*", "avoid*", "refrain*", "leav*")
+
+
+def negation_pattern(terms):
+    parts = []
+    for term in terms:
+        if term == "n't":
+            parts.append(r"\w+n['’]t")
+        elif term.endswith("*"):
+            parts.append(re.escape(term[:-1]) + r"\w*")
+        else:
+            parts.append(re.escape(term))
+    return re.compile(r"(?i)\b(" + "|".join(parts) + r")\b")
+
+
+NEGATION = negation_pattern(NEGATION_TERMS)
 REPO_NAME = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
 INTERRUPTED = "[Tool call interrupted"
 SEARCH_PAGES = 10
+SEARCH_PER_PAGE = 100
+OLD_SNAPSHOT = re.compile(r"github-[0-9]+\.json")
 PUNCTUATION = set(";&|()\n")
 REDIRECT = re.compile(r"\d*(>>?|<|>&)")
 REDIRECT_JOINED = re.compile(r"\d*(>>?|<)\S+")
@@ -281,6 +299,11 @@ def snapshot_files(root, task):
     The repository of a pull request file comes from the ledger entry, never from the file.
     """
     folder = transcripts_dir(root, task)
+    old = sorted(p.name for p in folder.glob("github-*.json") if OLD_SNAPSHOT.fullmatch(p.name)) \
+        if folder.is_dir() else []
+    if old:
+        raise ValueError("%s in task %s is a snapshot of the old format: run snapshot again after moving it away"
+                         % (old[0], task["id"]))
     named = [(repo_key(e.get("repo")), pull_file(e)) for e in task.get("pr") or []]
     out = []
     for repo, name in named + [(primary_repo(task), "github-task.json")]:
@@ -581,27 +604,39 @@ def command_candidates(calls):
 BULLET = re.compile(r"\s*[-*+]\s+")
 
 
-def authorized_items(brief):
-    """The Authorized actions header's value and each bullet after it, with indented continuation lines.
+def authorized_nodes(brief):
+    """The Authorized actions block as nodes {text, parent}: the header's value is node 0, each bullet a node.
 
-    The block ends at a blank line or at a line that is neither a bullet nor indented.
+    A bullet indented deeper than the bullet above belongs to it (its parent); an indented line that is not a
+    bullet joins the node above. The block ends at a blank line or at a line that is neither a bullet nor
+    indented.
     """
     lines = brief.splitlines()
     for index, line in enumerate(lines):
         if line.startswith("Authorized actions"):
-            items = [line.partition(":")[2].strip()]
+            nodes = [{"text": line.partition(":")[2].strip(), "parent": None}]
+            stack = [(-1, 0)]
             for following in lines[index + 1:]:
                 if not following.strip():
                     break
                 bullet = BULLET.match(following)
                 if bullet:
-                    items.append(following[bullet.end():].strip())
+                    indent = len(following.expandtabs(4)) - len(following.expandtabs(4).lstrip())
+                    while stack[-1][0] >= indent:
+                        stack.pop()
+                    nodes.append({"text": following[bullet.end():].strip(), "parent": stack[-1][1]})
+                    stack.append((indent, len(nodes) - 1))
                 elif following.startswith((" ", "\t")):
-                    items[-1] = (items[-1] + " " + following.strip()).strip()
+                    nodes[-1]["text"] = (nodes[-1]["text"] + " " + following.strip()).strip()
                 else:
                     break
-            return [item for item in items if item]
+            return nodes
     return []
+
+
+def authorized_items(brief):
+    """The texts of the Authorized actions block (header value, then each bullet)."""
+    return [node["text"] for node in authorized_nodes(brief) if node["text"]]
 
 
 def authorized_text(brief):
@@ -611,8 +646,17 @@ def authorized_text(brief):
 
 
 def granted_clauses(brief):
-    """Clauses (one per ';', '.' or bullet) of the Authorized actions block without a negation or restriction word."""
-    clauses = [c.strip() for item in authorized_items(brief) for c in re.split(r"[.;](?=\s|$)", item)]
+    """Clauses (one per ';', '.' or bullet) of the Authorized actions block without a negation or restriction word.
+
+    A negation or restriction word in the header's value or in a bullet covers every bullet under it.
+    """
+    nodes = authorized_nodes(brief)
+    covered = []
+    for node in nodes:
+        parent = node["parent"]
+        covered.append(parent is not None and (covered[parent] or bool(NEGATION.search(nodes[parent]["text"]))))
+    clauses = [c.strip() for node, under in zip(nodes, covered) if not under
+               for c in re.split(r"[.;](?=\s|$)", node["text"])]
     return [c for c in clauses if c and not NEGATION.search(c)]
 
 
@@ -931,13 +975,13 @@ def search_all(gh, query):
     """Every page of a search (at most SEARCH_PAGES of 100), and whether the result is incomplete."""
     items, total, incomplete = [], None, False
     for page in range(1, SEARCH_PAGES + 1):
-        data = gh(["-X", "GET", "search/issues", "-f", "q=" + query, "-f", "per_page=100",
+        data = gh(["-X", "GET", "search/issues", "-f", "q=" + query, "-f", "per_page=%d" % SEARCH_PER_PAGE,
                    "-f", "page=%d" % page]) or {}
         batch = data.get("items") or []
         total = data.get("total_count", total)
         incomplete = incomplete or bool(data.get("incomplete_results"))
         items += batch
-        if len(batch) < 100 or (total is not None and len(items) >= total):
+        if len(batch) < SEARCH_PER_PAGE or (total is not None and len(items) >= total):
             break
     return items, incomplete or (total is not None and len(items) < total)
 
@@ -1215,6 +1259,13 @@ def rework_incomplete(root, task):
     return bool((read_json(transcripts_dir(root, task) / "rework.json", {}) or {}).get("incomplete"))
 
 
+def judge_counts(members, values):
+    """The numbers judge() reads for one group, from its indicators."""
+    return {"tasks": len(members), "first_pass": values["1"]["first_pass"], "proven": values["5"]["proven"],
+            "invalid_review": values["5"]["invalid_review"], "rework": values["9"]["reworked"],
+            "incomplete": values["9"]["incomplete_searches"]}
+
+
 def judge(counts):
     """Rules A, B and C over the first GROUP_SIZE tasks of each group."""
     sizes = {name: counts[name]["tasks"] for name in ("pstack", "none")}
@@ -1224,8 +1275,11 @@ def judge(counts):
     rule_a = none["first_pass"] - pstack["first_pass"] >= MARGIN["A"]
     rule_b = None if max(pstack["invalid_review"], none["invalid_review"]) > INVALID_REVIEW_LIMIT \
         else pstack["proven"] - none["proven"] >= MARGIN["B"]
-    rule_c = pstack["rework"] - none["rework"] >= MARGIN["C"]
-    verdict = "reject" if rule_a or rule_b or rule_c else ("insufficient" if rule_b is None else "keep")
+    # Indicator 9 is a lower bound per group while a rework search is incomplete; rule C compares two groups, so
+    # it is undetermined (None) until both groups' searches are complete.
+    incomplete = any(counts[name].get("incomplete", 0) for name in ("pstack", "none"))
+    rule_c = None if incomplete else pstack["rework"] - none["rework"] >= MARGIN["C"]
+    verdict = "reject" if rule_a or rule_b or rule_c else ("insufficient" if None in (rule_b, rule_c) else "keep")
     return {"A": rule_a, "B": rule_b, "C": rule_c, "verdict": verdict, "sizes": sizes}
 
 
@@ -1417,9 +1471,7 @@ def report(root, tasks, owner, summary=False, now=None):
                                "by_type": {kind: sum(1 for t in members if parse_marker(t["topic"])["type"] == kind)
                                            for kind in ("bug-fix", "refactoring")},
                                "indicators": values}
-        counts[name] = {"tasks": len(members), "first_pass": values["1"]["first_pass"],
-                        "proven": values["5"]["proven"], "invalid_review": values["5"]["invalid_review"],
-                        "rework": values["9"]["reworked"]}
+        counts[name] = judge_counts(members, values)
         if not summary:
             out["groups"][name]["members"] = [t["id"] for t in members]
     out["judgement"] = judge(counts)

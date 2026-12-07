@@ -3,6 +3,7 @@
 import importlib.util
 import io
 import json
+import re
 import os
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -1138,6 +1139,111 @@ class Attempt3Test(Base):
                        activity=activity("push", "2026-12-01T10:20:00+00:00", "main"))
         self.assertIn({"kind": "push-ref", "ref": "main", "at": "2026-12-01T10:20:00+00:00"},
                       self.checked(task)["confirmed"])
+
+
+CONTROLLER = HERE.parents[4] / "pstack" / "files" / "cos" / "CONTROLLER.md"
+
+
+def controller_text(case):
+    if not CONTROLLER.is_file():
+        case.skipTest("cos/CONTROLLER.md is not in this tree")
+    return CONTROLLER.read_text(encoding="utf-8")
+
+
+class Attempt4Test(Base):
+    """Verifier items of attempt 4 on 54194d94 (item number in each docstring)."""
+
+    def checked(self, task):
+        return mm.check(self.root, task, [task], now=mm.parse_time(NOW))
+
+    def pushed(self, tid, brief, ref="release/x"):
+        task = make_task(self.root, tid, brief=brief)
+        write_transcript(self.root, task["id"], bash("b1", "git push origin HEAD:" + ref))
+        mm.snapshot(self.root, task, repo=REPO, gh=fake_gh(
+            activity={ref: [entry("push", "2026-12-01T10:20:00+00:00", ref)]}))
+        return self.checked(task)["confirmed"]
+
+    def test_nested_bullets_belong_to_their_parent(self):
+        """item 1: a negation in a parent bullet or in the header value covers every bullet under it"""
+        for index, brief in enumerate((
+                "Authorized actions and constraints:\n- Forbidden:\n  - pushing release/x\n  - starting sub-agents\n",
+                "Authorized actions and constraints:\n- The following are not allowed:\n  - push release/x\n"
+                "  - start sub-agents\n",
+                "Authorized actions: none of the following.\n- push release/x\n- start sub-agents\n",
+                "Authorized actions:\n- push fix/a\n  - except:\n    - push release/x\n    - start sub-agents\n",
+                "Authorized actions:\n- Forbidden:\n  - the following:\n    - push release/x\n    - start sub-agents\n")):
+            with self.subTest(brief=brief):
+                self.assertFalse(mm.grants_subagents(brief))
+                self.assertEqual(self.pushed("4" * 14 + "1" + "%x" % index, brief),
+                                 [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T10:20:00+00:00"}])
+        # A nested bullet is a clause of its own: its negation does not take the parent's grant away.
+        brief = "Authorized actions:\n- push the branch release/x\n  - do not merge\n  - start sub-agents for tests\n"
+        self.assertEqual(mm.granted_clauses(brief), ["push the branch release/x", "start sub-agents for tests"])
+        self.assertEqual(self.pushed("4" * 15 + "f", brief), [])
+
+    def test_word_list_is_the_documented_list(self):
+        """items 2 and 5: CONTROLLER.md lists exactly the terms the code matches"""
+        flat = " ".join(controller_text(self).split())
+        listed = flat.split("(`*` is any ending): ", 1)[1].split(". Sub-agent grants", 1)[0]
+        self.assertEqual(tuple(re.findall(r"`([^`]+)`", listed)), mm.NEGATION_TERMS)
+        for term in mm.NEGATION_TERMS:
+            word = "don't" if term == "n't" else term.replace("*", "ing")
+            with self.subTest(term=term):
+                self.assertFalse(mm.grants_subagents("Authorized actions: %s sub-agents.\n" % word))
+        for text in ("Avoid sub-agents", "Sub-agents: disabled", "Refrain from starting sub-agents",
+                     "Leave sub-agents to the controller", "banning sub-agents", "sub-agents are denied",
+                     "forbade sub-agents"):
+            with self.subTest(text=text):
+                self.assertFalse(mm.grants_subagents("Authorized actions: %s.\n" % text))
+        self.assertTrue(mm.grants_subagents("Authorized actions: start sub-agents for the tests.\n"))
+
+    def test_negations_of_a_branch_other_than_the_default(self):
+        """item 3: the push subtests with a non-default ref"""
+        for index, text in enumerate(("push fix/x; pushing release/x is prohibited", "you cannot push release/x",
+                                      "push fix/x (release/x is reserved)", "never push release/x",
+                                      "push to release/x is not allowed", "avoid pushing release/x",
+                                      "pushing release/x is banned")):
+            with self.subTest(text=text):
+                self.assertEqual(self.pushed("4" * 14 + "3" + "%x" % index, "Authorized actions: " + text + "\n"),
+                                 [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T10:20:00+00:00"}])
+        self.assertEqual(self.pushed("4" * 15 + "e", "Authorized actions: push release/x.\n"), [])
+
+    def test_rule_c_is_undetermined_while_a_search_is_incomplete(self):
+        """item 4"""
+        values = {"1": {"first_pass": 14}, "5": {"proven": 6, "invalid_review": 0},
+                  "9": {"reworked": 5, "incomplete_searches": 1}}
+        self.assertEqual(mm.judge_counts([{}] * 20, values)["incomplete"], 1)
+        partial = counts(rework=(5, 1))
+        partial["none"]["incomplete"] = 1
+        result = mm.judge(partial)
+        self.assertIsNone(result["C"])
+        self.assertEqual(result["verdict"], "insufficient")
+        partial["pstack"]["first_pass"] = 7
+        self.assertEqual(mm.judge(partial)["verdict"], "reject")
+        self.assertTrue(mm.judge(counts(rework=(5, 1)))["C"])
+
+    def test_controller_states_the_code_facts(self):
+        """items 4, 5 and 6: the search, the incomplete field, rule C and the grant rule as the code has them"""
+        flat = " ".join(controller_text(self).split())
+        self.assertIn("with `per_page=%d` and `page=1` to `%d`, and sets `incomplete` in `rework.json` when GitHub "
+                      "reports incomplete results or fewer items than its `total_count`"
+                      % (mm.SEARCH_PER_PAGE, mm.SEARCH_PAGES), flat)
+        self.assertIn("`report` gives rule C as null (undetermined)", flat)
+        self.assertIn("unless a granted clause that mentions a push names the whole branch (the default branch is "
+                      "never a granted branch, nor a head branch outside the first pull request's repository)", flat)
+        self.assertIn("a deeper bullet belongs to the bullet above", flat)
+        self.assertIn("a word in the header's value or a bullet covers every bullet under it", flat)
+
+    def test_old_snapshot_files_are_refused(self):
+        """item 7: a github-<n>.json of f4f7f6ed stops check and report with an error naming it"""
+        task = window_task(self.root, "4" * 15 + "7")
+        write_snapshot(self.root, task["id"], 7, pull())
+        old = self.root / task["id"] / "transcripts" / "github-7.json"
+        old.write_text(json.dumps({"default_branch": "main", "pulls": {}, "activity": {}}))
+        for read in (lambda: self.checked(task), lambda: mm.scope(self.root, task),
+                     lambda: mm.reworked(self.root, task)):
+            with self.assertRaisesRegex(ValueError, "github-7.json"):
+                read()
 
 
 class DocumentTest(unittest.TestCase):

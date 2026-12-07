@@ -219,7 +219,7 @@ PSTACK_COOKBOOK = File.join(ROOT, "cookbooks/pstack")
 # changes content in place; a change at the same Commit raises the revision.
 PSTACK_CONTENT = {
   "a0ddd1a6e4d5-r1" => "36f94d4d78a1d58fe1ac36c82a9f4ac2fb7468cd372717d73bba6d87edddd873",
-  "a0ddd1a6e4d5-r2" => "bc0d75b3d8703c92d5d4588b29b9d98822d776e62f42512883b2244f7a9b0016",
+  "a0ddd1a6e4d5-r2" => "1c555e81c9ac1ae85af1674e7cf8d77efe68ea5d81764976a0e7eee82f4e66af",
 }.freeze
 
 def pstack_content_digest(files_dir, manifest_lines)

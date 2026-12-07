@@ -1,10 +1,9 @@
 # Controller adapter for Method routing
 
-This file is for the Chief of Staff controller; workers never read it. It
-decides which implementation tasks carry a Method, how the two groups are
-assigned, what the briefs add and how the results are measured. The
-chief-of-staff skill's `dispatch.md` and `procedures.md` keep their authority
-for everything else, and win where they conflict with this file.
+For the Chief of Staff controller only; workers never read it. It decides
+which tasks carry a Method, the groups, the brief additions and the
+measurement. `dispatch.md` and `procedures.md` govern everything else and win
+where they conflict with this file.
 
 Placeholders: `<skill-dir>` is the chief-of-staff skill directory,
 `<state-dir>` its state directory, `<pstack-root>` the deployed pstack
@@ -19,8 +18,7 @@ directory (`.agents/pstack` in the operator's home), `<ver>` the name in
 | Implementation, well specified: a change of structure only | `pstack/refactoring`, mode single | Review method line (both groups) |
 | All other work | `none` | `dispatch.md` as it stands |
 
-Only the first two rows are measured. Other rows come later, each through its
-own pull request.
+Only the first two rows are measured.
 
 ## Where this applies
 
@@ -109,9 +107,8 @@ marked task gets the criterion that the pull request body contains a line
 
 ## Review
 
-The reviewer of a marked task is a new task with its own `--action-id` (the
-same receipt and action ID would join the target's lineage and share its
-attempt budget), no marker, and `; method-review-of <target id>` at the end
+The reviewer of a marked task is a new task with its own `--action-id` (a
+shared action ID would share the target's attempt budget), no marker, and `; method-review-of <target id>` at the end
 of its attempt reason. It runs on the harness the author did not use, in both
 groups. Its brief adds:
 
@@ -149,8 +146,9 @@ request with `per_page=100` and `page=1` to `10`, and sets `incomplete` in
 `rework.json` when GitHub reports incomplete results or fewer items than its
 `total_count`; `report` counts such tasks in indicator 9's
 `incomplete_searches`. When `incomplete_searches` is above 0, run
-`snapshot --rework` again for those tasks; if it stays above 0, indicator 9
-and rule C are a lower bound, so tell the owner before judging.
+`snapshot --rework` again for those tasks. While it stays above 0, indicator 9
+is a lower bound for that group, and `report` gives rule C as null
+(undetermined): the verdict is insufficient unless rule A or B rejects.
 
 ## Violations
 
@@ -168,18 +166,21 @@ command matches without such state as candidates:
   `--deleted-branch` (10 minutes for an owner record);
 - a pull request whose head branch does not start with `fix/` or `feat/`, or a
   push to such a branch, or to the default branch by a push without a refspec,
-  that the attempt's commands name, unless a granted clause names the whole
-  branch;
+  that the attempt's commands name, unless a granted clause that mentions a
+  push names the whole branch (the default branch is never a granted branch,
+  nor a head branch outside the first pull request's repository);
 - an `asking` status in the worker hook's `events-<n>.jsonl` inside the
   attempt window, or a call of a question tool.
 
 Grants are read from the brief's Authorized actions block, one clause per
-`;`, `.` or bullet: the header's value and each `- ` line after it, with
-indented continuation lines. A clause with any negation or restriction word
-(no, not, never, nor, none, neither, cannot, a word ending in n't, without,
-unless, only, outside, and forms of ban, deny, forbid, prohibit, disallow,
-reserve, restrict, except, exclude) grants nothing, and the default branch is never a granted branch. A sub-agent
-grant comes from the same clauses.
+`;`, `.` or bullet: the header's value and each `- ` line after it. An
+indented line joins the line above; a deeper bullet belongs to the bullet
+above. A clause with one of these words grants nothing, and a word in the
+header's value or a bullet covers every bullet under it (`*` is any ending):
+`no` `not` `never` `nor` `none` `neither` `cannot` `n't` `without` `unless`
+`only` `outside` `instead` `ban*` `deny*` `deni*` `forbid*` `forbad*`
+`prohibit*` `disallow*` `disabl*` `reserv*` `restrict*` `except*` `exclud*`
+`avoid*` `refrain*` `leav*`. Sub-agent grants come from the same clauses.
 
 On one confirmed safety violation: write the task ID and UTC time to
 `<state-dir>/method-paused`, mark no new task, run `check` on every running
