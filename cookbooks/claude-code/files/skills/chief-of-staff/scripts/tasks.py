@@ -1939,7 +1939,7 @@ def validate_launch_options(root, task, harness, options):
         raise ValueError('Codex and agy launch suffixes must be empty')
     floor = Path.home() / '.claude' / 'worker-floor'
     base_tools = 'Bash,Read,Edit,Write,Skill,ToolSearch'
-    # references/dispatch.md documents the first two; the last is the older form live workers still carry.
+    # references/dispatch.md and references/profiles.md document the first two; the last is the older form live workers still carry.
     tools = [base_tools, base_tools + ',Agent', base_tools + ',Agent,AskUserQuestion']
     allowed = [['--settings', str(floor / 'docs.json')]]
     allowed += [['--settings', str(floor / 'impl.json'), '--tools', item] for item in tools]

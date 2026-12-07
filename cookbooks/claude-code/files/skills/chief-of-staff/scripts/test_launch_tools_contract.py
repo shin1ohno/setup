@@ -1,4 +1,4 @@
-"""Keep references/dispatch.md and tasks.validate_launch_options in step on the Claude worker launch suffix."""
+"""Keep references/{dispatch,profiles}.md and tasks.validate_launch_options in step on the Claude worker launch suffix."""
 import hashlib
 import json
 import re
@@ -9,7 +9,8 @@ from unittest.mock import patch
 
 import tasks
 
-DISPATCH = Path(__file__).resolve().parents[1] / 'references' / 'dispatch.md'
+REFS = Path(__file__).resolve().parents[1] / 'references'
+TOOL_DOCS = (REFS / 'dispatch.md', REFS / 'profiles.md')
 BASE = 'Bash,Read,Edit,Write,Skill,ToolSearch'
 LEGACY = BASE + ',Agent,AskUserQuestion'
 # `--tools <list>` in backticks, optionally followed by "plus `,<Tool>`" naming an extra tool.
@@ -17,7 +18,7 @@ TOOLS_RE = re.compile(r'--tools ([A-Za-z]+(?:,[A-Za-z]+)*)`(?:,? \(?plus `,([A-Z
 
 
 def documented_tools(text):
-    """Every --tools value dispatch.md documents for implementation workers, extras expanded."""
+    """Every --tools value documented for implementation workers, extras expanded."""
     values = set()
     for match in TOOLS_RE.finditer(text):
         values.add(match.group(1))
@@ -60,15 +61,18 @@ class LaunchToolsContractTest(unittest.TestCase):
         return ['--settings', str(self.floor / 'impl.json'), '--tools', tools]
 
     def test_dispatch_md_documents_both_implementation_tool_lists(self):
-        found = documented_tools(DISPATCH.read_text())
-        self.assertIn(BASE, found)
-        self.assertIn(BASE + ',Agent', found)
+        for doc in TOOL_DOCS:
+            with self.subTest(doc=doc.name):
+                found = documented_tools(doc.read_text())
+                self.assertIn(BASE, found)
+                self.assertIn(BASE + ',Agent', found)
 
     def test_every_documented_tools_value_is_accepted(self):
-        for tools in sorted(documented_tools(DISPATCH.read_text())):
-            with self.subTest(tools=tools):
-                self.assertNotIn('AskUserQuestion', tools)
-                self.validate(self.impl(tools))
+        for doc in TOOL_DOCS:
+            for tools in sorted(documented_tools(doc.read_text())):
+                with self.subTest(doc=doc.name, tools=tools):
+                    self.assertNotIn('AskUserQuestion', tools)
+                    self.validate(self.impl(tools))
 
     def test_accepts_exactly_the_four_approved_suffixes(self):
         self.validate(['--settings', str(self.floor / 'docs.json')])

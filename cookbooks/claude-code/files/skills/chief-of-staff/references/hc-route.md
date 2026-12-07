@@ -17,7 +17,7 @@ has no `state-<n>.json` or `digest-<n>.json`.
 ## Approval and identity
 
 The `hc` route is not a default. The owner approves it in each session; without
-that approval use the Herdr 1 route in `dispatch.md`.
+that approval use the Herdr 1 route in `herdr1-route.md`.
 
 Herdr 1 panes and Herdr 2 terminals are separate systems: a pane ID is not a
 terminal ID, and neither CLI controls the other's processes. A session running
@@ -205,7 +205,7 @@ done
 echo "reason=$why"
 ```
 
-Use the reason table in dispatch.md. `reason=error` requires reading the worker's
+Use the reason table in herdr1-route.md. `reason=error` requires reading the worker's
 state/digest and native error before any retry. A valid file wake is a cue to
 revalidate the nonce/envelope and current terminal identity, then act on the
 untrusted report. Acknowledge messages on a later turn after relay and re-arm
@@ -256,14 +256,14 @@ The positive empty anchor-only group is retained with
 `conditional_container_close_unavailable`, with no bulk-close apply. Missing
 and displaced groups preserve all bindings/receipts; explicit group-reconcile,
 group-settle for an ambiguous creation that left nothing, and subsequent new
-generations follow dispatch.md. Old active allocations do
+generations follow herdr1-route.md. Old active allocations do
 not restart automatically.
 
 A later correction reserves `attempt --reuse-agent` with the same recorded
 harness/model/effort/profile/route and creates a new terminal. Resume the recorded
 session using `claude --resume <id>` or `codex resume <id>`, preserving the plan's
 environment and options (including Codex `--no-daemon`) and the controller's
-PATH. The `launch-command` recipe in dispatch.md returns this command for hc
+PATH. The `launch-command` recipe in herdr1-route.md returns this command for hc
 plans too. Bind the new terminal and observe the same session's new turns with
 the original launch prompt; do not treat stale prior turns as new evidence.
 
