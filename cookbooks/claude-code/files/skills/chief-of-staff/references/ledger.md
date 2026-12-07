@@ -11,7 +11,7 @@ and read a file that may hold one only by its shape, as the Worker rules say.
 ```text
 # First resolve the project and duplicate-check/create parent and child (linear.md).
 python3 <skill-dir>/scripts/tasks.py new --owner <socket#controller-pane> \
-  --topic <topic> --cwd <absolute-dir> --scope <authorized-scope> \
+  --topic <topic> --slug <slug> --cwd <absolute-dir> --scope <authorized-scope> \
   --acceptance <criterion> [--acceptance <criterion> ...] \
   --quota-policy auto-v1 --owner-request-ref <absolute-owner-request-receipt> \
   --action-id <action-id> --workspace-mode <repository_read|repository_write|no_repository> \
@@ -99,6 +99,12 @@ the three explicit routes. Reusing a worker requires the same recorded route;
 an unspecified legacy route is not automatically equivalent to either one.
 
 `attempt` reserves the next attempt and a unique Herdr name before any terminal mutation.
+Optional `new --slug <slug>` sets a 1–16 char slug (`^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`;
+derived from `--topic` when omitted, falling back to `task`). Fresh attempts are
+named `cos-<slug>-<id8>-<attempt>` (`id8` = `task["id"][:8]`, ≤ 32 chars total) and
+refused before reservation if invalid or over 32 chars; legacy tasks without `slug`
+persist a derived slug on their next attempt, and legacy `cos-<16hex>-<attempt>`
+names remain valid for live workers and `retire-worker.sh`.
 When the user explicitly requests a new agent or separate pane, create the task
 with `new --fresh-worker`. Its attempt and bind operations reject reuse. Use a
 new recorded allocation and separate tab, even if an old worker is idle.

@@ -574,6 +574,115 @@ class TasksTest(unittest.TestCase):
             "--evidence", str(Path(self.tmp.name) / "no-background-work.txt"), "--note", "x",
             ok=False)["error"])
 
+    def test_derive_slug_vectors(self):
+        vectors = [
+            ("Plan: Chief of Staff skill improvements", "plan-chief-of"),
+            ("設定ファイルの確認", "task"),
+            ("2026 audit", "audit"),
+            ("2026 123", "task"),
+            ("internationalization", "internationaliza"),
+            ("", "task"),
+            ("   ---   ", "task"),
+            ("v2 2026 audit", "v2-2026-audit"),
+        ]
+        for topic, expected in vectors:
+            with self.subTest(topic=topic):
+                slug = task_api.derive_slug(topic)
+                self.assertEqual(slug, expected)
+                self.assertLessEqual(len(slug), 16)
+                self.assertRegex(slug, task_api.SLUG_RE)
+
+    def test_new_slug_validation_and_worker_name_grammar(self):
+        state = Path(self.env["COS_STATE_DIR"])
+        before_dirs = sorted(p.name for p in state.iterdir() if p.is_dir())
+        for bad in ("Plan", "PLAN", "a" * 17, "a" * 19, "1abc", "2026-audit", "a--b", "abc-", "-abc", "a_b", "a b", ""):
+            with self.subTest(bad=bad):
+                self.call("new", "--owner", self.OWNER, "--topic", "Slug check", f"--slug={bad}",
+                          "--cwd", self.tmp.name, "--scope", "Local", "--acceptance", "Pass", ok=False)
+        self.assertEqual(sorted(p.name for p in state.iterdir() if p.is_dir()), before_dirs)
+
+        explicit_slug = "a" * 16
+        created = self.call("new", "--owner", self.OWNER, "--topic", "Long explicit slug",
+                            "--slug", explicit_slug, "--cwd", self.tmp.name,
+                            "--scope", "Local", "--acceptance", "Pass")["task"]
+        self.assertEqual(created["slug"], explicit_slug)
+        first = self.call("attempt", created["id"], "--profile", "dev", "--kind", "codex",
+                          "--model", "default", "--reason", "First")["attempt"]
+        self.assertEqual(first["agent"], f"cos-{explicit_slug}-{created['id'][:8]}-1")
+        self.assertLessEqual(len(first["agent"]), 32)
+
+        name_99 = task_api.worker_name(created, 99)
+        self.assertEqual(name_99, f"cos-{explicit_slug}-{created['id'][:8]}-99")
+        self.assertLessEqual(len(name_99), 32)
+        with self.assertRaises(ValueError):
+            task_api.worker_name(created, 100)
+        with self.assertRaises(ValueError):
+            task_api.worker_name({"id": created["id"], "slug": "a" * 15}, 100)
+
+        derived = self.call("new", "--owner", self.OWNER,
+                            "--topic", "Plan: Chief of Staff skill improvements",
+                            "--cwd", self.tmp.name, "--scope", "Local", "--acceptance", "Pass")["task"]
+        self.assertEqual(derived["slug"], "plan-chief-of")
+        derived_attempt = self.call("attempt", derived["id"], "--profile", "dev", "--kind", "codex",
+                                    "--model", "default", "--reason", "Derived")["attempt"]
+        self.assertEqual(derived_attempt["agent"], f"cos-plan-chief-of-{derived['id'][:8]}-1")
+
+        # Invalid or over-32 slugs in task.json must be refused before any reservation side effect.
+        for bad_slug in ("a" * 17, "a" * 18, "Bad", "1bad"):
+            with self.subTest(bad_slug=bad_slug):
+                bad_task = self.call("new", "--owner", self.OWNER, "--topic", "Tampered",
+                                     "--cwd", self.tmp.name, "--scope", "Local", "--acceptance", "Pass")["task"]["id"]
+                path = state / bad_task / "task.json"
+                record = json.loads(path.read_text())
+                record["slug"] = bad_slug
+                path.write_text(json.dumps(record))
+                before = path.read_text()
+                self.call("attempt", bad_task, "--profile", "dev", "--kind", "codex",
+                          "--model", "default", "--reason", "Must refuse", ok=False)
+                self.assertEqual(path.read_text(), before)
+                self.assertEqual(self.call("show", bad_task)["task"]["attempts"], [])
+
+    def test_worker_name_reuse_keeps_name_and_legacy_task_persists_derived_slug(self):
+        first = self.attempt()
+        self.assertEqual(first["agent"], f"cos-a-topic-{self.task[:8]}-1")
+        self.update("reviewing")
+        self.update("retry")
+        reused = self.call("attempt", self.task, "--profile", "dev", "--kind", "codex",
+                           "--model", "default", "--reason", "Reuse keeps name", "--reuse-agent")["attempt"]
+        self.assertEqual(reused["agent"], first["agent"])
+        self.assertEqual(reused["number"], 2)
+
+        # Legacy task without slug gets a derived slug persisted on its next attempt.
+        legacy_id = self.call("new", "--owner", self.OWNER, "--topic", "2026 audit",
+                              "--cwd", self.tmp.name, "--scope", "Local", "--acceptance", "Pass")["task"]["id"]
+        legacy_path = Path(self.env["COS_STATE_DIR"]) / legacy_id / "task.json"
+        record = json.loads(legacy_path.read_text())
+        record.pop("slug")
+        legacy_path.write_text(json.dumps(record))
+        self.assertNotIn("slug", self.call("show", legacy_id)["task"])
+        legacy_attempt = self.call("attempt", legacy_id, "--profile", "dev", "--kind", "codex",
+                                   "--model", "default", "--reason", "Legacy task")["attempt"]
+        self.assertEqual(legacy_attempt["agent"], f"cos-audit-{legacy_id[:8]}-1")
+        self.assertEqual(self.call("show", legacy_id)["task"]["slug"], "audit")
+
+        # Legacy task with an existing 16-hex worker name keeps that name on reuse and persists slug.
+        legacy_reuse = self.call("new", "--owner", self.OWNER, "--topic", "Legacy reuse",
+                                 "--cwd", self.tmp.name, "--scope", "Local", "--acceptance", "Pass")["task"]["id"]
+        self.call("attempt", legacy_reuse, "--profile", "dev", "--kind", "codex",
+                  "--model", "default", "--reason", "First")
+        self.call("bind", legacy_reuse, "--pane", "w1:p2")
+        self.call("update", legacy_reuse, "--state", "reviewing", "--note", "r", "--evidence", "e")
+        self.call("update", legacy_reuse, "--state", "retry", "--note", "r", "--evidence", "e")
+        reuse_path = Path(self.env["COS_STATE_DIR"]) / legacy_reuse / "task.json"
+        record = json.loads(reuse_path.read_text())
+        record.pop("slug")
+        record["attempts"][0]["agent"] = f"cos-{legacy_reuse}-1"
+        reuse_path.write_text(json.dumps(record))
+        kept = self.call("attempt", legacy_reuse, "--profile", "dev", "--kind", "codex",
+                         "--model", "default", "--reason", "Reuse legacy", "--reuse-agent")["attempt"]
+        self.assertEqual(kept["agent"], f"cos-{legacy_reuse}-1")
+        self.assertEqual(self.call("show", legacy_reuse)["task"]["slug"], "legacy-reuse")
+
 
 class RemoteHcObserveTest(unittest.TestCase):
     def setUp(self):

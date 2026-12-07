@@ -644,6 +644,11 @@ MUTATIONS = [
     ('s03_skill_body_bloat', 'cookbooks/claude-code/files/skills/chief-of-staff/SKILL.md', '## Communication contract\n', '## Communication contract\n\n' + ('x' * 7000) + '\n', 'test_skill_layout.SkillLayoutTest.test_skill_md_injected_body_limit'),
     ('s04_delete_moved_invariant', 'cookbooks/claude-code/files/skills/chief-of-staff/references/procedures.md', 'Handoff, replacement, settlement and a new attempt\ninvalidate old authority', '', 'test_skill_layout.SkillLayoutTest.test_moved_invariants_occur_exactly_once'),
     ('s05_duplicate_moved_invariant', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', '# Routing and model selection\n', '# Routing and model selection\n\nHandoff, replacement, settlement and a new attempt invalidate old authority.\n', 'test_skill_layout.SkillLayoutTest.test_moved_invariants_occur_exactly_once'),
+    ('n01_worker_name_length', 'tasks.py', '    if len(slug) > SLUG_MAX:\n        raise ValueError(f"slug must be at most {SLUG_MAX} characters")', '    if False:\n        raise ValueError(f"slug must be at most {SLUG_MAX} characters")', 'test_tasks.TasksTest.test_new_slug_validation_and_worker_name_grammar'),
+    ('n02_slug_leading_letter', 'tasks.py', 'SLUG_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")', 'SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")', 'test_tasks.TasksTest.test_new_slug_validation_and_worker_name_grammar'),
+    ('n03_reuse_regenerates_name', 'tasks.py', '        if args.reuse_agent:\n            attempt["agent"] = previous["agent"]', '        if args.reuse_agent:\n            pass', 'test_tasks.TasksTest.test_worker_name_reuse_keeps_name_and_legacy_task_persists_derived_slug'),
+    ('n04_retire_worker_anchor', 'retire-worker.sh', 'name_re="^cos-([a-z][a-z0-9]*(-[a-z0-9]+)*-)?(${task}|${task8})-([1-9][0-9]{0,2})$"', 'name_re="cos-([a-z][a-z0-9]*(-[a-z0-9]+)*-)?(${task}|${task8})-([1-9][0-9]{0,2})$"', 'test_retire_worker.RetireWorkerTest.test_foreign_name_is_refused_before_any_change'),
+    ('n05_retire_worker_task_binding', 'retire-worker.sh', 'name_re="^cos-([a-z][a-z0-9]*(-[a-z0-9]+)*-)?(${task}|${task8})-([1-9][0-9]{0,2})$"', 'name_re="^cos-([a-z][a-z0-9]*(-[a-z0-9]+)*-)?([0-9a-f]{16}|[0-9a-f]{8})-([1-9][0-9]{0,2})$"', 'test_retire_worker.RetireWorkerTest.test_foreign_name_is_refused_before_any_change'),
 ]
 
 
