@@ -18,6 +18,7 @@ VARIANTS = {
     'gemini-4-neon-xhigh': 'xhigh',
 }
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
+TRUNCATED_MARKER = re.compile(r'<truncated \d+ bytes>')
 LIMIT = 16 * 1024 * 1024
 
 
@@ -284,6 +285,58 @@ def _sqlite_summary(db_path, session):
     return {'ID': row[0], 'WorkspaceURIs': json.loads(row[1])}
 
 
+def _row_content_truncated(row):
+    if not isinstance(row, dict):
+        return False
+    truncated_fields = row.get('truncated_fields')
+    if isinstance(truncated_fields, list) and 'content' in truncated_fields:
+        return True
+    content = row.get('content')
+    return isinstance(content, str) and bool(TRUNCATED_MARKER.search(content))
+
+
+def _hydrate_truncated_inputs(transcript, records):
+    """Read sibling transcript_full.jsonl for truncated USER_INPUT rows under the same file guards."""
+    truncated_indexes = [
+        i for i, row in enumerate(records)
+        if (isinstance(row, dict) and row.get('source') == 'USER_EXPLICIT'
+            and row.get('type') == 'USER_INPUT' and _row_content_truncated(row))
+    ]
+    if not truncated_indexes:
+        return records, None
+    full_path = transcript.with_name('transcript_full.jsonl')
+    try:
+        full_path.lstat()
+    except FileNotFoundError:
+        return records, None
+    full_records, full_digest = read_json_lines(full_path)
+    hydrated = list(records)
+    for i in truncated_indexes:
+        row = records[i]
+        if i >= len(full_records) or not isinstance(full_records[i], dict):
+            raise ValueError('native full transcript row mismatch')
+        full_row = full_records[i]
+        if (full_row.get('source') != row.get('source')
+                or full_row.get('type') != row.get('type')
+                or full_row.get('created_at') != row.get('created_at')):
+            raise ValueError('native full transcript row mismatch')
+        if ('step_index' in row or 'step_index' in full_row) and full_row.get('step_index') != row.get('step_index'):
+            raise ValueError('native full transcript row mismatch')
+        full_content = full_row.get('content')
+        if not isinstance(full_content, str):
+            raise ValueError('native full transcript content missing')
+        compact_content = row.get('content')
+        if isinstance(compact_content, str):
+            marker = TRUNCATED_MARKER.search(compact_content)
+            if marker is not None:
+                prefix = compact_content[:marker.start()].rstrip('\n')
+                suffix = compact_content[marker.end():].lstrip('\n')
+                if not full_content.startswith(prefix) or not full_content.endswith(suffix):
+                    raise ValueError('native full transcript does not match compact transcript')
+        hydrated[i] = dict(row, content=full_content)
+    return hydrated, full_digest
+
+
 def native_identity(transcript, metadata, cwd, original_prompt, turn_prompt, since, *, reuse=False):
     transcript = Path(transcript)
     if transcript.name != 'transcript.jsonl' or transcript.parent.name != 'logs' or transcript.parent.parent.name != '.system_generated':
@@ -320,6 +373,7 @@ def native_identity(transcript, metadata, cwd, original_prompt, turn_prompt, sin
         native_cwd = workspace(summary['WorkspaceURIs'][0], cwd)
     except (KeyError, IndexError, TypeError, json.JSONDecodeError, sqlite3.Error) as error:
         raise ValueError('invalid native evidence schema') from error
+    records, full_digest = _hydrate_truncated_inputs(transcript, records)
     inputs = [(i, row) for i, row in enumerate(records) if isinstance(row, dict) and row.get('source') == 'USER_EXPLICIT' and row.get('type') == 'USER_INPUT']
     if not inputs or request(inputs[0][1].get('content')) != original_prompt:
         raise ValueError('original native request mismatch')
@@ -333,9 +387,12 @@ def native_identity(transcript, metadata, cwd, original_prompt, turn_prompt, sin
         if len(turns) != 1:
             raise ValueError('current native turn mismatch')
         turn_index = turns[0][0]
-    return {'session': session, 'cwd': native_cwd, 'records': records, 'turn_index': turn_index,
-            'transcript_sha256': transcript_digest,
-            'metadata_sha256': hashlib.sha256(evidence_bytes).hexdigest()}
+    result = {'session': session, 'cwd': native_cwd, 'records': records, 'turn_index': turn_index,
+              'transcript_sha256': transcript_digest,
+              'metadata_sha256': hashlib.sha256(evidence_bytes).hexdigest()}
+    if full_digest is not None:
+        result['transcript_full_sha256'] = full_digest
+    return result
 
 
 def completed(identity, since, model, effort):

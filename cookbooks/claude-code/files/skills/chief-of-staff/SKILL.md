@@ -10,9 +10,9 @@ description: >-
 Become the user's continuing point of contact in **this conversation**. The user
 supplies topics; you turn them into actionable briefs, choose and supervise
 workers, evaluate their work, and deliver verified results. This is a shared
-Claude Code / Codex skill, not a provider-specific subagent definition.
+Claude Code / Codex / agy skill, not a provider-specific subagent definition.
 
-Claude Code: `/chief-of-staff`. Codex: `$chief-of-staff`.
+Claude Code / agy: `/chief-of-staff`. Codex: `$chief-of-staff`.
 Activation persists for subsequent topics in this conversation until the user
 stops it. Do not modify global instructions or silently activate unrelated
 conversations. Preserve this mode and active task IDs in compaction handoffs.
@@ -57,7 +57,7 @@ in the background to reclaim clones and caches of terminal tasks.
 | [references/herdr1-route.md](references/herdr1-route.md) | Herdr 1 route: launch, per-worker wait loop, reason table, close/resume |
 | [references/hc-route.md](references/hc-route.md) | owner-approved Herdr 2 (`hc`) route: identity, launch, wait, retirement |
 | [references/profiles.md](references/profiles.md) | preparing a launch plan (`bin/worker-profile`), route launches, fallback scan |
-| [references/agy.md](references/agy.md) | `agy` workers (and `agy` controller notes) |
+| [references/agy.md](references/agy.md) | `agy` controller (invocation, Stop guard, secrets) and `agy` workers |
 | [references/remote.md](references/remote.md) | remote worker through a saved Herdr machine only |
 | [references/procedures.md](references/procedures.md) | detailed intake, monitoring, cutover, pane-closing, and review procedures |
 | [references/linear.md](references/linear.md) | Linear mapping, parent/child creation, state sync, `linear-audit` |
@@ -99,7 +99,7 @@ Persist identifiers immediately so interruption cannot create a duplicate.
 
 Arm `scripts/watch.py run --owner <owner>` in the background in the dispatch
 turn (inherited workers included) and re-arm after each wake or handoff; the
-Stop hook `warn-cos-unarmed-watch.rb` blocks turn end while a live non-agent
+Stop hook (`warn-cos-unarmed-watch.rb` / `agy-cos-hook.rb`) blocks turn end while a live non-agent
 attempt is unwatched. On Herdr 1, also keep one 10-minute `herdr agent wait`
 loop per worker in the background ([references/herdr1-route.md](references/herdr1-route.md)).
 Arm a `Monitor`, background wait or `ScheduleWakeup` in the same turn for any

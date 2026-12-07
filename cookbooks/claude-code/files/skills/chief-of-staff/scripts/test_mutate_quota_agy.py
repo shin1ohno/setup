@@ -644,6 +644,14 @@ MUTATIONS = [
     ('s03_skill_body_bloat', 'cookbooks/claude-code/files/skills/chief-of-staff/SKILL.md', '## Communication contract\n', '## Communication contract\n\n' + ('x' * 7000) + '\n', 'test_skill_layout.SkillLayoutTest.test_skill_md_injected_body_limit'),
     ('s04_delete_moved_invariant', 'cookbooks/claude-code/files/skills/chief-of-staff/references/procedures.md', 'Handoff, replacement, settlement and a new attempt\ninvalidate old authority', '', 'test_skill_layout.SkillLayoutTest.test_moved_invariants_occur_exactly_once'),
     ('s05_duplicate_moved_invariant', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', '# Routing and model selection\n', '# Routing and model selection\n\nHandoff, replacement, settlement and a new attempt invalidate old authority.\n', 'test_skill_layout.SkillLayoutTest.test_moved_invariants_occur_exactly_once'),
+    ('a01_caller_context_env_harness', 'cookbooks/herdr/files/caller-context.py', 'def hc_harness(foreground):\n    """Derive harness strictly from hc foreground process evidence, never env."""\n    if not isinstance(foreground, dict):\n        return "unknown"\n    name = _harness_token(foreground.get("name"))\n    if name:\n        return name\n    argv = foreground.get("argv")\n    if isinstance(argv, list) and argv:\n        token = _harness_token(argv[0])\n        if token:\n            return token\n    return "unknown"', 'def hc_harness(foreground):\n    """Derive harness strictly from hc foreground process evidence, never env."""\n    if os.environ.get("ANTIGRAVITY_AGENT"):\n        return "agy"\n    if not isinstance(foreground, dict):\n        return "unknown"\n    name = _harness_token(foreground.get("name"))\n    if name:\n        return name\n    argv = foreground.get("argv")\n    if isinstance(argv, list) and argv:\n        token = _harness_token(argv[0])\n        if token:\n            return token\n    return "unknown"', 'script:cookbooks/herdr/files/test-caller-context.py:CallerTest.test_hc_harness_from_verified_foreground_only'),
+    ('a02_agy_stop_continuation_active', 'cookbooks/claude-code/files/hooks/agy-cos-hook.rb', '  return {} if payload["continuationActive"]', '  return {} if false', 'bash:cookbooks/claude-code/files/hooks/test-agy-cos-hook.sh:cookbooks/claude-code/files/hooks/agy-cos-hook.rb:cookbooks/claude-code/files/skills/chief-of-staff/scripts/watch.py'),
+    ('a03_agy_stop_armed_watcher', 'cookbooks/claude-code/files/hooks/agy-cos-hook.rb', '  return {} if data.nil? || data["unguarded"].empty? || data["armed"]', '  return {} if data.nil? || data["unguarded"].empty?', 'bash:cookbooks/claude-code/files/hooks/test-agy-cos-hook.sh:cookbooks/claude-code/files/hooks/agy-cos-hook.rb:cookbooks/claude-code/files/skills/chief-of-staff/scripts/watch.py'),
+    ('a04_agy_stop_worker_session', 'cookbooks/claude-code/files/hooks/cos-watch-status.rb', '    return false if env["COS_WORKER_TASK_ID"].to_s != ""', '    return false if false', 'bash:cookbooks/claude-code/files/hooks/test-agy-cos-hook.sh:cookbooks/claude-code/files/hooks/agy-cos-hook.rb:cookbooks/claude-code/files/skills/chief-of-staff/scripts/watch.py'),
+    ('a05_agy_adapter_300_byte_cut', 'cookbooks/claude-code/files/hooks/cos-worker-state.rb', '  def agy_clean(value)\n    clean(value, FIELD_BYTES)\n  end', '  def agy_clean(value)\n    clean(value, nil)\n  end', 'bash:cookbooks/claude-code/files/hooks/test-cos-worker-state.sh:cookbooks/claude-code/files/hooks/cos-worker-state.rb'),
+    ('a06_claude_adapter_field_rename', 'cookbooks/claude-code/files/hooks/cos-worker-state.rb', '      "updated_at" => at, "last_event" => clean(event_name),', '      "updated_at" => at, "event" => clean(event_name),', 'bash:cookbooks/claude-code/files/hooks/test-cos-worker-state.sh:cookbooks/claude-code/files/hooks/cos-worker-state.rb'),
+    ('agy_transcript_full_fallback', 'agy.py', '    records, full_digest = _hydrate_truncated_inputs(transcript, records)', '    full_digest = None', 'test_observe_agy.NativeEvidenceTest.test_observe_reads_transcript_full_when_compact_truncates_prompt'),
+    ('agy_transcript_full_consistency', 'agy.py', "                if not full_content.startswith(prefix) or not full_content.endswith(suffix):\n                    raise ValueError('native full transcript does not match compact transcript')", "                if False:\n                    raise ValueError('native full transcript does not match compact transcript')", 'test_observe_agy.NativeEvidenceTest.test_observe_reads_transcript_full_when_compact_truncates_prompt'),
     ('n01_worker_name_length', 'tasks.py', '    if len(slug) > SLUG_MAX:\n        raise ValueError(f"slug must be at most {SLUG_MAX} characters")', '    if False:\n        raise ValueError(f"slug must be at most {SLUG_MAX} characters")', 'test_tasks.TasksTest.test_new_slug_validation_and_worker_name_grammar'),
     ('n02_slug_leading_letter', 'tasks.py', 'SLUG_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")', 'SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")', 'test_tasks.TasksTest.test_new_slug_validation_and_worker_name_grammar'),
     ('n03_reuse_regenerates_name', 'tasks.py', '        if args.reuse_agent:\n            attempt["agent"] = previous["agent"]', '        if args.reuse_agent:\n            pass', 'test_tasks.TasksTest.test_worker_name_reuse_keeps_name_and_legacy_task_persists_derived_slug'),
@@ -662,7 +670,13 @@ MIRROR = [
     'cookbooks/claude-code/files/skills/chief-of-staff/agents',
     'cookbooks/claude-code/files/skills/chief-of-staff/SKILL.md',
     'cookbooks/claude-code/files/skills/chief-of-staff/evals',
-    'cookbooks/claude-code/files/hooks/cos-worker-state.rb',
+    'cookbooks/claude-code/files/hooks',
+    'cookbooks/claude-code/files/settings.json',
+    'cookbooks/claude-code/files/agy',
+    'cookbooks/claude-code/default.rb',
+    'cookbooks/claude-code/agy-hooks.rb',
+    'cookbooks/claude-code/testdata/default-before-distribution-split.rb',
+    'cookbooks/herdr/files',
     'cookbooks/claude-code/chief-of-staff-skill.rb',
     'bin/test-claude-distribution',
     '.github/workflows/test-setup.yml',
@@ -677,16 +691,31 @@ MIRROR = [
 
 
 def run_tests(root, targets):
-    """Run unittest module targets in the scripts directory, or one `script:PATH[:TEST]` target."""
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', TMPDIR=str(root))
+    """Run unittest module targets in scripts, one `script:PATH[:TEST]`, or one `bash:PATH[:ARG...]`."""
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', TMPDIR=str(root), LC_ALL='C.UTF-8')
     if 'MITAMAE' not in env and (REPO / 'bin/mitamae').exists():
         env['MITAMAE'] = str(REPO / 'bin/mitamae')
+    if len(targets) == 1 and targets[0].startswith('bash:'):
+        _, path, *args = targets[0].split(':')
+        command = ['bash', str(root / path), *(str(root / arg) for arg in args)]
+        result = subprocess.run(command, cwd=root, env=env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        match = re.search(r'^passed=(\d+) failed=(\d+)$', result.stdout, re.M)
+        if not match:
+            return result.returncode or 1, 0, result.stdout + '\nERROR: hook suite did not finish\n'
+        passed, failed = int(match.group(1)), int(match.group(2))
+        total = passed + failed
+        if result.returncode == 0 and failed == 0 and total > 0:
+            return 0, total, result.stdout + f'\nRan {total} tests in 0.0s\n\nOK\n'
+        if result.returncode != 0 and failed > 0 and total > 0 and 'FAIL ' in result.stdout:
+            return result.returncode, total, result.stdout + f'\nFAIL: {failed} hook assertion(s) failed\n'
+        return result.returncode or 1, 0, result.stdout + '\nERROR: hook suite failed outside assertions\n'
     if len(targets) == 1 and targets[0].startswith('script:'):
         _, path, *names = targets[0].split(':')
         command, cwd = [sys.executable, str(root / path), *names], root
     else:
-        if any(target.startswith('script:') for target in targets):
-            raise ValueError('script targets run one at a time')
+        if any(target.startswith(('script:', 'bash:')) for target in targets):
+            raise ValueError('script/bash targets run one at a time')
         command, cwd = [sys.executable, '-m', 'unittest', *targets], root / SCRIPTS
     result = subprocess.run(command, cwd=cwd, env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -772,9 +801,9 @@ def run(output, rows, jobs):
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     output.chmod(0o700)
     baseline = build_baseline(output)
-    modules = [target for target in targets(rows) if not target.startswith('script:')]
+    modules = [target for target in targets(rows) if not target.startswith(('script:', 'bash:'))]
     runs = ([run_tests(baseline, modules)] if modules else []) + [
-        run_tests(baseline, [target]) for target in targets(rows) if target.startswith('script:')]
+        run_tests(baseline, [target]) for target in targets(rows) if target.startswith(('script:', 'bash:'))]
     (output / 'baseline.log').write_text('\n'.join(text for _, _, text in runs))
     count = sum(run[1] for run in runs)
     if any(code or tests == 0 or 'OK' not in text for code, tests, text in runs):

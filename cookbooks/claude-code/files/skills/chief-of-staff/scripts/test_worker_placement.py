@@ -244,12 +244,52 @@ class PlacementTest(unittest.TestCase):
         plan = {'argv': ['claude', '--session-id', session, '--model', 'opus']}
         fresh = placement.prepared_worker_argv(plan, {'kind': 'claude'})
         self.assertEqual(fresh, plan['argv'])
+        named_fresh = placement.prepared_worker_argv(plan, {'kind': 'claude', 'agent': 'cos-0123456789abcdef-1'})
+        self.assertEqual(named_fresh, ['claude', '--name', 'cos-0123456789abcdef-1', '--session-id', session, '--model', 'opus'])
         resumed = placement.prepared_worker_argv(plan, {'kind': 'claude', 'reuse': True,
                                                         'resume_session': session})
         self.assertEqual(resumed, ['claude', '--resume', session, '--model', 'opus'])
+        named_resumed = placement.prepared_worker_argv(plan, {'kind': 'claude', 'agent': 'cos-0123456789abcdef-1',
+                                                              'reuse': True, 'resume_session': session})
+        self.assertEqual(named_resumed, ['claude', '--resume', session, '--name', 'cos-0123456789abcdef-1', '--model', 'opus'])
         with self.assertRaisesRegex(ValueError, 'does not match'):
             placement.prepared_worker_argv(plan, {'kind': 'claude', 'reuse': True,
                                                   'resume_session': str(uuid.uuid4())})
+        with self.assertRaisesRegex(ValueError, 'already sets --name'):
+            placement.prepared_worker_argv({'argv': ['claude', '--name', 'old', '--model', 'opus']},
+                                           {'kind': 'claude', 'agent': 'cos-0123456789abcdef-1'})
+
+    def test_claude_launch_command_adds_name_on_fresh_and_resume(self):
+        import placement
+        import types
+        task_id = self.auto_claude_task(route='hc')
+        first_attempt = tasks.read_task(self.root, task_id)['attempts'][-1]
+        agent = first_attempt['agent']
+        session = first_attempt['launch_plan']['native_session_id']
+        fresh = tasks.run(tasks.parser().parse_args(['launch-command', task_id, '--owner', self.owner,
+                                                     '--prompt', 'initial brief']), self.root)
+        self.assertEqual(fresh['argv'][:3], ['claude', '--name', agent])
+        self.assertIn('--session-id', fresh['argv'])
+        # Simulate a settled session and resumed attempt; launch-command must emit --resume <id> --name <agent>.
+        record = tasks.read_task(self.root, task_id)
+        record['quota_policy'] = 'legacy'
+        second = copy.deepcopy(record['attempts'][-1])
+        second.update(number=2, reuse=True, resume_session=session)
+        second.pop('original_launch_request', None)
+        second.pop('turn_launch_request', None)
+        record['attempts'].append(second)
+        tasks.save_task(self.root, record)
+        resumed = tasks.run(tasks.parser().parse_args(['launch-command', task_id, '--owner', self.owner,
+                                                       '--prompt', 'follow-up brief']), self.root)
+        self.assertEqual(resumed['argv'][:5], ['claude', '--resume', session, '--name', agent])
+        self.assertNotIn('--session-id', resumed['argv'])
+        # launch_recipe must accept the resumed launch file with --resume <id> --name <agent>.
+        launch_file = self.root / task_id / 'resume-launch.json'
+        launch_file.write_text(json.dumps(resumed))
+        saved = tasks.read_task(self.root, task_id)
+        recipe = placement.launch_recipe(self.root, saved, saved['attempts'][-1],
+                                         types.SimpleNamespace(launch_file=str(launch_file), hc_session='fixture'))
+        self.assertEqual(recipe['argv'][:5], ['claude', '--resume', session, '--name', agent])
 
     def test_codex_frozen_prompt_carries_brief_and_exact_nonce_line(self):
         ident = uuid.uuid4().hex[:16]
@@ -431,9 +471,10 @@ class PlacementTest(unittest.TestCase):
         self.addCleanup(shell.terminate)
         worker = {'process': None, 'inject_hold': False, 'wrong_argv': False, 'wrong_pid': False,
                   'screen': 'Rate limit reached; try again later.\n'}
-        expected = ['claude', '--model', 'opus', '--effort', 'high', '--append-system-prompt-file',
-                    str(self.home / '.agents/profiles/dev.claude.md'), '--session-id',
-                    tasks.read_task(self.root, task)['attempts'][-1]['launch_plan']['native_session_id'], 'fixture prompt']
+        current_attempt = tasks.read_task(self.root, task)['attempts'][-1]
+        expected = ['claude', '--name', current_attempt['agent'], '--model', 'opus', '--effort', 'high',
+                    '--append-system-prompt-file', str(self.home / '.agents/profiles/dev.claude.md'),
+                    '--session-id', current_attempt['launch_plan']['native_session_id'], 'fixture prompt']
         expected_name = [None]
         original = world.native
         def native(argv, **kwargs):
@@ -773,9 +814,10 @@ class PlacementTest(unittest.TestCase):
         args = tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
                                          '--hc-session', 'fixture', '--launch-file', str(launch_file)])
         original = world.native
-        expected = ['claude', '--model', 'opus', '--effort', 'high', '--append-system-prompt-file',
-                    str(self.home / '.agents/profiles/dev.claude.md'), '--session-id',
-                    tasks.read_task(self.root, task)['attempts'][-1]['launch_plan']['native_session_id'], 'fixture prompt']
+        current_attempt = tasks.read_task(self.root, task)['attempts'][-1]
+        expected = ['claude', '--name', current_attempt['agent'], '--model', 'opus', '--effort', 'high',
+                    '--append-system-prompt-file', str(self.home / '.agents/profiles/dev.claude.md'),
+                    '--session-id', current_attempt['launch_plan']['native_session_id'], 'fixture prompt']
         foreground_reads = [0]
         foreground_frame = [None]
         worker_process = [None]

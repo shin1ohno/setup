@@ -18,6 +18,52 @@ import time
 import uuid
 
 TTL = 120
+KNOWN_HARNESSES = frozenset({"agy", "claude", "codex"})
+
+
+def _harness_token(value):
+    if not isinstance(value, str) or not value:
+        return None
+    base = Path(value).name
+    return base if base in KNOWN_HARNESSES else None
+
+
+def hc_harness(foreground):
+    """Derive harness strictly from hc foreground process evidence, never env."""
+    if not isinstance(foreground, dict):
+        return "unknown"
+    name = _harness_token(foreground.get("name"))
+    if name:
+        return name
+    argv = foreground.get("argv")
+    if isinstance(argv, list) and argv:
+        token = _harness_token(argv[0])
+        if token:
+            return token
+    return "unknown"
+
+
+def pane_harness(pane, info):
+    """Derive harness from verified Herdr 1 foreground argv, cross-checked with pane agent."""
+    foreground = info.get("foreground_processes") if isinstance(info, dict) else None
+    if not isinstance(foreground, list):
+        return "unknown"
+    found = set()
+    for proc in foreground:
+        if not isinstance(proc, dict):
+            continue
+        argv = proc.get("argv")
+        if isinstance(argv, list) and argv:
+            token = _harness_token(argv[0])
+            if token:
+                found.add(token)
+    if len(found) != 1:
+        return "unknown"
+    harness = next(iter(found))
+    agent = pane.get("agent") if isinstance(pane, dict) else None
+    if isinstance(agent, str) and agent and agent != harness:
+        return "unknown"
+    return harness
 
 
 def run(*args):
@@ -155,8 +201,8 @@ def recheck(pane, pids):
     return live[0], info
 
 
-def emit(pane, method):
-    print(json.dumps({"verified": True, "method": method,
+def emit(pane, method, info=None):
+    print(json.dumps({"verified": True, "method": method, "harness": pane_harness(pane, info),
                       **{k: pane[k] for k in ("session", "socket", "pane_id", "workspace_id", "tab_id")}}))
 
 
@@ -192,14 +238,15 @@ def hc_identity(env, parent_pids):
             raise ValueError("hc caller unverified: terminal process evidence unavailable")
         if pid not in parent_pids or fg_pid not in parent_pids:
             raise ValueError("hc caller unverified: terminal processes are not caller ancestors")
-        return pid, fg_pid
+        return pid, fg_pid, hc_harness(foreground)
 
     first = observe()
     if observe() != first:
         raise ValueError("hc caller unverified: terminal processes changed during verification")
     return {"verified": True, "method": "hc-foreground-ancestry",
             "server": server, "terminal_id": terminal,
-            "owner": "hc:" + server + "#" + terminal}
+            "owner": "hc:" + server + "#" + terminal,
+            "harness": first[2]}
 
 
 def emit_resumed(panes, session_id):
@@ -210,7 +257,7 @@ def emit_resumed(panes, session_id):
     live, info = recheck(pane, pids)
     if resumed_session([live], session_id, lambda _: info) is None:
         raise ValueError("caller session changed during verification")
-    emit(live, "foreground-resume-session")
+    emit(live, "foreground-resume-session", info)
 
 
 def main():
@@ -243,12 +290,17 @@ def main():
             print(json.dumps(caller))
             return
         panes = inventory()
-        pane = inherited(panes, os.environ, ancestors())
+        seen_info = {}
+        def capture_process(p):
+            info = process(p)
+            seen_info[identity(p)] = info
+            return info
+        pane = inherited(panes, os.environ, ancestors(), get_process=capture_process)
         if pane is None:
             session_id = os.environ.get("CODEX_SESSION_ID", "")
             emit_resumed(panes, session_id)
             return
-        emit(pane, "foreground-ancestry")
+        emit(pane, "foreground-ancestry", seen_info.get(identity(pane)))
         return
     session_id = os.environ.get("CODEX_SESSION_ID", "")
     path = state_path(session_id)
@@ -262,7 +314,8 @@ def main():
                         p["pid"] for p in info["foreground_processes"]]
         if not processes:
             raise ValueError("no live Codex foreground pane in running Herdr 1 sessions; "
-                             "cannot prepare visual proof (Herdr 2/ACP chats are separate)")
+                             "cannot prepare visual proof (agy and Claude controllers use resolve; "
+                             "Herdr 2/ACP chats are separate)")
         state = {"session_id": session_id, "created": time.time(),
                  "marker": "HERDR-CALLER-PROOF-" + secrets.token_hex(24), "processes": processes}
         # Private, atomic state, with no environment values or transcript.
@@ -283,11 +336,11 @@ def main():
     pane, pids = challenge_match(inventory(), state, session_id, time.time(), read,
                                get_process=process)
     # Recheck live topology/processes after collecting the snapshots.
-    recheck(pane, pids)
+    live, info = recheck(pane, pids)
     if time.time() - state["created"] > TTL:
         raise ValueError("challenge expired during verification")
     path.unlink()  # one use; future operations must revalidate
-    emit(pane, "session-visual-challenge")
+    emit(live, "session-visual-challenge", info)
 
 
 if __name__ == "__main__":
