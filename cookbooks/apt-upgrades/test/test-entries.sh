@@ -14,7 +14,8 @@
 # for test-uu-origins.sh, test-units.sh and test-dpkg-lock.sh.
 #
 # Checks (plan tests T2, T5, T6, T11, T13, correction C3):
-#   - every entry that calls lxc_entry compiles apt-upgrades (B1)
+#   - every entry that calls lxc_entry, and every shim that calls
+#     fleet_legacy_entry with the baseline roles, compiles apt-upgrades (B1)
 #   - 20auto-upgrades, the fleet pattern and the needrestart config are written
 #     before package[unattended-upgrades] / package[needrestart], the debconf
 #     preseed before the package (C3)
@@ -53,8 +54,10 @@ make_dumps() {
     echo "FAIL cannot force the default mode: no '\"mode\" => \"observe\",' in lib/render.rb"; return 1
   fi
   sed -i 's/"mode" => "observe",/"mode" => "auto",/' "$forced/cookbooks/apt-upgrades/lib/render.rb"
-  entries=$(grep -l 'lxc_entry(' "$tree"/pve/*.rb | sed "s|^$tree/||" | sort)
-  [ -n "$entries" ] || { echo "FAIL no entry calls lxc_entry"; return 1; }
+  entries=$({ grep -l 'lxc_entry(' "$tree"/pve/*.rb
+    grep -l '^fleet_legacy_entry(' "$tree"/pve/*.rb | xargs -r grep -LE '^[^#]*baselines: false'
+  } | sed "s|^$tree/||" | sort -u)
+  [ -n "$entries" ] || { echo "FAIL no entry calls lxc_entry or fleet_legacy_entry"; return 1; }
   for t in unforced forced; do
     src=$tree; [ "$t" = forced ] && src=$forced
     for e in $entries; do echo "$t $src $e"; done
