@@ -2579,7 +2579,106 @@ def capture_unused_shell(backend, member):
             'allocation_id': member['allocation_id']}
 
 
-def attest_live_process(executable, expected_stat, expected_argv, foreground, *, launcher=None):
+def _safe_mise_dir(path):
+    """Require a user-owned, non-world-writable directory (private primary group allowed)."""
+    stat_info = os.lstat(path)
+    owner_uid, owner_gid = os.getuid(), os.getgid()
+    owner_name = pwd.getpwuid(owner_uid).pw_name
+    own_group = False
+    if stat_info.st_gid == owner_gid:
+        try:
+            entry = grp.getgrgid(stat_info.st_gid)
+        except KeyError:
+            entry = None
+        own_group = bool(entry and entry.gr_name == owner_name and not entry.gr_mem)
+    if (not stat.S_ISDIR(stat_info.st_mode) or stat_info.st_uid != owner_uid
+            or stat_info.st_mode & 0o002 or (stat_info.st_mode & 0o020 and not own_group)):
+        raise ValueError(f'unsafe mise directory {path} mode {stat.S_IMODE(stat_info.st_mode):04o}')
+
+
+def resolve_mise_shim(candidate, *, owner_home=None, search_path=None, cwd=None, deadline=None):
+    """Resolve a verified user-owned mise symlink shim to its canonical target inside mise installs."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ValueError('mise shim verification deadline exceeded')
+    home = Path.home() if owner_home is None else Path(owner_home)
+    shims_dir = home / '.local/share/mise/shims'
+    installs_dir = home / '.local/share/mise/installs'
+    mise = home / '.local/bin/mise'
+    candidate = Path(candidate)
+    try:
+        if '..' in candidate.parts or shims_dir.parent.is_symlink():
+            return None
+        shim_info = os.lstat(candidate)
+        if not stat.S_ISLNK(shim_info.st_mode) or shim_info.st_uid != os.getuid():
+            return None
+        _safe_mise_dir(shims_dir)
+        if candidate.parent.is_symlink() or candidate.parent.resolve(strict=True) != shims_dir.resolve(strict=True):
+            return None
+        if not mise.is_file() or mise.is_symlink():
+            return None
+        validate_install_tree(mise.parent, mise)
+        if candidate.resolve(strict=True) != mise.resolve(strict=True):
+            return None
+    except (OSError, ValueError):
+        return None
+    tool = candidate.name
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]*', tool):
+        return None
+    if cwd is not None and not Path(cwd).is_dir():
+        return None
+    env = dict(os.environ, HOME=str(home))
+    if search_path is not None:
+        env['PATH'] = search_path
+    timeout = 10 if deadline is None else min(10, deadline - time.monotonic())
+    if timeout <= 0:
+        raise ValueError('mise shim verification deadline exceeded')
+    try:
+        installs = installs_dir.resolve(strict=True)
+        run_cwd = str(cwd) if cwd is not None else None
+        result = subprocess.run([str(mise), 'which', '--', tool], env=env, cwd=run_cwd, check=True,
+                                capture_output=True, text=True, timeout=timeout)
+        lines = result.stdout.splitlines()
+        if len(lines) != 1 or not lines[0] or len(lines[0]) > 4096:
+            return None
+        raw_target = Path(lines[0])
+        if (not raw_target.is_absolute() or '..' in raw_target.parts
+                or not (raw_target.is_relative_to(installs) or raw_target.is_relative_to(installs_dir))):
+            return None
+        target = raw_target.resolve(strict=True)
+        if not target.is_relative_to(installs) or not target.is_file():
+            return None
+        return str(validate_install_tree(installs, target))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def resolve_program_path(program, *, search_path=None, cwd=None):
+    """Resolve a recipe or foreground program to its canonical executable or launcher path."""
+    if not isinstance(program, str) or not program:
+        return None
+    located = shutil.which(program, path=search_path) if not os.path.isabs(program) else program
+    if not located:
+        return None
+    candidate = Path(located)
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None
+    home = Path.home()
+    mise = home / '.local/bin/mise'
+    try:
+        shim_info = os.lstat(candidate)
+        is_mise_shim = (stat.S_ISLNK(shim_info.st_mode)
+                        and mise.exists() and not mise.is_symlink()
+                        and resolved == mise.resolve(strict=True))
+    except OSError:
+        is_mise_shim = False
+    if is_mise_shim:
+        return resolve_mise_shim(candidate, owner_home=home, search_path=search_path, cwd=cwd)
+    return str(resolved)
+
+
+def attest_live_process(executable, expected_stat, expected_argv, foreground, *, launcher=None, search_path=None, cwd=None):
     """Bracket Linux PID/inode/stat proof with exact native foreground reads."""
     import quota
     if (not isinstance(expected_argv, list) or not expected_argv
@@ -2592,15 +2691,14 @@ def attest_live_process(executable, expected_stat, expected_argv, foreground, *,
             or first['argv'][1:] != expected_argv[1:]):
         raise ValueError('native foreground argv differs from the frozen recipe')
     program = first['argv'][0]
-    resolved = shutil.which(program) if not os.path.isabs(program) else program
+    resolved_path = resolve_program_path(program, search_path=search_path, cwd=cwd)
     expected_program = expected_argv[0]
-    expected_resolved = shutil.which(expected_program) if not os.path.isabs(expected_program) else expected_program
-    expected_path = str(Path(expected_resolved).resolve(strict=True)) if expected_resolved else None
+    expected_path = resolve_program_path(expected_program, search_path=search_path, cwd=cwd)
     allowed_expected = {str(executable)}
     if launcher is not None and expected_program == 'codex':
         allowed_expected.add(str(launcher))
-    if (not resolved or not expected_resolved
-            or str(Path(resolved).resolve(strict=True)) != str(executable)
+    if (not resolved_path or not expected_path
+            or resolved_path != str(executable)
             or expected_path not in allowed_expected):
         raise ValueError('native foreground executable differs from the frozen recipe')
     proof = quota.verify_codex_rpc_process(first['pid'], executable, expected_stat)
@@ -2724,7 +2822,8 @@ def verify_pending_hc_start(root, task, attempt):
             raise ValueError('pending Codex launcher installation changed')
         launcher = installed['launcher']
     process = attest_live_process(identity.get('native_executable'), identity.get('native_executable_stat'),
-                                 launch['argv'], lambda: hc_worker_foreground(backend, member), launcher=launcher)
+                                 launch['argv'], lambda: hc_worker_foreground(backend, member), launcher=launcher,
+                                 search_path=(launch.get('env_set') or {}).get('PATH'), cwd=launch.get('cwd'))
     if int(process['start_identity']) <= start['intent_boot_ticks']:
         raise ValueError('pending hc process predates its start intent')
     return process
@@ -2799,7 +2898,8 @@ def inspect_hc_unknown_start(root, task, attempt):
                     raise ValueError('hc reconciliation Codex launcher changed')
                 launcher = installed['launcher']
             process = attest_live_process(intent['native_executable'], intent['native_executable_stat'],
-                                         recipe['argv'], lambda: hc_worker_foreground(backend, observed), launcher=launcher)
+                                         recipe['argv'], lambda: hc_worker_foreground(backend, observed), launcher=launcher,
+                                         search_path=(recipe.get('env_set') or {}).get('PATH'), cwd=recipe.get('cwd'))
             if int(process['start_identity']) <= intent['intent_boot_ticks']:
                 raise ValueError('hc reconciliation process predates intent')
             result.update(terminal_id=item['address'], created_ms=item['created_ms'], process=process,
@@ -3084,7 +3184,8 @@ def open_allocation(root, task, args, save_task):
                     raise ValueError('Codex launcher installation changed before hc process verification')
                 launcher = installed['launcher']
             process = attest_live_process(identity['native_executable'], identity['native_executable_stat'],
-                                         recipe['argv'], lambda: hc_worker_foreground(backend, member), launcher=launcher)
+                                         recipe['argv'], lambda: hc_worker_foreground(backend, member), launcher=launcher,
+                                         search_path=(recipe.get('env_set') or {}).get('PATH'), cwd=recipe.get('cwd'))
             if int(process['start_identity']) <= ticks:
                 raise ValueError('hc native process predates its start intent')
             start_doc = {'schema': 'hc-native-start-v1', 'task': task['id'], 'attempt': attempt['number'],
@@ -3405,7 +3506,8 @@ def verify_hc_started_attempt(root, task, attempt):
             raise ValueError('Codex launcher installation changed since reservation')
         launcher = installed['launcher']
     proof = attest_live_process(identity.get('native_executable'), identity.get('native_executable_stat'),
-                               launch['argv'], lambda: hc_worker_foreground(backend, member), launcher=launcher)
+                               launch['argv'], lambda: hc_worker_foreground(backend, member), launcher=launcher,
+                               search_path=(launch.get('env_set') or {}).get('PATH'), cwd=launch.get('cwd'))
     if proof != document.get('process') or int(proof['start_identity']) <= attempt['native_start']['intent_boot_ticks']:
         raise ValueError('hc foreground process identity or start ordering changed')
     return True
@@ -3558,7 +3660,8 @@ def verify_started_attempt(root, task, attempt):
             raise ValueError('Codex launcher installation changed since reservation')
         launcher = installed['launcher']
     proof = attest_live_process(identity.get('native_executable'), identity.get('native_executable_stat'),
-                               launch['argv'], lambda: native_worker_foreground(backend, member), launcher=launcher)
+                               launch['argv'], lambda: native_worker_foreground(backend, member), launcher=launcher,
+                               search_path=(launch.get('env_set') or {}).get('PATH'), cwd=launch.get('cwd'))
     if proof != document.get('process') or int(proof['start_identity']) <= int(start.get('intent_boot_ticks') or 0):
         raise ValueError('native process identity or start ordering changed')
     return True
@@ -4254,7 +4357,8 @@ def start_worker(root, task, args, save_task):
                 raise ValueError('Codex launcher installation changed before process verification')
             launcher = installed['launcher']
         process = attest_live_process(identity['native_executable'], identity['native_executable_stat'],
-                                     launch['argv'], lambda: native_worker_foreground(backend, member), launcher=launcher)
+                                     launch['argv'], lambda: native_worker_foreground(backend, member), launcher=launcher,
+                                     search_path=(launch.get('env_set') or {}).get('PATH'), cwd=launch.get('cwd'))
         if int(process['start_identity']) <= ticks:
             raise ValueError('native process predates its start intent')
         doc = {'schema': 'native-start-v1', 'task': task['id'], 'attempt': attempt['number'],

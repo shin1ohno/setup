@@ -657,6 +657,10 @@ MUTATIONS = [
     ('n03_reuse_regenerates_name', 'tasks.py', '        if args.reuse_agent:\n            attempt["agent"] = previous["agent"]', '        if args.reuse_agent:\n            pass', 'test_tasks.TasksTest.test_worker_name_reuse_keeps_name_and_legacy_task_persists_derived_slug'),
     ('n04_retire_worker_anchor', 'retire-worker.sh', 'name_re="^cos-([a-z][a-z0-9]*(-[a-z0-9]+)*-)?(${task}|${task8})-([1-9][0-9]{0,2})$"', 'name_re="cos-([a-z][a-z0-9]*(-[a-z0-9]+)*-)?(${task}|${task8})-([1-9][0-9]{0,2})$"', 'test_retire_worker.RetireWorkerTest.test_foreign_name_is_refused_before_any_change'),
     ('n05_retire_worker_task_binding', 'retire-worker.sh', 'name_re="^cos-([a-z][a-z0-9]*(-[a-z0-9]+)*-)?(${task}|${task8})-([1-9][0-9]{0,2})$"', 'name_re="^cos-([a-z][a-z0-9]*(-[a-z0-9]+)*-)?([0-9a-f]{16}|[0-9a-f]{8})-([1-9][0-9]{0,2})$"', 'test_retire_worker.RetireWorkerTest.test_foreign_name_is_refused_before_any_change'),
+    ('mise_shim_directory_check', 'placement.py', '        if candidate.parent.is_symlink() or candidate.parent.resolve(strict=True) != shims_dir.resolve(strict=True):\n            return None', '        if False:\n            return None', 'test_agy_dispatch.AgyDispatchTest.test_live_process_proof_mise_shim_refuses_tampering_and_drift'),
+    ('mise_shim_safe_dir', 'placement.py', '        _safe_mise_dir(shims_dir)', '        pass', 'test_agy_dispatch.AgyDispatchTest.test_live_process_proof_mise_shim_refuses_tampering_and_drift'),
+    ('mise_shim_installs_containment', 'placement.py', '                or not (raw_target.is_relative_to(installs) or raw_target.is_relative_to(installs_dir))):', '                or False):', 'test_agy_dispatch.AgyDispatchTest.test_live_process_proof_mise_shim_refuses_tampering_and_drift'),
+    ('recipe_search_path_used', 'placement.py', '    located = shutil.which(program, path=search_path) if not os.path.isabs(program) else program', '    located = shutil.which(program) if not os.path.isabs(program) else program', 'test_agy_dispatch.AgyDispatchTest.test_live_process_proof_resolves_symlinks_via_frozen_recipe_path'),
 ]
 
 
