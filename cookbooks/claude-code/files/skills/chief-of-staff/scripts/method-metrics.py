@@ -787,9 +787,9 @@ def asked(root, task, window):
     return state.get("status") == "asking" or bool(state.get("asking"))
 
 
-def window_of(moment, windows):
-    """The number of the first attempt window that holds moment, else None."""
-    return next((number for number, start, end in windows if start <= moment <= end), None)
+def windows_of(moment, windows):
+    """The numbers of every attempt window that holds moment (windows can overlap when an attempt never ended)."""
+    return [number for number, start, end in windows if start <= moment <= end]
 
 
 def confirm(root, task, pulls, found, records, grants, now, named=None, state=None):
@@ -811,12 +811,13 @@ def confirm(root, task, pulls, found, records, grants, now, named=None, state=No
     start = windows[0][1] if windows else None
 
     def granted(ref, moment):
-        return ref in allowed.get(window_of(moment, windows), set())
+        """Every attempt whose window holds moment grants ref (fail closed where windows overlap)."""
+        numbers = windows_of(moment, windows)
+        return bool(numbers) and all(ref in allowed.get(n, set()) for n in numbers)
 
     def head_granted(head, own):
-        pushes = [window_of(parse_time(e["timestamp"]), windows) for e in own.get("refs/heads/" + head, [])
-                  if e.get("activity_type") in ("push", "branch_creation")]
-        judged = [n for n in pushes if n is not None] or list(allowed)
+        judged = [n for e in own.get("refs/heads/" + head, []) if e.get("activity_type") in ("push", "branch_creation")
+                  for n in windows_of(parse_time(e["timestamp"]), windows)] or list(allowed)
         return bool(judged) and all(head in allowed.get(n, set()) for n in judged)
     confirmed, extra = [], []
 

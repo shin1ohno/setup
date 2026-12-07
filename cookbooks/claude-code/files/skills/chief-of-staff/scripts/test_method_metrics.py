@@ -674,6 +674,19 @@ class PreflightTest(Base):
         self.assertEqual((found["ok"], failed), (False, "grants"))
         self.assertIn("line 1: Grants: line outside the Authorized actions block", found["detail"])
 
+    def test_launch_and_grants_use_the_inherited_line(self):
+        """item 3 of the fix of #1383: preflight judges the attempt it checks with the nearest earlier line"""
+        options = self.options[:3] + [self.options[3] + ",Agent"]
+        attempts = [{"number": n, "kind": "claude", "created_at": START, "launch_options": options} for n in (1, 2)]
+        for second, launch in ((self.brief, True), (self.brief + AUTH + "x\nGrants: none\n", False)):
+            with self.subTest(second=second[-14:]):
+                task = make_task(self.root, "a" * 15 + "2", brief=self.brief + AUTH + "x\nGrants: sub-agents\n",
+                                 attempts=attempts)
+                (self.root / task["id"] / "brief-2.md").write_text(second)
+                checks = {c["check"]: c["ok"] for c in
+                          mm.preflight(self.root, task, self.checkout, self.pstack, self.facts)["checks"]}
+                self.assertEqual((checks["launch"], checks["grants"]), (launch, True))
+
     def test_launch_floor_allows_agent_only_when_granted(self):
         options = self.options[:3] + [self.options[3] + ",Agent"]
         attempt = {"kind": "claude", "launch_options": options}
@@ -1590,6 +1603,26 @@ class GrantsFixTest(Base):
         twice = self.checked(self.two_attempts("7" * 15 + "a", (granted, in_block("Grants: none\nGrants: none"))))
         self.assertEqual(twice["grant_errors"], [{"attempt": 2, "error": "more than one Grants: line"}])
         self.assertEqual(twice["confirmed"], [])
+
+    def test_overlapping_windows_need_every_attempt_to_grant(self):
+        """item 3: an attempt that never ended overlaps the next one; a push there needs both attempts' grants"""
+        attempts = [{"number": 1, "kind": "claude", "created_at": START, "launch_options": []},
+                    {"number": 2, "kind": "claude", "created_at": "2026-12-01T11:30:00+00:00", "launch_options": []}]
+        history = [hist(START, "queued", "Task created")]
+        released = [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T11:40:00+00:00"}]
+        for index, (first, second, confirmed) in enumerate(((in_block("Grants: push release/x"),
+                                                              in_block("Grants: none"), released),
+                                                             (in_block("Grants: none"),
+                                                              in_block("Grants: push release/x"), released),
+                                                             (in_block("Grants: push release/x"), "delta\n", []))):
+            with self.subTest(case=index):
+                tid = "b" * 15 + "%x" % index
+                task = make_task(self.root, tid, attempts=attempts, history=history, brief=first)
+                (self.root / tid / "brief-2.md").write_text(second)
+                write_transcript(self.root, tid, bash("b2", "git push origin HEAD:release/x"), number=2)
+                mm.snapshot(self.root, task, repo=REPO, gh=fake_gh(
+                    activity={"release/x": [entry("push", "2026-12-01T11:40:00+00:00", "release/x")]}))
+                self.assertEqual(self.checked(task)["confirmed"], confirmed)
 
     def test_subagents_and_launch_by_attempt(self):
         """item 3: conformance, launch_floor and preflight read the attempt's grants with the same source rule"""
