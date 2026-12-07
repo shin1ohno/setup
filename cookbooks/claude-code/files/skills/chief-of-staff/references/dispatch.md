@@ -177,6 +177,18 @@ capability-sensitive task failed on opus / high, or on the owner's request; its
 usage-credit consent prompt can stall an unattended pane for up to 5 minutes,
 and the controller never answers that prompt.
 
+### Method routing
+
+An implementation task can also carry a Method: vendored pstack documents the
+worker reads before it works. `cos/CONTROLLER.md` in the deployed pstack root
+(`.agents/pstack/<name in CURRENT>/` in the operator's home) decides which
+tasks are marked, how the groups are assigned, the extra brief and reviewer
+lines, the transcript copies and the measurement. Read it before `tasks.py new`
+for an implementation task; a host without its Method record marks nothing. A
+Method changes neither the work-type row nor the reason convention below; a
+marked attempt's reason ends with
+`; method-arm <pstack|none> type=<bug-fix|refactoring> @<version>`.
+
 ### Plan stage and build stage
 
 The ambiguous row runs as two ledger tasks under the same owner request. Each

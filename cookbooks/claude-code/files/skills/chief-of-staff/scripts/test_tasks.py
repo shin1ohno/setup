@@ -314,6 +314,77 @@ class TasksTest(unittest.TestCase):
                   "https://github.com/o/r/pull/2", ok=False)
         self.assertEqual([p["url"] for p in self.call("show", self.task)["task"]["pr"]], [url])
 
+    def test_merged_refuses_unrecorded_pull_request(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        error = self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40, ok=False)
+        self.assertIn("record the pull request with `pr` before `merged`", error["error"])
+        self.assertNotIn("pr", self.call("show", self.task)["task"])
+
+    def test_merged_refuses_malformed_sha(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        self.call("pr", self.task, "--owner", owner, "--url", url)
+        for bad in ("a" * 39, "A" * 40, "g" * 40, "a" * 40 + "\n"):
+            error = self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", bad, ok=False)
+            self.assertIn("--sha must be the 40-hex merge commit", error["error"])
+        self.assertNotIn("merge", self.call("show", self.task)["task"]["pr"][0])
+
+    def test_merged_refuses_a_different_second_merge(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        self.call("pr", self.task, "--owner", owner, "--url", url)
+        self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40)
+        error = self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "b" * 40, ok=False)
+        self.assertIn("a different merge is already recorded for " + url, error["error"])
+        self.assertEqual(self.call("show", self.task)["task"]["pr"][0]["merge"]["sha"], "a" * 40)
+
+    def test_merged_amends_a_later_branch_deletion_only(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        self.call("pr", self.task, "--owner", owner, "--url", url)
+        self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40)
+        amended = self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40,
+                            "--deleted-branch")
+        self.assertTrue(amended["added"])
+        merge = amended["task"]["pr"][0]["merge"]
+        self.assertEqual((merge["sha"], merge["by"], merge["deleted_branch"]), ("a" * 40, "controller", True))
+        self.assertIn("amended_at", merge)
+        self.assertEqual(amended["task"]["history"][-1]["note"], "Controller merge amended: " + url)
+        events = len(amended["task"]["history"])
+        for extra in (("--by", "owner", "--deleted-branch"), ()):
+            error = self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40, *extra,
+                              ok=False)
+            self.assertIn("a different merge is already recorded", error["error"])
+        task = self.call("show", self.task)["task"]
+        self.assertEqual(len(task["history"]), events)
+        self.assertEqual(task["pr"][0]["merge"]["deleted_branch"], True)
+
+    def test_merged_by_owner_and_foreign_owner(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        self.call("pr", self.task, "--owner", owner, "--url", url)
+        self.call("merged", self.task, "--owner", "/socket#w9:p9", "--url", url, "--sha", "a" * 40, ok=False)
+        self.assertNotIn("merge", self.call("show", self.task)["task"]["pr"][0])
+        recorded = self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40, "--by", "owner")
+        self.assertEqual(recorded["task"]["pr"][0]["merge"]["by"], "owner")
+        self.assertEqual(recorded["task"]["history"][-1]["note"], "Owner merge recorded: " + url)
+        self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40, ok=False)
+
+    def test_merged_is_idempotent(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        self.call("pr", self.task, "--owner", owner, "--url", url)
+        first = self.call("merged", self.task, "--owner", owner, "--url", url,
+                          "--sha", "a" * 40, "--deleted-branch")
+        self.assertTrue(first["added"])
+        self.assertEqual(first["task"]["history"][-1]["note"], "Controller merge recorded: " + url)
+        self.assertEqual(first["task"]["pr"][0]["merge"]["deleted_branch"], True)
+        again = self.call("merged", self.task, "--owner", owner, "--url", url,
+                          "--sha", "a" * 40, "--deleted-branch")
+        self.assertFalse(again["added"])
+        self.assertEqual(len(again["task"]["history"]), len(first["task"]["history"]))
+
     def test_pr_keeps_the_envelope_schema(self):
         self.call("pr", self.task, "--owner", "/socket#w1:p1", "--url",
                   "https://github.com/o/r/pull/9")

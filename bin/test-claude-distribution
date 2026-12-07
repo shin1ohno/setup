@@ -206,7 +206,7 @@ Dir.mktmpdir("distribution-graph-") do |home|
       references/hc-route.md references/herdr1-route.md references/ledger.md references/linear.md
       references/procedures.md references/profiles.md references/remote.md references/report.md
       references/supervision-handoff.md scripts/agy.py scripts/board.rb scripts/inbox.py scripts/placement.py
-      scripts/prune.py scripts/quota.py scripts/reconcile-scan.py scripts/retire-worker.sh scripts/takeover.py scripts/tasks.py
+      scripts/prune.py scripts/quota.py scripts/method-metrics.py scripts/reconcile-scan.py scripts/retire-worker.sh scripts/takeover.py scripts/tasks.py
       scripts/watch.py]
     cos_files = graph.rows.select { |kind, name, _|
       kind == "remote_file" && name.start_with?("#{home}/.agents/skills/chief-of-staff/")
@@ -238,6 +238,7 @@ PSTACK_COOKBOOK = File.join(ROOT, "cookbooks/pstack")
 # changes content in place; a change at the same Commit raises the revision.
 PSTACK_CONTENT = {
   "a0ddd1a6e4d5-r1" => "36f94d4d78a1d58fe1ac36c82a9f4ac2fb7468cd372717d73bba6d87edddd873",
+  "a0ddd1a6e4d5-r2" => "d0d242d52f73b7d0968aeae6971f5c6ff178885017d551a0612b4a41daa1ad0d",
 }.freeze
 
 def pstack_content_digest(files_dir, manifest_lines)
@@ -292,9 +293,33 @@ def pstack_violations(cookbook, home)
     violations << "#{path}: executable" if File.executable?(File.join(files_dir, path))
     violations << "#{path}: a scripts/ directory is never vendored" if path.split("/").include?("scripts")
   end
-  violations << "files/cos must hold only WORKER.md" unless pstack_files_under(File.join(files_dir, "cos")) == ["WORKER.md"]
+  violations << "files/cos must hold only CONTROLLER.md and WORKER.md" unless
+    pstack_files_under(File.join(files_dir, "cos")) == ["CONTROLLER.md", "WORKER.md"]
   worker = File.join(files_dir, "cos", "WORKER.md")
   violations << "cos/WORKER.md is over 6656 bytes" if File.file?(worker) && File.size(worker) > 6656
+  controller = File.join(files_dir, "cos", "CONTROLLER.md")
+  if File.file?(controller)
+    text = File.read(controller)
+    violations << "cos/CONTROLLER.md is over 12288 bytes" if text.bytesize > 12_288
+    violations << "cos/CONTROLLER.md names a launch tool list or an absolute home path" if
+      text.include?("--tools") || text.match?(%r{/(?:home|Users|root)/|~\/})
+    # The rules method-metrics.py implements (review of PR3 at 266d1b3).
+    flat = text.split.join(" ")
+    violations << "cos/CONTROLLER.md must mark until both groups have 20 tasks" unless
+      flat.include?("either group still has fewer than 20 marked tasks")
+    violations << "cos/CONTROLLER.md must show the group-of marker form" unless
+      flat.include?("harness=claude group-of=<first task id>]")
+    violations << "cos/CONTROLLER.md must not edit an existing attempt reason" if
+      flat.include?("append `; method-skip <check>` to the attempt reason")
+    violations << "cos/CONTROLLER.md must name the invalid-review limit of rule B" unless
+      flat.include?("more than 4 tasks of a group have no valid review")
+    violations << "cos/CONTROLLER.md must say how grants are read" unless
+      flat.include?("Grants: push <ref>; push <ref>; sub-agents") &&
+      flat.include?("prose never grants") &&
+      flat.include?("The default branch is never granted.")
+    violations << "cos/CONTROLLER.md must say what to do with incomplete rework searches" unless
+      flat.include?("When `incomplete_searches` is above 0, run `snapshot --rework` again")
+  end
   # One Principles line in cos/WORKER.md per vendored principle, each once.
   if File.file?(worker)
     section = File.read(worker)[/^## Principles\n(.*?)(?=^## )/m, 1].to_s
@@ -332,7 +357,7 @@ def pstack_violations(cookbook, home)
   dest = "#{home}/.agents/pstack/#{version}"
   placed = rows.select { |kind, _, _| kind == "remote_file" }
   wanted = manifest.map { |path, _, _| ["#{dest}/#{path}", "files/upstream/#{path}"] } +
-    [["#{dest}/cos/WORKER.md", "files/cos/WORKER.md"]]
+    [["#{dest}/cos/WORKER.md", "files/cos/WORKER.md"], ["#{dest}/cos/CONTROLLER.md", "files/cos/CONTROLLER.md"]]
   violations << "placed files differ from the VENDOR.md manifest" unless
     placed.map { |_, name, a| [name, Array(a["source"]).first] }.sort == wanted.sort
   owned = ->(a, mode) { a["mode"] == [mode] && a["owner"] == ["fixture-user"] && a["group"] == ["fixture-group"] }
@@ -428,8 +453,8 @@ Dir.mktmpdir("pstack-graph-") do |tmp|
         t.sub(%(    mode "644"\n    action :create\n  end\nend\n\n# CURRENT), %(    mode "600"\n    action :create\n  end\nend\n\n# CURRENT)) } }],
     "N15 malformed manifest line" => [/manifest line is malformed/, ->(d) {
       pstack_edit(File.join(d, "files/VENDOR.md")) { |t| t.sub("```text\n", "```text\n100644 blob notahexsha 1\tpstack/x.md\n") } }],
-    "N16 extra file in cos/" => [/files\/cos must hold only WORKER\.md/, ->(d) {
-      File.write(File.join(d, "files/cos/CONTROLLER.md"), "x\n") }],
+    "N16 extra file in cos/" => [/files\/cos must hold only CONTROLLER\.md and WORKER\.md/, ->(d) {
+      File.write(File.join(d, "files/cos/NOTES.md"), "x\n") }],
     "N17 directory mode 700" => [/not 755 with owner and group/, ->(d) {
       pstack_edit(File.join(d, "default.rb")) { |t| t.sub(%(    mode "755"\n), %(    mode "700"\n)) } }],
     "N18 parent directories not declared" => [/parent directory not declared first/, ->(d) {
@@ -484,6 +509,18 @@ Dir.mktmpdir("pstack-graph-") do |tmp|
       pstack_edit(File.join(d, "files/VENDOR.md")) { |t| t.lines.reject { |l| l.end_with?("\tpstack/skills/architect/SKILL.md\n") }.join } }],
     "N36 WORKER.md changed at the same revision" => [/content changed without raising Adapter revision/, ->(d) {
       File.open(File.join(d, "files/cos/WORKER.md"), "a") { |f| f.write("\n") } }],
+    "N37 CONTROLLER.md over 12288 B" => [/CONTROLLER\.md is over 12288 bytes/, ->(d) {
+      File.open(File.join(d, "files/cos/CONTROLLER.md"), "a") { |f| f.write(" " * 12_289) } }],
+    "N38 CONTROLLER.md names a home path" => [/CONTROLLER\.md names a launch tool list/, ->(d) {
+      File.open(File.join(d, "files/cos/CONTROLLER.md"), "a") { |f| f.write("see " + "~" + "/x\n") } }],
+    "N39 CONTROLLER.md not placed" => [/placed files differ from the VENDOR\.md manifest/, ->(d) {
+      pstack_edit(File.join(d, "default.rb")) { |t| t.sub(/^pstack_placements << \["cos\/CONTROLLER\.md".*\n/, "") } }],
+    "N40 CONTROLLER.md marking stops at the first group" => [/must mark until both groups have 20 tasks/, ->(d) {
+      pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("either group still has", "both groups still have") } }],
+    "N41 CONTROLLER.md grants read from prose" => [/must say how grants are read/, ->(d) {
+      pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("prose never grants", "prose grants") } }],
+    "N42 CONTROLLER.md silent on incomplete rework" => [/what to do with incomplete rework searches/, ->(d) {
+      pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("When `incomplete_searches` is above 0, run\n`snapshot --rework` again", "Then") } }],
   }
   controls.each_with_index do |(name, (patterns, mutate)), index|
     copy = File.join(tmp, format("control-%02d", index + 1))
