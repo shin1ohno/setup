@@ -57,8 +57,8 @@ class PolicyTest(unittest.TestCase):
         skill = (root / 'cookbooks/claude-code/files/skills/chief-of-staff/SKILL.md').read_text()
         for text in ('Do not investigate the task repository,', 'or implement the task before a worker receives the brief.', 'start\na fresh agent', 'never reuse a previous worker', 'Controller review after delivery remains allowed'):
             self.assertIn(text, skill)
-        dispatch = (root / 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md').read_text()
-        self.assertIn('Unless the user requests a new agent or separate pane', dispatch)
+        ledger = (root / 'cookbooks/claude-code/files/skills/chief-of-staff/references/ledger.md').read_text()
+        self.assertIn('Unless the user requests a new agent or separate pane', ledger)
     def test_local_reference_is_deployed(self):
         recipe = (root / 'cookbooks/herdr/agent-skill.rb').read_text()
         self.assertIn('remote_file "#{skill_dir}/local-reference.md"', recipe)

@@ -1,0 +1,32 @@
+{
+  "cos-controller-watch": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/usr/bin/env -u RUBYOPT -u RUBYLIB -u RUBYPATH ~/.claude/hooks/ruby-shim --disable-gems ~/.claude/hooks/agy-cos-hook.rb --event stop --role controller",
+        "timeout": 10
+      }
+    ]
+  },
+  "cos-worker-state": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/usr/bin/env -u RUBYOPT -u RUBYLIB -u RUBYPATH ~/.claude/hooks/ruby-shim --disable-gems ~/.claude/hooks/agy-cos-hook.rb --event stop --role worker",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/env -u RUBYOPT -u RUBYLIB -u RUBYPATH ~/.claude/hooks/ruby-shim --disable-gems ~/.claude/hooks/agy-cos-hook.rb --event post-tool-use --role worker",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -576,5 +576,81 @@ class NativeEvidenceTest(unittest.TestCase):
         with self.assertRaises((ValueError, OSError)):
             self.identity()
 
+    def test_observe_reads_transcript_full_when_compact_truncates_prompt(self):
+        long_prompt = 'HEAD ' + ('x' * 3000) + ' MIDDLE ' + ('y' * 3000) + ' TAIL'
+        full_content = '<USER_REQUEST>\n' + long_prompt + '\n</USER_REQUEST>'
+        prefix = full_content[:400]
+        suffix = full_content[-400:]
+        omitted = len(full_content.encode()) - len(prefix.encode()) - len(suffix.encode())
+        compact_content = prefix + f'\n<truncated {omitted} bytes>\n' + suffix
+        self.rows[0] = {
+            'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+            'step_index': 0, 'created_at': SINCE,
+            'truncated_fields': ['content'], 'content': compact_content,
+        }
+        self.write()
+        # Without transcript_full.jsonl, the truncated prompt must refuse.
+        with self.assertRaisesRegex(ValueError, 'original native request mismatch'):
+            agy.native_identity(self.transcript, self.metadata, self.cwd, long_prompt, long_prompt, SINCE)
+        full_path = self.transcript.with_name('transcript_full.jsonl')
+        full_rows = [
+            {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+             'step_index': 0, 'created_at': SINCE, 'content': full_content},
+            self.rows[1],
+        ]
+        full_path.write_text(''.join(json.dumps(r) + '\n' for r in full_rows))
+        try:
+            identity = agy.native_identity(self.transcript, self.metadata, self.cwd, long_prompt, long_prompt, SINCE)
+        except (ValueError, OSError) as error:
+            self.fail('valid truncated transcript_full fallback was refused: ' + str(error))
+        self.assertEqual(identity['session'], SESSION)
+        self.assertIn('transcript_full_sha256', identity)
+        self.assertEqual(agy.completed(identity, SINCE, 'gemini-4-hydrogen-high', 'high')['response_indexes'], [1])
+        # Resumed turn truncation is also hydrated from transcript_full.jsonl.
+        turn2_prompt = 'RESUME_HEAD ' + ('z' * 4000) + ' RESUME_TAIL'
+        turn2_full = '<USER_REQUEST>\n' + turn2_prompt + '\n</USER_REQUEST>'
+        turn2_compact = turn2_full[:200] + '\n<truncated 3600 bytes>\n' + turn2_full[-200:]
+        self.rows.extend([
+            {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+             'step_index': 2, 'created_at': '2026-11-29T06:08:30Z',
+             'truncated_fields': ['content'], 'content': turn2_compact},
+            dict(self.rows[1], step_index=3, created_at='2026-11-29T06:08:31Z'),
+        ])
+        full_rows.extend([
+            {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+             'step_index': 2, 'created_at': '2026-11-29T06:08:30Z', 'content': turn2_full},
+            dict(self.rows[1], step_index=3, created_at='2026-11-29T06:08:31Z'),
+        ])
+        self.write()
+        full_path.write_text(''.join(json.dumps(r) + '\n' for r in full_rows))
+        try:
+            resumed = agy.native_identity(self.transcript, self.metadata, self.cwd, long_prompt, turn2_prompt, SINCE, reuse=True)
+        except (ValueError, OSError) as error:
+            self.fail('valid resumed truncated transcript_full fallback was refused: ' + str(error))
+        self.assertEqual(agy.completed(resumed, SINCE, 'gemini-4-hydrogen-high', 'high')['response_indexes'], [3])
+        # End-to-end tasks.py observe succeeds with truncated transcript.jsonl + transcript_full.jsonl.
+        root = self.root / 'ledger-full'
+        root.mkdir()
+        task = self.ledger_task(root, original_launch_request={'prompt': long_prompt},
+                                turn_launch_request={'prompt': long_prompt})
+        self.assertEqual(self.observed(root, task)['observed'], {'model': 'gemini-4-hydrogen-high', 'effort': 'high'})
+        # Refusal: full transcript content disagrees with compact prefix/suffix.
+        bad_rows = [dict(full_rows[0], content='<USER_REQUEST>\nDIFFERENT\n</USER_REQUEST>'), full_rows[1]]
+        full_path.write_text(''.join(json.dumps(r) + '\n' for r in bad_rows))
+        with self.assertRaisesRegex(ValueError, 'does not match compact transcript'):
+            agy.native_identity(self.transcript, self.metadata, self.cwd, 'DIFFERENT', 'DIFFERENT', SINCE)
+        # Refusal: full transcript metadata (created_at / step_index) disagrees with compact row.
+        bad_meta = [dict(full_rows[0], created_at='2026-11-29T06:09:00Z'), full_rows[1]]
+        full_path.write_text(''.join(json.dumps(r) + '\n' for r in bad_meta))
+        with self.assertRaisesRegex(ValueError, 'row mismatch'):
+            agy.native_identity(self.transcript, self.metadata, self.cwd, long_prompt, long_prompt, SINCE)
+        # Refusal: symlinked transcript_full.jsonl is refused via O_NOFOLLOW.
+        other = self.root / 'outside_full.jsonl'
+        other.write_text(''.join(json.dumps(r) + '\n' for r in full_rows))
+        full_path.unlink()
+        full_path.symlink_to(other)
+        with self.assertRaises(OSError):
+            agy.native_identity(self.transcript, self.metadata, self.cwd, long_prompt, long_prompt, SINCE)
+
 if __name__ == '__main__':
     unittest.main()

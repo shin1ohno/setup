@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 
-DOC = Path(__file__).resolve().parents[1] / 'references' / 'dispatch.md'
+DOC = Path(__file__).resolve().parents[1] / 'references' / 'remote.md'
 
 
 class RemoteDispatchTest(unittest.TestCase):

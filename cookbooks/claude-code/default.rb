@@ -240,7 +240,7 @@ end
 # it ships next to them (listed first, ahead of its users) and is not wired in
 # settings.json. cos-watch-status.rb is likewise the watch.py status reader that
 # post-compact-remind.rb and warn-cos-unarmed-watch.rb load.
-%w(git-command.rb pre-commit-test.rb format-on-edit.rb block-co-authored-by.rb cos-watch-status.rb post-compact-remind.rb mcp-health-check.rb detect-prose-menu.rb warn-loop-repo-shared-tree.rb warn-untracked-before-pull.rb warn-background-launch-no-progress.rb session-ingest.rb cos-worker-stop-notify.rb cos-worker-state.rb recall-at-start.rb warn-memory-index-line.rb warn-cos-unarmed-watch.rb).each do |file_name|
+%w(git-command.rb pre-commit-test.rb format-on-edit.rb block-co-authored-by.rb cos-watch-status.rb post-compact-remind.rb mcp-health-check.rb detect-prose-menu.rb warn-loop-repo-shared-tree.rb warn-untracked-before-pull.rb warn-background-launch-no-progress.rb session-ingest.rb cos-worker-stop-notify.rb cos-worker-state.rb recall-at-start.rb warn-memory-index-line.rb warn-cos-unarmed-watch.rb agy-cos-hook.rb).each do |file_name|
   remote_file "#{node[:setup][:home]}/.claude/hooks/#{file_name}" do
     source "files/hooks/#{file_name}"
     owner node[:setup][:user]
@@ -269,6 +269,8 @@ remote_file "#{node[:setup][:home]}/.claude/hooks/ruby-shim" do
   mode "755"
   action :create
 end
+
+include_recipe "agy-hooks.rb"
 
 # Loop-repo registry consumed by the warn-loop-repo-shared-tree PreToolUse hook.
 # Repos listed here share their working tree with an autonomous loop; the hook

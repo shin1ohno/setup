@@ -346,5 +346,151 @@ hostile "plain"
 hostile "RUBYLIB shadows json" "RUBYLIB=$D/evil"
 hostile "RUBYOPT loads a file" "RUBYOPT=-r$D/evil/opt.rb"
 
+# --- Claude byte-identical schema & key order (mutation gate a06) -------------
+
+new_case
+fire "$PR_BASH"
+"$RUBY" -E UTF-8 -rjson -e '
+  raw = File.read(ARGV[0])
+  d = JSON.parse(raw)
+  want_keys = %w[provenance task_id attempt status updated_at last_event session_id blocked asking error ended milestones]
+  abort "keys=#{d.keys.inspect}" unless d.keys == want_keys
+  abort "unexpected harness key" if d.key?("harness")
+  ts = d["updated_at"]
+  abort "bad timestamp #{ts.inspect}" unless ts =~ /\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\z/
+  expected = JSON.generate({
+    "provenance" => "cos-worker-state hook; every string is worker-derived and untrusted",
+    "task_id" => ARGV[1], "attempt" => 2,
+    "status" => "blocked", "updated_at" => ts, "last_event" => "PermissionRequest",
+    "session_id" => "3f1c0d2e-5a4b-4c3d-9e8f-001122334455",
+    "blocked" => { "tool" => "Bash", "command" => "git push origin feat/x", "at" => ts },
+    "asking" => nil, "error" => nil, "ended" => nil, "milestones" => []
+  }) + "\n"
+  abort "bytes differ:\ngot:  #{raw.inspect}\nwant: #{expected.inspect}" unless raw == expected
+' "$SF" "$TASK"
+check "Claude PermissionRequest state JSON is byte-identical" $? "$(cat "$SF" 2>&1)"
+
+# --- agy adapter (normalize_agy) ----------------------------------------------
+
+agy_hook() { # agy_hook <event> <payload> KEY=VALUE...
+  local event=$1 payload=$2; shift 2
+  printf '%s' "$payload" | env -i PATH=/usr/bin:/bin HOME="$D/home" "$@" \
+    "$RUBY" --disable-gems -E UTF-8 "$HOOK" --harness agy --event "$event" >"$D/out" 2>"$D/err"
+  HOOK_RC=$?
+  HOOK_OUT=$(cat "$D/out")
+}
+
+agy_fire() { # agy_fire <event> <payload> [KEY=VALUE overrides...]
+  local event=$1 payload=$2; shift 2
+  agy_hook "$event" "$payload" "COS_WORKER_TASK_ID=$TASK" "COS_WORKER_ATTEMPT=$ATTEMPT" "COS_STATE_DIR=$STATE" "$@"
+}
+
+agy_quiet() { [ "$HOOK_RC" = 0 ] && [ "$HOOK_OUT" = "{}" ]; }
+
+AGY_CONV="ec33ebf9-0cba-4100-8142-c61503f6c587"
+agy_cmd_ok() { # agy_cmd_ok <command>
+  "$RUBY" -E UTF-8 -rjson -e 'print JSON.generate("conversationId" => ARGV[0], "hookEventName" => "PostToolUse",
+    "toolCall" => {"id" => "toolu_01", "name" => "run_command", "args" => {"CommandLine" => ARGV[1]}}, "stepIdx" => 5)' "$AGY_CONV" "$1"
+}
+agy_cmd_fail() { # agy_cmd_fail <command> <error>
+  "$RUBY" -E UTF-8 -rjson -e 'print JSON.generate("conversationId" => ARGV[0], "hookEventName" => "PostToolUse",
+    "toolCall" => {"id" => "toolu_02", "name" => "run_command", "args" => {"CommandLine" => ARGV[1]}}, "stepIdx" => 6, "error" => ARGV[2])' "$AGY_CONV" "$1" "$2"
+}
+agy_stop() { # agy_stop <terminationReason> <error>
+  "$RUBY" -E UTF-8 -rjson -e 'print JSON.generate("conversationId" => ARGV[0], "hookEventName" => "Stop",
+    "terminationReason" => ARGV[1], "error" => ARGV[2], "fullyIdle" => true, "continuationActive" => false)' "$AGY_CONV" "$1" "$2"
+}
+
+new_case
+agy_fire stop "$(agy_stop NO_TOOL_CALL '')"
+[ "$(jget "$SF" 'd["harness"]')" = agy ] && [ "$(jget "$SF" 'd["status"]')" = ended ] \
+  && [ "$(jget "$SF" 'd["ended"]["reason"]')" = NO_TOOL_CALL ] && [ "$(jget "$SF" 'd["error"]')" = null ] \
+  && [ "$(jget "$SF" 'd["session_id"]')" = "$AGY_CONV" ] && [ "$(jget "$SF" 'd["last_event"]')" = Stop ] && agy_quiet
+check "agy Stop (normal): harness=agy, ended reason recorded, prints {}" $? "$(cat "$SF" 2>&1) out=$HOOK_OUT"
+
+new_case
+agy_fire stop "$(agy_stop ERROR '429 Too Many Requests')"
+[ "$(jget "$SF" 'd["harness"]')" = agy ] && [ "$(jget "$SF" 'd["status"]')" = error ] \
+  && [ "$(jget "$SF" 'd["error"]["message"]')" = "429 Too Many Requests" ] \
+  && [ "$(jget "$SF" 'd["error"]["details"]')" = ERROR ] \
+  && [ "$(jget "$SF" 'd["ended"]["reason"]')" = ERROR ] && agy_quiet
+check "agy Stop (error): maps terminationReason and error, prints {}" $? "$(cat "$SF" 2>&1) out=$HOOK_OUT"
+
+new_case
+agy_fire post-tool-use "$(agy_cmd_ok 'git add a && git commit -m "agy: add hooks"')"
+[ "$(jget "$SF" 'd["harness"]')" = agy ] && [ "$(jget "$SF" 'd["status"]')" = working ] \
+  && [ "$(jget "$SF" 'd["milestones"][-1]["kind"]')" = commit ] \
+  && [ "$(jget "$SF" 'd["milestones"][-1]["sha"]')" = null ] \
+  && [ "$(jget "$SF" 'd["milestones"][-1]["subject"]')" = "agy: add hooks" ] \
+  && [ "$(jget "$SF" 'd["milestones"][-1]["note"]')" = "command issued" ] && agy_quiet
+check "agy git commit: recorded as command issued with subject" $? "$(cat "$SF" 2>&1) out=$HOOK_OUT"
+
+agy_fire post-tool-use "$(agy_cmd_ok 'git commit --amend --no-edit')"
+[ "$(jget "$SF" 'd["milestones"][-1]["subject"]')" = "command issued" ] \
+  && [ "$(jget "$SF" 'd["milestones"][-1]["note"]')" = "command issued" ] && agy_quiet
+check "agy git commit without -m: subject falls back to command issued" $? "$(cat "$SF" 2>&1)"
+
+agy_fire post-tool-use "$(agy_cmd_ok 'gh pr create --base main --title t')"
+[ "$(jget "$SF" 'd["milestones"][-1]["kind"]')" = pr ] \
+  && [ "$(jget "$SF" 'd["milestones"][-1]["url"]')" = null ] \
+  && [ "$(jget "$SF" 'd["milestones"][-1]["note"]')" = "command issued" ] && agy_quiet
+check "agy gh pr create: recorded as command issued" $? "$(cat "$SF" 2>&1)"
+
+new_case
+agy_fire post-tool-use "$(agy_cmd_fail 'pytest tests/test_x.py' 'exit status 2')"
+[ "$(jget "$SF" 'd["status"]')" = working ] \
+  && [ "$(jget "$SF" 'd["milestones"][-1]["kind"]')" = test-failed ] \
+  && [ "$(jget "$SF" 'd["milestones"][-1]["exit_code"]')" = 2 ] \
+  && [ "$(jget "$SF" 'd["milestones"][-1]["command"]')" = "pytest tests/test_x.py" ] && agy_quiet
+check "agy failing test run_command: test-failed milestone with exit code" $? "$(cat "$SF" 2>&1)"
+
+agy_fire post-tool-use "$(agy_cmd_fail 'git commit -m "failed"' 'exit status 1')"
+[ "$(jget "$SF" 'd["milestones"].size')" = 1 ] && agy_quiet
+check "agy failing git commit: no commit milestone recorded" $? "$(cat "$SF" 2>&1)"
+
+new_case
+agy_fire post-tool-use '{"conversationId":"ec33ebf9-0cba-4100-8142-c61503f6c587","hookEventName":"PostToolUse","toolCall":{"id":"t1","name":"read_file","args":{"Path":"/tmp/a"}}}'
+[ "$(files_in "$STATE")" = 0 ] && agy_quiet
+check "agy non-run_command PostToolUse: writes nothing, prints {}" $? "files=$(files_in "$STATE") out=$HOOK_OUT"
+
+new_case
+long_agy=$("$RUBY" -E UTF-8 -e 'print "pytest " + "\u3042" * 200')
+agy_fire post-tool-use "$(agy_cmd_fail "$long_agy" "$(printf 'exit status 1 \033[31mboom\007\u202e')")"
+"$RUBY" -E UTF-8 -rjson -e '
+  d = JSON.parse(File.read(ARGV[0]))
+  c = d["milestones"][-1]["command"]
+  exit(c.bytesize <= 300 && c.valid_encoding? && c.bytesize >= 295 && c.end_with?("\u3042") ? 0 : 1)
+' "$SF"
+check "agy long run_command value is cut to 300 bytes on a character boundary" $? "$(cat "$SF" 2>&1)"
+
+new_case
+long_err=$("$RUBY" -E UTF-8 -e 'print "err:" + "A" * 500')
+agy_fire stop "$(agy_stop ERROR "$long_err")"
+"$RUBY" -E UTF-8 -rjson -e '
+  d = JSON.parse(File.read(ARGV[0]))
+  m = d["error"]["message"]
+  exit(m.bytesize == 300 ? 0 : 1)
+' "$SF"
+check "agy Stop error is cut to 300 bytes" $? "$(cat "$SF" 2>&1)"
+
+CASE=$((CASE+1)); STATE="$D/state$CASE"; mkdir -p "$STATE"
+agy_fire stop "$(agy_stop NO_TOOL_CALL '')"
+[ ! -e "$STATE/$TASK" ] && agy_quiet
+check "agy missing task directory: not created, prints {}" $? "out=$HOOK_OUT"
+
+new_case
+printf 'keep' > "$STATE/victim"; ln -s "$STATE/victim" "$SF"
+agy_fire stop "$(agy_stop NO_TOOL_CALL '')"
+[ -L "$SF" ] && [ "$(cat "$STATE/victim")" = keep ] && agy_quiet
+check "agy symlinked state file: refused, target untouched, prints {}" $? "out=$HOOK_OUT"
+
+new_case
+"$RUBY" -e 'File.write(ARGV[0], ("x" * 1023 + "\n") * 255 + "x" * 1000 + "\n")' "$EF"
+before=$(wc -c < "$EF" | tr -d ' ')
+agy_fire stop "$(agy_stop NO_TOOL_CALL '')"
+after=$(wc -c < "$EF" | tr -d ' ')
+[ "$before" = "$after" ] && [ "$(jget "$SF" 'd["status"]')" = ended ] && agy_quiet
+check "agy event log stops at 256 KiB while state still updates" $? "before=$before after=$after"
+
 printf '\npassed=%s failed=%s\n' "$pass" "$fail"
 [ "$fail" = 0 ]

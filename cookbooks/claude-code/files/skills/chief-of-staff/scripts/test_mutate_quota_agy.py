@@ -520,7 +520,7 @@ MUTATIONS = [
     ('l15_shared_main_emitter', 'cookbooks/codex-cli/files/generate_config.sh', '  # Add trusted projects from the same source used by worker profiles.\n  emit_project_trust\n', '  # Add trusted projects from the same source used by worker profiles.\n  echo \'[projects."\'"$HOME_DIR"\'"]\'\n  echo \'trust_level = "trusted"\'\n  echo \'\'\n', 'script:bin/test-worker-profiles-recipe:WorkerProfilesRecipeTest.test_codex_project_trust_has_one_source_and_replaces_stale_entries'),
     ('d07_linear_policy', 'cookbooks/claude-code/files/skills/chief-of-staff/references/linear.md', '  --quota-policy auto-v1 --owner-request-ref /absolute/controller-evidence/owner-request.json \\\n', '  --owner-request-ref /absolute/controller-evidence/owner-request.json \\\n', 'test_agy_dispatch.DeployedExampleTest.test_all_deployed_new_examples_parse_explicit_contract'),
     ('d07_linear_example', 'cookbooks/claude-code/files/skills/chief-of-staff/references/linear.md', 'python3 "$ledger" new --owner', 'python3 "$ledger" create --owner', 'test_agy_dispatch.DeployedExampleTest.test_all_deployed_new_examples_parse_explicit_contract'),
-    ('d07_dispatch_mode', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', '  --action-id <action-id> --workspace-mode <repository_read|repository_write|no_repository> \\\n', '  --action-id <action-id> \\\n', 'test_agy_dispatch.DeployedExampleTest.test_all_deployed_new_examples_parse_explicit_contract'),
+    ('d07_dispatch_mode', 'cookbooks/claude-code/files/skills/chief-of-staff/references/ledger.md', '  --action-id <action-id> --workspace-mode <repository_read|repository_write|no_repository> \\\n', '  --action-id <action-id> \\\n', 'test_agy_dispatch.DeployedExampleTest.test_all_deployed_new_examples_parse_explicit_contract'),
     ('d07_parser_required', 'tasks.py', 'new.add_argument("--quota-policy", choices=("auto-v1", "legacy"), required=True)', 'new.add_argument("--quota-policy", choices=("auto-v1", "legacy"), default="legacy")', 'test_agy_dispatch.DeployedExampleTest.test_all_deployed_new_examples_parse_explicit_contract'),
     ('d06_scope', 'test_agy_dispatch.py', "    if outside:\n        raise ValueError('B11: files outside F01-F41 changed: '", "    if False:\n        raise ValueError('B11: files outside F01-F41 changed: '", 'test_agy_dispatch.BuildEvidenceTest.test_build_receipt_requires_scope_checks_and_live_receiver_fields'),
     ('d06_baseline_ancestor', 'test_agy_dispatch.py', '                      capture_output=True).returncode != 0:', '                      capture_output=True).returncode == 999:', 'test_agy_dispatch.BuildEvidenceTest.test_build_receipt_requires_scope_checks_and_live_receiver_fields'),
@@ -616,15 +616,15 @@ MUTATIONS = [
     ('q43_new_generation', 'quota.py', "            'generation': max([previous.get('generation', 0)] + [item.get('generation', 0) for item in events]) + 1, 'native_event_key': key,", "            'generation': 1, 'native_event_key': key,", 'test_quota.NewTaskOriginTest.test_release_start_race_obeys_current_hold_generation'),
     ('q43_lease_invalidation', 'quota.py', "    events.append(dict(hold))\n    task.pop('quota_selection', None)\n    task['state'] = 'needs-user'", "    events.append(dict(hold))\n    task['state'] = 'needs-user'", 'test_quota.NewTaskOriginTest.test_release_start_race_obeys_current_hold_generation'),
     ('q43_hold_pins_harness', 'quota.py', "        if hold.get('harness') != harness:\n            return 'policy_hold'", "        if False:\n            return 'policy_hold'", 'test_quota.NewTaskOriginTest.test_release_start_race_obeys_current_hold_generation'),
-    ('w01_no_prompt_resend', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', 'Never send the prompt again with `agent prompt` and never type into the pane.', 'Send the prompt again with `agent prompt` when the pane looks idle.', 'test_agy_dispatch.DocumentedWatchTest.test_agy_envelope_inbox_blocked_wait_and_recovery'),
-    ('w01_inbox_only', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', 'Reports arrive only through the inbox and the envelope;', 'Reports arrive through the pane text, the inbox and the envelope;', 'test_agy_dispatch.DocumentedWatchTest.test_agy_envelope_inbox_blocked_wait_and_recovery'),
-    ('w01_dialog_not_answered', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', '`reason=blocked` read the dialog with `agent read` and report it; never answer\nit.', '`reason=blocked` read the dialog with `agent read` and answer\nit.', 'test_agy_dispatch.DocumentedWatchTest.test_agy_envelope_inbox_blocked_wait_and_recovery'),
-    ('w01_ack_rearm', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', 'inbox message run `inbox-ack` and re-arm the watch.', 'inbox message stop the watch.', 'test_agy_dispatch.DocumentedWatchTest.test_agy_envelope_inbox_blocked_wait_and_recovery'),
-    ('w01_watch_inbox_wake', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', 'then why=inbox; return 0; fi', 'then why=ignored; fi', 'test_agy_dispatch.DocumentedWatchTest.test_agy_envelope_inbox_blocked_wait_and_recovery'),
-    ('w06_scan_call', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', 'scan=$(python3 "$skill/scripts/tasks.py" policy-scan "$task" --owner "$owner") || { echo \'next=technical_stop\'; exit 0; }', "scan='{}'", 'test_agy_dispatch.DocumentedWatchTest.test_watch_scans_bound_main_and_sidechains_before_quota_fallback'),
-    ('w06_scan_before_quota', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', 'scan=$(python3 "$skill/scripts/tasks.py" policy-scan "$task" --owner "$owner") || { echo \'next=technical_stop\'; exit 0; }', 'python3 "$skill/scripts/tasks.py" quota "$task" --owner "$owner" > /dev/null\nscan=$(python3 "$skill/scripts/tasks.py" policy-scan "$task" --owner "$owner") || { echo \'next=technical_stop\'; exit 0; }', 'test_agy_dispatch.DocumentedWatchTest.test_watch_scans_bound_main_and_sidechains_before_quota_fallback'),
-    ('w06_hold_stops', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', 'if [ "$(printf \'%s\' "$scan" | jq -r \'.task.policy_hold.state // empty\')" = active ]; then', 'if false; then', 'test_agy_dispatch.DocumentedWatchTest.test_watch_scans_bound_main_and_sidechains_before_quota_fallback'),
-    ('w06_coverage_gate', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', "  *) echo 'next=technical_stop'; exit 0 ;;\nesac\npython3", '  *) ;;\nesac\npython3', 'test_agy_dispatch.DocumentedWatchTest.test_watch_scans_bound_main_and_sidechains_before_quota_fallback'),
+    ('w01_no_prompt_resend', 'cookbooks/claude-code/files/skills/chief-of-staff/references/agy.md', 'Never send the prompt again with `agent prompt` and never type into the pane.', 'Send the prompt again with `agent prompt` when the pane looks idle.', 'test_agy_dispatch.DocumentedWatchTest.test_agy_envelope_inbox_blocked_wait_and_recovery'),
+    ('w01_inbox_only', 'cookbooks/claude-code/files/skills/chief-of-staff/references/agy.md', 'Reports arrive only through the inbox and the envelope;', 'Reports arrive through the pane text, the inbox and the envelope;', 'test_agy_dispatch.DocumentedWatchTest.test_agy_envelope_inbox_blocked_wait_and_recovery'),
+    ('w01_dialog_not_answered', 'cookbooks/claude-code/files/skills/chief-of-staff/references/agy.md', '`reason=blocked` read the dialog with `agent read` and report it; never answer\nit.', '`reason=blocked` read the dialog with `agent read` and answer\nit.', 'test_agy_dispatch.DocumentedWatchTest.test_agy_envelope_inbox_blocked_wait_and_recovery'),
+    ('w01_ack_rearm', 'cookbooks/claude-code/files/skills/chief-of-staff/references/agy.md', 'inbox message run `inbox-ack` and re-arm the watch.', 'inbox message stop the watch.', 'test_agy_dispatch.DocumentedWatchTest.test_agy_envelope_inbox_blocked_wait_and_recovery'),
+    ('w01_watch_inbox_wake', 'cookbooks/claude-code/files/skills/chief-of-staff/references/herdr1-route.md', 'then why=inbox; return 0; fi', 'then why=ignored; fi', 'test_agy_dispatch.DocumentedWatchTest.test_agy_envelope_inbox_blocked_wait_and_recovery'),
+    ('w06_scan_call', 'cookbooks/claude-code/files/skills/chief-of-staff/references/profiles.md', 'scan=$(python3 "$skill/scripts/tasks.py" policy-scan "$task" --owner "$owner") || { echo \'next=technical_stop\'; exit 0; }', "scan='{}'", 'test_agy_dispatch.DocumentedWatchTest.test_watch_scans_bound_main_and_sidechains_before_quota_fallback'),
+    ('w06_scan_before_quota', 'cookbooks/claude-code/files/skills/chief-of-staff/references/profiles.md', 'scan=$(python3 "$skill/scripts/tasks.py" policy-scan "$task" --owner "$owner") || { echo \'next=technical_stop\'; exit 0; }', 'python3 "$skill/scripts/tasks.py" quota "$task" --owner "$owner" > /dev/null\nscan=$(python3 "$skill/scripts/tasks.py" policy-scan "$task" --owner "$owner") || { echo \'next=technical_stop\'; exit 0; }', 'test_agy_dispatch.DocumentedWatchTest.test_watch_scans_bound_main_and_sidechains_before_quota_fallback'),
+    ('w06_hold_stops', 'cookbooks/claude-code/files/skills/chief-of-staff/references/profiles.md', 'if [ "$(printf \'%s\' "$scan" | jq -r \'.task.policy_hold.state // empty\')" = active ]; then', 'if false; then', 'test_agy_dispatch.DocumentedWatchTest.test_watch_scans_bound_main_and_sidechains_before_quota_fallback'),
+    ('w06_coverage_gate', 'cookbooks/claude-code/files/skills/chief-of-staff/references/profiles.md', "  *) echo 'next=technical_stop'; exit 0 ;;\nesac\npython3", '  *) ;;\nesac\npython3', 'test_agy_dispatch.DocumentedWatchTest.test_watch_scans_bound_main_and_sidechains_before_quota_fallback'),
     ('q33_bind_root', 'tasks.py', '            if (not path.is_absolute() or not native_root.is_absolute() or not path.is_relative_to(native_root)\n', '            if (not path.is_absolute() or not native_root.is_absolute()\n', 'test_quota.ClaudePolicyScanTest.test_policy_scan_refuses_foreign_or_older_transcript_binding'),
     ('q33_bind_attempt', 'tasks.py', "                    or binding.get('attempt') != attempt['number'] or binding.get('nonce') != attempt.get('nonce')\n", "                    or binding.get('nonce') != attempt.get('nonce')\n", 'test_quota.ClaudePolicyScanTest.test_policy_scan_refuses_foreign_or_older_transcript_binding'),
     ('q33_bind_nonce', 'tasks.py', "                    or binding.get('attempt') != attempt['number'] or binding.get('nonce') != attempt.get('nonce')\n", "                    or binding.get('attempt') != attempt['number']\n", 'test_quota.ClaudePolicyScanTest.test_policy_scan_refuses_foreign_or_older_transcript_binding'),
@@ -639,6 +639,24 @@ MUTATIONS = [
     ('q01_registered_signal', 'tasks.py', "            signals['codex'] = signal\n", "            signals['codex'] = quota.unknown('registered signal ignored')\n", 'test_quota.NewTaskOriginTest.test_preferred_exhausted_selects_available_alternate_without_owner'),
     ('q01_receipt_scope', 'tasks.py', "        receipts = [item for item in task.get('quota_rpc_history', []) if item.get('plan_sha256') == codex['sha256']]", "        receipts = [item for item in task.get('quota_rpc_history', []) if item.get('plan_sha256') == 'foreign']", 'test_quota.NewTaskOriginTest.test_preferred_exhausted_selects_available_alternate_without_owner'),
     ('q12_receipt_scope', 'tasks.py', "        receipts = [item for item in task.get('quota_rpc_history', []) if item.get('plan_sha256') == codex['sha256']]", "        receipts = list(task.get('quota_rpc_history', []))", 'test_quota.NewTaskOriginTest.test_unknown_round_probes_each_harness_scope_once'),
+    ('s01_deploy_brief', 'cookbooks/claude-code/chief-of-staff-skill.rb', ' references/brief.md ', ' ', 'test_skill_layout.SkillLayoutTest.test_deploy_lists_agree'),
+    ('s02_broken_ledger_link', 'cookbooks/claude-code/files/skills/chief-of-staff/SKILL.md', '[references/ledger.md](references/ledger.md) | dispatch,', '[references/ledgers.md](references/ledgers.md) | dispatch,', 'test_skill_layout.SkillLayoutTest.test_all_reference_links_resolve_to_deployed_files'),
+    ('s03_skill_body_bloat', 'cookbooks/claude-code/files/skills/chief-of-staff/SKILL.md', '## Communication contract\n', '## Communication contract\n\n' + ('x' * 7000) + '\n', 'test_skill_layout.SkillLayoutTest.test_skill_md_injected_body_limit'),
+    ('s04_delete_moved_invariant', 'cookbooks/claude-code/files/skills/chief-of-staff/references/procedures.md', 'Handoff, replacement, settlement and a new attempt\ninvalidate old authority', '', 'test_skill_layout.SkillLayoutTest.test_moved_invariants_occur_exactly_once'),
+    ('s05_duplicate_moved_invariant', 'cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md', '# Routing and model selection\n', '# Routing and model selection\n\nHandoff, replacement, settlement and a new attempt invalidate old authority.\n', 'test_skill_layout.SkillLayoutTest.test_moved_invariants_occur_exactly_once'),
+    ('a01_caller_context_env_harness', 'cookbooks/herdr/files/caller-context.py', 'def hc_harness(foreground):\n    """Derive harness strictly from hc foreground process evidence, never env."""\n    if not isinstance(foreground, dict):\n        return "unknown"\n    name = _harness_token(foreground.get("name"))\n    if name:\n        return name\n    argv = foreground.get("argv")\n    if isinstance(argv, list) and argv:\n        token = _harness_token(argv[0])\n        if token:\n            return token\n    return "unknown"', 'def hc_harness(foreground):\n    """Derive harness strictly from hc foreground process evidence, never env."""\n    if os.environ.get("ANTIGRAVITY_AGENT"):\n        return "agy"\n    if not isinstance(foreground, dict):\n        return "unknown"\n    name = _harness_token(foreground.get("name"))\n    if name:\n        return name\n    argv = foreground.get("argv")\n    if isinstance(argv, list) and argv:\n        token = _harness_token(argv[0])\n        if token:\n            return token\n    return "unknown"', 'script:cookbooks/herdr/files/test-caller-context.py:CallerTest.test_hc_harness_from_verified_foreground_only'),
+    ('a02_agy_stop_continuation_active', 'cookbooks/claude-code/files/hooks/agy-cos-hook.rb', '  return {} if payload["continuationActive"]', '  return {} if false', 'bash:cookbooks/claude-code/files/hooks/test-agy-cos-hook.sh:cookbooks/claude-code/files/hooks/agy-cos-hook.rb:cookbooks/claude-code/files/skills/chief-of-staff/scripts/watch.py'),
+    ('a03_agy_stop_armed_watcher', 'cookbooks/claude-code/files/hooks/agy-cos-hook.rb', '  return {} if data.nil? || data["unguarded"].empty? || data["armed"]', '  return {} if data.nil? || data["unguarded"].empty?', 'bash:cookbooks/claude-code/files/hooks/test-agy-cos-hook.sh:cookbooks/claude-code/files/hooks/agy-cos-hook.rb:cookbooks/claude-code/files/skills/chief-of-staff/scripts/watch.py'),
+    ('a04_agy_stop_worker_session', 'cookbooks/claude-code/files/hooks/cos-watch-status.rb', '    return false if env["COS_WORKER_TASK_ID"].to_s != ""', '    return false if false', 'bash:cookbooks/claude-code/files/hooks/test-agy-cos-hook.sh:cookbooks/claude-code/files/hooks/agy-cos-hook.rb:cookbooks/claude-code/files/skills/chief-of-staff/scripts/watch.py'),
+    ('a05_agy_adapter_300_byte_cut', 'cookbooks/claude-code/files/hooks/cos-worker-state.rb', '  def agy_clean(value)\n    clean(value, FIELD_BYTES)\n  end', '  def agy_clean(value)\n    clean(value, nil)\n  end', 'bash:cookbooks/claude-code/files/hooks/test-cos-worker-state.sh:cookbooks/claude-code/files/hooks/cos-worker-state.rb'),
+    ('a06_claude_adapter_field_rename', 'cookbooks/claude-code/files/hooks/cos-worker-state.rb', '      "updated_at" => at, "last_event" => clean(event_name),', '      "updated_at" => at, "event" => clean(event_name),', 'bash:cookbooks/claude-code/files/hooks/test-cos-worker-state.sh:cookbooks/claude-code/files/hooks/cos-worker-state.rb'),
+    ('agy_transcript_full_fallback', 'agy.py', '    records, full_digest = _hydrate_truncated_inputs(transcript, records)', '    full_digest = None', 'test_observe_agy.NativeEvidenceTest.test_observe_reads_transcript_full_when_compact_truncates_prompt'),
+    ('agy_transcript_full_consistency', 'agy.py', "                if not full_content.startswith(prefix) or not full_content.endswith(suffix):\n                    raise ValueError('native full transcript does not match compact transcript')", "                if False:\n                    raise ValueError('native full transcript does not match compact transcript')", 'test_observe_agy.NativeEvidenceTest.test_observe_reads_transcript_full_when_compact_truncates_prompt'),
+    ('n01_worker_name_length', 'tasks.py', '    if len(slug) > SLUG_MAX:\n        raise ValueError(f"slug must be at most {SLUG_MAX} characters")', '    if False:\n        raise ValueError(f"slug must be at most {SLUG_MAX} characters")', 'test_tasks.TasksTest.test_new_slug_validation_and_worker_name_grammar'),
+    ('n02_slug_leading_letter', 'tasks.py', 'SLUG_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")', 'SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")', 'test_tasks.TasksTest.test_new_slug_validation_and_worker_name_grammar'),
+    ('n03_reuse_regenerates_name', 'tasks.py', '        if args.reuse_agent:\n            attempt["agent"] = previous["agent"]', '        if args.reuse_agent:\n            pass', 'test_tasks.TasksTest.test_worker_name_reuse_keeps_name_and_legacy_task_persists_derived_slug'),
+    ('n04_retire_worker_anchor', 'retire-worker.sh', 'name_re="^cos-([a-z][a-z0-9]*(-[a-z0-9]+)*-)?(${task}|${task8})-([1-9][0-9]{0,2})$"', 'name_re="cos-([a-z][a-z0-9]*(-[a-z0-9]+)*-)?(${task}|${task8})-([1-9][0-9]{0,2})$"', 'test_retire_worker.RetireWorkerTest.test_foreign_name_is_refused_before_any_change'),
+    ('n05_retire_worker_task_binding', 'retire-worker.sh', 'name_re="^cos-([a-z][a-z0-9]*(-[a-z0-9]+)*-)?(${task}|${task8})-([1-9][0-9]{0,2})$"', 'name_re="^cos-([a-z][a-z0-9]*(-[a-z0-9]+)*-)?([0-9a-f]{16}|[0-9a-f]{8})-([1-9][0-9]{0,2})$"', 'test_retire_worker.RetireWorkerTest.test_foreign_name_is_refused_before_any_change'),
 ]
 
 
@@ -652,7 +670,13 @@ MIRROR = [
     'cookbooks/claude-code/files/skills/chief-of-staff/agents',
     'cookbooks/claude-code/files/skills/chief-of-staff/SKILL.md',
     'cookbooks/claude-code/files/skills/chief-of-staff/evals',
-    'cookbooks/claude-code/files/hooks/cos-worker-state.rb',
+    'cookbooks/claude-code/files/hooks',
+    'cookbooks/claude-code/files/settings.json',
+    'cookbooks/claude-code/files/agy',
+    'cookbooks/claude-code/default.rb',
+    'cookbooks/claude-code/agy-hooks.rb',
+    'cookbooks/claude-code/testdata/default-before-distribution-split.rb',
+    'cookbooks/herdr/files',
     'cookbooks/claude-code/chief-of-staff-skill.rb',
     'bin/test-claude-distribution',
     '.github/workflows/test-setup.yml',
@@ -667,16 +691,31 @@ MIRROR = [
 
 
 def run_tests(root, targets):
-    """Run unittest module targets in the scripts directory, or one `script:PATH[:TEST]` target."""
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', TMPDIR=str(root))
+    """Run unittest module targets in scripts, one `script:PATH[:TEST]`, or one `bash:PATH[:ARG...]`."""
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', TMPDIR=str(root), LC_ALL='C.UTF-8')
     if 'MITAMAE' not in env and (REPO / 'bin/mitamae').exists():
         env['MITAMAE'] = str(REPO / 'bin/mitamae')
+    if len(targets) == 1 and targets[0].startswith('bash:'):
+        _, path, *args = targets[0].split(':')
+        command = ['bash', str(root / path), *(str(root / arg) for arg in args)]
+        result = subprocess.run(command, cwd=root, env=env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        match = re.search(r'^passed=(\d+) failed=(\d+)$', result.stdout, re.M)
+        if not match:
+            return result.returncode or 1, 0, result.stdout + '\nERROR: hook suite did not finish\n'
+        passed, failed = int(match.group(1)), int(match.group(2))
+        total = passed + failed
+        if result.returncode == 0 and failed == 0 and total > 0:
+            return 0, total, result.stdout + f'\nRan {total} tests in 0.0s\n\nOK\n'
+        if result.returncode != 0 and failed > 0 and total > 0 and 'FAIL ' in result.stdout:
+            return result.returncode, total, result.stdout + f'\nFAIL: {failed} hook assertion(s) failed\n'
+        return result.returncode or 1, 0, result.stdout + '\nERROR: hook suite failed outside assertions\n'
     if len(targets) == 1 and targets[0].startswith('script:'):
         _, path, *names = targets[0].split(':')
         command, cwd = [sys.executable, str(root / path), *names], root
     else:
-        if any(target.startswith('script:') for target in targets):
-            raise ValueError('script targets run one at a time')
+        if any(target.startswith(('script:', 'bash:')) for target in targets):
+            raise ValueError('script/bash targets run one at a time')
         command, cwd = [sys.executable, '-m', 'unittest', *targets], root / SCRIPTS
     result = subprocess.run(command, cwd=cwd, env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -762,9 +801,9 @@ def run(output, rows, jobs):
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     output.chmod(0o700)
     baseline = build_baseline(output)
-    modules = [target for target in targets(rows) if not target.startswith('script:')]
+    modules = [target for target in targets(rows) if not target.startswith(('script:', 'bash:'))]
     runs = ([run_tests(baseline, modules)] if modules else []) + [
-        run_tests(baseline, [target]) for target in targets(rows) if target.startswith('script:')]
+        run_tests(baseline, [target]) for target in targets(rows) if target.startswith(('script:', 'bash:'))]
     (output / 'baseline.log').write_text('\n'.join(text for _, _, text in runs))
     count = sum(run[1] for run in runs)
     if any(code or tests == 0 or 'OK' not in text for code, tests, text in runs):

@@ -51,10 +51,13 @@ print(" ".join(f if isinstance(f, str) and f and " " not in f else "-" for f in 
 before=$(read_terminal)
 echo "before: $before"
 read -r state status name <<< "$before"
-case "${name:-}" in
-  "cos-$task-"*) ;;
-  *) echo "refused: terminal $address is not named cos-$task-*; nothing changed" >&2; exit 1 ;;
-esac
+task8=${task:0:8}
+name_re="^cos-([a-z][a-z0-9]*(-[a-z0-9]+)*-)?(${task}|${task8})-([1-9][0-9]{0,2})$"
+match_name() { local LC_ALL=C; [[ $1 =~ $2 ]]; }
+if ! match_name "${name:-}" "$name_re"; then
+  echo "refused: terminal $address is not named cos-$task-<attempt> or cos-<slug>-$task8-<attempt>; nothing changed" >&2
+  exit 1
+fi
 case "$state $status" in
   "live done"|"live idle"|"finished "*) ;;
   *) echo "refused: terminal $address is not settled ($state $status); nothing changed" >&2; exit 1 ;;

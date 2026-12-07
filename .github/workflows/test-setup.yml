@@ -1012,12 +1012,22 @@ jobs:
         bash cookbooks/claude-code/files/hooks/test-cos-worker-stop-notify.sh \
           cookbooks/claude-code/files/hooks/cos-worker-stop-notify.rb
         bash cookbooks/claude-code/files/hooks/test-cos-worker-wait-loop.sh \
-          cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md
+          cookbooks/claude-code/files/skills/chief-of-staff/references/herdr1-route.md
 
     - name: Chief of Staff worker state hook regression suite
       run: |
         bash cookbooks/claude-code/files/hooks/test-cos-worker-state.sh \
           cookbooks/claude-code/files/hooks/cos-worker-state.rb
+
+    - name: Chief of Staff unarmed-watch and agy hook regression suite
+      run: |
+        bash cookbooks/claude-code/files/hooks/test-warn-cos-unarmed-watch.sh \
+          cookbooks/claude-code/files/hooks/warn-cos-unarmed-watch.rb \
+          cookbooks/claude-code/files/hooks/post-compact-remind.rb \
+          cookbooks/claude-code/files/skills/chief-of-staff/scripts/watch.py
+        bash cookbooks/claude-code/files/hooks/test-agy-cos-hook.sh \
+          cookbooks/claude-code/files/hooks/agy-cos-hook.rb \
+          cookbooks/claude-code/files/skills/chief-of-staff/scripts/watch.py
 
     - name: File-memory mirror hook regression suite
       run: |

@@ -194,7 +194,7 @@ cmd_slm_current() {
   # must be present.
   local body sentinel
   body=$(es_curl "${ES_URL}/_slm/policy/${SLM_POLICY}" 2>/dev/null) || return 1
-  for sentinel in '"memory-fact"' '"memory-session"' '"memory-session-message"'; do
+  for sentinel in '"memory-fact"' '"memory-session"' '"memory-session-message"' '"memory-fact-v4"' '"memory-session-message-v4"'; do
     case "${body}" in
       *"${sentinel}"*) ;;
       *) return 1 ;;
@@ -240,7 +240,7 @@ cmd_register_slm() {
   "name": "<daily-snap-{now/d}>",
   "repository": "s3-home-monitor",
   "config": {
-    "indices": ["logs-*", "synthetics-*", "traces-*", "self-heal-state", "memory-fact", "memory-knowledge", "memory-episode", "memory-stats", "memory-session", "memory-session-message"],
+    "indices": ["logs-*", "synthetics-*", "traces-*", "self-heal-state", "memory-fact", "memory-knowledge", "memory-episode", "memory-stats", "memory-session", "memory-session-message", "memory-fact-v4", "memory-knowledge-v4", "memory-episode-v4", "memory-session-v4", "memory-session-message-v4"],
     "include_global_state": true,
     "ignore_unavailable": true
   },

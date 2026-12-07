@@ -1186,7 +1186,8 @@ class Attempt4Test(Base):
                 read()
 
 
-DISPATCH = HERE.parent / "references" / "dispatch.md"
+# The worker brief template moved from dispatch.md to brief.md in #1386.
+BRIEF = HERE.parent / "references" / "brief.md"
 
 
 def grant_form_line(text):
@@ -1281,9 +1282,9 @@ class Attempt5Test(Base):
 
     def test_dispatch_template_has_the_grants_line(self):
         """item 4"""
-        if not DISPATCH.is_file():
-            self.skipTest("references/dispatch.md is not next to the scripts")
-        lines = DISPATCH.read_text(encoding="utf-8").splitlines()
+        if not BRIEF.is_file():
+            self.skipTest("references/brief.md is not next to the scripts")
+        lines = BRIEF.read_text(encoding="utf-8").splitlines()
         index = lines.index("Authorized actions and constraints: <scope, permissions, no additional grants>")
         line = lines[index + 1]
         self.assertTrue(line.startswith(mm.GRANT_PREFIX + " <"), line)
@@ -1393,9 +1394,10 @@ class Attempt5Test(Base):
 class DocumentTest(unittest.TestCase):
     def test_dispatch_names_the_owner_merge_window(self):
         """pr3-docs-02, pr3-ledger-1, pr3-ledger-4"""
-        path = HERE.parent / "references" / "dispatch.md"
+        # The Merging section moved from dispatch.md to ledger.md in #1386.
+        path = HERE.parent / "references" / "ledger.md"
         if not path.is_file():
-            self.skipTest("references/dispatch.md is not next to the scripts")
+            self.skipTest("references/ledger.md is not next to the scripts")
         text = " ".join(path.read_text(encoding="utf-8").split())
         self.assertIn("An owner record (`--by owner`) is not bound by the 10-minute window", text)
         self.assertIn("run the same command again with `--deleted-branch`", text)

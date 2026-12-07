@@ -71,6 +71,10 @@ UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 SESSION_LOG = re.compile(UUID + r"\.jsonl")
 ROLLOUT_LOG = re.compile(r"rollout-.+-(" + UUID + r")\.jsonl")
 TASK_ID = re.compile(r"[a-f0-9]{16}")
+SLUG_MAX = 16
+WORKER_NAME_MAX = 32
+SLUG_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
+WORKER_NAME_RE = re.compile(r"^cos-[a-z][a-z0-9]*(?:-[a-z0-9]+)*-[0-9a-f]{8}-[1-9][0-9]?$")
 # A GitHub pull request page; nothing else is recorded in task.pr[].
 PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/"
                     r"([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,9})")
@@ -104,6 +108,44 @@ def task_path(root, task_id):
     if not TASK_ID.fullmatch(task_id):
         raise ValueError("invalid task ID")
     return root / task_id / "task.json"
+
+
+def validate_slug(slug):
+    if not isinstance(slug, str) or not SLUG_RE.fullmatch(slug):
+        raise ValueError("slug must match ^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
+    if len(slug) > SLUG_MAX:
+        raise ValueError(f"slug must be at most {SLUG_MAX} characters")
+    return slug
+
+
+def derive_slug(topic):
+    words = re.findall(r"[a-z0-9]+", (topic or "").lower())
+    while words and words[0][0].isdigit():
+        words.pop(0)
+    if not words:
+        return "task"
+    if len(words[0]) > SLUG_MAX:
+        return words[0][:SLUG_MAX]
+    slug = words[0]
+    for word in words[1:]:
+        candidate = slug + "-" + word
+        if len(candidate) > SLUG_MAX:
+            break
+        slug = candidate
+    return slug
+
+
+def worker_name(task, number):
+    task_id = task.get("id")
+    if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
+        raise ValueError("invalid task ID")
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise ValueError("attempt number must be a positive integer")
+    slug = validate_slug(task.get("slug"))
+    name = f"cos-{slug}-{task_id[:8]}-{number}"
+    if len(name) > WORKER_NAME_MAX or not WORKER_NAME_RE.fullmatch(name):
+        raise ValueError(f"worker name invalid or exceeds {WORKER_NAME_MAX} characters: {name}")
+    return name
 
 
 def read_task(root, task_id):
@@ -153,6 +195,8 @@ def parser():
     new = sub.add_parser("new", help="Record the original brief and criteria")
     for field in ("owner", "topic", "cwd", "scope"):
         new.add_argument("--" + field, required=True, type=nonempty)
+    new.add_argument("--slug", default=None,
+                     help="Worker name slug (1-16 lowercase ASCII chars; derived from topic if omitted)")
     new.add_argument("--acceptance", action="append", required=True, type=nonempty)
     new.add_argument("--contract", choices=("legacy", "envelope-v1"), default="envelope-v1")
     new.add_argument("--quota-policy", choices=("auto-v1", "legacy"), required=True)
@@ -1977,7 +2021,7 @@ def validate_launch_options(root, task, harness, options):
         raise ValueError('Codex and agy launch suffixes must be empty')
     floor = Path.home() / '.claude' / 'worker-floor'
     base_tools = 'Bash,Read,Edit,Write,Skill,ToolSearch'
-    # references/dispatch.md documents the first two; the last is the older form live workers still carry.
+    # references/dispatch.md and references/profiles.md document the first two; the last is the older form live workers still carry.
     tools = [base_tools, base_tools + ',Agent', base_tools + ',Agent,AskUserQuestion']
     allowed = [['--settings', str(floor / 'docs.json')]]
     allowed += [['--settings', str(floor / 'impl.json'), '--tools', item] for item in tools]
@@ -2093,6 +2137,7 @@ def run(args, root):
         cwd = Path(args.cwd).expanduser()
         if not cwd.is_absolute() or not cwd.is_dir():
             raise ValueError("cwd must be an existing absolute directory")
+        slug = validate_slug(args.slug) if args.slug is not None else derive_slug(args.topic)
         if not ((args.linear_child and args.linear_parent and not args.linear_waiver)
                 or (args.linear_waiver and not args.linear_child and not args.linear_parent)):
             raise ValueError("new requires Linear child and parent or an explicit owner waiver")
@@ -2170,7 +2215,7 @@ def run(args, root):
                                                              if item['id'] not in known_ids)
         task_id = uuid.uuid4().hex[:16]
         task = {
-            "id": task_id, "owner": args.owner, "topic": args.topic,
+            "id": task_id, "slug": slug, "owner": args.owner, "topic": args.topic,
             "cwd": str(cwd.resolve()), "scope": args.scope,
             "acceptance": args.acceptance, "state": "queued",
             "max_attempts": args.max_attempts, "attempts": [], "history": [],
@@ -3303,12 +3348,16 @@ def run(args, root):
             validate_claude_session_reservation(root, task, frozen, args.reuse_agent, previous)
         if task.get('quota_policy') == 'auto-v1' and args.kind == 'codex' and args.reuse_agent:
             validate_codex_resume_reservation(root, task, previous)
+        number = len(task["attempts"]) + 1
+        derived_slug = derive_slug(task.get("topic", "")) if "slug" not in task else None
+        slug_task = dict(task, slug=derived_slug) if derived_slug is not None else task
+        agent_name = worker_name(slug_task, number)
         read_scope = None
         if task.get('workspace_mode') == 'repository_read':
             read_scope = placement.read_scope_snapshot(task['cwd'])
         attempt = {
-            "number": len(task["attempts"]) + 1,
-            "agent": "cos-" + task["id"] + "-" + str(len(task["attempts"]) + 1),
+            "number": number,
+            "agent": agent_name,
             "kind": args.kind, "model": args.model, "reason": args.reason,
             "requested_model": args.model, "effort": args.effort,
             "observed_model": None, "observed_effort": None,
@@ -3353,6 +3402,8 @@ def run(args, root):
             task['lineage']['index_head'] = append_lineage_index(root, task['origin'],
                 {'kind': 'reserve', 'task_id': task['id'], 'attempt': attempt['number'], 'nonce': attempt['nonce']},
                 expected_head=task.get('lineage', {}).get('index_head'))
+        if derived_slug is not None:
+            task["slug"] = derived_slug
         task["attempts"].append(attempt)
         task["state"] = "starting"
         if selection_document is not None:
