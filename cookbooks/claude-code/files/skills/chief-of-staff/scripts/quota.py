@@ -453,6 +453,66 @@ def dispatch_gate(task, harness, now):
     return 'quota_episode_pending'
 
 
+# An agy quota stop has no native reset or read-only status source, so a recorded one
+# blocks agy selection for other tasks of the same owner and host for a bounded time.
+AGY_EXHAUSTION_SKIP_SECONDS = 6 * 3600
+AGY_EXHAUSTION_MATCHES = ('your ai credits balance is too low', 'resource_exhausted (code 429)')
+
+
+def recorded_agy_exhaustion(tasks, owner, host, now):
+    """Return an exhausted agy signal from a recorded, unexpired agy quota episode, or None.
+
+    Only episodes recorded by quota-interrupt from a registered inspection that matched agy's
+    credit screen text or its RESOURCE_EXHAUSTED log line count, for the same controller owner
+    and host. The skip ends at the episode's reset, a recorded clearance (inspection_cleared or a
+    completed episode) or AGY_EXHAUSTION_SKIP_SECONDS after the observation. The trigger file
+    must still hash to its recorded digest and contain the match. The signal only removes agy;
+    it says nothing about any other harness.
+    """
+    if type(now) is not int or not isinstance(owner, str) or not owner or not isinstance(host, str) or not host:
+        raise ValueError('recorded agy exhaustion needs owner, host and an integer time')
+    best = None
+    for task in tasks:
+        if not isinstance(task, dict) or task.get('owner') != owner:
+            continue
+        episodes = list(task.get('quota_episode_history') or []) + [task.get('quota_episode')]
+        for episode in episodes:
+            if (not isinstance(episode, dict) or episode.get('harness') != 'agy' or episode.get('host') != host
+                    or episode.get('task') != task.get('id') or episode.get('trigger_source') != 'controller_screen'
+                    or episode.get('trigger_match') not in AGY_EXHAUSTION_MATCHES):
+                continue
+            if episode.get('state') == 'completed' or episode.get('inspection_cleared') is True:
+                continue
+            reset = episode.get('reset')
+            try:
+                observed = datetime.fromisoformat(str(episode.get('observed_at')).replace('Z', '+00:00'))
+            except ValueError:
+                continue
+            if observed.tzinfo is None:
+                continue
+            observed_at = int(observed.timestamp())
+            expiry = observed_at + AGY_EXHAUSTION_SKIP_SECONDS
+            if type(reset) is int:
+                expiry = min(expiry, reset)
+            if not observed_at <= now < expiry:
+                continue
+            try:
+                raw = agy.read_regular(Path(episode.get('trigger_path') or ''), limit=16 * 1024 * 1024)
+            except (OSError, ValueError):
+                continue
+            if (hashlib.sha256(raw).hexdigest() != episode.get('trigger_sha256')
+                    or episode['trigger_match'] not in raw.decode('utf-8', errors='replace').lower()):
+                continue
+            if best is None or expiry > best['reset']:
+                best = {'status': 'exhausted', 'reason': 'recorded_agy_quota_exhaustion', 'reset': expiry,
+                        'reset_basis': 'native_reset' if type(reset) is int and reset == expiry else 'bounded_expiry',
+                        'evidence': {'task': task.get('id'), 'generation': episode.get('generation'),
+                                     'trigger_sha256': episode.get('trigger_sha256'),
+                                     'trigger_match': episode['trigger_match'],
+                                     'observed_at': episode.get('observed_at')}}
+    return best
+
+
 def coverage_for(harness, *, started, manifest_complete=False, settled=False, events=()):
     """Coverage is independent from quota; unsupported adapters never infer clear."""
     if harness not in {'claude', 'codex', 'agy'}:

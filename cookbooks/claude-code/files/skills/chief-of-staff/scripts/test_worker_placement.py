@@ -1029,6 +1029,124 @@ class PlacementTest(unittest.TestCase):
             '--hc-session', 'fixture']), self.root)
         self.assertEqual(pruned['retained_anchor'], world.doc['spaces'][1]['tabs'][0]['root']['children'][0]['content']['terminal'])
 
+    # Real agy shapes from the 2026-12-07 dispatch smoke (task 6e6b5988318f4d3e): the live hc status msg
+    # and screen line, and the --log-file lines. Only the glog date/time prefix is rewritten to "now".
+    AGY_CREDIT_SCREEN = '\u26a0 Your AI credits balance is too low to continue.\nError ID: f146d807-96b3-4c1c-a00b-aed167654b5d-301-2008\n'
+    AGY_RESUME_SCREEN = '\nResume with -c (or command below):\nagy --conversation=5177b89c-f75e-4957-b2a0-48fabddd82a1'
+    AGY_LOG_LINES = (
+        'E{stamp}    1154 errorreport.go:282] agent executor error: generating and executing: transport error '
+        '(ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429): '
+        'Resource has been exhausted (e.g. check quota).',
+        'E{stamp}    1154 errorreport.go:282] generating and executing: transport error (ResourceExhausted, HTTP 429): '
+        'Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted '
+        '(e.g. check quota).')
+    AGY_LOGIN_LINE = ('E{stamp}     181 credits_manager.go:63] failed to refresh G1 credits: failed to get load code '
+                      'assist response: error getting token source: You are not logged into Antigravity.')
+
+    def _agy_log_stamp(self, moment):
+        local = moment.astimezone()
+        return local.strftime('%m%d %H:%M:%S.%f')
+
+    def _finished_hc_agy(self, screen):
+        import placement
+        world, task, _launch, opened, transcript, worker_process = self._hc_agy_started()
+        tasks.run(tasks.parser().parse_args(['observe', task, '--owner', self.owner,
+            '--transcript', str(transcript), '--launch-prompt', 'hc agy fixture']), self.root)
+        world.terminals[opened['pane']]['state'] = 'finished'
+        worker_process.terminate()
+        worker_process.wait()
+        tasks.run(tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'needs-user',
+            '--note', 'agy stopped on credits']), self.root)
+        tasks.run(tasks.parser().parse_args(['settle', task, '--owner', self.owner,
+            '--note', 'agy stopped on credits', '--evidence', 'hc finished and empty process group']), self.root)
+        before = placement.native
+        reads = {'screen': screen}
+        def native(argv, **kwargs):
+            if argv[:3] == ['hc', 'read', '--json']:
+                return json.dumps({'complete': True, 'how': 'screen', 'text': reads['screen']}, ensure_ascii=False)
+            return before(argv, **kwargs)
+        patch.object(placement, 'native', native).start()
+        return task, opened, reads
+
+    def _resolve_claude_remainder(self, task, episode, terminal_id):
+        from datetime import datetime, timezone
+        answer = {'kind': 'owner decision via question tool', 'task': task, 'request': episode['request_path'],
+            'verified_by_front': 'synthetic controller attestation', 'question': episode['question'],
+            'answer': episode['answer_by_choice']['authorize_claude_remainder'], 'asked_by': self.owner,
+            'at': datetime.now(timezone.utc).isoformat(), 'choice': 'authorize_claude_remainder',
+            'episode': {'harness': 'agy', 'generation': episode['generation'], 'owner_epoch': episode['owner_epoch'],
+                        'attempt': 1, 'terminal_id': terminal_id},
+            'lineage': {'digest': episode['lineage_digest']},
+            'granted': {'remainder_digest': episode['remainder_digest'], 'exclusions_digest': episode['exclusions_digest']}}
+        path = self.root / task / 'owner-answer-credits.json'
+        path.write_text(json.dumps(answer))
+        return tasks.run(tasks.parser().parse_args(['quota-resolve', task, '--owner', self.owner,
+            '--decision-file', str(path), '--decision-sha256', hashlib.sha256(path.read_bytes()).hexdigest(),
+            '--decision-key', '/answer']), self.root)['task']
+
+    def _interrupt_from_inspection(self, task):
+        try:
+            captured = tasks.run(tasks.parser().parse_args(['interruption-inspect', task, '--owner', self.owner]),
+                                 self.root)['inspection']
+        except ValueError as error:
+            self.fail('the agy credit stop was not accepted as quota evidence: ' + str(error))
+        episode = tasks.run(tasks.parser().parse_args(['quota-interrupt', task, '--owner', self.owner,
+            '--screen-ref', captured['path'], '--screen-sha256', captured['sha256'],
+            '--remainder', 'finish the path table']), self.root)['quota_episode']
+        return captured, episode
+
+    def test_hc_agy_credit_screen_records_unknown_reset_episode_and_claude_remainder(self):
+        import quota
+        task, opened, _reads = self._finished_hc_agy(self.AGY_CREDIT_SCREEN)
+        captured, episode = self._interrupt_from_inspection(task)
+        self.assertEqual(captured['matched'], 'your ai credits balance is too low')
+        self.assertNotIn('agy_log', captured)
+        self.assertEqual((episode['harness'], episode['quota_status'], episode['reset'], episode.get('trigger_match')),
+                         ('agy', 'unknown', None, 'your ai credits balance is too low'))
+        self.assertEqual(episode['state'], 'question_delivery_pending')
+        resolved = self._resolve_claude_remainder(task, episode, opened['terminal_id'])
+        self.assertEqual(resolved['quota_episode']['state'], 'claude_remainder_pending')
+        self.assertEqual(resolved['quota_episode']['owner_grant']['resolution'], 'authorize_claude_remainder')
+        self.assertIsNone(quota.dispatch_gate(resolved, 'claude', int(time.time())))
+        self.assertEqual(quota.dispatch_gate(resolved, 'agy', int(time.time())), 'quota_episode_pending')
+
+    def test_hc_agy_stopped_screen_falls_back_to_its_own_log_exhaustion_line(self):
+        from datetime import datetime, timedelta, timezone
+        task, opened, _reads = self._finished_hc_agy(self.AGY_RESUME_SCREEN)
+        started = datetime.fromisoformat(tasks.read_task(self.root, task)['attempts'][-1]['native_start']['intent_at'])
+        log = self.root / task / 'agy-cli-1.log'
+        # A line from before this attempt's start and the startup login noise never count.
+        old = self.AGY_LOG_LINES[0].format(stamp=self._agy_log_stamp(started - timedelta(minutes=5)))
+        login = self.AGY_LOGIN_LINE.format(stamp=self._agy_log_stamp(started + timedelta(seconds=1)))
+        log.write_text(old + '\n' + login + '\n')
+        with self.assertRaisesRegex(ValueError, 'no recognized quota or limit text'):
+            tasks.run(tasks.parser().parse_args(['interruption-inspect', task, '--owner', self.owner]), self.root)
+        stamp = self._agy_log_stamp(min(started + timedelta(seconds=2), datetime.now(timezone.utc)))
+        fresh = [line.format(stamp=stamp) for line in self.AGY_LOG_LINES]
+        log.write_text(old + '\n' + login + '\n' + '\n'.join(fresh) + '\n')
+        captured, episode = self._interrupt_from_inspection(task)
+        self.assertEqual(captured['matched'], 'resource_exhausted (code 429)')
+        self.assertEqual([item['line'] for item in captured['agy_log']['lines']], [3, 4])
+        self.assertNotIn('not logged into', Path(captured['path']).read_text())
+        self.assertEqual((episode['quota_status'], episode['reset'], episode.get('trigger_match')),
+                         ('unknown', None, 'resource_exhausted (code 429)'))
+        resolved = self._resolve_claude_remainder(task, episode, opened['terminal_id'])
+        self.assertEqual(resolved['quota_episode']['state'], 'claude_remainder_pending')
+
+    def test_hc_agy_inspection_refuses_unrecognized_login_and_permission_screens(self):
+        task, _opened, reads = self._finished_hc_agy(self.AGY_RESUME_SCREEN)
+        refusals = {'unrecognized': 'Error: connection reset by peer\n',
+                    'login prompt': 'You are not logged in. Please sign in to continue.\n'
+                                    + self.AGY_CREDIT_SCREEN,
+                    'permission dialog': 'Rate limit reached\nDo you want to proceed?\n\u276f 1. Yes\n  2. No\n',
+                    'credit text in prose': 'Your AI credit balance looks fine.\n'}
+        for name, text in refusals.items():
+            reads['screen'] = text
+            with self.subTest(screen=name), self.assertRaisesRegex(ValueError, 'no recognized quota or limit text'):
+                tasks.run(tasks.parser().parse_args(['interruption-inspect', task, '--owner', self.owner]), self.root)
+        self.assertNotIn('interruption_inspections', tasks.read_task(self.root, task))
+        self.assertIsNone(tasks.read_task(self.root, task).get('quota_episode'))
+
     def test_hc_agy_observe_refuses_tampered_foreground_argv(self):
         world, task, launch, opened, transcript, _worker_process = self._hc_agy_started()
         world.terminals[opened['pane']]['foreground']['argv'] = [str(NATIVE), *launch['argv'][1:], '--print']

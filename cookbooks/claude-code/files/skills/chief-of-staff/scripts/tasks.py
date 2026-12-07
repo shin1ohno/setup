@@ -1763,6 +1763,10 @@ def selection_inputs(root, task, document, at, *, allow_reserved=False, pending_
         verified_plans[name] = {'path': reference['path'], 'sha256': reference['sha256'], 'plan': plan,
                                 'native_executable': executable, 'native_executable_stat': executable_stat}
         signals[name] = quota.unknown('no_verified_native_quota')
+    if 'agy' in candidates:
+        recorded = quota.recorded_agy_exhaustion(members, task['owner'], socket_module.gethostname(), at)
+        if recorded is not None:
+            signals['agy'] = recorded
     if 'codex' in candidates:
         codex = verified_plans['codex']
         plan = codex['plan']
@@ -2869,6 +2873,7 @@ def run(args, root):
                    'trigger_line': receipt.get('line'),
                    'native_session': native_session, 'host': proof['host'], 'observed_at': observed_time.isoformat(),
                    'quota_status': signal['status'], 'reason': signal['reason'],
+                   'trigger_match': proof.get('matched') if is_screen else None,
                    'account_continuity': proof.get('account_continuity'),
                    'reset': signal['reset'], 'coverage': 'coverage_unverified',
                    'request_path': str(request_path), 'request_sha256': hashlib.sha256(raw).hexdigest(),
