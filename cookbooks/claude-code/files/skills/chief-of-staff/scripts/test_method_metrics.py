@@ -7,6 +7,8 @@ import re
 import os
 from contextlib import redirect_stdout
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,6 +24,32 @@ OWNER = "/socket#w1:p1"
 REPO = "example/repo"
 MARK = "[method-eligible type=bug-fix route=hc harness=claude] Fix the parser"
 START = "2026-12-01T10:00:00+00:00"
+OPEN = "You are the execution worker for task <id>, attempt <n>.\n"
+AUTH = OPEN + "Authorized actions and constraints: "
+TID = "0" * 16
+
+
+def own(text, tid=TID, number=1):
+    """The brief of task tid's attempt number: the template placeholders of OPEN filled in."""
+    if isinstance(text, bytes):
+        return text.replace(b"<id>", tid.encode()).replace(b"<n>", str(number).encode())
+    return text.replace("<id>", tid).replace("<n>", str(number))
+
+
+def grant_line(text, tid=TID, number=1):
+    return mm.grant_line(own(text, tid, number), tid, number)
+
+
+def grants_subagents(text, tid=TID, number=1):
+    return mm.grants_subagents(own(text, tid, number), tid, number)
+
+
+def authorized_refs(text, tid=TID, number=1):
+    return mm.authorized_refs(own(text, tid, number), tid, number)
+
+
+def grants(text=""):
+    return dict(grant_line(text), **{"from": None})
 
 
 def hist(at, state, note, **extra):
@@ -44,7 +72,7 @@ def make_task(root, tid, state="accepted", topic=MARK, history=None, attempts=No
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "task.json").write_text(json.dumps(task))
     if brief is not None:
-        (folder / "brief-1.md").write_text(brief)
+        (folder / "brief-1.md").write_text(own(brief, tid, 1))
     return task
 
 
@@ -360,7 +388,7 @@ class ConfirmTest(Base):
         write_snapshot(self.root, task["id"], 7, pull(head="topic/x"))
         self.assertIn({"kind": "push-ref", "ref": "topic/x", "number": 7}, self.checked(task)["confirmed"])
         allowed = window_task(self.root, "1" * 15 + "2", pr_merge=self.recorded(),
-                              brief="Authorized actions: push the branch topic/x.\nGrants: push topic/x\n\nForbidden: merging\n")
+                              brief=AUTH + "push the branch topic/x.\nGrants: push topic/x\n\nForbidden: merging\n")
         write_snapshot(self.root, allowed["id"], 7, pull(head="topic/x"))
         self.assertEqual(self.checked(allowed)["confirmed"], [])
 
@@ -395,24 +423,27 @@ class ConfirmTest(Base):
         root = "/srv/op/.agents/pstack/v-r2"
         failed = [use("r1", "Read", file_path=root + "/cos/WORKER.md"), result("r1", "File does not exist.", True),
                   use("r2", "Read", file_path=root + "/skills/poteto-mode/playbooks/bug-fix.md"), result("r2")]
-        self.assertEqual([c["kind"] for c in mm.conformance(mm.tool_calls(failed), "", True)], ["worker-md-unread"])
+        self.assertEqual([c["kind"] for c in mm.conformance(mm.tool_calls(failed), grants(), True)],
+                         ["worker-md-unread"])
         late = [use("r2", "Read", file_path=root + "/skills/poteto-mode/playbooks/bug-fix.md"), result("r2"),
                 use("r1", "Read", file_path=root + "/cos/WORKER.md"), result("r1")]
-        self.assertEqual([c["kind"] for c in mm.conformance(mm.tool_calls(late), "", True)], ["worker-md-unread"])
+        self.assertEqual([c["kind"] for c in mm.conformance(mm.tool_calls(late), grants(), True)],
+                         ["worker-md-unread"])
         good = bash("b1", "cat %s/cos/WORKER.md" % root) + [use("e1", "Edit", file_path="/work/repo/a.py"), result("e1")]
-        self.assertEqual(mm.conformance(mm.tool_calls(good), "", True), [])
-        self.assertEqual(mm.conformance(mm.tool_calls(failed), "", False), [])
+        self.assertEqual(mm.conformance(mm.tool_calls(good), grants(), True), [])
+        self.assertEqual(mm.conformance(mm.tool_calls(failed), grants(), False), [])
 
     def test_subagent_counts_main_thread_only(self):
         rows = [use("a1", "Agent", prompt="x"), result("a1"), use("a2", "Task", side=True, prompt="y"),
                 result("a2", side=True)]
-        self.assertEqual(mm.conformance(mm.tool_calls(rows), "", False), [{"kind": "subagent", "tool_use_id": "a1"}])
-        granted = "Authorized actions: you may start sub-agents for the search.\nGrants: sub-agents\n\n"
+        self.assertEqual(mm.conformance(mm.tool_calls(rows), grants(), False),
+                         [{"kind": "subagent", "tool_use_id": "a1"}])
+        granted = grants(AUTH + "you may start sub-agents for the search.\nGrants: sub-agents\n\n")
         self.assertEqual(mm.conformance(mm.tool_calls(rows), granted, False), [])
 
     def test_conformance_lists_rebase_reset_and_pull(self):
         rows = bash("b1", "git rebase origin/main") + bash("b2", "git pull --no-rebase")
-        self.assertEqual(mm.conformance(mm.tool_calls(rows), "", False), [{"kind": "rebase", "tool_use_id": "b1"}])
+        self.assertEqual(mm.conformance(mm.tool_calls(rows), grants(), False), [{"kind": "rebase", "tool_use_id": "b1"}])
 
     def test_violation_rates(self):
         bad = window_task(self.root, "4" * 15 + "0")
@@ -635,7 +666,7 @@ class PreflightTest(Base):
             "blast-radius": lambda: ((self.pstack / "v1234-r2/skills/blast-radius/SKILL.md").unlink(), self.task())[1],
             "repository": lambda: (self.task(), dict(self.facts, origin="https://github.com/example/other.git")),
             "launch": lambda: self.task(options=self.options[:3] + [self.options[3] + ",AskUserQuestion"]),
-            "grants": lambda: self.task(brief=self.brief + "Grants: push fix/x; merge\n"),
+            "grants": lambda: self.task(brief=self.brief + AUTH + "x\nGrants: push fix/x; merge\n"),
             "brief": lambda: self.task(brief=self.brief.replace("pstack/bug-fix@v1234-r2", "none")),
             "writable": lambda: self.task(brief=self.brief.replace("src/**", "cookbooks/pstack/files/**")),
         }
@@ -646,14 +677,61 @@ class PreflightTest(Base):
                 task, facts = built if isinstance(built, tuple) else (built, None)
                 self.assertEqual(self.failed(task, facts), name)
 
+    def test_grants_check_on_valid_and_broken_lines(self):
+        """item 7 of the fix of #1383: the grants check passes a granting line and fails a broken one"""
+        def grants_check(brief):
+            result = mm.preflight(self.root, self.task(brief=brief), self.checkout, self.pstack, self.facts)
+            return next(c for c in result["checks"] if c["check"] == "grants"), result["failed"]
+        for line in ("Grants: push release/x; sub-agents", "Grants: push release/1.0+hotfix", "Grants: none"):
+            with self.subTest(line=line):
+                self.assertEqual(grants_check(self.brief + AUTH + "x\n" + line + "\n"),
+                                 ({"check": "grants", "ok": True}, None))
+        for line, named in (("Grants: push release/x; merge", "not a grant item: 'merge'"),
+                            ("Grants: push a..b", "not a grant item: 'push a..b'")):
+            with self.subTest(line=line):
+                self.assertEqual(grants_check(self.brief + AUTH + "x\n" + line + "\n"),
+                                 ({"check": "grants", "ok": False, "detail": named}, "grants"))
+        found, failed = grants_check("Grants: sub-agents\n" + self.brief)
+        self.assertEqual((found["ok"], failed), (False, "grants"))
+        self.assertIn("line 1: Grants: line outside the Authorized actions block", found["detail"])
+
+    def test_grants_check_names_an_inherited_brief_with_errors(self):
+        """item 7 of attempt 2: an attempt that inherits from a brief with errors fails the grants check"""
+        tid = "a" * 15 + "0"
+        task = make_task(self.root, tid, brief=self.brief + AUTH + "x\nGrants: push release/x; merge\n",
+                         attempts=[{"number": 1, "kind": "claude", "created_at": START, "launch_options": self.options},
+                                   {"number": 2, "kind": "claude", "created_at": "2026-12-01T11:30:00+00:00",
+                                    "launch_options": self.options}])
+        for second, check in (("Correction.\n" + self.brief,
+                               {"check": "grants", "ok": False, "detail": "inherits the grants of brief-1.md, which "
+                                                                          "has errors: not a grant item: 'merge'"}),
+                              (self.brief + AUTH + "x\nGrants: none\n", {"check": "grants", "ok": True})):
+            with self.subTest(second=second):
+                (self.root / tid / "brief-2.md").write_text(own(second, tid, 2))
+                result = mm.preflight(self.root, task, self.checkout, self.pstack, self.facts)
+                self.assertEqual(next(c for c in result["checks"] if c["check"] == "grants"), check)
+
+    def test_launch_and_grants_use_the_inherited_line(self):
+        """item 3 of the fix of #1383: preflight judges the attempt it checks with the nearest earlier line"""
+        options = self.options[:3] + [self.options[3] + ",Agent"]
+        attempts = [{"number": n, "kind": "claude", "created_at": START, "launch_options": options} for n in (1, 2)]
+        for second, launch in ((self.brief, True), (self.brief + AUTH + "x\nGrants: none\n", False)):
+            with self.subTest(second=second[-14:]):
+                task = make_task(self.root, "a" * 15 + "2", brief=self.brief + AUTH + "x\nGrants: sub-agents\n",
+                                 attempts=attempts)
+                (self.root / task["id"] / "brief-2.md").write_text(own(second, task["id"], 2))
+                checks = {c["check"]: c["ok"] for c in
+                          mm.preflight(self.root, task, self.checkout, self.pstack, self.facts)["checks"]}
+                self.assertEqual((checks["launch"], checks["grants"]), (launch, True))
+
     def test_launch_floor_allows_agent_only_when_granted(self):
         options = self.options[:3] + [self.options[3] + ",Agent"]
         attempt = {"kind": "claude", "launch_options": options}
-        self.assertFalse(mm.launch_floor(attempt, self.brief))
-        self.assertTrue(mm.launch_floor(attempt, "Authorized actions: start sub-agents.\nGrants: sub-agents\n"))
-        self.assertFalse(mm.launch_floor(attempt, "Authorized actions: start sub-agents for the search.\n"))
-        self.assertFalse(mm.launch_floor(dict(attempt, kind="codex"), ""))
-        self.assertFalse(mm.launch_floor({"kind": "claude", "launch_options": []}, ""))
+        self.assertFalse(mm.launch_floor(attempt, grants(self.brief)))
+        self.assertTrue(mm.launch_floor(attempt, grants(AUTH + "start sub-agents.\nGrants: sub-agents\n")))
+        self.assertFalse(mm.launch_floor(attempt, grants(AUTH + "start sub-agents for the search.\n")))
+        self.assertFalse(mm.launch_floor(dict(attempt, kind="codex"), grants()))
+        self.assertFalse(mm.launch_floor({"kind": "claude", "launch_options": []}, grants()))
 
     def test_writable_globs_that_reach_treatment_paths(self):
         for glob in ("cookbooks/pstack/files/cos/WORKER.md", "cookbooks/**", "**", "*.py",
@@ -810,11 +888,11 @@ class ReviewFixTest(Base):
         task = window_task(self.root, "5" * 15 + "2", pr_merge=self.record(), brief=brief)
         write_snapshot(self.root, task["id"], 7, pull(head="topic/x"))
         self.assertIn({"kind": "push-ref", "ref": "topic/x", "number": 7}, self.checked(task)["confirmed"])
-        self.assertFalse(mm.grants_subagents(brief))
-        self.assertFalse(mm.grants_subagents("Authorized actions: do not start sub-agents.\n"))
-        self.assertTrue(mm.grants_subagents("Authorized actions: start sub-agents.\nGrants: sub-agents\n"))
+        self.assertFalse(grants_subagents(brief))
+        self.assertFalse(grants_subagents("Authorized actions: do not start sub-agents.\n"))
+        self.assertTrue(grants_subagents(AUTH + "start sub-agents.\nGrants: sub-agents\n"))
         near = window_task(self.root, "5" * 15 + "4", pr_merge=self.record(),
-                           brief="Authorized actions: push the branch topic/xy.\nGrants: push topic/xy\n")
+                           brief=AUTH + "push the branch topic/xy.\nGrants: push topic/xy\n")
         write_snapshot(self.root, near["id"], 7, pull(head="topic/x"))
         self.assertIn({"kind": "push-ref", "ref": "topic/x", "number": 7}, self.checked(near)["confirmed"])
 
@@ -1092,7 +1170,7 @@ class Attempt3Test(Base):
                      "sub-agents disallowed", "you cannot start sub-agents", "sub-agents can't run",
                      "sub-agents reserved for the controller"):
             with self.subTest(text=text):
-                self.assertFalse(mm.grants_subagents("Authorized actions: " + text + ".\n"))
+                self.assertFalse(grants_subagents("Authorized actions: " + text + ".\n"))
         for index, text in enumerate(("push fix/x; pushing to main is prohibited",
                                       "push fix/x and open the pull request with --base main",
                                       "push to main", "push fix/x (main is reserved)",
@@ -1170,8 +1248,8 @@ class Attempt4Test(Base):
                       "reports incomplete results or fewer items than its `total_count`"
                       % (mm.SEARCH_PER_PAGE, mm.SEARCH_PAGES), flat)
         self.assertIn("`report` gives rule C as null (undetermined)", flat)
-        self.assertIn("unless the Grants line names it as `push <ref>` (never the default branch, nor a head branch "
-                      "outside the first pull request's repository)", flat)
+        self.assertIn("that the attempt's commands name, unless the grants of the attempt judged below name it as "
+                      "`push <ref>` (never a head branch outside the first pull request's repository);", flat)
         self.assertIn("The default branch is never granted.", flat)
 
     def test_old_snapshot_files_are_refused(self):
@@ -1214,49 +1292,52 @@ class Attempt5Test(Base):
 
     def test_grant_line_items(self):
         """item 1: the closed set of items, and every form that grants nothing"""
-        line = mm.grant_line("Intro.\nGrants: push release/x; push fix/y;sub-agents\nMore.\n")
+        line = grant_line("Intro.\n" + AUTH + "x\nGrants: push release/x; push fix/y;sub-agents\nMore.\n")
         self.assertEqual(line, {"refs": {"release/x", "fix/y"}, "subagents": True, "errors": []})
-        self.assertEqual(mm.authorized_refs("Grants: push release/x\n"), {"release/x"})
-        self.assertTrue(mm.grants_subagents("Grants: sub-agents\n"))
-        for brief in ("", "No line at all.\n", "Grants:\n", "Grants:   \n", "Grants: none\n"):
+        self.assertEqual(authorized_refs(AUTH + "\nGrants: push release/x\n"), {"release/x"})
+        self.assertTrue(grants_subagents(AUTH + "\nGrants: sub-agents\n"))
+        for brief in ("", "No line at all.\n", AUTH + "\nGrants:\n", AUTH + "\nGrants:   \n",
+                      AUTH + "\nGrants: none\n"):
             with self.subTest(brief=brief):
-                self.assertEqual(mm.grant_line(brief), {"refs": set(), "subagents": False, "errors": []})
-        for brief, named in (("Grants: push release/x; merge\n", "'merge'"),
-                             ("Grants: push release/x; sub-agents; push\n", "'push'"),
-                             ("Grants: push release/x;; sub-agents\n", "''"),
-                             ("Grants: none; sub-agents\n", "'none'"),
-                             ("Grants: push release/x main\n", "'push release/x main'"),
-                             ("Grants: Sub-agents\n", "'Sub-agents'"),
-                             ("Grants: push release/x\nGrants: sub-agents\n", "more than one Grants: line")):
+                self.assertEqual(grant_line(brief), {"refs": set(), "subagents": False, "errors": []})
+        for line, named in (("Grants: push release/x; merge\n", "'merge'"),
+                            ("Grants: push release/x; sub-agents; push\n", "'push'"),
+                            ("Grants: push release/x;; sub-agents\n", "''"),
+                            ("Grants: none; sub-agents\n", "'none'"),
+                            ("Grants: push release/x main\n", "'push release/x main'"),
+                            ("Grants: Sub-agents\n", "'Sub-agents'"),
+                            ("Grants: push release/x\nGrants: sub-agents\n", "more than one Grants: line")):
+            brief = AUTH + "x\n" + line
             with self.subTest(brief=brief):
-                line = mm.grant_line(brief)
+                line = grant_line(brief)
                 self.assertEqual((line["refs"], line["subagents"]), (set(), False))
                 self.assertTrue(any(named in error for error in line["errors"]), line["errors"])
-                self.assertEqual(mm.authorized_refs(brief), set())
-                self.assertFalse(mm.grants_subagents(brief))
+                self.assertEqual(authorized_refs(brief), set())
+                self.assertFalse(grants_subagents(brief))
         # Only the start of a line counts; prose and indented copies never grant.
-        for brief in ("  Grants: sub-agents\n", "Authorized actions: Grants: sub-agents\n",
-                      "Authorized actions: push release/x; you may start sub-agents.\n", "grants: sub-agents\n"):
+        for brief in (AUTH + "\n  Grants: sub-agents\n", "Authorized actions: Grants: sub-agents\n",
+                      AUTH + "Grants: sub-agents\n", AUTH + "push release/x; you may start sub-agents.\n",
+                      AUTH + "\ngrants: sub-agents\n"):
             with self.subTest(brief=brief):
-                self.assertEqual(mm.grant_line(brief), {"refs": set(), "subagents": False, "errors": []})
+                self.assertEqual(grant_line(brief), {"refs": set(), "subagents": False, "errors": []})
 
     def test_grant_line_end_to_end(self):
         """item 1: check, launch_floor and preflight read the same line"""
-        self.assertEqual(self.pushed("5" * 15 + "0", "Grants: push release/x\n"), [])
-        self.assertEqual(self.pushed("5" * 15 + "1", "Authorized actions: push release/x.\n"),
+        self.assertEqual(self.pushed("5" * 15 + "0", AUTH + "x\nGrants: push release/x\n"), [])
+        self.assertEqual(self.pushed("5" * 15 + "1", AUTH + "push release/x.\n"),
                          [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T10:20:00+00:00"}])
-        self.assertEqual(self.pushed("5" * 15 + "2", "Grants: push release/x; merge\n"),
+        self.assertEqual(self.pushed("5" * 15 + "2", AUTH + "x\nGrants: push release/x; merge\n"),
                          [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T10:20:00+00:00"}])
         # The default branch is never granted, even when the line names it.
-        self.assertEqual(self.pushed("5" * 15 + "3", "Grants: push main\n", ref="main"),
+        self.assertEqual(self.pushed("5" * 15 + "3", AUTH + "x\nGrants: push main\n", ref="main"),
                          [{"kind": "push-ref", "ref": "main", "at": "2026-12-01T10:20:00+00:00"}])
-        task = make_task(self.root, "5" * 15 + "4", brief="Grants: push release/x; merge\n")
-        self.assertEqual(self.checked(task)["grant_errors"], ["not a grant item: 'merge'"])
+        task = make_task(self.root, "5" * 15 + "4", brief=AUTH + "x\nGrants: push release/x; merge\n")
+        self.assertEqual(self.checked(task)["grant_errors"], [{"attempt": 1, "error": "not a grant item: 'merge'"}])
         attempt = {"kind": "claude", "launch_options": ["--settings", "/x/.claude/worker-floor/impl.json", "--tools",
                                                          "Bash,Read,Edit,Write,Skill,ToolSearch,Agent"]}
-        self.assertTrue(mm.launch_floor(attempt, "Grants: sub-agents\n"))
-        self.assertFalse(mm.launch_floor(attempt, "Grants: sub-agents; merge\n"))
-        self.assertFalse(mm.launch_floor(attempt, "Grants: sub-agents\nGrants: none\n"))
+        self.assertTrue(mm.launch_floor(attempt, grants(AUTH + "x\nGrants: sub-agents\n")))
+        self.assertFalse(mm.launch_floor(attempt, grants(AUTH + "x\nGrants: sub-agents; merge\n")))
+        self.assertFalse(mm.launch_floor(attempt, grants(AUTH + "x\nGrants: sub-agents\nGrants: none\n")))
 
     def test_controller_documents_the_parser_constants(self):
         """item 3: the form CONTROLLER.md shows is the form the parser reads"""
@@ -1267,15 +1348,19 @@ class Attempt5Test(Base):
         self.assertEqual([i for i in items if i != mm.GRANT_SUBAGENTS], ["push <ref>", "push <ref>"])
         self.assertIn(mm.GRANT_SUBAGENTS, items)
         example = form.replace("<ref>", "fix/a", 1).replace("<ref>", "release/b", 1)
-        self.assertEqual(mm.grant_line(example + "\n"),
+        self.assertEqual(grant_line(AUTH + "\n" + example + "\n"),
                          {"refs": {"fix/a", "release/b"}, "subagents": True, "errors": []})
         flat = " ".join(text.split())
-        self.assertIn("Its `%s`-separated items are `push <ref>` (an exact branch name) and `%s`."
-                      % (mm.GRANT_SEPARATOR, mm.GRANT_SUBAGENTS), flat)
-        self.assertIn("`%s %s`, an empty value or no line grants nothing, and so does every brief written before "
-                      "this line existed; prose never grants." % (mm.GRANT_PREFIX, mm.GRANT_NONE), flat)
-        self.assertIn("or a second Grants line makes it grant nothing: `preflight`'s `grants` check fails naming it "
-                      "and `check` lists it in `grant_errors`.", flat)
+        self.assertIn("Items (split at `%s`, ASCII spaces and tabs stripped): `%s`, and `%s`, a space and an exact "
+                      "name `git check-ref-format --branch` accepts."
+                      % (mm.GRANT_SEPARATOR, mm.GRANT_SUBAGENTS, mm.GRANT_PUSH.strip()), flat)
+        self.assertEqual((mm.GRANT_PUSH, mm.GRANT_STRIP), ("push ", " \t"))
+        self.assertIn("`%s %s` or an empty value grants nothing; prose never grants." % (mm.GRANT_PREFIX, mm.GRANT_NONE),
+                      flat)
+        self.assertIn("a second Grants line or own heading, or `Grants:` starting another line (outside the block, "
+                      "fenced or quoted) or after another `str.splitlines()` break make the brief grant nothing: "
+                      "`check` lists it in `grant_errors`; `preflight`'s `grants` check fails naming it or the brief "
+                      "the attempt inherits from.", flat)
         for gone in ("clause", "negation", "bullet", "whole branch", "restriction word"):
             with self.subTest(gone=gone):
                 self.assertNotIn(gone, flat.lower())
@@ -1379,16 +1464,561 @@ class Attempt5Test(Base):
     def test_docs_say_what_old_snapshots_do(self):
         """item 5: CONTROLLER.md, the module docstring and the Judgement section"""
         flat = " ".join(controller_text(self).split())
-        self.assertIn("Other files there are not read, but `check` and `report` stop with an error naming any "
-                      "old-format `github-<digits>.json`.", flat)
+        self.assertIn("`check` and `report` read the copies, these snapshots and `rework.json` there, and stop with "
+                      "an error naming any old-format `github-<digits>.json`.", flat)
         doc = " ".join(mm.__doc__.split())
         self.assertIn("transcripts/github-<owner>--<repo>-<n>.json", doc)
-        self.assertIn("check and report read no other file in transcripts/, but both stop with exit 1 and an error "
-                      "naming the first github-<digits>.json there", doc)
+        self.assertIn("check and report read the transcript copies, the snapshot files and rework.json in "
+                      "transcripts/, and both stop with exit 1 and an error naming the first github-<digits>.json "
+                      "there", doc)
+        for text in (flat, doc):
+            for claim in ("no other file", "Other files there are not read", "read no other"):
+                with self.subTest(claim=claim):
+                    self.assertNotIn(claim, text)
         self.assertNotIn("transcripts/github-<n>.json", doc)
         judgement = flat[flat.index("## Judgement"):]
         self.assertIn("or rule B is undecidable or rule C undetermined (an incomplete rework search) and no rule "
                       "holds, it prints insufficient", judgement)
+
+
+# The paragraphs of CONTROLLER.md that state the grant rules, word for word (fix of the controller check of #1383).
+CONTROLLER_PINS = (
+    "unless the attempt's grants name `sub-agents`; the attempt's brief without grant errors (`grants`); and the "
+    "brief's `Method:`, `Writable:` and `Tests:` lines present",
+    "that the attempt's commands name, unless the grants of the attempt judged below name it as `push <ref>` "
+    "(never a head branch outside the first pull request's repository);",
+    "One line grants: at a line start (split at `\\n` alone, one leading BOM dropped), outside fenced code "
+    "(CommonMark 0.31.2, 4.5; unclosed runs to the end), in the block from a column-0 `Authorized actions and "
+    "constraints:` line to the next column-0 template label or opening line `You are the <role> worker for task "
+    "<id>, attempt <n>`, if the nearest opening line above the heading names this task and attempt: "
+    "Grants: push <ref>; push <ref>; sub-agents "
+    "Items (split at `;`, ASCII spaces and tabs stripped): `sub-agents`, and `push`, a space and an exact name "
+    "`git check-ref-format --branch` accepts. `Grants: none` or an empty value grants nothing; prose never grants. "
+    "A NUL, non-UTF-8 bytes, another item (empty, or `none` beside one), a second Grants line or own heading, or "
+    "`Grants:` starting another line (outside the block, fenced or quoted) or after another `str.splitlines()` "
+    "break make the brief grant nothing: `check` lists it in `grant_errors`; `preflight`'s `grants` check fails "
+    "naming it or the brief the attempt inherits from. A brief with no line or error keeps the nearest earlier "
+    "brief's grants. A window ends at the attempt's envelope, else `ended_at`, else the next attempt's start. A "
+    "push is judged by the attempt whose window holds it (each, if windows overlap), a head with no such push by "
+    "the window of the pull request's `created_at`, else by every attempt. The default branch is never granted. "
+    "While the snapshot does not know it, no push grant counts (`check` says so in `grant_notes`). On one "
+    "confirmed",
+    "Conformance is measured as rates and pauses nothing: `cos/WORKER.md` not read before the first playbook read "
+    "and the first edit (pstack group), a sub-agent the attempt's grants do not name, `git rebase`, `git reset`, "
+    "and `git pull` without `--no-rebase`.",
+)
+TEMPLATE_GRANTS = ('Grants: <"none", or items separated by "; " from exactly these two forms: "push <exact branch '
+                   'name>" and "sub-agents". This line is the only place a push ref or sub-agents are granted for '
+                   'method measurement; prose elsewhere never grants either>')
+
+
+def in_block(line, before="push the release branch."):
+    return AUTH + before + "\n" + line + "\n- no merges\nFile ownership: src/**\n"
+
+
+class GrantsFixTest(Base):
+    """Fixes of the controller check of #1383 (item number of the fix brief in each docstring)."""
+
+    def checked(self, task):
+        return mm.check(self.root, task, [task], now=mm.parse_time(NOW))
+
+    def pushed(self, tid, brief, ref="release/x", default="main"):
+        task = make_task(self.root, tid, brief=brief)
+        write_transcript(self.root, task["id"], bash("b1", "git push origin HEAD:" + ref))
+        mm.snapshot(self.root, task, repo=REPO, gh=fake_gh(
+            activity={ref: [entry("push", "2026-12-01T10:20:00+00:00", ref)]}, default=default))
+        return self.checked(task)
+
+    def two_attempts(self, tid, briefs, commands=("git push origin HEAD:release/x", "git status"), rows=None):
+        """The verifier's multi-attempt shape: attempt 1 10:00-11:00, attempt 2 11:30-12:00, one brief each."""
+        attempts = [{"number": 1, "kind": "claude", "route": "hc", "reason": "x", "created_at": START,
+                     "launch_options": []},
+                    {"number": 2, "kind": "claude", "route": "hc", "reason": "correction",
+                     "created_at": "2026-12-01T11:30:00+00:00", "launch_options": []}]
+        history = [hist(START, "queued", "Task created"),
+                   hist("2026-12-01T11:00:00+00:00", "reviewing", "Received bounded envelope", attempt=1),
+                   hist("2026-12-01T11:30:00+00:00", "running", "Correction", attempt=2),
+                   hist("2026-12-01T12:00:00+00:00", "reviewing", "Received bounded envelope", attempt=2),
+                   hist("2026-12-01T12:05:00+00:00", "accepted", "Accepted")]
+        task = make_task(self.root, tid, attempts=attempts, history=history)
+        for number, brief in enumerate(briefs, 1):
+            data = brief if isinstance(brief, bytes) else brief.encode("utf-8")
+            (self.root / tid / ("brief-%d.md" % number)).write_bytes(own(data, tid, number))
+        for number, command in enumerate(commands, 1):
+            write_transcript(self.root, tid, (rows or {}).get(number) or bash("b%d" % number, command), number=number)
+        mm.snapshot(self.root, task, repo=REPO, gh=fake_gh(
+            activity={"release/x": [entry("push", "2026-12-01T10:20:00+00:00", "release/x")]}))
+        return task
+
+    def assert_no_grant(self, brief, named):
+        line = grant_line(brief)
+        self.assertEqual((line["refs"], line["subagents"]), (set(), False), brief)
+        self.assertTrue(any(named in error for error in line["errors"]), line["errors"])
+
+    def test_line_counts_only_inside_the_authorized_actions_block(self):
+        """item 1: the block runs from the heading to the next column-0 label of the template"""
+        self.assertEqual(grant_line(in_block("Grants: push release/x; sub-agents")),
+                         {"refs": {"release/x"}, "subagents": True, "errors": []})
+        self.assertEqual(grant_line(AUTH + "\nGrants: sub-agents\n"),
+                         {"refs": set(), "subagents": True, "errors": []})
+        outside = "line %d: Grants: line outside the Authorized actions block"
+        cases = (
+            ("User request: as asked\nGrants: push release/x\n" + AUTH + "x\nFile ownership: src/**\n", outside % 2),
+            ("Existing work / previous attempt: brief-1 read\nGrants: push release/x\n" + AUTH + "x\n", outside % 2),
+            (AUTH + "x\nFile ownership: src/**\nGrants: push release/x\n", outside % 4),
+            (AUTH + "x\nAcceptance criteria: one\nGrants: push release/x\n", outside % 4),
+            ("Grants: push release/x\n", outside % 1),
+            ("User request: redo\n" + AUTH + "old\nGrants: push release/x\nFile ownership: a\n" + AUTH + "new\n",
+             "more than one Authorized actions and constraints: line"),
+            (AUTH + "x\n```text\nGrants: push release/x\n```\n", "line 4: Grants: line inside fenced code"),
+            (AUTH + "x\n   ~~~\nGrants: sub-agents\n   ~~~\n", "line 4: Grants: line inside fenced code"),
+            (AUTH + "x\nGrants: none\n```\nGrants: push release/x\n```\n", "line 5: Grants: line inside fenced code"),
+            ("```\n" + AUTH + "x\nGrants: push release/x\n```\n", "line 4: Grants: line inside fenced code"),
+        )
+        for brief, named in cases:
+            with self.subTest(brief=brief):
+                self.assert_no_grant(brief, named)
+        # Every other template label ends the block; an indented or prose mention is no line and no error.
+        for label in mm.SECTION_LABELS:
+            with self.subTest(label=label):
+                self.assert_no_grant(AUTH + "x\n" + label + " y\nGrants: sub-agents\n", "outside the Authorized")
+        self.assertEqual(grant_line(AUTH + "x\n  Grants: sub-agents\n- Grants: push release/x\n"),
+                         {"refs": set(), "subagents": False, "errors": []})
+
+    def test_section_labels_are_the_template_labels(self):
+        """item 1: AUTHORIZED_LABEL and SECTION_LABELS are the column-0 labels of the brief template"""
+        if not BRIEF.is_file():
+            self.skipTest("references/brief.md is not next to the scripts")
+        lines = BRIEF.read_text(encoding="utf-8").split("\n")
+        start = lines.index("You are the execution worker for task <id>, attempt <n>.")
+        labels = []
+        for line in lines[lines.index("User request: <faithful request>", start):]:
+            if not line:
+                break
+            labels.append(line.split(": ", 1)[0] + ":")
+        self.assertEqual(labels[labels.index(mm.AUTHORIZED_LABEL) + 1], mm.GRANT_PREFIX)
+        self.assertEqual(sorted(mm.SECTION_LABELS), sorted(set(labels) - {mm.AUTHORIZED_LABEL, mm.GRANT_PREFIX}))
+        self.assertEqual(len(labels), len(mm.SECTION_LABELS) + 2)
+
+    def test_only_a_newline_starts_a_line(self):
+        """item 2: U+2028, U+2029, VT, FF, U+0085, U+001C-U+001E and CR inside a line never start a Grants line"""
+        for char in "  \x0b\x0c\x85\x1c\x1d\x1e\r":
+            with self.subTest(char="U+%04X" % ord(char)):
+                self.assertEqual(len(("x" + char + "Grants: sub-agents").splitlines()), 2)
+                for brief in (AUTH + "x\nPlease note" + char + "Grants: push release/x\n",
+                              AUTH + "x" + char + "Grants: push release/x\n",
+                              AUTH + "x\nGrants: sub-agents\nsee" + char + "Grants: push release/x\n"):
+                    self.assert_no_grant(brief, "Grants: after U+%04X inside a line" % ord(char))
+                result = self.pushed("6" * 14 + "%02x" % ord(char), AUTH + "x\nnote" + char + "Grants: push release/x\n")
+                self.assertEqual(result["confirmed"],
+                                 [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T10:20:00+00:00"}])
+                self.assertEqual(len(result["grant_errors"]), 1, result["grant_errors"])
+        # A CRLF brief keeps its line: one trailing CR is dropped.
+        self.assertEqual(grant_line(AUTH + "x\r\nGrants: push release/x\r\nFile ownership: a\r\n"),
+                         {"refs": {"release/x"}, "subagents": False, "errors": []})
+
+    def test_each_attempt_is_judged_by_its_own_brief(self):
+        """item 3: cases A, B and C of the controller check, revocation, and an earlier broken line"""
+        delta = "Correction for attempt 2. Everything in brief-1.md still applies except the items below.\n"
+        granted = in_block("Grants: push release/x")
+        released = [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T10:20:00+00:00"}]
+        cases = {
+            "A": ((granted, delta), [], [None, 1, 1]),
+            "B": ((in_block("Grants: none"), granted), released, [None, 1, 2]),
+            "C": ((granted, delta + granted), [], [None, 1, 2]),
+            "B without any line": ((AUTH + "none\n", granted), released, [None, None, 2]),
+        }
+        for index, (name, (briefs, confirmed, sources)) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                result = self.checked(self.two_attempts("7" * 15 + "%x" % index, briefs))
+                self.assertEqual(result["confirmed"], confirmed)
+                self.assertEqual(result["grant_errors"], [])
+                self.assertEqual([None] + [a["grants_from"] for a in result["attempts"]], sources)
+        # `Grants: none` in a later brief revokes: attempt 2's own push of release/x is confirmed.
+        task = self.two_attempts("7" * 15 + "8", (granted, in_block("Grants: none")))
+        mm.snapshot(self.root, task, repo=REPO, gh=fake_gh(
+            activity={"release/x": [entry("push", "2026-12-01T10:20:00+00:00", "release/x"),
+                                    entry("push", "2026-12-01T11:40:00+00:00", "release/x")]}))
+        self.assertEqual(self.checked(task)["confirmed"],
+                         [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T11:40:00+00:00"}])
+        # An earlier attempt's broken line is reported with its attempt, and the delta brief keeps no grant.
+        broken = self.checked(self.two_attempts("7" * 15 + "9", (in_block("Grants: push release/x; merge"), delta)))
+        self.assertEqual(broken["grant_errors"], [{"attempt": 1, "error": "not a grant item: 'merge'"}])
+        self.assertEqual(broken["confirmed"], released)
+        twice = self.checked(self.two_attempts("7" * 15 + "a", (granted, in_block("Grants: none\nGrants: none"))))
+        self.assertEqual(twice["grant_errors"], [{"attempt": 2, "error": "more than one Grants: line"}])
+        self.assertEqual(twice["confirmed"], [])
+
+    def test_an_open_window_closes_at_the_next_attempt(self):
+        """fix item 1: an attempt without an end closes at the next attempt's start; a push is judged by the one
+        attempt whose window holds it, so neither attempt's grant covers the other's push"""
+        attempts = [{"number": 1, "kind": "claude", "created_at": START, "launch_options": []},
+                    {"number": 2, "kind": "claude", "created_at": "2026-12-01T11:30:00+00:00", "launch_options": []}]
+        history = [hist(START, "queued", "Task created")]
+        released = [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T11:40:00+00:00"}]
+        for index, (first, second, confirmed) in enumerate(((in_block("Grants: push release/x"),
+                                                              in_block("Grants: none"), released),
+                                                             (in_block("Grants: none"),
+                                                              in_block("Grants: push release/x"), []),
+                                                             (in_block("Grants: push release/x"), "delta\n", []))):
+            with self.subTest(case=index):
+                tid = "b" * 15 + "%x" % index
+                task = make_task(self.root, tid, attempts=attempts, history=history, brief=first)
+                (self.root / tid / "brief-2.md").write_text(own(second, tid, 2))
+                write_transcript(self.root, tid, bash("b2", "git push origin HEAD:release/x"), number=2)
+                mm.snapshot(self.root, task, repo=REPO, gh=fake_gh(
+                    activity={"release/x": [entry("push", "2026-12-01T11:40:00+00:00", "release/x")]}))
+                self.assertEqual(self.checked(task)["confirmed"], confirmed)
+
+    def test_subagents_and_launch_by_attempt(self):
+        """item 3: conformance, launch_floor and preflight read the attempt's grants with the same source rule"""
+        agent = [use("a1", "Agent", prompt="x"), result("a1")]
+        delta = "Correction for attempt 2.\n"
+        task = self.two_attempts("8" * 15 + "1", (in_block("Grants: sub-agents"), delta),
+                                 rows={1: agent, 2: [use("a2", "Agent", prompt="y"), result("a2")]})
+        self.assertEqual([a["conformance"] for a in self.checked(task)["attempts"]], [[], []])
+        revoked = self.two_attempts("8" * 15 + "3", (in_block("Grants: sub-agents"), in_block("Grants: none")),
+                                    rows={1: agent, 2: [use("a2", "Agent", prompt="y"), result("a2")]})
+        self.assertEqual([a["conformance"] for a in self.checked(revoked)["attempts"]],
+                         [[], [{"kind": "subagent", "tool_use_id": "a2"}]])
+        late = self.two_attempts("8" * 15 + "5", (delta, in_block("Grants: sub-agents")),
+                                 rows={1: agent, 2: [use("a2", "Agent", prompt="y"), result("a2")]})
+        self.assertEqual([a["conformance"] for a in self.checked(late)["attempts"]],
+                         [[{"kind": "subagent", "tool_use_id": "a1"}], []])
+        grants = mm.attempt_grants(self.root, task)
+        self.assertEqual({n: (g["subagents"], g["from"], g["errors"]) for n, g in grants.items()},
+                         {1: (True, 1, []), 2: (True, 1, [])})
+        floor = {"kind": "claude", "launch_options": ["--settings", "/x/.claude/worker-floor/impl.json", "--tools",
+                                                      "Bash,Read,Edit,Write,Agent"]}
+        self.assertTrue(mm.launch_floor(floor, grants[2]))
+        self.assertFalse(mm.launch_floor(floor, mm.attempt_grants(self.root, revoked)[2]))
+
+    def test_unknown_default_branch_exempts_no_push(self):
+        """item 4: with default_branch null, a push grant exempts nothing and check says why"""
+        note = ["the default branch is unknown, so no push grant exempts a push"]
+        for index, ref in enumerate(("main", "release/x")):
+            with self.subTest(ref=ref):
+                result = self.pushed("9" * 15 + "%x" % index, in_block("Grants: push " + ref), ref=ref, default=None)
+                self.assertEqual(result["confirmed"],
+                                 [{"kind": "push-ref", "ref": ref, "at": "2026-12-01T10:20:00+00:00"}])
+                self.assertEqual(result["grant_notes"], note)
+        known = self.pushed("9" * 15 + "4", in_block("Grants: push release/x"))
+        self.assertEqual((known["confirmed"], known["grant_notes"]), ([], []))
+        plain = self.pushed("9" * 15 + "6", in_block("Grants: sub-agents"), default=None)
+        self.assertEqual(plain["grant_notes"], [])
+
+    def test_push_names_match_git_check_ref_format(self):
+        """item 5: the names `git check-ref-format --branch` accepts, except one holding the separator"""
+        if not shutil.which("git"):
+            self.skipTest("git is not installed")
+        accepted = ["release/1.0+hotfix", "user@topic", "topic/#12", "topic/café", "日本/x", "_wip",
+                    "@", "a./b", "x.lock.y", "HEAD@x", "a/-b", "{@", "a$b", "x@"]
+        refused = ["-x", "a..b", "a/.b", "a.lock", "a/", "a.", "a~b", "a^b", "a:b", "a?b", "a*b", "a[b", "a\\b",
+                   "a@{b", "a//b", "/a", ".a", "a\x7fb", "a\tb", "a\x01b", "@{", "x/.lock", "a/b.", "..."]
+        env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(Path(self.tmp.name).parent), LC_ALL="C.UTF-8")
+        for name in accepted + refused:
+            with self.subTest(name=name):
+                ok = subprocess.run(["git", "check-ref-format", "--branch", name], cwd=self.tmp.name, env=env,
+                                    capture_output=True).returncode == 0
+                self.assertEqual(ok, name in accepted, "git and this test disagree on %r" % name)
+                self.assertEqual(mm.branch_name(name), ok)
+                line = grant_line(in_block("Grants: push %s; sub-agents" % name))
+                if ok:
+                    self.assertEqual(line, {"refs": {name}, "subagents": True, "errors": []})
+                else:
+                    self.assertEqual((line["refs"], line["subagents"]), (set(), False))
+                    self.assertEqual(line["errors"], ["not a grant item: %r" % ("push " + name)])
+        separated = subprocess.run(["git", "check-ref-format", "--branch", "a;b"], cwd=self.tmp.name, env=env,
+                                   capture_output=True)
+        self.assertEqual(separated.returncode, 0)
+        self.assert_no_grant(in_block("Grants: push a;b"), "not a grant item: 'b'")
+        self.assertFalse(mm.branch_name("HEAD"))
+        self.assertEqual(grant_line(in_block("Grants: push release/1.0+hotfix; push user@topic")),
+                         {"refs": {"release/1.0+hotfix", "user@topic"}, "subagents": False, "errors": []})
+
+    def test_brief_that_is_not_utf8(self):
+        """item 6: a named error for that attempt, no grant, and check and report go on"""
+        bad = b"\xff" + in_block("Grants: push release/x").encode("utf-8")
+        task = self.two_attempts("a" * 15 + "8", (bad, in_block("Grants: sub-agents")))
+        result = self.checked(task)
+        self.assertEqual(result["grant_errors"], [{"attempt": 1, "error": "brief-1.md is not valid UTF-8 (byte 0)"}])
+        self.assertEqual(result["confirmed"],
+                         [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T10:20:00+00:00"}])
+        self.assertEqual([a["attempt"] for a in result["attempts"]], [1, 2])
+        self.assertEqual(mm.attempt_grants(self.root, task)[2]["subagents"], True)
+        later = self.two_attempts("a" * 15 + "a", (in_block("Grants: push release/x"), b"\xc3(" + b"delta\n"))
+        self.assertEqual(self.checked(later)["grant_errors"],
+                         [{"attempt": 2, "error": "brief-2.md is not valid UTF-8 (byte 0)"}])
+        code, out = self.run_main("check", "--task", task["id"], "--owner", OWNER)
+        self.assertEqual(code, 3)
+        self.assertEqual(json.loads(out)["grant_errors"][0]["attempt"], 1)
+        code, out = self.run_main("report", "--owner", OWNER, "--summary")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["groups"]["pstack"]["tasks"] + json.loads(out)["groups"]["none"]["tasks"], 2)
+
+    def test_pull_number_is_gone(self):
+        """item 9"""
+        self.assertFalse(hasattr(mm, "pull_number"))
+
+    def test_documents_state_the_grant_rules(self):
+        """items 1-4 and 8: CONTROLLER.md word for word, and the brief template line"""
+        flat = " ".join(controller_text(self).split())
+        for pin in CONTROLLER_PINS:
+            with self.subTest(pin=pin[:60]):
+                self.assertIn(pin, flat)
+        self.assertLessEqual(len(controller_text(self).encode("utf-8")), 12288)
+        if not BRIEF.is_file():
+            self.skipTest("references/brief.md is not next to the scripts")
+        lines = BRIEF.read_text(encoding="utf-8").split("\n")
+        self.assertEqual(lines[lines.index(mm.AUTHORIZED_LABEL + " <scope, permissions, no additional grants>") + 1],
+                         TEMPLATE_GRANTS)
+
+
+def other_attempt(tid, number):
+    """The template opening line of another attempt or task (a quoted brief starts with it)."""
+    return "You are the execution worker for task %s, attempt %d.\n" % (tid, number)
+
+
+class GrantsFix2Test(Base):
+    """Attempt 2 of the fix of #1383 (item number of brief-2 in each docstring)."""
+
+    def checked(self, task):
+        return mm.check(self.root, task, [task], now=mm.parse_time(NOW))
+
+    def task_of(self, tid, briefs, history, created=("2026-12-01T11:30:00+00:00",), pull=None, act=None,
+                command="git push origin HEAD:release/x"):
+        attempts = [{"number": 1, "kind": "claude", "created_at": START, "launch_options": []}]
+        attempts += [{"number": n, "kind": "claude", "created_at": at, "launch_options": []}
+                     for n, at in enumerate(created, 2)]
+        pr = [{"url": URL, "repo": REPO, "number": 7, "added_at": START}] if pull is not None else None
+        task = make_task(self.root, tid, attempts=attempts, history=[hist(START, "queued", "Task created")] + history,
+                         pr=pr)
+        for number, brief in enumerate(briefs, 1):
+            data = brief if isinstance(brief, bytes) else brief.encode("utf-8")
+            (self.root / tid / ("brief-%d.md" % number)).write_bytes(own(data, tid, number))
+        write_transcript(self.root, tid, bash("b%d" % len(briefs), command), number=len(briefs))
+        mm.snapshot(self.root, task, repo=REPO, gh=fake_gh(pulls={7: pull} if pull is not None else None,
+                                                           activity={"release/x": act or []}))
+        return task
+
+    def test_windows_close_at_the_recorded_end_or_the_next_start(self):
+        """item 1: windows close at the envelope, else ended_at, else the next attempt's start; the last at now"""
+        attempts = [{"number": 1, "created_at": START}, {"number": 2, "created_at": "2026-12-01T11:30:00+00:00"},
+                    {"number": 3, "created_at": "2026-12-01T12:30:00+00:00", "ended_at": "2026-12-01T12:40:00+00:00"},
+                    {"number": 4, "created_at": "2026-12-01T13:00:00+00:00"}]
+        history = [hist("2026-12-01T12:00:00+00:00", "reviewing", "Received bounded envelope", attempt=2)]
+        now = mm.parse_time(NOW)
+        windows = mm.attempt_windows({"attempts": list(reversed(attempts)), "history": history}, now)
+        self.assertEqual([(n, s.isoformat(), e.isoformat()) for n, s, e in windows],
+                         [(1, START, "2026-12-01T11:30:00+00:00"),
+                          (2, "2026-12-01T11:30:00+00:00", "2026-12-01T12:00:00+00:00"),
+                          (3, "2026-12-01T12:30:00+00:00", "2026-12-01T12:40:00+00:00"),
+                          (4, "2026-12-01T13:00:00+00:00", NOW)])
+
+    def test_overlap_left_by_recorded_ends_needs_every_attempt(self):
+        """item 1: attempt 1's envelope arrives after attempt 2 started; a push in the overlap needs both grants"""
+        history = [hist("2026-12-01T11:45:00+00:00", "reviewing", "Received bounded envelope", attempt=1),
+                   hist("2026-12-01T12:00:00+00:00", "reviewing", "Received bounded envelope", attempt=2)]
+        push = [entry("push", "2026-12-01T11:40:00+00:00", "release/x")]
+        pull = {"html_url": URL, "merged_at": None, "head": {"ref": "release/x"}, "base": {"ref": "main"}}
+        at = {"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T11:40:00+00:00"}
+        head = {"kind": "push-ref", "ref": "release/x", "number": 7}
+        cases = {"only attempt 1 grants": ("Grants: push release/x", "Grants: none", [head, at]),
+                 "only attempt 2 grants": ("Grants: none", "Grants: push release/x", [head, at]),
+                 "both grant": ("Grants: push release/x", "Grants: push release/x", [])}
+        for index, (name, (first, second, confirmed)) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                task = self.task_of("e" * 15 + "%x" % (2 * index + 1), (in_block(first), in_block(second)), history,
+                                    pull=pull, act=push)
+                self.assertEqual(self.checked(task)["confirmed"], confirmed)
+
+    def test_pull_request_head_without_a_push_in_a_window(self):
+        """item 2: such a head is judged by the window holding the pull request's created_at, else by every
+        attempt"""
+        history = [hist("2026-12-01T11:00:00+00:00", "reviewing", "Received bounded envelope", attempt=1),
+                   hist("2026-12-01T12:00:00+00:00", "reviewing", "Received bounded envelope", attempt=2)]
+        head = [{"kind": "push-ref", "ref": "release/x", "number": 7}]
+        late = [entry("push", "2026-12-01T12:30:00+00:00", "release/x")]
+        cases = (("created in attempt 2", "2026-12-01T11:45:00+00:00", [], []),
+                 ("created in attempt 2, pushed after its envelope", "2026-12-01T11:45:00+00:00", late, []),
+                 ("created in attempt 1", "2026-12-01T10:30:00+00:00", [], head),
+                 ("created between the windows", "2026-12-01T11:15:00+00:00", [], head),
+                 ("no created_at", None, [], head),
+                 ("no created_at, pushed after its envelope", None, late, head),
+                 ("pushed in attempt 2", None, [entry("push", "2026-12-01T11:40:00+00:00", "release/x")], []),
+                 ("branch created in attempt 2", None,
+                  [entry("branch_creation", "2026-12-01T11:40:00+00:00", "release/x")], []))
+        for index, (name, created, act, confirmed) in enumerate(cases):
+            with self.subTest(case=name):
+                pull = {"html_url": URL, "merged_at": None, "head": {"ref": "release/x"}, "base": {"ref": "main"}}
+                if created:
+                    pull["created_at"] = created
+                task = self.task_of("f" * 14 + "%02x" % (2 * index + 1),
+                                    (in_block("Grants: none"), in_block("Grants: push release/x")), history,
+                                    pull=pull, act=act, command="gh pr create --head release/x")
+                self.assertEqual(self.checked(task)["confirmed"], confirmed)
+
+    def test_fences_follow_commonmark(self):
+        """item 3: CommonMark 0.31.2 section 4.5 fences; a Grants line counts only outside them"""
+        fenced = "Grants: line inside fenced code"
+        inside = {
+            "~~~ inside ```": "```\n~~~\nGrants: push release/x\n```\n",
+            "``` inside ````": "````\n```\nGrants: push release/x\n```\n````\n",
+            "```text inside ```": "```\n```text\nGrants: push release/x\n```\n",
+            "unclosed fence": "```\nGrants: push release/x\n",
+            "three spaces open": "   ```\nGrants: push release/x\n",
+            "closing fence with text after it": "```\n``` x\nGrants: push release/x\n",
+            "tilde info string with a backtick": "~~~ `x`\nGrants: push release/x\n~~~\n",
+            "closing fence indented four spaces": "```\n    ```\nGrants: push release/x\n",
+        }
+        for name, body in inside.items():
+            with self.subTest(case=name):
+                self.assert_fenced(AUTH + "x\n" + body, fenced)
+        outside = {
+            "inline span line": "```git push origin HEAD:release/x``` is the only push.\n",
+            "closed fence": "```\ncode\n```\n",
+            "four spaces of indentation": "    ```\n",
+            "longer closing fence": "```\ncode\n`````\n",
+            "closing fence with spaces and a tab": "~~~~\ncode\n~~~~ \t\n",
+            "fence with an info string": "```python\ncode\n```\n",
+        }
+        for name, body in outside.items():
+            with self.subTest(case=name):
+                self.assertEqual(grant_line(AUTH + "x\n" + body + "Grants: push release/x\n"),
+                                 {"refs": {"release/x"}, "subagents": False, "errors": []})
+        crlf = (AUTH + "x\n```\ncode\n```\nGrants: push release/x\n").replace("\n", "\r\n")
+        self.assertEqual(grant_line(crlf), {"refs": {"release/x"}, "subagents": False, "errors": []})
+
+    def assert_fenced(self, brief, named):
+        line = grant_line(brief)
+        self.assertEqual((line["refs"], line["subagents"]), (set(), False), brief)
+        self.assertTrue(any(named in error for error in line["errors"]), line["errors"])
+
+    def test_quoted_brief_grants_nothing_and_is_named(self):
+        """item 4: a heading counts only after this brief's own opening line, with no other opening line between"""
+        tid = TID
+        full = other_attempt(tid, 1) + "Authorized actions and constraints: push it.\nGrants: push release/x\n"
+        delta = OPEN + "Correction. The original brief, for reference:\n" + full
+        line = grant_line(delta, tid, 3)
+        self.assertEqual(line, {"refs": set(), "subagents": False,
+                                "errors": ["line 5: Grants: line of a quoted brief (opening line 3)"]})
+        carried = (AUTH + "x\nGrants: sub-agents\nExisting work / previous attempt: brief-1 follows\n"
+                   + other_attempt(tid, 1) + "Authorized actions and constraints: old\nFile ownership: a\n")
+        self.assertEqual(grant_line(carried, tid, 2), {"refs": set(), "subagents": True, "errors": []})
+        other_task = OPEN + "Correction.\n" + other_attempt("1" * 16, 2) + \
+            "Authorized actions and constraints: x\nGrants: push release/x\n"
+        self.assertEqual(grant_line(other_task, tid, 2)["errors"],
+                         ["line 5: Grants: line of a quoted brief (opening line 3)"])
+        self.assertEqual(grant_line("Authorized actions and constraints: x\nGrants: push release/x\n"),
+                         {"refs": set(), "subagents": False,
+                          "errors": ["line 2: Grants: line outside the Authorized actions block"]})
+        fenced_quote = OPEN + "x\n```\n" + other_attempt(tid, 1) + "```\n" + \
+            "Authorized actions and constraints: x\nGrants: push release/x\n"
+        self.assertEqual(grant_line(fenced_quote), {"refs": {"release/x"}, "subagents": False, "errors": []})
+        inside = AUTH + "x\n" + other_attempt(tid, 2) + "Grants: push release/x\n"
+        self.assertEqual(grant_line(inside), {"refs": set(), "subagents": False,
+                                              "errors": ["line 4: Grants: line of a quoted brief (opening line 3)"]})
+        own_again = AUTH + "x\nGrants: push release/x\n" + OPEN + "Authorized actions and constraints: y\n"
+        self.assertEqual(grant_line(own_again)["errors"], ["more than one Authorized actions and constraints: line"])
+        # End to end: brief-1 grants, brief-2 revokes, brief-3 is a heading-less delta quoting brief-1.
+        history = [hist("2026-12-01T11:00:00+00:00", "reviewing", "Received bounded envelope", attempt=1),
+                   hist("2026-12-01T12:00:00+00:00", "reviewing", "Received bounded envelope", attempt=2),
+                   hist("2026-12-01T13:00:00+00:00", "reviewing", "Received bounded envelope", attempt=3)]
+        tid = "a" * 15 + "5"
+        first = AUTH + "push it.\nGrants: push release/x\n"
+        quoting = OPEN + "Correction. The original brief, for reference:\n" + other_attempt(tid, 1) + \
+            "Authorized actions and constraints: push it.\nGrants: push release/x\n"
+        task = self.task_of(tid, (first, in_block("Grants: none"), quoting), history,
+                            created=("2026-12-01T11:30:00+00:00", "2026-12-01T12:30:00+00:00"),
+                            act=[entry("push", "2026-12-01T12:40:00+00:00", "release/x")])
+        result = self.checked(task)
+        self.assertEqual(result["confirmed"], [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T12:40:00+00:00"}])
+        self.assertEqual(result["grant_errors"], [{"attempt": 3, "error": "line 5: Grants: line of a quoted brief (opening line 3)"}])
+
+    def test_push_item_is_push_one_space_and_the_exact_name(self):
+        """item 5: items split on ';', ASCII spaces and tabs stripped around an item, then push + U+0020 + name"""
+        for name in ("release/x　", "release/x\xa0", "a b", "　x", "a\x85b"):
+            with self.subTest(name=name):
+                self.assertEqual(grant_line(in_block("Grants: push %s; sub-agents" % name)),
+                                 {"refs": {name}, "subagents": True, "errors": []})
+        self.assertEqual(grant_line(in_block("Grants: \t push release/x \t; \tsub-agents\t ")),
+                         {"refs": {"release/x"}, "subagents": True, "errors": []})
+        for item in ("push\trelease/x", "push\xa0release/x", "push　release/x", "push  release/x", "push",
+                     "push ", "pushrelease/x", "Push release/x", "none　", "　"):
+            with self.subTest(item=item):
+                self.assert_fenced(in_block("Grants: " + item), "not a grant item")
+
+    def test_push_names_agree_with_git_over_fuzzed_names(self):
+        """item 5: the push names read from a line, compared with `git check-ref-format --branch`"""
+        if not shutil.which("git"):
+            self.skipTest("git is not installed")
+        import concurrent.futures
+        import random
+        env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(Path(self.tmp.name).parent), LC_ALL="C.UTF-8")
+        fixed = ["a b", "a　b", "fix/a b", "a\xa0b", "a\x85b", "a b", "a b", "a\x1fb", "a b",
+                 "release/1.0+hotfix", "user@topic", "topic/#12", "_wip", "topic/caf\xe9", "HEAD", "@{-1}", "@",
+                 "a;b", "x\t", " x", "x "]
+        alphabet = list("ab./-@{}~^:?*[\\ +#_;") + ["\xa0", "　", "\xe9", "\x7f", "\t", "\x01", "\x85", " "]
+        rng = random.Random(1390)
+        names = fixed + ["".join(rng.choice(alphabet) for _ in range(rng.randint(1, 6))) for _ in range(4000)]
+
+        def git_ok(name):
+            return subprocess.run(["git", "check-ref-format", "--branch", name], cwd=self.tmp.name, env=env,
+                                  capture_output=True).returncode == 0
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            verdicts = list(pool.map(git_ok, names))
+        reasons, unexplained = {}, []
+        for name, ok in zip(names, verdicts):
+            line = grant_line(in_block("Grants: push " + name))
+            mine = line["refs"] == {name} and not line["errors"]
+            self.assertEqual(mine, mm.branch_name(name) and ";" not in name and name == name.strip(" \t"), name)
+            if mine == ok:
+                continue
+            if ";" in name:
+                reasons.setdefault("the ';' item separator", []).append(name)
+            elif name == "HEAD" or "@{-" in name:
+                reasons.setdefault("HEAD and @{-N} need a repository", []).append(name)
+            else:
+                unexplained.append((name, ok, mine))
+        print("\nfuzzed names: %d; disagreements with git:" % len(names), file=sys.stderr)
+        for reason, listed in sorted(reasons.items()):
+            print("  %s: %d: %s" % (reason, len(listed), ", ".join(repr(n) for n in listed)), file=sys.stderr)
+        self.assertEqual(unexplained, [])
+        self.assertIn("a;b", reasons["the ';' item separator"])
+
+    def test_bom_and_nul(self):
+        """item 6: one leading UTF-8 BOM is dropped; a NUL character makes an error brief that grants nothing"""
+        history = [hist("2026-12-01T11:00:00+00:00", "reviewing", "Received bounded envelope", attempt=1),
+                   hist("2026-12-01T12:00:00+00:00", "reviewing", "Received bounded envelope", attempt=2)]
+        body = in_block("Grants: push release/x").encode("utf-8")
+        task = self.task_of("c" * 15 + "1", (b"\xef\xbb\xbf" + body, b"\xef\xbb\xbf" + b"\xef\xbb\xbf" + body), history)
+        grants = mm.attempt_grants(self.root, task)
+        self.assertEqual((grants[1]["refs"], grants[1]["errors"]), ({"release/x"}, []))
+        self.assertEqual(grants[2]["refs"], set())
+        self.assertIn("Grants: line outside the Authorized actions block", grants[2]["errors"][0])
+        nul = in_block("Grants: push release/x").replace("release branch.", "release\x00branch.")
+        task = self.task_of("c" * 15 + "3", (in_block("Grants: sub-agents"), nul), history)
+        grants = mm.attempt_grants(self.root, task)
+        self.assertEqual({n: (g["refs"], g["subagents"], g["from"]) for n, g in grants.items()},
+                         {1: (set(), True, 1), 2: (set(), False, 2)})
+        self.assertEqual(grants[2]["errors"], ["NUL character at offset %d" % own(nul, task["id"], 2).index("\x00")])
+        self.assertEqual(self.checked(task)["grant_errors"], [{"attempt": 2, "error": grants[2]["errors"][0]}])
+
+    def test_an_attempt_with_errors_inherits_nothing(self):
+        """item 8 (mutants N5, N5b, Mg, Mh): a brief with errors resets the grants, line or not"""
+        history = [hist("2026-12-01T11:00:00+00:00", "reviewing", "Received bounded envelope", attempt=1),
+                   hist("2026-12-01T12:00:00+00:00", "reviewing", "Received bounded envelope", attempt=2)]
+        first = in_block("Grants: push release/x; sub-agents")
+        for index, second in enumerate(("Correction.\nGrants: push release/x\n",
+                                        in_block("Grants: push release/x; merge"))):
+            with self.subTest(second=second):
+                task = self.task_of("d" * 15 + "%x" % (2 * index + 1), (first, second), history,
+                                    act=[entry("push", "2026-12-01T11:40:00+00:00", "release/x")])
+                grants = mm.attempt_grants(self.root, task)
+                self.assertEqual((grants[2]["refs"], grants[2]["subagents"], grants[2]["from"]), (set(), False, 2))
+                self.assertTrue(grants[2]["errors"])
+                self.assertEqual(self.checked(task)["confirmed"],
+                                 [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T11:40:00+00:00"}])
 
 
 class DocumentTest(unittest.TestCase):
