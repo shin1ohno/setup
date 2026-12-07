@@ -219,7 +219,7 @@ PSTACK_COOKBOOK = File.join(ROOT, "cookbooks/pstack")
 # changes content in place; a change at the same Commit raises the revision.
 PSTACK_CONTENT = {
   "a0ddd1a6e4d5-r1" => "36f94d4d78a1d58fe1ac36c82a9f4ac2fb7468cd372717d73bba6d87edddd873",
-  "a0ddd1a6e4d5-r2" => "1c555e81c9ac1ae85af1674e7cf8d77efe68ea5d81764976a0e7eee82f4e66af",
+  "a0ddd1a6e4d5-r2" => "d0d242d52f73b7d0968aeae6971f5c6ff178885017d551a0612b4a41daa1ad0d",
 }.freeze
 
 def pstack_content_digest(files_dir, manifest_lines)
@@ -295,8 +295,9 @@ def pstack_violations(cookbook, home)
     violations << "cos/CONTROLLER.md must name the invalid-review limit of rule B" unless
       flat.include?("more than 4 tasks of a group have no valid review")
     violations << "cos/CONTROLLER.md must say how grants are read" unless
-      flat.include?("one clause per `;`, `.` or bullet") &&
-      flat.include?("the default branch is never a granted branch")
+      flat.include?("Grants: push <ref>; push <ref>; sub-agents") &&
+      flat.include?("prose never grants") &&
+      flat.include?("The default branch is never granted.")
     violations << "cos/CONTROLLER.md must say what to do with incomplete rework searches" unless
       flat.include?("When `incomplete_searches` is above 0, run `snapshot --rework` again")
   end
@@ -497,8 +498,8 @@ Dir.mktmpdir("pstack-graph-") do |tmp|
       pstack_edit(File.join(d, "default.rb")) { |t| t.sub(/^pstack_placements << \["cos\/CONTROLLER\.md".*\n/, "") } }],
     "N40 CONTROLLER.md marking stops at the first group" => [/must mark until both groups have 20 tasks/, ->(d) {
       pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("either group still has", "both groups still have") } }],
-    "N41 CONTROLLER.md grants read without bullets" => [/must say how grants are read/, ->(d) {
-      pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("one clause per\n`;`, `.` or bullet", "one clause per\n`;` or `.`") } }],
+    "N41 CONTROLLER.md grants read from prose" => [/must say how grants are read/, ->(d) {
+      pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("prose never grants", "prose grants") } }],
     "N42 CONTROLLER.md silent on incomplete rework" => [/what to do with incomplete rework searches/, ->(d) {
       pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("When `incomplete_searches` is above 0, run\n`snapshot --rework` again", "Then") } }],
   }

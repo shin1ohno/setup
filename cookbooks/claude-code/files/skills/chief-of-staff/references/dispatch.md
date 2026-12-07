@@ -1052,6 +1052,7 @@ Desired outcome: <deliverable and destination>
 Working directory/repository: <actual absolute path>
 Relevant primary sources/skills: <available paths or links>
 Authorized actions and constraints: <scope, permissions, no additional grants>
+Grants: <"none", or items separated by "; " from exactly these two forms: "push <exact branch name>" and "sub-agents". This line is the only place a push ref or sub-agents are granted for method measurement; prose elsewhere never grants either>
 File ownership: <writable paths, and the connected files to check as well: tests that fixture or pin the file, runners that invoke it, shared generators of the same value>
 Test budget: <number of test workers or terminals, per harness>
 Method: <only for a task whose topic starts with [method-eligible: the Method line from cos/CONTROLLER.md under the deployed pstack root; omit this line otherwise>

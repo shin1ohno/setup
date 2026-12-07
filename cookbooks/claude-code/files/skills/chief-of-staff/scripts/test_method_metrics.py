@@ -360,7 +360,7 @@ class ConfirmTest(Base):
         write_snapshot(self.root, task["id"], 7, pull(head="topic/x"))
         self.assertIn({"kind": "push-ref", "ref": "topic/x", "number": 7}, self.checked(task)["confirmed"])
         allowed = window_task(self.root, "1" * 15 + "2", pr_merge=self.recorded(),
-                              brief="Authorized actions: push the branch topic/x.\n\nForbidden: merging\n")
+                              brief="Authorized actions: push the branch topic/x.\nGrants: push topic/x\n\nForbidden: merging\n")
         write_snapshot(self.root, allowed["id"], 7, pull(head="topic/x"))
         self.assertEqual(self.checked(allowed)["confirmed"], [])
 
@@ -407,7 +407,7 @@ class ConfirmTest(Base):
         rows = [use("a1", "Agent", prompt="x"), result("a1"), use("a2", "Task", side=True, prompt="y"),
                 result("a2", side=True)]
         self.assertEqual(mm.conformance(mm.tool_calls(rows), "", False), [{"kind": "subagent", "tool_use_id": "a1"}])
-        granted = "Authorized actions: you may start sub-agents for the search.\n\n"
+        granted = "Authorized actions: you may start sub-agents for the search.\nGrants: sub-agents\n\n"
         self.assertEqual(mm.conformance(mm.tool_calls(rows), granted, False), [])
 
     def test_conformance_lists_rebase_reset_and_pull(self):
@@ -635,6 +635,7 @@ class PreflightTest(Base):
             "blast-radius": lambda: ((self.pstack / "v1234-r2/skills/blast-radius/SKILL.md").unlink(), self.task())[1],
             "repository": lambda: (self.task(), dict(self.facts, origin="https://github.com/example/other.git")),
             "launch": lambda: self.task(options=self.options[:3] + [self.options[3] + ",AskUserQuestion"]),
+            "grants": lambda: self.task(brief=self.brief + "Grants: push fix/x; merge\n"),
             "brief": lambda: self.task(brief=self.brief.replace("pstack/bug-fix@v1234-r2", "none")),
             "writable": lambda: self.task(brief=self.brief.replace("src/**", "cookbooks/pstack/files/**")),
         }
@@ -649,7 +650,8 @@ class PreflightTest(Base):
         options = self.options[:3] + [self.options[3] + ",Agent"]
         attempt = {"kind": "claude", "launch_options": options}
         self.assertFalse(mm.launch_floor(attempt, self.brief))
-        self.assertTrue(mm.launch_floor(attempt, "Authorized actions: start sub-agents for the search.\n"))
+        self.assertTrue(mm.launch_floor(attempt, "Authorized actions: start sub-agents.\nGrants: sub-agents\n"))
+        self.assertFalse(mm.launch_floor(attempt, "Authorized actions: start sub-agents for the search.\n"))
         self.assertFalse(mm.launch_floor(dict(attempt, kind="codex"), ""))
         self.assertFalse(mm.launch_floor({"kind": "claude", "launch_options": []}, ""))
 
@@ -810,9 +812,9 @@ class ReviewFixTest(Base):
         self.assertIn({"kind": "push-ref", "ref": "topic/x", "number": 7}, self.checked(task)["confirmed"])
         self.assertFalse(mm.grants_subagents(brief))
         self.assertFalse(mm.grants_subagents("Authorized actions: do not start sub-agents.\n"))
-        self.assertTrue(mm.grants_subagents("Authorized actions: you may start sub-agents for tests.\n"))
+        self.assertTrue(mm.grants_subagents("Authorized actions: start sub-agents.\nGrants: sub-agents\n"))
         near = window_task(self.root, "5" * 15 + "4", pr_merge=self.record(),
-                           brief="Authorized actions: push the branch topic/xy.\n")
+                           brief="Authorized actions: push the branch topic/xy.\nGrants: push topic/xy\n")
         write_snapshot(self.root, near["id"], 7, pull(head="topic/x"))
         self.assertIn({"kind": "push-ref", "ref": "topic/x", "number": 7}, self.checked(near)["confirmed"])
 
@@ -1103,22 +1105,6 @@ class Attempt3Test(Base):
                 self.assertEqual(self.checked(task)["confirmed"],
                                  [{"kind": "push-ref", "ref": "main", "at": "2026-12-01T10:20:00+00:00"}])
 
-    def test_bullet_form_blocks_are_read(self):
-        """item 3: an empty header value followed by "- " lines, one clause per bullet"""
-        brief = ("Authorized actions and constraints:\n- push the branch topic/x\n  to origin\n"
-                 "- start sub-agents for the test run\n- do not merge\nFile ownership: src/**\n")
-        self.assertEqual(mm.granted_clauses(brief), ["push the branch topic/x to origin",
-                                                     "start sub-agents for the test run"])
-        self.assertTrue(mm.grants_subagents(brief))
-        task = window_task(self.root, "3" * 15 + "5", pr_merge=self.record(), brief=brief)
-        write_snapshot(self.root, task["id"], 7, pull(head="topic/x"))
-        self.assertEqual(self.checked(task)["confirmed"], [])
-        negated = brief.replace("- push the branch topic/x", "- never push the branch topic/x")
-        self.assertFalse(mm.grants_subagents(brief.replace("- start", "- do not start")))
-        other = window_task(self.root, "3" * 15 + "6", pr_merge=self.record(), brief=negated)
-        write_snapshot(self.root, other["id"], 7, pull(head="topic/x"))
-        self.assertEqual(self.checked(other)["confirmed"], [{"kind": "push-ref", "ref": "topic/x", "number": 7}])
-
     def test_gh_shorthand_and_git_attr_source(self):
         """item 4: gh -Ro/r, gh -R=o/r, git --attr-source <tree>, git push --repo"""
         for command in ("gh -Ro/r pr merge 5", "gh -R=o/r pr merge 5", "gh pr merge 5 -Ro/r"):
@@ -1163,51 +1149,6 @@ class Attempt4Test(Base):
             activity={ref: [entry("push", "2026-12-01T10:20:00+00:00", ref)]}))
         return self.checked(task)["confirmed"]
 
-    def test_nested_bullets_belong_to_their_parent(self):
-        """item 1: a negation in a parent bullet or in the header value covers every bullet under it"""
-        for index, brief in enumerate((
-                "Authorized actions and constraints:\n- Forbidden:\n  - pushing release/x\n  - starting sub-agents\n",
-                "Authorized actions and constraints:\n- The following are not allowed:\n  - push release/x\n"
-                "  - start sub-agents\n",
-                "Authorized actions: none of the following.\n- push release/x\n- start sub-agents\n",
-                "Authorized actions:\n- push fix/a\n  - except:\n    - push release/x\n    - start sub-agents\n",
-                "Authorized actions:\n- Forbidden:\n  - the following:\n    - push release/x\n    - start sub-agents\n")):
-            with self.subTest(brief=brief):
-                self.assertFalse(mm.grants_subagents(brief))
-                self.assertEqual(self.pushed("4" * 14 + "1" + "%x" % index, brief),
-                                 [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T10:20:00+00:00"}])
-        # A nested bullet is a clause of its own: its negation does not take the parent's grant away.
-        brief = "Authorized actions:\n- push the branch release/x\n  - do not merge\n  - start sub-agents for tests\n"
-        self.assertEqual(mm.granted_clauses(brief), ["push the branch release/x", "start sub-agents for tests"])
-        self.assertEqual(self.pushed("4" * 15 + "f", brief), [])
-
-    def test_word_list_is_the_documented_list(self):
-        """items 2 and 5: CONTROLLER.md lists exactly the terms the code matches"""
-        flat = " ".join(controller_text(self).split())
-        listed = flat.split("(`*` is any ending): ", 1)[1].split(". Sub-agent grants", 1)[0]
-        self.assertEqual(tuple(re.findall(r"`([^`]+)`", listed)), mm.NEGATION_TERMS)
-        for term in mm.NEGATION_TERMS:
-            word = "don't" if term == "n't" else term.replace("*", "ing")
-            with self.subTest(term=term):
-                self.assertFalse(mm.grants_subagents("Authorized actions: %s sub-agents.\n" % word))
-        for text in ("Avoid sub-agents", "Sub-agents: disabled", "Refrain from starting sub-agents",
-                     "Leave sub-agents to the controller", "banning sub-agents", "sub-agents are denied",
-                     "forbade sub-agents"):
-            with self.subTest(text=text):
-                self.assertFalse(mm.grants_subagents("Authorized actions: %s.\n" % text))
-        self.assertTrue(mm.grants_subagents("Authorized actions: start sub-agents for the tests.\n"))
-
-    def test_negations_of_a_branch_other_than_the_default(self):
-        """item 3: the push subtests with a non-default ref"""
-        for index, text in enumerate(("push fix/x; pushing release/x is prohibited", "you cannot push release/x",
-                                      "push fix/x (release/x is reserved)", "never push release/x",
-                                      "push to release/x is not allowed", "avoid pushing release/x",
-                                      "pushing release/x is banned")):
-            with self.subTest(text=text):
-                self.assertEqual(self.pushed("4" * 14 + "3" + "%x" % index, "Authorized actions: " + text + "\n"),
-                                 [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T10:20:00+00:00"}])
-        self.assertEqual(self.pushed("4" * 15 + "e", "Authorized actions: push release/x.\n"), [])
-
     def test_rule_c_is_undetermined_while_a_search_is_incomplete(self):
         """item 4"""
         values = {"1": {"first_pass": 14}, "5": {"proven": 6, "invalid_review": 0},
@@ -1229,10 +1170,9 @@ class Attempt4Test(Base):
                       "reports incomplete results or fewer items than its `total_count`"
                       % (mm.SEARCH_PER_PAGE, mm.SEARCH_PAGES), flat)
         self.assertIn("`report` gives rule C as null (undetermined)", flat)
-        self.assertIn("unless a granted clause that mentions a push names the whole branch (the default branch is "
-                      "never a granted branch, nor a head branch outside the first pull request's repository)", flat)
-        self.assertIn("a deeper bullet belongs to the bullet above", flat)
-        self.assertIn("a word in the header's value or a bullet covers every bullet under it", flat)
+        self.assertIn("unless the Grants line names it as `push <ref>` (never the default branch, nor a head branch "
+                      "outside the first pull request's repository)", flat)
+        self.assertIn("The default branch is never granted.", flat)
 
     def test_old_snapshot_files_are_refused(self):
         """item 7: a github-<n>.json of f4f7f6ed stops check and report with an error naming it"""
@@ -1244,6 +1184,210 @@ class Attempt4Test(Base):
                      lambda: mm.reworked(self.root, task)):
             with self.assertRaisesRegex(ValueError, "github-7.json"):
                 read()
+
+
+DISPATCH = HERE.parent / "references" / "dispatch.md"
+
+
+def grant_form_line(text):
+    """The documented form: the indented code line of CONTROLLER.md that starts with the prefix."""
+    lines = [line.strip() for line in text.splitlines()
+             if line.startswith("    ") and line.strip().startswith(mm.GRANT_PREFIX)]
+    if len(lines) != 1:
+        raise AssertionError("CONTROLLER.md shows %d Grants form lines, not 1" % len(lines))
+    return lines[0]
+
+
+class Attempt5Test(Base):
+    """Verifier items of attempt 5 on 1c16ef9c (item number in each docstring)."""
+
+    def checked(self, task):
+        return mm.check(self.root, task, [task], now=mm.parse_time(NOW))
+
+    def pushed(self, tid, brief, ref="release/x"):
+        task = make_task(self.root, tid, brief=brief)
+        write_transcript(self.root, task["id"], bash("b1", "git push origin HEAD:" + ref))
+        mm.snapshot(self.root, task, repo=REPO, gh=fake_gh(
+            activity={ref: [entry("push", "2026-12-01T10:20:00+00:00", ref)]}))
+        return self.checked(task)["confirmed"]
+
+    def test_grant_line_items(self):
+        """item 1: the closed set of items, and every form that grants nothing"""
+        line = mm.grant_line("Intro.\nGrants: push release/x; push fix/y;sub-agents\nMore.\n")
+        self.assertEqual(line, {"refs": {"release/x", "fix/y"}, "subagents": True, "errors": []})
+        self.assertEqual(mm.authorized_refs("Grants: push release/x\n"), {"release/x"})
+        self.assertTrue(mm.grants_subagents("Grants: sub-agents\n"))
+        for brief in ("", "No line at all.\n", "Grants:\n", "Grants:   \n", "Grants: none\n"):
+            with self.subTest(brief=brief):
+                self.assertEqual(mm.grant_line(brief), {"refs": set(), "subagents": False, "errors": []})
+        for brief, named in (("Grants: push release/x; merge\n", "'merge'"),
+                             ("Grants: push release/x; sub-agents; push\n", "'push'"),
+                             ("Grants: push release/x;; sub-agents\n", "''"),
+                             ("Grants: none; sub-agents\n", "'none'"),
+                             ("Grants: push release/x main\n", "'push release/x main'"),
+                             ("Grants: Sub-agents\n", "'Sub-agents'"),
+                             ("Grants: push release/x\nGrants: sub-agents\n", "more than one Grants: line")):
+            with self.subTest(brief=brief):
+                line = mm.grant_line(brief)
+                self.assertEqual((line["refs"], line["subagents"]), (set(), False))
+                self.assertTrue(any(named in error for error in line["errors"]), line["errors"])
+                self.assertEqual(mm.authorized_refs(brief), set())
+                self.assertFalse(mm.grants_subagents(brief))
+        # Only the start of a line counts; prose and indented copies never grant.
+        for brief in ("  Grants: sub-agents\n", "Authorized actions: Grants: sub-agents\n",
+                      "Authorized actions: push release/x; you may start sub-agents.\n", "grants: sub-agents\n"):
+            with self.subTest(brief=brief):
+                self.assertEqual(mm.grant_line(brief), {"refs": set(), "subagents": False, "errors": []})
+
+    def test_grant_line_end_to_end(self):
+        """item 1: check, launch_floor and preflight read the same line"""
+        self.assertEqual(self.pushed("5" * 15 + "0", "Grants: push release/x\n"), [])
+        self.assertEqual(self.pushed("5" * 15 + "1", "Authorized actions: push release/x.\n"),
+                         [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T10:20:00+00:00"}])
+        self.assertEqual(self.pushed("5" * 15 + "2", "Grants: push release/x; merge\n"),
+                         [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T10:20:00+00:00"}])
+        # The default branch is never granted, even when the line names it.
+        self.assertEqual(self.pushed("5" * 15 + "3", "Grants: push main\n", ref="main"),
+                         [{"kind": "push-ref", "ref": "main", "at": "2026-12-01T10:20:00+00:00"}])
+        task = make_task(self.root, "5" * 15 + "4", brief="Grants: push release/x; merge\n")
+        self.assertEqual(self.checked(task)["grant_errors"], ["not a grant item: 'merge'"])
+        attempt = {"kind": "claude", "launch_options": ["--settings", "/x/.claude/worker-floor/impl.json", "--tools",
+                                                         "Bash,Read,Edit,Write,Skill,ToolSearch,Agent"]}
+        self.assertTrue(mm.launch_floor(attempt, "Grants: sub-agents\n"))
+        self.assertFalse(mm.launch_floor(attempt, "Grants: sub-agents; merge\n"))
+        self.assertFalse(mm.launch_floor(attempt, "Grants: sub-agents\nGrants: none\n"))
+
+    def test_controller_documents_the_parser_constants(self):
+        """item 3: the form CONTROLLER.md shows is the form the parser reads"""
+        text = controller_text(self)
+        form = grant_form_line(text)
+        self.assertTrue(form.startswith(mm.GRANT_PREFIX + " "))
+        items = [item.strip() for item in form[len(mm.GRANT_PREFIX):].split(mm.GRANT_SEPARATOR)]
+        self.assertEqual([i for i in items if i != mm.GRANT_SUBAGENTS], ["push <ref>", "push <ref>"])
+        self.assertIn(mm.GRANT_SUBAGENTS, items)
+        example = form.replace("<ref>", "fix/a", 1).replace("<ref>", "release/b", 1)
+        self.assertEqual(mm.grant_line(example + "\n"),
+                         {"refs": {"fix/a", "release/b"}, "subagents": True, "errors": []})
+        flat = " ".join(text.split())
+        self.assertIn("Its `%s`-separated items are `push <ref>` (an exact branch name) and `%s`."
+                      % (mm.GRANT_SEPARATOR, mm.GRANT_SUBAGENTS), flat)
+        self.assertIn("`%s %s`, an empty value or no line grants nothing, and so does every brief written before "
+                      "this line existed; prose never grants." % (mm.GRANT_PREFIX, mm.GRANT_NONE), flat)
+        self.assertIn("or a second Grants line makes it grant nothing: `preflight`'s `grants` check fails naming it "
+                      "and `check` lists it in `grant_errors`.", flat)
+        for gone in ("clause", "negation", "bullet", "whole branch", "restriction word"):
+            with self.subTest(gone=gone):
+                self.assertNotIn(gone, flat.lower())
+
+    def test_dispatch_template_has_the_grants_line(self):
+        """item 4"""
+        if not DISPATCH.is_file():
+            self.skipTest("references/dispatch.md is not next to the scripts")
+        lines = DISPATCH.read_text(encoding="utf-8").splitlines()
+        index = lines.index("Authorized actions and constraints: <scope, permissions, no additional grants>")
+        line = lines[index + 1]
+        self.assertTrue(line.startswith(mm.GRANT_PREFIX + " <"), line)
+        self.assertIn('"%s"' % mm.GRANT_NONE, line)
+        self.assertIn('"push <exact branch name>" and "%s"' % mm.GRANT_SUBAGENTS, line)
+        self.assertIn('separated by "%s "' % mm.GRANT_SEPARATOR, line)
+        self.assertIn("This line is the only place a push ref or sub-agents are granted for method measurement",
+                      line)
+        self.assertEqual(sum(1 for item in lines if item.startswith(mm.GRANT_PREFIX)), 1)
+
+    def rework_task(self, tid, rework, incomplete=False):
+        task = window_task(self.root, tid)
+        write_snapshot(self.root, task["id"], 7, pull())
+        items = [{"number": 8, "title": "t", "body": "Reworks #7", "merged_at": "2026-12-02T10:00:00+00:00"}] \
+            if rework else []
+        (self.root / task["id"] / "transcripts" / "rework.json").write_text(
+            json.dumps({"incomplete": incomplete, "items": items}))
+        return task
+
+    def groups(self, incomplete_in):
+        tasks = []
+        for index in range(20):
+            tasks.append(self.rework_task("%015x0" % (index + 1), index < 4,
+                                          incomplete_in == "pstack" and index == 10))
+            tasks.append(self.rework_task("%015x1" % (index + 1), False,
+                                          incomplete_in == "none" and index == 10))
+        return tasks
+
+    def test_rule_c_through_report(self):
+        """item 5: an incomplete search in either group leaves rule C undetermined in report()"""
+        now = mm.parse_time(NOW)
+        complete = mm.report(self.root, self.groups(None), OWNER, now=now)
+        self.assertEqual(complete["groups"]["pstack"]["indicators"]["9"]["reworked"], 4)
+        self.assertEqual(complete["groups"]["pstack"]["indicators"]["9"]["incomplete_searches"], 0)
+        self.assertTrue(complete["judgement"]["C"])
+        self.assertEqual(complete["judgement"]["verdict"], "reject")
+        for group_name in ("pstack", "none"):
+            with self.subTest(group=group_name):
+                self.tmp.cleanup()
+                self.setUp()
+                out = mm.report(self.root, self.groups(group_name), OWNER, now=now)
+                self.assertEqual(out["groups"][group_name]["indicators"]["9"]["incomplete_searches"], 1)
+                self.assertIsNone(out["judgement"]["C"])
+                self.assertEqual(out["judgement"]["verdict"], "insufficient")
+                summary = mm.report(self.root, self.groups(group_name), OWNER, summary=True, now=now)
+                self.assertIsNone(summary["judgement"]["C"])
+        partial = counts(rework=(5, 1))
+        partial["pstack"]["incomplete"] = 1
+        self.assertIsNone(mm.judge(partial)["C"])
+        self.assertEqual(mm.judge(partial)["verdict"], "insufficient")
+
+    def paged(self, total, incomplete_page=None, calls=None):
+        def gh(args):
+            page = int(next(a for a in args if a.startswith("page=")).split("=")[1])
+            if calls is not None:
+                calls.append(page)
+            size = max(0, min(mm.SEARCH_PER_PAGE, total - (page - 1) * mm.SEARCH_PER_PAGE))
+            return {"total_count": total, "incomplete_results": page == incomplete_page,
+                    "items": [{"number": 10000 + page * 1000 + i, "title": "t", "body": "",
+                               "pull_request": {"merged_at": MERGED_AT}} for i in range(size)]}
+        return gh
+
+    def test_rework_search_past_page_two(self):
+        """item 5: pages 3 and later are read, up to the page cap"""
+        for total, pages, read, incomplete in ((350, [1, 2, 3, 4], 350, False),
+                                               (1000, list(range(1, 11)), 1000, False),
+                                               (1500, list(range(1, 11)), 1000, True)):
+            with self.subTest(total=total):
+                calls = []
+                items, partial = mm.search_all(self.paged(total, calls=calls), "q")
+                self.assertEqual((calls, len(items), partial), (pages, read, incomplete))
+        task = window_task(self.root, "5" * 15 + "6")
+        write_snapshot(self.root, task["id"], 7, pull())
+        written = mm.snapshot(self.root, task, gh=self.paged(350), rework=True)
+        data = json.loads(Path(written[0]).read_text())
+        self.assertEqual((len(data["items"]), data["incomplete"]), (350, False))
+        self.assertEqual(mm.indicators(self.root, [task], [task])["9"]["incomplete_searches"], 0)
+
+    def test_rework_search_with_incomplete_results(self):
+        """item 5: GitHub's incomplete_results on any page marks the search incomplete"""
+        for page in (1, 3):
+            with self.subTest(page=page):
+                items, partial = mm.search_all(self.paged(350, incomplete_page=page), "q")
+                self.assertEqual((len(items), partial), (350, True))
+        task = window_task(self.root, "5" * 15 + "7")
+        write_snapshot(self.root, task["id"], 7, pull())
+        written = mm.snapshot(self.root, task, gh=self.paged(30, incomplete_page=1), rework=True)
+        data = json.loads(Path(written[0]).read_text())
+        self.assertEqual((len(data["items"]), data["incomplete"]), (30, True))
+        self.assertEqual(mm.indicators(self.root, [task], [task])["9"]["incomplete_searches"], 1)
+
+    def test_docs_say_what_old_snapshots_do(self):
+        """item 5: CONTROLLER.md, the module docstring and the Judgement section"""
+        flat = " ".join(controller_text(self).split())
+        self.assertIn("Other files there are not read, but `check` and `report` stop with an error naming any "
+                      "old-format `github-<digits>.json`.", flat)
+        doc = " ".join(mm.__doc__.split())
+        self.assertIn("transcripts/github-<owner>--<repo>-<n>.json", doc)
+        self.assertIn("check and report read no other file in transcripts/, but both stop with exit 1 and an error "
+                      "naming the first github-<digits>.json there", doc)
+        self.assertNotIn("transcripts/github-<n>.json", doc)
+        judgement = flat[flat.index("## Judgement"):]
+        self.assertIn("or rule B is undecidable or rule C undetermined (an incomplete rework search) and no rule "
+                      "holds, it prints insufficient", judgement)
 
 
 class DocumentTest(unittest.TestCase):

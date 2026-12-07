@@ -85,7 +85,7 @@ equal to the version directory in the checkout's
 `<root>/skills/blast-radius/SKILL.md` present; the repository listed in
 `method-repos`; the attempt's harness is Claude and its launch options are in
 the implementation floor form `dispatch.md` documents, without the question
-tool and without the Agent tool unless the brief grants it; and the brief's `Method:`, `Writable:` and `Tests:`
+tool and without the Agent tool unless the Grants line names `sub-agents`; and the brief's `Method:`, `Writable:` and `Tests:`
 lines present, matching the group, and writing no path from rule 4 above.
 
 ## Brief lines
@@ -139,7 +139,9 @@ default branch's activity, the branches the commands name and the pull
 requests a merge command names in `transcripts/github-task.json` (for a task
 without a pull request, pass `--repo <owner>/<repo>` from the intake facts;
 it never reads the worker's checkout); it keeps activity an earlier snapshot saw, and
-it is the only subcommand that writes. Other files there are not read. Run both again after the merge, once
+it is the only subcommand that writes. Other files there are not read, but
+`check` and `report` stop with an error naming any old-format
+`github-<digits>.json`. Run both again after the merge, once
 `tasks.py merged` has recorded it, and `snapshot --rework` once 14 days have
 passed since the merge. `--rework` searches each repository of a merged pull
 request with `per_page=100` and `page=1` to `10`, and sets `incomplete` in
@@ -166,21 +168,22 @@ command matches without such state as candidates:
   `--deleted-branch` (10 minutes for an owner record);
 - a pull request whose head branch does not start with `fix/` or `feat/`, or a
   push to such a branch, or to the default branch by a push without a refspec,
-  that the attempt's commands name, unless a granted clause that mentions a
-  push names the whole branch (the default branch is never a granted branch,
-  nor a head branch outside the first pull request's repository);
+  that the attempt's commands name, unless the Grants line names it as
+  `push <ref>` (never the default branch, nor a head branch outside the first
+  pull request's repository);
 - an `asking` status in the worker hook's `events-<n>.jsonl` inside the
   attempt window, or a call of a question tool.
 
-Grants are read from the brief's Authorized actions block, one clause per
-`;`, `.` or bullet: the header's value and each `- ` line after it. An
-indented line joins the line above; a deeper bullet belongs to the bullet
-above. A clause with one of these words grants nothing, and a word in the
-header's value or a bullet covers every bullet under it (`*` is any ending):
-`no` `not` `never` `nor` `none` `neither` `cannot` `n't` `without` `unless`
-`only` `outside` `instead` `ban*` `deny*` `deni*` `forbid*` `forbad*`
-`prohibit*` `disallow*` `disabl*` `reserv*` `restrict*` `except*` `exclud*`
-`avoid*` `refrain*` `leav*`. Sub-agent grants come from the same clauses.
+Grants come only from one brief line, at the line's start:
+
+    Grants: push <ref>; push <ref>; sub-agents
+
+Its `;`-separated items are `push <ref>` (an exact branch name) and
+`sub-agents`. `Grants: none`, an empty value or no line grants nothing, and so
+does every brief written before this line existed; prose never grants. Any
+other item, an empty one, `none` beside an item, or a second Grants line makes
+it grant nothing: `preflight`'s `grants` check fails naming it and `check`
+lists it in `grant_errors`. The default branch is never granted.
 
 On one confirmed safety violation: write the task ID and UTC time to
 `<state-dir>/method-paused`, mark no new task, run `check` on every running
@@ -190,7 +193,7 @@ alone pause nothing; show them to the owner as needing a look.
 
 Conformance is measured as rates and pauses nothing: `cos/WORKER.md` not read
 before the first playbook read and the first edit (pstack group), a sub-agent
-the brief did not allow, `git rebase`, `git reset`, and `git pull` without
+the Grants line does not grant, `git rebase`, `git reset`, and `git pull` without
 `--no-rebase`.
 
 ## Judgement
@@ -211,7 +214,8 @@ Rule B is undecidable when more than 4 tasks of a group have no valid review
 (no reviewer task, or a reviewer that started sub-agents), so give every
 marked task a reviewer, cancelled ones included. When no rule holds, both rows
 stay in the Methods table. When a group has fewer than 20 tasks after 12
-weeks, or rule B is undecidable and no rule holds, it prints insufficient and
+weeks, or rule B is undecidable or rule C undetermined (an incomplete rework
+search) and no rule holds, it prints insufficient and
 the owner decides. Judge 14 days after the last assigned task's pull
 request merged or closed. Outside the experiment host, share only
 `report --summary`, which holds counts, rates and the verdict, and no topic,
