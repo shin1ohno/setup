@@ -1012,7 +1012,7 @@ jobs:
         bash cookbooks/claude-code/files/hooks/test-cos-worker-stop-notify.sh \
           cookbooks/claude-code/files/hooks/cos-worker-stop-notify.rb
         bash cookbooks/claude-code/files/hooks/test-cos-worker-wait-loop.sh \
-          cookbooks/claude-code/files/skills/chief-of-staff/references/dispatch.md
+          cookbooks/claude-code/files/skills/chief-of-staff/references/herdr1-route.md
 
     - name: Chief of Staff worker state hook regression suite
       run: |

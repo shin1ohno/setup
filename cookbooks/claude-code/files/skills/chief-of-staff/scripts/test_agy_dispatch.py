@@ -480,9 +480,11 @@ SCRIPTS = Path(__file__).resolve().parent
 SKILL = SCRIPTS.parent
 COOKBOOK = SKILL.parents[2]
 REPO = COOKBOOK.parents[1]
-# f7fe2ec deploy list plus references/procedures.md, which main added in #1329.
-UPSTREAM_DEPLOY = {'SKILL.md', 'agents/openai.yaml', 'references/dispatch.md', 'references/procedures.md',
-                   'references/hc-route.md', 'references/linear.md', 'references/report.md',
+# f7fe2ec deploy list plus references/procedures.md (#1329) and the 6 split dispatch references.
+UPSTREAM_DEPLOY = {'SKILL.md', 'agents/openai.yaml', 'references/agy.md', 'references/brief.md',
+                   'references/dispatch.md', 'references/hc-route.md', 'references/herdr1-route.md',
+                   'references/ledger.md', 'references/linear.md', 'references/procedures.md',
+                   'references/profiles.md', 'references/remote.md', 'references/report.md',
                    'references/supervision-handoff.md', 'scripts/board.rb', 'scripts/inbox.py',
                    'scripts/placement.py', 'scripts/prune.py', 'scripts/takeover.py', 'scripts/tasks.py'}
 # references/dispatch.md work-type rows: agy prioritized on auto-v1, CoS itself stays Claude.
@@ -647,7 +649,7 @@ class DeployedExampleTest(unittest.TestCase):
         examples = deployed_new_examples()
         sources = {name for name, _ in examples}
         self.assertIn('references/linear.md', sources)
-        self.assertIn('references/dispatch.md', sources)
+        self.assertIn('references/ledger.md', sources)
         for name, command in examples:
             argv = expand_example(command)
             with self.subTest(source=name, command=command):
@@ -1028,7 +1030,8 @@ class MutationRunnerTest(unittest.TestCase):
 
 
 # T5 (W01/W06): the documented watch and failure-path blocks, run against private fake receivers.
-DISPATCH_DOC = Path(os.environ.get('COS_DISPATCH_DOC') or SKILL / 'references' / 'dispatch.md')
+DISPATCH_DOC = Path(os.environ.get('COS_DISPATCH_DOC') or SKILL / 'references' / 'herdr1-route.md')
+REFERENCES_DIR = DISPATCH_DOC.parent
 FAKE_HERDR = r"""#!/usr/bin/env python3
 import json, os, pathlib, sys, time
 root = pathlib.Path(os.environ['WS'])
@@ -1071,20 +1074,20 @@ sys.exit(3)
 """
 
 
-def documented_block(marker):
+def documented_block(marker, doc='herdr1-route.md'):
     import re
-    text = DISPATCH_DOC.read_text()
+    text = (REFERENCES_DIR / doc).read_text()
     blocks = [block for block in re.findall(r'```bash\n(.*?)```', text, re.S) if block.startswith(marker + '\n')]
     if len(blocks) != 1:
         raise AssertionError('documented block must be unique: ' + marker)
     return blocks[0]
 
 
-def doc_section(heading):
-    text = DISPATCH_DOC.read_text()
+def doc_section(heading, doc):
+    text = (REFERENCES_DIR / doc).read_text()
     start = text.index(heading)
     end = text.find('\n#', start + len(heading))
-    return ' '.join(text[start:end].split())
+    return ' '.join(text[start:None if end == -1 else end].split())
 
 
 class DocumentedWatchTest(unittest.TestCase):
@@ -1131,7 +1134,7 @@ class DocumentedWatchTest(unittest.TestCase):
         return out.strip(), error, calls, root
 
     def test_agy_envelope_inbox_blocked_wait_and_recovery(self):
-        section = doc_section('### agy workers')
+        section = doc_section('### agy workers', 'agy.md')
         order = [section.index(step) for step in ('`launch-command', '`worker-open', '`bind', '`worker-start', '`observe')]
         self.assertEqual(order, sorted(order), 'documented agy start order')
         for guard in ('Never send the prompt again with `agent prompt` and never type into the pane',
@@ -1143,7 +1146,7 @@ class DocumentedWatchTest(unittest.TestCase):
                       'run `inbox-ack` and re-arm the watch', 'keeps the same conversation UUID in a new tab',
                       'never a fallback'):
             self.assertIn(guard, section)
-        block = documented_block('# watch-route: herdr1')
+        block = documented_block('# watch-route: herdr1', 'herdr1-route.md')
         self.assertIn('SECONDS+600', block)
         block = block.replace('SECONDS+600', 'SECONDS+3').replace('SECONDS+30', 'SECONDS+1')
         message = '1-1732345678901234567-0123456789abcdef.json'
@@ -1175,10 +1178,10 @@ class DocumentedWatchTest(unittest.TestCase):
         self.assertEqual(out, 'reason=envelope')
 
     def test_watch_scans_bound_main_and_sidechains_before_quota_fallback(self):
-        section = doc_section('### Before any fallback')
+        section = doc_section('### Before any fallback', 'profiles.md')
         self.assertIn('including Claude sidechains, before any quota selection', section)
         self.assertIn('never returns clear coverage after it started', section)
-        block = documented_block('# failure-path: scan-before-quota')
+        block = documented_block('# failure-path: scan-before-quota', 'profiles.md')
         cases = (('sidechain-only rejection holds the task', 'sidechain-rejection', 'report_policy_hold', [['policy-scan']]),
                  ('incomplete coverage stops technically', 'incomplete', 'technical_stop', [['policy-scan']]),
                  ('non-policy outage stops without a hold', 'outage', 'technical_stop', [['policy-scan']]),

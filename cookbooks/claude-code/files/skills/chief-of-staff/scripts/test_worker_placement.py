@@ -2810,7 +2810,7 @@ for line in sys.stdin:
             placement.native([sys.executable,'-c','print("x"*(2*1024*1024+1))'],raw=True)
 
     def test_both_helper_brief_passages_execute(self):
-        document=(Path(__file__).resolve().parents[1]/'references/dispatch.md').read_text()
+        document=(Path(__file__).resolve().parents[1]/'references/brief.md').read_text()
         opens=re.findall(r'`(tasks.py helper-open TASK[^`]+)`',document)
         registrations=re.findall(r'`(tasks.py helper TASK[^`]+)`',document)
         self.assertEqual(len(opens),2);self.assertEqual(len(registrations),2)
@@ -2854,7 +2854,7 @@ for line in sys.stdin:
     def test_actual_file_aware_watches(self):
         repo=Path(__file__).resolve().parents[6]
         command=['bash',str(repo/'cookbooks/claude-code/files/hooks/test-cos-worker-wait-loop.sh'),
-                 str(Path(__file__).resolve().parents[1]/'references/dispatch.md')]
+                 str(Path(__file__).resolve().parents[1]/'references/herdr1-route.md')]
         # The harness also runs the W01/W06 documented-block tests; a mutated watch runs to its bounds.
         result=subprocess.run(command,cwd=repo,capture_output=True,text=True,timeout=300)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)

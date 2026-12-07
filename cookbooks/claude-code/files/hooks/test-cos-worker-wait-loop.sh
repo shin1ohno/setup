@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Execute the documented native watches and startup block against private receivers.
 set -uo pipefail
-DOC="${1:?path to references/dispatch.md}"
+DOC="${1:?path to references/herdr1-route.md}"
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 pass=0; fail=0
