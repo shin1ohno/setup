@@ -2039,7 +2039,8 @@ class GrantsFollowupTest(Base):
         """one rule covers the main transcript copy and each sub-agent copy"""
         text = controller_text(self)
         flat = " ".join(text.split())
-        self.assertIn(COPY_RULE, flat)
+        # Spaces on both sides, so a word joined to either end of the sentence fails too.
+        self.assertIn(" " + COPY_RULE + " ", " " + flat + " ")
         copies = flat[flat.index("## Copies and snapshots"):flat.index(COPY_RULE)]
         self.assertIn("<task-dir>/transcripts/attempt-<n>.jsonl", copies)
         self.assertIn("`transcripts/attempt-<n>-subagents/`", copies)
