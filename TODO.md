@@ -1,28 +1,59 @@
 # TODO
 
-## chief-of-staff tests: two environment failures in the cos-ledger-tests suite (Low)
+## chief-of-staff tests: environment and load failures in the cos-ledger-tests suite (Low)
 
-- **Failure class**: two pre-existing failures that come from the test
+- **Failure class**: pre-existing failures that come from the test
   environment, not from the code. (1) Under load, the two subprocess calls
-  with a 10-second timeout (`test_envelopes.py:51`, `test_takeover.py:96`)
+  with a 10-second timeout (`test_envelopes.py:51`, `test_takeover.py:101`)
   run out, and `test_worker_placement.py`'s
-  `test_auto_worker_start_journals_intent_and_reads_native_process` fails with
-  `quota selection lease expired or is invalid`: the quota selection lease
-  expires 60 seconds of wall-clock time after the quota observation
-  (`tasks.py:1650`), and no subprocess timeout controls it. (2) The AF_UNIX
-  sockets of `test_envelope_files.py` fail to bind when `TMPDIR` is longer
-  than about 75 characters, because a socket path is limited to 108 bytes.
-  Both reproduce on main and pass in CI (seen during the fix of PR #1383).
+  `test_auto_worker_start_journals_intent_and_reads_native_process`
+  (`test_worker_placement.py:459`) fails with `quota selection lease expired
+  or is invalid`: its fixture registers a quota selection
+  (`test_worker_placement.py:1618`) and then runs `attempt`
+  (`test_worker_placement.py:1620`), which checks the lease in
+  `verify_current_selection` (`tasks.py:1812`, called at `tasks.py:3309`,
+  raise at `tasks.py:1831`). The lease is the `expires_at` that
+  `quota.selection_proposal` sets (`quota.py:325`, `quota.py:331`): at most 60
+  seconds of wall-clock time counted from the selection's issue time
+  (`issued_at`, taken at `tasks.py:2609`), earlier when an available quota
+  signal's observation plus 60 seconds or `valid_until` comes first
+  (`quota.py:319`). No subprocess timeout controls it. (2) The AF_UNIX binds
+  of `test_envelope_files.py` fail with `AF_UNIX path too long` because a
+  socket path is limited to 107 bytes: the bind at `test_envelope_files.py:64`
+  adds 19 characters to `TMPDIR` (a `tempfile.TemporaryDirectory()`,
+  `test_envelopes.py:19`, plus `/socket`) and fails when `TMPDIR` is longer
+  than 88 characters; the bind at `test_envelope_files.py:87` adds 22
+  (`cos-s-XXXXXXXX` plus `/socket`, `test_envelope_files.py:85-86`) and fails
+  above 85. (3) Under load, `test_remote_dispatch.py`'s
+  `test_document_allocator_reuses_saved_target_and_controller_helpers`
+  (`test_remote_dispatch.py:204`) fails with `subprocess.TimeoutExpired`: each
+  dispatch block runs in `bash` with an 8-second subprocess timeout
+  (`test_remote_dispatch.py:106-107`), and a loaded host takes longer. (4)
+  Under load, `test_worker_placement.py`'s
+  `test_connect_newline_protocol_namespace_and_bounds`
+  (`test_worker_placement.py:3110`) fails with `TimeoutError: document
+  connection exceeded ten seconds` (`placement.py:1422`): it sets connection
+  deadlines of 0.25 s and, for the `large` mode, 0.5 s
+  (`test_worker_placement.py:3136`) in place of the 10-second default
+  (`placement.py:1380`), so when the fixture server answers late, a mode
+  that expects another error (`identity`, `conflict` or `large`) gets
+  `TimeoutError` instead. All reproduce on main and pass in CI (seen during the
+  fix of PR #1383 and in the controller check of PR #1390).
 - **Why**: a local run of the suite fails for reasons unrelated to a change,
   so a real failure is easy to dismiss with them.
 - **First step**: in `test_envelope_files.py`, create the socket directory
   with `tempfile.mkdtemp(dir="/tmp")` when `len(os.environ.get("TMPDIR",
-  ""))` is over 60; raise the two 10-second subprocess timeouts to a module
-  constant read from `COS_TEST_TIMEOUT` (default 10); and run the lease test
-  on a clock frozen at the quota observation (a fixed variant of
-  `shifted_clock`, `test_worker_placement.py:4052`), so the 60-second lease
-  cannot run out between the observation and the start. Close when the
-  suite passes with a 98-character `TMPDIR` and under `stress -c <cores>`.
+  ""))` is over 85; raise the two 10-second subprocess timeouts and the
+  8-second one of `test_remote_dispatch.py:107` to a module constant read from
+  `COS_TEST_TIMEOUT` (default unchanged); in
+  `test_connect_newline_protocol_namespace_and_bounds`, set the short deadline
+  only for the `timeout` mode and leave the 10-second default for the modes
+  that expect another error; and run the lease test on a clock frozen at the
+  selection's issue time (a fixed variant of `shifted_clock`,
+  `test_worker_placement.py:4343`, patched before the `quota` call at
+  `test_worker_placement.py:1618`), so the 60-second lease cannot run out
+  between the selection and the attempt. Close when the suite passes with a
+  98-character `TMPDIR` and under `stress -c <cores>`.
 
 ## chief-of-staff ledger: a merged needs-user task cannot be accepted (Low)
 

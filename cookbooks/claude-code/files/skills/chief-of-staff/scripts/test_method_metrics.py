@@ -1487,7 +1487,8 @@ CONTROLLER_PINS = (
     "brief's `Method:`, `Writable:` and `Tests:` lines present",
     "that the attempt's commands name, unless the grants of the attempt judged below name it as `push <ref>` "
     "(never a head branch outside the first pull request's repository);",
-    "One line grants: at a line start (split at `\\n` alone, one leading BOM dropped), outside fenced code "
+    "One line grants: at a line start (split at `\\n` alone, one trailing CR per line, one leading BOM dropped), "
+    "outside fenced code "
     "(CommonMark 0.31.2, 4.5; unclosed runs to the end), in the block from a column-0 `Authorized actions and "
     "constraints:` line to the next column-0 template label or opening line `You are the <role> worker for task "
     "<id>, attempt <n>`, if the nearest opening line above the heading names this task and attempt: "
@@ -1834,7 +1835,7 @@ class GrantsFix2Test(Base):
 
     def test_pull_request_head_without_a_push_in_a_window(self):
         """item 2: such a head is judged by the window holding the pull request's created_at, else by every
-        attempt"""
+        attempt; a push of the head in a window decides whatever created_at says"""
         history = [hist("2026-12-01T11:00:00+00:00", "reviewing", "Received bounded envelope", attempt=1),
                    hist("2026-12-01T12:00:00+00:00", "reviewing", "Received bounded envelope", attempt=2)]
         head = [{"kind": "push-ref", "ref": "release/x", "number": 7}]
@@ -1847,7 +1848,11 @@ class GrantsFix2Test(Base):
                  ("no created_at, pushed after its envelope", None, late, head),
                  ("pushed in attempt 2", None, [entry("push", "2026-12-01T11:40:00+00:00", "release/x")], []),
                  ("branch created in attempt 2", None,
-                  [entry("branch_creation", "2026-12-01T11:40:00+00:00", "release/x")], []))
+                  [entry("branch_creation", "2026-12-01T11:40:00+00:00", "release/x")], []),
+                 ("pushed in attempt 2, created in attempt 1", "2026-12-01T10:30:00+00:00",
+                  [entry("push", "2026-12-01T11:40:00+00:00", "release/x")], []),
+                 ("pushed in attempt 1, created in attempt 2", "2026-12-01T11:45:00+00:00",
+                  [entry("push", "2026-12-01T10:20:00+00:00", "release/x")], head))
         for index, (name, created, act, confirmed) in enumerate(cases):
             with self.subTest(case=name):
                 pull = {"html_url": URL, "merged_at": None, "head": {"ref": "release/x"}, "base": {"ref": "main"}}
@@ -1881,6 +1886,7 @@ class GrantsFix2Test(Base):
             "longer closing fence": "```\ncode\n`````\n",
             "closing fence with spaces and a tab": "~~~~\ncode\n~~~~ \t\n",
             "fence with an info string": "```python\ncode\n```\n",
+            "backtick info string with one backtick": "``` see `git push\n",
         }
         for name, body in outside.items():
             with self.subTest(case=name):
@@ -1912,7 +1918,7 @@ class GrantsFix2Test(Base):
         self.assertEqual(grant_line("Authorized actions and constraints: x\nGrants: push release/x\n"),
                          {"refs": set(), "subagents": False,
                           "errors": ["line 2: Grants: line outside the Authorized actions block"]})
-        fenced_quote = OPEN + "x\n```\n" + other_attempt(tid, 1) + "```\n" + \
+        fenced_quote = OPEN + "x\n```\n" + other_attempt(tid, 2) + "```\n" + \
             "Authorized actions and constraints: x\nGrants: push release/x\n"
         self.assertEqual(grant_line(fenced_quote), {"refs": {"release/x"}, "subagents": False, "errors": []})
         inside = AUTH + "x\n" + other_attempt(tid, 2) + "Grants: push release/x\n"
@@ -2019,6 +2025,47 @@ class GrantsFix2Test(Base):
                 self.assertTrue(grants[2]["errors"])
                 self.assertEqual(self.checked(task)["confirmed"],
                                  [{"kind": "push-ref", "ref": "release/x", "at": "2026-12-01T11:40:00+00:00"}])
+
+
+# The rule for every transcript copy, word for word (follow-up of the controller check of #1390).
+COPY_RULE = ("Every copy (`attempt-<n>.jsonl`, each `agent-*.jsonl`) stays in the task directory; the content of no "
+             "copy goes into a repository, a pull request or a report.")
+
+
+class GrantsFollowupTest(Base):
+    """Follow-up of the controller check of #1390."""
+
+    def test_every_transcript_copy_stays_in_the_task_directory(self):
+        """one rule covers the main transcript copy and each sub-agent copy"""
+        text = controller_text(self)
+        flat = " ".join(text.split())
+        self.assertIn(COPY_RULE, flat)
+        copies = flat[flat.index("## Copies and snapshots"):flat.index(COPY_RULE)]
+        self.assertIn("<task-dir>/transcripts/attempt-<n>.jsonl", copies)
+        self.assertIn("`transcripts/attempt-<n>-subagents/`", copies)
+        self.assertLessEqual(len(text.encode("utf-8")), 12288)
+
+    def test_one_trailing_cr_is_dropped_and_documented(self):
+        """brief_line_list drops one trailing CR from each line; CONTROLLER.md and the module comment say so"""
+        self.assertEqual(mm.brief_line_list("a\r\r\nb\r\nc"), ["a\r", "b", "c"])
+        self.assertIn("split at `\\n` alone, one trailing CR per line, one leading BOM dropped",
+                      " ".join(controller_text(self).split()))
+        source = (HERE / "method-metrics.py").read_text(encoding="utf-8")
+        comment = " ".join(line[1:].strip() for line in source.split("\n") if line.startswith("#"))
+        self.assertIn('lines split on "\\n" only, one trailing "\\r" dropped from each line before it is read, one '
+                      'leading BOM dropped', comment)
+
+    def test_opening_line_of_every_worker_role(self):
+        """an opening line counts for any worker role, not only the execution worker"""
+        for role in ("plan-stage", "reviewer"):
+            with self.subTest(role=role):
+                opening = OPEN.replace("execution", role)
+                self.assertEqual(grant_line(opening + "Authorized actions and constraints: x\nGrants: push release/x\n"),
+                                 {"refs": {"release/x"}, "subagents": False, "errors": []})
+                quoted = (AUTH + "x\n" + other_attempt(TID, 2).replace("execution", role)
+                          + "Grants: push release/x\n")
+                self.assertEqual(grant_line(quoted)["errors"],
+                                 ["line 4: Grants: line of a quoted brief (opening line 3)"])
 
 
 class DocumentTest(unittest.TestCase):
