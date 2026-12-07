@@ -261,7 +261,7 @@ its logical state with `linear-state` per [references/linear.md](linear.md).
 On `needs-user`, keep its state and comment with the question. When the owner's
 answer only waits for another ledger task, record `wait-on` (ledger.md) so the
 task leaves Needs you. At every report
-and handoff run `linear-audit`; carry mappings and issue IDs through handoff.
+and handoff run `linear-audit` and `scripts/reconcile-scan.py`; carry mappings and issue IDs through handoff.
 Before a session ends, run `tasks.py linear-audit` and hand over every open parent ticket or
 lagging task explicitly (a parent stayed open for a day during a connector outage).
 
@@ -367,3 +367,17 @@ kind mismatch never authorizes adoption. `needs-user` also requires the explicit
 After closing the pane at `accepted` or `cancelled`, run `scripts/prune.py <task-id> --apply`:
 it removes only rebuildable checkouts and caches and keeps the records and any
 unsaved work (ledger.md, "Local state pruning").
+
+## Reconcile ledger drift
+
+At controller start and before each owner report, run
+`python3 scripts/reconcile-scan.py --owner <verified-owner>`. It is read-only and writes
+`reconcile-report.json` under the state directory. It reports non-terminal tasks whose pull
+requests are all merged (`merged-pr`), `needs-user` tasks idle for 72 hours (`stale`) and
+`linear-audit` lag (`linear-lag`).
+
+Put each finding to the owner in one question: cancel, restart a worker for a normal accept, or
+keep waiting. A waiver needs that answer. Close in this order, one step per call: closing
+comment, Linear state, `linear-state`, then `update`. `needs-user` cannot reach `accepted`
+without a live worker's `observe`; `cancelled` can. When only owner device checks remain after a
+merge, file them as a separate task instead of leaving the merged task in `needs-user`.

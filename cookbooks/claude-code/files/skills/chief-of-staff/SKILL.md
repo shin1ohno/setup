@@ -45,7 +45,7 @@ Use [scripts/tasks.py](scripts/tasks.py) for durable task state (Python 3 stdlib
 no provider SDK). The ledger allocates owned terminals and records receipts;
 quality judgment and armed watches remain the controller's responsibility. Once
 at controller start, run [scripts/prune.py](scripts/prune.py) `--terminal --apply`
-in the background to reclaim checkouts and caches of earlier terminal tasks.
+in the background to reclaim clones and caches of terminal tasks.
 
 ### Read when
 
@@ -61,7 +61,7 @@ in the background to reclaim checkouts and caches of earlier terminal tasks.
 | [references/remote.md](references/remote.md) | remote worker through a saved Herdr machine only |
 | [references/procedures.md](references/procedures.md) | detailed intake, monitoring, cutover, pane-closing, and review procedures |
 | [references/linear.md](references/linear.md) | Linear mapping, parent/child creation, state sync, `linear-audit` |
-| [references/report.md](references/report.md) | fixed one-line-per-task status report layout and owner-facing wording |
+| [references/report.md](references/report.md) | status report layout and owner-facing wording |
 | [references/supervision-handoff.md](references/supervision-handoff.md) | stand-in handoff, decision relay, takeover, failure adoption |
 
 ## Intake and routing
@@ -127,6 +127,7 @@ policy blocks an authorized action, prepare the reviewable result and report the
 exact approval needed; never call it a quality failure or retry it.
 
 Synchronize Linear at every ledger state change and run `tasks.py linear-audit`
+and `scripts/reconcile-scan.py` ([references/procedures.md](references/procedures.md))
 at every report, handoff, and session end ([references/linear.md](references/linear.md)).
 Across compaction or restart, inspect the ledger **and** live state before
 sending input; never adopt another controller's tasks without an explicit
@@ -185,8 +186,7 @@ every handoff, or routine corrections. Notify only on:
 - A blocker requiring the user's intent, credentials, authorization, or budget.
 
 Write every status report (wake reports and status answers included) in the
-fixed one-line-per-task layout of [references/report.md](references/report.md);
-prose outside its code block stays ですます. Keep a daily journal with
+layout of [references/report.md](references/report.md). Keep a daily journal with
 `tasks.py journal --owner <owner> --text "<one line>"` at each report, owner
 decision and task end, and read today's journal after compaction or takeover.
 Record what was already reported to avoid duplicates, and answer explicit status

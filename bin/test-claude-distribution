@@ -188,7 +188,7 @@ Dir.mktmpdir("distribution-graph-") do |home|
       references/hc-route.md references/herdr1-route.md references/ledger.md references/linear.md
       references/procedures.md references/profiles.md references/remote.md references/report.md
       references/supervision-handoff.md scripts/agy.py scripts/board.rb scripts/inbox.py scripts/placement.py
-      scripts/prune.py scripts/quota.py scripts/retire-worker.sh scripts/takeover.py scripts/tasks.py
+      scripts/prune.py scripts/quota.py scripts/reconcile-scan.py scripts/retire-worker.sh scripts/takeover.py scripts/tasks.py
       scripts/watch.py]
     cos_files = graph.rows.select { |kind, name, _|
       kind == "remote_file" && name.start_with?("#{home}/.agents/skills/chief-of-staff/")

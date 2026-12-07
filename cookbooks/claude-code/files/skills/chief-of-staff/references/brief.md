@@ -31,8 +31,9 @@ omits them invites a rejected report (one brief left out the 12-artifact limit
 and its worker returned 20). A brief that says "exactly these changes" can
 still name something a check rejects, so the worker needs the stop rule. The
 Worker rules override the owner's interactive profile, which tells a session to
-merge an approved plan's PR itself and to ask through AskUserQuestion; an
-unattended worker must do neither.
+merge an approved plan's PR itself and to ask through its question tool
+(AskUserQuestion, request_user_input or ask_question); an unattended worker
+must do neither.
 
 Every brief also fills the template's File ownership, Test budget and
 Pre-approved extensions lines; workers asked to widen ownership or test budgets
@@ -227,7 +228,7 @@ worker, never bulk-close a workspace/tab, and never move/rebind a bound worker.
 
 Worker rules:
 - Never call a question tool (AskUserQuestion, ExitPlanMode,
-  request_user_input). Ask only with an inbox `question`.
+  request_user_input, ask_question). Ask only with an inbox `question`.
 - Post `question` for an ambiguity this brief does not settle, a destructive
   step, or three failed hypothesis cycles on one cause. Keep working on
   independent work; when none remains, post `wait --on controller` and end
@@ -244,6 +245,11 @@ Worker rules:
   or apply, post `wait --on controller` and end your turn as above. Post one
   report for each state change, and do not end turns with repeated identical
   waiting text.
+- Read a file that may hold a secret (a token, key, password, credential, or a
+  config that may embed one) only by its shape: key names, counts, sizes and
+  modes (`jq 'keys'`, `wc -c`, `stat`), never its values. Check for a known
+  secret with `grep -c` or `grep -l` and `-F -f <file>`, so the value is never
+  printed.
 - Never merge a pull request or rewrite pushed history; the controller merges.
   Do not push to the default branch or delete branches or worktrees unless
   Authorized actions names it.

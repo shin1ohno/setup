@@ -17,11 +17,11 @@ export FZF_COMPLETION_TRIGGER='--'
 export FZF_DEFAULT_COMMAND='fd --type file'
 export FZF_CTRL_T_COMMAND="$FZF_DEFAULT_COMMAND"
 export FZF_DEFAULT_OPTS=$FZF_DEFAULT_OPTS"
---height=40%
+--height=100%
 --layout=reverse
 --info=inline
 --border
---margin=1
+--margin=0,1
 --padding=1
 --prompt 'All> '
 --header 'CTRL-D: Directories / CTRL-F: Files'

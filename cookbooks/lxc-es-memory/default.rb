@@ -596,6 +596,74 @@ end
   end
 end
 
+# Embedding generation -------------------------------------------------------
+# voyage-4-large vectors live in their own -v4 indices (ai-memory
+# docs/embedding-model-upgrade.md), so the model and the index names must change
+# together, in the server and in every keeper: a keeper left on the old names would
+# write to indices nobody reads. One non-secret EnvironmentFile holds all of them and
+# a drop-in adds it to each unit. Drop-ins are read after the unit file and a later
+# EnvironmentFile= wins, so it overrides memory-v2.env and the inline Environment=
+# lines. Both of those come from human-only paths in ai-memory and stay untouched.
+#
+# ROLLBACK to voyage-3-large: set this to false. It removes the files and restarts the
+# server; writes made while it was true stay in the -v4 indices only.
+embedding_v4 = true
+embedding_v4_env = "#{base_dir}/embedding-v4.env"
+
+# Immediate, unlike the restart: the timers further down may start a keeper in this
+# same converge, and it must already see (or no longer see) the drop-in.
+execute "daemon-reload for embedding-v4 drop-ins" do
+  command "sudo systemctl daemon-reload"
+  action :nothing
+end
+
+file embedding_v4_env do
+  if embedding_v4
+    content <<~ENV
+      EMBEDDING_MODEL=voyage-4-large
+      FACT_INDEX=memory-fact-v4
+      KNOWLEDGE_INDEX=memory-knowledge-v4
+      EPISODE_INDEX=memory-episode-v4
+      SESSION_INDEX=memory-session-v4
+      SESSION_MESSAGE_INDEX=memory-session-message-v4
+      ALL_ALIAS=memory-all-v4
+    ENV
+    owner "root"
+    group "root"
+    mode "644"
+  else
+    action :delete
+  end
+  notifies :run, "execute[reload systemd and restart memory-mcp-v2]"
+end
+
+%w[
+  memory-mcp-v2 memory-keeper-reconcile memory-consolidate memory-session-maint
+  memory-keeper-health
+].each do |svc|
+  dropdir = "/etc/systemd/system/#{svc}.service.d"
+
+  directory dropdir do
+    owner "root"
+    group "root"
+    mode "755"
+    action :create
+  end
+
+  file "#{dropdir}/60-embedding-v4.conf" do
+    if embedding_v4
+      content "[Service]\nEnvironmentFile=#{embedding_v4_env}\n"
+      owner "root"
+      group "root"
+      mode "644"
+    else
+      action :delete
+    end
+    notifies :run, "execute[daemon-reload for embedding-v4 drop-ins]", :immediately
+    notifies :run, "execute[reload systemd and restart memory-mcp-v2]" if svc == "memory-mcp-v2"
+  end
+end
+
 # copytruncate because the fd belongs to PID 1 and neither service can reopen its log;
 # the few lines written between the copy and the truncate are lost. Bound: 14 days plus
 # the live file, about 150 MB at the worst-case proxy rate.

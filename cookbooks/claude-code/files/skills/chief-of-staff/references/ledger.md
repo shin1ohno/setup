@@ -5,7 +5,8 @@
 Run the helper from the loaded skill directory; do not assume a checkout path.
 All commands produce JSON. `COS_STATE_DIR` overrides the default
 `~/.local/state/chief-of-staff`. This private local state is not committed or
-uploaded. Store enough context to resume, but never copy secrets into briefs.
+uploaded. Store enough context to resume, but never copy secrets into briefs,
+and read a file that may hold one only by its shape, as the Worker rules say.
 
 ```text
 # First resolve the project and duplicate-check/create parent and child (linear.md).
