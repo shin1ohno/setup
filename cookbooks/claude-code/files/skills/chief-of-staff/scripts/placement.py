@@ -1924,6 +1924,12 @@ def prepared_worker_argv(plan, attempt):
                 raise ValueError('Claude resume does not match the bound session')
             del prefix[position:position + 2]
         prefix[1:1] = ['--resume', session] if attempt['kind'] == 'claude' else ['resume', session]
+    agent = attempt.get('agent')
+    if attempt.get('kind') == 'claude' and isinstance(agent, str) and agent:
+        if '--name' in prefix:
+            raise ValueError('Claude plan already sets --name')
+        insert_at = 3 if attempt.get('reuse') else 1
+        prefix[insert_at:insert_at] = ['--name', agent]
     return prefix
 
 

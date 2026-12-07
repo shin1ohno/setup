@@ -697,7 +697,8 @@ puts JSON.generate(capture.configs)
             self.addCleanup(shell.terminate)
             original_native = world.native
             native_child = {'process': None}
-            expected_argv = ['claude', '--model', 'sonnet', '--effort', 'medium', '--append-system-prompt-file',
+            expected_argv = ['claude', '--name', reserved['attempts'][-1]['agent'],
+                             '--model', 'sonnet', '--effort', 'medium', '--append-system-prompt-file',
                              str(profiles / 'dev.claude.md'), '--session-id',
                              json.loads(claude_file.read_text())['native_session_id'], 'fixture task']
             def native(argv, **kwargs):

@@ -35,7 +35,7 @@ class CallerTest(unittest.TestCase):
                 with contextlib.redirect_stdout(output): m.main()
                 self.assertEqual(json.loads(output.getvalue()), dict(
                     verified=True, method='hc-foreground-ancestry', server=expected,
-                    terminal_id='t14', owner='hc:' + expected + '#t14'))
+                    terminal_id='t14', owner='hc:' + expected + '#t14', harness='unknown'))
                 self.assertEqual(run.call_count, 2)
                 run.assert_called_with('hc', 'get', '--json', 't14')
                 inventory.assert_not_called()
@@ -196,7 +196,7 @@ class CallerTest(unittest.TestCase):
         for panes, info in [([], self.info), ([self.p], lambda _: {'foreground_processes': []}),
                             ([self.p], lambda _: {'foreground_processes': [{'pid': 42, 'argv': ['zsh']}]})]:
             with tempfile.TemporaryDirectory() as tmp, patch.object(m, 'state_path', return_value=Path(tmp) / 'proof.json'), patch.object(m, 'inventory', return_value=panes), patch.object(m, 'process', side_effect=info), patch('sys.argv', ['caller', 'prepare']):
-                with self.assertRaisesRegex(ValueError, 'no live Codex foreground pane'):
+                with self.assertRaisesRegex(ValueError, 'no live Codex foreground pane.*agy and Claude controllers use resolve'):
                     m.main()
 
     def test_visual_proof_survives_tui_hard_wraps(self):
@@ -228,7 +228,75 @@ class CallerTest(unittest.TestCase):
                 output = io.StringIO()
                 with patch('sys.argv', ['caller', 'verify']), patch.object(m, 'run', return_value=state['marker']), contextlib.redirect_stdout(output):
                     m.main()
-                self.assertEqual(json.loads(output.getvalue())['pane_id'], pane['pane_id'])
+                verified = json.loads(output.getvalue())
+                self.assertEqual(set(verified), {'verified', 'method', 'harness', 'session', 'socket', 'pane_id', 'workspace_id', 'tab_id'})
+                self.assertEqual(verified['pane_id'], pane['pane_id'])
+                self.assertEqual(verified['harness'], 'codex')
                 self.assertFalse(path.exists())
+
+    def test_hc_harness_from_verified_foreground_only(self):
+        cases = [
+            ({'pid': 42, 'name': 'agy', 'argv': ['agy', '--model', 'gemini-4-neon-xhigh']}, 'agy'),
+            ({'pid': 42, 'name': 'claude', 'argv': ['claude']}, 'claude'),
+            ({'pid': 42, 'name': 'codex', 'argv': ['codex']}, 'codex'),
+            ({'pid': 42, 'argv': ['/usr/local/bin/agy', '--prompt-interactive', 'hi']}, 'agy'),
+            ({'pid': 42, 'name': '2.1.330', 'argv': ['/home/u/.local/bin/claude']}, 'claude'),
+            ({'pid': 42, 'name': 'zsh', 'argv': ['zsh']}, 'unknown'),
+            ({'pid': 42}, 'unknown'),
+        ]
+        for fg, expected in cases:
+            terminal = dict(address='t14', state='live', pid=40, foreground=fg)
+            env = dict(HC_TERMINAL_ID='t14', ANTIGRAVITY_AGENT='1', ANTIGRAVITY_CONVERSATION_ID='abc',
+                       CLAUDE_CODE_ENTRYPOINT='cli', CODEX_SESSION_ID='not-a-uuid')
+            with self.subTest(fg=fg), patch.dict(m.os.environ, env, clear=True), \
+                    patch('sys.argv', ['caller', 'resolve']), \
+                    patch.object(m, 'ancestors', return_value={40, 42, 99}), \
+                    patch.object(m, 'run', return_value=json.dumps(terminal)):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    m.main()
+                payload = json.loads(output.getvalue())
+                self.assertEqual(set(payload), {'verified', 'method', 'server', 'terminal_id', 'owner', 'harness'})
+                self.assertEqual(payload['harness'], expected)
+
+    def test_hc_harness_change_during_verification_refuses(self):
+        first = dict(address='t14', state='live', pid=40, foreground={'pid': 42, 'name': 'agy'})
+        second = dict(address='t14', state='live', pid=40, foreground={'pid': 42, 'name': 'claude'})
+        with patch.object(m, 'run', side_effect=[json.dumps(first), json.dumps(second)]):
+            with self.assertRaisesRegex(ValueError, 'changed during verification'):
+                m.hc_identity({'HC_TERMINAL_ID': 't14'}, {40, 42})
+
+    def test_herdr1_inherited_harness_from_foreground_cross_checked_with_agent(self):
+        base_env = dict(HERDR_ENV='1', HERDR_PANE_ID='w1:p1', HERDR_WORKSPACE_ID='w1',
+                        ANTIGRAVITY_AGENT='1', CLAUDE_CODE_ENTRYPOINT='cli', CODEX_SESSION_ID='not-a-uuid')
+        cases = [
+            ('agy', [{'pid': 42, 'argv': ['/opt/bin/agy', '--model', 'm']}], 'agy'),
+            (None, [{'pid': 42, 'argv': ['agy']}], 'agy'),
+            ('claude', [{'pid': 42, 'argv': ['/usr/bin/claude']}, {'pid': 99, 'argv': ['python3', 'caller.py']}], 'claude'),
+            ('codex', [{'pid': 42, 'argv': ['codex']}], 'codex'),
+            ('agy', [{'pid': 42, 'argv': ['zsh']}], 'unknown'),
+            (None, [{'pid': 42, 'argv': ['zsh']}], 'unknown'),
+            ('claude', [{'pid': 42, 'argv': ['agy']}], 'unknown'),
+            ('agy', [{'pid': 42, 'argv': ['agy']}, {'pid': 43, 'argv': ['claude']}], 'unknown'),
+        ]
+        for agent, fg, expected in cases:
+            pane = dict(self.p, session='test')
+            if agent is None:
+                pane.pop('agent', None)
+            else:
+                pane['agent'] = agent
+            info = {'foreground_processes': fg}
+            with self.subTest(agent=agent, fg=fg), patch.dict(m.os.environ, base_env, clear=True), \
+                    patch('sys.argv', ['caller', 'resolve']), \
+                    patch.object(m, 'inventory', return_value=[pane]), \
+                    patch.object(m, 'ancestors', return_value={42}), \
+                    patch.object(m, 'api', return_value={'process_info': info}):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    m.main()
+                payload = json.loads(output.getvalue())
+                self.assertEqual(set(payload), {'verified', 'method', 'harness', 'session', 'socket', 'pane_id', 'workspace_id', 'tab_id'})
+                self.assertEqual(payload['method'], 'foreground-ancestry')
+                self.assertEqual(payload['harness'], expected)
 
 if __name__ == '__main__': unittest.main()
