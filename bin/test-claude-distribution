@@ -240,6 +240,7 @@ PSTACK_CONTENT = {
   "a0ddd1a6e4d5-r1" => "36f94d4d78a1d58fe1ac36c82a9f4ac2fb7468cd372717d73bba6d87edddd873",
   "a0ddd1a6e4d5-r2" => "d0d242d52f73b7d0968aeae6971f5c6ff178885017d551a0612b4a41daa1ad0d",
   "a0ddd1a6e4d5-r3" => "85fced56cf5cb8915ee3820d32bdf8f24721a1cbeeb60621ee0093a6473e3d1a",
+  "a0ddd1a6e4d5-r4" => "eb063934c24bae472e925acfa70a3d5146acf19c43f4096a327014dda2bb2b0d",
 }.freeze
 
 def pstack_content_digest(files_dir, manifest_lines)
