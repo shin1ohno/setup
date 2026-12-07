@@ -38,7 +38,9 @@ file privately inside the local task directory with shell-quoted assignments:
 (from the reservation), `local_dir` (the local task directory returned by new),
 `remote_dir`, `remote_session` (the saved machine profile's pinned session), `session_id` (a fresh UUID for this Claude launch), and, for tests,
 `COS_STATE_DIR`. Export these variables. `remote_dir` must end in
-`/cos-$task-$attempt` under the trusted parent. No spaces/metacharacters are
+`/cos-$task-$attempt` under the trusted parent. That path is a remote working
+directory, not a worker agent name (worker names use
+`cos-<slug>-<id8>-<attempt>`). No spaces/metacharacters are
 allowed in this example's remote paths. Each later block reloads `pane` and
 `workspace` from this attempt's saved allocator response as needed; shell state
 never carries between tool calls. Local `timeout`, `jq`, `scp` and Python 3

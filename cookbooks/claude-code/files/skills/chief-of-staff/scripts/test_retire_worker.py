@@ -17,6 +17,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCRIPT = Path(os.environ.get("RETIRE_WORKER_SCRIPT") or HERE / "retire-worker.sh")
 TASK = "0123456789abcdef"
+TASK8 = TASK[:8]
 OWNER = "hc:fixture#t1"
 SESSION = "fixture"
 ADDRESS = "t9"
@@ -173,8 +174,40 @@ class RetireWorkerTest(unittest.TestCase):
                 self.assertIn("refused", result.stderr)
                 self.assertEqual(self.verbs(calls), ["get"])
 
+    def test_new_slug_and_id8_name_is_accepted(self):
+        valid_names = (
+            f"cos-plan-{TASK8}-1",
+            f"cos-my-slug-2-{TASK8}-99",
+            f"cos-{'a' * 16}-{TASK8}-99",
+            f"cos-a-{TASK8}-1",
+        )
+        for name in valid_names:
+            with self.subTest(name=name):
+                (self.root / "calls.log").write_text("")
+                result, calls = self.run_script(name=name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("rm", self.verbs(calls))
+                self.assertIn("retired:", result.stdout)
+
     def test_foreign_name_is_refused_before_any_change(self):
-        for name in ("cos-fedcba9876543210-1", f"x-cos-{TASK}-1", f"cos-{TASK}", "cos-anchor-1"):
+        bad_names = (
+            "cos-fedcba9876543210-1",
+            "cos-plan-fedcba98-1",
+            f"x-cos-{TASK}-1",
+            f"x-cos-plan-{TASK8}-1",
+            f"cos-{TASK}",
+            f"cos-plan-{TASK8}",
+            f"cos-{TASK}x-1",
+            f"cos-plan-{TASK8}x-1",
+            "cos-anchor-1",
+            f"cos-h-{TASK}",
+            f"cos-Plan-{TASK8}-1",
+            f"cos-1plan-{TASK8}-1",
+            f"cos-a--b-{TASK8}-1",
+            f"cos-plan--{TASK8}-1",
+            f"cos-plan-{TASK8}-0",
+        )
+        for name in bad_names:
             for state in ("live", "finished"):
                 with self.subTest(name=name, state=state):
                     (self.root / "calls.log").write_text("")

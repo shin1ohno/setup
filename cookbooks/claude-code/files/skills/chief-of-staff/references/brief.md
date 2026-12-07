@@ -137,6 +137,12 @@ mark it as already given and tell the worker to recall only for what the brief
 does not give, with search terms that are not already in the brief. SH1-230
 found that recalls in S23, S24 and S28 only repeated what the brief had said.
 
+Worker naming: pass optional `tasks.py new ... --slug <slug>` (1–16 chars
+matching `^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`; derived from `--topic` when
+omitted, falling back to `task`). Fresh attempts are named
+`cos-<slug>-<id8>-<attempt>` (`id8` is `task["id"][:8]`, total ≤ 32 chars);
+`--reuse-agent` keeps the previous worker name.
+
 ```text
 You are the execution worker for task <id>, attempt <n>.
 The Chief of Staff controller handles the user and final acceptance. Do not
