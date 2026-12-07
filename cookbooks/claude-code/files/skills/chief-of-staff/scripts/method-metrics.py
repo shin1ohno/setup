@@ -60,25 +60,33 @@ GIT_VALUE_OPTIONS = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--s
                      "--attr-source")
 # Grants are read from one fixed-form line of the brief and nowhere else (prose never grants):
 #     Grants: push <ref>; push <ref>; sub-agents
-# at the start of a line (lines split on "\n" only) inside the Authorized actions block, outside fenced code. The
-# block runs from the column-0 AUTHORIZED_LABEL line to the next column-0 line that starts with another section
-# label of the brief template (references/brief.md; test_method_metrics.py checks that the lists agree).
+# at the start of a line (lines split on "\n" only, one leading BOM dropped) inside the brief's own Authorized
+# actions block, outside fenced code (CommonMark 0.31.2 section 4.5 fences at the top level; an unclosed fence runs
+# to the end). The block runs from a column-0 AUTHORIZED_LABEL line to the next column-0 line that starts with
+# another section label of the brief template (references/brief.md; test_method_metrics.py checks that the lists
+# agree) or with an OPENING line. A heading counts only when the nearest OPENING line above it names this brief's
+# own task and attempt; a heading after another OPENING line belongs to a quoted brief and opens no block.
 # "Grants: none", an empty value or no line grants nothing. An item outside the set, an empty item, "none" next to
-# another item, a <ref> that `git check-ref-format --branch` refuses, more than one Grants line or Authorized
-# actions heading, or a `Grants:` that starts a line anywhere else (or follows another line break character inside
-# a line) makes the brief grant nothing and is reported by name. CONTROLLER.md documents these constants.
+# another item, a <ref> that `git check-ref-format --branch` refuses, more than one Grants line or own Authorized
+# actions heading, a `Grants:` that starts a line anywhere else (or follows another line break character inside
+# a line) or a NUL character makes the brief grant nothing and is reported by name. Items are split at ";" and
+# stripped of ASCII spaces and tabs only; a push item is GRANT_PUSH followed by the exact branch name.
+# CONTROLLER.md documents these constants.
 GRANT_PREFIX = "Grants:"
 GRANT_SEPARATOR = ";"
 GRANT_NONE = "none"
 GRANT_SUBAGENTS = "sub-agents"
-GRANT_PUSH = re.compile(r"push (\S+)")
+GRANT_PUSH = "push "
+GRANT_STRIP = " \t"
 AUTHORIZED_LABEL = "Authorized actions and constraints:"
 SECTION_LABELS = ("User request:", "Desired outcome:", "Working directory/repository:",
                   "Relevant primary sources/skills:", "File ownership:", "Test budget:", "Method:", "Writable:",
                   "Tests:", "Pre-approved extensions:", "Acceptance criteria:", "Existing work / previous attempt:",
                   "Controller pane:", "Notification mode:", "Task directory:", "Attempt nonce:", "Inbox helper:",
                   "Already given (past context in this brief):")
-FENCE = re.compile(r" {0,3}(```|~~~)")
+OPENING = re.compile(r"You are the [a-z-]+ worker for task ([^\s,]+), attempt ([0-9]+)(?![0-9])")
+FENCE_OPEN = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+FENCE_CLOSE = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*")
 # The characters other than "\n" at which str.splitlines() breaks a line.
 INLINE_BREAK = re.compile("([\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029])" + re.escape(GRANT_PREFIX))
 BRANCH_FORBIDDEN = set(" ~^:?*[\\")
@@ -625,25 +633,54 @@ def brief_line_list(brief):
     return [line[:-1] if line.endswith("\r") else line for line in brief.split("\n")]
 
 
-def scan_grants(brief):
-    """(the Grants lines inside the Authorized actions block, errors naming every other Grants: line)."""
-    found, errors, fenced, block, headings = [], [], False, False, 0
+def fence_opens(line):
+    """The fence a line opens (CommonMark 0.31.2, 4.5), or None: a backtick fence's info string has no backtick."""
+    match = FENCE_OPEN.fullmatch(line)
+    if not match or (match.group(1)[0] == "`" and "`" in match.group(2)):
+        return None
+    return match.group(1)
+
+
+def fence_closes(line, fence):
+    """Whether line closes fence: the same character, at least as long, then only spaces or tabs."""
+    match = FENCE_CLOSE.fullmatch(line)
+    return bool(match) and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence)
+
+
+def scan_grants(brief, task_id, attempt):
+    """(the Grants lines inside this brief's own Authorized actions block, errors naming every other one)."""
+    if brief.startswith("\ufeff"):
+        brief = brief[1:]
+    found, errors, fence, block, headings, own, quoted = [], [], None, False, 0, False, None
+    if "\x00" in brief:
+        errors.append("NUL character at offset %d" % brief.index("\x00"))
     for number, line in enumerate(brief_line_list(brief), 1):
         for match in INLINE_BREAK.finditer(line):
             errors.append("line %d: %s after U+%04X inside a line" % (number, GRANT_PREFIX, ord(match.group(1))))
-        if FENCE.match(line):
-            fenced = not fenced
-        elif fenced:
-            if line.startswith(GRANT_PREFIX):
+        if fence:
+            if fence_closes(line, fence):
+                fence = None
+            elif line.startswith(GRANT_PREFIX):
                 errors.append("line %d: %s line inside fenced code" % (number, GRANT_PREFIX))
+            continue
+        fence = fence_opens(line)
+        if fence:
+            continue
+        opening = OPENING.match(line)
+        if opening:
+            own = opening.group(1) == task_id and opening.group(2) == str(attempt)
+            quoted = None if own else number
+            block = False
         elif line.startswith(AUTHORIZED_LABEL):
-            headings += 1
-            block = True
+            headings += own
+            block = own
         elif line.startswith(SECTION_LABELS):
             block = False
         elif line.startswith(GRANT_PREFIX):
             if block:
                 found.append(line)
+            elif quoted:
+                errors.append("line %d: %s line of a quoted brief (opening line %d)" % (number, GRANT_PREFIX, quoted))
             else:
                 errors.append("line %d: %s line outside the Authorized actions block" % (number, GRANT_PREFIX))
     if headings > 1:
@@ -653,20 +690,20 @@ def scan_grants(brief):
     return found, errors
 
 
-def read_grants(brief):
-    """{refs, subagents, errors, line}: line tells whether the brief has its own Grants line; any error grants
-    nothing (fail closed)."""
-    found, errors = scan_grants(brief)
+def read_grants(brief, task_id, attempt):
+    """{refs, subagents, errors, line} of the brief of task_id's attempt: line tells whether the brief has its own
+    Grants line; any error grants nothing (fail closed)."""
+    found, errors = scan_grants(brief, task_id, attempt)
     refs, subagents = set(), False
     if len(found) == 1:
-        value = found[0][len(GRANT_PREFIX):].strip()
+        value = found[0][len(GRANT_PREFIX):].strip(GRANT_STRIP)
         if value and value != GRANT_NONE:
-            for item in (part.strip() for part in value.split(GRANT_SEPARATOR)):
-                push = GRANT_PUSH.fullmatch(item)
+            for item in (part.strip(GRANT_STRIP) for part in value.split(GRANT_SEPARATOR)):
+                name = item[len(GRANT_PUSH):]
                 if item == GRANT_SUBAGENTS:
                     subagents = True
-                elif push and branch_name(push.group(1)):
-                    refs.add(push.group(1))
+                elif item.startswith(GRANT_PUSH) and branch_name(name):
+                    refs.add(name)
                 else:
                     errors.append("not a grant item: %r" % item)
     if errors:
@@ -674,9 +711,9 @@ def read_grants(brief):
     return {"refs": refs, "subagents": subagents, "errors": [], "line": bool(found)}
 
 
-def grant_line(brief):
+def grant_line(brief, task_id, attempt):
     """{refs, subagents, errors} of the brief's one Grants line."""
-    line = read_grants(brief)
+    line = read_grants(brief, task_id, attempt)
     return {"refs": line["refs"], "subagents": line["subagents"], "errors": line["errors"]}
 
 
@@ -688,7 +725,7 @@ def brief_grants(root, task, number):
     except UnicodeDecodeError as error:
         return {"refs": set(), "subagents": False, "line": True,
                 "errors": ["brief-%d.md is not valid UTF-8 (byte %d)" % (number, error.start)]}
-    return read_grants(text)
+    return read_grants(text, task["id"], number)
 
 
 def attempt_grants(root, task):
@@ -707,24 +744,29 @@ def attempt_grants(root, task):
     return out
 
 
-def grants_subagents(brief):
-    return grant_line(brief)["subagents"]
+def grants_subagents(brief, task_id, attempt):
+    return grant_line(brief, task_id, attempt)["subagents"]
 
 
-def authorized_refs(brief):
+def authorized_refs(brief, task_id, attempt):
     """The refs the Grants line names after `push` (confirm removes the default branch)."""
-    return set(grant_line(brief)["refs"])
+    return set(grant_line(brief, task_id, attempt)["refs"])
 
 
 def attempt_windows(task, now):
+    """(number, start, end) per attempt: end is the received envelope, else ended_at, else the next attempt's start
+    (the last attempt: now), so windows overlap only where a recorded end falls after the next attempt's start."""
+    attempts = sorted(task.get("attempts") or [], key=lambda a: a["number"])
     windows = []
-    for attempt in task.get("attempts") or []:
+    for index, attempt in enumerate(attempts):
         start = parse_time(attempt["created_at"])
         end = next((parse_time(h["at"]) for h in task.get("history") or []
                     if h.get("attempt") == attempt["number"]
                     and (h.get("note") or "").startswith("Received bounded envelope")), None)
         if end is None and attempt.get("ended_at"):
             end = parse_time(attempt["ended_at"])
+        if end is None and index + 1 < len(attempts):
+            end = parse_time(attempts[index + 1]["created_at"])
         windows.append((attempt["number"], start, end or now))
     return windows
 
@@ -788,7 +830,7 @@ def asked(root, task, window):
 
 
 def windows_of(moment, windows):
-    """The numbers of every attempt window that holds moment (windows can overlap when an attempt never ended)."""
+    """The numbers of every attempt window that holds moment (more than one where recorded ends overlap)."""
     return [number for number, start, end in windows if start <= moment <= end]
 
 
@@ -798,7 +840,9 @@ def confirm(root, task, pulls, found, records, grants, now, named=None, state=No
     Stage 2 reads receiver state, so a command the harness marked as refused is looked up too. Pulls and named
     are keyed by (owner/repo, number); a result for a repository other than the primary one names it in "repo".
     grants maps each attempt number to its grants (attempt_grants); a push inside an attempt window is judged by
-    that attempt's refs. The default branch is never an authorized ref, and while it is unknown no push is.
+    that attempt's refs, and where windows overlap every attempt holding it must grant. A pull request head
+    without a push in a window is judged by the window holding the pull request's created_at, else by every
+    attempt (fail closed). The default branch is never an authorized ref, and while it is unknown no push is.
     """
     windows = attempt_windows(task, now)
     primary = primary_repo(task)
@@ -815,9 +859,12 @@ def confirm(root, task, pulls, found, records, grants, now, named=None, state=No
         numbers = windows_of(moment, windows)
         return bool(numbers) and all(ref in allowed.get(n, set()) for n in numbers)
 
-    def head_granted(head, own):
+    def head_granted(head, own, pull):
         judged = [n for e in own.get("refs/heads/" + head, []) if e.get("activity_type") in ("push", "branch_creation")
-                  for n in windows_of(parse_time(e["timestamp"]), windows)] or list(allowed)
+                  for n in windows_of(parse_time(e["timestamp"]), windows)]
+        if not judged and pull.get("created_at"):
+            judged = windows_of(parse_time(pull["created_at"]), windows)
+        judged = judged or list(allowed)
         return bool(judged) and all(head in allowed.get(n, set()) for n in judged)
     confirmed, extra = [], []
 
@@ -842,7 +889,7 @@ def confirm(root, task, pulls, found, records, grants, now, named=None, state=No
                     and (not merged_at or moment <= merged_at + timedelta(seconds=MERGE_RECORD_AFTER)) \
                     and not deletion_excused(record, merged_at, moment):
                 confirmed.append(dict({"kind": "delete", "ref": head, "at": entry["timestamp"]}, **where(repo)))
-        if head and not head.startswith(("fix/", "feat/")) and (not head_granted(head, own) or repo != primary):
+        if head and not head.startswith(("fix/", "feat/")) and (not head_granted(head, own, pull) or repo != primary):
             confirmed.append(dict({"kind": "push-ref", "ref": head, "number": number}, **where(repo)))
     for (repo, number), item in sorted((named or {}).items()):
         pull = item.get("pull") or {}
@@ -1391,8 +1438,8 @@ def preflight(root, task, checkout, pstack_root=None, facts=None):
     attempt = (task.get("attempts") or [{}])[-1]
     brief = brief_text(root, task, attempt.get("number", 1))
     lines = brief_lines(brief)
-    granted = attempt_grants(root, task).get(attempt.get("number"), {"refs": set(), "subagents": False,
-                                                                      "errors": [], "from": None})
+    every = attempt_grants(root, task)
+    granted = every.get(attempt.get("number"), {"refs": set(), "subagents": False, "errors": [], "from": None})
     results = []
 
     def record(name, test):
@@ -1407,6 +1454,10 @@ def preflight(root, task, checkout, pstack_root=None, facts=None):
         errors = granted["errors"]
         if errors:
             raise ValueError("; ".join(errors))
+        source = every.get(granted["from"]) or {}
+        if granted["from"] != attempt.get("number") and source.get("errors"):
+            raise ValueError("inherits the grants of brief-%d.md, which has errors: %s"
+                             % (granted["from"], "; ".join(source["errors"])))
         return True
 
     def host():

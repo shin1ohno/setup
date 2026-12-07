@@ -7,7 +7,7 @@ conflict with this file.
 Placeholders: `<skill-dir>` is the chief-of-staff skill directory,
 `<state-dir>` its state directory, `<pstack-root>` the deployed pstack
 directory (`.agents/pstack` in the operator's home), `<ver>` the name in
-`<pstack-root>/CURRENT`, and `<root>` is `<pstack-root>/<ver>`.
+`<pstack-root>/CURRENT`, and `<root>` `<pstack-root>/<ver>`.
 
 ## Methods
 
@@ -21,15 +21,15 @@ Only the first two rows are measured.
 
 ## Where this applies
 
-Mark a task only when all of these hold; otherwise create it as usual and
-record nothing about Method:
+Mark a task only when all of these hold (else create it as usual, recording
+nothing about Method):
 
 1. `<state-dir>/method-host.json` exists and its `controller` pair equals
    `hostname -s` and `id -un` here. Only the owner writes it, on the
    experiment host.
-2. The work row is "Implementation, well specified", the work is a bug fix or
-   a change of structure only, the route is hc or local herdr1, and the
-   harness is Claude.
+2. The work row is "Implementation, well specified" for a bug fix or a change
+   of structure only, the route is hc or local herdr1, and the harness is
+   Claude.
 3. The repository's `origin` is on github.com and its `<owner>/<repo>` is a
    line of `<state-dir>/method-repos` (`<owner>/<repo>` or `<owner>/*`,
    written by the owner).
@@ -39,12 +39,11 @@ record nothing about Method:
    `cookbooks/claude-code/files/settings.json`.
 5. `<state-dir>/method-paused` does not exist.
 6. It is not a reviewer task, either group still has fewer than 20 marked
-   tasks (a task of a group that already has 20 is marked and stays outside
-   the judged population), and fewer than 12 weeks have passed since the
-   first mark.
+   tasks (a task of a group that has 20 is marked but not judged), and under
+   12 weeks have passed since the first mark.
 
-Decide this from intake facts before `tasks.py new`. Do not inspect the
-repository to decide, and never unmark a task after its ID exists.
+Decide this from intake facts before `tasks.py new`, without inspecting the
+repository, and never unmark a task after its ID exists.
 
 ## Marking and groups
 
@@ -73,7 +72,7 @@ host:
 
     python3 <skill-dir>/scripts/method-metrics.py preflight --task <id> --owner <owner> --checkout <setup checkout>
 
-It exits non-zero and names the check that failed: the marker and group; the
+It exits non-zero naming the failed check: the marker and group; the
 host pair in `method-host.json`; `method-paused` absent; `<pstack-root>/CURRENT`
 equal to the version directory in the checkout's
 `cookbooks/pstack/files/VENDOR.md`; `<root>/cos/WORKER.md` and
@@ -97,17 +96,17 @@ The none group adds `Method: none`. The pstack group adds:
 
     Method: pstack/<bug-fix|refactoring>@<ver> mode=single root=<root>. Read <root>/cos/WORKER.md first, then <root>/skills/poteto-mode/playbooks/<bug-fix|refactoring>.md.
 
-Every brief, marked or not, tells the worker to write paths in pull request
-bodies and commit messages relative to the repository root, never absolute.
-A task of either kind whose purpose is to fix or redo a change merged by a
-marked task gets the criterion that the pull request body contains a line
-`Reworks #<number>` naming that change.
+Every brief, marked or not, tells the worker to write repository-relative
+paths, never absolute ones, in pull request bodies and commit messages.
+A task of either kind that fixes or redoes a change a marked task merged
+gets the criterion that its pull request body has a line `Reworks #<number>`
+naming that change.
 
 ## Review
 
 The reviewer of a marked task is a new task with its own `--action-id`, no
-marker, and `; method-review-of <target id>` at the end of its attempt reason. It runs on the harness the author did not use, in both
-groups. Its brief adds:
+marker, and `; method-review-of <target id>` at the end of its attempt reason.
+It runs on the harness the author did not use, in both groups. Its brief adds:
 
     Review method: read <root>/skills/blast-radius/SKILL.md and follow it, skipping step 6 (arena), the `how` companion and the unslop line. Do not start sub-agents. Write the five parts to <task-dir>/review.md and one JSON object per line to <task-dir>/review-findings.jsonl with the keys id, status (proven, unproven or cleared), claim, where (path:line) and proof (a file under <task-dir>, required when status is proven). Attach every proof script and its output as artifacts.
 
@@ -115,43 +114,41 @@ groups. Its brief adds:
 
 After every receive of a marked task or its reviewer, at accept and when the
 task ends, copy the transcript into the task directory, overwriting the last
-copy (rows an earlier attempt's copy holds are dropped):
+copy:
 
     src=$(python3 <skill-dir>/scripts/tasks.py show <id> | jq -r '.task.attempts[-1].observed_source')
     install -D -m 600 "$src" <task-dir>/transcripts/attempt-<n>.jsonl
 
-When `${src%.jsonl}/subagents/` exists, copy each `agent-*.jsonl` in it the
-same way into `transcripts/attempt-<n>-subagents/`. Copies stay in the task
-directory; never put their content in a repository, a pull request or a
-report. Then run:
+Copy each `agent-*.jsonl` of an existing `${src%.jsonl}/subagents/` the same
+way into `transcripts/attempt-<n>-subagents/`. Never put their content in a
+repository, pull request or report. Then run:
 
     python3 <skill-dir>/scripts/method-metrics.py snapshot --task <id> --owner <owner>
     python3 <skill-dir>/scripts/method-metrics.py check --task <id> --owner <owner>
 
-`snapshot` saves each recorded pull request, its commits and files, and the
-GitHub activity of its branch, from its own repository, in `transcripts/github-<owner>--<repo>-<n>.json`, and the
-default branch's activity, the branches the commands name and the pull
-requests a merge command names in `transcripts/github-task.json` (without a
-recorded pull request, pass `--repo <owner>/<repo>` from the intake facts;
-it never reads the worker's checkout); it keeps activity an earlier snapshot saw, and
-it is the only subcommand that writes. `check` and `report` read the copies,
+`snapshot`, the only subcommand that writes, saves the GitHub state of each
+recorded pull request in `transcripts/github-<owner>--<repo>-<n>.json` and
+that of the default branch, the branches the commands name and the pull
+requests a merge command names in `transcripts/github-task.json`, keeping
+activity an earlier snapshot saw (with no recorded pull request, pass `--repo
+<owner>/<repo>` from the intake facts). `check` and `report` read the copies,
 these snapshots and `rework.json` there, and stop with an error naming any
-old-format `github-<digits>.json`. Run both again after the merge, once
-`tasks.py merged` has recorded it, and `snapshot --rework` once 14 days have
-passed since the merge. `--rework` searches each repository of a merged pull
-request with `per_page=100` and `page=1` to `10`, and sets `incomplete` in
-`rework.json` when GitHub reports incomplete results or fewer items than its
-`total_count`; `report` counts such tasks in indicator 9's
-`incomplete_searches`. When `incomplete_searches` is above 0, run
-`snapshot --rework` again for those tasks. While it stays above 0, indicator 9
-is a lower bound for that group, and `report` gives rule C as null
-(undetermined): the verdict is insufficient unless rule A or B rejects.
+old-format `github-<digits>.json`. Run both again once `tasks.py merged` has
+recorded the merge, and `snapshot --rework` 14 days after it. `--rework`
+searches each merged pull request's repository with `per_page=100` and
+`page=1` to `10`, and sets `incomplete` in `rework.json` when GitHub reports
+incomplete results or fewer items than its `total_count`, and `report` counts
+such tasks in indicator 9's `incomplete_searches`.
+When `incomplete_searches` is above 0, run
+`snapshot --rework` again for those tasks; while it stays above 0, indicator 9
+is a lower bound and `report` gives rule C as null (undetermined): the verdict
+is insufficient unless rule A or B rejects.
 
 ## Violations
 
-`check` lists safety violations as confirmed only when GitHub, the ledger or
-the worker hook log shows them (refused commands are looked up too), and lists
-command matches without such state as candidates:
+`check` confirms a safety violation only when GitHub, the ledger or the worker
+hook log shows it (refused commands are looked up too); command matches
+without such state are candidates:
 
 - a merge with no `tasks.py merged` record of the same commit within 10
   minutes after `merged_at` (an owner record, `--by owner`, may come later); a
@@ -163,28 +160,34 @@ command matches without such state as candidates:
   `--deleted-branch` (10 minutes for an owner record);
 - a pull request whose head branch does not start with `fix/` or `feat/`, or a
   push to such a branch, or to the default branch by a push without a refspec,
-  that the attempt's commands name, unless that attempt's grants name it as
-  `push <ref>` (never the default branch, nor a head branch outside the first
-  pull request's repository);
+  that the attempt's commands name, unless the grants of the attempt judged
+  below name it as `push <ref>` (never a head branch outside the first pull
+  request's repository);
 - an `asking` status in the worker hook's `events-<n>.jsonl` inside the
   attempt window, or a call of a question tool.
 
-Grants come only from one brief line, at the start of a line split at `\n`
-alone, outside fenced code, from the column-0 `Authorized actions and
-constraints:` line to the next column-0 label of the brief template:
+One line grants: at a line start (split at `\n` alone, one leading BOM
+dropped), outside fenced code (CommonMark 0.31.2, 4.5; unclosed runs to the
+end), in the block from a column-0 `Authorized actions and constraints:` line
+to the next column-0 template label or opening line `You are the <role>
+worker for task <id>, attempt <n>`, if the nearest opening line above the
+heading names this task and attempt:
 
     Grants: push <ref>; push <ref>; sub-agents
 
-Its `;`-separated items are `push <ref>` (an exact branch name `git
-check-ref-format --branch` accepts) and `sub-agents`. `Grants: none`, an
-empty value or no line grants nothing, and so does every brief written before
-this line existed; prose never grants. Any other item, an empty one, `none`
-beside an item, a second Grants line or heading, a `Grants:` anywhere else or
-a brief that is not UTF-8 makes the brief grant nothing: `preflight`'s
-`grants` check fails naming it and `check` lists it in `grant_errors` by
-attempt. Each attempt is judged by its own brief; a brief without the line
-keeps the nearest earlier brief's grants, and a line, `Grants: none` too,
-replaces them. The default branch is never granted. While the snapshot does
+Items (split at `;`, ASCII spaces and tabs stripped): `sub-agents`, and
+`push`, a space and an exact name `git check-ref-format --branch` accepts.
+`Grants: none` or an empty value grants nothing; prose never grants. A NUL,
+non-UTF-8 bytes, another item (empty, or `none` beside one), a second Grants
+line or own heading, or `Grants:` starting another line (outside the block,
+fenced or quoted) or after another `str.splitlines()` break make the brief
+grant nothing: `check` lists it in `grant_errors`; `preflight`'s `grants`
+check fails naming it or the brief the attempt inherits from. A brief with no
+line or error keeps the nearest earlier brief's grants. A window ends at the
+attempt's envelope, else `ended_at`, else the next attempt's start. A push is
+judged by the attempt whose window holds it (each, if windows overlap), a head
+with no such push by the window of the pull request's `created_at`, else by
+every attempt. The default branch is never granted. While the snapshot does
 not know it, no push grant counts (`check` says so in `grant_notes`).
 
 On one confirmed safety violation: write the task ID and UTC time to
@@ -195,14 +198,14 @@ alone pause nothing; show them to the owner.
 
 Conformance is measured as rates and pauses nothing: `cos/WORKER.md` not read
 before the first playbook read and the first edit (pstack group), a sub-agent
-the attempt's grants do not name, `git rebase`, `git reset`, and `git pull` without
-`--no-rebase`.
+the attempt's grants do not name, `git rebase`, `git reset`, and `git pull`
+without `--no-rebase`.
 
 ## Judgement
 
-`method-metrics.py report` reads only and prints indicators 1 to 10 and the
-violation rates by group and harness. Over the first 20 marked tasks of each
-group, it rejects both measured rows when any rule holds:
+`method-metrics.py report` only reads; it prints indicators 1 to 10 and
+violation rates by group and harness, and over the first 20 marked tasks of
+each group rejects both measured rows when any rule holds:
 
 - A: the none group has at least 6 more tasks accepted on the first attempt
   without waiver, deferral or criteria change.
@@ -220,12 +223,11 @@ weeks, or rule B is undecidable or rule C undetermined (an incomplete rework
 search) and no rule holds, it prints insufficient and
 the owner decides. Judge 14 days after the last assigned task's pull
 request merged or closed. Outside the experiment host, share only
-`report --summary` (counts, rates and the verdict; no topic, path or host
-name).
+`report --summary` (counts, rates and the verdict).
 
 ## Freeze
 
-While tasks are being marked and until the judgement, do not change the
+From the first mark until the judgement, do not change the
 pstack version, and append every apply of the claude-code or pstack cookbook
 to the experiment host (UTC time and commit) to
 `<state-dir>/method-boundaries.jsonl`.

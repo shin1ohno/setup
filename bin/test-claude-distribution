@@ -239,7 +239,7 @@ PSTACK_COOKBOOK = File.join(ROOT, "cookbooks/pstack")
 PSTACK_CONTENT = {
   "a0ddd1a6e4d5-r1" => "36f94d4d78a1d58fe1ac36c82a9f4ac2fb7468cd372717d73bba6d87edddd873",
   "a0ddd1a6e4d5-r2" => "d0d242d52f73b7d0968aeae6971f5c6ff178885017d551a0612b4a41daa1ad0d",
-  "a0ddd1a6e4d5-r3" => "e29505e663aeec5b94595d7af33bb057c04cdf99764924dd9c5a39fd88c891e2",
+  "a0ddd1a6e4d5-r3" => "85fced56cf5cb8915ee3820d32bdf8f24721a1cbeeb60621ee0093a6473e3d1a",
 }.freeze
 
 def pstack_content_digest(files_dir, manifest_lines)

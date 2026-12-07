@@ -3,9 +3,13 @@
 ## chief-of-staff tests: two environment failures in the cos-ledger-tests suite (Low)
 
 - **Failure class**: two pre-existing failures that come from the test
-  environment, not from the code. (1) Subprocess calls with a 10-second
-  timeout run out under load in `test_envelopes.py`, `test_takeover.py` and
-  the quota lease test of `test_worker_placement.py`. (2) The AF_UNIX
+  environment, not from the code. (1) Under load, the two subprocess calls
+  with a 10-second timeout (`test_envelopes.py:51`, `test_takeover.py:96`)
+  run out, and `test_worker_placement.py`'s
+  `test_auto_worker_start_journals_intent_and_reads_native_process` fails with
+  `quota selection lease expired or is invalid`: the quota selection lease
+  expires 60 seconds of wall-clock time after the quota observation
+  (`tasks.py:1650`), and no subprocess timeout controls it. (2) The AF_UNIX
   sockets of `test_envelope_files.py` fail to bind when `TMPDIR` is longer
   than about 75 characters, because a socket path is limited to 108 bytes.
   Both reproduce on main and pass in CI (seen during the fix of PR #1383).
@@ -13,8 +17,11 @@
   so a real failure is easy to dismiss with them.
 - **First step**: in `test_envelope_files.py`, create the socket directory
   with `tempfile.mkdtemp(dir="/tmp")` when `len(os.environ.get("TMPDIR",
-  ""))` is over 60, and raise the three 10-second subprocess timeouts to a
-  module constant read from `COS_TEST_TIMEOUT` (default 10). Close when the
+  ""))` is over 60; raise the two 10-second subprocess timeouts to a module
+  constant read from `COS_TEST_TIMEOUT` (default 10); and run the lease test
+  on a clock frozen at the quota observation (a fixed variant of
+  `shifted_clock`, `test_worker_placement.py:4052`), so the 60-second lease
+  cannot run out between the observation and the start. Close when the
   suite passes with a 98-character `TMPDIR` and under `stress -c <cores>`.
 
 ## chief-of-staff ledger: a merged needs-user task cannot be accepted (Low)
