@@ -34,11 +34,6 @@
       "node": "lxc_dev.tailscale_tag",
       "required": false,
       "default": "tag:dev-host"
-    },
-    "unit_prefix": {
-      "type": "string",
-      "node": "lxc_dev.unit_prefix",
-      "derive": "format:lxc-<key>"
     }
   },
   "needs": {

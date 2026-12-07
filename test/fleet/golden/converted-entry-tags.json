@@ -1,0 +1,4 @@
+{
+  "monitoring": {"tags": ["lxc", "monitoring"], "inputs": ["aws_billing", "prometheus", "stack_monitoring", "synthetics"]},
+  "pro-dev": {"tags": ["lxc", "pro-dev", "dev-workstation"], "inputs": []}
+}

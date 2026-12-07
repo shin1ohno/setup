@@ -2,6 +2,7 @@
 
 require "minitest/autorun"
 require "erb"
+require "json"
 
 ROOT = File.expand_path("../../..", __dir__)
 
@@ -53,6 +54,21 @@ class Resource
   def respond_to_missing?(*, **) = true
 end
 
+# Records the node attributes each role finds when the engine includes it.
+class EngineContext
+  attr_reader :seen_by
+
+  def initialize
+    @attributes = {}
+    @seen_by = {}
+  end
+
+  def node = self
+  def reverse_merge!(attributes) = @attributes = attributes.merge(@attributes)
+  def include_role(name) = @seen_by[name] = @attributes
+  def include_cookbook(_name) = nil
+end
+
 class HistoryConfigTest < Minitest::Test
   def test_opted_in_nodes_render_owned_config
     %w[linux darwin].each do |platform|
@@ -73,9 +89,17 @@ class HistoryConfigTest < Minitest::Test
     end
   end
 
-  def test_pro_dev_opt_in_precedes_role
-    source = File.read(File.join(ROOT, "pve/lxc-pro-dev.rb"))
-    assert_operator source.index("herdr_core: { manage_history: true }"), :<, source.index('include_cookbook "lxc-dev-workstation"')
+  # The dev-workstation role opts in by its default, and the engine sets every
+  # parameter before it includes a role.
+  def test_dev_workstation_opt_in_precedes_role
+    load File.join(ROOT, "lib/fleet/slice.rb")
+    load File.join(ROOT, "lib/fleet/converge.rb")
+    slice = Fleet::Converge.legacy_slice(
+      role_files: Fleet::Converge.load_roles(File.join(ROOT, "roles")), machine: "host-a", roles: ["dev-workstation"]
+    )
+    engine = EngineContext.new
+    Fleet::Converge.apply(engine, slice)
+    assert_equal true, engine.seen_by.fetch("dev-workstation").dig("herdr_core", "manage_history")
   end
 
   def test_herdr_render_preserves_other_keys

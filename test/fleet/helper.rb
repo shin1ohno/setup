@@ -6,6 +6,7 @@
 # edit (which must match exactly once), reruns the same test file against the
 # copy, and FAILS unless the mutant makes at least one case fail. A mutant
 # that passes means the suite cannot see what it claims to test.
+require "etc"
 require "fileutils"
 require "json"
 require "open3"
@@ -21,8 +22,9 @@ module FleetTest
   # The tree under test: the repository, or a mutant copy of it.
   ROOT = ENV["FLEET_ROOT"] || REPO
   FIXTURES = "#{ROOT}/test/fleet/fixtures".freeze
-  COPIED = %w[bin/fleet-plan bin/fleet-catalog bin/audit-cookbook-reachability lib/fleet test/fleet roles pve
-              cookbooks/lxc-monitoring cookbooks/functions cookbooks/auto-mitamae-orchestrator/files/hosts.json
+  COPIED = %w[bin/fleet-plan bin/fleet-catalog bin/audit-cookbook-reachability converge.rb lib/fleet test/fleet roles pve
+              cookbooks/lxc-monitoring cookbooks/functions cookbooks/host-profile cookbooks/gate-report
+              cookbooks/auto-mitamae-orchestrator/files/hosts.json
               config/host-policy.json cookbooks/ssh-keys/files/aws-config.json].freeze
   @failed = []
 
@@ -58,6 +60,27 @@ module FleetTest
     Dir.glob("#{ROOT}/roles/*/role.json").sort.map { |f| JSON.parse(File.read(f)) }
   end
 
+  # Records the arguments a shim (pve/*.rb) passes to fleet_legacy_entry.
+  class ShimArgs
+    attr_reader :args
+
+    def include_recipe(_path); end
+
+    def node
+      { profile: { ip: "198.51.100.99" } }
+    end
+
+    def fleet_legacy_entry(**args)
+      @args = args
+    end
+  end
+
+  def self.shim_args(path)
+    shim = ShimArgs.new
+    shim.instance_eval(File.read(path), path)
+    shim.args
+  end
+
   def self.copy_tree(dest)
     COPIED.each do |rel|
       src = "#{REPO}/#{rel}"
@@ -70,33 +93,47 @@ module FleetTest
   # [[name, [[relative path, from, to, :all?], ...]], ...] for several edits.
   # Each edit must match exactly once unless marked :all (then at least once).
   # from = nil creates the file with the content `to` (it must not exist yet).
+  # Mutants run on up to four threads and are reported in list order.
   def self.positive_controls(test_file, mutants)
     return if ENV["FLEET_ROOT"]
-    mutants.each do |name, *rest|
-      edits = rest.first.is_a?(Array) ? rest.first : [rest]
-      Dir.mktmpdir("fleet-mutant") do |dir|
-        copy_tree(dir)
-        applied = edits.all? do |rel, from, to, all|
-          path = "#{dir}/#{rel}"
-          if from.nil?
-            next check("mutant '#{name}' creates #{rel}, which must not exist") { false } if File.exist?(path)
-            FileUtils.mkdir_p(File.dirname(path))
-            File.open(path, "w") { |f| f.write(to) }
-            next true
-          end
-          text = File.read(path)
-          hits = text.scan(from).size
-          next check("mutant '#{name}' edit of #{rel} matches #{all ? "at least" : "exactly"} once (#{hits} found)") { false } unless all ? hits >= 1 : hits == 1
-          File.open(path, "w") { |f| f.write(all ? text.gsub(from) { to } : text.sub(from) { to }) }
-          true
-        end
-        next unless applied
-        out, status = Open3.capture2e({ "FLEET_ROOT" => dir, "FLEET_REPO" => REPO }, RbConfig.ruby, File.expand_path(test_file).sub(REPO, dir))
-        failing = out.lines.grep(/^FAIL /).map { |l| l.sub(/^FAIL /, "").strip }
-        check("mutant '#{name}' is caught by: #{failing.empty? ? "nothing" : failing.join("; ")}") do
-          !status.success? && !failing.empty?
+    results = []
+    queue = Queue.new
+    mutants.each_with_index { |m, i| queue << [m, i] }
+    queue.close
+    workers = Array.new([Etc.nprocessors, 4].min) do
+      Thread.new do
+        while (m, i = queue.pop)
+          results[i] = run_mutant(test_file, *m)
         end
       end
+    end
+    workers.each(&:join)
+    results.each { |name, caught| check(name) { caught } }
+  end
+
+  # [case name, caught?] of one mutant.
+  def self.run_mutant(test_file, name, *rest)
+    edits = rest.first.is_a?(Array) ? rest.first : [rest]
+    Dir.mktmpdir("fleet-mutant") do |dir|
+      copy_tree(dir)
+      edits.each do |rel, from, to, all|
+        path = "#{dir}/#{rel}"
+        if from.nil?
+          return ["mutant '#{name}' creates #{rel}, which must not exist", false] if File.exist?(path)
+          FileUtils.mkdir_p(File.dirname(path))
+          File.open(path, "w") { |f| f.write(to) }
+          next
+        end
+        text = File.read(path)
+        hits = text.scan(from).size
+        unless all ? hits >= 1 : hits == 1
+          return ["mutant '#{name}' edit of #{rel} matches #{all ? "at least" : "exactly"} once (#{hits} found)", false]
+        end
+        File.open(path, "w") { |f| f.write(all ? text.gsub(from) { to } : text.sub(from) { to }) }
+      end
+      out, status = Open3.capture2e({ "FLEET_ROOT" => dir, "FLEET_REPO" => REPO }, RbConfig.ruby, File.expand_path(test_file).sub(REPO, dir))
+      failing = out.lines.grep(/^FAIL /).map { |l| l.sub(/^FAIL /, "").strip }
+      ["mutant '#{name}' is caught by: #{failing.empty? ? "nothing" : failing.join("; ")}", !status.success? && !failing.empty?]
     end
   end
 

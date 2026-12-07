@@ -6,9 +6,9 @@
 # roles/lxc-core) has no role.json: bundles are not assignable. (2) No
 # cookbook is the top-level include of two assignable roles' bodies
 # (roles/<name>/default.rb beside a role.json). bin/lint-cookbooks takes the
-# rule over in step 4.7; until the role bodies arrive (step 4.4) rule (2)
-# holds trivially on the repository and is exercised on synthetic trees and
-# by the positive controls.
+# rule over in step 4.7. A role whose entry is not converted yet (step 4.5)
+# has no body, so rule (2) is also exercised on synthetic trees and by the
+# positive controls.
 #
 #   ruby test/fleet/partition_test.rb
 require_relative "helper"
