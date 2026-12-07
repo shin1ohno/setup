@@ -30,39 +30,33 @@ vendored pstack file wherever they conflict.
 Names in pstack files are file paths under the root. A name is a kebab-case
 token or a playbook title, in bold, in backticks or written as `/X`; a bold
 sentence or a label ending in `:` or `.` is not a name. A skill X (or "the X
-skill") is `skills/X/SKILL.md`; if that file does not exist, read
-`skills/principle-X/SKILL.md`. "The X principle skill" and **principle-X** are
-`skills/principle-X/SKILL.md`. A playbook title such as **Opening a PR** is
-`skills/poteto-mode/playbooks/<title in kebab case>.md`. A relative link such
-as `../X/SKILL.md` resolves relative to the file that contains it, so it is
-`skills/X/SKILL.md`. Read the file. Never call the Skill tool or a slash
-command for these names. A name with no file under the root is in the table
-below; if it is not there either, treat it as unavailable and note it in
-method-report.md.
+skill") is `skills/X/SKILL.md`, else `skills/principle-X/SKILL.md`. "The X
+principle skill" and **principle-X** are `skills/principle-X/SKILL.md`. A
+playbook title (e.g. **Opening a PR**) or `playbooks/<name>.md` resolves to
+`skills/poteto-mode/playbooks/<name>.md`. A relative path (`../X/SKILL.md`,
+`references/...`) resolves relative to its containing file. Read the file;
+never call the Skill tool or a slash command. Missing or conflicting references
+follow the table below; note any other missing file in `method-report.md`.
 
-## Unavailable references
+## Unavailable and overridden references
 
-| Reference (file) | What to do |
+| Reference or instruction (any vendored file) | What to do |
 |---|---|
-| arena (architect) | Do not run it. Put a recommendation in `open_questions`. |
-| interrogate (bug-fix) | Same as arena. |
-| `how` (why) | Read the code yourself. |
-| figure-it-out (refactoring) | Put a recommendation in `open_questions`. |
-| Feature playbook (refactoring) | Not vendored. If the work needs new behavior, post a `question`. |
-| Subagents section; delegate, spawn or hand work to a subagent (bug-fix, refactoring, principle-build-the-lever, principle-guard-the-context-window) | You are a subagent forbidden to spawn: own the diff yourself. Use helpers only as the brief allows. |
-| A model or reasoning level for a role (bug-fix, refactoring) | Ignore it. The ledger assigns the model. |
-| control skill, Non-negotiables (bug-fix, refactoring) | Use the brief's run and verify commands, else the repository's test and run commands. |
-| `/loop` (bug-fix) | Do not use it. If the turn cannot finish, post `step` and end the turn with `wait --on`. |
-| Ask the user (bug-fix, principle-never-block-on-the-human) | Post an inbox `question`. |
-| Rebase into small commits (refactoring, Opening a PR) | Never rebase. Commit in review order from the start. |
-| Worktree off trunk (Opening a PR) | Use the checkout the brief assigns. |
-| `/deslop` and its kit (Opening a PR) | Record "Skipped: /deslop not installed". |
-| PR title and body (Opening a PR) | Title `{component}: subject`, at most 72 characters. Body `## Summary` and `## Test plan`, prose in Japanese. |
-| PR tool, `draft: false`, other PR CLIs (Opening a PR) | Use `gh pr create`. Open the PR in the state the brief names; if it names none, open it ready unless a managed or organization policy of the harness requires a draft. Report the state in the envelope. |
-| babysit (Opening a PR) | Do not watch or merge the PR. The controller does. |
-| benchmark-checklist (principle-explain-the-number) | Not vendored. Follow the principle's own text and the repository's conventions. |
-| typescript-best-practices (principle-type-system-discipline) | Same as benchmark-checklist. |
-| Prototypes (principle-exhaust-the-design-space, principle-experience-first) | No throwaway prototypes. Put the options in `open_questions`. |
+| `arena`, `swarm`, `interrogate` | Not vendored; put options in `open_questions`. |
+| Subagents, cloud agents, cross-model reviewers | Unless `Grants:` names `sub-agents`, do not spawn; own the work yourself. Use brief-allowed helpers only. |
+| Model or reasoning level | Ignore; the ledger assigns the model. |
+| `poteto-mode`, `worker.md`, `Autonomy`, control skill, Non-negotiables | Use the brief's run/verify commands, else the repo's. |
+| `/loop` | Do not use. Post `step` and end with `wait --on`. |
+| Ask user, `AskQuestion`, `SendToUser`, chat waits | Never call a question tool or wait in chat. Post inbox `question`, or put options in `open_questions`. |
+| Out-of-scope routing (e.g. Feature from refactoring) | Stay in scope; post `question` if new behavior or wider scope is needed. |
+| Rebase, `git reset`, force-push, delete branches | Forbidden. Commit in review order. |
+| Worktree off trunk; logs/notes outside `<task-dir>` | Use brief's checkout; keep logs/notes in `<task-dir>` unless brief commits them. |
+| `/deslop`, `/no-comments`, `/visualize`, `create-skill`, `origin pr`, `update_state`, Cursor paths | Unavailable/Cursor-only. Log "Skipped: /deslop not installed" for `/deslop`; skip or substitute authorized tools and note in `method-report.md`. |
+| Upstream `scripts/*`, `bugbot-triage.md` | Not vendored. Use manual fallback (e.g. direct TSV append) or note in `method-report.md`. |
+| Browser, video/mp4, image gen, servers, installs, destructive/cache/simctl deletes | Run only when brief and harness authorize and provide the tool; never violate Operation limits, install packages, bind ports or expose Tailscale/secrets unprompted. Use text/Mermaid or note in `open_questions`. |
+| PR title, body, tool, `draft: false` (Opening a PR) | Title `{component}: subject` (<=72 chars); body `## Summary`/`## Test plan` in Japanese. Use `gh pr create` in brief's state, else ready unless policy requires draft; report state in envelope. |
+| `babysit`, `shipping`, `autopilot-*` watch/merge | Do not watch, retarget or merge PRs; the controller does. |
+| Throwaway prototypes (`prototype.md`, principles) | Forbidden unless brief authorizes a scratch path; else put options in `open_questions`. |
 
 ## Principles
 
