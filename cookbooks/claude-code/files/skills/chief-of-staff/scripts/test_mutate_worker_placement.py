@@ -409,6 +409,16 @@ gate('G40-agent-plan','require_agent_fallback',"(plan or {}).get('launch_ready')
 gate('G40-agent-pane','require_agent_fallback',"task.get('fresh_worker')",'test_agent_fallback_needs_every_condition',module='tasks.py')
 text_gate('G40-hc-machine',C+'scripts/placement.py',"    if crossed:\n","    if False:\n",P+'test_hc_controller_cannot_open_a_saved_herdr1_machine')
 
+# The retirement gate that placement-prune and tasks.py retirable share (plan 87a217115737471b, P01-P07).
+RETIREMENT_GATE='test_retirement_gate_table'
+gate('P01-state','retirement_gate',"task['state'] not in {'reviewing', 'needs-user', 'accepted', 'cancelled'}",RETIREMENT_GATE)
+gate('P02-envelope','retirement_gate',"not task.get('envelope_receipt')",RETIREMENT_GATE)
+gate('P03-model','retirement_gate',"not model_matches(attempt.get('requested_model'), attempt.get('observed_model'))",RETIREMENT_GATE)
+gate('P04-effort','retirement_gate',"attempt.get('observed_effort') != attempt.get('effort')",RETIREMENT_GATE)
+gate('P05-settled','retirement_gate',"not task.get('worker_settled')",RETIREMENT_GATE)
+gate('P06-uuid','retirement_gate',"not re.fullmatch('[0-9a-f-]{36}', attempt.get('native_session') or attempt.get('observed_session') or '')",RETIREMENT_GATE)
+gate('P07-placement','retirement_gate',"not member or member['target']['route'] != 'hc' or member['role'] == 'anchor'",RETIREMENT_GATE)
+
 
 def mutate(source,row):
     if row['function']=='text':

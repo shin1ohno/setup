@@ -5070,26 +5070,49 @@ def transfer_supervision(root, task, successor):
         save_registry(root, registry)
 
 
-def prune_placement(root,task,args,model_matches=lambda requested,observed:requested==observed):
-    from types import SimpleNamespace
+class RetirementRefused(ValueError):
+    """A retirement gate refusal. `reason` names the ledger step that clears it:
+    state, receive, observe, settle or placement (tasks.py retirable maps it to a command)."""
+
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
+def retirement_gate(task,model_matches=lambda requested,observed:requested==observed,ordinal=None):
+    """The completion/settlement and allocation gate that placement-prune and tasks.py retirable share.
+
+    Returns the latest attempt's record (or its helper with `ordinal`) whose hc allocation may be
+    retired; raises RetirementRefused otherwise. Reads only the task record.
+    """
     if task['state'] not in {'reviewing','needs-user','accepted','cancelled'}:
-        raise ValueError('individual pruning requires completion/settlement evidence')
+        raise RetirementRefused('state','individual pruning requires completion/settlement evidence')
     attempt=task['attempts'][-1]
-    if task['state']=='reviewing' and (not task.get('envelope_receipt')
-            or not model_matches(attempt.get('requested_model'),attempt.get('observed_model'))
-            or attempt.get('observed_effort') != attempt.get('effort')):
-        raise ValueError('reviewing worker needs envelope and matching observation before retirement')
+    if task['state']=='reviewing':
+        if not task.get('envelope_receipt'):
+            raise RetirementRefused('receive','reviewing worker needs envelope and matching observation before retirement')
+        if (not model_matches(attempt.get('requested_model'),attempt.get('observed_model'))
+                or attempt.get('observed_effort') != attempt.get('effort')):
+            raise RetirementRefused('observe','reviewing worker needs envelope and matching observation before retirement')
     if task['state']=='needs-user' and (not task.get('worker_settled')
             or not re.fullmatch(r'[0-9a-f-]{36}',attempt.get('native_session') or attempt.get('observed_session') or '')):
-        raise ValueError('needs-user retirement requires explicit settlement and native UUID')
+        raise RetirementRefused('settle','needs-user retirement requires explicit settlement and native UUID')
     record=attempt
-    if args.ordinal:
-        matches=[h for h in attempt.get('helpers',[]) if h.get('ordinal')==args.ordinal]
-        if len(matches)!=1: raise ValueError('no uniquely recorded helper ordinal')
+    if ordinal:
+        matches=[h for h in attempt.get('helpers',[]) if h.get('ordinal')==ordinal]
+        if len(matches)!=1: raise RetirementRefused('placement','no uniquely recorded helper ordinal')
         record=matches[0]
     member=record.get('placement')
     if not member or member['target']['route']!='hc' or member['role']=='anchor':
-        raise ValueError('prune only a receipted hc worker/helper allocation')
+        raise RetirementRefused('placement','prune only a receipted hc worker/helper allocation')
+    return record
+
+
+def prune_placement(root,task,args,model_matches=lambda requested,observed:requested==observed):
+    from types import SimpleNamespace
+    record=retirement_gate(task,model_matches,args.ordinal)
+    attempt=task['attempts'][-1]
+    member=record['placement']
     target=member['target']
     selectors=SimpleNamespace(hc_session=args.hc_session,herdr_session=None,machine=None)
     backend=adapter(task['owner'],selectors)
