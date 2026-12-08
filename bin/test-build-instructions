@@ -17,6 +17,7 @@
 
 require "digest"
 require "fileutils"
+require "json"
 require "open3"
 require "rbconfig"
 require "tmpdir"
@@ -307,6 +308,40 @@ test_case("section in a kit kits.json does not define: rejected with file:line")
   marker = box.markers("writing")[0]
   box.edit_marker(marker) { |line| line.sub("kit=#{marker.kit} ", "kit=no-such-kit ") }
   expect_rejected(box, expect, layer_rel("writing"), marker.index + 1, ['kit "no-such-kit" is not one kit'])
+end
+
+# The safety floor (design G1/G2): each sentinel heading must reach the neutral
+# floor, so Codex and agy workers get it as well as Claude ones.
+[["permissions", "kit=floor", "kit=review"], ["git", "kit=floor", "kit=git-pr"],
+ ["secrets", "harness=neutral", "harness=claude"]].each do |topic, from, to|
+  test_case("safety sentinel #{topic} missing from the floor (#{to}): rejected, nothing written") do |box, expect|
+    marker = box.all_markers.find { |m| m.id == "floor-safety-#{topic}" }
+    expect.truth(!marker.nil?, "no floor-safety-#{topic} section in the layers")
+    next unless marker
+
+    box.edit_marker(marker) { |line| line.sub(from, to) }
+    harness = to == "harness=claude" ? "codex" : "claude"
+    expect_rejected(box, expect, "#{GENERATED_DIR}/floor.#{harness}.md", nil,
+                    ["lacks the safety sentinel \"## Safety floor: #{topic}\""])
+  end
+end
+
+test_case("section with file=none: only in floor and kit outputs, never in a legacy file or view") do |box, expect|
+  box.edit_layer("dev") do |lines|
+    lines << "<!-- section id=kit-only-probe file=none order=9990 harness=neutral lazy=n kit=review -->\n".b
+    lines << "KIT-ONLY-PROBE line\n".b
+  end
+  expect.exit_code(box.run, 0, "default run")
+  hits = Dir.glob("**/*.md", base: box.path(FILES_DIR)).select { |rel| box.read("#{FILES_DIR}/#{rel}").include?("KIT-ONLY-PROBE") }
+  expect.truth(hits.sort == ["instructions/dev.md", "instructions/generated/kits/review.claude.md",
+                             "instructions/generated/kits/review.codex.md"], "file=none section reached #{hits.sort.inspect}")
+end
+
+test_case("stray file under generated/kits: --check fails") do |box, expect|
+  box.write("#{GENERATED_DIR}/kits/stray.claude.md", "x\n")
+  checked = box.run("--check")
+  expect.exit_code(checked, 1, "--check")
+  expect.stderr(checked, "stray: #{GENERATED_DIR}/kits/stray.claude.md", "--check")
 end
 
 damaged_marker_case("misspelled keyword `<!-- sectoin`: rejected with file:line", "<!-- section ", "<!-- sectoin ")
@@ -618,6 +653,16 @@ def shipped_tree_failures(root)
     text.scan(%r{~/\.claude/rules/([A-Za-z0-9._*{},<>-]+\.md)}).flatten.each do |name|
       next if name.match?(/[*{}<>]/)
       failures << "missing rule #{name}" unless %w[rules rules-scoped].any? { |d| File.file?(File.join(files, d, name)) }
+    end
+  end
+  kits = JSON.parse(File.read(File.join(files, "instructions", "kits.json"), encoding: "UTF-8"))["kits"].keys
+  %w[claude codex].each do |harness|
+    floor = File.read(File.join(generated, "floor.#{harness}.md"), encoding: "UTF-8").lines.map(&:chomp)
+    ["## Safety floor: permissions", "## Safety floor: git", "## Safety floor: secrets"].each do |line|
+      failures << "floor.#{harness}.md lacks #{line}" unless floor.include?(line)
+    end
+    (kits - ["floor"]).each do |kit|
+      failures << "no kits/#{kit}.#{harness}.md" unless File.file?(File.join(generated, "kits", "#{kit}.#{harness}.md"))
     end
   end
   failures.uniq

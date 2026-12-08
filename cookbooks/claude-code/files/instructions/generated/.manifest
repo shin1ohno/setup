@@ -7,6 +7,40 @@ c2b71f36952da419ddd2c15a28821fa54f04cf50db1d91c94b5aa9595f0feb14  cookbooks/clau
 e3b1a557d23efb7177933ec9bcf84c5fe33e96b649b2f70c1bf9ba1c81526953  cookbooks/claude-code/files/instructions/generated/cos.codex.md
 3a8ff1817c64b52a2ac4e2e90678e8534b6e4491f5db7a1820c90a285727df78  cookbooks/claude-code/files/instructions/generated/dev.claude.md
 acb61362e6381ad7d7c43d4ec73d650a8fd5ecf233d5d3ea7e1b17c67afb29be  cookbooks/claude-code/files/instructions/generated/dev.codex.md
+6d2dfa2a1dcd3a43e7af002a23106734503ef512292bd3be28e976b28b1a32d8  cookbooks/claude-code/files/instructions/generated/floor.claude.md
+42dfa4f15a636b8c5abb1669b446ba6eed2afe94f86170e170df4cad19a39383  cookbooks/claude-code/files/instructions/generated/floor.codex.md
+9ae5d10b5322f6f68abaa69eadbf5285e170fff513c72e8b2719035c3ae68a0f  cookbooks/claude-code/files/instructions/generated/kits/analysis.claude.md
+9ae5d10b5322f6f68abaa69eadbf5285e170fff513c72e8b2719035c3ae68a0f  cookbooks/claude-code/files/instructions/generated/kits/analysis.codex.md
+2a3863918c513e08cc4dfebf9573c3f7174a947c22c48a507a5adc99089803f4  cookbooks/claude-code/files/instructions/generated/kits/cookbook.claude.md
+2a3863918c513e08cc4dfebf9573c3f7174a947c22c48a507a5adc99089803f4  cookbooks/claude-code/files/instructions/generated/kits/cookbook.codex.md
+1fa8d945646bccbf7185dea420fc4da3c5a8410ad7cf205a96d77cca87da2ebf  cookbooks/claude-code/files/instructions/generated/kits/core-controller.claude.md
+1f6a0e5e4c4d14d8088553a5384e7679ee63ff81da701576cc59ce7cbd21e81f  cookbooks/claude-code/files/instructions/generated/kits/core-controller.codex.md
+9eb245295588573546a23538bc73b25214c209c43a9130a886f0a052c339701d  cookbooks/claude-code/files/instructions/generated/kits/debug.claude.md
+1d0309d648791bf705fb4e9185134ed7158351667eda76e169dde877cf92c22b  cookbooks/claude-code/files/instructions/generated/kits/debug.codex.md
+e3d59d110d6cef1b01b7f110e223b72d6df38067c864dbaa5060d146659a0df4  cookbooks/claude-code/files/instructions/generated/kits/delegation.claude.md
+3338e650fed37c9c761fc6fdf2818ce12ef9934163d16d7ef1fea0ff5975de31  cookbooks/claude-code/files/instructions/generated/kits/delegation.codex.md
+69f0e65a218b4e708c7f520d1f0bb7a46734731d6f2b6b6947ed89c757e0f9c4  cookbooks/claude-code/files/instructions/generated/kits/git-pr.claude.md
+b4e2966e87504ed8b28bacca1853a254191b52dc99e43ce360904575913f7c10  cookbooks/claude-code/files/instructions/generated/kits/git-pr.codex.md
+a42f29ff316f7c4bc7ac8956ff085e4a80011f81259528fb7d8cbba6d3a4a374  cookbooks/claude-code/files/instructions/generated/kits/infra.claude.md
+a42f29ff316f7c4bc7ac8956ff085e4a80011f81259528fb7d8cbba6d3a4a374  cookbooks/claude-code/files/instructions/generated/kits/infra.codex.md
+f90e0ff69369421d1efd629112efe0e415a08fa08f65dc4b8c7c7e3f18d0e803  cookbooks/claude-code/files/instructions/generated/kits/instr-authoring.claude.md
+c771759767a0d544ec29336c2cac6d7ddf21eeef3f15223648faaf74f3078b7b  cookbooks/claude-code/files/instructions/generated/kits/instr-authoring.codex.md
+cdc1bcc456b9a664c656872ff88013221d71a2161ed7fde510c81835142eabb0  cookbooks/claude-code/files/instructions/generated/kits/ja-writing.claude.md
+0937a35b7d9de68830e60203734fe89b70ffa2f09fced21b16dc6eb70b08aa9c  cookbooks/claude-code/files/instructions/generated/kits/ja-writing.codex.md
+9b8e7d6f1493206f9f295827fadbc8891f3e3b74339c1933a910c36716973416  cookbooks/claude-code/files/instructions/generated/kits/lang-python.claude.md
+9b8e7d6f1493206f9f295827fadbc8891f3e3b74339c1933a910c36716973416  cookbooks/claude-code/files/instructions/generated/kits/lang-python.codex.md
+d6a5aaef4508cc10fb5bc36bb0431a948bbdb9780a56333473231e802ce510a8  cookbooks/claude-code/files/instructions/generated/kits/lang-ruby.claude.md
+d6a5aaef4508cc10fb5bc36bb0431a948bbdb9780a56333473231e802ce510a8  cookbooks/claude-code/files/instructions/generated/kits/lang-ruby.codex.md
+7f57a1f42fe70f3bca1f049fbe8d6203804dee8ca58bdabb39a82dd3260a9efc  cookbooks/claude-code/files/instructions/generated/kits/lang-rust.claude.md
+7f57a1f42fe70f3bca1f049fbe8d6203804dee8ca58bdabb39a82dd3260a9efc  cookbooks/claude-code/files/instructions/generated/kits/lang-rust.codex.md
+a7d58c916b6be94106cbc70b359eae685d21b6bcc991c6ee276bd3801c68e47c  cookbooks/claude-code/files/instructions/generated/kits/lang-swift.claude.md
+a7d58c916b6be94106cbc70b359eae685d21b6bcc991c6ee276bd3801c68e47c  cookbooks/claude-code/files/instructions/generated/kits/lang-swift.codex.md
+962ef56a469fcdb32cdc462ff3f537e728b4b1af293985305c1d309979917569  cookbooks/claude-code/files/instructions/generated/kits/memory.claude.md
+c3ede5022619bd020d27b0613a0af56116a45ff255ce5792af47f052f8af7aa3  cookbooks/claude-code/files/instructions/generated/kits/memory.codex.md
+abeb6c090de7b47e3eec586a283b48d2e89855a95b391b4fce2d528a6b61de68  cookbooks/claude-code/files/instructions/generated/kits/plan.claude.md
+95f7fecd8eb168d7355363165789f4cee3619c00561c3c85bf989a06b334a8ec  cookbooks/claude-code/files/instructions/generated/kits/plan.codex.md
+c420880294fa75920bd287c3361dfb811b935efd770e56cc7c011c3c6c9df559  cookbooks/claude-code/files/instructions/generated/kits/review.claude.md
+b0b33885dd9405c3d3422b9e62d3b21cb312122c7db46d37af3c2a60ced64e24  cookbooks/claude-code/files/instructions/generated/kits/review.codex.md
 bc05d86266a0d433922912ec67caddf9030baafa77c60710aa2c3b52ad4cd0a5  cookbooks/claude-code/files/instructions/generated/writing.claude.md
 c018864a69cb121102e48b2eac40a67706d6d0cbfa832005e47164f9860d2482  cookbooks/claude-code/files/instructions/generated/writing.codex.md
 f57343ad47659010b082a1614a19420e19745cf273f2acaed6d9f9baa5c1f3cd  cookbooks/claude-code/files/rules/adversarial-review.md
@@ -104,6 +138,9 @@ section debugging-state-evidence dev rules/debugging.md 0040 neutral n floor
 section debugging-summary dev rules/debugging.md 0010 neutral n floor
 section debugging-suspected-driver-deployed dev rules/debugging.md 0160 neutral n debug
 section debugging-wire-protocol dev rules/debugging.md 0110 neutral n debug
+section floor-safety-git common none 0020 neutral n floor
+section floor-safety-permissions common none 0010 neutral n floor
+section floor-safety-secrets common none 0030 neutral n floor
 section git-commit-body-file-stdin dev rules/git-commit.md 0220 claude y git-pr
 section git-commit-branch-check dev rules/git-commit.md 0060 neutral y floor
 section git-commit-format dev rules/git-commit.md 0010 neutral y floor

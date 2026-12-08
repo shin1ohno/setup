@@ -59,6 +59,17 @@
 #       was made of, so a hand edit of an output can be told apart from a layer
 #       change, and a section that vanished can be told apart from a removal.
 #
+#   (d) the minimal-load outputs (SH1-608), from the sections' kit= and
+#       instructions/kits.json: generated/floor.claude.md and floor.codex.md
+#       (the floor kit's sections under a `# Worker floor` heading, then the
+#       kit index) and generated/kits/<kit>.claude.md and <kit>.codex.md for
+#       every other kit (its sections under `## Kit: <name>`, then the files the
+#       kit brings). .codex.md outputs hold harness=neutral sections only.
+#       Sections with file=none belong to no legacy file and no layer view:
+#       they reach only these outputs. The build fails when floor.codex.md
+#       lacks one of the SAFETY_SENTINELS headings, so the safety floor reaches
+#       Codex and agy as well as Claude.
+#
 # Section-loss guard: a section recorded in the manifest that no longer parses
 # is refused by the default run and reported by --check, whatever made it
 # vanish (a deleted, damaged or hidden marker merges the section into its
@@ -119,6 +130,13 @@ LEGACY_FILES = %w[
 # Codex reads at most project_doc_max_bytes (default 32 KiB) of instructions and
 # drops the rest without a warning.
 CODEX_LIMIT = 32_768
+# file=none: a section that only the floor and kit outputs carry.
+NO_LEGACY_FILE = "none"
+KITS_DIR = "#{GENERATED_DIR}/kits".freeze
+# Headings the neutral floor must carry (design G2): permissions, git, secrets.
+SAFETY_SENTINELS = ["## Safety floor: permissions", "## Safety floor: git", "## Safety floor: secrets"].freeze
+# Where the claude-code cookbook deploys the kit files (worker-profiles.rb).
+DEPLOYED_KITS = "~/.agents/kits"
 
 MARKER_KEYS = %w[id file order harness lazy kit].freeze
 SECTION_START_RE = /\A<!-- section /
@@ -217,8 +235,9 @@ def parse_marker(line, where, errors, kit_names = KIT_NAMES)
   attrs = pairs.to_h { |pair| pair.split("=", 2) }
   problems = []
   problems << "id #{attrs['id'].inspect} is not kebab-case [a-z0-9-]" unless attrs["id"].match?(ID_RE)
-  unless LEGACY_FILES.include?(attrs["file"])
-    problems << "file #{attrs['file'].inspect} is not a known legacy file (#{LEGACY_FILES.join(', ')})"
+  unless LEGACY_FILES.include?(attrs["file"]) || attrs["file"] == NO_LEGACY_FILE
+    problems << "file #{attrs['file'].inspect} is not a known legacy file (#{LEGACY_FILES.join(', ')}) " \
+                "or #{NO_LEGACY_FILE}"
   end
   problems << "order #{attrs['order'].inspect} is not a 4-digit zero-padded integer" unless attrs["order"].match?(ORDER_RE)
   problems << "unknown harness #{attrs['harness'].inspect} (#{HARNESSES.join('|')})" unless HARNESSES.include?(attrs["harness"])
@@ -414,6 +433,9 @@ def validate(sections, errors)
     end
 
     errors << "#{section.where}: section #{section.id.inspect} has an empty body" if section.body.empty?
+    if section.file == NO_LEGACY_FILE && !section.body.empty? && !section.body.end_with?("\n")
+      errors << "#{section.where}: section #{section.id.inspect} (file=#{NO_LEGACY_FILE}) does not end with a newline"
+    end
   end
 
   LEGACY_FILES.each do |file|
@@ -434,7 +456,7 @@ def validate(sections, errors)
 end
 
 def warn_noncanonical_order(sections)
-  rank = LEGACY_FILES.each_with_index.to_h
+  rank = (LEGACY_FILES + [NO_LEGACY_FILE]).each_with_index.to_h
   sections.group_by(&:layer).each do |layer, in_layer|
     in_layer.each_cons(2) do |previous, section|
       next if ([rank[previous.file], previous.order] <=> [rank[section.file], section.order]).negative?
@@ -458,11 +480,66 @@ def render(sections)
     add.call("#{FILES_DIR}/#{file}", sections.select { |section| section.file == file }.sort_by(&:order))
   end
   LAYERS.each do |layer|
-    in_layer = sections.select { |section| section.layer == layer }
+    in_layer = sections.select { |section| section.layer == layer && section.file != NO_LEGACY_FILE }
     add.call("#{GENERATED_DIR}/#{layer}.claude.md", in_layer)
     add.call("#{GENERATED_DIR}/#{layer}.codex.md", in_layer.select { |section| section.harness == "neutral" })
   end
+  render_kits(sections, outputs, sources)
   [outputs, sources]
+end
+
+def for_harness(sections, harness)
+  harness == "claude" ? sections : sections.select { |section| section.harness == "neutral" }
+end
+
+def kit_files_text(spec)
+  lines = []
+  spec["files"].each { |path| lines << "- Pushed with this kit: #{path}" }
+  spec["at_trigger"].each { |item| lines << "- Read #{item['path']} #{item['when']}." }
+  spec["on_demand"].each { |path| lines << "- Detail when needed: #{path}" }
+  lines.empty? ? "" : "\n### Kit files\n\n#{lines.join("\n")}\n"
+end
+
+# The floor's last part: every kit, when it applies and where its file is.
+def kit_index_text(harness)
+  lines = KITS.reject { |name, _| name == "floor" }.map do |name, spec|
+    "- #{name}: #{spec['when']} (#{DEPLOYED_KITS}/#{name}.#{harness}.md)"
+  end
+  "\n## Kits\n\n" \
+    "This floor applies to every task. A task adds kits: your launch pushes some, and the Skills: line's " \
+    "index (skills-<n>.md) lists the rest under Kits: which kit file to read before you start, and which " \
+    "file to read when its condition comes. Record each kit as `kit:<name>` in the skills report. The kits:\n\n" \
+    "#{lines.join("\n")}\n"
+end
+
+# (d) generated/floor.*.md and generated/kits/<kit>.*.md, in layer-file order.
+def render_kits(sections, outputs, sources)
+  by_kit = sections.group_by(&:kit)
+  %w[claude codex].each do |harness|
+    floor = for_harness(by_kit.fetch("floor", []), harness)
+    outputs["#{GENERATED_DIR}/floor.#{harness}.md"] =
+      ("# Worker floor\n\n" + floor.map(&:body).join + kit_index_text(harness)).b
+    sources["#{GENERATED_DIR}/floor.#{harness}.md"] = floor
+    KITS.each do |name, spec|
+      next if name == "floor"
+
+      parts = for_harness(by_kit.fetch(name, []), harness)
+      rel = "#{KITS_DIR}/#{name}.#{harness}.md"
+      outputs[rel] = ("## Kit: #{name}\n\nApplies when #{spec['when']}.\n\n" + parts.map(&:body).join +
+                      kit_files_text(spec)).b
+      sources[rel] = parts
+    end
+  end
+end
+
+def missing_sentinels(outputs)
+  %w[claude codex].flat_map do |harness|
+    rel = "#{GENERATED_DIR}/floor.#{harness}.md"
+    SAFETY_SENTINELS.reject { |line| outputs[rel].lines.map(&:chomp).include?(line) }.map do |line|
+      "#{rel} lacks the safety sentinel #{line.inspect}: the safety floor must reach every harness, so its " \
+        "section must be harness=neutral kit=floor (see SAFETY_SENTINELS in bin/build-instructions)"
+    end
+  end
 end
 
 def on_disk(rel)
@@ -561,9 +638,10 @@ def stray_files(outputs)
   dir = File.join(REPO_ROOT, GENERATED_DIR)
   return [] unless File.directory?(dir)
 
-  expected = outputs.keys.select { |rel| File.dirname(rel) == GENERATED_DIR }.map { |rel| File.basename(rel) }
-  expected << File.basename(MANIFEST)
-  (Dir.children(dir) - expected).sort.map { |name| "#{GENERATED_DIR}/#{name}" }
+  expected = outputs.keys.select { |rel| rel.start_with?("#{GENERATED_DIR}/") }
+  expected += [MANIFEST, KITS_DIR]
+  found = Dir.glob("**/*", File::FNM_DOTMATCH, base: dir).reject { |name| File.basename(name).match?(/\A\.\.?\z/) }
+  (found.map { |name| "#{GENERATED_DIR}/#{name}" } - expected).sort
 end
 
 def oversized_views(outputs)
@@ -725,6 +803,12 @@ def main(argv)
   warn_noncanonical_order(sections)
 
   outputs, sources = render(sections)
+  missing = missing_sentinels(outputs)
+  unless missing.empty?
+    warn "build-instructions: #{missing.size} error(s); nothing was written:"
+    missing.each { |message| warn "  #{message}" }
+    return 1
+  end
   mode == :check ? check(outputs, sections) : write(outputs, sources, sections, force)
 end
 
