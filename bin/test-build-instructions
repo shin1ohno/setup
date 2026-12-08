@@ -28,9 +28,9 @@ LAYER_DIR = "#{FILES_DIR}/instructions".freeze
 GENERATED_DIR = "#{LAYER_DIR}/generated".freeze
 MANIFEST = "#{GENERATED_DIR}/.manifest".freeze
 CODEX_LIMIT = 32_768
-MARKER_RE = /\A<!-- section id=(\S+) file=(\S+) order=(\d{4}) harness=(\S+) lazy=(\S+) -->\n\z/
+MARKER_RE = /\A<!-- section id=(\S+) file=(\S+) order=(\d{4}) harness=(\S+) lazy=(\S+) kit=(\S+) -->\n\z/
 
-Marker = Struct.new(:index, :id, :file, :order, :harness, :lazy, :layer)
+Marker = Struct.new(:index, :id, :file, :order, :harness, :lazy, :kit, :layer)
 
 def utf8(bytes)
   bytes.dup.force_encoding(Encoding::UTF_8).scrub
@@ -67,7 +67,7 @@ class Sandbox
   def markers(layer)
     read(layer_rel(layer)).lines.each_with_index.map do |line, index|
       match = MARKER_RE.match(line)
-      match && Marker.new(index, match[1], match[2], match[3], match[4], match[5], layer)
+      match && Marker.new(index, match[1], match[2], match[3], match[4], match[5], match[6], layer)
     end.compact
   end
 
@@ -284,6 +284,31 @@ test_case("unknown harness value: rejected with file:line") do |box, expect|
   expect_rejected(box, expect, layer_rel("dev"), marker.index + 1, ['unknown harness "codex"'])
 end
 
+# Kit membership (SH1-608): every section belongs to exactly one kit of kits.json.
+test_case("section in no kit (kit= missing): rejected with file:line") do |box, expect|
+  marker = box.markers("dev")[1]
+  box.edit_marker(marker) { |line| line.sub(" kit=#{marker.kit} -->", " -->") }
+  expect_rejected(box, expect, layer_rel("dev"), marker.index + 1, ["must carry exactly", "kit="])
+end
+
+test_case("section in two kits (kit=a,b): rejected with file:line") do |box, expect|
+  marker = box.markers("common")[0]
+  box.edit_marker(marker) { |line| line.sub("kit=#{marker.kit} ", "kit=#{marker.kit},review ") }
+  expect_rejected(box, expect, layer_rel("common"), marker.index + 1, ["a section belongs to exactly one kit"])
+end
+
+test_case("section with two kit= keys: rejected with file:line") do |box, expect|
+  marker = box.markers("cos")[0]
+  box.edit_marker(marker) { |line| line.sub(" -->", " kit=review -->") }
+  expect_rejected(box, expect, layer_rel("cos"), marker.index + 1, ["must carry exactly"])
+end
+
+test_case("section in a kit kits.json does not define: rejected with file:line") do |box, expect|
+  marker = box.markers("writing")[0]
+  box.edit_marker(marker) { |line| line.sub("kit=#{marker.kit} ", "kit=no-such-kit ") }
+  expect_rejected(box, expect, layer_rel("writing"), marker.index + 1, ['kit "no-such-kit" is not one kit'])
+end
+
 damaged_marker_case("misspelled keyword `<!-- sectoin`: rejected with file:line", "<!-- section ", "<!-- sectoin ")
 damaged_marker_case("miscased keyword `<!-- Section`: rejected with file:line", "<!-- section ", "<!-- Section ")
 damaged_marker_case("miscased keyword `<!-- SECTION`: rejected with file:line", "<!-- section ", "<!-- SECTION ")
@@ -324,7 +349,7 @@ damaged_marker_case("marker head deleted but `<!` (`<!lazy=... -->`): rejected w
 damaged_marker_case("marker head replaced by prose (`text. harness=... lazy=... -->`): rejected with file:line",
                     /\A.* (?=harness=)/, "Previous paragraph text. ", [DAMAGED])
 damaged_marker_case("marker head deleted, smart-dash closer (`lazy=... —>`): rejected with file:line",
-                    /\A.* (lazy=\S+) -->/, '\1 —>', [DAMAGED])
+                    /\A.* (lazy=\S+ kit=\S+) -->/, '\1 —>', [DAMAGED])
 damaged_marker_case("marker remnant `<!` alone on the line: rejected with file:line", /\A.*-->/, "<!", [DAMAGED])
 damaged_marker_case("marker remnant `<!>` alone on the line: rejected with file:line", /\A.*-->/, "<!>", [DAMAGED])
 damaged_marker_case("marker remnant `->` alone on the line: rejected with file:line", /\A.*-->/, "->", [DAMAGED])
@@ -342,7 +367,7 @@ end
 test_case("column-0 marker inside a fence: rejected with file:line") do |box, expect|
   marker = box.markers("dev")[0]
   probe = "<!-- section id=fence-probe file=#{marker.file} order=#{unused_order(box, marker.file)} " \
-          "harness=neutral lazy=n -->\n"
+          "harness=neutral lazy=n kit=floor -->\n"
   box.edit_layer("dev") { |lines| lines.insert(marker.index + 1, "```\n", probe, "```\n") }
   expect_rejected(box, expect, layer_rel("dev"), marker.index + 2, ["ends inside an open code fence"])
 end
@@ -370,9 +395,9 @@ test_case("HTML comment, indented marker and damaged opener inside a fence: ordi
   marker = box.markers("dev")[1]
   quoted = [
     "```text\n", "<!-- note -->\n",
-    "    <!-- section id=quoted file=CLAUDE.md order=0001 harness=neutral lazy=n -->\n",
+    "    <!-- section id=quoted file=CLAUDE.md order=0001 harness=neutral lazy=n kit=floor -->\n",
     "<!- section id=quoted file=CLAUDE.md\n",
-    "＜!-- section id=quoted file=CLAUDE.md order=0001 harness=neutral lazy=n -->\n", "```\n"
+    "＜!-- section id=quoted file=CLAUDE.md order=0001 harness=neutral lazy=n kit=floor -->\n", "```\n"
   ]
   box.edit_layer("dev") { |lines| lines.insert(marker.index + 1, *quoted) }
   result = box.run
@@ -390,9 +415,9 @@ end
 test_case("marker without a final newline at EOF: rejected, shown without \\n") do |box, expect|
   lines = box.read(layer_rel("writing")).lines
   expect.truth(lines.last.end_with?("\n"), "writing.md does not end with a newline")
-  marker = "<!-- section id=eof-probe file=CLAUDE.md order=#{unused_order(box, 'CLAUDE.md')} harness=neutral lazy=n -->"
+  marker = "<!-- section id=eof-probe file=CLAUDE.md order=#{unused_order(box, 'CLAUDE.md')} harness=neutral lazy=n kit=floor -->"
   box.write(layer_rel("writing"), lines.join + marker.b)
-  expect_rejected(box, expect, layer_rel("writing"), lines.size + 1, ['lazy=n -->"'])
+  expect_rejected(box, expect, layer_rel("writing"), lines.size + 1, ['kit=floor -->"'])
 end
 
 test_case("missing layer file: rejected") do |box, expect|
@@ -414,7 +439,7 @@ end
 
 test_case("*.md in instructions/ that is not a layer: rejected") do |box, expect|
   box.write("#{LAYER_DIR}/ops.md",
-            "<!-- section id=ops-new-rule file=CLAUDE.md order=9990 harness=neutral lazy=n -->\n- NEW OPS RULE\n")
+            "<!-- section id=ops-new-rule file=CLAUDE.md order=9990 harness=neutral lazy=n kit=floor -->\n- NEW OPS RULE\n")
   expect_rejected(box, expect, "#{LAYER_DIR}/ops.md: not a layer file (LAYERS = cos dev common writing)", nil)
 end
 

@@ -1,0 +1,170 @@
+{
+  "schema": "kits-v1",
+  "about": "Kits of the minimal-load design (SH1-608). Section membership lives only in the layer markers (kit=<name>); this file says when a kit applies and which files outside the layers it brings. bin/build-instructions renders generated/floor.*.md and generated/kits/<kit>.*.md from both; bin/worker-profile compose/prepare selects kits from it. Paths: setup:<rel> is relative to the setup checkout that runs the composer, ~/ is the home directory.",
+  "kits": {
+    "floor": {
+      "when": "always: every worker and the controller",
+      "events": [],
+      "task_kinds": [],
+      "paths": [],
+      "files": [],
+      "at_trigger": [],
+      "on_demand": []
+    },
+    "core-controller": {
+      "when": "the Chief of Staff controller only (bin/cos-controller); never a worker",
+      "controller_only": true,
+      "events": [],
+      "task_kinds": [],
+      "paths": [],
+      "files": [],
+      "at_trigger": [],
+      "on_demand": ["~/.claude/skills/chief-of-staff/references/"]
+    },
+    "git-pr": {
+      "when": "the brief allows commit, push or a PR, or the task builds or fixes code",
+      "events": ["before-commit", "feature", "bug-fix", "refactor", "perf", "migration", "recurring-mistake", "skill-authoring"],
+      "task_kinds": ["build"],
+      "paths": [],
+      "files": [],
+      "at_trigger": [{"path": "~/.claude/docs/git-commit-detail.md", "when": "before-commit: before the first commit, push or PR body"}],
+      "on_demand": []
+    },
+    "infra": {
+      "when": "the task names a host, CT/LXC, mitamae, converge, apply or the fleet, or edits recipes, roles or pve definitions",
+      "events": ["systemd-health", "home-network", "mise-tool", "rerunnable-op"],
+      "task_kinds": ["ops"],
+      "paths": ["cookbooks/*/*.rb", "cookbooks/*/*/*.rb", "roles/*", "roles/*/*", "pve/*", "pve/*/*"],
+      "files": ["setup:CLAUDE.md", "setup:.claude/rules/infrastructure.md"],
+      "at_trigger": [{"path": "~/ManagedProjects/setup/.claude/rules/shell.md", "when": "before writing a shell script, a heredoc pipeline or a ! block"}],
+      "on_demand": ["~/.claude/docs/pve-lxc-detail.md", "~/.claude/docs/docker-compose.md", "~/.claude/docs/cookbook-prs.md", "~/.claude/docs/aws-iam.md"]
+    },
+    "cookbook": {
+      "when": "the scope edits a recipe, a role or a pve definition in setup",
+      "events": [],
+      "task_kinds": [],
+      "paths": ["cookbooks/*/*.rb", "cookbooks/*/*/*.rb", "roles/*", "roles/*/*", "pve/*", "pve/*/*"],
+      "files": [],
+      "at_trigger": [
+        {"path": "~/ManagedProjects/setup/.claude/rules/cookbook-conventions.md", "when": "before the first edit of a recipe"},
+        {"path": "~/ManagedProjects/setup/.claude/rules/infrastructure-cookbook.md", "when": "before the first edit of a recipe"}
+      ],
+      "on_demand": []
+    },
+    "lang-ruby": {
+      "when": "a *.rb file is in scope",
+      "events": [],
+      "task_kinds": [],
+      "paths": ["*.rb", "Gemfile", "*.gemspec"],
+      "files": [],
+      "at_trigger": [{"path": "~/ManagedProjects/setup/.claude/rules/ruby.md", "when": "before the first edit of a *.rb file"}],
+      "on_demand": []
+    },
+    "lang-python": {
+      "when": "a *.py file is in scope",
+      "events": [],
+      "task_kinds": [],
+      "paths": ["*.py"],
+      "files": [],
+      "at_trigger": [{"path": "~/.claude/docs/coding.md", "when": "before the first source edit"}],
+      "on_demand": []
+    },
+    "lang-rust": {
+      "when": "Cargo.toml or a *.rs file is in scope",
+      "events": [],
+      "task_kinds": [],
+      "paths": ["*.rs", "Cargo.toml", "Cargo.lock"],
+      "files": [],
+      "at_trigger": [
+        {"path": "~/.claude/docs/rust.md", "when": "before the first commit or cargo publish step"},
+        {"path": "~/.claude/docs/coding.md", "when": "before the first source edit"}
+      ],
+      "on_demand": ["~/.claude/docs/ffi-audit.md"]
+    },
+    "lang-swift": {
+      "when": "a *.swift file, project.yml or an Xcode project is in scope",
+      "events": [],
+      "task_kinds": [],
+      "paths": ["*.swift", "project.yml", "*.xcodeproj", "*.xcodeproj/*"],
+      "files": [],
+      "at_trigger": [
+        {"path": "~/.claude/docs/ios-build.md", "when": "before the first build or deploy"},
+        {"path": "~/.claude/docs/coding.md", "when": "before the first source edit"}
+      ],
+      "on_demand": []
+    },
+    "debug": {
+      "when": "the task diagnoses, fixes or operates something, or the brief names a failure, regression or incident",
+      "events": ["bug-fix", "diagnosis-live", "diagnosis-artifact", "debugging", "two-fixes-failed"],
+      "task_kinds": ["diagnose", "fix", "ops"],
+      "paths": [],
+      "files": [],
+      "at_trigger": [],
+      "on_demand": ["~/.claude/docs/debugging-detail.md"]
+    },
+    "review": {
+      "when": "the task reviews a diff, a plan or a security-relevant change",
+      "events": ["review-diff", "spec-compare", "trust-boundary"],
+      "task_kinds": ["review"],
+      "paths": [],
+      "files": [],
+      "at_trigger": [{"path": "~/.claude/docs/adversarial-review-detail.md", "when": "when the change touches auth, secrets, permissions or a trust boundary"}],
+      "on_demand": []
+    },
+    "plan": {
+      "when": "the deliverable is a plan or a design, or research that proposes one",
+      "events": ["plan", "cross-boundary-design", "novel-design", "ux-tradeoff", "new-requirement", "phased-migration", "data-shapes"],
+      "task_kinds": ["plan", "design"],
+      "paths": [],
+      "files": [],
+      "at_trigger": [],
+      "on_demand": ["~/.claude/docs/planning-detail.md"]
+    },
+    "ja-writing": {
+      "when": "a deliverable is prose in Japanese for a human reader (report, design, PR or issue body, Linear text)",
+      "events": ["prose-for-owner", "ghostwrite-for-owner"],
+      "task_kinds": [],
+      "paths": [],
+      "files": [],
+      "at_trigger": [],
+      "on_demand": ["~/.agents/skills/writing/SKILL.md"]
+    },
+    "analysis": {
+      "when": "the task computes or compares metrics, KPIs, funnels or business numbers, or judges a decision's status",
+      "events": ["hillclimb", "eval", "measured-number"],
+      "task_kinds": [],
+      "paths": [],
+      "files": [],
+      "at_trigger": [],
+      "on_demand": ["~/.claude/docs/agents-md-detail.md"]
+    },
+    "memory": {
+      "when": "the brief allows memory writes; the controller always",
+      "events": [],
+      "task_kinds": [],
+      "paths": [],
+      "files": [],
+      "at_trigger": [],
+      "on_demand": ["~/.claude/docs/knowledge-persistence-detail.md"]
+    },
+    "delegation": {
+      "when": "the brief grants in-process subagents (Agent tool, spawn_agent); the controller always",
+      "tools": ["Agent"],
+      "events": [],
+      "task_kinds": [],
+      "paths": [],
+      "files": [],
+      "at_trigger": [],
+      "on_demand": ["~/.claude/docs/sub-agents-detail.md"]
+    },
+    "instr-authoring": {
+      "when": "the scope touches instruction layers, rules, CLAUDE.md or AGENTS.md",
+      "events": ["skill-authoring", "recurring-mistake"],
+      "task_kinds": [],
+      "paths": ["cookbooks/claude-code/files/instructions/*", "cookbooks/claude-code/files/rules*/*", "CLAUDE.md", "AGENTS.md", "*/CLAUDE.md", "*/AGENTS.md", ".claude/rules/*"],
+      "files": [],
+      "at_trigger": [{"path": "~/.claude/rules/rule-placement.md", "when": "before the first edit of an instruction file"}],
+      "on_demand": ["~/.claude/docs/claude-md-detail.md"]
+    }
+  }
+}

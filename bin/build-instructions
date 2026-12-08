@@ -6,10 +6,12 @@
 # Source of truth: cookbooks/claude-code/files/instructions/{cos,dev,common,writing}.md.
 # Each layer file is a sequence of sections. A section starts with a marker line
 #
-#   <!-- section id=<slug> file=<legacy path> order=<NNNN> harness=<neutral|claude> lazy=<y|n> -->
+#   <!-- section id=<slug> file=<legacy path> order=<NNNN> harness=<neutral|claude> lazy=<y|n> kit=<kit> -->
 #
 # followed by the section's exact bytes. `file` is relative to
 # cookbooks/claude-code/files/ and names the legacy file the section belongs to.
+# `kit` names the one kit of instructions/kits.json the section belongs to
+# (minimal-load design SH1-608): every section is in exactly one kit.
 # An optional first line `<!-- layer=<name>: source of truth. ... -->` labels the
 # file. Marker rules:
 #   - A line that starts with `<!-- section ` at column 0 always starts a new
@@ -26,7 +28,7 @@
 #         `< !--` or `<!—`;
 #       * `section id=` anywhere (an opener deleted or mistyped as `<--`, `!--`,
 #         `<1--`, `&lt;!--`, ...);
-#       * three or more of the keys id= file= order= harness= lazy=;
+#       * three or more of the keys id= file= order= harness= lazy= kit=;
 #       * a `<` and a `!` followed by two of those keys;
 #       * a marker closer `-->` (or `—>`) at the end of the line, the tail left
 #         when the head of a marker is deleted (vim d0, insert-mode Ctrl-U, a
@@ -89,6 +91,7 @@
 
 require "digest"
 require "fileutils"
+require "json"
 
 REPO_ROOT = File.expand_path("..", __dir__)
 FILES_DIR = "cookbooks/claude-code/files"
@@ -117,7 +120,7 @@ LEGACY_FILES = %w[
 # drops the rest without a warning.
 CODEX_LIMIT = 32_768
 
-MARKER_KEYS = %w[id file order harness lazy].freeze
+MARKER_KEYS = %w[id file order harness lazy kit].freeze
 SECTION_START_RE = /\A<!-- section /
 SECTION_CANDIDATE_RE = /\A\s*<!--\s*section\b/i
 SECTION_MARKER_RE = /\A<!-- section (.+) -->\n\z/
@@ -136,16 +139,42 @@ DAMAGED_CLOSER_RE = /(?:-\s*-|[‐-―−])\s*>\s*\z/
 # `<>`, `<!->`, `->`). A bare `>` (blockquote) or `-` (list item) does not match.
 MARKER_PUNCTUATION_RE = /\A[\s<!>\-‐-―−]+\z/
 MARKER_REMNANT_RE = /<|[\-‐-―−]\s*>/
-MARKER_KEY_RE = /(?<![A-Za-z0-9_])(id|file|order|harness|lazy)\s*=/i
+MARKER_KEY_RE = /(?<![A-Za-z0-9_])(id|file|order|harness|lazy|kit)\s*=/i
 ID_RE = /\A[a-z0-9]+(?:-[a-z0-9]+)*\z/
 ORDER_RE = /\A\d{4}\z/
 MANIFEST_LINE_RE = /\A([0-9a-f]{64})  (.+)\n?\z/
-MANIFEST_SECTION_RE = /\Asection (\S+) (\S+) (\S+) (\d{4}) (\S+) (\S+)\n?\z/
+MANIFEST_SECTION_RE = /\Asection (\S+) (\S+) (\S+) (\d{4}) (\S+) (\S+)(?: (\S+))?\n?\z/
 AGENTS_MD = "#{FILES_DIR}/AGENTS.md".freeze
 # CommonMark fence line: a run of 3+ backticks or tildes, then the rest of the line.
 FENCE_RE = /\A[ \t]*(`{3,}|~{3,})(.*)\z/
 
-Section = Struct.new(:id, :file, :order, :harness, :lazy, :layer, :body, :where)
+KITS_FILE = "#{LAYER_DIR}/kits.json".freeze
+KIT_FIELDS = %w[when events task_kinds paths files at_trigger on_demand].freeze
+
+# The kit table (instructions/kits.json): [kits, nil] or [{}, error message].
+def read_kits(root = REPO_ROOT)
+  data = JSON.parse(File.read(File.join(root, KITS_FILE), encoding: "UTF-8"))
+  kits = data.is_a?(Hash) ? data["kits"] : nil
+  raise ArgumentError, "schema is not kits-v1" unless data.is_a?(Hash) && data["schema"] == "kits-v1"
+  raise ArgumentError, "kits is not an object holding floor" unless kits.is_a?(Hash) && kits.key?("floor")
+
+  kits.each do |name, spec|
+    raise ArgumentError, "kit name #{name.inspect} is not kebab-case" unless name.match?(ID_RE)
+    missing = KIT_FIELDS.reject { |field| spec.is_a?(Hash) && spec.key?(field) }
+    raise ArgumentError, "kit #{name} lacks #{missing.join(', ')}" unless missing.empty?
+    unless spec["at_trigger"].all? { |item| item.is_a?(Hash) && item["path"].is_a?(String) && item["when"].is_a?(String) }
+      raise ArgumentError, "kit #{name}: every at_trigger item needs a path and a when"
+    end
+  end
+  [kits, nil]
+rescue Errno::ENOENT, JSON::ParserError, ArgumentError => e
+  [{}, "#{KITS_FILE}: #{e.message}"]
+end
+
+KITS, KITS_ERROR = read_kits
+KIT_NAMES = KITS.keys.freeze
+
+Section = Struct.new(:id, :file, :order, :harness, :lazy, :kit, :layer, :body, :where)
 Fence = Struct.new(:char, :length, :where)
 
 def layer_header(layer)
@@ -167,11 +196,11 @@ def sha256(bytes)
 end
 
 # Returns marker attributes, or nil after recording why the marker is invalid.
-def parse_marker(line, where, errors)
+def parse_marker(line, where, errors, kit_names = KIT_NAMES)
   match = SECTION_MARKER_RE.match(line)
   unless match
     errors << "#{where}: malformed section marker #{display(line)}; expected exactly " \
-              "`<!-- section id=<slug> file=<path> order=<NNNN> harness=<neutral|claude> lazy=<y|n> -->` " \
+              "`<!-- section id=<slug> file=<path> order=<NNNN> harness=<neutral|claude> lazy=<y|n> kit=<kit> -->` " \
               "at column 0 on its own LF-terminated line (to keep a marker-like line as ordinary content, " \
               "put it in a code fence and indent it)"
     return nil
@@ -194,6 +223,10 @@ def parse_marker(line, where, errors)
   problems << "order #{attrs['order'].inspect} is not a 4-digit zero-padded integer" unless attrs["order"].match?(ORDER_RE)
   problems << "unknown harness #{attrs['harness'].inspect} (#{HARNESSES.join('|')})" unless HARNESSES.include?(attrs["harness"])
   problems << "unknown lazy #{attrs['lazy'].inspect} (#{LAZY_VALUES.join('|')})" unless LAZY_VALUES.include?(attrs["lazy"])
+  unless kit_names.include?(attrs["kit"])
+    problems << "kit #{attrs['kit'].inspect} is not one kit of #{KITS_FILE} (#{kit_names.join(', ')}); " \
+                "a section belongs to exactly one kit"
+  end
   unless problems.empty?
     problems.each { |problem| errors << "#{where}: #{problem}" }
     return nil
@@ -201,7 +234,7 @@ def parse_marker(line, where, errors)
 
   {
     id: attrs["id"], file: attrs["file"], order: Integer(attrs["order"], 10),
-    harness: attrs["harness"], lazy: attrs["lazy"]
+    harness: attrs["harness"], lazy: attrs["lazy"], kit: attrs["kit"]
   }
 end
 
@@ -288,7 +321,7 @@ def parse_layer(layer, errors)
       attrs = parse_marker(line, where, errors)
       if attrs
         current = Section.new(attrs[:id], attrs[:file], attrs[:order], attrs[:harness], attrs[:lazy],
-                              layer, String.new, where)
+                              attrs[:kit], layer, String.new, where)
         sections << current
       else
         current = :invalid
@@ -312,7 +345,7 @@ def parse_layer(layer, errors)
     elsif damaged_marker?(line)
       markers_seen += 1
       errors << "#{where}: damaged section or layer marker #{display(line)}; a section marker is exactly " \
-                "`<!-- section id=<slug> file=<path> order=<NNNN> harness=<neutral|claude> lazy=<y|n> -->` " \
+                "`<!-- section id=<slug> file=<path> order=<NNNN> harness=<neutral|claude> lazy=<y|n> kit=<kit> -->` " \
                 "at column 0 (HTML comments are not allowed in instruction content outside code fences). " \
                 "Outside a code fence these lines count as a damaged marker: a line with `section id=`, a line with " \
                 "three or more of the keys id= file= order= harness= lazy=, a line ending in `-->` (a marker whose " \
@@ -439,7 +472,7 @@ end
 
 def manifest_section_line(section)
   order = format("%04d", Integer(section.order.to_s, 10))
-  "section #{section.id} #{section.layer} #{section.file} #{order} #{section.harness} #{section.lazy}\n"
+  "section #{section.id} #{section.layer} #{section.file} #{order} #{section.harness} #{section.lazy} #{section.kit}\n"
 end
 
 def manifest_for(outputs, sections)
@@ -680,6 +713,7 @@ def main(argv)
   end
 
   errors = []
+  errors << KITS_ERROR if KITS_ERROR
   check_unknown_layer_files(errors)
   sections = LAYERS.flat_map { |layer| parse_layer(layer, errors) }
   validate(sections, errors)

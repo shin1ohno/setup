@@ -15,133 +15,133 @@ f57343ad47659010b082a1614a19420e19745cf273f2acaed6d9f9baa5c1f3cd  cookbooks/clau
 3087e06cffb2495806dd101cd8e39214d45ce5c960aa729f928d0db108136f72  cookbooks/claude-code/files/rules/git-commit.md
 792cea4c8a43cb6f9500a46afb52641064856aa2cc1cdf957fc4f401f28f9f7e  cookbooks/claude-code/files/rules/planning.md
 209c6c97e98d6e102721f98f0ac81ee22a1388ed5c92460ab5767cada7b45191  cookbooks/claude-code/files/rules/sub-agents.md
-section adversarial-review dev rules/adversarial-review.md 0010 neutral n
-section agents-bp-denominator-claim-source common AGENTS.md 0220 neutral n
-section agents-bp-domain-term-verification common AGENTS.md 0190 neutral n
-section agents-bp-event-mechanism-check common AGENTS.md 0200 neutral n
-section agents-bp-hotfix-layering dev AGENTS.md 0170 neutral n
-section agents-bp-issue-completion-comment common AGENTS.md 0140 neutral n
-section agents-bp-no-terminal-speculation common AGENTS.md 0130 neutral n
-section agents-bp-selection-bias-survey common AGENTS.md 0210 neutral n
-section agents-bp-step-by-step-verification cos AGENTS.md 0180 neutral n
-section agents-bp-verify-before-done common AGENTS.md 0150 neutral n
-section agents-bp-verify-functional-state dev AGENTS.md 0160 neutral n
-section agents-bp-zero-hedge common AGENTS.md 0120 neutral n
-section agents-detail-playbooks dev AGENTS.md 0360 neutral n
-section agents-general-aws-terraform dev AGENTS.md 0090 neutral n
-section agents-general-codebase-local-clone common AGENTS.md 0100 neutral n
-section agents-general-commit-immediately dev AGENTS.md 0110 neutral n
-section agents-general-japanese-output common AGENTS.md 0080 neutral n
-section agents-general-memory common AGENTS.md 0105 neutral n
-section agents-japanese-output-banned-phrases cos AGENTS.md 0050 neutral n
-section agents-japanese-output-concreteness cos AGENTS.md 0060 neutral n
-section agents-japanese-output-english-rule-names cos AGENTS.md 0070 neutral n
-section agents-japanese-output-intro cos AGENTS.md 0030 neutral n
-section agents-japanese-output-style cos AGENTS.md 0040 neutral n
-section agents-planning-execution dev AGENTS.md 0230 neutral n
-section agents-preamble common AGENTS.md 0010 neutral n
-section agents-probe-capability-claims common AGENTS.md 0270 neutral n
-section agents-probe-decision-scope common AGENTS.md 0330 neutral n
-section agents-probe-decision-status common AGENTS.md 0320 neutral n
-section agents-probe-discipline common AGENTS.md 0240 neutral n
-section agents-probe-existing-facility dev AGENTS.md 0260 neutral n
-section agents-probe-internal-service-status common AGENTS.md 0310 neutral n
-section agents-probe-negative-search common AGENTS.md 0340 neutral n
-section agents-probe-new-cli-side-effects dev AGENTS.md 0290 neutral n
-section agents-probe-structured-response-fields common AGENTS.md 0300 neutral n
-section agents-probe-trigger-timing common AGENTS.md 0280 neutral n
-section agents-probe-verify-before-ask common AGENTS.md 0250 neutral n
-section agents-tool-mapping common AGENTS.md 0020 neutral n
-section agents-writing writing AGENTS.md 0350 neutral n
-section ask-user-question-core cos rules/ask-user-question.md 0010 claude n
-section ask-user-question-pause-and-labels cos rules/ask-user-question.md 0030 claude n
-section ask-user-question-pause-destructive common rules/ask-user-question.md 0020 claude n
-section claude-bp-act-try-propose common CLAUDE.md 0170 neutral n
-section claude-bp-blocked-on-manual cos CLAUDE.md 0210 claude n
-section claude-bp-completion-signal-probe cos CLAUDE.md 0190 claude n
-section claude-bp-long-running-polls common CLAUDE.md 0240 claude n
-section claude-bp-no-regret-execution common CLAUDE.md 0180 claude n
-section claude-bp-progress-ledger-stale-facts common CLAUDE.md 0230 claude n
-section claude-bp-scope-before-done common CLAUDE.md 0200 claude n
-section claude-bp-stale-wakeup-guard common CLAUDE.md 0220 claude n
-section claude-compaction common CLAUDE.md 0340 claude n
-section claude-cr-general-bash-tool-zsh dev CLAUDE.md 0040 claude n
-section claude-cr-general-conversation-start common CLAUDE.md 0080 neutral n
-section claude-cr-general-deferred-work-todo common CLAUDE.md 0090 neutral n
-section claude-cr-general-dual-managed-files dev CLAUDE.md 0140 neutral n
-section claude-cr-general-first-turn-ambiguity cos CLAUDE.md 0100 claude n
-section claude-cr-general-misclassified-trivial cos CLAUDE.md 0060 claude n
-section claude-cr-general-no-co-authored-by dev CLAUDE.md 0130 claude y
-section claude-cr-general-not-plan-triggers cos CLAUDE.md 0070 claude n
-section claude-cr-general-plan-mode cos CLAUDE.md 0050 claude n
-section claude-cr-general-zsh-blocks dev CLAUDE.md 0030 claude n
-section claude-critical-askuserquestion cos CLAUDE.md 0010 claude n
-section claude-detail-playbooks common CLAUDE.md 0270 claude n
-section claude-knowledge-persistence common CLAUDE.md 0350 claude n
-section claude-planning-execution cos CLAUDE.md 0260 claude n
-section claude-rule-placement cos CLAUDE.md 0150 claude n
-section claude-session-retrospective common CLAUDE.md 0330 claude n
-section claude-shared-instructions common CLAUDE.md 0020 claude n
-section claude-writing-deliverable-to-file writing CLAUDE.md 0300 neutral n
-section claude-writing-medium-shape writing CLAUDE.md 0310 claude n
-section claude-writing-self-review-pass writing CLAUDE.md 0320 claude n
-section debugging-adapter-layer-tests dev rules/debugging.md 0070 neutral n
-section debugging-auth-boundary-errors dev rules/debugging.md 0080 neutral n
-section debugging-auth-gate-live-token dev rules/debugging.md 0050 neutral n
-section debugging-background-wait dev rules/debugging.md 0170 neutral n
-section debugging-chain-verify-fix dev rules/debugging.md 0150 claude n
-section debugging-comparison-harness dev rules/debugging.md 0180 neutral n
-section debugging-failure-class dev rules/debugging.md 0130 claude n
-section debugging-fix-loop-escalation dev rules/debugging.md 0100 claude n
-section debugging-no-repro-push dev rules/debugging.md 0090 neutral n
-section debugging-noisy-non-failure dev rules/debugging.md 0030 neutral n
-section debugging-observation-tooling dev rules/debugging.md 0060 neutral n
-section debugging-path-mode dev rules/debugging.md 0190 neutral n
-section debugging-read-source-first dev rules/debugging.md 0120 neutral n
-section debugging-remediation-feasible dev rules/debugging.md 0140 claude n
-section debugging-silent-failure dev rules/debugging.md 0020 neutral n
-section debugging-state-evidence dev rules/debugging.md 0040 neutral n
-section debugging-summary dev rules/debugging.md 0010 neutral n
-section debugging-suspected-driver-deployed dev rules/debugging.md 0160 neutral n
-section debugging-wire-protocol dev rules/debugging.md 0110 neutral n
-section git-commit-body-file-stdin dev rules/git-commit.md 0220 claude y
-section git-commit-branch-check dev rules/git-commit.md 0060 neutral y
-section git-commit-format dev rules/git-commit.md 0010 neutral y
-section git-commit-gh-sandbox dev rules/git-commit.md 0240 claude y
-section git-commit-gpg-signing dev rules/git-commit.md 0250 claude y
-section git-commit-merge-execution dev rules/git-commit.md 0040 claude y
-section git-commit-post-merge-cleanup dev rules/git-commit.md 0050 claude y
-section git-commit-pr-branch dev rules/git-commit.md 0030 claude y
-section git-commit-recheck-after-background dev rules/git-commit.md 0110 claude y
-section git-commit-tmpdir-isolation dev rules/git-commit.md 0230 claude y
-section knowledge-persistence common docs/knowledge-persistence.md 0010 claude n
-section planning-architecture-first dev rules/planning.md 0090 claude n
-section planning-autonomous-execution dev rules/planning.md 0030 claude n
-section planning-cross-repo-design dev rules/planning.md 0080 claude n
-section planning-design-to-plan cos rules/planning.md 0020 claude n
-section planning-execution-host-probe dev rules/planning.md 0045 neutral n
-section planning-intro cos rules/planning.md 0010 claude n
-section planning-parallel-stream dev rules/planning.md 0060 claude n
-section planning-requested-partition-fidelity common rules/planning.md 0050 claude n
-section planning-research-to-plan cos rules/planning.md 0040 claude n
-section planning-sdk-vs-consumer dev rules/planning.md 0100 neutral n
-section planning-standard-mechanism-first dev rules/planning.md 0070 claude n
-section planning-ux-plan-structure cos rules/planning.md 0110 claude n
-section sub-agents-60-second-rule common rules/sub-agents.md 0190 claude n
-section sub-agents-analysis-only-scope cos rules/sub-agents.md 0040 claude n
-section sub-agents-auto-review-agent cos rules/sub-agents.md 0070 claude n
-section sub-agents-background-progress cos rules/sub-agents.md 0170 claude n
-section sub-agents-bulk-research cos rules/sub-agents.md 0130 claude n
-section sub-agents-delegation-blocks cos rules/sub-agents.md 0120 neutral n
-section sub-agents-destructive-scope cos rules/sub-agents.md 0030 claude n
-section sub-agents-file-exclusivity cos rules/sub-agents.md 0020 claude n
-section sub-agents-fleet-status cos rules/sub-agents.md 0090 neutral n
-section sub-agents-long-running common rules/sub-agents.md 0160 claude n
-section sub-agents-principles cos rules/sub-agents.md 0010 claude n
-section sub-agents-production-boundary common rules/sub-agents.md 0050 neutral n
-section sub-agents-review-out-of-scope dev rules/sub-agents.md 0080 claude n
-section sub-agents-scratch-files cos rules/sub-agents.md 0110 claude n
-section sub-agents-synthesis cos rules/sub-agents.md 0150 neutral n
-section sub-agents-team-messaging cos rules/sub-agents.md 0060 claude n
-section sub-agents-toolsearch common rules/sub-agents.md 0100 claude n
-section sub-agents-verify-dedup cos rules/sub-agents.md 0140 neutral n
+section adversarial-review dev rules/adversarial-review.md 0010 neutral n review
+section agents-bp-denominator-claim-source common AGENTS.md 0220 neutral n analysis
+section agents-bp-domain-term-verification common AGENTS.md 0190 neutral n analysis
+section agents-bp-event-mechanism-check common AGENTS.md 0200 neutral n analysis
+section agents-bp-hotfix-layering dev AGENTS.md 0170 neutral n infra
+section agents-bp-issue-completion-comment common AGENTS.md 0140 neutral n core-controller
+section agents-bp-no-terminal-speculation common AGENTS.md 0130 neutral n floor
+section agents-bp-selection-bias-survey common AGENTS.md 0210 neutral n analysis
+section agents-bp-step-by-step-verification cos AGENTS.md 0180 neutral n core-controller
+section agents-bp-verify-before-done common AGENTS.md 0150 neutral n floor
+section agents-bp-verify-functional-state dev AGENTS.md 0160 neutral n infra
+section agents-bp-zero-hedge common AGENTS.md 0120 neutral n floor
+section agents-detail-playbooks dev AGENTS.md 0360 neutral n instr-authoring
+section agents-general-aws-terraform dev AGENTS.md 0090 neutral n infra
+section agents-general-codebase-local-clone common AGENTS.md 0100 neutral n lang-python
+section agents-general-commit-immediately dev AGENTS.md 0110 neutral n git-pr
+section agents-general-japanese-output common AGENTS.md 0080 neutral n floor
+section agents-general-memory common AGENTS.md 0105 neutral n core-controller
+section agents-japanese-output-banned-phrases cos AGENTS.md 0050 neutral n ja-writing
+section agents-japanese-output-concreteness cos AGENTS.md 0060 neutral n ja-writing
+section agents-japanese-output-english-rule-names cos AGENTS.md 0070 neutral n ja-writing
+section agents-japanese-output-intro cos AGENTS.md 0030 neutral n ja-writing
+section agents-japanese-output-style cos AGENTS.md 0040 neutral n ja-writing
+section agents-planning-execution dev AGENTS.md 0230 neutral n plan
+section agents-preamble common AGENTS.md 0010 neutral n floor
+section agents-probe-capability-claims common AGENTS.md 0270 neutral n floor
+section agents-probe-decision-scope common AGENTS.md 0330 neutral n analysis
+section agents-probe-decision-status common AGENTS.md 0320 neutral n analysis
+section agents-probe-discipline common AGENTS.md 0240 neutral n floor
+section agents-probe-existing-facility dev AGENTS.md 0260 neutral n infra
+section agents-probe-internal-service-status common AGENTS.md 0310 neutral n analysis
+section agents-probe-negative-search common AGENTS.md 0340 neutral n floor
+section agents-probe-new-cli-side-effects dev AGENTS.md 0290 neutral n lang-python
+section agents-probe-structured-response-fields common AGENTS.md 0300 neutral n floor
+section agents-probe-trigger-timing common AGENTS.md 0280 neutral n floor
+section agents-probe-verify-before-ask common AGENTS.md 0250 neutral n floor
+section agents-tool-mapping common AGENTS.md 0020 neutral n core-controller
+section agents-writing writing AGENTS.md 0350 neutral n ja-writing
+section ask-user-question-core cos rules/ask-user-question.md 0010 claude n core-controller
+section ask-user-question-pause-and-labels cos rules/ask-user-question.md 0030 claude n core-controller
+section ask-user-question-pause-destructive common rules/ask-user-question.md 0020 claude n floor
+section claude-bp-act-try-propose common CLAUDE.md 0170 neutral n floor
+section claude-bp-blocked-on-manual cos CLAUDE.md 0210 claude n core-controller
+section claude-bp-completion-signal-probe cos CLAUDE.md 0190 claude n core-controller
+section claude-bp-long-running-polls common CLAUDE.md 0240 claude n floor
+section claude-bp-no-regret-execution common CLAUDE.md 0180 claude n floor
+section claude-bp-progress-ledger-stale-facts common CLAUDE.md 0230 claude n floor
+section claude-bp-scope-before-done common CLAUDE.md 0200 claude n floor
+section claude-bp-stale-wakeup-guard common CLAUDE.md 0220 claude n core-controller
+section claude-compaction common CLAUDE.md 0340 claude n floor
+section claude-cr-general-bash-tool-zsh dev CLAUDE.md 0040 claude n floor
+section claude-cr-general-conversation-start common CLAUDE.md 0080 neutral n core-controller
+section claude-cr-general-deferred-work-todo common CLAUDE.md 0090 neutral n core-controller
+section claude-cr-general-dual-managed-files dev CLAUDE.md 0140 neutral n instr-authoring
+section claude-cr-general-first-turn-ambiguity cos CLAUDE.md 0100 claude n core-controller
+section claude-cr-general-misclassified-trivial cos CLAUDE.md 0060 claude n core-controller
+section claude-cr-general-no-co-authored-by dev CLAUDE.md 0130 claude y floor
+section claude-cr-general-not-plan-triggers cos CLAUDE.md 0070 claude n core-controller
+section claude-cr-general-plan-mode cos CLAUDE.md 0050 claude n core-controller
+section claude-cr-general-zsh-blocks dev CLAUDE.md 0030 claude n core-controller
+section claude-critical-askuserquestion cos CLAUDE.md 0010 claude n core-controller
+section claude-detail-playbooks common CLAUDE.md 0270 claude n core-controller
+section claude-knowledge-persistence common CLAUDE.md 0350 claude n memory
+section claude-planning-execution cos CLAUDE.md 0260 claude n core-controller
+section claude-rule-placement cos CLAUDE.md 0150 claude n instr-authoring
+section claude-session-retrospective common CLAUDE.md 0330 claude n core-controller
+section claude-shared-instructions common CLAUDE.md 0020 claude n floor
+section claude-writing-deliverable-to-file writing CLAUDE.md 0300 neutral n ja-writing
+section claude-writing-medium-shape writing CLAUDE.md 0310 claude n ja-writing
+section claude-writing-self-review-pass writing CLAUDE.md 0320 claude n ja-writing
+section debugging-adapter-layer-tests dev rules/debugging.md 0070 neutral n debug
+section debugging-auth-boundary-errors dev rules/debugging.md 0080 neutral n debug
+section debugging-auth-gate-live-token dev rules/debugging.md 0050 neutral n debug
+section debugging-background-wait dev rules/debugging.md 0170 neutral n debug
+section debugging-chain-verify-fix dev rules/debugging.md 0150 claude n debug
+section debugging-comparison-harness dev rules/debugging.md 0180 neutral n debug
+section debugging-failure-class dev rules/debugging.md 0130 claude n debug
+section debugging-fix-loop-escalation dev rules/debugging.md 0100 claude n debug
+section debugging-no-repro-push dev rules/debugging.md 0090 neutral n debug
+section debugging-noisy-non-failure dev rules/debugging.md 0030 neutral n debug
+section debugging-observation-tooling dev rules/debugging.md 0060 neutral n debug
+section debugging-path-mode dev rules/debugging.md 0190 neutral n debug
+section debugging-read-source-first dev rules/debugging.md 0120 neutral n debug
+section debugging-remediation-feasible dev rules/debugging.md 0140 claude n debug
+section debugging-silent-failure dev rules/debugging.md 0020 neutral n floor
+section debugging-state-evidence dev rules/debugging.md 0040 neutral n floor
+section debugging-summary dev rules/debugging.md 0010 neutral n floor
+section debugging-suspected-driver-deployed dev rules/debugging.md 0160 neutral n debug
+section debugging-wire-protocol dev rules/debugging.md 0110 neutral n debug
+section git-commit-body-file-stdin dev rules/git-commit.md 0220 claude y git-pr
+section git-commit-branch-check dev rules/git-commit.md 0060 neutral y floor
+section git-commit-format dev rules/git-commit.md 0010 neutral y floor
+section git-commit-gh-sandbox dev rules/git-commit.md 0240 claude y git-pr
+section git-commit-gpg-signing dev rules/git-commit.md 0250 claude y git-pr
+section git-commit-merge-execution dev rules/git-commit.md 0040 claude y core-controller
+section git-commit-post-merge-cleanup dev rules/git-commit.md 0050 claude y core-controller
+section git-commit-pr-branch dev rules/git-commit.md 0030 claude y git-pr
+section git-commit-recheck-after-background dev rules/git-commit.md 0110 claude y git-pr
+section git-commit-tmpdir-isolation dev rules/git-commit.md 0230 claude y git-pr
+section knowledge-persistence common docs/knowledge-persistence.md 0010 claude n memory
+section planning-architecture-first dev rules/planning.md 0090 claude n plan
+section planning-autonomous-execution dev rules/planning.md 0030 claude n git-pr
+section planning-cross-repo-design dev rules/planning.md 0080 claude n plan
+section planning-design-to-plan cos rules/planning.md 0020 claude n plan
+section planning-execution-host-probe dev rules/planning.md 0045 neutral n plan
+section planning-intro cos rules/planning.md 0010 claude n plan
+section planning-parallel-stream dev rules/planning.md 0060 claude n plan
+section planning-requested-partition-fidelity common rules/planning.md 0050 claude n plan
+section planning-research-to-plan cos rules/planning.md 0040 claude n plan
+section planning-sdk-vs-consumer dev rules/planning.md 0100 neutral n plan
+section planning-standard-mechanism-first dev rules/planning.md 0070 claude n plan
+section planning-ux-plan-structure cos rules/planning.md 0110 claude n plan
+section sub-agents-60-second-rule common rules/sub-agents.md 0190 claude n floor
+section sub-agents-analysis-only-scope cos rules/sub-agents.md 0040 claude n delegation
+section sub-agents-auto-review-agent cos rules/sub-agents.md 0070 claude n delegation
+section sub-agents-background-progress cos rules/sub-agents.md 0170 claude n delegation
+section sub-agents-bulk-research cos rules/sub-agents.md 0130 claude n delegation
+section sub-agents-delegation-blocks cos rules/sub-agents.md 0120 neutral n delegation
+section sub-agents-destructive-scope cos rules/sub-agents.md 0030 claude n delegation
+section sub-agents-file-exclusivity cos rules/sub-agents.md 0020 claude n delegation
+section sub-agents-fleet-status cos rules/sub-agents.md 0090 neutral n infra
+section sub-agents-long-running common rules/sub-agents.md 0160 claude n floor
+section sub-agents-principles cos rules/sub-agents.md 0010 claude n delegation
+section sub-agents-production-boundary common rules/sub-agents.md 0050 neutral n floor
+section sub-agents-review-out-of-scope dev rules/sub-agents.md 0080 claude n review
+section sub-agents-scratch-files cos rules/sub-agents.md 0110 claude n delegation
+section sub-agents-synthesis cos rules/sub-agents.md 0150 neutral n delegation
+section sub-agents-team-messaging cos rules/sub-agents.md 0060 claude n delegation
+section sub-agents-toolsearch common rules/sub-agents.md 0100 claude n floor
+section sub-agents-verify-dedup cos rules/sub-agents.md 0140 neutral n delegation
