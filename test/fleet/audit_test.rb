@@ -79,8 +79,14 @@ FleetTest.check("T4-11 the repository passes the audit with pve/*.rb and role ro
   st.success? && out.include?("OK: every cookbook is reachable")
 end
 # The audit does not follow a shim's call, so a role whose entry is converted is
-# what keeps its cookbooks reachable: the six the two entries included, and
-# mcp-probe, which only lxc-monitoring includes. Each conversion adds its own.
+# what keeps its cookbooks reachable: the ones only those entries included, and
+# the ones only such a cookbook uses (mcp-probe, consent-app, lxc-shared-user).
+# Each conversion adds its own.
+ROLE_ONLY = %w[
+  auto-mitamae-orchestrator consent-app lxc-consent lxc-dev-workstation lxc-es-memory lxc-homebridge lxc-hydra lxc-kibana
+  lxc-monitoring lxc-pro-router lxc-roon lxc-roon-mcp lxc-samba lxc-shared-user lxc-systemd-hardening-fix lxc-weave
+  mac-block-tracker mcp-probe self-heal-loops self-heal-observer unbound
+].freeze
 FleetTest.check("T4-11 without the role roots, the cookbooks only converted entries used are unreachable in the repository") do
   Dir.mktmpdir("fleet-audit") do |dir|
     text = File.read("#{FleetTest::REPO}/#{AUDIT}")
@@ -89,7 +95,7 @@ FleetTest.check("T4-11 without the role roots, the cookbooks only converted entr
     out, _, st = Open3.capture3(RbConfig.ruby, "#{dir}/audit", "--root", FleetTest::REPO)
     unreachable = out[/unreachable\s+: \d+ \(([^)]*)\)/, 1].to_s.split(", ").sort
     puts "     unreachable: #{unreachable.join(", ")}"
-    !st.success? && unreachable == %w[auto-mitamae-orchestrator lxc-dev-workstation lxc-monitoring mac-block-tracker mcp-probe self-heal-loops self-heal-observer]
+    !st.success? && unreachable == ROLE_ONLY
   end
 end
 

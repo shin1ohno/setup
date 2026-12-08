@@ -160,11 +160,13 @@ end
 # every non-derived parameter of the machine's roles whose node path is
 # <hash>.<key>, the entry's literal `<hash>: { ... <key>: <literal> ... }`
 # (a string, true, false or an integer) when it has one, else the role
-# default, else the cookbook default the recipe falls back to
+# default. Without either, an optional parameter is expected to be absent
+# from the slice, so that the cookbook's own default applies on both paths
+# (lxc-base's apt_upgrades_mode); a required one is expected to equal the
+# cookbook default the recipe falls back to
 # (`node.dig(:<hash>, :<key>) || <literal>` in cookbooks/, the hardware
 # facts kept there until phase 7, such as the PVE host's data_mounts).
-# {node path => [expected value, slice value]}; a parameter with none of the
-# three is skipped.
+# [{node path => [expected value, slice value]}, problems]
 def entry_params(text, idx, slice, cookbooks_dir)
   text = text.lines.reject { |l| l =~ /\A\s*#/ }.join
   out = {}
@@ -181,6 +183,7 @@ def entry_params(text, idx, slice, cookbooks_dir)
       end
       want = if lit then JSON.parse(lit)
              elsif pd.key?("default") then pd["default"]
+             elsif pd["required"] != true && !pd["derive"] then nil # expected to be absent
              else
                fallback = cookbook_default(cookbooks_dir, hash, key)
                if fallback.equal?(NO_DEFAULT)

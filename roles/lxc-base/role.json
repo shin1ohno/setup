@@ -35,6 +35,11 @@
       "node": "lxc_journald.runtime_max_use",
       "required": false,
       "default": "32M"
+    },
+    "apt_upgrades_mode": {
+      "type": "string",
+      "node": "apt_upgrades.mode",
+      "required": false
     }
   },
   "provides": [

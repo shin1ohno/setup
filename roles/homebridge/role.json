@@ -6,5 +6,14 @@
   "cardinality": "1",
   "movable": false,
   "order": 100,
-  "params": {}
+  "params": {
+    "apt_upgrades_package_blacklist": {
+      "type": "string-list",
+      "node": "apt_upgrades.package_blacklist",
+      "required": false,
+      "default": [
+        "homebridge"
+      ]
+    }
+  }
 }

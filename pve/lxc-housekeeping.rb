@@ -10,6 +10,10 @@
 #
 # RAM 512 MiB / CPU 1. Runs as user (systemd --user timers).
 #
+# A shim (role split phase 4): it names the machine's roles, and the engine
+# (lib/fleet/converge.rb) adds the baselines, the parameters and the order. What
+# each role installs is in roles/<name>/.
+#
 # Run inside the LXC after the Terraform layer has provisioned it:
 #   apt-get install -y git curl ca-certificates sudo
 #   git clone https://github.com/shin1ohno/setup.git /root/setup
@@ -18,14 +22,14 @@
 
 include_recipe "../cookbooks/functions/default"
 
-include_cookbook "s3-backup"
-include_cookbook "obsidian_file_sync"
-
-# The unattended-upgrades canary (cookbooks/apt-upgrades, owner decision Q9 a):
-# auto here while every other machine is observe. Its first run is started by
-# the owner after the live wiring checks; until then the owner's kill-switch
-# (/etc/apt/apt.conf.d/99zz-apt-upgrades-disabled) holds it. Must stay before
-# lxc_entry: node.reverse_merge! is first-wins.
-node.reverse_merge!(apt_upgrades: { mode: "auto" })
-
-lxc_entry(tags: ["lxc", "housekeeping"])
+fleet_legacy_entry(
+  machine: "housekeeping",
+  roles: ["s3-backup", "obsidian-sync"],
+  params: {
+    # The unattended-upgrades canary (cookbooks/apt-upgrades, owner decision Q9 a):
+    # auto here while every other machine is observe. Its first run is started by
+    # the owner after the live wiring checks; until then the owner's kill-switch
+    # (/etc/apt/apt.conf.d/99zz-apt-upgrades-disabled) holds it.
+    "lxc-base" => { apt_upgrades_mode: "auto" },
+  },
+)

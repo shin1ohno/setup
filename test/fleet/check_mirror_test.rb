@@ -253,6 +253,40 @@ FleetTest.check("check-mirror, shim: a parameter that differs, or that only one 
     shim_reported("host-a: lxc_journald.system_max_use \"128M\" differs from lxc-host-a.rb's \"512M\"") { |b| b["machines"]["host-a"]["roles"].pop } &&
     shim_reported("host-b: elastic_agent.tags [\"lxc\", \"host-b\"] differs") { |b| b["machines"]["host-b"]["roles"][1]["params"]["tags"] = ["lxc", "host-b"] }
 end
+# lxc-base's apt_upgrades_mode is optional and has no default: a machine that
+# sets none leaves the mode to the cookbook, so the inventory must not set one.
+MODE_ENTRIES = {
+  "entry" => { "lxc-host-g.rb" => "node.reverse_merge!(apt_upgrades: { mode: \"auto\" })\n#{ENTRIES["lxc-host-g.rb"]}" },
+  "shim" => { "lxc-host-g.rb" => SHIMS["lxc-host-g.rb"].sub("])", "], params: { \"lxc-base\" => { apt_upgrades_mode: \"auto\" } })") },
+}.freeze
+def set_mode(body, mode)
+  body["machines"]["host-g"]["roles"] << { "role" => "lxc-base", "params" => { "apt_upgrades_mode" => mode } }
+end
+MODE_ENTRIES.each do |form, entry|
+  FleetTest.check("check-mirror, #{form}: an optional parameter without a default that the inventory lost is reported") do
+    reported("host-g: apt_upgrades.mode nil differs from lxc-host-g.rb's \"auto\"") { |_b, e| e.merge!(entry) }
+  end
+  FleetTest.check("check-mirror, #{form}: an optional parameter without a default passes when both sides set it alike") do
+    ok, out = mirror do |b, e|
+      e.merge!(entry)
+      set_mode(b, "auto")
+    end
+    puts out unless ok
+    ok
+  end
+end
+FleetTest.check("check-mirror: an optional parameter without a default that only the inventory sets is reported (entry and shim)") do
+  [ENTRIES, SHIMS].all? do |form|
+    reported("host-g: apt_upgrades.mode \"auto\" differs from lxc-host-g.rb's nil") do |b, e|
+      e.merge!(form)
+      set_mode(b, "auto")
+    end
+  end
+end
+FleetTest.check("check-mirror: an optional parameter without a default passes when neither side sets it (entry and shim)") do
+  declared = FleetTest.roles.find { |r| r["name"] == "lxc-base" }["params"]["apt_upgrades_mode"]
+  declared["required"] == false && !declared.key?("default") && [ENTRIES, SHIMS].all? { |form| mirror { |_b, e| e.merge!(form) }[0] }
+end
 FleetTest.check("check-mirror, shim: a peer address that differs is reported") do
   shim_reported("host-f: hydra_server.consent_ip \"198.51.100.16\" differs from lxc-host-f.rb's \"198.51.100.99\"") { |_b, e| e["lxc-host-f.rb"] = e["lxc-host-f.rb"].sub("198.51.100.16", "198.51.100.99") }
 end
@@ -294,6 +328,8 @@ FleetTest.positive_controls(__FILE__, [
   ["compare lists of objects by uuid only", "bin/fleet-plan", "unless want_v == have_v",
    "unless (want_v.is_a?(Array) ? want_v.map { |x| x[\"uuid\"] } : want_v) == (have_v.is_a?(Array) ? have_v.map { |x| x[\"uuid\"] } : have_v)"],
   ["compare only parameters the entry sets (no role-default fallback)", "bin/fleet-plan", "elsif pd.key?(\"default\") then pd[\"default\"]\n", ""],
+  ["read a cookbook fallback for an optional parameter too", "bin/fleet-plan", "             elsif pd[\"required\"] != true && !pd[\"derive\"] then nil # expected to be absent\n", ""],
+  ["expect a required parameter to be absent too", "bin/fleet-plan", "elsif pd[\"required\"] != true && !pd[\"derive\"] then nil", "elsif !pd[\"derive\"] then nil"],
   ["keep comment lines in the entry recipe", "bin/fleet-plan", "text = File.read(path).lines.reject { |l| l =~ /\\A\\s*#/ }.join", "text = File.read(path)"],
 ])
 FleetTest.finish

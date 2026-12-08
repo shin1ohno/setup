@@ -2,6 +2,10 @@
 #
 # Entry recipe for the samba LXC (CT 101): SMB share for [Media] read-only.
 #
+# A shim (role split phase 4): it names the machine's roles, and the engine
+# (lib/fleet/converge.rb) adds the baselines, the parameters and the order. What
+# each role installs is in roles/<name>/.
+#
 # Run inside the LXC after the Terraform layer has provisioned it:
 #   apt-get install -y git curl ca-certificates sudo
 #   git clone https://github.com/shin1ohno/setup.git /root/setup
@@ -10,5 +14,4 @@
 
 include_recipe "../cookbooks/functions/default"
 
-include_cookbook "lxc-samba"
-lxc_entry(tags: ["lxc", "samba"])
+fleet_legacy_entry(machine: "samba", roles: ["samba-server"])

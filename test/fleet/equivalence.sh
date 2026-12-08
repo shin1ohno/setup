@@ -33,6 +33,16 @@
 #   test/fleet/equivalence.sh branch <a.json> <a.log>
 #       the run took the unprivileged-CT path: uid_map is not the identity
 #       map and lxc-mask-unsupported-units did not log its privileged branch.
+#   test/fleet/equivalence.sh privileged <base-tree> <head-tree> <entry> <outdir>
+#       base against head as a privileged CT (CT 100, roon), beside `entry`:
+#       the runs stay out of the user namespace described below, so the recipes
+#       read the container's identity map and lxc-mask-unsupported-units keeps
+#       journald masked. Both runs must have taken that branch. <outdir> must
+#       not be the one of `entry`.
+#   test/fleet/equivalence.sh privileged-control <head-tree> <entry> <outdir>
+#       negative control after `privileged`: a copy of the head tree whose
+#       lxc-mask-unsupported-units never sees a privileged CT must differ in
+#       the journald resources. Exit 1 if it compares equal.
 #   test/fleet/equivalence.sh list <label>.log
 #       the distinct `type[name]` the run executed, sorted (the input of
 #       count), for the comparison with a live dry run.
@@ -246,9 +256,53 @@ RUBY
   return $fail
 }
 
+# `run` with a stub unshare, first on the container's PATH, that drops the
+# namespace options and executes the command.
+run_privileged() { # tree entry outdir label
+  mkdir -p "$3/ct"
+  printf '#!/bin/sh\nwhile [ "${1#--}" != "$1" ]; do shift; done\nexec "$@"\n' > "$3/ct/unshare"; chmod 755 "$3/ct/unshare"
+  run "$1" "$2" "$3" "$4" || return 1
+  local m; m="$(jq -r '.uid_map // ""' "$3/$4.json")"
+  [[ "$m" == "0 0 4294967295" ]] || { echo "privileged: uid_map '$m' is not the identity map -> FAIL"; return 1; }
+}
+
+privileged() { # base head entry outdir
+  local e="$3" out="$4" fail=0 l
+  run_privileged "$1" "$e" "$out" base || fail=1
+  run_privileged "$2" "$e" "$out" head || fail=1
+  [[ $fail -eq 0 ]] || { echo "FAIL: a privileged dry run did not complete ($e)"; return 1; }
+  for l in base head; do
+    gates "$out/$l.json" with-aws || fail=1
+    if grep -q 'lxc-mask-unsupported-units: privileged CT' "$out/$l.log"; then echo "branch $l: privileged CT -> OK"
+    else echo "branch $l: no privileged-CT log line -> FAIL"; fail=1; fi
+  done
+  echo "== base vs head, privileged CT ($e)"; compare "$out/base.json" "$out/head.json" || fail=1
+  return $fail
+}
+
+privileged_control() { # head entry outdir
+  local e="$2" out="$3" copy diff
+  copy="$(mktemp -d "$out/control-tree.XXXXXX")"
+  tar -C "$1" --exclude=./.git -cf - . | tar -x -C "$copy"
+  ruby -EUTF-8:UTF-8 - "$copy/cookbooks/lxc-mask-unsupported-units/default.rb" <<'RUBY' || { echo "FAIL: the privileged control cannot edit"; return 1; }
+p = ARGV[0]; s = File.read(p)
+abort "no privileged_ct assignment" unless s.sub!(/^privileged_ct = .*$/, "privileged_ct = false")
+File.write(p, s)
+RUBY
+  run_privileged "$copy" "$e" "$out" control-branch || return 1
+  echo "== control: privileged_ct = false ($e)"
+  if diff="$(compare "$out/head.json" "$out/control-branch.json")"; then
+    echo "$diff"; echo "FAIL: the privileged control compared equal"; return 1
+  fi
+  echo "$diff"
+  grep -qF 'DIFF (a) resource execute[mask systemd-journald.service ' <<<"$diff" || { echo "FAIL: the privileged control did not differ in the journald mask"; return 1; }
+  echo "control: the privileged branch removed is a resource difference -> OK"
+}
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
-  run|compare|gates|branch|list|entry|control) "$cmd" "$@" ;;
+  run|compare|gates|branch|list|entry|control|privileged) "$cmd" "$@" ;;
+  privileged-control) privileged_control "$@" ;;
   fetch-registry) fetch_registry "$@" ;;
   count) count "$@" ;;
   *) sed -n '2,40p' "$0"; exit 2 ;;

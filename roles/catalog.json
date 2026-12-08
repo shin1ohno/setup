@@ -134,7 +134,15 @@
     "homebridge": {
       "cardinality": "1",
       "movable": false,
-      "params": {},
+      "params": {
+        "apt_upgrades_package_blacklist": {
+          "default": [
+            "homebridge"
+          ],
+          "required": false,
+          "type": "string-list"
+        }
+      },
       "platforms": [
         "lxc"
       ]
@@ -173,6 +181,10 @@
       "cardinality": "n",
       "movable": true,
       "params": {
+        "apt_upgrades_mode": {
+          "required": false,
+          "type": "string"
+        },
         "journald_enabled": {
           "default": true,
           "required": false,
