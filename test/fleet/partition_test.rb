@@ -1,111 +1,92 @@
 # frozen_string_literal: true
 #
-# T4-3 of the role split plan (phase 4, section 5.4): the partition of
-# cookbooks among assignable roles. (1) A roles/ directory that some recipe
+# T4-3 of the role split plan (phase 4, section 5.4): bin/lint-cookbooks check
+# 18, the partition of cookbooks among roles. (1) A role that some recipe
 # includes by a literal include_role (a bundle such as roles/core or
-# roles/lxc-core) has no role.json: bundles are not assignable. (2) No
-# cookbook is the top-level include of two assignable roles' bodies
-# (roles/<name>/default.rb beside a role.json). bin/lint-cookbooks takes the
-# rule over in step 4.7. A role whose entry is not converted yet (step 4.5)
-# has no body, so rule (2) is also exercised on synthetic trees and by the
-# positive controls.
+# roles/lxc-core) has no role.json: bundles are not assignable. (2) No cookbook
+# is the top-level include of two assignable roles (roles/<name>/default.rb
+# beside a role.json), or of two bundles. One of each may share a cookbook.
 #
 #   ruby test/fleet/partition_test.rb
-require_relative "helper"
+require_relative "lint_tree"
 
-# Top-level lines of a recipe: comments and method bodies are skipped, as
-# bin/audit-cookbook-reachability skips them.
-def top_level_lines(path)
-  out = []
-  depth = []
-  File.foreach(path) do |raw|
-    indent = raw[/\A */].length
-    if raw =~ /\A\s*def\b/
-      depth.push(indent)
-      next
-    end
-    if raw =~ /\A\s*end\b/ && !depth.empty? && indent == depth.last
-      depth.pop
-      next
-    end
-    out << raw if depth.empty? && raw !~ /\A\s*#/
-  end
-  out
+ROLE_A = { "roles/role-a/role.json" => "{}\n", "roles/role-a/default.rb" => "include_cookbook \"cb-1\"\n" }.freeze
+BODY_B = "roles/role-b/default.rb"
+
+# The findings of check 18 on role-a (cb-1) and a second role.
+def partition(body, json: true, **files)
+  LintTree.synthetic(18, ROLE_A.merge(BODY_B => body).merge(json ? { "roles/role-b/role.json" => "{}\n" } : {}).merge(files.transform_keys(&:to_s)))
 end
 
-# [problems] for a tree.
-def partition_problems(root)
-  problems = []
-  assignable = Dir.glob("#{root}/roles/*/role.json").map { |f| File.basename(File.dirname(f)) }.sort
-  recipes = Dir.glob("#{root}/{*.rb,pve/*.rb,cookbooks/**/*.rb,roles/**/*.rb}").sort
-  recipes.each do |path|
-    File.foreach(path) do |line|
-      next if line =~ /\A\s*#/
-      line.scan(/\binclude_role\s+"([^"]+)"/) do |m|
-        name = m[0].split("::").first
-        problems << "roles/#{name} is included by #{path.sub("#{root}/", "")} (a bundle) but has a role.json" if assignable.include?(name)
-      end
-    end
-  end
-  owner = {}
-  assignable.each do |role|
-    body = "#{root}/roles/#{role}/default.rb"
-    next unless File.file?(body)
-    top_level_lines(body).each do |line|
-      line.scan(/\binclude_cookbook\s+"([^"]+)"/) do |m|
-        cb = m[0].split("::").first
-        problems << "cookbook #{cb} is a top-level include of both #{owner[cb]} and #{role}" if owner[cb] && owner[cb] != role
-        owner[cb] ||= role
-      end
-    end
-  end
-  problems.uniq
-end
-
-def write(dir, rel, text)
-  FileUtils.mkdir_p(File.dirname("#{dir}/#{rel}"))
-  File.write("#{dir}/#{rel}", text)
-end
-
-FleetTest.check("T4-3 the tree under test partitions its cookbooks among assignable roles") do
-  p = partition_problems(FleetTest::ROOT)
-  puts p.map { |x| "     #{x}" }.join("\n") unless p.empty?
-  p.empty?
+FleetTest.check("T4-3 the tree under test partitions its cookbooks among roles") do
+  out, ok = LintTree.repository
+  puts out unless ok
+  ok
 end
 FleetTest.check("T4-3 the bundles included by include_role (lxc-core, core, ...) have no role.json") do
   %w[lxc-core core programming llm].none? { |b| File.exist?("#{FleetTest::ROOT}/roles/#{b}/role.json") }
 end
-FleetTest.check("T4-3 synthetic: one cookbook in two role bodies is reported") do
-  Dir.mktmpdir("fleet-partition") do |d|
-    %w[role-a role-b].each { |r| write(d, "roles/#{r}/role.json", "{}\n") }
-    write(d, "roles/role-a/default.rb", "include_cookbook \"cb-1\"\n")
-    write(d, "roles/role-b/default.rb", "include_cookbook \"cb-2\"\ninclude_cookbook \"cb-1::linux\"\n")
-    partition_problems(d) == ["cookbook cb-1 is a top-level include of both role-a and role-b"]
-  end
+FleetTest.check("T4-3 synthetic: one cookbook in two role bodies is reported at the second include") do
+  partition("include_cookbook \"cb-2\"\ninclude_cookbook \"cb-1::linux\"\n") == ["#{BODY_B}:2"] &&
+    partition("include_platform_cookbook(\"cb-1\")\n") == ["#{BODY_B}:1"] && partition("include_cookbook \"cb-2\"\n") == []
+end
+FleetTest.check("T4-3 synthetic: the message names the cookbook and its owner") do
+  LintTree.messages(18, ROLE_A.merge(BODY_B => "include_cookbook \"cb-1\"\n", "roles/role-b/role.json" => "{}\n"))
+          .first.include?("cookbook \"cb-1\" is already a top-level include of the assignable role \"role-a\"")
+end
+FleetTest.check("T4-3 synthetic: one role may include a cookbook twice") do
+  partition("include_cookbook \"cb-2\"\ninclude_cookbook \"cb-2::linux\"\n") == []
 end
 FleetTest.check("T4-3 synthetic: an include inside a method body or a comment is not a top-level include") do
-  Dir.mktmpdir("fleet-partition") do |d|
-    %w[role-a role-b].each { |r| write(d, "roles/#{r}/role.json", "{}\n") }
-    write(d, "roles/role-a/default.rb", "include_cookbook \"cb-1\"\n")
-    write(d, "roles/role-b/default.rb", "# include_cookbook \"cb-1\"\ndef helper\n  include_cookbook \"cb-1\"\nend\n")
-    partition_problems(d).empty?
+  partition("# include_cookbook \"cb-1\"\ndef helper\n  include_cookbook \"cb-1\"\nend\n") == [] &&
+    partition("def helper\n  1\nend\ninclude_cookbook \"cb-1\"\n") == ["#{BODY_B}:4"]
+end
+FleetTest.check("T4-3 synthetic: a method on one line does not hide the includes after it") do
+  ["def x; 1; end", "def x() 1 end # note", "def x = 1", "def x(a = 1) = a", "def self.x? = true"].all? do |d|
+    partition("#{d}\ninclude_cookbook \"cb-1\"\n") == ["#{BODY_B}:2"]
   end
 end
-FleetTest.check("T4-3 synthetic: a bundle with a role.json is reported") do
-  Dir.mktmpdir("fleet-partition") do |d|
-    write(d, "roles/bundle-b/role.json", "{}\n")
-    write(d, "roles/bundle-b/default.rb", "include_cookbook \"cb-1\"\n")
-    write(d, "pve/lxc-x.rb", "include_role \"bundle-b\"\n")
-    partition_problems(d) == ["roles/bundle-b is included by pve/lxc-x.rb (a bundle) but has a role.json"]
+FleetTest.check("T4-3 synthetic: a longer method whose first line looks like one line still hides its body") do
+  ["def x=(v)", "def x(a = 1)", "def x # to the end", "def ==(o)"].all? do |d|
+    partition("#{d}\n  include_cookbook \"cb-1\"\nend\n") == []
+  end && partition("def x = include_cookbook(\"cb-1\")\n") == []
+end
+FleetTest.check("T4-3 synthetic: a bundle and an assignable role may share a cookbook, two bundles may not") do
+  bundle = "include_cookbook \"cb-1\"\n"
+  partition(bundle, json: false) == [] && partition(bundle, json: false, "roles/role-c/default.rb": bundle) == ["roles/role-c/default.rb:1"]
+end
+FleetTest.check("T4-3 synthetic: a role.json on a bundle is reported at each include_role") do
+  %w[pve/lxc-x.rb linux.rb claude-cloud.rb converge.rb cookbooks/cb-1/default.rb roles/role-a/default.rb].all? do |f|
+    LintTree.synthetic(18, "roles/bundle-b/role.json" => "{}\n", "roles/bundle-b/default.rb" => "include_cookbook \"cb-2\"\n",
+                           f => "# include_role \"bundle-b\"\ninclude_role \"bundle-b\"\n") == ["#{f}:2"]
   end
 end
 
+LINT = "bin/lint-cookbooks"
 FleetTest.positive_controls(__FILE__, [
-  ["add include_cookbook \"lxc-elasticsearch\" to roles/kibana/default.rb",
+  ["the tree under test", "add include_cookbook \"lxc-elasticsearch\" to roles/kibana/default.rb",
    "roles/kibana/default.rb", "include_cookbook \"lxc-kibana\"\n", "include_cookbook \"lxc-kibana\"\ninclude_cookbook \"lxc-elasticsearch\"\n"],
-  ["give the lxc-core bundle a role.json", "roles/lxc-core/role.json", nil, "{}\n"],
-  ["drop rule (2)", "test/fleet/partition_test.rb",
-   "        problems << \"cookbook \#{cb} is a top-level include of both \#{owner[cb]} and \#{role}\" if owner[cb] && owner[cb] != role\n", ""],
-  ["count includes inside method bodies", "test/fleet/partition_test.rb", "    out << raw if depth.empty? && raw !~ /\\A\\s*#/", "    out << raw"],
-])
+  ["the tree under test", "give the lxc-core bundle a role.json", "roles/lxc-core/role.json", nil, "{}\n"],
+  ["the bundles", "give the lxc-core bundle a role.json", "roles/lxc-core/role.json", nil, "{}\n"],
+  ["one cookbook in two", "drop rule (2)", LINT, "  next if owner == role\n", "  next\n"],
+  ["one cookbook in two", "keep ::recipe in the name", LINT, "[i + 1, name.split(\"::\").first]", "[i + 1, name]"],
+  ["one cookbook in two", "skip include_platform_cookbook", LINT, "\"include_cookbook|include_platform_cookbook\"", "\"include_cookbook\""],
+  ["one cookbook in two", "read no include(...) call", LINT, "(?:\#{methods})[ (]+", "(?:\#{methods})[ ]+"],
+  ["one cookbook in two", "look at bundles only", LINT, "Dir[\"roles/*/default.rb\"].sort.each do |body|\n", "Dir[\"roles/*/default.rb\"].sort.each do |body|\n  next if File.file?(body.sub(\"default.rb\", \"role.json\"))\n"],
+  ["one role may", "report a second include in one role", LINT, "  next if owner == role\n", ""],
+  ["inside a method body", "count includes inside method bodies", LINT, "next [] if !defs.empty? || raw", "next [] if raw"],
+  ["inside a method body", "count commented includes", LINT, "next [] if !defs.empty? || raw =~ /\\A\\s*#/", "next [] unless defs.empty?"],
+  ["inside a method body", "never leave a method body", LINT, "      defs.pop\n", "      nil\n"],
+  ["a method on one line", "open a body at every def", LINT, "    next [] if raw =~ ONE_LINE_DEF\n", ""],
+  ["a method on one line", "know no def ... end line", LINT, "ONE_LINE_DEF = /\\A\\s*def\\b[^#]*\\bend\\s*(?:#|$)|", "ONE_LINE_DEF = /"],
+  ["a method on one line", "know no endless def", LINT, "|\\A\\s*def\\s+[\\w.]+[?!]?(?:\\s*\\(.*\\)\\s*|\\s+)=(?![=~>])/", "/"],
+  ["a longer method", "take a setter for an endless def", LINT, "(?:\\s*\\(.*\\)\\s*|\\s+)=(?![=~>])", "(?:\\s*\\(.*\\)\\s*|\\s*)=(?![=~>])"],
+  ["a longer method", "find end in a comment", LINT, "def\\b[^#]*\\bend", "def\\b.*\\bend"],
+  ["a longer method", "scan the def line", LINT, "    next [] if raw =~ ONE_LINE_DEF\n\n    if raw =~ /\\A\\s*def\\b/\n", "    if raw =~ /\\A\\s*def\\b/ && raw !~ ONE_LINE_DEF\n"],
+  ["may share a cookbook", "put bundles and assignable roles in one group", LINT, "group = assignable.include?(role) ? \"assignable role\" : \"bundle\"", "group = \"role\""],
+  ["may share a cookbook", "look at assignable roles only", LINT, "Dir[\"roles/*/default.rb\"].sort.each do |body|\n", "Dir[\"roles/*/default.rb\"].sort.each do |body|\n  next unless File.file?(body.sub(\"default.rb\", \"role.json\"))\n"],
+  ["a role.json on a bundle", "drop rule (1)", LINT, "      next unless assignable.include?(role)\n", "      next\n"],
+  ["a role.json on a bundle", "skip converge.rb", LINT, "[\"claude-cloud.rb\", \"converge.rb\"]", "[\"claude-cloud.rb\"]"],
+  ["a role.json on a bundle", "skip claude-cloud.rb", LINT, "[\"claude-cloud.rb\", \"converge.rb\"]", "[\"converge.rb\"]"],
+], focus: true)
 FleetTest.finish

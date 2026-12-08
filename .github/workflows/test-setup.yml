@@ -610,6 +610,9 @@ jobs:
     - name: Test first-call instruction usage
       run: bin/test-instruction-usage
 
+    - name: Test kit canary checks
+      run: python3 bin/test-kit-canary
+
     - name: Test skill usage report
       run: bin/test-skill-usage
 
@@ -635,14 +638,23 @@ jobs:
         test -f cookbooks/functions/default.rb
 
     - name: Cookbook guardrails (reachability + lint)
+      env:
+        EVENT: ${{ github.event_name }}
       run: |
         # Phase 0 of docs/refactoring/plan.md. Fail CI on dead/unreachable
         # cookbooks and on the mitamae footguns in ~/ManagedProjects/setup/.claude/rules/ruby.md.
         # The linter's own header comment is the canonical check list (FAIL +
         # WARN tiers) — keep the enumeration there, not here, so this comment
         # cannot go stale as checks are added.
+        # A pull request run checks out the merge commit: its first parent is the
+        # base, whose config/host-leak-baseline.json may only shrink.
+        base=()
+        if [ "$EVENT" = pull_request ]; then
+          git rev-parse --verify --quiet 'HEAD^2^{commit}' > /dev/null || { echo "HEAD is not GitHub's merge commit"; exit 1; }
+          base=(--base 'HEAD^1')
+        fi
         ./bin/audit-cookbook-reachability
-        ./bin/lint-cookbooks
+        ./bin/lint-cookbooks "${base[@]}"
         # ADR 0011: hosts.json / host-profile FLEET must agree, or disagree only
         # where config/host-policy.json says why. Whether every push-set host is
         # scraped needs the registry: ssm-validation runs fleet-plan check-scrape.
@@ -675,6 +687,7 @@ jobs:
         ruby bin/fleet-catalog --check
         ruby test/fleet/role_schema_test.rb
         ruby test/fleet/partition_test.rb
+        ruby test/fleet/host_free_test.rb
         ruby test/fleet/slice_test.rb
         ruby test/fleet/tags_test.rb
         ruby test/fleet/slice_parity_test.rb
@@ -1220,8 +1233,9 @@ jobs:
     # converted shim (an entry that calls fleet_legacy_entry) when roles/,
     # lib/fleet/, converge.rb or cookbooks/functions/ change, plus the two
     # reference entries (pve/lxc-monitoring.rb, pve/lxc-pro-dev.rb) when the
-    # job's own files change. For each it dry-runs the base tree (the PR's
-    # merge base) and the head tree in a debian:13 container whose hostname is
+    # job's own files change. For each it dry-runs the base tree (the first
+    # parent of the tested merge commit, which is the tip of the base branch)
+    # and the head tree in a debian:13 container whose hostname is
     # the machine key, with stubs (aws, ssh) that open every credential gate,
     # then compares resources, order, node attributes, content digests,
     # guards, notifications and permissions; it runs the head tree twice
@@ -1240,14 +1254,17 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
-        fetch-depth: 0
+        fetch-depth: 0 # the base is the first parent of the merge commit
 
     - name: Decide which entries to compare
       id: filter
-      env:
-        BASE_SHA: ${{ github.event.pull_request.base.sha }}
       run: |
-        base="$(git merge-base "$BASE_SHA" HEAD)"
+        # Not github.event.pull_request.base.sha: GitHub keeps that commit until
+        # the branch contains a newer one of main, so what main merged meanwhile
+        # would count as a change of the pull request.
+        git rev-parse --verify --quiet 'HEAD^2^{commit}' > /dev/null || { echo "HEAD is not GitHub's merge commit"; exit 1; }
+        base="$(git rev-parse 'HEAD^1')"
+        echo "Base: $base, the first parent of $(git rev-parse HEAD)"
         changed="$(git diff --name-only "$base" HEAD)"
         reference="pve/lxc-monitoring.rb
         pve/lxc-pro-dev.rb"
