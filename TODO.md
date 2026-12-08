@@ -7,17 +7,37 @@
   with a 10-second timeout (`test_envelopes.py:51`, `test_takeover.py:101`)
   run out, and `test_worker_placement.py`'s
   `test_auto_worker_start_journals_intent_and_reads_native_process`
-  (`test_worker_placement.py:459`) fails with `quota selection lease expired
-  or is invalid`: its fixture registers a quota selection
-  (`test_worker_placement.py:1618`) and then runs `attempt`
-  (`test_worker_placement.py:1620`), which checks the lease in
-  `verify_current_selection` (`tasks.py:1812`, called at `tasks.py:3309`,
-  raise at `tasks.py:1831`). The lease is the `expires_at` that
-  `quota.selection_proposal` sets (`quota.py:325`, `quota.py:331`): at most 60
-  seconds of wall-clock time counted from the selection's issue time
-  (`issued_at`, taken at `tasks.py:2609`), earlier when an available quota
-  signal's observation plus 60 seconds or `valid_until` comes first
-  (`quota.py:319`). No subprocess timeout controls it. (2) The AF_UNIX binds
+  (`test_worker_placement.py:459`) fails on one of two 60-second windows.
+  (a) The quota selection lease: its fixture registers a selection
+  (`test_worker_placement.py:1618`), and the test reaches
+  `verify_current_selection` (`tasks.py:1812`, check at `tasks.py:1829-1831`)
+  from three places: `run`'s `attempt` branch (`tasks.py:3309`, once, from
+  `test_worker_placement.py:1620`); `verify_auto_dispatch`
+  (`placement.py:632`, call at `placement.py:641`), which `run` calls for
+  `launch-command`, `bind`, `worker-open`, `worker-start` and the helper
+  commands (`tasks.py:2380-2386`) and `recheck_dispatch` calls again
+  (`placement.py:2916`, `placement.py:2950`), twelve calls in this test; and
+  `open_allocation` (`placement.py:2960`, call at `placement.py:3121`), once,
+  for `worker-open` (`tasks.py:3260`, from `test_worker_placement.py:519`).
+  The recorded failure, `quota selection lease expired or is invalid`, hit
+  the `open_allocation` call during `worker-open`. The lease is the
+  `expires_at` that `quota.selection_proposal` sets (`quota.py:325`,
+  `quota.py:331`): at most 60 seconds of wall-clock time counted from the
+  selection's issue time (`issued_at`, taken at `tasks.py:2609`), earlier
+  when an available quota signal's observation plus 60 seconds or
+  `valid_until` comes first (`quota.py:319`) or an exhausted signal's
+  `reset` comes first (`quota.py:320-321`), counting only the candidates up
+  to the selected one (`quota.py:324`). No subprocess timeout controls it. An
+  expiry at the last `worker-start` is hidden by the test's
+  `assertRaises(ValueError)` (`test_worker_placement.py:646-647`). (b) The
+  freshness window of `quota-interrupt`: the synthetic receipt `later`
+  (`test_worker_placement.py:745`) is stamped with the native start's
+  `intent_at` plus 2 microseconds (`test_worker_placement.py:729-731`), and
+  `quota-interrupt` (`test_worker_placement.py:769-771`) refuses it with
+  `quota interruption requires fresh bound native evidence` once 60 seconds
+  have passed since that stamp (`tasks.py:2810`, `tasks.py:2819-2820`). With
+  64 busy loops pinned to the test's CPU, (a) ran out at a `placement.py:641`
+  call and (b) failed the test. (2) The AF_UNIX binds
   of `test_envelope_files.py` fail with `AF_UNIX path too long` because a
   socket path is limited to 107 bytes: the bind at `test_envelope_files.py:64`
   adds 19 characters to `TMPDIR` (a `tempfile.TemporaryDirectory()`,
@@ -48,11 +68,16 @@
   `COS_TEST_TIMEOUT` (default unchanged); in
   `test_connect_newline_protocol_namespace_and_bounds`, set the short deadline
   only for the `timeout` mode and leave the 10-second default for the modes
-  that expect another error; and run the lease test on a clock frozen at the
-  selection's issue time (a fixed variant of `shifted_clock`,
-  `test_worker_placement.py:4343`, patched before the `quota` call at
-  `test_worker_placement.py:1618`), so the 60-second lease cannot run out
-  between the selection and the attempt. Close when the suite passes with a
+  that expect another error; and, in
+  `test_auto_worker_start_journals_intent_and_reads_native_process`, patch
+  `tasks.verify_current_selection` with a wrapper that runs it with
+  `tasks.datetime` held at the selection's `issued_at` (patched the way
+  `shifted_clock`, `test_worker_placement.py:4343`, patches it), so the lease
+  cannot run out while every other clock stays real, and stamp the receipt
+  `later` (`test_worker_placement.py:745`) with the time it is made, so the
+  `quota-interrupt` window counts from the receipt. With both changes the
+  test passed with 64 and with 16 busy loops pinned to its CPU, where it
+  fails unchanged with 64. Close when the suite passes with a
   98-character `TMPDIR` and under `stress -c <cores>`.
 
 ## chief-of-staff ledger: a merged needs-user task cannot be accepted (Low)
