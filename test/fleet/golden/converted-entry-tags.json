@@ -1,4 +1,5 @@
 {
+  "apm-server": {"tags": ["lxc", "apm-server"], "inputs": []},
   "consent": {"tags": ["lxc", "consent"], "inputs": []},
   "dns-resolver": {"tags": ["lxc", "dns-resolver"], "inputs": []},
   "es-0": {"tags": ["lxc", "elasticsearch", "es-0"], "inputs": ["es_node_monitoring"]},

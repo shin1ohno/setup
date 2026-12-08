@@ -77,9 +77,7 @@ module RecipeHelper
   # (matches the prior inline form exactly).
   #
   # `elastic_agent_extra` carries per-host elastic-agent keys beyond tags (e.g.
-  # monitoring's enable_prometheus_integration). pve/lxc-apm-server.rb opts out
-  # (no lxc-core/elastic tail, not in the auto-mitamae hosts.json) by simply not
-  # calling this.
+  # monitoring's enable_prometheus_integration).
   #
   # Usage:
   #   lxc_entry(tags: ["lxc", "hydra"])

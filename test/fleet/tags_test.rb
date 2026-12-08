@@ -53,7 +53,6 @@ Dir.glob("#{ROOT}/pve/*.rb").sort.each do |path|
   text = File.read(path).lines.reject { |l| l =~ /\A\s*#/ }.join
   if text =~ /^fleet_legacy_entry\(/
     args = FleetTest.shim_args(path)
-    next if args[:baselines] == false # CT 116 holds no elastic-agent
     key = args[:machine]
     shims << key
     want = GOLDEN[key] || { "tags" => [], "inputs" => [] }
@@ -93,7 +92,7 @@ entries.keys.sort.each_with_index do |key, i|
 end
 body = { "schema" => 3, "machines" => machines }
 
-FleetTest.check("tags: 18 entry recipes hold elastic-agent: #{entries.size - shims.size} call lxc_entry, #{shims.size} are shims") { entries.size == 18 }
+FleetTest.check("tags: 19 entry recipes hold elastic-agent: #{entries.size - shims.size} call lxc_entry, #{shims.size} are shims") { entries.size == 19 }
 FleetTest.check("tags: the golden file has one row for each shim and no other (#{GOLDEN.keys.join(", ")})") { GOLDEN.keys.sort == shims.sort }
 derived = 0
 entries.keys.sort.each do |key|
@@ -107,7 +106,7 @@ entries.keys.sort.each do |key|
     tags == e[:tags] && inputs == e[:inputs]
   end
 end
-FleetTest.check("tags: 14 of the 18 lists are derived, 4 explicit (plan section 2.2 row 3)") { derived == 14 }
+FleetTest.check("tags: 15 of the 19 lists are derived, 4 explicit (plan section 2.2 row 3)") { derived == 15 }
 
 FleetTest.positive_controls(__FILE__, [
   ["drop agent_tags", "lib/fleet/slice.rb", "(ob[\"agent_tags\"] || []).each { |t| tags << t }", "nil"],
