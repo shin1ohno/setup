@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 #
-# CT 111 render of the node-metrics file_sd file (Linear SH1-487, phase 2).
+# CT 111 render of the node-metrics file_sd file (Linear SH1-487, phase 2), from
+# the pinned inventory (role split phase 5): its push set is what is scraped, so
+# the targets change only with a new pin.
 # Prometheus v2.55.1 drops every target of a file_sd job when the file is
 # missing or an empty list, and keeps old targets only in process memory on a
 # read error, which each --force-recreate of the stack discards. So a failed
@@ -15,24 +17,33 @@ module ::Fleet
     MAX_SHRINK = 1
 
     # The setup-side inputs; explicit paths so tests can use synthetic trees.
-    def self.inputs(roles_dir:, push_set:, alerts_dir:, prometheus_yml:, policy:)
+    def self.inputs(roles_dir:, alerts_dir:, prometheus_yml:, policy:)
       { roles: Dir.glob("#{roles_dir}/*/role.json").sort.map { |f| JSON.parse(File.read(f)) },
-        push_set: JSON.parse(File.read(push_set)),
         alert_jobs: Resolver.alert_jobs(Dir.glob("#{alerts_dir}/*.yml").sort.map { |f| File.read(f) }),
         static_jobs: Resolver.static_node_jobs(YAML.load(File.read(prometheus_yml))),
         opt_out: (JSON.parse(File.read(policy))["unmonitored_by_node_exporter"] || {}).keys }
     end
 
+    # The resolver's registry and push set, from an inventory body. A machine
+    # without an ip gets host "": nil would equal the address of a target that
+    # was not rendered, and Resolver.unscraped would take it for scraped.
+    def self.from_inventory(inventory)
+      machines = inventory["machines"]
+      [{ "devices" => machines }, Inventory.push_set(inventory).map { |k| { "label" => k, "host" => machines[k]["ip"].to_s } }]
+    end
+
+    # fetch returns the text of a verified inventory body.
     # [:write, body, meta] or [:keep, reason, meta]; never raises.
-    def self.render(fetch:, roles:, push_set:, current:, alert_jobs:, allow_shrink: false, static_jobs: [], opt_out: [])
+    def self.render(fetch:, roles:, current:, alert_jobs:, allow_shrink: false, static_jobs: [], opt_out: [])
       meta = {}
       begin
-        registry = JSON.parse(fetch.call)
-        raise "registry has no devices object" unless registry.is_a?(Hash) && registry["devices"].is_a?(Hash)
+        inventory = JSON.parse(fetch.call)
+        raise "inventory has no machines object" unless inventory.is_a?(Hash) && inventory["machines"].is_a?(Hash)
       rescue Exception => e
         return [:keep, "fetch_failed", meta.merge("error" => "#{e.class}: #{e.message}")]
       end
       begin
+        registry, push_set = from_inventory(inventory)
         loose = Resolver.plan(registry: registry, roles: roles, push_set: push_set, strict: false)
         meta["ignored"] = loose["ignored"]
         meta["unscraped"] = Resolver.unscraped(loose, push_set: push_set, static_jobs: static_jobs, opt_out: opt_out)
@@ -73,7 +84,7 @@ module ::Fleet
     # writes the status textfile. Returns [result, meta]; never raises.
     def self.run(sd_path:, status_path:, fetch:, inputs:, allow_shrink: false, now: Time.now.to_i)
       current = File.exist?(sd_path) ? File.read(sd_path) : nil
-      action, detail, meta = render(fetch: fetch, roles: inputs[:roles], push_set: inputs[:push_set], current: current,
+      action, detail, meta = render(fetch: fetch, roles: inputs[:roles], current: current,
                                     alert_jobs: inputs[:alert_jobs], allow_shrink: allow_shrink,
                                     static_jobs: inputs[:static_jobs], opt_out: inputs[:opt_out])
       result = "ok"
@@ -109,7 +120,7 @@ module ::Fleet
       RESULTS.each { |r| lines << "fleet_sd_render_status{result=\"#{r}\"} #{r == result ? 1 : 0}" }
       gauges = [["render_timestamp_seconds", now, "Unix time of the last render attempt."],
                 ["targets", meta["targets"], "Target groups in the file_sd file after the render."],
-                ["ignored_entries", meta["ignored"], "Registry entries that are not targets."]]
+                ["ignored_entries", meta["ignored"], "Inventory entries that are not targets."]]
       gauges.each do |name, value, help|
         next if value.nil?
         lines.push("# HELP fleet_sd_#{name} #{help}", "# TYPE fleet_sd_#{name} gauge", "fleet_sd_#{name} #{value}")

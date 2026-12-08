@@ -22,7 +22,7 @@ module FleetTest
   # The tree under test: the repository, or a mutant copy of it.
   ROOT = ENV["FLEET_ROOT"] || REPO
   FIXTURES = "#{ROOT}/test/fleet/fixtures".freeze
-  COPIED = %w[bin/fleet-plan bin/fleet-catalog bin/fleet-pin bin/audit-cookbook-reachability converge.rb lib/fleet test/fleet roles pve
+  COPIED = %w[bin/fleet-plan bin/fleet-catalog bin/fleet-pin bin/fleet-verify fleet/pin.json bin/audit-cookbook-reachability converge.rb lib/fleet test/fleet roles pve
               cookbooks/lxc-monitoring cookbooks/functions cookbooks/host-profile cookbooks/gate-report
               cookbooks/apt-upgrades cookbooks/auto-mitamae-orchestrator/files/hosts.json
               config/host-policy.json cookbooks/ssh-keys/files/aws-config.json .github/workflows/test-setup.yml

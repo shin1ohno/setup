@@ -1,0 +1,14 @@
+{
+  "machines": {
+    "host-a": {"converge": {"mode": "push", "user": "root"}, "ct_id": 901, "ip": "198.51.100.11", "kind": "lxc", "managed": true, "ring": "canary", "roles": [], "state": "active"},
+    "host-b": {"converge": {"mode": "push", "user": "root"}, "ct_id": 902, "ip": "198.51.100.12", "kind": "lxc", "managed": true, "ring": "fleet", "roles": [], "state": "active"},
+    "host-c": {"converge": {"mode": "push", "user": "root"}, "ct_id": 903, "ip": "198.51.100.13", "kind": "lxc", "managed": true, "ring": "fleet", "roles": [], "state": "draining"},
+    "host-d": {"converge": {"mode": "push", "user": "root"}, "ip": "198.51.100.10", "kind": "pve-host", "managed": true, "ring": "fleet", "roles": [], "state": "active"},
+    "host-e": {"converge": {"mode": "push", "user": "root"}, "ct_id": 905, "ip": "198.51.100.14", "kind": "lxc", "managed": true, "ring": "fleet", "roles": [], "state": "planned"},
+    "host-f": {"converge": {"mode": "manual"}, "ct_id": 906, "ip": "198.51.100.15", "kind": "lxc", "managed": true, "ring": "fleet", "roles": [], "state": "active"},
+    "host-g": {"ip": "198.51.100.20", "kind": "appliance", "managed": false},
+    "host-h": {"kind": "ios-client", "managed": false},
+    "host-i": {"converge": {"mode": "manual"}, "kind": "macos", "managed": true, "ring": "fleet", "roles": [], "state": "active"}
+  },
+  "schema": 3
+}

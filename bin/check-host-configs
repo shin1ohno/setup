@@ -13,13 +13,12 @@
 #
 # Rules 1-3 (every hosts.json host has a node-* scrape job with the right
 # target and host label) are retired (Linear SH1-487, phase 2): the node_exporter
-# targets are generated from the registry and the push set, so a generated
+# targets are generated from the push set of the pinned inventory, so a generated
 # target cannot point at a retired host or carry the wrong label. What rule 1
 # guarded — a push-set host nothing scrapes — is now reported, with the reason,
-# by `bin/fleet-plan check-scrape --ssm` in the ssm-validation CI job (setup
-# changes) and by the CT 111 metric fleet_sd_unscraped with the alert
-# FleetSdPushSetUnscraped (registry changes made in home-monitor). Both honour
-# config/host-policy.json unmonitored_by_node_exporter.
+# by `bin/fleet-plan check-scrape --pinned` in the ssm-validation CI job and by the
+# CT 111 metric fleet_sd_unscraped with the alert FleetSdPushSetUnscraped. Both
+# honour config/host-policy.json unmonitored_by_node_exporter.
 #
 # Usage: bin/check-host-configs   # exit 1 on any FAIL
 require "json"

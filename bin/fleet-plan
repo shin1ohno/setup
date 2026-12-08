@@ -1,25 +1,28 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #
-# Fleet resolver front end. Pure: no network unless --ssm or --pinned.
+# Fleet resolver front end, over the fleet inventory and the role files
+# (roles/*/role.json). Every command but diff takes the inventory from
+#   --pinned            the version fleet/pin.json (--pin FILE) names, from SSM (aws, 30 s
+#                       limit); refused unless its digest, byte length and schema equal the
+#                       pin's. The default when no source is given
+#   --inventory <file>  an envelope or a plain body; no network
 #
-# Phase 2 (Linear SH1-487), from the host registry, the role files
-# (roles/*/role.json) and the push set (hosts.json); stays until phase 6:
-#   bin/fleet-plan table                          machines that are targets, with roles
-#   bin/fleet-plan where <service>                providers of a service
-#   bin/fleet-plan targets <service> [--file-sd]  scrape targets (file_sd JSON with --file-sd)
-#   bin/fleet-plan check-scrape                   push-set hosts no scrape job covers; exit 1 if any
-#   Inputs: --registry <file> or --ssm (aws ssm get-parameter /host-registry/devices,
-#   30 s limit); --push-set <hosts.json> (default: the orchestrator's);
-#   --roles-dir, --prometheus, --policy, --alerts-dir default to this repo.
+# Scrape targets (Linear SH1-487), as the CT 111 render computes them from the push set:
+#   bin/fleet-plan where <service>                       providers of a service
+#   bin/fleet-plan targets <service> [--file-sd]         scrape targets (file_sd JSON with --file-sd)
+#   bin/fleet-plan check-scrape                          push-set hosts no scrape job covers; exit 1 if any
+#   --prometheus, --policy, --alerts-dir and --roles-dir default to this repo.
 #
-# Phase 4 (role split, plan section 5.1 C1), from the schema-3 inventory:
-#   bin/fleet-plan table --inventory <file>|--pinned     managed machines: kind, state, ring,
+# Machines and roles (role split, plan section 5.1 C1):
+#   bin/fleet-plan table                                 managed machines: kind, state, ring,
 #                                                        converge mode, ip, roles in converge order
-#   bin/fleet-plan slice <key> --inventory <file>|--pinned
-#                                                        the machine's slice as canonical JSON
+#   bin/fleet-plan slice <key>                           the machine's slice as canonical JSON
 #                                                        (lib/fleet/slice.rb); null when planned
-#   bin/fleet-plan check-mirror --inventory <file>|--pinned [--push-set F] [--entries-dir D]
+#   bin/fleet-plan check-identity                        every `ip` of host-profile's fleet table (the
+#                                                        es-* nodes) equals the machine's ip in the
+#                                                        inventory; names only, exit 1 on a difference
+#   bin/fleet-plan check-mirror [--push-set F] [--entries-dir D]
 #                                                        the inventory against today's binding: the
 #                                                        push set equals the hosts.json rows (ip,
 #                                                        ct_id, canary), each entry recipe's explicit
@@ -29,7 +32,7 @@
 #                                                        machine's; for a shim (an entry that calls
 #                                                        fleet_legacy_entry), the roles and parameters
 #                                                        of the slice it passes; exit 1 on any difference
-#   bin/fleet-plan compare-shim [<key>...] --inventory <file>|--pinned [--push-set F] [--entries-dir D]
+#   bin/fleet-plan compare-shim [<key>...] [--push-set F] [--entries-dir D]
 #                                                        for each key, or for every machine that has a
 #                                                        hosts.json row: the slice from the inventory
 #                                                        against the slice its shim passes (roles with
@@ -46,9 +49,10 @@
 #   bin/fleet-plan diff --from <file> --to <file>        per machine: roles and parameters, hostnames,
 #                                                        ip, converge, state, ring; push set and canary.
 #                                                        --names: which fields change, without any value
-#   --inventory takes an envelope or a plain body. --pinned reads fleet/pin.json
-#   (--pin FILE), fetches /host-registry/inventory:<version> (aws, 30 s limit) and
-#   refuses unless its digest, byte length and schema equal the pin's.
+#
+# Until phase 6, table, where, targets and check-scrape also take the phase 2 sources:
+# --registry <file> or --ssm (/host-registry/devices), with --push-set <hosts.json>
+# (default: the orchestrator's). Nothing on the fleet reads those any more for scraping.
 # The ignored-entry count goes to stderr so stdout stays machine-readable.
 require "json"
 require "optparse"
@@ -91,9 +95,9 @@ opts = {
   pin: "#{REPO}/fleet/pin.json",
 }
 parser = OptionParser.new do |o|
-  o.banner = "usage: bin/fleet-plan (table | where <service> | targets <service> [--file-sd] | check-scrape) " \
-             "(--registry <file> | --ssm) [--push-set <hosts.json>]\n" \
-             "       bin/fleet-plan (table | slice <key> | check-mirror | compare-shim [<key>...]) (--inventory <file> | --pinned)\n" \
+  o.banner = "usage: bin/fleet-plan (table | where <service> | targets <service> [--file-sd] | check-scrape | slice <key> |\n" \
+             "                       check-identity | check-mirror | compare-shim [<key>...]) [--pinned | --inventory <file>]\n" \
+             "       bin/fleet-plan (table | where | targets | check-scrape) (--registry <file> | --ssm) [--push-set <hosts.json>]\n" \
              "       bin/fleet-plan diff --from <inventory> --to <inventory> [--names]"
   o.on("--registry FILE") { |v| opts[:registry] = v }
   o.on("--ssm") { opts[:ssm] = true }
@@ -307,12 +311,17 @@ def shim?(path)
   File.foreach(path).any? { |l| l.start_with?("fleet_legacy_entry(") }
 end
 
+# The `fleet` table of cookbooks/host-profile.
+def host_profile_fleet(cookbooks_dir)
+  table = File.read("#{cookbooks_dir}/host-profile/default.rb")[/^fleet = (\{\n.*?^\})$/m, 1]
+  raise "no fleet table in cookbooks/host-profile/default.rb" unless table
+  eval(table)
+end
+
 # node[:profile] as cookbooks/host-profile resolves it on a machine whose
 # `hostname -s` is the key: its `fleet` table, with the same match rule.
 def shim_profile(cookbooks_dir, key)
-  table = File.read("#{cookbooks_dir}/host-profile/default.rb")[/^fleet = (\{\n.*?^\})$/m, 1]
-  raise "no fleet table in cookbooks/host-profile/default.rb" unless table
-  label, spec = eval(table).find { |k, e| [e["hostname_override"] || k, *e["aliases"]].any? { |c| c.downcase == key } }
+  label, spec = host_profile_fleet(cookbooks_dir).find { |k, e| [e["hostname_override"] || k, *e["aliases"]].any? { |c| c.downcase == key } }
   { label: label, hostname: key, ip: spec && spec["ip"] }
 end
 
@@ -371,18 +380,19 @@ def short(v)
   v.is_a?(String) ? v : JSON.generate(v)
 end
 
+SCRAPE_COMMANDS = %w[where targets check-scrape].freeze
+sources = %i[registry ssm inventory pinned].select { |s| opts[s] }
 case cmd
-when "slice", "check-mirror", "compare-shim"
-  abort parser.banner unless opts[:inventory].nil? ^ opts[:pinned].nil?
 when "diff"
   abort parser.banner unless opts[:from] && opts[:to]
-when "table"
-  abort parser.banner unless [opts[:registry], opts[:ssm], opts[:inventory], opts[:pinned]].compact.size == 1
-when "where", "targets", "check-scrape"
-  abort parser.banner unless opts[:registry].nil? ^ opts[:ssm].nil?
+when "slice", "check-identity", "check-mirror", "compare-shim"
+  abort parser.banner if sources.size > 1 || opts[:registry] || opts[:ssm]
+when "table", *SCRAPE_COMMANDS
+  abort parser.banner if sources.size > 1
 else
   abort parser.banner
 end
+opts[:pinned] = true if sources.empty?
 
 if cmd == "diff"
   a = load_inventory(opts.merge(inventory: opts[:from], pinned: nil))["body"]["machines"]
@@ -416,9 +426,8 @@ if cmd == "diff"
   exit 0
 end
 
-if opts[:inventory] || opts[:pinned]
-  decoded = load_inventory(opts)
-  body = decoded["body"]
+body = load_inventory(opts)["body"] if opts[:inventory] || opts[:pinned]
+if body && !SCRAPE_COMMANDS.include?(cmd)
   roles = load_roles(opts[:roles_dir])
   idx = Fleet::Resolver.role_index(roles)
   machines = body["machines"]
@@ -440,6 +449,16 @@ if opts[:inventory] || opts[:pinned]
       abort "fleet-plan: #{e.message}"
     end
     puts Fleet::Resolver.canonical_json(s)
+  when "check-identity"
+    rows = host_profile_fleet(opts[:cookbooks_dir]).select { |_label, spec| spec["ip"] }
+    abort "fleet-plan: no row of host-profile's fleet table has an ip; drop this check with the last one" if rows.empty?
+    different = rows.keys.reject { |label| machines[label] && machines[label]["ip"] == rows[label]["ip"] }
+    different.each { |label| puts "differs\t#{label}\t#{machines[label] ? "ip" : "not in the inventory"}" }
+    unless different.empty?
+      warn "FAIL: #{different.size} of #{rows.size} ip(s) in cookbooks/host-profile differ from the inventory"
+      exit 1
+    end
+    puts "OK: the ip of #{rows.keys.join(", ")} in cookbooks/host-profile equals the inventory"
   when "compare-shim"
     rows = JSON.parse(File.read(opts[:push_set]))
     keys = args.empty? ? rows.map { |r| r["label"] } : args
@@ -543,17 +562,25 @@ if opts[:inventory] || opts[:pinned]
 end
 
 service = args.shift || "node-metrics"
-registry_text = opts[:ssm] ? ssm_value("/host-registry/devices") : File.read(opts[:registry])
-inputs = Fleet::SdRender.inputs(roles_dir: opts[:roles_dir], push_set: opts[:push_set], alerts_dir: opts[:alerts_dir],
-                                 prometheus_yml: opts[:prometheus], policy: opts[:policy])
-registry = JSON.parse(registry_text)
+if body
+  registry, push_set = Fleet::SdRender.from_inventory(body)
+  source_name = "inventory"
+  remedy = "fix its entry in home-monitor contracts/devices.json and re-pin"
+else
+  registry = JSON.parse(opts[:ssm] ? ssm_value("/host-registry/devices") : File.read(opts[:registry]))
+  push_set = JSON.parse(File.read(opts[:push_set]))
+  source_name = "registry"
+  remedy = "fix the registry or hosts.json"
+end
+inputs = Fleet::SdRender.inputs(roles_dir: opts[:roles_dir], alerts_dir: opts[:alerts_dir],
+                                prometheus_yml: opts[:prometheus], policy: opts[:policy])
 strict = cmd != "check-scrape"
 begin
-  plan = Fleet::Resolver.plan(registry: registry, roles: inputs[:roles], push_set: inputs[:push_set], strict: strict)
+  plan = Fleet::Resolver.plan(registry: registry, roles: inputs[:roles], push_set: push_set, strict: strict)
 rescue Fleet::Resolver::Error => e
   abort "fleet-plan: #{e.message}"
 end
-warn "fleet-plan: #{plan["ignored"]} registry entries ignored (no role for their kind, or not in the push set)"
+warn "fleet-plan: #{plan["ignored"]} #{source_name} entries ignored (no role for their kind, or not in the push set)"
 
 case cmd
 when "table"
@@ -566,13 +593,13 @@ when "where", "targets"
   end
 when "check-scrape"
   plan["invalid"].each { |i| warn "fleet-plan: invalid target: #{i["problem"]}" }
-  list = Fleet::Resolver.unscraped(plan, push_set: inputs[:push_set], static_jobs: inputs[:static_jobs],
+  list = Fleet::Resolver.unscraped(plan, push_set: push_set, static_jobs: inputs[:static_jobs],
                                          opt_out: inputs[:opt_out], service: service)
   list.each { |u| puts "unscraped\t#{u["label"]}\t#{u["reason"]}" }
   if list.empty?
-    puts "OK: every push-set host is scraped (#{inputs[:push_set].size} hosts)"
+    puts "OK: every push-set host is scraped (#{push_set.size} hosts)"
   else
-    warn "FAIL: #{list.size} push-set host(s) not scraped; fix the registry or hosts.json, " \
+    warn "FAIL: #{list.size} push-set host(s) not scraped; #{remedy}, " \
          "or list the host in config/host-policy.json unmonitored_by_node_exporter with a reason"
     exit 1
   end

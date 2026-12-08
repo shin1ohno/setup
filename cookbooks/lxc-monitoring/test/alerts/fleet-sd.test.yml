@@ -34,7 +34,7 @@ tests:
         check: status
       exp_annotations:
         summary: file_sd render on CT 111 kept the last good targets (fetch_failed)
-        description: 'fleet_sd.rb could not produce a new sd/node.json and kept the existing file, so registry changes are not reaching the scrape targets. The reason is in the CT 111 converge log (lxc-monitoring: fleet file_sd render ...). Check it with bin/fleet-plan check-scrape --ssm and bin/fleet-plan targets node-metrics --ssm --file-sd from a setup checkout.
+        description: 'fleet_sd.rb could not produce a new sd/node.json and kept the existing file, so inventory changes are not reaching the scrape targets. The reason is in the CT 111 converge log (lxc-monitoring: fleet file_sd render ...). Check it with bin/fleet-plan check-scrape --pinned and bin/fleet-plan targets node-metrics --pinned --file-sd from a setup checkout.
 
           '
 # status quiet: ok through fleet-sd-self; a failure seen only through another
@@ -95,7 +95,7 @@ tests:
         check: stale
       exp_annotations:
         summary: file_sd render on CT 111 has not run for over 4 hours
-        description: 'CT 111 has not converged for more than two reconcile windows, so registry changes are not reaching the scrape targets. Check the auto-mitamae canary and CT 111''s last apply status first.
+        description: 'CT 111 has not converged for more than two reconcile windows, so inventory changes are not reaching the scrape targets. Check the auto-mitamae canary and CT 111''s last apply status first.
 
           '
 # stale quiet: at most 14,300 s old (at 35m) is inside two reconcile windows.
@@ -131,7 +131,7 @@ tests:
         component: fleet-sd
       exp_annotations:
         summary: push-set host host-b is not scraped (ip_mismatch)
-        description: 'auto-mitamae converges host-b, but no node_exporter scrape job covers it, so NodeExporterDown and every node metric alert are blind for it. Fix the registry (home-monitor contracts/devices.json) or hosts.json, or list the host in config/host-policy.json unmonitored_by_node_exporter with a reason.
+        description: 'auto-mitamae converges host-b, but no node_exporter scrape job covers it, so NodeExporterDown and every node metric alert are blind for it. Fix its entry in home-monitor contracts/devices.json and re-pin, or list the host in config/host-policy.json unmonitored_by_node_exporter with a reason.
 
           '
     - exp_labels:
@@ -142,7 +142,7 @@ tests:
         component: fleet-sd
       exp_annotations:
         summary: push-set host host-x is not scraped (missing)
-        description: 'auto-mitamae converges host-x, but no node_exporter scrape job covers it, so NodeExporterDown and every node metric alert are blind for it. Fix the registry (home-monitor contracts/devices.json) or hosts.json, or list the host in config/host-policy.json unmonitored_by_node_exporter with a reason.
+        description: 'auto-mitamae converges host-x, but no node_exporter scrape job covers it, so NodeExporterDown and every node metric alert are blind for it. Fix its entry in home-monitor contracts/devices.json and re-pin, or list the host in config/host-policy.json unmonitored_by_node_exporter with a reason.
 
           '
 # unscraped quiet: nothing through fleet-sd-self; the same series through
