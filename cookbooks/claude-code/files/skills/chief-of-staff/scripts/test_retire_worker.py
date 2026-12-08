@@ -387,9 +387,16 @@ class RetireWorkerTest(unittest.TestCase):
                 self.assertEqual(self.verbs(calls), ["get"])
 
     def test_t22_outside_arguments_and_ledger_classes_are_refused(self):
+        terminal = OWNER.rpartition("#")[2]
         for args in (["--outside", OWNER, SESSION], ["--outside", "hc:other#t1", SESSION, ADDRESS],
-                     ["--outside", "/socket#w1:p1", SESSION, ADDRESS]):
+                     ["--outside", "/socket#w1:p1", SESSION, ADDRESS],
+                     # review N7: the owner key is a literal prefix plus one terminal address
+                     ["--outside", OWNER + "#t9", SESSION, ADDRESS], ["--outside", OWNER + " x", SESSION, ADDRESS],
+                     ["--outside", OWNER + "/x", SESSION, ADDRESS], ["--outside", "hc:%s#" % SESSION, SESSION, ADDRESS],
+                     ["--outside", "hc:d*#" + terminal, "d*", ADDRESS], ["--outside", "hc:?#" + terminal, "?", ADDRESS],
+                     ["--outside", "hc:[a-z]*#" + terminal, "[a-z]*", ADDRESS]):
             with self.subTest(args=args):
+                (self.root / "calls.log").write_text("")
                 result, calls = self.run_script(args=args)
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(calls, [])

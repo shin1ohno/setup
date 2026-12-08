@@ -33,10 +33,13 @@ if [ "${1:-}" = "--outside" ]; then
   shift
   [ "$#" -eq 3 ] || usage
   task=; owner=$1; session=$2; address=$3
-  case "$owner" in
-    "hc:$session#"t[0-9a-z]*) ;;
-    *) echo "refused: --outside needs the hc owner key hc:$session#<terminal>: $owner" >&2; exit 2 ;;
-  esac
+  # A literal "hc:<session>#" prefix and one terminal address after it, nothing more
+  # (review N7: no glob in the session, no suffix after the address).
+  prefix="hc:${session}#"
+  if ! [[ "$session" =~ ^[A-Za-z0-9_.-]+$ && "${owner:0:${#prefix}}" == "$prefix" \
+        && "${owner:${#prefix}}" =~ ^t[0-9a-z]+$ ]]; then
+    echo "refused: --outside needs the hc owner key hc:$session#<terminal>: $owner" >&2; exit 2
+  fi
 else
   [ "$#" -eq 4 ] || usage
   task=$1; owner=$2; session=$3; address=$4
