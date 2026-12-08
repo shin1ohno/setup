@@ -86,7 +86,11 @@ only returns its group to ready; the attempt stays `start_unknown` and the task
 task directory. A `working` or `blocked` terminal is refused, so retry after
 its turn ends. After a live recovery, run `update --state running --evidence
 <receipt>`, then `observe` and `receive`; the attempt keeps the pane that
-worker-open recorded, so it needs no `bind`.
+worker-open recorded, so it needs neither a selection renewal nor a `bind`.
+If recover-start stops partway (the ledger or the process changed around the
+publication, or the command was interrupted after the document write), a second
+run refuses: it never repeats the document write or the start receipt, and the
+attempt stays `start_unknown` for an owner decision.
 
 A native installer may re-point the recipe program (`claude` on PATH) while
 started workers still run the old binary. Their checks then use the binary their
