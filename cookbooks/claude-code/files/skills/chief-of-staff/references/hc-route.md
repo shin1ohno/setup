@@ -61,6 +61,42 @@ recipe before `bind` or `observe`. A lost response is `start_unknown`: use
 `tasks.py reconcile-start <task> --owner <owner>` to inspect the same
 allocation; do not retry or invent a missing creation receipt. A matched
 process without the original response remains `needs-user`.
+
+The 60-second selection lease must hold when the start intent is journaled.
+If it ends while `hc run` is still creating that worker, worker-open finishes
+the same start (publication, readback, start receipt) and keeps the
+reservation, but the expired lease authorizes nothing else: renew it with
+`tasks.py quota --selection-file` before `bind`. A started but unpublished
+terminal is absent from the document; it does not displace its group.
+
+When worker-open stopped after `hc run` returned its creation receipt but before
+the start receipt (an older ledger, a crash, or a refused publication), the
+attempt is an intent or `start_unknown` with an unpublished allocation. Run
+`tasks.py recover-start <task> --owner <owner>` from the controller, with the
+PATH that opened it. It edits no JSON by hand and runs, kills or moves nothing.
+It refuses unless the start intent, its lineage order, the creation receipt, the
+registry entry, the frozen recipe and the exact hc terminal identity all match,
+and any group displacement is exactly this unpublished terminal. A live worker
+whose hc status is `idle` or `done` must also pass the native process readback
+against the intent's executable and boot ticks. It is then published to its
+reserved tab, receives its start receipt and `start` journal entry, and gets the
+reservation back when the registered request is unchanged. A finished terminal
+only returns its group to ready; the attempt stays `start_unknown` and the task
+`needs-user` for an owner decision. Both write `hc-start-recovery-*.json` in the
+task directory. A `working` or `blocked` terminal is refused, so retry after
+its turn ends. After a live recovery, run `update --state running --evidence
+<receipt>`, then `observe` and `receive`; the attempt keeps the pane that
+worker-open recorded, so it needs neither a selection renewal nor a `bind`.
+If recover-start stops partway (the ledger or the process changed around the
+publication, or the command was interrupted after the document write), a second
+run refuses: it never repeats the document write or the start receipt, and the
+attempt stays `start_unknown` for an owner decision.
+
+A native installer may re-point the recipe program (`claude` on PATH) while
+started workers still run the old binary. Their checks then use the binary their
+start receipt proved, and the process must still run exactly that file; a
+selection registered after the update may name the binary the program resolves
+to now. New starts always use the current resolution.
 A missing ready profile retains the documented `source: legacy-native` fallback:
 record its reason, kind/model/effort/profile, explicit native flags, cwd and the
 same four launch fields. That fallback cannot satisfy a profile-isolation criterion.

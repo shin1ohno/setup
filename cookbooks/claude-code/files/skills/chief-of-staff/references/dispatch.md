@@ -296,7 +296,9 @@ the table row and any escalation). Record observed values only from evidence:
     with `-- --session-id <new-uuid>` names the file in advance. `observe`
     reads `.message.model` and the top-level `.effort` of each assistant entry
     written since the attempt was reserved, skipping `<synthetic>` and
-    sidechain entries.
+    sidechain entries. A `cwd` below the launch directory (after the
+    worker's own `cd`) is accepted only when every level is a real directory
+    of the same checkout: no symlink, no nested `.git`.
   - Codex: `~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<session-id>.jsonl`
     (local date). `observe` reads `.payload.model` and `.payload.effort` of each
     `turn_context` entry written since the attempt was reserved; Codex 0.166+
