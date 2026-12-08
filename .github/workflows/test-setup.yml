@@ -675,6 +675,7 @@ jobs:
         ruby bin/fleet-catalog --check
         ruby test/fleet/role_schema_test.rb
         ruby test/fleet/partition_test.rb
+        ruby test/fleet/host_free_test.rb
         ruby test/fleet/slice_test.rb
         ruby test/fleet/tags_test.rb
         ruby test/fleet/slice_parity_test.rb

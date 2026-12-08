@@ -1,0 +1,44 @@
+{
+  "_comment": "Host literals that predate bin/lint-cookbooks check 17, each a line of role code by its exact text (leading and trailing space removed) and the number of such lines in the file. The check fails on a literal that is not listed and on an entry that no longer matches, so a change that removes a leak also removes its entry. Entries only go away: new role code takes the value from a role parameter or a derived fact in role.json.",
+  "leaks": [
+    {
+      "file": "lib/fleet/pin.rb",
+      "removed_by": "the change that renames the pve-host device key or this kind",
+      "reason": "kind name that equals a device key, not a host",
+      "lines": {
+        "PUSH_KINDS = %w[lxc pve-host].freeze": 1
+      }
+    },
+    {
+      "file": "roles/dev-workstation/default.rb",
+      "removed_by": "role split phase 8",
+      "reason": "content of the tailnet-routes and ipv6-defrtr-guard scripts and units, moved byte for byte from pve/lxc-pro-dev.rb; phase 8 rewrites those units",
+      "lines": {
+        "# Managed by setup/pve/lxc-pro-dev.rb. Do not edit by hand.": 2,
+        "# 192.168.1.0/24 (its own / pro-dev's LAN subnet) — and table 52 is": 1,
+        "# consulted BEFORE main, so any reply from pro-dev to a LAN host (Air,": 1,
+        "# other 192.168.1.x clients) gets routed via tailscale0 instead of": 1,
+        "# Fix: drop 192.168.1.0/24 from BOTH tables. Keep 10.33.128.0/18": 1,
+        "/usr/sbin/ip route del 192.168.1.0/24 dev tailscale0 2>/dev/null || true": 1,
+        "/usr/sbin/ip route del 192.168.1.0/24 dev tailscale0 table 52 2>/dev/null || true": 1,
+        "Description=Drop conflicting LAN supernet (192.168.1.0/24) from tailscale0 (pro-dev)": 1,
+        "ExecStart=/usr/local/sbin/lxc-pro-dev-tailnet-routes.sh": 1,
+        "Description=Periodically drop conflicting LAN supernet from tailscale0 (pro-dev)": 1,
+        "Unit=lxc-pro-dev-tailnet-routes.service": 1,
+        "# usage: lxc-pro-dev-ipv6-defrtr-guard.sh [iface]   (default eth0)": 1,
+        "Description=Drop the RA IPv6 default route while eth0 has no global address (pro-dev)": 1,
+        "ExecStart=/usr/local/sbin/lxc-pro-dev-ipv6-defrtr-guard.sh eth0": 1,
+        "Description=Periodically re-check the IPv6 default route guard on eth0 (pro-dev)": 1,
+        "Unit=lxc-pro-dev-ipv6-defrtr-guard.service": 1
+      }
+    },
+    {
+      "file": "roles/server/default.rb",
+      "removed_by": "role split phase 8",
+      "reason": "hostname conditional that keeps samba and smartmontools off the cloud VM; phase 8 replaces the per-host conditionals",
+      "lines": {
+        "unless node[:profile][:label] == \"sh1-cloud\"": 1
+      }
+    }
+  ]
+}
