@@ -83,9 +83,9 @@ end
 # the ones only such a cookbook uses (mcp-probe, consent-app, lxc-shared-user).
 # Each conversion adds its own.
 ROLE_ONLY = %w[
-  auto-mitamae-orchestrator consent-app lxc-consent lxc-dev-workstation lxc-es-memory lxc-homebridge lxc-hydra lxc-kibana
-  lxc-monitoring lxc-pro-router lxc-roon lxc-roon-mcp lxc-samba lxc-shared-user lxc-systemd-hardening-fix lxc-weave
-  mac-block-tracker mcp-probe self-heal-loops self-heal-observer unbound
+  auto-mitamae-orchestrator consent-app lxc-consent lxc-dev-workstation lxc-elasticsearch lxc-es-memory lxc-homebridge
+  lxc-hydra lxc-kibana lxc-monitoring lxc-pro-router lxc-roon lxc-roon-mcp lxc-samba lxc-shared-user
+  lxc-systemd-hardening-fix lxc-weave mac-block-tracker mcp-probe self-heal-loops self-heal-observer unbound
 ].freeze
 FleetTest.check("T4-11 without the role roots, the cookbooks only converted entries used are unreachable in the repository") do
   Dir.mktmpdir("fleet-audit") do |dir|

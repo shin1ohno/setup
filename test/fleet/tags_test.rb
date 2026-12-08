@@ -114,6 +114,8 @@ FleetTest.positive_controls(__FILE__, [
   ["drop dev-workstation's agent_tags", "roles/dev-workstation/role.json",
    "  \"observe\": {\n    \"agent_tags\": [\n      \"dev-workstation\"\n    ]\n  },\n", ""],
   ["drop roon-server's privileged tag", "roles/roon-server/role.json", "      \"privileged\"\n    ]\n  }", "    ]\n  }"],
+  ["an Elasticsearch shim passes another tag", "pve/lxc-es-0.rb", "tags: [\"lxc\", \"elasticsearch\", \"es-0\"]", "tags: [\"lxc\", \"elasticsearch\", \"es-9\"]"],
+  ["an Elasticsearch shim passes no tags", "pve/lxc-es-0.rb", "    \"elastic-agent\" => { tags: [\"lxc\", \"elasticsearch\", \"es-0\"] },\n", ""],
   ["derive [key, kind] instead of [kind, key]", "lib/fleet/slice.rb", "tags = [kind, machine]", "tags = [machine, kind]"],
   ["drop observability-stack's agent inputs", "roles/observability-stack/role.json", "      \"aws_billing\"\n", "      \"prometheus\"\n"],
 ])

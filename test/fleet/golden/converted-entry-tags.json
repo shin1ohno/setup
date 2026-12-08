@@ -1,6 +1,9 @@
 {
   "consent": {"tags": ["lxc", "consent"], "inputs": []},
   "dns-resolver": {"tags": ["lxc", "dns-resolver"], "inputs": []},
+  "es-0": {"tags": ["lxc", "elasticsearch", "es-0"], "inputs": ["es_node_monitoring"]},
+  "es-1": {"tags": ["lxc", "elasticsearch", "es-1"], "inputs": ["es_node_monitoring"]},
+  "es-2": {"tags": ["lxc", "elasticsearch", "es-2"], "inputs": ["es_node_monitoring"]},
   "es-memory": {"tags": ["lxc", "es-memory"], "inputs": []},
   "homebridge": {"tags": ["lxc", "homebridge"], "inputs": []},
   "housekeeping": {"tags": ["lxc", "housekeeping"], "inputs": []},
