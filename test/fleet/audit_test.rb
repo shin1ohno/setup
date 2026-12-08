@@ -84,10 +84,11 @@ end
 # Each conversion adds its own. With the PVE host, the last entry that called
 # lxc_entry, came the cookbooks of roles/lxc-core (node-exporter, timezone, ...).
 ROLE_ONLY = %w[
-  apt-upgrades auto-mitamae-orchestrator auto-mitamae-target consent-app lan-vpc-route lxc-consent lxc-dev-workstation
-  lxc-elasticsearch lxc-es-memory lxc-homebridge lxc-hydra lxc-kibana lxc-mask-unsupported-units lxc-monitoring
-  lxc-pro-router lxc-roon lxc-roon-mcp lxc-samba lxc-shared-user lxc-systemd-hardening-fix lxc-weave mac-block-tracker
-  mcp-probe node-exporter pve-host self-heal-loops self-heal-observer timezone unbound unbound-watchdog
+  apt-upgrades auto-mitamae-orchestrator auto-mitamae-target consent-app lan-vpc-route lxc-apm-server lxc-consent
+  lxc-dev-workstation lxc-elasticsearch lxc-es-memory lxc-homebridge lxc-hydra lxc-kibana lxc-mask-unsupported-units
+  lxc-monitoring lxc-pro-router lxc-roon lxc-roon-mcp lxc-samba lxc-shared-user lxc-systemd-hardening-fix lxc-weave
+  mac-block-tracker mcp-probe node-exporter pve-host self-heal-loops self-heal-observer timezone unbound
+  unbound-watchdog
 ].freeze
 FleetTest.check("T4-11 without the role roots, the cookbooks only converted entries used are unreachable in the repository") do
   Dir.mktmpdir("fleet-audit") do |dir|
