@@ -772,6 +772,17 @@ class RetirablePruneTest(unittest.TestCase):
                             shutil.rmtree(path)
         self.assertEqual(same('cleaned'), ('spaces', ['space-t4t', 'space-t7a', 'space-t7b']))
 
+    def test_t44_a_refused_group_names_group_reconcile(self):
+        """The live t50 of 2026-12-08: anchor gone, so prune refuses inside prune_preconditions; the next step
+        still names the recorded group for group-reconcile (brief-2 B1: inspect / group-reconcile)."""
+        world = self.fresh()
+        world.worker('t50', 'accepted', T4T, hc_state='finished', status=None)
+        group = self.group(world)
+        del world.hc.terminals[group['anchor']['pane']]
+        row = world.row(T4T, 't50')
+        self.assert_prune_blocked(world, 't50', 'retained anchor is absent')
+        self.assertIn('group-reconcile --group-key %s --generation 1' % group['key'], row['next'])
+
     def test_t44_recurring_block_case_is_gate_blocked_prune(self):
         """The review's repro-recurring-block.sh shape: accepted task, finished t50, no creation receipt."""
         world = self.fresh()

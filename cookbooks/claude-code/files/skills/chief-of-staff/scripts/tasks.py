@@ -1587,7 +1587,7 @@ def prune_blocked(row, error, member=None):
     refusal = "%s: %s" % (type(error).__name__, error)
     hint = ""
     if isinstance(member, dict) and member.get("group_key") and member.get("generation"):
-        hint = "; for a displaced group see hc-route.md Cleanup (group-reconcile --group-key %s --generation %s)" % (
+        hint = "; for a displaced or missing group: group-reconcile --group-key %s --generation %s (hc-route.md)" % (
             member["group_key"], member["generation"])
     row.update({"class": "gate-blocked:prune", "gate": "prune", "prune_refusal": refusal[:300],
                 "next": "%s: placement-prune would refuse (%s)%s" % (INSPECT, refusal[:300], hint)})
@@ -1612,7 +1612,8 @@ def prune_check(candidates, owner, session, seen):
         return
     spaces, registries = {}, {}
     for row, found in candidates:
-        member = None
+        attempts = found["task"].get("attempts") or [{}]
+        member = attempts[-1].get("placement") if isinstance(attempts[-1], dict) else None  # for the hint only
         try:
             root = found["root"]
             if root not in spaces:
