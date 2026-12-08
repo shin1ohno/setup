@@ -1268,6 +1268,18 @@ jobs:
         done
         exit "$rc"
 
+    - name: Privileged CT (roon), base vs head with the identity uid map, and its negative control
+      # The runs above map 0-65535 like an unprivileged CT, so they never take
+      # the branch lxc-mask-unsupported-units has for CT 100.
+      if: steps.filter.outputs.run == 'true' && contains(steps.filter.outputs.entries, 'pve/lxc-roon.rb')
+      env:
+        FLEET_EQUIV_VALUES: ${{ runner.temp }}/values
+      run: |
+        out="$RUNNER_TEMP/equiv/lxc-roon-privileged"
+        mkdir -p "$out"
+        test/fleet/equivalence.sh privileged "$RUNNER_TEMP/base" "$PWD" pve/lxc-roon.rb "$out"
+        test/fleet/equivalence.sh privileged-control "$PWD" pve/lxc-roon.rb "$out"
+
   ssm-validation:
     # Dependabot PRs receive no repository secrets, so AWS_OIDC_ROLE_ARN is
     # empty there and the job could only fail. Push, manual and owner PR runs
