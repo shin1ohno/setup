@@ -635,14 +635,23 @@ jobs:
         test -f cookbooks/functions/default.rb
 
     - name: Cookbook guardrails (reachability + lint)
+      env:
+        EVENT: ${{ github.event_name }}
       run: |
         # Phase 0 of docs/refactoring/plan.md. Fail CI on dead/unreachable
         # cookbooks and on the mitamae footguns in ~/ManagedProjects/setup/.claude/rules/ruby.md.
         # The linter's own header comment is the canonical check list (FAIL +
         # WARN tiers) — keep the enumeration there, not here, so this comment
         # cannot go stale as checks are added.
+        # A pull request run checks out the merge commit: its first parent is the
+        # base, whose config/host-leak-baseline.json may only shrink.
+        base=()
+        if [ "$EVENT" = pull_request ]; then
+          git rev-parse --verify --quiet 'HEAD^2^{commit}' > /dev/null || { echo "HEAD is not GitHub's merge commit"; exit 1; }
+          base=(--base 'HEAD^1')
+        fi
         ./bin/audit-cookbook-reachability
-        ./bin/lint-cookbooks
+        ./bin/lint-cookbooks "${base[@]}"
         # ADR 0011: hosts.json / host-profile FLEET must agree, or disagree only
         # where config/host-policy.json says why. Whether every push-set host is
         # scraped needs the registry: ssm-validation runs fleet-plan check-scrape.

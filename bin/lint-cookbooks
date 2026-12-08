@@ -114,28 +114,36 @@
 #  17. [FAIL] host literal in role code (ratchet) — roles/, converge.rb,
 #      lib/fleet/ and fleet/ say what a role is; which machine holds it, and
 #      that machine's address and CT id, come from the inventory. Denied: the
-#      device keys in HOST_KEYS, `192.168.`, `.home.local`, a CT id and a
+#      device keys in HOST_KEYS, the OS hostnames of host-profile's FLEET table,
+#      `192.168.`, the LAN's IPv6 prefix, `.home.local`, a CT id and a
 #      `hostname -s` read. Comments are not scanned; heredoc bodies are, with
 #      their `#` lines, because they are file content. Kind and cookbook names
 #      are exempt only where the structure says that they are one (see the
 #      check). config/host-leak-baseline.json holds the leaks that a later
 #      role-split phase removes, by exact line text and count: a leak without
 #      an entry fails, and so does an entry without its leak. Entries only go
-#      away; new code gets none.
+#      away: with --base, an entry or a count that REV does not have fails.
 #  18. [FAIL] roles do not partition the cookbooks — no cookbook is a top-level
 #      include of two assignable roles (roles/<name>/ with a role.json), or of
 #      two bundles (without one). A role that a recipe includes with a literal
 #      include_role is a bundle, so it has no role.json.
 #
-# Usage:  bin/lint-cookbooks   # exit 1 on any FAIL-tier violation (WARN never
-#                              # affects the exit code)
+# Usage:  bin/lint-cookbooks [--base REV]
+#
+# Exits 1 on any FAIL-tier violation; WARN never affects the exit code. --base
+# compares check 17's baseline with the one at REV (CI: the first parent of a
+# pull request's merge commit).
 
 require "json"
+require "open3"
 require "ripper"
 require "set"
 require "strscan"
 
 Encoding.default_external = Encoding::UTF_8 # recipes are UTF-8 under LC_ALL=C too
+
+abort "usage: bin/lint-cookbooks [--base REV]" unless ARGV.empty? || (ARGV.length == 2 && ARGV[0] == "--base")
+BASE_REV = ARGV[1]
 
 REPO_ROOT = File.expand_path("..", __dir__)
 Dir.chdir(REPO_ROOT)
@@ -1371,16 +1379,30 @@ LEAK_BASELINE = "config/host-leak-baseline.json"
 # are also service names, so denying them would fail correct role code.
 HOST_KEYS = %w[es-0 es-1 es-2 pro-dev pro pve-host mini neo work-pro nrt sh1-cloud].freeze
 
+# The OS hostnames (hostname_override, aliases) of host-profile's FLEET table.
+OS_HOSTNAMES =
+  if File.file?(HOST_PROFILE)
+    File.readlines(HOST_PROFILE).grep_v(/\A\s*#/).join
+        .scan(/"(?:hostname_override|aliases)"\s*=>\s*(\[[^\]]*\]|"[^"]*")/)
+        .flat_map { |(value)| value.scan(/"([^"]+)"/).flatten }
+  else
+    []
+  end
+
 # A key may be part of a longer name (/tailscale/pro-dev-auth-key). `pro` is not
 # a hit inside pro-router, which is a key of its own and a service name.
 HOST_LITERAL = /
   (?<![A-Za-z0-9])(?!pro-router(?![A-Za-z0-9]))
   (?:#{HOST_KEYS.sort_by { |k| -k.length }.map { |k| Regexp.escape(k) }.join("|")})(?![A-Za-z0-9])
+  | (?<![A-Za-z0-9])#{Regexp.union(OS_HOSTNAMES.map { |h| /#{Regexp.escape(h)}/i })}(?![A-Za-z0-9])
   | 192\.168\.
+  | (?i:fd97:b085:767d:)
   | \.home\.local
   | hostname\s+-s\b
   | (?<![A-Za-z0-9])(?i:ct_?ids?|vmid)\b\W{1,6}[1-9]\d{2}\b
-  | \bCT[ ]?[1-9]\d{2}\b
+  | \bCT[ ][1-9]\d{2}\b
+  | (?<![A-Za-z0-9])(?i:ct)[_-]?[1-9]\d{2}(?![0-9])
+  | \/lxc\/[1-9]\d{2}(?:\.conf\b|\/)
   | \bpct\s+[a-z]+\s+[1-9]\d{2}\b
 /x
 
@@ -1405,7 +1427,8 @@ def blank(bytes, offset, length)
   bytes[offset, length] = " " * length
 end
 
-# Comments, and the literal argument of an include whose target exists.
+# Comments, and the cookbook or role name in the literal argument of an include
+# whose target exists; a ::recipe part stays scanned.
 def mask_ruby(src)
   out = src.b
   starts = [0]
@@ -1418,7 +1441,8 @@ def mask_ruby(src)
     dir = INCLUDE_DIRS[call[2]]
     next unless dir && call[1] == :on_ident
     next unless [open, arg, close].map { |t| t[1] } == %i[on_tstring_beg on_tstring_content on_tstring_end]
-    blank(out, arg[0], arg[2].bytesize) if File.directory?("#{dir}/#{arg[2].split("::").first}")
+    name = arg[2].split("::").first
+    blank(out, arg[0], name.bytesize) if File.directory?("#{dir}/#{name}")
   end
   out
 end
@@ -1485,9 +1509,9 @@ def host_leaks(file)
   end
 end
 
-# {[file, line text] => count} of the baseline.
-def read_leak_baseline(bucket)
-  groups = JSON.parse(File.read(LEAK_BASELINE)).fetch("leaks")
+# {[file, line text] => count} of a baseline's text.
+def read_leak_baseline(json, bucket)
+  groups = JSON.parse(json).fetch("leaks")
   groups.each_with_object(Hash.new(0)) do |g, allowed|
     ok = g["lines"].is_a?(Hash) && !g["lines"].empty? && g["lines"].values.all? { |n| n.is_a?(Integer) && n.positive? } &&
          %w[file removed_by reason].all? { |k| g[k].is_a?(String) && !g[k].strip.empty? }
@@ -1495,14 +1519,27 @@ def read_leak_baseline(bucket)
     add(bucket, LEAK_BASELINE, 1, "#{g["file"]} is generated: fix its source instead of listing it (check 17)") if GENERATED.include?(g["file"])
     g["lines"].each { |text, n| allowed[[g["file"], text]] += n } if ok
   end
-rescue Errno::ENOENT, JSON::ParserError, KeyError => e
+rescue JSON::ParserError, KeyError => e
   add(bucket, LEAK_BASELINE, 1, "cannot read the baseline: #{e.message.lines.first.strip} (check 17)")
   {}
 end
 
+# The baseline's text at a revision; nil when the revision has no such file.
+def leak_baseline_at(rev)
+  listed, status = Open3.capture2e("git", "ls-tree", "--name-only", "#{rev}^{commit}", "--", LEAK_BASELINE)
+  abort "lint-cookbooks: cannot read --base #{rev}: #{listed.strip}" unless status.success?
+  return if listed.empty?
+
+  text, status = Open3.capture2("git", "show", "#{rev}:#{LEAK_BASELINE}")
+  abort "lint-cookbooks: cannot read #{LEAK_BASELINE} at #{rev}" unless status.success?
+  text.force_encoding("UTF-8")
+end
+
 leak_files = Dir.glob(["roles/**/*", "lib/fleet/**/*", "fleet/**/*", "converge.rb"], File::FNM_DOTMATCH).select { |f| File.file?(f) }.sort
 leaks = leak_files.flat_map { |f| host_leaks(f).map { |leak| [f, *leak] } }.group_by { |f, _, text, _| [f, text] }
-allowed_leaks = read_leak_baseline(violations)
+baseline_text = File.file?(LEAK_BASELINE) ? File.read(LEAK_BASELINE) : ""
+allowed_leaks = read_leak_baseline(baseline_text, violations)
+baseline_line = ->(text) { (baseline_text.lines.index { |l| l.include?(JSON.generate(text)) } || 0) + 1 }
 
 leaks.each do |key, found|
   allowed = allowed_leaks.fetch(key, 0)
@@ -1517,25 +1554,40 @@ leaks.each do |key, found|
   end
 end
 
-baseline_lines = File.file?(LEAK_BASELINE) ? File.readlines(LEAK_BASELINE) : []
 allowed_leaks.each do |(file, text), allowed|
   found = leaks.fetch([file, text], []).length
   next if found >= allowed
 
-  lineno = (baseline_lines.index { |l| l.include?(JSON.generate(text)) } || 0) + 1
-  add(violations, LEAK_BASELINE, lineno,
+  add(violations, LEAK_BASELINE, baseline_line.call(text),
       "#{file} has #{found} line(s) `#{text}`, the baseline says #{allowed}. " \
       "Lower the count or delete the entry: the baseline only shrinks (check 17)")
 end
 
+if BASE_REV && (base_text = leak_baseline_at(BASE_REV))
+  base_leaks = read_leak_baseline(base_text, violations)
+  allowed_leaks.each do |key, allowed|
+    before = base_leaks.fetch(key, 0)
+    next if allowed <= before
+
+    add(violations, LEAK_BASELINE, baseline_line.call(key[1]),
+        "#{key[0]} `#{key[1]}`: count #{allowed}, #{before} at #{BASE_REV}. The baseline " \
+        "only shrinks: remove the host literal instead of listing it (check 17)")
+  end
+end
+
 # --- check 18: roles partition the cookbooks --------------------------------
 
+# A method on one line: `def x; 1; end`, or the endless `def x = 1`.
+ONE_LINE_DEF = /\A\s*def\b[^#]*\bend\s*(?:#|$)|\A\s*def\s+[\w.]+[?!]?(?:\s*\(.*\)\s*|\s+)=(?![=~>])/
+
 # [line number, name] of every top-level literal include; comments and method
-# bodies are skipped, as bin/audit-cookbook-reachability skips them.
+# bodies are skipped.
 def top_level_includes(path, methods)
   defs = []
   File.readlines(path).each_with_index.flat_map do |raw, i|
     indent = raw[/\A */].length
+    next [] if raw =~ ONE_LINE_DEF
+
     if raw =~ /\A\s*def\b/
       defs.push(indent)
     elsif raw =~ /\A\s*end\b/ && defs.last == indent

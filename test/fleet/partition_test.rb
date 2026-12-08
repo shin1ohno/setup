@@ -41,6 +41,16 @@ FleetTest.check("T4-3 synthetic: an include inside a method body or a comment is
   partition("# include_cookbook \"cb-1\"\ndef helper\n  include_cookbook \"cb-1\"\nend\n") == [] &&
     partition("def helper\n  1\nend\ninclude_cookbook \"cb-1\"\n") == ["#{BODY_B}:4"]
 end
+FleetTest.check("T4-3 synthetic: a method on one line does not hide the includes after it") do
+  ["def x; 1; end", "def x() 1 end # note", "def x = 1", "def x(a = 1) = a", "def self.x? = true"].all? do |d|
+    partition("#{d}\ninclude_cookbook \"cb-1\"\n") == ["#{BODY_B}:2"]
+  end
+end
+FleetTest.check("T4-3 synthetic: a longer method whose first line looks like one line still hides its body") do
+  ["def x=(v)", "def x(a = 1)", "def x # to the end", "def ==(o)"].all? do |d|
+    partition("#{d}\n  include_cookbook \"cb-1\"\nend\n") == []
+  end && partition("def x = include_cookbook(\"cb-1\")\n") == []
+end
 FleetTest.check("T4-3 synthetic: a bundle and an assignable role may share a cookbook, two bundles may not") do
   bundle = "include_cookbook \"cb-1\"\n"
   partition(bundle, json: false) == [] && partition(bundle, json: false, "roles/role-c/default.rb": bundle) == ["roles/role-c/default.rb:1"]
@@ -67,6 +77,12 @@ FleetTest.positive_controls(__FILE__, [
   ["inside a method body", "count includes inside method bodies", LINT, "next [] if !defs.empty? || raw", "next [] if raw"],
   ["inside a method body", "count commented includes", LINT, "next [] if !defs.empty? || raw =~ /\\A\\s*#/", "next [] unless defs.empty?"],
   ["inside a method body", "never leave a method body", LINT, "      defs.pop\n", "      nil\n"],
+  ["a method on one line", "open a body at every def", LINT, "    next [] if raw =~ ONE_LINE_DEF\n", ""],
+  ["a method on one line", "know no def ... end line", LINT, "ONE_LINE_DEF = /\\A\\s*def\\b[^#]*\\bend\\s*(?:#|$)|", "ONE_LINE_DEF = /"],
+  ["a method on one line", "know no endless def", LINT, "|\\A\\s*def\\s+[\\w.]+[?!]?(?:\\s*\\(.*\\)\\s*|\\s+)=(?![=~>])/", "/"],
+  ["a longer method", "take a setter for an endless def", LINT, "(?:\\s*\\(.*\\)\\s*|\\s+)=(?![=~>])", "(?:\\s*\\(.*\\)\\s*|\\s*)=(?![=~>])"],
+  ["a longer method", "find end in a comment", LINT, "def\\b[^#]*\\bend", "def\\b.*\\bend"],
+  ["a longer method", "scan the def line", LINT, "    next [] if raw =~ ONE_LINE_DEF\n\n    if raw =~ /\\A\\s*def\\b/\n", "    if raw =~ /\\A\\s*def\\b/ && raw !~ ONE_LINE_DEF\n"],
   ["may share a cookbook", "put bundles and assignable roles in one group", LINT, "group = assignable.include?(role) ? \"assignable role\" : \"bundle\"", "group = \"role\""],
   ["may share a cookbook", "look at assignable roles only", LINT, "Dir[\"roles/*/default.rb\"].sort.each do |body|\n", "Dir[\"roles/*/default.rb\"].sort.each do |body|\n  next unless File.file?(body.sub(\"default.rb\", \"role.json\"))\n"],
   ["a role.json on a bundle", "drop rule (1)", LINT, "      next unless assignable.include?(role)\n", "      next\n"],

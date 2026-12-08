@@ -4,7 +4,9 @@
 # 17, no host literal in roles/, converge.rb, lib/fleet/ and fleet/ outside
 # config/host-leak-baseline.json. Most cases run the linter on a synthetic tree
 # and compare the reported "file:line" list; three run it on the repository.
-# Each positive control names the one case that must see it.
+# The --base rule runs in repositories of two commits, and the CI step that
+# calls it runs with a stand-in for the linter. Each positive control names the
+# one case that must see it.
 #
 #   ruby test/fleet/host_free_test.rb
 require_relative "lint_tree"
@@ -58,6 +60,10 @@ FleetTest.check("repository with a planted address, host name and CT id fails an
   end
   !ok && out.include?("FAIL: 3 violation(s)") && lines.all? { |f, n| out.include?("#{f}:#{n}: host literal") }
 end
+FleetTest.check("repository: an OS hostname of the FLEET table fails") do
+  out, ok = LintTree.repository { |d| LintTree.append("#{d}/roles/kibana/default.rb", %w[ohnos-macbook dgyk09tw31 sh1-dev-instance-1].map { |h| "x = \"#{h}\"\n" }.join) }
+  !ok && out.include?("FAIL: 3 violation(s)")
+end
 FleetTest.check("repository fails without any one group of its baseline") do
   groups = JSON.parse(File.read("#{FleetTest::ROOT}/#{BASELINE}"))["leaks"]
   groups.size == 3 && groups.all? do |g|
@@ -83,6 +89,15 @@ end
 FleetTest.check("pro-router: the service name passes, a longer word does not hide pro") do
   each_line?(["x = \"pro-router\"", "x = \"lxc-pro-router.service\""], all: false) && each_line?(["x = \"pro-routers\""], all: true)
 end
+FleetTest.check("OS hostnames: the overrides and aliases of the FLEET table are denied, in any case") do
+  table = "# \"aliases\" => [\"old-name\"]\nfleet = {\n  \"a\" => { \"hostname_override\" => \"serial99\" },\n  \"b\" => { \"ip\" => \"x\",\n    \"aliases\" => [\"b-book\",\n      \"b-two\"] },\n}\n"
+  got = leaks("cookbooks/host-profile/default.rb" => table,
+              BODY => "a = \"serial99\"\nb = \"B-Book.local\"\nc = \"b-two\"\nd = \"old-name\"\ne = \"serial990\"\nf = \"ab-two\"\n")
+  got == ["#{BODY}:1", "#{BODY}:2", "#{BODY}:3"]
+end
+FleetTest.check("IPv6: the LAN prefix is denied, in any case") do
+  body_reports?("a = \"fd97:b085:767d::64\"\nb = \"FD97:B085:767D:1::1\"\nc = \"fd97:b085:767e::1\"\nd = \"2001:db8::1\"\n", 1, 2)
+end
 FleetTest.check("address: 192.168. is denied") do
   body_reports?("a = \"192.168.1.64\"\nb = \"198.51.100.1\"\nc = \"192x168y1\"\n", 1)
 end
@@ -97,7 +112,15 @@ FleetTest.check("CT id field: ct_id, ctid, vmid and their list with a number are
   each_line?(["x = { ct_id: 104 }", "x = { \"ct_id\" => 104 }", "tun_ctids = [102]", "x = \"CTID=104\"", "x[:vmid] = 104"], all: true)
 end
 FleetTest.check("CT name: CT 104 is denied") do
-  each_line?(["x = \"on CT 104\"", "x = \"CT104\""], all: true)
+  each_line?(["x = \"on CT 104\""], all: true)
+end
+FleetTest.check("CT token: ct104 is denied, with a hyphen or underscore and inside a longer name") do
+  each_line?(["x = \"CT104\"", "x = \"ct-104\"", "x = \"ct_104_data\"", "x = \"/es-memory-ct119/bucket-name\""], all: true) &&
+    each_line?(["x = \"/<key>-ct<ct_id>/bucket-name\"", "x = \"product104\"", "x = \"ct1040\"", "x = \"ct010\""], all: false)
+end
+FleetTest.check("CT path: /lxc/104 is denied") do
+  each_line?(["x = \"/etc/pve/lxc/104.conf\"", "x = \"/var/lib/lxc/104/rootfs\""], all: true) &&
+    each_line?(["x = \"/etc/pve/lxc/1040.conf\"", "x = \"/lxc/104.config\"", "x = \"/srv/lxc/all.conf\""], all: false)
 end
 FleetTest.check("pct: a pct command with an id is denied") do
   each_line?(["x = \"pct exec 104 -- true\"", "x = \"pct config 104\""], all: true)
@@ -145,6 +168,9 @@ end
 FleetTest.check("include: the same name in another position fails") do
   each_line?(["x = \"pve-host\"", "log \"pve-host\"", "include_cookbook \"pve-host\" if x == \"pve-host\"",
               "include_cookbook x, \"pve-host\""], all: true)
+end
+FleetTest.check("include: a host name in the ::recipe part fails") do
+  each_line?(["include_cookbook \"pve-host::es-0\"", "include_platform_cookbook(\"pve-host::pro-dev\")"], all: true)
 end
 FleetTest.check("include: a name with no such cookbook or role fails") do
   each_line?(["include_cookbook \"es-0\"", "include_role \"pve-host\""], all: true)
@@ -223,7 +249,9 @@ FleetTest.check("baseline: a count above the number of leaks fails at its line")
   leaks(BODY => LEAK, BASELINE => text) == ["#{BASELINE}:#{n}"]
 end
 FleetTest.check("baseline: an entry whose leak is gone fails") do
-  leaks(BODY => "x = 1\n", BASELINE => baseline).size == 1
+  text = baseline
+  n = text.lines.index { |l| l.include?("es-0") } + 1
+  leaks(BODY => "x = 1\n", BASELINE => text) == ["#{BASELINE}:#{n}"]
 end
 FleetTest.check("baseline: a group without file, removed_by, reason or a positive count fails") do
   [{ removed_by: nil }, { reason: " " }, { file: nil }, { lines: {} }, { lines: { "x = \"es-0\"" => 0 } },
@@ -241,6 +269,74 @@ FleetTest.check("baseline: a missing or broken file fails") do
   [nil, "{", "{}"].all? { |text| leaks(BASELINE => text) == ["#{BASELINE}:1"] }
 end
 
+# --- the baseline against a base revision -----------------------------------
+
+ONE = { BODY => LEAK, BASELINE => baseline }.freeze
+TWO = { BODY => LEAK * 2, BASELINE => baseline(lines: { "x = \"es-0\"" => 2 }) }.freeze
+
+# The findings of check 17 on the second commit: ["path:line", ...].
+def against_base(first, second, **opts)
+  LintTree.two_commits(first, second, **opts).lines.map(&:strip).select { |l| l.end_with?("(check 17)") }.map { |l| l[/\A[^:]+:\d+/] }
+end
+
+def entry_line(text, part)
+  "#{BASELINE}:#{text.lines.index { |l| l.include?(part) } + 1}"
+end
+
+FleetTest.check("base: a new leak with its new entry fails at the entry") do
+  text = baseline(lines: { "x = \"es-0\"" => 1, "y = \"es-1\"" => 1 })
+  against_base(ONE, { BODY => "#{LEAK}y = \"es-1\"\n", BASELINE => text }) == [entry_line(text, "es-1")]
+end
+FleetTest.check("base: one more copy with a higher count fails at the entry") do
+  against_base(ONE, TWO) == [entry_line(TWO[BASELINE], "es-0")]
+end
+FleetTest.check("base: the same text listed for another file fails") do
+  against_base(ONE, { BODY => "x = 1\n", "converge.rb" => LEAK, BASELINE => baseline(file: "converge.rb") }).size == 1
+end
+FleetTest.check("base: an equal or smaller baseline passes") do
+  against_base(ONE, {}) == [] && against_base(TWO, ONE) == [] && against_base(ONE, { BODY => "x = 1\n", BASELINE => "{\"leaks\": []}\n" }) == []
+end
+FleetTest.check("base: a base without the file is skipped") do
+  against_base({ BODY => "x = 1\n" }, ONE) == []
+end
+FleetTest.check("base: a revision that does not exist stops the linter") do
+  LintTree.two_commits(ONE, {}, rev: "nope").start_with?("lint-cookbooks: cannot read --base nope")
+end
+
+# The step of syntax-check that runs the linter, in a repository whose HEAD is a
+# merge commit or not; the tools are stand-ins and the linter prints its
+# arguments. [output, success?]
+WORKFLOW = ".github/workflows/test-setup.yml"
+def guardrail_step(event, merge:)
+  steps = YAML.load_file("#{FleetTest::ROOT}/#{WORKFLOW}")["jobs"]["syntax-check"]["steps"].select { |s| s["run"].to_s.include?("./bin/lint-cookbooks") }
+  raise "#{steps.size} steps run the linter" unless steps.size == 1 && steps[0]["env"] == { "EVENT" => "${{ github.event_name }}" }
+  Dir.mktmpdir("fleet-lint") do |dir|
+    %w[audit-cookbook-reachability lint-cookbooks check-host-configs].each do |tool|
+      FleetTest.write_files(dir, { "bin/#{tool}" => "#!/bin/sh\necho \"#{tool}:$*\"\n" })
+      File.chmod(0o755, "#{dir}/bin/#{tool}")
+    end
+    LintTree.git(dir, "init", "--quiet", "--initial-branch", "main")
+    LintTree.git(dir, "commit", "--quiet", "--allow-empty", "--message", "base")
+    LintTree.git(dir, "checkout", "--quiet", "-b", "topic")
+    LintTree.git(dir, "commit", "--quiet", "--allow-empty", "--message", "change")
+    if merge
+      LintTree.git(dir, "checkout", "--quiet", "main")
+      LintTree.git(dir, "merge", "--quiet", "--no-ff", "--message", "merge", "topic")
+    end
+    out, status = Open3.capture2e({ "EVENT" => event }, "bash", "-e", "-c", steps[0]["run"], chdir: dir)
+    [out, status.success?]
+  end
+end
+FleetTest.check("CI: a pull request run compares with the first parent, a push run has no base") do
+  pr, pr_ok = guardrail_step("pull_request", merge: true)
+  push, push_ok = guardrail_step("push", merge: false)
+  pr_ok && push_ok && pr.include?("lint-cookbooks:--base HEAD^1\n") && push.include?("lint-cookbooks:\n")
+end
+FleetTest.check("CI: a pull request run that is not on a merge commit fails") do
+  out, ok = guardrail_step("pull_request", merge: false)
+  !ok && out.include?("not GitHub's merge commit")
+end
+
 # --- positive controls ------------------------------------------------------
 
 LINT = "bin/lint-cookbooks"
@@ -254,7 +350,7 @@ FleetTest.positive_controls(__FILE__, KEY_MUTANTS + [
    "include_cookbook \"lxc-elasticsearch\"\n", "include_cookbook \"lxc-elasticsearch\"\nx = \"es-0\"\n"],
   ["repository passes", "raise a baseline count", BASELINE, "Do not edit by hand.\": 2", "Do not edit by hand.\": 3"],
   ["repository passes", "lower a baseline count", BASELINE, "Do not edit by hand.\": 2", "Do not edit by hand.\": 1"],
-  ["repository passes", "drop the include exemption", LINT, "    blank(out, arg[0], arg[2].bytesize) if File.directory?", "    next if File.directory?"],
+  ["repository passes", "drop the include exemption", LINT, "    blank(out, arg[0], name.bytesize) if File.directory?", "    next if File.directory?"],
   ["repository passes", "drop the kind fields of role.json", LINT, "[[:value, \"platforms\", \"*\"], [:value, \"baseline\", \"kind\", \"*\"]]", "[]"],
   ["repository passes", "drop the consumes exemption", LINT, "      blank(out, offset, dir.bytesize) if dir && File.directory?(dir)\n", ""],
   ["repository with a planted", "exempt every quoted string", LINT, "  tokens.reject { |t| %i[on_sp on_lparen]",
@@ -275,10 +371,38 @@ FleetTest.positive_controls(__FILE__, KEY_MUTANTS + [
   ["CT id field", "allow vmid", LINT, "(?i:ct_?ids?|vmid)", "(?i:ct_?ids?)"],
   ["CT id field", "allow the plural", LINT, "(?i:ct_?ids?|vmid)", "(?i:ct_?id|vmid)"],
   ["CT id field", "match the case of ct_id", LINT, "(?i:ct_?ids?|vmid)", "(?:ct_?ids?|vmid)"],
-  ["CT name", "allow CT 104", LINT, "  | \\bCT[ ]?[1-9]\\d{2}\\b\n", ""],
+  ["CT name", "allow CT 104", LINT, "  | \\bCT[ ][1-9]\\d{2}\\b\n", ""],
+  ["CT token", "allow ct104", LINT, "  | (?<![A-Za-z0-9])(?i:ct)[_-]?[1-9]\\d{2}(?![0-9])\n", ""],
+  ["CT token", "match the case of CT", LINT, "(?i:ct)[_-]?", "(?:CT)[_-]?"],
+  ["CT token", "allow a separator in ct-104", LINT, "(?i:ct)[_-]?", "(?i:ct)"],
+  ["CT token", "ct may start inside a word", LINT, "(?<![A-Za-z0-9])(?i:ct)[_-]?", "(?i:ct)[_-]?"],
+  ["CT token", "a ct104 number may be longer", LINT, "(?i:ct)[_-]?[1-9]\\d{2}(?![0-9])", "(?i:ct)[_-]?[1-9]\\d{2}"],
+  ["CT path", "allow /lxc/104", LINT, "  | \\/lxc\\/[1-9]\\d{2}(?:\\.conf\\b|\\/)\n", ""],
+  ["CT path", "allow /lxc/104.conf", LINT, "(?:\\.conf\\b|\\/)", "\\/"],
+  ["CT path", "allow /lxc/104/", LINT, "(?:\\.conf\\b|\\/)", "\\.conf\\b"],
+  ["IPv6", "allow the LAN prefix", LINT, "  | (?i:fd97:b085:767d:)\n", ""],
+  ["IPv6", "match the case of the prefix", LINT, "(?i:fd97:b085:767d:)", "(?:fd97:b085:767d:)"],
+  ["repository: an OS hostname", "allow the OS hostnames", LINT, "Regexp.union(OS_HOSTNAMES.map", "Regexp.union([].map"],
+  ["OS hostnames", "read no override", LINT, "\"(?:hostname_override|aliases)\"", "\"(?:aliases)\""],
+  ["OS hostnames", "read no alias", LINT, "\"(?:hostname_override|aliases)\"", "\"(?:hostname_override)\""],
+  ["OS hostnames", "read commented rows", LINT, "File.readlines(HOST_PROFILE).grep_v(/\\A\\s*#/).join", "File.read(HOST_PROFILE)"],
+  ["OS hostnames", "match their case", LINT, "/\#{Regexp.escape(h)}/i })", "/\#{Regexp.escape(h)}/ })"],
+  ["OS hostnames", "one may start inside a word", LINT, "(?<![A-Za-z0-9])\#{Regexp.union", "\#{Regexp.union"],
+  ["OS hostnames", "one may end inside a word", LINT, "/i })}(?![A-Za-z0-9])", "/i })}"],
+  ["include: a host name in the ::recipe", "exempt the ::recipe part", LINT, "blank(out, arg[0], name.bytesize)", "blank(out, arg[0], arg[2].bytesize)"],
+  ["base: a new leak", "ignore --base", LINT, "if BASE_REV && (base_text", "if false && (base_text"],
+  ["base: a new leak", "accept a new entry", LINT, "    next if allowed <= before\n", "    next if allowed <= before || before.zero?\n"],
+  ["base: one more copy", "accept a higher count", LINT, "    next if allowed <= before\n", "    next if before.positive?\n"],
+  ["base: the same text", "compare the text only", LINT, "before = base_leaks.fetch(key, 0)", "before = base_leaks.select { |k, _| k[1] == key[1] }.values.sum"],
+  ["base: an equal", "refuse an equal count", LINT, "    next if allowed <= before\n", "    next if allowed < before\n"],
+  ["base: a base without", "take a missing file for an empty baseline", LINT, "  return if listed.empty?\n", "  return \"{\\\"leaks\\\": []}\" if listed.empty?\n"],
+  ["base: a revision", "skip a revision that does not exist", LINT, "  abort \"lint-cookbooks: cannot read --base \#{rev}: \#{listed.strip}\" unless status.success?\n", "  return unless status.success?\n"],
+  ["CI: a pull request run compares", "run the linter without its base", WORKFLOW, "./bin/lint-cookbooks \"${base[@]}\"", "./bin/lint-cookbooks"],
+  ["CI: a pull request run compares", "compare a push run too", WORKFLOW, "        base=()\n        if [ \"$EVENT\" = pull_request ]; then\n          git rev-parse --verify --quiet 'HEAD^2^{commit}' > /dev/null || { echo \"HEAD is not GitHub's merge commit\"; exit 1; }\n          base=(--base 'HEAD^1')\n        fi\n        ./bin/audit", "        base=(--base 'HEAD^1')\n        ./bin/audit"],
+  ["CI: a pull request run that is not", "accept any HEAD", WORKFLOW, "          git rev-parse --verify --quiet 'HEAD^2^{commit}' > /dev/null || { echo \"HEAD is not GitHub's merge commit\"; exit 1; }\n          base=(--base 'HEAD^1')\n        fi\n        ./bin/audit", "          base=(--base 'HEAD^1')\n        fi\n        ./bin/audit"],
   ["pct", "allow pct exec 104", LINT, "  | \\bpct\\s+[a-z]+\\s+[1-9]\\d{2}\\b\n", ""],
   ["numbers", "a ct_id may be longer", LINT, "\\b\\W{1,6}[1-9]\\d{2}\\b", "\\b\\W{1,6}[1-9]\\d{2}"],
-  ["numbers", "a CT number may be longer", LINT, "\\bCT[ ]?[1-9]\\d{2}\\b", "\\bCT[ ]?[1-9]\\d{2}"],
+  ["numbers", "a CT number may be longer", LINT, "\\bCT[ ][1-9]\\d{2}\\b", "\\bCT[ ][1-9]\\d{2}"],
   ["numbers", "a pct id may be longer", LINT, "\\s+[1-9]\\d{2}\\b\n/x", "\\s+[1-9]\\d{2}\n/x"],
   ["comments", "scan # comments", LINT, "%i[on_comment on_embdoc_beg", "%i[on_embdoc_beg"],
   ["comments", "scan =begin blocks", LINT, " on_embdoc on_embdoc_end]", " on_embdoc_end]"],
@@ -296,9 +420,9 @@ FleetTest.positive_controls(__FILE__, KEY_MUTANTS + [
   ["other files", "scan their comments", LINT, "else src.b.gsub(/^[ \\t]*#.*$/n) { |c| \" \" * c.length }", "else src.b"],
   ["binary", "read the bytes as they are", LINT, "File.read(file).scrub", "File.read(file)"],
   ["include: the same name", "exempt the argument of any call", LINT, "next unless dir && call[1] == :on_ident", "dir ||= \"cookbooks\""],
-  ["include: a name with no such", "exempt an include whose target does not exist", LINT, " if File.directory?(\"\#{dir}/\#{arg[2].split(\"::\").first}\")", ""],
+  ["include: a name with no such", "exempt an include whose target does not exist", LINT, " if File.directory?(\"\#{dir}/\#{name}\")", ""],
   ["include: a name with no such", "look up include_role in cookbooks/", LINT, "\"include_role\" => \"roles\"", "\"include_role\" => \"cookbooks\""],
-  ["include: an existing", "do not strip ::recipe", LINT, "arg[2].split(\"::\").first}", "arg[2]}"],
+  ["include: an existing", "do not strip ::recipe", LINT, "name = arg[2].split(\"::\").first", "name = arg[2]"],
   ["include: an existing", "drop include_platform_cookbook", LINT, "\"include_platform_cookbook\" => \"cookbooks\", ", ""],
   ["role.json: kind fields", "exempt pve-host in every JSON field", LINT, "KIND_NAMES.include?(text) && kinds.any? { |f| field?(path, f) }", "KIND_NAMES.include?(text)"],
   ["role.json: kind fields", "match a field by its last names only", LINT, "path.length == pattern.length && path.zip(pattern)", "path.last(pattern.length - 1).zip(pattern.drop(1))"],
@@ -322,6 +446,6 @@ FleetTest.positive_controls(__FILE__, KEY_MUTANTS + [
   ["baseline: a group without", "do not require removed_by", LINT, "%w[file removed_by reason].all?", "%w[file reason].all?"],
   ["baseline: a group without", "accept a zero count", LINT, "n.is_a?(Integer) && n.positive?", "n.is_a?(Integer)"],
   ["baseline: a generated", "accept a generated file", LINT, " if GENERATED.include?(g[\"file\"])", " if false"],
-  ["baseline: a missing", "take a missing baseline for an empty one", LINT, "rescue Errno::ENOENT, JSON::ParserError, KeyError => e\n  add", "rescue Errno::ENOENT, JSON::ParserError, KeyError => e\n  return {} if e.is_a?(Errno::ENOENT)\n  add"],
+  ["baseline: a missing", "take a missing baseline for an empty one", LINT, "? File.read(LEAK_BASELINE) : \"\"", "? File.read(LEAK_BASELINE) : \"{\\\"leaks\\\": []}\""],
 ], focus: true)
 FleetTest.finish

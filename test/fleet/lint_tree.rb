@@ -21,6 +21,28 @@ module LintTree
     end
   end
 
+  GIT_ENV = { "GIT_CONFIG_GLOBAL" => "/dev/null", "GIT_CONFIG_SYSTEM" => "/dev/null", "GIT_AUTHOR_NAME" => "t", "GIT_AUTHOR_EMAIL" => "t@example.invalid",
+              "GIT_COMMITTER_NAME" => "t", "GIT_COMMITTER_EMAIL" => "t@example.invalid" }.freeze
+
+  def self.git(dir, *args)
+    out, status = Open3.capture2e(GIT_ENV, "git", "-C", dir, *args)
+    raise "git #{args.join(" ")}: #{out}" unless status.success?
+  end
+
+  # The output of the linter with --base `rev` on a repository of two commits,
+  # each given as {path => text}.
+  def self.two_commits(first, second, rev: "HEAD^1")
+    Dir.mktmpdir("fleet-lint") do |dir|
+      git(dir, "init", "--quiet")
+      [first, second].each do |files|
+        FleetTest.write_files(dir, files)
+        git(dir, "add", "--all")
+        git(dir, "commit", "--quiet", "--allow-empty", "--message", "c")
+      end
+      run(dir, "--base", rev)[0]
+    end
+  end
+
   # [output, success?] on the repository, with the owned paths from the tree
   # under test; the block edits the copy.
   def self.repository
@@ -44,11 +66,11 @@ module LintTree
     end
   end
 
-  def self.run(dir)
+  def self.run(dir, *args)
     FileUtils.mkdir_p("#{dir}/bin")
     FileUtils.cp("#{FleetTest::ROOT}/bin/lint-cookbooks", "#{dir}/bin/lint-cookbooks")
-    out, status = Open3.capture2e(RbConfig.ruby, "#{dir}/bin/lint-cookbooks")
-    raise "the linter crashed:\n#{out}" unless out.include?("recipes scanned")
+    out, status = Open3.capture2e(RbConfig.ruby, "#{dir}/bin/lint-cookbooks", *args)
+    raise "the linter crashed:\n#{out}" unless out.include?("recipes scanned") || out.start_with?("lint-cookbooks: ")
     [out, status.success?]
   end
 
