@@ -1,4 +1,4 @@
-from test_quota import legacy_new_args
+from test_quota import fixture_caller, legacy_new_args
 """Exercise takeover.py against a private ledger and a fake caller-context helper."""
 
 import json
@@ -9,7 +9,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import placement
 import takeover
+import tasks
+import test_worker_placement
 
 
 SCRIPTS = Path(__file__).parent
@@ -92,7 +97,9 @@ class TakeoverTest(unittest.TestCase):
             args += tuple(legacy_new_args(self.state, args[args.index('--owner') + 1]))
         if args[0] == 'attempt' and '--route' not in args and args[args.index('--kind') + 1] == 'codex':
             args += ('--route', 'herdr1')
-        result = subprocess.run([sys.executable, str(SCRIPTS / "tasks.py"), *args], env=self.env,
+        # Reservation proves the old controller; takeover itself runs as the new one.
+        env = dict(self.env, COS_CALLER_CONTEXT=fixture_caller(self.tmp.name, OLD)) if args[0] == 'attempt' else self.env
+        result = subprocess.run([sys.executable, str(SCRIPTS / "tasks.py"), *args], env=env,
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
         return json.loads(result.stdout if ok else result.stderr)
@@ -312,6 +319,155 @@ class TakeoverTest(unittest.TestCase):
         own=next(item for item in moved if item['id']==self.open)
         self.assertEqual(own['placement'],members[0])
         self.assertEqual(len(own['watches']),2)
+
+
+class HandedOffAgyObserveTest(unittest.TestCase):
+    """Take over a started agy worker in the fake native world, then observe it as the new owner."""
+
+    def started(self, route):
+        # Composition, not inheritance: PlacementTest's own tests must not run again here.
+        fixture = test_worker_placement.PlacementTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        if route == 'hc':
+            world, task, _, _, transcript, _ = fixture._hc_agy_started(prompt='fixture prompt')
+            world.terminals['t2'] = world.terminal('t2', {}, status={'state': 'working'})
+            owner, proof = 'hc:fixture#t2', dict(terminal_id='t2')
+        else:
+            world, task, _, _ = fixture.agy_started()
+            created = tasks.read_task(fixture.root, task)['attempts'][-1]['created_at']
+            session = '63203c83-4313-414d-a39a-981ab955448c'
+            native = fixture.home / '.gemini/antigravity-cli'
+            transcript = native / 'brain' / session / '.system_generated/logs/transcript.jsonl'
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text(''.join(json.dumps(row) + '\n' for row in (
+                {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE', 'created_at': created,
+                 'content': '<USER_REQUEST>\nfixture prompt\n</USER_REQUEST>'},
+                {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'created_at': '2099-01-01T00:00:00Z', 'model': 'gemini-4-hydrogen-medium'})))
+            (native / 'cache').mkdir()
+            (native / 'cache/conversation_metadata.json').write_text(json.dumps({'conversations': {
+                session: {'summary': {'ID': session, 'WorkspaceURIs': None}}}}))
+            # The controller pane stays first and the worker pane last, as the fixture expects.
+            world.panes.insert(1, dict(world.panes[0], pane_id='w1:p2', terminal_id='successor'))
+            world.geometry['w1:p2'] = (0, 0, 120, 40, False)
+            owner, proof = '/fixture/socket#w1:p2', dict(pane_id='w1:p2', terminal_id='successor')
+        return fixture, world, task, transcript, owner, proof
+
+    def run_tasks(self, fixture, *argv):
+        return tasks.run(tasks.parser().parse_args([str(arg) for arg in argv]), fixture.root)
+
+    def take_over(self, fixture, world, owner, proof):
+        source = fixture.owner
+        args = takeover.parse(['--from', source, '--to', owner, '--note', 'Owner decision',
+                               '--out', str(fixture.root / 'takeover')])
+        with patch.object(takeover, 'caller_owner', return_value=owner), \
+             patch.object(takeover, 'state_root', return_value=fixture.root), \
+             patch.object(takeover, 'ledger', lambda timeout, *argv: self.run_tasks(fixture, *argv)):
+            self.assertEqual(takeover.takeover(args)['moved'], 1)
+        world.proof.update(proof, owner=owner)
+
+    def handed_off(self, route):
+        fixture, world, task, transcript, owner, proof = self.started(route)
+        self.take_over(fixture, world, owner, proof)
+        return fixture, world, task, transcript, owner
+
+    def observe(self, fixture, task, owner, transcript):
+        return self.run_tasks(fixture, 'observe', task, '--owner', owner, '--transcript', transcript,
+                              '--launch-prompt', 'fixture prompt')
+
+    def test_new_owner_observes_the_started_worker(self):
+        for route in ('hc', 'herdr1'):
+            with self.subTest(route=route):
+                fixture, _, task, transcript, owner = self.handed_off(route)
+                before = tasks.read_task(fixture.root, task)
+                attempt = before['attempts'][-1]
+                self.assertNotEqual(placement.owner_epoch(before), attempt['owner_epoch'])
+                self.assertEqual(attempt['default_launch_plan']['owner_epoch'], attempt['owner_epoch'])
+                self.assertNotIn('quota_selection', before)
+                try:
+                    result = self.observe(fixture, task, owner, transcript)
+                except ValueError as error:
+                    self.fail('handed-off agy observation was refused: ' + str(error))
+                self.assertEqual(result['observed'], {'model': 'gemini-4-hydrogen-medium', 'effort': 'medium'})
+                after = tasks.read_task(fixture.root, task)['attempts'][-1]
+                self.assertEqual(after['observed_model'], 'gemini-4-hydrogen-medium')
+                for key in ('owner_epoch', 'creator_owner', 'default_launch_plan'):
+                    self.assertEqual(after[key], attempt[key])
+
+    def test_second_handoff_still_proves_the_creator_epoch(self):
+        fixture, world, task, transcript, owner = self.handed_off('hc')
+        creator, fixture.owner = fixture.owner, owner
+        # Returning to the creator is a new epoch, so the frozen one is still historical.
+        self.take_over(fixture, world, creator, dict(terminal_id='t1'))
+        saved = tasks.read_task(fixture.root, task)
+        self.assertEqual(saved['owner'], saved['attempts'][-1]['creator_owner'])
+        self.assertNotEqual(placement.owner_epoch(saved), saved['attempts'][-1]['owner_epoch'])
+        try:
+            self.assertIn('observed', self.observe(fixture, task, creator, transcript))
+        except ValueError as error:
+            self.fail('agy observation after a returned handoff was refused: ' + str(error))
+
+    def test_handoff_does_not_relax_frozen_plan_or_creator(self):
+        forged = 'f' * 64
+        def forge_both(attempt, _):
+            attempt['owner_epoch'] = attempt['default_launch_plan']['owner_epoch'] = forged
+        cases = {
+            'plan epoch': (lambda a, _: a['default_launch_plan'].update(owner_epoch=forged), 'frozen plan differs'),
+            'plan rewritten to the new epoch': (
+                lambda a, epoch: a['default_launch_plan'].update(owner_epoch=epoch), 'frozen plan differs'),
+            'plan model': (lambda a, _: a['default_launch_plan'].update(model='gemini-4-hydrogen-high'),
+                           'frozen plan differs'),
+            'plan executable': (lambda a, _: a['default_launch_plan'].update(native_executable='/bin/false'),
+                                'catalog or native executable changed'),
+            'creator owner': (lambda a, _: a.update(creator_owner='/foreign#w1:p1'), 'not in the task handoff chain'),
+        }
+        # hc also binds attempt.owner_epoch in its intent receipt, so herdr1 isolates the chain check.
+        cases['attempt and plan epoch'] = (forge_both, 'not in the task handoff chain')
+        fixture, _, task, transcript, owner = self.handed_off('herdr1')
+        pristine = json.dumps(tasks.read_task(fixture.root, task))
+        for name, (change, reason) in cases.items():
+            saved = json.loads(pristine)
+            change(saved['attempts'][-1], placement.owner_epoch(saved))
+            tasks.save_task(fixture.root, saved)
+            with self.subTest(case=name), self.assertRaisesRegex(ValueError, reason):
+                self.observe(fixture, task, owner, transcript)
+            self.assertIsNone(tasks.read_task(fixture.root, task)['attempts'][-1]['observed_model'])
+
+    def test_launch_and_dispatch_still_require_the_current_epoch(self):
+        fixture, _, task, _, owner = self.handed_off('herdr1')
+        saved = tasks.read_task(fixture.root, task)
+        attempt = saved['attempts'][-1]
+        # Handoff dropped the selection, so launch-command stops before it reaches the frozen plan.
+        with self.assertRaisesRegex(ValueError, 'registered selection source is missing or foreign'):
+            self.run_tasks(fixture, 'launch-command', task, '--owner', owner, '--prompt', 'fixture prompt')
+        args = type('Args', (), {'hc_session': None, 'kind': None,
+                                 'launch_file': attempt['placement']['launch_binding']['path']})()
+        with self.assertRaisesRegex(ValueError, 'frozen plan differs'):
+            placement.launch_recipe(fixture.root, saved, attempt, args)
+        with self.assertRaisesRegex(ValueError, 'frozen plan differs'):
+            placement.recheck_dispatch(fixture.root, saved, attempt, args)
+
+    def test_handed_off_start_does_not_authorize_a_new_selection(self):
+        fixture, world, task, _, owner, proof = self.started('herdr1')
+        def execution():
+            return tasks.lineage_zero_execution(fixture.root, tasks.read_task(fixture.root, task),
+                                                allow_started_attempt=1)
+        self.assertTrue(execution().get('authorized_only'))
+        self.take_over(fixture, world, owner, proof)
+        saved = tasks.read_task(fixture.root, task)
+        self.assertTrue(placement.verify_started_attempt(fixture.root, saved, saved['attempts'][-1]))
+        self.assertFalse(execution().get('authorized_only'))
+
+    def test_missing_selection_without_handoff_is_still_refused(self):
+        for route, reason in (('hc', 'hc native executable identity changed'),
+                              ('herdr1', 'native foreground executable differs')):
+            fixture, _, task, transcript, _, _ = self.started(route)
+            saved = tasks.read_task(fixture.root, task)
+            saved.pop('quota_selection')
+            tasks.save_task(fixture.root, saved)
+            with self.subTest(route=route), self.assertRaisesRegex(ValueError, reason):
+                self.observe(fixture, task, fixture.owner, transcript)
 
 
 if __name__ == "__main__":

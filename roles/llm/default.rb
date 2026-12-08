@@ -23,6 +23,7 @@ include_cookbook "tfmcp"
 # Volta removed - Node.js is now managed by mise via nodejs cookbook
 include_cookbook "bun"
 include_cookbook "notion"
+include_cookbook "pstack"
 
 # Remove mise shim for claude after all mise operations are done.
 # Any `mise use` call regenerates shims for binaries found under

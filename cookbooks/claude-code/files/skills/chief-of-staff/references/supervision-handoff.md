@@ -31,7 +31,7 @@ systems: a Herdr 1 result says nothing about an hc terminal, and the reverse.
 | Is it alive | `herdr --session <s> agent get <name>` | `hc get --json <terminal>` |
 | Inventory | `herdr --session <s> agent list` | `hc ls` |
 | Routine report to a controller | nonce-validated inbox/envelope files and its armed file-aware watch | the same files/watch; native children use --no-notify |
-| Wait on a worker | the file-aware per-worker loop in dispatch.md | the file-aware per-worker loop in hc-route.md |
+| Wait on a worker | the file-aware per-worker loop in herdr1-route.md | the file-aware per-worker loop in hc-route.md |
 
 On hc, `hc wait --children` covers only the caller's own children. A ledger
 handoff does not change which core terminal is a worker's parent, so a

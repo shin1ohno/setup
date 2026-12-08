@@ -17,7 +17,7 @@ CLAUDE_PROFILES = Path.home() / ".agents/profiles"
 CODEX_HOMES = Path.home() / ".agents/codex-homes"
 PROFILES = ("common", "dev", "cos", "writing")
 CAP = 32768
-# Launch routes a plan can be prepared for (dispatch.md "Profile launch per route").
+# Launch routes a plan can be prepared for (profiles.md "Profile launch per route").
 ROUTES = ("hc", "agent", "herdr1")
 # Harness/route pairs the pro-dev canary observed with only the profile's layers,
 # login, model and effort (2026-11-08/09, docs/runbook/worker-instruction-profiles.md).

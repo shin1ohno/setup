@@ -1,4 +1,4 @@
-from test_quota import legacy_new_args
+from test_quota import fixture_agent_plan, fixture_caller, legacy_new_args
 """No worker launch: observe model/effort from synthetic Agent-tool transcripts."""
 import json
 import os
@@ -18,7 +18,8 @@ class ObserveTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.owner = "/fixture#controller"
-        self.env = dict(os.environ, COS_STATE_DIR=str(self.root / "state"))
+        self.env = dict(os.environ, COS_STATE_DIR=str(self.root / "state"),
+                        COS_CALLER_CONTEXT=fixture_caller(self.root, self.owner))
         result = self.call("new", "--owner", self.owner, "--topic", "Fixture",
                            "--cwd", str(self.root), "--scope", "fixture only",
                            "--acceptance", "fixture check")
@@ -41,7 +42,8 @@ class ObserveTest(unittest.TestCase):
 
     def start(self, model="sonnet", effort="low", route="agent"):
         self.mutate("attempt", "--profile", "dev", "--kind", "claude", "--model", model, "--effort", effort,
-                    "--reason", "fixture", "--route", route)
+                    "--reason", "fixture", "--route", route,
+                    *(["--plan", fixture_agent_plan(self.root)] if route == "agent" else []))
         identity = "--session" if route == "agent" else "--pane"
         self.mutate("bind", identity, SESSION)
         self.mutate("update", "--state", "running", "--note", "fixture",

@@ -22,7 +22,7 @@ Search user/assistant text first. Choose options that match the request:
 
 - `--deep`: include tool inputs and outputs (each is truncated in the index).
 - `--semantic`: combine lexical and semantic ranking for paraphrased queries.
-- `--all`: include automated/headless runs, hidden by default.
+- `--all`: include headless `sdk-*` runs and Chief of Staff worker sessions, hidden by default.
 - `--sidechain`: include Claude Code subagent messages.
 - `--here`, `--host HOST`, `--since 7d`: narrow project, host or time.
 - `--offline`: search local JSONL only when the server is unavailable; results

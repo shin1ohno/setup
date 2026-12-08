@@ -149,7 +149,7 @@ expect_silent "only another attempt's envelope exists"
 
 # A receiving PTY contains an unfinished Japanese owner message. All hook
 # paths, repeated Stops and old inherited targets must preserve exactly its bytes.
-python3 - "$HOOK" "$RUBY" "$D" "$HERE/../skills/chief-of-staff/references/dispatch.md" <<'PTY'
+python3 - "$HOOK" "$RUBY" "$D" "$HERE/../skills/chief-of-staff/references/brief.md" <<'PTY'
 import json, os, pathlib, pty, re, select, shlex, socket, subprocess, sys, threading, tty
 hook, ruby, directory, document = sys.argv[1:]
 root = pathlib.Path(directory) / 'pty-state'
