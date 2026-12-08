@@ -94,6 +94,33 @@ def one_role_less
   edit(ENTRY, /(?:, )?"#{Regexp.escape(role)}"(?=[^\[\]]*\])/, "")
 end
 
+# Every apt_upgrades value the machine's roles set, as [node path, edits that
+# change this value alone]: in the shim when it passes the value, else in the
+# role default. A parameter with neither sets nothing.
+def apt_upgrades_changes
+  kind = (ARGS[:facts] || {})[:kind] || "lxc"
+  roles = Dir.glob("#{HEAD}/roles/*/role.json").sort.map { |f| JSON.parse(File.read(f)) }
+  held = roles.select { |r| ARGS[:roles].include?(r["name"]) || (BASELINES && ((r["baseline"] || {})["kind"] || []).include?(kind)) }
+  held.flat_map do |r|
+    r["params"].select { |_, pd| pd["node"].start_with?("apt_upgrades.") }.filter_map do |name, pd|
+      passed = ((ARGS[:params] || {})[r["name"]] || {})[name.to_sym]
+      next if passed.nil? && !pd.key?("default")
+      next [pd["node"], edit(ENTRY, /\b#{name}: #{Regexp.escape(passed.inspect)}/, "#{name}: #{other_value(pd, passed).inspect}")] unless passed.nil?
+      changed = r.merge("params" => r["params"].merge(name => pd.merge("default" => other_value(pd, pd["default"]))))
+      [pd["node"], { "roles/#{r["name"]}/role.json" => "#{JSON.pretty_generate(changed)}\n" }]
+    end
+  end
+end
+
+# Another value the cookbook accepts, so that compare has to report it.
+def other_value(param, value)
+  case value
+  when true, false then !value
+  when Array then value + ["control"]
+  else param["node"] == "apt_upgrades.mode" ? (%w[auto observe] - [value]).first : "#{value}0"
+  end
+end
+
 # gate-report to the other end: last, or first where it is last already.
 def gate_report_moved
   names = dump("head")["resources"].map { |r| r["recipe"].to_s }
@@ -111,6 +138,9 @@ Open3.pipeline(["tar", "-C", HEAD, "--exclude=./.git", "-cf", "-", "."], ["tar",
 
 puts "== #{ENTRY} (#{ARGS[:machine]})"
 FleetTest.check("T4-7 one tag changed is a node difference") { reported("shim-tag", "(c) node elastic_agent.tags", one_tag) }
+apt_upgrades_changes.each do |path, edits|
+  FleetTest.check("T4-7 #{path} changed is a node difference") { reported("shim-apt", "(c) node #{path}:", edits) }
+end
 FleetTest.check("T4-7 one byte of moved content changed is a content difference") { reported("shim-byte", "(d)", one_byte) }
 FleetTest.check("T4-7 a role dropped from the shim is a resource difference") { reported("shim-role", "(a)", one_role_less) }
 FleetTest.check("T4-7 gate-report moved is an undeclared order difference") { reported("shim-order", "(b)", gate_report_moved) }
