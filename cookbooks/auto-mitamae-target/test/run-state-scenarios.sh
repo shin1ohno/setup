@@ -672,8 +672,9 @@ out=$(AUTO_MITAMAE_FLEET_DIR="$T/not-a-dir/fleet" run_conv "$BODY" host-a); refu
 out=$(PATH="$T/badbin:$PATH" run_conv "$BODY" host-a); refused "no temp file for stdin" state_write_fail "$out"
 
 # Commits whose pin, catalog or rows cannot be used.
-set_pin 8 "$BODY" 4; publish "pin schema 4, body schema 3"
-out=$(run_conv "$BODY" host-a); refused "body schema differs from the pin's" inventory_unsupported "$out"
+echo '{"inventory_schemas": [3, 4]}' > "$CATALOG"; set_pin 8 "$BODY" 4; publish "pin schema 4, body schema 3"
+out=$(run_conv "$BODY" host-a); refused "body schema differs from the pin's, both accepted" inventory_unsupported "$out"
+echo '{"inventory_schemas": [3]}' > "$CATALOG"
 jq -c '.schema = 4' "$BODY" > "$T/body-schema4.json"
 set_pin 9 "$T/body-schema4.json" 4; publish "pin and body schema 4"
 out=$(run_conv "$T/body-schema4.json" host-a); refused "schema 4, catalog accepts 3" inventory_unsupported "$out"
