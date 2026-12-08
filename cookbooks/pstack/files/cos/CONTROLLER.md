@@ -1,8 +1,7 @@
 # Controller adapter for Method routing
 
 For the Chief of Staff controller only; workers never read it.
-`dispatch.md` and `procedures.md` govern everything else and win where they
-conflict with this file.
+`dispatch.md` and `procedures.md` govern everything else and win over this file.
 
 Placeholders: `<skill-dir>` is the chief-of-staff skill directory,
 `<state-dir>` its state directory, `<pstack-root>` the deployed pstack
@@ -113,15 +112,15 @@ It runs on the harness the author did not use, in both groups. Its brief adds:
 ## Copies and snapshots
 
 After every receive of a marked task or its reviewer, at accept and when the
-task ends, copy the transcript into the task directory, overwriting the last
-copy:
+task ends, copy the transcript, overwriting the last copy:
 
     src=$(python3 <skill-dir>/scripts/tasks.py show <id> | jq -r '.task.attempts[-1].observed_source')
     install -D -m 600 "$src" <task-dir>/transcripts/attempt-<n>.jsonl
 
 Copy each `agent-*.jsonl` of an existing `${src%.jsonl}/subagents/` the same
-way into `transcripts/attempt-<n>-subagents/`. Never put their content in a
-repository, pull request or report. Then run:
+way to `transcripts/attempt-<n>-subagents/`. Every copy (`attempt-<n>.jsonl`,
+each `agent-*.jsonl`) stays in the task directory; the content of no copy
+goes into a repository, a pull request or a report. Then run:
 
     python3 <skill-dir>/scripts/method-metrics.py snapshot --task <id> --owner <owner>
     python3 <skill-dir>/scripts/method-metrics.py check --task <id> --owner <owner>
@@ -141,8 +140,7 @@ incomplete results or fewer items than its `total_count`, and `report` counts
 such tasks in indicator 9's `incomplete_searches`.
 When `incomplete_searches` is above 0, run
 `snapshot --rework` again for those tasks; while it stays above 0, indicator 9
-is a lower bound and `report` gives rule C as null (undetermined): the verdict
-is insufficient unless rule A or B rejects.
+is a lower bound and `report` gives rule C as null (undetermined).
 
 ## Violations
 
@@ -166,12 +164,12 @@ without such state are candidates:
 - an `asking` status in the worker hook's `events-<n>.jsonl` inside the
   attempt window, or a call of a question tool.
 
-One line grants: at a line start (split at `\n` alone, one leading BOM
-dropped), outside fenced code (CommonMark 0.31.2, 4.5; unclosed runs to the
-end), in the block from a column-0 `Authorized actions and constraints:` line
-to the next column-0 template label or opening line `You are the <role>
-worker for task <id>, attempt <n>`, if the nearest opening line above the
-heading names this task and attempt:
+One line grants: at a line start (split at `\n` alone, one trailing CR per
+line, one leading BOM dropped), outside fenced code (CommonMark 0.31.2,
+4.5; unclosed runs to the end), in the block from a column-0 `Authorized
+actions and constraints:` line to the next column-0 template label or
+opening line `You are the <role> worker for task <id>, attempt <n>`, if the
+nearest opening line above the heading names this task and attempt:
 
     Grants: push <ref>; push <ref>; sub-agents
 
@@ -203,7 +201,7 @@ without `--no-rebase`.
 
 ## Judgement
 
-`method-metrics.py report` only reads; it prints indicators 1 to 10 and
+`method-metrics.py report` prints indicators 1 to 10 and
 violation rates by group and harness, and over the first 20 marked tasks of
 each group rejects both measured rows when any rule holds:
 
