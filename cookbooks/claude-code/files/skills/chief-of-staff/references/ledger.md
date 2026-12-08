@@ -275,10 +275,10 @@ history entry for `--trees-after-days` (7), each task subdirectory except
 records (`inbox`, `pruned`, `kept`, `transcripts`, `placement-*`, `plan*`,
 `controller*`) and each child of the work area goes, unless it holds a checkout
 that stays, lends git objects or changed within those days. First, each file in
-it that task.json, a top-level record or inbox message names, and each file
-those name in turn, is copied to `<task>/kept/<absolute path>`, its sha256
+it named by any task's task.json, top-level record or inbox, a state-root
+file or a file so named, is copied to `<task>/kept/<absolute path>`, its sha256
 verified, and `<task>/kept/manifest.json` (path, size, sha256) written; a failed
-copy keeps the tree. Directory citations are not expanded. `--inventory DIR`
+copy keeps the tree; directories cited are not expanded. `--inventory DIR`
 dry-runs a frozen copy.
 
 A change since inspection, a refused `git worktree remove`, a mount below, a
