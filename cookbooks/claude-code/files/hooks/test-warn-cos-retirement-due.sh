@@ -4,7 +4,10 @@
 # environments with a private HOME. End-to-end cases copy the real skill scripts
 # (watch.py, tasks.py and their siblings) into that HOME; `tasks.py retirable`
 # then reads a fake `hc` that answers from a world file and task.json fixtures
-# in the shapes of 2026-12-08 (plan 87a217115737471b, T34-T40). Fake watch.py
+# in the shapes of 2026-12-08 (plan 87a217115737471b, T34-T40), built by the
+# World of test_retirable.py with the receipts, registry group, anchor and
+# document placement-prune reads before it mutates (review e11d7ad4783b4811 B1:
+# a row prune would refuse is never a block, turn after turn). Fake watch.py
 # copies cover a failing, hanging and garbage-printing status. Both polarities
 # are asserted: a no-op hook fails the block cases, an always-blocking one (or
 # one that blocks on every retire row) fails the silent ones.
@@ -29,13 +32,14 @@ ln -s "$PYTHON" "$D/bin/python3"
 cat > "$D/bin/hc" <<'FAKE'
 #!/bin/sh
 w=$FAKE_HC_WORLD
-if [ -n "${FAKE_HC_FAIL:-}" ] || [ "${HC_SESSION:-}" != default ]; then
+if [ -n "${FAKE_HC_FAIL:-}" ] || [ "${HC_SESSION:-default}" != default ]; then
   echo '{"error":{"kind":"transport","message":"injected"}}' >&2; exit 2
 fi
 case "$1 $2" in
   "server status") exec cat "$w/server.json" ;;
   "ls --all") exec cat "$w/ls.json" ;;
   "get --json") [ -f "$w/get-$3.json" ] && exec cat "$w/get-$3.json" ;;
+  "connect --session") [ "$3" = default ] && exec python3 -I -S "$w/connect.py" "$w" ;;
 esac
 echo '{"error":{"kind":"not_found","message":"no terminal"}}' >&2
 exit 3
@@ -43,60 +47,32 @@ FAKE
 chmod +x "$D/bin/hc"
 
 # world.py <home> <world dir> <spec>... ; spec is one of
-#   worker:<address>:<task state>:<live|finished>:<status>:<owner address>
+#   worker:<address>:<task state>:<live|finished>:<status or ->:<owner address>[:bare]
 #   outside:<address>:<parent>:<outcome or ->
-# Task and terminal fields copy the t4z record and its `hc get --json` (2026-12-08).
+# test_retirable.World writes the task, the hc answers (doc.json and connect.py for
+# `hc connect`) and, unless bare, what placement-prune reads: creation and native
+# receipts, the registry group and its live anchor. A bare worker has none of them
+# (the review's recurring-block case), so prune refuses "missing creation receipt".
 cat > "$D/world.py" <<'WORLD'
-import json, sys
+import sys
 from pathlib import Path
-home, out, specs = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3:]
-out.mkdir()
-core, root = "291cd54140af2eec23eac1c73622cc15", home / ".local/state/chief-of-staff"
-terminals, clock = {}, 1796664000000
+home, out, specs = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[4:]
+sys.path.insert(0, sys.argv[3])
+from test_retirable import World
+world = World(home.parent, home=home)
 for address in ("t4t", "t4x"):
-    terminals[address] = dict(address=address, name=None, keep=True, parent=None, state="live", argv=["/usr/bin/zsh"],
-                              status={"app": "claude-code", "state": "working"}, created_ms=clock, labels={})
-for index, spec in enumerate(specs):
+    world.controller(address)
+for spec in specs:
     kind, address, *rest = spec.split(":")
-    clock += 1000
     if kind == "outside":
         parent, outcome = rest
-        labels = {"cos.ledger": "outside", "cos.task": "730a45bb056846a9"}
-        if outcome != "-":
-            labels["cos.outcome"] = outcome
-        terminals[address] = dict(address=address, name="cos-rs-oob-%d" % index, keep=False, parent=parent,
-                                  state="live", status={"app": "codex", "state": "done"}, created_ms=clock,
-                                  labels=labels, argv=["env", "codex", "--no-daemon"])
+        world.outside(address, parent, outcome=None if outcome == "-" else outcome, name="cos-rs-oob-" + address)
         continue
-    state, hc_state, status, owner_address = rest
-    task_id = "aad0201b8d7744%02x" % index
-    name = "cos-agy-trust-%s-1" % task_id[:8]
-    owner = "hc:default#" + owner_address
-    allocation = task_id * 2
-    member = dict(allocation_id=allocation, role="worker", task_id=task_id, attempt=1, creator_owner=owner,
-                  target=dict(route="hc", session="default", socket_or_core=core, machine_id=None),
-                  agent_name=name, pane=address, terminal_id=address, core_id=core, created_ms=clock,
-                  parent=owner_address, creation_receipt=str(root / task_id / "placement-1" / (allocation + ".json")))
-    attempt = dict(number=1, route="hc", pane=address, agent=name, requested_model="opus", model="opus",
-                   observed_model="claude-opus-5-5", effort="high", observed_effort="high",
-                   observed_session="0bd6908c-fed8-4dd0-9956-8ce05d7f695b", placement=member)
-    task = dict(id=task_id, owner=owner, state=state, envelope_receipt="abee6ffdab344386b9a2e1d16cd14307",
-                worker_settled=True, attempts=[attempt], history=[])
-    (root / task_id).mkdir(parents=True)
-    (root / task_id / "task.json").write_text(json.dumps(task, indent=2))
-    terminals[address] = dict(
-        address=address, name=name, keep=False, parent=owner_address, state=hc_state, created_ms=clock,
-        status={"app": "claude-code", "state": status} if hc_state == "live" else None,
-        labels={"cos.allocation": allocation, "herdr.tab": "cos-tab-" + allocation},
-        argv=["/usr/bin/env", "-u", "COS_CONTROLLER_PANE", "COS_WORKER_TASK_ID=" + task_id, "COS_WORKER_ATTEMPT=1",
-              "COS_STATE_DIR=" + str(root), "claude", "--name", name])
-    print(task_id)
-ls = [dict(address=t["address"], state=t["state"], name=t["name"], parent=t["parent"],
-           status=(t["status"] or {}).get("state")) for t in terminals.values()]
-(out / "server.json").write_text(json.dumps({"core": {"id": core}}))
-(out / "ls.json").write_text(json.dumps(dict(hidden_finished=0, machines=[], terminals=ls)))
-for address, detail in terminals.items():
-    (out / ("get-%s.json" % address)).write_text(json.dumps(detail))
+    state, hc_state, status, owner_address, *flags = rest
+    print(world.worker(address, state, "hc:default#" + owner_address, hc_state=hc_state,
+                       status=None if status == "-" else status, receipts="bare" not in flags,
+                       task_change=dict(worker_settled=True)))
+world.export(out)
 WORLD
 
 CASE=0
@@ -110,9 +86,10 @@ new_case() { # new_case [watch.py source] [world spec...] -> fresh HOME, skill c
   find "$SCRIPTS" -maxdepth 1 -name '*.py' ! -name 'test_*' -exec cp {} "$skill/" \;
   cp "$SCRIPTS/retire-worker.sh" "$skill/"
   [ -n "$source" ] && cp "$source" "$skill/watch.py"
-  printf 'import json\nprint(json.dumps({"verified": True, "owner": "%s"}))\n' "$OWNER" \
+  # The caller-context helper notes each run in $HOME/resolved (review N2: the pre-filter skips it).
+  printf 'import json, os\nopen(os.path.expanduser("~/resolved"), "a").write("resolve\\n")\nprint(json.dumps({"verified": True, "owner": "%s"}))\n' "$OWNER" \
     > "$HOME_DIR/.agents/skills/herdr/caller-context.py"
-  TASK_IDS=$("$PYTHON" "$D/world.py" "$HOME_DIR" "$WORLD" "$@")
+  TASK_IDS=$("$PYTHON" -B "$D/world.py" "$HOME_DIR" "$WORLD" "$SCRIPTS" "$@")
 }
 
 payload() { # payload [stop_hook_active]
@@ -170,12 +147,15 @@ JUNK_WATCH="$D/junk-watch.py"; printf 'print("not json {")\n' > "$JUNK_WATCH"
 SHAPE_WATCH="$D/shape-watch.py"
 printf 'print(%s)\n' "'{\"owner\": \"$OWNER\", \"retirement\": {\"retire\": [{\"address\": \"t60\", \"class\": \"retire-now\"}]}}'" > "$SHAPE_WATCH"
 NULL_WATCH="$D/null-watch.py"; printf 'print(%s)\n' "'{\"owner\": \"$OWNER\", \"retirement\": null}'" > "$NULL_WATCH"
+# A working cos-* child of t4t, so the hc ls pre-filter (N2) passes and the fake status decides.
+CHILD="worker:t60:accepted:live:working:t4t"
 
 # --- T34: an accepted or cancelled task's worker blocks, naming the command --------
 
 new_case "" "worker:t60:accepted:live:done:t4t"
 run_hook "$HOOK" "$(payload)" HC_TERMINAL_ID=t4t
 expect_block "T34 blocks: accepted task, live done worker" "t60 (retire-now, task $TASK_IDS accepted)" "$(retire_command "$TASK_IDS" t60)"
+[ -s "$HOME_DIR/resolved" ]; check "N2 control: with a cos-* child the caller is resolved" $?
 
 new_case "" "worker:t50:cancelled:finished:-:t4t" "worker:t51:accepted:live:idle:t4t"
 first=${TASK_IDS%%$'\n'*}; second=${TASK_IDS##*$'\n'}
@@ -202,6 +182,61 @@ new_case "" "worker:t63:accepted:live:working:t4t" "worker:t64:accepted:live:don
 run_hook "$HOOK" "$(payload)" HC_TERMINAL_ID=t4t
 expect_silent "silent: a working worker and another live controller's worker"
 
+# --- B1: a row placement-prune would refuse never blocks, on any turn -------------
+
+# The review's recurring-block case: a cancelled task's finished worker with no
+# creation receipt. retire-worker.sh would fail in placement-prune, the worker
+# would stay, and the next Stop would block again; the row is gate-blocked:prune.
+new_case "" "worker:t50:cancelled:finished:-:t4t:bare"
+run_hook "$HOOK" "$(payload)" HC_TERMINAL_ID=t4t
+expect_silent "B1 silent: a worker prune would refuse (turn 1)"
+run_hook "$HOOK" "$(payload)" HC_TERMINAL_ID=t4t
+expect_silent "B1 silent: a worker prune would refuse (turn 2)"
+env -i PATH="$D/bin:/usr/bin:/bin" HOME="$HOME_DIR" FAKE_HC_WORLD="$WORLD" HC_TERMINAL_ID=t4t \
+  "$PYTHON" "$HOME_DIR/.agents/skills/chief-of-staff/scripts/tasks.py" retirable --owner "$OWNER" \
+  --hc-session default > "$D/b1.json" 2>&1
+"$PYTHON" -c '
+import json, sys
+report = json.load(open(sys.argv[1]))
+rows = [r for r in report["terminals"] if r["address"] == "t50"]
+assert [(r["class"], r["gate"]) for r in rows] == [("gate-blocked:prune", "prune")], rows
+assert "missing creation receipt" in rows[0]["prune_refusal"], rows
+assert rows[0]["next"].startswith("inspect; do not retire"), rows
+assert report["retire"] == [], report["retire"]
+' "$D/b1.json"
+check "B1 control: the row is gate-blocked:prune with the refusal" $? "$(cat "$D/b1.json")"
+
+# The same worker with its receipts blocks, so the silence above is the prune check.
+new_case "" "worker:t50:cancelled:finished:-:t4t"
+run_hook "$HOOK" "$(payload)" HC_TERMINAL_ID=t4t
+expect_block "B1 control: the same worker with receipts blocks" \
+  "t50 (retire-finished, task $TASK_IDS cancelled)" "$(retire_command "$TASK_IDS" t50)"
+
+# One refused and one ready worker: the block names only the ready one.
+new_case "" "worker:t50:cancelled:finished:-:t4t:bare" "worker:t51:accepted:live:idle:t4t"
+first=${TASK_IDS%%$'\n'*}; second=${TASK_IDS##*$'\n'}
+run_hook "$HOOK" "$(payload)" HC_TERMINAL_ID=t4t
+expect_block "B1 blocks only on the ready worker" "$(retire_command "$second" t51)"
+case "$OUT" in *t50*) check "B1 the refused worker is not named" 1 "$OUT" ;; *) check "B1 the refused worker is not named" 0 ;; esac
+
+# --- N2: one hc ls first; no cos-* child of this terminal -> no caller resolution --
+
+new_case "" "worker:t64:accepted:live:done:t4x"
+run_hook "$HOOK" "$(payload)" HC_TERMINAL_ID=t4t
+expect_silent "N2 silent: no cos-* terminal has this terminal as its parent"
+[ ! -e "$HOME_DIR/resolved" ]; check "N2 the caller is never resolved" $? "$(cat "$HOME_DIR/resolved" 2>&1)"
+
+# The fake helper resolves t4t whatever the terminal is, so only the pre-filter keeps
+# t4x (no cos-* child) from being blocked on t4t's worker.
+new_case "" "worker:t60:accepted:live:done:t4t"
+run_hook "$HOOK" "$(payload)" HC_TERMINAL_ID=t4x
+expect_silent "N2 silent: the pre-filter reads the hc parent, not the resolved owner"
+
+# A terminal missing from the list (another session) cannot be answered by it: full check.
+new_case "" "worker:t60:accepted:live:done:t4t"
+run_hook "$HOOK" "$(payload)" HC_TERMINAL_ID=t99
+expect_block "N2 full check: this terminal is not in the hc list" "$(retire_command "$TASK_IDS" t60)"
+
 # --- T36, T37: worker sessions and stop_hook_active ------------------------------
 
 new_case "" "worker:t60:accepted:live:done:t4t"
@@ -218,29 +253,29 @@ expect_silent "silent: no hc or Herdr environment"
 
 # --- T38: fails open --------------------------------------------------------------
 
-new_case "$ALWAYS_WATCH"
+new_case "$ALWAYS_WATCH" "$CHILD"
 run_hook "$HOOK" "$(payload)" HC_TERMINAL_ID=t4t
 expect_block "control: the always-blocking fake status blocks" "bash retire-worker.sh 0123456789abcdef"
 
-new_case "$FAIL_WATCH"
+new_case "$FAIL_WATCH" "$CHILD"
 run_hook "$HOOK" "$(payload)" HC_TERMINAL_ID=t4t
 expect_silent "T38 fails open: status exits non-zero"
 
-new_case "$HANG_WATCH"
+new_case "$HANG_WATCH" "$CHILD"
 run_hook "$HOOK" "$(payload)" HC_TERMINAL_ID=t4t
 expect_silent "T38 fails open: status hangs"
 cut=1; [ "$ELAPSED" -le 8 ] && cut=0
 check "T38 fails open: hang is cut at about 5 s" "$cut" "elapsed=${ELAPSED}s"
 
-new_case "$JUNK_WATCH"
+new_case "$JUNK_WATCH" "$CHILD"
 run_hook "$HOOK" "$(payload)" HC_TERMINAL_ID=t4t
 expect_silent "T38 fails open: status prints bad JSON"
 
-new_case "$SHAPE_WATCH"
+new_case "$SHAPE_WATCH" "$CHILD"
 run_hook "$HOOK" "$(payload)" HC_TERMINAL_ID=t4t
 expect_silent "T38 fails open: a retire row without a command"
 
-new_case "$NULL_WATCH"
+new_case "$NULL_WATCH" "$CHILD"
 run_hook "$HOOK" "$(payload)" HC_TERMINAL_ID=t4t
 expect_silent "T38 fails open: retirement null"
 
@@ -253,7 +288,7 @@ run_hook "$HOOK" "not json" HC_TERMINAL_ID=t4t
 expect_silent "T38 fails open: bad hook payload"
 
 PARTIAL="$D/partial"; mkdir -p "$PARTIAL"; cp "$HOOK" "$PARTIAL/warn-cos-retirement-due.rb"
-new_case "$ALWAYS_WATCH"
+new_case "$ALWAYS_WATCH" "$CHILD"
 run_hook "$PARTIAL/warn-cos-retirement-due.rb" "$(payload)" HC_TERMINAL_ID=t4t
 expect_silent "T38 fails open: helper file missing"
 
