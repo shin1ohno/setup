@@ -38,17 +38,18 @@ ENTRIES = {
 
 # The same binding as shims (phase 4): what fleet_legacy_entry is called with
 # on a converted machine. host-b and host-c take their address from
-# node[:profile], as an Elasticsearch shim does.
-def es_shim(key)
+# node[:profile] and pass their own upgrade window, as an Elasticsearch shim does.
+def es_shim(key, window)
   "es_ip = node[:profile][:ip]\nraise \"no ip for \#{node[:profile][:hostname]}\" unless es_ip\n" \
     "fleet_legacy_entry(\n  machine: \"#{key}\", roles: [\"elasticsearch-node\"], facts: { ip: es_ip },\n" \
-    "  params: { \"elastic-agent\" => { tags: [\"lxc\", \"elasticsearch\", \"#{key}\"] } },\n)\n"
+    "  params: {\n    \"elasticsearch-node\" => { apt_upgrades_on_calendar: \"#{window}\" },\n" \
+    "    \"elastic-agent\" => { tags: [\"lxc\", \"elasticsearch\", \"#{key}\"] },\n  },\n)\n"
 end
 SHIMS = {
   "lxc-host-a.rb" => "fleet_legacy_entry(\n  machine: \"host-a\",\n  roles: [\"dev-workstation\", \"self-heal-loops\"],\n" \
                      "  # a comment (inside the call)\n  params: { \"lxc-base\" => { journald_system_max_use: \"512M\" } },\n)\n",
-  "lxc-host-b.rb" => es_shim("host-b"),
-  "lxc-host-c.rb" => es_shim("host-c"),
+  "lxc-host-b.rb" => es_shim("host-b", "*-*-* 01:00"),
+  "lxc-host-c.rb" => es_shim("host-c", "*-*-* 02:30"),
   "hv.rb" => "fleet_legacy_entry(\n  machine: \"host-d\", roles: [\"dns-watchdog\"], facts: { kind: \"pve-host\" },\n" \
              "  params: {\n    \"pve-hypervisor\" => { service_nic: \"nic1\", data_mounts: [{ path: \"/srv/disk1\", " \
              "uuid: \"00000000-0000-4000-8000-000000000001\", fstype: \"ext4\", options: \"defaults,nofail\" }] },\n" \
@@ -253,6 +254,16 @@ FleetTest.check("check-mirror, shim: a parameter that differs, or that only one 
     shim_reported("host-a: lxc_journald.system_max_use \"128M\" differs from lxc-host-a.rb's \"512M\"") { |b| b["machines"]["host-a"]["roles"].pop } &&
     shim_reported("host-b: elastic_agent.tags [\"lxc\", \"host-b\"] differs") { |b| b["machines"]["host-b"]["roles"][1]["params"]["tags"] = ["lxc", "host-b"] }
 end
+# The window is the one apt_upgrades value that differs between Elasticsearch
+# nodes: two nodes in one window could restart together.
+FleetTest.check("check-mirror, shim: an Elasticsearch node with another node's upgrade window is reported") do
+  shim_reported("host-c: apt_upgrades.timer.on_calendar \"*-*-* 01:00\" differs from lxc-host-c.rb's \"*-*-* 02:30\"") do |b|
+    b["machines"]["host-c"]["roles"][0]["params"] = b["machines"]["host-b"]["roles"][0]["params"]
+  end
+end
+FleetTest.check("check-mirror, shim: an upgrade window the inventory lost is reported") do
+  shim_reported("host-c: elasticsearch-node requires parameter apt_upgrades_on_calendar") { |b| b["machines"]["host-c"]["roles"][0].delete("params") }
+end
 # lxc-base's apt_upgrades_mode is optional and has no default: a machine that
 # sets none leaves the mode to the cookbook, so the inventory must not set one.
 MODE_ENTRIES = {
@@ -309,6 +320,11 @@ end
 
 FleetTest.positive_controls(__FILE__, [
   ["shim: compare roles only", "bin/fleet-plan", "unless a == b", "if false"],
+  ["shim: skip a machine whose slice the resolver refuses", "bin/fleet-plan", "\n          next problems << \"\#{key}: \#{e.message}\"\n", "\n          next\n"],
+  ["shim: skip the upgrade window", "bin/fleet-plan", "(passed[\"params\"].keys | s[\"params\"].keys).sort.each",
+   "((passed[\"params\"].keys | s[\"params\"].keys) - [\"apt_upgrades.timer.on_calendar\"]).sort.each"],
+  ["make the upgrade window optional", "roles/elasticsearch-node/role.json", "\"node\": \"apt_upgrades.timer.on_calendar\",\n      \"required\": true",
+   "\"node\": \"apt_upgrades.timer.on_calendar\",\n      \"required\": false"],
   ["shim: skip the explicit roles", "bin/fleet-plan", "unless shim_roles == inv_roles", "if false"],
   ["shim: skip the baselines", "bin/fleet-plan", "if in_shim != in_inventory && shim_roles == inv_roles", "if false"],
   ["shim: skip facts not given as literals", "bin/fleet-plan", "ip: spec && spec[\"ip\"] }", "ip: nil }"],
