@@ -2,17 +2,40 @@
 # auto-mitamae-target: forced-command target invoked by SSH from the
 # orchestrator (monitoring LXC). The orchestrator's authorized_keys entry
 # is `command="/usr/local/bin/mitamae-runner",restrict,from=192.168.1.76`,
-# so $SSH_ORIGINAL_COMMAND carries `<role-path> <expected-sha>` only.
+# so $SSH_ORIGINAL_COMMAND carries one of the commands below only.
 #
-# Allowed input form:
-#   <role-path> <expected-sha>
+# Allowed input forms:
+#   <role-path> <expected-sha>       legacy: converge the entry recipe
+#   converge <expected-sha> <key>    converge machine <key> from the inventory
+#                                    body on stdin (role split phase 5)
+#   probe-stdin                      hash stdin and answer; no git, no mitamae
 # where:
 #   role-path matches ^pve/[a-z0-9-]+\.rb$  (no "..", no absolute path, no
 #             recipe outside pve/, lower case only)
 #   expected-sha matches ^[a-f0-9]{40}$
+#   key matches ^[a-z][a-z0-9-]{0,62}$
 # Anything else is refused with status=invalid_command before any git or
 # mitamae step (role split phase 1, step 1.1b; the report-only window of
 # step 1.1a showed would_refuse 0 on all 18 hosts).
+#
+# Which form a machine accepts is decided by hosts.json at expected-sha, not by
+# the caller. A legacy command needs a row with that role whose host is an
+# address of this machine; otherwise status=identity_mismatch, so an entry
+# recipe no longer runs on another machine. converge is refused with
+# status=legacy_row_present while such a row exists. Deleting the row is what
+# switches a machine over.
+#
+# converge reads at most 65,536 bytes of stdin (more, or no end of input within
+# 30 s: status=inventory_invalid) and hands them to bin/fleet-verify of the
+# checked-out commit, which compares digest, length and schema with
+# fleet/pin.json and the machine's own hostname with <key>. Its refusals are
+# this runner's status: pin_missing, inventory_mismatch, inventory_missing,
+# inventory_unsupported, identity_mismatch. An accepted body is kept in
+# /var/lib/fleet/inventory-<version>.json; when stdin is empty, that copy is
+# used if its digest is still the pinned one, and the answer says source=cache.
+#
+# probe-stdin answers status=probe sha256=<hex> bytes=<n>. It proves that the
+# ssh path carries the body before a machine depends on it.
 #
 # Every invocation still writes the node-exporter textfile
 # auto-mitamae-runner.prom:
@@ -22,6 +45,9 @@
 # Single output line on stdout for the orchestrator to parse:
 #   status=<state> sha=<new-head> drift=<count> duration=<sec> old=<old-sha> verified_sha=<sha> ts=<utc-iso>
 # (sha/drift/duration/old/verified_sha fields may be omitted on early-exit states.)
+# A converge answer also carries inventory=<sha256> machine=<key>
+# source=stdin|cache once the body is accepted, and verified_inventory=<sha256>
+# on success and up_to_date.
 #
 # verified_sha (ADR 0009) is emitted on success and up_to_date ONLY, and is
 # the SHA this host has a recorded successful apply for. On up_to_date it is
@@ -35,7 +61,9 @@
 #      up_to_date (already at target SHA, converge throttled this cycle)
 #      lock_held (orchestrator should record + retry next cron)
 #   1  any error path (sha_mismatch, git_fetch_fail, mitamae_fail,
-#      invalid_command, state_write_fail). status= line still emitted.
+#      invalid_command, state_write_fail, the refusals above). status= line
+#      still emitted.
+#   probe-stdin exits 0 with status=probe.
 #
 # Design notes:
 #   - flock per host, NOT per role: prevents two roles or a manual mitamae
@@ -74,7 +102,8 @@
 #     was never retried and the orchestrator read up_to_date as canary
 #     success. The state file now records WHICH sha succeeded and how the
 #     most recent attempt ended; up_to_date requires a recorded success for
-#     expected_sha itself AND a non-failed last attempt.
+#     expected_sha itself AND a non-failed last attempt. For converge the
+#     record also names the inventory digest and the machine key.
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -101,7 +130,7 @@ cmd="${SSH_ORIGINAL_COMMAND:-}"
 if [[ -n "${SSH_CONNECTION:-}" ]]; then
     unset AUTO_MITAMAE_SETUP_DIR AUTO_MITAMAE_APPLY_LOG AUTO_MITAMAE_LOCK_FILE \
           AUTO_MITAMAE_STATE_DIR AUTO_MITAMAE_RECONCILE_INTERVAL_SEC AUTO_MITAMAE_RECONCILE_JITTER_SEC \
-          AUTO_MITAMAE_RUNNER_TEXTFILE_DIR
+          AUTO_MITAMAE_RUNNER_TEXTFILE_DIR AUTO_MITAMAE_FLEET_DIR
 fi
 
 # Grammar metric (see header). Written on every invocation, refused or not.
@@ -118,7 +147,7 @@ write_grammar_metric() {
     # HELP text carries no backslash: the textfile parser rejects unknown
     # escapes and would then drop the whole file.
     if ! {
-            printf '# HELP auto_mitamae_runner_grammar_would_refuse 1 when the last command fails the narrow grammar pve/<name>.rb <40-hex sha>\n'
+            printf '# HELP auto_mitamae_runner_grammar_would_refuse 1 when the last command is none of pve/<name>.rb <40-hex sha>, converge <40-hex sha> <key>, probe-stdin\n'
             printf '# TYPE auto_mitamae_runner_grammar_would_refuse gauge\n'
             printf 'auto_mitamae_runner_grammar_would_refuse %s\n' "$would_refuse"
             printf '# HELP auto_mitamae_runner_grammar_timestamp_seconds when the runner last evaluated the grammar\n'
@@ -131,14 +160,50 @@ write_grammar_metric() {
     fi
     return 0
 }
-if [[ ! "$cmd" =~ ^(pve/[a-z0-9-]+\.rb)\ ([a-f0-9]{40})$ ]]; then
+# role is the recipe's identity in the apply state: the entry path, or the word
+# converge. machine and inventory (the pinned digest) stay empty for a legacy
+# command.
+machine=""
+inventory=""
+if [[ "$cmd" =~ ^(pve/[a-z0-9-]+\.rb)\ ([a-f0-9]{40})$ ]]; then
+    form=legacy
+    role="${BASH_REMATCH[1]}"
+    expected_sha="${BASH_REMATCH[2]}"
+elif [[ "$cmd" =~ ^converge\ ([a-f0-9]{40})\ ([a-z][a-z0-9-]{0,62})$ ]]; then
+    form=converge
+    role=converge
+    expected_sha="${BASH_REMATCH[1]}"
+    machine="${BASH_REMATCH[2]}"
+elif [[ "$cmd" == probe-stdin ]]; then
+    form=probe
+else
     write_grammar_metric 1
     echo "status=invalid_command ts=$(ts)"
     exit 1
 fi
-role="${BASH_REMATCH[1]}"
-expected_sha="${BASH_REMATCH[2]}"
 write_grammar_metric 0
+
+# The inventory body on stdin, read before the lock so that a slow sender never
+# holds it. The cap bounds what an orchestrator fault can write to /tmp.
+MAX_INVENTORY_BYTES=65536
+if [[ "$form" != legacy ]]; then
+    if ! stdin_file=$(mktemp "${TMPDIR:-/tmp}/fleet-inventory.XXXXXX"); then
+        echo "status=state_write_fail ts=$(ts)"
+        exit 1
+    fi
+    trap 'rm -f "$stdin_file"' EXIT
+    stdin_ok=1
+    timeout 30 head -c "$((MAX_INVENTORY_BYTES + 1))" > "$stdin_file" || stdin_ok=0
+    stdin_bytes=$(wc -c < "$stdin_file")
+    if [[ "$stdin_ok" -eq 0 || "$stdin_bytes" -gt "$MAX_INVENTORY_BYTES" ]]; then
+        echo "status=inventory_invalid ts=$(ts)"
+        exit 1
+    fi
+fi
+if [[ "$form" == probe ]]; then
+    echo "status=probe sha256=$(sha256sum < "$stdin_file" | cut -d' ' -f1) bytes=$stdin_bytes ts=$(ts)"
+    exit 0
+fi
 setup_dir="${AUTO_MITAMAE_SETUP_DIR:-/root/setup}"
 apply_log="${AUTO_MITAMAE_APPLY_LOG:-/tmp/auto-mitamae.log}"
 lock_file="${AUTO_MITAMAE_LOCK_FILE:-/var/lock/auto-mitamae.lock}"
@@ -161,6 +226,9 @@ RECONCILE_JITTER_SEC="${AUTO_MITAMAE_RECONCILE_JITTER_SEC:-3600}"
 # succeeded) and removed on the first post-0009 success.
 STATE_DIR="${AUTO_MITAMAE_STATE_DIR:-/var/lib/auto-mitamae}"
 STATE_FILE="${STATE_DIR}/apply-state"
+# Accepted inventory bodies, and converge.rb's applied.json. On the monitoring
+# machine the orchestrator keeps its verified bodies under the same names.
+FLEET_DIR="${AUTO_MITAMAE_FLEET_DIR:-/var/lib/fleet}"
 LEGACY_STAMP_FILE="${STATE_DIR}/last-converge.epoch"
 
 # Atomic state write: tmp + mv (same filesystem) so a reader (the next
@@ -168,6 +236,10 @@ LEGACY_STAMP_FILE="${STATE_DIR}/last-converge.epoch"
 #   last_success_sha / last_success_role / last_success_epoch — the proof
 #     that (sha, role) converged here. role is part of the key: a hosts.json
 #     role change on the same sha must not inherit the old role's success.
+#   last_success_inventory / last_success_machine — the rest of the proof for
+#     role converge: the digest of the body and the key it was applied for.
+#     Empty for a legacy role. Always written: a runner from before phase 5
+#     reads an unknown key as an invalid record and converges again.
 #   last_attempt_sha / last_attempt_status / last_attempt_epoch — diagnostics
 #     + the retry guard. status is in_progress (written BEFORE mitamae runs,
 #     so an interrupted apply can never leave the old proof valid), success,
@@ -177,10 +249,10 @@ LEGACY_STAMP_FILE="${STATE_DIR}/last-converge.epoch"
 # is suspended (ADR 0009 review D3). A caller that cannot record state must
 # answer status=state_write_fail rather than die before the status line.
 write_state() {
-    local s_sha="$1" s_role="$2" s_epoch="$3" a_sha="$4" a_status="$5" a_epoch="$6" tmp
+    local s_sha="$1" s_role="$2" s_inventory="$3" s_machine="$4" s_epoch="$5" a_sha="$6" a_status="$7" a_epoch="$8" tmp
     tmp=$(mktemp "${STATE_FILE}.tmp.XXXXXX") || return 1
-    if ! printf 'last_success_sha=%s\nlast_success_role=%s\nlast_success_epoch=%s\nlast_attempt_sha=%s\nlast_attempt_status=%s\nlast_attempt_epoch=%s\n' \
-            "$s_sha" "$s_role" "$s_epoch" "$a_sha" "$a_status" "$a_epoch" > "$tmp"; then
+    if ! printf 'last_success_sha=%s\nlast_success_role=%s\nlast_success_inventory=%s\nlast_success_machine=%s\nlast_success_epoch=%s\nlast_attempt_sha=%s\nlast_attempt_status=%s\nlast_attempt_epoch=%s\n' \
+            "$s_sha" "$s_role" "$s_inventory" "$s_machine" "$s_epoch" "$a_sha" "$a_status" "$a_epoch" > "$tmp"; then
         rm -f "$tmp"; return 1
     fi
     if ! mv -f "$tmp" "$STATE_FILE"; then rm -f "$tmp"; return 1; fi
@@ -236,6 +308,71 @@ git reset --hard --quiet HEAD
 git clean -fdq
 git checkout --quiet "$expected_sha"
 
+refuse() { # status, extra tokens
+    echo "status=$1${2:+ $2} drift=$drift old=$old_sha ts=$(ts)"
+    exit 1
+}
+
+# Row identity: the hosts.json rows of the checked-out commit whose host is one
+# of this machine's addresses. A missing file has no rows (role split phase 6
+# deletes it); an unreadable one, or no jq, proves nothing, so both forms are
+# refused.
+hosts_json=cookbooks/auto-mitamae-orchestrator/files/hosts.json
+own_rows=""
+if [[ -e "$hosts_json" ]]; then
+    addresses=$(hostname -I) || addresses=""
+    if ! own_rows=$(jq -r --arg addresses "$addresses" '
+            [$addresses | splits("[[:space:]]+") | select(. != "")] as $own
+            | .[] | select(.host as $h | any($own[]; . == $h)) | "\(.label) \(.role)"' "$hosts_json"); then
+        refuse identity_mismatch "self=none"
+    fi
+fi
+own_label="${own_rows%%[[:space:]]*}"
+[[ "$own_label" =~ ^[a-z][a-z0-9-]{0,62}$ ]] || own_label=none
+if [[ "$form" == legacy ]]; then
+    own_role=0
+    while read -r _ row_role; do
+        if [[ "$row_role" == "$role" ]]; then own_role=1; fi
+    done <<< "$own_rows"
+    if [[ "$own_role" -eq 0 ]]; then refuse identity_mismatch "self=$own_label"; fi
+elif [[ -n "$own_rows" ]]; then
+    refuse legacy_row_present "row=$own_label"
+fi
+
+# The body: digest, length and schema against the pin of the checked-out
+# commit, then this machine's identity. An accepted body from stdin becomes the
+# cached one; mitamae reads the cached file in both cases.
+inventory_fields=""
+inventory_file=""
+if [[ "$form" == converge ]]; then
+    if ! verdict=$(./bin/fleet-verify --inventory "$stdin_file" --machine "$machine" --cache-dir "$FLEET_DIR"); then
+        if [[ ! "$verdict" =~ ^status=([a-z_]+)(\ self=[a-z0-9-]+)?$ ]]; then
+            echo "mitamae-runner: bin/fleet-verify gave no verdict" >&2
+            refuse inventory_invalid
+        fi
+        refuse "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]# }"
+    fi
+    if [[ ! "$verdict" =~ ^status=ok\ inventory=([a-f0-9]{64})\ version=([0-9]+)\ source=(stdin|cache)\ machine=([a-z0-9-]+)$ ]]; then
+        echo "mitamae-runner: cannot read the verdict of bin/fleet-verify" >&2
+        refuse inventory_invalid
+    fi
+    inventory="${BASH_REMATCH[1]}"
+    inventory_file="${FLEET_DIR}/inventory-${BASH_REMATCH[2]}.json"
+    inventory_source="${BASH_REMATCH[3]}"
+    if [[ "$inventory_source" == stdin ]]; then
+        cache_tmp=""
+        if ! { mkdir -p "$FLEET_DIR" \
+               && cache_tmp=$(mktemp "${inventory_file}.tmp.XXXXXX") \
+               && cat "$stdin_file" > "$cache_tmp" \
+               && chmod 0644 "$cache_tmp" \
+               && mv -f "$cache_tmp" "$inventory_file"; }; then
+            if [[ -n "$cache_tmp" ]]; then rm -f "$cache_tmp"; fi
+            refuse state_write_fail
+        fi
+    fi
+    inventory_fields=" inventory=$inventory machine=$machine source=$inventory_source"
+fi
+
 # Two-tier converge cadence — the actual load fix. After the re-anchor above,
 # HEAD == expected_sha for certain. drift (computed pre-checkout) tells us
 # whether this cycle carried NEW code:
@@ -262,6 +399,8 @@ now_epoch=$(date +%s)
 # silent ssh_unreachable every cycle), hence the defaults on every read.
 last_success_sha=""
 last_success_role=""
+last_success_inventory=""
+last_success_machine=""
 last_success_epoch=0
 last_attempt_sha=""
 last_attempt_status=""
@@ -276,6 +415,8 @@ if [[ -f "$STATE_FILE" ]]; then
         case "$k" in
             last_success_sha)    last_success_sha="$v" ;;
             last_success_role)   last_success_role="$v" ;;
+            last_success_inventory) last_success_inventory="$v" ;;
+            last_success_machine)   last_success_machine="$v" ;;
             last_success_epoch)  last_success_epoch="$v" ;;
             last_attempt_sha)    last_attempt_sha="$v" ;;
             last_attempt_status) last_attempt_status="$v" ;;
@@ -286,7 +427,9 @@ if [[ -f "$STATE_FILE" ]]; then
     done < "$STATE_FILE"
 fi
 [[ "$last_success_sha" =~ ^[a-f0-9]{40}$ ]] || last_success_sha=""
-[[ "$last_success_role" =~ ^pve/[a-z0-9-]+\.rb$ ]] || last_success_role=""
+[[ "$last_success_role" =~ ^(pve/[a-z0-9-]+\.rb|converge)$ ]] || last_success_role=""
+[[ "$last_success_inventory" =~ ^[a-f0-9]{64}$ ]] || last_success_inventory=""
+[[ "$last_success_machine" =~ ^[a-z][a-z0-9-]{0,62}$ ]] || last_success_machine=""
 [[ "$last_attempt_sha" =~ ^[a-f0-9]{40}$ ]] || last_attempt_sha=""
 # Decimal, no leading zero (bash would read 09 as octal and abort the
 # arithmetic below BEFORE the status line), at most 12 digits (year 33658).
@@ -299,7 +442,9 @@ if [[ "$last_success_epoch" -gt "$now_epoch" ]]; then last_success_epoch=0; fi
 
 # The 4 conditions that together permit skipping the converge (ADR 0009):
 #   1. drift == 0                             — no new origin/main commit
-#   2. last_success_{sha,role} == expected/role — THIS sha+role succeeded here
+#   2. last_success_{sha,role} == expected/role — THIS sha+role succeeded here;
+#      for converge also last_success_{inventory,machine} == pinned digest/key
+#      (both sides are empty for a legacy role)
 #   3. last_attempt_status == success         — the most recent attempt neither
 #                                               failed nor was interrupted
 #   4. now < last_success + INTERVAL + jitter — inside the reconcile window
@@ -311,6 +456,8 @@ if [[ "$last_success_epoch" -gt "$now_epoch" ]]; then last_success_epoch=0; fi
 verified=0
 if [[ -n "$last_success_sha" && "$last_success_sha" == "$expected_sha" \
       && "$last_success_role" == "$role" \
+      && "$last_success_inventory" == "$inventory" \
+      && "$last_success_machine" == "$machine" \
       && "$last_attempt_status" == "success" ]]; then
     verified=1
 fi
@@ -325,7 +472,7 @@ host_jitter=$(($(printf '%s' "$jitter_seed" | cksum | cut -d' ' -f1) % jitter_sp
 reconcile_due=$((last_success_epoch + RECONCILE_INTERVAL_SEC + host_jitter))
 if [[ "$drift" -eq 0 && "$verified" -eq 1 && "$now_epoch" -lt "$reconcile_due" ]]; then
     new_sha=$(git rev-parse HEAD)
-    echo "status=up_to_date sha=$new_sha drift=0 duration=0 old=$old_sha verified_sha=$last_success_sha ts=$(ts)"
+    echo "status=up_to_date sha=$new_sha drift=0 duration=0 old=$old_sha verified_sha=$last_success_sha${inventory_fields}${inventory:+ verified_inventory=$last_success_inventory} ts=$(ts)"
     exit 0
 fi
 
@@ -337,8 +484,8 @@ new_sha=$(git rev-parse HEAD)
 # condition (3) next cycle. in_progress fails (3), so an interrupted apply is
 # always retried. Still inside the flock, so no other runner can observe a
 # half-applied host as verified.
-if ! write_state "$last_success_sha" "$last_success_role" "$last_success_epoch" "$new_sha" in_progress "$start"; then
-    echo "status=state_write_fail sha=$new_sha drift=$drift duration=0 old=$old_sha ts=$(ts)"
+if ! write_state "$last_success_sha" "$last_success_role" "$last_success_inventory" "$last_success_machine" "$last_success_epoch" "$new_sha" in_progress "$start"; then
+    echo "status=state_write_fail sha=$new_sha drift=$drift duration=0 old=$old_sha${inventory_fields} ts=$(ts)"
     exit 1
 fi
 # The apply log is root-only. mitamae prints changed files' diffs at INFO, so a
@@ -354,15 +501,22 @@ fi
 if ! { : >"$apply_log" && chmod 600 "$apply_log"; }; then
     echo "mitamae-runner: could not restrict ${apply_log} to mode 0600" >&2
 fi
-if ./bin/mitamae local "$role" >"$apply_log" 2>&1; then
+run_mitamae() {
+    if [[ "$form" == converge ]]; then
+        FLEET_INVENTORY="$inventory_file" FLEET_MACHINE="$machine" ./bin/mitamae local converge.rb
+    else
+        ./bin/mitamae local "$role"
+    fi
+}
+if run_mitamae >"$apply_log" 2>&1; then
     status=success
     end_epoch=$(date +%s)
     # Success: every field advances to this sha+role, so the next drift==0
     # cycle can throttle until the reconcile window. The legacy timestamp
     # stamp is no longer read; drop it once the per-SHA record exists.
-    if write_state "$new_sha" "$role" "$end_epoch" "$new_sha" success "$end_epoch"; then
+    if write_state "$new_sha" "$role" "$inventory" "$machine" "$end_epoch" "$new_sha" success "$end_epoch"; then
         rm -f "$LEGACY_STAMP_FILE"
-        verified_field=" verified_sha=$new_sha"
+        verified_field=" verified_sha=$new_sha${inventory:+ verified_inventory=$inventory}"
         rc=0
     else
         # The apply succeeded but the proof could not be recorded: report it
@@ -379,11 +533,11 @@ else
     # sha+role that last succeeded here (it may differ from new_sha), and the
     # failed attempt guarantees the next cycle converges again instead of
     # throttling — the retry-every-cycle contract ADR 0006 intended.
-    write_state "$last_success_sha" "$last_success_role" "$last_success_epoch" "$new_sha" mitamae_fail "$end_epoch" || status=state_write_fail
+    write_state "$last_success_sha" "$last_success_role" "$last_success_inventory" "$last_success_machine" "$last_success_epoch" "$new_sha" mitamae_fail "$end_epoch" || status=state_write_fail
     verified_field=""
     rc=1
 fi
 duration=$(( end_epoch - start ))
 
-echo "status=$status sha=$new_sha drift=$drift duration=$duration old=$old_sha${verified_field} ts=$(ts)"
+echo "status=$status sha=$new_sha drift=$drift duration=$duration old=$old_sha${inventory_fields}${verified_field} ts=$(ts)"
 exit "$rc"

@@ -5,9 +5,11 @@
 # (cookbooks/functions). The library cases run under CRuby on the synthetic
 # inventory. The recipe cases run converge.rb and a shim under mitamae's mruby
 # (--dry-run) in a temporary tree with synthetic roles, and read what compiled
-# through test/fleet/dump-node.rb. Positive controls at the end.
+# through test/fleet/dump-node.rb. The record cases run converge.rb for real,
+# with roles that declare nothing. Positive controls at the end.
 #
 #   ruby test/fleet/converge_test.rb   # MITAMAE=<binary>, default bin/mitamae (./bin/setup)
+require "digest"
 require_relative "helper"
 
 ENV["MITAMAE"] ||= "#{FleetTest::REPO}/bin/mitamae"
@@ -218,10 +220,12 @@ tree do |dir|
   FleetTest.check("converge.rb: the phase 2 resolver still loads after the engine in one process") do
     content(dump, "late") == "slice=true plan=true"
   end
-  FleetTest.check("a shim (fleet_legacy_entry) compiles the same resources, node and gates as converge.rb") do
+  FleetTest.check("a shim (fleet_legacy_entry) compiles the same resources, node and gates as converge.rb, except its last one, the record") do
     sok, slog, shim = dry_run(dir, "pve/lxc-host-x.rb")
     puts slog.lines.last(5).map { |l| "     | #{l}" }.join unless sok
-    sok && shim["resources"] == dump["resources"] && shim["node"] == dump["node"] && shim["gates"] == dump["gates"]
+    *roles, record = dump["resources"]
+    sok && shim["resources"] == roles && shim["node"] == dump["node"] && shim["gates"] == dump["gates"] &&
+      [record["type"], record["name"]] == ["local_ruby_block", "record the applied slice"]
   end
   FleetTest.check("a shim with baselines: false compiles no baseline role, and gate-report still") do
     write(dir, "pve/lxc-bare.rb", "include_recipe \"../cookbooks/functions/default\"\n" \
@@ -243,6 +247,95 @@ tree do |dir|
   FleetTest.check("converge.rb refuses a planned machine") do
     pok, plog, = dry_run(dir, "converge.rb", inventory_env(dir, "host-p"))
     !pok && plog.include?("converge.rb: host-p is planned in the inventory")
+  end
+end
+
+# A tree converge.rb can converge for real on any machine: the functions and
+# gate-report cookbooks and every role are stubs without resources, and the tree
+# is a git repository with one commit.
+def record_tree
+  tree do |dir|
+    write(dir, "cookbooks/functions/default.rb", <<~'RUBY')
+      module RecipeHelper
+        def include_role(name)
+          include_recipe File.expand_path("../../roles/#{name}/default.rb", File.dirname(__FILE__))
+        end
+
+        def include_cookbook(_name); end
+      end
+      MItamae::RecipeContext.send(:include, RecipeHelper)
+    RUBY
+    Dir.glob("#{dir}/roles/*/default.rb").each { |f| File.write(f, "# stub\n") }
+    git = ["git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    [%w[init -q], %w[add -A], %w[commit -q -m one]].each { |a| system(*git, *a, exception: true) }
+    FileUtils.mkdir_p("#{dir}/textfile")
+    yield dir, Open3.capture2(*git, "rev-parse", "HEAD").first.strip
+  end
+end
+
+# Converges host-x with the given explicit roles: [exit ok, log, applied.json, metrics].
+def record(dir, roles, textfile: "textfile", flags: [])
+  body = JSON.parse(File.read("#{dir}/inventory.json"))
+  entries = body["machines"]["host-x"]["roles"]
+  body["machines"] = { "host-x" => body["machines"]["host-x"].merge("roles" => entries.select { |e| roles.include?(e["role"]) }) }
+  File.write("#{dir}/body.json", JSON.generate(body))
+  File.write("#{dir}/attrs.json", JSON.generate("fleet_record" => { "dir" => "#{dir}/state", "textfile_dir" => "#{dir}/#{textfile}" }))
+  log, st = Open3.capture2e({ "FLEET_INVENTORY" => "#{dir}/body.json", "FLEET_MACHINE" => "host-x" }, ENV["MITAMAE"], "local", *flags,
+                            "-j", "#{dir}/attrs.json", "converge.rb", chdir: dir, stdin_data: "")
+  applied = "#{dir}/state/applied.json"
+  prom = "#{dir}/#{textfile}/fleet-applied.prom"
+  [st.success?, log, File.exist?(applied) ? JSON.parse(File.read(applied)) : nil, File.exist?(prom) ? File.read(prom) : nil]
+end
+ALL = %w[svc-a svc-b late].freeze
+
+record_tree do |dir, head|
+  FleetTest.check("record: a dry run writes nothing") do
+    ok, _, applied, prom = record(dir, ALL, flags: ["--dry-run"])
+    ok && applied.nil? && prom.nil? && !File.exist?("#{dir}/state")
+  end
+  FleetTest.check("record: applied.json names the commit, the body's digest, the key, the roles in order and the slice's digest") do
+    before = Time.now.to_i
+    ok, log, applied, = record(dir, ALL)
+    puts log.lines.last(5).map { |l| "     | #{l}" }.join unless ok
+    body = File.read("#{dir}/body.json")
+    tree_roles = Dir.glob("#{dir}/roles/*/role.json").map { |f| JSON.parse(File.read(f)) }
+    slice = R.slice(inventory: JSON.parse(body), roles: tree_roles, machine: "host-x")
+    time = applied.delete("time")
+    ok && time.between?(before, Time.now.to_i) &&
+      applied == { "sha" => head, "inventory" => Digest::SHA256.hexdigest(body), "machine" => "host-x",
+                   "roles" => %w[svc-a svc-b agent late], "slice" => Digest::SHA256.hexdigest("#{R.canonical_json(slice)}\n"), "residue" => [] }
+  end
+  FleetTest.check("record: the metrics carry the same labels, with no residue series, readable and without a temp file") do
+    _, _, applied, prom = record(dir, ALL)
+    prom.include?("\nfleet_applied_info{sha=\"#{head}\",inventory=\"#{applied["inventory"]}\",machine=\"host-x\"} 1\n") &&
+      !prom.include?("fleet_role_residue") && File.stat("#{dir}/textfile/fleet-applied.prom").mode & 0o777 == 0o644 &&
+      Dir.glob("#{dir}/{state,textfile}/*.tmp").empty?
+  end
+  FleetTest.check("record: a role the slice lost is residue, and stays so on the next converge") do
+    first, second = Array.new(2) { record(dir, %w[svc-a late]) }
+    [first, second].all? { |ok, _, applied, prom| ok && applied["residue"] == ["svc-b"] && prom.include?("\nfleet_role_residue{role=\"svc-b\"} 1\n") }
+  end
+  FleetTest.check("record: a role the machine holds again is no residue") do
+    ok, _, applied, prom = record(dir, ALL)
+    ok && applied["residue"] == [] && !prom.include?("fleet_role_residue")
+  end
+  FleetTest.check("record: an unreadable applied.json is replaced, not fatal") do
+    ["{", "[]"].all? do |text|
+      File.write("#{dir}/state/applied.json", text)
+      ok, _, applied, = record(dir, ALL)
+      ok && applied["machine"] == "host-x" && applied["residue"] == []
+    end
+  end
+  FleetTest.check("record: without a textfile directory applied.json is still written") do
+    File.delete("#{dir}/state/applied.json")
+    ok, _, applied, prom = record(dir, ALL, textfile: "absent")
+    ok && applied["sha"] == head && prom.nil?
+  end
+  FleetTest.check("record: a converge that cannot name its commit fails and keeps the last record") do
+    kept = File.read("#{dir}/state/applied.json")
+    FileUtils.mv("#{dir}/.git", "#{dir}/no-git")
+    ok, log, = record(dir, %w[svc-a late])
+    !ok && log.include?("converge.rb: git -C") && File.read("#{dir}/state/applied.json") == kept
   end
 end
 
@@ -287,6 +380,17 @@ FleetTest.positive_controls(__FILE__, [
   ["converge.rb without its environment check", "converge.rb", "if fleet_inventory.empty? || fleet_machine.empty?", "if false"],
   ["converge.rb checks only FLEET_INVENTORY", "converge.rb", "fleet_inventory.empty? || fleet_machine.empty?", "fleet_inventory.empty?"],
   ["converge.rb without its planned check", "converge.rb", "unless fleet_slice", "if false"],
+  ["record: forget the residue of earlier converges", "converge.rb", "((previous[\"roles\"] || []) + (previous[\"residue\"] || []))", "(previous[\"roles\"] || [])"],
+  ["record: keep a role held again as residue", "converge.rb", ".uniq - roles).sort", ".uniq).sort"],
+  ["record: hash the role list instead of the slice", "converge.rb", "canonical_json(fleet_slice)", "canonical_json(roles)"],
+  ["record: hash another file as the inventory", "converge.rb", "first_word.call(\"sha256sum\", fleet_inventory)", "first_word.call(\"sha256sum\", \"\#{dir}/slice.json\")"],
+  ["record: ignore a failed command", "converge.rb", "unless status.success?", "if false"],
+  ["record: require a readable applied.json", "converge.rb", "rescue StandardError => e", "rescue NoMemoryError => e"],
+  ["record: take any JSON as the last record", "converge.rb", "previous = {} unless previous.is_a?(Hash)", "nil"],
+  ["record: drop the chmod", "converge.rb", "File.chmod(0644, \"\#{path}.tmp\")", "File.chmod(0600, \"\#{path}.tmp\")"],
+  ["record: require the textfile directory", "converge.rb", "if File.directory?(fleet_record[\"textfile_dir\"])", "if true"],
+  ["record: converge the roles after the record", [["converge.rb", "::Fleet::Converge.apply(self, fleet_slice)\n", ""],
+                                                   ["converge.rb", /\z/, "::Fleet::Converge.apply(self, fleet_slice)\n"]]],
   ["use a CRuby-only method in the engine", "lib/fleet/converge.rb", "steps.sort.map { |s| [s[2], s[1]] }", "steps.sort.map { |s| [s[2], s[1]].first([1, 1].sum) }"],
   ["dev-workstation: take the key from a literal", "roles/dev-workstation/default.rb", "key = node[:lxc_dev][:hostname]", "key = \"pro-dev\""],
   ["dev-workstation: spell a machine name in one resource name", "roles/dev-workstation/default.rb",

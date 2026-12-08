@@ -718,13 +718,22 @@ jobs:
         # (the tool, its library, this workflow), for fix/self-heal-* only.
         ruby bin/fleet-pin guard-branch --branch "$HEAD_REF" --base 'HEAD^1'
 
-    - name: auto-mitamae per-SHA apply-state scenarios (ADR 0009)
+    - name: Machine identity and body verification (role split phase 5, T5-8)
+      run: |
+        # bin/fleet-self (which inventory machine is this host) and the modes of
+        # bin/fleet-verify the runner does not use, on synthetic data with a
+        # hostname stand-in. Ends with positive controls.
+        bash test/fleet/fleet_self_test.sh
+
+    - name: auto-mitamae per-SHA apply-state scenarios (ADR 0009; role split phase 5, T5-1, T5-2)
       run: |
         # Runs the PRODUCTION runner + orchestrator unmodified in a tmpdir with
         # a local git origin, a mitamae stand-in and an ssh stand-in. Covers
         # the handoff's 4 acceptance scenarios (A ok → B fail → B retried;
         # same-SHA reconcile failure retried; canary hold on
-        # unreachable/lock/mismatch/unverified; verified same-SHA throttled).
+        # unreachable/lock/mismatch/unverified; verified same-SHA throttled),
+        # and the converge and probe-stdin commands: what the runner accepts
+        # from stdin, and every refusal before mitamae.
         bash cookbooks/auto-mitamae-target/test/run-state-scenarios.sh
 
     - name: apply-pve-lxcs recovery tool scenarios (role split T8a)

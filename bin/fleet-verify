@@ -1,0 +1,111 @@
+#!/bin/bash
+# bin/fleet-verify — may this inventory body converge this machine? (role split
+# phase 5). converge.rb does not check its input (mitamae cannot hash), so every
+# caller runs this tool first: mitamae-runner on each converge, and
+# bin/fleet-apply.
+#
+#   bin/fleet-verify --inventory <file> --machine <key> [--sha <40-hex>] [--cache-dir <dir>]
+#   bin/fleet-verify --inventory <file> --no-identity   [--sha <40-hex>] [--cache-dir <dir>]
+#
+# The checks, in order, with the status a refusal prints:
+#   pin_missing            fleet/pin.json is absent or malformed
+#   inventory_mismatch     the body's SHA-256 or byte length differs from the pin
+#   inventory_missing      <file> is empty, and --cache-dir holds no body of the
+#                          pinned version (inventory-<version>.json) with the
+#                          pinned digest and length
+#   inventory_unsupported  the body's schema is not the pin's, or not in
+#                          inventory_schemas of roles/catalog.json
+#   identity_mismatch      bin/fleet-self answers another key than <key>, or none
+#
+# fleet/pin.json and roles/catalog.json come from this checkout, or with --sha
+# from that commit of it (`git show <sha>:`), so a caller can verify a body for
+# a commit it has fetched but not checked out. --no-identity skips the last
+# check: for a caller that looks up another machine in the body.
+#
+# stdout, one line:
+#   status=ok inventory=<sha256> version=<n> source=stdin|cache [machine=<key>]
+#   status=<refusal> [self=<key>|none]
+# source=stdin: <file> itself was accepted; source=cache: the cached body was,
+# and the caller must use that file. The reason of a refusal goes to stderr.
+# Exit status: 0 accepted, 1 refused, 2 usage error.
+#
+# bash, jq and coreutils only: no container has CRuby.
+set -uo pipefail
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
+usage() {
+    echo "fleet-verify: $1" >&2
+    echo "usage: bin/fleet-verify --inventory <file> (--machine <key> | --no-identity) [--sha <40-hex>] [--cache-dir <dir>]" >&2
+    exit 2
+}
+refuse() { # status, reason, extra tokens
+    echo "status=$1${3:+ $3}"
+    echo "fleet-verify: $1: $2" >&2
+    exit 1
+}
+
+inventory="" machine="" identity=1 sha="" cache_dir=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --no-identity) identity=0; shift; continue ;;
+        --inventory|--machine|--sha|--cache-dir) [[ $# -ge 2 ]] || usage "$1 needs a value" ;;
+        *) usage "unknown argument $1" ;;
+    esac
+    case "$1" in
+        --inventory) inventory="$2" ;;
+        --machine)   machine="$2" ;;
+        --sha)       sha="$2" ;;
+        --cache-dir) cache_dir="$2" ;;
+    esac
+    shift 2
+done
+[[ -f "$inventory" && -r "$inventory" ]] || usage "cannot read the inventory file '$inventory'"
+if [[ "$identity" -eq 1 ]]; then
+    [[ "$machine" =~ ^[a-z][a-z0-9-]{0,62}$ ]] || usage "--machine needs a machine key"
+else
+    [[ -z "$machine" ]] || usage "--machine and --no-identity exclude each other"
+fi
+[[ -z "$sha" || "$sha" =~ ^[a-f0-9]{40}$ ]] || usage "--sha needs a full commit SHA"
+
+# A tracked file of the commit being applied.
+tracked() {
+    if [[ -n "$sha" ]]; then git -C "$repo" show "$sha:$1" 2>/dev/null; else cat "$repo/$1" 2>/dev/null; fi
+}
+
+pin=$(tracked fleet/pin.json) || refuse pin_missing "no fleet/pin.json${sha:+ at $sha}"
+fields=$(jq -rs '
+    if length == 1 then .[0] else error("not one JSON document") end
+    | select(.format == "fleet-pin" and .pin_schema == 1)
+    | .inventory
+    | select(.parameter == "/host-registry/inventory")
+    | select([.version, .bytes, .schema] | all(type == "number"))
+    | "\(.version) \(.sha256) \(.bytes) \(.schema)"' <<<"$pin" 2>/dev/null) || fields=""
+[[ "$fields" =~ ^([1-9][0-9]{0,8})\ ([a-f0-9]{64})\ ([1-9][0-9]{0,8})\ ([1-9][0-9]{0,8})$ ]] \
+    || refuse pin_missing "fleet/pin.json${sha:+ at $sha} is malformed"
+version="${BASH_REMATCH[1]}" digest="${BASH_REMATCH[2]}" bytes="${BASH_REMATCH[3]}" schema="${BASH_REMATCH[4]}"
+
+pinned_bytes() {
+    [[ -f "$1" && "$(wc -c <"$1")" -eq "$bytes" && "$(sha256sum <"$1" | cut -d' ' -f1)" == "$digest" ]]
+}
+source=stdin
+if [[ -s "$inventory" ]]; then
+    pinned_bytes "$inventory" || refuse inventory_mismatch "the body is not the pinned version $version (its SHA-256 or length differs)"
+else
+    source=cache
+    inventory="$cache_dir/inventory-$version.json"
+    if [[ -z "$cache_dir" ]] || ! pinned_bytes "$inventory"; then
+        refuse inventory_missing "no body was given, and no cached one is the pinned version $version"
+    fi
+fi
+
+body_schema=$(jq -r '.schema' "$inventory" 2>/dev/null) || body_schema=""
+[[ "$body_schema" == "$schema" ]] || refuse inventory_unsupported "the body has schema ${body_schema:-none}, the pin names $schema"
+tracked roles/catalog.json | jq -e --argjson schema "$schema" '.inventory_schemas | any(.[]; . == $schema)' >/dev/null 2>&1 \
+    || refuse inventory_unsupported "schema $schema is not in inventory_schemas of roles/catalog.json"
+
+if [[ "$identity" -eq 1 ]]; then
+    self=$("$repo/bin/fleet-self" --inventory "$inventory") || self=none
+    [[ "$self" == "$machine" ]] || refuse identity_mismatch "this machine is $self in the inventory, not $machine" "self=$self"
+fi
+echo "status=ok inventory=$digest version=$version source=$source${machine:+ machine=$machine}"

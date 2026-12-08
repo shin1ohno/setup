@@ -1,0 +1,31 @@
+#!/bin/bash
+# bin/fleet-self — the key of this machine in the fleet inventory (role split
+# phase 5).
+#
+#   bin/fleet-self --inventory <file>     # <file>: the inventory body, JSON
+#
+# Prints the one machine key whose `hostnames` contain this machine's
+# lower-cased `hostname -s`, and exits 0. Prints nothing on stdout and exits 1
+# when no machine or more than one matches: an identity is never guessed.
+# Exits 2 on a usage error or an unreadable file.
+#
+# It does not check the file. bin/fleet-verify does, and calls this tool.
+set -uo pipefail
+
+fail() { echo "fleet-self: $2" >&2; exit "$1"; }
+
+[[ $# -eq 2 && "$1" == --inventory ]] || fail 2 "usage: bin/fleet-self --inventory <file>"
+inventory="$2"
+[[ -r "$inventory" ]] || fail 2 "cannot read $inventory"
+
+name=$(hostname -s) || fail 1 "hostname -s failed"
+name=$(tr '[:upper:]' '[:lower:]' <<<"$name")
+[[ -n "$name" ]] || fail 1 "hostname -s is empty"
+
+keys=$(jq -r --arg name "$name" '
+    .machines | to_entries[]
+    | select((.value.hostnames? // []) | any(.[]; . == $name))
+    | .key' "$inventory") || fail 2 "$inventory is not an inventory body"
+[[ -n "$keys" ]] || fail 1 "no machine has the hostname $name"
+[[ "$keys" != *$'\n'* ]] || fail 1 "more than one machine has the hostname $name: ${keys//$'\n'/ }"
+printf '%s\n' "$keys"
