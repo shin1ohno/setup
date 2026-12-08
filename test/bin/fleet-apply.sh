@@ -52,6 +52,10 @@ case "$1 $2" in
   *) exit 64 ;;
 esac
 STUB
+cat > "$T/stub/wc" <<'STUB'
+#!/bin/bash
+n=$(/usr/bin/wc "$@"); echo "wc $n" >> "$FAKE/log"; echo "$n"
+STUB
 cat > "$T/stub/hostname" <<'STUB'
 #!/bin/bash
 [ "$*" = -s ] && cat "$FAKE/target/etc/hostname"
@@ -100,18 +104,18 @@ FAKE_GIT=$(binary git) FAKE_JQ=$(binary jq)
 export FAKE_GIT FAKE_JQ FAKE_STUB="$T/stub" FAKE_MITAMAE="$T/setup-stub/mitamae"
 
 # ---- inventories and the origin ----------------------------------------------
-# Version 7: alpha (CT 201), beta, the PVE host and three machines that are
-# refused. Version 8 adds gamma. Version 9 is schema 4. SSM also holds version 99,
+# Version 7: alpha (CT 201), beta (draining), the PVE host and five machines that
+# are refused. Version 8 adds gamma. Version 9 is schema 4. SSM also holds version 99,
 # the latest, which no commit pins.
 machine() { # kind, ct_id or null, state, hostname
   jq -nc --arg kind "$1" --argjson ct_id "$2" --arg state "$3" --arg name "$4" \
     '{kind: $kind, managed: true, state: $state, hostnames: [$name], ring: "fleet", roles: [], converge: {mode: "push", user: "root"}}
      + if $ct_id then {ct_id: $ct_id} else {} end'
 }
-jq -n --argjson alpha "$(machine lxc 201 active alpha)" --argjson beta "$(machine lxc 202 active beta)" \
+jq -n --argjson alpha "$(machine lxc 201 active alpha)" --argjson beta "$(machine lxc 202 draining beta)" \
   --argjson pve "$(machine pve-host null active hv-1)" --argjson later "$(machine lxc 204 planned later)" \
-  --argjson mac "$(machine macos null active mac)" \
-  '{schema: 3, machines: {alpha: $alpha, beta: $beta, "pve-host": $pve, later: $later, mac: $mac, router: {kind: "appliance", managed: false}}}' > "$T/v7.json"
+  --argjson mac "$(machine macos null active mac)" --argjson retired "$(machine lxc 205 retired retired)" --argjson blank "$(machine lxc 206 "" blank)" \
+  '{schema: 3, machines: {alpha: $alpha, beta: $beta, "pve-host": $pve, later: $later, mac: $mac, retired: $retired, blank: $blank, router: {kind: "appliance", managed: false}}}' > "$T/v7.json"
 jq --argjson gamma "$(machine lxc 203 active gamma)" '.machines.gamma = $gamma' "$T/v7.json" > "$T/v8.json"
 jq '.schema = 4' "$T/v8.json" > "$T/v9.json"
 jq '.machines.alpha.ct_id = 202' "$T/v8.json" > "$T/v99.json"
@@ -190,8 +194,8 @@ run() { # arguments of bin/fleet-apply; sets rc
 }
 check() { if [[ "$2" == "$3" ]]; then echo "PASS $CASE: $1"; else echo "FAIL $CASE: $1: expected [$2] got [$3]"; failed=1; fi; }
 converged() { sed -n 's/^mitamae //p' "$W/log"; }
-refused() { # description, part of the message
-  check "$1: exit 2" 2 "$rc"
+refused() { # description, part of the message, exit status if not 2
+  check "$1: exit ${3:-2}" "${3:-2}" "$rc"
   check "$1: mitamae did not run" "" "$(converged)"
   check "$1: the reason" yes "$(if grep -qF -- "$2" "$W/err"; then echo yes; else cat "$W/err"; fi)"
 }
@@ -232,6 +236,17 @@ case_inventory() {
   begin; run --sha "$c8" --inventory "$T/v8.json" alpha
   check "--inventory: converged" "201 local converge.rb head=$c8 machine=alpha" "$(converged)"
   check "--inventory: SSM is not read" "" "$(grep 'aws .* ssm' "$W/log")"
+  run --sha "$c8" --inventory "$T/ssm/8" alpha; refused "--inventory with the envelope" "takes the decoded body"
+}
+case_fetch() { # a step that failed is 1, a body that is refused 2
+  begin; mkdir "$W/ssm2"; ln -sfn "$W/ssm2" "$W/ssm"
+  run --sha "$c8" alpha; refused "SSM does not answer" "cannot read inventory version 8" 1
+  jq -c '.body = "AAAA"' "$T/ssm/8" > "$W/ssm2/8"; run --sha "$c8" alpha
+  refused "a body that does not decode" "does not decode" 1
+  jq -c --arg body "$(head -c 3000000 /dev/zero | gzip -9nc | base64 -w0)" '.body = $body' "$T/ssm/8" > "$W/ssm2/8"
+  run --sha "$c8" alpha; refused "a body of 3 MB" "larger than"
+  check "no more than the limit and one byte was written" "wc 65537" "$(grep '^wc' "$W/log")"
+  origin "$W/none.git"; run --sha "$c8" alpha; refused "origin does not answer" "cannot fetch main" 1
 }
 case_digest() { # v99 puts alpha in CT 202
   begin; run --sha "$c8" --inventory "$T/v99.json" alpha
@@ -332,7 +347,9 @@ case_refusals() {
   begin
   run --sha "$c8" stranger; refused "a key outside the inventory" "not in the inventory"
   run --sha "$c7" gamma; refused "a key the pin of that commit lacks" "not in the inventory"
-  run --sha "$c8" later; refused "a planned machine" "is planned"
+  run --sha "$c8" later; refused "a planned machine" "state [planned]"
+  run --sha "$c8" retired; refused "a state this tool does not know" "state [retired]"
+  run --sha "$c8" blank; refused "an empty state" "state []"
   run --sha "$c8" router; refused "an unmanaged machine" "not a managed machine"
   run --sha "$c8" mac; refused "a kind the PVE host cannot enter" "kind macos"
   run --sha "${c8:0:12}" alpha; refused "a short SHA" "full commit SHA"
@@ -382,7 +399,7 @@ case_bootstrap_files() { # B16: sts fails
   run --sha "$c8" --bootstrap gamma; refused "a config file with the profile" "already has a pve-bootstrap-ssm profile"
 }
 
-cases=(converge default_sha version behind schema inventory digest identity ancestor ancestor_ct local_changes credentials dry_run
+cases=(converge default_sha version behind schema inventory fetch digest identity ancestor ancestor_ct local_changes credentials dry_run
        dry_run_gate failure lock legacy legacy_identity pve_host refusals bootstrap bootstrap_resume bootstrap_applied bootstrap_sts bootstrap_files)
 suite() { # tool, cases
   local failed=0; TOOL="$1"; shift
@@ -443,7 +460,16 @@ hosts_json='"$REPO/cookbooks/auto-mitamae-orchestrator/files/hosts.json"'
   mutant converge "keep the operator's AWS variables" 'unset "${!AWS_@}"' ':'
   mutant converge "keep the apply state" 'rm -f "$root/var/lib/auto-mitamae/apply-state"' ':'
   mutant lock "ignore the runner's lock" 'flock -w "$lock_wait" 9 ||' 'true ||'
-  mutant refusals "accept a planned machine" '[[ "$state" != planned ]] ||' 'true ||'
+  mutant refusals "accept any state but planned" '[[ "$state" == active || "$state" == draining ]] ||' '[[ "$state" != planned ]] ||'
+  mutant refusals "accept a planned machine" '[[ "$state" == active ||' '[[ "$state" == active || "$state" == planned ||'
+  mutant legacy "refuse a draining machine" ' || "$state" == draining ]]' ' ]]'
+  mutant refusals "let an empty field vanish" "IFS='|' read -r managed state kind ct_id < <(jq -r '[.managed, .state, .kind, .ct_id] | map(. // \"-\" | tostring) | join(\"|\")'" \
+    "IFS=\$'\\t' read -r managed state kind ct_id < <(jq -r '[.managed, .state, .kind, .ct_id] | map(. // \"-\" | tostring) | @tsv'"
+  mutant fetch "exit 2 when SSM does not answer" 'fail "cannot read inventory' 'die "cannot read inventory'
+  mutant fetch "exit 2 when the body does not decode" 'fail "inventory version $version does not decode"' 'die "inventory version $version does not decode"'
+  mutant fetch "exit 2 when origin does not answer" 'fail "cannot fetch main' 'die "cannot fetch main'
+  mutant fetch "decompress without a limit" ' | head -c "$cap" > "$body"' ' > "$body"'
+  mutant inventory "do not name the envelope" '!= fleet-inventory ]]' '!= none ]]'
   mutant refusals "run anywhere" '&& [[ -d "$PVE_DIR" ]] ||' '||'
 }
 [[ "$status" -eq 0 ]] && echo "OK: all cases passed"

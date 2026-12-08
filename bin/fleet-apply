@@ -20,8 +20,8 @@
 #                   repeated; a CT that has converged or holds credentials is
 #                   refused
 #   --sha SHA       the commit to apply, on origin/main; default: its head
-#   --inventory F   the inventory body (JSON), instead of reading it from SSM. It
-#                   still has to be the pinned one
+#   --inventory F   read the inventory from a file instead of SSM: the decoded body,
+#                   not the envelope SSM stores. It still has to be the pinned one
 #   --dry-run       mitamae --dry-run. Fails when an auth gate was skipped, since
 #                   the run then shows less than a converge would do. It moves the
 #                   machine's checkout to SHA, and writes nothing else that stays
@@ -56,6 +56,7 @@ MAX_INVENTORY_BYTES=65536
 
 usage() { sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 die() { echo "fleet-apply: $*" >&2; exit 2; }
+fail() { echo "fleet-apply: $*" >&2; exit 1; }
 
 mode=converge dry_run=0 sha="" inventory="" key=""
 while [[ $# -gt 0 ]]; do
@@ -80,7 +81,7 @@ command -v pct >/dev/null 2>&1 && [[ -d "$PVE_DIR" ]] || die "run this on the PV
 # A ref of its own: the runner fetches and reads origin/main in this checkout
 # under its lock, which this fetch does not take.
 git -C "$REPO" fetch --quiet --no-write-fetch-head --refmap= origin "+refs/heads/main:$MAIN_REF" \
-  || die "cannot fetch main into $REPO"
+  || fail "cannot fetch main into $REPO"
 [[ -n "$sha" ]] || sha=$(git -C "$REPO" rev-parse "$MAIN_REF")
 git -C "$REPO" merge-base --is-ancestor "$sha" "$MAIN_REF" 2>/dev/null || die "$sha is not on origin/main"
 
@@ -88,25 +89,32 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/fleet-apply.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 body="$work/inventory.json"
 
+# One byte above the limit shows that a body is too large, without holding it all.
+cap=$((MAX_INVENTORY_BYTES + 1)) decoded=0
 if [[ -n "$inventory" ]]; then
-  cat "$inventory" > "$body"
+  head -c "$cap" "$inventory" > "$body"
 else
   version=$(git -C "$REPO" show "$sha:fleet/pin.json" | jq -r '.inventory.version') || die "no readable fleet/pin.json at $sha"
   [[ "$version" =~ ^[1-9][0-9]{0,8}$ ]] || die "fleet/pin.json at $sha names no inventory version"
   timeout 30 aws ssm get-parameter --name "/host-registry/inventory:$version" --query Parameter.Value --output text \
       --profile pve-bootstrap-ssm --region ap-northeast-1 > "$work/envelope.json" \
-    || die "cannot read inventory version $version from SSM (--inventory <file> takes a copy)"
-  jq -r '.body' "$work/envelope.json" | base64 -d | gzip -dc > "$body" || die "inventory version $version does not decode"
+    || fail "cannot read inventory version $version from SSM (--inventory <file> takes a decoded copy)"
+  jq -r '.body' "$work/envelope.json" | base64 -d | gzip -dc | head -c "$cap" > "$body" || decoded=$?
 fi
+# The size first: cutting a larger body short fails the pipeline too.
 [[ "$(wc -c < "$body")" -le "$MAX_INVENTORY_BYTES" ]] || die "the inventory is larger than $MAX_INVENTORY_BYTES bytes"
+[[ "$decoded" -eq 0 ]] || fail "inventory version $version does not decode"
+[[ "$(jq -r '.format? // empty' "$body" 2>/dev/null)" != fleet-inventory ]] \
+  || die "$inventory is the envelope SSM stores; --inventory takes the decoded body"
 "$REPO/bin/fleet-verify" --no-identity --sha "$sha" --inventory "$body" >/dev/null || die "the inventory is not the one $sha pins"
 
 # Only from here on is the body trusted.
 machine=$(jq -c --arg key "$key" '.machines[$key] // empty' "$body")
 [[ -n "$machine" ]] || die "$key is not in the inventory"
-IFS=$'\t' read -r managed state kind ct_id < <(jq -r '[.managed, .state, .kind, .ct_id] | map(. // "-" | tostring) | @tsv' <<<"$machine")
+# Not a tab: read merges whitespace separators, and an empty field would vanish.
+IFS='|' read -r managed state kind ct_id < <(jq -r '[.managed, .state, .kind, .ct_id] | map(. // "-" | tostring) | join("|")' <<<"$machine")
 [[ "$managed" == true ]] || die "$key is not a managed machine"
-[[ "$state" != planned ]] || die "$key is planned in the inventory and gets no roles yet"
+[[ "$state" == active || "$state" == draining ]] || die "$key is in state [$state]; only active and draining machines converge"
 case "$kind" in
   lxc)
     [[ "$ct_id" =~ ^[1-9][0-9]*$ ]] || die "$key has no CT id in the inventory"
