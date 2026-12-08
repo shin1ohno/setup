@@ -70,6 +70,7 @@ class FakeEnv:
         self.diff = ["cookbooks/x.rb"]
         self.default = "main"
         self.open_for_branch = []
+        self.ci_walls = [420]
         self.rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [
             {"context": "syntax-check", "integration_id": 15368},
             {"context": "supply-chain", "integration_id": 15368}]}}]
@@ -128,6 +129,15 @@ class FakeEnv:
                 branch = argv[2].split("/heads/", 1)[1]
                 live = any(p["branch"] == branch and p["state"] != "MERGED" for p in self.prs.values())
                 return (0, "{}", "") if live else (1, "", "gh: Not Found (HTTP 404)")
+        if argv[:3] == ["gh", "run", "list"]:
+            return 0, json.dumps([{"databaseId": i, "createdAt": stamp(START + 3600 * i)} for i in range(20)]), ""
+        if argv[:3] == ["gh", "run", "view"]:
+            run = int(argv[3])
+            wall = self.ci_walls[run % len(self.ci_walls)]
+            return 0, json.dumps({"jobs": [
+                {"name": "syntax-check", "completedAt": stamp(START + 3600 * run + wall)},
+                {"name": "supply-chain", "completedAt": stamp(START + 3600 * run + 20)},
+                {"name": "test-macos", "completedAt": stamp(START + 3600 * run + 2000)}]}), ""
         if argv[:3] == ["gh", "pr", "list"]:
             return 0, json.dumps(self.open_for_branch), ""
         if argv[:3] == ["gh", "pr", "create"]:
@@ -540,6 +550,38 @@ class ReportTest(GateCase):
                          [(7, self.task, True), (3, None, False)])
         env.clock = START + 300
         self.assertEqual(pr_gate.report(env, pr_gate.parser().parse_args(["report", "--repo", REPO, "--no-ci"]))[0], 0)
+
+
+class RobustnessTest(GateCase):
+    def test_one_refused_record_does_not_stop_the_sweep(self):
+        env = FakeEnv(START + 1200)
+        env.add_pr(7, created=START)
+        env.add_pr(8, created=START, branch="fix/y")
+        self.arm(env, 7)
+        self.arm(env, 8, branch="fix/y")
+        real = pr_gate.close
+        calls = []
+
+        def flaky(env, task, entry, *rest):
+            calls.append(entry["number"])
+            if entry["number"] == 7:
+                raise ValueError("a different close is already recorded for " + entry["url"])
+            return real(env, task, entry, *rest)
+        with mock.patch.object(pr_gate, "close", flaky):
+            result = pr_gate.sweep(env, OWNER)
+        self.assertEqual([a["action"] for a in result["actions"]], ["ledger refused", "closed"])
+        self.assertEqual(calls, [7, 8])
+        self.assertEqual(self.entry(8)["closed"]["reason"], "deadline")
+
+    def test_report_exits_2_when_the_required_ci_p90_exceeds_eight_and_a_half_minutes(self):
+        args = pr_gate.parser().parse_args(["report", "--repo", REPO])
+        env = FakeEnv()
+        env.ci_walls = [420] * 18 + [600] * 2
+        code, result = pr_gate.report(env, args)
+        self.assertEqual((code, result["required_ci_p90_min"]), (0, 7.0))
+        env.ci_walls = [420] * 17 + [530] * 3
+        code, result = pr_gate.report(env, args)
+        self.assertEqual((code, result["required_ci_p90_min"]), (2, 8.8))
 
 
 # The mutations: each must make a scenario above fail (killed). A mutant that passes means the limit is no

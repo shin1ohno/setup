@@ -417,23 +417,31 @@ def guard(env, task_id, url, out=None):
         if action == "gone":
             journal(task["owner"], "PR window: %s was closed outside the gate; task %s" % (url, task_id))
             return 0
-        if action == "record-merged":
-            if record_merged(env, task, entry, pr, cwd, root,
-                             "owner" if entry["merge_mode"] == "owner" else "controller", True):
+        try:
+            if act(env, task, entry, pr, action, why, cwd, root):
                 return 0
-        elif action == "close":
-            if close(env, task, entry, why, cwd, root, True):
-                return 0
-        elif action == "merge":
-            subject = "%s (#%s)" % (pr.get("title") or entry["branch"], entry["number"])
-            env.run(["gh", "pr", "merge", str(entry["number"]), "--repo", entry["repo"], "--squash", "--subject",
-                     subject, "--match-head-commit", entry["head"], "--delete-branch"], cwd=cwd)
-            # A merge call that failed or timed out merged nothing: only a MERGED readback is recorded.
-            after = view(env, entry["repo"], entry["number"], cwd)
-            if after is not None and after["state"] == "MERGED":
-                if record_merged(env, task, entry, after, cwd, root, "controller", True):
-                    return 0
+        except ValueError as error:
+            # A sweep may have recorded the same pull request first; the next pass reads its record.
+            print(json.dumps({"guard": "ledger refused", "why": str(error), "url": url}), file=out, flush=True)
         env.sleep(POLL)
+
+
+def act(env, task, entry, pr, action, why, cwd, root):
+    """Carry out one guard decision; True once a merge or close is recorded."""
+    if action == "record-merged":
+        return bool(record_merged(env, task, entry, pr, cwd, root,
+                                  "owner" if entry["merge_mode"] == "owner" else "controller", True))
+    if action == "close":
+        return bool(close(env, task, entry, why, cwd, root, True))
+    if action == "merge":
+        subject = "%s (#%s)" % (pr.get("title") or entry["branch"], entry["number"])
+        env.run(["gh", "pr", "merge", str(entry["number"]), "--repo", entry["repo"], "--squash", "--subject",
+                 subject, "--match-head-commit", entry["head"], "--delete-branch"], cwd=cwd)
+        # A merge call that failed or timed out merged nothing: only a MERGED readback is recorded.
+        after = view(env, entry["repo"], entry["number"], cwd)
+        if after is not None and after["state"] == "MERGED":
+            return bool(record_merged(env, task, entry, after, cwd, root, "controller", True))
+    return False
 
 
 def sweep(env, owner=None):
@@ -457,14 +465,18 @@ def sweep(env, owner=None):
         if pr is None:
             actions.append({"action": "unread", "url": entry["url"], "task": task["id"]})
             continue
-        if pr["state"] == "MERGED":
-            done = record_merged(env, task, entry, pr, cwd, root,
-                                 "owner" if entry["merge_mode"] == "owner" else "controller", False)
-        elif pr["state"] == "OPEN":
-            done = close(env, task, entry, "owner-window" if entry["merge_mode"] == "owner" else "deadline", cwd,
-                         root, False)
-        else:
-            continue
+        try:
+            if pr["state"] == "MERGED":
+                done = record_merged(env, task, entry, pr, cwd, root,
+                                     "owner" if entry["merge_mode"] == "owner" else "controller", False)
+            elif pr["state"] == "OPEN":
+                done = close(env, task, entry, "owner-window" if entry["merge_mode"] == "owner" else "deadline",
+                             cwd, root, False)
+            else:
+                continue
+        except ValueError as error:
+            # A guard may have recorded it in the meantime; one entry never stops the pass.
+            done = {"action": "ledger refused", "url": entry["url"], "task": task["id"], "reason": str(error)}
         actions.append(done or {"action": "close failed", "url": entry["url"], "task": task["id"]})
     return {"actions": actions}
 
