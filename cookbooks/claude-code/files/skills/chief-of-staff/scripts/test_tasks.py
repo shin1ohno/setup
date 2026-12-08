@@ -1,4 +1,4 @@
-from test_quota import legacy_new_args
+from test_quota import fixture_caller, legacy_new_args
 import tasks as task_api
 import hashlib
 """Exercise ledger guarantees through the same CLI used by both harnesses."""
@@ -28,7 +28,8 @@ class TasksTest(unittest.TestCase):
         for path in (home / '.codex/config.toml', home / '.agents/codex-homes/dev/config.toml'):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(trust)
-        self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=self.tmp.name + "/state")
+        self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=self.tmp.name + "/state",
+                        COS_CALLER_CONTEXT=fixture_caller(self.tmp.name, "/socket#w1:p1"))
         self.task = self.call("new", "--owner", "/socket#w1:p1", "--topic", "A topic",
                               "--cwd", self.tmp.name, "--scope", "Local edits only",
                               "--acceptance", "Actual test passes", "--contract", "legacy")["task"]["id"]
@@ -203,10 +204,15 @@ class TasksTest(unittest.TestCase):
         path.write_text(json.dumps({"route": route, "harness": "codex", "launch_ready": True}))
         return str(path)
 
-    def test_default_route_preserves_legacy_callers(self):
+    def test_omitted_route_is_derived_and_explicit_legacy_route_is_kept(self):
         attempt = self.attempt('claude')
-        self.assertEqual(attempt["route"], "herdr")
+        self.assertEqual(attempt["route"], "herdr1")
         self.assertIsNone(attempt["plan"])
+        self.update("reviewing")
+        self.update("retry")
+        legacy = self.call("attempt", self.task, "--profile", "dev", "--kind", "claude", "--model", "default",
+                           "--reason", "Old caller", "--route", "herdr")["attempt"]
+        self.assertEqual((legacy["route"], legacy["route_decision"]["route"]), ("herdr", "herdr1"))
 
     def test_reuse_inherits_plan_when_omitted_or_identical(self):
         plan = self.plan_file()
@@ -229,6 +235,7 @@ class TasksTest(unittest.TestCase):
         self.assertIsNone(self.reserve_route("herdr1", "--reuse-agent")["attempt"]["plan"])
 
     def test_reuse_cannot_replace_plan_or_route(self):
+        fixture_caller(self.tmp.name, "/socket#w1:p1", "hc")
         self.reserve_route("hc", "--plan", self.plan_file(route="hc"))
         self.retry_route()
         error = self.reserve_route("hc", "--reuse-agent", "--plan",
@@ -313,6 +320,77 @@ class TasksTest(unittest.TestCase):
         self.call("pr", self.task, "--owner", "/socket#w9:p9", "--url",
                   "https://github.com/o/r/pull/2", ok=False)
         self.assertEqual([p["url"] for p in self.call("show", self.task)["task"]["pr"]], [url])
+
+    def test_merged_refuses_unrecorded_pull_request(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        error = self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40, ok=False)
+        self.assertIn("record the pull request with `pr` before `merged`", error["error"])
+        self.assertNotIn("pr", self.call("show", self.task)["task"])
+
+    def test_merged_refuses_malformed_sha(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        self.call("pr", self.task, "--owner", owner, "--url", url)
+        for bad in ("a" * 39, "A" * 40, "g" * 40, "a" * 40 + "\n"):
+            error = self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", bad, ok=False)
+            self.assertIn("--sha must be the 40-hex merge commit", error["error"])
+        self.assertNotIn("merge", self.call("show", self.task)["task"]["pr"][0])
+
+    def test_merged_refuses_a_different_second_merge(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        self.call("pr", self.task, "--owner", owner, "--url", url)
+        self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40)
+        error = self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "b" * 40, ok=False)
+        self.assertIn("a different merge is already recorded for " + url, error["error"])
+        self.assertEqual(self.call("show", self.task)["task"]["pr"][0]["merge"]["sha"], "a" * 40)
+
+    def test_merged_amends_a_later_branch_deletion_only(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        self.call("pr", self.task, "--owner", owner, "--url", url)
+        self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40)
+        amended = self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40,
+                            "--deleted-branch")
+        self.assertTrue(amended["added"])
+        merge = amended["task"]["pr"][0]["merge"]
+        self.assertEqual((merge["sha"], merge["by"], merge["deleted_branch"]), ("a" * 40, "controller", True))
+        self.assertIn("amended_at", merge)
+        self.assertEqual(amended["task"]["history"][-1]["note"], "Controller merge amended: " + url)
+        events = len(amended["task"]["history"])
+        for extra in (("--by", "owner", "--deleted-branch"), ()):
+            error = self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40, *extra,
+                              ok=False)
+            self.assertIn("a different merge is already recorded", error["error"])
+        task = self.call("show", self.task)["task"]
+        self.assertEqual(len(task["history"]), events)
+        self.assertEqual(task["pr"][0]["merge"]["deleted_branch"], True)
+
+    def test_merged_by_owner_and_foreign_owner(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        self.call("pr", self.task, "--owner", owner, "--url", url)
+        self.call("merged", self.task, "--owner", "/socket#w9:p9", "--url", url, "--sha", "a" * 40, ok=False)
+        self.assertNotIn("merge", self.call("show", self.task)["task"]["pr"][0])
+        recorded = self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40, "--by", "owner")
+        self.assertEqual(recorded["task"]["pr"][0]["merge"]["by"], "owner")
+        self.assertEqual(recorded["task"]["history"][-1]["note"], "Owner merge recorded: " + url)
+        self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "a" * 40, ok=False)
+
+    def test_merged_is_idempotent(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/example/repo/pull/7"
+        self.call("pr", self.task, "--owner", owner, "--url", url)
+        first = self.call("merged", self.task, "--owner", owner, "--url", url,
+                          "--sha", "a" * 40, "--deleted-branch")
+        self.assertTrue(first["added"])
+        self.assertEqual(first["task"]["history"][-1]["note"], "Controller merge recorded: " + url)
+        self.assertEqual(first["task"]["pr"][0]["merge"]["deleted_branch"], True)
+        again = self.call("merged", self.task, "--owner", owner, "--url", url,
+                          "--sha", "a" * 40, "--deleted-branch")
+        self.assertFalse(again["added"])
+        self.assertEqual(len(again["task"]["history"]), len(first["task"]["history"]))
 
     def test_pr_keeps_the_envelope_schema(self):
         self.call("pr", self.task, "--owner", "/socket#w1:p1", "--url",
@@ -573,6 +651,115 @@ class TasksTest(unittest.TestCase):
             "settle", self.task, "--owner", self.OWNER, "--attempt", "3", "--session-id", self.SECOND,
             "--evidence", str(Path(self.tmp.name) / "no-background-work.txt"), "--note", "x",
             ok=False)["error"])
+
+    def test_derive_slug_vectors(self):
+        vectors = [
+            ("Plan: Chief of Staff skill improvements", "plan-chief-of"),
+            ("設定ファイルの確認", "task"),
+            ("2026 audit", "audit"),
+            ("2026 123", "task"),
+            ("internationalization", "internationaliza"),
+            ("", "task"),
+            ("   ---   ", "task"),
+            ("v2 2026 audit", "v2-2026-audit"),
+        ]
+        for topic, expected in vectors:
+            with self.subTest(topic=topic):
+                slug = task_api.derive_slug(topic)
+                self.assertEqual(slug, expected)
+                self.assertLessEqual(len(slug), 16)
+                self.assertRegex(slug, task_api.SLUG_RE)
+
+    def test_new_slug_validation_and_worker_name_grammar(self):
+        state = Path(self.env["COS_STATE_DIR"])
+        before_dirs = sorted(p.name for p in state.iterdir() if p.is_dir())
+        for bad in ("Plan", "PLAN", "a" * 17, "a" * 19, "1abc", "2026-audit", "a--b", "abc-", "-abc", "a_b", "a b", ""):
+            with self.subTest(bad=bad):
+                self.call("new", "--owner", self.OWNER, "--topic", "Slug check", f"--slug={bad}",
+                          "--cwd", self.tmp.name, "--scope", "Local", "--acceptance", "Pass", ok=False)
+        self.assertEqual(sorted(p.name for p in state.iterdir() if p.is_dir()), before_dirs)
+
+        explicit_slug = "a" * 16
+        created = self.call("new", "--owner", self.OWNER, "--topic", "Long explicit slug",
+                            "--slug", explicit_slug, "--cwd", self.tmp.name,
+                            "--scope", "Local", "--acceptance", "Pass")["task"]
+        self.assertEqual(created["slug"], explicit_slug)
+        first = self.call("attempt", created["id"], "--profile", "dev", "--kind", "codex",
+                          "--model", "default", "--reason", "First")["attempt"]
+        self.assertEqual(first["agent"], f"cos-{explicit_slug}-{created['id'][:8]}-1")
+        self.assertLessEqual(len(first["agent"]), 32)
+
+        name_99 = task_api.worker_name(created, 99)
+        self.assertEqual(name_99, f"cos-{explicit_slug}-{created['id'][:8]}-99")
+        self.assertLessEqual(len(name_99), 32)
+        with self.assertRaises(ValueError):
+            task_api.worker_name(created, 100)
+        with self.assertRaises(ValueError):
+            task_api.worker_name({"id": created["id"], "slug": "a" * 15}, 100)
+
+        derived = self.call("new", "--owner", self.OWNER,
+                            "--topic", "Plan: Chief of Staff skill improvements",
+                            "--cwd", self.tmp.name, "--scope", "Local", "--acceptance", "Pass")["task"]
+        self.assertEqual(derived["slug"], "plan-chief-of")
+        derived_attempt = self.call("attempt", derived["id"], "--profile", "dev", "--kind", "codex",
+                                    "--model", "default", "--reason", "Derived")["attempt"]
+        self.assertEqual(derived_attempt["agent"], f"cos-plan-chief-of-{derived['id'][:8]}-1")
+
+        # Invalid or over-32 slugs in task.json must be refused before any reservation side effect.
+        for bad_slug in ("a" * 17, "a" * 18, "Bad", "1bad"):
+            with self.subTest(bad_slug=bad_slug):
+                bad_task = self.call("new", "--owner", self.OWNER, "--topic", "Tampered",
+                                     "--cwd", self.tmp.name, "--scope", "Local", "--acceptance", "Pass")["task"]["id"]
+                path = state / bad_task / "task.json"
+                record = json.loads(path.read_text())
+                record["slug"] = bad_slug
+                path.write_text(json.dumps(record))
+                before = path.read_text()
+                self.call("attempt", bad_task, "--profile", "dev", "--kind", "codex",
+                          "--model", "default", "--reason", "Must refuse", ok=False)
+                self.assertEqual(path.read_text(), before)
+                self.assertEqual(self.call("show", bad_task)["task"]["attempts"], [])
+
+    def test_worker_name_reuse_keeps_name_and_legacy_task_persists_derived_slug(self):
+        first = self.attempt()
+        self.assertEqual(first["agent"], f"cos-a-topic-{self.task[:8]}-1")
+        self.update("reviewing")
+        self.update("retry")
+        reused = self.call("attempt", self.task, "--profile", "dev", "--kind", "codex",
+                           "--model", "default", "--reason", "Reuse keeps name", "--reuse-agent")["attempt"]
+        self.assertEqual(reused["agent"], first["agent"])
+        self.assertEqual(reused["number"], 2)
+
+        # Legacy task without slug gets a derived slug persisted on its next attempt.
+        legacy_id = self.call("new", "--owner", self.OWNER, "--topic", "2026 audit",
+                              "--cwd", self.tmp.name, "--scope", "Local", "--acceptance", "Pass")["task"]["id"]
+        legacy_path = Path(self.env["COS_STATE_DIR"]) / legacy_id / "task.json"
+        record = json.loads(legacy_path.read_text())
+        record.pop("slug")
+        legacy_path.write_text(json.dumps(record))
+        self.assertNotIn("slug", self.call("show", legacy_id)["task"])
+        legacy_attempt = self.call("attempt", legacy_id, "--profile", "dev", "--kind", "codex",
+                                   "--model", "default", "--reason", "Legacy task")["attempt"]
+        self.assertEqual(legacy_attempt["agent"], f"cos-audit-{legacy_id[:8]}-1")
+        self.assertEqual(self.call("show", legacy_id)["task"]["slug"], "audit")
+
+        # Legacy task with an existing 16-hex worker name keeps that name on reuse and persists slug.
+        legacy_reuse = self.call("new", "--owner", self.OWNER, "--topic", "Legacy reuse",
+                                 "--cwd", self.tmp.name, "--scope", "Local", "--acceptance", "Pass")["task"]["id"]
+        self.call("attempt", legacy_reuse, "--profile", "dev", "--kind", "codex",
+                  "--model", "default", "--reason", "First")
+        self.call("bind", legacy_reuse, "--pane", "w1:p2")
+        self.call("update", legacy_reuse, "--state", "reviewing", "--note", "r", "--evidence", "e")
+        self.call("update", legacy_reuse, "--state", "retry", "--note", "r", "--evidence", "e")
+        reuse_path = Path(self.env["COS_STATE_DIR"]) / legacy_reuse / "task.json"
+        record = json.loads(reuse_path.read_text())
+        record.pop("slug")
+        record["attempts"][0]["agent"] = f"cos-{legacy_reuse}-1"
+        reuse_path.write_text(json.dumps(record))
+        kept = self.call("attempt", legacy_reuse, "--profile", "dev", "--kind", "codex",
+                         "--model", "default", "--reason", "Reuse legacy", "--reuse-agent")["attempt"]
+        self.assertEqual(kept["agent"], f"cos-{legacy_reuse}-1")
+        self.assertEqual(self.call("show", legacy_reuse)["task"]["slug"], "legacy-reuse")
 
 
 class RemoteHcObserveTest(unittest.TestCase):

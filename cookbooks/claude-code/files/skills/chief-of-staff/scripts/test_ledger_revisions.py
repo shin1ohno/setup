@@ -5,6 +5,7 @@ from pathlib import Path
 import unittest
 
 import test_envelopes as fixtures
+from test_quota import fixture_agent_plan
 
 
 class RevisionTest(unittest.TestCase):
@@ -137,7 +138,8 @@ class RevisionTest(unittest.TestCase):
     def test_f4_agent_cannot_hand_bind_before_or_after_refused_observe(self):
         # Legacy Agent remains a Claude route; new Agent Codex launches are disabled (plan B08/Q20).
         self.mutate("attempt", "--profile", "dev", "--kind", "claude", "--model", "fixture-model",
-                    "--effort", "medium", "--reason", "fixture", "--route", "agent")
+                    "--effort", "medium", "--reason", "fixture", "--route", "agent",
+                    "--plan", fixture_agent_plan(self.root))
         self.mutate("bind", "--session", "fixture-worker")
         log = self.directory / "agent-fixture-worker.jsonl"
         for phase in ("unobserved", "refused"):

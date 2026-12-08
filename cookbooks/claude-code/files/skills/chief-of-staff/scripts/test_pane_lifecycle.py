@@ -308,6 +308,7 @@ else: sys.exit(17)
         (self.root/'agents').unlink()
 
     def test_hc_path_resume_guards_and_unknown_profile(self):
+        self.world.proof['method']='hc-foreground-ancestry'
         def run(*args):
             if args[0] == 'new': args += tuple(legacy_new_args(self.root, self.owner))
             return tasks.run(tasks.parser().parse_args(args),self.root)

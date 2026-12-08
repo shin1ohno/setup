@@ -453,6 +453,66 @@ def dispatch_gate(task, harness, now):
     return 'quota_episode_pending'
 
 
+# An agy quota stop has no native reset or read-only status source, so a recorded one
+# blocks agy selection for other tasks of the same owner and host for a bounded time.
+AGY_EXHAUSTION_SKIP_SECONDS = 6 * 3600
+AGY_EXHAUSTION_MATCHES = ('your ai credits balance is too low', 'resource_exhausted (code 429)')
+
+
+def recorded_agy_exhaustion(tasks, owner, host, now):
+    """Return an exhausted agy signal from a recorded, unexpired agy quota episode, or None.
+
+    Only episodes recorded by quota-interrupt from a registered inspection that matched agy's
+    credit screen text or its RESOURCE_EXHAUSTED log line count, for the same controller owner
+    and host. The skip ends at the episode's reset, a recorded clearance (inspection_cleared or a
+    completed episode) or AGY_EXHAUSTION_SKIP_SECONDS after the observation. The trigger file
+    must still hash to its recorded digest and contain the match. The signal only removes agy;
+    it says nothing about any other harness.
+    """
+    if type(now) is not int or not isinstance(owner, str) or not owner or not isinstance(host, str) or not host:
+        raise ValueError('recorded agy exhaustion needs owner, host and an integer time')
+    best = None
+    for task in tasks:
+        if not isinstance(task, dict) or task.get('owner') != owner:
+            continue
+        episodes = list(task.get('quota_episode_history') or []) + [task.get('quota_episode')]
+        for episode in episodes:
+            if (not isinstance(episode, dict) or episode.get('harness') != 'agy' or episode.get('host') != host
+                    or episode.get('task') != task.get('id') or episode.get('trigger_source') != 'controller_screen'
+                    or episode.get('trigger_match') not in AGY_EXHAUSTION_MATCHES):
+                continue
+            if episode.get('state') == 'completed' or episode.get('inspection_cleared') is True:
+                continue
+            reset = episode.get('reset')
+            try:
+                observed = datetime.fromisoformat(str(episode.get('observed_at')).replace('Z', '+00:00'))
+            except ValueError:
+                continue
+            if observed.tzinfo is None:
+                continue
+            observed_at = int(observed.timestamp())
+            expiry = observed_at + AGY_EXHAUSTION_SKIP_SECONDS
+            if type(reset) is int:
+                expiry = min(expiry, reset)
+            if not observed_at <= now < expiry:
+                continue
+            try:
+                raw = agy.read_regular(Path(episode.get('trigger_path') or ''), limit=16 * 1024 * 1024)
+            except (OSError, ValueError):
+                continue
+            if (hashlib.sha256(raw).hexdigest() != episode.get('trigger_sha256')
+                    or episode['trigger_match'] not in raw.decode('utf-8', errors='replace').lower()):
+                continue
+            if best is None or expiry > best['reset']:
+                best = {'status': 'exhausted', 'reason': 'recorded_agy_quota_exhaustion', 'reset': expiry,
+                        'reset_basis': 'native_reset' if type(reset) is int and reset == expiry else 'bounded_expiry',
+                        'evidence': {'task': task.get('id'), 'generation': episode.get('generation'),
+                                     'trigger_sha256': episode.get('trigger_sha256'),
+                                     'trigger_match': episode['trigger_match'],
+                                     'observed_at': episode.get('observed_at')}}
+    return best
+
+
 def coverage_for(harness, *, started, manifest_complete=False, settled=False, events=()):
     """Coverage is independent from quota; unsupported adapters never infer clear."""
     if harness not in {'claude', 'codex', 'agy'}:
@@ -1501,6 +1561,35 @@ def _open_native_stream(path):
     return fd
 
 
+def claude_cwd_inside_checkout(value, cwd):
+    """True for the frozen cwd itself or a real directory below it in the same checkout.
+
+    Claude records the shell's working directory on every transcript row, so a worker that runs
+    `cd scripts` inside its frozen checkout moves its later rows to a subdirectory (2026-12-08).
+    Only a normalized absolute path under the frozen cwd counts. Each level below the frozen cwd
+    must exist as a real directory, not a symlink, and must not hold its own `.git`, which would
+    mark another repository, worktree or submodule.
+    """
+    if value == cwd:
+        return True
+    if (not isinstance(value, str) or not isinstance(cwd, str) or not os.path.isabs(value)
+            or not os.path.isabs(cwd) or os.path.normpath(value) != value or os.path.normpath(cwd) != cwd):
+        return False
+    relative = os.path.relpath(value, cwd)
+    if relative == '.' or relative == '..' or relative.startswith('../') or os.path.isabs(relative):
+        return False
+    current = cwd
+    for part in relative.split('/'):
+        current = os.path.join(current, part)
+        try:
+            mode = os.lstat(current).st_mode
+        except OSError:
+            return False
+        if not stat.S_ISDIR(mode) or os.path.lexists(os.path.join(current, '.git')):
+            return False
+    return True
+
+
 def claude_session_identity(config_home, cwd, session, first_prompt, started_at, *, resume=False):
     """Read the transcript selected by the frozen Claude session, not by a caller."""
     config = Path(config_home)
@@ -1537,7 +1626,7 @@ def claude_session_identity(config_home, cwd, session, first_prompt, started_at,
                     raise ValueError('invalid Claude transcript record') from error
                 if not isinstance(row, dict) or row.get('sessionId') not in (None, session):
                     raise ValueError('Claude transcript session differs from frozen UUID')
-                if row.get('cwd') not in (None, cwd):
+                if row.get('cwd') is not None and not claude_cwd_inside_checkout(row.get('cwd'), cwd):
                     raise ValueError('Claude transcript cwd differs from frozen cwd')
                 identified |= row.get('sessionId') == session
                 identified_cwd |= row.get('cwd') == cwd
@@ -1826,7 +1915,8 @@ def scan_claude(main, session, cwd, since, *, settled, exclusions=None, decision
                         raise ValueError('Claude child identity differs from its path')
                     native_cwd = row.get('cwd')
                     if native_cwd is not None and native_cwd != cwd:
-                        if not child or not isinstance(native_cwd, str) or not os.path.isabs(native_cwd) or os.path.normpath(native_cwd) != native_cwd:
+                        if ((not child and not claude_cwd_inside_checkout(native_cwd, cwd))
+                                or not isinstance(native_cwd, str) or not os.path.isabs(native_cwd) or os.path.normpath(native_cwd) != native_cwd):
                             raise ValueError('Claude cwd is invalid for its native session')
                     origin = row.get('origin') or (row.get('attachment') or {}).get('origin') or {}
                     if isinstance(origin, dict) and isinstance(origin.get('senderTaskId'), str):
@@ -1874,7 +1964,7 @@ def scan_claude(main, session, cwd, since, *, settled, exclusions=None, decision
         native_cwd = row.get('cwd')
         if (row.get('sessionId') != session or not isinstance(native_cwd, str)
                 or not os.path.isabs(native_cwd) or os.path.normpath(native_cwd) != native_cwd
-                or (not child_id and native_cwd != cwd) or (child_id and child_id not in parent_links)):
+                or (not child_id and not claude_cwd_inside_checkout(native_cwd, cwd)) or (child_id and child_id not in parent_links)):
             incomplete = True
             continue
         try:

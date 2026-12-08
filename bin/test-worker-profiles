@@ -517,6 +517,7 @@ puts JSON.generate(capture.configs)
         import tasks
         import placement
         import quota
+        from test_quota import fixture_caller
         from test_worker_placement import NativeWorld
         world = NativeWorld('herdr1')
         owner = world.owner
@@ -581,6 +582,7 @@ puts JSON.generate(capture.configs)
         output = io.StringIO()
         with patch.object(Path, 'home', return_value=self.home), \
              patch.dict(os.environ, {'COS_STATE_DIR': str(state),
+                                     'COS_CALLER_CONTEXT': fixture_caller(self.root, owner),
                                      'PATH': str(self.home / '.local/bin') + os.pathsep + os.environ['PATH']}), \
              patch.object(quota, 'codex_status_rpc', side_effect=fake_rpc) as rpc, \
              contextlib.redirect_stdout(output):
@@ -697,7 +699,8 @@ puts JSON.generate(capture.configs)
             self.addCleanup(shell.terminate)
             original_native = world.native
             native_child = {'process': None}
-            expected_argv = ['claude', '--model', 'sonnet', '--effort', 'medium', '--append-system-prompt-file',
+            expected_argv = ['claude', '--name', reserved['attempts'][-1]['agent'],
+                             '--model', 'sonnet', '--effort', 'medium', '--append-system-prompt-file',
                              str(profiles / 'dev.claude.md'), '--session-id',
                              json.loads(claude_file.read_text())['native_session_id'], 'fixture task']
             def native(argv, **kwargs):

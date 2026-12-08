@@ -156,6 +156,229 @@ class AgyDispatchTest(unittest.TestCase):
                     placement.attest_live_process(executable, exe_stat, ['claude', *argv[1:]],
                                                   lambda: dict(native), launcher=str(launcher))
 
+    def _mise_shim_fixture(self):
+        """Build a hermetic user-owned mise layout mirroring aqua agy and npm codex installs."""
+        import shutil
+        import time
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        home = root / 'home'
+        installs = home / '.local/share/mise/installs'
+        shims = home / '.local/share/mise/shims'
+        local_bin = home / '.local/bin'
+        targets = home / '.mise-targets'
+        ver_dir = installs / 'aqua-google-antigravity-antigravity-cli/1.5.25'
+        other_dir = installs / 'aqua-google-antigravity-antigravity-cli/1.5.15'
+        codex_bin_dir = installs / 'npm-openai-codex/0.174.0/lib/node_modules/@openai/codex/bin'
+        codex_entry_dir = installs / 'npm-openai-codex/0.174.0/bin'
+        for directory in (home, home / '.local', home / '.local/share', home / '.local/share/mise',
+                          installs, shims, local_bin, targets, ver_dir.parent, ver_dir, other_dir,
+                          installs / 'npm-openai-codex', installs / 'npm-openai-codex/0.174.0',
+                          installs / 'npm-openai-codex/0.174.0/lib',
+                          installs / 'npm-openai-codex/0.174.0/lib/node_modules',
+                          installs / 'npm-openai-codex/0.174.0/lib/node_modules/@openai',
+                          installs / 'npm-openai-codex/0.174.0/lib/node_modules/@openai/codex',
+                          codex_bin_dir, codex_entry_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+            directory.chmod(0o700)
+        sleep_bin = shutil.which('sleep')
+        # Keep the `native-sleep` basename: Ubuntu 26.04 ships uutils multicall sleep.
+        executable = ver_dir / 'native-sleep'
+        other_exe = other_dir / 'native-sleep'
+        for dst in (executable, other_exe):
+            shutil.copy2(sleep_bin, dst)
+            dst.chmod(0o700)
+        ver_agy = ver_dir / 'agy'
+        ver_agy.symlink_to('native-sleep')
+        other_agy = other_dir / 'agy'
+        other_agy.symlink_to('native-sleep')
+        latest_dir = ver_dir.parent / 'latest'
+        latest_dir.symlink_to('./1.5.25')
+        latest_agy = latest_dir / 'agy'
+        codex_launcher = codex_bin_dir / 'codex.js'
+        codex_launcher.write_text('#!/bin/sh\n# inert codex launcher fixture\n')
+        codex_launcher.chmod(0o700)
+        (codex_entry_dir / 'codex').symlink_to('../lib/node_modules/@openai/codex/bin/codex.js')
+        (installs / 'npm-openai-codex/latest').symlink_to('./0.174.0')
+        codex_latest = installs / 'npm-openai-codex/latest/bin/codex'
+        mise_bin = local_bin / 'mise'
+        mise_bin.write_text(
+            '#!/bin/sh\n'
+            'tool=""\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    which|--) shift ;;\n'
+            '    *) tool="$1"; break ;;\n'
+            '  esac\n'
+            'done\n'
+            '[ -n "$tool" ] && [ -f "$HOME/.mise-targets/$tool" ] || exit 1\n'
+            'cat "$HOME/.mise-targets/$tool"\n'
+        )
+        mise_bin.chmod(0o700)
+        (targets / 'agy').write_text(str(latest_agy) + '\n')
+        (targets / 'codex').write_text(str(codex_latest) + '\n')
+        (shims / 'agy').symlink_to(mise_bin)
+        (shims / 'codex').symlink_to(mise_bin)
+        child = subprocess.Popen([str(executable), '60'])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.terminate)
+        time.sleep(.05)
+        self.assertIsNone(child.poll(), 'fixture sleep process exited prematurely')
+        return {
+            'root': root, 'home': home, 'installs': installs, 'shims': shims, 'targets': targets,
+            'mise_bin': mise_bin, 'executable': executable, 'exe_stat': agy.executable_stat(executable),
+            'ver_dir': ver_dir, 'ver_agy': ver_agy, 'latest_dir': latest_dir, 'latest_agy': latest_agy,
+            'other_dir': other_dir, 'other_exe': other_exe, 'other_agy': other_agy,
+            'codex_launcher': codex_launcher, 'child': child,
+        }
+
+    def test_live_process_proof_accepts_mise_shim_and_codex_launcher_shim(self):
+        fx = self._mise_shim_fixture()
+        shim_path = str(fx['shims']) + os.pathsep + '/usr/bin:/bin'
+        with patch.object(Path, 'home', return_value=fx['home']), \
+                patch.dict(os.environ, {'PATH': shim_path}):
+            for live_argv0 in (str(fx['latest_agy']), str(fx['ver_agy']), 'agy'):
+                with self.subTest(live_argv0=live_argv0):
+                    native = {'pid': fx['child'].pid, 'argv': [live_argv0, '60']}
+                    proof = placement.attest_live_process(
+                        str(fx['executable']), fx['exe_stat'], ['agy', '60'], lambda: dict(native))
+                    self.assertEqual(proof['pid'], fx['child'].pid)
+                    proof_with_recipe_path = placement.attest_live_process(
+                        str(fx['executable']), fx['exe_stat'], ['agy', '60'], lambda: dict(native),
+                        search_path=shim_path, cwd=str(fx['root']))
+                    self.assertEqual(proof_with_recipe_path['pid'], fx['child'].pid)
+            codex_native = {'pid': fx['child'].pid, 'argv': [str(fx['executable']), '60']}
+            codex_proof = placement.attest_live_process(
+                str(fx['executable']), fx['exe_stat'], ['codex', '60'], lambda: dict(codex_native),
+                launcher=str(fx['codex_launcher']), search_path=shim_path, cwd=str(fx['root']))
+            self.assertEqual(codex_proof['pid'], fx['child'].pid)
+            with self.assertRaisesRegex(ValueError, 'executable differs'):
+                placement.attest_live_process(
+                    str(fx['executable']), fx['exe_stat'], ['codex', '60'], lambda: dict(codex_native),
+                    search_path=shim_path, cwd=str(fx['root']))
+            with self.assertRaisesRegex(ValueError, 'executable differs'):
+                placement.attest_live_process(
+                    str(fx['executable']), fx['exe_stat'], ['codex', '60'], lambda: dict(codex_native),
+                    launcher='/foreign/codex', search_path=shim_path, cwd=str(fx['root']))
+            (fx['shims'] / 'claude').symlink_to(fx['mise_bin'])
+            (fx['targets'] / 'claude').write_text(str(fx['codex_launcher']) + '\n')
+            with self.assertRaisesRegex(ValueError, 'executable differs'):
+                placement.attest_live_process(
+                    str(fx['executable']), fx['exe_stat'], ['claude', '60'], lambda: dict(codex_native),
+                    launcher=str(fx['codex_launcher']), search_path=shim_path, cwd=str(fx['root']))
+
+    def test_live_process_proof_resolves_symlinks_via_frozen_recipe_path(self):
+        fx = self._mise_shim_fixture()
+        with patch.object(Path, 'home', return_value=fx['home']), \
+                patch.dict(os.environ, {'PATH': str(fx['other_dir']) + os.pathsep + '/usr/bin:/bin'}):
+            for label, recipe_dir, live_argv0 in (
+                ('latest_abs', fx['latest_dir'], str(fx['latest_agy'])),
+                ('latest_rel', fx['latest_dir'], 'agy'),
+                ('version_abs', fx['ver_dir'], str(fx['ver_agy'])),
+                ('version_rel', fx['ver_dir'], 'agy'),
+            ):
+                with self.subTest(case=label):
+                    native = {'pid': fx['child'].pid, 'argv': [live_argv0, '60']}
+                    try:
+                        proof = placement.attest_live_process(
+                            str(fx['executable']), fx['exe_stat'], ['agy', '60'], lambda: dict(native),
+                            search_path=str(recipe_dir) + os.pathsep + '/usr/bin:/bin', cwd=str(fx['root']))
+                    except ValueError as error:
+                        self.fail('valid symlink resolution via frozen recipe PATH was refused: ' + str(error))
+                    self.assertEqual(proof['pid'], fx['child'].pid)
+        with patch.object(Path, 'home', return_value=fx['home']), \
+                patch.dict(os.environ, {'PATH': str(fx['ver_dir']) + os.pathsep + '/usr/bin:/bin'}):
+            native = {'pid': fx['child'].pid, 'argv': [str(fx['latest_agy']), '60']}
+            with self.assertRaisesRegex(ValueError, 'executable differs'):
+                placement.attest_live_process(
+                    str(fx['executable']), fx['exe_stat'], ['agy', '60'], lambda: dict(native),
+                    search_path=str(fx['other_dir']) + os.pathsep + '/usr/bin:/bin', cwd=str(fx['root']))
+
+    def test_live_process_proof_mise_shim_refuses_tampering_and_drift(self):
+        import time
+        fx = self._mise_shim_fixture()
+        shim_path = str(fx['shims']) + os.pathsep + '/usr/bin:/bin'
+        native = {'pid': fx['child'].pid, 'argv': [str(fx['latest_agy']), '60']}
+        with patch.object(Path, 'home', return_value=fx['home']), \
+                patch.dict(os.environ, {'PATH': shim_path}):
+            # Positive control: valid mise shim passes before each tampering refusal.
+            self.assertEqual(placement.attest_live_process(
+                str(fx['executable']), fx['exe_stat'], ['agy', '60'], lambda: dict(native))['pid'],
+                fx['child'].pid)
+            # Shim resolves to a different version inside installs.
+            (fx['targets'] / 'agy').write_text(str(fx['other_agy']) + '\n')
+            with self.assertRaisesRegex(ValueError, 'executable differs'):
+                placement.attest_live_process(
+                    str(fx['executable']), fx['exe_stat'], ['agy', '60'], lambda: dict(native),
+                    search_path=shim_path, cwd=str(fx['root']))
+            # Shim target escapes mise installs via an outside symlink to the same binary.
+            outside_link = fx['root'] / 'outside-agy'
+            outside_link.symlink_to(fx['executable'])
+            (fx['targets'] / 'agy').write_text(str(outside_link) + '\n')
+            with self.assertRaisesRegex(ValueError, 'executable differs'):
+                placement.attest_live_process(
+                    str(fx['executable']), fx['exe_stat'], ['agy', '60'], lambda: dict(native),
+                    search_path=shim_path, cwd=str(fx['root']))
+            (fx['targets'] / 'agy').write_text(str(fx['latest_agy']) + '\n')
+            # Foreign symlink outside ~/.local/share/mise/shims pointing to mise is not unwrapped.
+            fake_shims = fx['root'] / 'fake-shims'
+            fake_shims.mkdir(mode=0o700)
+            (fake_shims / 'agy').symlink_to(fx['mise_bin'])
+            with self.assertRaisesRegex(ValueError, 'executable differs'):
+                placement.attest_live_process(
+                    str(fx['executable']), fx['exe_stat'], ['agy', '60'], lambda: dict(native),
+                    search_path=str(fake_shims) + os.pathsep + '/usr/bin:/bin', cwd=str(fx['root']))
+            # World-writable shims directory is refused.
+            fx['shims'].chmod(0o777)
+            try:
+                with self.assertRaisesRegex(ValueError, 'executable differs'):
+                    placement.attest_live_process(
+                        str(fx['executable']), fx['exe_stat'], ['agy', '60'], lambda: dict(native),
+                        search_path=shim_path, cwd=str(fx['root']))
+            finally:
+                fx['shims'].chmod(0o700)
+            # Symlinked mise binary is refused.
+            real_mise = fx['root'] / 'real-mise'
+            fx['mise_bin'].rename(real_mise)
+            fx['mise_bin'].symlink_to(real_mise)
+            try:
+                with self.assertRaisesRegex(ValueError, 'executable differs'):
+                    placement.attest_live_process(
+                        str(fx['executable']), fx['exe_stat'], ['agy', '60'], lambda: dict(native),
+                        search_path=shim_path, cwd=str(fx['root']))
+            finally:
+                fx['mise_bin'].unlink()
+                real_mise.rename(fx['mise_bin'])
+            # Live PID running a different binary is refused even if argv[0] and shim match.
+            other_child = subprocess.Popen([str(fx['other_exe']), '60'])
+            self.addCleanup(other_child.wait)
+            self.addCleanup(other_child.terminate)
+            time.sleep(.05)
+            self.assertIsNone(other_child.poll(), 'fixture other sleep process exited prematurely')
+            spoofed = {'pid': other_child.pid, 'argv': [str(fx['latest_agy']), '60']}
+            with self.assertRaisesRegex(ValueError, 'executable differs'):
+                placement.attest_live_process(
+                    str(fx['executable']), fx['exe_stat'], ['agy', '60'], lambda: dict(spoofed),
+                    search_path=shim_path, cwd=str(fx['root']))
+            # Changed stat, argv mismatch, changed foreground, and missing cwd are all refused.
+            with self.assertRaisesRegex(ValueError, 'stat changed'):
+                placement.attest_live_process(
+                    str(fx['executable']), {'device': 0, 'inode': 0, 'size': 0, 'mtime_ns': 0},
+                    ['agy', '60'], lambda: dict(native), search_path=shim_path, cwd=str(fx['root']))
+            with self.assertRaisesRegex(ValueError, 'argv differs'):
+                placement.attest_live_process(
+                    str(fx['executable']), fx['exe_stat'], ['agy', '60', '--extra'],
+                    lambda: dict(native), search_path=shim_path, cwd=str(fx['root']))
+            snapshots = iter([dict(native), {**native, 'pid': native['pid'] + 1}])
+            with self.assertRaisesRegex(ValueError, 'changed during'):
+                placement.attest_live_process(
+                    str(fx['executable']), fx['exe_stat'], ['agy', '60'],
+                    lambda: next(snapshots), search_path=shim_path, cwd=str(fx['root']))
+            with self.assertRaisesRegex(ValueError, 'executable differs'):
+                placement.attest_live_process(
+                    str(fx['executable']), fx['exe_stat'], ['agy', '60'], lambda: dict(native),
+                    search_path=shim_path, cwd=str(fx['root'] / 'missing-cwd'))
+
     def test_parser_accepts_herdr1_and_default_plan_fields(self):
         args = tasks.parser().parse_args(['attempt', '0011223344556677', '--owner', 'controller',
                                           '--kind', 'agy', '--model', 'gemini-4-hydrogen-medium',
@@ -480,9 +703,11 @@ SCRIPTS = Path(__file__).resolve().parent
 SKILL = SCRIPTS.parent
 COOKBOOK = SKILL.parents[2]
 REPO = COOKBOOK.parents[1]
-# f7fe2ec deploy list plus references/procedures.md, which main added in #1329.
-UPSTREAM_DEPLOY = {'SKILL.md', 'agents/openai.yaml', 'references/dispatch.md', 'references/procedures.md',
-                   'references/hc-route.md', 'references/linear.md', 'references/report.md',
+# f7fe2ec deploy list plus references/procedures.md (#1329) and the 6 split dispatch references.
+UPSTREAM_DEPLOY = {'SKILL.md', 'agents/openai.yaml', 'references/agy.md', 'references/brief.md',
+                   'references/dispatch.md', 'references/hc-route.md', 'references/herdr1-route.md',
+                   'references/ledger.md', 'references/linear.md', 'references/procedures.md',
+                   'references/profiles.md', 'references/remote.md', 'references/report.md',
                    'references/supervision-handoff.md', 'scripts/board.rb', 'scripts/inbox.py',
                    'scripts/placement.py', 'scripts/prune.py', 'scripts/takeover.py', 'scripts/tasks.py'}
 # references/dispatch.md work-type rows: agy prioritized on auto-v1, CoS itself stays Claude.
@@ -542,7 +767,7 @@ class DeploymentContractTest(unittest.TestCase):
         self.assertEqual(len(lists), 1, 'exactly one deployed remote_file allow-list')
         deployed = lists[0]
         self.assertEqual(len(deployed), len(set(deployed)))
-        self.assertEqual(set(deployed), UPSTREAM_DEPLOY | {'scripts/quota.py', 'scripts/agy.py', 'scripts/watch.py', 'scripts/retire-worker.sh', 'scripts/reconcile-scan.py'})
+        self.assertEqual(set(deployed), UPSTREAM_DEPLOY | {'scripts/quota.py', 'scripts/agy.py', 'scripts/watch.py', 'scripts/retire-worker.sh', 'scripts/reconcile-scan.py', 'scripts/method-metrics.py'})
         self.assertFalse([name for name in deployed if name.startswith(('evals/', 'scripts/test_'))])
         self.assertEqual(recipe.count('remote_file '), 1)
         self.assertIn('mode "644"', recipe.split('remote_file ', 1)[1].split('end', 1)[0])
@@ -555,6 +780,26 @@ class DeploymentContractTest(unittest.TestCase):
         distribution = (REPO / 'bin/test-claude-distribution').read_text()
         listed = distribution.split('expected_cos_files = %w[', 1)[1].split(']', 1)[0].split()
         self.assertEqual(sorted(listed), sorted(deployed))
+
+    def test_ci_mutation_step_fails_when_either_runner_fails(self):
+        workflow = (REPO / '.github/workflows/test-setup.yml').read_text()
+        block = step_block(workflow, 'Chief of Staff placement gate mutations')
+        body = []
+        for line in block.split('run: |\n', 1)[1].splitlines():
+            if line and not line.startswith(' ' * 8):
+                break
+            body.append(line[8:])
+        with tempfile.TemporaryDirectory() as folder:
+            script, stub = Path(folder) / 'step.sh', Path(folder) / 'python3'
+            script.write_text('\n'.join(body) + '\n')
+            stub.write_text('#!/bin/bash\ncase "$1" in\n*test_mutate_worker_placement.py) exit "$PLACEMENT" ;;\n'
+                            '*test_mutate_quota_agy.py) exit "$QUOTA" ;;\nesac\nexit 9\n')
+            stub.chmod(0o755)
+            for placement, quota, expected in ((0, 0, 0), (1, 0, 1), (0, 1, 1)):
+                env = dict(os.environ, PATH=folder + os.pathsep + os.environ['PATH'], TMPDIR=folder,
+                           PLACEMENT=str(placement), QUOTA=str(quota))
+                with self.subTest(placement=placement, quota=quota):
+                    self.assertEqual(subprocess.run(['bash', '-e', str(script)], env=env).returncode, expected)
 
     def test_ci_runs_quota_agy_mutations_without_replacing_placement_suite(self):
         workflow = (REPO / '.github/workflows/test-setup.yml').read_text()
@@ -647,7 +892,7 @@ class DeployedExampleTest(unittest.TestCase):
         examples = deployed_new_examples()
         sources = {name for name, _ in examples}
         self.assertIn('references/linear.md', sources)
-        self.assertIn('references/dispatch.md', sources)
+        self.assertIn('references/ledger.md', sources)
         for name, command in examples:
             argv = expand_example(command)
             with self.subTest(source=name, command=command):
@@ -1028,7 +1273,8 @@ class MutationRunnerTest(unittest.TestCase):
 
 
 # T5 (W01/W06): the documented watch and failure-path blocks, run against private fake receivers.
-DISPATCH_DOC = Path(os.environ.get('COS_DISPATCH_DOC') or SKILL / 'references' / 'dispatch.md')
+DISPATCH_DOC = Path(os.environ.get('COS_DISPATCH_DOC') or SKILL / 'references' / 'herdr1-route.md')
+REFERENCES_DIR = DISPATCH_DOC.parent
 FAKE_HERDR = r"""#!/usr/bin/env python3
 import json, os, pathlib, sys, time
 root = pathlib.Path(os.environ['WS'])
@@ -1071,20 +1317,20 @@ sys.exit(3)
 """
 
 
-def documented_block(marker):
+def documented_block(marker, doc='herdr1-route.md'):
     import re
-    text = DISPATCH_DOC.read_text()
+    text = (REFERENCES_DIR / doc).read_text()
     blocks = [block for block in re.findall(r'```bash\n(.*?)```', text, re.S) if block.startswith(marker + '\n')]
     if len(blocks) != 1:
         raise AssertionError('documented block must be unique: ' + marker)
     return blocks[0]
 
 
-def doc_section(heading):
-    text = DISPATCH_DOC.read_text()
+def doc_section(heading, doc):
+    text = (REFERENCES_DIR / doc).read_text()
     start = text.index(heading)
     end = text.find('\n#', start + len(heading))
-    return ' '.join(text[start:end].split())
+    return ' '.join(text[start:None if end == -1 else end].split())
 
 
 class DocumentedWatchTest(unittest.TestCase):
@@ -1131,7 +1377,7 @@ class DocumentedWatchTest(unittest.TestCase):
         return out.strip(), error, calls, root
 
     def test_agy_envelope_inbox_blocked_wait_and_recovery(self):
-        section = doc_section('### agy workers')
+        section = doc_section('### agy workers', 'agy.md')
         order = [section.index(step) for step in ('`launch-command', '`worker-open', '`bind', '`worker-start', '`observe')]
         self.assertEqual(order, sorted(order), 'documented agy start order')
         for guard in ('Never send the prompt again with `agent prompt` and never type into the pane',
@@ -1143,7 +1389,7 @@ class DocumentedWatchTest(unittest.TestCase):
                       'run `inbox-ack` and re-arm the watch', 'keeps the same conversation UUID in a new tab',
                       'never a fallback'):
             self.assertIn(guard, section)
-        block = documented_block('# watch-route: herdr1')
+        block = documented_block('# watch-route: herdr1', 'herdr1-route.md')
         self.assertIn('SECONDS+600', block)
         block = block.replace('SECONDS+600', 'SECONDS+3').replace('SECONDS+30', 'SECONDS+1')
         message = '1-1732345678901234567-0123456789abcdef.json'
@@ -1175,10 +1421,10 @@ class DocumentedWatchTest(unittest.TestCase):
         self.assertEqual(out, 'reason=envelope')
 
     def test_watch_scans_bound_main_and_sidechains_before_quota_fallback(self):
-        section = doc_section('### Before any fallback')
+        section = doc_section('### Before any fallback', 'profiles.md')
         self.assertIn('including Claude sidechains, before any quota selection', section)
         self.assertIn('never returns clear coverage after it started', section)
-        block = documented_block('# failure-path: scan-before-quota')
+        block = documented_block('# failure-path: scan-before-quota', 'profiles.md')
         cases = (('sidechain-only rejection holds the task', 'sidechain-rejection', 'report_policy_hold', [['policy-scan']]),
                  ('incomplete coverage stops technically', 'incomplete', 'technical_stop', [['policy-scan']]),
                  ('non-policy outage stops without a hold', 'outage', 'technical_stop', [['policy-scan']]),
