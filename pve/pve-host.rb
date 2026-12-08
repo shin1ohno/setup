@@ -21,6 +21,10 @@ include_recipe "../cookbooks/functions/default"
 # installer-created vmbr0 management bridge) and `nic1` (DOWN, claimed
 # here as vmbr1's LXC service LAN parent).
 #
+# data_mounts is the same list as the fallback in cookbooks/pve-host, set
+# here so the node carries it (role split, owner decision Q20). Change both
+# together.
+#
 # apt_upgrades (cookbooks/apt-upgrades, owner decision Q2 a): the PVE host
 # stays observe only, also once the cookbook default turns auto: no
 # unattended-upgrades or needrestart package, Unattended-Upgrade "0", no list
@@ -30,6 +34,20 @@ include_recipe "../cookbooks/functions/default"
 node.reverse_merge!(
   pve_host: {
     service_nic: "nic1",
+    data_mounts: [
+      {
+        path: "/mnt/Media",
+        uuid: "cceb11bc-9685-4932-aa2d-660b0827a2c5", # sdb1, 3.6 TB
+        fstype: "ext4",
+        options: "defaults,nofail,x-systemd.device-timeout=10s",
+      },
+      {
+        path: "/mnt/data",
+        uuid: "0a85e7ba-b61f-4f84-bef8-8101a760c82b", # sdc1, 1.8 TB
+        fstype: "ext4",
+        options: "defaults,nofail,x-systemd.device-timeout=10s",
+      },
+    ],
   },
   apt_upgrades: {
     mode: "observe",
