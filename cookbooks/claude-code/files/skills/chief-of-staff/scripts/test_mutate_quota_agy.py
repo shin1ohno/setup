@@ -731,6 +731,9 @@ MIRROR = [
     'bin/instruction-usage',
     'bin/test-worker-profiles',
     'cookbooks/claude-code/files/instructions/generated',
+    # bin/test-worker-profiles deploys the floor from here, and
+    # bin/worker-profile prepare compares the deployed floor with it.
+    'cookbooks/claude-code/files/worker-floor',
     'cookbooks/claude-code/worker-profiles.rb',
     'cookbooks/codex-cli/files/generate_config.sh',
     'bin/test-worker-profiles-recipe',
