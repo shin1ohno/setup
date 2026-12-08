@@ -43,6 +43,16 @@ then does it resolve this terminal's owner with the Herdr skill's
 `caller-context.py resolve` (about 0.7 s). When none has, it prints owner, live
 and armed as null and unguarded as [], so the Stop and post-compaction hooks
 stay silent without paying for the resolution.
+
+With an owner, `status` also prints `retirement`: what `tasks.py retirable`
+(read-only, driven by hc, no ledger scan) lists for an hc owner, as
+{due, finished, outside, outside_open, orphan, blocked} address lists and
+`retire`, the retire-now/retire-finished/retire-outside rows with the task
+state and the exact command. It is null for a non-hc owner and on any error
+(an unreachable hc included): the rest of `status` is unchanged.
+`watch.py status --retirement-only [--owner OWNER]` prints only {owner,
+retirement} and skips the ledger scan; the retirement Stop hook
+(hooks/warn-cos-retirement-due.rb) uses it.
 """
 
 import json
@@ -459,7 +469,53 @@ def armed(root, owner):
     return pid_alive(record.get("pid"))
 
 
+def ledger_module():
+    """tasks.py beside this file (its siblings placement.py, agy.py and quota.py importable)."""
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().with_name("tasks.py")
+    if str(path.parent) not in sys.path:
+        sys.path.insert(0, str(path.parent))
+    loaded = sys.modules.get("tasks")
+    if loaded is not None and Path(getattr(loaded, "__file__", "")).resolve() == path:
+        return loaded
+    spec = importlib.util.spec_from_file_location("cos_watch_tasks", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def retirement(owner):
+    """The `retirement` part of status for an hc owner, or None (non-hc owner or any error)."""
+    try:
+        tasks = ledger_module()
+        parts = tasks.hc_owner(owner)
+        if not parts:
+            return None
+        report = tasks.retirable(owner, parts[0])
+    except Exception as error:  # noqa: BLE001 - status still reports the watch; the hook fails open
+        print("retirement: %s: %s" % (type(error).__name__, str(error)[:200]), file=sys.stderr)
+        return None
+    rows = report["terminals"]
+
+    def addresses(test):
+        return [row["address"] for row in rows if test(row["class"])]
+
+    return {"due": addresses(lambda kind: kind == "retire-now"),
+            "finished": addresses(lambda kind: kind == "retire-finished"),
+            "outside": addresses(lambda kind: kind == "retire-outside"),
+            "outside_open": addresses(lambda kind: kind == "outside-open"),
+            "orphan": addresses(lambda kind: kind == "orphan"),
+            "blocked": addresses(lambda kind: kind.startswith("gate-blocked:")),
+            "retire": [{"address": row["address"], "class": row["class"], "task_id": row["task_id"],
+                        "task_state": row["task_state"], "command": row["next"]} for row in report["retire"]]}
+
+
 def status(args):
+    if args.retirement_only:
+        owner = args.owner or resolve_owner()
+        print(json.dumps({"owner": owner, "retirement": retirement(owner)}))
+        return 0
     root = state_root()
     items = scan(root) if root.is_dir() else []
     if not args.owner and all(item["route"] == "agent" for item in items):
@@ -470,7 +526,7 @@ def status(args):
     live = [public(item) for item in items if item["owner"] == owner]
     unguarded = [item for item in live if item["route"] != "agent"]
     print(json.dumps({"owner": owner, "live": live, "unguarded": unguarded,
-                      "armed": armed(root, owner)}))
+                      "armed": armed(root, owner), "retirement": retirement(owner)}))
     return 0
 
 
@@ -493,6 +549,8 @@ def main(argv=None):
     run_parser.add_argument("--interval", type=positive, default=30, help=argparse.SUPPRESS)
     status_parser = sub.add_parser("status", help="Read-only: live, unguarded and armed")
     status_parser.add_argument("--owner")
+    status_parser.add_argument("--retirement-only", action="store_true",
+                               help="Print only {owner, retirement}; skip the ledger scan")
     args = parser.parse_args(argv)
     try:
         return run(args) if args.command == "run" else status(args)
