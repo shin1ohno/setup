@@ -1077,6 +1077,7 @@ offline_refuses("shape, a file that is not JSON", "is not JSON") { |s| File.writ
 SKILL = "cookbooks/claude-code/files/skills/self-heal-resolve/SKILL.md"
 WORKFLOW = ".github/workflows/test-setup.yml"
 BOUNDARY = %w[fleet/pin.json fleet/pinned-roles.json roles/*/role.json roles/catalog.json].freeze
+GUARD = %w[bin/fleet-pin lib/fleet/pin.rb .github/workflows/test-setup.yml .github/workflows/ssm-validation.yml].freeze
 ONLINE = ".github/workflows/ssm-validation.yml"
 WORKFLOWS = [WORKFLOW, ONLINE].to_h { |f| [f, YAML.load_file("#{FleetTest::ROOT}/#{f}")] }.freeze
 STEPS = { "syntax-check" => WORKFLOW, "role-equivalence" => WORKFLOW, "ssm-validation" => ONLINE }.to_h { |job, f| [job, WORKFLOWS[f]["jobs"].fetch(job)["steps"]] }.freeze
@@ -1159,18 +1160,20 @@ end
 FleetTest.check("T4-12 the step runs on every pull request") do
   STEPS["syntax-check"].find { |st| st["run"].to_s.include?("guard-branch") }["if"] == "github.event_name == 'pull_request'"
 end
-FleetTest.check("T4-12 boundary 9 and the class D row of the skill list the four paths") do
+FleetTest.check("T4-12 boundary 9 and the class D row of the skill list the four paths and the four files of the guard") do
   text = File.read("#{FleetTest::ROOT}/#{SKILL}")
   boundary = text[/^9\. .*?(?=^## )/m].to_s
   class_d = text.lines.grep(/^\| \*\*D\. /)
-  class_d.size == 1 && BOUNDARY.all? { |p| boundary.include?("   - `#{p}`\n") && class_d[0].include?("`#{p}`") } && Fleet::Pin::GUARDED.sort == BOUNDARY.sort
+  own = File.read("#{FleetTest::ROOT}/bin/fleet-pin")[/^GUARD_FILES = %w\[(.*?)\]/, 1].split
+  class_d.size == 1 && (BOUNDARY + GUARD).all? { |p| boundary.include?("   - `#{p}`\n") && class_d[0].include?("`#{p}`") } &&
+    [boundary, class_d[0]].all? { |t| t.include?("guard-branch") } && Fleet::Pin::GUARDED.sort == BOUNDARY.sort && own.sort == GUARD.sort
 end
 FleetTest.check("T4-12 the skill's last check before a merge stops at each boundary 9 path") do
   text = File.read("#{FleetTest::ROOT}/#{SKILL}")
   stop = text[/^if (printf '%s\\n' "\$files" \| grep .*?); then$/m, 1]
   listed = text[/^9\. .*?(?=^## )/m].scan(/^   - `([^`]+)`$/).flatten.map { |p| p.sub("*", "kibana") }
   hit = ->(files) { Open3.capture2e({ "files" => files }, "bash", "-c", stop)[1].success? }
-  listed.size == 8 && listed.all? { |p| hit.call("README.md\n#{p}") } && !hit.call("README.md\nroles/kibana/default.rb\nroles/a/b/role.json\nx/fleet/pin.json")
+  listed.size == 12 && listed.all? { |p| hit.call("README.md\n#{p}") } && !hit.call("README.md\nroles/kibana/default.rb\nroles/a/b/role.json\nx/fleet/pin.json")
 end
 FleetTest.check("CI: syntax-check runs this suite and compare_shim_test (note B18)") do
   %w[pin_test compare_shim_test].all? { |t| STEPS["syntax-check"].one? { |st| st["run"].to_s.lines.include?("ruby test/fleet/#{t}.rb\n") && !st.key?("if") } }
@@ -1369,8 +1372,11 @@ FleetTest.positive_controls(__FILE__, [
   ["shape, a pinned_roles_sha256 off by one", "compare the first 63 digits", LIB, "unless pin[\"pinned_roles_sha256\"] == Inventory.sha256(roles_text)", "unless pin[\"pinned_roles_sha256\"][0, 63] == Inventory.sha256(roles_text)[0, 63]"],
   ["shape, a key written twice", "accept any form", LIB, "unless pin_bytes(pin) == pin_text", "if false"],
   # T4-12: delete a path from the skill; let the step pass.
-  *BOUNDARY.map { |p| ["boundary 9 and the class D row", "delete #{p} from boundary 9", SKILL, "   - `#{p}`\n", ""] },
+  *(BOUNDARY + GUARD).map { |p| ["boundary 9 and the class D row", "delete #{p} from boundary 9", SKILL, "   - `#{p}`\n", ""] },
   ["boundary 9 and the class D row", "delete the paths from the class D row", SKILL, "（`fleet/pin.json`・`fleet/pinned-roles.json`・`roles/*/role.json`・`roles/catalog.json`、", "（"],
+  *GUARD.map { |p| ["boundary 9 and the class D row", "delete #{p} from the class D row", SKILL, p == GUARD.last ? "・`#{p}`" : "`#{p}`・", ""] },
+  ["boundary 9 and the class D row", "guard a file the skill does not list", TOOL, "GUARD_FILES = %w[bin/fleet-pin ", "GUARD_FILES = %w[bin/fleet-plan bin/fleet-pin "],
+  ["last check before a merge", "let the skill merge a change of the guard", SKILL, "     -e bin/fleet-pin \\\n", ""],
   ["last check before a merge", "let the skill merge a pin change", SKILL, "     -e fleet/pin.json \\\n", ""],
   ["pull request that changes fleet/pin.json", "let the step pass", WORKFLOW, "guard-branch --branch \"$HEAD_REF\" --base 'HEAD^1'\n", "guard-branch --branch \"$HEAD_REF\" --base 'HEAD^1' || true\n"],
   ["pull request that changes fleet/pin.json", "let the tool pass fleet/pin.json", LIB, "    GUARDED = [PIN_FILE, ", "    GUARDED = ["],
