@@ -22,7 +22,7 @@ python3 <setup-checkout>/bin/worker-profile prepare --harness codex --route <hc|
 # reserving the selected auto-v1 attempt; attach the task-owned worktree first.
 python3 <skill-dir>/scripts/tasks.py attempt <task-id> --owner <verified-owner> \
   --kind codex --model <verified-model> --effort <verified-effort> --profile <profile> \
-  --route herdr1 --plan <absolute-launch-plan.json> --reason <routing-or-repair-reason>
+  --route <hc|herdr1> --plan <absolute-launch-plan.json> --reason <routing-or-repair-reason>
 python3 <skill-dir>/scripts/tasks.py launch-command <task-id> --owner <verified-owner> \
   --prompt <exact-first-prompt> > <task-local-launch-json>
 python3 <skill-dir>/scripts/tasks.py worker-open <task-id> --owner <verified-owner> \
@@ -82,8 +82,8 @@ strings verbatim. Never put a placeholder (`<task dir>`, `<n>`, `<id>`) in an
 the task directory') or by the absolute path `tasks.py new` returned.
 
 Use the same route vocabulary in `prepare` and `attempt`: `hc` for Herdr 2,
-`herdr1` for Herdr 1, and `agent` for the Agent tool. Pass the route explicitly
-for every new dispatch; omission retains legacy `herdr` for old callers.
+`herdr1` for Herdr 1, and `agent` for the Agent tool. `attempt` derives it from the
+verified controller and refuses another (profiles.md, "Route derivation").
 `--plan` records
 the file used for a fresh profile launch on the attempt (`show` exposes `route`
 and `plan`); omit it for a fresh default launch, which records `plan: null`.
@@ -97,8 +97,8 @@ original environment/options even if the plan file later changes.
 Legacy `herdr` records, and records without a route, mean an unspecified
 terminal route: either `hc` or `herdr1`. They keep pane/terminal binding and
 session-log observation; never infer which route they used or rewrite their
-history. `--route herdr` remains accepted for old callers, but new callers use
-the three explicit routes. Reusing a worker requires the same recorded route;
+history. `--route herdr` remains accepted for old callers and is admitted as
+`herdr1`. Reusing a worker requires the same recorded route;
 an unspecified legacy route is not automatically equivalent to either one.
 
 `attempt` reserves the next attempt and a unique Herdr name before any terminal mutation.

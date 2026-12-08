@@ -340,8 +340,9 @@ def parser():
             cmd.add_argument("--model", required=True, type=nonempty)
             cmd.add_argument("--reason", required=True, type=nonempty)
             cmd.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"))
-            cmd.add_argument("--route", choices=("hc", "herdr1", "agent", "herdr"), default="herdr",
-                             help="Launch route; herdr is a legacy unspecified terminal route")
+            cmd.add_argument("--route", choices=("hc", "herdr1", "agent", "herdr"),
+                             help="Omit to use the route derived from the verified controller; another terminal "
+                                  "route is refused, agent is a conditional fallback, herdr is legacy herdr1")
             cmd.add_argument("--default-plan", type=nonempty,
                              help="Prepared native default plan for agy")
             cmd.add_argument("--plan", type=nonempty,
@@ -1363,6 +1364,40 @@ def linear_audit(root, owner):
     return {"tasks": lag, "parents": overdue, "waivers": waiver_records(tasks, owner)}
 
 
+def admit_route(task, args):
+    """Fill or check the attempt route from the live controller, before anything is reserved."""
+    derived = placement.derive_route(placement.caller_proof(task['owner']))
+    if args.route is None:
+        args.route = derived['route']
+    requested = 'herdr1' if args.route == 'herdr' else args.route
+    if requested not in {derived['route'], 'agent'}:
+        raise ValueError(f"worker route {args.route} differs from {derived['route']}, the route derived from the "
+                         "verified controller; never switch between hc and herdr1")
+    return derived
+
+
+def terminal_start_attempted(attempt):
+    """False only when the ledger shows that no terminal worker process can exist for this attempt."""
+    if attempt.get('route') == 'agent':
+        return False
+    member = attempt.get('placement')
+    return (member is not None and member.get('state') != 'reserved') or any(attempt.get(field) for field in (
+        'pane', 'terminal_id', 'session', 'native_session', 'observed_session', 'native_start',
+        'native_started', 'start_unknown', 'helpers'))
+
+
+def require_agent_fallback(root, task, lineage, plan):
+    """Ledger-visible conditions for the Agent tool; callers already refused auto-v1, Codex, agy and a failed proof."""
+    if task.get('fresh_worker'):
+        raise ValueError('agent fallback is forbidden: the request needs a separate pane')
+    if (plan or {}).get('launch_ready') is not True:
+        raise ValueError('agent fallback requires a launch_ready agent plan')
+    for member in lineage['members']:
+        prior = task if member['task'] == task['id'] else read_task(root, member['task'])
+        if any(terminal_start_attempted(attempt) for attempt in prior.get('attempts', [])):
+            raise ValueError('agent fallback is forbidden after a terminal start was attempted or is unknown')
+
+
 def lineage_snapshot(root, task):
     origin = task.get('origin')
     if not origin:
@@ -2373,6 +2408,8 @@ def run(args, root):
                 raise ValueError('active attempt execution cwd changed')
         if task.get('workspace_mode') == 'repository_write':
             placement.verify_workspace_binding(root, task, Path.home())
+    if args.command == 'attempt':
+        derived_route = admit_route(task, args)
     if ((getattr(args, 'kind', None) == 'agy') or
             (task.get('attempts') and task['attempts'][-1].get('kind') == 'agy')) and args.command in {
                 'attempt', 'launch-command', 'bind', 'worker-open', 'helper-open',
@@ -3445,6 +3482,9 @@ def run(args, root):
                 raise ValueError("plan route must match the attempt route")
             if launch.get("harness") != args.kind or not launch.get("launch_ready"):
                 raise ValueError("attempt requires a ready plan for the requested harness")
+        if args.route == 'agent':
+            require_agent_fallback(root, task, lineage, previous.get('launch_plan') if args.reuse_agent
+                                   else launch if args.plan is not None else None)
         if task.get('quota_policy') == 'auto-v1' and args.kind == 'claude':
             frozen = previous.get('launch_plan') if args.reuse_agent and previous else (launch if args.plan else None)
             validate_claude_session_reservation(root, task, frozen, args.reuse_agent, previous)
@@ -3463,7 +3503,8 @@ def run(args, root):
             "kind": args.kind, "model": args.model, "reason": args.reason,
             "requested_model": args.model, "effort": args.effort,
             "observed_model": None, "observed_effort": None,
-            "route": args.route, "plan": plan, "profile": args.profile, "session": None,
+            "route": args.route, "route_decision": derived_route,
+            "plan": plan, "profile": args.profile, "session": None,
             "pane": None, "created_at": now(),
             # Goes into the brief; every inbox message must carry it.
             "nonce": secrets.token_hex(8),
@@ -3477,6 +3518,8 @@ def run(args, root):
                                   "artifact_roots": [str(task_path(root, task['id']).parent), task['cwd']],
                                   "read_scope_before": read_scope},
         }
+        if args.route == 'agent':
+            attempt['route_decision'] = {**derived_route, 'agent_reason': args.reason}
         if agy_plan:
             attempt['default_plan'], attempt['default_launch_plan'] = agy_plan
         if args.reuse_agent:

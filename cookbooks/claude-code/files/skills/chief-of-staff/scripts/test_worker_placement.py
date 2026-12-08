@@ -230,6 +230,7 @@ class NativeWorld:
 
 class PlacementTest(unittest.TestCase):
     def test_claude_fresh_uuid_cannot_be_reused_and_unbound_resume_is_refused(self):
+        self.world()
         task_id = self.auto_claude_task()
         task = tasks.read_task(self.root, task_id)
         previous = task['attempts'][-1]
@@ -263,6 +264,7 @@ class PlacementTest(unittest.TestCase):
     def test_claude_launch_command_adds_name_on_fresh_and_resume(self):
         import placement
         import types
+        self.world('hc')
         task_id = self.auto_claude_task(route='hc')
         first_attempt = tasks.read_task(self.root, task_id)['attempts'][-1]
         agent = first_attempt['agent']
@@ -2649,6 +2651,158 @@ class PlacementTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.open(task)
         self.assertEqual(self.creates(world), [])
+
+    def queued(self, *extra):
+        patch.object(Path, 'home', return_value=self.home).start()
+        self.addCleanup(patch.stopall)
+        return tasks.run(tasks.parser().parse_args(['new', '--owner', self.owner, '--topic', 'fixture',
+            '--cwd', str(self.repo), '--scope', 'fixture', '--acceptance', 'fixture',
+            '--linear-waiver', 'fixture owner waiver', *legacy_new_args(self.root, self.owner), *extra]), self.root)['task']['id']
+
+    def reserve(self, task, *extra, kind='claude'):
+        return tasks.run(tasks.parser().parse_args(['attempt', task, '--owner', self.owner, '--kind', kind,
+            '--model', 'sonnet', '--effort', 'low', '--profile', 'dev', '--reason', 'fixture cause', *extra]), self.root)['attempt']
+
+    def refuses(self, task, reason, *extra, **kwargs):
+        """A refused reservation must leave the ledger, the lineage index and the budget untouched."""
+        def state():
+            files = [self.root / task / 'task.json', *sorted((self.root / '.quota-lineage').glob('*'))]
+            return [path.read_bytes() for path in files]
+        before = state()
+        with self.assertRaisesRegex(ValueError, reason):
+            self.reserve(task, *extra, **kwargs)
+        self.assertEqual(state(), before)
+
+    def test_route_is_derived_only_from_a_resolved_proof(self):
+        import placement
+        base = dict(verified=True, owner='owner', server='core', session='herd')
+        for method, route, session in [('hc-foreground-ancestry', 'hc', 'core'),
+                                       ('foreground-ancestry', 'herdr1', 'herd'),
+                                       ('foreground-resume-session', 'herdr1', 'herd')]:
+            with self.subTest(method=method):
+                self.assertEqual(placement.derive_route(dict(base, method=method)),
+                                 dict(route=route, session=session, owner='owner', method=method))
+                for change in [dict(verified=False), dict(verified='true'), dict(server=None, session=None)]:
+                    with self.assertRaisesRegex(ValueError, 'no worker route'):
+                        placement.derive_route(dict(base, method=method, **change))
+        for method in ('session-visual-challenge', 'inherited', None):
+            with self.subTest(method=method), self.assertRaisesRegex(ValueError, 'no worker route'):
+                placement.derive_route(dict(base, method=method))
+
+    def test_attempt_refuses_a_route_other_than_the_derived_one_before_reservation(self):
+        for route, other in [('hc', 'herdr1'), ('herdr1', 'hc')]:
+            with self.subTest(route=route):
+                world = self.world(route)
+                task = self.queued()
+                self.refuses(task, 'derived from the verified controller', '--route', other)
+                attempt = self.reserve(task)
+                self.assertEqual((attempt['number'], attempt['route']), (1, route))
+                self.assertEqual(attempt['route_decision'], dict(
+                    route=route, session='fixture', owner=world.owner, method=world.proof['method']))
+                self.assertEqual(self.reserve(self.queued(), '--route', route)['route'], route)
+                self.assertEqual(self.creates(world), [])
+        self.world('herdr1')
+        self.assertEqual(self.reserve(self.queued(), '--route', 'herdr')['route'], 'herdr')
+        self.world('hc')
+        self.refuses(self.queued(), 'derived from the verified controller', '--route', 'herdr')
+
+    def test_attempt_refuses_an_unverified_or_foreign_controller_on_every_route(self):
+        from test_quota import fixture_agent_plan
+        for route in ('hc', 'herdr1'):
+            world = self.world(route)
+            task = self.queued()
+            for options in ([], ['--route', route], ['--route', 'agent', '--plan', fixture_agent_plan(self.root)]):
+                for field, bad, reason in [('verified', False, 'verified controller owner'),
+                                           ('owner', '/other#w1:p1', 'verified controller owner'),
+                                           ('method', 'session-visual-challenge', 'no worker route')]:
+                    with self.subTest(route=route, options=options[:2], field=field), \
+                            patch.dict(world.proof, {field: bad}):
+                        self.refuses(task, reason, *options)
+
+    def test_agent_fallback_needs_every_condition(self):
+        from test_quota import fixture_agent_plan
+        self.world('hc')
+        plan = ['--route', 'agent', '--plan', fixture_agent_plan(self.root)]
+        self.refuses(self.queued(), 'launch_ready agent plan', '--route', 'agent')
+        self.refuses(self.queued('--fresh-worker'), 'separate pane', *plan)
+        self.refuses(self.queued(), 'supported local route', *plan, kind='codex')
+        attempt = self.reserve(self.queued(), *plan)
+        self.assertEqual(attempt['route'], 'agent')
+        self.assertEqual((attempt['route_decision']['route'], attempt['route_decision']['agent_reason']),
+                         ('hc', 'fixture cause'))
+        fixture_agent_plan(self.root, launch_ready=False)
+        self.refuses(self.queued(), 'ready plan', *plan)
+
+    def needs_user(self, task):
+        tasks.run(tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'needs-user',
+                                             '--note', 'launch failed']), self.root)
+
+    def test_agent_fallback_is_refused_after_a_terminal_start_was_attempted(self):
+        import placement
+        from test_quota import fixture_agent_plan
+        agent = ['--route', 'agent', '--plan', fixture_agent_plan(self.root)]
+        for route in ('hc', 'herdr1'):
+            with self.subTest(route=route):
+                # A failure before any native creation leaves the fallback available.
+                world = self.world(route)
+                task = self.task(route, kind='claude')
+                backend = placement.Hc if route == 'hc' else placement.Herdr
+                with patch.object(backend, 'inventory', side_effect=ValueError('incomplete discovery')), \
+                        self.assertRaisesRegex(ValueError, 'incomplete discovery'):
+                    self.open(task, route)
+                self.assertEqual(self.creates(world), [])
+                self.needs_user(task)
+                self.assertEqual(self.reserve(task, *agent)['number'], 2)
+                # A lost creation response may have started a worker.
+                task = self.task(route, kind='claude')
+                original = world.native
+                def lost(argv, *args, **kwargs):
+                    result = original(argv, *args, **kwargs)
+                    # The shell anchor is created first; only the worker's own creation names the task.
+                    if task[:8] in ' '.join(argv) and (argv[:2] == ['hc', 'run'] or argv[3:5] == ['tab', 'create']):
+                        raise TimeoutError('fixture response lost')
+                    return result
+                with patch.object(placement, 'native', lost), self.assertRaises((TimeoutError, ValueError)):
+                    self.open(task, route)
+                self.assertEqual(tasks.read_task(self.root, task)['attempts'][0]['placement']['state'], 'creating')
+                self.needs_user(task)
+                self.refuses(task, 'after a terminal start', *agent)
+        for field, value in [('pane', 't9'), ('terminal_id', 't9'), ('native_session', 'x'), ('start_unknown', True),
+                             ('native_start', {'state': 'unknown'}), ('placement', {})]:
+            with self.subTest(field=field):
+                self.assertTrue(tasks.terminal_start_attempted({'route': 'hc', field: value}))
+        self.assertFalse(tasks.terminal_start_attempted({'route': 'hc', 'placement': {'state': 'reserved'}}))
+
+    def test_inherited_worker_on_the_other_route_is_not_reused(self):
+        for before, after in [('herdr1', 'hc'), ('hc', 'herdr1')]:
+            with self.subTest(before=before):
+                self.world(before)
+                task = self.queued()
+                self.reserve(task)
+                self.needs_user(task)
+                old = self.owner
+                self.world(after)
+                tasks.run(tasks.parser().parse_args(['handoff', task, '--owner', old, '--to', self.owner,
+                                                     '--note', 'fixture handoff']), self.root)
+                self.refuses(task, 'same kind, model, effort and route', '--reuse-agent')
+                self.refuses(task, 'derived from the verified controller', '--reuse-agent', '--route', before)
+                self.assertEqual(self.reserve(task)['route'], after)
+
+    def test_hc_controller_cannot_open_a_saved_herdr1_machine(self):
+        world = self.world('hc')
+        remote = ['--herdr-session', 'remote', '--machine', 'machine-id', '--remote-cwd', '/remote/cwd']
+        task = self.queued()
+        self.reserve(task)
+        # Only an attempt inherited from a Herdr 1 controller can still carry this route.
+        record = tasks.read_task(self.root, task)
+        record['attempts'][0]['route'] = 'herdr1'
+        tasks.save_task(self.root, record)
+        for command in (['worker-open', task], ['helper-open', task, '--kind', 'shell']):
+            with self.subTest(command=command[0]), \
+                    patch.object(__import__('placement'), '_helper_resolver', lambda action: copy.deepcopy(world.proof)), \
+                    self.assertRaisesRegex(ValueError, 'saved Herdr 1 machine'):
+                tasks.run(tasks.parser().parse_args([*command, '--owner', self.owner, *remote]), self.root)
+            self.assertEqual(self.creates(world), [])
 
     def test_group_and_allocation_reuse(self):
         import placement

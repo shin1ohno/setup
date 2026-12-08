@@ -1,17 +1,19 @@
 # Herdr 2 (`hc`) route
 
-Load when the owner approves the Herdr 2 (`hc` / `herdr-core`) route for this
-session. Everything below was observed on pro-dev on 2026-11-07. Check the
+Load when the controller runs in a Herdr 2 (`hc` / `herdr-core`) terminal.
+Everything below was observed on pro-dev on 2026-11-07. Check the
 installed `hc --help` and the `herdr-core` skill before relying on any flag.
 
 For `agy` controllers and `agy` workers on local `hc` (start constraints,
 caller `harness`, Stop guard, worker state hooks, `VARIANTS`, launch and
 retirement), see [references/agy.md](agy.md).
 
-## Approval and identity
+## Route and identity
 
-The `hc` route is not a default. The owner approves it in each session; without
-that approval use the Herdr 1 route in `herdr1-route.md`.
+The route is derived, never chosen or asked. A controller verified as
+`hc-foreground-ancestry` uses `hc`; one verified in a Herdr 1 pane uses
+`herdr1`. If verification fails, dispatch is blocked. Never switch between
+`hc` and `herdr1` as a fallback. Order and stops: profiles.md ("Route derivation").
 
 Herdr 1 panes and Herdr 2 terminals are separate systems: a pane ID is not a
 terminal ID, and neither CLI controls the other's processes. A session running

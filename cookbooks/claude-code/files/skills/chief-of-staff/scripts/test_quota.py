@@ -174,6 +174,24 @@ def legacy_new_args(root, owner):
             '--owner-request-ref', str(receipt), '--action-id', ident, '--workspace-mode', 'no_repository']
 
 
+def fixture_caller(directory, owner, route=None, **changes):
+    """Write a caller-context stand-in proving `owner`; return its path for COS_CALLER_CONTEXT."""
+    route = route or ('hc' if owner.startswith('hc:') else 'herdr1')
+    proof = {'verified': True, 'owner': owner,
+             **({'method': 'hc-foreground-ancestry', 'server': 'fixture'} if route == 'hc'
+                else {'method': 'foreground-ancestry', 'session': 'fixture'}), **changes}
+    path = Path(directory) / 'fixture-caller.py'
+    path.write_text('print(' + repr(json.dumps(proof)) + ')\n')
+    return str(path)
+
+
+def fixture_agent_plan(directory, **changes):
+    """Write a ready Claude plan for the Agent tool, which every agent attempt now requires."""
+    path = Path(directory) / 'fixture-agent-plan.json'
+    path.write_text(json.dumps({'route': 'agent', 'harness': 'claude', 'profile': 'dev', 'launch_ready': True, **changes}))
+    return str(path)
+
+
 class ClaudeCheckoutCwdTest(unittest.TestCase):
     """A worker that runs `cd` inside its frozen checkout moves later transcript rows (2026-12-08)."""
     def setUp(self):
@@ -310,7 +328,8 @@ class AgyContractTest(unittest.TestCase):
                                               '--kind', 'agy', '--model', 'gemini-4-hydrogen-high',
                                               '--effort', 'high', '--reason', 'fixture', '--profile', 'dev',
                                               '--route', 'herdr1', '--default-plan', '/safe/plan'])
-            with self.assertRaisesRegex(ValueError, 'registered quota selection'):
+            with patch.dict(os.environ, COS_CALLER_CONTEXT=fixture_caller(root, 'controller')), \
+                    self.assertRaisesRegex(ValueError, 'registered quota selection'):
                 tasks.run(args, root)
             self.assertEqual(tasks.read_task(root, task['id'])['attempts'], [])
 
@@ -1611,6 +1630,12 @@ class NewTaskOriginTest(unittest.TestCase):
                        'source_path': str(source), 'source_sha256': hashlib.sha256(source.read_bytes()).hexdigest(),
                        'source_locator': 'whole-file'}
         self.receipt.write_text(json.dumps(self.origin))
+        self.caller('herdr1')
+
+    def caller(self, route):
+        fake = patch.dict(os.environ, COS_CALLER_CONTEXT=fixture_caller(self.root, 'controller', route))
+        fake.start()
+        self.addCleanup(fake.stop)
 
     def args(self, *extra):
         return tasks.parser().parse_args(['new', '--owner', 'controller', '--topic', 'fixture',
@@ -2111,6 +2136,7 @@ class NewTaskOriginTest(unittest.TestCase):
         task = tasks.run(args, self.root)['task']
         task['quota_selection'] = {'fixture': True}
         tasks.save_task(self.root, task)
+        self.caller('hc')
         dispatch = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',
                      '--model', 'sonnet', '--effort', 'medium', '--reason', 'fixture', '--profile', 'dev', '--route', 'hc'])
         with patch.object(tasks.Path, 'home', return_value=home):
@@ -2294,6 +2320,7 @@ class NewTaskOriginTest(unittest.TestCase):
             self.assertIsNone(tasks.read_task(self.root, task['id'])['attempts'][0]['pane'])
 
     def test_attempt_execution_cwd_cannot_change_after_reservation(self):
+        self.caller('hc')
         task = tasks.run(self.args('--quota-policy', 'legacy', '--legacy-reason', 'fixture'), self.root)['task']
         reserve = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',
                     '--model', 'sonnet', '--effort', 'medium', '--reason', 'fixture', '--profile', 'dev', '--route', 'hc'])
@@ -2785,7 +2812,8 @@ class NewTaskOriginTest(unittest.TestCase):
     def test_auto_v1_agent_route_is_not_dispatched(self):
         task = tasks.run(self.args(), self.root)['task']
         args = tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'claude',
-            '--model', 'sonnet', '--effort', 'medium', '--reason', 'fixture', '--profile', 'dev', '--route', 'agent'])
+            '--model', 'sonnet', '--effort', 'medium', '--reason', 'fixture', '--profile', 'dev', '--route', 'agent',
+            '--plan', fixture_agent_plan(self.root)])
         with self.assertRaisesRegex(ValueError, 'supported local worker route'):
             tasks.run(args, self.root)
         self.assertEqual(tasks.read_task(self.root, task['id'])['attempts'], [])
