@@ -61,8 +61,7 @@
 #      pve/lxc-*.rb absent from it is a CT that never auto-applies, and a
 #      hosts.json role pointing at a missing recipe fails at push time. Also
 #      cross-checks the es-N FLEET `ip` against the hosts.json `host` — two
-#      hand-maintained copies of one address. Exempt: pve/lxc-apm-server.rb
-#      (documented opt-out; it deliberately skips lxc_entry).
+#      hand-maintained copies of one address.
 #  11. [WARN] `case node[:platform]` with no `else` — an unknown platform falls
 #      through to nil instead of failing, so the recipe converges "successfully"
 #      with an unset path/package. Heredoc bodies are skipped so shell `if` in an
@@ -755,9 +754,7 @@ end
 # is a CT that never auto-applies (it looks managed because its recipe exists),
 # and a role path pointing at a deleted recipe fails only at push time.
 
-PVE_HOSTS_EXEMPT = %w[
-  pve/lxc-apm-server.rb
-].to_set
+PVE_HOSTS_EXEMPT = %w[].to_set
 
 if !File.file?(HOSTS_JSON)
   add(warnings, HOSTS_JSON, 1,

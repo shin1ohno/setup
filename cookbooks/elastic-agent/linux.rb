@@ -117,8 +117,36 @@ execute "install elastic-agent 9.4.2" do
   not_if "dpkg-query -W -f='${Version}' elastic-agent 2>/dev/null | grep -q '^9.4.2$'"
 end
 
+# apt-mark hold sets the selection through `dpkg --set-selections`, which
+# exits at once (apt-mark exit 100) while another apt or dpkg process holds
+# the dpkg frontend lock. apt-mark does not read the fleet's
+# DPkg::Lock::Timeout (cookbooks/apt-upgrades/lib/render.rb, 52fleet-dpkg-lock):
+# only apt-get's own lock wait does. On CT 116's first converge
+# (2026-12-08) apt-daily's apt-get held that lock 2 s before the hold ran,
+# and the run stopped. So retry while the failure names a lock, for up to
+# 120 s (the fleet timeout); any other failure, or a lock still held at
+# the deadline, fails the resource as before. Same loop as
+# cookbooks/lxc-apm-server/default.rb (apt-mark hold apm-server);
+# test: cookbooks/elastic-agent/test/test-apt-mark-lock-wait.sh.
 execute "apt-mark hold elastic-agent" do
-  command "apt-mark hold elastic-agent"
+  command <<~'SH'
+    deadline=$(($(date +%s) + 120))
+    while :; do
+      out=$(apt-mark hold elastic-agent 2>&1)
+      rc=$?
+      if [ "$rc" -eq 0 ]; then echo "$out"; exit 0; fi
+      echo "$out" >&2
+      case "$out" in
+        *lock*) ;;
+        *) exit "$rc" ;;
+      esac
+      if [ "$(date +%s)" -ge "$deadline" ]; then
+        echo "apt-mark hold elastic-agent: the dpkg lock was still held after 120 s" >&2
+        exit "$rc"
+      fi
+      sleep 3
+    done
+  SH
   not_if "apt-mark showhold | grep -q '^elastic-agent$'"
 end
 
