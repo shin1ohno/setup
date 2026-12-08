@@ -63,8 +63,11 @@
 # (on a plain docker host the container sees the identity map, which
 # lxc-mask-unsupported-units reads as the privileged CT 100). test/fleet/
 # fake-ssh answers managed-projects' GitHub probe as an authenticated key.
-# It has no network. Docker is required (seccomp and AppArmor unconfined for
-# the user namespace).
+# Except with --no-aws, the script a converged Elasticsearch node has in
+# /usr/local/bin exists (empty): lxc-elasticsearch skips its s3-snapshot gate
+# without it, and the gated resource would be missing from both trees. The
+# container has no network. Docker is required (seccomp and AppArmor
+# unconfined for the user namespace).
 set -uo pipefail
 IMAGE="${FLEET_EQUIV_IMAGE:-debian:13@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2}"
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -77,14 +80,14 @@ key_for() { # tree entry
 }
 
 run() { # tree entry outdir label [--no-aws]
-  local tree="$1" entry="$2" out="$3" label="$4" noaws="${5:-}" key path
+  local tree="$1" entry="$2" out="$3" label="$4" noaws="${5:-}" key path deployed=/usr/local/bin/elasticsearch-snapshot-bootstrap
   key="$(key_for "$tree" "$entry")"
   mkdir -p "$out/stub" "$out/ct"
   cp "$here/fake-aws" "$out/stub/aws"; chmod 755 "$out/stub/aws"
   cp "$here/fake-ssh" "$out/stub/ssh"; chmod 755 "$out/stub/ssh"
   printf '#!/bin/sh\necho lxc\n' > "$out/ct/systemd-detect-virt"; chmod 755 "$out/ct/systemd-detect-virt"
   path='/stub:/ct:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
-  [[ "$noaws" == "--no-aws" ]] && path='/ct:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+  [[ "$noaws" == "--no-aws" ]] && path='/ct:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' deployed=''
   mkdir -p "$out/values"
   [[ -n "${FLEET_EQUIV_VALUES:-}" ]] && cp "$FLEET_EQUIV_VALUES"/* "$out/values/" 2>/dev/null
   # CAP_SYS_ADMIN, seccomp and AppArmor unconfined: an Ubuntu 24.04 runner
@@ -93,9 +96,9 @@ run() { # tree entry outdir label [--no-aws]
   # process unable to write its uid_map.
   docker run --rm --hostname "$key" --network none --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
     -e USER=root -e LOGNAME=root -e HOME=/root -e AWS_PROFILE=pve-bootstrap-ssm -e FLEET_EQUIV_ENTRY="$entry" -e "FLEET_EQUIV_OUT=/out/$label.json" \
-    -e "FLEET_FAKE_AWS_LOG=/out/$label.aws.log" -e FLEET_FAKE_AWS_VALUES=/values -e "PATH=$path" \
+    -e "FLEET_FAKE_AWS_LOG=/out/$label.aws.log" -e FLEET_FAKE_AWS_VALUES=/values -e "PATH=$path" -e "DEPLOYED=$deployed" \
     -v "$tree:/src:ro" -v "$out:/out" -v "$out/stub:/stub:ro" -v "$out/ct:/ct:ro" -v "$out/values:/values:ro" -w /src "$IMAGE" \
-    sh -c 'useradd -m -u 1000 -s /bin/bash shin1ohno && mkdir -p /run/systemd/system &&
+    sh -c 'useradd -m -u 1000 -s /bin/bash shin1ohno && mkdir -p /run/systemd/system && { [ -z "$DEPLOYED" ] || touch "$DEPLOYED"; } &&
       exec unshare --user --map-users=0:0:65536 --map-groups=0:0:65536 ./bin/mitamae local --dry-run --log-level debug test/fleet/dump-node.rb </dev/null' >"$out/$label.log" 2>&1
   echo $? > "$out/$label.exit"
   # The container writes as root; hand the files back to the caller.
