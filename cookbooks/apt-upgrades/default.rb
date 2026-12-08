@@ -11,9 +11,9 @@
 # was installed nowhere, so /usr/lib/apt/apt.systemd.daily did nothing (plan
 # of 2026-12-06, section 2.3; 40-104 pending per CT, 30-76 of them security).
 #
-# node[:apt_upgrades] (defaults in lib/render.rb; an entry overrides them with
-# node.reverse_merge! BEFORE lxc_entry, which is first-wins — an override
-# placed after lxc_entry is silently ignored):
+# node[:apt_upgrades] (defaults in lib/render.rb; overridden through the
+# apt_upgrades_* parameters of roles/*/role.json, by the role's default or the
+# machine's own value, which are in the node before any role compiles):
 #   mode                 "observe" | "auto". observe: packages and config in
 #                        place, lists refreshed daily, Unattended-Upgrade "0",
 #                        metrics only. auto: Unattended-Upgrade "1" plus the

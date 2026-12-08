@@ -5,8 +5,8 @@
 # retro: docker-compose deployment was replaced because 4 of 8 cookbook
 # bugs were structural docker-isms — see ~/.claude/docs/pve-lxc-detail.md
 # "Docker-in-LXC vs apt+systemd"). The same cookbook ships to all three
-# CTs; per-LXC divergence is parameterised through node attributes set
-# in the pve/lxc-es-{0,1,2}.rb entry recipes:
+# CTs; per-LXC divergence is parameterised through node attributes that
+# roles/elasticsearch-node derives from the machine's key and address:
 #
 #   node[:elasticsearch][:node_name]      "es-0" | "es-1" | "es-2"
 #   node[:elasticsearch][:transport_host] "192.168.1.77" | ".78" | ".79"
@@ -59,7 +59,7 @@ transport_host = node[:elasticsearch] && node[:elasticsearch][:transport_host]
 
 if node_name.nil? || transport_host.nil?
   raise "lxc-elasticsearch: node[:elasticsearch][:node_name] and " \
-        "[:transport_host] must be set in the pve/lxc-es-*.rb entry recipe"
+        "[:transport_host] must be set (roles/elasticsearch-node derives both)"
 end
 
 user      = node[:setup][:user]
