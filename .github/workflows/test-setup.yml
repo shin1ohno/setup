@@ -943,7 +943,11 @@ jobs:
         python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_quota_agy.py --output "$evidence/quota-agy-mutations"
         } &
         p2=$!
-        wait "$p1" "$p2"
+        # `wait p1 p2` would return only the status of p2.
+        status=0
+        wait "$p1" || status=1
+        wait "$p2" || status=1
+        exit "$status"
 
   session-search-linux:
     runs-on: ubuntu-latest

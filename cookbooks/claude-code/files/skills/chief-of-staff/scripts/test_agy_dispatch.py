@@ -781,6 +781,26 @@ class DeploymentContractTest(unittest.TestCase):
         listed = distribution.split('expected_cos_files = %w[', 1)[1].split(']', 1)[0].split()
         self.assertEqual(sorted(listed), sorted(deployed))
 
+    def test_ci_mutation_step_fails_when_either_runner_fails(self):
+        workflow = (REPO / '.github/workflows/test-setup.yml').read_text()
+        block = step_block(workflow, 'Chief of Staff placement gate mutations')
+        body = []
+        for line in block.split('run: |\n', 1)[1].splitlines():
+            if line and not line.startswith(' ' * 8):
+                break
+            body.append(line[8:])
+        with tempfile.TemporaryDirectory() as folder:
+            script, stub = Path(folder) / 'step.sh', Path(folder) / 'python3'
+            script.write_text('\n'.join(body) + '\n')
+            stub.write_text('#!/bin/bash\ncase "$1" in\n*test_mutate_worker_placement.py) exit "$PLACEMENT" ;;\n'
+                            '*test_mutate_quota_agy.py) exit "$QUOTA" ;;\nesac\nexit 9\n')
+            stub.chmod(0o755)
+            for placement, quota, expected in ((0, 0, 0), (1, 0, 1), (0, 1, 1)):
+                env = dict(os.environ, PATH=folder + os.pathsep + os.environ['PATH'], TMPDIR=folder,
+                           PLACEMENT=str(placement), QUOTA=str(quota))
+                with self.subTest(placement=placement, quota=quota):
+                    self.assertEqual(subprocess.run(['bash', '-e', str(script)], env=env).returncode, expected)
+
     def test_ci_runs_quota_agy_mutations_without_replacing_placement_suite(self):
         workflow = (REPO / '.github/workflows/test-setup.yml').read_text()
         step = step_block(workflow, 'Chief of Staff placement gate mutations')

@@ -1836,13 +1836,17 @@ class Hc:
 
     def publish(self, group, member):
         self.verify_terminal(member)
-        with self.connect() as connection:
-            for attempt in range(3):
+        for attempt in range(3):
+            with self.connect() as reader:
+                self.attest_connection(reader)
+                current = reader.request('doc.get', {'name': 'herdr-app'})
+            candidate = self.intent(current['value'], group, member)
+            self.before_mutation()
+            # A connection has one short deadline. The slow rechecks above run outside it, so they
+            # cannot use up the time of the write; the version still refuses a document that changed.
+            with self.connect() as connection:
                 self.attest_connection(connection)
-                current = connection.request('doc.get', {'name': 'herdr-app'})
-                candidate = self.intent(current['value'], group, member)
                 try:
-                    self.before_mutation()
                     result = connection.request('doc.set', dict(name='herdr-app',
                         version=current['version'], value=candidate))
                     actual = connection.request('doc.get', {'name': 'herdr-app'})
@@ -1859,7 +1863,7 @@ class Hc:
                     if self.intent(actual['value'], group, member) == actual['value']:
                         return dict(version=actual['version'], reconciled=True)
                     raise ValueError('publication timeout; intent is ambiguous')
-            raise ValueError('third document conflict; publication is ambiguous')
+        raise ValueError('third document conflict; publication is ambiguous')
 
     def prune_finished(self, group, member):
         if member.get('role') == 'anchor':
@@ -2184,6 +2188,17 @@ def controller_spaces(root, backend, inventory):
     return spaces
 
 
+def relocated(backend, member, item):
+    """Whether native readback shows this terminal somewhere other than its receipt says.
+
+    An hc terminal can live without a layout leaf: it was never published, or the app dropped
+    the leaf. No leaf is no location, so it is not a move. A Herdr pane always has a location.
+    """
+    if isinstance(backend, Hc) and item.get('workspace_id') is None and item.get('tab_id') is None:
+        return False
+    return item.get('workspace_id') != member['workspace_id'] or item.get('tab_id') != member['tab_id']
+
+
 def reconcile_group(root, registry, group, backend, inventory):
     if (group.get('key') != group_key(group['creator_owner'], group['target'])
             or group['target'] != backend.target):
@@ -2238,12 +2253,8 @@ def reconcile_group(root, registry, group, backend, inventory):
             group['drift']=dict(allocation_id=member['allocation_id'],pane=None,reason=str(error))
             save_registry(root,registry)
             raise
-        if item is not None and (item.get('workspace_id') != member['workspace_id']
-                or item.get('tab_id') != member['tab_id'] or item.get('pane_id') != member.get('native_pane', member['pane'])):
-            if unpublished_hc_member(backend, member, item):
-                # Created but never published: nothing moved, and its own attempt owns recovery
-                # (recover-start). It must not displace the group for every other allocation.
-                continue
+        if item is not None and (relocated(backend, member, item)
+                or item.get('pane_id') != member.get('native_pane', member['pane'])):
             group['state'] = 'displaced'
             group['drift'] = dict(allocation_id=member['allocation_id'], pane=item['pane_id'],
                                   workspace_id=item.get('workspace_id'), tab_id=item.get('tab_id'))
@@ -2252,13 +2263,6 @@ def reconcile_group(root, registry, group, backend, inventory):
     if group['state'] == 'displaced':
         raise ValueError('displaced group needs explicit reconciliation')
     return 'ready'
-
-
-def unpublished_hc_member(backend, member, item):
-    """A created hc member whose publication never started and that the document does not hold."""
-    return (isinstance(backend, Hc) and member.get('role') != 'anchor' and member.get('state') == 'started'
-            and member.get('publication_state') == 'not-started' and item.get('pane_id') == member.get('pane')
-            and item.get('workspace_id') is None and item.get('tab_id') is None)
 
 
 def creation_path(root, member):
@@ -2850,6 +2854,43 @@ def verify_pending_hc_start(root, task, attempt):
     return process
 
 
+def hc_process_proof_document(task, attempt, member, process):
+    return {'schema': 'hc-process-proof-v1', 'task': task['id'], 'attempt': attempt['number'],
+            'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'], 'terminal_id': member['terminal_id'],
+            'created_ms': member['created_ms'], 'intent_sha256': member['hc_start_intent']['sha256'],
+            'creation_sha256': member['creation_sha256'], 'native_sha256': member['native_sha256'], 'process': process}
+
+
+def record_hc_process_proof(root, task, attempt, process):
+    """Save which process `hc run` started, before any step that can fail while it keeps running.
+
+    The terminal can later show another process with the same binary and arguments that is also
+    newer than the intent. Only this PID, start time and executable tell the two apart.
+    """
+    member = attempt['placement']
+    path, digest = receipt(creation_path(root, member).with_suffix('.process.json'),
+                           hc_process_proof_document(task, attempt, member, process))
+    member['hc_process_proof'] = {'path': path, 'sha256': digest}
+
+
+def read_hc_process_proof(root, task, attempt):
+    """Return the process proven right after `hc run`, or None when worker-open saved no proof."""
+    member = attempt['placement']
+    reference = member.get('hc_process_proof')
+    if not reference:
+        return None
+    if reference.get('path') != str(creation_path(root, member).with_suffix('.process.json')):
+        raise ValueError('hc process proof belongs to another allocation')
+    raw = read_bytes(reference['path'])
+    if hashlib.sha256(raw).hexdigest() != reference.get('sha256'):
+        raise ValueError('hc process proof changed')
+    document = json.loads(raw)
+    process = document.get('process')
+    if not isinstance(process, dict) or document != hc_process_proof_document(task, attempt, member, process):
+        raise ValueError('hc process proof scope changed')
+    return process
+
+
 def inspect_hc_unknown_start(root, task, attempt):
     """Inspect a lost hc response without adopting or retrying a worker."""
     from types import SimpleNamespace
@@ -2978,9 +3019,12 @@ def recover_hc_start(root, task):
     start receipt written (2026-12-08: selection lease expiry, hc t52). Everything is checked
     against receipts before any change: the start intent and its lineage order, the creation
     receipt, the registry member, the live terminal identity and, for a live worker, the attested
-    native process. A live worker whose hc status is idle or done gets its tab published, its
-    start receipt written and its reservation restored; a finished terminal only releases the
-    group, and the attempt stays an unknown start for an owner decision. The group returns to
+    native process, which must be the one worker-open proved right after `hc run`. A live worker
+    whose hc status is idle or done gets its tab published, its start receipt written and its
+    reservation restored. A publication that timed out is never repeated: the start is recorded
+    with or without its tab. A finished terminal only releases the group, and the attempt stays an
+    unknown start for an owner decision. Without a saved process proof a live process could be
+    another one, so nothing is adopted or published and the owner decides. The group returns to
     ready only when its sole displacement is this unpublished terminal. It never runs, kills,
     moves or removes a terminal.
     """
@@ -3046,7 +3090,7 @@ def recover_hc_start(root, task):
     # The registry alone records publication progress (recorded_publication_state); every other
     # field of the allocation must equal the attempt's own receipt.
     progress = {'publication_state', 'publication_receipt'}
-    if (len(matches) != 1 or member.get('publication_state') != 'not-started'
+    if (len(matches) != 1 or member.get('publication_state') not in {'not-started', 'started'}
             or {k: v for k, v in matches[0].items() if k not in progress}
             != {k: v for k, v in member.items() if k not in progress}):
         raise ValueError('recovery allocation differs from its registry receipt')
@@ -3095,20 +3139,28 @@ def recover_hc_start(root, task):
             raise ValueError('recovery process predates its start intent')
         return proof
     if terminal.get('state') == 'live':
-        if status not in RECOVERABLE_HC_STATUS:
-            raise ValueError('recovery requires a live worker whose hc status is idle or done')
-        process, outcome = attest(), 'started'
+        proven = read_hc_process_proof(root, task, attempt)
+        if proven is None:
+            process, outcome = None, 'unproven'
+        else:
+            if status not in RECOVERABLE_HC_STATUS:
+                raise ValueError('recovery requires a live worker whose hc status is idle or done')
+            process, outcome = attest(), 'started'
+            if process != proven:
+                raise ValueError('recovery found another process than the one proven after hc run')
     elif terminal.get('state') == 'finished' and publication == 'not-started':
         process, outcome = None, 'finished'
     else:
         raise ValueError('recovery terminal is neither live nor an unpublished finished terminal')
-    def recheck():
+    def recheck_ledger():
         current = json.loads(read_bytes(Path(root) / task['id'] / 'task.json'))
         latest = (current.get('attempts') or [{}])[-1]
         if (current.get('owner') != task['owner'] or owner_epoch(current) != owner_epoch(task)
                 or latest.get('number') != attempt['number'] or latest.get('nonce') != attempt['nonce']
                 or latest.get('placement') != member or latest.get('native_start') != start):
             raise ValueError('recovery owner, attempt or allocation changed')
+    def recheck():
+        recheck_ledger()
         if (backend.verify_terminal(member).get('state') != 'live'
                 or attest() != process):
             raise ValueError('recovery process changed before publication')
@@ -3119,14 +3171,18 @@ def recover_hc_start(root, task):
               'prior_native_start': start.get('state'), 'prior_publication_state': publication,
               'prior_group': prior_group, 'group_key': group['key'], 'generation': group['generation']}
     if outcome == 'started':
-        backend.dispatch_recheck = recheck
-        inventory = reconcile_publication(root, registry, group, registered, backend, inventory)
-        registered['publication_state'] = 'done'
-        item = backend.locate(registered, inventory)
-        if item is None or item.get('workspace_id') != member['workspace_id'] or item.get('tab_id') != member['tab_id']:
-            raise ValueError('recovery publication readback differs')
+        result['layout'] = 'absent' if publication == 'started' and member['pane'] not in inventory['panes'] else 'placed'
+        if result['layout'] == 'placed':
+            backend.dispatch_recheck = recheck
+            inventory = reconcile_publication(root, registry, group, registered, backend, inventory)
+            registered['publication_state'] = 'done'
+            item = backend.locate(registered, inventory)
+            if item is None or item.get('workspace_id') != member['workspace_id'] or item.get('tab_id') != member['tab_id']:
+                raise ValueError('recovery publication readback differs')
         if attest() != process:
             raise ValueError('recovery process changed during publication')
+        # The publication callback runs only before a document write, and not every recovery writes one.
+        recheck_ledger()
         start_doc = {'schema': 'hc-native-start-v1', 'task': task['id'], 'attempt': attempt['number'],
                      'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
                      'terminal_id': member['terminal_id'], 'created_ms': member['created_ms'],
@@ -3159,7 +3215,7 @@ def recover_hc_start(root, task):
                       reservation_restored=restored)
         save_registry(root, registry)
         tasks.save_task(root, task)
-    if group['state'] == 'displaced':
+    if outcome != 'unproven' and group['state'] == 'displaced':
         group['state'] = 'ready'
         group.pop('drift', None)
         try:
@@ -3171,7 +3227,8 @@ def recover_hc_start(root, task):
             result['group_error'] = str(error)
         else:
             save_registry(root, registry)
-    attempt.pop('placement_drift', None)
+    if outcome != 'unproven':
+        attempt.pop('placement_drift', None)
     result['group_state'] = group['state']
     result['at'] = datetime.now(timezone.utc).isoformat()
     receipt_path = Path(root) / task['id'] / ('hc-start-recovery-' + secrets.token_hex(16) + '.json')
@@ -3430,7 +3487,10 @@ def open_allocation(root, task, args, save_task):
         save_task(root, task)
         save_registry(root, registry)
         if hc_token:
-            verify_pending_hc_start(root, task, attempt)
+            proven = verify_pending_hc_start(root, task, attempt)
+            record_hc_process_proof(root, task, attempt, proven)
+            save_task(root, task)
+            save_registry(root, registry)
             tasks.advance_selection(root, task, pending_allocation=member['allocation_id'], pending_start=hc_token)
             save_task(root, task)
         member['publication_receipt'] = publish_created(root,registry,group,member,backend)
@@ -3454,6 +3514,8 @@ def open_allocation(root, task, args, save_task):
                                          search_path=(recipe.get('env_set') or {}).get('PATH'), cwd=recipe.get('cwd'))
             if int(process['start_identity']) <= ticks:
                 raise ValueError('hc native process predates its start intent')
+            if process != proven:
+                raise ValueError('hc native process changed during publication')
             start_doc = {'schema': 'hc-native-start-v1', 'task': task['id'], 'attempt': attempt['number'],
                          'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
                          'terminal_id': member['terminal_id'], 'created_ms': member['created_ms'],
@@ -3587,9 +3649,10 @@ def validate_binding(root, task, record, pane, terminal_id, kind=None, name=None
     if member['workspace_id'] in controller_spaces(root, backend, inventory):
         raise ValueError('cannot bind a controller space')
     item = backend.locate(member, inventory)
-    if (item is None or item.get('workspace_id') != member['workspace_id']
-            or item.get('tab_id') != member['tab_id'] or group['state'] != 'ready'):
+    if item is None or relocated(backend, member, item):
         raise ValueError('allocation moved or disappeared; never rebind')
+    if group['state'] != 'ready':
+        raise ValueError('allocation group is ' + group['state'] + '; reconcile or restore the group first')
     if kind and kind != 'shell':
         if isinstance(backend, Herdr):
             agent = backend.call('agent', 'get', member.get('native_pane', pane))['result']['agent']
@@ -3743,6 +3806,16 @@ def read_hc_started_receipt(root, task, attempt):
             or not entries.index(allocations[0]) < entries.index(intents[0]) < entries.index(starts[0])):
         raise ValueError('hc start has no ordered allocation, intent and start journal')
     return document
+
+
+def verify_started_receipt(root, task, attempt):
+    """Check a recorded native start for its verified controller; the worker may have ended or moved."""
+    caller_proof(task['owner'])
+    if ((attempt.get('placement') or {}).get('target') or {}).get('route') == 'hc':
+        read_hc_started_receipt(root, task, attempt)
+    else:
+        read_started_receipt(root, task, attempt)
+    return True
 
 
 def verify_hc_started_attempt(root, task, attempt):
@@ -4110,10 +4183,8 @@ def verify_hc_stopped_attempt(root, task, attempt):
     item = backend.verify_terminal(member)
     if item.get('state') != 'finished':
         raise ValueError('hc terminal has not finished')
-    inventory = backend.inventory()
-    location = inventory['panes'].get(member['pane']) or {}
-    if location.get('workspace_id') != member['workspace_id'] or location.get('tab_id') != member['tab_id']:
-        raise ValueError('stopped hc terminal is absent or moved')
+    if relocated(backend, member, backend.inventory()['panes'].get(member['pane']) or {}):
+        raise ValueError('stopped hc terminal was moved')
     try:
         fields = (Path('/proc') / str(process['pid']) / 'stat').read_text().rsplit(') ', 1)[1].split()
     except (FileNotFoundError, ProcessLookupError):
@@ -4859,6 +4930,34 @@ def reconcile_container(root,args):
     group['reconciliation']=dict(id=identity,path=str(path),sha256=hashlib.sha256(read_bytes(path)).hexdigest())
     save_registry(root,registry)
     return dict(reconciled=True,group_key=args.group_key,generation=args.generation,receipt=group['reconciliation'],observed=observed)
+
+
+def restore_group(root, args):
+    """Return a group to service when its recorded displacement names no location.
+
+    Such a record came from a live hc member without a layout leaf, which is not a move. Every
+    group check must pass again on a fresh inventory. Any other displacement needs group-reconcile.
+    """
+    backend = adapter(args.owner, args)
+    registry = read_registry(root)
+    group = registry['groups'].get(args.group_key)
+    if (not group or group['creator_owner'] != args.owner or group['target'] != backend.target
+            or group['generation'] != args.generation):
+        raise ValueError('only the verified creator/controller can restore this exact generation')
+    drift = group.get('drift') or {}
+    flagged = [member for member in group['members'] if member['allocation_id'] == drift.get('allocation_id')]
+    if (group['state'] != 'displaced' or group.get('reconciliation') or len(flagged) != 1
+            or drift != dict(allocation_id=flagged[0]['allocation_id'], pane=flagged[0].get('pane'),
+                             workspace_id=None, tab_id=None)):
+        raise ValueError('only a displacement recorded without a location can be restored; use group-reconcile')
+    # On disk the group stays displaced until every check below has passed.
+    group['state'] = 'ready'
+    if reconcile_group(root, registry, group, backend, backend.inventory()) != 'ready':
+        raise ValueError('group layout is gone; the next allocation opens a new generation')
+    group.setdefault('restorations', []).append(dict(at=datetime.now(timezone.utc).isoformat(),
+                                                     owner=args.owner, drift=group.pop('drift')))
+    save_registry(root, registry)
+    return dict(restored=True, group_key=args.group_key, generation=args.generation, drift=drift)
 
 
 def validate_reconciliation(root,group,backend):
