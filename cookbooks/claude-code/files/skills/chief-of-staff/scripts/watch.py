@@ -45,13 +45,14 @@ and armed as null and unguarded as [], so the Stop and post-compaction hooks
 stay silent without paying for the resolution.
 
 With an owner, `status` also prints `retirement`: what `tasks.py retirable`
-(read-only, driven by hc, no ledger scan) lists for an hc owner, as
+(read-only and driven by hc; its prune check reads the owner of every task.json
+in the root a worker's argv names, once per root) lists for an hc owner, as
 {due, finished, outside, outside_open, orphan, blocked} address lists and
 `retire`, the retire-now/retire-finished/retire-outside rows with the task
 state and the exact command. It is null for a non-hc owner and on any error
 (an unreachable hc included): the rest of `status` is unchanged.
 `watch.py status --retirement-only [--owner OWNER]` prints only {owner,
-retirement} and skips the ledger scan; the retirement Stop hook
+retirement} and skips status's own scan for unguarded attempts; the retirement Stop hook
 (hooks/warn-cos-retirement-due.rb) uses it.
 """
 
@@ -550,7 +551,7 @@ def main(argv=None):
     status_parser = sub.add_parser("status", help="Read-only: live, unguarded and armed")
     status_parser.add_argument("--owner")
     status_parser.add_argument("--retirement-only", action="store_true",
-                               help="Print only {owner, retirement}; skip the ledger scan")
+                               help="Print only {owner, retirement}; skip the unguarded-attempt scan")
     args = parser.parse_args(argv)
     try:
         return run(args) if args.command == "run" else status(args)

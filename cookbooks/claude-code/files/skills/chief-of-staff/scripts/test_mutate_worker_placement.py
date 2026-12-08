@@ -72,7 +72,7 @@ gate('G11-workspace-focus','Herdr.create_group',"'--no-focus'",'test_controller_
 gate('G11-tab-focus','Herdr.create_member',"'--no-focus'",'test_controller_and_focused_worker_geometry_unchanged',"'--focus'")
 gate('G11-split','Herdr.create_member',"['tab', 'create', '--workspace', group['workspace_id'], '--cwd', cwd, '--label', member['label'], '--no-focus']",'test_controller_and_focused_worker_geometry_unchanged',"['pane', 'split', '--pane', self.controller, '--cwd', cwd]")
 gate('G11-focus-restore','Herdr.create_member',"self.call(*args)",'test_controller_and_focused_worker_geometry_unchanged',"(self.call(*args),self.call('pane','focus',self.controller))[0]")
-gate('G14-anchor-retirement','Hc.prune_finished',"member.get('role') == 'anchor'",'test_finished_anchor_is_never_pruned_as_an_ordinary_member')
+gate('G14-anchor-retirement','Hc.prune_check',"member.get('role') == 'anchor'",'test_finished_anchor_is_never_pruned_as_an_ordinary_member')
 gate('G12-live','containers',"item.get('agent') or item.get('reported') or item.get('status') is not None",'test_empty_anchor_positive_and_every_live_agent_negative')
 gate('G13-controller','containers',"group['workspace_id'] in controller_spaces(root, backend, inventory)",'test_preview_foreign_controller_foreground_and_incomplete_inventory')
 gate('G13-foreign','containers',"len(items) != 1 or len(space['tabs']) != 1 or items[0].get('terminal_id') != group['anchor']['terminal_id']",'test_preview_foreign_controller_foreground_and_incomplete_inventory')

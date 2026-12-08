@@ -1397,7 +1397,12 @@ def retirement_reason(task, matches=model_matches):
 
 
 def clearing_step(reason, task, root):
-    """The ledger step that clears a gate refusal (plan section 3, gate-blocked)."""
+    """The ledger step that clears a gate refusal (plan section 3, gate-blocked).
+
+    A queued, running or retry task with no envelope on disk has no step that clears it: its idle
+    worker may be waiting on an inbox question, so the row says inspect, and cancelling the task is
+    an owner decision, never a printed command (review N1).
+    """
     if reason != "state":
         return reason
     if task.get("state") == "starting":
@@ -1406,7 +1411,7 @@ def clearing_step(reason, task, root):
     number = attempts[-1].get("number") or len(attempts)
     if (root / task["id"] / ("envelope-%s.json" % number)).is_file():
         return "receive"
-    return "cancel"
+    return "inspect"
 
 
 def ledger_command(root, *argv):
@@ -1421,8 +1426,10 @@ def step_command(step, task, owner, root):
         "receive": ("receive", task_id, "--owner", owner, "--file", str(root / task_id / ("envelope-%s.json" % number))),
         "observe": ("observe", task_id, "--owner", owner, "--transcript", "<worker transcript>"),
         "settle": ("settle", task_id, "--owner", owner, "--evidence", "<evidence>", "--note", "<why>"),
-        "cancel": ("update", task_id, "--owner", owner, "--state", "cancelled", "--note", "<why>"),
     }
+    if step == "inspect":
+        return "%s: task %s is %s and its worker may still be needed; cancelling it is an owner decision" % (
+            INSPECT, task_id, task.get("state"))
     return ledger_command(root, *commands[step]) if step in commands else INSPECT
 
 
@@ -1505,15 +1512,21 @@ def classify_terminal(terminal, caller, session, core, states, found, matches=mo
     return result("retire-finished" if terminal.get("state") == "finished" else "retire-now", command)
 
 
-def hc_inventory(session, address=None):
-    """Read-only hc view: core id, every local terminal's state, and `hc get` of the cos-* ones."""
+def hc_inventory(session, address=None, seen=None):
+    """Read-only hc view: core id, every local terminal's state, and `hc get` of the cos-* ones.
+
+    seen, when given, keeps every answer by its argv, as JSON text, for SnapshotHc to reuse.
+    """
     from concurrent.futures import ThreadPoolExecutor
     if "HC_SOCKET" in os.environ:
         raise ValueError("HC_SOCKET override is forbidden")
     env = dict(os.environ, HC_SESSION=session)
+    seen = {} if seen is None else seen
 
     def call(*argv):
-        return placement.native(["hc", *argv], env=env)
+        answer = placement.native(["hc", *argv], env=env)
+        seen[argv] = json.dumps(answer)
+        return answer
 
     core = call("server", "status", "--json")["core"]["id"]
     listed = call("ls", "--all", "--json")
@@ -1543,26 +1556,106 @@ def hc_inventory(session, address=None):
     return dict(core=core, states=states, details=details)
 
 
+class SnapshotHc(placement.Hc):
+    """placement.Hc for retirable's prune check: reads only, each answered once per run.
+
+    Every hc call is `server status`, `ls --all` or `get --json`; any other verb raises before hc
+    runs, and retirable never calls prune_finished or publish, the only document writers. Answers
+    retirable already read are reused (one snapshot, as the classes are). The owner key names the
+    controller whose groups are checked; reads need no caller proof (retire-worker.sh verifies the
+    caller with --address before it kills anything).
+    """
+    READS = (("server", "status"), ("ls", "--all"), ("get", "--json"))
+
+    def __init__(self, owner, session, seen):
+        mine = hc_owner(owner)
+        if not mine or mine[0] != session:
+            raise ValueError("the prune check needs an hc owner in this namespace")
+        self.seen = seen
+        super().__init__(owner, session, None, dict(server=session, terminal_id=mine[1]))
+
+    def call(self, *args):
+        if tuple(args[:2]) not in self.READS:
+            raise ValueError("retirable's prune check is read-only: refused hc %s" % args[0])
+        if args not in self.seen:
+            self.seen[args] = json.dumps(placement.native(["hc", *args], env=self.env))
+        return json.loads(self.seen[args])
+
+
+def prune_blocked(row, error, member=None):
+    """Turn a retire-now/retire-finished row into gate-blocked:prune with the refusal placement-prune would make."""
+    refusal = "%s: %s" % (type(error).__name__, error)
+    hint = ""
+    if isinstance(member, dict) and member.get("group_key") and member.get("generation"):
+        hint = "; for a displaced group see hc-route.md Cleanup (group-reconcile --group-key %s --generation %s)" % (
+            member["group_key"], member["generation"])
+    row.update({"class": "gate-blocked:prune", "gate": "prune", "prune_refusal": refusal[:300],
+                "next": "%s: placement-prune would refuse (%s)%s" % (INSPECT, refusal[:300], hint)})
+
+
+def prune_check(candidates, owner, session, seen):
+    """Run placement-prune's read-only preconditions on each (row, found) candidate (review B1).
+
+    The same placement.py code placement-prune runs before it mutates: prune_preconditions, then
+    Hc.prune_check (identity, not finished-ness: retire-worker.sh kills a live worker first) and
+    Hc.prune_tab on the document. Any refusal, or a backend that cannot be read, makes the row
+    gate-blocked:prune, so the hook and the printed commands never name a retire that must fail.
+    The inventory and document are read once, and the ledger scan and registry once per root.
+    """
+    try:
+        backend = SnapshotHc(owner, session, seen)
+        inventory = backend.inventory()
+        document = placement.document_shape(inventory["document"])
+    except Exception as error:  # noqa: BLE001 - any failure leaves no row retirable (fails closed)
+        for row, _ in candidates:
+            prune_blocked(row, error)
+        return
+    spaces, registries = {}, {}
+    for row, found in candidates:
+        member = None
+        try:
+            root = found["root"]
+            if root not in spaces:
+                spaces[root] = placement.controller_spaces(root, backend, inventory, quick=True)
+            if root not in registries:
+                registries[root] = placement.read_registry(root)
+            _, member, _, _, _, _ = placement.prune_preconditions(
+                root, found["task"], lambda: backend, model_matches, inventory=inventory, spaces=spaces[root],
+                registry=registries[root])
+            backend.prune_check(member, finished=False)
+            backend.prune_tab(document, member)
+        except Exception as error:  # noqa: BLE001 - a refusal of any kind keeps the row out of retirement
+            prune_blocked(row, error, member)
+
+
 def retirable(owner, session, address=None):
     """Read-only retirement classes of every cos-* hc terminal (plan 87a217115737471b, section 3).
 
     No lock and no write. Any hc error raises (fails closed: no candidates). With `address`, only
-    that terminal is classified, and the caller must resolve to `owner` (retire-worker.sh's check).
+    that terminal is classified, and the caller must resolve to `owner` through the managed
+    caller-context helper (retire-worker.sh's check; COS_CALLER_CONTEXT is refused, review N4).
+    A retire-now or retire-finished row whose placement-prune would refuse is gate-blocked:prune.
     """
     if address is not None:
         mine = hc_owner(owner)
         if not mine or mine[0] != session:
             raise ValueError("retirable --address requires an hc owner in --hc-session")
-        proof = placement.caller_proof(owner)
-        if proof.get("server", session) != session or str(proof.get("terminal_id", mine[1])) != mine[1]:
+        proof = placement.resolve_helper_caller("resolve")
+        if (placement.proof_owner(proof) != owner or proof.get("server", session) != session
+                or str(proof.get("terminal_id", mine[1])) != mine[1]):
             raise ValueError("caller proof names another hc terminal")
-    inventory = hc_inventory(session, address)
-    rows = []
+    seen = {}
+    inventory = hc_inventory(session, address, seen)
+    rows, candidates = [], []
     for detail in inventory["details"]:
         found = worker_ledger_record(detail)
         row = classify_terminal(detail, owner, session, inventory["core"], inventory["states"], found)
         if address is not None or row["class"] != "not-cos":
             rows.append(row)
+        if row["class"] in ("retire-now", "retire-finished"):
+            candidates.append((row, found))
+    if candidates:
+        prune_check(candidates, owner, session, seen)
     counts = {}
     for row in rows:
         counts[row["class"]] = counts.get(row["class"], 0) + 1

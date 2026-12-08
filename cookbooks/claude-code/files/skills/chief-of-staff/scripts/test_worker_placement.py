@@ -3467,6 +3467,36 @@ class PlacementTest(unittest.TestCase):
         self.assertEqual(len([c for c in world.calls if c[:2]==['rpc','doc.set']]),calls)
         self.assertFalse(any('kill' in c or 'rm' in c or 'close' in c or 'stop' in c for c in world.calls))
 
+    def test_retirable_and_placement_prune_share_their_refusals(self):
+        """B1 (review e11d7ad4783b4811): on a real hc placement, tasks.py retirable lists the worker for
+        retirement only while placement-prune's own preconditions pass, and names the same refusal."""
+        import placement
+        world=self.world('hc');task=self.task('hc')
+        member=copy.deepcopy(self.open(task,'hc')['placement'])
+        current=tasks.read_task(self.root,task);current['state']='cancelled';tasks.save_task(self.root,current)
+        world.terminals[member['pane']].update(keep=False,status={'state':'done'})
+        def found(terminal):  # the argv root allow-list has its own tests (test_retirable T14)
+            if terminal.get('address')!=member['pane']: return None
+            return dict(root=self.root,task=tasks.read_task(self.root,task))
+        def row():
+            with patch.object(tasks,'worker_ledger_record',found):
+                rows=[r for r in tasks.retirable(self.owner,'fixture')['terminals'] if r['address']==member['pane']]
+            self.assertEqual(len(rows),1,rows);return rows[0]
+        before=len(world.calls)
+        self.assertEqual(row()['class'],'retire-now')
+        writes=[c for c in world.calls[before:] if c[:2]==['rpc','doc.set'] or (c[0]=='hc' and c[1] not in ('server','ls','get'))]
+        self.assertEqual(writes,[])
+        registry=placement.read_registry(self.root)
+        group=registry['groups'][member['group_key']]
+        group['generation']+=1;placement.save_registry(self.root,registry)
+        world.terminals[member['pane']]['state']='finished'
+        args=tasks.parser().parse_args(['placement-prune',task,'--owner',self.owner,'--hc-session','fixture'])
+        with self.assertRaises(ValueError) as refused:tasks.run(args,self.root)
+        blocked=row()
+        self.assertEqual(blocked['class'],'gate-blocked:prune')
+        self.assertIn(str(refused.exception),blocked['prune_refusal'])
+        self.assertEqual(tasks.read_task(self.root,task)['attempts'][-1]['placement'],member)
+
     def test_finished_anchor_is_never_pruned_as_an_ordinary_member(self):
         import placement
         world,task,worker=self.live_worker('hc');backend=self.authorization(task,'hc')['backend']

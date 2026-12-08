@@ -10,6 +10,7 @@ t50, t56, the anchors and the owner's own terminals; the aad0201b task record).
 import contextlib
 import copy
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import types
 import unittest
 from unittest.mock import patch
 
@@ -37,12 +39,36 @@ def status_text(detail):
     return status.get('state') if isinstance(status, dict) else status
 
 
+# `hc connect --session NS` for a fake hc binary: newline JSON-RPC over stdio, reads only
+# (hello, terminal.get, doc.get) from the directory World.export wrote; anything else is an error.
+CONNECT_SERVER = textwrap.dedent('''\
+    import json, sys
+    from pathlib import Path
+    directory = Path(sys.argv[1])
+    for line in sys.stdin:
+        request = json.loads(line)
+        method, params = request.get("method"), request.get("params") or {}
+        reply = {"jsonrpc": "2.0", "id": request.get("id")}
+        if method == "hello":
+            reply["result"] = json.loads((directory / "server.json").read_text())
+        elif method == "terminal.get" and (directory / ("get-%s.json" % params.get("terminal"))).is_file():
+            reply["result"] = json.loads((directory / ("get-%s.json" % params["terminal"])).read_text())
+        elif method == "doc.get":
+            reply["result"] = {"version": 7, "value": json.loads((directory / "doc.json").read_text())}
+        else:
+            reply["error"] = {"code": -32601, "message": "fixture is read-only: " + str(method)}
+        sys.stdout.write(json.dumps(reply) + "\\n")
+        sys.stdout.flush()
+''')
+
+
 class FakeHc:
     """`hc server status`, `hc ls --all --json` and `hc get --json` over a terminal table."""
 
     def __init__(self, core=CORE, session=SESSION):
         self.core, self.session = core, session
         self.terminals, self.calls, self.fail, self.proof_owner = {}, [], None, None
+        self.doc = {'spaces': []}
 
     def ls_entry(self, detail):
         entry = {key: detail[key] for key in ('address', 'cwd', 'state', 'turn') if key in detail}
@@ -76,19 +102,94 @@ class FakeHc:
             return copy.deepcopy(self.terminals[args[2]])
         raise AssertionError('unexpected hc call: ' + repr(argv))
 
+    def rpc(self, method, params):
+        """`hc connect` for placement.Connect: reads only; a write fails the test."""
+        self.calls.append(['rpc', method])
+        if self.fail and self.fail == 'connect':
+            raise ValueError('document transport closed; stop mutations')
+        if method == 'hello':
+            return {'core': {'id': self.core}}
+        if method == 'terminal.get':
+            return copy.deepcopy(self.terminals[params['terminal']])
+        if method == 'doc.get':
+            return {'version': 7, 'value': copy.deepcopy(self.doc)}
+        raise AssertionError('unexpected document RPC: ' + method)
+
+
+def write_receipt(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.write_text(json.dumps(value, indent=2))
+    return str(path), hashlib.sha256(path.read_bytes()).hexdigest()
+
 
 class World:
-    """Two ledger roots under a private HOME plus the fake hc terminal table."""
+    """Two ledger roots under a private HOME plus the fake hc terminal table.
 
-    def __init__(self, base):
-        self.home = Path(base) / 'home'
+    worker() also writes what placement-prune reads before it mutates, in the shapes
+    placement.py writes them: creation and native receipts with their hashes, the
+    worker-spaces.json group (one per root and owner) with a live anchor terminal, and
+    the herdr-app document with the anchor tab and one tab per worker.
+    """
+
+    def __init__(self, base, home=None):
+        self.home = Path(home) if home else Path(base) / 'home'
         self.v1 = self.home / '.local/state/chief-of-staff'
         self.v2 = self.home / '.local/state/chief-of-staff-v2'
         for root in (self.v1, self.v2):
-            root.mkdir(parents=True, mode=0o700)
+            root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.home = self.home.resolve()
+        self.v1, self.v2 = self.v1.resolve(), self.v2.resolve()
         self.hc = FakeHc()
         self.next_id = 0x1000
         self.clock = 1796664000000
+        self.groups = {}
+
+    def group(self, root, owner):
+        """The worker group of (root, owner): registry entry, anchor terminal and document space."""
+        found = self.groups.get((str(root), owner))
+        if found:
+            return found
+        key = hashlib.sha256(('%s|%s' % (root, owner)).encode()).hexdigest()
+        space = 'cos-workers-%s-g1' % key
+        address = 'ta%d' % (len(self.groups) + 1)
+        parent = owner.rpartition('#')[2]
+        created = self.created()
+        labels = {'herdr.space': space, 'herdr.tab': 'cos-anchor-' + key[:32], 'cos.owner': key,
+                  'cos.role': 'anchor'}
+        detail = self.hc_add(dict(address=address, name='cos-anchor-' + key[:16], keep=False, parent=parent,
+                                  state='live', status=None, reported=False, created_ms=created, pid=created % 100000,
+                                  argv=['/usr/bin/zsh'], labels=labels,
+                                  foreground=dict(pid=created % 100000, argv=['/usr/bin/zsh'])))
+        base = root / 'worker-spaces' / key / 'g1' / 'anchor'
+        native_path, native_sha = write_receipt(base.with_suffix('.native.json'), detail)
+        receipt, sha = write_receipt(base.with_suffix('.json'), {key: detail[key] for key in ('address', 'name', 'cwd')}
+                                     | {'state': 'live'})
+        anchor = dict(role='anchor', group_key=key, generation=1, pane=address, terminal_id=address,
+                      agent_name=detail['name'], cwd=detail['cwd'], parent=parent, expected_parent=parent,
+                      created_ms=created, core_id=CORE, workspace_id=space, tab_id=labels['herdr.tab'],
+                      labels=placement.allocator_labels(labels), creation_receipt=receipt, creation_sha256=sha,
+                      native_receipt=native_path, native_sha256=native_sha)
+        found = dict(key=key, generation=1, workspace_id=space, name='cos workers', cwd='/home/fixture',
+                     anchor=anchor, members=[], state='active', history=[], root=root)
+        self.groups[(str(root), owner)] = found
+        self.hc.doc['spaces'].append(dict(id=space, name='cos workers', folder='/home/fixture', tabs=[]))
+        self.place_tab(space, anchor['tab_id'], address)
+        self.save_registry(root)
+        return found
+
+    def place_tab(self, space, tab_id, address):
+        """Put address in its own tab of space, dropping any older tab that showed the same address."""
+        for item in self.hc.doc['spaces']:
+            item['tabs'] = [tab for tab in item['tabs']
+                            if address not in [leaf for _, leaf in placement.leaves(tab['root'])]]
+        target = next(item for item in self.hc.doc['spaces'] if item['id'] == space)
+        target['tabs'].append(dict(id=tab_id, name=tab_id, root=dict(id='row-' + tab_id, type='row', children=[
+            dict(id='pane-' + address, type='block', content=dict(terminal=address))])))
+
+    def save_registry(self, root):
+        groups = {item['key']: {k: v for k, v in item.items() if k != 'root'}
+                  for item in self.groups.values() if item['root'] == root}
+        (root / 'worker-spaces.json').write_text(json.dumps(dict(version=1, groups=groups), indent=2))
 
     def created(self):
         self.clock += 1000
@@ -126,20 +227,29 @@ class World:
         return detail
 
     def worker(self, address, task_state, owner, root=None, hc_state='live', status='done',
-               slug='agy-trust', attempt_change=None, task_change=None, argv_root=None):
-        """A placed hc worker of one ledger task, both sides agreeing as in the t4z record."""
-        root = root or self.v1
+               slug='agy-trust', attempt_change=None, task_change=None, argv_root=None, receipts=True):
+        """A placed hc worker of one ledger task, both sides agreeing as in the t4z record.
+
+        receipts=False leaves out the creation receipts and the registry entry, as in the
+        review's recurring-block case: placement-prune then refuses "missing creation receipt".
+        """
+        root = Path(root or self.v1)
         task_id = self.task_id()
         name = 'cos-%s-%s-1' % (slug, task_id[:8])
         parent = owner.rpartition('#')[2]
         allocation = task_id + task_id
         created = self.created()
-        member = dict(allocation_id=allocation, group_key='d86b1bc6', generation=1, role='worker',
+        group = self.group(root, owner) if receipts and root.is_relative_to(self.home) else None
+        key = group['key'] if group else 'd86b1bc6'
+        space = group['workspace_id'] if group else 'cos-workers-d86b1bc6-g1'
+        labels = {'herdr.space': space, 'herdr.tab': 'cos-tab-' + allocation, 'cos.owner': key,
+                  'cos.allocation': allocation}
+        member = dict(allocation_id=allocation, group_key=key, generation=1, role='worker',
                       task_id=task_id, attempt=1, creator_owner=owner,
                       target=dict(route='hc', session=SESSION, socket_or_core=CORE, machine_id=None),
                       agent_name=name, kind='claude', pane=address, terminal_id=address, core_id=CORE,
-                      created_ms=created, parent=parent, expected_parent=parent,
-                      labels={'cos.allocation': allocation, 'cos.owner': 'd86b1bc6'},
+                      created_ms=created, parent=parent, expected_parent=parent, cwd='/home/fixture',
+                      workspace_id=space, tab_id=labels['herdr.tab'], labels=dict(labels),
                       creation_receipt=str(root / task_id / 'placement-1' / (allocation + '.json')))
         attempt = dict(number=1, route='hc', kind='claude', pane=address, terminal_id=address, agent=name,
                        requested_model='opus', model='opus', observed_model='claude-opus-5-5',
@@ -151,17 +261,25 @@ class World:
                     attempts=[attempt], history=[])
         task.update(task_change or {})
         (root / task_id).mkdir(mode=0o700)
-        (root / task_id / 'task.json').write_text(json.dumps(task, indent=2))
-        self.hc_add(dict(
+        detail = self.hc_add(dict(
             address=address, name=name, keep=False, parent=parent, state=hc_state, created_ms=created,
             status={'app': 'claude-code', 'state': status} if hc_state == 'live' and status else None,
-            labels={'cos.allocation': allocation, 'cos.owner': 'd86b1bc6',
-                    'herdr.space': 'cos-workers-d86b1bc6-g1', 'herdr.tab': 'cos-tab-' + allocation},
+            labels=labels, cwd='/home/fixture',
             argv=['/usr/bin/env', '-u', 'CLAUDE_CODE_EFFORT_LEVEL', '-u', 'COS_CONTROLLER_PANE',
                   'CLAUDE_CODE_DISABLE_CLAUDE_MDS=1', 'PATH=/usr/bin:/bin',
                   'COS_WORKER_TASK_ID=' + task_id, 'COS_WORKER_ATTEMPT=1',
                   'COS_STATE_DIR=' + str(argv_root or root), 'claude', '--name', name, '--model', 'opus',
                   'You are the worker for Chief of Staff task %s attempt 1 (x=1).' % task_id]))
+        if group:
+            native = dict(detail, state='live', status=None, finished_ms=None)
+            path = Path(member['creation_receipt'])
+            member['native_receipt'], member['native_sha256'] = write_receipt(path.with_suffix('.native.json'), native)
+            member['creation_receipt'], member['creation_sha256'] = write_receipt(
+                path, {key: native[key] for key in ('address', 'name', 'cwd', 'state')})
+            group['members'] = [item for item in group['members'] if item['pane'] != address] + [member]
+            self.place_tab(space, member['tab_id'], address)
+            self.save_registry(root)
+        (root / task_id / 'task.json').write_text(json.dumps(task, indent=2))
         return task_id
 
     def outside(self, address, parent, status='done', hc_state='live', outcome=None, labels=None,
@@ -191,10 +309,27 @@ class World:
     @contextlib.contextmanager
     def patched(self):
         with patch.object(placement, 'native', self.hc.native), \
+                patch.object(placement.Connect, '__enter__', lambda connection: connection), \
+                patch.object(placement.Connect, '__exit__', lambda *args: None), \
+                patch.object(placement.Connect, 'request', lambda connection, method, params: self.hc.rpc(
+                    method, params)), \
                 patch.object(Path, 'home', return_value=self.home), \
                 patch.dict(os.environ, {'HOME': str(self.home)}):
-            os.environ.pop('HC_SOCKET', None)
+            for key in ('HC_SOCKET', 'COS_CALLER_CONTEXT'):
+                os.environ.pop(key, None)
             yield
+
+    def export(self, directory):
+        """Pre-rendered answers for a fake `hc` binary: server.json, ls.json, get-<address>.json, doc.json."""
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / 'server.json').write_text(json.dumps({'core': {'id': self.hc.core}}))
+        (directory / 'ls.json').write_text(json.dumps(self.hc.native(['hc', 'ls', '--all', '--json'],
+                                                                     env={'HC_SESSION': self.hc.session})))
+        for address, detail in self.hc.terminals.items():
+            (directory / ('get-%s.json' % address)).write_text(json.dumps(detail))
+        (directory / 'doc.json').write_text(json.dumps(self.hc.doc))
+        (directory / 'connect.py').write_text(CONNECT_SERVER)
 
     def report(self, caller, address=None):
         self.hc.proof_owner = caller
@@ -355,9 +490,21 @@ class RetirableClassTest(unittest.TestCase):
         self.world.worker('t33', 'needs-user', T4T, task_change={'worker_settled': False})
         classes = self.world.classes(T4T)
         self.assertEqual([classes[a] for a in ('t30', 't31', 't32', 't33')],
-                         ['gate-blocked:receive', 'gate-blocked:cancel', 'gate-blocked:receive',
+                         ['gate-blocked:receive', 'gate-blocked:inspect', 'gate-blocked:receive',
                           'gate-blocked:settle'])
-        self.assertIn('--state cancelled', self.world.row(T4T, 't31')['next'])
+
+    def test_t12_queued_running_or_retry_worker_is_inspect_never_a_cancellation(self):
+        """Review N1: an idle worker of a live task may be waiting on a question; cancelling is the owner's call."""
+        for index, state in enumerate(('queued', 'running', 'retry')):
+            with self.subTest(state=state):
+                address = 't3%s' % 'abc'[index]
+                self.world.worker(address, state, T4T, status='idle', task_change={'envelope_receipt': None})
+                row = self.world.row(T4T, address)
+                self.assertEqual(row['class'], 'gate-blocked:inspect')
+                self.assertTrue(row['next'].startswith(tasks.INSPECT), row['next'])
+                self.assertIn('owner decision', row['next'])
+                self.assertNotIn('--state cancelled', row['next'])
+                self.assertNotIn('tasks.py', row['next'])
 
     def test_t14_worker_root_is_read_from_its_argv_within_the_allow_list(self):
         v2_task = self.world.worker('t4s', 'accepted', T4T, root=self.world.v2)
@@ -446,11 +593,282 @@ class RetirableClassTest(unittest.TestCase):
             self.assertEqual({address: view[address] for address in ('t3x', 't4f', 't4v', 't4y')},
                              dict.fromkeys(('t3x', 't4f', 't4v', 't4y'), 'anchor'))
             self.assertFalse(set(view) & {'t3f', 't3j', 't3p', 't4t', 't4x', 't45', 't3y', 't53'})
-            self.assertEqual(len(view), 19)
+            # 19 terminals of the incident plus the anchor of each worker group the fixture records.
+            groups = {group['anchor']['pane'] for group in world.groups.values()}
+            self.assertEqual({address: view[address] for address in groups}, dict.fromkeys(groups, 'anchor'))
+            self.assertEqual(len(view), 19 + len(groups))
         self.assertEqual({a for a, c in views[T4X].items() if c in RETIRE}, {'t4z', 't51', 't52', 't5w'})
         self.assertEqual({a for a, c in views[T4T].items() if c in RETIRE}, {'t4w', 't50'})
         self.assertEqual({a for a, c in views[T4X].items() if c == 'foreign'},
                          {'t4w', 't50', 't54', 't56', 't57', 't5v'})
+
+
+
+class RetirablePruneTest(unittest.TestCase):
+    """B1 (review e11d7ad4783b4811): a row placement-prune would refuse is gate-blocked:prune, never a retire class."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='retirable-prune-')
+        self.addCleanup(self.tmp.cleanup)
+        self.worlds = 0
+
+    def fresh(self):
+        self.worlds += 1
+        world = World(Path(self.tmp.name) / str(self.worlds))
+        for address in ('t3j', 't4t', 't4x'):
+            world.controller(address)
+        return world
+
+    def group(self, world, owner=T4T):
+        return world.groups[(str(world.v1), owner)]
+
+    def edit_json(self, path, change):
+        value = json.loads(path.read_text())
+        change(value)
+        path.write_text(json.dumps(value, indent=2))
+
+    def assert_prune_blocked(self, world, address, refusal):
+        row = world.row(T4T, address)
+        self.assertEqual((row['class'], row['gate']), ('gate-blocked:prune', 'prune'), row)
+        self.assertIn(refusal, row['prune_refusal'])
+        self.assertTrue(row['next'].startswith(tasks.INSPECT), row['next'])
+        self.assertNotIn('retire-worker.sh', row['next'])
+        self.assertNotIn(address, [item['address'] for item in world.report(T4T)['retire']])
+
+    def test_t44_prune_ready_rows_stay_retire_classes_and_hc_sees_only_reads(self):
+        world = self.fresh()
+        task = world.worker('t60', 'accepted', T4T)
+        world.worker('t50', 'cancelled', T4T, hc_state='finished', status=None)
+        report = world.report(T4T)
+        self.assertEqual({row['address']: row['class'] for row in report['retire']},
+                         {'t60': 'retire-now', 't50': 'retire-finished'})
+        self.assertEqual(world.row(T4T, 't60')['next'], retire_command(task, T4T, 't60'))
+        verbs = {tuple(call[1:3]) for call in world.hc.calls if call[0] == 'hc'}
+        self.assertEqual(verbs, {('server', 'status'), ('ls', '--all'), ('get', '--json')})
+        self.assertEqual({call[1] for call in world.hc.calls if call[0] == 'rpc'}, {'hello', 'terminal.get', 'doc.get'})
+
+    def test_t44_each_prune_refusal_makes_the_row_gate_blocked_prune(self):
+        """One row per refusal placement-prune makes before it mutates (placement.prune_preconditions,
+        Hc.prune_check and Hc.prune_layout)."""
+        def receipt(world, task):
+            world.edit_task(task, placement={'creation_sha256': None})
+
+        def native_hash(world, task):
+            member = json.loads((world.v1 / task / 'task.json').read_text())['attempts'][-1]['placement']
+            Path(member['native_receipt']).write_text('{}')
+
+        def generation(world, task):
+            self.edit_json(world.v1 / 'worker-spaces.json',
+                           lambda value: value['groups'][self.group(world)['key']].update(generation=2))
+
+        def registry_group(world, task):
+            self.edit_json(world.v1 / 'worker-spaces.json', lambda value: value['groups'].clear())
+
+        def anchor_gone(world, task):
+            del world.hc.terminals[self.group(world)['anchor']['pane']]
+
+        def anchor_finished(world, task):
+            world.hc.terminals[self.group(world)['anchor']['pane']]['state'] = 'finished'
+
+        def anchor_busy(world, task):
+            terminal = world.hc.terminals[self.group(world)['anchor']['pane']]
+            terminal['foreground'] = dict(pid=terminal['pid'] + 1, argv=['vim'])
+
+        def anchor_agent(world, task):
+            world.hc.terminals[self.group(world)['anchor']['pane']]['reported'] = True
+
+        def moved(world, task):
+            space = world.hc.doc['spaces'][0]
+            tab = next(item for item in space['tabs'] if 't60' in str(item))
+            space['tabs'].remove(tab)
+            world.hc.doc['spaces'].append(dict(id='elsewhere', name='x', folder='/', tabs=[tab]))
+
+        def split_tab(world, task):
+            tab = next(item for item in world.hc.doc['spaces'][0]['tabs'] if 't60' in str(item))
+            tab['root']['children'].append(dict(id='pane-user', type='block', content=dict(mod='viewer')))
+
+        def drifted(world, task):
+            world.hc.terminals['t60']['cwd'] = '/elsewhere'
+
+        def controller_group(world, task):
+            world.hc.terminals['t4t']['labels']['herdr.space'] = self.group(world)['workspace_id']
+
+        def other_controller(world, task):  # a controller known only from a task owner in the root
+            other = world.v1 / 'aad0201bffff0001'
+            other.mkdir(mode=0o700)
+            (other / 'task.json').write_text(json.dumps(dict(id=other.name, owner=T4X, state='running'), indent=2))
+            world.hc.terminals['t4x']['labels']['herdr.space'] = self.group(world)['workspace_id']
+
+        cases = [('receipt', receipt, 'missing creation receipt or hash'),
+                 ('native receipt', native_hash, 'creation receipt hash changed'),
+                 ('generation', generation, 'ambiguous/missing historical generation'),
+                 ('registry group', registry_group, 'allocation group is absent from registry'),
+                 ('anchor gone', anchor_gone, 'retained anchor is absent'),
+                 ('anchor finished', anchor_finished, 'retained anchor is absent'),
+                 ('anchor busy', anchor_busy, 'anchor shell/foreground/location changed'),
+                 ('anchor agent', anchor_agent, 'live_agent'),
+                 ('moved tab', moved, 'moved allocations are excluded from automatic retirement'),
+                 ('split tab', split_tab, 'foreign/mod/split/unrecognized tree in owned space'),
+                 ('identity', drifted, 'hc native identity/labels/notification differs from receipt'),
+                 ('controller group', controller_group, 'controller group cannot be pruned'),
+                 ('another controller in the group', other_controller, 'controller group cannot be pruned')]
+        for name, change, refusal in cases:
+            with self.subTest(refusal=name):
+                world = self.fresh()
+                task = world.worker('t60', 'accepted', T4T)
+                self.assertEqual(world.row(T4T, 't60')['class'], 'retire-now')
+                change(world, task)
+                self.assert_prune_blocked(world, 't60', refusal)
+
+    def test_t44_quick_controller_scan_matches_the_full_scan(self):
+        """retirable reads the root once through _task_records (controller_spaces quick=True); every
+        answer, or the refusal, is the one placement-prune's full read_bytes scan gives."""
+        world = self.fresh()
+        world.worker('t60', 'accepted', T4T)
+        backend = types.SimpleNamespace(controller='t4t', target=dict(route='hc', session=SESSION))
+        inventory = dict(panes={key: dict(workspace_id='space-' + key) for key in ('t4t', 't4x', 't7a', 't7b')},
+                         terminals={})
+
+        def task(name, body):
+            (world.v1 / name).mkdir(mode=0o700, exist_ok=True)
+            (world.v1 / name / 'task.json').write_text(body)
+
+        def same(label):
+            answers = []
+            for quick in (False, True):
+                try:
+                    answers.append(('spaces', sorted(placement.controller_spaces(world.v1, backend, inventory,
+                                                                                 quick=quick))))
+                except Exception as error:  # noqa: BLE001 - the refusal itself is compared
+                    answers.append(('refused', type(error).__name__))
+            self.assertEqual(answers[0], answers[1], label)
+            return answers[1]
+
+        self.assertEqual(same('baseline'), ('spaces', ['space-t4t']))
+        task('.hidden-dir', json.dumps(dict(owner='hc:%s#t7a' % SESSION)))
+        task('escaped', '{"owner": "hc:%s\\u0023t7b"}' % SESSION)
+        (world.v1 / 'not-a-dir').write_text('{}')
+        (world.v1 / 'no-task').mkdir(mode=0o700)
+        self.assertEqual(same('hidden dir and escaped owner'), ('spaces', ['space-t4t', 'space-t7a', 'space-t7b']))
+        for label, build, refusal in (
+                ('linked task dir', lambda: (world.v1 / 'linked').symlink_to(world.v1 / 'escaped'), 'ValueError'),
+                ('linked task.json', lambda: (world.v1 / 'link-file').mkdir(mode=0o700) or
+                 (world.v1 / 'link-file' / 'task.json').symlink_to(world.v1 / 'escaped' / 'task.json'), 'ValueError'),
+                ('task.json is a directory', lambda: (world.v1 / 'dir-file' / 'task.json').mkdir(parents=True),
+                 'IsADirectoryError'),
+                ('not JSON', lambda: task('broken', '{"owner": "hc:x#t1"'), 'JSONDecodeError'),
+                ('not an object', lambda: task('listed', '[]'), 'AttributeError'),
+                ('owner not a string', lambda: task('nulled', '{"owner": null}'), 'AttributeError')):
+            with self.subTest(case=label):
+                build()
+                try:
+                    self.assertEqual(same(label), ('refused', refusal))
+                finally:
+                    for leftover in ('linked', 'link-file', 'dir-file', 'broken', 'listed', 'nulled'):
+                        path = world.v1 / leftover
+                        if path.is_symlink():
+                            path.unlink()
+                        elif path.exists():
+                            shutil.rmtree(path)
+        self.assertEqual(same('cleaned'), ('spaces', ['space-t4t', 'space-t7a', 'space-t7b']))
+
+    def test_t44_recurring_block_case_is_gate_blocked_prune(self):
+        """The review's repro-recurring-block.sh shape: accepted task, finished t50, no creation receipt."""
+        world = self.fresh()
+        world.worker('t50', 'accepted', T4T, hc_state='finished', status=None, receipts=False)
+        self.assert_prune_blocked(world, 't50', 'missing creation receipt or hash')
+        self.assertEqual(world.report(T4T)['retire'], [])
+
+    def test_t44_a_backend_that_cannot_be_read_blocks_every_candidate(self):
+        for name in ('owner finished', 'document'):
+            with self.subTest(failure=name):
+                world = self.fresh()
+                world.worker('t60', 'accepted', T4T)
+                world.worker('t61', 'cancelled', T4T, status='idle')
+                if name == 'owner finished':
+                    world.hc.terminals['t4t'].update(state='finished', status=None)
+                else:
+                    world.hc.fail = 'connect'
+                report = world.report(T4T)
+                self.assertEqual(report['retire'], [])
+                for address in ('t60', 't61'):
+                    self.assertEqual(world.row(T4T, address)['class'], 'gate-blocked:prune')
+
+    def test_t44_the_prune_check_backend_refuses_every_write(self):
+        world = self.fresh()
+        world.worker('t60', 'accepted', T4T)
+        with world.patched():
+            backend = tasks.SnapshotHc(T4T, SESSION, {})
+            for argv in (('kill', 't60'), ('rm', 't60'), ('run', '--json'), ('label', 't60', 'k=v'),
+                         ('send', 't60', 'x')):
+                with self.subTest(verb=argv[0]):
+                    with self.assertRaises(ValueError):
+                        backend.call(*argv)
+        self.assertFalse([call for call in world.hc.calls if call[0] == 'hc' and call[1] not in ('server', 'ls', 'get')])
+
+    def test_t44_retirable_names_no_refusal_of_its_own(self):
+        """The refusals come from placement.py, which placement-prune runs too: tasks.py copies none of them."""
+        source = (SCRIPTS / 'tasks.py').read_text()
+        for refusal in ('retained anchor is absent', 'controller group cannot be pruned', 'missing creation receipt',
+                        'moved allocations are excluded', 'prune target differs'):
+            self.assertNotIn(refusal, source)
+
+
+class InventoryConsistencyTest(unittest.TestCase):
+    """Review N3: retirable's own hc read fails closed on an incomplete or changing list."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='retirable-inventory-')
+        self.addCleanup(tmp.cleanup)
+        self.world = World(tmp.name)
+        for address in ('t3j', 't4t'):
+            self.world.controller(address)
+        self.world.worker('t60', 'accepted', T4T)
+
+    def broken(self, change):
+        native = self.world.hc.native
+
+        def answer(argv, env=None, raw=False, timeout=10):
+            value = native(argv, env, raw, timeout)
+            return change(list(argv), value)
+        return answer
+
+    def test_n3_incomplete_duplicate_or_changing_lists_raise(self):
+        def hidden(argv, value):
+            return dict(value, hidden_finished=1) if argv[1:3] == ['ls', '--all'] else value
+
+        def duplicate(argv, value):
+            if argv[1:3] == ['ls', '--all']:
+                value['terminals'].append(dict(value['terminals'][-1]))
+            return value
+
+        def state(argv, value):
+            return dict(value, state='finished') if argv[1:3] == ['get', '--json'] and argv[3] == 't60' else value
+
+        def name(argv, value):
+            return dict(value, name='cos-other') if argv[1:3] == ['get', '--json'] and argv[3] == 't60' else value
+
+        for label, change, message in (('hidden finished', hidden, 'incomplete hc terminal list'),
+                                       ('duplicate', duplicate, 'duplicate hc terminal address'),
+                                       ('state', state, 'changed while it was listed'),
+                                       ('name', name, 'changed while it was listed')):
+            with self.subTest(label), self.world.patched(), patch.object(placement, 'native', self.broken(change)):
+                with self.assertRaises(ValueError) as caught:
+                    tasks.retirable(T4T, SESSION)
+                self.assertIn(message, str(caught.exception))
+        with self.world.patched(), patch.dict(os.environ, {'HC_SOCKET': '/tmp/other.sock'}):
+            with self.assertRaises(ValueError) as caught:
+                tasks.retirable(T4T, SESSION)
+            self.assertIn('HC_SOCKET', str(caught.exception))
+        self.assertEqual(self.world.row(T4T, 't60')['class'], 'retire-now')
+
+    def test_n3_a_terminal_neither_live_nor_finished_is_ambiguous(self):
+        for state in ('starting', 'exited', None):
+            with self.subTest(state=state):
+                self.world.hc.terminals['t60']['state'] = state
+                row = self.world.row(T4T, 't60')
+                self.assertEqual(row['class'], 'ambiguous')
+                self.assertTrue(row['next'].startswith(tasks.INSPECT))
 
 
 FAKE_HC_BINARY = textwrap.dedent('''\
@@ -467,6 +885,15 @@ FAKE_HC_BINARY = textwrap.dedent('''\
         print(json.dumps(world["ls"]))
     elif args[:2] == ["get", "--json"] and args[2] in world["terminals"]:
         print(json.dumps(world["terminals"][args[2]]))
+    elif args == ["connect", "--session", "default"]:
+        for line in sys.stdin:
+            request = json.loads(line)
+            method, params = request["method"], request.get("params") or {}
+            result = {"hello": lambda: {"core": {"id": world["core"]}},
+                      "terminal.get": lambda: world["terminals"][params["terminal"]],
+                      "doc.get": lambda: {"version": 7, "value": world["doc"]}}[method]()
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}) + "\\n")
+            sys.stdout.flush()
     else:
         sys.exit(64)
 ''')
@@ -484,7 +911,7 @@ class RetirableCliTest(unittest.TestCase):
             self.world.controller(address)
         self.task = self.world.worker('t60', 'accepted', T4T)
         self.world.outside('t56', 't4t', outcome='accepted')
-        dump = dict(core=CORE, terminals=self.world.hc.terminals,
+        dump = dict(core=CORE, terminals=self.world.hc.terminals, doc=self.world.hc.doc,
                     ls=self.world.hc.native(['hc', 'ls', '--all', '--json'], env={'HC_SESSION': SESSION}))
         (self.base / 'world.json').write_text(json.dumps(dump))
         bindir = self.base / 'bin'
@@ -515,7 +942,7 @@ class RetirableCliTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual({row['address']: row['class'] for row in report['terminals']},
-                         {'t60': 'retire-now', 't56': 'retire-outside'})
+                         {'t60': 'retire-now', 't56': 'retire-outside', 'ta1': 'anchor'})
         self.assertTrue(report['read_only'])
         self.assertEqual(self.snapshot(), before)
         self.assertFalse((self.world.v1 / '.lock').exists())
@@ -524,10 +951,21 @@ class RetirableCliTest(unittest.TestCase):
         before = self.snapshot()
         with lock.open('a') as held:
             fcntl.flock(held, fcntl.LOCK_EX)
-            started = self.run_cli('--address', 't60')
+            started = self.run_cli()
+            with self.world.patched(), patch.object(placement, '_helper_resolver', self.resolver(T4T)):
+                single = tasks.retirable(T4T, SESSION, 't60')
         self.assertEqual(started.returncode, 0, started.stderr)
-        self.assertEqual([row['class'] for row in json.loads(started.stdout)['terminals']], ['retire-now'])
+        self.assertEqual([row['class'] for row in single['terminals']], ['retire-now'])
         self.assertEqual(self.snapshot(), before)
+
+    def resolver(self, owner, calls=None, method='hc-foreground-ancestry'):
+        """The managed caller-context helper (placement._helper_resolver), answering for owner."""
+        def resolve(action):
+            if calls is not None:
+                calls.append(action)
+            return dict(verified=True, owner=owner, server=SESSION, terminal_id=owner.rpartition('#')[2],
+                        method=method)
+        return resolve
 
     def test_t17_hc_error_fails_closed_with_no_candidates(self):
         for failing in ('ls', 'get', 'server'):
@@ -538,12 +976,28 @@ class RetirableCliTest(unittest.TestCase):
                 self.assertIn('error', json.loads(result.stderr))
 
     def test_t17_address_mode_requires_the_verified_caller(self):
-        wrong = self.base / 'wrong-caller.py'
-        wrong.write_text('import json\nprint(json.dumps({"verified": True, "owner": "hc:default#t4x"}))\n')
-        result = self.run_cli('--address', 't60', env=dict(self.env, COS_CALLER_CONTEXT=str(wrong)))
+        for owner, method in (('hc:default#t4x', 'hc-foreground-ancestry'), (T4T, 'session-visual-challenge')):
+            with self.subTest(owner=owner, method=method), self.world.patched(), \
+                    patch.object(placement, '_helper_resolver', self.resolver(owner, method=method)):
+                with self.assertRaises(ValueError):
+                    tasks.retirable(T4T, SESSION, 't60')
+        with self.world.patched(), patch.object(placement, '_helper_resolver', self.resolver(T4T)):
+            with self.assertRaises(ValueError):
+                tasks.retirable(T4T, SESSION, 't99')
+
+    def test_t17_address_mode_refuses_a_substituted_proof_provider(self):
+        """Review N4: COS_CALLER_CONTEXT may name any program, so --address refuses it, as resolve_helper_caller does."""
+        result = self.run_cli('--address', 't60')
         self.assertEqual((result.returncode, result.stdout), (1, ''))
-        absent = self.run_cli('--address', 't99')
-        self.assertEqual((absent.returncode, absent.stdout), (1, ''))
+        self.assertIn('substituted proof provider', json.loads(result.stderr)['error'])
+        calls = []
+        with self.world.patched(), patch.object(placement, '_helper_resolver', self.resolver(T4T, calls)), \
+                patch.dict(os.environ, {'COS_CALLER_CONTEXT': str(self.base / 'caller-context.py')}):
+            with self.assertRaises(ValueError):
+                tasks.retirable(T4T, SESSION, 't60')
+        self.assertEqual(calls, [])
+        listed = self.run_cli()
+        self.assertEqual(listed.returncode, 0, listed.stderr)
 
 
 if __name__ == '__main__':
