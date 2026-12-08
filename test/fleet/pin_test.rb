@@ -86,7 +86,7 @@ class Seat
 
   def create
     FileUtils.mkdir_p([setup, "#{home}/contracts", "#{home}/scripts", "#{fake}/bin", "#{dir}/tmp"])
-    %w[bin/fleet-pin bin/fleet-plan lib/fleet roles cookbooks/ssh-keys/files/aws-config.json .github/workflows/test-setup.yml].each do |rel|
+    %w[bin/fleet-pin bin/fleet-plan lib/fleet roles cookbooks/ssh-keys/files/aws-config.json .github/workflows].each do |rel|
       FileUtils.mkdir_p(File.dirname("#{setup}/#{rel}"))
       FileUtils.cp_r("#{FleetTest::ROOT}/#{rel}", "#{setup}/#{rel}")
     end
@@ -434,7 +434,7 @@ RULES = {
   "a push machine without a user" => ["converge must be", ->(m) { m["host-g"]["converge"] = { "mode" => "push" } }],
   "no hostname" => ["hostnames must be", ->(m) { m["host-g"]["hostnames"] = [] }],
   "an upper-case hostname" => ["hostnames must be", ->(m) { m["host-g"]["hostnames"] = ["Host-G"] }],
-  "one hostname on two machines" => ["hostname host-g belongs to", ->(m) { m["host-h"]["hostnames"] << "host-g" }],
+  "one hostname on two machines" => ["host-g and host-h have the same hostname", ->(m) { m["host-h"]["hostnames"] << "host-g" }],
   "a managed phone" => ["is never managed", ->(m) { m["host-i"]["kind"] = "ios-client" }],
   "an unmanaged machine with roles" => ["not managed, but carries", ->(m) { m["host-i"]["managed"] = false }],
   "provides on a managed machine" => ["provides is only for", ->(m) { m["host-i"]["provides"] = [] }],
@@ -761,6 +761,12 @@ FleetTest.check("T4-10 --oidc uses the job's credentials, reads only the version
   end
 end
 
+# A base in which dev-workstation may move: only the seat guard is left to refuse.
+def movable_seat(s)
+  s.role("dev-workstation") { |r| r["movable"] = true }
+  s.commit(s.setup, "dev-workstation may move")
+end
+
 # Acceptance note 1: a consistent pair written by hand passes the offline check,
 # so CI repeats the comparisons of step 7 against the pin before it.
 def by_hand(machines)
@@ -781,13 +787,36 @@ end
 FleetTest.check("T4-10 verify --online --base refuses the seat change a hand-written pin makes") do
   machines = Seat.machines
   machines["host-a"]["roles"].reject! { |e| e["role"] == "dev-workstation" }
-  refused(by_hand(machines) { |s| s.role("dev-workstation") { |r| r["movable"] = true } }, "canary host-a loses dev-workstation")
+  refused(by_hand(machines) { |s| movable_seat(s) }, "canary host-a loses dev-workstation")
 end
 FleetTest.check("T4-10 verify --online --base prints the difference and passes a change no rule forbids") do
   machines = Seat.machines
   machines["host-i"]["hostnames"] << "host-i-new"
   result = by_hand(machines)
-  passed(result, "OK: every managed machine resolves") && result[1].include?("  host-i\thostnames\t")
+  passed(result, "OK: every managed machine resolves") && result[1].include?("  host-i\thostnames\n")
+end
+# CI logs and pull requests are public; the prompt is not.
+FleetTest.check("T4-10 verify --online names the changed fields without a value, in CI and on the seat; the prompt shows the values") do
+  seat("pinned") do |s|
+    old = Seat.machines["host-g"]
+    machines = Seat.machines
+    g = machines["host-g"]
+    g["ip"] = "203.0.113.77"
+    g["hostnames"] = ["host-g-renamed"]
+    g["converge"] = { "mode" => "push", "user" => "converge-user-x" }
+    g["ring"] = "early"
+    g["roles"].find { |e| e["role"] == "lxc-base" }["params"]["journald_system_max_use"] = "777M"
+    values = ["203.0.113.77", "host-g-renamed", "converge-user-x", "777M", old["ip"]]
+    s.bind(machines)
+    s.publish(8, machines)
+    prompt = s.type("8", "--version", "8")
+    s.commit(s.setup, "pin 8")
+    ci = s.run("verify", "--online", "--oidc", "--base", "HEAD^1")
+    seat = s.run("verify", "--online", "--render", "--base", "HEAD^1")
+    fields = %w[ring ip hostnames converge roles].map { |f| "  host-g\t#{f}\n" }.join
+    [ci, seat].all? { |r| passed(r, fields) && (values.none? { |v| r[1].include?(v) } || show(r[1])) } &&
+      (values.all? { |v| prompt[1].include?(v) } || show(prompt[1]))
+  end
 end
 FleetTest.check("T4-10 verify --online refuses a machine whose shim passes another slice") do
   seat("pinned") do |s|
@@ -929,14 +958,50 @@ offline_refuses("a role deleted with its summary entry, and only the version rai
 offline_refuses("the same with the digest changed, but not the commit", "inventory.version changes but home_monitor_commit does not") { |s| drop_role(s, version: 8, sha256: "a" * 64) { |p| p["inputs"]["devices_json_sha256"] = "b" * 64 } }
 offline_refuses("the same with the digest changed, but no input", "inventory.version changes but no inputs digest does") { |s| drop_role(s, version: 8, sha256: "a" * 64) { |p| p["home_monitor_commit"] = "b" * 40 } }
 offline_refuses("the digest changed for the same version", "inventory.sha256 changes but inventory.version does not") { |s| drop_role(s, sha256: "a" * 64) }
-FleetTest.check("T4-9 limit (Q13): the same with the digest, the commit and an input changed passes offline") do
-  passed(pull_request { |s| drop_role(s, version: 8, sha256: "a" * 64) { |p| p["inputs"]["devices_json_sha256"] = "b" * 64; p["home_monitor_commit"] = "b" * 40 } }, "follows the pin rules")
-end
 
 def accept_four(s)
   path = "#{s.setup}/lib/fleet/inventory.rb"
   File.write(path, File.read(path).sub("ACCEPTED_SCHEMAS = [3]", "ACCEPTED_SCHEMAS = [3, 4]"))
 end
+
+# Each value that follows from the version, changed alone with a well-formed pair.
+{
+  "inventory.bytes" => ->(p, _s) { p["inventory"]["bytes"] += 1 },
+  "inventory.sha256" => ->(p, s) { s["inventory_sha256"] = p["inventory"]["sha256"] = "a" * 64 },
+  "home_monitor_commit" => ->(p, _s) { p["home_monitor_commit"] = "b" * 40 },
+  "inputs.devices_json_sha256" => ->(p, _s) { p["inputs"]["devices_json_sha256"] = "b" * 64 },
+  "inputs.role_catalog_sha256" => ->(p, _s) { p["inputs"]["role_catalog_sha256"] = "b" * 64 },
+  "inputs.renderer_sha256" => ->(p, _s) { p["inputs"]["renderer_sha256"] = "b" * 64 },
+  "pinned_roles_sha256" => ->(_p, s) { s["machines_by_kind"]["macos"]["active"] = 2 },
+}.each do |field, change|
+  offline_refuses("#{field} changed alone", "refused: #{field} changes but inventory.version does not") { |s| edit_pair(s, &change) }
+end
+FleetTest.check("T4-9 refused: inventory.schema changed alone") do
+  seat("pinned") do |s|
+    accept_four(s)
+    s.commit(s.setup, "accept schema 4")
+    edit_pair(s) { |p, _| p["inventory"]["schema"] = 4 }
+    s.commit(s.setup, "schema alone")
+    refused(s.run("verify", "--offline", "--base", "HEAD^1"), "refused: inventory.schema changes but inventory.version does not")
+  end
+end
+
+# Note B5: the holders of an immovable role change by its role file too.
+offline_refuses("a pinned movable: false role made movable", "role dev-workstation is pinned as movable: false and becomes movable") { |s| s.role("dev-workstation") { |r| r["movable"] = true } }
+offline_refuses("a pinned movable: false role given a baseline", "role dev-workstation is pinned as movable: false and gains a baseline") { |s| s.role("dev-workstation") { |r| r["baseline"] = { "kind" => ["lxc"] } } }
+FleetTest.check("T4-9 passes: a movable role made movable: false, and an unpinned role made movable") do
+  passed(pull_request { |s| s.role("lxc-base") { |r| r["movable"] = false } }, "follows the pin rules") && seat("pinned") do |s|
+    unpinned = Dir.glob("#{s.setup}/roles/*/role.json").map { |f| JSON.parse(File.read(f)) }.find { |r| r["movable"] == false && !s.summary["roles"].key?(r["name"]) }
+    raise "the fixture pins every immovable role" unless unpinned
+    s.role(unpinned["name"]) { |r| r["movable"] = true }
+    s.commit(s.setup, "change")
+    passed(s.run("verify", "--offline", "--base", "HEAD^1"), "follows the pin rules")
+  end
+end
+FleetTest.check("T4-9 limit (Q13): the same with the digest, the commit and an input changed passes offline") do
+  passed(pull_request { |s| drop_role(s, version: 8, sha256: "a" * 64) { |p| p["inputs"]["devices_json_sha256"] = "b" * 64; p["home_monitor_commit"] = "b" * 40 } }, "follows the pin rules")
+end
+
 offline_refuses("ACCEPTED_SCHEMAS and the pinned schema changed together", "ACCEPTED_SCHEMAS and inventory.schema change together") do |s|
   accept_four(s)
   s.publish(8, Seat.machines, inventory_schema: 4)
@@ -1012,14 +1077,18 @@ offline_refuses("shape, a file that is not JSON", "is not JSON") { |s| File.writ
 SKILL = "cookbooks/claude-code/files/skills/self-heal-resolve/SKILL.md"
 WORKFLOW = ".github/workflows/test-setup.yml"
 BOUNDARY = %w[fleet/pin.json fleet/pinned-roles.json roles/*/role.json roles/catalog.json].freeze
-STEPS = YAML.load_file("#{FleetTest::ROOT}/#{WORKFLOW}")["jobs"].slice("syntax-check", "ssm-validation").transform_values { |j| j["steps"] }.freeze
+ONLINE = ".github/workflows/ssm-validation.yml"
+WORKFLOWS = [WORKFLOW, ONLINE].to_h { |f| [f, YAML.load_file("#{FleetTest::ROOT}/#{f}")] }.freeze
+STEPS = { "syntax-check" => WORKFLOW, "ssm-validation" => ONLINE }.to_h { |job, f| [job, WORKFLOWS[f]["jobs"].fetch(job)["steps"]] }.freeze
+SEAT_LABEL = "contains(github.event.pull_request.labels.*.name, 'fleet-seat-change')"
 
 # Runs the one step of a job whose script contains `command`, as GitHub does for
 # this event: in a clone as deep as the job's checkout, with the step's env.
 # The block edits the branch; a pull request checks out its merge into a main
-# that has moved on.
-def ci(job, command, event: "pull_request", branch: "feat/x")
+# that has moved on. base: edits main before the branch.
+def ci(job, command, event: "pull_request", branch: "feat/x", labels: [], base: nil)
   seat("pinned") do |s|
+    base&.call(s)
     sh(s.setup, "git", "checkout", "-q", "-b", branch)
     yield s
     s.commit(s.setup, "change")
@@ -1034,8 +1103,8 @@ def ci(job, command, event: "pull_request", branch: "feat/x")
     sh(s.dir, "git", "clone", "-q", "--depth", depth.to_s, "file://#{s.setup}", "#{s.dir}/checkout")
     found = STEPS[job].select { |st| st["run"].to_s.include?(command) }
     raise "#{found.size} steps of #{job} run #{command}" unless found.size == 1
-    context = { "github.event_name" => event, "github.head_ref" => branch }
-    env = s.env.merge(found[0].fetch("env").transform_values { |v| v.gsub(/\$\{\{ (\S+) \}\}/) { context.fetch($1) } })
+    context = { "github.event_name" => event, "github.head_ref" => branch, SEAT_LABEL => labels.include?("fleet-seat-change").to_s }
+    env = s.env.merge(found[0].fetch("env").transform_values { |v| v.gsub(/\$\{\{ (.+?) \}\}/) { context.fetch($1) } })
     env["PATH"] = "#{s.fake}/bin:#{RbConfig::CONFIG["bindir"]}:#{ENV.fetch("PATH")}"
     out, st = Open3.capture2e(env, "bash", "-e", "-c", found[0]["run"], chdir: "#{s.dir}/checkout")
     [st.exitstatus, out]
@@ -1073,7 +1142,7 @@ FleetTest.check("T4-12 the step fails one that changes fleet/pin.json and takes 
     File.write("#{s.setup}/lib/fleet/pin.rb", edited)
   end, "a self-heal branch changes lib/fleet/pin.rb ")
 end
-%w[bin/fleet-pin lib/fleet/pin.rb .github/workflows/test-setup.yml].each do |path|
+%w[bin/fleet-pin lib/fleet/pin.rb .github/workflows/test-setup.yml .github/workflows/ssm-validation.yml].each do |path|
   FleetTest.check("T4-12 the step fails one that changes only #{path}") do
     refused(guard("fix/self-heal-x") { |s| File.write("#{s.setup}/#{path}", "# x\n", mode: "a") }, "a self-heal branch changes #{path} ")
   end
@@ -1122,13 +1191,47 @@ FleetTest.check("CI: the online step compares a pull request's pin with its base
     passed(ci("ssm-validation", "verify --online") { |_s| }, "no changes") &&
     passed(ci("ssm-validation", "verify --online", event: "push") { |_s| }, "not compared with an earlier pin")
 end
+# The label accepts the seat change, and only that (answer to review finding R2).
+def moved_seat(labels, base: method(:movable_seat), event: "pull_request", &more)
+  machines = Seat.machines
+  machines["host-a"]["roles"].reject! { |e| e["role"] == "dev-workstation" }
+  more&.call(machines)
+  ci("ssm-validation", "verify --online", event: event, labels: labels, base: base) do |s|
+    s.bind(machines)
+    s.publish(8, machines)
+    s.hand_write(8)
+  end
+end
+FleetTest.check("T4-10 CI: without the label fleet-seat-change the online step refuses a seat change") do
+  refused(moved_seat([]), "canary host-a loses dev-workstation") && refused(moved_seat(["self-heal"]), "canary host-a loses dev-workstation")
+end
+FleetTest.check("T4-10 CI: with the label fleet-seat-change the online step accepts a seat change") do
+  result = moved_seat(%w[self-heal fleet-seat-change])
+  passed(result, "OK: every managed machine resolves") && result[1].include?("label fleet-seat-change: ") && result[1].include?("  host-a\troles\n")
+end
+FleetTest.check("T4-10 CI: the label accepts no other holder change, and no move of an immovable dev-workstation") do
+  refused(moved_seat(["fleet-seat-change"]) { |m| m["host-k"]["roles"] = [] }, "role roon-server is movable: false but its holders change") &&
+    refused(moved_seat(["fleet-seat-change"], base: nil), "role dev-workstation is movable: false but its holders change")
+end
+# GitHub reports a skipped job as passed, so a label event must start the online
+# job alone, and must not skip it.
+FleetTest.check("T4-10 CI: a label event starts the online job again, whatever the label, and no other job") do
+  on = ->(f) { WORKFLOWS[f][true] || WORKFLOWS[f]["on"] } # YAML 1.1 reads the key on as true
+  online = on.call(ONLINE)["pull_request"]
+  main = on.call(WORKFLOW)["pull_request"]
+  WORKFLOWS[ONLINE]["jobs"].keys == ["ssm-validation"] && online["types"].sort == %w[labeled opened reopened synchronize unlabeled] &&
+    online["branches"] == main["branches"] && !main.key?("types") && !WORKFLOWS[WORKFLOW]["jobs"].key?("ssm-validation") &&
+    WORKFLOWS[ONLINE]["jobs"]["ssm-validation"]["if"] == "github.event.pull_request.user.login != 'dependabot[bot]'"
+end
 
 # ---- positive controls ----
 
 TOOL = "bin/fleet-pin"
 LIB = "lib/fleet/pin.rb"
+PLAN = "bin/fleet-plan"
 INVENTORY = "lib/fleet/inventory.rb"
 SLICE = "lib/fleet/slice.rb"
+versioned = %w[inventory.sha256 inventory.bytes inventory.schema home_monitor_commit pinned_roles_sha256] # as in VERSIONED
 FleetTest.positive_controls(__FILE__, [
   # T4-10: remove any one refusal; use the default credential chain; write in place.
   ["refuses without --version", "assume a version", TOOL, "  usage \"--version N is required\" unless opts[:version]\n", "  opts[:version] ||= 7\n"],
@@ -1172,7 +1275,7 @@ FleetTest.positive_controls(__FILE__, [
   ["mixed types are refused", "record the first holder's type", LIB, "            param[\"type\"] = type if param[\"type\"] == \"empty-list\" && type.end_with?(\"-list\")\n", ""],
   ["refuses without a terminal", "write without a terminal", TOOL, "  refuse \"confirming a pin needs a terminal\" unless $stdin.tty?\n", ""],
   ["refuses without the version number typed", "accept any answer", TOOL, "unless $stdin.gets.to_s.strip == version.to_s", "unless $stdin.gets"],
-  ["the prompt follows the difference", "leave out the difference", TOOL, "    print_diff(previous, decoded)\n  else\n    puts \"first pin", "  else\n    puts \"first pin"],
+  ["the prompt follows the difference", "leave out the difference", TOOL, "    print_diff(previous, decoded, values: true)\n  else\n    puts \"first pin", "  else\n    puts \"first pin"],
   ["through a temporary file and a rename", "write in place", TOOL, "  File.binwrite(tmp, bytes)\n  File.rename(tmp, path)\n", "  File.binwrite(path, bytes)\n"],
   ["prints names only", "print the addresses", TOOL, "[key, m[\"kind\"], m[\"state\"]", "[key, m[\"ip\"], m[\"kind\"], m[\"state\"]"],
   ["notes a body published with another catalogue", "skip the catalogue note", TOOL, "unless source[\"role_catalog_sha256\"] == catalogue", "if false"],
@@ -1193,7 +1296,7 @@ FleetTest.positive_controls(__FILE__, [
   ["belongs to verify --online alone", "let --oidc render", TOOL, "    usage \"--render runs on a seat, not with --oidc\" if opts[:render] && opts[:oidc]\n", ""],
   ["a holder change a hand-written pin makes", "compare nothing with the base's version", TOOL, "  previous = was && fetch(opts, was[\"pin\"][\"inventory\"][\"version\"])\n", "  previous = nil\n"],
   ["the seat change a hand-written pin makes", "accept a seat change in verify", TOOL, "unless opts[:allow_seat_change]\n  end", "if false\n  end"],
-  ["prints the difference and passes", "print no difference in verify", TOOL, "  if previous\n    print_diff(previous, decoded)\n  else\n    puts base", "  if previous\n    puts\n  else\n    puts base"],
+  ["prints the difference and passes", "print no difference in verify", TOOL, "  if previous\n    print_diff(previous, decoded, values: false)\n  else\n    puts base", "  if previous\n    puts\n  else\n    puts base"],
   ["whose shim passes another slice", "skip compare-shim in verify", TOOL, "    next if ok\n", "    next\n"],
   ["which the summary cannot show", "skip the needs", SLICE, "raise Error, \"\#{machine}: \#{n} needs mount \#{path}\" unless", "next unless true ||"],
   # T4-9.
@@ -1216,7 +1319,16 @@ FleetTest.positive_controls(__FILE__, [
   ["and only the version raised", "let the version change alone", LIB, "inventory.version changes but inventory.sha256 does not\" unless digest", "inventory.version changes but inventory.sha256 does not\" if false"],
   ["but not the commit", "let the commit stay", LIB, "if was[\"home_monitor_commit\"] == now[\"home_monitor_commit\"]", "if false"],
   ["but no input", "let the inputs stay", LIB, "if was[\"inputs\"] == now[\"inputs\"]", "if false"],
-  ["the digest changed for the same version", "let the digest change alone", LIB, "if digest && !version", "if false"],
+  ["the digest changed for the same version", "let every value change without the version", LIB, "        out.concat(changed.map { |f| \"\#{f} changes but inventory.version does not\" })\n", ""],
+  *versioned.map { |f| ["#{f} changed alone", "let #{f} change alone", LIB, "(%w[#{versioned.join(" ")}] +", "(%w[#{(versioned - [f]).join(" ")}] +"] },
+  *%w[devices_json_sha256 role_catalog_sha256 renderer_sha256].map { |k| ["inputs.#{k} changed alone", "let inputs.#{k} change alone", LIB, "INPUT_KEYS.map { |k| \"inputs.\#{k}\" }", "(INPUT_KEYS - [\"#{k}\"]).map { |k| \"inputs.\#{k}\" }"] },
+  ["role made movable", "let a pinned role become movable", LIB, "fixed.reject { |n| now[n][\"movable\"] == false }", "[]"],
+  ["role given a baseline", "let a pinned role gain a baseline", LIB, "fixed.select { |n| now[n][\"baseline\"] && now[n][\"baseline\"] != was[n][\"baseline\"] }", "[]"],
+  ["an unpinned role made movable", "hold every role of the base", TOOL, "was[\"summary\"][\"roles\"].keys.filter_map", "Dir.children(\"\#{REPO}/roles\").filter_map"],
+  ["T4-9 passes: an unchanged pin", "hold the movable roles too", LIB, "select { |n| now[n] && was[n][\"movable\"] == false }", "select { |n| now[n] }"],
+  ["names the changed fields without a value", "print the values in verify", TOOL, "print_diff(previous, decoded, values: false)", "print_diff(previous, decoded, values: true)"],
+  ["names the changed fields without a value", "hide the values at the prompt", TOOL, "print_diff(previous, decoded, values: true)", "print_diff(previous, decoded, values: false)"],
+  ["names the changed fields without a value", "let diff --names print values", PLAN, "puts opts[:names] ? ", "puts false ? "],
   ["ACCEPTED_SCHEMAS and the pinned schema changed together", "let both schemas change together", LIB, "      [\"ACCEPTED_SCHEMAS and inventory.schema change together; accept the schema in an earlier pull request\"]\n", "      []\n"],
   ["a --base that is not in the clone", "skip an unknown base", TOOL, "ok ? sha.strip : refuse(\"no commit \#{rev} in this clone\")", "ok ? sha.strip : nil"],
   ["whose ACCEPTED_SCHEMAS cannot be read", "take unreadable schemas as unchanged", LIB, " or raise Error, \"cannot read ACCEPTED_SCHEMAS\"", " or return Inventory::ACCEPTED_SCHEMAS"],
@@ -1241,14 +1353,21 @@ FleetTest.positive_controls(__FILE__, [
   ["takes it off the list in lib/fleet/pin.rb", "drop the implementation-file check", TOOL, "  own = files & GUARD_FILES\n", "  own = []\n"],
   ["changes only bin/fleet-pin", "let a branch change bin/fleet-pin", TOOL, "GUARD_FILES = %w[bin/fleet-pin ", "GUARD_FILES = %w["],
   ["changes only lib/fleet/pin.rb", "let a branch change lib/fleet/pin.rb", TOOL, "bin/fleet-pin lib/fleet/pin.rb .github", "bin/fleet-pin .github"],
-  ["changes only .github/workflows/test-setup.yml", "let a branch change the workflow", TOOL, " .github/workflows/test-setup.yml].freeze", "].freeze"],
+  ["changes only .github/workflows/test-setup.yml", "let a branch change the workflow", TOOL, " .github/workflows/test-setup.yml .github", " .github"],
+  ["changes only .github/workflows/ssm-validation.yml", "let a branch change the online workflow", TOOL, " .github/workflows/ssm-validation.yml].freeze", "].freeze"],
   ["runs on every pull request", "skip the step", WORKFLOW, "      if: github.event_name == 'pull_request'\n      env:\n        HEAD_REF", "      if: false\n      env:\n        HEAD_REF"],
   # The other steps of S4-6.
   ["runs this suite and compare_shim_test", "drop compare_shim_test", WORKFLOW, "        ruby test/fleet/compare_shim_test.rb\n", ""],
   ["the offline step applies the change rules", "check out one commit in syntax-check", WORKFLOW, "        fetch-depth: 2 # the pin steps", "        fetch-depth: 1 # the pin steps"],
   ["the offline step applies the change rules", "drop --base from the offline step", WORKFLOW, "verify --offline \"${base[@]}\"", "verify --offline"],
-  ["the online step compares", "check out one commit in ssm-validation", WORKFLOW, "        fetch-depth: 2 # the pin step compares", "        fetch-depth: 1 # the pin step compares"],
-  ["the online step compares", "drop --base from the online step", WORKFLOW, "verify --online --oidc \"${base[@]}\"", "verify --online --oidc"],
+  ["the online step compares", "check out one commit in ssm-validation", ONLINE, "        fetch-depth: 2 # the pin step compares", "        fetch-depth: 1 # the pin step compares"],
+  ["the online step compares", "drop --base from the online step", ONLINE, "          args=(--base 'HEAD^1')\n", "          args=()\n"],
+  ["without the label fleet-seat-change", "accept a seat change without the label", ONLINE, "if [ \"$SEAT_CHANGE\" = true ]; then", "if true; then"],
+  ["with the label fleet-seat-change", "ignore the label", ONLINE, "            args+=(--allow-seat-change)\n", ""],
+  ["the label accepts no other holder change", "let the option accept every holder change", TOOL, "    problems += Fleet::Pin.holder_problems(previous[\"body\"], decoded[\"body\"], roles)\n", "    problems += Fleet::Pin.holder_problems(previous[\"body\"], decoded[\"body\"], roles) unless opts[:allow_seat_change]\n"],
+  ["a label event starts the online job again", "leave the label events out", ONLINE, ", labeled, unlabeled ]", " ]"],
+  ["a label event starts the online job again", "run only for one label", ONLINE, "    if: github.event.pull_request.user.login != 'dependabot[bot]'\n", "    if: github.event.label.name == 'fleet-seat-change'\n"],
+  ["a label event starts the online job again", "start every job on a label", WORKFLOW, "    branches: [ main, 'feat/role-split-*' ]\n", "    branches: [ main, 'feat/role-split-*' ]\n    types: [ opened, synchronize, reopened, labeled ]\n"],
   # One per rule of plan section 1.1 that lib/fleet/pin.rb adds to the resolver's.
   ["a planned machine with a role", "skip planned machines", LIB, "            Resolver.slice(inventory: active, roles: uncounted, machine: key)\n", ""],
   ["does not count against cardinality", "count planned holders", LIB, "{ |r| r.merge(\"cardinality\" => \"n\", \"movable\" => true) }", "{ |r| r }"],

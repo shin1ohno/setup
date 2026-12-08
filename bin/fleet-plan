@@ -44,7 +44,8 @@
 #                                                        before a pin, and it is the gate before a
 #                                                        machine's row is deleted (phase 5, G1)
 #   bin/fleet-plan diff --from <file> --to <file>        per machine: roles and parameters, hostnames,
-#                                                        ip, converge, state, ring; push set and canary
+#                                                        ip, converge, state, ring; push set and canary.
+#                                                        --names: which fields change, without any value
 #   --inventory takes an envelope or a plain body. --pinned reads fleet/pin.json
 #   (--pin FILE), fetches /host-registry/inventory:<version> (aws, 30 s limit) and
 #   refuses unless its digest, byte length and schema equal the pin's.
@@ -93,7 +94,7 @@ parser = OptionParser.new do |o|
   o.banner = "usage: bin/fleet-plan (table | where <service> | targets <service> [--file-sd] | check-scrape) " \
              "(--registry <file> | --ssm) [--push-set <hosts.json>]\n" \
              "       bin/fleet-plan (table | slice <key> | check-mirror | compare-shim [<key>...]) (--inventory <file> | --pinned)\n" \
-             "       bin/fleet-plan diff --from <inventory> --to <inventory>"
+             "       bin/fleet-plan diff --from <inventory> --to <inventory> [--names]"
   o.on("--registry FILE") { |v| opts[:registry] = v }
   o.on("--ssm") { opts[:ssm] = true }
   o.on("--inventory FILE") { |v| opts[:inventory] = v }
@@ -101,6 +102,7 @@ parser = OptionParser.new do |o|
   o.on("--pin FILE") { |v| opts[:pin] = v }
   o.on("--from FILE") { |v| opts[:from] = v }
   o.on("--to FILE") { |v| opts[:to] = v }
+  o.on("--names") { opts[:names] = true }
   o.on("--push-set FILE") { |v| opts[:push_set] = v }
   o.on("--roles-dir DIR") { |v| opts[:roles_dir] = v }
   o.on("--entries-dir DIR") { |v| opts[:entries_dir] = v }
@@ -396,9 +398,13 @@ if cmd == "diff"
     end
     %w[kind managed state ring ip hostnames converge roles].each do |f|
       next if x[f] == y[f]
-      puts "#{k}\t#{f}\t#{x[f].nil? ? "-" : short(x[f])} -> #{y[f].nil? ? "-" : short(y[f])}"
+      puts opts[:names] ? "#{k}\t#{f}" : "#{k}\t#{f}\t#{x[f].nil? ? "-" : short(x[f])} -> #{y[f].nil? ? "-" : short(y[f])}"
       changes += 1
     end
+  end
+  if opts[:names] # the push set and the canaries would show converge and ring values
+    puts "no changes" if changes.zero?
+    exit 0
   end
   pa = Fleet::Inventory.push_set("machines" => a)
   pb = Fleet::Inventory.push_set("machines" => b)

@@ -32,6 +32,8 @@ module ::Fleet
     INPUT_KEYS = %w[devices_json_sha256 role_catalog_sha256 renderer_sha256].freeze
     INPUT_FILES = { "devices_json_sha256" => "contracts/devices.json", "role_catalog_sha256" => "contracts/role-catalog.json",
                     "renderer_sha256" => "inventory-body.tf" }.freeze
+    # What a version determines: none of it changes without inventory.version.
+    VERSIONED = (%w[inventory.sha256 inventory.bytes inventory.schema home_monitor_commit pinned_roles_sha256] + INPUT_KEYS.map { |k| "inputs.#{k}" }).freeze
     SUMMARY_KEYS = %w[format inventory_sha256 machines_by_kind roles].freeze
     # "empty-list": every holder's value is [], which both list types accept.
     VALUE_TYPES = %w[string string-list bool int object-list empty-list].freeze
@@ -255,13 +257,28 @@ module ::Fleet
       version = was["inventory"]["version"] != now["inventory"]["version"]
       out = []
       out << "#{ROLES_FILE} changes but inventory.sha256 does not" if old["roles_text"] != new["roles_text"] && !digest
-      out << "inventory.sha256 changes but inventory.version does not" if digest && !version
       if version
         out << "inventory.version changes but inventory.sha256 does not" unless digest
         out << "inventory.version changes but home_monitor_commit does not" if was["home_monitor_commit"] == now["home_monitor_commit"]
         out << "inventory.version changes but no inputs digest does" if was["inputs"] == now["inputs"]
+      else
+        changed = VERSIONED.reject { |f| was.dig(*f.split(".")) == now.dig(*f.split(".")) }
+        out.concat(changed.map { |f| "#{f} changes but inventory.version does not" })
       end
       out
+    end
+
+    # old_roles: the base's role files of the roles its pin names. An immovable
+    # one stays immovable and gets no baseline (note B5): either change would let
+    # its holders change past holder_problems, which asks the role files of the
+    # new tree. Phase 7 of the role split, which makes these roles movable, has to
+    # lift this rule.
+    def self.role_change_problems(old_roles, new_roles)
+      was = Resolver.role_index(old_roles)
+      now = Resolver.role_index(new_roles)
+      fixed = was.keys.sort.select { |n| now[n] && was[n]["movable"] == false }
+      fixed.reject { |n| now[n]["movable"] == false }.map { |n| "role #{n} is pinned as movable: false and becomes movable" } +
+        fixed.select { |n| now[n]["baseline"] && now[n]["baseline"] != was[n]["baseline"] }.map { |n| "role #{n} is pinned as movable: false and gains a baseline" }
     end
 
     def self.accepted_schemas(inventory_rb)
@@ -314,7 +331,8 @@ module ::Fleet
           out << e.message
         end
       end
-      owners.each { |name, keys| out << "hostname #{name} belongs to #{keys.join(" and ")}" if keys.size > 1 }
+      # Names no hostname: CI logs and pull requests are public.
+      owners.each_value { |keys| out << "#{keys.join(" and ")} have the same hostname" if keys.size > 1 }
       ready = Inventory.canaries(body).select { |k| body["machines"][k]["state"] == "active" }
       out << "no active push machine has ring canary" if ready.empty?
       out

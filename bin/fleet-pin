@@ -30,8 +30,10 @@
 #       files and their digests, and the role files of this tree against the
 #       pinned summary. With --base, the rules for a changed pin against that
 #       commit's: the summary changes only with the body digest; the version only
-#       with the digest, the home-monitor commit and an input digest; the digest
-#       only with the version; not ACCEPTED_SCHEMAS and the schema together.
+#       with the digest, the home-monitor commit and an input digest; every other
+#       value only with the version; not ACCEPTED_SCHEMAS and the schema together;
+#       and a role pinned there as movable: false neither becomes movable nor
+#       gains a baseline.
 #
 #   bin/fleet-pin verify --online [--render] [--base REV] [--allow-seat-change]
 #       Reads the pinned version and repeats steps 2 to 7 for the pin in this
@@ -40,21 +42,30 @@
 #       with origin/main). Steps 5 and 6 run with --render, from
 #       home_monitor_commit; CI cannot reach home-monitor and leaves them out.
 #       --oidc is for CI: it uses the job's credentials instead of the seat's.
+#       The difference to the pin of REV names machines and fields, no values:
+#       CI logs and pull requests are public.
 #
 #   bin/fleet-pin guard-branch --branch NAME --base REV
 #       Fails when NAME is a self-heal loop branch (fix/self-heal-*) and the
 #       commit changes a path of boundary 9 of the self-heal-resolve skill, or a
-#       file of this check itself (GUARD_FILES).
+#       file of the pin checks themselves (GUARD_FILES).
 #
 # Pin runbook:
 #   1. git -C <home-monitor> fetch origin. This reads CodeCommit, which no fleet
 #      principal can: the fetch uses the operator's admin profile. bin/fleet-pin
 #      itself never fetches and needs no admin credential.
 #   2. On a branch from origin/main: bin/fleet-pin --version N; commit both files
-#      unchanged.
-#   3. bin/fleet-pin verify --online --render; put its output in the body of the
-#      pull request. Every pull request that changes fleet/ needs it, and merges
-#      only with a green ssm-validation.
+#      unchanged. Its output shows addresses and parameter values: do not paste
+#      it into a pull request.
+#   3. bin/fleet-pin verify --online --render; put its output, which has no such
+#      values, in the body of the pull request. Every pull request that changes
+#      fleet/ needs it, and merges only with a green ssm-validation.
+#   4. A pin that takes dev-workstation from a canary needs --allow-seat-change in
+#      steps 2 and 3, and the label fleet-seat-change on the pull request, which
+#      the owner sets: ssm-validation then passes the option too. Both accept the
+#      seat change alone. The role must also be movable in the base, and a pinned
+#      movable: false role stays so until phase 7 of the role split lifts that
+#      rule (role_change_problems in lib/fleet/pin.rb).
 #   A machine that still has a hosts.json row takes a new value only when the
 #   same pull request changes its shim.
 #   To undo a pin, revert its pull request or pin another version; a corrected
@@ -88,7 +99,7 @@ ORCHESTRATOR_MAX_AGE = 15 * 60
 # change the files that decide the answer either. Both constants are here, so that
 # an edit of the list in lib/fleet/pin.rb cannot switch them off.
 SELF_HEAL_BRANCH = "fix/self-heal-"
-GUARD_FILES = %w[bin/fleet-pin lib/fleet/pin.rb .github/workflows/test-setup.yml].freeze
+GUARD_FILES = %w[bin/fleet-pin lib/fleet/pin.rb .github/workflows/test-setup.yml .github/workflows/ssm-validation.yml].freeze
 
 USAGE = "usage: bin/fleet-pin --version N [--home-monitor DIR] [--allow-seat-change]\n" \
         "       bin/fleet-pin verify --offline [--base REV]\n" \
@@ -249,9 +260,11 @@ def assignment_problems(opts, decoded, previous, roles)
   problems
 end
 
-def print_diff(previous, decoded)
+# values: only at the prompt, where the operator decides. The output of verify
+# goes to CI logs and pull requests, which are public.
+def print_diff(previous, decoded, values:)
   with_files([previous, decoded]) do |from, to|
-    out, err, ok = fleet_plan("diff", "--from", from, "--to", to)
+    out, err, ok = fleet_plan("diff", "--from", from, "--to", to, *(values ? [] : ["--names"]))
     refuse "bin/fleet-plan diff failed: #{err.lines.last.to_s.strip}" unless ok
     puts "difference to the pin before:", out.lines.map { |l| "  #{l}" }.join
   end
@@ -349,7 +362,7 @@ def write(opts)
 
   puts "candidate: #{describe(pin)}"
   if previous
-    print_diff(previous, decoded)
+    print_diff(previous, decoded, values: true)
   else
     puts "first pin, nothing to compare with; managed machines:"
     body["machines"].sort.each do |key, m|
@@ -373,11 +386,15 @@ def pinned_in_tree
   pair_in_tree || refuse("#{Fleet::Pin::PIN_FILE} and #{Fleet::Pin::ROLES_FILE} do not exist")
 end
 
-def change_problems_since(base, now)
+def change_problems_since(base, now, roles)
   was = pair_at(base)
   return [] unless was
   accepted = Fleet::Pin.accepted_schemas(file_at(base, "lib/fleet/inventory.rb").to_s)
-  Fleet::Pin.change_problems(was, now) + Fleet::Pin.schema_change_problems(was["pin"], now["pin"], accepted)
+  old_roles = was["summary"]["roles"].keys.filter_map { |n| file_at(base, "roles/#{n}/role.json") }.map { |text| JSON.parse(text) }
+  Fleet::Pin.change_problems(was, now) + Fleet::Pin.schema_change_problems(was["pin"], now["pin"], accepted) +
+    Fleet::Pin.role_change_problems(old_roles, roles)
+rescue JSON::ParserError
+  ["commit #{base[0, 12]}: a role.json is not JSON"]
 rescue Fleet::Pin::Error => e
   ["commit #{base[0, 12]}: #{e.message}"]
 end
@@ -387,7 +404,7 @@ def verify_offline(opts)
   now = pinned_in_tree
   roles = load_roles
   problems = Fleet::Pin.role_problems(now["summary"], roles)
-  problems += change_problems_since(base, now) if base
+  problems += change_problems_since(base, now, roles) if base
   require_none(problems)
   puts "pin: #{describe(now["pin"])}"
   puts "OK: both files are well formed and the #{roles.size} roles of this tree fit the #{now["summary"]["roles"].size} pinned ones"
@@ -431,10 +448,10 @@ def verify_online(opts)
 
   note_catalogue(opts[:home_monitor], opts[:render] && pin["home_monitor_commit"], decoded["body"]["source"])
   problems = Fleet::Pin.role_problems(now["summary"], roles) + assignment_problems(opts, decoded, previous, roles)
-  problems += change_problems_since(base, now) if base
+  problems += change_problems_since(base, now, roles) if base
   require_none(problems)
   if previous
-    print_diff(previous, decoded)
+    print_diff(previous, decoded, values: false)
   else
     puts base ? "no pin in #{base[0, 12]}: this is the first pin" : "no --base: not compared with an earlier pin"
   end
@@ -453,8 +470,8 @@ def guard_branch(opts)
   hits = files.select { |f| Fleet::Pin::GUARDED.any? { |g| File.fnmatch?(g, f, File::FNM_PATHNAME) } }
   own = files & GUARD_FILES
   require_none(hits.map { |f| "a self-heal branch changes #{f} (boundary 9 of the self-heal-resolve skill: the owner changes it)" } +
-               own.map { |f| "a self-heal branch changes #{f} (a file of this check: the owner changes it)" })
-  puts "OK: the self-heal branch changes no path of boundary 9 and no file of this check"
+               own.map { |f| "a self-heal branch changes #{f} (a file of the pin checks: the owner changes it)" })
+  puts "OK: the self-heal branch changes no path of boundary 9 and no file of the pin checks"
 end
 
 opts = { home_monitor: "#{Dir.home}/ManagedProjects/home-monitor" }
