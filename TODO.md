@@ -1,5 +1,39 @@
 # TODO
 
+## First converges can still stop at once on the apt lists and archives locks (Medium)
+
+- **Failure class**: the apt-daily collision that stopped CT 116's converge
+  on 2026-12-08 at `apt-mark hold elastic-agent`. The two `apt-mark hold`
+  resources on that path now retry for up to 120 s
+  (cookbooks/elastic-agent/linux.rb, cookbooks/lxc-apm-server/default.rb).
+  The fleet's `DPkg::Lock::Timeout` (cookbooks/apt-upgrades/lib/render.rb:126)
+  covers only the dpkg locks: in a debian:13 container (apt 3.0.4) with it set
+  to 120, `apt-get update` exits 100 at once while another process holds
+  /var/lib/apt/lists/lock, and `apt-get clean` and `apt-get install` exit 100
+  at once while /var/cache/apt/archives/lock is held. libapt-pkg has no other
+  lock timeout setting. apt-daily's `apt-get update` holds the lists lock.
+  Exposed: the `apt-get update` resources at roles/apm-server/default.rb:10,
+  roles/lxc-core/default.rb:62, cookbooks/apt-upgrades/default.rb:194,
+  cookbooks/lxc-apm-server/default.rb:101 and
+  cookbooks/elastic-agent/linux.rb:109 (and the same shape in other entries).
+  Each is guarded, so it runs only on a first converge. On a host that has
+  never converged, the apt-get calls ordered before apt-upgrades
+  (roles/apm-server/default.rb:10, cookbooks/lxc-apm-server/default.rb:73 and
+  :108, cookbooks/lxc-mask-unsupported-units/default.rb:153, awscli's
+  `install_package "unzip"`) also run before 52fleet-dpkg-lock exists, so they
+  do not wait for the dpkg lock. The old one-shot `apt-mark hold` remains at
+  cookbooks/lxc-elasticsearch/default.rb:178-181 and
+  cookbooks/lxc-kibana/default.rb:128-131.
+- **Why**: a new or rebuilt CT whose first converge starts near an apt-daily
+  run can stop half-way, as CT 116 did on 2026-12-08.
+- **First step**: move the retry loop into one helper in cookbooks/functions
+  (that change makes role-equivalence compare every shim; plan for the
+  diff), match `Could not get lock` as well, and use it for the `apt-get
+  update` resources and the two remaining holds; write 52fleet-dpkg-lock
+  before the first role. Close when
+  cookbooks/elastic-agent/test/test-apt-mark-lock-wait.sh, or its successor,
+  also covers `apt-get update` under a held lists lock.
+
 ## chief-of-staff tests: environment and load failures in the cos-ledger-tests suite (Low)
 
 - **Failure class**: pre-existing failures that come from the test
