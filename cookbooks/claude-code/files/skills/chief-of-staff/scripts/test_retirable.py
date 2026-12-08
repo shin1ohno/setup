@@ -433,6 +433,8 @@ class RetirableClassTest(unittest.TestCase):
         classes = {row['address']: row['class'] for row in report['terminals']}
         self.assertEqual([classes[a] for a in ('t4y', 't4v', 't3x')], ['anchor'] * 3)
         self.assertNotIn(classes['t90'], RETIRE)
+        # The retirement gate refuses it first; the prune check's own anchor refusal is a second line.
+        self.assertEqual(classes['t90'], 'gate-blocked:placement')
         self.assertEqual(report['retire'], [])
         for address in ('t4y', 't4v', 't3x'):
             self.assertEqual(self.world.classes(T4T, address), {address: 'anchor'})
