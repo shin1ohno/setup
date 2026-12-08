@@ -76,7 +76,8 @@ end
 
 # /var/lib/fleet: the orchestrator's bare mirror of setup and its inventory bodies,
 # both made by orchestrator.sh, and this machine's own converge record.
-# /etc/fleet: the operator's switches (hold, sd-allow-shrink), never made here.
+# /etc/fleet: for the operator's switch files, hold and sd-allow-shrink. Only the
+# operator creates those.
 %w[/var/lib/fleet /etc/fleet].each do |dir|
   directory dir do
     owner "root"

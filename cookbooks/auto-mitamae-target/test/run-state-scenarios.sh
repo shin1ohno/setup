@@ -472,6 +472,8 @@ set_rows "$(row canary canary)" "$(row fleet | jq -c '.host = "canary.invalid"')
 refused_cycle "s3/D5 duplicate row host"
 set_rows "$(row canary canary)" "$(row fleet | jq -c '.label = "fleet\"} 1"')"; commit_orch "label is no key"
 refused_cycle "s3/D5 row label that is no machine key"
+set_rows "$(row canary canary)" "$(row fleet | jq -c '.role = ""')"; commit_orch "empty role"
+refused_cycle "s3/D5 row with an empty role"
 
 # ---------------------------------------------------------------- scenario 5
 echo "== scenario 5 (T1): narrow role grammar, enforced"
@@ -871,6 +873,11 @@ run_orch "status=lock_held ts=now"
 assert_eq "s9 an answer from before the check keeps it" 1 "$(metric 'fleet_identity_mismatch{host="canary"}')"
 run_orch "$(conv_ok)"
 assert_eq "s9 a success clears it" "" "$(series fleet_identity_mismatch "$FPROM")"
+fixture "${CANARY_ROWS[@]}"; echo "status=identity_mismatch self=other drift=0 old=$EXP ts=now" > "$O/newhost.invalid.reply"; cycle "$(legacy_ok)"
+echo '{"format": "fleet-pin"}' > "$OSRC/fleet/pin.json"; commit_orch; cycle "$(legacy_ok)"
+assert_eq "s9 a converge machine keeps it while the rows alone are pushed" "canary fleet 1" "$(contacted) $(metric 'fleet_identity_mismatch{host="newhost"}')"
+set_machines "$(machine canary canary)" "$(machine fleet default)"; commit_orch; cycle "$(legacy_ok)"
+assert_eq "s9 a machine that left the push set loses it" "canary fleet " "$(contacted) $(series fleet_identity_mismatch "$FPROM")"
 
 # Rows that contradict the inventory.
 fixture "$(row canary canary)" "$(row fleet | jq -c '.host = "elsewhere.invalid"')" "$(row manual)" "$(row gone)"
@@ -936,6 +943,15 @@ for rows in canary-row no-canary-row; do
 done
 mv "$O/fleet/setup.git" "$O/lost-mirror.git"; cycle "$(conv_ok)"
 assert_eq "s9 a lost mirror is made again" "canary fleet newhost ok" "$(contacted) $(on fleet_pin_status)"
+# A damaged one is not a tree without hosts.json: the machines with a row would get `converge`.
+for lost in files/hosts.json files; do
+    fixture "${CANARY_ROWS[@]}" "$(row "lost-${#lost}")"; cycle "$(legacy_ok)"     # a new blob and tree, fetched as loose objects
+    object=$(git -C "$OSRC" rev-parse "$EXP:cookbooks/auto-mitamae-orchestrator/$lost"); object="$O/fleet/setup.git/objects/${object:0:2}/${object:2}"
+    mv "$object" "$O/lost-object"
+    refused_cycle "s9 the mirror lost the object of $lost"
+    mv "$O/lost-object" "$object"; cycle "$(legacy_ok)"
+    assert_eq "s9 … and with it again → normal cycle" "canary fleet newhost ok" "$(contacted) $(on fleet_pin_status)"
+done
 
 # Cycles that end early still say they ran, and keep the last known state.
 state_before=$(series 'fleet_(pin|inventory)_[a-z]+' "$FPROM")
