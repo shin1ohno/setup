@@ -1,8 +1,20 @@
 #!/usr/bin/env python3
-"""Read first-call token usage from supplied transcripts; never start a session."""
+"""Read first-call token usage from supplied transcripts; never start a session.
+
+--by-source (Claude only) splits the first API request of a transcript into its
+sources and estimates each one's tokens: the per-source table of the minimal-load
+design (SH1-608, section 2.1). Characters per source are exact (the transcript
+keeps the request shape, the message blobs and the attachments); tokens are
+characters times a ratio fitted on 110 transcripts (instructions 0.416 or the
+per-file /context reading, base prompt 0.306, tool schemas 0.342, listings
+0.401), so each row is an estimate and the last row is the exact total minus
+their sum. Characters no rule recognises land in the context row and show up as
+a growing residual, the sign that the transcript format changed.
+"""
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
 
 
@@ -43,14 +55,209 @@ def first_usage(lines, harness):
     raise ValueError("no first-call usage found; byte counts are not token measurements")
 
 
+# --- per-source split of the first Claude request ----------------------------
+
+CONTENTS = re.compile(r"^Contents of (\S+) \(([^)]*)\):", re.M)
+CTX_HEADERS = [
+    ("ctx:hook", re.compile(r"^SessionStart hook additional context", re.M)),
+    ("ctx:environment", re.compile(r"^# Environment$", re.M)),
+    ("ctx:surfaced_tools", re.compile(r"^The following tools just became available", re.M)),
+    ("ctx:deferred_tool_names", re.compile(r"^The following deferred tools are now available", re.M)),
+    ("ctx:agent_listing", re.compile(r"^Available agent types for the Agent tool", re.M)),
+    ("ctx:mcp_instructions", re.compile(r"^# MCP Server Instructions", re.M)),
+    ("ctx:skill_listing", re.compile(r"^The following skills are available for use with the Skill tool", re.M)),
+]
+# A worker profile, floor or kit file starts with one of these lines; text before
+# it in its system block (and every other system block) is the Claude Code base.
+PROFILE_MARKS = ("## Shared instructions (Claude Code + Codex + Antigravity CLI)", "# Worker floor")
+# Per-file token/char readings from /context (2026-12-03); other instruction files use MD.
+FILE_RATIO = {"instr:user_CLAUDE.md": 4193 / 10048, "instr:AGENTS.md": 6964 / 14635,
+              "instr:docs/knowledge-persistence.md": 1864 / 4541, "instr:rules/sub-agents.md": 3833 / 10491,
+              "instr:rules/planning.md": 2392 / 6280, "instr:rules/adversarial-review.md": 820 / 2212,
+              "instr:rules/git-commit.md": 7482 / 18471, "instr:rules/ask-user-question.md": 2207 / 4878,
+              "instr:rules/debugging.md": 3504 / 9434, "instr:project_CLAUDE.md": 2830 / 6221,
+              "instr:project_rules/shell.md": 3193 / 6758, "instr:project_rules/infrastructure.md": 2388 / 6197}
+MD, BASE, TOOLS, LISTING = 0.416, 0.306, 0.342, 0.401
+ROWS = [
+    ("Base system prompt (Claude Code)", lambda k: k == "sys:cc_base", BASE),
+    ("~/.claude/CLAUDE.md", lambda k: k == "instr:user_CLAUDE.md", None),
+    ("~/.agents/AGENTS.md (@import)", lambda k: k == "instr:AGENTS.md", None),
+    ("~/.claude/rules/*.md + docs/knowledge-persistence.md (@import)",
+     lambda k: k.startswith(("instr:rules/", "instr:docs/")), None),
+    ("Project CLAUDE.md + project .claude/rules", lambda k: k.startswith(("instr:project_", "instr:other:")), None),
+    ("Auto-memory MEMORY.md", lambda k: k == "instr:auto_memory_MEMORY.md", MD),
+    ("Agent definition body / appended profile", lambda k: k == "sys:profile", MD),
+    ("Invoked skill body", lambda k: k in ("msg:invoked_skill_body", "msg:command_tag"), MD),
+    ("Prompt / brief pointer", lambda k: k == "msg:prompt_or_brief", MD),
+    ("Built-in tool schemas (inline)", lambda k: k == "tools:builtin", TOOLS),
+    ("MCP tool schemas (inline)", lambda k: k == "tools:mcp", TOOLS),
+    ("Deferred tool names (MCP + built-in)", lambda k: k in ("ctx:deferred_tool_names", "ctx:surfaced_tools"),
+     LISTING),
+    ("MCP server instructions", lambda k: k == "ctx:mcp_instructions", LISTING),
+    ("Skill listing", lambda k: k == "ctx:skill_listing", LISTING),
+    ("Agent listing", lambda k: k == "ctx:agent_listing", LISTING),
+    ("Environment, git status, attribution, hook text",
+     lambda k: k in ("ctx:environment", "ctx:hook", "ctx:other", "msg:git_context", "msg:attribution",
+                     "msg:other_reminder", "instr_wrapper", "instr_unsplit"), LISTING),
+]
+
+
+def label_for_path(path, home):
+    path = path.replace(home, "~", 1) if path.startswith(home) else path
+    if path == "~/.claude/CLAUDE.md":
+        return "user_CLAUDE.md"
+    if path == "~/.agents/AGENTS.md":
+        return "AGENTS.md"
+    if path.startswith("~/.claude/docs/"):
+        return "docs/" + path.rsplit("/", 1)[1]
+    if path.startswith("~/.claude/rules/"):
+        return "rules/" + path.rsplit("/", 1)[1]
+    if path.endswith("/memory/MEMORY.md"):
+        return "auto_memory_MEMORY.md"
+    if "/.claude/rules/" in path:
+        return "project_rules/" + path.rsplit("/", 1)[1]
+    if path.endswith(("/CLAUDE.md", "/AGENTS.md")):
+        return "project_" + path.rsplit("/", 1)[1]
+    return "other:" + path
+
+
+def add(out, key, count):
+    out[key] = out.get(key, 0) + count
+
+
+def split_instructions(text, out, home):
+    marks = list(CONTENTS.finditer(text))
+    if not marks:
+        add(out, "instr_unsplit", len(text))
+        return
+    add(out, "instr_wrapper", marks[0].start())
+    for i, mark in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+        add(out, "instr:" + label_for_path(mark.group(1), home), end - mark.start())
+
+
+def split_context(text, out):
+    found = sorted((m.start(), key) for key, rx in CTX_HEADERS for m in rx.finditer(text))
+    if not found:
+        add(out, "ctx:other", len(text))
+        return
+    add(out, "ctx:other", found[0][0])
+    for i, (pos, key) in enumerate(found):
+        add(out, key, (found[i + 1][0] if i + 1 < len(found) else len(text)) - pos)
+
+
+def block_texts(content):
+    if isinstance(content, str):
+        return [content]
+    texts = []
+    for block in content or []:
+        if isinstance(block, dict) and block.get("type") == "text":
+            texts.append(block.get("text", ""))
+        elif isinstance(block, dict) and block.get("type") == "tool_result":
+            inner = block.get("content")
+            texts.append(inner if isinstance(inner, str) else json.dumps(inner, ensure_ascii=False))
+    return texts
+
+
+def classify_message(role, content, out, home):
+    for text in block_texts(content):
+        if role == "system":
+            split_context(text, out)
+        elif "Codebase and user instructions are shown below" in text[:200]:
+            split_instructions(text, out, home)
+        elif text.startswith("<system-reminder>\nAs you answer the user") or "gitStatus" in text[:400]:
+            add(out, "msg:git_context", len(text))
+        elif text.startswith("<system-reminder>\nAttribution for git commits"):
+            add(out, "msg:attribution", len(text))
+        elif text.startswith(("<command-message>", "<command-name>")):
+            add(out, "msg:command_tag", len(text))
+        elif text.startswith("Base directory for this skill:"):
+            add(out, "msg:invoked_skill_body", len(text))
+        elif text.startswith("<system-reminder>"):
+            add(out, "msg:other_reminder", len(text))
+        else:
+            add(out, "msg:prompt_or_brief", len(text))
+
+
+def source_chars(lines, home):
+    """Characters per source of the first API request, and its exact usage."""
+    blobs, shape, request, usage = {}, None, None, None
+    for line in lines:
+        event = json.loads(line)
+        kind = event.get("type")
+        if kind == "api-request-blob":
+            blobs[event.get("hash")] = event.get("message")
+        elif kind == "api-request-shape" and shape is None:
+            shape = event.get("shape") or {}
+        elif kind == "api-request" and request is None:
+            request = event
+        elif kind == "assistant" and (event.get("message") or {}).get("usage"):
+            usage = event["message"]["usage"]
+            break
+    if usage is None:
+        raise ValueError("no first-call usage found; byte counts are not token measurements")
+    if shape is None or request is None:
+        raise ValueError("no api-request-shape or api-request before the first usage; "
+                         "the transcript does not keep the request (Claude Code 2.1.337 or later does)")
+    chars = {}
+    for block in shape.get("system") or []:
+        text = block.get("text", "") if isinstance(block, dict) else str(block)
+        cut = min((i for i in (text.find(mark) for mark in PROFILE_MARKS) if i >= 0), default=-1)
+        if cut < 0:
+            add(chars, "sys:cc_base", len(text))
+        else:
+            add(chars, "sys:cc_base", cut)
+            add(chars, "sys:profile", len(text) - cut)
+    for tool in shape.get("tools") or []:
+        name = tool.get("name") or tool.get("type") or "?"
+        add(chars, "tools:mcp" if name.startswith("mcp__") else "tools:builtin", len(json.dumps(tool, ensure_ascii=False)))
+    for digest in request.get("tail") or []:
+        message = blobs.get(digest)
+        if message:
+            classify_message(message.get("role"), message.get("content"), chars, home)
+    total = sum(usage.get(k, 0) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+    return chars, total
+
+
+def by_source(lines, home=None):
+    """The per-source rows (estimated tokens), the exact first-call total and the residual."""
+    chars, total = source_chars(lines, home or str(Path.home()))
+    rows = []
+    for name, matches, ratio in ROWS:
+        tokens = sum(count * (ratio if ratio is not None else FILE_RATIO.get(key, MD))
+                     for key, count in chars.items() if matches(key))
+        rows.append(dict(source=name, tokens=round(tokens),
+                         chars=sum(count for key, count in chars.items() if matches(key))))
+    estimate = sum(row["tokens"] for row in rows)
+    return dict(rows=rows, sum_of_estimates=estimate, exact_first_call_total=total, residual=total - estimate,
+                chars=dict(sorted(chars.items())))
+
+
+def table(result):
+    out = ["| Source | tokens (estimate) |", "|---|---:|"]
+    out += ["| %s | %s |" % (row["source"], format(row["tokens"], ",")) for row in result["rows"]]
+    out.append("| **Sum of estimates** | %s |" % format(result["sum_of_estimates"], ","))
+    out.append("| **Exact first-call total** | %s |" % format(result["exact_first_call_total"], ","))
+    out.append("| Residual (exact - sum) | %+d |" % result["residual"])
+    return "\n".join(out)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--harness", choices=("claude", "codex"), required=True,
                         help="Codex accepts only codex exec --json stdout, not rollout JSONL")
     parser.add_argument("--file", type=Path, required=True)
+    parser.add_argument("--by-source", choices=("json", "table"),
+                        help="Claude only: estimate the first request's tokens per source")
     args = parser.parse_args()
     try:
         with args.file.open(encoding="utf-8") as stream:
+            if args.by_source:
+                if args.harness != "claude":
+                    raise ValueError("--by-source reads Claude transcripts only")
+                result = by_source(stream)
+                print(table(result) if args.by_source == "table" else json.dumps(result))
+                return 0
             result = first_usage(stream, args.harness)
         print(json.dumps(result))
         return 0
