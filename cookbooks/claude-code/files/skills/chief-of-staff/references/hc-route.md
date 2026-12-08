@@ -287,6 +287,9 @@ This repeats every group check on a fresh inventory, changes no terminal or
 layout, and keeps the old record under `restorations`. It refuses any other
 displacement; use group-reconcile for those.
 
+A `worker-open` that the displaced group refused has created nothing. Register
+its same selection file again with `quota`, then repeat `worker-open`.
+
 A later correction reserves `attempt --reuse-agent` with the same recorded
 harness/model/effort/profile/route and creates a new terminal. Resume the recorded
 session using `claude --resume <id>` or `codex resume <id>`, preserving the plan's

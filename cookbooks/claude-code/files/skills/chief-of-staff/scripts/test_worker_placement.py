@@ -11,6 +11,7 @@ import unittest
 import subprocess
 import sys
 import shlex
+import shutil
 import re
 import time
 import uuid
@@ -3135,7 +3136,8 @@ for line in sys.stdin:
         self.assertEqual(len({r['id'] for r in requests}),2)
         for mode,error in [('identity',ValueError),('conflict',placement.Conflict),('large',ValueError),('timeout',TimeoutError)]:
             with placement.Connect('fixture',dict(env,WIRE_MODE=mode)) as connection:
-                connection.deadline=time.monotonic()+(.5 if mode=='large' else .25)
+                # Only the silent server needs a short limit; the others answer once Python has started.
+                connection.deadline=time.monotonic()+(.25 if mode=='timeout' else 8)
                 with self.assertRaises(error,msg=mode):connection.request('doc.get',{'name':'herdr-app'})
 
     def test_native_cli_response_is_bounded_before_use(self):
@@ -4013,10 +4015,15 @@ for line in sys.stdin:
         self.addCleanup(child.terminate)
         return child
 
+    def copied_native(self, folder):
+        # Keep the `native-sleep` basename: Ubuntu 26.04 ships uutils multicall sleep.
+        copied = Path(self.tmp.name) / folder / 'native-sleep'
+        copied.parent.mkdir(mode=0o700)
+        shutil.copy2(NATIVE, copied)
+        return copied
+
     def update_claude_on_path(self):
-        updated, link = Path(self.tmp.name) / 'native-sleep-next', self.home / 'bin/claude'
-        updated.write_bytes(NATIVE.read_bytes())
-        updated.chmod(0o700)
+        updated, link = self.copied_native('native-next'), self.home / 'bin/claude'
         link.unlink()
         link.symlink_to(updated)
         return updated
@@ -4143,10 +4150,7 @@ for line in sys.stdin:
         older = self.inert_process()
         time.sleep(.05)
         world, task, _argv, state = self.hc_lost_publication()
-        other = Path(self.tmp.name) / 'native-sleep-other'
-        other.write_bytes(NATIVE.read_bytes())
-        other.chmod(0o700)
-        foreign = self.inert_process(other)
+        foreign = self.inert_process(self.copied_native('native-other'))
         time.sleep(.05)
         pane = tasks.read_task(self.root, task)['attempts'][-1]['pane']
         terminal, doc = copy.deepcopy(world.terminals[pane]), copy.deepcopy(world.doc)
@@ -4369,6 +4373,45 @@ for line in sys.stdin:
         self.refused('native start receipt changed', *accept)
         start.write_bytes(raw)
         self.assertEqual(self.must_run(*accept)['task']['state'], 'accepted')
+
+    def test_worker_refused_by_a_displaced_group_opens_after_the_group_is_restored(self):
+        import placement
+        world, task, argv, state = self.hc_claude_launch()
+        sibling = self.open(self.task('hc'), 'hc')['placement']
+        self.drop_leaf(world, sibling['pane'])
+        registry = placement.read_registry(self.root)
+        registry['groups'][sibling['group_key']].update(state='displaced', drift=dict(
+            allocation_id=sibling['allocation_id'], pane=sibling['pane'], workspace_id=None, tab_id=None))
+        placement.save_registry(self.root, registry)
+        self.refused('displaced group needs explicit reconciliation', *argv)
+        self.must_run('group-restore', '--owner', self.owner, '--hc-session', 'fixture',
+                      '--group-key', sibling['group_key'], '--generation', '1')
+        saved = tasks.read_task(self.root, task)
+        self.assertEqual(saved['attempts'][-1]['placement']['state'], 'reserved')
+        for key in ('issued_at', 'expires_at'):
+            saved['quota_selection']['decision'][key] -= 120
+        tasks.save_task(self.root, saved)
+        self.refused('lease expired', *argv)
+        request = self.root / task / 'selection.json'
+        renew = ['quota', task, '--owner', self.owner, '--selection-file', request, '--selection-sha256',
+                 hashlib.sha256(request.read_bytes()).hexdigest()]
+        # Only an allocation that created nothing can renew without proof of its shell.
+        saved = tasks.read_task(self.root, task)
+        for name, change in [('creating', dict(state='creating')), ('terminal', dict(pane='t99')),
+                             ('receipt', dict(creation_receipt='x')), ('intent', dict(hc_start_intent={'path': 'x'}))]:
+            changed = copy.deepcopy(saved)
+            changed['attempts'][-1]['placement'].update(change)
+            tasks.save_task(self.root, changed)
+            with self.subTest(case=name):
+                self.refused('unused shell binding requires local Herdr1', *renew)
+        tasks.save_task(self.root, saved)
+        self.must_run(*renew)
+        workers = len(state['processes'])
+        opened = self.must_run(*argv)['placement']
+        self.assertEqual((opened['generation'], opened['allocation_id'], len(state['processes']) - workers),
+                         (1, saved['attempts'][-1]['placement']['allocation_id'], 1))
+        attempt = tasks.read_task(self.root, task)['attempts'][-1]
+        self.assertTrue(attempt['native_started'])
 
     def test_group_restore_undoes_only_a_displacement_without_a_location(self):
         import placement

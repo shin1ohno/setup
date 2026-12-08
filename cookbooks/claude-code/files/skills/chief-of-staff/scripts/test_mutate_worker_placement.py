@@ -325,6 +325,13 @@ text_gate('G42-selection-still-required',C+'scripts/placement.py',"identity = do
           'identity = document','test_takeover.HandedOffAgyObserveTest.test_missing_selection_without_handoff_is_still_refused')
 text_gate('G42-dispatch',C+'scripts/tasks.py',"if member.get('creation_receipt') and member.get('native_receipt'):",'if False:',P+LOST)
 
+# A refused worker-open that created nothing can renew its selection; any created object still needs its proof.
+RENEW=P+'test_worker_refused_by_a_displaced_group_opens_after_the_group_is_restored'
+UNCREATED="uncreated = member.get('state') == 'reserved' and not any("
+text_gate('G46-renew-uncreated',C+'scripts/tasks.py','                    if not uncreated:\n','                    if True:\n',RENEW)
+text_gate('G46-renew-state',C+'scripts/tasks.py',UNCREATED,'uncreated = not any(',RENEW)
+text_gate('G46-renew-created',C+'scripts/tasks.py',UNCREATED,UNCREATED.replace('any','all'),RENEW)
+
 # PATH says what a new process would run; /proc says what this one runs.
 gate('G43-updated-path','attest_live_process',"program != expected_program",'test_live_worker_stays_verified_after_its_binary_is_updated_on_path','True')
 text_gate('G43-other-program',C+'scripts/placement.py',"if program != expected_program:",'if False:',

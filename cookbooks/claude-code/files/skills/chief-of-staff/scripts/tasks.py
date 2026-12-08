@@ -2612,7 +2612,11 @@ def run(args, root):
                         raise ValueError('selection renewal requires the verified active worker')
                 elif attempt.get('placement'):
                     member = attempt['placement']
-                    placement.verify_allocated_shell(root, task, attempt, member.get('pane'), member.get('terminal_id'))
+                    # worker-open was refused before it created anything: there is no shell to verify yet.
+                    uncreated = member.get('state') == 'reserved' and not any(member.get(field) for field in (
+                        'pane', 'terminal_id', 'creation_receipt', 'native_receipt', 'hc_start_intent'))
+                    if not uncreated:
+                        placement.verify_allocated_shell(root, task, attempt, member.get('pane'), member.get('terminal_id'))
             at = int(datetime.now(timezone.utc).timestamp())
             proposal = selection_inputs(root, task, document, at, allow_reserved=continuing)
             outcome = proposal['decision']['outcome']
