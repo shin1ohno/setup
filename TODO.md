@@ -6,32 +6,89 @@
   4cad980da6ed3a4bc44293ffe5cdb7c8a79fc1f0; the files are in the `scripts`
   directory of the chief-of-staff skill.
 - **Failure class**: pre-existing failures that come from the test
-  environment, not from the code. (1) Under load, subprocess calls with a
-  10-second timeout run out: two in the tests (`test_envelopes.py:52`,
-  `test_takeover.py:103`), and the `git` calls of two helpers in
-  `placement.py` that `test_worker_placement.py`'s
+  environment, not from the code. (1) Under load, a subprocess call or a wait
+  with a 10-second timeout runs out. One run of the cos-ledger-tests command on
+  a copy of 4cad980d reaches these 10-second timeouts (the counts are calls in
+  that run; the unittest discover run reaches the same sites with the same
+  counts, except 70 `hc get` calls of the polling `terminal_condition` in place
+  of 66). Test side, in the test process: `call` at `test_envelopes.py:51-52`
+  (443 calls, also from `test_ledger_revisions.py` and `test_envelope_files.py`,
+  which import it at `test_ledger_revisions.py:7` and
+  `test_envelope_files.py:12`), `ledger` at `test_takeover.py:102-103` (308),
+  `run_script` at `test_inbox.py:45-47` (189, with the timeout passed again at
+  `test_inbox.py:227` and `test_inbox.py:239`), `call` at `test_tasks.py:49-50`
+  (391) and the single calls at `test_tasks.py:153` (2), `test_tasks.py:278` (2)
+  and `test_tasks.py:444-446` (1), `call` at `test_observe_herdr.py:51-52` (217)
+  and `test_observe_herdr.py:407-410` (1), `call` at `test_observe.py:35-36`
+  (49), `call` at `test_conditional_review.py:50-55` (75),
+  `test_agy_dispatch.py:56` (1), the `communicate` calls at `test_watch.py:349`,
+  `test_watch.py:365`, `test_watch.py:379`, `test_watch.py:383` and
+  `test_watch.py:390` (1 each), the 10-second deadline loops at
+  `test_watch.py:331` (in `start`, 4), `test_watch.py:360` (1) and
+  `test_watch.py:374` (1), and the `wait` at `test_board.py:1300` (1). The
+  `wait` in `stop` at `test_board.py:1227` (12) is caught: the process is then
+  killed and waited for again (`test_board.py:1228-1230`), so its expiry cannot
+  fail a test on its own. Helper side: the `git` helper of `codex_repository`
+  (`placement.py:68`, timeout at `placement.py:80`; 7572 calls), the `git`
+  helper of `read_scope_snapshot` (`placement.py:180`, timeout at
+  `placement.py:190-191`; 1155), the `git` helper of `workspace_facts`
+  (`placement.py:162`, run at `placement.py:165-166`; 57, from `test_quota.py`
+  through `verify_workspace_binding`, `placement.py:340`), `mise which codex` in
+  `inspect_installed_codex` (`placement.py:385`, run at `placement.py:388-389`;
+  13, from `test_quota.py`), the default timeout of `native`
+  (`placement.py:792`, run at `placement.py:794-795`; 234, of them 223 through
+  `caller_proof`, `placement.py:816`, from `admit_route`, `tasks.py:1449`, and
+  the others from `test_worker_placement.py` directly or through `Connect.call`,
+  `placement.py:1523-1525`), the connection deadline of `Connect`
+  (`placement.py:1394`; 5, all in
+  `test_connect_newline_protocol_namespace_and_bounds`, whose first connection
+  at `test_worker_placement.py:4144` keeps it; see (4)), `mise which` in
+  `resolve_mise_shim` (`placement.py:2661`, run at `placement.py:2667-2668`; 27,
+  from `test_agy_dispatch.py` and `test_worker_placement.py` through
+  `resolve_program_path`, `placement.py:2706`), the `herdr` helper of `closable`
+  (`tasks.py:1213-1215`; 261, from `test_pane_lifecycle.py` through `run`,
+  `tasks.py:2354`), the `git` helper of `repository_key` (`tasks.py:1311`, run
+  at `tasks.py:1314-1315`; 130, from `test_linear.py` and `test_quota.py`), `hc
+  get` in `terminal_condition` (`watch.py:55`, run at `watch.py:270-271`; 66, in
+  `watch.py` children of `test_watch.py`) and the `gh pr view` deadline of
+  `PrCache#view` (`board.rb:44`, loop at `board.rb:889-899`; 9, in `board.rb`
+  children of `test_board.py`). The last two catch an expiry (`watch.py:272-273`
+  returns `None`, `board.rb:908` returns `nil`), so a test fails there only when
+  it needs that answer. The helpers run in the test process when a test calls
+  them or `tasks.run` directly, as for example `test_worker_placement.py`,
+  `test_pane_lifecycle.py` (`test_pane_lifecycle.py:91`),
+  `test_conditional_review.py` (`test_conditional_review.py:81`) and
+  `test_envelopes.py` (`test_envelopes.py:64`) do, and in the `tasks.py`
+  children that the test-side `call` helpers start (912 of the
+  `codex_repository` calls, 40 of the `read_scope_snapshot` calls and 187 of the
+  `native` calls). `test_worker_placement.py`'s
   `test_hc_recipe_each_preflight_binding` (`test_worker_placement.py:4218`)
-  reaches in each of its five cases through `fresh_worker`
-  (`test_worker_placement.py:4220`, `test_worker_placement.py:3245`),
-  `live_worker` (`test_worker_placement.py:3176`) and the fixture's `attempt` of
-  a Codex `repository_read` task on route `hc` (`test_worker_placement.py:2404`,
-  `test_worker_placement.py:2429`). The `git` helper of `codex_repository`
-  (`placement.py:68`, timeout at `placement.py:80`, run at
-  `placement.py:83-84`, turned into `Codex cwd is not a valid local repository`
-  at `placement.py:85-86`) runs four `git rev-parse` calls (`placement.py:88`,
-  `placement.py:90`, `placement.py:93`, `placement.py:94`) each time
-  `codex_trust_evidence` (`placement.py:122`, call at `placement.py:124`) runs
-  without a deadline: first from the attempt's Codex branch (`tasks.py:3558`),
-  then from `run` for later commands (`tasks.py:2571`) and from
-  `recheck_dispatch` (`placement.py:3280`), 9 times per case, so 180 calls over
-  the test. The `git` helper of `read_scope_snapshot` (`placement.py:180`,
-  timeout at `placement.py:190-191`, turned into `read-only scope Git status is
-  unavailable` at `placement.py:192-193`) runs five `git` calls per case, 25
-  over the test, from the same attempt (`tasks.py:3609`), among them `git status
-  --porcelain=v1 -z --untracked-files=all` on the fixture repository
-  (`placement.py:222`, `placement.py:199`). A loaded host can take longer than
-  10 seconds for any of these calls; a slow `rev-parse` has not been seen, only
-  the `read_scope_snapshot` timeout. Also `test_worker_placement.py`'s
+  reaches two of them in each of its five cases. `codex_trust_evidence`
+  (`placement.py:122`, call of `codex_repository` at `placement.py:124`) runs 9
+  times per case without a deadline, and each run makes four `git rev-parse`
+  calls (`placement.py:88`, `placement.py:90`, `placement.py:93`,
+  `placement.py:94`), so 180 calls over the test: once from the attempt's Codex
+  branch (`tasks.py:3558`) in the fixture's `attempt` of a Codex
+  `repository_read` task on route `hc` (`test_worker_placement.py:2404`,
+  `test_worker_placement.py:2429`), which `live_worker`
+  (`test_worker_placement.py:3176`) runs for `fresh_worker`
+  (`test_worker_placement.py:4220`, `test_worker_placement.py:3245`); twice from
+  `run` for later commands (`tasks.py:2571`) in `live_worker`'s `open`
+  (`test_worker_placement.py:3178`, `test_worker_placement.py:2629`,
+  `test_worker_placement.py:2634`); twice the same way from the test's
+  `helper_call` (`test_worker_placement.py:4224`,
+  `test_worker_placement.py:4230`, through `test_worker_placement.py:3224`); and
+  four times from `recheck_dispatch` (`placement.py:3280`) inside
+  `open_allocation` for that `open`'s `worker-open` (`tasks.py:3470`). The calls
+  run at `placement.py:83-84`, and a timeout there is turned into `Codex cwd is
+  not a valid local repository` at `placement.py:85-86`. The `read_scope_snapshot` helper
+  runs five `git` calls per case, 25 over the test, from the same attempt
+  (`tasks.py:3609`), among them `git status --porcelain=v1 -z
+  --untracked-files=all` on the fixture repository (`placement.py:222`,
+  `placement.py:199`); a timeout there is turned into `read-only scope Git
+  status is unavailable` at `placement.py:192-193`. A loaded host can take
+  longer than 10 seconds for any of these calls. Also
+  `test_worker_placement.py`'s
   `test_auto_worker_start_journals_intent_and_reads_native_process`
   (`test_worker_placement.py:462`) fails when one of two 60-second windows
   runs out. (a) The quota selection lease: its fixture registers a selection
@@ -114,26 +171,54 @@
   (`placement.py:1394`). #1400 keeps 0.25 s only for the `timeout` mode and
   gives the modes that expect another error 8 seconds
   (`test_worker_placement.py:4153`), which was this entry's first step for
-  (4); this entry records no load run of (4) since. All were seen on main and
-  pass in CI (seen during the fix of PR #1383 and in the controller check of
-  PR #1390, the `read_scope_snapshot` timeout in a local run of the suite for
-  PR #1408, whose scripts were main's), (4) before #1400.
+  (4); this entry records no load run of (4) since. Seen on main, where the
+  suite passes in CI: the timeouts at `test_envelopes.py:52` and
+  `test_takeover.py:103`, the two 60-second windows, (2) and (3) (during the fix
+  of PR #1383 and in the controller check of PR #1390), the
+  `read_scope_snapshot` status timeout (in a local run of the suite for PR
+  #1408, whose scripts were main's) and (4) before #1400. In a loaded local run
+  of the suite on a copy whose scripts are 4cad980d's, `test_inbox.py:46` ran
+  out once and `test_envelopes.py:52` twice. The other timeouts of (1), the
+  `codex_repository` `rev-parse` calls among them, are reached but have not been
+  seen to run out.
 - **Why**: a local run of the suite fails for reasons unrelated to a change,
   so a real failure is easy to dismiss with them.
-- **First step**: in `test_envelope_files.py`, create the socket directory
-  with `tempfile.mkdtemp(dir="/tmp")` when `len(os.environ.get("TMPDIR", ""))`
-  is over 85; raise the two 10-second subprocess timeouts of the tests and the
-  8-second one of `test_remote_dispatch.py:108` to a module constant read from
-  `COS_TEST_TIMEOUT` (default unchanged); take the 10-second timeouts of the
-  `git` helpers of `codex_repository` (both 10s at `placement.py:80`, so a
-  deadline still caps it) and `read_scope_snapshot` (`placement.py:191`) from
-  one module constant of `placement.py` (default 10), which
-  `test_worker_placement.py` sets to the `COS_TEST_TIMEOUT` value when that is
-  given (on copies of 4cad980d with `COS_TEST_TIMEOUT=30`, one
-  `rev-parse --is-bare-repository` or one `read_scope_snapshot` status call
-  slowed to 11 seconds failed `test_hc_recipe_each_preflight_binding` at
-  `placement.py:86` or `placement.py:193` without this change, and with it the
-  test passed); and, in
+- **First step**: in `test_envelope_files.py`, create the socket directory with
+  `tempfile.mkdtemp(dir="/tmp")` when `len(os.environ.get("TMPDIR", ""))` is
+  over 85; add a module `timeouts.py` to the scripts directory whose
+  `seconds(default=10)` returns `COS_TEST_TIMEOUT` as a number when that
+  variable is set and `default` otherwise, read at each call, and use it in
+  place of the literal at every timeout of (1): on the test side at
+  `test_envelopes.py:52`, `test_takeover.py:103`, `test_inbox.py:45` (default
+  `None`, meaning `seconds()`), `test_inbox.py:227`, `test_inbox.py:239`,
+  `test_tasks.py:50`, `test_tasks.py:153`, `test_tasks.py:278`,
+  `test_tasks.py:446`, `test_observe_herdr.py:52`, `test_observe_herdr.py:410`,
+  `test_observe.py:36`, `test_conditional_review.py:55`,
+  `test_agy_dispatch.py:56`, `test_watch.py:331`, `test_watch.py:349`,
+  `test_watch.py:360`, `test_watch.py:365`, `test_watch.py:374`,
+  `test_watch.py:379`, `test_watch.py:383`, `test_watch.py:390`,
+  `test_board.py:1227`, `test_board.py:1230` and `test_board.py:1300`, with
+  `seconds(8)` for the 8-second timeout of `test_remote_dispatch.py:108`; on the
+  helper side at `placement.py:80`, `placement.py:162`, `placement.py:385`,
+  `placement.py:2661` and `tasks.py:1311` (each keeps `min(seconds(), deadline -
+  now)`, so a deadline still caps it), at `placement.py:191`,
+  `placement.py:1394`, `tasks.py:1215` and `watch.py:55`, and as the default of
+  `native` and `Connect.call` (`placement.py:792`, `placement.py:1523-1524`,
+  `timeout=None` meaning `seconds()`); `board.rb:44` reads the same variable.
+  The runner sets the variable once in the environment: the test process reads
+  it from `os.environ`, and every test module that starts `tasks.py`, `watch.py`
+  or `board.rb` builds the child's environment from `os.environ` (for example
+  `test_envelopes.py:31`, `test_inbox.py:35`, `test_tasks.py:31`,
+  `test_takeover.py:76`, `test_watch.py:61`, `test_board.py:370`), so the
+  children read the same value. Nothing is assigned or patched, so
+  `fresh_worker`'s `patch.stopall()` (`test_worker_placement.py:3243`) cannot
+  undo it. On copies of 4cad980d with `COS_TEST_TIMEOUT=30` and one call slowed
+  to 11 seconds (a `rev-parse --is-bare-repository` and a `read_scope_snapshot`
+  status call in `test_hc_recipe_each_preflight_binding`, a `run_script` child
+  in `test_inbox.py`'s `setUp`, and the in-process `read_scope_snapshot` status
+  call of `test_conditional_review.py:81`), the unchanged tests failed at
+  `placement.py:86`, `placement.py:193`, `test_inbox.py:46-47` and
+  `placement.py:193`, and with this change all four passed; and, in
   `test_auto_worker_start_journals_intent_and_reads_native_process`, give
   `tasks` and `placement` a logical clock before the fixture runs: a
   `datetime` subclass, patched the way `shifted_clock`
@@ -158,8 +243,9 @@
   of PR #1398's branch with this change, in the order unchanged, changed,
   changed, unchanged, under 64 and under 128 busy loops pinned to the test's
   CPU, the changed test passed all four runs (up to 600 seconds) and the
-  unchanged test failed all four at a lease or freshness check. Close when the
-  suite passes with a 98-character `TMPDIR` and under `stress -c <cores>`.
+  unchanged test failed all four at a lease or freshness check. Close when, with
+  `COS_TEST_TIMEOUT=60` set, the suite passes with a 98-character `TMPDIR` and
+  under `stress -c <cores>`.
 
 ## chief-of-staff ledger: a merged needs-user task cannot be accepted (Low)
 
