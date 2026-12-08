@@ -11,7 +11,7 @@ import os
 ROOT = Path(__file__).resolve().parent.parent
 # Keep branch, merge, verification, signing and attribution policy always loaded.
 PROCEDURES = frozenset("body-file-stdin tmpdir-isolation gh-sandbox".split())
-MARKER = re.compile(r"^<!-- section id=(\S+) file=(\S+) order=\S+ harness=(\S+) lazy=\S+ -->\n", re.M)
+MARKER = re.compile(r"^<!-- section id=(\S+) file=(\S+) order=\S+ harness=(\S+) lazy=\S+ kit=\S+ -->\n", re.M)
 
 
 def split(source):
