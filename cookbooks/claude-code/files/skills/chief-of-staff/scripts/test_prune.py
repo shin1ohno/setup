@@ -501,7 +501,8 @@ class WorkerTreeTest(PruneTest):
         age(task_dir / "build", 9)
         review = self.task("f" * 16, state="running")
         (review / "review-1.md").write_text(f"The build printed `{by_review}:1`.\n")
-        (self.root / "design.md").write_text(f"Sizes from {by_root}; see {by_review}.\n")
+        # The same citation from a root file and a task record (owners None and a task ID).
+        (self.root / "design.md").write_text(f"Sizes from {by_root}; see `{by_review}:1`.\n")
         self.write(self.root / "controller-notes" / "n.md", f"see {nested}\n")
         out = self.run_prune(self.id, "--apply")
         self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
