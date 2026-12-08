@@ -237,10 +237,9 @@ is_pinned_body() {
     [[ -f "$1" && "$(wc -c < "$1")" -eq "${pin_bytes}" && "$(sha256sum < "$1" | cut -d' ' -f1)" == "${pin_digest}" ]]
 }
 schema_accepted() { # file: its schema is the pin's, and one this script reads
-    local schema s
-    schema=$(jq -r '.schema' "$1" 2>/dev/null)
-    [[ "${schema}" == "${pin_schema}" ]] || return 1
-    for s in "${ORCH_ACCEPTED_SCHEMAS[@]}"; do [[ "${s}" == "${schema}" ]] && return 0; done
+    local s
+    jq -e --argjson schema "${pin_schema}" '.schema == $schema' "$1" >/dev/null 2>&1 || return 1
+    for s in "${ORCH_ACCEPTED_SCHEMAS[@]}"; do [[ "${s}" == "${pin_schema}" ]] && return 0; done
     return 1
 }
 # Keep the pinned version and the two newest others.
