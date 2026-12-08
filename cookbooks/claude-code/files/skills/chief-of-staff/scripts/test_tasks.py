@@ -919,5 +919,22 @@ class RemoteHcObserveTest(unittest.TestCase):
             self.assertIn('normalized absolute POSIX',self.observe(task,path,prompt,cwd)['refused'])
 
 
+# Moved verbatim from the retired Method measurement tests (pstack purpose routing).
+HERE = Path(__file__).resolve().parent
+
+
+class DocumentTest(unittest.TestCase):
+    def test_dispatch_names_the_owner_merge_window(self):
+        """pr3-docs-02, pr3-ledger-1, pr3-ledger-4"""
+        # The Merging section moved from dispatch.md to ledger.md in #1386.
+        path = HERE.parent / "references" / "ledger.md"
+        # test_agy_dispatch.FixtureMigrationTest forbids skips in this file, so a
+        # missing ledger.md fails here instead of skipping as it did before the move.
+        self.assertTrue(path.is_file(), "references/ledger.md is not next to the scripts")
+        text = " ".join(path.read_text(encoding="utf-8").split())
+        self.assertIn("An owner record (`--by owner`) is not bound by the 10-minute window", text)
+        self.assertIn("run the same command again with `--deleted-branch`", text)
+
+
 if __name__ == "__main__":
     unittest.main()
