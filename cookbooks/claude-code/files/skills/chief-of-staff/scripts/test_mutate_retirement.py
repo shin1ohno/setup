@@ -128,7 +128,7 @@ gate('N18d-takeover-owner', 'retirement_due', 'row.get("owner") == source',
      TAKEOVER + 'test_t28_moves_terminal_tasks_whose_worker_is_due_from_an_absent_owner', 'True', module='takeover.py')
 text_gate('N19a-outside-session-name', SCRIPT, '[[ "$session" =~ ^[A-Za-z0-9_.-]+$ && ', '[[ ',
           RETIRE + 'test_t22_outside_arguments_and_ledger_classes_are_refused')
-text_gate('N19b-outside-owner-address', SCRIPT, '\n        && "${owner:${#prefix}}" =~ ^t[0-9a-z]+$ ]]', ' ]]',
+text_gate('N19b-outside-owner-address', SCRIPT, ' \\\n        && "${owner:${#prefix}}" =~ ^t[0-9a-z]+$ ]]', ' ]]',
           RETIRE + 'test_t22_outside_arguments_and_ledger_classes_are_refused')
 text_gate('N20-hook-stop-hook-active', RUBY_HOOK, '  return if payload["stop_hook_active"]\n', '', HOOK)
 text_gate('N21-helper-worker-session', RUBY_HELPER, '    return false if env["COS_WORKER_TASK_ID"].to_s != ""\n', '',
