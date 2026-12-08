@@ -176,6 +176,28 @@ class SkillLayoutTest(unittest.TestCase):
         for rel in sorted(recipe):
             self.assertTrue((SKILL / rel).is_file(), f'deployed file missing on disk: {rel}')
 
+    def test_t43_hc_workers_retire_through_retirable_not_closable(self):
+        """procedures.md's hc branch names `retirable`; only its Herdr 1 branch names `closable`."""
+        text = (SKILL / 'references/procedures.md').read_text(encoding='utf-8')
+        checklist = text.split('### Deferred criteria, artifact reading and pane-closing checklist', 1)[1]
+        checklist = checklist.split('\n## ', 1)[0]
+        paragraphs = [' '.join(p.split()) for p in checklist.split('\n\n')]
+        hc = [p for p in paragraphs if p.startswith('For an hc worker')]
+        herdr1 = [p for p in paragraphs if p.startswith('For a Herdr 1 worker')]
+        self.assertEqual((len(hc), len(herdr1)), (1, 1), paragraphs)
+        self.assertIn('scripts/tasks.py retirable', hc[0])
+        self.assertIn('warn-cos-retirement-due.rb', hc[0])
+        self.assertNotIn('closable', hc[0])
+        self.assertIn('tasks.py closable', herdr1[0])
+        for paragraph in paragraphs:
+            if 'closable' in paragraph:
+                self.assertTrue(paragraph.startswith('For a Herdr 1 worker'), paragraph)
+        skill = ' '.join((SKILL / 'SKILL.md').read_text(encoding='utf-8').split())
+        self.assertIn('run `scripts/tasks.py retirable`; retire what it lists with the command it prints', skill)
+        for name, phrase in (('hc-route.md', '### Outside the ledger'), ('hc-route.md', 'retire-worker.sh --outside'),
+                             ('supervision-handoff.md', '--include-retirement-due')):
+            self.assertIn(phrase, (SKILL / 'references' / name).read_text(encoding='utf-8'))
+
     def test_moved_invariants_occur_exactly_once(self):
         docs = {'SKILL.md': ' '.join((SKILL / 'SKILL.md').read_text(encoding='utf-8').split())}
         for path in sorted((SKILL / 'references').glob('*.md')):

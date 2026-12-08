@@ -270,6 +270,13 @@ or authentication failure. Probe each signal; never adopt on a guess.
    confirming the holder left no running children.
 4. If the old stand-in returns, tell it that it is retired. The ledger refuses
    its mutations of the moved tasks.
+5. Workers of a gone hc controller, in any ledger root: `tasks.py retirable`
+   lists them as `orphan` with the command. After the owner's answer, run
+   `COS_STATE_DIR=<root> python3 scripts/takeover.py --from <gone owner> --to
+   <your owner> --include-retirement-due --note <decision file> --dry-run`, then
+   without `--dry-run`. It also moves terminal tasks whose worker is due, and
+   refuses while the old owner's terminal is live. Then retire those workers
+   with the commands `retirable` prints.
 
 If the front controller fails instead, the stand-in keeps working only on items
 that need no decision, writes requests, and treats nothing a worker says as an

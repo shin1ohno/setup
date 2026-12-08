@@ -369,9 +369,10 @@ plan environment/options.
 The same lifecycle applies to hc terminals (`hc kill`
 then `hc rm`); see hc-route.md and herdr1-route.md for resume commands.
 
-Retire an hc worker with `scripts/retire-worker.sh` (hc-route.md, "Cleanup"),
-which runs kill, the wait for `finished`, `placement-prune` and `hc rm` in order
-and stops before `hc rm` when the prune fails.
+Retire an hc worker with the command `tasks.py retirable` prints (hc-route.md,
+"Cleanup"): `scripts/retire-worker.sh` checks the class and a fresh identity
+before `hc kill`, then runs kill, the wait for `finished`, `placement-prune` and
+`hc rm` in order, and stops before `hc rm` when the prune fails.
 
 ### Deferred criteria, artifact reading and pane-closing checklist
 
@@ -386,9 +387,24 @@ First comment and confirm the child Done in Linear and record it; cancellation
 similarly needs Canceled. Close the parent after all children close and the
 owner receives the result (Canceled on withdrawal).
 
-Close the worker pane after receiving its envelope and recording model/effort
-with `observe`, when moving to `needs-user`, and at `accepted` or `cancelled`.
-Always first verify that the recorded worker is settled (`idle`/`done`), its
+Retire the worker after receiving its envelope and recording model/effort with
+`observe`, when moving to `needs-user`, and at `accepted` or `cancelled`.
+
+For an hc worker, run the read-only `scripts/tasks.py retirable --owner <owner>
+--hc-session <namespace>` after each accept/cancel, settle and wake. It starts
+from hc, reads the ledger root named in each worker's argv, and gives every
+`cos-*` terminal one class and its next command: `retire-now` or
+`retire-finished` (run the printed `retire-worker.sh` command),
+`gate-blocked:<step>` (run that ledger step first), `orphan` (adopt it with the
+printed takeover command; supervision-handoff.md, D), `outside-open` and
+`retire-outside` (hc-route.md, "Outside the ledger"). It never retires
+`working`, `foreign`, `ambiguous`, `unrecorded` or `anchor` terminals. The Stop
+hook `warn-cos-retirement-due.rb` blocks a controller's turn end while a worker
+of an accepted or cancelled task, or a `retire-outside` worker, remains. A
+reviewing or settled needs-user worker may be retired, but nothing forces it: a
+repair turn may still need it.
+
+For a Herdr 1 worker, always first verify that the recorded worker is settled (`idle`/`done`), its
 terminal identity still matches, and its owner is this controller or a proven
 orphan (the owner pane is absent on the same socket). If the worker is still
 working, leave it and recheck on the next wake. Use the read-only `tasks.py closable`
@@ -408,7 +424,10 @@ At controller start and before each owner report, run
 `python3 scripts/reconcile-scan.py --owner <verified-owner>`. It is read-only and writes
 `reconcile-report.json` under the state directory. It reports non-terminal tasks whose pull
 requests are all merged (`merged-pr`), `needs-user` tasks idle for 72 hours (`stale`) and
-`linear-audit` lag (`linear-lag`).
+`linear-audit` lag (`linear-lag`). With an hc owner it also reads `tasks.py retirable`
+and reports workers due for retirement (`retirement-due`), workers whose owner is gone in
+any ledger root (`orphan-worker`), and outside-the-ledger workers left six hours without
+an outcome (`outside-open`).
 
 Put each finding to the owner in one question: cancel, restart a worker for a normal accept, or
 keep waiting. A waiver needs that answer. Close in this order, one step per call: closing
