@@ -1918,28 +1918,48 @@ class Hc:
                     raise ValueError('publication timeout; intent is ambiguous')
         raise ValueError('third document conflict; publication is ambiguous')
 
-    def prune_finished(self, group, member):
+    def prune_check(self, member, finished=True):
+        """prune_finished's refusals about the terminal itself. tasks.py retirable passes finished=False:
+        retire-worker.sh kills a live worker before it prunes."""
         if member.get('role') == 'anchor':
             raise ValueError('anchors are retained and never retired')
         terminal=self.verify_terminal(member)
-        if terminal.get('state') != 'finished':
+        if finished and terminal.get('state') != 'finished':
             raise ValueError('only an exactly identified finished terminal can be pruned')
-        def intent(raw):
-            value=document_shape(raw)
-            found=[(s,t) for s in value['spaces'] for t in s['tabs']
-                   if any(address==member['pane'] for _,address in leaves(t['root']))]
-            if not found:
-                return value
-            if len(found)!=1:
-                raise ValueError('ambiguous finished terminal layout')
-            space,tab=found[0]
-            if space['id']!=member['workspace_id'] or tab['id']!=member['tab_id']:
-                raise ValueError('moved allocations are excluded from automatic retirement')
-            _,address=owned_tab(tab)
-            if address!=member['pane'] or len(space['tabs'])<2:
-                raise ValueError('pruning must retain the recorded anchor tab')
+        return terminal
+
+    @staticmethod
+    def prune_tab(value, member):
+        """The space holding the member's tab in a document_shape value, None when no tab shows the
+        member, or the refusal prune_finished makes. Pure: value is not changed. tasks.py retirable
+        shapes the document once and asks this for every row."""
+        found=[(s,t) for s in value['spaces'] for t in s['tabs']
+               if any(address==member['pane'] for _,address in leaves(t['root']))]
+        if not found:
+            return None
+        if len(found)!=1:
+            raise ValueError('ambiguous finished terminal layout')
+        space,tab=found[0]
+        if space['id']!=member['workspace_id'] or tab['id']!=member['tab_id']:
+            raise ValueError('moved allocations are excluded from automatic retirement')
+        _,address=owned_tab(tab)
+        if address!=member['pane'] or len(space['tabs'])<2:
+            raise ValueError('pruning must retain the recorded anchor tab')
+        return space
+
+    @staticmethod
+    def prune_layout(raw, member):
+        """The herdr-app document without the member's tab, or the refusal prune_finished makes. Pure."""
+        value=document_shape(raw)
+        space=Hc.prune_tab(value, member)
+        if space is not None:
             space['tabs']=[item for item in space['tabs'] if item['id']!=member['tab_id']]
-            return value
+        return value
+
+    def prune_finished(self, group, member):
+        self.prune_check(member)
+        def intent(raw):
+            return self.prune_layout(raw, member)
         with self.connect() as connection:
             for turn in range(3):
                 self.attest_connection(connection)
@@ -2228,10 +2248,57 @@ def validate_record(root, backend, record):
     return response
 
 
-def controller_spaces(root, backend, inventory):
+def _task_records(root):
+    """The bytes of each file Path(root).glob('*/task.json') yields, read with fewer system calls.
+
+    read_bytes walks every parent of every file; here it reads the first file only, which checks
+    the root and its parents once. A later file is read directly when it is a regular file, opened
+    without following links, in a task directory that is not a link; anything else is left to
+    read_bytes, which reads or refuses it as the full scan does. A root that cannot be listed raises
+    instead of yielding nothing, which only makes a caller refuse more.
+    """
+    with os.scandir(root) as listing:
+        entries = list(listing)
+    first = True
+    for entry in entries:
+        try:
+            if not entry.is_dir():
+                continue
+            plain = entry.is_dir(follow_symlinks=False)
+        except OSError:
+            continue
+        path = os.path.join(entry.path, 'task.json')
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            first = False
+            yield read_bytes(path)
+            continue
+        try:
+            info = os.fstat(fd)
+            regular = stat.S_ISREG(info.st_mode) and info.st_size <= LIMIT
+            data = os.read(fd, info.st_size + 1) if regular else b''
+        finally:
+            os.close(fd)
+        if first or not plain or not regular or len(data) != info.st_size:
+            data = read_bytes(path)
+        first = False
+        yield data
+
+
+def controller_spaces(root, backend, inventory, quick=False):
+    """Spaces of every controller of this route: the backend's own and every task owner's in root.
+
+    quick (tasks.py retirable's prune check, run on every status) reads the same files through
+    _task_records instead of read_bytes, and parses every one the same way, so the answer is the
+    same; only a record replaced while it is read is not refused.
+    """
     controllers = {backend.controller} if backend.controller else set()
-    for path in Path(root).glob('*/task.json'):
-        task = json.loads(read_bytes(path))
+    records = _task_records(root) if quick else (read_bytes(path) for path in Path(root).glob('*/task.json'))
+    for data in records:
+        task = json.loads(data)
         owner = task.get('owner', '')
         prefix, _, identity = owner.rpartition('#')
         if ((backend.target['route'] == 'hc' and prefix == 'hc:'+backend.target['session'])
@@ -5150,24 +5217,40 @@ def retirement_gate(task,model_matches=lambda requested,observed:requested==obse
     return record
 
 
-def prune_placement(root,task,args,model_matches=lambda requested,observed:requested==observed):
-    from types import SimpleNamespace
-    record=retirement_gate(task,model_matches,args.ordinal)
-    attempt=task['attempts'][-1]
+def prune_preconditions(root,task,backend_for,model_matches=lambda requested,observed:requested==observed,
+                        ordinal=None,inventory=None,spaces=None,registry=None):
+    """Every refusal placement-prune makes before prune_finished, without writing anything.
+
+    prune_placement and tasks.py retirable both run it, so the two cannot drift. backend_for() builds
+    the backend after the retirement gate passes (prune_placement's caller proof comes second, as it
+    always did). A caller that checks many rows passes one backend inventory and, per root, one
+    controller_spaces set and one registry; prune_placement passes none and reads them here, in the
+    old order.
+    Returns (record, member, backend, registry, group, inventory); raises ValueError on a refusal.
+    """
+    record=retirement_gate(task,model_matches,ordinal)
     member=record['placement']
-    target=member['target']
-    selectors=SimpleNamespace(hc_session=args.hc_session,herdr_session=None,machine=None)
-    backend=adapter(task['owner'],selectors)
-    if backend.target!=target: raise ValueError('prune target differs from original allocation')
+    backend=backend_for()
+    if backend.target!=member['target']: raise ValueError('prune target differs from original allocation')
     validate_record(root,backend,member)
-    registry=read_registry(root)
+    registry=read_registry(root) if registry is None else registry
     group=history_group(registry,member['group_key'],member['generation'])
-    inventory=backend.inventory()
-    if member['workspace_id'] in controller_spaces(root,backend,inventory):
+    inventory=backend.inventory() if inventory is None else inventory
+    if member['workspace_id'] in (controller_spaces(root,backend,inventory) if spaces is None else spaces):
         raise ValueError('controller group cannot be pruned')
     anchor=backend.locate(group['anchor'],inventory)
     if anchor is None: raise ValueError('retained anchor is absent')
     backend.anchor_ok(group['anchor'],anchor)
+    return record,member,backend,registry,group,inventory
+
+
+def prune_placement(root,task,args,model_matches=lambda requested,observed:requested==observed):
+    from types import SimpleNamespace
+    selectors=SimpleNamespace(hc_session=args.hc_session,herdr_session=None,machine=None)
+    record,member,backend,registry,group,_=prune_preconditions(
+        root,task,lambda:adapter(task['owner'],selectors),model_matches,args.ordinal)
+    attempt=task['attempts'][-1]
+    target=member['target']
     publication=backend.prune_finished(group,member)
     path=Path(root)/task['id']/('placement-retired-'+str(attempt['number']))/(member['allocation_id']+'.json')
     if not path.exists():

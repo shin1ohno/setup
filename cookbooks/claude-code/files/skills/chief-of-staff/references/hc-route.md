@@ -283,7 +283,14 @@ of what to retire. It reads `hc ls --all --json`, one `hc get --json` per
 (`COS_STATE_DIR` inside `~/.local/state/`, `COS_WORKER_TASK_ID`); it takes no
 lock and fails closed on any hc error. Each terminal gets one class (procedures.md,
 pane-closing checklist) and the exact next command. The retirement gate is the
-one `placement-prune` applies.
+one `placement-prune` applies. Before it prints a `retire-worker.sh` command, it
+also runs the read-only part of `placement-prune` on that worker, with the same
+placement.py code (`prune_preconditions`, then the terminal and tab checks of
+`prune_finished`): the receipts, the root's group registry and generation, the
+anchor, the controller spaces (the owner of every task.json in that root) and
+the herdr-app document from one `hc connect` `doc.get`. Any refusal makes the row
+`gate-blocked:prune` with the refusal in `prune_refusal`, so the Stop hook never
+asks for a retirement that `placement-prune` would stop.
 
 Retire individual workers only after the existing envelope/receive/observe or
 explicit needs-user settlement/no-background-work/native-UUID gates and a fresh

@@ -536,7 +536,8 @@ class StatusTest(WatchCase):
         self.assertEqual(sorted(p.relative_to(self.state) for p in self.state.rglob("*")), before)
 
 
-# A fast stand-in for hc: pre-rendered answers, one `cat` per call (FAKE_HC_FAIL breaks one verb).
+# A fast stand-in for hc: pre-rendered answers, one `cat` per call (FAKE_HC_FAIL breaks one verb);
+# `hc connect` serves the read-only document RPC from the same directory (test_retirable.World.export).
 SH_HC = """#!/bin/sh
 d=$FAKE_HC_WORLD_DIR
 case "$FAKE_HC_FAIL" in ?*) case "$*" in *"$FAKE_HC_FAIL"*) echo '{"error":{"kind":"transport"}}' >&2; exit 2;; esac;; esac
@@ -544,6 +545,7 @@ case "$1 $2" in
   "server status") exec cat "$d/server.json" ;;
   "ls --all") exec cat "$d/ls.json" ;;
   "get --json") [ -f "$d/get-$3.json" ] && exec cat "$d/get-$3.json"; echo '{"error":{"kind":"not_found"}}' >&2; exit 3 ;;
+  "connect --session") exec python3 -I -S "$d/connect.py" "$d" ;;
 esac
 exit 64
 """
@@ -590,14 +592,7 @@ class RetirementStatusTest(unittest.TestCase):
             self.env.pop(key, None)
 
     def render(self):
-        directory = self.base / "hc-world"
-        directory.mkdir(exist_ok=True)
-        hc = self.world.hc
-        (directory / "server.json").write_text(json.dumps({"core": {"id": hc.core}}))
-        (directory / "ls.json").write_text(json.dumps(hc.native(["hc", "ls", "--all", "--json"],
-                                                                env={"HC_SESSION": hc.session})))
-        for address, detail in hc.terminals.items():
-            (directory / ("get-%s.json" % address)).write_text(json.dumps(detail))
+        self.world.export(self.base / "hc-world")
 
     def status(self, *extra, ok=True):
         result = subprocess.run([sys.executable, str(WATCH), "status", "--owner", self.T4T, *extra],
@@ -647,7 +642,8 @@ class RetirementStatusTest(unittest.TestCase):
         self.assertEqual(tree(), before)
 
     def test_t31_retirement_part_adds_under_half_a_second(self):
-        """1,100 task directories and 30 terminals: the retirement part reads hc, never the ledger."""
+        """1,100 task directories and 30 terminals, most of them workers ready to retire: the retirement part,
+        prune check included (hc reads, one document read, one owner scan of the root), stays under 0.5 s."""
         world = self.world
         for index in range(1100 - len(list(world.v1.iterdir()))):
             task_dir = world.v1 / ("%016x" % (0xb000000000000000 + index))

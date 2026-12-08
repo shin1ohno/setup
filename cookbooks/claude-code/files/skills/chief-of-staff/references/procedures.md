@@ -394,12 +394,20 @@ For an hc worker, run the read-only `scripts/tasks.py retirable --owner <owner>
 from hc, reads the ledger root named in each worker's argv, and gives every
 `cos-*` terminal one class and its next command: `retire-now` or
 `retire-finished` (run the printed `retire-worker.sh` command),
-`gate-blocked:<step>` (run that ledger step first), `orphan` (adopt it with the
+`gate-blocked:<step>` (run the printed ledger step first: `recover-start`,
+`receive`, `observe` or `settle`), `gate-blocked:inspect` (a queued, running or
+retry task: its idle worker may be waiting on an inbox question, so read it and
+do not retire; cancelling the task is an owner decision, not a printed step),
+`gate-blocked:prune` (`placement-prune` would refuse this worker, so
+`retire-worker.sh` would stop before `hc rm`; inspect the printed refusal, and
+for a registry group or generation run `group-reconcile`), `orphan` (adopt it with the
 printed takeover command; supervision-handoff.md, D), `outside-open` and
 `retire-outside` (hc-route.md, "Outside the ledger"). It never retires
 `working`, `foreign`, `ambiguous`, `unrecorded` or `anchor` terminals. The Stop
 hook `warn-cos-retirement-due.rb` blocks a controller's turn end while a worker
-of an accepted or cancelled task, or a `retire-outside` worker, remains. A
+of an accepted or cancelled task, or a `retire-outside` worker, remains; it
+never blocks on a `gate-blocked` row, and it skips the check when one `hc ls`
+shows no `cos-*` terminal whose parent is the controller's terminal. A
 reviewing or settled needs-user worker may be retired, but nothing forces it: a
 repair turn may still need it.
 
