@@ -708,7 +708,7 @@ UPSTREAM_DEPLOY = {'SKILL.md', 'agents/openai.yaml', 'references/agy.md', 'refer
                    'references/dispatch.md', 'references/hc-route.md', 'references/herdr1-route.md',
                    'references/ledger.md', 'references/linear.md', 'references/procedures.md',
                    'references/profiles.md', 'references/remote.md', 'references/report.md',
-                   'references/supervision-handoff.md', 'scripts/board.rb', 'scripts/inbox.py',
+                   'references/skills.md', 'references/supervision-handoff.md', 'scripts/board.rb', 'scripts/inbox.py',
                    'scripts/placement.py', 'scripts/prune.py', 'scripts/takeover.py', 'scripts/tasks.py'}
 # references/dispatch.md work-type rows: agy prioritized on auto-v1, CoS itself stays Claude.
 F7FE2EC_ROWS = """\

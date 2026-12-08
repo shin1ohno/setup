@@ -1,0 +1,198 @@
+# Skills in briefs: events, owner and synced rows, the record
+
+Every skill fires when its own trigger holds, any number per task, at the
+start or mid-task. The controller declares the events that hold; the helper
+`scripts/skill_triggers.py` turns them into the brief's one `Skills:` line and
+a per-attempt trigger index. Two overlays classify every skill: the pstack
+rows in `cos/CONTROLLER.md` of the deployed pstack version, and the events,
+owner and synced rows below. Each row has a class (`playbook`, `situational`,
+`owner`, `never`), its events, and Desc, the first 12 hex digits of SHA-256
+over its whitespace-collapsed description; the CoS tests recompute Desc from
+the checkout, so a changed description fails CI until its row is re-read.
+
+## Writing the Skills line
+
+1. **Declare events.** For the task as briefed, declare at most one playbook
+   event and every start event that holds now, plus the step events the work
+   will surely reach (`before-commit` for work that commits). There is no
+   first fit and no `other`; a brief may declare no playbook. `before-done` is
+   implied. Task kind `plan` needs `plan`, `review` needs `review-diff`, and
+   `research` needs `investigation` or `web-research`.
+2. **Scan the owner's words.** `skill_triggers.py scan-owner --task-dir <dir>`
+   prints each skill the owner's request (`owner-request.json` and its
+   `source_path`) names explicitly: `/name`, `$name`, `name skill`,
+   `nameスキル`, `name を使って`, `name使って`, `pstackのname`. Put each on
+   `--owner`, or on `--declined <name>:<reason>` when the words are not an
+   invocation (e.g. `writing:scope-not-invocation`). An owner-named skill is
+   read before work whatever its class; owner-class skills run only this way.
+   A never-class name makes `line` exit 2: tell the owner it cannot run in a
+   worker, and run it in the controller session or not at all.
+3. **Write the line and the index.** `skill_triggers.py line --task-dir <dir>
+   --attempt <n> --events <e,...> [--owner <s,...>] [--declined <s:r,...>]
+   [--also <s:r,...>] [--carry <dir>/skills-report-<n-1>.json]` writes
+   `<dir>/skills-<n>.md` and prints the line; paste it unchanged. `also=`
+   names a playbook or situational skill whose trigger you judge true when no
+   declared event expresses it (`stats` counts these, which shows a missing
+   event). A reason is one token without spaces or commas. The line names
+   every skill mapped to a declared event, with no count cap; on a stderr
+   warning that the files read before work exceed 49152 bytes, keep only the
+   start events that hold now (the rest stay on the index).
+4. **Check before launch.** `skill_triggers.py check --brief <dir>/brief-<n>.md`
+   must exit 0. Exit 1 names each failed gate (one-line, recompute,
+   retired-forms, events, classes, owner-scan, task-kind, index); exit 2 means
+   the brief, its task directory or an overlay is unreadable. Never launch on
+   either.
+
+Reviewer briefs carry a `Skills:` line with at least `review-diff`, plus
+`wide-impact` when the diff reaches beyond its files. A retry passes
+`--carry`: it adds the events of entries that fired unnamed and were used,
+and prints the previous `missing` situations to map to an event or `also=`.
+
+## Reading the record
+
+The worker writes `<dir>/skills-report-<n>.json` (`skills-report-v1`, rules
+in `cos/WORKER.md` "Record") before its final report.
+
+- At every receive, run `skill_triggers.py record --task-dir <dir> --attempt
+  <n>` and put its `skills: used ... violations [...]` line in the check
+  notes. It exits 1 on a violation: a named file without exactly one entry, a
+  skip reason outside the closed set, an owner-named skip without an inbox
+  question file, an unnamed entry on an event that does not fire its skill, a
+  used never-class skill, `missing` without `situation`, or a `line_sha`
+  that is not the brief's line. A violation fails the check like any
+  criterion.
+- `skill_triggers.py stats [--since <date>]` aggregates every task: per skill
+  named, used, skipped by reason, unnamed-fired, stale; per event; `also=`
+  uses; `missing` situations; briefs without a record. Reclassify a skill
+  always skipped for one reason, declare an often unnamed-fired event
+  earlier, and turn a recurring missing situation into an event or row, in an
+  ordinary PR.
+- `skill_triggers.py list` prints every row with its path and a `stale`
+  (description changed since review) or `absent` (not on this host) mark,
+  and any skill on the host that no row classifies.
+
+## Events
+
+| Event | Timing | Condition |
+|---|---|---|
+| plan | playbook | plan-stage brief: the plan is the deliverable, no code edits |
+| bug-fix | playbook | correct wrong behavior shown by a reproduction or failing check |
+| feature | playbook | add new behavior |
+| refactor | playbook | structure changes, behavior does not |
+| perf | playbook | performance problem tied to a measurement |
+| hillclimb | playbook | improve one metric step by step against a target |
+| eval | playbook | design or run an eval that decides a change |
+| investigation | playbook | read-only, cited answer about code or systems |
+| diagnosis-live | playbook | diagnose a running process by instrumenting it |
+| diagnosis-artifact | playbook | diagnose from a captured trace, log, profile or dump |
+| skill-authoring | playbook | author or modify a skill, rule or instruction layer |
+| ui-parity | playbook | pixel-exact UI equivalence against a baseline |
+| recurring-mistake | playbook | make a mistake agents keep repeating impossible |
+| formal-verification | playbook | add model checking or proofs where tests reach least |
+| formal-verification-maintain | playbook | bring formal verification back in line with changed code |
+| verify-skill-create | playbook | create a project skill that drives the app as a user does |
+| verify-skill-audit | playbook | audit an existing verification skill |
+| migration | playbook | large migration or multi-part change with no narrower playbook |
+| before-done | auto | about to report the task as done (every brief) |
+| before-commit | step | about to commit code changes |
+| docs-or-commit-text | step | writing docs, RFCs, READMEs, PR descriptions or commit messages |
+| prose-for-owner | start | writing or proofreading a document or report for the owner |
+| test-change | start | writing, changing or keeping a test |
+| measured-number | step | measuring, or about to trust, report or act on a measured number |
+| two-fixes-failed | step | two fixes sharing one premise failed the same check |
+| context-filling | step | output or reading volume crowding the context |
+| reversible-ask | step | about to ask permission for reversible work |
+| repeated-correction | step | writing the same instruction or correction a second time |
+| diff-growing | step | refactoring, sizing the diff, or tempted to add layers |
+| settle-by-running | step | a design fork you could settle by running a throwaway prototype (scratch path authorized) |
+| how-question | step | need to know how a subsystem works, or where code belongs |
+| why-question | step | need the rationale or history behind a design |
+| prior-session | step | need context from a past session the brief does not give |
+| ts-edit | start | reading or editing .ts or .tsx files |
+| typed-code | start | designing types or signatures, or writing statically typed code |
+| trust-boundary | start | authentication, secrets, sandbox or permission checks, untrusted input |
+| validation-or-errors | start | wiring validation, error handling or adapters at a boundary |
+| concurrent-writers | start | several actors may write the same file, branch, key or state |
+| rerunnable-op | start | a command, hook, converge or loop that may rerun after a crash |
+| stateful-logic | start | stateful or branch-heavy logic |
+| data-shapes | start | choosing core types or data structures before logic |
+| cross-boundary-design | start | non-trivial design across function or module boundaries |
+| novel-design | start | a design choice with no precedent in the codebase |
+| ux-tradeoff | start | product, UX or scope trade-offs |
+| new-requirement | start | fitting a new requirement into an existing design |
+| phased-migration | start | a planned rewrite or migration in phases |
+| api-replacement | start | replacing an internal API that still has callers |
+| multi-step | start | multi-step work, and how commits are stacked |
+| sequencing-change | start | sequencing an addition, refactor or rewrite onto existing code |
+| bulk-edits | start | many similar edits, or a check a reviewer should rerun |
+| hard-to-trace | start | code that is hard to follow |
+| long-unattended | start | long-running or unattended work reviewed afterwards |
+| review-diff | start | reviewing a diff (every reviewer brief) |
+| wide-impact | start | the change reaches callers, hosts or repos beyond the diff |
+| spec-compare | start | comparing an implementation against a spec, ADR, plan or reference |
+| cheap-test-target | start | the owner asked for TDD, or a bug has an obvious cheap local test |
+| formal-model | start | a TLA+ model or Lean 4 proof to check or draw |
+| systemd-health | start | checking systemd service or timer health on a Linux host |
+| home-network | start | home network faults (WiFi, RTX routers, WLX access points) from ES logs |
+| web-research | start | researching a topic with memory and web sources |
+| hc-terminal | start | the work runs, reads or develops hc (herdr-core) terminals |
+| mise-tool | start | a Homebrew to mise migration or a new download-based cookbook entry |
+| debugging | start | debugging: tracing a symptom back to where it starts |
+| ghostwrite-for-owner | step | drafting text the owner will send or post under their own name |
+| docx-file | start | a Word (.docx) file is an input or output |
+| pdf-file | start | a PDF is an input or output |
+| pptx-file | start | a PowerPoint (.pptx) file is an input or output |
+| xlsx-file | start | a spreadsheet (.xlsx, .csv as a sheet) is the primary input or output |
+
+## Owner skills
+
+| Skill | Class | Events | Desc | Note |
+|---|---|---|---|---|
+| check-services | situational | systemd-health | c901e66be4a9 | - |
+| chief-of-staff | never | - | e6c05a3268d4 | controller only; every brief says do not activate chief-of-staff |
+| feature-parity | situational | spec-compare | 1cb7980dc348 | - |
+| gws-events | owner | - | fd742d2bb299 | acts on the owner's Google account; briefs forbid third-party messages unless authorized |
+| gws-gmail | owner | - | 1351545d5807 | acts on the owner's Google account |
+| gws-gmail-reply | owner | - | 53b443e18927 | sends replies from the owner's account |
+| gws-gmail-watch | owner | - | 946b822f0970 | streams the owner's mail |
+| gws-shared | owner | - | d7bdebe6346a | auth and flag reference for the other gws skills; read with them |
+| gws-tasks | owner | - | f6941238767d | acts on the owner's Google Tasks |
+| herdr | owner | - | 17951e6f7f11 | - |
+| herdr-core | situational | hc-terminal | ecc585d5c12c | - |
+| linear-resolve | never | - | 6c0dc01e4803 | polling loop that opens PRs and comments on Linear; the worker floor denies gh pr create |
+| mcp-auth | never | - | 223818f45cd8 | re-authentication needs the owner's browser; workers report blocked |
+| morning-triage | owner | - | 08bda6feaec4 | owner phrases trigger it; orchestrator over all of the owner's PRs and issues |
+| network-log-audit | situational | home-network | 9315e48b240a | - |
+| notion | owner | - | 8f3b1b825b8b | writes to the owner's Notion; Claude Code only (SKILL.md:9) |
+| pr-ci-medic | owner | - | 61cf6375cd8f | loop over all of the owner's PRs; a brief names one target |
+| research | situational | web-research | 54338b29e21c | - |
+| retro | owner | - | 9ed5e38cb738 | reviews a session on the owner's request |
+| security-review | situational | trust-boundary | 99012032bc93 | - |
+| self-heal-create | owner | - | 8d4ff3a13d23 | sync loop the runner owns; mutates GitHub issues |
+| self-heal-resolve | never | - | 5c418a3e5cfc | merges PRs and applies; Worker rules forbid merging |
+| session-search | situational | prior-session | ef147e836d54 | - |
+| todo-approve | never | - | 3493e203e588 | needs AskUserQuestion, which workers never call |
+| todo-collect | owner | - | e75b250e31b9 | daily loop writing memory stores |
+| todo-reconcile | owner | - | 88a745f9f05c | weekly TODO inventory loop |
+| verify | situational | before-commit | 0de950815fc1 | - |
+| verify-mise-backend | situational | mise-tool | 3b832b025315 | - |
+| writing | situational | prose-for-owner | b8516527e05e | - |
+
+## Synced skills
+
+| Skill | Class | Events | Desc | Note |
+|---|---|---|---|---|
+| built-in-browser | never | - | b9eee8289b95 | drives the desktop app's browser pane; workers run without one |
+| chrome-browser | never | - | dd1d2d5bc2f0 | drives the owner's Chrome through the extension; external actions in the owner's browser |
+| computer-use | never | - | f3a5e39b7cb2 | controls the owner's desktop apps; no brief grants it |
+| deep-research | situational | web-research | 0b09c139b2c0 | - |
+| docs | never | - | aa08ade3d962 | creates and publishes Claude Docs; workers do not publish |
+| docx | situational | docx-file | fa06848eb3e3 | - |
+| google-workspace | never | - | bc34252bfcad | connector calls on the owner's Drive; workers have no connector grant |
+| import-memory | owner | - | 901023d53646 | imports a memory export when the owner asks |
+| morning | owner | - | 209bb075ea52 | renders the owner's morning brief artifact |
+| my-writing-style | situational | ghostwrite-for-owner | b9e839b06c79 | - |
+| pdf | situational | pdf-file | d1906e2fc005 | - |
+| pptx | situational | pptx-file | 897e8328dbb8 | - |
+| skill-creator | owner | - | dc3522ad3e3e | its loop shows eval results to the user and rewrites from the user's feedback (SKILL.md:17-18); 38455 bytes |
+| xlsx | situational | xlsx-file | 911696c397e3 | - |
