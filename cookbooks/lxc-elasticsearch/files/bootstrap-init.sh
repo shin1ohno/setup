@@ -517,6 +517,11 @@ main() {
   put_role "grafana_reader"
   put_role "rtx_analyst"
   put_role "elastic_agent_writer"
+  # APM Server 9.x writes logs-apm.app.<service>-*, logs-apm.error-* and
+  # metrics-apm.<metricset>-* (dot after "apm", not a dash). Without the
+  # logs-apm.* / metrics-apm.* names ES denied every auto_create for those
+  # streams (seen in the apm-server journal from 2026-06-28 to 2026-12-08);
+  # only traces-apm-* matched.
   put_role "apm_server_writer"
   put_role "elastalert_writer"
   # cluster:monitor-only role for the es-cluster-health.sh node_exporter
