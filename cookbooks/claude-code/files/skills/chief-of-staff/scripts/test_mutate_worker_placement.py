@@ -230,6 +230,21 @@ text_gate('G23-board-escape',C+'scripts/board.rb',r'JSON.generate(data).gsub("<"
 text_gate('G23-board-read',C+'scripts/board.rb','read_json(File.join(root, "worker-spaces.json"), LIMITS[:placement])','JSON.parse(File.read(File.join(root, "worker-spaces.json")))','test_board.PlacementBoardTest.test_invalid_registry_is_bounded_and_never_runs_native_tools')
 gate('R01-remote-hc-observe','run','remote_hc_binding(attempt)','test_hc_remote_branch_and_exact_start_cwd','False','tasks.py')
 GATES[-1]['test']='test_tasks.RemoteHcObserveTest.test_hc_remote_branch_and_exact_start_cwd'
+# 2026-12-08 t52: a lease expiring during `hc run` finishes only that start; an unpublished
+# start never displaces its group; recover-start acts only on receipt-bound identity.
+gate('L01-expired-lease-after-start','start_consumed_lease',"started and start.get('state') == 'started' and attempt.get('native_started') is True",'test_hc_lease_expiry_during_native_run_finishes_the_same_start','True','tasks.py')
+gate('L02-expired-lease-before-run','start_consumed_lease',"member.get('state') != 'started' or not member.get('creation_receipt')",'test_hc_lease_expiry_before_native_run_still_refuses_creation','False','tasks.py')
+gate('G09-unpublished','reconcile_group',"unpublished_hc_member(backend, member, item)",'test_unpublished_hc_start_does_not_displace_its_group')
+gate('R02-recovery-intent-hash','recover_hc_start',"hashlib.sha256(raw).hexdigest() != reference.get('sha256')",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
+gate('R02-recovery-registry','recover_hc_start',"{k: v for k, v in matches[0].items() if k not in progress} != {k: v for k, v in member.items() if k not in progress}",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
+gate('R02-recovery-drift','recover_hc_start',"group.get('drift') != unpublished",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
+gate('R02-recovery-status','recover_hc_start',"status not in RECOVERABLE_HC_STATUS",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
+gate('R02-recovery-argv','recover_hc_start',"launch['argv']",'test_hc_start_recovery_publishes_idle_worker_with_receipts',"hc_worker_foreground(backend, member)['argv']")
+gate('R02-recovery-predates','recover_hc_start',"int(proof['start_identity']) <= intent['intent_boot_ticks']",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
+gate('R02-recovery-terminal','recover_hc_start',"terminal = backend.verify_terminal(member)",'test_hc_start_recovery_releases_group_of_finished_terminal_only',"terminal = backend.call('get', '--json', member['pane'])")
+gate('R03-renew-unstarted-hc','run',"placement.unstarted_hc_reservation(root, task, attempt)",'test_hc_reserved_allocation_without_group_renews_its_selection','False','tasks.py')
+gate('P01-relinked-current','verify_hc_started_attempt',"identity.get('native_executable') != resolve_program_path(launch['argv'][0], search_path=search_path, cwd=launch.get('cwd'))",'test_hc_started_worker_survives_a_native_update_of_its_program')
+gate('P02-frozen-program-name','attest_live_process',"frozen_start and program == expected_argv[0]",'test_hc_started_worker_survives_a_native_update_of_its_program','frozen_start')
 
 
 gate('G01-controller-socket','Herdr.inventory',"not self.machine and ('socket: '+self.target['socket_or_core']) not in status.splitlines()",'test_herdr_inventory_rechecks_controller_socket')

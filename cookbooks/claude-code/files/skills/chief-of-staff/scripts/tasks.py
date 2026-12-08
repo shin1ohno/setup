@@ -282,7 +282,7 @@ def parser():
     journal = sub.add_parser("journal", help="Append one line to today's controller journal")
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
-    for name in ("show", "attempt", "bind", "update", "reported", "extend", "workspace", "quota", "interruption-inspect", "reconcile-start", "quota-interrupt", "quota-clear", "quota-resolve", "continuation-plan", "policy-question", "policy-release", "policy-scan", "policy-dialog", "receive", "observe",
+    for name in ("show", "attempt", "bind", "update", "reported", "extend", "workspace", "quota", "interruption-inspect", "reconcile-start", "recover-start", "quota-interrupt", "quota-clear", "quota-resolve", "continuation-plan", "policy-question", "policy-release", "policy-scan", "policy-dialog", "receive", "observe",
                  "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "worker-start", "helper-start", "placement-prune", "settle", "launch-command", "wait-on"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
@@ -1809,6 +1809,40 @@ def selection_inputs(root, task, document, at, *, allow_reserved=False, pending_
     return result
 
 
+def start_consumed_lease(task, decision, *, pending_start=None, started=False):
+    """True when the reserved attempt journaled its native start intent while this lease was valid.
+
+    The lease authorizes one start. Finishing that same start after the intent (process readback,
+    publication, start receipt) is not a new dispatch: an expiry that falls while the native create
+    call is still running must not abandon the live worker (2026-12-08, hc t52). Only the in-flight
+    start may continue: the caller must present the intent token of an allocation whose native
+    process already has a saved creation receipt, or the start must already be receipted when
+    `started` is set. The check before the native run itself stays strict.
+    """
+    attempt = (task.get('attempts') or [None])[-1] or {}
+    start = attempt.get('native_start') or {}
+    saved = task.get('quota_selection') or {}
+    if (saved.get('reservation') != {'attempt': attempt.get('number'), 'nonce': attempt.get('nonce')}
+            or (saved.get('source') or {}).get('sha256') != start.get('selection_source_sha256')):
+        return False
+    if start.get('state') == 'intent':
+        token_hash = hashlib.sha256(pending_start.encode()).hexdigest() if isinstance(pending_start, str) else None
+        member = attempt.get('placement') or {}
+        if token_hash is None or token_hash != start.get('intent_token_sha256'):
+            return False
+        if member.get('state') != 'started' or not member.get('creation_receipt'):
+            return False
+    elif not (started and start.get('state') == 'started' and attempt.get('native_started') is True):
+        return False
+    try:
+        intent_at = datetime.fromisoformat(start['intent_at'])
+    except (KeyError, TypeError, ValueError):
+        return False
+    issued, expires = decision.get('issued_at'), decision.get('expires_at')
+    return (intent_at.tzinfo is not None and type(issued) is int and type(expires) is int
+            and issued <= intent_at.timestamp() < expires)
+
+
 def verify_current_selection(root, task, *, allow_reserved=False, pending_allocation=None, pending_start=None):
     """Recompute a registered, unexpired selection from its actual source and native receipts."""
     saved = task.get('quota_selection') or {}
@@ -1828,7 +1862,10 @@ def verify_current_selection(root, task, *, allow_reserved=False, pending_alloca
     old = saved.get('decision') or {}
     if (type(old.get('issued_at')) is not int or type(old.get('expires_at')) is not int
             or not old['issued_at'] <= at < old['expires_at'] or old['expires_at'] > old['issued_at'] + 60):
-        raise ValueError('quota selection lease expired or is invalid')
+        if not (type(old.get('issued_at')) is int and type(old.get('expires_at')) is int
+                and old['issued_at'] <= at and old['expires_at'] <= old['issued_at'] + 60
+                and start_consumed_lease(task, old, pending_start=pending_start)):
+            raise ValueError('quota selection lease expired or is invalid')
     current = selection_inputs(root, task, document, at, allow_reserved=allow_reserved,
                                pending_allocation=pending_allocation, pending_start=pending_start)
     decision = current['decision']
@@ -1856,7 +1893,10 @@ def advance_selection(root, task, *, pending_allocation=None, pending_start=None
     old_decision = saved.get('decision') or {}
     if (type(old_decision.get('issued_at')) is not int or type(old_decision.get('expires_at')) is not int
             or not old_decision['issued_at'] <= at < old_decision['expires_at']):
-        raise ValueError('selection transition lease expired')
+        if not (type(old_decision.get('issued_at')) is int and type(old_decision.get('expires_at')) is int
+                and old_decision['issued_at'] <= at
+                and start_consumed_lease(task, old_decision, pending_start=pending_start, started=True)):
+            raise ValueError('selection transition lease expired')
     current = selection_inputs(root, task, document, at, allow_reserved=True,
                                pending_allocation=pending_allocation, pending_start=pending_start)
     old_context, new_context = saved.get('context') or {}, current['context']
@@ -2605,7 +2645,8 @@ def run(args, root):
                         raise ValueError('selection renewal requires the verified active worker')
                 elif attempt.get('placement'):
                     member = attempt['placement']
-                    placement.verify_allocated_shell(root, task, attempt, member.get('pane'), member.get('terminal_id'))
+                    if not placement.unstarted_hc_reservation(root, task, attempt):
+                        placement.verify_allocated_shell(root, task, attempt, member.get('pane'), member.get('terminal_id'))
             at = int(datetime.now(timezone.utc).timestamp())
             proposal = selection_inputs(root, task, document, at, allow_reserved=continuing)
             outcome = proposal['decision']['outcome']
@@ -2728,6 +2769,18 @@ def run(args, root):
         task.setdefault('hc_start_reconciliations', []).append(result['reconciliation'])
         task['state'] = 'needs-user'
         event(task, 'Reconciled ambiguous hc start; owner decision required', [result['reconciliation']['receipt']])
+    elif args.command == 'recover-start':
+        if not args.owner or not task.get('attempts'):
+            raise ValueError('start recovery requires the owned current attempt')
+        result['recovery'] = placement.recover_hc_start(root, task)
+        task.setdefault('hc_start_recoveries', []).append(result['recovery'])
+        if result['recovery']['outcome'] == 'finished':
+            task['state'] = 'needs-user'
+            event(task, 'Released the group of a finished unpublished hc start; owner decision required',
+                  [result['recovery']['receipt']])
+        else:
+            event(task, 'Recovered hc start: published ' + result['recovery']['terminal_id']
+                  + ' and wrote its start receipt', [result['recovery']['receipt']])
     elif args.command == 'interruption-inspect':
         if not args.owner or task.get('quota_policy') != 'auto-v1' or not task.get('attempts'):
             raise ValueError('interruption inspection requires an owned auto-v1 attempt')

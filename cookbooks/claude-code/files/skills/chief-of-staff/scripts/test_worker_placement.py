@@ -1346,6 +1346,395 @@ class PlacementTest(unittest.TestCase):
     def test_hc_start_refuses_process_predating_intent(self):
         self.exercise_hc_start('preexisting')
 
+    def hc_worker_native(self, world, context, skew=None):
+        """hc fake whose `run` starts a real inert worker process with the frozen foreground argv."""
+        original = world.native
+        def native(argv, **kwargs):
+            result = original(argv, **kwargs)
+            if argv[:2] == ['hc', 'run'] and '--' in argv:
+                time.sleep(.03)
+                child = subprocess.Popen([str(NATIVE), '60'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, start_new_session=True)
+                self.addCleanup(child.wait)
+                self.addCleanup(child.terminate)
+                item = world.terminals[result['address']]
+                item.update(created_ms=int(time.time() * 1000), pid=child.pid,
+                            foreground={'pid': child.pid, 'argv': list(context['expected'])})
+                context.update(process=child, pane=result['address'])
+                if skew is not None:
+                    context['skew'][0] = skew
+            return result
+        return native
+
+    def hc_lease_expiry_open(self, base_lease=False, expire=True):
+        """hc worker-open whose 60 s selection lease expires while `hc run` creates the worker.
+
+        This is the 2026-12-08 t52 sequence: the start intent is journaled inside the lease and
+        the native process appears after it. `base_lease` restores the earlier behaviour, which
+        refused the same start after creation and left it unpublished and unknown.
+        """
+        import placement
+        from datetime import datetime as real_datetime, timedelta
+        world = self.world('hc')
+        task = self.auto_claude_task(route='hc')
+        # A process that predates the start intent, for the recovery identity check.
+        early = subprocess.Popen([str(NATIVE), '60'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(early.wait)
+        self.addCleanup(early.terminate)
+        time.sleep(.05)
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+        launch_file = self.root / task / 'launch.json'
+        launch_file.write_text(json.dumps(launch))
+        attempt = tasks.read_task(self.root, task)['attempts'][-1]
+        expected = ['claude', '--name', attempt['agent'], '--model', 'opus', '--effort', 'high',
+                    '--append-system-prompt-file', str(self.home / '.agents/profiles/dev.claude.md'),
+                    '--session-id', attempt['launch_plan']['native_session_id'], 'fixture prompt']
+        skew = [0]
+        class Clock(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime.now(tz) + timedelta(seconds=skew[0])
+        context = dict(world=world, task=task, early=early, expected=expected, skew=skew,
+                       launch_file=launch_file, reservation={'attempt': attempt['number'], 'nonce': attempt['nonce']})
+        patch.object(placement, 'native', self.hc_worker_native(world, context, skew=61 if expire else None)).start()
+        patch.object(tasks, 'datetime', Clock).start()
+        if base_lease:
+            patch.object(tasks, 'start_consumed_lease', lambda *args, **kwargs: False, create=True).start()
+        context['expires_at'] = tasks.read_task(self.root, task)['quota_selection']['decision']['expires_at']
+        args = tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                                         '--hc-session', 'fixture', '--launch-file', str(launch_file)])
+        try:
+            context['opened'] = tasks.run(args, self.root)['placement']
+        except ValueError as error:
+            if not base_lease:
+                raise
+            context['error'] = str(error)
+        return context
+
+    def renew_selection(self, task):
+        request = self.root / task / 'selection.json'
+        return tasks.run(tasks.parser().parse_args(['quota', task, '--owner', self.owner, '--selection-file', str(request),
+            '--selection-sha256', hashlib.sha256(request.read_bytes()).hexdigest()]), self.root)
+
+    def test_hc_lease_expiry_during_native_run_finishes_the_same_start(self):
+        import placement
+        try:
+            context = self.hc_lease_expiry_open()
+        except ValueError as error:
+            self.fail('the start journaled inside its lease was abandoned after hc created it: ' + str(error))
+        task, opened = context['task'], context['opened']
+        saved = tasks.read_task(self.root, task)
+        attempt = saved['attempts'][-1]
+        self.assertTrue(attempt['native_started'])
+        self.assertNotIn('start_unknown', attempt)
+        self.assertEqual(attempt['native_start']['state'], 'started')
+        self.assertEqual(saved['quota_selection']['reservation'], context['reservation'])
+        self.assertEqual(saved['quota_selection']['decision']['expires_at'], context['expires_at'])
+        group = placement.read_registry(self.root)['groups'][opened['group_key']]
+        self.assertEqual(group['state'], 'ready')
+        self.assertNotIn('drift', group)
+        member = next(m for m in group['members'] if m['allocation_id'] == opened['allocation_id'])
+        self.assertEqual((member['state'], member['publication_state']), ('ready', 'done'))
+        kinds = [item['kind'] for item in tasks.read_lineage_index(self.root, saved['origin'])['entries']]
+        self.assertNotIn('ambiguous_start', kinds)
+        self.assertEqual(kinds[-3:], ['allocation_intent', 'start_intent', 'start'])
+        # The expired lease authorizes nothing beyond the start it already covered.
+        with self.assertRaisesRegex(ValueError, 'lease expired'):
+            tasks.verify_current_selection(self.root, saved, allow_reserved=True)
+        with self.assertRaisesRegex(ValueError, 'lease expired'):
+            tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner,
+                '--pane', opened['pane'], '--terminal-id', opened['terminal_id']]), self.root)
+        renewed = self.renew_selection(task)
+        self.assertEqual(renewed['selection']['reservation'], context['reservation'])
+        bound = tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner,
+            '--pane', opened['pane'], '--terminal-id', opened['terminal_id']]), self.root)['task']
+        self.assertEqual(bound['attempts'][-1]['pane'], opened['pane'])
+
+    def test_hc_lease_expiry_before_native_run_still_refuses_creation(self):
+        import placement
+        world = self.world('hc')
+        task = self.auto_claude_task(route='hc')
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+        launch_file = self.root / task / 'launch.json'
+        launch_file.write_text(json.dumps(launch))
+        from datetime import datetime as real_datetime, timedelta
+        original_intent = placement.hc_intent_record
+        class Clock(real_datetime):
+            skew = 0
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime.now(tz) + timedelta(seconds=cls.skew)
+        def intent(*args, **kwargs):
+            # The intent is journaled after the lease ended: no start was authorized.
+            Clock.skew = 61
+            return original_intent(*args, **kwargs)
+        with patch.object(tasks, 'datetime', Clock), patch.object(placement, 'hc_intent_record', intent):
+            with self.assertRaisesRegex(ValueError, 'lease expired'):
+                tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                    '--hc-session', 'fixture', '--launch-file', str(launch_file)]), self.root)
+        self.assertEqual([call for call in world.calls if call[:2] == ['hc', 'run'] and '--' in call], [])
+
+    def test_hc_observe_accepts_checkout_subdirectory_and_refuses_outside_cwd(self):
+        from datetime import timezone
+        context = self.hc_lease_expiry_open(expire=False)
+        task, opened = context['task'], context['opened']
+        tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner,
+            '--pane', opened['pane'], '--terminal-id', opened['terminal_id']]), self.root)
+        session = tasks.read_task(self.root, task)['attempts'][-1]['launch_plan']['native_session_id']
+        project = re.sub(r'[^A-Za-z0-9-]', '-', str(self.repo))
+        native_log = self.home / '.claude' / 'projects' / project / (session + '.jsonl')
+        native_log.parent.mkdir(parents=True)
+        (self.repo / 'scripts').mkdir()
+        (self.home / 'elsewhere').mkdir()
+        now = tasks.datetime.now(timezone.utc).isoformat()
+        def write_log(later_cwd):
+            rows = [{'type': 'user', 'sessionId': session, 'cwd': str(self.repo), 'timestamp': now,
+                     'message': {'content': 'fixture prompt'}},
+                    {'type': 'assistant', 'sessionId': session, 'cwd': later_cwd, 'timestamp': now,
+                     'effort': 'high', 'message': {'model': 'opus'}}]
+            native_log.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        observe = tasks.parser().parse_args(['observe', task, '--owner', self.owner,
+            '--transcript', str(native_log), '--launch-prompt', 'fixture prompt'])
+        write_log(str(self.home / 'elsewhere'))
+        with self.assertRaisesRegex(ValueError, 'cwd differs from frozen cwd'):
+            tasks.run(observe, self.root)
+        self.assertIsNone(tasks.read_task(self.root, task)['attempts'][-1]['observed_model'])
+        write_log(str(self.repo / 'scripts'))
+        try:
+            observed = tasks.run(observe, self.root)
+        except ValueError as error:
+            self.fail('a transcript that moved into a checkout subdirectory was refused: ' + str(error))
+        self.assertEqual(observed['observed'], {'model': 'opus', 'effort': 'high'})
+
+    def test_hc_reserved_allocation_without_group_renews_its_selection(self):
+        import placement
+        from datetime import datetime as real_datetime, timedelta
+        world = self.world('hc')
+        task = self.auto_claude_task(route='hc')
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+        launch_file = self.root / task / 'launch.json'
+        launch_file.write_text(json.dumps(launch))
+        attempt = tasks.read_task(self.root, task)['attempts'][-1]
+        reservation = {'attempt': attempt['number'], 'nonce': attempt['nonce']}
+        context = dict(skew=[0], expected=['claude', '--name', attempt['agent'], '--model', 'opus', '--effort', 'high',
+            '--append-system-prompt-file', str(self.home / '.agents/profiles/dev.claude.md'),
+            '--session-id', attempt['launch_plan']['native_session_id'], 'fixture prompt'])
+        args = tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                                         '--hc-session', 'fixture', '--launch-file', str(launch_file)])
+        # 2026-12-08 bb71091f: the allocation was reserved and journaled, then the group check refused.
+        with patch.object(placement, 'new_group', side_effect=ValueError('fixture group refusal')):
+            with self.assertRaisesRegex(ValueError, 'fixture group refusal'):
+                tasks.run(args, self.root)
+        saved = tasks.read_task(self.root, task)
+        member = saved['attempts'][-1]['placement']
+        self.assertEqual((member['state'], member['generation']), ('reserved', None))
+        class Clock(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime.now(tz) + timedelta(seconds=61)
+        patch.object(tasks, 'datetime', Clock).start()
+        with self.assertRaisesRegex(ValueError, 'lease expired'):
+            tasks.run(args, self.root)
+        try:
+            renewed = self.renew_selection(task)
+        except ValueError as error:
+            self.fail('a reserved hc allocation that never started blocked its renewal: ' + str(error))
+        self.assertEqual(renewed['selection']['reservation'], reservation)
+        self.assertTrue(placement.unstarted_hc_reservation(self.root, tasks.read_task(self.root, task),
+                                                           saved['attempts'][-1]))
+        with patch.object(placement, 'native', self.hc_worker_native(world, context)):
+            opened = tasks.run(args, self.root)['placement']
+        self.assertEqual(opened['allocation_id'], member['allocation_id'])
+        saved = tasks.read_task(self.root, task)
+        self.assertTrue(saved['attempts'][-1]['native_started'])
+        self.assertFalse(placement.unstarted_hc_reservation(self.root, saved, saved['attempts'][-1]))
+        kinds = [item['kind'] for item in tasks.read_lineage_index(self.root, saved['origin'])['entries']]
+        self.assertEqual(kinds.count('allocation_intent'), 1)
+
+    def test_hc_started_worker_survives_a_native_update_of_its_program(self):
+        import placement
+        import shutil
+        context = self.hc_lease_expiry_open(expire=False)
+        task, opened, world = context['task'], context['opened'], context['world']
+        def verify():
+            saved = tasks.read_task(self.root, task)
+            return placement.verify_started_attempt(self.root, saved, saved['attempts'][-1])
+        self.assertTrue(verify())
+        # 2026-12-08 08:14: the installer re-pointed `claude` while workers still ran the old binary.
+        updated = self.home / 'versions' / 'claude-next'
+        updated.parent.mkdir()
+        shutil.copy2(NATIVE, updated)
+        link = self.home / 'bin' / 'claude'
+        link.unlink()
+        link.symlink_to(updated)
+        try:
+            self.assertTrue(verify())
+            renewed = self.renew_selection(task)
+            self.assertEqual(renewed['selection']['context']['plans']['claude']['native_executable'], str(updated))
+            self.assertTrue(verify())
+        except ValueError as error:
+            self.fail('a native update after the start refused the running worker: ' + str(error))
+        # The worker process must still run the binary its start receipt proved.
+        newer = subprocess.Popen([str(updated), '60'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(newer.wait)
+        self.addCleanup(newer.terminate)
+        time.sleep(.05)
+        terminal = world.terminals[opened['pane']]
+        original = copy.deepcopy(terminal['foreground'])
+        terminal['foreground'] = {'pid': newer.pid, 'argv': list(context['expected'])}
+        with self.assertRaisesRegex(ValueError, 'executable differs from the prepared binary'):
+            verify()
+        # Another program name keeps the exact resolution check.
+        terminal['foreground'] = {'pid': original['pid'], 'argv': ['sleep', *context['expected'][1:]]}
+        with self.assertRaisesRegex(ValueError, 'native foreground executable differs from the frozen recipe'):
+            verify()
+        terminal['foreground'] = original
+        self.assertTrue(verify())
+        # A selection naming neither the started binary nor the current one is refused.
+        forged = tasks.read_task(self.root, task)
+        forged['quota_selection']['context']['plans']['claude']['native_executable'] = str(self.home / 'foreign')
+        with self.assertRaisesRegex(ValueError, 'hc native executable identity changed'):
+            placement.verify_started_attempt(self.root, forged, forged['attempts'][-1])
+
+    def unpublished_t52_state(self):
+        """Reproduce the stopped 2026-12-08 ledger: unknown start, lost reservation, displaced group."""
+        import placement
+        from types import SimpleNamespace
+        context = self.hc_lease_expiry_open(base_lease=True)
+        self.assertIn('selection transition lease expired', context['error'])
+        task = context['task']
+        saved = tasks.read_task(self.root, task)
+        attempt = saved['attempts'][-1]
+        self.assertTrue(attempt['start_unknown'])
+        self.assertNotIn('quota_selection', saved)
+        self.assertEqual(attempt['placement']['publication_state'], 'not-started')
+        backend = placement.adapter(self.owner, SimpleNamespace(hc_session='fixture', herdr_session=None, machine=None))
+        registry = placement.read_registry(self.root)
+        group = registry['groups'][attempt['placement']['group_key']]
+        try:
+            state = placement.reconcile_group(self.root, registry, group, backend, backend.inventory())
+        except ValueError as error:
+            self.fail('an unpublished start displaced its whole group: ' + str(error))
+        self.assertEqual(state, 'ready')
+        self.assertEqual(placement.read_registry(self.root)['groups'][group['key']]['state'], 'ready')
+        # The next worker-open on the base code then displaced the whole group.
+        with patch.object(placement, 'unpublished_hc_member', lambda *args: False):
+            with self.assertRaisesRegex(ValueError, 'live member was moved'):
+                placement.reconcile_group(self.root, registry, group, backend, backend.inventory())
+        group = placement.read_registry(self.root)['groups'][group['key']]
+        self.assertEqual(group['drift'], {'allocation_id': attempt['placement']['allocation_id'],
+                                          'pane': context['pane'], 'workspace_id': None, 'tab_id': None})
+        context.update(group_key=group['key'], allocation=attempt['placement']['allocation_id'])
+        return context
+
+    def test_unpublished_hc_start_does_not_displace_its_group(self):
+        self.unpublished_t52_state()
+
+    def recover(self, task):
+        return tasks.run(tasks.parser().parse_args(['recover-start', task, '--owner', self.owner]), self.root)
+
+    def test_hc_start_recovery_publishes_idle_worker_with_receipts(self):
+        import placement
+        context = self.unpublished_t52_state()
+        task, world, pane = context['task'], context['world'], context['pane']
+        terminal = world.terminals[pane]
+        tasks.run(tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'needs-user',
+            '--note', 'fixture start stopped']), self.root)
+        # The controller re-registered the same request without a reservation (17:38:59).
+        self.assertIsNone(self.renew_selection(task)['selection'].get('reservation'))
+        terminal['status'] = {'state': 'working'}
+        with self.assertRaisesRegex(ValueError, 'idle or done'):
+            self.recover(task)
+        terminal['status'] = {'state': 'done'}
+        saved = tasks.read_task(self.root, task)
+        member = saved['attempts'][-1]['placement']
+        intent_path = Path(member['hc_start_intent']['path'])
+        intent_raw = intent_path.read_bytes()
+        intent_path.write_bytes(intent_raw.replace(b'{', b'{"forged": true, ', 1))
+        with self.assertRaisesRegex(ValueError, 'start intent changed'):
+            self.recover(task)
+        intent_path.write_bytes(intent_raw)
+        registry_path = self.root / 'worker-spaces.json'
+        registry_raw = registry_path.read_bytes()
+        registry = json.loads(registry_raw)
+        registered = next(m for m in registry['groups'][context['group_key']]['members']
+                          if m['allocation_id'] == context['allocation'])
+        registered['label'] = 'foreign-label'
+        registry_path.write_text(json.dumps(registry))
+        with self.assertRaisesRegex(ValueError, 'differs from its registry receipt'):
+            self.recover(task)
+        registry = json.loads(registry_raw)
+        registry['groups'][context['group_key']]['drift']['allocation_id'] = '0' * 32
+        registry_path.write_text(json.dumps(registry))
+        with self.assertRaisesRegex(ValueError, 'not this unpublished allocation'):
+            self.recover(task)
+        registry_path.write_bytes(registry_raw)
+        terminal['foreground']['argv'] = context['expected'] + ['--print']
+        with self.assertRaisesRegex(ValueError, 'argv differs'):
+            self.recover(task)
+        terminal['foreground'] = {'pid': context['early'].pid, 'argv': list(context['expected'])}
+        with self.assertRaisesRegex(ValueError, 'predates its start intent'):
+            self.recover(task)
+        terminal['foreground'] = {'pid': context['process'].pid, 'argv': list(context['expected'])}
+        self.assertEqual([call for call in world.calls if call[:2] == ['rpc', 'doc.set']
+                          and pane in json.dumps(call[2])], [])
+        result = self.recover(task)
+        recovery = result['recovery']
+        self.assertEqual((recovery['outcome'], recovery['group_state']), ('started', 'ready'))
+        self.assertTrue(recovery['reservation_restored'])
+        saved = tasks.read_task(self.root, task)
+        attempt = saved['attempts'][-1]
+        self.assertTrue(attempt['native_started'])
+        self.assertNotIn('start_unknown', attempt)
+        self.assertEqual(attempt['native_start']['state'], 'started')
+        self.assertEqual(saved['quota_selection']['reservation'], context['reservation'])
+        receipt = json.loads(Path(recovery['receipt']).read_text())
+        self.assertEqual(hashlib.sha256(Path(recovery['receipt']).read_bytes()).hexdigest(), recovery['receipt_sha256'])
+        self.assertEqual(receipt['prior_group']['state'], 'displaced')
+        group = placement.read_registry(self.root)['groups'][context['group_key']]
+        self.assertEqual(group['state'], 'ready')
+        self.assertNotIn('drift', group)
+        registered = next(m for m in group['members'] if m['allocation_id'] == context['allocation'])
+        self.assertEqual(registered, attempt['placement'])
+        self.assertEqual((registered['state'], registered['publication_state']), ('ready', 'done'))
+        kinds = [item['kind'] for item in tasks.read_lineage_index(self.root, saved['origin'])['entries']]
+        self.assertEqual(kinds[-4:], ['allocation_intent', 'start_intent', 'ambiguous_start', 'start'])
+        self.assertTrue(placement.verify_started_attempt(self.root, saved, attempt))
+        with self.assertRaisesRegex(ValueError, 'without a start receipt'):
+            self.recover(task)
+        tasks.run(tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'running',
+            '--note', 'fixture recovered start', '--evidence', recovery['receipt']]), self.root)
+        self.assertEqual(self.renew_selection(task)['selection']['reservation'], context['reservation'])
+        tasks.run(tasks.parser().parse_args(['bind', task, '--owner', self.owner,
+            '--pane', pane, '--terminal-id', attempt['placement']['terminal_id']]), self.root)
+
+    def test_hc_start_recovery_releases_group_of_finished_terminal_only(self):
+        import placement
+        context = self.unpublished_t52_state()
+        task, world, pane = context['task'], context['world'], context['pane']
+        context['process'].terminate()
+        context['process'].wait()
+        world.terminals[pane]['state'] = 'finished'
+        world.terminals[pane]['created_ms'] += 1
+        with self.assertRaisesRegex(ValueError, 'identity'):
+            self.recover(task)
+        world.terminals[pane]['created_ms'] -= 1
+        result = self.recover(task)
+        self.assertEqual((result['recovery']['outcome'], result['recovery']['group_state']), ('finished', 'ready'))
+        saved = result['task']
+        self.assertEqual(saved['state'], 'needs-user')
+        self.assertTrue(saved['attempts'][-1]['start_unknown'])
+        self.assertFalse(saved['attempts'][-1].get('native_started', False))
+        group = placement.read_registry(self.root)['groups'][context['group_key']]
+        self.assertEqual(group['state'], 'ready')
+        self.assertEqual([call for call in world.calls if call[:2] == ['rpc', 'doc.set']
+                          and pane in json.dumps(call[2])], [])
+
     def test_auto_allocation_records_frozen_launch_and_unused_shell(self):
         import placement
         world = self.world('herdr1')
