@@ -413,6 +413,8 @@ def parser():
             source.add_argument('--rollout-sha256', type=nonempty)
             cmd.add_argument('--screen-sha256', type=nonempty)
             cmd.add_argument('--remainder', required=True, type=nonempty)
+            cmd.add_argument('--session-id', type=nonempty,
+                             help='agy: candidate native session, bound only through its own transcript')
         elif name == 'quota-clear':
             cmd.add_argument('--inspection-file', required=True, type=Path)
             cmd.add_argument('--inspection-sha256', required=True, type=nonempty)
@@ -2224,6 +2226,38 @@ def settle_past_attempt(root, task, args):
                                              evidence_class=placement.LEGACY_SETTLEMENT_CLASS)
 
 
+def bind_agy_session(root, task, attempt, session):
+    """Bind a stopped agy attempt to a native session proven by that session's own transcript.
+
+    A UUID from the hook state, the resume hint or the controller is only a candidate:
+    agy.native_identity must find the frozen original and turn prompts in it, at or after the
+    reservation. Settlement and quota-interrupt share this proof. Returns the stop proof.
+    """
+    if not session or not re.fullmatch(UUID, session):
+        raise ValueError('agy settlement requires a canonical native session')
+    if not hasattr(placement, 'verify_agy_settlement'):
+        raise ValueError('agy start receipt verification is unavailable')
+    start_receipt = placement.verify_agy_settlement(root, task, attempt, session)
+    native_root = Path.home() / '.gemini' / 'antigravity-cli'
+    transcript = native_root / 'brain' / session / '.system_generated' / 'logs' / 'transcript.jsonl'
+    metadata = native_root / 'cache' / 'conversation_metadata.json'
+    first = next((a.get('original_launch_request') for a in task['attempts']
+                  if a.get('kind') == 'agy' and a.get('original_launch_request')), None)
+    if not first:
+        raise ValueError('agy original request is not frozen')
+    try:
+        identity = agy.native_identity(transcript, metadata,
+            attempt['execution_context']['execution_cwd'], first['prompt'],
+            attempt['turn_launch_request']['prompt'], attempt['created_at'],
+            reuse=attempt.get('reuse', False))
+    except OSError as error:
+        raise ValueError('agy native session evidence is unavailable') from error
+    attempt['native_session'] = session
+    attempt['identity_verified'] = {k: v for k, v in identity.items() if k != 'records'}
+    attempt['identity_verified']['start_receipt'] = start_receipt
+    return start_receipt
+
+
 def run(args, root):
     if args.command in {"project-get", "project-set"}:
         key = repository_key(args.cwd)
@@ -2895,6 +2929,15 @@ def run(args, root):
                     and current.get('remainder_digest') == remainder_digest):
                 return {'task': task, 'quota_episode': current, 'already_recorded': True}
             raise ValueError('an active quota interruption already exists')
+        candidate = getattr(args, 'session_id', None)
+        if candidate is not None:
+            bound = attempt.get('native_session') or attempt.get('observed_session')
+            if harness != 'agy':
+                raise ValueError('quota interruption session binding requires an agy attempt')
+            if bound and bound != candidate:
+                raise ValueError('quota interruption session differs from the bound native session')
+            if not bound:
+                bind_agy_session(root, task, attempt, candidate)
         verifier = getattr(placement, 'verify_quota_interruption', None)
         if verifier is None:
             raise ValueError('native interruption binding verification is unavailable')
@@ -3296,27 +3339,11 @@ def run(args, root):
         elif task.get('quota_policy') == 'auto-v1':
             raise ValueError('settlement requires a verified native start and end')
         if attempt.get('kind') == 'agy':
-            session = args.session_id or attempt.get('observed_session')
-            if not session or not re.fullmatch(UUID, session):
-                raise ValueError('agy settlement requires a canonical native session')
-            if not hasattr(placement, 'verify_agy_settlement'):
-                raise ValueError('agy start receipt verification is unavailable')
-            start_receipt = placement.verify_agy_settlement(root, task, attempt, session)
-            native_end = start_receipt
-            native_root = Path.home() / '.gemini' / 'antigravity-cli'
-            transcript = native_root / 'brain' / session / '.system_generated' / 'logs' / 'transcript.jsonl'
-            metadata = native_root / 'cache' / 'conversation_metadata.json'
-            first = next((a.get('original_launch_request') for a in task['attempts']
-                          if a.get('kind') == 'agy' and a.get('original_launch_request')), None)
-            if not first:
-                raise ValueError('agy original request is not frozen')
-            identity = agy.native_identity(transcript, metadata,
-                attempt['execution_context']['execution_cwd'], first['prompt'],
-                attempt['turn_launch_request']['prompt'], attempt['created_at'],
-                reuse=attempt.get('reuse', False))
-            attempt['native_session'] = session
-            attempt['identity_verified'] = {k: v for k, v in identity.items() if k != 'records'}
-            attempt['identity_verified']['start_receipt'] = start_receipt
+            bound = attempt.get('native_session')
+            session = args.session_id or bound or attempt.get('observed_session')
+            if bound and session != bound:
+                raise ValueError('agy settlement session differs from the bound native session')
+            native_end = bind_agy_session(root, task, attempt, session)
         elif args.session_id:
             if not re.fullmatch(UUID, args.session_id):
                 raise ValueError("native session must be a UUID")
@@ -3438,6 +3465,8 @@ def run(args, root):
                     raise ValueError('retry requires verified settlement of prior worker and helpers')
             for prior in prior_task.get('attempts', []):
                 if prior.get('kind') != args.kind:
+                    if placement.verify_quota_successor(task, prior_task, prior, args.kind) is True:
+                        continue
                     verifier = getattr(placement, 'verify_legacy_reroute', None)
                     if verifier is None or verifier(root, prior_task, prior, args.kind) is not True:
                         raise ValueError('legacy reroute requires settled native quota and complete policy coverage')
