@@ -581,10 +581,46 @@ class ConformanceCases:
         with self.assertRaises(Cancelled):
             self.store.transact([Check(("X", "c"), All((All((Eq("state", "b"),)),)))])
 
-    def test_a_fact_without_nonce_is_accepted_from_the_live_attempt(self):
+    def test_a_fact_or_envelope_without_the_attempt_nonce_is_rejected(self):
+        # Design 6.2 "Worker facts" and "Envelope create-only": Check A#<n> All(Eq(nonce, n), Absent(ended)).
         task_id = tid(48)
-        self.started(task_id)
-        self.assertTrue(self.ledger.post(Fact(task_id, 1, None, "MSG", "1-9-n.json", "{}")).applied)
+        nonce = self.started(task_id)
+        for missing in (None, ""):
+            with self.assertRaises(Rejected):
+                self.ledger.post(Fact(task_id, 1, missing, "MSG", "1-9-n.json", "{}"))
+            with self.assertRaises(Rejected):
+                self.ledger.put_state(Fact(task_id, 1, missing, "CHK", "", "v1", seq=1))
+            with self.assertRaises(Rejected):
+                self.ledger.publish_envelope(task_id, 1, missing, '{"status":"done"}')
+        with self.assertRaises(Rejected):
+            self.ledger.post(Fact(task_id, 1, "f" * 16, "MSG", "1-9-n.json", "{}"))
+        with self.assertRaises(Rejected):
+            self.ledger.publish_envelope(task_id, 1, "f" * 16, '{"status":"done"}')
+        self.assertEqual(self.ledger.inbox(task_id, 1), [])
+        self.assertIsNone(self.store.get(model.worker_pk(task_id, 1), "ENV"))
+        self.assertIsNone(self.store.get(model.worker_pk(task_id, 1), "CHK"))
+        self.assertTrue(self.ledger.post(Fact(task_id, 1, nonce, "MSG", "1-9-n.json", "{}")).applied)
+        self.assertTrue(self.ledger.publish_envelope(task_id, 1, nonce, '{"status":"done"}').applied)
+
+    def test_a_former_owner_cannot_ack_after_a_handoff_commits_before_its_ack(self):
+        # Design 6.1 step 2 and 6.2 "Ownership": the owner read in inbox_ack must hold at commit.
+        task_id = tid(53)
+        nonce = self.started(task_id)
+        self.ledger.post(Fact(task_id, 1, nonce, "MSG", "1-3-h.json", "{}"))
+        self.ledger.claim_lease(REMOTE)
+
+        def competitor():
+            self.submit("handoff", task_id, None, to=REMOTE, evidence=["owner said"])
+
+        racer = self.make_ledger(RaceStore(self.store, competitor))
+        with self.assertRaises(Rejected) as caught:
+            racer.inbox_ack(OWNER, self.epoch, task_id, 1, "1-3-h.json")
+        self.assertEqual(caught.exception.reason, "mutation requires this task's verified controller owner")
+        self.assertEqual(self.ledger.task(task_id)["owner"], REMOTE)
+        self.assertEqual([m["sk"] for m in self.ledger.inbox(task_id, 1)], ["MSG#1-3-h.json"])
+        remote_epoch = self.store.get(*model.lease_key(REMOTE))["epoch"]
+        self.assertTrue(self.ledger.inbox_ack(REMOTE, remote_epoch, task_id, 1, "1-3-h.json").applied)
+        self.assertEqual(self.ledger.inbox(task_id, 1), [])
 
     # ---------------------------------------------------------------------------------------------------
     # Faults

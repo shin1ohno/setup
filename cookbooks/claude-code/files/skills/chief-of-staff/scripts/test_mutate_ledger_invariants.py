@@ -84,9 +84,18 @@ MUTATIONS = [
         ("ledger_core.py", '"sk": "ENV", "body": fact.body, "sha256": digest}, Absent()))', f'"sk": "ENV", "body": fact.body, "sha256": digest}}, {OPEN}))')],
      [CONF + "envelope_is_create_only_and_only_the_live_attempt_publishes"]),
     ("only the live attempt writes facts", [
-        ("ledger_core.py", '    conds = [Absent("ended_at")]\n',
-         f'    return [Check(model.attempt_key(task_id, attempt), {OPEN}), Check(model.head_key(task_id), {OPEN})]\n    conds = [Absent("ended_at")]\n')],
+        ("ledger_core.py", '    if type(nonce) is not str or not nonce:\n',
+         f'    return [Check(model.attempt_key(task_id, attempt), {OPEN}), Check(model.head_key(task_id), {OPEN})]\n    if type(nonce) is not str or not nonce:\n')],
      [CONF + "envelope_is_create_only_and_only_the_live_attempt_publishes"]),
+    ("attempt nonce required for worker facts", [
+        ("ledger_core.py", '    if type(nonce) is not str or not nonce:\n        raise Rejected("a worker fact needs the attempt nonce")\n', '')],
+     [CONF + "a_fact_or_envelope_without_the_attempt_nonce_is_rejected"]),
+    ("attempt nonce condition at commit", [
+        ("ledger_core.py", 'All((Eq("nonce", nonce), Absent("ended_at")))', 'All((Absent("ended_at"),))')],
+     [CONF + "a_fact_or_envelope_without_the_attempt_nonce_is_rejected"]),
+    ("inbox ack owner condition at commit", [
+        ("ledger_core.py", '               Check(model.head_key(task_id), Eq("owner", controller))]', f'               Check(model.head_key(task_id), {OPEN})]')],
+     [CONF + "a_former_owner_cannot_ack_after_a_handoff_commits_before_its_ack"]),
     ("receive binds the published sha", [("ledger_core.py", 'if p.get("sha256") != item["sha256"]:', "if False:")],
      [CONF + "receive_binds_the_published_sha"]),
     ("accepted needs the latest passing check", [
@@ -133,8 +142,7 @@ MUTATIONS = [
         ("item_store.py", "            if len(parts) <= 1:\n                return parts[0] if parts else None   # DynamoDB rejects redundant parentheses\n",
          "            if not parts:\n                return None\n"),
         ("item_store.py", '            if not cond.values:\n                pk = self.name("pk")\n', '            if False:\n                pk = self.name("pk")\n')],
-     ["test_ledger_conformance.DynamoLocalConformance.test_condition_edge_cases_behave_the_same",
-      "test_ledger_conformance.DynamoLocalConformance.test_a_fact_without_nonce_is_accepted_from_the_live_attempt"]),
+     ["test_ledger_conformance.DynamoLocalConformance.test_condition_edge_cases_behave_the_same"]),
     ("SigV4 canonical request", [("sigv4.py", 'canonical_headers = "".join(f"{name.lower()}:', 'canonical_headers = "".join(f"{name}:')],
      ["test_item_store.SigV4Tests.test_aws_published_example"]),
 ]

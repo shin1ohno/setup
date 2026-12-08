@@ -664,11 +664,13 @@ def plan_lease(controller, holder, snap, ctx, expected_epoch=None):
 
 
 def _attempt_live(task_id, attempt, nonce):
-    """Worker facts are accepted only from the live attempt: latest, nonce matching, not ended (design 6.2)."""
-    conds = [Absent("ended_at")]
-    if nonce is not None:
-        conds.insert(0, Eq("nonce", nonce))
-    return [Check(model.attempt_key(task_id, attempt), All(tuple(conds))),
+    """Worker facts are accepted only from the live attempt: latest, nonce matching, not ended (design 6.2).
+
+    The nonce is required: a fact without one would otherwise pass on the task ID and attempt number
+    alone. An attempt item without a nonce (legacy import) fails Eq and so accepts no worker facts."""
+    if type(nonce) is not str or not nonce:
+        raise Rejected("a worker fact needs the attempt nonce")
+    return [Check(model.attempt_key(task_id, attempt), All((Eq("nonce", nonce), Absent("ended_at")))),
             Check(model.head_key(task_id), Eq("attempts_n", attempt))]
 
 
@@ -849,17 +851,25 @@ class LocalLedger:
         ctx = self._ctx()
         snap = Snapshot([], {model.lease_key(controller): self.store.get(*model.lease_key(controller))})
         head = self.store.get(*model.head_key(task_id))
+        owner_error = "mutation requires this task's verified controller owner"
         if head is None or head["owner"] != controller:
-            raise Rejected("mutation requires this task's verified controller owner")
+            raise Rejected(owner_error)
+        # The owner read above is re-checked at commit (design 6.1 step 2): a handoff that commits
+        # between the read and this transaction cancels it, so a former owner cannot ack.
         ops = [Put({"pk": key[0], "sk": key[1], "at": ctx.at}, Absent()), Check(msg, Present()),
-               _lease_check(snap, controller, lease_epoch)]
+               _lease_check(snap, controller, lease_epoch),
+               Check(model.head_key(task_id), Eq("owner", controller))]
         try:
             self.store.transact(ops, "")
             return Posted(key)
         except Cancelled as cancelled:
-            if cancelled.reasons[0] == "ConditionalCheckFailed":
+            def failed(index):
+                return index < len(cancelled.reasons) and cancelled.reasons[index] == "ConditionalCheckFailed"
+            if failed(3):
+                raise Rejected(owner_error) from None
+            if failed(0):
                 return Posted(key, existing=True, applied=False)
-            if cancelled.reasons[1] == "ConditionalCheckFailed":
+            if failed(1):
                 raise Rejected("no such unread inbox entry") from None
             raise Conflict(None, "lease_superseded") from None
 
