@@ -1,0 +1,38 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#
+# Stands in for `terraform -chdir=DIR console` in test/fleet/pin_test.rb, which
+# also loads this file: renders the inventory body from the three exported
+# input files as home-monitor's inventory-body.tf does (compact, keys sorted,
+# the digests of the inputs under source; a description is not published) and
+# prints it in base64. A file $FAKE/render-suffix is appended to the body.
+require "digest"
+require "json"
+
+module FakeTerraform
+  def self.sorted(obj)
+    case obj
+    when Hash then obj.keys.sort.to_h { |k| [k, sorted(obj[k])] }
+    when Array then obj.map { |v| sorted(v) }
+    else obj
+    end
+  end
+
+  def self.render(devices, catalogue, renderer)
+    parsed = JSON.parse(devices)
+    machines = parsed["devices"].transform_values { |d| d.reject { |k, _| k == "description" } }
+    JSON.generate(sorted("machines" => machines, "schema" => parsed["inventory_schema"] || 3,
+                         "source" => { "devices_json_sha256" => Digest::SHA256.hexdigest(devices),
+                                       "renderer_sha256" => Digest::SHA256.hexdigest(renderer),
+                                       "role_catalog_sha256" => Digest::SHA256.hexdigest(catalogue) }))
+  end
+end
+
+if $PROGRAM_NAME == __FILE__
+  dir = ARGV.first.to_s[/\A-chdir=(.+)/, 1]
+  abort "fake-terraform: only `-chdir=DIR console`" unless dir && ARGV[1] == "console"
+  body = FakeTerraform.render(*%w[contracts/devices.json contracts/role-catalog.json inventory-body.tf].map { |f| File.binread("#{dir}/#{f}") })
+  suffix = "#{ENV.fetch("FAKE")}/render-suffix"
+  body += File.read(suffix) if File.exist?(suffix)
+  puts [body].pack("m0")
+end
