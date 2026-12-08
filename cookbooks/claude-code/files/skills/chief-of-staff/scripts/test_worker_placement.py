@@ -1565,8 +1565,9 @@ class PlacementTest(unittest.TestCase):
             return placement.verify_started_attempt(self.root, saved, saved['attempts'][-1])
         self.assertTrue(verify())
         # 2026-12-08 08:14: the installer re-pointed `claude` while workers still ran the old binary.
-        updated = self.home / 'versions' / 'claude-next'
-        updated.parent.mkdir()
+        # Keep the copy's file name: a multi-call coreutils `sleep` (CI runners) dispatches on it.
+        updated = self.home / 'versions' / 'next' / NATIVE.name
+        updated.parent.mkdir(parents=True)
         shutil.copy2(NATIVE, updated)
         link = self.home / 'bin' / 'claude'
         link.unlink()
