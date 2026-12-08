@@ -8,16 +8,16 @@
 #
 # RAM 0.5 GiB / CPU 1.
 #
+# A shim (role split phase 4): it names the machine's roles, and the engine
+# (lib/fleet/converge.rb) adds the baselines, the parameters and the order. What
+# each role installs is in roles/<name>/.
+#
 # Run inside the LXC after the Terraform layer has provisioned it:
 #   apt-get install -y git curl ca-certificates sudo
 #   git clone https://github.com/shin1ohno/setup.git /root/setup
 #   cd /root/setup && ./bin/setup
 #   ./bin/mitamae local pve/lxc-consent.rb
-#
-# Service logic lives in cookbooks/lxc-consent (Phase 4 extraction). This entry
-# stays thin: include the cookbook, then the lxc-core + elastic-agent tail.
 
 include_recipe "../cookbooks/functions/default"
 
-include_cookbook "lxc-consent"
-lxc_entry(tags: ["lxc", "consent"])
+fleet_legacy_entry(machine: "consent", roles: ["consent-app"])

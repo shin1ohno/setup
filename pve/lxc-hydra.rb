@@ -3,6 +3,10 @@
 # Entry recipe for the hydra LXC (CT 106): Ory Hydra OAuth 2.0 / OIDC server
 # (native Go binary + systemd unit, Aurora DSN from SSM).
 #
+# A shim (role split phase 4): it names the machine's roles, and the engine
+# (lib/fleet/converge.rb) adds the baselines, the parameters and the order. What
+# each role installs is in roles/<name>/.
+#
 # Run inside the LXC after the Terraform layer has provisioned it:
 #   apt-get install -y git curl ca-certificates sudo
 #   git clone https://github.com/shin1ohno/setup.git /root/setup
@@ -11,29 +15,16 @@
 
 include_recipe "../cookbooks/functions/default"
 
-# Bind hydra admin API on all interfaces so the consent LXC (CT 110)
-# can reach it cross-LXC for the OAuth login/consent flow. The default
-# in cookbooks/lxc-hydra is 127.0.0.1 (loopback-only); that breaks
-# `/consent/login` when the consent app's httpx client hits
-# hydra.home.local:4445 from a different LXC.
-#
-# Keeping admin on 0.0.0.0 does NOT expose the unauthenticated admin port
-# to the LAN: the hydra-server cookbook installs an nftables source guard
-# (cookbooks/lxc-hydra/files/hydra-admin-guard.nft) that drops tcp/4445
-# from every source except the consent LXC (CT110, 192.168.1.75), the
-# monitoring LXC (CT111, 192.168.1.76, Kibana Uptime synthetics prober
-# reaching /health/alive), the hydra host itself (CT106, 192.168.1.71),
-# and loopback. The 0.0.0.0 bind is the reachability mechanism; the
-# nftables rule is the access control.
-# IP source of truth: home-monitor/contracts/devices.tf.
-node.reverse_merge!(
-  hydra_server: {
-    admin_bind_host: "0.0.0.0",
-    consent_ip: "192.168.1.75",
-    self_ip: "192.168.1.71",
-    monitoring_ip: "192.168.1.76",
+# The addresses the admin port's source guard allows (roles/hydra-server).
+# IP source of truth: home-monitor/contracts/devices.json.
+fleet_legacy_entry(
+  machine: "hydra",
+  roles: ["hydra-server"],
+  facts: {
+    ip: "192.168.1.71",
+    peers: {
+      "consent-app" => { key: "consent", ip: "192.168.1.75" },
+      "observability-stack" => { key: "monitoring", ip: "192.168.1.76" },
+    },
   },
 )
-
-include_cookbook "lxc-hydra"
-lxc_entry(tags: ["lxc", "hydra"])

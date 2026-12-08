@@ -1,4 +1,16 @@
 {
+  "consent": {"tags": ["lxc", "consent"], "inputs": []},
+  "dns-resolver": {"tags": ["lxc", "dns-resolver"], "inputs": []},
+  "es-memory": {"tags": ["lxc", "es-memory"], "inputs": []},
+  "homebridge": {"tags": ["lxc", "homebridge"], "inputs": []},
+  "housekeeping": {"tags": ["lxc", "housekeeping"], "inputs": []},
+  "hydra": {"tags": ["lxc", "hydra"], "inputs": []},
+  "kibana": {"tags": ["lxc", "kibana"], "inputs": []},
   "monitoring": {"tags": ["lxc", "monitoring"], "inputs": ["aws_billing", "prometheus", "stack_monitoring", "synthetics"]},
-  "pro-dev": {"tags": ["lxc", "pro-dev", "dev-workstation"], "inputs": []}
+  "pro-dev": {"tags": ["lxc", "pro-dev", "dev-workstation"], "inputs": []},
+  "pro-router": {"tags": ["lxc", "pro-router", "tailscale"], "inputs": []},
+  "roon": {"tags": ["lxc", "roon", "privileged"], "inputs": []},
+  "roon-mcp": {"tags": ["lxc", "roon-mcp"], "inputs": []},
+  "samba": {"tags": ["lxc", "samba"], "inputs": []},
+  "weave": {"tags": ["lxc", "weave"], "inputs": []}
 }
