@@ -205,6 +205,15 @@ generate_env_script = File.join(File.dirname(__FILE__), "files", "generate_env.s
 fetch_certs_script  = File.join(File.dirname(__FILE__), "files", "fetch_certs.sh")
 certs_staging_dir   = "#{generated_dir}/apm-server-certs"
 
+# Every `apm-server keystore` call runs as the apm-server user. The keystore
+# is apm-server:apm-server 0600 (see "chown apm-server keystore" below), and
+# libbeat's strict-perms check refuses a keystore not owned by the calling
+# uid: as root, list/add exit 1 with "must be owned by the user identifier
+# (uid=0) or root", which aborted every real apply at the add step. runuser
+# keeps root's stdin, so the SSM-sourced value can still be piped in.
+# bin/lint-cookbooks check 16 rejects a bare `apm-server keystore` call.
+apm_keystore = "runuser -u apm-server -- apm-server keystore"
+
 require_external_auth(
   tool_name: "AWS CLI (profile=#{aws_profile}, region=#{aws_region}) for /monitoring/{apm,elastic}/* SSM params",
   check_command: "aws ssm get-parameter --name /monitoring/elastic/apm-server-password " \
@@ -221,7 +230,7 @@ require_external_auth(
       File.exist?("/etc/apm-server/certs/server.crt") &&
       File.exist?("/etc/apm-server/certs/server.key") &&
       File.exist?("/etc/apm-server/certs/ca.crt") &&
-      system("apm-server keystore list 2>/dev/null | grep -q '^APM_SERVER_PASSWORD$'")
+      system("#{apm_keystore} list 2>/dev/null | grep -q '^APM_SERVER_PASSWORD$'")
   },
 ) do
   execute "generate apm-server secrets env" do
@@ -249,11 +258,13 @@ end
 # quoting / chars are irrelevant.
 #
 # Keystore file: /var/lib/apm-server/apm-server.keystore (DEB default).
-# Owned root:apm-server 0640 — the apm-server runtime user reads it at
-# startup.
+# Owned apm-server:apm-server 0600 — the apm-server runtime user reads it
+# at startup. create and add run as that user (apm_keystore above), so a
+# new keystore is born with the right owner and an existing one stays
+# readable to the CLI; /var/lib/apm-server itself is apm-server-owned.
 
 execute "initialize apm-server keystore" do
-  command "apm-server keystore create --force"
+  command "#{apm_keystore} create --force"
   not_if "test -f /var/lib/apm-server/apm-server.keystore"
 end
 
@@ -264,7 +275,7 @@ end
 # present — the require_external_auth skip_if above already gates that.
 execute "add APM_SERVER_PASSWORD to keystore" do
   command "grep ^APM_SERVER_PASSWORD= #{env_temp_path} | cut -d= -f2- | " \
-          "apm-server keystore add APM_SERVER_PASSWORD --stdin --force"
+          "#{apm_keystore} add APM_SERVER_PASSWORD --stdin --force"
   only_if "test -f #{env_temp_path}"
   notifies :run, "execute[chown apm-server keystore]"
   notifies :run, "execute[restart apm-server]"

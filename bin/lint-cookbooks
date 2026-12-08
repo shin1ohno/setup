@@ -106,6 +106,12 @@
 #      content-less `file` resources never diff and are skipped. False
 #      positives go in SENSITIVE_EXEMPT with the reason the file holds no
 #      secret.
+#  16. [FAIL] Beat keystore CLI run as root — `apm-server keystore` (or
+#      filebeat/metricbeat/... keystore) refuses a keystore the calling uid
+#      does not own, and lxc-apm-server's keystore is apm-server-owned 0600,
+#      so a root call exits 1 (it aborted every real apm-server apply). The
+#      call must be `runuser -u <beat> -- <beat> keystore ...` on one line.
+#      Includes a self-test of the matcher.
 #
 # Usage:  bin/lint-cookbooks   # exit 1 on any FAIL-tier violation (WARN never
 #                              # affects the exit code)
@@ -1275,6 +1281,67 @@ CONTENT_SELF_TEST.each do |line, context, expect_hit|
       "flagged as secret-shaped, expected #{expect_hit ? 'a hit' : 'no hit'} " \
       "— the content signal (SECRET_NAME / FETCH_EXPR / content_reasons) " \
       "regressed")
+end
+
+# --- check 16: Beat keystore CLI run as root (strict perms) -----------------
+#
+# A Beat-family binary (apm-server, filebeat, metricbeat, ...) refuses a
+# keystore that the calling uid does not own: run as root against a keystore
+# owned by the runtime user it exits 1 with "must be owned by the user
+# identifier (uid=0) or root". lxc-apm-server chowns its keystore to
+# apm-server:apm-server 0600 because the service needs that, so from the
+# second converge on every root `apm-server keystore list/add` failed: the
+# auth gate's skip_if never matched and `keystore add` aborted every real
+# apply (task 0c9310a6bf1b48b0). Every such call must run as the owning user
+# through `runuser -u <beat> -- <beat> keystore`, on the same line.
+# elasticsearch-keystore is a different tool (root may use it) and is out of
+# scope.
+# A call is the binary followed by a keystore subcommand, or a string that
+# ends in "<beat> keystore" and is assigned to a local (the command prefix a
+# recipe interpolates). Resource names such as "chown apm-server keystore"
+# match neither.
+BEAT_NAMES = "apm-server|filebeat|metricbeat|heartbeat|auditbeat|packetbeat"
+BEAT_KEYSTORE = /\b(#{BEAT_NAMES})\s+keystore\s+(?:create|add|list|remove)\b|=\s*"(?:[^"]*\s)?(#{BEAT_NAMES})\s+keystore"/
+
+def beat_keystore_as_root?(line)
+  return false if line =~ /\A\s*#/
+  return false unless (m = line.match(BEAT_KEYSTORE))
+
+  beat = Regexp.escape(m[1] || m[2])
+  line !~ /runuser\s+-u\s+#{beat}\s+--\s+#{beat}\s+keystore\b/
+end
+
+recipe_files.each do |file|
+  File.foreach(file).with_index(1) do |raw, lineno|
+    next unless beat_keystore_as_root?(raw)
+
+    add(violations, file, lineno,
+        "Beat keystore command run as the converge user (root): the keystore " \
+        "is owned by the service user, and the Beat CLI refuses a keystore " \
+        "the caller does not own, so this exits 1. Run it as " \
+        "`runuser -u <beat> -- <beat> keystore ...` on the same line (check 16)")
+  end
+end
+
+[
+  [%(  command "apm-server keystore create --force"), true],
+  [%(  system("apm-server keystore list | grep -q X")), true],
+  [%(  command "runuser -u root -- apm-server keystore list"), true],
+  [%(apm_keystore = "runuser -u apm-server -- apm-server keystore"), false],
+  [%(  command "runuser -u filebeat -- filebeat keystore add K --stdin"), false],
+  [%(  # apm-server keystore list as root fails), false],
+  [%(apm_keystore = "apm-server keystore"), true],
+  [%(execute "initialize apm-server keystore" do), false],
+  [%(  notifies :run, "execute[chown apm-server keystore]"), false],
+  [%(  command "\#{apm_keystore} add APM_SERVER_PASSWORD --stdin --force"), false],
+  [%(  command "elasticsearch-keystore list"), false],
+].each do |line, expect_hit|
+  next if beat_keystore_as_root?(line) == expect_hit
+
+  add(violations, "bin/lint-cookbooks", 1,
+      "check 16 self-test: `#{line.strip}` #{expect_hit ? 'was not' : 'was'} " \
+      "flagged, expected #{expect_hit ? 'a hit' : 'no hit'} — " \
+      "BEAT_KEYSTORE / beat_keystore_as_root? regressed")
 end
 
 # --- report ----------------------------------------------------------------
