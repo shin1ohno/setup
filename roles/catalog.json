@@ -108,7 +108,22 @@
         ],
         "nesting": true
       },
-      "params": {},
+      "params": {
+        "apt_upgrades_es_gate": {
+          "default": true,
+          "required": false,
+          "type": "bool"
+        },
+        "apt_upgrades_on_calendar": {
+          "required": true,
+          "type": "string"
+        },
+        "apt_upgrades_randomized_delay": {
+          "default": "15m",
+          "required": false,
+          "type": "string"
+        }
+      },
       "platforms": [
         "lxc"
       ],

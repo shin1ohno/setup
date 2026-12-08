@@ -56,7 +56,10 @@
       ],
       "roles": [
         {
-          "role": "elasticsearch-node"
+          "role": "elasticsearch-node",
+          "params": {
+            "apt_upgrades_on_calendar": "*-*-* 01:00"
+          }
         },
         {
           "role": "elastic-agent",
@@ -93,7 +96,10 @@
       ],
       "roles": [
         {
-          "role": "elasticsearch-node"
+          "role": "elasticsearch-node",
+          "params": {
+            "apt_upgrades_on_calendar": "*-*-* 02:30"
+          }
         },
         {
           "role": "elastic-agent",

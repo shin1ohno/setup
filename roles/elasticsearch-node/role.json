@@ -16,6 +16,23 @@
       "type": "string",
       "node": "elasticsearch.transport_host",
       "derive": "ip"
+    },
+    "apt_upgrades_on_calendar": {
+      "type": "string",
+      "node": "apt_upgrades.timer.on_calendar",
+      "required": true
+    },
+    "apt_upgrades_randomized_delay": {
+      "type": "string",
+      "node": "apt_upgrades.timer.randomized_delay",
+      "required": false,
+      "default": "15m"
+    },
+    "apt_upgrades_es_gate": {
+      "type": "bool",
+      "node": "apt_upgrades.es_gate",
+      "required": false,
+      "default": true
     }
   },
   "provides": [

@@ -15,8 +15,9 @@
 #
 # Holders of the two roles whose tags are explicit in home-monitor
 # (elasticsearch-node: ["lxc", "elasticsearch", <key>]; pve-hypervisor:
-# ["pve-host", "hypervisor"]; plan section 2.2 row 3) carry the literal as
-# their instance `tags`; every other machine's tags must be derived.
+# ["pve-host", "hypervisor"]; plan section 2.2 row 3) have instance `tags`: what
+# the shim passes, or the literal of an unconverted entry. Every other machine's
+# tags must be derived.
 #
 #   ruby test/fleet/tags_test.rb
 require_relative "helper"
@@ -26,6 +27,12 @@ ROOT = FleetTest::ROOT
 ROLES = FleetTest.roles
 IDX = Fleet::Resolver.role_index(ROLES)
 EXPLICIT_TAG_ROLES = %w[elasticsearch-node pve-hypervisor].freeze
+# Stand-ins for the required parameters of an unconverted entry, which sets them
+# as node attributes or leaves them to its cookbook.
+REQUIRED_PARAMS = {
+  "elasticsearch-node" => { "apt_upgrades_on_calendar" => "*-*-* 01:00" },
+  "pve-hypervisor" => { "service_nic" => "nic1", "data_mounts" => [] },
+}.freeze
 COOKBOOK_ROLE = {
   "lxc-monitoring" => "observability-stack", "auto-mitamae-orchestrator" => "fleet-orchestrator",
   "self-heal-observer" => "self-heal-observer", "lxc-elasticsearch" => "elasticsearch-node", "lxc-kibana" => "kibana",
@@ -50,7 +57,8 @@ Dir.glob("#{ROOT}/pve/*.rb").sort.each do |path|
     key = args[:machine]
     shims << key
     want = GOLDEN[key] || { "tags" => [], "inputs" => [] }
-    entries[key] = { roles: args[:roles], tags: want["tags"], inputs: want["inputs"], kind: (args[:facts] || {})[:kind] || "lxc" }
+    entries[key] = { roles: args[:roles], params: JSON.parse(JSON.generate(args[:params] || {})),
+                     tags: want["tags"], inputs: want["inputs"], kind: (args[:facts] || {})[:kind] || "lxc" }
     next
   end
   call = text[/^lxc_entry\((.*?)\)\s*$/m, 1]
@@ -63,15 +71,15 @@ Dir.glob("#{ROOT}/pve/*.rb").sort.each do |path|
   tags = call[/tags:\s*\[([^\]]*)\]/, 1].scan(/"([^"]+)"/).flatten
   inputs = call.scan(/enable_([a-z_]+)_integration:\s*true/).flatten.sort
   key = File.basename(path, ".rb").sub(/\Alxc-/, "")
-  entries[key] = { roles: roles, tags: tags, inputs: inputs, kind: tags.first }
+  params = REQUIRED_PARAMS.slice(*roles)
+  params["elastic-agent"] = { "tags" => tags } if roles.any? { |r| EXPLICIT_TAG_ROLES.include?(r) }
+  entries[key] = { roles: roles, params: params, tags: tags, inputs: inputs, kind: tags.first }
 end
 
 machines = {}
 entries.keys.sort.each_with_index do |key, i|
   e = entries[key]
-  explicit = e[:roles].any? { |r| EXPLICIT_TAG_ROLES.include?(r) }
-  roles = e[:roles].map { |r| { "role" => r } }
-  roles << { "role" => "elastic-agent", "params" => { "tags" => e[:tags] } } if explicit
+  roles = (e[:roles] | e[:params].keys).map { |r| { "role" => r, "params" => e[:params][r] } }
   needs = e[:roles].map { |r| IDX[r] ? IDX[r]["needs"] || {} : {} }
   frame = { "nesting" => needs.any? { |n| n["nesting"] }, "unprivileged" => needs.none? { |n| n["privileged"] },
             "mounts" => needs.map { |n| n["mounts"] || [] }.flatten.uniq }
@@ -81,7 +89,6 @@ entries.keys.sort.each_with_index do |key, i|
     m["ct_id"] = 900 + i
     m["frame"] = frame
   end
-  m["roles"].first["params"] = { "service_nic" => "nic1", "data_mounts" => [] } if e[:roles].include?("pve-hypervisor")
   machines[key] = m
 end
 body = { "schema" => 3, "machines" => machines }
@@ -96,7 +103,7 @@ entries.keys.sort.each do |key|
     tags = s["params"]["elastic_agent.tags"]
     inputs = s["params"].keys.grep(/\Aelastic_agent\.enable_(.+)_integration\z/) { Regexp.last_match(1) }.sort
     puts "     tags #{tags.inspect} vs #{e[:tags].inspect}; inputs #{inputs.inspect} vs #{e[:inputs].inspect}" unless tags == e[:tags] && inputs == e[:inputs]
-    derived += 1 unless e[:roles].any? { |r| EXPLICIT_TAG_ROLES.include?(r) }
+    derived += 1 unless (e[:params]["elastic-agent"] || {}).key?("tags")
     tags == e[:tags] && inputs == e[:inputs]
   end
 end
@@ -107,6 +114,8 @@ FleetTest.positive_controls(__FILE__, [
   ["drop dev-workstation's agent_tags", "roles/dev-workstation/role.json",
    "  \"observe\": {\n    \"agent_tags\": [\n      \"dev-workstation\"\n    ]\n  },\n", ""],
   ["drop roon-server's privileged tag", "roles/roon-server/role.json", "      \"privileged\"\n    ]\n  }", "    ]\n  }"],
+  ["an Elasticsearch shim passes another tag", "pve/lxc-es-0.rb", "tags: [\"lxc\", \"elasticsearch\", \"es-0\"]", "tags: [\"lxc\", \"elasticsearch\", \"es-9\"]"],
+  ["an Elasticsearch shim passes no tags", "pve/lxc-es-0.rb", "    \"elastic-agent\" => { tags: [\"lxc\", \"elasticsearch\", \"es-0\"] },\n", ""],
   ["derive [key, kind] instead of [kind, key]", "lib/fleet/slice.rb", "tags = [kind, machine]", "tags = [machine, kind]"],
   ["drop observability-stack's agent inputs", "roles/observability-stack/role.json", "      \"aws_billing\"\n", "      \"prometheus\"\n"],
 ])

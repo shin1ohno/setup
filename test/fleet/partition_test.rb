@@ -102,8 +102,7 @@ end
 
 FleetTest.positive_controls(__FILE__, [
   ["add include_cookbook \"lxc-elasticsearch\" to roles/kibana/default.rb",
-   [["roles/elasticsearch-node/default.rb", nil, "include_cookbook \"lxc-elasticsearch\"\n"],
-    ["roles/kibana/default.rb", "include_cookbook \"lxc-kibana\"\n", "include_cookbook \"lxc-kibana\"\ninclude_cookbook \"lxc-elasticsearch\"\n"]]],
+   "roles/kibana/default.rb", "include_cookbook \"lxc-kibana\"\n", "include_cookbook \"lxc-kibana\"\ninclude_cookbook \"lxc-elasticsearch\"\n"],
   ["give the lxc-core bundle a role.json", "roles/lxc-core/role.json", nil, "{}\n"],
   ["drop rule (2)", "test/fleet/partition_test.rb",
    "        problems << \"cookbook \#{cb} is a top-level include of both \#{owner[cb]} and \#{role}\" if owner[cb] && owner[cb] != role\n", ""],

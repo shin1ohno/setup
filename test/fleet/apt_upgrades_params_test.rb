@@ -33,7 +33,21 @@ FleetTest.check("T4-14 every declared apt_upgrades.* path is one the cookbook re
   declared = ROLES.flat_map { |r| r["params"].values.map { |pd| pd["node"] } }.grep(/\Aapt_upgrades\./)
   unknown = declared - leaves(RENDER.defaults, "apt_upgrades")
   puts "     declared: #{declared.sort.join(", ")}; unknown: #{unknown.inspect}"
-  declared.size >= 2 && unknown.empty?
+  declared.size >= 5 && unknown.empty?
+end
+FleetTest.check("T4-14 an Elasticsearch node checks the cluster before a run and upgrades in its own window, with a delay of up to 15 minutes") do
+  { "host-b" => "*-*-* 01:00", "host-c" => "*-*-* 02:30" }.all? do |key, window|
+    dropins = RENDER.dropins(RENDER.config(attributes(key).merge("mode" => "auto")))
+    dropins[RENDER::DROPIN_UPGRADE_SERVICE].include?("ExecCondition=#{RENDER::GATE} --es\n") &&
+      dropins[RENDER::DROPIN_DAILY_SERVICE].include?("ExecCondition=#{RENDER::GATE} --es --refresh\n") &&
+      dropins[RENDER::DROPIN_UPGRADE_TIMER].end_with?("[Timer]\nOnCalendar=\nOnCalendar=#{window}\nRandomizedDelaySec=15m\n")
+  end
+end
+FleetTest.check("T4-14 an Elasticsearch node without a window is refused") do
+  attributes("host-b") { |b| b["machines"]["host-b"]["roles"][0].delete("params") }
+  false
+rescue Fleet::Resolver::Error => e
+  e.message == "host-b: elasticsearch-node requires parameter apt_upgrades_on_calendar"
 end
 FleetTest.check("T4-14 the homebridge holder never upgrades or restarts the homebridge package unattended") do
   attrs = attributes("host-e") { |b| b["machines"]["host-e"]["state"] = "active" }
@@ -69,17 +83,25 @@ FleetTest.check("T4-14 a shim writes no node attribute beside its fleet_legacy_e
   end
   puts "     #{shims.size} shims"
   bad.each { |b| puts "     #{b}" }
-  shims.size >= 14 && bad.empty?
+  shims.size >= 17 && bad.empty?
 end
 
 BASE = "roles/lxc-base/role.json"
+ES = "roles/elasticsearch-node/role.json"
 HOMEBRIDGE = "roles/homebridge/role.json"
 SHIM = "pve/lxc-homebridge.rb"
 FleetTest.positive_controls(__FILE__, [
   ["misspell the mode's path", BASE, "\"apt_upgrades.mode\"", "\"apt_upgrades.mod\""],
   ["misspell the blacklist's path", HOMEBRIDGE, "\"apt_upgrades.package_blacklist\"", "\"apt_upgrades.blacklist\""],
+  ["misspell the gate's path", ES, "\"apt_upgrades.es_gate\"", "\"apt_upgrades.esgate\""],
+  ["misspell the window's path", ES, "\"apt_upgrades.timer.on_calendar\"", "\"apt_upgrades.on_calendar\""],
+  ["misspell the delay's path", ES, "\"apt_upgrades.timer.randomized_delay\"", "\"apt_upgrades.timer.delay\""],
+  ["turn the cluster gate off", ES, "\"default\": true", "\"default\": false"],
+  ["another delay", ES, "\"default\": \"15m\"", "\"default\": \"30m\""],
+  ["make the window optional", ES, "\"required\": true", "\"required\": false"],
   ["empty the blacklist", HOMEBRIDGE, "\"default\": [\n        \"homebridge\"\n      ]", "\"default\": []"],
   ["give lxc-base a default mode", BASE, "\"node\": \"apt_upgrades.mode\",\n      \"required\": false", "\"node\": \"apt_upgrades.mode\",\n      \"required\": false,\n      \"default\": \"observe\""],
+  ["drop the gate's declaration", ES, ",\n    \"apt_upgrades_es_gate\": {\n      \"type\": \"bool\",\n      \"node\": \"apt_upgrades.es_gate\",\n      \"required\": false,\n      \"default\": true\n    }", ""],
   ["a shim that merges a node attribute", SHIM, "\nfleet_legacy_entry(", "\nnode.reverse_merge!(apt_upgrades: { mode: \"auto\" })\nfleet_legacy_entry("],
   ["a shim that assigns a node attribute", SHIM, "\nfleet_legacy_entry(", "\nnode[:apt_upgrades] = { mode: \"auto\" }\nfleet_legacy_entry("],
 ])

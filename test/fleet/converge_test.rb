@@ -118,12 +118,14 @@ FleetTest.check("legacy_slice: params for a role the machine does not hold are r
   raises("host-g: params for homebridge, which it does not hold") { legacy("host-g", ["consent-app"], params: { "homebridge" => {} }) } &&
     raises("params for lxc-base, which it does not hold") { legacy("host-x", ["apm-server"], params: { "lxc-base" => {} }, baselines: false) }
 end
-FleetTest.check("legacy_slice: the resolver's checks apply to a shim (unknown role, undeclared, mistyped and derived parameters)") do
+FleetTest.check("legacy_slice: the resolver's checks apply to a shim (unknown role, undeclared, mistyped, derived and missing parameters)") do
+  window = { "elasticsearch-node" => { apt_upgrades_on_calendar: "*-*-* 01:00" } }
   raises("unknown role no-such-role") { legacy("host-g", ["no-such-role"]) } &&
     raises("lxc-base declares no parameter colour") { legacy("host-g", ["consent-app"], params: { "lxc-base" => { colour: "red" } }) } &&
     raises("lxc-base.journald_enabled must have type bool") { legacy("host-g", ["consent-app"], params: { "lxc-base" => { journald_enabled: "no" } }) } &&
     raises("is derived (key) and cannot be set") { legacy("host-a", ["dev-workstation"], params: { "dev-workstation" => { hostname: "x" } }) } &&
-    raises("derives the ip, which the entry lacks") { legacy("host-b", ["elasticsearch-node"], facts: { ip: nil }) }
+    raises("elasticsearch-node requires parameter apt_upgrades_on_calendar") { legacy("host-b", ["elasticsearch-node"], facts: { ip: "198.51.100.12" }) } &&
+    raises("derives the ip, which the entry lacks") { legacy("host-b", ["elasticsearch-node"], params: window, facts: { ip: nil }) }
 end
 
 # --- converge.rb and a shim, under mitamae -----------------------------------
@@ -276,6 +278,7 @@ FleetTest.positive_controls(__FILE__, [
   ["turn params for an unheld role into a role", "lib/fleet/converge.rb", "unless stray.empty?", "if false"],
   ["ignore baselines: false", "lib/fleet/converge.rb", "r.delete(\"baseline\") unless baselines", "nil"],
   ["keep the needs of a machine without a frame", "lib/fleet/converge.rb", "        r.delete(\"needs\")\n", ""],
+  ["accept a shim without a required parameter", "lib/fleet/slice.rb", "next unless decl[pn][\"required\"] == true", "next"],
   ["drop the peers", "lib/fleet/converge.rb", "(given[\"peers\"] || {}).each", "{}.each"],
   ["keep a shim's symbol keys", "lib/fleet/converge.rb", "args = JSON.parse(JSON.generate({ \"roles\" => roles, \"params\" => params, \"facts\" => facts }))",
    "args = { \"roles\" => roles, \"params\" => params, \"facts\" => facts }"],
