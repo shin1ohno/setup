@@ -966,6 +966,49 @@ jobs:
           | sort -z \
           | env PYTHONPATH=cookbooks/claude-code/files/skills/chief-of-staff/scripts xargs -0 -P 4 -n 1 python3 -m unittest -v
 
+  # Ledger v2 M3 (design 5898e407e00a4d22 section 4.6): one conformance suite against SqliteItemStore
+  # and DynamoItemStore on DynamoDB Local, plus the invariant negative controls on both. Offline: no AWS
+  # account or credentials are involved; DynamoDB Local accepts any signature.
+  cos-ledger-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    services:
+      dynamodb:
+        image: amazon/dynamodb-local@sha256:6ada631ec7aa5fc83446855eb17233e3dad184fec47477e8140c6c569cfe0c86
+        ports:
+          - 8000:8000
+    env:
+      COS_LEDGER_DYNAMODB_ENDPOINT: http://127.0.0.1:8000
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Wait for DynamoDB Local
+      run: |
+        for _ in $(seq 1 60); do
+          if curl -s -o /dev/null http://127.0.0.1:8000/; then exit 0; fi
+          sleep 1
+        done
+        echo "DynamoDB Local did not answer on 127.0.0.1:8000" >&2
+        exit 1
+
+    - name: Ledger conformance on SQLite and DynamoDB Local
+      run: |
+        env PYTHONPATH=cookbooks/claude-code/files/skills/chief-of-staff/scripts \
+          python3 -m unittest -v test_ledger_conformance test_item_store test_ledger_model test_ledger_import 2>&1 \
+          | tee "$RUNNER_TEMP/ledger-conformance.log"
+        grep -q 'DynamoLocalConformance' "$RUNNER_TEMP/ledger-conformance.log" \
+          || { echo "the DynamoDB Local fixture did not run" >&2; exit 1; }
+
+    - name: Ledger invariant negative controls
+      run: |
+        TMPDIR="$RUNNER_TEMP" python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_ledger_invariants.py \
+          --output "$RUNNER_TEMP/ledger-mutations"
+
   cos-placement-mutations:
     runs-on: ubuntu-latest
     timeout-minutes: 15
