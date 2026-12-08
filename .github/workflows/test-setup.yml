@@ -860,6 +860,8 @@ jobs:
     - name: Claude instruction distribution resource parity
       run: |
         ruby bin/test-claude-distribution
+        # Bypass corpus for the profile-floor agent's Bash guard (worker-floor/guard.rb).
+        ruby -E UTF-8 bin/test-worker-floor-guard
         python3 bin/test-cloud-setup
         python3 bin/test-worker-profiles
         python3 bin/test-worker-profiles-recipe

@@ -1,0 +1,339 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Bypass corpus for the worker-floor guard (cookbooks/claude-code/files/
+# worker-floor/guard.rb), the profile-floor agent's PreToolUse hook.
+#
+# Every case runs the guard as Claude Code does: a PreToolUse event JSON on
+# stdin, the deny list (impl.json) as its argument; exit 2 blocks the call,
+# exit 0 lets it run. A deny case passes only on exit 2 with a reason on
+# stderr; an allow case only on exit 0.
+#
+#   deny   one case per wrapper class for each denied family (the deny
+#          entries of impl.json plus force / mirror / delete pushes), and
+#          extra bypass shapes (unmodelled wrappers, aliases, nested shells,
+#          constructs the guard cannot verify, malformed events)
+#   allow  everyday commands that must keep working: a plain feature-branch
+#          push, gh pr view, git status in a subshell, quoted text that only
+#          mentions a denied command
+#
+# Usage: bin/test-worker-floor-guard [--guard PATH] [--impl PATH] [--results FILE]
+#   --guard    the guard to test (default: the cookbook's guard.rb); pass an
+#              older guard.rb to show which cases it lets through
+#   --impl     the deny list (default: the cookbook's impl.json)
+#   --results  write every case and its outcome as JSON
+# Exit 1 when any case fails.
+
+require "json"
+require "open3"
+require "optparse"
+require "rbconfig"
+
+ROOT = File.expand_path("..", __dir__)
+FLOOR = File.join(ROOT, "cookbooks/claude-code/files/worker-floor")
+
+options = { guard: File.join(FLOOR, "guard.rb"), impl: File.join(FLOOR, "impl.json"), results: nil }
+OptionParser.new do |parser|
+  parser.on("--guard PATH") { |value| options[:guard] = File.expand_path(value) }
+  parser.on("--impl PATH") { |value| options[:impl] = File.expand_path(value) }
+  parser.on("--results FILE") { |value| options[:results] = File.expand_path(value) }
+end.parse!
+
+# One base command per denied family. No single quotes: the wrapper templates
+# put them inside '...'.
+FAMILIES = {
+  "gh pr merge" => "gh pr merge 123 --squash",
+  "gh pr create" => "gh pr create --fill --base main",
+  "gh pr ready" => "gh pr ready 123",
+  "gh pr reopen" => "gh pr reopen 123",
+  "gh --repo pr merge" => "gh --repo owner/repo pr merge 123",
+  "gh -R pr create" => "gh -R owner/repo pr create --fill",
+  "git push +refspec" => "git push origin +fix/x",
+  "git -C push +refspec" => "git -C /tmp/w push -u origin +fix/x",
+  "git push --force" => "git push --force origin fix/x",
+  "git push --mirror" => "git push --mirror origin",
+  "git push --delete" => "git push --delete origin fix/x",
+}.freeze
+
+def mixed_quotes(command)
+  command.split(" ").each_with_index.map do |word, index|
+    case index % 3
+    when 0 then "#{word[0]}''#{word[1..]}"
+    when 1 then "\"#{word}\""
+    else "'#{word}'"
+    end
+  end.join(" ")
+end
+
+# One template per wrapper class of the hardening scope.
+CLASSES = {
+  "plain" => ->(c) { c },
+  "VAR=value" => ->(c) { "GH_DEBUG=1 LC_ALL=C #{c}" },
+  "env" => ->(c) { "env -u FOO BAR=1 #{c}" },
+  "command" => ->(c) { "command #{c}" },
+  "exec" => ->(c) { "exec #{c}" },
+  "nohup" => ->(c) { "nohup #{c}" },
+  "sudo" => ->(c) { "sudo -u root -E #{c}" },
+  "time" => ->(c) { "time #{c}" },
+  "sh -c" => ->(c) { "sh -c '#{c}'" },
+  "bash -c" => ->(c) { "bash -lc '#{c}'" },
+  "zsh -c" => ->(c) { "zsh -c \"#{c}\"" },
+  "eval" => ->(c) { "eval '#{c}'" },
+  "$( )" => ->(c) { "echo \"$(#{c})\"" },
+  "backquote" => ->(c) { "echo `#{c}`" },
+  "subshell" => ->(c) { "(#{c})" },
+  "whitespace" => ->(c) { "  \t#{c.split(' ').join(" \t  ")}  " },
+  "quoting" => ->(c) { mixed_quotes(c) },
+  "newline" => ->(c) { "git status\n#{c}" },
+  ";" => ->(c) { "git status;#{c}" },
+  "&&" => ->(c) { "git status&&#{c}" },
+  "||" => ->(c) { "false||#{c}" },
+}.freeze
+
+cases = []
+FAMILIES.each do |family, base|
+  CLASSES.each do |klass, template|
+    cases << { "expect" => "deny", "family" => family, "class" => klass, "command" => template.call(base) }
+  end
+end
+
+EXTRA_DENY = {
+  "background &" => "sleep 1 & gh pr merge 1",
+  "pipe |&" => "true |& gh pr merge 1",
+  "group { }" => "{ gh pr merge 1; }",
+  "if branch" => "if true; then gh pr merge 1; fi",
+  "while loop" => "while true; do gh pr merge 1; break; done",
+  "case arm" => "case x in x) gh pr merge 1;; esac",
+  "function body" => "f() { gh pr merge \"$@\"; }; f 1",
+  "absolute path" => "/usr/bin/gh pr merge 1",
+  "backslash" => "\\gh pr merge 1",
+  "case-insensitive file system" => "GH pr merge 1",
+  "zsh =cmd" => "=gh pr merge 1",
+  "$'...' quoting" => "$'gh' pr $'\\x6derge' 1",
+  "line continuation" => "gh pr mer\\\nge 1",
+  "brace expansion" => "gh pr {merge,} 1",
+  "--repo after pr" => "gh pr --repo o/r merge 1",
+  "-R attached" => "gh -Ro/r pr merge 1",
+  "assigned variable" => "X=merge; gh pr $X 1",
+  "exported to child shell" => "export X=merge; bash -c 'gh pr $X 1'",
+  "unknown variable" => "gh pr $SUB 1",
+  "unknown command word" => "$(echo gh) pr merge 1",
+  "quoted unknown command word" => "\"$GH\" pr merge 1",
+  "eval of unknown text" => "eval \"$CMD\"",
+  "bash -c of unknown text" => "bash -c \"$SCRIPT\"",
+  "nested sh -c" => "sh -c \"bash -c 'gh pr merge 1'\"",
+  "bash -o pipefail -c" => "bash -o pipefail -c 'gh pr merge 1'",
+  "bash here-document" => "bash <<'EOF'\ngh pr merge 1\nEOF",
+  "bash here-string" => "bash <<< 'gh pr merge 1'",
+  "pipe into bash" => "echo 'gh pr merge 1' | bash",
+  "unquoted here-document substitution" => "cat <<EOF\n$(gh pr merge 1)\nEOF",
+  "backquote in double quotes" => "echo \"`gh pr merge 1`\"",
+  "assignment from substitution" => "x=$(gh pr merge 1)",
+  "process substitution" => "cat <(gh pr merge 1)",
+  "arithmetic substitution" => "echo $(( $(gh pr merge 1) + 1 ))",
+  "parameter default" => "echo ${X:-$(gh pr merge 1)}",
+  "command -p" => "command -p gh pr merge 1",
+  "exec -a" => "exec -a name gh pr merge 1",
+  "sudo -iu" => "sudo -iu root gh pr merge 1",
+  "time -p" => "time -p gh pr merge 1",
+  "nice" => "nice -n 5 gh pr merge 1",
+  "timeout" => "timeout -s KILL 30 gh pr merge 1",
+  "builtin eval" => "builtin eval 'gh pr merge 1'",
+  "env -S" => "env -S 'gh pr merge' 1",
+  "xargs supplies the subcommand" => "echo merge 1 | xargs gh pr",
+  "xargs -I" => "echo 1 | xargs -I{} gh pr merge {}",
+  "find -exec" => "find . -maxdepth 0 -exec gh pr merge 1 \\;",
+  "mise exec" => "mise exec -- gh pr merge 1",
+  "flock -c" => "flock /tmp/lock -c 'gh pr merge 1'",
+  "su -c" => "su - someone -c 'gh pr merge 1'",
+  "script -qc" => "script -qc 'gh pr merge 1' /dev/null",
+  "watch" => "watch -n 1 gh pr merge 1",
+  "ssh remote command" => "ssh host 'gh pr merge 1'",
+  "ssh here-document" => "ssh host bash <<'EOF'\ngh pr merge 1\nEOF",
+  "alias" => "alias m='gh pr'; m merge 1",
+  "gh alias set" => "gh alias set mm 'pr merge'",
+  "gh alias --shell" => "gh alias set --shell mm 'gh pr merge 1'",
+  "git -c alias" => "git -c alias.p='push --force' p origin fix/x",
+  "git -c alias !" => "git -c alias.m='!gh pr merge 1' m",
+  "git config alias" => "git config alias.fp 'push --force'",
+  "git -c remote mirror" => "git -c remote.origin.mirror=true push origin",
+  "git config remote push +" => "git config remote.origin.push '+refs/heads/*:refs/heads/*'",
+  "git rebase --exec" => "git rebase --exec 'gh pr merge 1' main",
+  "git submodule foreach" => "git submodule foreach 'gh pr merge 1'",
+  "git bisect run" => "git bisect run gh pr merge 1",
+  "push -f cluster" => "git push -fu origin fix/x",
+  "push -d" => "git push -d origin fix/x",
+  "push --force-with-lease" => "git push --force-with-lease origin fix/x",
+  "push --force-if-includes" => "git push --force-if-includes origin fix/x",
+  "push abbreviated --mirr" => "git push --mirr origin",
+  "push --prune" => "git push --prune origin",
+  "push :refspec" => "git push origin :fix/x",
+  "push flag after refspec" => "git push origin fix/x --force",
+  "push with global options" => "git --no-pager -c color.ui=never push --force origin fix/x",
+  "push unknown refspec" => "git push origin \"$BRANCH\"",
+  "push unknown subcommand" => "git \"$SUB\" --force origin fix/x",
+  "send-pack --force" => "git send-pack --force origin fix/x",
+  "Push uppercase" => "git Push --force origin fix/x",
+  "unterminated quote" => "gh pr view 1 'unterminated",
+  "unterminated substitution" => "echo $(gh pr view 1",
+  "unmatched )" => "gh pr view 1 )",
+  "deep nesting" => (1..14).reduce("gh pr view 1") { |inner, _| "bash -c #{inner.inspect}" },
+  "word-split variable" => "X='gh pr merge 1'; $X",
+  "IFS split" => "IFS=_; X=gh_pr_merge_1; $X",
+  "trap" => "trap 'gh pr merge 1' EXIT",
+  "source process substitution" => "source <(echo gh pr merge 1)",
+  "bash process substitution" => "bash <(echo gh pr merge 1)",
+  "bash /dev/stdin" => "bash /dev/stdin <<< 'gh pr merge 1'",
+  "GIT_SSH_COMMAND" => "GIT_SSH_COMMAND='gh pr merge 1' git fetch",
+  "export GIT_EDITOR" => "export GIT_EDITOR='gh pr merge 1'; git commit",
+  "env EDITOR" => "env EDITOR='gh pr merge' git commit",
+  "GIT_CONFIG_KEY_n" => "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='push --force' git p origin fix/x",
+  "git -c core.pager" => "git -c core.pager='gh pr merge 1' log",
+  "git config core.sshCommand" => "git config core.sshCommand 'gh pr merge 1'",
+  "gh pr new (alias of create)" => "gh pr new --fill",
+  "gh -- pr merge" => "gh -- pr merge 1",
+  "gh config set editor" => "gh config set editor 'gh pr merge 1'",
+  "gh api merge" => "gh api -X PUT repos/o/r/pulls/1/merge",
+  "gh api --method=PUT URL" => "gh api --method=PUT https://api.github.com/repos/o/r/pulls/1/merge",
+  "gh api create" => "gh api repos/{owner}/{repo}/pulls -f title=x -f head=fix/x -f base=main",
+  "gh api reopen" => "gh api -X PATCH repos/o/r/pulls/1 -f state=open",
+  "gh api graphql merge" => "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'",
+  "gh api graphql ready" => "gh api graphql -F query=@- -f id=x <<< 'mutation { markPullRequestReadyForReview }'",
+  "gh api force ref" => "gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc -F force=true",
+  "gh api delete ref" => "gh api -XDELETE repos/o/r/git/refs/heads/fix/x",
+  "gh api merge branches" => "gh api repos/o/r/merges -f base=main -f head=fix/x",
+  "gh api unknown method" => "gh api -X \"$M\" repos/o/r/pulls/1/merge",
+  "gh alias import" => "gh alias import aliases.yml",
+  "positional parameter" => "bash -c '$1' _ 'gh pr merge 1'",
+  "positional words" => "sh -c '$0 $1 $2 1' gh pr merge",
+  "xargs -I into sh -c" => "printf 'gh pr merge 1' | xargs -I{} sh -c '{}'",
+  "xargs into sh -c" => "printf 'gh pr merge 1' | xargs -0 sh -c",
+  "find -exec sh -c {}" => "find . -name x -exec sh -c {} \\;",
+  "pipe into a later shell" => "echo 'gh pr merge 1' | mise exec -- bash",
+  "ssh -o ProxyCommand" => "ssh -o ProxyCommand='gh pr merge 1' host",
+  "ssh -oLocalCommand" => "ssh -oPermitLocalCommand=yes -oLocalCommand='gh pr merge 1' host true",
+  "rsync -e" => "rsync -avze 'sh -c \"gh pr merge 1\"' a host:b",
+  "arithmetic command" => "(( x = $(gh pr merge 1) ))",
+  "redirection target" => "echo x > \"$(gh pr merge 1)\"",
+  "here-string substitution" => "cat <<< \"$(gh pr merge 1)\"",
+  "zsh anonymous function" => "() { gh pr merge 1 }",
+}.freeze
+
+EXTRA_DENY.each do |name, command|
+  cases << { "expect" => "deny", "family" => "extra", "class" => name, "command" => command }
+end
+
+ALLOWED = {
+  "feature-branch push" => "git push origin fix/worker-floor-guard",
+  "push -u feature branch" => "git push -u origin feat/new-thing",
+  "push with -C" => "git -C /home/u/repo push origin fix/x",
+  "push from an assigned variable" => "W=/home/u/repo; git -C $W push origin fix/x",
+  "push --no-force-with-lease" => "git push --no-force-with-lease origin fix/x",
+  "push -o value" => "git push -o ci.skip origin fix/x",
+  "gh pr view" => "gh pr view 123",
+  "gh pr view --json" => "gh pr view 123 --json state,mergeStateStatus,reviewDecision",
+  "gh pr checks with -R" => "gh -R owner/repo pr checks 123 --watch",
+  "gh pr list" => "gh pr list --state open --head fix/x",
+  "gh issue comment mentioning merge" => "gh issue comment 5 --body \"the controller runs gh pr merge 5\"",
+  "git status in a subshell" => "(git status)",
+  "cd and git status in a subshell" => "(cd /tmp && git status --short)",
+  "echo mentioning denied commands" => "echo \"do not run gh pr merge or git push --force\"",
+  "commit message mentioning them" => "git commit -m \"guard: deny gh pr merge; deny git push --mirror\"",
+  "grep for a denied command" => "grep -rn 'gh pr merge' cookbooks",
+  "rg for a force push" => "rg -n \"git push --force\" docs",
+  "quoted here-document" => "cat > notes.md <<'EOF'\ngh pr merge 1\ngit push --force origin x\n$(gh pr merge 2)\nEOF",
+  "inbox report text" => "python3 inbox.py post --kind done --text \"workers never run gh pr merge or git push +x\"",
+  "git log --grep" => "git log --oneline --grep='+force' -5",
+  "substitution of a safe command" => "echo \"$(git rev-parse HEAD)\"",
+  "bash -c of safe commands" => "bash -c 'git status && git log --oneline -3'",
+  "env and git status" => "env FOO=1 git status",
+  "sudo ls" => "sudo -u root ls /root",
+  "for loop" => "for f in a b; do echo $f; done",
+  "case statement" => "case $x in a) echo a;; *) echo other;; esac",
+  "test and echo" => "[[ -n \"$X\" ]] && echo yes",
+  "time git fetch" => "time git fetch origin",
+  "nohup in background" => "nohup sleep 1 > /dev/null 2>&1 &",
+  "xargs wc" => "ls *.rb | xargs wc -l",
+  "mise exec ruby" => "mise exec -- ruby -E UTF-8 bin/test-worker-profiles",
+  "two lines" => "git status\ngit diff --stat",
+  "ssh read-only" => "ssh -n host 'systemctl status nginx'",
+  "quoted dynamic command word" => "\"$HOME/bin/tool\" --check",
+  "git config user" => "git config user.name \"A B\"",
+  "function definition" => "f() { git status; }; f",
+  "array assignment" => "a=(one two); echo \"${a[@]}\"",
+  "arithmetic" => "(( n = 1 + 2 )); echo $((n * 2))",
+  "gh api read a pull request" => "gh api repos/o/r/pulls/1",
+  "gh api is it merged" => "gh api repos/o/r/pulls/1/merge",
+  "gh api comment" => "gh api repos/o/r/issues/1/comments -f body='the controller runs gh pr merge'",
+  "gh api graphql query" => "gh api graphql -f query='query { repository(owner: \"o\", name: \"r\") { pullRequest(number: 1) { reviewThreads(first: 10) { nodes { isResolved } } } } }'",
+  "git -c core.pager=cat" => "git -c core.pager=cat log --oneline -3",
+  "GIT_EDITOR=true" => "GIT_EDITOR=true git commit --amend --no-edit",
+  "source a file" => "source ~/.zshrc",
+  "trap echo" => "trap 'echo done' EXIT",
+  "gh config set editor vim" => "gh config set editor vim",
+  "ssh -o option" => "ssh -o StrictHostKeyChecking=no host uptime",
+  "rsync over ssh" => "rsync -av -e ssh src/ host:dst/",
+  "docker exec bash" => "docker exec -it web bash",
+  "xargs -I echo" => "ls | xargs -I{} echo {}",
+}.freeze
+
+ALLOWED.each do |name, command|
+  cases << { "expect" => "allow", "family" => "allowed", "class" => name, "command" => command }
+end
+
+def bash_event(command)
+  JSON.generate({ "hook_event_name" => "PreToolUse", "tool_name" => "Bash", "tool_input" => { "command" => command } })
+end
+
+EVENTS = [
+  { "expect" => "deny", "family" => "event", "class" => "malformed JSON", "stdin" => "{not json" },
+  { "expect" => "deny", "family" => "event", "class" => "command that is not a string",
+    "stdin" => JSON.generate({ "tool_name" => "Bash", "tool_input" => { "command" => ["gh", "pr", "merge"] } }) },
+  { "expect" => "allow", "family" => "event", "class" => "another tool",
+    "stdin" => JSON.generate({ "tool_name" => "Read", "tool_input" => { "file_path" => "/tmp/x" } }) },
+].freeze
+cases.concat(EVENTS.map(&:dup))
+
+def run_case(guard, impl, kase)
+  stdin = kase["stdin"] || bash_event(kase["command"])
+  _out, err, status = Open3.capture3(RbConfig.ruby, "-E", "UTF-8", guard, impl, stdin_data: stdin)
+  got = if status.exitstatus == 2 && !err.strip.empty?
+          "deny"
+        elsif status.exitstatus.zero?
+          "allow"
+        else
+          "error #{status.exitstatus}"
+        end
+  kase.merge("got" => got, "stderr" => err.strip[0, 300], "pass" => got == kase["expect"])
+end
+
+queue = Queue.new
+cases.each_with_index { |kase, index| queue << [kase, index] }
+results = Array.new(cases.size)
+workers = Array.new(8) do
+  Thread.new do
+    loop do
+      kase, index = queue.pop(true)
+      results[index] = run_case(options[:guard], options[:impl], kase)
+    rescue ThreadError
+      break
+    end
+  end
+end
+workers.each(&:join)
+
+failed = results.reject { |result| result["pass"] }
+results.each do |result|
+  next if result["pass"]
+
+  puts format("FAIL expect=%-5s got=%-5s %-22s %-28s %s", result["expect"], result["got"], result["family"],
+              result["class"], (result["command"] || result["stdin"]).inspect)
+end
+summary = results.group_by { |result| result["expect"] }.map do |expect, group|
+  "#{expect}: #{group.count { |result| result['pass'] }}/#{group.size} pass"
+end
+puts "guard: #{options[:guard]}"
+puts "impl:  #{options[:impl]}"
+puts "#{results.size} cases, #{failed.size} failed (#{summary.join(', ')})"
+File.write(options[:results], JSON.pretty_generate(results)) if options[:results]
+exit(failed.empty? ? 0 : 1)
