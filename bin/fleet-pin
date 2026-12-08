@@ -43,7 +43,8 @@
 #
 #   bin/fleet-pin guard-branch --branch NAME --base REV
 #       Fails when NAME is a self-heal loop branch (fix/self-heal-*) and the
-#       commit changes a path of boundary 9 of the self-heal-resolve skill.
+#       commit changes a path of boundary 9 of the self-heal-resolve skill, or a
+#       file of this check itself (GUARD_FILES).
 #
 # Pin runbook:
 #   1. git -C <home-monitor> fetch origin. This reads CodeCommit, which no fleet
@@ -63,7 +64,9 @@
 #
 # What this does not stop: files written by hand that name a real version with
 # its real digest, inputs and summary pass every check but the render and the
-# prompt. The pin guards against accidents, not against who can merge here.
+# prompt. The pin guards against accidents, not against who can merge here. The
+# same holds for guard-branch: a branch that rewrites the check in its own tree
+# can still make it pass.
 require "digest"
 require "json"
 require "open3"
@@ -81,6 +84,11 @@ require_relative "../lib/fleet/pin"
 PROFILE = "pve-bootstrap-ssm"
 ORCHESTRATOR_ROLE = "fleet-orchestrator"
 ORCHESTRATOR_MAX_AGE = 15 * 60
+# guard-branch runs from the tree it judges. A self-heal branch therefore may not
+# change the files that decide the answer either. Both constants are here, so that
+# an edit of the list in lib/fleet/pin.rb cannot switch them off.
+SELF_HEAL_BRANCH = "fix/self-heal-"
+GUARD_FILES = %w[bin/fleet-pin lib/fleet/pin.rb .github/workflows/test-setup.yml].freeze
 
 USAGE = "usage: bin/fleet-pin --version N [--home-monitor DIR] [--allow-seat-change]\n" \
         "       bin/fleet-pin verify --offline [--base REV]\n" \
@@ -434,16 +442,19 @@ def verify_online(opts)
 end
 
 def guard_branch(opts)
-  unless opts[:branch].start_with?(Fleet::Pin::SELF_HEAL_BRANCH)
-    puts "OK: not a #{Fleet::Pin::SELF_HEAL_BRANCH}* branch"
+  unless opts[:branch].start_with?(SELF_HEAL_BRANCH)
+    puts "OK: not a #{SELF_HEAL_BRANCH}* branch"
     return
   end
   # --no-renames: a moved file is listed under its old path too.
   changed, err, ok = git(REPO, "diff", "--name-only", "--no-renames", "-z", commit_of(opts[:base]), "HEAD")
   refuse "cannot list the changed files: #{err.lines.last.to_s.strip}" unless ok
-  hits = changed.force_encoding(Encoding::UTF_8).split("\0").select { |f| Fleet::Pin::GUARDED.any? { |g| File.fnmatch?(g, f, File::FNM_PATHNAME) } }
-  require_none(hits.map { |f| "a self-heal branch changes #{f} (boundary 9 of the self-heal-resolve skill: the owner changes it)" })
-  puts "OK: the self-heal branch changes no path of boundary 9"
+  files = changed.force_encoding(Encoding::UTF_8).split("\0")
+  hits = files.select { |f| Fleet::Pin::GUARDED.any? { |g| File.fnmatch?(g, f, File::FNM_PATHNAME) } }
+  own = files & GUARD_FILES
+  require_none(hits.map { |f| "a self-heal branch changes #{f} (boundary 9 of the self-heal-resolve skill: the owner changes it)" } +
+               own.map { |f| "a self-heal branch changes #{f} (a file of this check: the owner changes it)" })
+  puts "OK: the self-heal branch changes no path of boundary 9 and no file of this check"
 end
 
 opts = { home_monitor: "#{Dir.home}/ManagedProjects/home-monitor" }

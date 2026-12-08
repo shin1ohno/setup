@@ -26,7 +26,6 @@ module ::Fleet
     # Boundary 9 of the self-heal-resolve skill: paths an autonomous pull
     # request may not change (bin/fleet-pin guard-branch).
     GUARDED = [PIN_FILE, ROLES_FILE, "roles/*/role.json", "roles/catalog.json"].freeze
-    SELF_HEAL_BRANCH = "fix/self-heal-"
 
     PIN_KEYS = %w[format pin_schema inventory home_monitor_commit inputs pinned_roles_sha256].freeze
     INVENTORY_KEYS = %w[parameter version schema sha256 bytes].freeze

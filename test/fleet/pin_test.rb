@@ -86,7 +86,7 @@ class Seat
 
   def create
     FileUtils.mkdir_p([setup, "#{home}/contracts", "#{home}/scripts", "#{fake}/bin", "#{dir}/tmp"])
-    %w[bin/fleet-pin bin/fleet-plan lib/fleet roles cookbooks/ssh-keys/files/aws-config.json].each do |rel|
+    %w[bin/fleet-pin bin/fleet-plan lib/fleet roles cookbooks/ssh-keys/files/aws-config.json .github/workflows/test-setup.yml].each do |rel|
       FileUtils.mkdir_p(File.dirname("#{setup}/#{rel}"))
       FileUtils.cp_r("#{FleetTest::ROOT}/#{rel}", "#{setup}/#{rel}")
     end
@@ -1062,6 +1062,22 @@ FleetTest.check("T4-12 the step fails one that adds, deletes or moves a role.jso
     refused(guard("fix/self-heal-x") { |s| File.delete("#{s.setup}/roles/kibana/role.json") }, "changes roles/kibana/role.json ") &&
     refused(guard("fix/self-heal-x") { |s| File.rename("#{s.setup}/roles/kibana/role.json", "#{s.setup}/roles/kibana/old.json") }, "changes roles/kibana/role.json ")
 end
+# The step runs the tool of the pull request's own tree, so a branch could edit
+# the list that judges it.
+FleetTest.check("T4-12 the step fails one that changes fleet/pin.json and takes it off the list in lib/fleet/pin.rb") do
+  refused(guard("fix/self-heal-x") do |s|
+    TOUCH["fleet/pin.json"].call(s)
+    lib = File.read("#{s.setup}/lib/fleet/pin.rb")
+    edited = lib.sub("GUARDED = [PIN_FILE, ", "GUARDED = [")
+    raise "GUARDED was not edited" if edited == lib
+    File.write("#{s.setup}/lib/fleet/pin.rb", edited)
+  end, "a self-heal branch changes lib/fleet/pin.rb ")
+end
+%w[bin/fleet-pin lib/fleet/pin.rb .github/workflows/test-setup.yml].each do |path|
+  FleetTest.check("T4-12 the step fails one that changes only #{path}") do
+    refused(guard("fix/self-heal-x") { |s| File.write("#{s.setup}/#{path}", "# x\n", mode: "a") }, "a self-heal branch changes #{path} ")
+  end
+end
 FleetTest.check("T4-12 the step passes a self-heal pull request with other files, and other branches") do
   passed(guard("fix/self-heal-x") { |s| File.write("#{s.setup}/roles/kibana/default.rb", "# x\n") }, "changes no path of boundary 9") &&
     passed(guard("fix/other", &TOUCH["fleet/pin.json"]), "not a fix/self-heal-* branch")
@@ -1221,7 +1237,11 @@ FleetTest.positive_controls(__FILE__, [
   ["pull request that changes fleet/pin.json", "let the tool pass fleet/pin.json", LIB, "    GUARDED = [PIN_FILE, ", "    GUARDED = ["],
   ["pull request that changes roles/kibana/role.json", "let the tool pass a role.json", LIB, "ROLES_FILE, \"roles/*/role.json\", ", "ROLES_FILE, "],
   ["adds, deletes or moves", "follow renames", TOOL, "\"--no-renames\", ", ""],
-  ["with other files, and other branches", "guard every branch", TOOL, "  unless opts[:branch].start_with?(Fleet::Pin::SELF_HEAL_BRANCH)\n", "  if false\n"],
+  ["with other files, and other branches", "guard every branch", TOOL, "  unless opts[:branch].start_with?(SELF_HEAL_BRANCH)\n", "  if false\n"],
+  ["takes it off the list in lib/fleet/pin.rb", "drop the implementation-file check", TOOL, "  own = files & GUARD_FILES\n", "  own = []\n"],
+  ["changes only bin/fleet-pin", "let a branch change bin/fleet-pin", TOOL, "GUARD_FILES = %w[bin/fleet-pin ", "GUARD_FILES = %w["],
+  ["changes only lib/fleet/pin.rb", "let a branch change lib/fleet/pin.rb", TOOL, "bin/fleet-pin lib/fleet/pin.rb .github", "bin/fleet-pin .github"],
+  ["changes only .github/workflows/test-setup.yml", "let a branch change the workflow", TOOL, " .github/workflows/test-setup.yml].freeze", "].freeze"],
   ["runs on every pull request", "skip the step", WORKFLOW, "      if: github.event_name == 'pull_request'\n      env:\n        HEAD_REF", "      if: false\n      env:\n        HEAD_REF"],
   # The other steps of S4-6.
   ["runs this suite and compare_shim_test", "drop compare_shim_test", WORKFLOW, "        ruby test/fleet/compare_shim_test.rb\n", ""],

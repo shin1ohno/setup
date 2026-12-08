@@ -714,7 +714,8 @@ jobs:
       env:
         HEAD_REF: ${{ github.head_ref }}
       run: |
-        # Boundary 9 of the self-heal-resolve skill, for fix/self-heal-* only.
+        # Boundary 9 of the self-heal-resolve skill and the files of this check
+        # (the tool, its library, this workflow), for fix/self-heal-* only.
         ruby bin/fleet-pin guard-branch --branch "$HEAD_REF" --base 'HEAD^1'
 
     - name: auto-mitamae per-SHA apply-state scenarios (ADR 0009)
