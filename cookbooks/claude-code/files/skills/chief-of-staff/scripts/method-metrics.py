@@ -60,17 +60,17 @@ GIT_VALUE_OPTIONS = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--s
                      "--attr-source")
 # Grants are read from one fixed-form line of the brief and nowhere else (prose never grants):
 #     Grants: push <ref>; push <ref>; sub-agents
-# at the start of a line (lines split on "\n" only, one leading BOM dropped) inside the brief's own Authorized
-# actions block, outside fenced code (CommonMark 0.31.2 section 4.5 fences at the top level; an unclosed fence runs
-# to the end). The block runs from a column-0 AUTHORIZED_LABEL line to the next column-0 line that starts with
-# another section label of the brief template (references/brief.md; test_method_metrics.py checks that the lists
-# agree) or with an OPENING line. A heading counts only when the nearest OPENING line above it names this brief's
-# own task and attempt; a heading after another OPENING line belongs to a quoted brief and opens no block.
-# "Grants: none", an empty value or no line grants nothing. An item outside the set, an empty item, "none" next to
-# another item, a <ref> that `git check-ref-format --branch` refuses, more than one Grants line or own Authorized
-# actions heading, a `Grants:` that starts a line anywhere else (or follows another line break character inside
-# a line) or a NUL character makes the brief grant nothing and is reported by name. Items are split at ";" and
-# stripped of ASCII spaces and tabs only; a push item is GRANT_PUSH followed by the exact branch name.
+# at the start of a line (lines split on "\n" only, one trailing "\r" dropped from each line before it is read, one
+# leading BOM dropped) inside the brief's own Authorized actions block, outside fenced code (CommonMark 0.31.2 section
+# 4.5 fences at the top level; an unclosed fence runs to the end). The block runs from a column-0 AUTHORIZED_LABEL line
+# to the next column-0 line that starts with another section label of the brief template (references/brief.md;
+# test_method_metrics.py checks that the lists agree) or with an OPENING line. A heading counts only when the nearest
+# OPENING line above it names this brief's own task and attempt; a heading after another OPENING line belongs to a
+# quoted brief and opens no block. "Grants: none", an empty value or no line grants nothing. An item outside the set,
+# an empty item, "none" next to another item, a <ref> that `git check-ref-format --branch` refuses, more than one
+# Grants line or own Authorized actions heading, a `Grants:` that starts a line anywhere else (or follows another line
+# break character inside a line) or a NUL character makes the brief grant nothing and is reported by name. Items are
+# split at ";" and stripped of ASCII spaces and tabs only; a push item is GRANT_PUSH followed by the exact branch name.
 # CONTROLLER.md documents these constants.
 GRANT_PREFIX = "Grants:"
 GRANT_SEPARATOR = ";"

@@ -526,7 +526,7 @@ class NativeEvidenceTest(unittest.TestCase):
             tasks.save_task(root, document)
             argv = ['update', document['id'], '--owner', 'controller', '--state', 'accepted',
                     '--note', 'verified', '--evidence', 'check-1', '--check', check]
-            with patch.object(tasks.placement, 'verify_started_attempt', return_value=True, create=True):
+            with patch.object(tasks.placement, 'verify_started_receipt', return_value=True):
                 return tasks.run(tasks.parser().parse_args(argv), root)
         import copy
         cases = {

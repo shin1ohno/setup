@@ -1,27 +1,128 @@
 # TODO
 
-## chief-of-staff tests: two environment failures in the cos-ledger-tests suite (Low)
+## chief-of-staff tests: environment and load failures in the cos-ledger-tests suite (Low)
 
-- **Failure class**: two pre-existing failures that come from the test
+- **Failure class**: pre-existing failures that come from the test
   environment, not from the code. (1) Under load, the two subprocess calls
-  with a 10-second timeout (`test_envelopes.py:51`, `test_takeover.py:96`)
+  with a 10-second timeout (`test_envelopes.py:52`, `test_takeover.py:103`)
   run out, and `test_worker_placement.py`'s
-  `test_auto_worker_start_journals_intent_and_reads_native_process` fails with
-  `quota selection lease expired or is invalid`: the quota selection lease
-  expires 60 seconds of wall-clock time after the quota observation
-  (`tasks.py:1650`), and no subprocess timeout controls it. (2) The AF_UNIX
-  sockets of `test_envelope_files.py` fail to bind when `TMPDIR` is longer
-  than about 75 characters, because a socket path is limited to 108 bytes.
-  Both reproduce on main and pass in CI (seen during the fix of PR #1383).
+  `test_auto_worker_start_journals_intent_and_reads_native_process`
+  (`test_worker_placement.py:462`) fails when one of two 60-second windows
+  runs out. (a) The quota selection lease: its fixture registers a selection
+  (`test_worker_placement.py:2482`), and the test then compares the clock with
+  that lease in two functions. `verify_current_selection` (`tasks.py:1886`,
+  clock read at `tasks.py:1901`, check at `tasks.py:1903-1908`) is reached 14
+  times: once from `run`'s `attempt` branch (`tasks.py:3411`, from
+  `test_worker_placement.py:2484`); 12 times from `verify_auto_dispatch`
+  (`placement.py:632`, call at `placement.py:641`), which `run` calls for
+  `launch-command`, `bind`, `worker-open`, `worker-start` and the helper
+  commands (`tasks.py:2464-2470`) and `recheck_dispatch` calls again
+  (`placement.py:3253`, call at `placement.py:3288`); and once from
+  `open_allocation` (`placement.py:3297`, call at `placement.py:3464`) for
+  `worker-open` (`tasks.py:3362`, from `test_worker_placement.py:522`). Three
+  of the `placement.py:641` calls run inside a block that expects an error:
+  two inside the `assertRaisesRegex` of the held `worker-start`
+  (`test_worker_placement.py:528-529`), whose message check would still report
+  an expiry there, and one inside the `assertRaises(ValueError)` of the last
+  `worker-start` (`test_worker_placement.py:649-650`), which hides an expiry
+  there. So 13 calls (11 from `placement.py:641`) run outside an
+  `assertRaises`, and 11 (9) outside every `assertRaises` or
+  `assertRaisesRegex` block. `advance_selection` (`tasks.py:1921`, clock read
+  at `tasks.py:1932`, check at `tasks.py:1934-1939`, `selection transition
+  lease expired`), which keeps `issued_at` and never extends `expires_at`
+  (`tasks.py:1951-1952`), is reached six times, none inside such a block: from
+  `open_allocation` for `worker-open` at `placement.py:3439`,
+  `placement.py:3482` and `placement.py:3567`; from `run`'s `bind` branch at
+  `tasks.py:3640` (from `test_worker_placement.py:524`); and from
+  `start_worker` (`placement.py:4724`) for `worker-start` at
+  `placement.py:4785` and `placement.py:4819` (from
+  `test_worker_placement.py:535`). Since #1399 both checks let an expired
+  lease pass when `start_consumed_lease` (`tasks.py:1852`) shows that the
+  reserved attempt journaled its native start intent while the lease was
+  valid: in `verify_current_selection` only for a call that presents the
+  intent token of an allocation whose process has a creation receipt
+  (`tasks.py:1905-1907`), in `advance_selection` also once the start is
+  receipted (`tasks.py:1936-1938`). In this test only the post-start
+  `advance_selection` at `placement.py:4819` qualifies, because the native
+  start is already `started` there, so that check passes after the lease runs
+  out; every other check of (a), the in-start one at `placement.py:4785`
+  included, fails then. The recorded failure, `quota selection lease expired
+  or is invalid`, hit the `open_allocation` call at `placement.py:3464` during
+  `worker-open`. The lease is the `expires_at` that `quota.selection_proposal`
+  sets (`quota.py:325`, `quota.py:331`): at most 60 seconds of wall-clock time
+  counted from the selection's issue time (`issued_at`, taken at
+  `tasks.py:2694`), earlier when an available quota signal's observation plus
+  60 seconds or `valid_until` comes first (`quota.py:319`) or an exhausted
+  signal's `reset` comes first (`quota.py:320-321`), counting only the
+  candidates up to the selected one (`quota.py:324`). No subprocess timeout
+  controls it. (b) The freshness window of `run`'s `quota-interrupt` branch
+  (`tasks.py:2842`, clock read at `tasks.py:2912`, check at
+  `tasks.py:2921-2922`, `quota interruption requires fresh bound native
+  evidence`), reached twice and never exempted. The registered receipt `later`
+  (`test_worker_placement.py:748`) is stamped with the native start's
+  `intent_at` plus 2 microseconds (`test_worker_placement.py:732-734`) and is
+  checked at `test_worker_placement.py:772-774`, after six
+  `verify_quota_interruption` calls (five at
+  `test_worker_placement.py:754-767`, one at `tasks.py:2901`). The screen that
+  `interruption-inspect` captures (`capture_interruption_screen`,
+  `placement.py:4336`, stamped at `placement.py:4376`;
+  `test_worker_placement.py:781-782`) is checked at
+  `test_worker_placement.py:783-785`. Each check fails once 60 seconds have
+  passed since its stamp. (2) The AF_UNIX binds of `test_envelope_files.py`
+  fail with `AF_UNIX path too long` because a socket path is limited to 107
+  bytes: the bind at `test_envelope_files.py:64` adds 19 characters to
+  `TMPDIR` (a `tempfile.TemporaryDirectory()`, `test_envelopes.py:19`, plus
+  `/socket`) and fails when `TMPDIR` is longer than 88 characters; the bind at
+  `test_envelope_files.py:87` adds 22 (`cos-s-XXXXXXXX` plus `/socket`,
+  `test_envelope_files.py:85-86`) and fails above 85. (3) Under load,
+  `test_remote_dispatch.py`'s
+  `test_document_allocator_reuses_saved_target_and_controller_helpers`
+  (`test_remote_dispatch.py:205`) fails with `subprocess.TimeoutExpired`: each
+  dispatch block runs in `bash` with an 8-second subprocess timeout
+  (`test_remote_dispatch.py:107-108`), and a loaded host takes longer. (4)
+  Under load, `test_worker_placement.py`'s
+  `test_connect_newline_protocol_namespace_and_bounds`
+  (`test_worker_placement.py:4126`) failed with `TimeoutError: document
+  connection exceeded ten seconds` (`placement.py:1436`) while every mode had
+  a connection deadline of 0.25 s or 0.5 s in place of the 10-second default
+  (`placement.py:1394`). #1400 keeps 0.25 s only for the `timeout` mode and
+  gives the modes that expect another error 8 seconds
+  (`test_worker_placement.py:4153`), which was this entry's first step for
+  (4); this entry records no load run of (4) since. All were seen on main and
+  pass in CI (seen during the fix of PR #1383 and in the controller check of
+  PR #1390), (4) before #1400.
 - **Why**: a local run of the suite fails for reasons unrelated to a change,
   so a real failure is easy to dismiss with them.
 - **First step**: in `test_envelope_files.py`, create the socket directory
-  with `tempfile.mkdtemp(dir="/tmp")` when `len(os.environ.get("TMPDIR",
-  ""))` is over 60; raise the two 10-second subprocess timeouts to a module
-  constant read from `COS_TEST_TIMEOUT` (default 10); and run the lease test
-  on a clock frozen at the quota observation (a fixed variant of
-  `shifted_clock`, `test_worker_placement.py:4052`), so the 60-second lease
-  cannot run out between the observation and the start. Close when the
+  with `tempfile.mkdtemp(dir="/tmp")` when `len(os.environ.get("TMPDIR", ""))`
+  is over 85; raise the two 10-second subprocess timeouts and the 8-second one
+  of `test_remote_dispatch.py:108` to a module constant read from
+  `COS_TEST_TIMEOUT` (default unchanged); and, in
+  `test_auto_worker_start_journals_intent_and_reads_native_process`, give
+  `tasks` and `placement` a logical clock before the fixture runs: a
+  `datetime` subclass, patched the way `shifted_clock`
+  (`test_worker_placement.py:5803`) patches them, whose `now()` moves 1 ms per
+  read and never with wall-clock time. Every check in (a) and (b) then
+  compares two readings of that clock, and the stamps come from it too
+  (`intent_at` at `placement.py:4771`, the screen at `placement.py:4376`), so
+  no lease or freshness check of the test can fail because of elapsed
+  wall-clock time. Also give the test's two fixture processes that end on
+  their own after 60 seconds, the native worker
+  (`test_worker_placement.py:505`) and the detached process
+  (`test_worker_placement.py:668`), 3600 seconds: a slower run outlives the
+  worker, and `verify_started_attempt` (`test_worker_placement.py:541`) then
+  finds no process. On copies of 50b53942 with and without this change, a real
+  61-second delay just before each of the 19 times the test reaches a check of
+  (a) or (b) outside every `assertRaises` or `assertRaisesRegex` block failed
+  the unchanged test at that check at 18 points; at the post-start
+  `advance_selection` (`placement.py:4819`) the check passed after the lease
+  had run out, and the unchanged test failed later at `verify_started_attempt`
+  (`test_worker_placement.py:541`), because the 60-second worker had exited.
+  The changed test passed at all 19 points. Before #1399 to #1401, on a copy
+  of PR #1398's branch with this change, in the order unchanged, changed,
+  changed, unchanged, under 64 and under 128 busy loops pinned to the test's
+  CPU, the changed test passed all four runs (up to 600 seconds) and the
+  unchanged test failed all four at a lease or freshness check. Close when the
   suite passes with a 98-character `TMPDIR` and under `stress -c <cores>`.
 
 ## chief-of-staff ledger: a merged needs-user task cannot be accepted (Low)
@@ -891,6 +992,14 @@ the file is being read and the addendum is genuinely absent.
 - Recovery already done (2026-05-30): cron re-enabled, fleet converged 18/18,
   ES RED cluster fixed; resilience hardening in setup PR #394.
 
+Status 2026-12-06: two delivery paths are on main now — self-heal-observer turns
+Prometheus alerts into issues (bbc434d8, #964) and Alertmanager mails through SNS
+(6093fad3, #1331) — but `AutoMitamaeApplyStale` is not in the email allowlist
+(`cookbooks/lxc-monitoring/files/alertmanager/alertmanager.yml.tmpl:27`), and
+Alertmanager stays off until an operator places the `[alertmanager]` creds on CT 111
+(`cookbooks/lxc-monitoring/default.rb:419-430`). Live delivery still needs a check on
+CT 111.
+
 ## auto-mitamae self-deadlock — disabled cron cannot self-heal
 
 - The monitoring apply that recreates `/etc/cron.d/auto-mitamae-orchestrator`
@@ -899,21 +1008,6 @@ the file is being read and the addendum is genuinely absent.
   fix is detection, not auto-recreation: the staleness alert above + a working
   delivery pipeline is the correct backstop. No code change until alert
   delivery (above) is confirmed working.
-
-## self-heal-loops headless auth — OAuth token expiry on pro-dev
-
-- The self-heal cron loops (`cookbooks/self-heal-loops`, CT 104) run headless
-  `claude -p` as shin1ohno using `/home/shin1ohno/.claude/.credentials.json`.
-  If that OAuth token expires and needs interactive re-auth, the cron silently
-  starts failing (logged in `~/.claude/logs/self-heal-{create,resolve}.log`,
-  `rc!=0`).
-- Reason: headless cron has no way to complete an interactive `claude` login.
-- First step for permanent unattended operation: decide whether to switch the
-  loops to an `ANTHROPIC_API_KEY` (set in the cron env / wrapper) instead of the
-  interactive OAuth token — a billing/account-policy decision. Until then,
-  monitor the loop logs and re-auth `claude` on pro-dev when a run logs an auth
-  failure. Consider a node_exporter textfile metric off `…/self-heal-*.last`
-  (last-run age) + a Prometheus staleness alert, mirroring SelfHealObserverStale.
 
 ## Automate elastic-billing-reader key rotation (AWS billing → Kibana)
 
@@ -951,25 +1045,6 @@ idempotent enforce-execute in `cookbooks/mac-settings/default.rb`, so a
   `mitamae local darwin.rb`, per `~/ManagedProjects/setup/.claude/rules/ruby.md` "automating mitamae"),
   or (b) a tiny standalone launchd job that re-asserts `pmset -c sleep 0` on load.
   (a) is broader but keeps mini current with all cookbooks; (b) is minimal.
-
-## available-skills list diet — gws-*/recipe-*/persona-* occupy the session skill listing (Low)
-
-From the 2026-07-06 claude-md-audit critic pass: the per-session available-skills
-reminder lists ~100 deployed skills, dominated by the gws-generated families
-(`gws-*`, `recipe-*`, `persona-*`). Their descriptions consume always-loaded
-context the same way rules/ files did before #639/#666, but they were out of
-scope for the rules diet.
-
-- Reason deferred: the skills come from `cookbooks/gws` (`files/sync-skills.sh`
-  generates them into ~/.agents/skills and links them into ~/.claude/skills), not
-  from plugins, so `enabledPlugins` cannot trim them and deleted links return
-  through the cookbook's link-count guard.
-- First step: see SH1-78. Any trim goes into `cookbooks/gws`, and only after the
-  skill listing is under its budget: while skills are collapsed to name-only, a
-  removed description is refilled by another one and the session saves nothing.
-
-Status 2026-09-06: unchanged — a fresh headless session on sh1-cloud still lists the
-full `gws-*` / `recipe-*` / `persona-*` set in its available-skills block.
 
 ## auto-memory stale review — Cognee-referencing memories post-#656 (Low)
 
@@ -1148,6 +1223,11 @@ NOT defects.
   template input so the notify fires, and by applying to a fresh CT for the
   `ensure … exists` pair.
 
+Status 2026-12-06: the count is now 10 code sites, all still a bare
+`command <<~SH.strip` opening with `pipefail`: lxc-elasticsearch 269/295, lxc-kibana
+343/359/375/396, lxc-monitoring 561/704/738/756 (536 is a comment). lxc-kibana:375
+(`install network-fault rules`) is new and not in the table above.
+
 ## sh1-cloud — every owner/group resource re-chowns on every apply (Low)
 
 On the GCE OS Login box `sh1-cloud`, mitamae reports `owner will change from
@@ -1189,6 +1269,11 @@ Status 2026-09-06: the blast-radius count is still unrun, and the target is not 
 this repo — sh1-cloud is built by the `gcp-*` cookbooks in the work-repo overlay
 (`projects/work-overlay/cookbooks/gcp-{aws-federation,cli-tools,es-memory,
 metadata-route-guard,ssh-keys,tailscale,ubuntu-slim}`), so the grep has to run there.
+
+Status 2026-12-06: narrowed — owner now resolves (`/etc/passwd` has a
+`sh1_mercari_com:` line), but `/etc/group` has none, so a `--dry-run` of a
+`directory` with `group "sh1_mercari_com"` still prints `group will change from
+'UNKNOWN' to 'sh1_mercari_com'`. The repo-wide policy decision is still open.
 
 ## Vector drops 94% of RTX DHCP lease events on the floor (Low)
 
@@ -1551,6 +1636,12 @@ load-bearing and would have read as a setting with no surviving reason.
   `https://mcp.ohno.be/oauth2/token`, and re-register the prober's audience;
   verify the textfile metric turns 1.
 
+Status 2026-12-06: the path half is fixed — `cookbooks/mcp-probe/files/probe.py:65`
+is `/memory/mcp` (comment at :54-58 re-verified 2026-11-28). Still open: the token URL
+is plaintext LAN HTTP (`cookbooks/mcp-probe/files/fetch-secrets.sh:35`,
+`probe.py:426`), and the Hydra audience re-registration cannot be checked from
+sh1-cloud.
+
 ## claude-code's settings.json merge drops live-only `env` and `hooks` entries on every apply (Low)
 
 - **Failure class**: `cookbooks/claude-code` writes `existing.merge(managed)`,
@@ -1619,6 +1710,11 @@ load-bearing and would have read as a setting with no surviving reason.
 - **First step**: make the default mode reuse the section-preserving `drop_section` path that `--profile` mode
   already has (drop only `[pve-bootstrap-ssm]` / `[profile pve-bootstrap-ssm]`, append the new sections), and
   correct the `generate_env_v2.sh` comment to "ingest answers 503".
+
+Status 2026-12-06: the script half is resolved — 1c9b0e42 (#1338) makes a bare `<CT>`
+call die (`bin/bootstrap-lxc-creds:203`). Still open: the comment at
+`cookbooks/lxc-es-memory/default.rb:345` still says the server answers
+`archive:"skipped"`.
 
 ## Chief-of-staff polling reduction after PR #1165 is unmeasured (Low)
 

@@ -43,6 +43,11 @@ replace the question.
   the most common slip.
 - Each section is its bold name on its own line (`**終わったもの**`), a blank
   line, then a Markdown `- ` list.
+- The message has no heading other than the five section names (no bold-only
+  line and no `#` heading), and after the last section's list only plain
+  paragraphs in ですます, the owner's command code block and the closing line
+  `ほかの N 件は変わりありません。` follow; an explanation goes in such a
+  paragraph or as the second sentence of an item.
 - One item per task: `<作業名>: <one sentence of its state>`.
   - 作業名 is a short Japanese name of the work, such as
     `ワーカー規則の修正（PR #1379）`. Use the same name in every report about

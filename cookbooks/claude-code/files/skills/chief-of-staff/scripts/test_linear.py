@@ -1,4 +1,4 @@
-from test_quota import legacy_new_args
+from test_quota import fixture_caller, legacy_new_args
 """Offline controller records, migration compatibility and independent close gates."""
 import json
 import os
@@ -23,12 +23,13 @@ class LinearTest(unittest.TestCase):
         for path in (home / '.codex/config.toml', home / '.agents/codex-homes/dev/config.toml'):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(trust)
-        home_patch = patch.dict(os.environ, {'HOME': str(home)})
+        self.owner = '/socket#controller'
+        home_patch = patch.dict(os.environ, {'HOME': str(home), 'COS_CALLER_CONTEXT':
+                                             fixture_caller(self.tmp.name, self.owner)})
         home_patch.start()
         self.addCleanup(home_patch.stop)
         self.root = Path(self.tmp.name) / 'state'
         self.root.mkdir(mode=0o700)
-        self.owner = '/socket#controller'
 
     def run_cli(self, *args):
         if args[0] == 'new':
