@@ -325,3 +325,10 @@ end
 directory "#{node[:setup][:home]}/.claude/skills/bootstrap-docs-hub" do
   action :delete
 end
+
+# The chief-of-staff Method experiment was retired when pstack moved to purpose
+# routing (cos/CONTROLLER.md names the files each brief's Pstack: line lists).
+# Its measurement script left the deployed copy behind; mitamae never prunes.
+file "#{node[:setup][:home]}/.agents/skills/chief-of-staff/scripts/method-metrics.py" do
+  action :delete
+end

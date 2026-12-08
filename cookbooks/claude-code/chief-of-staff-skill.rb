@@ -10,7 +10,7 @@ end
 
 # evals/ (the `claude plugin eval` suite and its fixtures) is repo-only and
 # intentionally excluded from this deploy list.
-%w(SKILL.md agents/openai.yaml references/agy.md references/brief.md references/dispatch.md references/hc-route.md references/herdr1-route.md references/ledger.md references/linear.md references/procedures.md references/profiles.md references/remote.md references/report.md references/supervision-handoff.md scripts/agy.py scripts/board.rb scripts/inbox.py scripts/placement.py scripts/pr_gate.py scripts/prune.py scripts/quota.py scripts/method-metrics.py scripts/reconcile-scan.py scripts/retire-worker.sh scripts/takeover.py scripts/tasks.py scripts/watch.py).each do |file_name|
+%w(SKILL.md agents/openai.yaml references/agy.md references/brief.md references/dispatch.md references/hc-route.md references/herdr1-route.md references/ledger.md references/linear.md references/procedures.md references/profiles.md references/remote.md references/report.md references/supervision-handoff.md scripts/agy.py scripts/board.rb scripts/inbox.py scripts/placement.py scripts/pr_gate.py scripts/prune.py scripts/quota.py scripts/reconcile-scan.py scripts/retire-worker.sh scripts/takeover.py scripts/tasks.py scripts/watch.py).each do |file_name|
   remote_file "#{node[:setup][:home]}/.agents/skills/chief-of-staff/#{file_name}" do
     source "files/skills/chief-of-staff/#{file_name}"
     owner node[:setup][:user]
