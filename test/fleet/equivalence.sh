@@ -75,7 +75,9 @@
 # fake-ssh answers managed-projects' GitHub probe as an authenticated key.
 # Except with --no-aws, the script a converged Elasticsearch node has in
 # /usr/local/bin exists (empty): lxc-elasticsearch skips its s3-snapshot gate
-# without it, and the gated resource would be missing from both trees. The
+# without it, and the gated resource would be missing from both trees. Only
+# pve/pve-host.rb gets an empty /etc/pve: cookbooks/pve-host takes that directory
+# as the sign of a Proxmox VE node and declares nothing without it. The
 # container has no network. Docker is required (seccomp and AppArmor
 # unconfined for the user namespace).
 set -uo pipefail
@@ -91,6 +93,8 @@ key_for() { # tree entry
 
 run() { # tree entry outdir label [--no-aws]
   local tree="$1" entry="$2" out="$3" label="$4" noaws="${5:-}" key path deployed=/usr/local/bin/elasticsearch-snapshot-bootstrap
+  local -a pve=()
+  [[ "$entry" == pve/pve-host.rb ]] && pve=(--tmpfs /etc/pve)
   key="$(key_for "$tree" "$entry")"
   mkdir -p "$out/stub" "$out/ct"
   cp "$here/fake-aws" "$out/stub/aws"; chmod 755 "$out/stub/aws"
@@ -107,7 +111,7 @@ run() { # tree entry outdir label [--no-aws]
   docker run --rm --hostname "$key" --network none --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
     -e USER=root -e LOGNAME=root -e HOME=/root -e AWS_PROFILE=pve-bootstrap-ssm -e FLEET_EQUIV_ENTRY="$entry" -e "FLEET_EQUIV_OUT=/out/$label.json" \
     -e "FLEET_FAKE_AWS_LOG=/out/$label.aws.log" -e FLEET_FAKE_AWS_VALUES=/values -e "PATH=$path" -e "DEPLOYED=$deployed" \
-    -v "$tree:/src:ro" -v "$out:/out" -v "$out/stub:/stub:ro" -v "$out/ct:/ct:ro" -v "$out/values:/values:ro" -w /src "$IMAGE" \
+    -v "$tree:/src:ro" -v "$out:/out" -v "$out/stub:/stub:ro" -v "$out/ct:/ct:ro" -v "$out/values:/values:ro" "${pve[@]}" -w /src "$IMAGE" \
     sh -c 'useradd -m -u 1000 -s /bin/bash shin1ohno && mkdir -p /run/systemd/system && { [ -z "$DEPLOYED" ] || touch "$DEPLOYED"; } &&
       exec unshare --user --map-users=0:0:65536 --map-groups=0:0:65536 ./bin/mitamae local --dry-run --log-level debug test/fleet/dump-node.rb </dev/null' >"$out/$label.log" 2>&1
   echo $? > "$out/$label.exit"
