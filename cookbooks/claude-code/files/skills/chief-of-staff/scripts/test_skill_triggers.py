@@ -621,5 +621,63 @@ class StatsTest(Base):
         self.assertEqual(json.loads(result.stdout)["reports"], 2)
 
 
+# The Method experiment's names and the retired brief line forms; none may come back.
+RETIRED = ("method-eligible", "method-arm", "method-review-of", "method-metrics", "method-host.json", "method-repos",
+           "method-paused", "Review method", "Method:", "Pstack:")
+
+
+class ReferenceTest(unittest.TestCase):
+    def test_retired_tokens_are_gone(self):
+        """T8: scans the CoS sources and pstack cos/; positive control finds today's names.
+        skill_triggers.py names the retired line forms to reject them, so it is not scanned."""
+        files = [SKILL_DIR / "SKILL.md", COOKBOOKS / "claude-code" / "chief-of-staff-skill.rb", PSTACK / "VENDOR.md"]
+        files += sorted(REFERENCES.glob("*.md")) + sorted((PSTACK / "cos").glob("*.md"))
+        files += [p for p in sorted(HERE.glob("*.py")) if p.name not in (Path(__file__).name, SCRIPT.name)]
+        self.assertGreater(len(files), 30)
+        found = {}
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            for token in RETIRED:
+                if token in text:
+                    found.setdefault(str(path.relative_to(REPO)), []).append(token)
+        self.assertEqual(found, {})
+        self.assertIn("Skills:", (REFERENCES / "brief.md").read_text(encoding="utf-8"))
+        self.assertIn("skill_triggers.py", (REFERENCES / "dispatch.md").read_text(encoding="utf-8"))
+
+    def test_templates(self):
+        """T9: brief, dispatch and procedures carry the Skills line, the mid-task rules and the record step"""
+        text = (REFERENCES / "brief.md").read_text(encoding="utf-8")
+        worker = text[text.index("You are the execution worker for task <id>"):text.index("## Reviewer brief")]
+        reviewer = text[text.index("## Reviewer brief"):]
+        for name, block in (("worker", worker), ("reviewer", reviewer)):
+            with self.subTest(block=name):
+                self.assertEqual(len(re.findall(r"^Skills: ", block, re.M)), 1)
+        self.assertIn("Skills: <exact output of scripts/skill_triggers.py line; references/skills.md>", worker)
+        self.assertIn("Skills: <exact output of scripts/skill_triggers.py line with at least --events review-diff>, "
+                      "in place of the worker template's Skills line", reviewer)
+        flat = " ".join(worker.split())
+        self.assertIn("task skills and the files the Skills line names;", flat)
+        self.assertIn("Relevant primary sources: ", flat)
+        self.assertIn("read the trigger index the Skills line names", flat)
+        self.assertIn("read every file on its line before you act on it", flat)
+        self.assertIn("read the index again after a compaction or a resume", flat)
+        self.assertIn("write <task-dir>/skills-report-<n>.json", flat)
+        for label in ("Method", "Writable", "Tests", "Review method", "Pstack"):
+            with self.subTest(label=label):
+                self.assertNotRegex(text, r"(?m)^%s: " % label)
+        grants = re.findall(r"(?m)^Grants: .*$", text)
+        self.assertEqual(len(grants), 1)
+        self.assertNotIn("method", grants[0].lower())
+        dispatch = (REFERENCES / "dispatch.md").read_text(encoding="utf-8")
+        section = dispatch[dispatch.index("### Skills in briefs\n"):]
+        section = " ".join(section[:section.index("\n### ", 5)].split())
+        self.assertIn("references/skills.md", section)
+        self.assertIn("If `line` or `check` exits 2, do not launch", section)
+        self.assertNotIn("Method routing", dispatch)
+        procedures = " ".join((REFERENCES / "procedures.md").read_text(encoding="utf-8").split())
+        self.assertIn("skill_triggers.py check --brief` exits 0 before launch", procedures)
+        self.assertIn("At every receive, run `skill_triggers.py record", procedures)
+
+
 if __name__ == "__main__":
     unittest.main()
