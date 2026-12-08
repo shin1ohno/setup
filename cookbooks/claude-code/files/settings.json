@@ -257,6 +257,11 @@
             "type": "command",
             "command": "~/.claude/hooks/ruby-shim --disable-gems ~/.claude/hooks/warn-cos-unarmed-watch.rb",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/ruby-shim --disable-gems ~/.claude/hooks/warn-cos-retirement-due.rb",
+            "timeout": 10
           }
         ]
       }

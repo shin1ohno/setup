@@ -1,8 +1,9 @@
 # frozen_string_literal: true
 
-# Shared by warn-cos-unarmed-watch.rb (Stop) and post-compact-remind.rb
-# (SessionStart compact): run the Chief of Staff `watch.py status` and return its
-# JSON, or nil. Not a hook itself; loaded with require_relative.
+# Shared by warn-cos-unarmed-watch.rb (Stop), warn-cos-retirement-due.rb (Stop)
+# and post-compact-remind.rb (SessionStart compact): run the Chief of Staff
+# `watch.py status` (or `status --retirement-only`) and return its JSON, or nil.
+# Not a hook itself; loaded with require_relative.
 #
 # nil (the callers then stay silent) when: no hc or Herdr environment, a worker
 # session (COS_WORKER_TASK_ID), no state directory, no watch.py, a non-zero
@@ -86,6 +87,28 @@ module CosWatchStatus
     return nil unless data.is_a?(Hash) && data["owner"].is_a?(String) && !data["owner"].empty?
     return nil unless data["unguarded"].is_a?(Array) && [true, false].include?(data["armed"])
     return nil unless data["unguarded"].all? { |i| i.is_a?(Hash) && i["task"].is_a?(String) }
+
+    data
+  rescue StandardError
+    nil
+  end
+
+  # The parsed {owner, retirement} Hash of `watch.py status --retirement-only`, or nil:
+  # the same refusals as fetch, plus a null retirement (non-hc owner or any hc error).
+  # This path reads hc and the task files its terminals name; it never scans the ledger.
+  def fetch_retirement(env = ENV)
+    return nil unless controller_environment?(env)
+
+    script = File.expand_path(SCRIPT)
+    return nil unless File.file?(script)
+
+    output = capture(["python3", script, "status", "--retirement-only"])
+    data = output && JSON.parse(output)
+    return nil unless data.is_a?(Hash) && data["owner"].is_a?(String) && data["retirement"].is_a?(Hash)
+
+    rows = data["retirement"]["retire"]
+    return nil unless rows.is_a?(Array)
+    return nil unless rows.all? { |r| r.is_a?(Hash) && %w[address class command].all? { |k| r[k].is_a?(String) } }
 
     data
   rescue StandardError
