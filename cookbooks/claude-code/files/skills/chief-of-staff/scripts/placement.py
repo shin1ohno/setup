@@ -4203,8 +4203,15 @@ def verify_hc_stopped_attempt(root, task, attempt):
     item = backend.verify_terminal(member)
     if item.get('state') != 'finished':
         raise ValueError('hc terminal has not finished')
-    if relocated(backend, member, backend.inventory()['panes'].get(member['pane']) or {}):
+    inventory = backend.inventory()
+    location = inventory['panes'].get(member['pane'])
+    if relocated(backend, member, location or {}):
         raise ValueError('stopped hc terminal was moved')
+    # A finished terminal may have no tab; its recorded tab id must not now show another terminal.
+    if location is None and any(tab.get('id') == member['tab_id'] and any(
+            address != member['pane'] for _, address in leaves(tab['root']))
+            for space in inventory['spaces'].values() for tab in space['tabs']):
+        raise ValueError('stopped hc terminal tab now holds another terminal')
     try:
         fields = (Path('/proc') / str(process['pid']) / 'stat').read_text().rsplit(') ', 1)[1].split()
     except (FileNotFoundError, ProcessLookupError):
@@ -4499,6 +4506,38 @@ def verify_quota_interruption(root, task, attempt, evidence):
 
 
 REMOTE_HC_PANE = re.compile(r'[a-z0-9][a-z0-9_-]{0,31}/t[0-9a-z]+')
+
+
+def verify_quota_successor(task, prior_task, attempt, kind):
+    """Admit a harness change after a recorded quota stop of exactly this settled attempt.
+
+    Only the owner's recorded Claude-remainder grant admits it: the episode names the
+    attempt's task, number, nonce and harness, the attempt's managed settlement names the
+    episode's session, and no policy hold is active. Legacy tasks never pass here.
+    """
+    if (kind != 'claude' or task.get('quota_policy') != 'auto-v1' or prior_task.get('quota_policy') != 'auto-v1'
+            or any((item.get('policy_hold') or {}).get('state') == 'active' for item in (task, prior_task))):
+        return False
+    settlements = [entry['settlement'] for entry in prior_task.get('history', [])
+                   if isinstance(entry.get('settlement'), dict)
+                   and entry['settlement'].get('attempt') == attempt.get('number')]
+    if (not settlements or settlements[-1].get('evidence_class') != SETTLEMENT_EVIDENCE_CLASS
+            or not isinstance(settlements[-1].get('native_end'), dict)):
+        return False
+    for episode in [task.get('quota_episode'), *(task.get('quota_episode_history') or [])]:
+        if not isinstance(episode, dict) or [episode.get(key) for key in ('task', 'attempt', 'nonce', 'harness')] != [
+                prior_task['id'], attempt.get('number'), attempt.get('nonce'), attempt.get('kind')]:
+            continue
+        grant = episode.get('owner_grant') or {}
+        if (grant.get('resolution') == 'authorize_claude_remainder' and grant.get('target') == 'claude'
+                and grant.get('task') == prior_task['id'] and grant.get('episode_generation') == episode.get('generation')
+                and isinstance(grant.get('decision_sha256'), str) and len(grant['decision_sha256']) == 64
+                and isinstance(episode.get('lineage_digest'), str)
+                and grant.get('lineage_digest') == episode['lineage_digest']
+                and isinstance(episode.get('native_session'), str)
+                and settlements[-1].get('native_session') == episode['native_session']):
+            return True
+    return False
 
 
 def verify_legacy_reroute(root, task, attempt, kind):
