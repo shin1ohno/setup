@@ -1,4 +1,4 @@
-from test_quota import legacy_new_args
+from test_quota import fixture_caller, legacy_new_args
 """Exercise takeover.py against a private ledger and a fake caller-context helper."""
 
 import json
@@ -97,7 +97,9 @@ class TakeoverTest(unittest.TestCase):
             args += tuple(legacy_new_args(self.state, args[args.index('--owner') + 1]))
         if args[0] == 'attempt' and '--route' not in args and args[args.index('--kind') + 1] == 'codex':
             args += ('--route', 'herdr1')
-        result = subprocess.run([sys.executable, str(SCRIPTS / "tasks.py"), *args], env=self.env,
+        # Reservation proves the old controller; takeover itself runs as the new one.
+        env = dict(self.env, COS_CALLER_CONTEXT=fixture_caller(self.tmp.name, OLD)) if args[0] == 'attempt' else self.env
+        result = subprocess.run([sys.executable, str(SCRIPTS / "tasks.py"), *args], env=env,
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
         return json.loads(result.stdout if ok else result.stderr)

@@ -215,16 +215,17 @@ verified controller and target. New workers, reviewers, resumes and authorized
 helpers receive separate tabs in the recorded dedicated workspace/space for that
 controller and target. Running legacy workers remain in their original places.
 
-Prepare a launch plan with `bin/worker-profile prepare --route <hc|agent|herdr1>`
-and use it when `launch_ready: true`; preserve the documented native fallback
+Prepare a launch plan with `bin/worker-profile prepare --route <derived-route>`
+(profiles.md, "Route derivation") and use it when `launch_ready: true`; preserve the documented native fallback
 and record its reason. Reports and the Stop hook write files; new workers never
 type into controller input. Individual settled retirement remains separate from
 the read-only `closable --containers` preview: the build never bulk-closes a
 group or retires its anchor.
 
 The profile-isolated Agent route (`subagent_type: profile-<profile>`) is used
-only when the attempt's Claude launch plan says `launch_ready: true` (prepared
-with `--route agent`); a missing tool or unsupported isolation capability blocks
+only as the fallback of profiles.md ("Route derivation"), when all its conditions
+hold, including a Claude plan with `launch_ready: true` (prepared with
+`--route agent`); a missing tool or unsupported isolation capability blocks
 that route, not permission checks.
 
 ### Helper delegation
@@ -315,10 +316,14 @@ to the requested decision.
   lines (additions + deletions), and for non-exacting PRs (per `dispatch.md`
   Exacting criteria) with <=10 files and <=600 changed lines. Otherwise, run at
   most one first-pass independent review per PR.
+- The review runs on the pushed branch head SHA before any PR exists (the
+  reviewer diffs `origin/main...<sha>`). A new push invalidates it: the next
+  review targets the new SHA, and only a reviewed SHA is opened.
 - There is no separate merge-gate review step: a reviewed PR gets no second
   merge-gate pass, and small or medium PRs get none. When a conditional review
-  passes with no blocking finding (or is skipped) and required CI is green,
-  proceed directly to merge (or owner handoff).
+  passes with no blocking finding (or is skipped) and the full tests pass on that
+  SHA, open the PR with `scripts/pr_gate.py open` (or the owner merge window),
+  whose guard merges at green (`ledger.md`, "Merging").
 - Re-review after a blocking finding is allowed only for large (>10 files or
   >600 changed lines) or exacting PRs, at most once.
 - Run an independent plan/design review only for exacting, security-boundary,

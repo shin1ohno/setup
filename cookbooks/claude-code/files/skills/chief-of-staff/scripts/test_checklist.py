@@ -1,4 +1,4 @@
-from test_quota import legacy_new_args
+from test_quota import fixture_caller, legacy_new_args
 """Worker task checklist: inbox.py tasks writes <task-dir>/checklist-<attempt>.json."""
 
 import json
@@ -25,7 +25,8 @@ class ChecklistTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name) / "state"
-        self.env = dict(os.environ, COS_STATE_DIR=str(self.state))
+        self.env = dict(os.environ, COS_STATE_DIR=str(self.state),
+                        COS_CALLER_CONTEXT=fixture_caller(self.tmp.name, OWNER))
         repo = Path(self.tmp.name) / "repo"
         repo.mkdir()
         self.task = self.tasks("new", "--owner", OWNER, "--topic", "Checklist", "--cwd", str(repo),
