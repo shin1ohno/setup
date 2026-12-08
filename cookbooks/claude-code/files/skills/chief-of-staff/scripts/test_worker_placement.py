@@ -3567,6 +3567,51 @@ class PlacementTest(unittest.TestCase):
         with self.assertRaises(ValueError):backend.prune_finished(group,anchor)
         self.assertEqual(world.doc,before)
 
+    def test_retirement_gate_table(self):
+        """T1: placement-prune and tasks.py retirable share one gate; each prune refusal is one row."""
+        import placement
+        def record(state, attempt_change=None, drop=(), **task_change):
+            attempt = dict(number=1, requested_model='opus', observed_model='claude-opus-5-5',
+                           effort='high', observed_effort='high', native_session=None,
+                           observed_session='0bd6908c-fed8-4dd0-9956-8ce05d7f695b',
+                           placement=dict(target=dict(route='hc'), role='worker', pane='t9'),
+                           helpers=[dict(ordinal=1, placement=dict(target=dict(route='hc'), role='helper', pane='t8'))])
+            attempt.update(attempt_change or {})
+            for key in drop:
+                attempt.pop(key)
+            task = dict(id='0123456789abcdef', state=state, envelope_receipt='abee6ffdab344386',
+                        worker_settled=True, attempts=[attempt])
+            task.update(task_change)
+            return task
+        refusals = [
+            ('running is not complete', record('running'), None, 'state'),
+            ('starting is not complete', record('starting'), None, 'state'),
+            ('queued is not complete', record('queued'), None, 'state'),
+            ('reviewing without a received envelope', record('reviewing', envelope_receipt=None), None, 'receive'),
+            ('reviewing with another observed model', record('reviewing', {'observed_model': 'claude-sonnet-5-5'}), None, 'observe'),
+            ('reviewing never observed', record('reviewing', {'observed_model': None}), None, 'observe'),
+            ('reviewing with another observed effort', record('reviewing', {'observed_effort': 'low'}), None, 'observe'),
+            ('needs-user not settled', record('needs-user', worker_settled=False), None, 'settle'),
+            ('needs-user without a native UUID', record('needs-user', {'observed_session': 'not-a-session'}), None, 'settle'),
+            ('no placement', record('accepted', drop=('placement',)), None, 'placement'),
+            ('placement on another route', record('accepted', {'placement': dict(target=dict(route='herdr1'), role='worker')}), None, 'placement'),
+            ('anchor allocation', record('cancelled', {'placement': dict(target=dict(route='hc'), role='anchor')}), None, 'placement'),
+            ('helper ordinal not recorded', record('accepted'), 2, 'placement'),
+        ]
+        for name, task, ordinal, reason in refusals:
+            with self.subTest(refused=name):
+                with self.assertRaises(placement.RetirementRefused) as caught:
+                    placement.retirement_gate(task, tasks.model_matches, ordinal)
+                self.assertEqual(caught.exception.reason, reason)
+        passes = [('reviewing, received and observed', record('reviewing'), None, 't9'),
+                  ('settled needs-user', record('needs-user'), None, 't9'),
+                  ('accepted', record('accepted'), None, 't9'),
+                  ('cancelled', record('cancelled'), None, 't9'),
+                  ('recorded helper', record('accepted'), 1, 't8')]
+        for name, task, ordinal, pane in passes:
+            with self.subTest(passes=name):
+                self.assertEqual(placement.retirement_gate(task, tasks.model_matches, ordinal)['placement']['pane'], pane)
+
     def test_saved_machine_cwd_receipt_and_no_local_fallback(self):
         world=self.world();task=self.task(kind='claude')
         result=self.open(task,session='remote',extra=('--machine','machine-id','--remote-cwd','/trusted/cos-'+task+'-1'))
