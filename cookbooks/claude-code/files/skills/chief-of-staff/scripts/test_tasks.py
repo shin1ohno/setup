@@ -919,7 +919,8 @@ class RemoteHcObserveTest(unittest.TestCase):
             self.assertIn('normalized absolute POSIX',self.observe(task,path,prompt,cwd)['refused'])
 
 
-# Moved verbatim from the retired Method measurement tests (pstack purpose routing).
+# Moved from the retired Method measurement tests (pstack purpose routing); it asserts
+# instead of skipping because test_agy_dispatch.FixtureMigrationTest forbids skips here.
 HERE = Path(__file__).resolve().parent
 
 

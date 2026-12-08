@@ -345,7 +345,7 @@ Default negative conditions: <the list in "Default negative conditions", applied
 Operation limits: avoid scripts containing `rm` and other commands that look
 destructive. Do any reproduction with read-only commands in a clone under your
 task directory (<absolute task directory>). Do not edit the worker's checkout.
-Pstack: <the exact output of scripts/pstack_skills.py line --purpose review>
+Pstack: <the exact output of scripts/pstack_skills.py line --purpose review>, in place of the worker template's Pstack line
 ```
 
 The operation limits exist because a reviewer stopped at a permission dialog for

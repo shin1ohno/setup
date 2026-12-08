@@ -10,7 +10,8 @@ none of them is a skill, a plugin or a command.
 
 1. Pick exactly one primary purpose. Go down "Primary purposes"; the first row
    whose "Fits when" holds wins, so the same task gets the same purpose.
-2. Pick at most one condition the same way from "Conditions". None is fine.
+2. Pick at most one condition the same way from "Conditions". None is fine;
+   `other` takes no condition.
 3. Run `pstack_skills.py line --purpose <primary> [--purpose <condition>]`
    from the chief-of-staff scripts and paste its one output line into the
    brief unchanged. It names cos/WORKER.md first, then the primary files, then

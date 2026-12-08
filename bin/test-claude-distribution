@@ -244,7 +244,7 @@ PSTACK_CONTENT = {
   "a0ddd1a6e4d5-r3" => "85fced56cf5cb8915ee3820d32bdf8f24721a1cbeeb60621ee0093a6473e3d1a",
   "a0ddd1a6e4d5-r4" => "eb063934c24bae472e925acfa70a3d5146acf19c43f4096a327014dda2bb2b0d",
   "a0ddd1a6e4d5-r5" => "3f692368e27c4f08311e5d15a6504f0d87c33cf38b691ef8a293b419a1de06fe",
-  "a0ddd1a6e4d5-r6" => "6f674aa4510e8d1847e41f5f374a235823bee8808bbfee3d96bad91060701119",
+  "a0ddd1a6e4d5-r6" => "d9a4086bee8d19f58eeb71628cf3ce1352c8d6f21668db2a9b123f15294142b1",
 }.freeze
 
 def pstack_content_digest(files_dir, manifest_lines)

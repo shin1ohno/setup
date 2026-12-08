@@ -178,6 +178,12 @@ class LineTest(Base):
         with self.assertRaisesRegex(ps.Refusal, "CURRENT is missing"):
             self.line("feature")
 
+    def test_only_other_may_name_no_files(self):
+        self.edit_controller(lambda t: t.replace("| explain | explain a body of work so the owner understands it | teach, how, why |",
+                                                 "| explain | explain a body of work so the owner understands it | none |"))
+        with self.assertRaisesRegex(ps.Refusal, "primary purpose explain names no files; only other may"):
+            self.line("bug-fix")
+
     def test_line_is_deterministic_and_deduplicated(self):
         """T10"""
         first = run("line", "--purpose", "bug-fix", "--purpose", "tests", "--pstack-root", str(self.root))
@@ -197,8 +203,10 @@ class LineTest(Base):
     def test_list_prints_both_tables(self):
         result = run("list", "--pstack-root", str(self.root))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("  bug-fix: playbooks/bug-fix.md, tdd, principle-fix-root-causes\n", result.stdout)
-        self.assertIn("  tests: principle-test-behavior-not-implementation\n", result.stdout)
+        self.assertIn("  bug-fix: correct wrong behavior a reproduction or failing check shows -> "
+                      "playbooks/bug-fix.md, tdd, principle-fix-root-causes\n", result.stdout)
+        self.assertIn("  tests: writing or changing tests is a main part of the work -> "
+                      "principle-test-behavior-not-implementation\n", result.stdout)
         self.assertIn("Cap: 4 files, 32768 bytes", result.stdout)
 
 
@@ -249,6 +257,14 @@ class CheckTest(Base):
             ("absent-with-root", ps.NONE_ABSENT + "\n", None, "none-reason"),
             ("unknown-none-reason", "Pstack: none reason=chore\n", None, "none-reason"),
         )
+
+    def test_unreadable_brief_exits_2_with_one_line(self):
+        path = self.brief("x", name="binary")
+        path.write_bytes(b"\xff\xfePstack: none reason=other\n")
+        result = run("check", "--brief", str(path), "--pstack-root", str(self.root))
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertEqual(result.stderr.strip().count("\n"), 0)
+        self.assertIn("is not readable UTF-8 (UnicodeDecodeError)", result.stderr)
 
     def test_task_kind_binds_only_when_set(self):
         for kind, purpose in ((None, "review"), (None, "feature"), ("review", "review"), ("plan", "plan"),

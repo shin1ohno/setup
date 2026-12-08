@@ -197,8 +197,10 @@ pstack root (`.agents/pstack/<name in CURRENT>/` in the operator's home) lists
 the purposes, their files and the cap. Pick one primary purpose, top-down, and
 at most one condition; paste the output of `scripts/pstack_skills.py line
 --purpose <p> [--purpose <c>]`, then run `pstack_skills.py check --brief
-<brief file>` before launch. A purpose changes neither the work-type row nor
-the reason convention.
+<brief file>` before launch. If `line` exits 2 for a reason other than the
+purposes, do not launch; report the refusal to the owner (a pstack apply is
+pending or failed). A purpose changes neither the work-type row nor the reason
+convention.
 
 ### Plan stage and build stage
 

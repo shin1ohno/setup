@@ -64,17 +64,22 @@ def names(cell):
 
 
 def read_table(version_dir):
-    """{"primary": {key: [names]}, "condition": {key: [names]}, "never": [names], "cap": (files, bytes)}."""
+    """{"primary": {key: [names]}, "condition": {key: [names]}, "fits": {(kind, key): cell}, "never": [names],
+    "cap": (files, bytes)}."""
     path = version_dir / "cos" / "CONTROLLER.md"
     if not path.is_file():
         raise Refusal("%s is missing" % path)
     text = path.read_text(encoding="utf-8")
-    table = {"primary": {}, "condition": {}, "never": []}
+    table = {"primary": {}, "condition": {}, "fits": {}, "never": []}
     for kind, heading in (("primary", "Primary purposes"), ("condition", "Conditions")):
         for cells in table_rows(text, heading):
             if len(cells) != 3 or not re.fullmatch(r"[a-z0-9-]+", cells[0]) or cells[0] in table[kind]:
                 raise Refusal("cos/CONTROLLER.md '## %s' row is malformed: %s" % (heading, " | ".join(cells)))
             table[kind][cells[0]] = names(cells[2])
+            table["fits"][(kind, cells[0])] = cells[1]
+            # Only `other` names no files: `check` accepts no other `Pstack: none reason=`.
+            if kind == "primary" and cells[0] != "other" and not table[kind][cells[0]]:
+                raise Refusal("cos/CONTROLLER.md primary purpose %s names no files; only other may" % cells[0])
     for cells in table_rows(text, "Never named"):
         table["never"].extend(names(cells[0]))
     cap = CAP_RE.search(text)
@@ -225,7 +230,7 @@ def main(argv=None):
                                 ("condition", "Conditions (at most one, first fit)")):
                 print(title + ":")
                 for key, files in table[kind].items():
-                    print("  %s: %s" % (key, ", ".join(files) or "none"))
+                    print("  %s: %s -> %s" % (key, table["fits"][(kind, key)], ", ".join(files) or "none"))
             return 0
     except Refusal as exc:
         print("pstack_skills: %s" % exc, file=sys.stderr)
@@ -234,7 +239,11 @@ def main(argv=None):
     if not brief.is_file():
         print("pstack_skills: %s is not a file" % brief, file=sys.stderr)
         return 2
-    failures = check_brief(brief, root)
+    try:
+        failures = check_brief(brief, root)
+    except (UnicodeDecodeError, OSError) as exc:
+        print("pstack_skills: %s is not readable UTF-8 (%s)" % (brief, type(exc).__name__), file=sys.stderr)
+        return 2
     for failure in failures:
         print(failure)
     if not failures:
