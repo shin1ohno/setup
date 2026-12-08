@@ -508,6 +508,22 @@ class WorkerTreeTest(PruneTest):
         self.assert_cited_survive(task_dir, {by_review: b"cited by a review task\n",
                                              by_root: b"{}\n", nested: b"cited from a root folder\n"})
 
+    def test_citations_with_trailing_text_and_through_another_tasks_tree_are_kept(self):
+        task_dir = self.task(self.id, ended_days_ago=8)
+        backtrace = self.write(task_dir / "build" / "recipe.rb", "raise\n")
+        wide = self.write(task_dir / "build" / "count.py", "print(1)\n")
+        deep = self.write(task_dir / "build" / "deep.txt", "named only by another task's tree\n")
+        age(task_dir / "build", 9)
+        (task_dir / "report-1.md").write_text(
+            f"Errno::ENOENT location={backtrace}:212:in `block'\n数え方: `count.py`（{wide}）。\n")
+        review = self.task("f" * 16, state="running")
+        self.write(review / "evidence" / "index.md", f"input: {deep}\n")
+        (review / "review-1.md").write_text(f"See {review / 'evidence' / 'index.md'}.\n")
+        out = self.run_prune(self.id, "--apply")
+        self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
+        self.assert_cited_survive(task_dir, {backtrace: b"raise\n", wide: b"print(1)\n",
+                                             deep: b"named only by another task's tree\n"})
+
     def test_long_word_runs_and_binary_records_stay_fast(self):
         task_dir = self.task(self.id, ended_days_ago=8)
         cited = self.write(task_dir / "build" / "out.txt", "kept\n")

@@ -607,6 +607,22 @@ def tokens(text):
             yield token
 
 
+def cited_file(disk, raw):
+    """The regular file a citation names: raw itself, else its longest prefix that ends
+    before a `:` or `#`, or before the first non-ASCII character (`f.rb:212:in`,
+    `f.py）。`), or None."""
+    for whole in dict.fromkeys([raw, raw.rstrip(".,;:!?'\"")]):
+        if whole and disk.file(Path(whole)) is not None:
+            return Path(whole)
+    wide = next((i for i, c in enumerate(raw) if ord(c) > 127), len(raw))
+    cuts = [i for i, c in enumerate(raw[:wide]) if c in ":#"] + [wide] * (wide < len(raw))
+    for cut in sorted(cuts, reverse=True):
+        head = raw[:cut].rstrip(".,;!?'\"")
+        if head and disk.file(Path(head)) is not None:
+            return Path(head)
+    return None
+
+
 def record_files(task_dir):
     """Top-level text records of a task directory and its inbox files."""
     try:
@@ -621,10 +637,11 @@ def record_files(task_dir):
 
 
 class CrossCitations:
-    """Paths into one task directory that other tasks' records and the root's own files name.
+    """Files in one task directory that anything outside it names by absolute path.
 
-    Built once, on first use, from every task's task.json, top-level records and inbox,
-    the state root's own text files and the files directly inside its other folders.
+    Built once, on first use: every task's task.json, top-level records and inbox, the
+    state root's own text files and the files directly inside its other folders, and,
+    transitively, every text file those name in any task directory.
     """
 
     def __init__(self, root, disk):
@@ -637,8 +654,7 @@ class CrossCitations:
         if live.startswith(home + "/"):
             forms.append(re.escape("~" + live[len(home):]))
         pattern = re.compile("(?:%s)/([0-9a-f]{16})/[^\\s'\"`<>()\\[\\]{},;|*]+" % "|".join(forms))
-        index = {}
-        sources = []
+        index, sources = {}, []
         for child in sorted(self.root.iterdir()):
             if child.is_symlink():
                 continue
@@ -652,16 +668,25 @@ class CrossCitations:
                                 and not f.is_symlink() and f.suffix.lower() in TEXT_SUFFIXES]
                 except OSError:
                     pass
-        for owner, path in sources:
-            try:
-                if path.stat().st_size > TEXT_LIMIT:
+        seen = {path for _owner, path in sources}
+        while sources:  # breadth first; each level resolved in task order (Inventory caches one)
+            named = []
+            for owner, path in sources:
+                size = self.disk.file(path)
+                text = self.disk.text(path) if size is not None and size <= TEXT_LIMIT else None
+                for match in pattern.finditer(text or ""):
+                    rel = match.group(0)[match.start(1) - match.start(0) + 17:]
+                    named.append((match.group(1), rel, owner, str(self.disk.live(path))))
+            sources = []
+            for task, rel, owner, citer in sorted(named):
+                found = cited_file(self.disk, str(self.root / task / rel))
+                if found is None:
                     continue
-            except OSError:
-                continue
-            text = self.disk.text(path)
-            for match in pattern.finditer(text or ""):
-                if match.group(1) != owner:
-                    index.setdefault(match.group(1), []).append((match.group(0), str(self.disk.live(path))))
+                if task != owner:
+                    index.setdefault(task, []).append((str(self.disk.live(found)), citer))
+                if found not in seen and found.suffix.lower() in TEXT_SUFFIXES:
+                    seen.add(found)
+                    sources.append((task, found))
         return index
 
     def into(self, task_id):
@@ -708,8 +733,9 @@ def references(task_dir, task, disk, targets, root, external=()):
                     raw = os.path.normpath(raw)
                 if not raw.startswith(prefixes):
                     continue
-                path = Path(raw)
-                if disk.file(path) is None:
+                path = cited_file(disk, raw)
+                if path is None:
+                    path = Path(raw)
                     if disk.frozen or not os.path.islink(path):
                         continue
                     try:
@@ -718,6 +744,8 @@ def references(task_dir, task, disk, targets, root, external=()):
                         continue
                     if not str(path).startswith(prefixes) or disk.file(path) is None:
                         continue
+                elif not str(path).startswith(prefixes):
+                    continue
                 if path not in found:
                     found[path] = citer
                     if path.suffix.lower() in TEXT_SUFFIXES and path not in seen:
