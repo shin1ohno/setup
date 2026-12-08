@@ -98,6 +98,23 @@ FleetTest.check("two sources are a usage error") do
   _out, err, st = FleetTest.run("bin/fleet-plan", "check-scrape", "--pinned", "--ssm")
   !st.success? && err.include?("usage:")
 end
+FleetTest.check("--push-set beside an inventory is a usage error, for every command that could ignore it") do
+  hosts = "#{FleetTest::FIXTURES}/hosts-synthetic.json"
+  %w[table where targets check-scrape].all? do |command|
+    [[], ["--pinned"], ["--inventory", "#{FleetTest::FIXTURES}/inventory-scrape.json"]].all? do |source|
+      Dir.mktmpdir do |dir|
+        _out, err, st, calls = pinned(dir, SCRAPE, command, *source, "--push-set", hosts)
+        !st.success? && err.include?("usage:") && calls.empty?
+      end
+    end
+  end
+end
+FleetTest.check("--push-set still goes with the phase 2 registry") do
+  _out, err, st = FleetTest.run("bin/fleet-plan", "table", "--registry", "#{FleetTest::FIXTURES}/registry-synthetic.json",
+                                "--push-set", "#{FleetTest::FIXTURES}/hosts-synthetic.json")
+  puts err unless st.success?
+  st.success?
+end
 FleetTest.check("check-identity does not take the phase 2 registry") do
   _out, err, st = FleetTest.run("bin/fleet-plan", "check-identity", "--registry", "#{FleetTest::FIXTURES}/registry-synthetic.json")
   !st.success? && err.include?("usage:")
@@ -120,6 +137,8 @@ FleetTest.positive_controls(__FILE__, [
   ["accept a table without an ip", tool, "with the last one\" if rows.empty?", "with the last one\" if false"],
   ["no default source", tool, "opts[:pinned] = true if sources.empty?", "abort parser.banner if sources.empty?"],
   ["accept two sources", tool, "when \"table\", *SCRAPE_COMMANDS\n  abort parser.banner if sources.size > 1\n", "when \"table\", *SCRAPE_COMMANDS\n"],
+  ["ignore --push-set beside an inventory", tool, "  abort parser.banner if opts[:push_set_given] && !opts[:registry] && !opts[:ssm]\n", ""],
+  ["refuse --push-set beside the registry", tool, "if opts[:push_set_given] && !opts[:registry] && !opts[:ssm]", "if opts[:push_set_given]"],
   ["let ssm-validation read the registry", ".github/workflows/ssm-validation.yml", "check-scrape --pinned", "check-scrape --ssm"],
   ["drop the check-identity step", ".github/workflows/ssm-validation.yml", "        ruby bin/fleet-plan check-identity --pinned\n", "        true\n"],
 ])

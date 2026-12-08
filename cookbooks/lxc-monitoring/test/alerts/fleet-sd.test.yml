@@ -112,9 +112,9 @@ tests:
 # unscraped: one alert per host with the reason, after 30 minutes.
 - interval: 1m
   input_series:
-  - series: fleet_sd_unscraped{job="fleet-sd-self",instance="host.docker.internal:9100",label="host-x",reason="missing"}
+  - series: fleet_sd_unscraped{job="fleet-sd-self",instance="host.docker.internal:9100",label="host-x",reason="kind"}
     values: 1x40
-  - series: fleet_sd_unscraped{job="fleet-sd-self",instance="host.docker.internal:9100",label="host-b",reason="ip_mismatch"}
+  - series: fleet_sd_unscraped{job="fleet-sd-self",instance="host.docker.internal:9100",label="host-b",reason="no_ip"}
     values: 1x40
   alert_rule_test:
   - eval_time: 25m
@@ -125,23 +125,23 @@ tests:
     exp_alerts:
     - exp_labels:
         label: host-b
-        reason: ip_mismatch
+        reason: no_ip
         severity: critical
         notify: email
         component: fleet-sd
       exp_annotations:
-        summary: push-set host host-b is not scraped (ip_mismatch)
+        summary: push-set host host-b is not scraped (no_ip)
         description: 'auto-mitamae converges host-b, but no node_exporter scrape job covers it, so NodeExporterDown and every node metric alert are blind for it. Fix its entry in home-monitor contracts/devices.json and re-pin, or list the host in config/host-policy.json unmonitored_by_node_exporter with a reason.
 
           '
     - exp_labels:
         label: host-x
-        reason: missing
+        reason: kind
         severity: critical
         notify: email
         component: fleet-sd
       exp_annotations:
-        summary: push-set host host-x is not scraped (missing)
+        summary: push-set host host-x is not scraped (kind)
         description: 'auto-mitamae converges host-x, but no node_exporter scrape job covers it, so NodeExporterDown and every node metric alert are blind for it. Fix its entry in home-monitor contracts/devices.json and re-pin, or list the host in config/host-policy.json unmonitored_by_node_exporter with a reason.
 
           '
@@ -149,7 +149,7 @@ tests:
 # another job does not count.
 - interval: 1m
   input_series:
-  - series: fleet_sd_unscraped{job="node-host-q",instance="198.51.100.1:9100",label="host-x",reason="missing"}
+  - series: fleet_sd_unscraped{job="node-host-q",instance="198.51.100.1:9100",label="host-x",reason="kind"}
     values: 1x40
   alert_rule_test:
   - eval_time: 35m

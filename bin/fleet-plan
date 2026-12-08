@@ -107,7 +107,7 @@ parser = OptionParser.new do |o|
   o.on("--from FILE") { |v| opts[:from] = v }
   o.on("--to FILE") { |v| opts[:to] = v }
   o.on("--names") { opts[:names] = true }
-  o.on("--push-set FILE") { |v| opts[:push_set] = v }
+  o.on("--push-set FILE") { |v| opts[:push_set] = opts[:push_set_given] = v }
   o.on("--roles-dir DIR") { |v| opts[:roles_dir] = v }
   o.on("--entries-dir DIR") { |v| opts[:entries_dir] = v }
   o.on("--cookbooks-dir DIR") { |v| opts[:cookbooks_dir] = v }
@@ -389,6 +389,8 @@ when "slice", "check-identity", "check-mirror", "compare-shim"
   abort parser.banner if sources.size > 1 || opts[:registry] || opts[:ssm]
 when "table", *SCRAPE_COMMANDS
   abort parser.banner if sources.size > 1
+  # An inventory has its own push set; another one would be ignored.
+  abort parser.banner if opts[:push_set_given] && !opts[:registry] && !opts[:ssm]
 else
   abort parser.banner
 end
