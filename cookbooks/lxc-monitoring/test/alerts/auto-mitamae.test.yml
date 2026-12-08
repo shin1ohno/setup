@@ -1,0 +1,126 @@
+# promtool test rules for the two apply-failure alerts of alerts/auto-mitamae.yml
+# (role split phase 5, T5-4): every failure status of mitamae-runner.sh fires both
+# after 10 minutes, each with its severity; every other status fires neither.
+rule_files:
+- ../../files/alerts/auto-mitamae.yml
+evaluation_interval: 1m
+tests:
+- interval: 1m
+  input_series:
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="mitamae-fail",result="mitamae_fail"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="mitamae_fail"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="git-fetch-fail",result="git_fetch_fail"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="git_fetch_fail"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="invalid-command",result="invalid_command"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="invalid_command"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="pin-missing",result="pin_missing"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="pin_missing"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="inventory-mismatch",result="inventory_mismatch"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="inventory_mismatch"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="inventory-missing",result="inventory_missing"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="inventory_missing"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="inventory-unsupported",result="inventory_unsupported"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="inventory_unsupported"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="inventory-invalid",result="inventory_invalid"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="inventory_invalid"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="identity-mismatch",result="identity_mismatch"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="identity_mismatch"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="legacy-row-present",result="legacy_row_present"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="legacy_row_present"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="success",result="success"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="success"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="up-to-date",result="up_to_date"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="up_to_date"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="lock-held",result="lock_held"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="lock_held"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="sha-mismatch",result="sha_mismatch"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="sha_mismatch"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="ssh-unreachable",result="ssh_unreachable"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="ssh_unreachable"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_status{job="node-monitoring",instance="198.51.100.11:9100",host="state-write-fail",result="state_write_fail"}
+    values: 1x15
+  - series: auto_mitamae_canary_last_status{job="node-monitoring",instance="198.51.100.11:9100",result="state_write_fail"}
+    values: 1x15
+  promql_expr_test:
+  - eval_time: 9m
+    expr: ALERTS{alertname="AutoMitamaeApplyFailing",alertstate="firing"}
+    exp_samples: []
+  - eval_time: 11m
+    expr: ALERTS{alertname="AutoMitamaeApplyFailing",alertstate="firing"}
+    exp_samples:
+    - labels: ALERTS{alertname="AutoMitamaeApplyFailing",alertstate="firing",component="auto-mitamae",severity="warning",host="mitamae-fail",job="node-monitoring",instance="198.51.100.11:9100",result="mitamae_fail"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeApplyFailing",alertstate="firing",component="auto-mitamae",severity="warning",host="git-fetch-fail",job="node-monitoring",instance="198.51.100.11:9100",result="git_fetch_fail"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeApplyFailing",alertstate="firing",component="auto-mitamae",severity="warning",host="invalid-command",job="node-monitoring",instance="198.51.100.11:9100",result="invalid_command"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeApplyFailing",alertstate="firing",component="auto-mitamae",severity="warning",host="pin-missing",job="node-monitoring",instance="198.51.100.11:9100",result="pin_missing"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeApplyFailing",alertstate="firing",component="auto-mitamae",severity="warning",host="inventory-mismatch",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_mismatch"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeApplyFailing",alertstate="firing",component="auto-mitamae",severity="warning",host="inventory-missing",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_missing"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeApplyFailing",alertstate="firing",component="auto-mitamae",severity="warning",host="inventory-unsupported",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_unsupported"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeApplyFailing",alertstate="firing",component="auto-mitamae",severity="warning",host="inventory-invalid",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_invalid"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeApplyFailing",alertstate="firing",component="auto-mitamae",severity="warning",host="identity-mismatch",job="node-monitoring",instance="198.51.100.11:9100",result="identity_mismatch"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeApplyFailing",alertstate="firing",component="auto-mitamae",severity="warning",host="legacy-row-present",job="node-monitoring",instance="198.51.100.11:9100",result="legacy_row_present"}
+      value: 1
+  - eval_time: 9m
+    expr: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing"}
+    exp_samples: []
+  - eval_time: 11m
+    expr: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing"}
+    exp_samples:
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="mitamae_fail"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="git_fetch_fail"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="invalid_command"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="pin_missing"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_mismatch"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_missing"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_unsupported"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_invalid"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="identity_mismatch"}
+      value: 1
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="legacy_row_present"}
+      value: 1

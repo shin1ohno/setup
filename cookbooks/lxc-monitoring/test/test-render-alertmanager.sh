@@ -110,6 +110,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
       >"$T/route" 2>&1
   }
   for a in FleetSdRenderFailed FleetSdPushSetUnscraped \
+    FleetPinUnusable FleetInventoryUnavailable FleetInventoryDigestMismatch FleetInventorySchemaUnsupported FleetIdentityMismatch \
     AptUnattendedUpgradeFailed AptUnattendedUpgradeStuck AptUnattendedUpgradeNotRun AptDpkgBroken \
     AptSecurityUpdatesPendingOld AptListsStale AptUpgradeMetricsStale AptUpgradesKillSwitchOn \
     AptPveSecurityPendingOld AptManualUpdatesPendingOld; do

@@ -394,6 +394,16 @@ remote_file "#{deploy_dir}/alerts/fleet-sd.yml" do
   notifies :run, "execute[restart monitoring]"
 end
 
+# The pin, the inventory and machine identity as the orchestrator and converge.rb
+# report them (role split phase 5). The critical ones are mailed.
+remote_file "#{deploy_dir}/alerts/fleet-inventory.yml" do
+  source "files/alerts/fleet-inventory.yml"
+  owner user
+  group group
+  mode "0644"
+  notifies :run, "execute[restart monitoring]"
+end
+
 # Package updates on the fleet (cookbooks/apt-upgrades): failed, stuck or
 # missing unattended-upgrade runs, broken dpkg, old pending security and
 # manual-origin updates, stale lists, stale metrics, a kill-switch left on.
