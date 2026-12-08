@@ -19,7 +19,18 @@
 #      short-option cluster, a +refspec or a :refspec; and git config / git -c
 #      that sets remote.*.mirror true or a remote.*.push refspec with + or :,
 #      or an alias whose expansion would be denied.
-#   3. What it cannot verify (fail closed): input that does not parse (an
+#   3. A denied command hidden in a value some program runs: command-valued
+#      environment variables (COMMAND_VARS: GIT_SSH_COMMAND, EDITOR, PAGER,
+#      BASH_ENV ...), command-valued git configuration (GIT_COMMAND_KEY:
+#      core.sshCommand, core.pager, credential helpers ...) set by -c, git
+#      config or GIT_CONFIG_KEY_n, gh config set editor / pager / browser,
+#      trap, ssh -o ProxyCommand / LocalCommand and rsync -e.
+#   4. gh api calls that do what the denied gh pr subcommands do, or move or
+#      delete a ref: the REST routes for pulls (create, merge, reopen),
+#      merges and git/refs with a method other than GET, and the GraphQL
+#      mutations in GH_MUTATIONS; a body from --input or -F key=@file in
+#      such a call cannot be read and is refused.
+#   5. What it cannot verify (fail closed): input that does not parse (an
 #      unterminated quote, $( or backquote, an unbalanced parenthesis,
 #      nesting deeper than MAX_DEPTH), eval / sh -c / ssh / watch of text that
 #      is not literal, a shell reading its script from a pipe, a file or an
@@ -57,12 +68,12 @@
 # TMPDIR from the environment; an assignment in a subshell, a branch, a loop
 # or a pipeline, or a second different value, leaves the variable unknown.
 #
-# What it does not see (report.md of task 02dfe71330714e14 lists each with
-# the reason): a script file run by name or `source`, code in another
+# What it does not see: a script file run by name or `source` (the content
+# is not in the command, and reading it here would race), code in another
 # language (python -c, ruby -e, node -e ...), git or gh configuration or
-# aliases set outside the command, a copied or renamed binary, gh api / curl
-# calls to the GitHub API, and executors it does not model (tmux send-keys,
-# expect, nsenter ...). Settings deny rules, the --tools limit and the
+# aliases set outside the command, a copied or renamed binary, GitHub API
+# calls through curl or other clients and gh api routes beyond those in 4,
+# and executors it does not model (tmux send-keys, expect, nsenter, at ...). Settings deny rules, the --tools limit and the
 # repository's branch rulesets are the other layers.
 #
 # Usage: guard.rb [impl.json]   (stdin: the PreToolUse event JSON)
@@ -1140,8 +1151,8 @@ module WorkerFloor
       end
     end
 
-    # A script file is not read (report.md: residual), but stdin named as a
-    # file is, and a path the guard cannot read is not accepted.
+    # A script file is not read (see the header), but stdin named as a file
+    # is, and a path the guard cannot read is not accepted.
     def script_operand(word, ctx, strict)
       text = word.literal
       if text.nil?
