@@ -598,26 +598,34 @@ class Inventory(Disk):
             return path
 
 
+TRAILING = ".:,;!?'\"\\"
+# Paths joined by non-ASCII punctuation (`a.log、/b.log`) or JSON escapes (`\\"/b.json\\"`).
+JOINED = re.compile(r"(?:[^\x00-\x7f]+|\\.)(?=~?/)")
+
+
 def tokens(text):
     for match in PATH_TOKEN.finditer(text):
-        token = match.group(0).rstrip(".:,;!?'\"")
-        tail = token[-64:]  # a citation suffix is short; bound the anchored search
-        token = (token[:-len(tail)] + CITE_SUFFIX.sub("", tail)).rstrip(".:,;!?'\"")
-        if token:
-            yield token
+        whole = match.group(0)
+        pieces = [whole] + [whole[m.end():] for m in JOINED.finditer(whole)]
+        for token in pieces:
+            token = token.rstrip(TRAILING)
+            tail = token[-64:]  # a citation suffix is short; bound the anchored search
+            token = (token[:-len(tail)] + CITE_SUFFIX.sub("", tail)).rstrip(TRAILING)
+            if token:
+                yield token
 
 
 def cited_file(disk, raw):
     """The regular file a citation names: raw itself, else its longest prefix that ends
-    before a `:` or `#`, or before the first non-ASCII character (`f.rb:212:in`,
-    `f.py）。`), or None."""
-    for whole in dict.fromkeys([raw, raw.rstrip(".,;:!?'\"")]):
+    before a `:`, `#` or backslash, or before the first non-ASCII character
+    (`f.rb:212:in`, `f.json\\n`, `f.py）。`), or None."""
+    for whole in dict.fromkeys([raw, raw.rstrip(TRAILING)]):
         if whole and disk.file(Path(whole)) is not None:
             return Path(whole)
     wide = next((i for i, c in enumerate(raw) if ord(c) > 127), len(raw))
-    cuts = [i for i, c in enumerate(raw[:wide]) if c in ":#"] + [wide] * (wide < len(raw))
+    cuts = [i for i, c in enumerate(raw[:wide]) if c in ":#\\"] + [wide] * (wide < len(raw))
     for cut in sorted(cuts, reverse=True):
-        head = raw[:cut].rstrip(".,;!?'\"")
+        head = raw[:cut].rstrip(TRAILING)
         if head and disk.file(Path(head)) is not None:
             return Path(head)
     return None

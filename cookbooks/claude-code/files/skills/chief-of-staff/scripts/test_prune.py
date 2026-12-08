@@ -514,15 +514,20 @@ class WorkerTreeTest(PruneTest):
         backtrace = self.write(task_dir / "build" / "recipe.rb", "raise\n")
         wide = self.write(task_dir / "build" / "count.py", "print(1)\n")
         deep = self.write(task_dir / "build" / "deep.txt", "named only by another task's tree\n")
+        joined = self.write(task_dir / "build" / "smoke.log", "smoke\n")
+        escaped = self.write(task_dir / "build" / "receipts.json", "{}\n")
         age(task_dir / "build", 9)
         (task_dir / "report-1.md").write_text(
-            f"Errno::ENOENT location={backtrace}:212:in `block'\n数え方: `count.py`（{wide}）。\n")
+            f"Errno::ENOENT location={backtrace}:212:in `block'\n数え方: `count.py`（{wide}）。\n"
+            f"ログ: {backtrace}、{joined}、\n")
+        (task_dir / "probes.json").write_text(json.dumps({"out": json.dumps({"file": str(escaped)})}))
         review = self.task("f" * 16, state="running")
         self.write(review / "evidence" / "index.md", f"input: {deep}\n")
         (review / "review-1.md").write_text(f"See {review / 'evidence' / 'index.md'}.\n")
         out = self.run_prune(self.id, "--apply")
         self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
         self.assert_cited_survive(task_dir, {backtrace: b"raise\n", wide: b"print(1)\n",
+                                             joined: b"smoke\n", escaped: b"{}\n",
                                              deep: b"named only by another task's tree\n"})
 
     def test_long_word_runs_and_binary_records_stay_fast(self):
