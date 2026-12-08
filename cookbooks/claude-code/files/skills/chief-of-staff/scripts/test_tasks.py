@@ -204,10 +204,15 @@ class TasksTest(unittest.TestCase):
         path.write_text(json.dumps({"route": route, "harness": "codex", "launch_ready": True}))
         return str(path)
 
-    def test_default_route_preserves_legacy_callers(self):
+    def test_omitted_route_is_derived_and_explicit_legacy_route_is_kept(self):
         attempt = self.attempt('claude')
-        self.assertEqual(attempt["route"], "herdr")
+        self.assertEqual(attempt["route"], "herdr1")
         self.assertIsNone(attempt["plan"])
+        self.update("reviewing")
+        self.update("retry")
+        legacy = self.call("attempt", self.task, "--profile", "dev", "--kind", "claude", "--model", "default",
+                           "--reason", "Old caller", "--route", "herdr")["attempt"]
+        self.assertEqual((legacy["route"], legacy["route_decision"]["route"]), ("herdr", "herdr1"))
 
     def test_reuse_inherits_plan_when_omitted_or_identical(self):
         plan = self.plan_file()
@@ -230,6 +235,7 @@ class TasksTest(unittest.TestCase):
         self.assertIsNone(self.reserve_route("herdr1", "--reuse-agent")["attempt"]["plan"])
 
     def test_reuse_cannot_replace_plan_or_route(self):
+        fixture_caller(self.tmp.name, "/socket#w1:p1", "hc")
         self.reserve_route("hc", "--plan", self.plan_file(route="hc"))
         self.retry_route()
         error = self.reserve_route("hc", "--reuse-agent", "--plan",
