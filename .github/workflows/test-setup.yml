@@ -1009,13 +1009,24 @@ jobs:
         echo "DynamoDB Local did not answer on 127.0.0.1:8000" >&2
         exit 1
 
+    # pipefail: the default `bash -e` shell would take tee's exit status and hide a failing test.
+    # A skipped DynamoDB case still prints its class name, so count the cases that passed instead:
+    # every SQLite conformance case must also have passed on DynamoDB Local, and at least one ran.
     - name: Ledger conformance on SQLite and DynamoDB Local
       run: |
+        set -o pipefail
+        log="$RUNNER_TEMP/ledger-conformance.log"
         env PYTHONPATH=cookbooks/claude-code/files/skills/chief-of-staff/scripts \
           python3 -m unittest -v test_ledger_conformance test_item_store test_ledger_model test_ledger_import 2>&1 \
-          | tee "$RUNNER_TEMP/ledger-conformance.log"
-        grep -q 'DynamoLocalConformance' "$RUNNER_TEMP/ledger-conformance.log" \
-          || { echo "the DynamoDB Local fixture did not run" >&2; exit 1; }
+          | tee "$log"
+        passed() { grep -cE "\(test_ledger_conformance\.$1(\.[A-Za-z0-9_]+)?\) \.\.\. ok\$" "$log" || true; }
+        sqlite=$(passed SqliteConformance)
+        dynamo=$(passed DynamoLocalConformance)
+        echo "conformance cases passed: SQLite $sqlite, DynamoDB Local $dynamo"
+        if [ "$dynamo" -eq 0 ] || [ "$dynamo" -ne "$sqlite" ]; then
+          echo "the DynamoDB Local fixture did not run every conformance case" >&2
+          exit 1
+        fi
 
     - name: Ledger invariant negative controls
       run: |
