@@ -1010,20 +1010,18 @@ jobs:
         exit 1
 
     # pipefail: the default `bash -e` shell would take tee's exit status and hide a failing test.
-    # A skipped DynamoDB case still prints its class name, so count the cases that passed instead:
-    # every SQLite conformance case must also have passed on DynamoDB Local, and at least one ran.
+    # A skipped case still passes unittest, so the DynamoDB Local class runs on its own and its
+    # summary must be exactly "OK" (a skip prints "OK (skipped=N)") after at least one case ran.
+    # The verbose per-case lines are not parsed: a warning on stderr can split "... ok" off its line.
     - name: Ledger conformance on SQLite and DynamoDB Local
       run: |
         set -o pipefail
-        log="$RUNNER_TEMP/ledger-conformance.log"
-        env PYTHONPATH=cookbooks/claude-code/files/skills/chief-of-staff/scripts \
-          python3 -m unittest -v test_ledger_conformance test_item_store test_ledger_model test_ledger_import 2>&1 \
-          | tee "$log"
-        passed() { grep -cE "\(test_ledger_conformance\.$1(\.[A-Za-z0-9_]+)?\) \.\.\. ok\$" "$log" || true; }
-        sqlite=$(passed SqliteConformance)
-        dynamo=$(passed DynamoLocalConformance)
-        echo "conformance cases passed: SQLite $sqlite, DynamoDB Local $dynamo"
-        if [ "$dynamo" -eq 0 ] || [ "$dynamo" -ne "$sqlite" ]; then
+        export PYTHONPATH=cookbooks/claude-code/files/skills/chief-of-staff/scripts
+        python3 -m unittest -v test_ledger_conformance.SqliteConformance test_item_store test_ledger_model \
+          test_ledger_import 2>&1 | tee "$RUNNER_TEMP/ledger-conformance.log"
+        dynamo="$RUNNER_TEMP/ledger-conformance-dynamodb.log"
+        python3 -m unittest -v test_ledger_conformance.DynamoLocalConformance 2>&1 | tee "$dynamo"
+        if ! grep -qE '^Ran [1-9][0-9]* tests? in ' "$dynamo" || ! grep -qx 'OK' "$dynamo"; then
           echo "the DynamoDB Local fixture did not run every conformance case" >&2
           exit 1
         fi
