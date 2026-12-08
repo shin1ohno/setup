@@ -102,6 +102,24 @@ FleetTest.check("T4-11 without the role roots, the cookbooks only converted entr
   end
 end
 
+# The phase 6 rehearsal on the repository: without pve/, the role files alone
+# keep every cookbook reachable, and each role.json counts. roles/ is a copy, so
+# that one can go; the rest are links.
+def rehearsal
+  Dir.mktmpdir("fleet-audit") do |dir|
+    (Dir.children(FleetTest::REPO) - %w[.git roles]).each { |f| File.symlink("#{FleetTest::REPO}/#{f}", "#{dir}/#{f}") }
+    FileUtils.cp_r("#{FleetTest::REPO}/roles", "#{dir}/roles")
+    yield dir if block_given?
+    audit(dir, "--exclude-entries", "pve")
+  end
+end
+FleetTest.check("T4-11 the repository passes the audit with pve/ excluded, and not without roles/samba-server/role.json") do
+  ok, = rehearsal
+  without, unreachable, = rehearsal { |d| File.delete("#{d}/roles/samba-server/role.json") }
+  puts "     unreachable: #{unreachable.join(", ")}"
+  ok && !without && unreachable.include?("lxc-samba")
+end
+
 FleetTest.positive_controls(__FILE__, [
   ["drop the role roots", AUDIT, "(exclude_pve ? [] : Dir[\"pve/*.rb\"].sort) + ROLE_ROOTS)", "(exclude_pve ? [] : Dir[\"pve/*.rb\"].sort))"],
   ["treat every roles/*/default.rb as a root", AUDIT, "ROLE_ROOTS = Dir[\"roles/*/role.json\"].sort.map { |f| File.join(File.dirname(f), \"default.rb\") }",

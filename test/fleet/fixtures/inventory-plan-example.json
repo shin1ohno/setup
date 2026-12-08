@@ -1,0 +1,173 @@
+{
+  "machines": {
+    "app-1": {
+      "ip": "198.51.100.254",
+      "kind": "appliance",
+      "managed": false,
+      "provides": [
+        {
+          "port": 161,
+          "service": "snmp"
+        },
+        {
+          "port": 514,
+          "service": "syslog"
+        }
+      ]
+    },
+    "host-a": {
+      "converge": {
+        "mode": "push",
+        "user": "root"
+      },
+      "ct_id": 901,
+      "frame": {
+        "mounts": [
+          "/srv/work"
+        ],
+        "nesting": true,
+        "unprivileged": true
+      },
+      "hostnames": [
+        "host-a"
+      ],
+      "ip": "198.51.100.11",
+      "kind": "lxc",
+      "managed": true,
+      "ring": "canary",
+      "roles": [
+        {
+          "role": "dev-workstation"
+        },
+        {
+          "role": "self-heal-loops"
+        },
+        {
+          "params": {
+            "journald_system_max_use": "512M"
+          },
+          "role": "lxc-base"
+        }
+      ],
+      "state": "active"
+    },
+    "host-b": {
+      "converge": {
+        "mode": "push",
+        "user": "root"
+      },
+      "ct_id": 902,
+      "frame": {
+        "mounts": [
+          "/data/elasticsearch"
+        ],
+        "nesting": true,
+        "unprivileged": true
+      },
+      "hostnames": [
+        "host-b"
+      ],
+      "ip": "198.51.100.12",
+      "kind": "lxc",
+      "managed": true,
+      "ring": "default",
+      "roles": [
+        {
+          "role": "elasticsearch-node"
+        },
+        {
+          "params": {
+            "tags": [
+              "lxc",
+              "elasticsearch",
+              "host-b"
+            ]
+          },
+          "role": "elastic-agent"
+        }
+      ],
+      "state": "active"
+    },
+    "host-c": {
+      "converge": {
+        "mode": "push",
+        "user": "root"
+      },
+      "hostnames": [
+        "hv-1"
+      ],
+      "ip": "198.51.100.10",
+      "kind": "pve-host",
+      "managed": true,
+      "ring": "default",
+      "roles": [
+        {
+          "params": {
+            "data_mounts": [
+              {
+                "fstype": "ext4",
+                "options": "defaults,nofail",
+                "path": "/srv/disk1",
+                "uuid": "00000000-0000-4000-8000-000000000001"
+              }
+            ],
+            "service_nic": "nic1"
+          },
+          "role": "pve-hypervisor"
+        },
+        {
+          "role": "dns-watchdog"
+        }
+      ],
+      "state": "active"
+    },
+    "host-d": {
+      "converge": {
+        "mode": "manual"
+      },
+      "hostnames": [
+        "host-d",
+        "host-d-old"
+      ],
+      "kind": "macos",
+      "managed": true,
+      "ring": "early",
+      "state": "active"
+    },
+    "host-e": {
+      "converge": {
+        "mode": "push",
+        "user": "root"
+      },
+      "ct_id": 903,
+      "frame": {
+        "mounts": [],
+        "nesting": false,
+        "unprivileged": true
+      },
+      "hostnames": [
+        "host-e"
+      ],
+      "ip": "198.51.100.13",
+      "kind": "lxc",
+      "managed": true,
+      "ring": "default",
+      "roles": [
+        {
+          "role": "homebridge"
+        }
+      ],
+      "state": "planned"
+    },
+    "phone-1": {
+      "kind": "ios-client",
+      "managed": false
+    }
+  },
+  "schema": 3,
+  "source": {
+    "devices_json_sha256": "006cb18445e441a1958aa43c9056dfee49a19aae7299e5187e09e6e931b9fd26",
+    "renderer_sha256": "4bc8637d473fa889d9ce850b55a85e69a4f0a8e1e4688c54fc6b0223b6bbe5a3",
+    "role_catalog_sha256": "0a3776d1bc6f6b622dcb62c1a6543f4c1283526527250ce01cf415ebf7a76580"
+  }
+}

@@ -471,7 +471,7 @@ MUTATIONS = [
     ('l06_updater_knob', 'bin/worker-profile', "env_set={'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}, env_unset=['CLAUDE_CODE_EFFORT_LEVEL'],", "env_set={}, env_unset=['CLAUDE_CODE_EFFORT_LEVEL'],", 'script:bin/test-worker-profiles:ProfileTest.test_agy_launch_disables_builtin_updater_without_config_write'),
     ('l06_binary_hash', 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/agy.py', "    if binary_stat != doc['executable_stat']:", '    if False:', 'script:bin/test-worker-profiles:ProfileTest.test_agy_launch_disables_builtin_updater_without_config_write'),
     ('l06_frozen_knob', 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/agy.py', "                'env_set': {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'},\n", '', 'script:bin/test-worker-profiles:ProfileTest.test_agy_launch_disables_builtin_updater_without_config_write'),
-    ('l06_config_write', 'bin/worker-profile', "    args.directory.mkdir(mode=0o700)\n    plan_file = args.directory / 'launch-plan.json'", "    args.directory.mkdir(mode=0o700)\n    (Path.home() / '.gemini/antigravity-cli/settings.json').write_text('{}')\n    plan_file = args.directory / 'launch-plan.json'", 'script:bin/test-worker-profiles:ProfileTest.test_agy_launch_disables_builtin_updater_without_config_write'),
+    ('l06_config_write', 'bin/worker-profile', "    args.directory.mkdir(mode=0o700)\n    if kit_text is not None:\n", "    args.directory.mkdir(mode=0o700)\n    (Path.home() / '.gemini/antigravity-cli/settings.json').write_text('{}')\n    if kit_text is not None:\n", 'script:bin/test-worker-profiles:ProfileTest.test_agy_launch_disables_builtin_updater_without_config_write'),
     ('l03_interactive_flag', 'agy.py', "                 '--prompt-interactive', prompt])", '                 prompt])', 'test_agy_dispatch.AgyDispatchTest.test_agy_prompt_and_resume_use_native_flags_once'),
     ('l03_conversation_flag', 'agy.py', "        argv.extend(['--conversation', session])", "        argv.extend(['resume', session])", 'test_agy_dispatch.AgyDispatchTest.test_agy_prompt_and_resume_use_native_flags_once'),
     ('l03_session_uuid', 'agy.py', '    if session is not None and (not isinstance(session, str) or not UUID.fullmatch(session)):', '    if False:', 'test_agy_dispatch.AgyDispatchTest.test_agy_prompt_and_resume_use_native_flags_once'),
@@ -541,7 +541,10 @@ MUTATIONS = [
     ('l19_emitter_blank_line', 'cookbooks/codex-cli/files/generate_config.sh', '  printf \'[projects."%s"]\\n\' "$(toml_project_key "$HOME_DIR")"\n  echo \'trust_level = "trusted"\'\n  echo ""\n', '  printf \'[projects."%s"]\\n\' "$(toml_project_key "$HOME_DIR")"\n  echo \'trust_level = "trusted"\'\n', 'script:bin/test-worker-profiles:ProfileTest.test_full_main_config_output_keeps_current_fixture_bytes'),
     ('l19_main_line', 'cookbooks/codex-cli/files/generate_config.sh', '  # Add trusted projects from the same source used by worker profiles.\n  emit_project_trust\n', "  # Add trusted projects from the same source used by worker profiles.\n  echo '# trust'\n  emit_project_trust\n", 'script:bin/test-worker-profiles:ProfileTest.test_full_main_config_output_keeps_current_fixture_bytes'),
     ('l15_project_only_mode', 'cookbooks/codex-cli/files/generate_config.sh', 'if [ "${1:-}" = "--project-trust" ]; then\n  emit_project_trust\n  exit 0\nfi', 'if [ "${1:-}" = "--project-trust" ]; then\n  exit 0\nfi', 'script:bin/test-worker-profiles-recipe:WorkerProfilesRecipeTest.test_codex_project_trust_has_one_source_and_replaces_stale_entries'),
-    ('l15_profile_append', 'cookbooks/claude-code/worker-profiles.rb', '#{permission_policy}#{project_trust}"', '#{permission_policy}"', 'script:bin/test-worker-profiles-recipe:WorkerProfilesRecipeTest.test_codex_project_trust_has_one_source_and_replaces_stale_entries'),
+    # The profile homes' config.toml (4-space indent, inside the loop) and the
+    # worker home's (2-space indent) carry the same content line.
+    ('l15_profile_append', 'cookbooks/claude-code/worker-profiles.rb', '#{permission_policy}#{project_trust}"\n    owner', '#{permission_policy}"\n    owner', 'script:bin/test-worker-profiles-recipe:WorkerProfilesRecipeTest.test_codex_project_trust_has_one_source_and_replaces_stale_entries'),
+    ('l15_worker_home_append', 'cookbooks/claude-code/worker-profiles.rb', '#{permission_policy}#{project_trust}"\n  owner', '#{permission_policy}"\n  owner', 'script:bin/test-worker-profiles-recipe:WorkerProfilesRecipeTest.test_codex_project_trust_has_one_source_and_replaces_stale_entries'),
     ('l15_shared_main_emitter', 'cookbooks/codex-cli/files/generate_config.sh', '  # Add trusted projects from the same source used by worker profiles.\n  emit_project_trust\n', '  # Add trusted projects from the same source used by worker profiles.\n  echo \'[projects."\'"$HOME_DIR"\'"]\'\n  echo \'trust_level = "trusted"\'\n  echo \'\'\n', 'script:bin/test-worker-profiles-recipe:WorkerProfilesRecipeTest.test_codex_project_trust_has_one_source_and_replaces_stale_entries'),
     ('d07_linear_policy', 'cookbooks/claude-code/files/skills/chief-of-staff/references/linear.md', '  --quota-policy auto-v1 --owner-request-ref /absolute/controller-evidence/owner-request.json \\\n', '  --owner-request-ref /absolute/controller-evidence/owner-request.json \\\n', 'test_agy_dispatch.DeployedExampleTest.test_all_deployed_new_examples_parse_explicit_contract'),
     ('d07_linear_example', 'cookbooks/claude-code/files/skills/chief-of-staff/references/linear.md', 'python3 "$ledger" new --owner', 'python3 "$ledger" create --owner', 'test_agy_dispatch.DeployedExampleTest.test_all_deployed_new_examples_parse_explicit_contract'),
@@ -731,6 +734,9 @@ MIRROR = [
     'bin/instruction-usage',
     'bin/test-worker-profiles',
     'cookbooks/claude-code/files/instructions/generated',
+    # bin/test-worker-profiles deploys the floor from here, and
+    # bin/worker-profile prepare compares the deployed floor with it.
+    'cookbooks/claude-code/files/worker-floor',
     'cookbooks/claude-code/worker-profiles.rb',
     'cookbooks/codex-cli/files/generate_config.sh',
     'bin/test-worker-profiles-recipe',

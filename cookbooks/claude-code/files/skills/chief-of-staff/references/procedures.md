@@ -46,10 +46,9 @@ Every attempt's reason quotes its row in that table and says why
 whenever the row's default harness or profile is not used (dispatch.md, "Model
 and effort per attempt").
 
-For an implementation task on a host with a Method record, read
-`cos/CONTROLLER.md` under the deployed pstack root before `tasks.py new`
-(dispatch.md, "Method routing"); it decides the topic marker and the extra
-brief lines.
+Before `tasks.py new`, declare the events that hold and write the brief's
+`Skills:` line (references/skills.md); `skill_triggers.py check --brief` exits
+0 before launch (dispatch.md, "Skills in briefs").
 
 Tune effort before switching model; escalate by failure type
 (wrong with full context: stronger model; skipped files or tests: more effort),
@@ -342,9 +341,9 @@ Give it no desired verdict.
 Its brief also carries the default negative conditions and the operation limits
 in brief.md ("Reviewer brief").
 
-The reviewer of a task with a Method marker is a new task with its own action
-ID and the Review method line, and its transcripts and GitHub snapshots follow
-`cos/CONTROLLER.md` at every receive, at accept and after the merge.
+At every receive, run `skill_triggers.py record --task-dir <dir> --attempt
+<n>` and put its `skills:` line in the check notes; a violation fails the
+check like any criterion (references/skills.md, "Reading the record").
 
 If a criterion fails, record the specific failure and evidence, then choose an
 appropriate next attempt: actionable correction for a local defect, a different
