@@ -47,7 +47,8 @@ Use [scripts/tasks.py](scripts/tasks.py) for durable task state (Python 3 stdlib
 no provider SDK). The ledger allocates owned terminals and records receipts;
 quality judgment and armed watches remain the controller's responsibility. Once
 at controller start, run [scripts/prune.py](scripts/prune.py) `--terminal --apply`
-in the background to reclaim clones and caches of terminal tasks.
+in the background to reclaim clones and caches of terminal tasks. Unless
+`CLAUDE_CODE_DISABLE_CLAUDE_MDS` is 1 (`bin/cos-controller`), say once: full load.
 
 ### Read when
 
@@ -56,6 +57,7 @@ in the background to reclaim clones and caches of terminal tasks.
 | [references/dispatch.md](references/dispatch.md) | intake, routing, model/effort choice, `auto-v1`, plan/build stages, `observe` |
 | [references/ledger.md](references/ledger.md) | dispatch, ledger ops, inbox, envelopes, checks, merging, pruning |
 | [references/brief.md](references/brief.md) | writing any worker or reviewer brief, negative conditions, plugin evals |
+| [references/skills.md](references/skills.md) | writing a `Skills:` line, owner-named skills, reading a skills record |
 | [references/herdr1-route.md](references/herdr1-route.md) | Herdr 1 route: launch, per-worker wait loop, reason table, close/resume |
 | [references/hc-route.md](references/hc-route.md) | controller verified in Herdr 2 (`hc`): identity, launch, wait, retirement |
 | [references/profiles.md](references/profiles.md) | route derivation, preparing a launch plan (`bin/worker-profile`), route launches, fallback scan |

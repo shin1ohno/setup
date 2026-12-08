@@ -111,12 +111,39 @@
 #      so a root call exits 1 (it aborted every real apm-server apply). The
 #      call must be `runuser -u <beat> -- <beat> keystore ...` on one line.
 #      Includes a self-test of the matcher.
+#  17. [FAIL] host literal in role code (ratchet) — roles/, converge.rb,
+#      lib/fleet/ and fleet/ say what a role is; which machine holds it, and
+#      that machine's address and CT id, come from the inventory. Denied: the
+#      device keys in HOST_KEYS, the OS hostnames of host-profile's FLEET table,
+#      `192.168.`, the LAN's IPv6 prefix, `.home.local`, a CT id and a
+#      `hostname -s` read. Comments are not scanned; heredoc bodies are, with
+#      their `#` lines, because they are file content. Kind and cookbook names
+#      are exempt only where the structure says that they are one (see the
+#      check). config/host-leak-baseline.json holds the leaks that a later
+#      role-split phase removes, by exact line text and count: a leak without
+#      an entry fails, and so does an entry without its leak. Entries only go
+#      away: with --base, an entry or a count that REV does not have fails.
+#  18. [FAIL] roles do not partition the cookbooks — no cookbook is a top-level
+#      include of two assignable roles (roles/<name>/ with a role.json), or of
+#      two bundles (without one). A role that a recipe includes with a literal
+#      include_role is a bundle, so it has no role.json.
 #
-# Usage:  bin/lint-cookbooks   # exit 1 on any FAIL-tier violation (WARN never
-#                              # affects the exit code)
+# Usage:  bin/lint-cookbooks [--base REV]
+#
+# Exits 1 on any FAIL-tier violation; WARN never affects the exit code. --base
+# compares check 17's baseline with the one at REV (CI: the first parent of a
+# pull request's merge commit).
 
 require "json"
+require "open3"
+require "ripper"
 require "set"
+require "strscan"
+
+Encoding.default_external = Encoding::UTF_8 # recipes are UTF-8 under LC_ALL=C too
+
+abort "usage: bin/lint-cookbooks [--base REV]" unless ARGV.empty? || (ARGV.length == 2 && ARGV[0] == "--base")
+BASE_REV = ARGV[1]
 
 REPO_ROOT = File.expand_path("..", __dir__)
 Dir.chdir(REPO_ROOT)
@@ -1339,6 +1366,268 @@ end
       "check 16 self-test: `#{line.strip}` #{expect_hit ? 'was not' : 'was'} " \
       "flagged, expected #{expect_hit ? 'a hit' : 'no hit'} — " \
       "BEAT_KEYSTORE / beat_keystore_as_root? regressed")
+end
+
+# --- check 17: host literal in role code (ratchet) --------------------------
+#
+# Everything starts as scanned text. mask_* blanks the comments and the exempt
+# names in place, so a construct they do not know stays scanned.
+
+LEAK_BASELINE = "config/host-leak-baseline.json"
+
+# Device keys that name one machine. The other keys (weave, samba, roon, ...)
+# are also service names, so denying them would fail correct role code.
+HOST_KEYS = %w[es-0 es-1 es-2 pro-dev pro pve-host mini neo work-pro nrt sh1-cloud].freeze
+
+# The OS hostnames (hostname_override, aliases) of host-profile's FLEET table.
+OS_HOSTNAMES =
+  if File.file?(HOST_PROFILE)
+    File.readlines(HOST_PROFILE).grep_v(/\A\s*#/).join
+        .scan(/"(?:hostname_override|aliases)"\s*=>\s*(\[[^\]]*\]|"[^"]*")/)
+        .flat_map { |(value)| value.scan(/"([^"]+)"/).flatten }
+  else
+    []
+  end
+
+# A key may be part of a longer name (/tailscale/pro-dev-auth-key). `pro` is not
+# a hit inside pro-router, which is a key of its own and a service name.
+HOST_LITERAL = /
+  (?<![A-Za-z0-9])(?!pro-router(?![A-Za-z0-9]))
+  (?:#{HOST_KEYS.sort_by { |k| -k.length }.map { |k| Regexp.escape(k) }.join("|")})(?![A-Za-z0-9])
+  | (?<![A-Za-z0-9])#{Regexp.union(OS_HOSTNAMES.map { |h| /#{Regexp.escape(h)}/i })}(?![A-Za-z0-9])
+  | 192\.168\.
+  | (?i:fd97:b085:767d:)
+  | \.home\.local
+  | hostname\s+-s\b
+  | (?<![A-Za-z0-9])(?i:ct_?ids?|vmid)\b\W{1,6}[1-9]\d{2}\b
+  | \bCT[ ][1-9]\d{2}\b
+  | (?<![A-Za-z0-9])(?i:ct)[_-]?[1-9]\d{2}(?![0-9])
+  | \/lxc\/[1-9]\d{2}(?:\.conf\b|\/)
+  | \bpct\s+[a-z]+\s+[1-9]\d{2}\b
+/x
+
+# The one device key that is also a kind.
+KIND_NAMES = %w[pve-host].freeze
+
+# JSON fields that hold a kind, as paths; "*" is any key or list position, and
+# the last element of a :key path is the key itself.
+KIND_FIELDS = {
+  %r{\Aroles/[^/]+/role\.json\z} => [[:value, "platforms", "*"], [:value, "baseline", "kind", "*"]],
+  %r{\Aroles/catalog\.json\z} => [[:value, "roles", "*", "platforms", "*"], [:value, "roles", "*", "baseline", "kind", "*"]],
+  %r{\Afleet/pinned-roles\.json\z} => [[:key, "machines_by_kind", "*"], [:key, "roles", "*", "*"]],
+}.freeze
+CONSUMES_LINES = [:value, "consumes", "*", "lines", "*"].freeze
+
+# Generated files: a hit there is fixed in its source, never baselined.
+GENERATED = %w[roles/catalog.json fleet/pinned-roles.json fleet/pin.json].freeze
+
+INCLUDE_DIRS = { "include_cookbook" => "cookbooks", "include_platform_cookbook" => "cookbooks", "include_role" => "roles" }.freeze
+
+def blank(bytes, offset, length)
+  bytes[offset, length] = " " * length
+end
+
+# Comments, and the cookbook or role name in the literal argument of an include
+# whose target exists; a ::recipe part stays scanned.
+def mask_ruby(src)
+  out = src.b
+  starts = [0]
+  src.each_line { |l| starts << starts.last + l.bytesize }
+  tokens = Ripper.lex(src).map { |(line, col), type, text, _| [starts[line - 1] + col, type, text] }
+  tokens.each do |offset, type, text|
+    blank(out, offset, text.chomp.bytesize) if %i[on_comment on_embdoc_beg on_embdoc on_embdoc_end].include?(type)
+  end
+  tokens.reject { |t| %i[on_sp on_lparen].include?(t[1]) }.each_cons(4) do |call, open, arg, close|
+    dir = INCLUDE_DIRS[call[2]]
+    next unless dir && call[1] == :on_ident
+    next unless [open, arg, close].map { |t| t[1] } == %i[on_tstring_beg on_tstring_content on_tstring_end]
+    name = arg[2].split("::").first
+    blank(out, arg[0], name.bytesize) if File.directory?("#{dir}/#{name}")
+  end
+  out
+end
+
+# Yields [:key or :value, *path], the byte offset and the raw text of every
+# string of a valid JSON document.
+def each_json_string(src)
+  scanner = StringScanner.new(src.b)
+  path = [] # one element per open container: the current key, or "*" in a list
+  in_key = false
+  until scanner.eos?
+    if scanner.skip(/"((?:[^"\\]|\\.)*)"/n)
+      text = scanner[1].dup.force_encoding("UTF-8")
+      path[-1] = text if in_key
+      yield [in_key ? :key : :value, *path], scanner.pos - scanner.matched_size + 1, text
+    else
+      case scanner.getch
+      when "{" then path.push(nil) && in_key = true
+      when "[" then path.push("*") && in_key = false
+      when "}", "]" then path.pop && in_key = false
+      when ":" then in_key = false
+      when "," then in_key = path.last != "*"
+      end
+    end
+  end
+end
+
+def field?(path, pattern)
+  path.length == pattern.length && path.zip(pattern).all? { |a, b| b == "*" || a == b }
+end
+
+# Kind names in kind fields, and the cookbook name in a consumes[].lines path.
+def mask_json(file, src)
+  out = src.b
+  begin
+    JSON.parse(src)
+  rescue JSON::ParserError
+    return out
+  end
+  kinds = KIND_FIELDS.select { |files, _| file.match?(files) }.values.flatten(1)
+  each_json_string(src) do |path, offset, text|
+    if KIND_NAMES.include?(text) && kinds.any? { |f| field?(path, f) }
+      blank(out, offset, text.bytesize)
+    elsif field?(path, CONSUMES_LINES) && File.basename(file) == "role.json"
+      dir = text[%r{\Acookbooks/[^/]+(?=/)}]
+      blank(out, offset, dir.bytesize) if dir && File.directory?(dir)
+    end
+  end
+  out
+end
+
+# [line number, line, denied literals] of every line with a host literal.
+def host_leaks(file)
+  src = File.read(file).scrub # a binary asset must not stop the scan
+  masked =
+    case File.extname(file)
+    when ".rb" then mask_ruby(src)
+    when ".json" then mask_json(file, src)
+    else src.b.gsub(/^[ \t]*#.*$/n) { |c| " " * c.length }
+    end
+  src.lines.zip(masked.force_encoding("UTF-8").lines).each_with_index.filter_map do |(line, code), i|
+    hits = code.scan(HOST_LITERAL).uniq
+    [i + 1, line.strip, hits] unless hits.empty?
+  end
+end
+
+# {[file, line text] => count} of a baseline's text.
+def read_leak_baseline(json, bucket)
+  groups = JSON.parse(json).fetch("leaks")
+  groups.each_with_object(Hash.new(0)) do |g, allowed|
+    ok = g["lines"].is_a?(Hash) && !g["lines"].empty? && g["lines"].values.all? { |n| n.is_a?(Integer) && n.positive? } &&
+         %w[file removed_by reason].all? { |k| g[k].is_a?(String) && !g[k].strip.empty? }
+    add(bucket, LEAK_BASELINE, 1, "the group of #{g["file"].inspect} needs file, removed_by, reason and lines {text: count >= 1} (check 17)") unless ok
+    add(bucket, LEAK_BASELINE, 1, "#{g["file"]} is generated: fix its source instead of listing it (check 17)") if GENERATED.include?(g["file"])
+    g["lines"].each { |text, n| allowed[[g["file"], text]] += n } if ok
+  end
+rescue JSON::ParserError, KeyError => e
+  add(bucket, LEAK_BASELINE, 1, "cannot read the baseline: #{e.message.lines.first.strip} (check 17)")
+  {}
+end
+
+# The baseline's text at a revision; nil when the revision has no such file.
+def leak_baseline_at(rev)
+  listed, status = Open3.capture2e("git", "ls-tree", "--name-only", "#{rev}^{commit}", "--", LEAK_BASELINE)
+  abort "lint-cookbooks: cannot read --base #{rev}: #{listed.strip}" unless status.success?
+  return if listed.empty?
+
+  text, status = Open3.capture2("git", "show", "#{rev}:#{LEAK_BASELINE}")
+  abort "lint-cookbooks: cannot read #{LEAK_BASELINE} at #{rev}" unless status.success?
+  text.force_encoding("UTF-8")
+end
+
+leak_files = Dir.glob(["roles/**/*", "lib/fleet/**/*", "fleet/**/*", "converge.rb"], File::FNM_DOTMATCH).select { |f| File.file?(f) }.sort
+leaks = leak_files.flat_map { |f| host_leaks(f).map { |leak| [f, *leak] } }.group_by { |f, _, text, _| [f, text] }
+baseline_text = File.file?(LEAK_BASELINE) ? File.read(LEAK_BASELINE) : ""
+allowed_leaks = read_leak_baseline(baseline_text, violations)
+baseline_line = ->(text) { (baseline_text.lines.index { |l| l.include?(JSON.generate(text)) } || 0) + 1 }
+
+leaks.each do |key, found|
+  allowed = allowed_leaks.fetch(key, 0)
+  next if found.length <= allowed
+
+  found.each do |file, lineno, _, hits|
+    add(violations, file, lineno,
+        "host literal #{hits.map(&:inspect).join(", ")} in role code" \
+        "#{" (#{found.length} such lines, #{allowed} in the baseline)" if allowed.positive?}. " \
+        "Take the value from a role parameter or a derived fact in role.json; " \
+        "#{LEAK_BASELINE} is only for leaks that predate this check (check 17)")
+  end
+end
+
+allowed_leaks.each do |(file, text), allowed|
+  found = leaks.fetch([file, text], []).length
+  next if found >= allowed
+
+  add(violations, LEAK_BASELINE, baseline_line.call(text),
+      "#{file} has #{found} line(s) `#{text}`, the baseline says #{allowed}. " \
+      "Lower the count or delete the entry: the baseline only shrinks (check 17)")
+end
+
+if BASE_REV && (base_text = leak_baseline_at(BASE_REV))
+  base_leaks = read_leak_baseline(base_text, violations)
+  allowed_leaks.each do |key, allowed|
+    before = base_leaks.fetch(key, 0)
+    next if allowed <= before
+
+    add(violations, LEAK_BASELINE, baseline_line.call(key[1]),
+        "#{key[0]} `#{key[1]}`: count #{allowed}, #{before} at #{BASE_REV}. The baseline " \
+        "only shrinks: remove the host literal instead of listing it (check 17)")
+  end
+end
+
+# --- check 18: roles partition the cookbooks --------------------------------
+
+# A method on one line: `def x; 1; end`, or the endless `def x = 1`.
+ONE_LINE_DEF = /\A\s*def\b[^#]*\bend\s*(?:#|$)|\A\s*def\s+[\w.]+[?!]?(?:\s*\(.*\)\s*|\s+)=(?![=~>])/
+
+# [line number, name] of every top-level literal include; comments and method
+# bodies are skipped.
+def top_level_includes(path, methods)
+  defs = []
+  File.readlines(path).each_with_index.flat_map do |raw, i|
+    indent = raw[/\A */].length
+    next [] if raw =~ ONE_LINE_DEF
+
+    if raw =~ /\A\s*def\b/
+      defs.push(indent)
+    elsif raw =~ /\A\s*end\b/ && defs.last == indent
+      defs.pop
+    end
+    next [] if !defs.empty? || raw =~ /\A\s*#/
+
+    raw.scan(/\b(?:#{methods})[ (]+["']([^"']+)["']/).map { |(name)| [i + 1, name.split("::").first] }
+  end
+end
+
+assignable = Dir["roles/*/role.json"].map { |f| File.basename(File.dirname(f)) }.to_set
+
+(recipe_files + ["claude-cloud.rb", "converge.rb"].select { |f| File.file?(f) }).each do |file|
+  File.foreach(file).with_index(1) do |raw, lineno|
+    next if raw =~ /\A\s*#/
+
+    raw.scan(/\binclude_role[ (]+["']([^"']+)["']/) do |(name)|
+      role = name.split("::").first
+      next unless assignable.include?(role)
+
+      add(violations, file, lineno,
+          "include_role #{role.inspect} makes roles/#{role} a bundle, but it has a role.json. " \
+          "Assignable roles are assigned by the inventory, never included (check 18)")
+    end
+  end
+end
+
+role_owner = {}
+Dir["roles/*/default.rb"].sort.each do |body|
+  role = File.basename(File.dirname(body))
+  group = assignable.include?(role) ? "assignable role" : "bundle"
+  top_level_includes(body, "include_cookbook|include_platform_cookbook").each do |lineno, cookbook|
+    owner = (role_owner[[group, cookbook]] ||= role)
+    next if owner == role
+
+    add(violations, body, lineno,
+        "cookbook #{cookbook.inspect} is already a top-level include of the #{group} #{owner.inspect}. " \
+        "A cookbook belongs to one #{group}: move the include, or split the cookbook (check 18)")
+  end
 end
 
 # --- report ----------------------------------------------------------------

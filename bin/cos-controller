@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Start a Chief of Staff controller on the minimal load (SH1-608 S8).
+
+Composes the worker floor plus the controller kits core-controller, memory,
+delegation and ja-writing (bin/worker-profile compose --controller), writes the
+result once per content to <state-dir>/controller-<sha12>.md, and replaces this
+process with
+
+  CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 claude --append-system-prompt-file <file> [claude args] /chief-of-staff
+
+The normal start (`claude`, then /chief-of-staff, with the full CLAUDE.md load)
+is unchanged; chief-of-staff SKILL.md says "full load" when the switch is not set.
+Use this launcher only after a canary of the controller route (owner decision,
+minimal-load-2026-12-08). --dry-run prints the launch as JSON and starts nothing.
+"""
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+KITS = "core-controller:controller,memory:controller,delegation:controller,ja-writing:controller"
+DEFAULT_STATE = "~/.local/state/chief-of-staff/controller"
+
+
+def worker_profile():
+    loader = importlib.machinery.SourceFileLoader("worker_profile", str(BIN / "worker-profile"))
+    spec = importlib.util.spec_from_loader("worker_profile", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--state-dir", default=DEFAULT_STATE)
+    parser.add_argument("--dry-run", action="store_true", help="print the launch; start nothing")
+    parser.add_argument("claude_args", nargs="*", help="extra claude options, after --")
+    args = parser.parse_args(argv)
+    profile = worker_profile()
+    kits = profile.load_kits()
+    chosen = profile.select_kits(kits, extra=profile.pairs(KITS), controller=True)
+    data = profile.compose(profile.SOURCES, "claude", chosen, kits)
+    sha = hashlib.sha256(data).hexdigest()
+    state = Path(os.path.expanduser(args.state_dir))
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    target = state / ("controller-%s.md" % sha[:12])
+    if not target.exists():
+        with target.open("xb") as stream:
+            stream.write(data)
+    elif target.read_bytes() != data:
+        print("cos-controller: %s exists with other content" % target, file=sys.stderr)
+        return 1
+    claude = shutil.which("claude") or "claude"
+    argv_out = [claude, "--append-system-prompt-file", str(target), *args.claude_args, "/chief-of-staff"]
+    env_set = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}
+    if args.dry_run:
+        print(json.dumps(dict(argv=argv_out, env_set=env_set, file=str(target), kits=[n for n, _ in chosen],
+                              kits_sha=sha, bytes=len(data))))
+        return 0
+    os.execve(claude, argv_out, dict(os.environ, **env_set))
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
