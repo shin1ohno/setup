@@ -692,6 +692,9 @@ jobs:
         # Both suites end with positive controls.
         ruby test/fleet/pin_test.rb
         ruby test/fleet/compare_shim_test.rb
+        # The es-* addresses of host-profile against an inventory, and
+        # fleet-plan's default source, the pin (role split phase 5).
+        ruby test/fleet/check_identity_test.rb
 
     - name: Role files fit the pinned inventory (fleet-pin verify --offline)
       env:
@@ -743,6 +746,16 @@ jobs:
         # of the given SHA (never git pull), AWS_PROFILE=pve-bootstrap-ssm for
         # mitamae, refusals, per-host failure, the runner's lock.
         bash test/bin/apply-pve-lxcs.sh
+
+    - name: fleet-apply scenarios (role split phase 5, T5-7)
+      run: |
+        # Runs the PRODUCTION bin/fleet-apply, bin/fleet-verify and
+        # bin/fleet-self with real git on a local origin and stand-ins for
+        # pct, aws, apt-get, hostname and mitamae: which body and CT id it
+        # trusts, the checks before mitamae, dry runs, --legacy, and
+        # --bootstrap on a CT without git, jq or aws. Ends with positive
+        # controls.
+        bash test/bin/fleet-apply.sh
 
     - name: bootstrap-lxc-creds seed scenarios (role split T4)
       run: |
