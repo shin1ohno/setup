@@ -5,8 +5,14 @@ Classes reported (a task never closes itself; a controller session asks the owne
   merged-pr     non-terminal task whose recorded pull requests are all MERGED
   stale         needs-user task with no ledger update for --stale-hours
   linear-lag    `linear-audit` task mismatch (needs --owner), plus parents whose children are all closed
+With an hc --owner (hc:<namespace>#<terminal>), it also reads the read-only
+`tasks.py retirable`, which starts from hc and reads any ledger root a worker names:
+  retirement-due  a worker the owner should retire now (retire-now, retire-finished, retire-outside)
+  orphan-worker   a worker whose owner terminal is finished or absent, in any root (adopt it first)
+  outside-open    an outside-the-ledger worker of the owner, settled for --outside-hours, with no outcome
+An hc error leaves these out and records `retirement_error` in the report.
 Writes <state>/reconcile-report.json atomically and prints one summary line.
-Runs `tasks.py list` / `linear-audit` (offline) and `gh pr view`; changes nothing else.
+Runs `tasks.py list` / `linear-audit` / `retirable` (offline) and `gh pr view`; changes nothing else.
 """
 
 import argparse
@@ -18,7 +24,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tasks import TERMINAL, root_dir  # noqa: E402
+from tasks import RETIRE_CLASSES, TERMINAL, hc_owner, root_dir  # noqa: E402
 
 TASKS = Path(__file__).with_name("tasks.py")
 
@@ -50,6 +56,25 @@ def scan(tasks, pr_state, now, stale_hours):
     return findings
 
 
+def retirement_findings(report, now, outside_hours):
+    """Findings from one `tasks.py retirable` report: what is due, orphaned or left open."""
+    findings = []
+    now_ms = now.timestamp() * 1000
+    for row in report["terminals"]:
+        base = {"address": row["address"], "terminal_class": row["class"], "task": row["task_id"],
+                "state": row["task_state"], "command": row["next"]}
+        if row["class"] in RETIRE_CLASSES:
+            findings.append({"class": "retirement-due", **base})
+        elif row["class"] == "orphan":
+            findings.append({"class": "orphan-worker", **base, "root": row["root"], "owner": row["owner"],
+                             "owner_state": row["owner_state"]})
+        elif row["class"] == "outside-open" and isinstance(row.get("since_ms"), int):
+            age = (now_ms - row["since_ms"]) / 3600000
+            if age >= outside_hours:
+                findings.append({"class": "outside-open", **base, "age_hours": round(age)})
+    return findings
+
+
 def read_tasks(root):
     """Every task.json under the state directory, any owner; unreadable ones are skipped."""
     tasks = []
@@ -70,17 +95,30 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--owner", help="verified controller owner; adds the owner-scoped linear-audit")
     parser.add_argument("--stale-hours", type=float, default=72)
+    parser.add_argument("--outside-hours", type=float, default=6,
+                        help="report an outside-the-ledger worker left without an outcome this long")
     args = parser.parse_args(argv)
+    now = datetime.now(timezone.utc)
     tasks = read_tasks(root_dir())
-    findings = scan(tasks, gh_pr_state, datetime.now(timezone.utc), args.stale_hours)
-    parents = []
+    findings = scan(tasks, gh_pr_state, now, args.stale_hours)
+    parents, retirement_error = [], None
     if args.owner:
         audit = run_json("linear-audit", "--owner", args.owner)
         findings += [{"class": "linear-lag", **item} for item in audit["tasks"]]
         parents = [p["parent"] for p in audit["parents"]]
-    report = {"generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        namespace = hc_owner(args.owner)
+        if namespace:
+            try:
+                retirable = run_json("retirable", "--owner", args.owner, "--hc-session", namespace[0])
+                findings += retirement_findings(retirable, now, args.outside_hours)
+            except (subprocess.CalledProcessError, ValueError, KeyError, TypeError) as error:
+                detail = getattr(error, "stderr", None) or str(error)
+                retirement_error = "%s: %s" % (type(error).__name__, detail.strip()[:300])
+    report = {"generated_at": now.isoformat(timespec="seconds"),
               "owner": args.owner, "tasks_scanned": len(tasks), "findings": findings,
               "parents_to_review": parents}
+    if retirement_error:
+        report["retirement_error"] = retirement_error
     path = root_dir() / "reconcile-report.json"
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(report, ensure_ascii=False, indent=1))
