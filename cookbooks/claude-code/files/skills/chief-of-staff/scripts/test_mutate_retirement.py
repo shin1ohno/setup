@@ -6,7 +6,10 @@ Usage: python3 test_mutate_retirement.py --output /absolute/new/directory [--gat
 Rows N01-N14 follow plan 87a217115737471b section 7: each removes one guard of
 `tasks.py retirable`, `retire-worker.sh`, `takeover.py --include-retirement-due`
 or the retirement Stop hook, in a copy of cookbooks/claude-code, and runs the one
-test that must catch it. A row counts as killed only when that test FAILS on an
+test that must catch it. Rows N15-N30 add the gates review e11d7ad4783b4811
+named (N3) and the attempt-2 gates: the prune check retirable shares with
+placement-prune (B1), the inspect step (N1), the hc ls pre-filter (N2), the
+substituted proof provider (N4) and the literal owner key (N7). A row counts as killed only when that test FAILS on an
 assertion (no error, import failure or timeout). The shared retirement gate's own
 rows (P01-P07) live in test_mutate_worker_placement.py. Fixtures and fake hc only:
 nothing here reads or changes a real terminal or ledger.
@@ -29,6 +32,11 @@ RETIRE = 'test_retire_worker.RetireWorkerTest.'
 HOOK = 'test_watch.HookSuiteTest.test_retirement_hook'
 SCRIPT = 'retire-worker.sh'
 RUBY_HOOK = 'cookbooks/claude-code/files/hooks/warn-cos-retirement-due.rb'
+RUBY_HELPER = 'cookbooks/claude-code/files/hooks/cos-watch-status.rb'
+PRUNE = 'test_retirable.RetirablePruneTest.'
+INVENTORY = 'test_retirable.InventoryConsistencyTest.'
+CLI = 'test_retirable.RetirableCliTest.'
+TAKEOVER = 'test_takeover.RetirementDueTakeoverTest.'
 GATES = []
 
 
@@ -93,6 +101,71 @@ gate('N13-takeover-owner-live', 'retirement_due', "state == 'live'",
      module='takeover.py')
 gate('N14-root-allow-list', 'allowed_root', 'base in resolved.parents',
      RETIRABLE + 'test_t14_worker_root_is_read_from_its_argv_within_the_allow_list', 'True')
+# Review N3: gates of attempt 1 that had no mutant.
+gate('N15-address-proof', 'retirable',
+     'placement.proof_owner(proof) != owner or proof.get("server", session) != session '
+     'or str(proof.get("terminal_id", mine[1])) != mine[1]',
+     CLI + 'test_t17_address_mode_requires_the_verified_caller')
+gate('N16a-hidden-finished', 'hc_inventory', 'listed.get("hidden_finished") != 0',
+     INVENTORY + 'test_n3_incomplete_duplicate_or_changing_lists_raise')
+gate('N16b-duplicate', 'hc_inventory', 'key in states',
+     INVENTORY + 'test_n3_incomplete_duplicate_or_changing_lists_raise')
+gate('N16c-ls-get-state', 'hc_inventory', 'detail.get("state") != states[key]',
+     INVENTORY + 'test_n3_incomplete_duplicate_or_changing_lists_raise')
+gate('N16d-ls-get-name', 'hc_inventory', 'detail.get("name") != names[key]',
+     INVENTORY + 'test_n3_incomplete_duplicate_or_changing_lists_raise')
+gate('N16e-hc-socket', 'hc_inventory', '"HC_SOCKET" in os.environ',
+     INVENTORY + 'test_n3_incomplete_duplicate_or_changing_lists_raise')
+gate('N17-state-ambiguous', 'classify_terminal', 'terminal.get("state") not in ("live", "finished")',
+     INVENTORY + 'test_n3_a_terminal_neither_live_nor_finished_is_ambiguous')
+gate('N18a-takeover-namespace', 'retirement_due', 'found.group(1) != mine.group(1)',
+     TAKEOVER + 'test_t29_a_live_owner_terminal_is_refused_and_nothing_moves', module='takeover.py')
+gate('N18b-takeover-gate-pass', 'retirement_due', 'row.get("gate") == "pass"',
+     TAKEOVER + 'test_t28_moves_terminal_tasks_whose_worker_is_due_from_an_absent_owner', 'True', module='takeover.py')
+gate('N18c-takeover-root', 'retirement_due', 'Path(row["root"]).resolve() == root',
+     TAKEOVER + 'test_t28_moves_terminal_tasks_whose_worker_is_due_from_an_absent_owner', 'True', module='takeover.py')
+gate('N18d-takeover-owner', 'retirement_due', 'row.get("owner") == source',
+     TAKEOVER + 'test_t28_moves_terminal_tasks_whose_worker_is_due_from_an_absent_owner', 'True', module='takeover.py')
+text_gate('N19a-outside-session-name', SCRIPT, '[[ "$session" =~ ^[A-Za-z0-9_.-]+$ && ', '[[ ',
+          RETIRE + 'test_t22_outside_arguments_and_ledger_classes_are_refused')
+text_gate('N19b-outside-owner-address', SCRIPT, '\n        && "${owner:${#prefix}}" =~ ^t[0-9a-z]+$ ]]', ' ]]',
+          RETIRE + 'test_t22_outside_arguments_and_ledger_classes_are_refused')
+text_gate('N20-hook-stop-hook-active', RUBY_HOOK, '  return if payload["stop_hook_active"]\n', '', HOOK)
+text_gate('N21-helper-worker-session', RUBY_HELPER, '    return false if env["COS_WORKER_TASK_ID"].to_s != ""\n', '',
+          HOOK)
+# Review B1: retirable runs placement-prune's read-only preconditions (shared code, not a copy).
+gate('N22a-prune-check-called', 'retirable', 'prune_check(candidates, owner, session, seen)',
+     PRUNE + 'test_t44_recurring_block_case_is_gate_blocked_prune', 'None')
+gate('N22b-prune-check-called-hook', 'retirable', 'prune_check(candidates, owner, session, seen)', HOOK, 'None')
+gate('N23-prune-tab', 'prune_check', 'backend.prune_tab(document, member)',
+     PRUNE + 'test_t44_each_prune_refusal_makes_the_row_gate_blocked_prune', 'None')
+gate('N24-prune-terminal-identity', 'prune_check', 'backend.prune_check(member, finished=False)',
+     PRUNE + 'test_t44_each_prune_refusal_makes_the_row_gate_blocked_prune', 'None')
+gate('N25-snapshot-read-only', 'SnapshotHc.call', 'tuple(args[:2]) not in self.READS',
+     PRUNE + 'test_t44_the_prune_check_backend_refuses_every_write')
+gate('N26a-shared-anchor', 'prune_preconditions', "backend.anchor_ok(group['anchor'],anchor)",
+     PRUNE + 'test_t44_each_prune_refusal_makes_the_row_gate_blocked_prune', 'None', module='placement.py')
+gate('N26b-shared-controller-space', 'prune_preconditions',
+     "member['workspace_id'] in (controller_spaces(root,backend,inventory) if spaces is None else spaces)",
+     PRUNE + 'test_t44_each_prune_refusal_makes_the_row_gate_blocked_prune', module='placement.py')
+gate('N26c-shared-generation', 'prune_preconditions',
+     "history_group(registry,member['group_key'],member['generation'])",
+     PRUNE + 'test_t44_each_prune_refusal_makes_the_row_gate_blocked_prune',
+     "registry['groups'][member['group_key']]", module='placement.py')
+text_gate('N27a-quick-scan-reads-nothing', 'placement.py', "records = _task_records(root) if quick else",
+          "records = iter(()) if quick else", PRUNE + 'test_t44_each_prune_refusal_makes_the_row_gate_blocked_prune')
+gate('N27b-quick-scan-refusals', '_task_records', 'first or not plain or not regular or len(data) != info.st_size',
+     PRUNE + 'test_t44_quick_controller_scan_matches_the_full_scan', 'first', module='placement.py')
+# Review N1, N2, N4.
+text_gate('N28-inspect-not-cancel', 'tasks.py', '    return "inspect"\n', '    return "cancel"\n',
+          RETIRABLE + 'test_t12_queued_running_or_retry_worker_is_inspect_never_a_cancellation')
+text_gate('N29a-prefilter-removed', RUBY_HELPER, '    return nil unless own_workers?(env, deadline)\n', '', HOOK)
+text_gate('N29b-prefilter-unlisted-skips', RUBY_HELPER,
+          '    return true unless data["hidden_finished"] == 0',
+          '    return false unless data["hidden_finished"] == 0', HOOK)
+text_gate('N29c-prefilter-any-parent', RUBY_HELPER, 't["parent"] == me && ', '', HOOK)
+text_gate('N30-address-substituted-proof', 'tasks.py', 'proof = placement.resolve_helper_caller("resolve")',
+          'proof = placement.caller_proof(owner)', CLI + 'test_t17_address_mode_refuses_a_substituted_proof_provider')
 
 
 def main():

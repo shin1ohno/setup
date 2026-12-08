@@ -525,6 +525,7 @@ class RetirementDueTakeoverTest(unittest.TestCase):
         self.blocked = self.terminal_task("Accepted and reported, gate blocked")
         self.elsewhere = self.terminal_task("Accepted and reported, worker of another root")
         self.idle = self.terminal_task("Accepted and reported, no worker")
+        self.stranger = self.terminal_task("Accepted and reported, worker of another dead owner")
         root = str(self.state.resolve())
         row = dict(**{"class": "orphan"}, owner=OLD_HC, owner_state="absent", gate="pass", root=root)
         (self.base / "retirable.json").write_text(json.dumps({"terminals": [
@@ -532,6 +533,7 @@ class RetirementDueTakeoverTest(unittest.TestCase):
             dict(row, address="t4s", task_id=self.blocked, gate="observe"),
             dict(row, address="t4u", task_id=self.elsewhere, root=str(self.base / "other-root")),
             dict(row, **{"class": "foreign"}, address="t4z", task_id=self.idle, owner_state="live"),
+            dict(row, address="t4v", task_id=self.stranger, owner="hc:default#t46"),
         ]}))
 
     def ledger(self, *args):
@@ -558,7 +560,7 @@ class RetirementDueTakeoverTest(unittest.TestCase):
 
     def owners(self):
         return {task: self.ledger("show", task)["task"]["owner"]
-                for task in (self.open, self.due, self.blocked, self.elsewhere, self.idle)}
+                for task in (self.open, self.due, self.blocked, self.elsewhere, self.idle, self.stranger)}
 
     def takeover(self, *extra):
         result = subprocess.run([sys.executable, str(self.script), "--from", OLD_HC, "--to", NEW_HC,
@@ -584,7 +586,7 @@ class RetirementDueTakeoverTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["moved"], 2)
         self.assertEqual(self.owners(), {self.open: NEW_HC, self.due: NEW_HC, self.blocked: OLD_HC,
-                                         self.elsewhere: OLD_HC, self.idle: OLD_HC})
+                                         self.elsewhere: OLD_HC, self.idle: OLD_HC, self.stranger: OLD_HC})
         self.assertEqual(self.lines("retirable.log")[-1],
                          ["retirable", "--owner", NEW_HC, "--hc-session", "default"])
         self.assertEqual(self.lines("hc.log")[-1], ["default", "get", "--json", "t45"])
@@ -609,13 +611,23 @@ class RetirementDueTakeoverTest(unittest.TestCase):
                                 env=self.env, text=True, capture_output=True, timeout=60)
         self.assertEqual(herdr1.returncode, 1)
         self.assertIn("hc owner", json.loads(herdr1.stderr)["error"])
+        # Review N3: --from and --to in two hc namespaces is refused even for a verified caller.
+        other = "hc:other#t3j"
+        (self.base / "other-caller").mkdir()
+        env = dict(self.env, COS_CALLER_CONTEXT=fixture_caller(self.base / "other-caller", other))
+        split = subprocess.run([sys.executable, str(self.script), "--from", OLD_HC, "--to", other, "--note", "x",
+                                "--include-retirement-due", "--dry-run"],
+                               env=env, text=True, capture_output=True, timeout=60)
+        self.assertEqual(split.returncode, 1, split.stdout)
+        self.assertIn("one namespace", json.loads(split.stderr)["error"])
+        self.assertEqual(self.owners(), before)
 
     def test_t30_without_the_flag_terminal_tasks_stay(self):
         result = self.takeover()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["moved"], 1)
         self.assertEqual(self.owners(), {self.open: NEW_HC, self.due: OLD_HC, self.blocked: OLD_HC,
-                                         self.elsewhere: OLD_HC, self.idle: OLD_HC})
+                                         self.elsewhere: OLD_HC, self.idle: OLD_HC, self.stranger: OLD_HC})
         self.assertEqual((self.lines("retirable.log"), self.lines("hc.log")), ([], []))
 
 
