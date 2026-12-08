@@ -599,6 +599,8 @@ class Inventory(Disk):
 
 
 TRAILING = ".:,;!?'\"\\"
+PATH_MAX = 4096  # no longer citation can name a file (Linux PATH_MAX)
+CUTS = 16  # cut points tried per citation, from the left
 # Where a path joined by non-ASCII punctuation (`a.log、/b.log`) or a JSON escape
 # (`\\"/b.json`) starts; zero-width, so a long non-ASCII run is scanned once.
 JOINED = re.compile(r"(?:(?<=[^\x00-\x7f])|(?<=\\.))(?=~?/)")
@@ -607,7 +609,8 @@ JOINED = re.compile(r"(?:(?<=[^\x00-\x7f])|(?<=\\.))(?=~?/)")
 def tokens(text):
     for match in PATH_TOKEN.finditer(text):
         whole = match.group(0)
-        pieces = [whole] + [whole[m.start():] for m in JOINED.finditer(whole)]
+        pieces = [whole[:PATH_MAX]] + [whole[m.start():m.start() + PATH_MAX]
+                                       for m in JOINED.finditer(whole)]
         for token in pieces:
             token = token.rstrip(TRAILING)
             tail = token[-64:]  # a citation suffix is short; bound the anchored search
@@ -619,12 +622,14 @@ def tokens(text):
 def cited_file(disk, raw):
     """The regular file a citation names: raw itself, else its longest prefix that ends
     before a `:`, `#` or backslash, or before the first non-ASCII character
-    (`f.rb:212:in`, `f.json\\n`, `f.py）。`), or None."""
+    (`f.rb:212:in`, `f.json\\n`, `f.py）。`), or None. Only the first PATH_MAX characters
+    and CUTS cut points count, so a long colon-laden line costs a bounded number of looks."""
+    raw = raw[:PATH_MAX]
     for whole in dict.fromkeys([raw, raw.rstrip(TRAILING)]):
         if whole and disk.file(Path(whole)) is not None:
             return Path(whole)
     wide = next((i for i, c in enumerate(raw) if ord(c) > 127), len(raw))
-    cuts = [i for i, c in enumerate(raw[:wide]) if c in ":#\\"] + [wide] * (wide < len(raw))
+    cuts = [i for i, c in enumerate(raw[:wide]) if c in ":#\\"][:CUTS] + [wide] * (wide < len(raw))
     for cut in sorted(cuts, reverse=True):
         head = raw[:cut].rstrip(TRAILING)
         if head and disk.file(Path(head)) is not None:
