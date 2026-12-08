@@ -599,14 +599,15 @@ class Inventory(Disk):
 
 
 TRAILING = ".:,;!?'\"\\"
-# Paths joined by non-ASCII punctuation (`a.log、/b.log`) or JSON escapes (`\\"/b.json\\"`).
-JOINED = re.compile(r"(?:[^\x00-\x7f]+|\\.)(?=~?/)")
+# Where a path joined by non-ASCII punctuation (`a.log、/b.log`) or a JSON escape
+# (`\\"/b.json`) starts; zero-width, so a long non-ASCII run is scanned once.
+JOINED = re.compile(r"(?:(?<=[^\x00-\x7f])|(?<=\\.))(?=~?/)")
 
 
 def tokens(text):
     for match in PATH_TOKEN.finditer(text):
         whole = match.group(0)
-        pieces = [whole] + [whole[m.end():] for m in JOINED.finditer(whole)]
+        pieces = [whole] + [whole[m.start():] for m in JOINED.finditer(whole)]
         for token in pieces:
             token = token.rstrip(TRAILING)
             tail = token[-64:]  # a citation suffix is short; bound the anchored search

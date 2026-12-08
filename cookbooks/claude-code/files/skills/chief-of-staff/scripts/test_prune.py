@@ -534,7 +534,7 @@ class WorkerTreeTest(PruneTest):
         task_dir = self.task(self.id, ended_days_ago=8)
         cited = self.write(task_dir / "build" / "out.txt", "kept\n")
         age(task_dir / "build", 9)
-        (task_dir / "dump.log").write_text("A" * 150000 + f" {cited}\n")
+        (task_dir / "dump.log").write_text("A" * 150000 + f" {cited}" + "あ" * 50000 + "x\n")
         (task_dir / "blob.txt").write_bytes(b"\0" + b"B" * 150000)
         started = time.monotonic()
         out = self.run_prune(self.id, "--apply")
