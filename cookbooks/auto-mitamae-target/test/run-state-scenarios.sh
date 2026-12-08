@@ -86,7 +86,7 @@ cat > "$T/hostbin/hostname" <<'STUB'
 #!/bin/bash
 case "$1" in
     -s) echo "$FAKE_HOSTNAME" ;;
-    -I) echo "$FAKE_ADDRESSES " ;;
+    -I) [ "$FAKE_ADDRESSES" != fail ] || exit 1; echo "$FAKE_ADDRESSES " ;;
     *) exit 64 ;;
 esac
 STUB
@@ -605,7 +605,7 @@ publish() { # commit the source tree and push it to the fixture's origin/main
 }
 run_conv() { # stdin file, key
     local out
-    out=$(FAKE_ADDRESSES="${ADDRESSES:-$ROWLESS}" TMPDIR="$RTMP" SSH_ORIGINAL_COMMAND="converge $SHA $2" bash "$RUNNER" 2>"$T/runner.err" <"$1")
+    out=$(FAKE_ADDRESSES="${ADDRESSES-$ROWLESS}" TMPDIR="$RTMP" SSH_ORIGINAL_COMMAND="converge $SHA $2" bash "$RUNNER" 2>"$T/runner.err" <"$1")
     echo $? > "$T/rc"
     echo "$out"
 }
@@ -613,6 +613,9 @@ refused() { # label, status, status line; and mitamae did not run since $before
     assert_eq "s7 $1 → $2" "$2" "$(status_of "$3")"
     assert_eq "s7 $1 → exit 1, mitamae not run" "1 $before" "$(rc_last) $(calls)"
 }
+# 10 MB on a pipe. The marker appears only when a reader took all of it.
+endless() { head -c 10000000 /dev/zero 2>/dev/null && : > "$T/drained"; }
+drained() { if [[ -e "$T/drained" ]]; then echo drained; else echo "cut short"; fi; }
 reconcile_now() { AUTO_MITAMAE_RECONCILE_INTERVAL_SEC=0 AUTO_MITAMAE_RECONCILE_JITTER_SEC=0 "$@"; }
 
 BODY="$T/body-7.json"; cp "$FIXTURE" "$BODY"
@@ -692,6 +695,8 @@ done
 # Size cap and stalled sender.
 head -c 65537 /dev/zero > "$T/body-65537"
 out=$(run_conv "$T/body-65537" host-a); refused "65,537 bytes" inventory_invalid "$out"
+out=$(run_conv <(endless) host-a); refused "10 MB" inventory_invalid "$out"
+assert_eq "s7 10 MB → the runner stops reading at the cap" "cut short" "$(drained)"
 mkdir -p "$T/fast-timeout"
 printf '#!/bin/bash\n[ "$1" = 30 ] || exit 64\nshift\nexec %s 1 "$@"\n' "$(command -v timeout)" > "$T/fast-timeout/timeout"; chmod +x "$T/fast-timeout/timeout"
 out=$(PATH="$T/fast-timeout:$PATH" run_conv <(cat "$BODY"; sleep 4) host-a); refused "no end of input" inventory_invalid "$out"
@@ -704,6 +709,11 @@ assert_eq "s7 the refusal names no machine" none "$(field self "$out")"
 
 # hosts.json decides the form.
 out=$(ADDRESSES="10.0.0.1 $ROWED" run_conv "$BODY" host-a); refused "converge while the machine has a row" legacy_row_present "$out"
+for a in "" fail; do
+    out=$(ADDRESSES="$a" run_conv "$BODY" host-a); refused "converge, hostname -I gives [$a]" identity_mismatch "$out"
+    assert_eq "s7 converge, hostname -I gives [$a] → names no machine" none "$(field self "$out")"
+    out=$(FAKE_ADDRESSES="$a" run_cmd "$ROLE $SHA"); refused "legacy, hostname -I gives [$a]" identity_mismatch "$out"
+done
 for r in pve/lxc-elsewhere.rb pve/lxc-no-row.rb; do
     out=$(run_cmd "$r $SHA"); refused "'$r' on a machine without that row" identity_mismatch "$out"
 done
@@ -724,6 +734,9 @@ out=$(PATH="$T/badbin:$PATH" run_conv "$BODY" host-a); refused "no temp file for
 echo '{"inventory_schemas": [3, 4]}' > "$CATALOG"; set_pin 8 "$BODY" 4; publish "pin schema 4, body schema 3"
 out=$(run_conv "$BODY" host-a); refused "body schema differs from the pin's, both accepted" inventory_unsupported "$out"
 echo '{"inventory_schemas": [3]}' > "$CATALOG"
+jq -c '.schema = "3"' "$BODY" > "$T/body-schema-text.json"
+set_pin 8 "$T/body-schema-text.json" 3; publish "body schema is text"
+out=$(run_conv "$T/body-schema-text.json" host-a); refused "a body whose schema is the text 3" inventory_unsupported "$out"
 jq -c '.schema = 4' "$BODY" > "$T/body-schema4.json"
 set_pin 9 "$T/body-schema4.json" 4; publish "pin and body schema 4"
 out=$(run_conv "$T/body-schema4.json" host-a); refused "schema 4, catalog accepts 3" inventory_unsupported "$out"
@@ -758,6 +771,9 @@ done
 cp "$T/good-rows.json" "$ROWS"; mv "$T/src/bin/fleet-verify" "$T/removed-verify"; publish "no fleet-verify"
 before=$(calls)
 out=$(run_conv "$BODY" host-a); refused "a checkout without bin/fleet-verify" inventory_invalid "$out"
+printf '#!/bin/bash\necho "status=ok inventory=%s version=7 source=stdin machine=host-b"\n' "$DIGEST" > "$T/src/bin/fleet-verify"
+chmod +x "$T/src/bin/fleet-verify"; publish "fleet-verify accepts another machine"
+out=$(run_conv "$BODY" host-a); refused "a verdict for another machine" inventory_invalid "$out"
 mv "$T/removed-verify" "$T/src/bin/fleet-verify"; publish "restored"
 out=$(run_conv "$BODY" host-a)
 assert_eq "s7 the restored tree converges" success "$(status_of "$out")"
@@ -775,6 +791,8 @@ for f in "$BODY" "$T/body-65536" /dev/null; do
 done
 out=$(probe "$T/body-65537")
 assert_eq "s8 65,537 bytes → inventory_invalid" "inventory_invalid 1" "$(status_of "$out") $(rc_last)"
+out=$(probe <(endless))
+assert_eq "s8 10 MB → inventory_invalid, and the runner stops reading at the cap" "inventory_invalid 1 cut short" "$(status_of "$out") $(rc_last) $(drained)"
 out=$( exec 9>"$T/runner.lock"; flock -n 9; TMPDIR="$RTMP" SSH_ORIGINAL_COMMAND=probe-stdin bash "$RUNNER" 2>/dev/null <"$BODY" )
 assert_eq "s8 a probe does not wait for the lock" probe "$(status_of "$out")"
 assert_eq "s8 no mitamae, no state, no checkout, no temp file" "$before $state_before $head_before 0" \

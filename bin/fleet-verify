@@ -19,8 +19,9 @@
 #
 # fleet/pin.json and roles/catalog.json come from this checkout, or with --sha
 # from that commit of it (`git show <sha>:`), so a caller can verify a body for
-# a commit it has fetched but not checked out. --no-identity skips the last
-# check: for a caller that looks up another machine in the body.
+# a commit it has fetched but not checked out. The tools do not: this file and
+# bin/fleet-self are always the checkout's. --no-identity skips the last check:
+# for a caller that looks up another machine in the body.
 #
 # stdout, one line:
 #   status=ok inventory=<sha256> version=<n> source=stdin|cache [machine=<key>]
@@ -99,8 +100,8 @@ else
     fi
 fi
 
-body_schema=$(jq -r '.schema' "$inventory" 2>/dev/null) || body_schema=""
-[[ "$body_schema" == "$schema" ]] || refuse inventory_unsupported "the body has schema ${body_schema:-none}, the pin names $schema"
+jq -e --argjson schema "$schema" '.schema == $schema' "$inventory" >/dev/null 2>&1 \
+    || refuse inventory_unsupported "the body does not have schema $schema, which the pin names"
 tracked roles/catalog.json | jq -e --argjson schema "$schema" '.inventory_schemas | any(.[]; . == $schema)' >/dev/null 2>&1 \
     || refuse inventory_unsupported "schema $schema is not in inventory_schemas of roles/catalog.json"
 

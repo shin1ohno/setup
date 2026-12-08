@@ -16,7 +16,9 @@
 # hosts.json row. A machine with a row still converges through pve/*.rb.
 #
 # The last resource records what was applied, in /var/lib/fleet/applied.json
-# and as textfile metrics.
+# and as textfile metrics. mitamae runs delayed notifications (service restarts)
+# after it, so the record does not prove that those succeeded; mitamae's exit
+# status does.
 include_recipe "cookbooks/functions/default"
 
 fleet_inventory = ENV["FLEET_INVENTORY"].to_s
