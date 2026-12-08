@@ -60,9 +60,14 @@ for label,expr in [('agent',"check_agent and (item.get('reported') or item.get('
     gate('G06-hc-'+label,'Hc.anchor_ok',expr,'test_anchor_each_native_identity_and_foreground_gate')
 gate('G07-controller-space','reconcile_group',"group['workspace_id'] in controller_spaces(root, backend, inventory)",'test_group_full_key_and_controller_space_exclusion')
 gate('G08-old-missing','open_allocation',"state != 'ready' or item is None",'test_owner_closed_group_preserves_old_bindings')
-gate('G09-location','reconcile_group',"item is not None and (item.get('workspace_id') != member['workspace_id'] or item.get('tab_id') != member['tab_id'] or item.get('pane_id') != member.get('native_pane', member['pane']))",'test_moved_member_is_drift_and_never_rebound')
+gate('G09-location','reconcile_group',"item is not None and (relocated(backend, member, item) or item.get('pane_id') != member.get('native_pane', member['pane']))",'test_moved_member_is_drift_and_never_rebound')
+NO_LEAF='test_hc_member_without_a_layout_leaf_is_not_a_moved_member'
+gate('G09-no-leaf','relocated',"isinstance(backend, Hc) and item.get('workspace_id') is None and item.get('tab_id') is None",NO_LEAF)
+gate('G09-no-leaf-hc-only','relocated',"isinstance(backend, Hc)",NO_LEAF,'True')
+gate('G09-other-place','relocated',"item.get('workspace_id') != member['workspace_id'] or item.get('tab_id') != member['tab_id']",NO_LEAF)
 gate('G09-terminal','Herdr.locate',"item is not None and item.get('terminal_id') == member.get('terminal_id')",'test_locate_refuses_name_only_replacement',"item is not None")
-gate('G10-binding','validate_binding',"item is None or item.get('workspace_id') != member['workspace_id'] or item.get('tab_id') != member['tab_id'] or group['state'] != 'ready'",'test_helper_registration_each_allocation_association')
+gate('G10-binding','validate_binding',"item is None or relocated(backend, member, item)",'test_helper_registration_each_allocation_association')
+gate('G10-group-ready','validate_binding',"group['state'] != 'ready'",NO_LEAF)
 gate('G11-workspace-focus','Herdr.create_group',"'--no-focus'",'test_controller_and_focused_worker_geometry_unchanged',"'--focus'")
 gate('G11-tab-focus','Herdr.create_member',"'--no-focus'",'test_controller_and_focused_worker_geometry_unchanged',"'--focus'")
 gate('G11-split','Herdr.create_member',"['tab', 'create', '--workspace', group['workspace_id'], '--cwd', cwd, '--label', member['label'], '--no-focus']",'test_controller_and_focused_worker_geometry_unchanged',"['pane', 'split', '--pane', self.controller, '--cwd', cwd]")
@@ -195,7 +200,8 @@ gate('G39-foreign','displaced_inventory',"any(item.get('terminal_id') not in kno
 gate('G39-hidden','displaced_inventory',"isinstance(backend,Hc) and any(item.get('state')=='live' and item.get('labels',{}).get('herdr.space')==group['workspace_id'] and item.get('address') not in known for item in inventory['terminals'].values())",'test_displaced_native_identity_each_field_and_complete_hc_inventory')
 
 
-gate('G17-reread','Hc.publish',"current = connection.request('doc.get', {'name': 'herdr-app'})",'test_document_connection_core_controller_and_cas_receiving_checks',"current = getattr(connection,'stale_document',None) or connection.request('doc.get', {'name':'herdr-app'}); connection.stale_document=current")
+gate('G17-reread','Hc.publish',"current = reader.request('doc.get', {'name': 'herdr-app'})",'test_document_connection_core_controller_and_cas_receiving_checks',"current = getattr(self,'stale_document',None) or reader.request('doc.get', {'name':'herdr-app'}); self.stale_document=current")
+gate('G17-recheck','Hc.publish',"self.before_mutation()",'test_recheck_after_allocator_proof_at_each_native_boundary','None')
 gate('G17-document-name','Hc.publish',"connection.request('doc.set', dict(name='herdr-app', version=current['version'], value=candidate))",'test_document_connection_core_controller_and_cas_receiving_checks',"connection.request('doc.set', dict(name='foreign',version=current['version'],value=candidate))")
 gate('G18-rpc-size','Connect.request',"len(self.buffer) + len(chunk) > LIMIT",'test_connect_newline_protocol_namespace_and_bounds')
 gate('G18-native-size','native',"len(data) > LIMIT",'test_native_cli_response_is_bounded_before_use')
@@ -285,6 +291,62 @@ gate('G16-anchor-readiness','Hc.capture_identity',"member.get('role')=='anchor' 
 gate('G16-anchor-deadline','Hc.capture_identity',"time.monotonic()>=deadline",'test_hc_anchor_readback_deadline_is_bounded')
 gate('G18-registry-publication-state','open_allocation',"member['publication_state']=recorded_publication_state(group,member)",'test_hc_recovery_uses_publication_journal_over_stale_task','pass')
 gate('G18-unique-publication-state','recorded_publication_state',"len(saved)!=1",'test_hc_publication_journal_requires_unique_member')
+WRITE_CONNECTION="""            with self.connect() as connection:
+                self.attest_connection(connection)
+                try:
+                    result = connection.request('doc.set', dict(name='herdr-app',"""
+text_gate('G18-recheck-outside-deadline',C+'scripts/placement.py',WRITE_CONNECTION,
+          WRITE_CONNECTION.replace('as connection:\n','as connection:\n                self.before_mutation()\n'),
+          P+'test_slow_recheck_does_not_use_up_the_publication_deadline')
+
+# A finished hc terminal is proven by its identity; its layout leaf may be gone but not elsewhere.
+gate('G41-stopped-elsewhere','verify_hc_stopped_attempt',"relocated(backend, member, backend.inventory()['panes'].get(member['pane']) or {})",'test_finished_hc_worker_settles_and_interrupts_after_its_leaf_vanished')
+text_gate('G41-stopped-no-leaf',C+'scripts/placement.py',"if relocated(backend, member, backend.inventory()['panes'].get(member['pane']) or {}):",
+          "if (backend.inventory()['panes'].get(member['pane']) or {}).get('tab_id') != member['tab_id']:",
+          P+'test_finished_hc_worker_settles_and_interrupts_after_its_leaf_vanished')
+
+# reconcile-start records a lost start only from its receipts, journal and live process.
+LOST='test_hc_lost_start_is_recorded_without_a_selection_or_second_process'
+UNPROVEN='test_hc_start_recovery_refuses_every_unproven_start'
+gate('G42-ambiguous-only','recover_hc_start',"target.get('route') != 'hc' or not attempt.get('start_unknown') or attempt.get('native_started') or start.get('state') != 'unknown'",LOST)
+gate('G42-journal','recover_hc_start',"[entry['kind'] for entry in journal] != ['allocation_intent', 'start_intent', 'ambiguous_start'] or any(entry.get('allocation_id') != member['allocation_id'] for entry in journal)",UNPROVEN)
+gate('G42-target','recover_hc_start',"backend.target != target",UNPROVEN)
+gate('G42-receipts','recover_hc_start',"validate_record(root, backend, member)",UNPROVEN,'None')
+gate('G42-registered','recover_hc_start',"len(registered) != 1 or any(registered[0].get(key) != member.get(key) for key in ('task_id', 'attempt', 'role', 'creation_receipt', 'creation_sha256', 'native_receipt', 'native_sha256'))",UNPROVEN)
+gate('G42-one-terminal','recover_hc_start',"[address for address, item in inventory['terminals'].items() if item['labels'].get('cos.allocation') == member['allocation_id']] != [member['pane']]",UNPROVEN)
+gate('G42-location','recover_hc_start',"item is None or relocated(backend, member, item)",UNPROVEN)
+gate('G42-process','recover_hc_start',"verify_pending_hc_start(root, task, attempt, recovering=True)",UNPROVEN,"dict(pid=member['pid'])")
+gate('G42-frozen-executable','verify_pending_hc_start',"intent if recovering else (((task.get('quota_selection') or {}).get('context', {}).get('plans') or {}).get(attempt['kind']) or {})",'test_hc_start_recovery_follows_a_lease_that_expired_after_the_process_started',
+     "((task.get('quota_selection') or {}).get('context', {}).get('plans') or {}).get(attempt['kind']) or {}")
+gate('G42-unbound-selection','recover_hc_start',"task.pop('quota_selection', None)",LOST,'None')
+gate('G42-receipt-order','read_hc_started_receipt',"recovered is not None and [hashlib.sha256(compact(entry).encode()).hexdigest() for entry in entries[entries.index(intents[0]):entries.index(starts[0])] if entry.get('kind') == 'ambiguous_start'] != [recovered]",'test_recovered_hc_start_receipt_must_follow_its_ambiguous_start')
+gate('G42-recovered-identity','verify_hc_started_attempt',"document if document.get('recovered_ambiguous_start') else started_native_identity(task, attempt)",LOST,'started_native_identity(task, attempt)')
+text_gate('G42-selection-still-required',C+'scripts/placement.py',"identity = document if document.get('recovered_ambiguous_start') else started_native_identity(task, attempt)",
+          'identity = document','test_takeover.HandedOffAgyObserveTest.test_missing_selection_without_handoff_is_still_refused')
+text_gate('G42-dispatch',C+'scripts/tasks.py',"if member.get('creation_receipt') and member.get('native_receipt'):",'if False:',P+LOST)
+
+# PATH says what a new process would run; /proc says what this one runs.
+gate('G43-updated-path','attest_live_process',"program != expected_program",'test_live_worker_stays_verified_after_its_binary_is_updated_on_path','True')
+text_gate('G43-other-program',C+'scripts/placement.py',"if program != expected_program:",'if False:',
+          'test_agy_dispatch.AgyDispatchTest.test_live_process_proof_brackets_exact_native_argv')
+
+# Acceptance checks the recorded start for its controller, not the worker's place.
+ACCEPT='test_accept_needs_the_recorded_start_but_not_a_located_worker'
+text_gate('G44-accept-not-located',C+'scripts/tasks.py',"'verify_started_receipt' if args.state == 'accepted'",
+          "'verify_started_attempt' if args.state == 'accepted'",P+ACCEPT)
+text_gate('G44-live-states',C+'scripts/tasks.py',"'verify_started_receipt' if args.state == 'accepted'","'verify_started_receipt' if True",P+ACCEPT)
+gate('G44-accept-caller','verify_started_receipt',"caller_proof(task['owner'])",ACCEPT,'None')
+gate('G44-accept-hc-receipt','verify_started_receipt',"read_hc_started_receipt(root, task, attempt)",ACCEPT,'None')
+gate('G44-accept-herdr-receipt','verify_started_receipt',"read_started_receipt(root, task, attempt)",'test_accept_checks_the_recorded_herdr_start_after_its_pane_closed','None')
+
+# group-restore undoes only a displacement that names no location, after every check passes again.
+RESTORE='test_group_restore_undoes_only_a_displacement_without_a_location'
+for label,expression in [('owner',"group['creator_owner'] != args.owner"),('target',"group['target'] != backend.target"),
+                         ('generation',"group['generation'] != args.generation"),('state',"group['state'] != 'displaced'"),
+                         ('reconciled',"group.get('reconciliation')"),
+                         ('drift',"drift != dict(allocation_id=flagged[0]['allocation_id'], pane=flagged[0].get('pane'), workspace_id=None, tab_id=None)"),
+                         ('recheck',"reconcile_group(root, registry, group, backend, backend.inventory()) != 'ready'")]:
+    gate('G45-restore-'+label,'restore_group',expression,RESTORE)
 
 
 def mutate(source,row):
@@ -333,7 +395,7 @@ def main():
     rows=[r for r in GATES if not args.gate or any(r['id'].startswith(g) for g in args.gate)]
     if not rows:raise ValueError('no selected gates')
     template=args.output/'_template'
-    for cookbook in ['claude-code','codex-cli','herdr']:
+    for cookbook in ['claude-code','codex-cli','herdr','pstack']:
         shutil.copytree(repo/'cookbooks'/cookbook,template/'cookbooks'/cookbook,ignore=shutil.ignore_patterns('__pycache__'))
     pin=template/'cookbooks/lxc-es-memory/files/ai-memory.pin';pin.parent.mkdir(parents=True)
     shutil.copy2(repo/'cookbooks/lxc-es-memory/files/ai-memory.pin',pin)

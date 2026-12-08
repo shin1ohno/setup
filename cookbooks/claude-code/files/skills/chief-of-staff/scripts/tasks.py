@@ -253,6 +253,11 @@ def parser():
     reconcile.add_argument('--group-key',required=True,type=nonempty)
     reconcile.add_argument('--generation',required=True,type=positive)
     reconcile.add_argument('--evidence',required=True,type=Path)
+    restore=sub.add_parser('group-restore',help='Return a displaced hc generation to service when its recorded drift names no location')
+    restore.add_argument('--owner',required=True,type=nonempty)
+    restore.add_argument('--hc-session',required=True,type=nonempty)
+    restore.add_argument('--group-key',required=True,type=nonempty)
+    restore.add_argument('--generation',required=True,type=positive)
     settle_group=sub.add_parser('group-settle',help='Settle an ambiguous owned generation that native readback shows was never created')
     settle_group.add_argument('--owner',required=True,type=nonempty)
     settle_route=settle_group.add_mutually_exclusive_group(required=True)
@@ -2162,6 +2167,8 @@ def run(args, root):
         return closable(args, root)
     if args.command == 'group-reconcile':
         return placement.reconcile_container(root,args)
+    if args.command == 'group-restore':
+        return placement.restore_group(root, args)
     if args.command == 'group-settle':
         return placement.settle_ambiguous_group(root,args)
     if args.command == "prs":
@@ -2724,10 +2731,17 @@ def run(args, root):
     elif args.command == 'reconcile-start':
         if not args.owner or not task.get('attempts'):
             raise ValueError('start reconciliation requires the owned current attempt')
-        result['reconciliation'] = placement.inspect_hc_unknown_start(root, task, task['attempts'][-1])
-        task.setdefault('hc_start_reconciliations', []).append(result['reconciliation'])
-        task['state'] = 'needs-user'
-        event(task, 'Reconciled ambiguous hc start; owner decision required', [result['reconciliation']['receipt']])
+        attempt = task['attempts'][-1]
+        member = attempt.get('placement') or {}
+        if member.get('creation_receipt') and member.get('native_receipt'):
+            result['reconciliation'] = placement.recover_hc_start(root, task, attempt)
+            event(task, 'Recorded the verified hc start of ' + member['pane'] + ' after a failed worker-open',
+                  [result['reconciliation']['receipt']])
+        else:
+            result['reconciliation'] = placement.inspect_hc_unknown_start(root, task, attempt)
+            task.setdefault('hc_start_reconciliations', []).append(result['reconciliation'])
+            task['state'] = 'needs-user'
+            event(task, 'Reconciled ambiguous hc start; owner decision required', [result['reconciliation']['receipt']])
     elif args.command == 'interruption-inspect':
         if not args.owner or task.get('quota_policy') != 'auto-v1' or not task.get('attempts'):
             raise ValueError('interruption inspection requires an owned auto-v1 attempt')
@@ -3746,7 +3760,9 @@ def run(args, root):
                 and (task.get('attempts') or [{}])[-1].get('binding_state') == 'allocated_not_started'):
             raise ValueError('allocated shell has not started a native worker')
         if task.get('quota_policy') == 'auto-v1' and args.state in {'running', 'reviewing', 'accepted'}:
-            verifier = getattr(placement, 'verify_started_attempt', None)
+            # Acceptance judges finished work: it needs the recorded start, not a live worker in its place.
+            verifier = getattr(placement, 'verify_started_receipt' if args.state == 'accepted'
+                               else 'verify_started_attempt', None)
             if not task.get('attempts') or verifier is None or verifier(root, task, task['attempts'][-1]) is not True:
                 raise ValueError('native start proof is unavailable for this state')
         if args.state == 'accepted' and task.get('denied_operations') and task.get('attempts'):

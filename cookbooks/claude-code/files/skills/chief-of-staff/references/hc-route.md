@@ -57,10 +57,24 @@ artifact; the allocator uses argv/env_set/env_unset/cwd, never its command strin
 For `auto-v1`, register the current quota selection first. The allocator writes
 an allocation-linked start intent before `hc run`, then binds its creation
 receipt and two live foreground/process readbacks to the same intent and frozen
-recipe before `bind` or `observe`. A lost response is `start_unknown`: use
-`tasks.py reconcile-start <task> --owner <owner>` to inspect the same
-allocation; do not retry or invent a missing creation receipt. A matched
-process without the original response remains `needs-user`.
+recipe before `bind` or `observe`.
+
+If `worker-open` fails after `hc run`, the attempt is `start_unknown`. Never run
+it again; use `tasks.py reconcile-start <task> --owner <owner>`:
+
+- Both creation receipts were saved (`placement-<n>/<allocation>.json` and
+  `.native.json`) and the worker is live: the command checks the intent, the
+  journal, that one terminal carries the allocation, and the process behind it.
+  It then records the start. It needs no quota selection, starts and publishes
+  nothing, and leaves the task state as it was. `worker-open` already recorded
+  the terminal, so skip `bind`, which needs a bound selection, and continue with
+  `update --state running` and `observe`. If `update` reports a displaced group,
+  see `group-restore` under Cleanup first.
+- The `hc run` response was lost: the command only inspects the allocation and
+  sets `needs-user`, even when a process matches. Do not invent the receipt.
+
+A worker that finished before its start was recorded cannot be recovered.
+
 A missing ready profile retains the documented `source: legacy-native` fallback:
 record its reason, kind/model/effort/profile, explicit native flags, cwd and the
 same four launch fields. That fallback cannot satisfy a profile-isolation criterion.
@@ -111,6 +125,13 @@ conflict rereads/reapplies the same intent, at most three times. A timeout reads
 back before resolution; transport failure never causes another native run.
 Started terminals/receipts remain recorded and require a watcher even when
 publication fails: read tasks.py show and arm that recorded address immediately.
+
+The layout shows a terminal; it does not identify one. A terminal whose leaf was
+never published or was dropped by the app keeps its binding, and its exact hc
+identity is enough to verify, settle or interrupt it. Only a leaf in another
+space or tab means that the worker moved. For `auto-v1`, `update --state running`
+and `reviewing` need the live worker. `accepted` needs the passing check, the
+verified controller as caller and the recorded start; the worker may have finished.
 
 An attached consuming UI is required to verify placement/geometry/focus. Labels
 or a terminal-list exit code alone are synthetic/API evidence, never UI proof.
@@ -252,6 +273,19 @@ and displaced groups preserve all bindings/receipts; explicit group-reconcile,
 group-settle for an ambiguous creation that left nothing, and subsequent new
 generations follow herdr1-route.md. Old active allocations do
 not restart automatically.
+
+A displaced group whose `drift` in `worker-spaces.json` has a null `workspace_id`
+and `tab_id` did not move: an earlier version recorded a live worker without a
+leaf this way. Its verified creator returns it to service with:
+
+```text
+python3 <skill>/scripts/tasks.py group-restore --owner <verified-owner> --hc-session <s> \
+  --group-key <full-key> --generation <n>
+```
+
+This repeats every group check on a fresh inventory, changes no terminal or
+layout, and keeps the old record under `restorations`. It refuses any other
+displacement; use group-reconcile for those.
 
 A later correction reserves `attempt --reuse-agent` with the same recorded
 harness/model/effort/profile/route and creates a new terminal. Resume the recorded

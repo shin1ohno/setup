@@ -1047,7 +1047,7 @@ class PlacementTest(unittest.TestCase):
         local = moment.astimezone()
         return local.strftime('%m%d %H:%M:%S.%f')
 
-    def _finished_hc_agy(self, screen):
+    def _finished_hc_agy(self, screen, drop_leaf=False):
         import placement
         world, task, _launch, opened, transcript, worker_process = self._hc_agy_started()
         tasks.run(tasks.parser().parse_args(['observe', task, '--owner', self.owner,
@@ -1055,6 +1055,8 @@ class PlacementTest(unittest.TestCase):
         world.terminals[opened['pane']]['state'] = 'finished'
         worker_process.terminate()
         worker_process.wait()
+        if drop_leaf:
+            self.drop_leaf(world, opened['pane'])
         tasks.run(tasks.parser().parse_args(['update', task, '--owner', self.owner, '--state', 'needs-user',
             '--note', 'agy stopped on credits']), self.root)
         tasks.run(tasks.parser().parse_args(['settle', task, '--owner', self.owner,
@@ -3968,6 +3970,458 @@ for line in sys.stdin:
         member=dict(allocation_id='allocation',publication_state='not-started')
         with self.assertRaises(ValueError):placement.recorded_publication_state(dict(members=[member,dict(member)]),member)
 
+
+    # hc refusals of 2026-12-08: a terminal without a layout leaf, and a start that worker-open lost.
+
+    def must_run(self, *argv):
+        try:
+            return tasks.run(tasks.parser().parse_args([str(item) for item in argv]), self.root)
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            self.fail(argv[0] + ' was refused: ' + str(error))
+
+    def refused(self, message, *argv):
+        with self.assertRaisesRegex(ValueError, message):
+            tasks.run(tasks.parser().parse_args([str(item) for item in argv]), self.root)
+
+    def hc_claude_launch(self):
+        """A reserved auto-v1 Claude attempt on hc; each worker `hc run` spawns one inert process."""
+        import placement
+        world = self.world('hc')
+        task = self.auto_claude_task(route='hc')
+        launch = self.must_run('launch-command', task, '--owner', self.owner, '--prompt', 'fixture prompt')
+        path = self.root / task / 'launch.json'
+        path.write_text(json.dumps(launch))
+        state = {'processes': [], 'argv': list(launch['argv'])}
+        original = world.native
+        def native(argv, **kwargs):
+            result = original(argv, **kwargs)
+            if argv[:2] == ['hc', 'run'] and '--' in argv:
+                time.sleep(.03)
+                child = self.inert_process()
+                state['processes'].append(child)
+                world.terminals[result['address']].update(created_ms=int(time.time() * 1000), pid=child.pid,
+                    foreground={'pid': child.pid, 'argv': list(launch['argv'])})
+            return result
+        patch.object(placement, 'native', native).start()
+        return world, task, ['worker-open', task, '--owner', self.owner, '--hc-session', 'fixture',
+                             '--launch-file', str(path)], state
+
+    def inert_process(self, executable=NATIVE):
+        child = subprocess.Popen([str(executable), '60'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.terminate)
+        return child
+
+    def update_claude_on_path(self):
+        updated, link = Path(self.tmp.name) / 'native-sleep-next', self.home / 'bin/claude'
+        updated.write_bytes(NATIVE.read_bytes())
+        updated.chmod(0o700)
+        link.unlink()
+        link.symlink_to(updated)
+        return updated
+
+    def hc_lost_publication(self):
+        """worker-open whose process starts but whose layout write is never applied or answered."""
+        world, task, argv, state = self.hc_claude_launch()
+        original = world.rpc
+        def rpc(method, params):
+            if method == 'doc.set' and state['processes']:
+                raise TimeoutError('layout write lost')
+            return original(method, params)
+        with patch.object(world, 'rpc', rpc):
+            self.refused('publication timeout', *argv)
+        return world, task, argv, state
+
+    def native_mutations(self, world):
+        return [call for call in world.calls if call[:2] in (['hc', 'run'], ['rpc', 'doc.set'])
+                or call[:2] in (['hc', 'kill'], ['hc', 'rm'], ['hc', 'send'])]
+
+    def drop_leaf(self, world, pane):
+        import placement
+        for space in world.doc['spaces']:
+            space['tabs'] = [tab for tab in space['tabs']
+                             if pane not in [address for _, address in placement.leaves(tab['root'])]]
+
+    def place_leaf(self, world, space, tab, pane):
+        world.doc['spaces'][space]['tabs'].append(dict(id=tab, name='placed', root=dict(id=tab, type='row',
+            children=[dict(id='leaf-' + pane, type='block', content=dict(terminal=pane))])))
+
+    def test_hc_lost_start_is_recorded_without_a_selection_or_second_process(self):
+        import placement
+        world, task, argv, state = self.hc_lost_publication()
+        lost = tasks.read_task(self.root, task)
+        self.assertEqual(lost['attempts'][-1]['native_start']['state'], 'unknown')
+        self.assertNotIn('quota_selection', lost)
+        running = ['update', task, '--owner', self.owner, '--state', 'running', '--note', 'x', '--evidence', 'x']
+        self.refused('hc native start is not verified', *running)
+        self.refused('registered selection source is missing', *argv)
+        # A selection registered after the failure is never bound to the attempt, so it cannot help.
+        request = self.root / task / 'selection.json'
+        self.must_run('quota', task, '--owner', self.owner, '--selection-file', request, '--selection-sha256',
+                      hashlib.sha256(request.read_bytes()).hexdigest())
+        self.refused('not bound to this attempt', *argv)
+        before = self.native_mutations(world)
+        recovered = self.must_run('reconcile-start', task, '--owner', self.owner)
+        self.assertEqual((recovered['reconciliation']['status'], recovered['reconciliation']['layout']),
+                         ('recovered', 'absent'))
+        self.assertEqual(recovered['reconciliation']['process']['pid'], state['processes'][0].pid)
+        attempt = recovered['task']['attempts'][-1]
+        self.assertEqual((attempt['native_started'], attempt['native_start']['state'], attempt['placement']['state']),
+                         (True, 'started', 'ready'))
+        self.assertNotIn('start_unknown', attempt)
+        self.assertNotIn('quota_selection', recovered['task'])
+        self.assertEqual(recovered['task']['state'], 'starting')
+        self.assertEqual([entry['kind'] for entry in tasks.read_lineage_index(self.root, lost['origin'])['entries']][-3:],
+                         ['start_intent', 'ambiguous_start', 'start'])
+        self.assertEqual(self.must_run(*running)['task']['state'], 'running')
+        self.refused('ambiguous hc start', 'reconcile-start', task, '--owner', self.owner)
+        with self.assertRaises(ValueError):
+            tasks.run(tasks.parser().parse_args(argv), self.root)
+        self.assertEqual(self.native_mutations(world), before)
+        self.assertEqual(len(state['processes']), 1)
+        # The recovered attempt ends and settles like any other.
+        world.terminals[attempt['pane']]['state'] = 'finished'
+        state['processes'][0].terminate()
+        state['processes'][0].wait()
+        self.must_run('update', task, '--owner', self.owner, '--state', 'needs-user', '--note', 'ended')
+        settled = self.must_run('settle', task, '--owner', self.owner, '--session-id', str(uuid.uuid4()),
+                                '--note', 'ended', '--evidence', 'x')['task']
+        self.assertTrue(placement.verify_lineage_settled(self.root, settled))
+
+    def test_hc_start_recovery_follows_a_lease_that_expired_after_the_process_started(self):
+        import placement
+        world, task, argv, state = self.hc_claude_launch()
+        original = tasks.advance_selection
+        def advance(*args, **kwargs):
+            if state['processes']:
+                raise ValueError('selection transition lease expired')
+            return original(*args, **kwargs)
+        with patch.object(tasks, 'advance_selection', advance):
+            self.refused('lease expired', *argv)
+        member = tasks.read_task(self.root, task)['attempts'][-1]['placement']
+        self.assertEqual(member['publication_state'], 'not-started')
+        self.must_run('reconcile-start', task, '--owner', self.owner)
+        saved = tasks.read_task(self.root, task)
+        self.assertTrue(placement.verify_started_attempt(self.root, saved, saved['attempts'][-1]))
+        self.assertEqual(len(state['processes']), 1)
+
+    def test_recovered_hc_start_is_observed_received_and_accepted(self):
+        from datetime import datetime, timezone
+        world, task, _argv, state = self.hc_lost_publication()
+        # The harness updates itself while the worker waits for its recovery.
+        self.update_claude_on_path()
+        attempt = self.must_run('reconcile-start', task, '--owner', self.owner)['task']['attempts'][-1]
+        self.must_run('update', task, '--owner', self.owner, '--state', 'running', '--note', 'x', '--evidence', 'x')
+        session = attempt['launch_plan']['native_session_id']
+        log = self.home / '.claude/projects' / re.sub(r'[^A-Za-z0-9-]', '-', str(self.repo)) / (session + '.jsonl')
+        log.parent.mkdir(parents=True)
+        row = dict(sessionId=session, cwd=str(self.repo), timestamp=datetime.now(timezone.utc).isoformat())
+        log.write_text(''.join(json.dumps(item) + '\n' for item in (
+            dict(row, type='user', message={'content': 'fixture prompt'}),
+            dict(row, type='assistant', effort='high', message={'model': 'opus'}))))
+        observed = self.must_run('observe', task, '--owner', self.owner, '--transcript', log,
+                                 '--launch-prompt', 'fixture prompt')
+        self.assertEqual(observed['observed'], {'model': 'opus', 'effort': 'high'})
+        evidence, envelope = self.root / task / 'evidence.txt', self.root / task / 'envelope-1.json'
+        evidence.write_text('pass\n')
+        envelope.write_text(json.dumps({'task_id': task, 'attempt': 1, 'status': 'done', 'summary': 'ok',
+            'artifacts': [str(evidence)], 'open_questions': [],
+            'criteria': [{'criterion': 'fixture', 'status': 'pass', 'evidence': str(evidence)}]}))
+        self.assertEqual(self.must_run('receive', task, '--owner', self.owner, '--file', envelope)['state'], 'reviewing')
+        world.terminals[attempt['pane']]['state'] = 'finished'
+        state['processes'][0].terminate()
+        state['processes'][0].wait()
+        self.must_run('check', task, '--owner', self.owner, '--file', evidence, '--exit-status', '0', '--note', 'x')
+        check = tasks.read_task(self.root, task)['attempts'][-1]['checks'][-1]['id']
+        accepted = self.must_run('update', task, '--owner', self.owner, '--state', 'accepted', '--note', 'verified',
+                                 '--evidence', check, '--check', check)['task']
+        self.assertEqual((accepted['state'], len(state['processes'])), ('accepted', 1))
+
+    def test_hc_start_recovery_refuses_every_unproven_start(self):
+        import placement
+        older = self.inert_process()
+        time.sleep(.05)
+        world, task, _argv, state = self.hc_lost_publication()
+        other = Path(self.tmp.name) / 'native-sleep-other'
+        other.write_bytes(NATIVE.read_bytes())
+        other.chmod(0o700)
+        foreign = self.inert_process(other)
+        time.sleep(.05)
+        pane = tasks.read_task(self.root, task)['attempts'][-1]['pane']
+        terminal, doc = copy.deepcopy(world.terminals[pane]), copy.deepcopy(world.doc)
+        registry = placement.read_registry(self.root)
+        def foreground(**changes):
+            world.terminals[pane]['foreground'].update(changes)
+        def duplicate():
+            world.terminals['tcopy'] = dict(copy.deepcopy(terminal), address='tcopy')
+        def registered():
+            changed = copy.deepcopy(registry)
+            next(iter(changed['groups'].values()))['members'][-1]['native_sha256'] = 'f' * 64
+            placement.save_registry(self.root, changed)
+        def caller():
+            world.proof = dict(world.proof, terminal_id=pane, owner='hc:fixture#' + pane)
+        native = Path(tasks.read_task(self.root, task)['attempts'][-1]['placement']['native_receipt'])
+        controller, facts, core = world.proof, native.read_bytes(), world.core
+        cases = [('another argv', lambda: foreground(argv=state['argv'] + ['--print']), 'argv differs'),
+                 ('another binary', lambda: foreground(pid=foreign.pid), 'executable differs'),
+                 ('a process older than the intent', lambda: foreground(pid=older.pid), 'predates its start intent'),
+                 ('a second terminal', duplicate, 'exactly one terminal'),
+                 ('a finished terminal', lambda: world.terminals[pane].update(state='finished'), 'moved or finished'),
+                 ('a moved terminal', lambda: self.place_leaf(world, 0, 'elsewhere', pane), 'moved or finished'),
+                 ('a replaced terminal', lambda: world.terminals[pane].update(created_ms=terminal['created_ms'] + 1),
+                  'native identity'),
+                 ('a replaced hc core', lambda: setattr(world, 'core', 'replacement'), 'target changed'),
+                 ('a changed native receipt', lambda: native.write_bytes(facts + b' '), 'receipt hash changed'),
+                 ('another registered allocation', registered, 'no matching registered allocation'),
+                 ('the worker as caller', caller, 'verified controller owner')]
+        before = (self.root / task / 'task.json').read_bytes()
+        for name, change, message in cases:
+            with self.subTest(case=name):
+                change()
+                self.refused(message, 'reconcile-start', task, '--owner', self.owner)
+                self.assertEqual((self.root / task / 'task.json').read_bytes(), before)
+                self.assertEqual(list((self.root / task).glob('placement-1/*.start.json')), [])
+            world.terminals.pop('tcopy', None)
+            world.terminals[pane], world.doc, world.proof = copy.deepcopy(terminal), copy.deepcopy(doc), controller
+            world.core = core
+            native.write_bytes(facts)
+            placement.save_registry(self.root, registry)
+        # A second journaled outcome means this start was already resolved or lost twice.
+        saved = tasks.read_task(self.root, task)
+        tasks.append_lineage_index(self.root, saved['origin'], {'kind': 'ambiguous_start', 'task_id': task, 'attempt': 1,
+            'nonce': saved['attempts'][-1]['nonce'], 'allocation_id': saved['attempts'][-1]['placement']['allocation_id']})
+        self.refused('one unresolved ambiguous start', 'reconcile-start', task, '--owner', self.owner)
+
+    def test_recovered_hc_start_receipt_must_follow_its_ambiguous_start(self):
+        import placement
+        _world, task, _argv, _state = self.hc_lost_publication()
+        self.must_run('reconcile-start', task, '--owner', self.owner)
+        saved = tasks.read_task(self.root, task)
+        attempt = saved['attempts'][-1]
+        placement.read_hc_started_receipt(self.root, saved, attempt)
+        path = Path(attempt['native_start']['receipt'])
+        document = json.loads(path.read_text())
+        document['recovered_ambiguous_start'] = 'f' * 64
+        path.write_text(json.dumps(document))
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        tasks.append_lineage_index(self.root, saved['origin'], {'kind': 'start', 'task_id': task, 'attempt': 1,
+            'nonce': attempt['nonce'], 'allocation_id': attempt['placement']['allocation_id'],
+            'start_receipt_sha256': digest})
+        attempt['native_start']['receipt_sha256'] = digest
+        with self.assertRaisesRegex(ValueError, 'does not follow its ambiguous start'):
+            placement.read_hc_started_receipt(self.root, saved, attempt)
+
+    def test_live_worker_stays_verified_after_its_binary_is_updated_on_path(self):
+        import placement
+        world, task, argv, state = self.hc_claude_launch()
+        opened = self.must_run(*argv)['placement']
+        saved = tasks.read_task(self.root, task)
+        updated = self.update_claude_on_path()
+        try:
+            self.assertTrue(placement.verify_started_attempt(self.root, saved, saved['attempts'][-1]))
+        except ValueError as error:
+            self.fail('an updated PATH entry hid the running worker: ' + str(error))
+        world.terminals[opened['pane']]['foreground']['pid'] = self.inert_process(updated).pid
+        time.sleep(.05)
+        with self.assertRaisesRegex(ValueError, 'executable differs'):
+            placement.verify_started_attempt(self.root, saved, saved['attempts'][-1])
+
+    def test_slow_recheck_does_not_use_up_the_publication_deadline(self):
+        import placement
+        world, task, _worker = self.live_worker('hc')
+        member = tasks.read_task(self.root, task)['attempts'][-1]['placement']
+        group = placement.read_registry(self.root)['groups'][member['group_key']]
+        backend = self.authorization(task, 'hc')['backend']
+        self.drop_leaf(world, member['pane'])
+        clock = [0]
+        def enter(connection):
+            connection.deadline = clock[0] + 10
+            return connection
+        def request(connection, method, params):
+            if clock[0] >= connection.deadline:
+                raise TimeoutError('document connection exceeded ten seconds')
+            return world.rpc(method, params)
+        def recheck():
+            clock[0] += 11
+        backend.before_mutation = recheck
+        sets = len([call for call in world.calls if call[:2] == ['rpc', 'doc.set']])
+        with patch.object(placement.Connect, '__enter__', enter), patch.object(placement.Connect, 'request', request):
+            try:
+                backend.publish(group, member)
+            except (ValueError, OSError) as error:
+                sent = len([call for call in world.calls if call[:2] == ['rpc', 'doc.set']]) - sets
+                self.fail('publication failed with %d layout writes sent: %s' % (sent, error))
+        self.assertEqual(clock, [11])
+        self.assertIn(member['pane'], [address for space in world.doc['spaces'] for tab in space['tabs']
+                                       for _, address in placement.leaves(tab['root'])])
+
+    def test_hc_member_without_a_layout_leaf_is_not_a_moved_member(self):
+        import placement
+        world, task, _worker = self.live_worker('hc')
+        record = tasks.read_task(self.root, task)['attempts'][-1]
+        member = record['placement']
+        def binding():
+            return placement.validate_binding(self.root, tasks.read_task(self.root, task), record,
+                                              member['pane'], member['terminal_id'])
+        self.drop_leaf(world, member['pane'])
+        try:
+            binding()
+            sibling = self.open(self.task('hc'), 'hc')['placement']
+        except ValueError as error:
+            self.fail('a live terminal without a leaf was treated as moved: ' + str(error))
+        group = placement.read_registry(self.root)['groups'][member['group_key']]
+        self.assertEqual((sibling['generation'], group['state'], group.get('drift')), (1, 'ready', None))
+        # The same terminal shown somewhere else is a move, for the binding and for the group.
+        self.place_leaf(world, 0, 'elsewhere', member['pane'])
+        with self.assertRaisesRegex(ValueError, 'allocation moved or disappeared'):
+            binding()
+        with self.assertRaisesRegex(ValueError, 'live member was moved'):
+            self.open(self.task('hc'), 'hc')
+        group = placement.read_registry(self.root)['groups'][member['group_key']]
+        self.assertEqual((group['state'], group['drift']['workspace_id'], group['drift']['tab_id']),
+                         ('displaced', 'owner', 'elsewhere'))
+        self.drop_leaf(world, member['pane'])
+        with self.assertRaisesRegex(ValueError, 'allocation group is displaced'):
+            binding()
+        # Only hc has terminals without a place: a Herdr pane that reports none did not stay put.
+        self.assertTrue(placement.relocated(placement.Herdr.__new__(placement.Herdr), member, {}))
+
+    def test_finished_hc_worker_settles_and_interrupts_after_its_leaf_vanished(self):
+        import placement
+        try:
+            task, opened, _reads = self._finished_hc_agy(self.AGY_CREDIT_SCREEN, drop_leaf=True)
+            _captured, episode = self._interrupt_from_inspection(task)
+        except ValueError as error:
+            self.fail('a finished terminal without a leaf was refused: ' + str(error))
+        self.assertEqual((episode['harness'], episode['state']), ('agy', 'question_delivery_pending'))
+        world, saved = self.native_world, tasks.read_task(self.root, task)
+        self.assertTrue(placement.verify_lineage_settled(self.root, saved))
+        terminal = copy.deepcopy(world.terminals[opened['pane']])
+        for name, change, message in [
+                ('shown elsewhere', lambda: self.place_leaf(world, 0, 'elsewhere', opened['pane']), 'was moved'),
+                ('replaced', lambda: world.terminals[opened['pane']].update(created_ms=1), 'native identity'),
+                ('live again', lambda: world.terminals[opened['pane']].update(state='live'), 'has not finished')]:
+            with self.subTest(case=name):
+                change()
+                with self.assertRaisesRegex(ValueError, message):
+                    placement.verify_stopped_attempt(self.root, saved, saved['attempts'][-1])
+            self.drop_leaf(world, opened['pane'])
+            world.terminals[opened['pane']] = copy.deepcopy(terminal)
+
+    def reviewed(self, task):
+        """Give a started attempt the observation, envelope and passing check that acceptance needs."""
+        document = tasks.read_task(self.root, task)
+        evidence = self.root / task / 'check.log'
+        evidence.write_text('pass\n')
+        attempt = document['attempts'][-1]
+        document.update(state='reviewing', envelope_receipt='receipt-1',
+                        envelope={'status': 'done', 'criteria': [{'criterion': 'fixture', 'status': 'pass'}]})
+        attempt.update(observed_model=attempt['requested_model'], observed_effort=attempt['effort'],
+                       checks=[{'id': 'check-1', 'exit_status': 0, 'passed': True, 'envelope_receipt': 'receipt-1',
+                                'file': str(evidence)}])
+        tasks.save_task(self.root, document)
+        return ['update', task, '--owner', self.owner, '--note', 'verified', '--evidence', 'check-1', '--state']
+
+    def test_accept_needs_the_recorded_start_but_not_a_located_worker(self):
+        import placement
+        world, task, argv, _state = self.hc_claude_launch()
+        opened = self.must_run(*argv)['placement']
+        update = self.reviewed(task)
+        registry = placement.read_registry(self.root)
+        registry['groups'][opened['group_key']]['state'] = 'displaced'
+        placement.save_registry(self.root, registry)
+        self.refused('allocation group is displaced', *update, 'reviewing')
+        self.drop_leaf(world, opened['pane'])
+        world.terminals[opened['pane']]['state'] = 'finished'
+        self.refused('moved or disappeared', *update, 'reviewing')
+        accept = [*update, 'accepted', '--check', 'check-1']
+        saved = tasks.read_task(self.root, task)
+        controller = world.proof
+        world.proof = dict(controller, terminal_id=opened['pane'], owner='hc:fixture#' + opened['pane'])
+        self.refused('verified controller owner', *accept)
+        world.proof = controller
+        start = Path(saved['attempts'][-1]['native_start']['receipt'])
+        raw = start.read_bytes()
+        start.write_bytes(raw + b' ')
+        self.refused('hc start receipt changed', *accept)
+        start.write_bytes(raw)
+        unknown = copy.deepcopy(saved)
+        unknown['attempts'][-1]['start_unknown'] = True
+        tasks.save_task(self.root, unknown)
+        self.refused('hc native start is not verified', *accept)
+        unchecked = copy.deepcopy(saved)
+        unchecked['attempts'][-1]['checks'][0]['exit_status'] = 1
+        tasks.save_task(self.root, unchecked)
+        with self.assertRaises(ValueError):
+            tasks.run(tasks.parser().parse_args(accept), self.root)
+        tasks.save_task(self.root, saved)
+        self.assertEqual(self.must_run(*accept)['task']['state'], 'accepted')
+
+    def test_accept_checks_the_recorded_herdr_start_after_its_pane_closed(self):
+        world, task, _launch, _state = self.agy_started()
+        pane = tasks.read_task(self.root, task)['attempts'][-1]['pane']
+        accept = [*self.reviewed(task), 'accepted', '--check', 'check-1']
+        world.panes = [item for item in world.panes if item['pane_id'] != pane]
+        start = Path(tasks.read_task(self.root, task)['attempts'][-1]['native_start']['receipt'])
+        raw = start.read_bytes()
+        start.write_bytes(raw + b' ')
+        self.refused('native start receipt changed', *accept)
+        start.write_bytes(raw)
+        self.assertEqual(self.must_run(*accept)['task']['state'], 'accepted')
+
+    def test_group_restore_undoes_only_a_displacement_without_a_location(self):
+        import placement
+        world, task, _argv, _state = self.hc_lost_publication()
+        member = tasks.read_task(self.root, task)['attempts'][-1]['placement']
+        key = member['group_key']
+        # The record that the former location rule left for an unpublished live member.
+        displaced = placement.read_registry(self.root)
+        displaced['groups'][key].update(state='displaced', drift=dict(allocation_id=member['allocation_id'],
+            pane=member['pane'], workspace_id=None, tab_id=None))
+        placement.save_registry(self.root, displaced)
+        restore = ['group-restore', '--owner', self.owner, '--hc-session', 'fixture', '--group-key', key,
+                   '--generation', '1']
+        waiting = self.task('hc')
+        with self.assertRaisesRegex(ValueError, 'displaced group needs explicit reconciliation'):
+            self.open(waiting, 'hc')
+        before, doc = self.native_mutations(world), copy.deepcopy(world.doc)
+        self.refused('this exact generation', *restore[:-1], '2')
+        core, world.core = world.core, 'replacement'
+        self.refused('this exact generation', *restore)
+        world.core = core
+        foreign = copy.deepcopy(displaced)
+        foreign['groups'][key]['creator_owner'] = 'hc:fixture#t9'
+        placement.save_registry(self.root, foreign)
+        self.refused('only the verified creator', *restore)
+        for name, change in [
+                ('a real location', lambda group: group['drift'].update(workspace_id='owner', tab_id='elsewhere')),
+                ('a failed readback', lambda group: group.update(drift=dict(
+                    allocation_id=member['allocation_id'], pane=None, reason='changed'))),
+                ('an anchor displacement', lambda group: group.pop('drift')),
+                ('another terminal', lambda group: group['drift'].update(pane='t999')),
+                ('a recorded reconciliation', lambda group: group.update(reconciliation={'id': 'x'})),
+                ('a ready group', lambda group: group.update(state='ready'))]:
+            changed = copy.deepcopy(displaced)
+            change(changed['groups'][key])
+            placement.save_registry(self.root, changed)
+            with self.subTest(record=name):
+                self.refused('recorded without a location', *restore)
+                self.assertEqual(placement.read_registry(self.root), changed)
+        # The record alone is not enough: the terminal must not have moved since.
+        placement.save_registry(self.root, displaced)
+        self.place_leaf(world, 0, 'elsewhere', member['pane'])
+        self.refused('live member was moved', *restore)
+        moved = placement.read_registry(self.root)['groups'][key]
+        self.assertEqual((moved['state'], moved['drift']['tab_id']), ('displaced', 'elsewhere'))
+        world.doc = doc
+        placement.save_registry(self.root, displaced)
+        self.assertTrue(self.must_run(*restore)['restored'])
+        group = placement.read_registry(self.root)['groups'][key]
+        self.assertEqual((group['state'], group.get('drift'), group['restorations'][0]['drift']['pane']),
+                         ('ready', None, member['pane']))
+        self.assertEqual(self.native_mutations(world), before)
+        self.assertEqual(self.open(waiting, 'hc')['placement']['generation'], 1)
 
     def test_placement_agy_default_recipe_exact_first_and_resume_argv(self):
         world = self.world('herdr1')
