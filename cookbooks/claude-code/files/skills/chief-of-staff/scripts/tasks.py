@@ -93,6 +93,13 @@ def root_dir():
     )).expanduser().resolve()
 
 
+def work_base():
+    """Root of worker scratch and checkouts, outside the ledger (references/ledger.md)."""
+    return Path(os.environ.get(
+        "COS_WORK_ROOT", "~/.local/share/cos-work"
+    )).expanduser().resolve()
+
+
 @contextlib.contextmanager
 def locked(root):
     placement.directory(root, create=True)
@@ -1032,7 +1039,11 @@ def attempt_execution_cwd(task, attempt):
 
 
 def attempt_evidence_roots(task, root):
-    return [attempt_execution_cwd(task, task['attempts'][-1]), task_path(root, task['id']).parent.resolve()]
+    attempt = task['attempts'][-1]
+    roots = [attempt_execution_cwd(task, attempt), task_path(root, task['id']).parent.resolve()]
+    # Attempts reserved before the work root existed record none and keep the two roots above.
+    work = (attempt.get('execution_context') or {}).get('work_root')
+    return roots + [Path(work)] if work else roots
 
 
 def check_file(path, task, root):
@@ -3607,6 +3618,7 @@ def run(args, root):
         read_scope = None
         if task.get('workspace_mode') == 'repository_read':
             read_scope = placement.read_scope_snapshot(task['cwd'])
+        work_root = placement.attempt_work_root(work_base(), root, task['id'], number)
         attempt = {
             "number": number,
             "agent": agent_name,
@@ -3625,8 +3637,9 @@ def run(args, root):
             "execution_context": {"execution_cwd": task['cwd'], "source_cwd": task.get('source_cwd', task['cwd']),
                                   "workspace_mode": task.get('workspace_mode'), "codex_trust": codex_trust,
                                   "workspace_receipt_sha256": (task.get('workspace_receipt') or {}).get('sha256'),
-                                  "artifact_roots": [str(task_path(root, task['id']).parent), task['cwd']],
-                                  "read_scope_before": read_scope},
+                                  "artifact_roots": [str(task_path(root, task['id']).parent), task['cwd'],
+                                                     work_root],
+                                  "read_scope_before": read_scope, "work_root": work_root},
         }
         if args.route == 'agent':
             attempt['route_decision'] = {**derived_route, 'agent_reason': args.reason}

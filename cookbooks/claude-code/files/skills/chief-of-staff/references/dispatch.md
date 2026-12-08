@@ -37,7 +37,8 @@ integrity failures stop selection rather than changing provider. Codex fallback
 in a row with no Codex cell uses the operations row's model only when the task
 has its own legitimate repository and required tools.
 
-Use a dedicated attached worktree for repository writes; shared repository
+Use a dedicated attached worktree at `<work base>/<task>/worktree`
+(ledger.md "Local state pruning") for repository writes; shared repository
 reads retain a before/after scope receipt. A new clone absent from configured
 main/profile trust reports `codex_trust_converge_required` and requires
 convergence, without runtime trust repair or fallback. agy runs on local

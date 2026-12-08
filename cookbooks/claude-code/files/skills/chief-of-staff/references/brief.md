@@ -137,6 +137,11 @@ mark it as already given and tell the worker to recall only for what the brief
 does not give, with search terms that are not already in the brief. SH1-230
 found that recalls in S23, S24 and S28 only repeated what the brief had said.
 
+Every brief fills the template's Work root line. Worker trees once filled
+the ledger directory (78 GiB of scratch, probes and mutation runs by
+2026-12-08), and nothing reclaimed them; `prune.py` now removes the work root
+seven days after the task ends (ledger.md, "Local state pruning").
+
 Worker naming: pass optional `tasks.py new ... --slug <slug>` (1–16 chars
 matching `^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`; derived from `--topic` when
 omitted, falling back to `task`). Fresh attempts are named
@@ -169,6 +174,7 @@ Existing work / previous attempt: <artifact paths, failed criteria and evidence>
 Controller pane: <verified controller pane ID, socket and session from the caller helper>
 Notification mode: inbox-only; no terminal doorbells. Controller identity is supervision metadata, never an input target.
 Task directory: <absolute task directory>
+Work root: <the attempt's execution_context.work_root from `attempt`; for an attempt recorded without one, write "none (use the task directory)">
 Attempt nonce: <the 16-hex `nonce` that `attempt` printed for this attempt>
 Inbox helper: <absolute path of this skill's scripts/inbox.py>
 Already given (past context in this brief): <findings, decisions, workarounds, or "none">. Recall only for what this brief does not give, using search terms not already in it.
@@ -287,7 +293,10 @@ from assumptions; report concrete blockers rather than answering permission
 dialogs on behalf of the user. Preserve other agents' changes. Do not weaken
 the acceptance criteria. Do not send messages to third parties without explicit
 authorization. Write full results and actual check output to artifact files inside the supplied
-task directory or checkout. Write the envelope below to
+task directory, work root or checkout. Put clones, builds, scratch and probes in the work root
+(create it with `mkdir -p`), never in the task directory. Seven days after the task ends the
+work root is removed; only files that the envelope, a check, a history entry or a report
+names are kept, so name every file a reader needs. Write the envelope below to
 `<task directory>/envelope-<n>.json` (at most 16 KiB) and return only that.
 Copy every criterion byte for byte; expand paths only inside artifacts and
 evidence fields.

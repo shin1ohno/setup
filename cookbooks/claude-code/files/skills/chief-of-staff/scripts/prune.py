@@ -1,29 +1,37 @@
 #!/usr/bin/env python3
-"""Reclaim rebuildable checkouts and caches from terminal chief-of-staff tasks.
+"""Reclaim checkouts, caches and worker trees from terminal chief-of-staff tasks.
 
 Removes git checkouts that hold no unsaved work, directories carrying a signed
 CACHEDIR.TAG, and node_modules. A checkout with unsaved work stays until its
 task has been terminal for --unsaved-after-days; then its tracked diff, its
 untracked file list and a bundle of its unpushed refs are saved under
-<task>/pruned/ and verified before it goes. Task records, briefs, reports and
-logs always stay. Anything git cannot answer for is kept. Dry-run unless --apply.
+<task>/pruned/ and verified before it goes. Once a task has been quiet in a
+terminal state for --trees-after-days, its worker trees (the task directory's
+subdirectories other than its records, and its work root outside the ledger)
+go too. Before anything is removed, every file an envelope, check, history
+entry or report names inside it is copied to <task>/kept/, its sha256 checked,
+and <task>/kept/manifest.json updated. Task records always stay. Anything git
+cannot answer for is kept. Dry-run unless --apply.
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import fcntl
+import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import threading
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tasks import TERMINAL, root_dir  # noqa: E402
+from tasks import TERMINAL, root_dir, work_base  # noqa: E402
 
 DAY = 86400
 REMOVABLE = ("delete", "save")
@@ -35,6 +43,16 @@ GIT_ENV = {k: v for k, v in os.environ.items() if k not in {
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES"}}
 GIT_ENV["GIT_OPTIONAL_LOCKS"] = "0"
+# Subdirectories of a task directory that hold its records, never worker trees.
+RECORD_DIR = re.compile(r"inbox|pruned|kept|transcripts|placement-.*|plan.*|controller.*")
+# Files read for the paths they cite: records, reports, check outputs and logs.
+TEXT_SUFFIXES = {".md", ".txt", ".json", ".log", ".out", ".err", ".tsv", ".csv", ".yml",
+                 ".yaml", ".toml", ".html", ".diff", ".patch", ".sh", ".py", ".rb", ""}
+TEXT_LIMIT = 8 * 1024 * 1024
+PATH_TOKEN = re.compile(r"(?:~|\.{1,2})?/[^\s'\"`<>()\[\]{},;|*]+|[A-Za-z0-9_.@+-]+/[^\s'\"`<>()\[\]{},;|*]+")
+CITE_SUFFIX = re.compile(r"(?::\d+(?:[-:]\d+)*|#L\d+(?:-L?\d+)?)$")
+SPACE_MARGIN = 2 * 1024 ** 3
+TREES_AFTER_DAYS = 7  # owner decision Q7: worker trees go seven days after the task ends
 
 
 def git(repo, *args, out=None):
@@ -138,21 +156,47 @@ def local_promisors(config):
             yield (base / url).resolve()
 
 
+def stamp(entry):
+    try:
+        at = datetime.fromisoformat(entry["at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
 def terminal_at(task):
     """When the task first entered a terminal state, from its history."""
     for entry in task.get("history") or []:
         if entry.get("state") in TERMINAL:
-            try:
-                at = datetime.fromisoformat(entry["at"])
-            except (KeyError, TypeError, ValueError):
-                return None
-            return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+            return stamp(entry)
     return None
+
+
+def quiet_since(task):
+    """Start of the worker-tree clock: the later of the last entry into a terminal
+    state and the last history entry, or None when either cannot be read."""
+    entered, previous, last = None, None, None
+    for entry in task.get("history") or []:
+        at = stamp(entry)
+        if at is None:
+            return None
+        last = at
+        state = entry.get("state")
+        if state is None:
+            continue
+        if state in TERMINAL and previous not in TERMINAL:
+            entered = at
+        elif state not in TERMINAL:
+            entered = None
+        previous = state
+    if entered is None or task.get("state") not in TERMINAL:
+        return None
+    return max(entered, last)
 
 
 def protected(path, task_dir):
     """Paths that hold the task's own records and are never removed whole."""
-    return (path == task_dir or inside(path, task_dir / "pruned")
+    return (path == task_dir or inside(path, task_dir / "pruned") or inside(path, task_dir / "kept")
             or (path.parent == task_dir and path.name.startswith("attempt-")))
 
 
@@ -165,9 +209,29 @@ def signed_cache(directory):
     return signed and not (directory / ".git").exists()
 
 
-def scan(task_dir):
-    """Repositories and caches in the task, or None when the walk was incomplete."""
-    proc = subprocess.run(["find", str(task_dir),
+def task_areas(task_dir, task, root):
+    """The task directory, then each recorded work area (<work base>/<task>) outside the ledger."""
+    areas = [task_dir]
+    for attempt in task.get("attempts") or []:
+        value = (attempt.get("execution_context") or {}).get("work_root")
+        if not isinstance(value, str):
+            continue
+        path = Path(value)
+        if (not path.is_absolute() or path.name != str(attempt.get("number"))
+                or path.parent.name != task_dir.name):
+            continue
+        area = path.parent
+        # A work root inside the ledger (the COS_WORK_ROOT rollback) is a task subdirectory.
+        if inside(area, root) or inside(root, area) or area in areas:
+            continue
+        if area.is_dir() and not area.is_symlink() and area.resolve() == area:
+            areas.append(area)
+    return areas
+
+
+def scan(area, task_dir):
+    """Repositories and caches in one area, or None when the walk was incomplete."""
+    proc = subprocess.run(["find", str(area),
                            "-name", "node_modules", "-type", "d", "-prune", "-print",
                            "-o", "-name", ".git", "-print", "-prune",
                            "-o", "-name", "CACHEDIR.TAG", "-type", "f", "-print"],
@@ -183,11 +247,11 @@ def scan(task_dir):
             caches.append(path)
         elif signed_cache(path.parent):
             caches.append(path.parent)
-    caches = [c for c in caches if not protected(c, task_dir)]
+    caches = [c for c in caches if c != area and not protected(c, task_dir)]
     caches = [c for c in caches if not any(o != c and inside(c, o) for o in caches)]
     # A tagged directory declares everything below it regenerable, including the
     # git checkouts Cargo keeps under its git cache.
-    repos = [r for r in repos if not inside(r, task_dir / "pruned")
+    repos = [r for r in repos if not inside(r, task_dir / "pruned") and not inside(r, task_dir / "kept")
              and not any(inside(r, c) for c in caches)]
     return repos, caches
 
@@ -212,7 +276,7 @@ def fingerprint(repo):
     return digest.hexdigest()
 
 
-def inspect(repo, task_dir, borrowed):
+def inspect(repo, task_dir, borrowed, areas):
     info = {"linked": False, "common": None, "head": None, "blocker": None, "unsaved": [],
             "fingerprint": None}
     dirs = git(repo, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
@@ -221,7 +285,7 @@ def inspect(repo, task_dir, borrowed):
         info["common"] = common
         # A linked worktree has its own git dir under the common one; a submodule does not.
         info["linked"] = git_dir != common
-    if protected(repo, task_dir):
+    if protected(repo, task_dir) or repo in areas:
         info["blocker"] = "task-or-attempt-root"
         return info
     if repo.is_symlink() or repo.resolve() != repo:
@@ -269,7 +333,7 @@ def inspect(repo, task_dir, borrowed):
         for line in worktrees.splitlines():
             if line.startswith("worktree "):
                 other = Path(line[len("worktree "):])
-                if other != repo and other.exists() and not inside(other, task_dir):
+                if other != repo and other.exists() and not any(inside(other, a) for a in areas):
                     info["blocker"] = "external-worktree"
                     return info
     if unpushed is None:
@@ -310,9 +374,15 @@ def only_gitlinks(repo):
     return True
 
 
-def save(repo, info, task_dir, now):
+def save_dir(repo, task_dir, area):
+    if area == task_dir:
+        return task_dir / "pruned" / repo.relative_to(task_dir)
+    return task_dir / "pruned" / "work-root" / repo.relative_to(area)
+
+
+def save(repo, info, task_dir, now, area=None):
     """Save and verify what deleting this checkout would lose; return the folder or None."""
-    dest = task_dir / "pruned" / repo.relative_to(task_dir)
+    dest = save_dir(repo, task_dir, area or task_dir)
     try:
         dest.mkdir(mode=0o700, parents=True, exist_ok=True)
         files = []
@@ -363,14 +433,20 @@ def save(repo, info, task_dir, now):
     return dest
 
 
-def removable(path, root, task_dir):
+def removable(path, root, task_dir, area=None, tree=False):
+    area = area or task_dir
     try:
-        same_device = os.lstat(path).st_dev == os.lstat(task_dir).st_dev
+        same_device = os.lstat(path).st_dev == os.lstat(area).st_dev
     except OSError:
         return False
+    if tree:
+        # A worker tree is a direct child of its area that holds no record.
+        placed = path.parent == area and not (area == task_dir and RECORD_DIR.fullmatch(path.name))
+    else:
+        placed = not protected(path, task_dir) and (
+            len(path.relative_to(root).parts) >= 2 if area == task_dir else path != area)
     return (same_device and not path.is_symlink() and path.resolve() == path
-            and inside(path, task_dir) and not protected(path, task_dir)
-            and len(path.relative_to(root).parts) >= 2 and one_filesystem(path))
+            and inside(path, area) and path != area and placed and one_filesystem(path))
 
 
 def one_filesystem(path):
@@ -385,8 +461,8 @@ def one_filesystem(path):
     return True
 
 
-def remove(path, info, root, task_dir, force):
-    if not removable(path, root, task_dir):
+def remove(path, info, root, task_dir, force, area=None):
+    if not removable(path, root, task_dir, area):
         return "refused by path guard"
     if info and info["linked"]:
         # git refuses a locked or changed worktree; that refusal stands.
@@ -401,19 +477,461 @@ def remove(path, info, root, task_dir, force):
     return None
 
 
-def prune_task(task_dir, task, args, root, now, borrowed):
+class Disk:
+    """The filesystem as it is; Inventory stands in for it in a frozen-copy dry run."""
+    frozen = False
+
+    def entries(self, tree):
+        """(relative path, kind, size, disk bytes, mtime_ns) for everything below tree, or None."""
+        out, failed = [], []
+        for current, dirs, files in os.walk(tree, onerror=failed.append):
+            for name in dirs + files:
+                path = Path(current) / name
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    return None
+                kind = ("d" if stat.S_ISDIR(st.st_mode) else "f" if stat.S_ISREG(st.st_mode)
+                        else "l" if stat.S_ISLNK(st.st_mode) else "o")
+                out.append((str(path.relative_to(tree)), kind, st.st_size, st.st_blocks * 512,
+                            st.st_mtime_ns))
+        return None if failed else out
+
+    def children(self, area):
+        try:
+            return sorted(p for p in area.iterdir() if p.is_dir() and not p.is_symlink())
+        except OSError:
+            return None
+
+    def file(self, path):
+        """Size of a regular file at path (not following a final symlink), or None."""
+        try:
+            st = os.lstat(path)
+        except (OSError, ValueError):
+            return None
+        return st.st_size if stat.S_ISREG(st.st_mode) else None
+
+    def text(self, path):
+        try:
+            with open(path, "rb") as handle:
+                return handle.read(TEXT_LIMIT).decode("utf-8", "replace")
+        except OSError:
+            return None
+
+    def live(self, path):
+        return path
+
+
+class Inventory(Disk):
+    """A frozen copy: task records copied under root, tree listings in DIR/<task>.tsv[.gz].
+
+    A listing line is `kind<TAB>size<TAB>disk bytes<TAB>mtime seconds<TAB>path relative
+    to the task directory`, as `find <task> -mindepth 1 -printf '%y\\t%s\\t%b\\t%T@\\t%P\\n'`
+    writes it with %b multiplied by 512. Paths the records cite under the live root
+    (DIR/source-root) are read as the same paths under the frozen root.
+    """
+    frozen = True
+
+    def __init__(self, directory, root):
+        self.directory, self.root = directory, root
+        self.source = Path((directory / "source-root").read_text().strip())
+        self.cache = {}
+
+    def listing(self, task_dir):
+        if task_dir.name not in self.cache:
+            rows = {}
+            for name in (task_dir.name + ".tsv.gz", task_dir.name + ".tsv"):
+                path = self.directory / name
+                if path.is_file():
+                    opener = gzip.open if name.endswith(".gz") else open
+                    with opener(path, "rt", encoding="utf-8", errors="surrogateescape") as handle:
+                        for line in handle:
+                            kind, size, blocks, mtime, rel = line.rstrip("\n").split("\t", 4)
+                            rows[rel] = (kind, int(size), int(blocks) * 512,
+                                         int(float(mtime) * 1e9))
+                    break
+            else:
+                rows = None
+            self.cache = {task_dir.name: rows}  # one task at a time keeps memory bounded
+        return self.cache[task_dir.name]
+
+    def split(self, path):
+        try:
+            rel = path.relative_to(self.root)
+        except ValueError:
+            return None, None
+        if not rel.parts:
+            return None, None
+        return self.root / rel.parts[0], Path(*rel.parts[1:]) if len(rel.parts) > 1 else Path()
+
+    def entries(self, tree):
+        task_dir, rel = self.split(tree)
+        rows = self.listing(task_dir) if task_dir else None
+        if rows is None:
+            return None
+        prefix = str(rel) + "/"
+        return [(k[len(prefix):], *v) for k, v in rows.items() if k.startswith(prefix)]
+
+    def children(self, area):
+        rows = self.listing(area)
+        if rows is None:
+            return None
+        return sorted(area / k for k, v in rows.items() if "/" not in k and v[0] == "d")
+
+    def file(self, path):
+        task_dir, rel = self.split(path)
+        rows = self.listing(task_dir) if task_dir else None
+        if rows is not None and str(rel) in rows:
+            row = rows[str(rel)]
+            return row[1] if row[0] == "f" else None
+        return super().file(path)
+
+    def live(self, path):
+        try:
+            return self.source / path.relative_to(self.root)
+        except ValueError:
+            return path
+
+
+def tokens(text):
+    for match in PATH_TOKEN.finditer(text):
+        token = match.group(0).rstrip(".:,;!?'\"")
+        token = CITE_SUFFIX.sub("", token).rstrip(".:,;!?'\"")
+        if token:
+            yield token
+
+
+def record_files(task_dir):
+    """Top-level text records of a task directory and its inbox files."""
+    try:
+        records = [p for p in sorted(task_dir.iterdir()) if p.name != "task.json"
+                   and p.suffix.lower() in TEXT_SUFFIXES and p.is_file() and not p.is_symlink()]
+        inbox = task_dir / "inbox"
+        if inbox.is_dir() and not inbox.is_symlink():
+            records += sorted(p for p in inbox.rglob("*") if p.is_file() and not p.is_symlink())
+    except OSError:
+        return []
+    return [r for r in records if r.stat().st_size <= TEXT_LIMIT]
+
+
+class CrossCitations:
+    """Paths into one task directory that other tasks' records and the root's own files name.
+
+    Built once, on first use, from every task's task.json, top-level records and inbox,
+    the state root's own text files and the files directly inside its other folders.
+    """
+
+    def __init__(self, root, disk):
+        self.root, self.disk, self.lock, self.index = root, disk, threading.Lock(), None
+
+    def build(self):
+        live = str(self.disk.live(self.root))
+        forms = [re.escape(live)]
+        home = str(Path.home())
+        if live.startswith(home + "/"):
+            forms.append(re.escape("~" + live[len(home):]))
+        pattern = re.compile("(?:%s)/([0-9a-f]{16})/[^\\s'\"`<>()\\[\\]{},;|*]+" % "|".join(forms))
+        index = {}
+        sources = []
+        for child in sorted(self.root.iterdir()):
+            if child.is_symlink():
+                continue
+            if child.is_file() and child.suffix.lower() in TEXT_SUFFIXES:
+                sources.append((None, child))
+            elif child.is_dir() and (child / "task.json").is_file():
+                sources += [(child.name, child / "task.json")] + [(child.name, r) for r in record_files(child)]
+            elif child.is_dir():
+                try:
+                    sources += [(None, f) for f in sorted(child.iterdir()) if f.is_file()
+                                and not f.is_symlink() and f.suffix.lower() in TEXT_SUFFIXES]
+                except OSError:
+                    pass
+        for owner, path in sources:
+            try:
+                if path.stat().st_size > TEXT_LIMIT:
+                    continue
+            except OSError:
+                continue
+            text = self.disk.text(path)
+            for match in pattern.finditer(text or ""):
+                if match.group(1) != owner:
+                    index.setdefault(match.group(1), []).append((match.group(0), str(self.disk.live(path))))
+        return index
+
+    def into(self, task_id):
+        with self.lock:
+            if self.index is None:
+                self.index = self.build()
+        return self.index.get(task_id, [])
+
+
+def references(task_dir, task, disk, targets, root, external=()):
+    """Regular files inside any target that the task's records cite, with the first citer.
+
+    Citers: every string in task.json (history, checks, envelopes, PR and Linear
+    entries), every text file directly in the task directory or its inbox
+    (envelopes, briefs, reports, check outputs, logs), the absolute paths other
+    tasks and the state root name (external), and, transitively, every cited text
+    file. Directory citations are not expanded.
+    """
+    targets = sorted(set(targets))
+    if not targets:
+        return {}
+    home = str(Path.home())
+    mapped = str(getattr(disk, "source", "") or "")
+    # String prefixes first: records hold far more path-like tokens than cited files.
+    prefixes = tuple(str(t) + "/" for t in targets)
+
+    def candidates(token, base):
+        if token.startswith("~/"):
+            yield home + token[1:]
+        elif token.startswith("/"):
+            if mapped and (token + "/").startswith(mapped + "/"):
+                token = str(root) + token[len(mapped):]
+            yield token
+        else:
+            yield str(base) + "/" + token
+            yield str(task_dir) + "/" + token
+
+    found, queue, seen = {}, [], set()
+
+    def cite(text, citer, base):
+        for token in tokens(text):
+            for raw in candidates(token, base):
+                if "/." in raw or "//" in raw:
+                    raw = os.path.normpath(raw)
+                if not raw.startswith(prefixes):
+                    continue
+                path = Path(raw)
+                if disk.file(path) is None:
+                    if disk.frozen or not os.path.islink(path):
+                        continue
+                    try:
+                        path = path.resolve(strict=True)
+                    except OSError:
+                        continue
+                    if not str(path).startswith(prefixes) or disk.file(path) is None:
+                        continue
+                if path not in found:
+                    found[path] = citer
+                    if path.suffix.lower() in TEXT_SUFFIXES and path not in seen:
+                        seen.add(path)
+                        queue.append(path)
+
+    def strings(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from strings(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from strings(item)
+
+    cite("\n".join(strings(task)), str(task_dir / "task.json"), task_dir)
+    for record in record_files(task_dir):
+        text = disk.text(record)
+        if text:
+            cite(text, str(record), task_dir)
+    for token, citer in (external.into(task_dir.name) if external else ()):
+        cite(token, citer, task_dir)
+    while queue:
+        path = queue.pop()
+        size = disk.file(path)
+        text = disk.text(path) if size is not None and size <= TEXT_LIMIT else None
+        if text:
+            cite(text, str(disk.live(path)), path.parent)
+    return found
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def kept_path(task_dir, path):
+    return task_dir / "kept" / path.relative_to(path.anchor)
+
+
+def keep_copy(path, task_dir):
+    """Copy one cited file into <task>/kept/ and verify it; return its manifest entry."""
+    before = os.lstat(path)
+    digest = sha256(path)
+    dest = kept_path(task_dir, path)
+    if not (dest.is_file() and not dest.is_symlink() and sha256(dest) == digest):
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temporary = dest.with_name(".%s.%d.tmp" % (dest.name, os.getpid()))
+        shutil.copyfile(path, temporary, follow_symlinks=False)
+        shutil.copystat(path, temporary, follow_symlinks=False)
+        if sha256(temporary) != digest:
+            temporary.unlink()
+            raise OSError("copy of %s does not match its sha256" % path)
+        os.replace(temporary, dest)
+    after = os.lstat(path)
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise OSError("%s changed while it was copied" % path)
+    if sha256(dest) != digest:
+        raise OSError("kept copy of %s does not match its sha256" % path)
+    return {"kept": str(dest), "size": before.st_size, "sha256": digest}
+
+
+def write_manifest(task_dir, entries, now):
+    """Merge entries into <task>/kept/manifest.json, written by rename."""
+    path = task_dir / "kept" / "manifest.json"
+    manifest = {"schema": "cos-kept-v1", "files": {}}
+    if path.is_file():
+        manifest = json.loads(path.read_text())
+    changed = False
+    for source, entry in entries.items():
+        if {k: v for k, v in (manifest["files"].get(source) or {}).items() if k != "copied_at"} != entry:
+            manifest["files"][source] = dict(entry, copied_at=now.isoformat(timespec="seconds"))
+            changed = True
+    if changed:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temporary = path.with_name(".manifest.%d.tmp" % os.getpid())
+        temporary.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+        os.replace(temporary, path)
+    return changed
+
+
+def keep_cited(targets, cited, task_dir, result, now):
+    """Copy every cited file inside targets; return the targets whose copies failed."""
+    entries, failed = {}, set()
+    for target in targets:
+        files = sorted(p for p in cited if inside(p, target))
+        try:
+            free = shutil.disk_usage(task_dir).free
+            need = sum(os.lstat(p).st_size for p in files)
+            if need and free < need + SPACE_MARGIN:
+                raise OSError("not enough free space to keep %d cited bytes" % need)
+            for path in files:
+                entries[str(path)] = dict(keep_copy(path, task_dir), cited_by=cited[path])
+        except OSError as error:
+            failed.add(target)
+            result["errors"].append({"path": str(target), "error": "keeping cited files: %s" % error})
+    if entries:
+        if write_manifest(task_dir, entries, now):
+            result["kept_files"] = len(entries)
+    return failed
+
+
+def tree_survey(disk, tree):
+    rows = disk.entries(tree)
+    if rows is None:
+        return None
+    digest = hashlib.sha256()
+    for row in sorted(rows):
+        digest.update(("\0".join(map(str, row)) + "\n").encode("utf-8", "surrogateescape"))
+    return {"bytes": sum(r[3] for r in rows), "files": sum(r[1] == "f" for r in rows),
+            # Directory mtimes move when this run removes a nested checkout; files do not.
+            "newest": max((r[4] for r in rows if r[1] != "d"), default=0),
+            "git": sorted(str(Path(r[0]).parent) for r in rows if Path(r[0]).name == ".git"),
+            "fingerprint": digest.hexdigest()}
+
+
+def plan_trees(task_dir, areas, disk, borrowed, now, args, gone):
+    """Worker trees of an aged task and what to do with each.
+
+    gone: checkouts and caches this run removes first; a tree whose every
+    checkout lies in one of them is reclaimable once they are gone.
+    """
+    window = getattr(args, "trees_after_days", TREES_AFTER_DAYS) * DAY * 1e9
+    trees = {}
+    for area in areas:
+        children = disk.children(area)
+        if children is None:
+            trees[area] = {"decision": "walk-error", "bytes": 0, "files": 0, "area": area}
+            continue
+        for tree in children:
+            if area == task_dir and RECORD_DIR.fullmatch(tree.name):
+                continue
+            survey = tree_survey(disk, tree)
+            if survey is None:
+                trees[tree] = {"decision": "walk-error", "bytes": 0, "files": 0, "area": area}
+                continue
+            survey["area"] = area
+            if any(inside(disk.live(b), disk.live(tree)) for b in borrowed):
+                survey["decision"] = "lends-objects"
+            elif survey["git"] and (disk.frozen or not all(
+                    any(inside(tree / rel, g) for g in gone) for rel in survey["git"])):
+                survey["decision"] = "holds-checkout"
+            elif now.timestamp() * 1e9 - survey["newest"] < window:
+                survey["decision"] = "recent-change"
+            else:
+                survey["decision"] = "delete-after-checkouts" if survey["git"] else "delete"
+            trees[tree] = survey
+    return trees
+
+
+def remove_trees(trees, cited, task_dir, root, disk, result, now):
+    """Keep cited files, then remove each tree that has not changed since its survey."""
+    chosen = [t for t, s in trees.items() if s["decision"] == "delete"]
+    failed = keep_cited(chosen, cited, task_dir, result, now)
+    cwds = live_cwds()
+    for tree in chosen:
+        survey = trees[tree]
+        if tree in failed:
+            survey["decision"] = "keep-failed"
+            continue
+        if cwds is None or any(inside(c, tree) for c in cwds):
+            survey["decision"] = "in-use"
+            result["errors"].append({"path": str(tree), "error": "in use at removal time"})
+            continue
+        again = tree_survey(disk, tree)
+        if again is None or again["fingerprint"] != survey["fingerprint"]:
+            survey["decision"] = "changed-since-inspection"
+            result["errors"].append({"path": str(tree), "error": "changed since inspection"})
+            continue
+        if not removable(tree, root, task_dir, survey["area"], tree=True):
+            survey["decision"] = "refused-by-path-guard"
+            result["errors"].append({"path": str(tree), "error": "refused by path guard"})
+            continue
+        try:
+            shutil.rmtree(tree)
+        except OSError as error:
+            survey["decision"] = "remove-failed"
+            result["errors"].append({"path": str(tree), "error": str(error)})
+            continue
+        result["trees_deleted"].append(str(tree))
+        result["reclaimed_bytes"] += survey["bytes"]
+    for area in {s["area"] for s in trees.values()} - {task_dir}:
+        try:
+            area.rmdir()  # only when empty
+        except OSError:
+            pass
+
+
+def prune_task(task_dir, task, args, root, now, borrowed, disk=None, external=None):
+    disk = disk or Disk()
+    external = external or CrossCitations(root, disk)
     result = {"task": task_dir.name, "repos": [], "save": [], "caches": [], "kept": [],
-              "deleted": [], "saved": {}, "errors": []}
-    scanned = scan(task_dir)
-    if scanned is None:
-        result["errors"].append({"path": str(task_dir), "error": "incomplete directory walk"})
-        return result
-    repos, caches = scanned
+              "deleted": [], "saved": {}, "errors": [], "trees": [], "trees_deleted": [],
+              "reclaimable_bytes": 0,
+              "reclaimed_bytes": 0, "cited": {}}
+    areas = [task_dir] if disk.frozen else task_areas(task_dir, task, root)
+    area_of = {}
+    repos, caches = [], []
+    if not disk.frozen:
+        for area in areas:
+            scanned = scan(area, task_dir)
+            if scanned is None:
+                result["errors"].append({"path": str(area), "error": "incomplete directory walk"})
+                return result
+            for path in scanned[0] + scanned[1]:
+                area_of[path] = area
+            repos += scanned[0]
+            caches += scanned[1]
     # A cache holding objects another repository borrows stays with them.
     caches = [c for c in caches if not any(inside(b, c) for b in borrowed)]
-    info = {r: inspect(r, task_dir, borrowed) for r in repos}
+    info = {r: inspect(r, task_dir, borrowed, areas) for r in repos}
     since = terminal_at(task)
     aged = since is not None and (now - since).total_seconds() >= args.unsaved_after_days * DAY
+    quiet = quiet_since(task)
+    after = getattr(args, "trees_after_days", TREES_AFTER_DAYS)
+    trees_aged = quiet is not None and (now - quiet).total_seconds() >= after * DAY
     decision = {}
     for repo, i in info.items():
         if i["blocker"]:
@@ -425,11 +943,11 @@ def prune_task(task_dir, task, args, root, now, borrowed):
         else:
             decision[repo] = "unsaved-age-unknown" if since is None else "unsaved-recent"
     settle(info, decision)
-    top, drop_caches = [], []
+    top, drop_caches, trees = [], [], {}
     try:
         if args.apply:
             for repo in sorted(r for r, d in decision.items() if d == "save"):
-                dest = save(repo, info[repo], task_dir, now)
+                dest = save(repo, info[repo], task_dir, now, area_of[repo])
                 if dest is None:
                     decision[repo] = "save-failed"
                     result["errors"].append({"path": str(repo),
@@ -440,8 +958,26 @@ def prune_task(task_dir, task, args, root, now, borrowed):
         chosen = [r for r, d in decision.items() if d in REMOVABLE]
         top = [r for r in chosen if not any(o != r and inside(r, o) for o in chosen)]
         drop_caches = [c for c in caches if not any(inside(c, r) for r in top)]
+        if trees_aged:
+            trees = plan_trees(task_dir, areas, disk, borrowed, now, args, top + drop_caches)
+        targets = top + drop_caches + [t for t, s in trees.items() if s["decision"].startswith("delete")]
+        cited = references(task_dir, task, disk, targets, root, external)
+        result["cited"] = {str(disk.live(p)): c for p, c in sorted(cited.items())}
         if args.apply:
-            remove_all(task_dir, root, info, decision, top, drop_caches, result)
+            failed = keep_cited(top + drop_caches, cited, task_dir, result, now)
+            for repo in failed & set(decision):
+                decision[repo] = "keep-failed"
+            settle(info, decision)
+            top = [r for r in top if decision[r] in REMOVABLE]
+            drop_caches = [c for c in drop_caches if c not in failed]
+            remove_all(task_dir, root, info, decision, top, drop_caches, result, area_of)
+            if trees_aged:
+                # Checkouts and caches removed above leave their trees git-free; survey again.
+                trees = plan_trees(task_dir, areas, disk, borrowed, now, args, [])
+                cited = references(task_dir, task, disk,
+                                   [t for t, s in trees.items() if s["decision"] == "delete"], root,
+                                   external)
+                remove_trees(trees, cited, task_dir, root, disk, result, now)
     except Exception as error:  # record what was already removed before giving up on the task
         result["errors"].append({"path": str(task_dir), "error": repr(error)})
     result["repos"] = [str(r) for r in top]
@@ -449,16 +985,24 @@ def prune_task(task_dir, task, args, root, now, borrowed):
     result["caches"] = [str(c) for c in drop_caches]
     result["kept"] = [{"path": str(r), "reason": d, "unsaved": info[r]["unsaved"]}
                       for r, d in sorted(decision.items()) if d not in REMOVABLE]
-    if args.apply and (result["deleted"] or result["saved"] or result["errors"]):
-        stamp = now.strftime("%Y%m%dT%H%M%SZ")
-        (task_dir / f"pruned-{stamp}.json").write_text(json.dumps(result, indent=1) + "\n")
+    result["trees"] = [{"path": str(disk.live(t)), "decision": s["decision"], "bytes": s["bytes"],
+                        "files": s["files"],
+                        "cited": sum(inside(p, t) for p in cited)} for t, s in sorted(trees.items())]
+    result["reclaimable_bytes"] = sum(s["bytes"] for s in trees.values()
+                                      if s["decision"].startswith("delete"))
+    if args.apply and (result["deleted"] or result["trees_deleted"] or result["saved"]
+                       or result["errors"]):
+        stamp_name = now.strftime("%Y%m%dT%H%M%SZ")
+        (task_dir / f"pruned-{stamp_name}.json").write_text(json.dumps(result, indent=1) + "\n")
     return result
 
 
-def remove_all(task_dir, root, info, decision, top, caches, result):
+def remove_all(task_dir, root, info, decision, top, caches, result, area_of=None):
+    area_of = area_of or {}
     errors = result["errors"]
     cwds = live_cwds()
-    if cwds is None or any(inside(c, task_dir) for c in cwds):
+    areas = {task_dir, *area_of.values()}
+    if cwds is None or any(inside(c, a) for c in cwds for a in areas):
         errors.append({"path": str(task_dir), "error": "in use at removal time"})
         top[:], caches[:] = [], []
         return
@@ -471,7 +1015,8 @@ def remove_all(task_dir, root, info, decision, top, caches, result):
         elif any(fingerprint(r) != info[r]["fingerprint"] for r in held):
             error = "changed since inspection"
         else:
-            error = remove(repo, info[repo], root, task_dir, decision[repo] == "save")
+            error = remove(repo, info[repo], root, task_dir, decision[repo] == "save",
+                           area_of.get(repo))
         if error:
             failed.add(info[repo]["common"])
             decision[repo] = "remove-failed"
@@ -480,17 +1025,23 @@ def remove_all(task_dir, root, info, decision, top, caches, result):
             result["deleted"].append(str(repo))
     for cache in caches:
         if cache.exists():
-            error = remove(cache, None, root, task_dir, False)
+            error = remove(cache, None, root, task_dir, False, area_of.get(cache))
             (errors.append({"path": str(cache), "error": error}) if error
              else result["deleted"].append(str(cache)))
+
+
+def empty_result(task_dir, error):
+    return {"task": task_dir.name, "repos": [], "save": [], "caches": [], "kept": [],
+            "deleted": [], "saved": {}, "errors": [{"path": str(task_dir), "error": error}],
+            "trees": [], "trees_deleted": [], "reclaimable_bytes": 0, "reclaimed_bytes": 0,
+            "cited": {}}
 
 
 def guarded(task_dir, *rest):
     try:
         return prune_task(task_dir, *rest)
     except Exception as error:  # one task's failure must not hide the others' results
-        return {"task": task_dir.name, "repos": [], "save": [], "caches": [], "kept": [],
-                "deleted": [], "saved": {}, "errors": [{"path": str(task_dir), "error": repr(error)}]}
+        return empty_result(task_dir, repr(error))
 
 
 def parser():
@@ -500,6 +1051,10 @@ def parser():
     cli.add_argument("--apply", action="store_true", help="Delete; without it nothing changes")
     cli.add_argument("--unsaved-after-days", type=int, default=7, metavar="DAYS",
                      help="Save then delete unsaved work this long after the task ended")
+    cli.add_argument("--trees-after-days", type=int, default=TREES_AFTER_DAYS, metavar="DAYS",
+                     help="Remove worker trees this long after the task last changed while terminal")
+    cli.add_argument("--inventory", type=Path, metavar="DIR",
+                     help="Dry run against a frozen copy: tree listings in DIR (no --apply)")
     cli.add_argument("--verbose", action="store_true", help="Print every path, not only counts")
     return cli
 
@@ -509,8 +1064,10 @@ def main():
     args = cli.parse_args()
     if bool(args.task_ids) == args.terminal:
         cli.error("give task IDs or --terminal, not both")
-    if args.unsaved_after_days < 0:
-        cli.error("--unsaved-after-days must be zero or more")
+    if args.unsaved_after_days < 0 or args.trees_after_days < 0:
+        cli.error("--unsaved-after-days and --trees-after-days must be zero or more")
+    if args.inventory and args.apply:
+        cli.error("--inventory is a dry run; it cannot --apply")
     for task_id in args.task_ids:
         if not re.fullmatch(r"[a-f0-9]{16}", task_id):
             cli.error(f"invalid task ID: {task_id}")
@@ -522,13 +1079,21 @@ def main():
     except BlockingIOError:
         print(json.dumps({"status": "busy", "detail": "another prune is running"}))
         return 0
+    disk = Inventory(args.inventory.resolve(), root) if args.inventory else Disk()
     cwds = live_cwds()
     borrowed = borrowed_object_dirs(root)
+    base = work_base()
+    if borrowed is not None and not disk.frozen and base.is_dir() and not inside(base, root):
+        lent = borrowed_object_dirs(base)
+        borrowed = None if lent is None else {**lent, **borrowed}
     if cwds is None or borrowed is None:
         what = ("process working directories" if cwds is None
                 else "object sharing under the state root")
         print(json.dumps({"status": "error", "detail": f"cannot read {what}"}))
         return 1
+    if disk.frozen:
+        borrowed = {(root / b.relative_to(disk.source)) if inside(b, disk.source) else b: v
+                    for b, v in borrowed.items()}
     if args.terminal:
         dirs = sorted(p.parent for p in root.glob("*/task.json"))
     else:
@@ -549,33 +1114,48 @@ def main():
         except (OSError, ValueError, AttributeError):
             skipped["unreadable"].append(task_dir.name)
             continue
+        areas = [disk.live(task_dir)] if disk.frozen else task_areas(task_dir, task, root)
         if state not in TERMINAL:
             skipped["not-terminal"].append(task_dir.name)
-        elif any(inside(c, task_dir) for c in cwds):
+        elif any(inside(c, a) for c in cwds for a in areas):
             skipped["busy"].append(task_dir.name)
         else:
             work.append((task_dir, task))
     now = datetime.now(timezone.utc)
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(lambda item: guarded(*item, args, root, now, borrowed), work))
-    reasons = {}
+    workers = 1 if disk.frozen else 8  # the inventory reads one task's listing at a time
+    external = CrossCitations(root, disk)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(lambda item: guarded(*item, args, root, now, borrowed, disk, external),
+                                work))
+    reasons, tree_reasons = {}, {}
     for result in results:
         for item in result["kept"]:
             reasons[item["reason"]] = reasons.get(item["reason"], 0) + 1
+        for item in result["trees"]:
+            if not item["decision"].startswith("delete"):
+                tree_reasons[item["decision"]] = tree_reasons.get(item["decision"], 0) + 1
     summary = {
         "status": "ok", "apply": args.apply, "tasks": len(work),
         "skipped": {k: len(v) for k, v in skipped.items() if v},
         "repos": sum(len(r["repos"]) for r in results),
         "save": sum(len(r["save"]) for r in results),
         "caches": sum(len(r["caches"]) for r in results),
+        "trees": sum(t["decision"].startswith("delete") for r in results for t in r["trees"]),
+        "tree_bytes": sum(r["reclaimable_bytes"] for r in results),
+        "tree_bytes_after_checkouts": sum(t["bytes"] for r in results for t in r["trees"]
+                                          if t["decision"] == "delete-after-checkouts"),
+        "cited_files": sum(len(r["cited"]) for r in results),
         "deleted": sum(len(r["deleted"]) for r in results),
+        "trees_deleted": sum(len(r["trees_deleted"]) for r in results),
+        "reclaimed_bytes": sum(r["reclaimed_bytes"] for r in results),
         "kept": reasons,
+        "trees_kept": tree_reasons,
         "errors": sum(len(r["errors"]) for r in results),
     }
     if args.verbose:
         summary["skipped_tasks"] = {k: v for k, v in skipped.items() if v}
         summary["results"] = [r for r in results if r["repos"] or r["caches"] or r["kept"]
-                              or r["errors"]]
+                              or r["errors"] or r["trees"] or r["cited"]]
     print(json.dumps(summary, indent=1))
     return 1 if summary["errors"] or skipped["missing"] or skipped["unreadable"] else 0
 

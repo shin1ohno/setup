@@ -679,6 +679,27 @@ def group_key(owner, target):
     return hashlib.sha256(compact(dict(creator_owner=owner, **canonical)).encode()).hexdigest()
 
 
+def attempt_work_root(base, state_root, task_id, number):
+    """<base>/<task>/<attempt>, the attempt's scratch and checkout root (references/ledger.md).
+
+    Only the path is recorded; the worker creates it. It must lie outside the ledger,
+    except in the rollback layout (COS_WORK_ROOT set to the state root), where it is a
+    subdirectory of the task's own directory.
+    """
+    base, state_root = Path(base), Path(state_root).resolve()
+    if not base.is_absolute() or base.resolve() != base or base == Path(base.anchor):
+        raise ValueError('work root base must be a canonical absolute directory below /')
+    if not re.fullmatch(r'[a-f0-9]{16}', str(task_id)) or type(number) is not int or number < 1:
+        raise ValueError('work root needs a task ID and an attempt number')
+    path = base / task_id / str(number)
+    if base != state_root and (base.is_relative_to(state_root) or state_root.is_relative_to(base)):
+        raise ValueError('work root must be outside the ledger directory: '+str(base))
+    for parent in [base, base / task_id, path]:
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            raise ValueError('work root is not a plain directory: '+str(parent))
+    return str(path)
+
+
 def directory(path, create=False):
     path = Path(path).absolute()
     for parent in [*reversed(path.parents), path]:
@@ -1950,6 +1971,9 @@ def sanitized(recipe, task, attempt, root, hc=False, controller_path=None):
         result['env_set']['PATH'] = controller_path or os.environ['PATH']
     result['env_set'].update(COS_WORKER_TASK_ID=task['id'], COS_WORKER_ATTEMPT=str(attempt['number']),
                              COS_STATE_DIR=str(Path(root).absolute()))
+    work_root = (attempt.get('execution_context') or {}).get('work_root')
+    if work_root:
+        result['env_set']['COS_WORK_DIR'] = work_root
     return result
 
 

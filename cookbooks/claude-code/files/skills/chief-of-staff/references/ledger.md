@@ -247,40 +247,45 @@ the limit (12) and actual count; invalid artifact errors name the offending path
 
 ### Local state pruning
 
-Workers clone and build inside the task directory, and nothing else removes those
-checkouts: 704 tasks reached 108G by 2026-11-23. `scripts/prune.py` reclaims what
-a terminal task no longer needs. It removes a git checkout only when it holds no
-uncommitted change, untracked file, stash, or commit missing from its remotes,
-and no other repository under the state root depends on its objects: through
-`objects/info/alternates` (a `git clone --shared` of it), or as the local-path
-promisor remote of a partial clone (`git clone --filter=... file://<it>`), which
-fetches missing blobs from it on demand. It also removes
-directories carrying a signed `CACHEDIR.TAG`, with everything below them (Cargo
-`target/`, the registry and git caches of a task-local Cargo home, uv), and
-`node_modules`. A directory is never removed because its name contains "cache":
-some hold evidence.
+`attempt` records `execution_context.work_root`, `<COS_WORK_ROOT or
+~/.local/share/cos-work>/<task>/<attempt>`, outside the ledger. The worker gets
+it as `COS_WORK_DIR`, creates it and keeps clones, builds and scratch there; a
+task-owned worktree goes to `<work base>/<task>/worktree`. `check` and `receive`
+accept files in it. Older attempts keep their roots. Rollback:
+`COS_WORK_ROOT=<state root>` (the task directory); any other root in the ledger
+is refused.
 
 ```text
 python3 <skill-dir>/scripts/prune.py <task-id> --apply   # after closing the pane at accepted/cancelled
 python3 <skill-dir>/scripts/prune.py --terminal --apply  # once at controller start, in the background
 ```
 
-Without `--apply` it only reports. A checkout with unsaved work stays for seven
-days after the task first became terminal (`--unsaved-after-days`). After that
-its tracked diff, untracked file list and a bundle of unpushed refs and the stash
-are written to `<task>/pruned/<path>/`, checked (`git apply --check -R`,
-`git bundle verify`), and only then is the checkout removed; untracked and
-ignored file contents are not kept. A failed save keeps the checkout. Linked
-worktrees go through `git worktree remove`; when git refuses one (locked or
-changed), it, every checkout of the same repository and every checkout around
-them stay. A checkout whose refs, tracked changes or untracked files changed
-since inspection stays. It never removes the task or attempt directory itself,
-a repository with a worktree outside the task, a cache holding objects another
-repository borrows, anything with a filesystem mounted below it, or a checkout
-git cannot read; those stay listed under `kept`. Each run that changes a task
-writes `<task>/pruned-<UTC>.json`, so a cited path that no longer exists can be
-traced. It skips any task a running process has as its working directory, and a
-second run while one holds `.prune.lock` reports `busy` and does nothing.
+`scripts/prune.py` (a dry run without `--apply`) works on terminal tasks. It
+removes a git checkout with no uncommitted change, untracked file, stash or
+unpushed commit that no other repository borrows from
+(`objects/info/alternates`, a local-path promisor), signed `CACHEDIR.TAG` trees
+and `node_modules`; a name containing "cache" is never enough. Seven days after
+the task first became terminal (`--unsaved-after-days`), an unsaved checkout's
+diff, untracked list and a bundle of unpushed refs and stash go to
+`<task>/pruned/<path>/`, are checked (`git apply --check -R`, `git bundle
+verify`), and only then does it go.
+
+Worker trees (owner decision Q7): once the task has been terminal with no new
+history entry for `--trees-after-days` (7), each task subdirectory except
+records (`inbox`, `pruned`, `kept`, `transcripts`, `placement-*`, `plan*`,
+`controller*`) and each child of the work area goes, unless it holds a checkout
+that stays, lends git objects or changed within those days. First, each file in
+it that task.json, a top-level record or inbox message names, and each file
+those name in turn, is copied to `<task>/kept/<absolute path>`, its sha256
+verified, and `<task>/kept/manifest.json` (path, size, sha256) written; a failed
+copy keeps the tree. Directory citations are not expanded. `--inventory DIR`
+dry-runs a frozen copy.
+
+A change since inspection, a refused `git worktree remove`, a mount below, a
+symlink, an outside worktree or a checkout git cannot read keeps the path
+(`kept`, `trees_kept`). Each changing run writes `<task>/pruned-<UTC>.json`; a
+task in use is skipped; a run while `.prune.lock` is held reports `busy`. A
+second run changes nothing.
 
 ## Writing an independent check
 
