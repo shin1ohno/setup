@@ -14,8 +14,8 @@ Commit: a0ddd1a6e4d568ff68fd6a7c3612192808f19c8e
 Commit date: 2026-12-05T00:36:25Z
 Upstream version: 0.15.51 (`pstack/plugin.json`)
 pstack tree: defc4895e1ba72b7192d051a9560ee9d0c6ad363
-Adapter revision: r5
-Version directory: a0ddd1a6e4d5-r5
+Adapter revision: r6
+Version directory: a0ddd1a6e4d5-r6
 
 ## Deployment
 
@@ -122,9 +122,9 @@ vendored, and the files under `upstream/` must be exactly this list
 | Path | Read by |
 |---|---|
 | `LICENSE` | Required with every copy (MIT) |
-| `skills/poteto-mode/playbooks/bug-fix.md` | Method bug-fix |
-| `skills/tdd/SKILL.md` | Method bug-fix (named by bug-fix) |
-| `skills/poteto-mode/playbooks/refactoring.md` | Method refactoring |
+| `skills/poteto-mode/playbooks/bug-fix.md` | Purpose bug-fix (cos/CONTROLLER.md) |
+| `skills/tdd/SKILL.md` | Purpose bug-fix (named by bug-fix) |
+| `skills/poteto-mode/playbooks/refactoring.md` | Purpose refactor |
 | `skills/poteto-mode/playbooks/opening-a-pr.md` | Run at the end of bug-fix and refactoring |
 | `skills/architect/SKILL.md` | Named by bug-fix and refactoring |
 | `skills/why/SKILL.md` | Named by bug-fix and blast-radius |
@@ -152,7 +152,7 @@ vendored, and the files under `upstream/` must be exactly this list
 | `skills/principle-separate-before-serializing-shared-state/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
 | `skills/principle-test-behavior-not-implementation/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
 | `skills/principle-type-system-discipline/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/blast-radius/SKILL.md` | The reviewer of a Method task |
+| `skills/blast-radius/SKILL.md` | Purpose review: every reviewer brief |
 | `skills/automate-me/SKILL.md` | Owner's choice to vendor non-entry, non-subagent pstack skills |
 | `skills/benchmark-checklist/SKILL.md` | Named by principle-explain-the-number, perf-issue, hillclimb |
 | `skills/bro/SKILL.md` | Owner's choice to vendor non-entry, non-subagent pstack skills |
@@ -238,12 +238,13 @@ destructive deletes (`ketchup-video`, `ketchup`, `make-bot-ui`,
 `autopilot-full`, `autopilot-stack`); and throwaway prototypes (`prototype.md`
 and principles). Skill, principle, playbook (`playbooks/<name>.md`) and
 relative `references/...` paths resolve by the rules in `cos/WORKER.md` under
-"References". The reviewer does not read `cos/WORKER.md`; the review brief
-settles the `how`, arena and unslop references in `blast-radius`.
+"References". Reviewers read `cos/WORKER.md` too: every `Pstack:` line names
+it first, so it settles the `how`, arena and unslop references in
+`blast-radius` as it does for any worker.
 
 ## Replacing this version
 
-1. Bump only when no running task or experiment names the current version
+1. Bump only when no running task names the current version
    directory.
 2. In a clone of the upstream repository outside this repository, compare
    `git rev-parse <new commit>:pstack` with the pstack tree above. If they are
@@ -253,7 +254,8 @@ settles the `how`, arena and unslop references in `blast-radius`.
 4. Copy each file with `git cat-file blob <new commit>:pstack/<path>`. Never
    copy from a working tree and never run an upstream script.
 5. Survey the references of every changed file again and update
-   `cos/WORKER.md` and the section above.
+   `cos/WORKER.md`, the section above and the purpose tables in
+   `cos/CONTROLLER.md`.
 6. Rewrite `Commit:`, `Commit date:`, `Upstream version:`, `pstack tree:`,
    `Version directory:` and the manifest, and set `Adapter revision:` to r1.
    At the same Commit, any change to the manifest or to the files under

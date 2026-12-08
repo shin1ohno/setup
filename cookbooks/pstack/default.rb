@@ -1,7 +1,9 @@
 # frozen_string_literal: true
 
 # pstack: a pinned, read-only copy of part of the upstream pstack documents
-# (MIT) plus the worker adapter cos/WORKER.md. Workers read these files by
+# (MIT) plus the worker adapter cos/WORKER.md and cos/CONTROLLER.md, the
+# purpose table the controller's scripts/pstack_skills.py reads to name the
+# files that fit a brief. Workers read these files by
 # path; nothing here is a skill, a plugin or a command, and no upstream script
 # is vendored. files/VENDOR.md is the only record of the pin: this recipe
 # derives the version directory and the file list from it at compile time,

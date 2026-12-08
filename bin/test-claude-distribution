@@ -244,6 +244,7 @@ PSTACK_CONTENT = {
   "a0ddd1a6e4d5-r3" => "85fced56cf5cb8915ee3820d32bdf8f24721a1cbeeb60621ee0093a6473e3d1a",
   "a0ddd1a6e4d5-r4" => "eb063934c24bae472e925acfa70a3d5146acf19c43f4096a327014dda2bb2b0d",
   "a0ddd1a6e4d5-r5" => "3f692368e27c4f08311e5d15a6504f0d87c33cf38b691ef8a293b419a1de06fe",
+  "a0ddd1a6e4d5-r6" => "6f674aa4510e8d1847e41f5f374a235823bee8808bbfee3d96bad91060701119",
 }.freeze
 
 def pstack_content_digest(files_dir, manifest_lines)
@@ -279,6 +280,8 @@ def pstack_violations(cookbook, home)
   end
   listed = manifest.map(&:first).sort
   pinned = version && PSTACK_CONTENT[version]
+  # A new version name needs its digest pinned, or its content could change unseen.
+  violations << "#{version} is not pinned in PSTACK_CONTENT" if version && !pinned
   violations << "#{version}: content changed without raising Adapter revision" if pinned &&
     pinned != pstack_content_digest(files_dir, vendor.split("\n").grep(/\A100644 blob /))
 
@@ -308,22 +311,15 @@ def pstack_violations(cookbook, home)
     violations << "cos/CONTROLLER.md is over 12288 bytes" if text.bytesize > 12_288
     violations << "cos/CONTROLLER.md names a launch tool list or an absolute home path" if
       text.include?("--tools") || text.match?(%r{/(?:home|Users|root)/|~\/})
-    # The rules method-metrics.py implements (review of PR3 at 266d1b3).
-    flat = text.split.join(" ")
-    violations << "cos/CONTROLLER.md must mark until both groups have 20 tasks" unless
-      flat.include?("either group still has fewer than 20 marked tasks")
-    violations << "cos/CONTROLLER.md must show the group-of marker form" unless
-      flat.include?("harness=claude group-of=<first task id>]")
-    violations << "cos/CONTROLLER.md must not edit an existing attempt reason" if
-      flat.include?("append `; method-skip <check>` to the attempt reason")
-    violations << "cos/CONTROLLER.md must name the invalid-review limit of rule B" unless
-      flat.include?("more than 4 tasks of a group have no valid review")
-    violations << "cos/CONTROLLER.md must say how grants are read" unless
-      flat.include?("Grants: push <ref>; push <ref>; sub-agents") &&
-      flat.include?("prose never grants") &&
-      flat.include?("The default branch is never granted.")
-    violations << "cos/CONTROLLER.md must say what to do with incomplete rework searches" unless
-      flat.include?("When `incomplete_searches` is above 0, run `snapshot --rework` again")
+    # The purpose table chief-of-staff's scripts/pstack_skills.py reads.
+    ["## Primary purposes", "## Conditions", "## Never named"].each do |heading|
+      violations << "cos/CONTROLLER.md has no #{heading} section" unless text.match?(/^#{Regexp.escape(heading)}$/)
+    end
+    violations << "cos/CONTROLLER.md has no Cap line" unless text.match?(/^Cap: [0-9]+ files, [0-9]+ bytes\./)
+    retired = %w[method-eligible method-arm method-review-of method-metrics method-host.json method-repos
+                 method-paused] + ["Review method"]
+    named = retired.select { |token| text.include?(token) }
+    violations << "cos/CONTROLLER.md names the retired Method experiment: #{named.join(', ')}" unless named.empty?
   end
   # One Principles line in cos/WORKER.md per vendored principle, each once.
   if File.file?(worker)
@@ -520,12 +516,18 @@ Dir.mktmpdir("pstack-graph-") do |tmp|
       File.open(File.join(d, "files/cos/CONTROLLER.md"), "a") { |f| f.write("see " + "~" + "/x\n") } }],
     "N39 CONTROLLER.md not placed" => [/placed files differ from the VENDOR\.md manifest/, ->(d) {
       pstack_edit(File.join(d, "default.rb")) { |t| t.sub(/^pstack_placements << \["cos\/CONTROLLER\.md".*\n/, "") } }],
-    "N40 CONTROLLER.md marking stops at the first group" => [/must mark until both groups have 20 tasks/, ->(d) {
-      pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("either group still has", "both groups still have") } }],
-    "N41 CONTROLLER.md grants read from prose" => [/must say how grants are read/, ->(d) {
-      pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("prose never grants", "prose grants") } }],
-    "N42 CONTROLLER.md silent on incomplete rework" => [/what to do with incomplete rework searches/, ->(d) {
-      pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("When `incomplete_searches` is above 0, run\n`snapshot --rework` again", "Then") } }],
+    "N40 CONTROLLER.md without its Primary purposes table" => [/has no ## Primary purposes section/, ->(d) {
+      pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("## Primary purposes\n", "## Purposes\n") } }],
+    "N41 CONTROLLER.md without its Cap line" => [/has no Cap line/, ->(d) {
+      pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub(/^Cap: .*\n/, "") } }],
+    "N42 CONTROLLER.md without its Never named section" => [/has no ## Never named section/, ->(d) {
+      pstack_edit(File.join(d, "files/cos/CONTROLLER.md")) { |t| t.sub("## Never named\n", "## Excluded\n") } }],
+    "N43 Adapter revision raised without a digest" => [/-r[0-9]+ is not pinned in PSTACK_CONTENT/, ->(d) {
+      pstack_edit(File.join(d, "files/VENDOR.md")) { |t|
+        t.sub(/^Adapter revision: r([0-9]+)$/) { "Adapter revision: r#{$1.to_i + 1}" }
+         .sub(/^(Version directory: [0-9a-f]{12}-r)([0-9]+)$/) { "#{$1}#{$2.to_i + 1}" } } }],
+    "N44 CONTROLLER.md names the retired experiment" => [/names the retired Method experiment: method-eligible/, ->(d) {
+      File.open(File.join(d, "files/cos/CONTROLLER.md"), "a") { |f| f.write("[method-eligible]\n") } }],
   }
   controls.each_with_index do |(name, (patterns, mutate)), index|
     copy = File.join(tmp, format("control-%02d", index + 1))

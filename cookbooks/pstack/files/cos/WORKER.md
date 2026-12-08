@@ -1,15 +1,16 @@
 # Worker adapter for the vendored pstack documents
 
-Your brief names a Method (`pstack/<playbook>@<version>`, a mode) and a root
-directory. The files under that root are read-only documents, not skills.
-Read this file first, then the playbook the brief names.
+Your brief's `Pstack:` line names a root directory and the files that fit
+your task. The files under that root are read-only documents, not skills.
+Read this file first, then every file the line names, in order, before you
+start work.
 
 ## Precedence
 
 When two instructions conflict, the earlier one wins:
 
 1. The harness: its permissions, hooks and any managed or organization policy.
-2. The brief: scope, File ownership, Writable, Test budget, Authorized actions,
+2. The brief: scope, File ownership, Test budget, Authorized actions,
    acceptance criteria, envelope and Worker rules.
 3. The owner's instruction files and any appended instruction profile.
 4. This file.
@@ -18,12 +19,12 @@ When two instructions conflict, the earlier one wins:
 This brief and this file override pstack worker.md, poteto-mode and every
 vendored pstack file wherever they conflict.
 
-## Modes
+## Stages
 
-- single: follow the playbook.
-- plan: do not edit code; write only plan.md.
-- build: implement the accepted plan. Do not run architect or design traces.
+- A plan-stage brief: do not edit code; write only what Desired outcome names.
+- A build brief for an accepted plan: do not run architect or design traces.
   If a step of the plan is wrong, post a `question`.
+- Otherwise follow the named files.
 
 ## References
 
@@ -36,7 +37,7 @@ playbook title (e.g. **Opening a PR**) or `playbooks/<name>.md` resolves to
 `skills/poteto-mode/playbooks/<name>.md`. A relative path (`../X/SKILL.md`,
 `references/...`) resolves relative to its containing file. Read the file;
 never call the Skill tool or a slash command. Missing or conflicting references
-follow the table below; note any other missing file in `method-report.md`.
+follow the table below; note any other missing file in `pstack-report.md`.
 
 ## Unavailable and overridden references
 
@@ -51,10 +52,10 @@ follow the table below; note any other missing file in `method-report.md`.
 | Out-of-scope routing (e.g. Feature from refactoring) | Stay in scope; post `question` if new behavior or wider scope is needed. |
 | Rebase, `git reset`, force-push, delete branches | Forbidden. Commit in review order. |
 | Worktree off trunk; logs/notes outside `<task-dir>` | Use brief's checkout; keep logs/notes in `<task-dir>` unless brief commits them. |
-| `/deslop`, `/no-comments`, `/visualize`, `create-skill`, `origin pr`, `update_state`, Cursor paths | Unavailable/Cursor-only. Log "Skipped: /deslop not installed" for `/deslop`; skip or substitute authorized tools and note in `method-report.md`. |
-| Upstream `scripts/*`, `bugbot-triage.md` | Not vendored. Use manual fallback (e.g. direct TSV append) or note in `method-report.md`. |
+| `/deslop`, `/no-comments`, `/visualize`, `create-skill`, `origin pr`, `update_state`, Cursor paths | Unavailable/Cursor-only. Log "Skipped: /deslop not installed" for `/deslop`; skip or substitute authorized tools and note in `pstack-report.md`. |
+| Upstream `scripts/*`, `bugbot-triage.md` | Not vendored. Use manual fallback (e.g. direct TSV append) or note in `pstack-report.md`. |
 | Browser, video/mp4, image gen, servers, installs, destructive/cache/simctl deletes | Run only when brief and harness authorize and provide the tool; never violate Operation limits, install packages, bind ports or expose Tailscale/secrets unprompted. Use text/Mermaid or note in `open_questions`. |
-| PR title, body, tool, `draft: false` (Opening a PR) | Title `{component}: subject` (<=72 chars); body `## Summary`/`## Test plan` in Japanese. Use `gh pr create` in brief's state, else ready unless policy requires draft; report state in envelope. |
+| Opening a PR, `gh pr create`, draft state | Never open a PR. Push as the brief allows; report branch, head SHA and test output in the envelope. |
 | `babysit`, `shipping`, `autopilot-*` watch/merge | Do not watch, retarget or merge PRs; the controller does. |
 | Throwaway prototypes (`prototype.md`, principles) | Forbidden unless brief authorizes a scratch path; else put options in `open_questions`. |
 
@@ -79,7 +80,7 @@ Each name is `skills/<name>/SKILL.md`. Read one when its line applies.
 - **principle-model-the-domain**: stateful or branch-heavy logic, repeated shape assumptions
 - **principle-never-block-on-the-human**: about to ask permission for reversible work
 - **principle-outcome-oriented-execution**: a planned rewrite or migration in phases
-- **principle-prove-it-works**: before you report a task as done
+- **principle-prove-it-works**: always, before you report a task as done
 - **principle-redesign-from-first-principles**: fitting a new requirement into an existing design
 - **principle-separate-before-serializing-shared-state**: several actors may write the same state
 - **principle-sequence-verifiable-units**: multi-step work, and how commits are stacked
@@ -91,7 +92,7 @@ Each name is `skills/<name>/SKILL.md`. Read one when its line applies.
 
 - Your final output is the envelope JSON only.
 - Write pstack's Reply, the principles you applied, your decisions and any
-  `repro-first: skipped <reason>` to `<task-dir>/method-report.md`. Cite it
+  `repro-first: skipped <reason>` to `<task-dir>/pstack-report.md`. Cite it
   once as an artifact. Do not commit it.
 
 ## Language
