@@ -18,7 +18,9 @@
 # Why masking is safe in an LXC:
 #   - mount units (dev-*.mount, run-lock.mount, tmp.mount): the LXC has its
 #     own /run and /tmp tmpfs already populated by the container runtime; the
-#     systemd-managed mount units cannot mount over them. NOTE: /run/lock is
+#     systemd-managed mount units usually cannot mount over them (CT 116 is an
+#     exception: run-lock.mount and tmp.mount are mounted there, so the mask
+#     loop masks mounts without --now). NOTE: /run/lock is
 #     NOT a host bind-mount — it is created as a 1777 dir on the /run tmpfs by
 #     systemd-tmpfiles-setup.service (which therefore must NOT be masked; see
 #     the unmask step below).
@@ -159,9 +161,22 @@ execute "remove orphan postfix.service unit file (left by apt purge)" do
   only_if "test -f /etc/systemd/system/postfix.service && ! test -L /etc/systemd/system/postfix.service"
 end
 
+# Mount units are masked WITHOUT --now: the mask symlink is all that is
+# needed (a masked mount is not mounted at the next boot), and the stop half
+# of --now is an unmount that fails with "target is busy" whenever any
+# process has a file open on the mount. The converge itself always does on
+# /run/lock: bin/apply-pve-lxcs and the auto-mitamae runner hold
+# `exec 9>/var/lock/auto-mitamae.lock` (/var/lock -> /run/lock) for the whole
+# run, and mitamae inherits the fd. CT 116 (apm-server, Debian 13, nesting=1)
+# has run-lock.mount and tmp.mount mounted, and its first apply of this
+# cookbook (2026-12-08) failed at `mask --now run-lock.mount` after the
+# symlink was already created. Leaving the mount in place until the next boot
+# is also what keeps /tmp's files for the services already running. Service
+# and socket units keep --now so they stop at once.
 units_to_mask.each do |unit|
+  mask_command = unit.end_with?(".mount") ? "systemctl mask #{unit}" : "systemctl mask --now #{unit}"
   execute "mask #{unit} (non-functional or unused in LXC)" do
-    command "systemctl mask --now #{unit}"
+    command mask_command
     user node[:setup][:system_user]
     not_if "systemctl is-enabled #{unit} 2>/dev/null | grep -qx 'masked'"
   end
@@ -259,8 +274,8 @@ execute "unmask systemd-tmpfiles-setup.service + create /run/lock" do
   only_if "systemctl is-enabled systemd-tmpfiles-setup.service 2>/dev/null | grep -qx 'masked'"
 end
 
-# After mask --now the unit cannot transition back to active, but its
-# historic failed state remains until reset-failed. Clean once when any
+# After the mask the unit cannot transition back to active, but its historic
+# failed state remains until reset-failed. Clean once when any
 # failure is still recorded so `systemctl --failed` returns empty.
 #
 # Build the unit list from `systemctl --failed` rather than the hardcoded
