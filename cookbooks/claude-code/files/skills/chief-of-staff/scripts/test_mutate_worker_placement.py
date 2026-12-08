@@ -230,6 +230,49 @@ text_gate('G23-board-escape',C+'scripts/board.rb',r'JSON.generate(data).gsub("<"
 text_gate('G23-board-read',C+'scripts/board.rb','read_json(File.join(root, "worker-spaces.json"), LIMITS[:placement])','JSON.parse(File.read(File.join(root, "worker-spaces.json")))','test_board.PlacementBoardTest.test_invalid_registry_is_bounded_and_never_runs_native_tools')
 gate('R01-remote-hc-observe','run','remote_hc_binding(attempt)','test_hc_remote_branch_and_exact_start_cwd','False','tasks.py')
 GATES[-1]['test']='test_tasks.RemoteHcObserveTest.test_hc_remote_branch_and_exact_start_cwd'
+# 2026-12-08 t52: a lease expiring during `hc run` finishes only that start; an unpublished
+# start never displaces its group; recover-start acts only on receipt-bound identity.
+gate('L01-expired-lease-after-start','start_consumed_lease',"started and start.get('state') == 'started' and attempt.get('native_started') is True",'test_hc_lease_expiry_during_native_run_finishes_the_same_start','True','tasks.py')
+gate('L02-expired-lease-before-run','start_consumed_lease',"member.get('state') != 'started' or not member.get('creation_receipt')",'test_hc_lease_expiry_before_native_run_still_refuses_creation','False','tasks.py')
+gate('G09-unpublished','reconcile_group',"unpublished_hc_member(backend, member, item)",'test_unpublished_hc_start_does_not_displace_its_group')
+gate('R02-recovery-intent-hash','recover_hc_start',"hashlib.sha256(raw).hexdigest() != reference.get('sha256')",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
+gate('R02-recovery-registry','recover_hc_start',"{k: v for k, v in matches[0].items() if k not in progress} != {k: v for k, v in member.items() if k not in progress}",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
+gate('R02-recovery-drift','recover_hc_start',"group.get('drift') != unpublished",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
+gate('R02-recovery-status','recover_hc_start',"status not in RECOVERABLE_HC_STATUS",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
+gate('R02-recovery-argv','recover_hc_start',"launch['argv']",'test_hc_start_recovery_publishes_idle_worker_with_receipts',"hc_worker_foreground(backend, member)['argv']")
+gate('R02-recovery-predates','recover_hc_start',"int(proof['start_identity']) <= intent['intent_boot_ticks']",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
+gate('R02-recovery-terminal','recover_hc_start',"terminal = backend.verify_terminal(member)",'test_hc_start_recovery_releases_group_of_finished_terminal_only',"terminal = backend.call('get', '--json', member['pane'])")
+gate('R03-renew-unstarted-hc','run',"placement.unstarted_hc_reservation(root, task, attempt)",'test_hc_reserved_allocation_without_group_renews_its_selection','False','tasks.py')
+gate('P01-relinked-current','verify_hc_started_attempt',"identity.get('native_executable') != resolve_program_path(launch['argv'][0], search_path=search_path, cwd=launch.get('cwd'))",'test_hc_started_worker_survives_a_native_update_of_its_program')
+gate('P02-frozen-program-name','attest_live_process',"frozen_start and program == expected_argv[0]",'test_hc_started_worker_survives_a_native_update_of_its_program','frozen_start')
+# Review 17ff51f3bc334e96 (X01-X21): every remaining gate of the lease, the unpublished-member
+# exemption, the reserved-allocation renewal and recover-start has its own killing test.
+LEASE='test_expired_lease_covers_only_the_start_it_journaled'
+gate('X01-lease-reservation-source','start_consumed_lease',"saved.get('reservation') != {'attempt': attempt.get('number'), 'nonce': attempt.get('nonce')} or (saved.get('source') or {}).get('sha256') != start.get('selection_source_sha256')",LEASE,'False','tasks.py')
+gate('X02-lease-token-hash','start_consumed_lease',"token_hash is None or token_hash != start.get('intent_token_sha256')",LEASE,'False','tasks.py')
+gate('X03-lease-intent-window','start_consumed_lease',"issued <= intent_at.timestamp() < expires",LEASE,'True','tasks.py')
+gate('X04-verify-60s-cap','verify_current_selection',"old['expires_at'] <= old['issued_at'] + 60",'test_expired_lease_fallback_keeps_the_sixty_second_cap','True','tasks.py')
+RESERVED='test_hc_reserved_allocation_renewal_requires_its_unstarted_proof'
+gate('X05-unstarted-always','run',"not placement.unstarted_hc_reservation(root, task, attempt)",RESERVED,'False','tasks.py')
+gate('X06-unstarted-lineage','unstarted_hc_reservation',"len(relevant) == 1 and relevant[0].get('kind') == 'allocation_intent' and relevant[0].get('task_id') == task['id'] and relevant[0].get('attempt') == attempt['number'] and relevant[0].get('nonce') == attempt.get('nonce')",RESERVED,'True')
+UNPUBLISHED='test_unpublished_hc_member_is_exactly_a_created_never_published_worker'
+gate('X07-unpublished-state','unpublished_hc_member',"member.get('publication_state') == 'not-started'",UNPUBLISHED,'True')
+gate('X08-unpublished-location','unpublished_hc_member',"item.get('workspace_id') is None",UNPUBLISHED,'True')
+FORGED='test_hc_start_recovery_refuses_forged_scope_or_journal'
+gate('X09-recover-lineage-order','recover_hc_start',"not entries.index(allocations[0]) < entries.index(intents[0])",FORGED)
+gate('X10-recover-launch-binding','recover_hc_start',"hashlib.sha256(read_bytes(args.launch_file, limit=1024 * 1024)).hexdigest() != binding.get('sha256') or hashlib.sha256(compact(launch).encode()).hexdigest() != binding.get('recipe_sha256')",FORGED)
+SPACE='test_hc_start_recovery_refuses_controller_space_and_listed_or_published_finished_terminal'
+gate('X11-recover-controller-space','recover_hc_start',"group['workspace_id'] in controller_spaces(root, backend, inventory)",SPACE)
+gate('X12-recover-pane-in-document','recover_hc_start',"publication == 'not-started' and member['pane'] in inventory['panes']",SPACE)
+gate('X13-recover-recheck-ledger','recover_hc_start',"current.get('owner') != task['owner'] or owner_epoch(current) != owner_epoch(task) or latest.get('number') != attempt['number'] or latest.get('nonce') != attempt['nonce'] or latest.get('placement') != member or latest.get('native_start') != start",'test_hc_start_recovery_rechecks_its_ledger_before_publication')
+gate('X14-recover-restore-condition','recover_hc_start',"selection.get('reservation') in (None, reservation)",FORGED,'True')
+gate('X15-recover-intent-scope','recover_hc_start',"any(intent.get(key) != value for key, value in wanted.items())",FORGED)
+gate('X16-recover-finished-unpublished','recover_hc_start',"terminal.get('state') == 'finished' and publication == 'not-started'",SPACE,"terminal.get('state') == 'finished'")
+gate('X17-recover-task-state','recover_hc_start',"task.get('state') not in {'starting', 'running', 'needs-user'}",FORGED)
+gate('X18-recover-start-state','recover_hc_start',"start.get('state') not in {'intent', 'unknown'} or bool(attempt.get('start_unknown')) != ambiguous",FORGED)
+text_gate('X19-recover-attest-after-publish',C+'scripts/placement.py',"        if attest() != process:\n            raise ValueError('recovery process changed during publication')\n",'',P+'test_hc_start_recovery_reattests_the_process_after_publication')
+gate('X20-recover-group-reconciliation','recover_hc_start',"group is None or group.get('generation') != member.get('generation') or group.get('reconciliation')",FORGED,'group is None')
+gate('X21-recover-placement-drift','recover_hc_start',"attempt.get('placement_drift') not in (None, unpublished)",FORGED)
 
 
 gate('G01-controller-socket','Herdr.inventory',"not self.machine and ('socket: '+self.target['socket_or_core']) not in status.splitlines()",'test_herdr_inventory_rechecks_controller_socket')
@@ -342,7 +385,8 @@ def main():
     rows=[r for r in GATES if not args.gate or any(r['id'].startswith(g) for g in args.gate)]
     if not rows:raise ValueError('no selected gates')
     template=args.output/'_template'
-    for cookbook in ['claude-code','codex-cli','herdr']:
+    # bin/test-claude-distribution (G23) also reads the vendored pstack cookbook (#1392).
+    for cookbook in ['claude-code','codex-cli','herdr','pstack']:
         shutil.copytree(repo/'cookbooks'/cookbook,template/'cookbooks'/cookbook,ignore=shutil.ignore_patterns('__pycache__'))
     pin=template/'cookbooks/lxc-es-memory/files/ai-memory.pin';pin.parent.mkdir(parents=True)
     shutil.copy2(repo/'cookbooks/lxc-es-memory/files/ai-memory.pin',pin)
