@@ -55,7 +55,7 @@ python3 <skill-dir>/scripts/tasks.py pr <task-id> --owner <verified-owner> \
   --url https://github.com/<owner>/<repo>/pull/<number>
 python3 <skill-dir>/scripts/tasks.py prs --owner <verified-owner>
 python3 <skill-dir>/scripts/tasks.py pr-closed <task-id> --owner <verified-owner> --url <URL> \
-  --reason deadline|red|head-changed|dirty|draft|owner-window --head <SHA>
+  --reason deadline|red|head-changed|dirty|draft|owner-window|external --head <SHA>
 # After a merge reads MERGED, record it on the task that opened the pull request (see "Merging").
 python3 <skill-dir>/scripts/tasks.py merged <task-id> --owner <verified-owner> \
   --url https://github.com/<owner>/<repo>/pull/<number> --sha <merge commit SHA> [--deleted-branch] [--by owner]

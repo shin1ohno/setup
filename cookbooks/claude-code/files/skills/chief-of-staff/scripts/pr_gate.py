@@ -382,6 +382,20 @@ def close(env, task, entry, reason, cwd, root, events):
     return action
 
 
+def record_external(env, task, entry, pr, root, events):
+    """Record a pull request closed outside the gate (by a person, or by a gate run that died before its record),
+    so it leaves the armed set and the controller learns of it."""
+    head = pr.get("headRefOid") if SHA.fullmatch(pr.get("headRefOid") or "") else entry["head"]
+    ledger(["pr-closed", task["id"], "--owner", task["owner"], "--url", entry["url"], "--reason", "external",
+            "--head", head, "--at", iso(env.now())])
+    journal(task["owner"], "PR window: %s was closed outside the gate, branch %s kept; task %s"
+            % (entry["url"], entry["branch"], task["id"]))
+    action = {"action": "closed", "url": entry["url"], "task": task["id"], "reason": "external"}
+    if events:
+        notify(root, task["owner"], dict(action, at=iso(env.now())))
+    return action
+
+
 def find_entry(root, task_id, url):
     task = read_task(root, task_id)
     entry = next((e for e in task.get("pr") or [] if e.get("url") == url), None)
@@ -414,10 +428,10 @@ def guard(env, task_id, url, out=None):
             continue
         action, why = decide(pr, entry, required, now, authorized(entry))
         print(json.dumps({"guard": action, "why": why, "url": url, "at": iso(now)}), file=out, flush=True)
-        if action == "gone":
-            journal(task["owner"], "PR window: %s was closed outside the gate; task %s" % (url, task_id))
-            return 0
         try:
+            if action == "gone":
+                record_external(env, task, entry, pr, root, True)
+                return 0
             if act(env, task, entry, pr, action, why, cwd, root):
                 return 0
         except ValueError as error:
@@ -472,6 +486,8 @@ def sweep(env, owner=None):
             elif pr["state"] == "OPEN":
                 done = close(env, task, entry, "owner-window" if entry["merge_mode"] == "owner" else "deadline",
                              cwd, root, False)
+            elif pr["state"] == "CLOSED":
+                done = record_external(env, task, entry, pr, root, False)
             else:
                 continue
         except ValueError as error:
@@ -543,6 +559,13 @@ def preflight(env, root, args):
     return task, repo, base
 
 
+def abandon(env, repo, number, cwd, why):
+    """Close a pull request that open created but could not arm; True when GitHub accepted the close."""
+    code, _out, _err = env.run(["gh", "pr", "close", str(number), "--repo", repo, "--comment",
+                                "Chief of Staff PR window: closed at once because %s." % why], cwd)
+    return code == 0
+
+
 def open_pr(env, args):
     root = state_root()
     task, repo, base = preflight(env, root, args)
@@ -556,7 +579,10 @@ def open_pr(env, args):
     number = int(match.group(3))
     pr = view(env, repo, number, repo_dir)
     if pr is None:
-        raise ValueError("opened %s but cannot read it back; close it by hand" % url)
+        # Never leave an open pull request that no ledger entry, guard or sweep knows about.
+        closed = abandon(env, repo, number, repo_dir, "it could not be read back after it was opened")
+        raise ValueError("opened %s but cannot read it back; %s" % (url, "closed it" if closed else
+                                                                     "the close failed too, close it by hand"))
     deadline = iso(epoch(pr["createdAt"]) + DEADLINE)
     record = ["pr", task["id"], "--owner", args.owner, "--url", url, "--head", args.sha, "--branch", args.branch,
               "--deadline-at", deadline, "--merge-mode", args.merge_mode]
@@ -567,10 +593,9 @@ def open_pr(env, args):
     try:
         ledger(record)
     except (ValueError, OSError) as error:
-        env.run(["gh", "pr", "close", str(number), "--repo", repo, "--comment",
-                 "Chief of Staff PR window: the ledger record failed, so this pull request is closed at once."],
-                repo_dir)
-        raise ValueError("ledger record failed, pull request closed: " + str(error)) from error
+        closed = abandon(env, repo, number, repo_dir, "the ledger record failed")
+        raise ValueError("ledger record failed, pull request %s: %s" % ("closed" if closed else
+                                                                        "NOT closed, close it by hand", error)) from error
     journal(args.owner, "PR window: opened %s at %s, deadline %s; task %s" % (url, args.sha[:12], deadline,
                                                                             task["id"]))
     task_dir = root / task["id"]

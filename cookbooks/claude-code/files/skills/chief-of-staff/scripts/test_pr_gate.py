@@ -71,6 +71,9 @@ class FakeEnv:
         self.default = "main"
         self.open_for_branch = []
         self.ci_walls = [420]
+        self.close_failures = 0
+        self.create_head = SHA
+        self.unreadable = set()
         self.rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [
             {"context": "syntax-check", "integration_id": 15368},
             {"context": "supply-chain", "integration_id": 15368}]}}]
@@ -142,12 +145,15 @@ class FakeEnv:
             return 0, json.dumps(self.open_for_branch), ""
         if argv[:3] == ["gh", "pr", "create"]:
             number = 7
-            self.add_pr(number, branch=argv[argv.index("--head") + 1], title=argv[argv.index("--title") + 1])
+            self.add_pr(number, branch=argv[argv.index("--head") + 1], title=argv[argv.index("--title") + 1],
+                        head=self.create_head)
             return 0, "https://github.com/%s/pull/%d\n" % (REPO, number), ""
         number = int(argv[3])
         if number not in self.prs:
             return 1, "", "no pull request"
         pr = self.current(number)
+        if argv[:3] == ["gh", "pr", "view"] and number in self.unreadable:
+            return 1, "", "HTTP 502"
         if argv[:3] == ["gh", "pr", "view"]:
             data = {"state": pr["state"], "number": number, "url": "https://github.com/%s/pull/%d" % (REPO, number),
                     "title": pr["title"], "createdAt": stamp(pr["created"]), "headRefOid": pr["head"],
@@ -167,6 +173,9 @@ class FakeEnv:
             pr.update(state="MERGED", merge={"oid": MERGE_SHA})
             return 0, "", ""
         if argv[:3] == ["gh", "pr", "close"]:
+            if self.close_failures:
+                self.close_failures -= 1
+                return 1, "", "HTTP 502"
             if pr["state"] != "OPEN":
                 return 1, "", "not open"
             pr["state"] = "CLOSED"
@@ -226,6 +235,15 @@ class GateCase(unittest.TestCase):
         code = gate.guard(env, self.task, "https://github.com/%s/pull/%d" % (REPO, number), out=out)
         return code, [json.loads(line) for line in out.getvalue().splitlines()]
 
+    def open_args(self, *extra, authorization=True):
+        body = Path(self.tmp.name) / "body.md"
+        body.write_text("## Summary\n")
+        argv = ["open", self.task, "--owner", OWNER, "--repo-dir", self.tmp.name, "--branch", "fix/x", "--sha", SHA,
+                "--title", "chief-of-staff: gate fixture", "--body-file", str(body)]
+        if authorization:
+            argv += ["--authorization", str(self.auth)]
+        return pr_gate.parser().parse_args(argv + list(extra))
+
     # Scenarios shared with the mutation test: each takes the gate module under test.
 
     def scenario_deadline(self, gate):
@@ -265,16 +283,119 @@ class GateCase(unittest.TestCase):
         self.assertEqual(len(env.calls), before)
 
 
-class OpenTest(GateCase):
-    def open_args(self, *extra, authorization=True):
-        body = Path(self.tmp.name) / "body.md"
-        body.write_text("## Summary\n")
-        argv = ["open", self.task, "--owner", OWNER, "--repo-dir", self.tmp.name, "--branch", "fix/x", "--sha", SHA,
-                "--title", "chief-of-staff: gate fixture", "--body-file", str(body)]
-        if authorization:
-            argv += ["--authorization", str(self.auth)]
-        return pr_gate.parser().parse_args(argv + list(extra))
+    def scenario_authorization_removed(self, gate):
+        """The owner withdraws the merge authorization after open: the guard never merges."""
+        env = FakeEnv()
+        env.add_pr(7, checks=checks_green_at(GREEN_AT))
+        self.arm(env, 7)
+        self.auth.unlink()
+        code, lines = self.run_guard(env, gate)
+        self.assertEqual(env.calls_of("gh", "pr", "merge"), [])
+        self.assertIn("authorization file missing", [line.get("why") for line in lines])
+        self.assertEqual(self.entry(7)["closed"]["reason"], "deadline")
 
+    def scenario_blocked_with_green_checks(self, gate):
+        """Green checks but GitHub reports BLOCKED: wait, no merge call, close at the deadline."""
+        env = FakeEnv()
+        env.add_pr(7, checks=checks_green_at(GREEN_AT), mergeStateStatus="BLOCKED")
+        self.arm(env, 7)
+        self.run_guard(env, gate)
+        self.assertEqual(env.calls_of("gh", "pr", "merge"), [])
+        self.assertEqual(self.entry(7)["closed"]["reason"], "deadline")
+
+    def scenario_close_fails_once(self, gate):
+        """A refused gh pr close records nothing; the guard retries and records only a CLOSED readback."""
+        env = FakeEnv()
+        env.add_pr(7, checks=checks_green_at(None))
+        env.close_failures = 1
+        self.arm(env, 7)
+        code, _lines = self.run_guard(env, gate)
+        self.assertEqual(code, 0)
+        closes = [at - START for at, _ in env.calls_of("gh", "pr", "close")]
+        self.assertEqual(closes, [570, 585])
+        self.assertEqual(env.prs[7]["state"], "CLOSED")
+        self.assertEqual(self.entry(7)["closed"]["at"], "2026-12-08T06:09:45+00:00")
+
+    def scenario_head_moves_before_create(self, gate):
+        """A push lands between ls-remote and gh pr create: the entry keeps the reviewed SHA, so the guard closes
+        the pull request instead of merging the unreviewed head."""
+        env = FakeEnv()
+        env.create_head = OTHER_SHA
+        gate.open_pr(env, self.open_args())
+        self.assertEqual(self.entry(7)["head"], SHA)
+        env.at(7, 0, checks=checks_green_at(0))
+        self.run_guard(env, gate)
+        self.assertEqual(env.calls_of("gh", "pr", "merge"), [])
+        self.assertEqual(self.entry(7)["closed"]["reason"], "head-changed")
+
+    def scenario_ledger_refuses_in_open(self, gate):
+        """tasks.py pr refuses inside open: the new pull request is closed at once, nothing is spawned."""
+        env = FakeEnv()
+        real = gate.ledger
+
+        def refusing(argv):
+            if argv[0] == "pr":
+                raise ValueError("ledger refused")
+            return real(argv)
+        with mock.patch.object(gate, "ledger", refusing):
+            with self.assertRaisesRegex(ValueError, "ledger record failed, pull request closed"):
+                gate.open_pr(env, self.open_args())
+        self.assertEqual(env.prs[7]["state"], "CLOSED")
+        self.assertEqual(env.spawned, [])
+
+    def scenario_readback_fails_in_open(self, gate):
+        """N1: gh pr create succeeded but the readback failed: close it rather than leave it untracked."""
+        env = FakeEnv()
+        env.unreadable.add(7)
+        with self.assertRaisesRegex(ValueError, "cannot read it back; closed it"):
+            gate.open_pr(env, self.open_args())
+        self.assertEqual(env.prs[7]["state"], "CLOSED")
+        self.assertNotIn("pr", tasks.read_task(self.root, self.task))
+        self.assertEqual(env.spawned, [])
+
+    def scenario_status_contexts(self, gate):
+        """Commit-status contexts: PENDING and EXPECTED wait, ERROR and FAILURE are red, SUCCESS is green."""
+        required = {"syntax-check", "supply-chain"}
+        base = [check_run("supply-chain", "COMPLETED", "SUCCESS", START)]
+        for state, expected in (("PENDING", "pending"), ("EXPECTED", "pending"), ("ERROR", "red"),
+                                ("FAILURE", "red"), ("SUCCESS", "green")):
+            rollup = base + [{"__typename": "StatusContext", "context": "syntax-check", "state": state,
+                              "startedAt": stamp(START)}]
+            self.assertEqual(gate.check_state(rollup, required), expected, state)
+
+    def scenario_owner_mode_with_authorization(self, gate):
+        """Owner mode never merges, even when an authorization file is recorded and the checks are green."""
+        env = FakeEnv()
+        env.add_pr(7, checks=checks_green_at(GREEN_AT))
+        pr_gate.ledger(["pr", self.task, "--owner", OWNER, "--url", "https://github.com/%s/pull/7" % REPO,
+                        "--head", SHA, "--branch", "fix/x", "--merge-mode", "owner", "--authorization",
+                        str(self.auth), "--deadline-at", stamp(START + 600)])
+        self.run_guard(env, gate)
+        self.assertEqual(env.calls_of("gh", "pr", "merge"), [])
+        self.assertEqual(self.entry(7)["closed"]["reason"], "owner-window")
+
+    def scenario_external_close(self, gate):
+        """N2: a pull request closed outside the gate is recorded `external` and leaves the armed set."""
+        env = FakeEnv(START + 1200)
+        env.add_pr(7, created=START, state="CLOSED")
+        self.arm(env, 7)
+        result = gate.sweep(env, OWNER)
+        self.assertEqual([(a["action"], a["reason"]) for a in result["actions"]], [("closed", "external")])
+        self.assertEqual(self.entry(7)["closed"]["reason"], "external")
+        before = len(env.calls)
+        self.assertEqual(gate.sweep(env, OWNER), {"actions": []})
+        self.assertEqual(len(env.calls), before)
+        env = FakeEnv()
+        env.add_pr(8, branch="fix/y")
+        env.at(8, 120, state="CLOSED")
+        self.arm(env, 8, branch="fix/y")
+        code, _lines = self.run_guard(env, gate, number=8)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.entry(8)["closed"]["reason"], "external")
+        self.assertEqual(self.events()[-1]["reason"], "external")
+
+
+class OpenTest(GateCase):
     def assert_refused(self, env, args, message):
         with self.assertRaisesRegex(pr_gate.Refused, message):
             pr_gate.open_pr(env, args)
@@ -493,6 +614,35 @@ class GuardTest(GateCase):
         self.assertEqual((code, lines[-1]["guard"], len(env.calls)), (0, "recorded", calls))
 
 
+class GateScenarioTest(GateCase):
+    def test_authorization_removed_after_open_blocks_the_merge(self):
+        self.scenario_authorization_removed(pr_gate)
+
+    def test_blocked_merge_state_with_green_checks_is_not_merged(self):
+        self.scenario_blocked_with_green_checks(pr_gate)
+
+    def test_a_failed_close_is_not_recorded_and_is_retried(self):
+        self.scenario_close_fails_once(pr_gate)
+
+    def test_a_push_before_create_keeps_the_reviewed_head(self):
+        self.scenario_head_moves_before_create(pr_gate)
+
+    def test_a_ledger_refusal_in_open_closes_the_new_pull_request(self):
+        self.scenario_ledger_refuses_in_open(pr_gate)
+
+    def test_a_failed_readback_in_open_closes_the_new_pull_request(self):
+        self.scenario_readback_fails_in_open(pr_gate)
+
+    def test_status_contexts_are_read_by_state(self):
+        self.scenario_status_contexts(pr_gate)
+
+    def test_owner_mode_never_merges_with_an_authorization_file(self):
+        self.scenario_owner_mode_with_authorization(pr_gate)
+
+    def test_a_pull_request_closed_outside_the_gate_is_recorded_external(self):
+        self.scenario_external_close(pr_gate)
+
+
 class SweepTest(GateCase):
     def test_sweep_closes_only_armed_open_overdue_pull_requests_once(self):
         self.scenario_sweep(pr_gate)
@@ -592,6 +742,25 @@ MUTATIONS = (
     ("close margin dropped", "MARGIN = 30\n", "MARGIN = 0\n", "scenario_deadline"),
     ("sweep overdue check removed", "if now < deadline - MARGIN:", "if False:", "scenario_sweep"),
     ("sweep never sees an overdue pull request", "if now < deadline - MARGIN:", "if True:", "scenario_sweep"),
+    ("authorization check before merge removed", 'if not authorized:\n        return ("wait"',
+     'if False:\n        return ("wait"', "scenario_authorization_removed"),
+    ("mergeStateStatus check removed", 'if pr.get("mergeStateStatus") not in MERGEABLE:', "if False:",
+     "scenario_blocked_with_green_checks"),
+    ("pr-closed recorded without a CLOSED readback", 'if after["state"] != "CLOSED":\n        return None',
+     'if False:\n        return None', "scenario_close_fails_once"),
+    ("recorded head is the created head, not the reviewed --sha", '"--url", url, "--head", args.sha,',
+     '"--url", url, "--head", pr["headRefOid"],', "scenario_head_moves_before_create"),
+    ("unarmed pull request left open by open", 'code, _out, _err = env.run(["gh", "pr", "close", str(number),',
+     'code, _out, _err = 0, "", ""; (["gh", "pr", "close", str(number),', "scenario_ledger_refuses_in_open"),
+    ("unarmed pull request left open after a failed readback",
+     'closed = abandon(env, repo, number, repo_dir, "it could not be read back', 'closed = False and (repo, "',
+     "scenario_readback_fails_in_open"),
+    ("StatusContext PENDING read as green", 'states.append("green" if value == "SUCCESS" else "pending"',
+     'states.append("green" if value in ("SUCCESS", "PENDING") else "pending"', "scenario_status_contexts"),
+    ("owner mode merges", 'if entry["merge_mode"] != "controller":\n        return ("wait", "owner merges")',
+     'if False:\n        return ("wait", "owner merges")', "scenario_owner_mode_with_authorization"),
+    ("a pull request closed outside the gate stays armed", 'elif pr["state"] == "CLOSED":\n                done = ',
+     'elif False:\n                done = ', "scenario_external_close"),
 )
 
 

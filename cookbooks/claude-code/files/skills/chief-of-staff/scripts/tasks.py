@@ -78,7 +78,7 @@ WORKER_NAME_RE = re.compile(r"^cos-[a-z][a-z0-9]*(?:-[a-z0-9]+)*-[0-9a-f]{8}-[1-
 # A GitHub pull request page; nothing else is recorded in task.pr[].
 PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/"
                     r"([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,9})")
-PR_CLOSE_REASONS = ("deadline", "red", "head-changed", "dirty", "draft", "owner-window")
+PR_CLOSE_REASONS = ("deadline", "red", "head-changed", "dirty", "draft", "owner-window", "external")
 INBOX_BATCH = 20
 JOURNAL_LIMIT = 300
 
