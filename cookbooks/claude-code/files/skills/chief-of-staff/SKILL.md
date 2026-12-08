@@ -47,7 +47,8 @@ Use [scripts/tasks.py](scripts/tasks.py) for durable task state (Python 3 stdlib
 no provider SDK). The ledger allocates owned terminals and records receipts;
 quality judgment and armed watches remain the controller's responsibility. Once
 at controller start, run [scripts/prune.py](scripts/prune.py) `--terminal --apply`
-in the background to reclaim clones and caches of terminal tasks.
+in the background to reclaim clones and caches of terminal tasks. Unless
+`CLAUDE_CODE_DISABLE_CLAUDE_MDS` is 1 (`bin/cos-controller`), say once: full load.
 
 ### Read when
 

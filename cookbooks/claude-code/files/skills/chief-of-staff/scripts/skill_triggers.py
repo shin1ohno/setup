@@ -11,8 +11,11 @@ the skill's whitespace-collapsed description.
   list                       Print every row, its path and its mark.
   scan-owner --task-dir D    Print the skill names the owner's request names.
   line --task-dir D --attempt N --events E,...  [--owner S,...]
-       [--declined S:R,...] [--also S:R,...] [--carry REPORT]
+       [--declined S:R,...] [--also S:R,...] [--carry REPORT] [--kits PLAN]
                              Write D/skills-<N>.md and print one Skills: line.
+                             --kits copies the kits of a composed launch plan
+                             (bin/worker-profile prepare --events ...) to
+                             D/kits-<N>.json; the index then lists them.
   check --brief D/brief-<N>.md
                              Exit 0 when the brief's Skills: line is what
                              `line` prints now; else 1, one line per gate.
@@ -49,6 +52,7 @@ SKIP_REASONS = ("event-did-not-occur", "owner-only", "never-class", "absent-on-h
 SKIP_PREFIXES = ("override:", "conflict:", "other:")
 NAMED = ("now", "later", "owner", "also", "no")
 FIRED = ("start", "mid", "end")
+KIT_FIELDS = ("kits", "kit_reasons", "kits_sha", "kit_delivery", "kit_file", "at_trigger", "on_demand")
 STATUSES = ("used", "skipped", "missing")
 NAME_RE = r"[a-z0-9][a-z0-9/-]*"
 PAIR_RE = re.compile(r"\A(%s):([A-Za-z0-9._-]+)\Z" % NAME_RE)
@@ -318,10 +322,46 @@ def render(ov, task_dir, attempt, events, owner=(), declined=(), also=()):
             % (",".join(events), ",".join(owner) or "none", fmt_pairs(declined), fmt_pairs(also), index,
                ", ".join([str(ov.worker)] + [p for p, _, _ in now]),
                ", ".join("%s %s" % (e, p) for e, p, _ in later) or "none", report))
-    return line, index_text(ov, events), now, later
+    return line, index_text(ov, events, kits_doc(task_dir, attempt)), now, later
 
 
-def index_text(ov, declared):
+def kits_doc(task_dir, attempt):
+    """The attempt's kits (written by `line --kits`), or None."""
+    path = Path(task_dir) / ("kits-%d.json" % attempt)
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def copy_kits(task_dir, attempt, plan_path):
+    """Copy the kit fields of a composed launch plan to <task-dir>/kits-<n>.json."""
+    plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    if not isinstance(plan, dict) or not isinstance(plan.get("kits"), list) or "floor" not in plan["kits"]:
+        raise Refusal("%s is not a composed launch plan (no kits with the floor)" % plan_path)
+    doc = {"schema": "kits-attempt-v1", "plan": os.path.abspath(plan_path), "attempt": attempt}
+    doc.update({field: plan.get(field) for field in KIT_FIELDS})
+    Path(task_dir, "kits-%d.json" % attempt).write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n",
+                                                         encoding="utf-8")
+
+
+def kits_text(doc, attempt):
+    """The index's Kits section: what was pushed or must be pulled, what to read when."""
+    kits = [k for k in doc["kits"] if k != "floor"]
+    out = ["## Kits (minimal-load floor and kits for this attempt)", ""]
+    if doc.get("kit_delivery") == "pull":
+        out.append("Before you start, read: %s (the kits %s; your instructions already hold the floor)."
+                   % (doc["kit_file"], ", ".join(kits) or "none"))
+    else:
+        out.append("Pushed at launch (already in your instructions): floor%s." % "".join(", " + k for k in kits))
+    if doc.get("at_trigger"):
+        out.append("When its condition comes, read:")
+        out += ["- kit:%s %s -> %s" % (item["kit"], item["when"], item["path"]) for item in doc["at_trigger"]]
+    if doc.get("on_demand"):
+        out.append("Detail when needed: " + ", ".join("kit:%s -> %s" % (i["kit"], i["path"]) for i in doc["on_demand"]))
+    out.append("Record one entry per kit (%s) in skills-report-%d.json: {\"skill\": \"kit:<name>\", \"status\": "
+               "\"used\" or \"skipped\", \"reason\" when skipped}." % (", ".join(kits) or "none", attempt))
+    return out + [""]
+
+
+def index_text(ov, declared, kits=None):
     """The per-attempt trigger index: every event, every file it fires, marks."""
     pstack = str(ov.version_dir / "skills")
     agents, claude = str(ov.home / ".agents" / "skills"), str(ov.home / ".claude" / "skills")
@@ -354,6 +394,8 @@ def index_text(ov, declared):
             out.append("- %s%s: %s -> %s" % ("*" if event in declared else "", event, meta["cond"],
                                              ", ".join(files) or "none"))
         out.append("")
+    if kits:
+        out += kits_text(kits, kits.get("attempt", 0))
     out.append("## Only when the owner names them: " +
                ", ".join(n for n, r in ov.rows.items() if r["cls"] == "owner"))
     out.append("## Never for workers: " + ", ".join(n for n, r in ov.rows.items() if r["cls"] == "never"))
@@ -380,7 +422,8 @@ def carry_events(ov, report_path):
     return sorted(set(events)), situations
 
 
-def build_line(ov, task_dir, attempt, events, owner=(), declined=(), also=(), carry=None, warn=None):
+def build_line(ov, task_dir, attempt, events, owner=(), declined=(), also=(), carry=None, warn=None,
+               kits_plan=None):
     """Validate the request, write the index and return the line, or Refusal."""
     if carry:
         extra, situations = carry_events(ov, carry)
@@ -396,6 +439,8 @@ def build_line(ov, task_dir, attempt, events, owner=(), declined=(), also=(), ca
         bad += owner_problems(scan_owner(ov, text), owner, declined)
     if bad:
         raise Refusal("; ".join(bad))
+    if kits_plan:
+        copy_kits(task_dir, attempt, kits_plan)
     line, index, now, _ = render(ov, task_dir, attempt, events, owner, declined, also)
     size = (ov.worker.stat().st_size if ov.worker.is_file() else 0) + sum(
         Path(p).stat().st_size for p, _, _ in now if Path(p).is_file())
@@ -533,6 +578,9 @@ def validate_report(task_dir, attempt, ov):
         return {}, v + ["entries is not a list"]
     counts = {"used": 0, "skipped": 0, "missing": 0, "unnamed-fired": 0}
     covered = {}
+    kits = kits_doc(task_dir, attempt)
+    kit_names = [k for k in (kits or {}).get("kits", []) if k != "floor"]
+    kit_entries = {}
     for i, e in enumerate(entries):
         where = "entry %d" % i
         if not isinstance(e, dict) or e.get("status") not in STATUSES:
@@ -544,6 +592,15 @@ def validate_report(task_dir, attempt, ov):
                 v.append("%s: missing without situation" % where)
             continue
         skill, path, named = e.get("skill"), e.get("path"), e.get("named")
+        if isinstance(skill, str) and skill.startswith("kit:"):
+            kit_entries.setdefault(skill[4:], []).append(i)
+            if skill[4:] not in kit_names:
+                v.append("%s: %s is not a kit of this attempt" % (where, skill))
+            if e["status"] == "skipped":
+                reason = str(e.get("reason") or "")
+                if reason not in SKIP_REASONS and not (reason.startswith(SKIP_PREFIXES) and reason.split(":", 1)[1]):
+                    v.append("%s: skip reason %r is not in the closed set" % (where, reason))
+            continue
         if skill not in ov.rows:
             v.append("%s: unknown skill %r" % (where, skill))
             continue
@@ -576,6 +633,9 @@ def validate_report(task_dir, attempt, ov):
     for path in roles:
         if len(covered.get(path, [])) != 1:
             v.append("%s has %d entries, not 1" % (path, len(covered.get(path, []))))
+    for name in kit_names:
+        if len(kit_entries.get(name, [])) != 1:
+            v.append("kit:%s has %d entries, not 1" % (name, len(kit_entries.get(name, []))))
     index = task_dir / ("skills-%d.md" % attempt)
     lines = index.read_text(encoding="utf-8").split("\n") if index.is_file() else []
     counts["stale"] = sum(l.count(" [stale]") for l in lines if l.startswith("- "))
@@ -671,7 +731,7 @@ def main(argv=None):
     for name in ("line", "record"):
         cmds[name].add_argument("--attempt", type=int, required=True)
     cmds["line"].add_argument("--events", required=True)
-    for opt in ("--owner", "--declined", "--also", "--carry"):
+    for opt in ("--owner", "--declined", "--also", "--carry", "--kits"):
         cmds["line"].add_argument(opt)
     cmds["check"].add_argument("--brief", required=True)
     cmds["stats"].add_argument("--since")
@@ -709,7 +769,8 @@ def main(argv=None):
             return 0
         if args.command == "line":
             print(build_line(ov, args.task_dir, args.attempt, names_arg(args.events), names_arg(args.owner),
-                             pairs_arg(args.declined), pairs_arg(args.also), args.carry, warn))
+                             pairs_arg(args.declined), pairs_arg(args.also), args.carry, warn,
+                             kits_plan=args.kits))
             return 0
         if args.command == "check":
             failures = check_brief(args.brief, ov)

@@ -23,6 +23,16 @@ CLAUDE_REMAINDER = 'authorize_claude_remainder'
 
 class QuotaStopTest(test_worker_placement.PlacementTest):
 
+    def worker_floor(self):
+        """S1 (SH1-608): the deployed worker floor beside its setup source; returns the plan's suffix."""
+        for directory in (self.home / '.claude/worker-floor',
+                          self.home / 'ManagedProjects/setup/cookbooks/claude-code/files/worker-floor'):
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / 'impl.json').write_text('{}\n')
+            (directory / 'impl.json').chmod(0o644)
+        return ['--settings', str(self.home / '.claude/worker-floor/impl.json'),
+                '--tools', 'Bash,Read,Edit,Write,Skill,ToolSearch']
+
     def cli(self, *argv):
         return tasks.run(tasks.parser().parse_args([str(item) for item in argv]), self.root)
 
@@ -238,6 +248,7 @@ class QuotaStopTest(test_worker_placement.PlacementTest):
                 'native_session_id': native_session, 'claude_config_home': str(self.home / '.claude'),
                 'argv': ['claude', '--model', 'sonnet', '--effort', 'medium', '--append-system-prompt-file',
                          str(profile), '--session-id', native_session],
+                'worker_floor': self.worker_floor(),
                 'env_set': {'CLAUDE_CODE_DISABLE_CLAUDE_MDS': '1'}, 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL']}
         plan_file.write_text(json.dumps(plan))
         request = json.loads((directory / 'selection.json').read_text())

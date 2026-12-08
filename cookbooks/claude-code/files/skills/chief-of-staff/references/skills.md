@@ -36,7 +36,10 @@ the checkout, so a changed description fails CI until its row is re-read.
    event). A reason is one token without spaces or commas. The line names
    every skill mapped to a declared event, with no count cap; on a stderr
    warning that the files read before work exceed 49152 bytes, keep only the
-   start events that hold now (the rest stay on the index).
+   start events that hold now (the rest stay on the index). For a composed
+   launch plan (profiles.md, "Minimal-load floor and kits"), add `--kits
+   <plan>` and prepare the plan from the same `--events`: the index then lists
+   the kits, and the worker records one `kit:<name>` entry per kit.
 4. **Check before launch.** `skill_triggers.py check --brief <dir>/brief-<n>.md`
    must exit 0. Exit 1 names each failed gate (one-line, recompute,
    retired-forms, events, classes, owner-scan, task-kind, index); exit 2 means

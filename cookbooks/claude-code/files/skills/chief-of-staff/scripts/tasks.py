@@ -2207,6 +2207,23 @@ def managed_codex_prompt(root, task, attempt, prompt):
     return prompt + '\n' + marker
 
 
+def terminal_floor_options(plan, harness, route, options):
+    """S1 (SH1-608): a Claude plan for a terminal route carries the worker floor, launched as its suffix.
+
+    bin/worker-profile prepare records it in worker_floor; `--tools` is variadic,
+    so it follows the prompt like any launch suffix. A plan without it is refused.
+    """
+    if harness != 'claude' or route not in {'hc', 'herdr1'}:
+        return options
+    floor = plan.get('worker_floor')
+    if not isinstance(floor, list) or not floor:
+        raise ValueError('Claude terminal plan lacks the worker floor (--settings and --tools); '
+                         'prepare it again with bin/worker-profile')
+    if options and options != floor:
+        raise ValueError("launch-options differ from the plan's worker floor; omit --launch-options")
+    return list(floor)
+
+
 def validate_launch_options(root, task, harness, options):
     if not isinstance(options, list) or not all(isinstance(item, str) for item in options):
         raise ValueError('launch-options must be a JSON string array')
@@ -3592,6 +3609,8 @@ def run(args, root):
                 raise ValueError("plan route must match the attempt route")
             if launch.get("harness") != args.kind or not launch.get("launch_ready"):
                 raise ValueError("attempt requires a ready plan for the requested harness")
+            options = terminal_floor_options(launch, args.kind, args.route, options)
+            validate_launch_options(root, task, args.kind, options)
         if args.route == 'agent':
             require_agent_fallback(root, task, lineage, previous.get('launch_plan') if args.reuse_agent
                                    else launch if args.plan is not None else None)

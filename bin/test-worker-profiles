@@ -96,6 +96,7 @@ class Capture
   def node; @node; end
   def directory(*); end
   def link(*); end
+  def remote_file(*); end
   def run_command(command)
     output = IO.popen(command, &:read)
     raise "generator failed" unless $?.success?
@@ -143,7 +144,7 @@ puts JSON.generate(capture.configs)
             self.assertEqual(set(expected), {"approval_policy", "sandbox_mode"})
             configs = json.loads(subprocess.check_output(
                 [ruby, str(probe), str(home), str(recipe)], env=env, text=True))
-            self.assertEqual(len(configs), 4)
+            self.assertEqual(len(configs), 5)  # four profile homes and the worker home
             for config in configs.values():
                 actual = tomllib.loads(config)
                 for key in ("approval_policy", "sandbox_mode"):
@@ -195,7 +196,17 @@ puts JSON.generate(capture.configs)
         (homes / profile / "config.toml").write_text(
             'project_doc_max_bytes = 0\ncli_auth_credentials_store = "file"\n'
             '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(self.repo)))
+        self.deploy_floor(self.home)
         return profiles, homes
+
+    def deploy_floor(self, home):
+        """The worker floor settings as default.rb deploys them (prepare checks them)."""
+        floor = home / ".claude/worker-floor"
+        floor.mkdir(parents=True, exist_ok=True)
+        for name in ("impl.json", "docs.json"):
+            shutil.copy(BIN.parent / "cookbooks/claude-code/files/worker-floor" / name, floor / name)
+            (floor / name).chmod(0o644)
+        return floor
 
     def prepare(self, harness, destination, cwd, model, *extra):
         argv = [sys.executable, str(BIN / "worker-profile"), "prepare", "--harness", harness,
@@ -458,6 +469,8 @@ puts JSON.generate(capture.configs)
         setup = self.home / 'ManagedProjects/setup'
         setup.mkdir()
         subprocess.run(['git', 'init', '-q', str(setup)], check=True)
+        # The worker floor: deployed, and its setup source for verify_floor_options.
+        shutil.copytree(self.deploy_floor(self.home), setup / 'cookbooks/claude-code/files/worker-floor')
         sources = setup / 'cookbooks/claude-code/files/instructions/generated'
         sources.mkdir(parents=True)
         (sources / 'common.claude.md').write_text('common fixture')
@@ -504,6 +517,8 @@ puts JSON.generate(capture.configs)
             for field, value in [('task_id', 'f' * 16), ('owner_epoch', '0' * 64),
                                  ('origin_receipt_sha256', '0' * 64), ('profile_file', str(self.root / 'foreign')),
                                  ('argv', [*plan['argv'], '--dangerously-skip-permissions']),
+                                 ('worker_floor', None),
+                                 ('worker_floor', ['--settings', str(self.root / 'impl.json'), '--tools', 'Bash']),
                                  ('env_set', {}), ('instruction_sha256', '0' * 64)]:
                 with self.subTest(field=field):
                     self.assertFalse(placement.verify_claude_plan(state, task, dict(plan, **{field: value})))
@@ -524,6 +539,8 @@ puts JSON.generate(capture.configs)
         setup = self.home / 'ManagedProjects/setup'
         setup.mkdir()
         subprocess.run(['git', 'init', '-q', str(setup)], check=True)
+        # The worker floor: deployed, and its setup source for verify_floor_options.
+        shutil.copytree(self.deploy_floor(self.home), setup / 'cookbooks/claude-code/files/worker-floor')
         sources = setup / 'cookbooks/claude-code/files/instructions/generated'
         sources.mkdir(parents=True)
         (sources / 'common.codex.md').write_text('common fixture')
@@ -702,7 +719,9 @@ puts JSON.generate(capture.configs)
             expected_argv = ['claude', '--name', reserved['attempts'][-1]['agent'],
                              '--model', 'sonnet', '--effort', 'medium', '--append-system-prompt-file',
                              str(profiles / 'dev.claude.md'), '--session-id',
-                             json.loads(claude_file.read_text())['native_session_id'], 'fixture task']
+                             json.loads(claude_file.read_text())['native_session_id'], 'fixture task',
+                             # S1: the plan's worker floor follows the prompt as the launch suffix.
+                             *json.loads(claude_file.read_text())['worker_floor']]
             def native(argv, **kwargs):
                 args = argv[3:] if argv and argv[0] == 'herdr' else []
                 if args[:2] == ['pane', 'run']:
@@ -951,6 +970,222 @@ puts JSON.generate(capture.configs)
         self.assertEqual(result.returncode, 1)
         self.assertIn("differs", result.stderr)
         self.assertFalse((self.root / "c2").exists())
+
+    # --- S1 (SH1-608): the worker floor on every Claude terminal plan ----------
+
+    def test_claude_terminal_plans_carry_the_deployed_worker_floor(self):
+        self.deploy_fixture()
+        floor = self.home / ".claude/worker-floor"
+        tools = "Bash,Read,Edit,Write,Skill,ToolSearch"
+        for route, extra, expected in [
+                ("hc", [], ["--settings", str(floor / "impl.json"), "--tools", tools]),
+                ("herdr1", [], ["--settings", str(floor / "impl.json"), "--tools", tools]),
+                ("hc", ["--floor", "docs"], ["--settings", str(floor / "docs.json")]),
+                ("agent", [], None), (None, [], None)]:
+            with self.subTest(route=route, extra=extra):
+                destination = self.root / ("floor-%s-%d" % (route, len(extra)))
+                args = (["--route", route] if route else []) + extra
+                result = self.prepare("claude", destination, self.root, "sonnet", *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                plan = json.loads((destination / "launch-plan.json").read_text())
+                self.assertEqual(plan.get("worker_floor"), expected)
+                # --tools is variadic: the floor never sits in argv before the prompt.
+                self.assertNotIn("--tools", plan["argv"])
+        (floor / "impl.json").write_text("{}")
+        result = self.prepare("claude", self.root / "stale-floor", self.root, "sonnet", "--route", "hc")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("worker floor", result.stderr)
+        self.assertFalse((self.root / "stale-floor").exists())
+
+    def test_attempt_refuses_a_claude_terminal_plan_without_the_floor(self):
+        scripts = BIN.parent / "cookbooks/claude-code/files/skills/chief-of-staff/scripts"
+        sys.path.insert(0, str(scripts))
+        self.addCleanup(lambda: sys.path.remove(str(scripts)))
+        import tasks
+        floor = ["--settings", "/h/.claude/worker-floor/impl.json", "--tools", "Bash,Read,Edit,Write,Skill,ToolSearch"]
+        with self.assertRaisesRegex(ValueError, "lacks the worker floor"):
+            tasks.terminal_floor_options({"harness": "claude", "route": "hc"}, "claude", "hc", [])
+        with self.assertRaisesRegex(ValueError, "lacks the worker floor"):
+            tasks.terminal_floor_options({"worker_floor": []}, "claude", "herdr1", [])
+        with self.assertRaisesRegex(ValueError, "differ from the plan's worker floor"):
+            tasks.terminal_floor_options({"worker_floor": floor}, "claude", "hc", ["--settings", "/h/docs.json"])
+        self.assertEqual(tasks.terminal_floor_options({"worker_floor": floor}, "claude", "hc", []), floor)
+        self.assertEqual(tasks.terminal_floor_options({"worker_floor": floor}, "claude", "hc", floor), floor)
+        # Not a terminal Claude launch: options pass through unchanged.
+        self.assertEqual(tasks.terminal_floor_options({}, "claude", "agent", []), [])
+        self.assertEqual(tasks.terminal_floor_options({}, "codex", "hc", []), [])
+
+    # --- S5 (SH1-608): composed floor + kits per harness ----------------------
+
+    def composed(self, harness, destination, cwd, model, *extra):
+        argv = [sys.executable, str(BIN / "worker-profile"), "prepare", "--harness", harness,
+                "--directory", str(destination), "--cwd", str(cwd), "--model", model, "--effort", "medium",
+                "--reason", "fixture", "--codex-homes", str(self.root / "codex-homes"), *extra]
+        if harness == "codex":
+            argv += ["--native-executable", str(self.native_codex)]
+        return subprocess.run(argv, text=True, capture_output=True, timeout=20, env=dict(os.environ, HOME=str(self.home)))
+
+    def test_kit_selection_follows_events_kind_scope_and_reasons(self):
+        kits = PROFILE["load_kits"]()
+        select = PROFILE["select_kits"]
+        # Design section 5 rows, from the same inputs a brief declares.
+        self.assertEqual([k for k, _ in select(kits, ["before-commit"], "build", ["scripts/tasks.py"])],
+                         ["floor", "git-pr", "lang-python"])
+        self.assertEqual([k for k, _ in select(kits, ["review-diff"], "review", [])], ["floor", "review"])
+        chosen = dict(select(kits, ["before-commit"], None, ["cookbooks/elastic-agent/default.rb"]))
+        self.assertEqual(list(chosen), ["floor", "git-pr", "infra", "cookbook", "lang-ruby"])
+        self.assertEqual(chosen["git-pr"], "event before-commit")
+        self.assertEqual(chosen["lang-ruby"], "scope cookbooks/elastic-agent/default.rb")
+        chosen = dict(select(kits, [], None, [], {"memory": "brief allows remember"}))
+        self.assertEqual(chosen, {"floor": "always", "memory": "added: brief allows remember"})
+        with self.assertRaisesRegex(ValueError, "unknown kit"):
+            select(kits, extra={"nope": "x"})
+        with self.assertRaisesRegex(ValueError, "controller only"):
+            select(kits, extra={"core-controller": "x"})
+        self.assertIn("core-controller", dict(select(kits, extra={"core-controller": "x"}, controller=True)))
+        with self.assertRaisesRegex(ValueError, "name:reason"):
+            PROFILE["pairs"]("memory")
+
+    def test_claude_terminal_composed_plan_pushes_floor_and_chosen_kits_only(self):
+        self.deploy_fixture()
+        destination = self.root / "composed-hc"
+        result = self.composed("claude", destination, self.root, "sonnet", "--route", "hc",
+                               "--events", "before-commit", "--scope", "bin/x.py", "--kits", "delegation:brief grants Agent")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads((destination / "launch-plan.json").read_text())
+        pushed = destination / "instructions.claude.md"
+        text = pushed.read_text()
+        for needle in ["# Worker floor", "## Safety floor: git", "## Safety floor: secrets", "## Kit: git-pr",
+                       "## Kit: lang-python", "## Kit: delegation"]:
+            self.assertIn(needle, text)
+        for absent in ["## Kit: review", "## Kit: infra", "## Kit: core-controller"]:
+            self.assertNotIn(absent, text)
+        self.assertEqual(plan["kits"], ["floor", "git-pr", "lang-python", "delegation"])
+        self.assertEqual(plan["kit_reasons"]["delegation"], "added: brief grants Agent")
+        self.assertEqual(plan["kits_sha"], hashlib.sha256(pushed.read_bytes()).hexdigest())
+        self.assertEqual(plan["kit_delivery"], "push")
+        self.assertIsNone(plan["profile"])
+        self.assertEqual(plan["argv"][5:7], ["--append-system-prompt-file", str(pushed)])
+        self.assertEqual(plan["env_set"], {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"})
+        self.assertEqual(plan["worker_floor"][-1], "Bash,Read,Edit,Write,Skill,ToolSearch,Agent")
+        self.assertEqual({k["kit"] for k in plan["at_trigger"]}, {"git-pr", "lang-python"})
+        # Not canaried yet: composed plans wait for KIT_CANARIED.
+        self.assertFalse(plan["launch_ready"])
+        self.assertIn("KIT_CANARIED", plan["note"])
+
+    def test_composed_plan_is_launch_ready_only_for_kit_canaried_pairs(self):
+        self.deploy_fixture()
+        self.assertEqual(PROFILE["KIT_CANARIED"], set())
+        for route in ("hc", "herdr1", "agent"):
+            ready, note = PROFILE["kit_readiness"]("claude", route)
+            self.assertFalse(ready)
+        PROFILE["KIT_CANARIED"].add(("claude", "hc"))
+        try:
+            self.assertTrue(PROFILE["kit_readiness"]("claude", "hc")[0])
+            self.assertFalse(PROFILE["kit_readiness"]("claude", "herdr1")[0])
+        finally:
+            PROFILE["KIT_CANARIED"].discard(("claude", "hc"))
+
+    def test_agent_route_composed_plan_pulls_kits_and_names_profile_floor(self):
+        self.deploy_fixture()
+        destination = self.root / "composed-agent"
+        result = self.composed("claude", destination, self.root, "sonnet", "--route", "agent",
+                               "--task-kind", "review")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads((destination / "launch-plan.json").read_text())
+        pulled = destination / "kits.md"
+        self.assertEqual(plan["subagent_type"], "profile-floor")
+        self.assertEqual((plan["kit_delivery"], plan["kit_file"]), ("pull", str(pulled)))
+        self.assertIn("## Kit: review", pulled.read_text())
+        # profile-floor carries the floor; kits.md does not repeat it.
+        self.assertNotIn("# Worker floor", pulled.read_text())
+        self.assertNotIn("worker_floor", plan)
+        self.assertNotIn("--append-system-prompt-file", plan["argv"])
+
+    def test_codex_composed_plan_uses_the_worker_home_and_developer_instructions(self):
+        _, homes = self.deploy_fixture()
+        worker = homes / "worker"
+        worker.mkdir()
+        shutil.copy(homes / "dev/config.toml", worker / "config.toml")
+        model = "m"
+        destination = self.root / "composed-codex"
+        args = ("--catalog", str(self.codex_catalog(model)), "--route", "hc", "--task-kind", "review")
+        result = self.composed("codex", destination, self.repo, model, *args)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not deployed", result.stderr)
+        (worker / "AGENTS.md").write_bytes(b"stale floor")
+        result = self.composed("codex", destination, self.repo, model, *args)
+        self.assertIn("differs", result.stderr)
+        (worker / "AGENTS.md").write_bytes((PROFILE["SOURCES"] / "floor.codex.md").read_bytes())
+        result = self.composed("codex", destination, self.repo, model, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads((destination / "launch-plan.json").read_text())
+        self.assertEqual(plan["env_set"], {"CODEX_HOME": str(worker)})
+        instructions = [a for a in plan["argv"] if a.startswith("developer_instructions=")]
+        self.assertEqual(len(instructions), 1)
+        value = tomllib.loads(instructions[0])["developer_instructions"]
+        self.assertIn("## Kit: review", value)
+        self.assertNotIn("# Worker floor", value)
+        self.assertEqual(plan["kits_sha"], hashlib.sha256(value.encode()).hexdigest())
+        self.assertFalse(plan["launch_ready"])
+
+    def test_agy_composed_plan_pulls_neutral_kits(self):
+        _, catalog = self.agy_catalog()
+        destination = self.root / "composed-agy"
+        result = self.composed("agy", destination, self.root, "gemini-4-hydrogen-medium", "--route", "hc",
+                               "--catalog", str(catalog), "--events", "before-commit")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads((destination / "launch-plan.json").read_text())
+        pulled = (destination / "kits.md").read_text()
+        self.assertEqual((plan["kit_delivery"], plan["kits"]), ("pull", ["floor", "git-pr"]))
+        self.assertIn("## Kit: git-pr", pulled)
+        self.assertFalse(plan["launch_ready"])
+        self.assertIn("KIT_CANARIED", plan["note"])
+
+    def test_prepare_takes_a_profile_or_a_composition_not_both(self):
+        self.deploy_fixture()
+        both = self.prepare("claude", self.root / "both", self.root, "sonnet", "--events", "before-commit")
+        self.assertEqual(both.returncode, 1)
+        self.assertIn("not both or neither", both.stderr)
+        neither = self.composed("claude", self.root / "neither", self.root, "sonnet")
+        self.assertEqual(neither.returncode, 1)
+        self.assertIn("not both or neither", neither.stderr)
+
+    def test_compose_writes_the_controller_set(self):
+        output = self.root / "controller.md"
+        run = subprocess.run([sys.executable, str(BIN / "worker-profile"), "compose", "--harness", "claude",
+                              "--controller", "--output", str(output), "--kits",
+                              "core-controller:controller,memory:controller,delegation:controller,ja-writing:controller"],
+                             text=True, capture_output=True, timeout=20)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        text = output.read_text()
+        for needle in ["# Worker floor", "## Kit: core-controller", "## Kit: memory", "## Kit: delegation",
+                       "## Kit: ja-writing"]:
+            self.assertIn(needle, text)
+        self.assertNotIn("## Kit: git-pr", text)
+        self.assertEqual(json.loads(run.stdout)["kits"], ["floor", "core-controller", "ja-writing", "memory", "delegation"])
+
+    def test_cos_controller_dry_run_composes_the_controller_set_once(self):
+        state = self.root / "controller-state"
+        argv = [sys.executable, str(BIN / "cos-controller"), "--state-dir", str(state), "--dry-run", "--", "--model", "opus"]
+        first = subprocess.run(argv, text=True, capture_output=True, timeout=30)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        launch = json.loads(first.stdout)
+        self.assertEqual(launch["kits"], ["floor", "core-controller", "ja-writing", "memory", "delegation"])
+        self.assertEqual(launch["env_set"], {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"})
+        self.assertEqual(launch["argv"][1:], ["--append-system-prompt-file", launch["file"], "--model", "opus",
+                                              "/chief-of-staff"])
+        text = Path(launch["file"]).read_text()
+        self.assertIn("## Safety floor: secrets", text)
+        self.assertNotIn("## Kit: git-pr", text)
+        self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), launch["kits_sha"])
+        second = subprocess.run(argv, text=True, capture_output=True, timeout=30)
+        self.assertEqual(json.loads(second.stdout)["file"], launch["file"])
+        self.assertEqual(len(list(state.iterdir())), 1)
+        # The skill names the same switch, so a normal start reports a full load.
+        skill = (BIN.parent / "cookbooks/claude-code/files/skills/chief-of-staff/SKILL.md").read_text()
+        self.assertIn("`CLAUDE_CODE_DISABLE_CLAUDE_MDS` is 1 (`bin/cos-controller`), say once: full load.",
+                      " ".join(skill.split()).replace("Unless ", ""))
 
     def test_toml_string_round_trips_awkward_paths(self):
         for path in ['/a/.claude/worktrees/x', '/q"uote', '/back\\slash', '/new\nline',

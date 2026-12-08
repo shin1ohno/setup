@@ -594,6 +594,86 @@ class RecordTest(Base):
         self.assertEqual(run("record", "--task-dir", str(self.dir), "--attempt", "1", *self.args()).returncode, 1)
 
 
+class KitTest(Base):
+    """SH1-608: kits ride the same events, index and report (design section 7)."""
+
+    def plan(self, delivery="pull"):
+        plan = {"harness": "claude", "route": "agent", "kits": ["floor", "git-pr", "lang-ruby"],
+                "kit_reasons": {"floor": "always", "git-pr": "event before-commit", "lang-ruby": "scope a.rb"},
+                "kits_sha": "a" * 64, "kit_delivery": delivery, "kit_file": "/plans/p/kits.md",
+                "at_trigger": [{"kit": "lang-ruby", "path": "/r/ruby.md", "when": "before the first edit of a *.rb file"}],
+                "on_demand": [{"kit": "git-pr", "path": "/d/git-commit-detail.md"}]}
+        path = self.tmp / ("plan-%s.json" % delivery)
+        path.write_text(json.dumps(plan), encoding="utf-8")
+        return path
+
+    def line_with_kits(self, task_dir, delivery="pull"):
+        return st.build_line(self.ov, task_dir, 1, ["bug-fix", "before-commit"], kits_plan=self.plan(delivery))
+
+    def test_index_lists_pull_file_at_trigger_and_record_rule(self):
+        task_dir = self.task("kits-pull")
+        self.line_with_kits(task_dir)
+        index = (task_dir / "skills-1.md").read_text(encoding="utf-8")
+        self.assertIn("Before you start, read: /plans/p/kits.md (the kits git-pr, lang-ruby;", index)
+        self.assertIn("- kit:lang-ruby before the first edit of a *.rb file -> /r/ruby.md", index)
+        self.assertIn("kit:git-pr -> /d/git-commit-detail.md", index)
+        self.assertIn('{"skill": "kit:<name>"', index)
+        kits = json.loads((task_dir / "kits-1.json").read_text(encoding="utf-8"))
+        self.assertEqual(kits["kits"], ["floor", "git-pr", "lang-ruby"])
+
+    def test_push_index_says_pushed_and_no_pull_line(self):
+        task_dir = self.task("kits-push")
+        self.line_with_kits(task_dir, "push")
+        index = (task_dir / "skills-1.md").read_text(encoding="utf-8")
+        self.assertIn("Pushed at launch (already in your instructions): floor, git-pr, lang-ruby.", index)
+        self.assertNotIn("Before you start, read: /plans/p/kits.md", index)
+
+    def test_without_kits_the_index_has_no_kit_section(self):
+        task_dir = self.task("no-kits")
+        st.build_line(self.ov, task_dir, 1, ["bug-fix"])
+        self.assertNotIn("## Kits", (task_dir / "skills-1.md").read_text(encoding="utf-8"))
+
+    def test_check_passes_with_kits_and_fails_when_the_kit_section_is_dropped(self):
+        task_dir = self.task("kits-check")
+        line = self.line_with_kits(task_dir)
+        brief = task_dir / "brief-1.md"
+        brief.write_text("You are the execution worker.\n%s\nAcceptance criteria:\n- x\n" % line, encoding="utf-8")
+        self.assertEqual(st.check_brief(brief, self.ov), [])
+        index = task_dir / "skills-1.md"
+        index.write_text(index.read_text(encoding="utf-8").split("## Kits")[0], encoding="utf-8")
+        self.assertTrue(any(f.startswith("index:") for f in st.check_brief(brief, self.ov)))
+
+    def test_refuses_a_static_plan(self):
+        path = self.tmp / "static.json"
+        path.write_text(json.dumps({"harness": "claude", "profile": "dev"}), encoding="utf-8")
+        with self.assertRaisesRegex(st.Refusal, "not a composed launch plan"):
+            st.build_line(self.ov, self.task("static"), 1, ["bug-fix"], kits_plan=path)
+
+    def test_record_requires_one_entry_per_kit(self):
+        task_dir = self.task("kits-record")
+        line = self.line_with_kits(task_dir)
+        (task_dir / "brief-1.md").write_text("x\n%s\n" % line, encoding="utf-8")
+        roles = st.line_roles(line, self.ov)
+        entries = [{"skill": name, "path": p, "named": how, "event": None, "fired": "start", "status": "skipped",
+                    "reason": "event-did-not-occur"} for p, (how, name) in roles.items()]
+
+        def report(kit_entries):
+            doc = {"schema": "skills-report-v1", "attempt": 1, "line_sha": hashlib.sha256(line.encode()).hexdigest(),
+                   "entries": entries + kit_entries}
+            (task_dir / "skills-report-1.json").write_text(json.dumps(doc), encoding="utf-8")
+            return st.validate_report(task_dir, 1, self.ov)[1]
+
+        good = [{"skill": "kit:git-pr", "status": "used"},
+                {"skill": "kit:lang-ruby", "status": "skipped", "reason": "event-did-not-occur"}]
+        self.assertEqual(report(good), [])
+        self.assertIn("kit:lang-ruby has 0 entries, not 1", report(good[:1]))
+        self.assertIn("kit:git-pr has 2 entries, not 1", report(good + good[:1]))
+        self.assertTrue(any("kit:infra is not a kit of this attempt" in v
+                            for v in report(good + [{"skill": "kit:infra", "status": "used"}])))
+        self.assertTrue(any("not in the closed set" in v
+                            for v in report([good[0], dict(good[1], reason="lazy")])))
+
+
 class StatsTest(Base):
     def test_stats_aggregates_reports(self):
         """T13"""

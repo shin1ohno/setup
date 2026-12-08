@@ -431,6 +431,15 @@ def inspect_installed_codex(owner_home, *, deadline=None):
         raise ValueError('unsupported_codex_installation: ' + str(error)) from error
 
 
+def approved_floor_suffixes(home):
+    """The worker-floor suffixes a Claude terminal launch may carry (bin/worker-profile worker_floor)."""
+    floor = home / '.claude' / 'worker-floor'
+    base = 'Bash,Read,Edit,Write,Skill,ToolSearch'
+    return ([['--settings', str(floor / 'docs.json')]]
+            + [['--settings', str(floor / 'impl.json'), '--tools', tools]
+               for tools in (base, base + ',Agent', base + ',Agent,AskUserQuestion')])
+
+
 def verify_floor_options(root, task, options):
     """Plan line 231 / L13: a Claude worker-floor suffix needs the deployed floor to equal its setup source."""
     if not isinstance(options, list) or len(options) < 2 or options[0] != '--settings':
@@ -612,6 +621,13 @@ def verify_claude_plan(root, task, plan):
             or not valid_session
             or plan.get('argv') != ['claude', '--model', model, '--effort', effort,
                                     '--append-system-prompt-file', str(deployed), '--session-id', session]):
+        return False
+    # S1 (SH1-608): a terminal Claude plan carries an approved worker floor whose deployed file matches setup.
+    floor = plan.get('worker_floor')
+    try:
+        if floor not in approved_floor_suffixes(home) or verify_floor_options(root, task, floor) is not True:
+            return False
+    except ValueError:
         return False
     if task.get('workspace_mode') == 'repository_write':
         verify_workspace_binding(root, task, home)

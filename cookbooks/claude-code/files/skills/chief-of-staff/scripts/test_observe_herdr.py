@@ -36,6 +36,13 @@ class HerdrObserveTest(unittest.TestCase):
         self.owner = "hc:default#t1"
         self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=str(base / "state"))
         self.base = base
+        # S1 (SH1-608): Claude terminal plans carry the worker floor, deployed beside its setup source.
+        for directory in (home / '.claude/worker-floor', home / 'ManagedProjects/setup/cookbooks/claude-code/files/worker-floor'):
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / 'impl.json').write_text('{}\n')
+            (directory / 'impl.json').chmod(0o644)
+        self.floor = ['--settings', str(home / '.claude/worker-floor/impl.json'),
+                      '--tools', 'Bash,Read,Edit,Write,Skill,ToolSearch']
         result = self.call("new", "--owner", self.owner, "--topic", "Fixture",
                            "--cwd", str(self.root), "--scope", "fixture only",
                            "--acceptance", "fixture check")
@@ -220,7 +227,10 @@ class HerdrObserveTest(unittest.TestCase):
                                           "--cwd", str(self.root), "--scope", "fixture",
                                           "--acceptance", "pass")["task"]["id"]
                     plan = self.root / "launch-plan.json"
-                    plan.write_text(json.dumps({"route": route, "harness": kind, "launch_ready": True}))
+                    doc = {"route": route, "harness": kind, "launch_ready": True}
+                    if kind == "claude" and route in ("hc", "herdr1"):
+                        doc["worker_floor"] = self.floor
+                    plan.write_text(json.dumps(doc))
                     if route == 'herdr' and kind == 'codex':
                         self.mutate('attempt', '--profile', 'dev', '--kind', kind, '--model', 'sonnet',
                                     '--effort', 'medium', '--reason', 'fixture', '--route', route,
