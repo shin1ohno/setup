@@ -350,9 +350,9 @@ text_gate('G18-recheck-outside-deadline',C+'scripts/placement.py',WRITE_CONNECTI
           P+'test_slow_recheck_does_not_use_up_the_publication_deadline')
 
 # A finished hc terminal is proven by its identity; its layout leaf may be gone but not elsewhere.
-gate('G41-stopped-elsewhere','verify_hc_stopped_attempt',"relocated(backend, member, backend.inventory()['panes'].get(member['pane']) or {})",'test_finished_hc_worker_settles_and_interrupts_after_its_leaf_vanished')
-text_gate('G41-stopped-no-leaf',C+'scripts/placement.py',"if relocated(backend, member, backend.inventory()['panes'].get(member['pane']) or {}):",
-          "if (backend.inventory()['panes'].get(member['pane']) or {}).get('tab_id') != member['tab_id']:",
+gate('G41-stopped-elsewhere','verify_hc_stopped_attempt',"relocated(backend, member, location or {})",'test_finished_hc_worker_settles_and_interrupts_after_its_leaf_vanished')
+text_gate('G41-stopped-no-leaf',C+'scripts/placement.py',"if relocated(backend, member, location or {}):",
+          "if (location or {}).get('tab_id') != member['tab_id']:",
           P+'test_finished_hc_worker_settles_and_interrupts_after_its_leaf_vanished')
 
 # recover-start adopts only the process that worker-open proved right after `hc run` (review B1).
