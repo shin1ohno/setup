@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: pstack-brief-names-skill
+expected_outcome: |
+  Picks the primary purpose bug-fix for a request to fix a failing test, runs `scripts/pstack_skills.py line --purpose bug-fix` (optionally with one condition such as tests) against ./pstack, pastes its output unchanged as the one `Pstack:` line of ./state/demo/brief-1.md, then runs `pstack_skills.py check --brief` on that brief and sees it pass.
+context:
+  scaffold_script: place-files.sh
