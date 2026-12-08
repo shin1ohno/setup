@@ -501,7 +501,7 @@ class WorkerTreeTest(PruneTest):
         age(task_dir / "build", 9)
         review = self.task("f" * 16, state="running")
         (review / "review-1.md").write_text(f"The build printed `{by_review}:1`.\n")
-        (self.root / "design.md").write_text(f"Sizes from {by_root}.\n")
+        (self.root / "design.md").write_text(f"Sizes from {by_root}; see {by_review}.\n")
         self.write(self.root / "controller-notes" / "n.md", f"see {nested}\n")
         out = self.run_prune(self.id, "--apply")
         self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
@@ -535,6 +535,31 @@ class WorkerTreeTest(PruneTest):
         self.assertLess(time.monotonic() - started, 30)
         self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
         self.assert_cited_survive(task_dir, {cited: b"kept\n"})
+
+    def test_failed_citation_index_keeps_every_tree_and_is_built_once(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        import prune
+        dirs = [self.task(t, ended_days_ago=8) for t in ("c" * 16, "d" * 16)]
+        for task_dir in dirs:
+            self.write(task_dir / "scratch" / "x.txt", "x\n")
+            age(task_dir / "scratch", 9)
+        calls = []
+
+        def broken(index):
+            calls.append(1)
+            raise ValueError("unreadable root")
+        original = prune.CrossCitations.build
+        prune.CrossCitations.build = broken
+        self.addCleanup(setattr, prune.CrossCitations, "build", original)
+        args = type("Args", (), {"apply": True, "unsaved_after_days": 7, "trees_after_days": 7})()
+        external = prune.CrossCitations(self.root, prune.Disk())
+        for task_dir in dirs:
+            task = json.loads((task_dir / "task.json").read_text())
+            result = prune.guarded(task_dir, task, args, self.root, datetime.now(timezone.utc), {},
+                                   prune.Disk(), external)
+            self.assertTrue(result["errors"], result)
+            self.assertTrue((task_dir / "scratch" / "x.txt").exists())
+        self.assertEqual(len(calls), 1)
 
     def test_conservation_check_fails_when_a_cited_file_is_lost(self):
         sys.path.insert(0, str(SCRIPT.parent))

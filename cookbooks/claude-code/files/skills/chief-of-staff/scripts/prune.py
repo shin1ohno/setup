@@ -645,7 +645,7 @@ class CrossCitations:
     """
 
     def __init__(self, root, disk):
-        self.root, self.disk, self.lock, self.index = root, disk, threading.Lock(), None
+        self.root, self.disk, self.lock, self.index, self.error = root, disk, threading.Lock(), None, None
 
     def build(self):
         live = str(self.disk.live(self.root))
@@ -678,7 +678,7 @@ class CrossCitations:
                     rel = match.group(0)[match.start(1) - match.start(0) + 17:]
                     named.append((match.group(1), rel, owner, str(self.disk.live(path))))
             sources = []
-            for task, rel, owner, citer in sorted(named):
+            for task, rel, owner, citer in sorted(named, key=lambda n: n[:2]):
                 found = cited_file(self.disk, str(self.root / task / rel))
                 if found is None:
                     continue
@@ -690,9 +690,15 @@ class CrossCitations:
         return index
 
     def into(self, task_id):
+        """Raises (every task, built once) if the index cannot be built: no tree goes then."""
         with self.lock:
-            if self.index is None:
-                self.index = self.build()
+            if self.index is None and self.error is None:
+                try:
+                    self.index = self.build()
+                except Exception as error:
+                    self.error = error
+            if self.error is not None:
+                raise RuntimeError(f"cross-task citation index failed: {self.error!r}")
         return self.index.get(task_id, [])
 
 
