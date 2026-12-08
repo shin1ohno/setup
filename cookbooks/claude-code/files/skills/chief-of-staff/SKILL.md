@@ -175,11 +175,12 @@ ambiguous/unrecorded pane; close settled panes only per the pane-closing
 checklist ([references/procedures.md](references/procedures.md)) and run
 `scripts/prune.py <task-id> --apply` after terminal closure. Never merge,
 deploy, post messages, or spend money beyond the original task's authorization
-(prior authorization remains valid). Authorized squash merges follow
-[references/ledger.md](references/ledger.md) ("Merging"), including handing PRs
-touching `.github/workflows/` to the owner when `gh auth status` lacks
-`workflow` scope. Record every PR with `tasks.py pr` when named, and check
-`tasks.py prs` for file overlap before merging.
+(prior authorization remains valid). A PR is a task's last step and is open
+at most 10 minutes: open one only for a reviewed, tested, pushed head that is
+ready to merge, and only with `scripts/pr_gate.py open`, which merges it at
+green or closes it at T+9:30 with the branch kept. Never open a draft or a
+stacked PR; workers never open one. Merges, `.github/workflows/` PRs and the
+merge record follow [references/ledger.md](references/ledger.md) ("Merging").
 
 ## Communication contract
 

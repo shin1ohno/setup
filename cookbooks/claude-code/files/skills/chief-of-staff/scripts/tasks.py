@@ -78,6 +78,7 @@ WORKER_NAME_RE = re.compile(r"^cos-[a-z][a-z0-9]*(?:-[a-z0-9]+)*-[0-9a-f]{8}-[1-
 # A GitHub pull request page; nothing else is recorded in task.pr[].
 PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/"
                     r"([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,9})")
+PR_CLOSE_REASONS = ("deadline", "red", "head-changed", "dirty", "draft", "owner-window", "external")
 INBOX_BATCH = 20
 JOURNAL_LIMIT = 300
 
@@ -275,6 +276,22 @@ def parser():
         cmd.add_argument("--owner", required=True, type=nonempty)
     ack.add_argument("--message", required=True, type=nonempty, help="Inbox file name")
     pr.add_argument("--url", required=True, type=nonempty, help="https://github.com/<o>/<r>/pull/<n>")
+    # The PR window gate (pr_gate.py open) arms an entry with these; head, branch, deadline and merge
+    # mode come together, and a plain `pr` call records none of them.
+    pr.add_argument("--head", type=nonempty, help="40-hex head SHA the pull request was opened at")
+    pr.add_argument("--branch", type=nonempty, help="head branch name")
+    pr.add_argument("--deadline-at", type=nonempty, help="ISO time by which the pull request must be closed")
+    pr.add_argument("--merge-mode", choices=("controller", "owner"))
+    pr.add_argument("--authorization", type=nonempty, help="absolute path of the merge authorization file")
+    pr.add_argument("--also-require", action="append", type=nonempty, metavar="CHECK",
+                    help="an advisory check that this task's merge rule makes required")
+    closed = sub.add_parser("pr-closed", help="Record that the PR window gate closed a recorded pull request (no network)")
+    closed.add_argument("task_id")
+    closed.add_argument("--owner", required=True, type=nonempty)
+    closed.add_argument("--url", required=True, type=nonempty, help="a URL already recorded with pr")
+    closed.add_argument("--reason", required=True, choices=PR_CLOSE_REASONS)
+    closed.add_argument("--head", required=True, type=nonempty, help="40-hex head SHA at the close")
+    closed.add_argument("--at", type=nonempty, help="ISO time of the close (default: now)")
     merged = sub.add_parser("merged", help="Record the controller's or owner's merge of a recorded pull request (no network)")
     merged.add_argument("task_id")
     merged.add_argument("--owner", required=True, type=nonempty)
@@ -648,20 +665,79 @@ def ack_inbox(root, task, name):
     return {"task_id": task["id"], "acknowledged": name}
 
 
-def record_pr(task, url):
+MERGE_SHA = re.compile(r"[0-9a-f]{40}")
+GATE_FIELDS = ("head", "branch", "deadline_at", "merge_mode", "authorization", "also_require")
+
+
+def iso_time(value, flag):
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(flag + " must be an ISO 8601 time with a UTC offset") from None
+    if moment.tzinfo is None:
+        raise ValueError(flag + " must be an ISO 8601 time with a UTC offset")
+    return moment.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def pr_gate_fields(head=None, branch=None, deadline_at=None, merge_mode=None, authorization=None,
+                   also_require=None):
+    """The PR window fields of `pr`, validated; None when none is given (a plain record)."""
+    if all(value is None for value in (head, branch, deadline_at, merge_mode, authorization, also_require)):
+        return None
+    if None in (head, branch, deadline_at, merge_mode):
+        raise ValueError("--head, --branch, --deadline-at and --merge-mode come together")
+    if not MERGE_SHA.fullmatch(head):
+        raise ValueError("--head must be a 40-hex commit")
+    if merge_mode == "controller" and authorization is None:
+        raise ValueError("--merge-mode controller requires --authorization")
+    if authorization is not None and not os.path.isabs(authorization):
+        raise ValueError("--authorization must be an absolute path")
+    return {"head": head, "branch": branch, "deadline_at": iso_time(deadline_at, "--deadline-at"),
+            "merge_mode": merge_mode, "authorization": authorization,
+            "also_require": sorted(set(also_require or []))}
+
+
+def record_pr(task, url, gate=None):
     match = PR_URL.fullmatch(url)
     if not match or match.group(2) in {".", ".."}:
         raise ValueError("--url must be https://github.com/<owner>/<repo>/pull/<number>")
     prs = task.setdefault("pr", [])
-    if any(entry["url"] == url for entry in prs):
-        return False
+    entry = next((e for e in prs if e["url"] == url), None)
+    if entry is not None:
+        stored = {key: entry[key] for key in GATE_FIELDS if key in entry} or None
+        if gate is None or stored == gate:
+            return False
+        raise ValueError("a different PR window record already exists for " + url)
     prs.append({"url": url, "repo": match.group(1) + "/" + match.group(2),
-                "number": int(match.group(3)), "added_at": now()})
-    event(task, "Pull request recorded: " + url)
+                "number": int(match.group(3)), "added_at": now(), **(gate or {})})
+    event(task, ("Pull request opened through the PR window gate: " if gate else "Pull request recorded: ") + url)
     return True
 
 
-MERGE_SHA = re.compile(r"[0-9a-f]{40}")
+def record_pr_closed(task, url, reason, head, at=None):
+    """Record the PR window gate's close of a recorded pull request; the branch is kept.
+
+    The same close may be recorded again with no change; a different reason or head is refused, and so is a
+    close of a pull request with a recorded merge.
+    """
+    if reason not in PR_CLOSE_REASONS:
+        raise ValueError("--reason must be one of " + ", ".join(PR_CLOSE_REASONS))
+    if not MERGE_SHA.fullmatch(head):
+        raise ValueError("--head must be a 40-hex commit")
+    entry = next((e for e in task.get("pr", []) if e["url"] == url), None)
+    if entry is None:
+        raise ValueError("record the pull request with `pr` before `pr-closed`")
+    if "merge" in entry:
+        raise ValueError("a merge is already recorded for " + url)
+    if "closed" in entry:
+        if (entry["closed"].get("reason"), entry["closed"].get("head")) == (reason, head):
+            return False
+        raise ValueError("a different close is already recorded for " + url)
+    closed = {"reason": reason, "head": head, "at": iso_time(at, "--at") if at else now()}
+    entry["closed"] = dict(closed, recorded_at=now())
+    event(task, "Pull request closed by the PR window gate (" + reason + "), branch kept: " + url)
+    task["history"][-1]["pr_closed"] = dict(closed, url=url)
+    return True
 
 
 def record_merge(task, url, sha, deleted_branch, by):
@@ -675,6 +751,8 @@ def record_merge(task, url, sha, deleted_branch, by):
     entry = next((e for e in task.get("pr", []) if e["url"] == url), None)
     if entry is None:
         raise ValueError("record the pull request with `pr` before `merged`")
+    if "closed" in entry:
+        raise ValueError("the pull request is recorded closed by the PR window gate: " + url)
     merge = {"sha": sha, "by": by, "deleted_branch": bool(deleted_branch)}
     if "merge" in entry:
         stored = {key: entry["merge"].get(key) for key in merge}
@@ -2509,7 +2587,10 @@ def run(args, root):
     if args.command == "inbox-ack":
         return ack_inbox(root, task, args.message)
     if args.command == "pr":
-        result["added"] = record_pr(task, args.url)
+        result["added"] = record_pr(task, args.url, pr_gate_fields(
+            args.head, args.branch, args.deadline_at, args.merge_mode, args.authorization, args.also_require))
+    if args.command == "pr-closed":
+        result["added"] = record_pr_closed(task, args.url, args.reason, args.head, args.at)
     if args.command == "merged":
         result["added"] = record_merge(task, args.url, args.sha, args.deleted_branch, args.by)
     if args.command == "linear-attach":

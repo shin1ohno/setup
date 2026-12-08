@@ -229,7 +229,9 @@ description names the plan task's identifier.
   acceptance criteria and the absolute path of the accepted plan. When a step is
   wrong or incomplete, the build worker stops and sends a `question:`
   notification naming the step and what differs; it never departs from the plan
-  silently or fills a gap by guessing.
+  silently or fills a gap by guessing. It delivers a pushed branch and its head
+  SHA, never a PR; a series stays branches, and each opens its PR (ledger.md,
+  "Merging") after the one below reads MERGED.
 - **Escalation.** A fix after a failed check or review runs at
   `gemini-4-hydrogen-high` / high for agy (or `gpt-6.1-terra` / high for Codex) on the same build worker. Return to the plan stage
   (a new `gemini-4-neon-xhigh` / xhigh or `gpt-6.1-sol` / xhigh task that revises the plan) when the build worker
@@ -257,8 +259,8 @@ launch plans"):
   table. The table is the skill's explicit effort instruction for the tool.
 - Herdr Claude worker: `-- --model <model> --effort <level>`. Implementation and
   document workers add `--settings ~/.claude/worker-floor/<impl|docs>.json`.
-  That floor denies `gh pr merge` and `+` refspec pushes; the controller keeps
-  PR merges. Implementation workers also add
+  That floor denies `gh pr merge`, `create`, `ready`, `reopen` and `+` refspec
+  pushes; the controller opens and merges PRs. Implementation workers also add
   `--tools Bash,Read,Edit,Write,Skill,ToolSearch`, plus `,Agent` only when the
   brief grants in-process subagents. Keep `ToolSearch`: without it first-call
   usage rose by about 72k on pro-dev. Never add `AskUserQuestion`: the Worker
