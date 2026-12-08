@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -506,6 +507,18 @@ class WorkerTreeTest(PruneTest):
         self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
         self.assert_cited_survive(task_dir, {by_review: b"cited by a review task\n",
                                              by_root: b"{}\n", nested: b"cited from a root folder\n"})
+
+    def test_long_word_runs_and_binary_records_stay_fast(self):
+        task_dir = self.task(self.id, ended_days_ago=8)
+        cited = self.write(task_dir / "build" / "out.txt", "kept\n")
+        age(task_dir / "build", 9)
+        (task_dir / "dump.log").write_text("A" * 150000 + f" {cited}\n")
+        (task_dir / "blob.txt").write_bytes(b"\0" + b"B" * 150000)
+        started = time.monotonic()
+        out = self.run_prune(self.id, "--apply")
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
+        self.assert_cited_survive(task_dir, {cited: b"kept\n"})
 
     def test_conservation_check_fails_when_a_cited_file_is_lost(self):
         sys.path.insert(0, str(SCRIPT.parent))

@@ -49,7 +49,10 @@ RECORD_DIR = re.compile(r"inbox|pruned|kept|transcripts|placement-.*|plan.*|cont
 TEXT_SUFFIXES = {".md", ".txt", ".json", ".log", ".out", ".err", ".tsv", ".csv", ".yml",
                  ".yaml", ".toml", ".html", ".diff", ".patch", ".sh", ".py", ".rb", ""}
 TEXT_LIMIT = 8 * 1024 * 1024
-PATH_TOKEN = re.compile(r"(?:~|\.{1,2})?/[^\s'\"`<>()\[\]{},;|*]+|[A-Za-z0-9_.@+-]+/[^\s'\"`<>()\[\]{},;|*]+")
+# A relative token starts only at a word boundary: anywhere else, a long run of word
+# characters is rescanned from every offset (quadratic on binary-like text).
+PATH_TOKEN = re.compile(r"(?:~|\.{1,2})?/[^\s'\"`<>()\[\]{},;|*]+"
+                        r"|(?<![A-Za-z0-9_.@+-])[A-Za-z0-9_.@+-]+/[^\s'\"`<>()\[\]{},;|*]+")
 CITE_SUFFIX = re.compile(r"(?::\d+(?:[-:]\d+)*|#L\d+(?:-L?\d+)?)$")
 SPACE_MARGIN = 2 * 1024 ** 3
 TREES_AFTER_DAYS = 7  # owner decision Q7: worker trees go seven days after the task ends
@@ -512,11 +515,13 @@ class Disk:
         return st.st_size if stat.S_ISREG(st.st_mode) else None
 
     def text(self, path):
+        """Contents of a text file, or None for an unreadable or binary (NUL-bearing) one."""
         try:
             with open(path, "rb") as handle:
-                return handle.read(TEXT_LIMIT).decode("utf-8", "replace")
+                data = handle.read(TEXT_LIMIT)
         except OSError:
             return None
+        return None if b"\0" in data[:8192] else data.decode("utf-8", "replace")
 
     def live(self, path):
         return path
@@ -596,7 +601,8 @@ class Inventory(Disk):
 def tokens(text):
     for match in PATH_TOKEN.finditer(text):
         token = match.group(0).rstrip(".:,;!?'\"")
-        token = CITE_SUFFIX.sub("", token).rstrip(".:,;!?'\"")
+        tail = token[-64:]  # a citation suffix is short; bound the anchored search
+        token = (token[:-len(tail)] + CITE_SUFFIX.sub("", tail)).rstrip(".:,;!?'\"")
         if token:
             yield token
 
@@ -943,7 +949,7 @@ def prune_task(task_dir, task, args, root, now, borrowed, disk=None, external=No
         else:
             decision[repo] = "unsaved-age-unknown" if since is None else "unsaved-recent"
     settle(info, decision)
-    top, drop_caches, trees = [], [], {}
+    top, drop_caches, trees, cited = [], [], {}, {}
     try:
         if args.apply:
             for repo in sorted(r for r, d in decision.items() if d == "save"):
