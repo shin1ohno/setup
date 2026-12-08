@@ -300,14 +300,22 @@ refuse_cycle() {
     echo "orchestrator: refusing cycle — $1" >&2
     exit 1
 }
-# No file means no rows: role split phase 6 deletes it.
-rows=$(file_at_sha cookbooks/auto-mitamae-orchestrator/files/hosts.json) || rows='[]'
+# No file means no rows: role split phase 6 deletes it. A damaged mirror must not
+# look like that, or every machine with a row would be sent `converge`. `git show`
+# and `git cat-file -e` call a file absent when its directory is unreadable;
+# ls-tree fails.
+rows_file=cookbooks/auto-mitamae-orchestrator/files/hosts.json
+rows='[]'
+if ! rows_entry=$(git -C "${MIRROR}" ls-tree "${expected_sha}" "${rows_file}") \
+   || { [[ -n "${rows_entry}" ]] && ! rows=$(file_at_sha "${rows_file}"); }; then
+    refuse_cycle "cannot read hosts.json of ${expected_sha} from ${MIRROR}; a deleted mirror is made again"
+fi
 if ! rows=$(jq -cs '
         if length != 1 then error("hosts.json: expected exactly one JSON document, got \(length)") else .[0] end
         | if (type != "array") then error("hosts.json: top level is not an array")
           elif ([.[] | select((.host|type) != "string" or (.user|type) != "string"
                               or (.role|type) != "string" or (.label|type) != "string"
-                              or (.host|length) == 0 or (.user|length) == 0)] | length) > 0
+                              or (.host|length) == 0 or (.user|length) == 0 or (.role|length) == 0)] | length) > 0
                then error("hosts.json: entry missing non-empty host/user/role/label string")
           elif ([.[] | select(.label | test("^[a-z][a-z0-9-]{0,62}$") | not)] | length) > 0
                then error("hosts.json: label is not a machine key")
@@ -348,6 +356,10 @@ if [[ "${inventory_result}" == ok ]]; then
     fleet_state+=$'\n'$(jq -r --argjson rows "${rows}" '
         "fleet_push_set_size \(length)",
         ([.[].label] as $push | $rows[].label | select(. as $l | any($push[]; . == $l) | not) | "fleet_legacy_row_orphan{label=\"\(.)\"} 1")' <<<"${hosts_snapshot}")
+    # A machine that left the push set is no longer checked.
+    for label in "${!identity_mismatch[@]}"; do
+        if ! jq -e --arg l "${label}" 'any(.[]; .label == $l)' <<<"${hosts_snapshot}" >/dev/null; then unset "identity_mismatch[${label}]"; fi
+    done
 elif jq -e 'any(.[]; .canary == true)' <<<"${rows}" >/dev/null; then
     echo "orchestrator: inventory unusable (pin=${pin_result} inventory=${inventory_result:-none}), pushing hosts.json rows only" >&2
     hosts_snapshot=$(jq -c --arg sha "${expected_sha}" '
@@ -357,10 +369,6 @@ else
     echo "orchestrator: inventory unusable (pin=${pin_result} inventory=${inventory_result:-none}) and hosts.json has no canary row, holding every host" >&2
     exit 0
 fi
-# A machine that left the set is no longer checked.
-for label in "${!identity_mismatch[@]}"; do
-    if ! jq -e --arg l "${label}" 'any(.[]; .label == $l)' <<<"${hosts_snapshot}" >/dev/null; then unset "identity_mismatch[${label}]"; fi
-done
 write_fleet_textfile
 canary_expected=$(jq -r '[.[] | select(.canary == true)] | length' <<<"${hosts_snapshot}")
 

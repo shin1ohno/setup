@@ -1077,18 +1077,22 @@ offline_refuses("shape, a file that is not JSON", "is not JSON") { |s| File.writ
 SKILL = "cookbooks/claude-code/files/skills/self-heal-resolve/SKILL.md"
 WORKFLOW = ".github/workflows/test-setup.yml"
 BOUNDARY = %w[fleet/pin.json fleet/pinned-roles.json roles/*/role.json roles/catalog.json].freeze
+GUARD = %w[bin/fleet-pin lib/fleet/pin.rb .github/workflows/test-setup.yml .github/workflows/ssm-validation.yml].freeze
 ONLINE = ".github/workflows/ssm-validation.yml"
 WORKFLOWS = [WORKFLOW, ONLINE].to_h { |f| [f, YAML.load_file("#{FleetTest::ROOT}/#{f}")] }.freeze
-STEPS = { "syntax-check" => WORKFLOW, "ssm-validation" => ONLINE }.to_h { |job, f| [job, WORKFLOWS[f]["jobs"].fetch(job)["steps"]] }.freeze
+STEPS = { "syntax-check" => WORKFLOW, "role-equivalence" => WORKFLOW, "ssm-validation" => ONLINE }.to_h { |job, f| [job, WORKFLOWS[f]["jobs"].fetch(job)["steps"]] }.freeze
 SEAT_LABEL = "contains(github.event.pull_request.labels.*.name, 'fleet-seat-change')"
 
 # Runs the one step of a job whose script contains `command`, as GitHub does for
 # this event: in a clone as deep as the job's checkout, with the step's env.
 # The block edits the branch; a pull request checks out its merge into a main
-# that has moved on. base: edits main before the branch.
+# that has moved on. base: edits main before the branch. Returns the status, the
+# output with the step's outputs after it, and the commit at the tip of main.
 def ci(job, command, event: "pull_request", branch: "feat/x", labels: [], base: nil)
   seat("pinned") do |s|
     base&.call(s)
+    # GitHub keeps the main of the branch's creation as the recorded base.
+    recorded = sh(s.setup, "git", "rev-parse", "main")
     sh(s.setup, "git", "checkout", "-q", "-b", branch)
     yield s
     s.commit(s.setup, "change")
@@ -1100,14 +1104,16 @@ def ci(job, command, event: "pull_request", branch: "feat/x", labels: [], base: 
       sh(s.setup, "git", "merge", "-q", "--no-ff", "-m", "merge", branch)
     end
     depth = STEPS[job].find { |st| st["uses"].to_s.start_with?("actions/checkout@") }["with"].fetch("fetch-depth", 1)
-    sh(s.dir, "git", "clone", "-q", "--depth", depth.to_s, "file://#{s.setup}", "#{s.dir}/checkout")
+    sh(s.dir, "git", "clone", "-q", *(["--depth", depth.to_s] unless depth.zero?), "file://#{s.setup}", "#{s.dir}/checkout")
     found = STEPS[job].select { |st| st["run"].to_s.include?(command) }
     raise "#{found.size} steps of #{job} run #{command}" unless found.size == 1
-    context = { "github.event_name" => event, "github.head_ref" => branch, SEAT_LABEL => labels.include?("fleet-seat-change").to_s }
-    env = s.env.merge(found[0].fetch("env").transform_values { |v| v.gsub(/\$\{\{ (.+?) \}\}/) { context.fetch($1) } })
+    context = { "github.event_name" => event, "github.head_ref" => branch, "github.event.pull_request.base.sha" => recorded, SEAT_LABEL => labels.include?("fleet-seat-change").to_s }
+    env = s.env.merge(found[0].fetch("env", {}).transform_values { |v| v.gsub(/\$\{\{ (.+?) \}\}/) { context.fetch($1) } })
+    env["GITHUB_OUTPUT"] = "#{s.dir}/outputs"
+    FileUtils.touch(env["GITHUB_OUTPUT"])
     env["PATH"] = "#{s.fake}/bin:#{RbConfig::CONFIG["bindir"]}:#{ENV.fetch("PATH")}"
     out, st = Open3.capture2e(env, "bash", "-e", "-c", found[0]["run"], chdir: "#{s.dir}/checkout")
-    [st.exitstatus, out]
+    [st.exitstatus, out + File.read(env["GITHUB_OUTPUT"]), sh(s.setup, "git", "rev-parse", "main")]
   end
 end
 
@@ -1154,18 +1160,20 @@ end
 FleetTest.check("T4-12 the step runs on every pull request") do
   STEPS["syntax-check"].find { |st| st["run"].to_s.include?("guard-branch") }["if"] == "github.event_name == 'pull_request'"
 end
-FleetTest.check("T4-12 boundary 9 and the class D row of the skill list the four paths") do
+FleetTest.check("T4-12 boundary 9 and the class D row of the skill list the four paths and the four files of the guard") do
   text = File.read("#{FleetTest::ROOT}/#{SKILL}")
   boundary = text[/^9\. .*?(?=^## )/m].to_s
   class_d = text.lines.grep(/^\| \*\*D\. /)
-  class_d.size == 1 && BOUNDARY.all? { |p| boundary.include?("   - `#{p}`\n") && class_d[0].include?("`#{p}`") } && Fleet::Pin::GUARDED.sort == BOUNDARY.sort
+  own = File.read("#{FleetTest::ROOT}/bin/fleet-pin")[/^GUARD_FILES = %w\[(.*?)\]/, 1].split
+  class_d.size == 1 && (BOUNDARY + GUARD).all? { |p| boundary.include?("   - `#{p}`\n") && class_d[0].include?("`#{p}`") } &&
+    [boundary, class_d[0]].all? { |t| t.include?("guard-branch") } && Fleet::Pin::GUARDED.sort == BOUNDARY.sort && own.sort == GUARD.sort
 end
 FleetTest.check("T4-12 the skill's last check before a merge stops at each boundary 9 path") do
   text = File.read("#{FleetTest::ROOT}/#{SKILL}")
   stop = text[/^if (printf '%s\\n' "\$files" \| grep .*?); then$/m, 1]
   listed = text[/^9\. .*?(?=^## )/m].scan(/^   - `([^`]+)`$/).flatten.map { |p| p.sub("*", "kibana") }
   hit = ->(files) { Open3.capture2e({ "files" => files }, "bash", "-c", stop)[1].success? }
-  listed.size == 8 && listed.all? { |p| hit.call("README.md\n#{p}") } && !hit.call("README.md\nroles/kibana/default.rb\nroles/a/b/role.json\nx/fleet/pin.json")
+  listed.size == 12 && listed.all? { |p| hit.call("README.md\n#{p}") } && !hit.call("README.md\nroles/kibana/default.rb\nroles/a/b/role.json\nx/fleet/pin.json")
 end
 FleetTest.check("CI: syntax-check runs this suite and compare_shim_test (note B18)") do
   %w[pin_test compare_shim_test].all? { |t| STEPS["syntax-check"].one? { |st| st["run"].to_s.lines.include?("ruby test/fleet/#{t}.rb\n") && !st.key?("if") } }
@@ -1190,6 +1198,28 @@ FleetTest.check("CI: the online step compares a pull request's pin with its base
   refused(ci("ssm-validation", "verify --online", &edit), "role roon-server is movable: false but its holders change") &&
     passed(ci("ssm-validation", "verify --online") { |_s| }, "no changes") &&
     passed(ci("ssm-validation", "verify --online", event: "push") { |_s| }, "not compared with an earlier pin")
+end
+# main changes roles/weave/role.json after the branch (ci), which would select
+# every shim if it counted as a change of the pull request.
+def entries(event: "pull_request", &edit)
+  ci("role-equivalence", "GITHUB_OUTPUT", event: event, &edit)
+end
+FleetTest.check("CI: role-equivalence takes the first parent of the merge commit as its base, not the recorded one") do
+  result = entries { |s| File.write("#{s.setup}/README.md", "x\n") }
+  passed(result, "\nrun=false\n") && passed(result, "\nbase=#{result[2]}\n") && result[1].include?("Base: #{result[2]}, the first parent of ")
+end
+FleetTest.check("CI: role-equivalence still compares what the pull request changes") do
+  shims = Seat.machines.then { |m| FleetTest.shim_binding({ "machines" => m }, FleetTest.roles) }.keys.grep(%r{\Apve/}).sort
+  one = entries { |s| File.write("#{s.setup}/#{shims[0]}", "# x\n", mode: "a") }
+  all = entries { |s| s.role("kibana") { |r| r["description"] = "x" } }
+  shims.size > 1 && passed(one, "\nentries=#{shims[0]} \nrun=true\n") && passed(all, "\nentries=#{shims.join(" ")} \nrun=true\n")
+end
+FleetTest.check("CI: role-equivalence stops when HEAD is not a merge commit") do
+  status, out = entries(event: "push") { |s| s.role("kibana") { |r| r["description"] = "x" } }
+  (status == 1 && out.include?("HEAD is not GitHub's merge commit")) || show(out)
+end
+FleetTest.check("CI: role-equivalence builds the base tree from the commit the filter step chose") do
+  STEPS["role-equivalence"].one? { |st| st["run"].to_s.include?('git worktree add --detach "$RUNNER_TEMP/base" "$BASE"') && st["env"] == { "BASE" => "${{ steps.filter.outputs.base }}" } }
 end
 # The label accepts the seat change, and only that (answer to review finding R2).
 def moved_seat(labels, base: method(:movable_seat), event: "pull_request", &more)
@@ -1342,8 +1372,11 @@ FleetTest.positive_controls(__FILE__, [
   ["shape, a pinned_roles_sha256 off by one", "compare the first 63 digits", LIB, "unless pin[\"pinned_roles_sha256\"] == Inventory.sha256(roles_text)", "unless pin[\"pinned_roles_sha256\"][0, 63] == Inventory.sha256(roles_text)[0, 63]"],
   ["shape, a key written twice", "accept any form", LIB, "unless pin_bytes(pin) == pin_text", "if false"],
   # T4-12: delete a path from the skill; let the step pass.
-  *BOUNDARY.map { |p| ["boundary 9 and the class D row", "delete #{p} from boundary 9", SKILL, "   - `#{p}`\n", ""] },
+  *(BOUNDARY + GUARD).map { |p| ["boundary 9 and the class D row", "delete #{p} from boundary 9", SKILL, "   - `#{p}`\n", ""] },
   ["boundary 9 and the class D row", "delete the paths from the class D row", SKILL, "（`fleet/pin.json`・`fleet/pinned-roles.json`・`roles/*/role.json`・`roles/catalog.json`、", "（"],
+  *GUARD.map { |p| ["boundary 9 and the class D row", "delete #{p} from the class D row", SKILL, p == GUARD.last ? "・`#{p}`" : "`#{p}`・", ""] },
+  ["boundary 9 and the class D row", "guard a file the skill does not list", TOOL, "GUARD_FILES = %w[bin/fleet-pin ", "GUARD_FILES = %w[bin/fleet-plan bin/fleet-pin "],
+  ["last check before a merge", "let the skill merge a change of the guard", SKILL, "     -e bin/fleet-pin \\\n", ""],
   ["last check before a merge", "let the skill merge a pin change", SKILL, "     -e fleet/pin.json \\\n", ""],
   ["pull request that changes fleet/pin.json", "let the step pass", WORKFLOW, "guard-branch --branch \"$HEAD_REF\" --base 'HEAD^1'\n", "guard-branch --branch \"$HEAD_REF\" --base 'HEAD^1' || true\n"],
   ["pull request that changes fleet/pin.json", "let the tool pass fleet/pin.json", LIB, "    GUARDED = [PIN_FILE, ", "    GUARDED = ["],
@@ -1360,6 +1393,15 @@ FleetTest.positive_controls(__FILE__, [
   ["runs this suite and compare_shim_test", "drop compare_shim_test", WORKFLOW, "        ruby test/fleet/compare_shim_test.rb\n", ""],
   ["the offline step applies the change rules", "check out one commit in syntax-check", WORKFLOW, "        fetch-depth: 2 # the pin steps", "        fetch-depth: 1 # the pin steps"],
   ["the offline step applies the change rules", "drop --base from the offline step", WORKFLOW, "verify --offline \"${base[@]}\"", "verify --offline"],
+  ["takes the first parent of the merge commit", "take the recorded base", [
+    [WORKFLOW, "      id: filter\n", "      id: filter\n      env:\n        BASE_SHA: ${{ github.event.pull_request.base.sha }}\n"],
+    [WORKFLOW, "        base=\"$(git rev-parse 'HEAD^1')\"\n", "        base=\"$(git merge-base \"$BASE_SHA\" HEAD)\"\n"],
+  ]],
+  ["takes the first parent of the merge commit", "take the branch's fork point", WORKFLOW, "        base=\"$(git rev-parse 'HEAD^1')\"\n", "        base=\"$(git merge-base 'HEAD^1' 'HEAD^2')\"\n"],
+  ["takes the first parent of the merge commit", "check out one commit in role-equivalence", WORKFLOW, "        fetch-depth: 0 # the base is", "        fetch-depth: 1 # the base is"],
+  ["still compares what the pull request changes", "compare the merge commit with itself", WORKFLOW, "        base=\"$(git rev-parse 'HEAD^1')\"\n", "        base=\"$(git rev-parse HEAD)\"\n"],
+  ["stops when HEAD is not a merge commit", "accept any commit as HEAD", WORKFLOW, "{ echo \"HEAD is not GitHub's merge commit\"; exit 1; }\n        base=\"$(git", "true\n        base=\"$(git"],
+  ["builds the base tree from the commit", "build the base tree from HEAD", WORKFLOW, "        BASE: ${{ steps.filter.outputs.base }}\n", "        BASE: HEAD\n"],
   ["the online step compares", "check out one commit in ssm-validation", ONLINE, "        fetch-depth: 2 # the pin step compares", "        fetch-depth: 1 # the pin step compares"],
   ["the online step compares", "drop --base from the online step", ONLINE, "          args=(--base 'HEAD^1')\n", "          args=()\n"],
   ["without the label fleet-seat-change", "accept a seat change without the label", ONLINE, "if [ \"$SEAT_CHANGE\" = true ]; then", "if true; then"],
