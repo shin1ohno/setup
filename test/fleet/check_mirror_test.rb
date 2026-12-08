@@ -298,6 +298,16 @@ FleetTest.check("check-mirror: an optional parameter without a default passes wh
   declared = FleetTest.roles.find { |r| r["name"] == "lxc-base" }["params"]["apt_upgrades_mode"]
   declared["required"] == false && !declared.key?("default") && [ENTRIES, SHIMS].all? { |form| mirror { |_b, e| e.merge!(form) }[0] }
 end
+# The hypervisor's mode is a role default; an entry that overrides it would let
+# the host upgrade its packages unattended.
+FleetTest.check("check-mirror: a hypervisor whose upgrade mode only the inventory overrides is reported (entry and shim)") do
+  [ENTRIES, SHIMS].all? do |form|
+    reported("host-d: apt_upgrades.mode \"auto\" differs from hv.rb's \"observe\"") do |b, e|
+      e.merge!(form)
+      b["machines"]["host-d"]["roles"][0]["params"]["apt_upgrades_mode"] = "auto"
+    end
+  end
+end
 FleetTest.check("check-mirror, shim: a peer address that differs is reported") do
   shim_reported("host-f: hydra_server.consent_ip \"198.51.100.16\" differs from lxc-host-f.rb's \"198.51.100.99\"") { |_b, e| e["lxc-host-f.rb"] = e["lxc-host-f.rb"].sub("198.51.100.16", "198.51.100.99") }
 end
@@ -325,6 +335,9 @@ FleetTest.positive_controls(__FILE__, [
    "((passed[\"params\"].keys | s[\"params\"].keys) - [\"apt_upgrades.timer.on_calendar\"]).sort.each"],
   ["make the upgrade window optional", "roles/elasticsearch-node/role.json", "\"node\": \"apt_upgrades.timer.on_calendar\",\n      \"required\": true",
    "\"node\": \"apt_upgrades.timer.on_calendar\",\n      \"required\": false"],
+  ["shim: skip the upgrade mode", "bin/fleet-plan", "(passed[\"params\"].keys | s[\"params\"].keys).sort.each",
+   "((passed[\"params\"].keys | s[\"params\"].keys) - [\"apt_upgrades.mode\"]).sort.each"],
+  ["drop the hypervisor's default mode", "roles/pve-hypervisor/role.json", ",\n      \"default\": \"observe\"", ""],
   ["shim: skip the explicit roles", "bin/fleet-plan", "unless shim_roles == inv_roles", "if false"],
   ["shim: skip the baselines", "bin/fleet-plan", "if in_shim != in_inventory && shim_roles == inv_roles", "if false"],
   ["shim: skip facts not given as literals", "bin/fleet-plan", "ip: spec && spec[\"ip\"] }", "ip: nil }"],

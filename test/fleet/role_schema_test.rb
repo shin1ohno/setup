@@ -196,6 +196,8 @@ FleetTest.positive_controls(__FILE__, [
   ["generate without sorting keys", fc, "JSON.pretty_generate(sorted(cat))", "JSON.pretty_generate(cat)"],
   ["accept any placeholder in a format: template", fc, "!(d.scan(/<[^>]*>/) - [\"<key>\"]).empty?", "false"],
   ["refuse a shared node path whatever the platforms (the rule before M1)", fc, "o == dir || (Array(parsed[o][\"platforms\"]) & Array(r[\"platforms\"])).empty?", "o == dir"],
+  ["put a hypervisor role on LXCs, where lxc-base writes the same node path", "roles/pve-hypervisor/role.json",
+   "\"platforms\": [\n    \"pve-host\"\n  ]", "\"platforms\": [\n    \"pve-host\",\n    \"lxc\"\n  ]"],
   ["drop the node path rule", fc, "            errs << \"roles/\#{dir}/role.json: node path \#{pd[\"node\"]} is also written by \#{o}\"\n", ""],
   ["compare only with the first writer of a node path", fc, "          others << dir\n", "          others << dir if others.empty?\n"],
   ["share a node path unless the platforms are equal", fc, "(Array(parsed[o][\"platforms\"]) & Array(r[\"platforms\"])).empty?", "parsed[o][\"platforms\"] != r[\"platforms\"]"],

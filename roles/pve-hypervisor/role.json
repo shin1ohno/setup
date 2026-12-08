@@ -23,6 +23,30 @@
       "node": "pve_host.service_nic",
       "required": true,
       "hardware": true
+    },
+    "apt_upgrades_mode": {
+      "type": "string",
+      "node": "apt_upgrades.mode",
+      "required": false,
+      "default": "observe"
+    },
+    "apt_upgrades_update_lists": {
+      "type": "bool",
+      "node": "apt_upgrades.update_lists",
+      "required": false,
+      "default": false
+    },
+    "apt_upgrades_needrestart": {
+      "type": "bool",
+      "node": "apt_upgrades.needrestart",
+      "required": false,
+      "default": false
+    },
+    "apt_upgrades_unattended_upgrades": {
+      "type": "bool",
+      "node": "apt_upgrades.unattended_upgrades",
+      "required": false,
+      "default": false
     }
   },
   "provides": [
