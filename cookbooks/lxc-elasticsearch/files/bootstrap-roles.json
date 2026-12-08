@@ -46,7 +46,7 @@
     "cluster": ["monitor", "manage_ilm", "manage_index_templates"],
     "indices": [
       {
-        "names": ["traces-apm-*", "logs-apm-*", "metrics-apm-*", "apm-*", ".apm-*"],
+        "names": ["traces-apm-*", "logs-apm-*", "logs-apm.*", "metrics-apm-*", "metrics-apm.*", "apm-*", ".apm-*"],
         "privileges": ["create_index", "create_doc", "write", "auto_configure", "view_index_metadata", "manage"]
       }
     ]
