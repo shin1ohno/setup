@@ -461,6 +461,17 @@ class GuardTest(GateCase):
         self.run_guard(env, number=8)
         self.assertEqual(self.entry(8)["merge"]["sha"], MERGE_SHA)
 
+    def test_a_guard_event_is_what_watch_py_wakes_on(self):
+        import watch
+        env = FakeEnv()
+        env.add_pr(7, checks=checks_green_at(None))
+        self.arm(env, 7)
+        self.run_guard(env)
+        self.assertEqual(pr_gate.owner_key(OWNER), watch.owner_key(OWNER))
+        self.assertEqual(watch.pr_event(self.root, OWNER),
+                         "pull request closed https://github.com/o/r/pull/7 (deadline; task %s)" % self.task)
+        self.assertIsNone(watch.pr_event(self.root, OWNER))
+
     def test_guard_runs_through_main_and_stops_when_already_recorded(self):
         env = FakeEnv()
         env.add_pr(7, checks=checks_green_at(GREEN_AT))
