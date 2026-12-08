@@ -903,6 +903,7 @@ while read -r condition pin inventory; do
     fixture "${CANARY_ROWS[@]}"; break_inventory "$condition"; cycle "$(legacy_ok)"
     assert_eq "s9 $condition, canary row → the rows alone" "canary.invalid pve/lxc-canary.rb $EXP fleet.invalid pve/lxc-fleet.rb $EXP|pass|0" "$(sed 's/ stdin=.*//' "$PUSHES" | paste -sd' ')|$(gate)|$ORC"
     assert_eq "s9 $condition → metrics" "$pin|$inventory||fresh" "$(on fleet_pin_status)|$(on fleet_inventory_status)|$(metric fleet_push_set_size)|$(fresh_textfile)"
+    [[ "$condition" == *cache* ]] || assert_eq "s9 $condition → no body is cached" "" "$(find "$O/fleet" -name "inventory-$OVERSION.json*")"
     run_orch "status=mitamae_fail sha=$EXP drift=1 duration=3 old=$SHA_A ts=now" 1
     assert_eq "s9 $condition, canary row fails → fleet not contacted" "canary fail" "$(contacted) $(gate)"
     rm -f "$O/ssm/down"
