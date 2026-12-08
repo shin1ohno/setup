@@ -1,0 +1,581 @@
+"""PR window gate: open refusals, guard merge/close paths, sweep, and the mutations that must fail.
+
+Every gh and git call goes to an injected runner and every time to an injected clock; GitHub is never
+contacted. The ledger is real: tasks.run under a temporary COS_STATE_DIR.
+"""
+from datetime import datetime, timezone
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import pr_gate
+import tasks
+
+SCRIPTS = Path(__file__).resolve().parent
+OWNER = "controller"
+REPO = "o/r"
+SHA = "a" * 40
+OTHER_SHA = "b" * 40
+MERGE_SHA = "c" * 40
+START = datetime(2026, 12, 8, 6, 0, 0, tzinfo=timezone.utc).timestamp()
+GREEN_AT = 420
+MUTATION_ROWS = []
+
+
+def stamp(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def check_run(name, status, conclusion, started):
+    """The CheckRun shape of `gh pr view --json statusCheckRollup` (sample: PR 1406)."""
+    return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion,
+            "startedAt": stamp(started), "completedAt": stamp(started + 1) if status == "COMPLETED" else
+            "0001-01-01T00:00:00Z", "workflowName": "Test Setup Scripts"}
+
+
+def checks_green_at(green_at, extra=()):
+    """Queued with an empty conclusion for 30 s, running until green_at, then SUCCESS."""
+    def rollup(pr, now):
+        age = now - pr["created"]
+        rows = [check_run("supply-chain", "COMPLETED", "SUCCESS", pr["created"] + 5)]
+        if age < 30:
+            rows.append(check_run("syntax-check", "QUEUED", "", pr["created"] + 1))
+        elif green_at is None or age < green_at:
+            rows.append(check_run("syntax-check", "IN_PROGRESS", "", pr["created"] + 30))
+        else:
+            rows.append(check_run("syntax-check", "COMPLETED", "SUCCESS", pr["created"] + 30))
+        return rows + [row(pr, now) for row in extra]
+    return rollup
+
+
+class FakeEnv:
+    """gh/git runner, clock and spawner; GitHub state is a dict per pull request number."""
+
+    def __init__(self, clock=START):
+        self.clock = clock
+        self.calls = []
+        self.prs = {}
+        self.spawned = []
+        self.merge_result = None
+        self.ls_remote = SHA
+        self.merge_tree = 0
+        self.diff = ["cookbooks/x.rb"]
+        self.default = "main"
+        self.open_for_branch = []
+        self.rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [
+            {"context": "syntax-check", "integration_id": 15368},
+            {"context": "supply-chain", "integration_id": 15368}]}}]
+
+    def now(self):
+        return self.clock
+
+    def sleep(self, seconds):
+        self.clock += seconds
+
+    def spawn(self, argv, log, cwd):
+        self.spawned.append((argv, log, cwd))
+        return 4242
+
+    def add_pr(self, number, created=None, head=SHA, branch="fix/x", checks=None, title="Gate fixture", **more):
+        pr = {"number": number, "created": self.clock if created is None else created, "head": head,
+              "branch": branch, "state": "OPEN", "isDraft": False, "mergeStateStatus": "CLEAN", "title": title,
+              "checks": checks or checks_green_at(None), "files": [], "events": [], "merge": None}
+        pr.update(more)
+        self.prs[number] = pr
+        return pr
+
+    def at(self, number, offset, **changes):
+        """From created + offset on, the pull request has these fields."""
+        self.prs[number]["events"].append((offset, changes))
+
+    def current(self, number):
+        pr = self.prs[number]
+        for offset, changes in pr["events"]:
+            if self.clock - pr["created"] >= offset:
+                pr.update(changes)
+        pr["events"] = [(o, c) for o, c in pr["events"] if self.clock - pr["created"] < o]
+        return pr
+
+    def calls_of(self, *prefix):
+        return [(at, argv) for at, argv in self.calls if argv[:len(prefix)] == list(prefix)]
+
+    def run(self, argv, cwd=None, timeout=None):
+        self.calls.append((self.clock, list(argv)))
+        if argv[0] == "git":
+            command = argv[3]
+            if command == "fetch":
+                return 0, "", ""
+            if command == "ls-remote":
+                return 0, ("%s\t%s\n" % (self.ls_remote, argv[-1])) if self.ls_remote else "", ""
+            if command == "merge-tree":
+                return self.merge_tree, "", "CONFLICT" if self.merge_tree else ""
+            if command == "diff":
+                return 0, "".join(name + "\n" for name in self.diff), ""
+        if argv[:3] == ["gh", "repo", "view"]:
+            return 0, json.dumps({"nameWithOwner": REPO, "defaultBranchRef": {"name": self.default}}), ""
+        if argv[:2] == ["gh", "api"]:
+            if argv[2].startswith("repos/%s/rules/branches/" % REPO):
+                return 0, json.dumps(self.rules), ""
+            if argv[2].startswith("repos/%s/git/ref/heads/" % REPO):
+                branch = argv[2].split("/heads/", 1)[1]
+                live = any(p["branch"] == branch and p["state"] != "MERGED" for p in self.prs.values())
+                return (0, "{}", "") if live else (1, "", "gh: Not Found (HTTP 404)")
+        if argv[:3] == ["gh", "pr", "list"]:
+            return 0, json.dumps(self.open_for_branch), ""
+        if argv[:3] == ["gh", "pr", "create"]:
+            number = 7
+            self.add_pr(number, branch=argv[argv.index("--head") + 1], title=argv[argv.index("--title") + 1])
+            return 0, "https://github.com/%s/pull/%d\n" % (REPO, number), ""
+        number = int(argv[3])
+        if number not in self.prs:
+            return 1, "", "no pull request"
+        pr = self.current(number)
+        if argv[:3] == ["gh", "pr", "view"]:
+            data = {"state": pr["state"], "number": number, "url": "https://github.com/%s/pull/%d" % (REPO, number),
+                    "title": pr["title"], "createdAt": stamp(pr["created"]), "headRefOid": pr["head"],
+                    "headRefName": pr["branch"], "baseRefName": "main", "isDraft": pr["isDraft"],
+                    "mergeStateStatus": pr["mergeStateStatus"], "mergeCommit": pr["merge"],
+                    "statusCheckRollup": pr["checks"](pr, self.clock),
+                    "files": [{"path": path, "additions": 1, "deletions": 0} for path in pr["files"]]}
+            return 0, json.dumps(data), ""
+        if argv[:3] == ["gh", "pr", "merge"]:
+            if self.merge_result is not None:
+                code, merged = self.merge_result
+                if merged:
+                    pr.update(state="MERGED", merge={"oid": MERGE_SHA})
+                return code, "", "merge refused"
+            if argv[argv.index("--match-head-commit") + 1] != pr["head"]:
+                return 1, "", "head moved"
+            pr.update(state="MERGED", merge={"oid": MERGE_SHA})
+            return 0, "", ""
+        if argv[:3] == ["gh", "pr", "close"]:
+            if pr["state"] != "OPEN":
+                return 1, "", "not open"
+            pr["state"] = "CLOSED"
+            return 0, "", ""
+        raise AssertionError("unexpected call %r" % (argv,))
+
+
+class GateCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "state"
+        self.root.mkdir(mode=0o700)
+        patcher = mock.patch.dict(os.environ, {"COS_STATE_DIR": str(self.root)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.auth = Path(self.tmp.name) / "cos-merge-authorization.md"
+        self.auth.write_text("owner authorization fixture\n")
+        self.task = self.new_task()
+
+    def new_task(self, owner=OWNER):
+        source = self.root / ("brief-%s.txt" % os.urandom(4).hex())
+        source.write_text("owner brief fixture " + source.name)
+        receipt = self.root / (source.stem + ".json")
+        receipt.write_text(json.dumps({
+            "schema": "owner-request-v1", "controller_owner": owner, "request_key": source.stem,
+            "action_id": "action-1", "source_kind": "controller-brief", "source_path": str(source),
+            "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(), "source_locator": "whole-file"}))
+        args = tasks.parser().parse_args([
+            "new", "--owner", owner, "--topic", "fixture", "--cwd", self.tmp.name, "--scope", "fixture",
+            "--acceptance", "check", "--linear-waiver", "fixture", "--quota-policy", "auto-v1",
+            "--owner-request-ref", str(receipt), "--action-id", "action-1", "--workspace-mode", "no_repository"])
+        return tasks.run(args, self.root)["task"]["id"]
+
+    def arm(self, env, number, merge_mode="controller", also=(), task=None, deadline=None, head=SHA, branch="fix/x"):
+        """Record a pull request as `open` does: createdAt + 600 s is its deadline."""
+        pr = env.prs[number]
+        argv = ["pr", task or self.task, "--owner", OWNER, "--url", "https://github.com/%s/pull/%d" % (REPO, number),
+                "--head", head, "--branch", branch, "--merge-mode", merge_mode, "--deadline-at",
+                deadline or stamp(pr["created"] + 600)]
+        if merge_mode == "controller":
+            argv += ["--authorization", str(self.auth)]
+        for check in also:
+            argv += ["--also-require", check]
+        pr_gate.ledger(argv)
+
+    def entry(self, number, task=None):
+        task = tasks.read_task(self.root, task or self.task)
+        return next(e for e in task["pr"] if e["number"] == number)
+
+    def events(self, owner=OWNER):
+        path = self.root / "watchers" / (pr_gate.owner_key(owner) + ".pr-events.jsonl")
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def run_guard(self, env, gate=pr_gate, number=7):
+        out = io.StringIO()
+        code = gate.guard(env, self.task, "https://github.com/%s/pull/%d" % (REPO, number), out=out)
+        return code, [json.loads(line) for line in out.getvalue().splitlines()]
+
+    # Scenarios shared with the mutation test: each takes the gate module under test.
+
+    def scenario_deadline(self, gate):
+        env = FakeEnv()
+        env.add_pr(7, checks=checks_green_at(None))
+        self.arm(env, 7)
+        code, _lines = self.run_guard(env, gate)
+        self.assertEqual(code, 0)
+        closes = env.calls_of("gh", "pr", "close")
+        self.assertEqual(len(closes), 1)
+        at, argv = closes[0]
+        self.assertTrue(570 <= at - START < 585, at - START)
+        self.assertNotIn("--delete-branch", argv)
+        self.assertEqual(env.calls_of("gh", "pr", "merge"), [])
+        closed = self.entry(7)["closed"]
+        self.assertEqual((closed["reason"], closed["head"]), ("deadline", SHA))
+        self.assertEqual(self.events()[-1]["reason"], "deadline")
+
+    def scenario_sweep(self, gate):
+        env = FakeEnv(START + 1200)
+        env.add_pr(7, created=START)
+        env.add_pr(8, created=START + 1000, branch="fix/fresh")
+        env.add_pr(9, created=START)
+        self.arm(env, 7)
+        self.arm(env, 8, branch="fix/fresh")
+        pr_gate.ledger(["pr", self.task, "--owner", OWNER, "--url", "https://github.com/%s/pull/9" % REPO])
+        result = gate.sweep(env, OWNER)
+        self.assertEqual([(a["action"], a["url"].rsplit("/", 1)[1], a.get("reason")) for a in result["actions"]],
+                         [("closed", "7", "deadline")])
+        self.assertEqual(self.entry(7)["closed"]["reason"], "deadline")
+        self.assertNotIn("closed", self.entry(8))
+        self.assertNotIn("closed", self.entry(9))
+        self.assertEqual(env.prs[8]["state"], "OPEN")
+        self.assertEqual(env.prs[9]["state"], "OPEN")
+        before = len(env.calls)
+        self.assertEqual(gate.sweep(env, OWNER), {"actions": []})
+        self.assertEqual(len(env.calls), before)
+
+
+class OpenTest(GateCase):
+    def open_args(self, *extra, authorization=True):
+        body = Path(self.tmp.name) / "body.md"
+        body.write_text("## Summary\n")
+        argv = ["open", self.task, "--owner", OWNER, "--repo-dir", self.tmp.name, "--branch", "fix/x", "--sha", SHA,
+                "--title", "chief-of-staff: gate fixture", "--body-file", str(body)]
+        if authorization:
+            argv += ["--authorization", str(self.auth)]
+        return pr_gate.parser().parse_args(argv + list(extra))
+
+    def assert_refused(self, env, args, message):
+        with self.assertRaisesRegex(pr_gate.Refused, message):
+            pr_gate.open_pr(env, args)
+        self.assertEqual(env.calls_of("gh", "pr", "create"), [])
+        self.assertNotIn("pr", tasks.read_task(self.root, self.task))
+
+    def test_open_refuses_an_unpushed_or_different_head(self):
+        env = FakeEnv()
+        env.ls_remote = None
+        self.assert_refused(env, self.open_args(), "is not pushed to origin")
+        env = FakeEnv()
+        env.ls_remote = OTHER_SHA
+        self.assert_refused(env, self.open_args(), "the pushed head of fix/x is %s, not --sha %s" % (OTHER_SHA, SHA))
+
+    def test_open_refuses_a_branch_that_does_not_merge_cleanly(self):
+        env = FakeEnv()
+        env.merge_tree = 1
+        self.assert_refused(env, self.open_args(), "does not merge cleanly with origin/main")
+        self.assertEqual(env.calls_of("git", "-C", self.tmp.name, "merge-tree")[0][1][-2:], ["origin/main", SHA])
+
+    def test_open_refuses_a_file_overlap_with_an_open_cos_pull_request(self):
+        other = self.new_task()
+        env = FakeEnv()
+        env.add_pr(5, branch="fix/other", files=["docs/a.md", "cookbooks/x.rb"])
+        pr_gate.ledger(["pr", other, "--owner", OWNER, "--url", "https://github.com/%s/pull/5" % REPO])
+        self.assert_refused(env, self.open_args(),
+                            "overlaps open Chief of Staff pull request https://github.com/o/r/pull/5 \\(task %s\\) "
+                            "in cookbooks/x.rb" % other)
+        env.prs[5]["files"] = ["docs/a.md"]
+        self.assertEqual(pr_gate.open_pr(env, self.open_args())["number"], 7)
+
+    def test_open_ignores_a_closed_overlapping_pull_request(self):
+        other = self.new_task()
+        env = FakeEnv()
+        env.add_pr(5, branch="fix/other", files=["cookbooks/x.rb"], state="CLOSED")
+        pr_gate.ledger(["pr", other, "--owner", OWNER, "--url", "https://github.com/%s/pull/5" % REPO])
+        self.assertEqual(pr_gate.open_pr(env, self.open_args())["number"], 7)
+
+    def test_open_refuses_other_preflight_failures(self):
+        self.assert_refused(FakeEnv(), self.open_args("--base", "dev"), "is not the default branch main")
+        self.assert_refused(FakeEnv(), self.open_args(authorization=False), "existing merge authorization file")
+        missing = pr_gate.parser().parse_args(["open", self.task, "--owner", OWNER, "--repo-dir", self.tmp.name,
+                                               "--branch", "fix/x", "--sha", SHA, "--title", "t", "--body-file", "b",
+                                               "--authorization", self.tmp.name + "/absent.md"])
+        self.assert_refused(FakeEnv(), missing, "existing merge authorization file")
+        env = FakeEnv()
+        env.open_for_branch = [{"url": "https://github.com/o/r/pull/3"}]
+        self.assert_refused(env, self.open_args(), "already open for fix/x")
+        self.assert_refused(FakeEnv(), self.open_args("--owner", "someone-else"), "belongs to another controller")
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
+            pr_gate.parser().parse_args(["open", self.task, "--owner", OWNER, "--repo-dir", ".", "--branch", "b",
+                                         "--sha", SHA, "--title", "t", "--body-file", "b", "--draft"])
+
+    def test_open_creates_a_ready_pull_request_records_its_deadline_and_starts_the_guard(self):
+        env = FakeEnv()
+        result = pr_gate.open_pr(env, self.open_args("--also-require", "role-equivalence"))
+        (_, create), = env.calls_of("gh", "pr", "create")
+        self.assertNotIn("--draft", create)
+        self.assertEqual(create[create.index("--base") + 1], "main")
+        entry = self.entry(7)
+        self.assertEqual({k: entry[k] for k in ("head", "branch", "deadline_at", "merge_mode", "also_require")},
+                         {"head": SHA, "branch": "fix/x", "deadline_at": "2026-12-08T06:10:00+00:00",
+                          "merge_mode": "controller", "also_require": ["role-equivalence"]})
+        self.assertEqual(result["close_by"], "2026-12-08T06:09:30+00:00")
+        (argv, log, cwd), = env.spawned
+        self.assertEqual(argv[1:], [str(SCRIPTS / "pr_gate.py"), "guard", self.task, "--url",
+                                    "https://github.com/o/r/pull/7"])
+        self.assertEqual((Path(log).name, cwd), ("pr-gate-7.log", str(self.root / self.task)))
+        self.assertEqual((self.root / self.task / "pr-gate-7.pid").read_text(), "4242\n")
+
+
+class GuardTest(GateCase):
+    def test_guard_merges_as_soon_as_every_required_check_is_completed_and_successful(self):
+        env = FakeEnv()
+        env.add_pr(7, checks=checks_green_at(GREEN_AT), title="chief-of-staff: gate fixture")
+        self.arm(env, 7)
+        code, lines = self.run_guard(env)
+        self.assertEqual(code, 0)
+        (at, argv), = env.calls_of("gh", "pr", "merge")
+        self.assertEqual(at - START, GREEN_AT)
+        self.assertEqual(argv, ["gh", "pr", "merge", "7", "--repo", REPO, "--squash", "--subject",
+                                "chief-of-staff: gate fixture (#7)", "--match-head-commit", SHA, "--delete-branch"])
+        self.assertEqual([line["why"] for line in lines[:3]], ["checks", "checks", "checks"])
+        merge = self.entry(7)["merge"]
+        self.assertEqual((merge["sha"], merge["by"], merge["deleted_branch"]), (MERGE_SHA, "controller", True))
+        self.assertEqual(env.calls_of("gh", "pr", "close"), [])
+        self.assertEqual(self.events()[-1]["action"], "merged")
+
+    def test_a_queued_check_with_an_empty_conclusion_is_pending_not_done(self):
+        required = {"syntax-check", "supply-chain"}
+        queued = [check_run("supply-chain", "COMPLETED", "SUCCESS", START),
+                  check_run("syntax-check", "QUEUED", "", START)]
+        self.assertEqual(pr_gate.check_state(queued, required), "pending")
+        queued[1]["status"] = "IN_PROGRESS"
+        self.assertEqual(pr_gate.check_state(queued, required), "pending")
+        queued[1].update(status="COMPLETED", conclusion="SUCCESS")
+        self.assertEqual(pr_gate.check_state(queued, required), "green")
+        self.assertEqual(pr_gate.check_state(queued[:1], required), "pending")
+        self.assertEqual(pr_gate.check_state(queued, set()), "pending")
+        rerun = queued + [check_run("syntax-check", "QUEUED", "", START + 60)]
+        self.assertEqual(pr_gate.check_state(rerun, required), "pending")
+        queued[1]["conclusion"] = "FAILURE"
+        self.assertEqual(pr_gate.check_state(queued, required), "red")
+
+    def test_guard_closes_at_the_deadline_with_the_branch_kept(self):
+        self.scenario_deadline(pr_gate)
+
+    def test_nothing_is_closed_at_nine_minutes_twenty_nine_seconds(self):
+        env = FakeEnv()
+        pr = env.add_pr(7)
+        self.arm(env, 7)
+        entry = self.entry(7)
+        _, out, _ = env.run(["gh", "pr", "view", "7", "--repo", REPO, "--json", pr_gate.VIEW_FIELDS])
+        view = json.loads(out)
+        required = {"syntax-check", "supply-chain"}
+        self.assertEqual(pr_gate.decide(view, entry, required, pr["created"] + 569, True), ("wait", "checks"))
+        self.assertEqual(pr_gate.decide(view, entry, required, pr["created"] + 570, True), ("close", "deadline"))
+        self.assertEqual(pr_gate.decide(view, dict(entry, merge_mode="owner"), required, pr["created"] + 570, True),
+                         ("close", "owner-window"))
+
+    def test_guard_closes_on_a_failed_required_check(self):
+        env = FakeEnv()
+        failing = lambda pr, now: check_run("syntax-check", "COMPLETED", "FAILURE", pr["created"] + 30)
+        env.add_pr(7, checks=lambda pr, now: checks_green_at(None)(pr, now)[:1] + (
+            [failing(pr, now)] if now - pr["created"] >= 180 else
+            [check_run("syntax-check", "IN_PROGRESS", "", pr["created"] + 30)]))
+        self.arm(env, 7)
+        self.run_guard(env)
+        (at, argv), = env.calls_of("gh", "pr", "close")
+        self.assertEqual(at - START, 180)
+        self.assertNotIn("--delete-branch", argv)
+        self.assertEqual(self.entry(7)["closed"]["reason"], "red")
+
+    def test_an_advisory_red_check_merges_unless_the_task_requires_it(self):
+        advisory = lambda pr, now: check_run("role-equivalence", "COMPLETED", "FAILURE", pr["created"] + 40)
+        env = FakeEnv()
+        env.add_pr(7, checks=checks_green_at(GREEN_AT, [advisory]), mergeStateStatus="UNSTABLE")
+        self.arm(env, 7)
+        self.run_guard(env)
+        self.assertEqual(self.entry(7)["merge"]["sha"], MERGE_SHA)
+        env = FakeEnv()
+        env.add_pr(8, checks=checks_green_at(GREEN_AT, [advisory]), mergeStateStatus="UNSTABLE", branch="fix/y")
+        self.arm(env, 8, also=["role-equivalence"], branch="fix/y")
+        self.run_guard(env, number=8)
+        self.assertEqual(env.calls_of("gh", "pr", "merge"), [])
+        self.assertEqual(self.entry(8)["closed"]["reason"], "red")
+
+    def test_guard_closes_on_head_change_conflict_or_draft(self):
+        for number, (changes, reason) in enumerate((({"head": OTHER_SHA}, "head-changed"),
+                                                   ({"mergeStateStatus": "DIRTY"}, "dirty"),
+                                                   ({"isDraft": True}, "draft")), start=11):
+            with self.subTest(reason=reason):
+                env = FakeEnv()
+                env.add_pr(number, checks=checks_green_at(GREEN_AT), branch="fix/%d" % number)
+                env.at(number, 60, **changes)
+                self.arm(env, number, branch="fix/%d" % number)
+                self.run_guard(env, number=number)
+                (at, argv), = env.calls_of("gh", "pr", "close")
+                self.assertEqual(at - START, 60)
+                self.assertNotIn("--delete-branch", argv)
+                closed = self.entry(number)["closed"]
+                self.assertEqual(closed["reason"], reason)
+                self.assertEqual(env.calls_of("gh", "pr", "merge"), [])
+        self.assertEqual(self.entry(11)["closed"]["head"], OTHER_SHA)
+
+    def test_owner_mode_never_merges_and_closes_at_the_window_end(self):
+        env = FakeEnv()
+        env.add_pr(7, checks=checks_green_at(GREEN_AT))
+        self.arm(env, 7, merge_mode="owner")
+        self.run_guard(env)
+        self.assertEqual(env.calls_of("gh", "pr", "merge"), [])
+        self.assertEqual(self.entry(7)["closed"]["reason"], "owner-window")
+        env = FakeEnv()
+        env.add_pr(8, checks=checks_green_at(GREEN_AT), branch="fix/y")
+        env.at(8, 300, state="MERGED", merge={"oid": MERGE_SHA})
+        self.arm(env, 8, merge_mode="owner", branch="fix/y")
+        self.run_guard(env, number=8)
+        self.assertEqual(self.entry(8)["merge"]["by"], "owner")
+        self.assertEqual(env.calls_of("gh", "pr", "close"), [])
+
+    def test_a_failed_merge_call_is_not_a_merge(self):
+        env = FakeEnv()
+        env.add_pr(7, checks=checks_green_at(GREEN_AT))
+        env.merge_result = (1, False)
+        self.arm(env, 7)
+        self.run_guard(env)
+        self.assertGreater(len(env.calls_of("gh", "pr", "merge")), 1)
+        self.assertNotIn("merge", self.entry(7))
+        self.assertEqual(self.entry(7)["closed"]["reason"], "deadline")
+        env = FakeEnv()
+        env.add_pr(8, checks=checks_green_at(GREEN_AT), branch="fix/y")
+        env.merge_result = (124, True)
+        self.arm(env, 8, branch="fix/y")
+        self.run_guard(env, number=8)
+        self.assertEqual(self.entry(8)["merge"]["sha"], MERGE_SHA)
+
+    def test_guard_runs_through_main_and_stops_when_already_recorded(self):
+        env = FakeEnv()
+        env.add_pr(7, checks=checks_green_at(GREEN_AT))
+        self.arm(env, 7)
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(pr_gate.main(["guard", self.task, "--url", "https://github.com/o/r/pull/7"], env), 0)
+        calls = len(env.calls)
+        code, lines = self.run_guard(env)
+        self.assertEqual((code, lines[-1]["guard"], len(env.calls)), (0, "recorded", calls))
+
+
+class SweepTest(GateCase):
+    def test_sweep_closes_only_armed_open_overdue_pull_requests_once(self):
+        self.scenario_sweep(pr_gate)
+
+    def test_sweep_leaves_pull_requests_recorded_before_activation_and_records_a_missed_merge(self):
+        env = FakeEnv(START + 1200)
+        env.add_pr(7, created=START)
+        env.add_pr(8, created=START, branch="fix/merged", state="MERGED", merge={"oid": MERGE_SHA})
+        env.add_pr(9, created=START, branch="fix/old")
+        self.arm(env, 7)
+        self.arm(env, 8, branch="fix/merged")
+        self.arm(env, 9, branch="fix/old")
+        path = self.root / self.task / "task.json"
+        task = json.loads(path.read_text())
+        task["pr"][2]["added_at"] = "2026-12-01T00:00:00+00:00"
+        path.write_text(json.dumps(task, indent=2) + "\n")
+        (self.root / "pr-gate-activation.json").write_text(json.dumps({"activated_at": "2026-12-02T00:00:00Z"}))
+        other = self.new_task(owner="other-controller")
+        env.add_pr(10, created=START, branch="fix/other")
+        pr_gate.ledger(["pr", other, "--owner", "other-controller", "--url", "https://github.com/o/r/pull/10",
+                        "--head", SHA, "--branch", "fix/other", "--merge-mode", "owner", "--deadline-at",
+                        stamp(START + 600)])
+        result = pr_gate.sweep(env, OWNER)
+        self.assertEqual(sorted((a["action"], a["url"][-1]) for a in result["actions"]),
+                         [("closed", "7"), ("merged", "8")])
+        self.assertEqual(env.prs[9]["state"], "OPEN")
+        self.assertEqual(env.prs[10]["state"], "OPEN")
+        self.assertEqual(self.entry(8)["merge"]["by"], "controller")
+        self.assertEqual(self.events(), [])
+        everyone = pr_gate.sweep(env, None)
+        self.assertEqual([(a["action"], a["reason"]) for a in everyone["actions"]], [("closed", "owner-window")])
+        self.assertEqual(pr_gate.sweep(env, None), {"actions": []})
+
+    def test_sweep_of_an_empty_ledger_makes_no_call(self):
+        env = FakeEnv()
+        with mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(pr_gate.main(["sweep", "--owner", OWNER], env), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"actions": []})
+        self.assertEqual(env.calls, [])
+
+
+class ReportTest(GateCase):
+    def test_report_exits_1_for_an_armed_pull_request_past_its_deadline(self):
+        env = FakeEnv(START + 700)
+        env.add_pr(7, created=START)
+        self.arm(env, 7)
+        listed = [{"number": 7, "url": "https://github.com/o/r/pull/7", "createdAt": stamp(START),
+                   "headRefName": "fix/x", "isDraft": False},
+                  {"number": 3, "url": "https://github.com/o/r/pull/3", "createdAt": stamp(START - 3600),
+                   "headRefName": "dependabot/x", "isDraft": False}]
+        env.open_for_branch = listed
+        code, result = pr_gate.report(env, pr_gate.parser().parse_args(["report", "--repo", REPO, "--no-ci"]))
+        self.assertEqual(code, 1)
+        self.assertEqual([(r["number"], r["task"], r["overdue"]) for r in result["open"]],
+                         [(7, self.task, True), (3, None, False)])
+        env.clock = START + 300
+        self.assertEqual(pr_gate.report(env, pr_gate.parser().parse_args(["report", "--repo", REPO, "--no-ci"]))[0], 0)
+
+
+# The mutations: each must make a scenario above fail (killed). A mutant that passes means the limit is no
+# longer enforced by any test.
+MUTATIONS = (
+    ("guard deadline check removed", "if now >= opened + DEADLINE - MARGIN:", "if False:", "scenario_deadline"),
+    ("deadline raised to 15 minutes", "DEADLINE = 600\n", "DEADLINE = 900\n", "scenario_deadline"),
+    ("close margin dropped", "MARGIN = 30\n", "MARGIN = 0\n", "scenario_deadline"),
+    ("sweep overdue check removed", "if now < deadline - MARGIN:", "if False:", "scenario_sweep"),
+    ("sweep never sees an overdue pull request", "if now < deadline - MARGIN:", "if True:", "scenario_sweep"),
+)
+
+
+class MutationTest(GateCase):
+    @classmethod
+    def tearDownClass(cls):
+        if MUTATION_ROWS:
+            report = "\n".join("mutation | %s | %s" % row for row in MUTATION_ROWS)
+            print("\n" + report, file=sys.stderr)
+            target = os.environ.get("COS_PR_GATE_MUTATION_REPORT")
+            if target:
+                Path(target).write_text(report + "\n")
+
+    def mutant(self, original, replacement):
+        source = (SCRIPTS / "pr_gate.py").read_text()
+        self.assertEqual(source.count(original), 1, original)
+        directory = Path(self.tmp.name) / ("mutant-" + os.urandom(4).hex())
+        directory.mkdir()
+        path = directory / "pr_gate.py"
+        path.write_text(source.replace(original, replacement))
+        spec = importlib.util.spec_from_file_location("pr_gate_" + directory.name.replace("-", "_"), path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_original_passes_and_every_mutant_is_killed(self):
+        for name, original, replacement, scenario in MUTATIONS:
+            with self.subTest(mutation=name):
+                self.setUp()
+                getattr(self, scenario)(pr_gate)
+                self.setUp()
+                module = self.mutant(original, replacement)
+                with self.assertRaises(AssertionError, msg="mutant survived: " + name) as killed:
+                    getattr(self, scenario)(module)
+                MUTATION_ROWS.append((name, "killed by %s: %s" % (scenario, str(killed.exception).splitlines()[0])))
+        self.assertEqual(len(MUTATION_ROWS), len(MUTATIONS))
+
+
+if __name__ == "__main__":
+    unittest.main()
