@@ -86,12 +86,17 @@ def one_byte
   { rel => "#{File.read("#{HEAD}/#{rel}")}\n" }
 end
 
-# The last role without parameters (those would be refused without the role).
+# The last role, with the parameters the shim passes it: those would be refused
+# without the role.
 def one_role_less
-  role = (ARGS[:roles] - (ARGS[:params] || {}).keys).last
-  raise "every role has parameters" unless role
-  puts "     without #{role}"
-  edit(ENTRY, /(?:, )?"#{Regexp.escape(role)}"(?=[^\[\]]*\])/, "")
+  role = ARGS[:roles].last
+  name = Regexp.escape(role)
+  edits = edit(ENTRY, /(?:, )?"#{name}"(?=[^\[\]]*\])/, "")
+  return edits.tap { puts "     without #{role}" } unless (ARGS[:params] || {}).key?(role)
+  puts "     without #{role} and its parameters"
+  params = /"#{name}" => \{[^{}]*\},?/
+  raise "#{ENTRY}: cannot find the parameters of #{role}" unless edits[ENTRY].match?(params)
+  { ENTRY => edits[ENTRY].sub(params, "") }
 end
 
 # Every apt_upgrades value the machine's roles set, as [node path, edits that
