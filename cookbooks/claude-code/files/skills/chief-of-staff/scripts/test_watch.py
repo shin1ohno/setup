@@ -259,6 +259,69 @@ class RunWakeTest(WatchCase):
         self.assertFalse(self.record_file().exists())
 
 
+# Stands in for pr_gate.py: logs each call and prints FAKE_SWEEP (a sweep result) or exits 1.
+FAKE_SWEEP = """import os, sys
+with open(os.environ["FAKE_SWEEP_LOG"], "a") as log:
+    log.write(" ".join(sys.argv[1:]) + "\\n")
+if not os.environ.get("FAKE_SWEEP"):
+    sys.exit(1)
+print(os.environ["FAKE_SWEEP"])
+"""
+
+
+class PullRequestWindowTest(WatchCase):
+    def setUp(self):
+        super().setUp()
+        gate = self.base / "fake-pr-gate.py"
+        gate.write_text(FAKE_SWEEP)
+        self.sweeps = self.base / "sweeps.log"
+        self.env.update(COS_PR_GATE=str(gate), FAKE_SWEEP_LOG=str(self.sweeps), FAKE_SWEEP='{"actions": []}')
+
+    def calls(self):
+        return self.sweeps.read_text().splitlines() if self.sweeps.exists() else []
+
+    def test_each_wake_runs_one_sweep_and_an_idle_sweep_prints_nothing(self):
+        task_dir = self.task("c1" * 8, number=2)
+        (task_dir / "envelope-2.json").write_text("{}")
+        result, _ = self.run_watch()
+        self.assertWake(result, "envelope " + "c1" * 8)
+        self.assertEqual(self.calls(), ["sweep --owner " + OWNER])
+        (task_dir / "task.json").unlink()
+        result, _ = self.run_watch()
+        self.assertWake(result, "no live attempts")
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_sweep_actions_and_failures_follow_the_wake_line(self):
+        task_dir = self.task("c2" * 8, number=2)
+        (task_dir / "envelope-2.json").write_text("{}")
+        self.env["FAKE_SWEEP"] = json.dumps({"actions": [
+            {"action": "closed", "url": "https://github.com/o/r/pull/7", "task": "c2" * 8, "reason": "deadline"}]})
+        result, _ = self.run_watch()
+        self.assertEqual(result.stdout.splitlines()[1:], ["sweep: closed https://github.com/o/r/pull/7 (deadline)"])
+        self.env["FAKE_SWEEP"] = ""
+        result, _ = self.run_watch()
+        self.assertEqual(result.stdout.splitlines()[1:], ["sweep: failed (exit 1)"])
+        self.assertEqual(result.returncode, 0)
+
+    def test_a_guard_event_wakes_once(self):
+        self.task("c3" * 8)
+        events = self.state / "watchers" / (hashlib.sha256(OWNER.encode()).hexdigest()[:16] + ".pr-events.jsonl")
+        events.parent.mkdir(mode=0o700)
+        events.write_text(json.dumps({"action": "closed", "url": "https://github.com/o/r/pull/7", "task": "c3" * 8,
+                                      "reason": "red", "at": "2026-12-08T06:03:00+00:00"}) + "\n")
+        result, elapsed = self.run_watch(max_seconds="5")
+        self.assertWake(result, "pull request closed https://github.com/o/r/pull/7 (red; task %s)" % ("c3" * 8))
+        self.assertLess(elapsed, 4)
+        result, _ = self.run_watch(max_seconds="1")
+        self.assertWake(result, "heartbeat")
+        with events.open("a") as stream:
+            stream.write(json.dumps({"action": "merged", "url": "https://github.com/o/r/pull/8", "task": "c3" * 8,
+                                     "sha": "c" * 40}) + "\n")
+        result, _ = self.run_watch(max_seconds="5")
+        self.assertWake(result, "pull request merged https://github.com/o/r/pull/8 (cccccccccccc; task")
+        self.assertEqual(len(self.calls()), 3)
+
+
 class RunRecordTest(WatchCase):
     def start(self):
         process = subprocess.Popen([sys.executable, str(WATCH), "run", "--owner", OWNER,

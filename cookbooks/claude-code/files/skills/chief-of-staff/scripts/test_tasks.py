@@ -1,4 +1,4 @@
-from test_quota import legacy_new_args
+from test_quota import fixture_caller, legacy_new_args
 import tasks as task_api
 import hashlib
 """Exercise ledger guarantees through the same CLI used by both harnesses."""
@@ -28,7 +28,8 @@ class TasksTest(unittest.TestCase):
         for path in (home / '.codex/config.toml', home / '.agents/codex-homes/dev/config.toml'):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(trust)
-        self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=self.tmp.name + "/state")
+        self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=self.tmp.name + "/state",
+                        COS_CALLER_CONTEXT=fixture_caller(self.tmp.name, "/socket#w1:p1"))
         self.task = self.call("new", "--owner", "/socket#w1:p1", "--topic", "A topic",
                               "--cwd", self.tmp.name, "--scope", "Local edits only",
                               "--acceptance", "Actual test passes", "--contract", "legacy")["task"]["id"]
@@ -203,10 +204,15 @@ class TasksTest(unittest.TestCase):
         path.write_text(json.dumps({"route": route, "harness": "codex", "launch_ready": True}))
         return str(path)
 
-    def test_default_route_preserves_legacy_callers(self):
+    def test_omitted_route_is_derived_and_explicit_legacy_route_is_kept(self):
         attempt = self.attempt('claude')
-        self.assertEqual(attempt["route"], "herdr")
+        self.assertEqual(attempt["route"], "herdr1")
         self.assertIsNone(attempt["plan"])
+        self.update("reviewing")
+        self.update("retry")
+        legacy = self.call("attempt", self.task, "--profile", "dev", "--kind", "claude", "--model", "default",
+                           "--reason", "Old caller", "--route", "herdr")["attempt"]
+        self.assertEqual((legacy["route"], legacy["route_decision"]["route"]), ("herdr", "herdr1"))
 
     def test_reuse_inherits_plan_when_omitted_or_identical(self):
         plan = self.plan_file()
@@ -229,6 +235,7 @@ class TasksTest(unittest.TestCase):
         self.assertIsNone(self.reserve_route("herdr1", "--reuse-agent")["attempt"]["plan"])
 
     def test_reuse_cannot_replace_plan_or_route(self):
+        fixture_caller(self.tmp.name, "/socket#w1:p1", "hc")
         self.reserve_route("hc", "--plan", self.plan_file(route="hc"))
         self.retry_route()
         error = self.reserve_route("hc", "--reuse-agent", "--plan",
@@ -384,6 +391,87 @@ class TasksTest(unittest.TestCase):
                           "--sha", "a" * 40, "--deleted-branch")
         self.assertFalse(again["added"])
         self.assertEqual(len(again["task"]["history"]), len(first["task"]["history"]))
+
+    def test_pr_records_the_pr_window_fields_together(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/o/r/pull/11"
+        auth = self.tmp.name + "/authorization.md"
+        gate = ("--head", "a" * 40, "--branch", "fix/x", "--deadline-at", "2026-12-08T05:30:26Z",
+                "--merge-mode", "controller", "--authorization", auth, "--also-require", "role-equivalence")
+        for partial in (gate[:2], gate[:6], ("--merge-mode", "owner"), ("--also-require", "x"),
+                        ("--head", "a" * 39) + gate[2:], gate[:8]):
+            self.call("pr", self.task, "--owner", owner, "--url", url, *partial, ok=False)
+        bad_time = list(gate)
+        bad_time[5] = "2026-12-08T05:30:26"
+        self.call("pr", self.task, "--owner", owner, "--url", url, *bad_time, ok=False)
+        relative = list(gate)
+        relative[9] = "authorization.md"
+        self.call("pr", self.task, "--owner", owner, "--url", url, *relative, ok=False)
+        self.assertNotIn("pr", self.call("show", self.task)["task"])
+        result = self.call("pr", self.task, "--owner", owner, "--url", url, *gate)
+        self.assertTrue(result["added"])
+        entry = result["task"]["pr"][0]
+        self.assertEqual({k: entry[k] for k in ("head", "branch", "deadline_at", "merge_mode", "authorization",
+                                                "also_require")},
+                         {"head": "a" * 40, "branch": "fix/x", "deadline_at": "2026-12-08T05:30:26+00:00",
+                          "merge_mode": "controller", "authorization": auth, "also_require": ["role-equivalence"]})
+        self.assertEqual(result["task"]["history"][-1]["note"],
+                         "Pull request opened through the PR window gate: " + url)
+        self.assertFalse(self.call("pr", self.task, "--owner", owner, "--url", url, *gate)["added"])
+        self.assertFalse(self.call("pr", self.task, "--owner", owner, "--url", url)["added"])
+        other = list(gate)
+        other[1] = "b" * 40
+        error = self.call("pr", self.task, "--owner", owner, "--url", url, *other, ok=False)
+        self.assertIn("a different PR window record already exists", error["error"])
+        owner_mode = self.call("pr", self.task, "--owner", owner, "--url", "https://github.com/o/r/pull/12",
+                               "--head", "c" * 40, "--branch", "fix/y", "--deadline-at",
+                               "2026-12-08T14:30:26+09:00", "--merge-mode", "owner")
+        second = owner_mode["task"]["pr"][1]
+        self.assertEqual((second["deadline_at"], second["authorization"], second["also_require"]),
+                         ("2026-12-08T05:30:26+00:00", None, []))
+        listed = self.call("prs", "--owner", owner)["prs"]
+        self.assertEqual([p["deadline_at"] for p in listed], [entry["deadline_at"], second["deadline_at"]])
+
+    def test_pr_closed_is_recorded_once_and_blocks_a_merge_record(self):
+        owner = "/socket#w1:p1"
+        url = "https://github.com/o/r/pull/13"
+        self.call("pr-closed", self.task, "--owner", owner, "--url", url, "--reason", "deadline",
+                  "--head", "a" * 40, ok=False)
+        self.call("pr", self.task, "--owner", owner, "--url", url)
+        for bad in (("--reason", "red", "--head", "a" * 39),
+                    ("--reason", "red", "--head", "a" * 40, "--at", "yesterday")):
+            self.call("pr-closed", self.task, "--owner", owner, "--url", url, *bad, ok=False)
+        unknown = subprocess.run([sys.executable, str(SCRIPT), "pr-closed", self.task, "--owner", owner, "--url",
+                                  url, "--reason", "stale", "--head", "a" * 40], env=self.env, text=True,
+                                 capture_output=True, timeout=10)
+        self.assertEqual(unknown.returncode, 2, unknown.stderr)
+        self.call("pr-closed", self.task, "--owner", "/socket#w9:p9", "--url", url, "--reason", "red",
+                  "--head", "a" * 40, ok=False)
+        first = self.call("pr-closed", self.task, "--owner", owner, "--url", url, "--reason", "deadline",
+                          "--head", "a" * 40, "--at", "2026-12-08T05:29:56Z")
+        self.assertTrue(first["added"])
+        closed = first["task"]["pr"][0]["closed"]
+        self.assertEqual((closed["reason"], closed["head"], closed["at"]),
+                         ("deadline", "a" * 40, "2026-12-08T05:29:56+00:00"))
+        self.assertEqual(first["task"]["history"][-1]["note"],
+                         "Pull request closed by the PR window gate (deadline), branch kept: " + url)
+        self.assertEqual(first["task"]["history"][-1]["pr_closed"]["url"], url)
+        again = self.call("pr-closed", self.task, "--owner", owner, "--url", url, "--reason", "deadline",
+                          "--head", "a" * 40)
+        self.assertFalse(again["added"])
+        self.assertEqual(len(again["task"]["history"]), len(first["task"]["history"]))
+        error = self.call("pr-closed", self.task, "--owner", owner, "--url", url, "--reason", "red",
+                          "--head", "a" * 40, ok=False)
+        self.assertIn("a different close is already recorded", error["error"])
+        error = self.call("merged", self.task, "--owner", owner, "--url", url, "--sha", "b" * 40, ok=False)
+        self.assertIn("recorded closed by the PR window gate", error["error"])
+        merged_url = "https://github.com/o/r/pull/14"
+        self.call("pr", self.task, "--owner", owner, "--url", merged_url)
+        self.call("merged", self.task, "--owner", owner, "--url", merged_url, "--sha", "b" * 40)
+        error = self.call("pr-closed", self.task, "--owner", owner, "--url", merged_url, "--reason", "deadline",
+                          "--head", "a" * 40, ok=False)
+        self.assertIn("a merge is already recorded", error["error"])
+        self.assertEqual(self.call("prs", "--owner", owner)["prs"][0]["closed"]["reason"], "deadline")
 
     def test_pr_keeps_the_envelope_schema(self):
         self.call("pr", self.task, "--owner", "/socket#w1:p1", "--url",

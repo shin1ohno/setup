@@ -260,7 +260,10 @@ Worker rules:
   modes (`jq 'keys'`, `wc -c`, `stat`), never its values. Check for a known
   secret with `grep -c` or `grep -l` and `-F -f <file>`, so the value is never
   printed.
-- Never merge a pull request or rewrite pushed history; the controller merges.
+- Never open, reopen, mark ready or merge a pull request, and never rewrite
+  pushed history. Push the branch and report its head SHA and test outputs;
+  the controller reviews that SHA, then opens the pull request through
+  pr_gate.py and merges it.
   Do not push to the default branch or delete branches or worktrees unless
   Authorized actions names it.
 - In-process subagents (the Agent tool, Codex spawn_agent) count as other
@@ -339,6 +342,7 @@ desired verdict (`references/procedures.md`, "Evaluate, repair, deliver"). Every
 also uses its own recorded allocation in a separate tab (a new task or authorized helper), the same inbox-only contract and per-worker watch, and includes these lines:
 
 ```text
+Review target: <the pushed branch and its head SHA; review `git diff origin/main...<sha>`, never a pull request. A later push needs a new review>
 Default negative conditions: <the list in "Default negative conditions", applied to this diff even where the worker's criteria omit them>
 Operation limits: avoid scripts containing `rm` and other commands that look
 destructive. Do any reproduction with read-only commands in a clone under your

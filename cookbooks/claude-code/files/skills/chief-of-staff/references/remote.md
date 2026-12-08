@@ -24,7 +24,8 @@ dialog or bypass it.
 ### Configuration and directory creation
 
 Use the ordinary local `new` and `attempt` commands with explicit model, effort,
-profile and `--route herdr1`. For this small canary use claude / haiku / low /
+profile and `--route herdr1`. The controller must be verified in Herdr 1: an hc
+controller is refused until that path is tested on a real machine. For this small canary use claude / haiku / low /
 common. Tests must export `COS_STATE_DIR` under the controller's task directory.
 The owner stays the verified local socket#pane. `bind --pane` records
 `machine:<profile-id>#<raw-remote-pane>`; Herdr itself receives only the raw pane

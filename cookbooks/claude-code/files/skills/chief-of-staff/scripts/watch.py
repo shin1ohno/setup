@@ -12,7 +12,16 @@ exits 0 with one line naming the cause when one of these appears:
   wakes; a message acknowledged with `tasks.py inbox-ack` has left inbox/);
 - an hc-route terminal that `hc get --json` reports blocked, or confirms absent
   (exit 3 with error kind not_found, or a terminal no longer live);
+- an event the PR window gate's guard (pr_gate.py) appended to
+  <state>/watchers/<key>.pr-events.jsonl: a pull request it merged or closed.
+  Each event wakes once; <key>.pr-seen.json counts the events already reported;
 - the time limit (heartbeat).
+
+After each wake (not after a signal) it runs `pr_gate.py sweep --owner OWNER`
+once, the backstop that closes this owner's armed, open, overdue pull requests
+when their guard died; there is no timer. Each sweep action adds one line
+"sweep: <action> <url> (<reason>)" after the wake line; a sweep that does
+nothing prints nothing, and one that fails prints "sweep: failed (...)".
 
 Agent-route attempts have no terminal: only their files are watched. An `hc get`
 that fails any other way (an unreachable machine, a timeout) does not wake. A
@@ -50,6 +59,7 @@ CALLER_TIMEOUT = 4
 LAYOUT = b'{\n  "'
 STATE_LINE = b'\n  "state": "'
 LIVE_VALUES = tuple(state.encode() for state in LIVE_STATES)
+SWEEP_TIMEOUT = 120
 
 
 def state_root():
@@ -75,6 +85,19 @@ def record_path(root, owner):
 
 def seen_path(root, owner):
     return root / "watchers" / (owner_key(owner) + ".seen.json")
+
+
+def pr_events_path(root, owner):
+    return root / "watchers" / (owner_key(owner) + ".pr-events.jsonl")
+
+
+def pr_seen_path(root, owner):
+    return root / "watchers" / (owner_key(owner) + ".pr-seen.json")
+
+
+def pr_gate_path():
+    from pathlib import Path
+    return Path(os.environ.get("COS_PR_GATE") or Path(__file__).resolve().with_name("pr_gate.py"))
 
 
 def iso(moment):
@@ -267,7 +290,55 @@ def terminal_condition(terminal):
     return "blocked" if isinstance(status, dict) and status.get("state") == "blocked" else "ok"
 
 
+def pr_event(root, owner):
+    """The first PR window event not yet reported, as wake text, marking it reported; else None."""
+    try:
+        lines = pr_events_path(root, owner).read_bytes().splitlines()
+    except OSError:
+        return None
+    seen = read_json(pr_seen_path(root, owner), 0)
+    if type(seen) is not int or not 0 <= seen <= len(lines):
+        seen = 0
+    if seen >= len(lines):
+        return None
+    write_json(pr_seen_path(root, owner), seen + 1)
+    try:
+        event = json.loads(lines[seen])
+    except ValueError:
+        event = None
+    if not isinstance(event, dict):
+        event = {}
+    detail = event.get("reason") or str(event.get("sha") or "")[:12] or "?"
+    return "pull request %s %s (%s; task %s)" % (event.get("action") or "event", event.get("url") or "?", detail,
+                                                 event.get("task") or "?")
+
+
+def sweep_once(owner):
+    """Run the PR window sweep once for this wake; the lines to print (none when it did nothing)."""
+    import subprocess
+    try:
+        result = subprocess.run([sys.executable, str(pr_gate_path()), "sweep", "--owner", owner],
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=SWEEP_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as error:
+        return ["sweep: failed (%s)" % type(error).__name__]
+    try:
+        actions = json.loads(result.stdout)["actions"]
+        lines = ["sweep: %s %s (%s)" % (action["action"], action["url"], action.get("reason") or
+                                         str(action.get("sha") or "")[:12] or action.get("task"))
+                 for action in actions]
+    except (ValueError, KeyError, TypeError):
+        return ["sweep: failed (exit %d)" % result.returncode]
+    return lines
+
+
 def run(args):
+    code = wait(args)
+    for line in sweep_once(args.owner):
+        print(line)
+    return code
+
+
+def wait(args):
     from datetime import datetime, timedelta, timezone
     import signal
     import time
@@ -309,6 +380,10 @@ def run(args):
                                     "expires_at": iso(started + timedelta(seconds=args.max_seconds)),
                                     "tasks": tasks})
                 written = tasks
+            event = pr_event(root, owner)
+            if event:
+                print("wake: " + event)
+                return 0
             reported = read_json(seen_path(root, owner), [])
             reported = [r for r in reported if isinstance(r, dict)] if isinstance(reported, list) else []
             for item in items:

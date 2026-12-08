@@ -22,7 +22,7 @@ python3 <setup-checkout>/bin/worker-profile prepare --harness codex --route <hc|
 # reserving the selected auto-v1 attempt; attach the task-owned worktree first.
 python3 <skill-dir>/scripts/tasks.py attempt <task-id> --owner <verified-owner> \
   --kind codex --model <verified-model> --effort <verified-effort> --profile <profile> \
-  --route herdr1 --plan <absolute-launch-plan.json> --reason <routing-or-repair-reason>
+  --route <hc|herdr1> --plan <absolute-launch-plan.json> --reason <routing-or-repair-reason>
 python3 <skill-dir>/scripts/tasks.py launch-command <task-id> --owner <verified-owner> \
   --prompt <exact-first-prompt> > <task-local-launch-json>
 python3 <skill-dir>/scripts/tasks.py worker-open <task-id> --owner <verified-owner> \
@@ -50,10 +50,12 @@ python3 <skill-dir>/scripts/tasks.py show <task-id>
 # Worker inbox (read-only), then one ack per entry after relaying or acting on it.
 python3 <skill-dir>/scripts/tasks.py inbox <task-id> --owner <verified-owner>
 python3 <skill-dir>/scripts/tasks.py inbox-ack <task-id> --owner <verified-owner> --message <file-name>
-# Pull requests: record each one a task opens; list those of unfinished tasks (read-only).
+# Pull requests: pr_gate.py records its own (see "Merging"); record others; list (read-only).
 python3 <skill-dir>/scripts/tasks.py pr <task-id> --owner <verified-owner> \
   --url https://github.com/<owner>/<repo>/pull/<number>
 python3 <skill-dir>/scripts/tasks.py prs --owner <verified-owner>
+python3 <skill-dir>/scripts/tasks.py pr-closed <task-id> --owner <verified-owner> --url <URL> \
+  --reason deadline|red|head-changed|dirty|draft|owner-window|external --head <SHA>
 # After a merge reads MERGED, record it on the task that opened the pull request (see "Merging").
 python3 <skill-dir>/scripts/tasks.py merged <task-id> --owner <verified-owner> \
   --url https://github.com/<owner>/<repo>/pull/<number> --sha <merge commit SHA> [--deleted-branch] [--by owner]
@@ -82,8 +84,8 @@ strings verbatim. Never put a placeholder (`<task dir>`, `<n>`, `<id>`) in an
 the task directory') or by the absolute path `tasks.py new` returned.
 
 Use the same route vocabulary in `prepare` and `attempt`: `hc` for Herdr 2,
-`herdr1` for Herdr 1, and `agent` for the Agent tool. Pass the route explicitly
-for every new dispatch; omission retains legacy `herdr` for old callers.
+`herdr1` for Herdr 1, and `agent` for the Agent tool. `attempt` derives it from the
+verified controller and refuses another (profiles.md, "Route derivation").
 `--plan` records
 the file used for a fresh profile launch on the attempt (`show` exposes `route`
 and `plan`); omit it for a fresh default launch, which records `plan: null`.
@@ -97,8 +99,8 @@ original environment/options even if the plan file later changes.
 Legacy `herdr` records, and records without a route, mean an unspecified
 terminal route: either `hc` or `herdr1`. They keep pane/terminal binding and
 session-log observation; never infer which route they used or rewrite their
-history. `--route herdr` remains accepted for old callers, but new callers use
-the three explicit routes. Reusing a worker requires the same recorded route;
+history. `--route herdr` remains accepted for old callers and is admitted as
+`herdr1`. Reusing a worker requires the same recorded route;
 an unspecified legacy route is not automatically equivalent to either one.
 
 `attempt` reserves the next attempt and a unique Herdr name before any terminal mutation.
@@ -303,37 +305,38 @@ session.
 ## Merging
 
 Merge only with the authorization `SKILL.md` requires; this section grants none.
-Every squash merge passes an explicit English subject:
+A PR is a task's last step, open at most 10 minutes (owner, 2026-12-08).
+Workers push a branch and report its head SHA, never open a PR; review and the
+full tests (with the required CI jobs' commands) run on that SHA first. Open a
+merge-ready, authorized head with:
 
 ```text
-gh pr merge <PR> --squash --subject "<English subject> (#<PR>)"
+python3 <skill-dir>/scripts/pr_gate.py open <task-id> --owner <verified-owner> \
+  --repo-dir <checkout> --branch <branch> --sha <reviewed SHA> --title "<English subject>" \
+  --body-file <file> --authorization <file> [--also-require <advisory check>]
 ```
 
-Without `--subject`, `gh` uses the PR title, so a Japanese title produced a
-Japanese commit subject (commit 6110818).
+`open` refuses a non-default base (no stacked PRs), a pushed head other than
+`--sha`, a branch that does not merge cleanly with origin/main (merge it forward,
+re-test), a file overlap with an open CoS PR (wait until it closes) and a second
+PR for the branch; it never opens a draft. Its guard merges with `--squash
+--subject "<title> (#<n>)" --match-head-commit <sha> --delete-branch` once every
+required check is COMPLETED and SUCCESS, and closes the PR, keeping the branch,
+on a red required check, a head change, DIRTY, a draft or at T+9:30; it records
+`merged` or `pr-closed` and wakes the watcher. `watch.py run` sweeps overdue PRs
+each wake. After `red`, `head-changed` or `dirty`, repair on the branch; after
+`deadline`, open one new PR for the same SHA, then report `needs-user`. Never
+reopen a closed PR.
 
-Before merging, list the PRs of unfinished tasks with `tasks.py prs --owner
-<verified-owner>`, then compare this PR's files (`gh pr view <PR> --json files --jq
-'.files[].path'`) with those of every listed PR that is still open and in its final
-gates (the same `gh` command per URL). On overlap, merge
-the in-flight PR first when it is ready, or warn its worker before this merge, so it
-can merge origin/main forward with the overlap in view (2026-11-16: PR 46 was merged without this check
-and PR 45, in its final gates, became DIRTY in 8 files and needed a 9th attempt).
+A PR touching `.github/workflows/` uses the owner merge window: ask the owner
+whether to open it now and merge in the web UI within 10 minutes; on yes, open
+it with `--merge-mode owner` and send the URL (the guard closes it at T+9:30).
+Owner-gated work stays a branch until its gate says go.
 
-Before merging, a PR whose `gh pr view <PR> --json files` lists a path under
-`.github/workflows/` needs the `workflow` scope, and the exported `GITHUB_TOKEN`
-and the gh keyring token lack it, so the merge is refused. When `gh auth status`
-shows no `workflow` scope, do not attempt it: hand the merge to the owner (web UI).
-Check the files with
-`gh pr view <PR> --json files --jq '.files[].path' | grep -q '^\.github/workflows/'`.
-
-A merge command that fails or times out merged nothing. Worktree removal, branch
-deletion, cookbook apply and every deployed-at or accepted record come only after
-the PR reads `MERGED`, in the same script as the merge or a later one, never
-chained after the merge by `;` and never trusting the merge's exit status alone
-(2026-11-15: a refused merge was followed by cleanup, an apply of the old main and
-a deployed-at file for a change that was not live). Put this first in whatever
-runs after the merge:
+A merge command that fails or times out merged nothing. Cleanup, apply and every
+deployed-at or accepted record come only after the PR reads `MERGED` (2026-11-15:
+a refused merge was followed by an apply of the old main). Put this first in
+whatever runs after a merge:
 
 ```text
 [ "$(gh pr view <PR> --json state --jq .state)" = MERGED ] || exit 1
@@ -342,18 +345,13 @@ runs after the merge:
 If it exits 1, stop: report the failure and keep the worktree, branch and
 deployed-at record untouched.
 
-After the check passes, the same script records the merge on the task that
-opened the pull request: `tasks.py merged <task-id> --owner <verified-owner>
---url <PR URL> --sha "$(gh pr view <PR> --json mergeCommit --jq .mergeCommit.oid)"`,
-with `--deleted-branch` when the merge deleted the branch. Record within 10
-minutes of the merge, and delete the branch within 60 seconds of it
-(`gh pr merge --delete-branch` does both in time). If the branch is deleted
-after the record, run the same command again with `--deleted-branch`: that is
-the only change it accepts, and a different SHA or `--by` is refused. When the
-owner merged in the web UI, confirm it in chat first and add `--by owner`. An
-owner record (`--by owner`) is not bound by the 10-minute window, but it must
-name the same merge commit. Method measurement counts a merged pull request
-without a matching record as a worker merge.
+The guard records `tasks.py merged <task-id> --owner <verified-owner> --url <PR
+URL> --sha <merge commit>` (`--deleted-branch` when the branch is gone); record
+any other merge so within 10 minutes. If the branch is deleted later, run the
+same command again with `--deleted-branch`, the only change it accepts. For an
+owner web-UI merge, confirm it in chat and add `--by owner`. An owner record
+(`--by owner`) is not bound by the 10-minute window, but names the same merge
+commit. A merged PR without a matching record counts as a worker merge.
 
 ## A CI job that blocks several PRs
 
