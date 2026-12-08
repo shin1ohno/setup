@@ -87,9 +87,9 @@ MUTATIONS = [
         ("ledger_core.py", '    if type(nonce) is not str or not nonce:\n',
          f'    return [Check(model.attempt_key(task_id, attempt), {OPEN}), Check(model.head_key(task_id), {OPEN})]\n    if type(nonce) is not str or not nonce:\n')],
      [CONF + "envelope_is_create_only_and_only_the_live_attempt_publishes"]),
-    ("attempt nonce required for worker facts", [
-        ("ledger_core.py", '    if type(nonce) is not str or not nonce:\n        raise Rejected("a worker fact needs the attempt nonce")\n', '')],
-     [CONF + "a_fact_or_envelope_without_the_attempt_nonce_is_rejected"]),
+    # The planner's missing-nonce guard has no mutation of its own: without it the commit condition
+    # Eq(nonce) still rejects the fact (Eq never matches an absent or different nonce), so removing the
+    # guard is an equivalent mutant. The commit condition is the enforcing check and is mutated here.
     ("attempt nonce condition at commit", [
         ("ledger_core.py", 'All((Eq("nonce", nonce), Absent("ended_at")))', 'All((Absent("ended_at"),))')],
      [CONF + "a_fact_or_envelope_without_the_attempt_nonce_is_rejected"]),
