@@ -298,8 +298,8 @@ FleetTest.check("check-mirror: an optional parameter without a default passes wh
   declared = FleetTest.roles.find { |r| r["name"] == "lxc-base" }["params"]["apt_upgrades_mode"]
   declared["required"] == false && !declared.key?("default") && [ENTRIES, SHIMS].all? { |form| mirror { |_b, e| e.merge!(form) }[0] }
 end
-# The hypervisor's mode is a role default; an entry that overrides it would let
-# the host upgrade its packages unattended.
+# The entry's mode is the role default here, so the inventory's override is the
+# only difference.
 FleetTest.check("check-mirror: a hypervisor whose upgrade mode only the inventory overrides is reported (entry and shim)") do
   [ENTRIES, SHIMS].all? do |form|
     reported("host-d: apt_upgrades.mode \"auto\" differs from hv.rb's \"observe\"") do |b, e|
