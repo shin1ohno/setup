@@ -2,24 +2,37 @@
 
 ## chief-of-staff tests: environment and load failures in the cos-ledger-tests suite (Low)
 
+- **Cites**: every `file:line` below refers to commit
+  4cad980da6ed3a4bc44293ffe5cdb7c8a79fc1f0; the files are in the `scripts`
+  directory of the chief-of-staff skill.
 - **Failure class**: pre-existing failures that come from the test
-  environment, not from the code. (1) Under load, the two subprocess calls
-  with a 10-second timeout (`test_envelopes.py:52`, `test_takeover.py:103`)
-  run out, and `test_worker_placement.py`'s
+  environment, not from the code. (1) Under load, three subprocess calls
+  with a 10-second timeout run out: two in the tests (`test_envelopes.py:52`,
+  `test_takeover.py:103`), and the `git` call of `read_scope_snapshot`
+  (`placement.py:180`, timeout at `placement.py:190-191`, turned into `read-only
+  scope Git status is unavailable` at `placement.py:192-193`), which
+  `test_worker_placement.py`'s `test_hc_recipe_each_preflight_binding`
+  (`test_worker_placement.py:4218`) reaches through `fresh_worker`
+  (`test_worker_placement.py:4220`, `test_worker_placement.py:3245`),
+  `live_worker` (`test_worker_placement.py:3176`) and the fixture's `attempt` of
+  a `repository_read` task (`test_worker_placement.py:2429`, `tasks.py:3609`):
+  the snapshot runs `git status --porcelain=v1 -z --untracked-files=all` on the
+  fixture repository (`placement.py:222`, `placement.py:199`), and a loaded host
+  can take longer than 10 seconds for it. Also `test_worker_placement.py`'s
   `test_auto_worker_start_journals_intent_and_reads_native_process`
   (`test_worker_placement.py:462`) fails when one of two 60-second windows
   runs out. (a) The quota selection lease: its fixture registers a selection
   (`test_worker_placement.py:2482`), and the test then compares the clock with
-  that lease in two functions. `verify_current_selection` (`tasks.py:1886`,
-  clock read at `tasks.py:1901`, check at `tasks.py:1903-1908`) is reached 14
-  times: once from `run`'s `attempt` branch (`tasks.py:3411`, from
+  that lease in two functions. `verify_current_selection` (`tasks.py:1966`,
+  clock read at `tasks.py:1981`, check at `tasks.py:1983-1988`) is reached 14
+  times: once from `run`'s `attempt` branch (`tasks.py:3519`, from
   `test_worker_placement.py:2484`); 12 times from `verify_auto_dispatch`
   (`placement.py:632`, call at `placement.py:641`), which `run` calls for
   `launch-command`, `bind`, `worker-open`, `worker-start` and the helper
-  commands (`tasks.py:2464-2470`) and `recheck_dispatch` calls again
+  commands (`tasks.py:2576-2582`) and `recheck_dispatch` calls again
   (`placement.py:3253`, call at `placement.py:3288`); and once from
   `open_allocation` (`placement.py:3297`, call at `placement.py:3464`) for
-  `worker-open` (`tasks.py:3362`, from `test_worker_placement.py:522`). Three
+  `worker-open` (`tasks.py:3470`, from `test_worker_placement.py:522`). Three
   of the `placement.py:641` calls run inside a block that expects an error:
   two inside the `assertRaisesRegex` of the held `worker-start`
   (`test_worker_placement.py:528-529`), whose message check would still report
@@ -27,45 +40,45 @@
   `worker-start` (`test_worker_placement.py:649-650`), which hides an expiry
   there. So 13 calls (11 from `placement.py:641`) run outside an
   `assertRaises`, and 11 (9) outside every `assertRaises` or
-  `assertRaisesRegex` block. `advance_selection` (`tasks.py:1921`, clock read
-  at `tasks.py:1932`, check at `tasks.py:1934-1939`, `selection transition
+  `assertRaisesRegex` block. `advance_selection` (`tasks.py:2001`, clock read
+  at `tasks.py:2012`, check at `tasks.py:2014-2019`, `selection transition
   lease expired`), which keeps `issued_at` and never extends `expires_at`
-  (`tasks.py:1951-1952`), is reached six times, none inside such a block: from
+  (`tasks.py:2031-2032`), is reached six times, none inside such a block: from
   `open_allocation` for `worker-open` at `placement.py:3439`,
   `placement.py:3482` and `placement.py:3567`; from `run`'s `bind` branch at
-  `tasks.py:3640` (from `test_worker_placement.py:524`); and from
-  `start_worker` (`placement.py:4724`) for `worker-start` at
-  `placement.py:4785` and `placement.py:4819` (from
+  `tasks.py:3750` (from `test_worker_placement.py:524`); and from
+  `start_worker` (`placement.py:4763`) for `worker-start` at
+  `placement.py:4824` and `placement.py:4858` (from
   `test_worker_placement.py:535`). Since #1399 both checks let an expired
-  lease pass when `start_consumed_lease` (`tasks.py:1852`) shows that the
+  lease pass when `start_consumed_lease` (`tasks.py:1932`) shows that the
   reserved attempt journaled its native start intent while the lease was
   valid: in `verify_current_selection` only for a call that presents the
   intent token of an allocation whose process has a creation receipt
-  (`tasks.py:1905-1907`), in `advance_selection` also once the start is
-  receipted (`tasks.py:1936-1938`). In this test only the post-start
-  `advance_selection` at `placement.py:4819` qualifies, because the native
+  (`tasks.py:1985-1987`), in `advance_selection` also once the start is
+  receipted (`tasks.py:2016-2018`). In this test only the post-start
+  `advance_selection` at `placement.py:4858` qualifies, because the native
   start is already `started` there, so that check passes after the lease runs
-  out; every other check of (a), the in-start one at `placement.py:4785`
+  out; every other check of (a), the in-start one at `placement.py:4824`
   included, fails then. The recorded failure, `quota selection lease expired
   or is invalid`, hit the `open_allocation` call at `placement.py:3464` during
   `worker-open`. The lease is the `expires_at` that `quota.selection_proposal`
   sets (`quota.py:325`, `quota.py:331`): at most 60 seconds of wall-clock time
   counted from the selection's issue time (`issued_at`, taken at
-  `tasks.py:2694`), earlier when an available quota signal's observation plus
+  `tasks.py:2809`), earlier when an available quota signal's observation plus
   60 seconds or `valid_until` comes first (`quota.py:319`) or an exhausted
   signal's `reset` comes first (`quota.py:320-321`), counting only the
   candidates up to the selected one (`quota.py:324`). No subprocess timeout
   controls it. (b) The freshness window of `run`'s `quota-interrupt` branch
-  (`tasks.py:2842`, clock read at `tasks.py:2912`, check at
-  `tasks.py:2921-2922`, `quota interruption requires fresh bound native
+  (`tasks.py:2957`, clock read at `tasks.py:3036`, check at
+  `tasks.py:3045-3046`, `quota interruption requires fresh bound native
   evidence`), reached twice and never exempted. The registered receipt `later`
   (`test_worker_placement.py:748`) is stamped with the native start's
   `intent_at` plus 2 microseconds (`test_worker_placement.py:732-734`) and is
   checked at `test_worker_placement.py:772-774`, after six
   `verify_quota_interruption` calls (five at
-  `test_worker_placement.py:754-767`, one at `tasks.py:2901`). The screen that
+  `test_worker_placement.py:754-767`, one at `tasks.py:3025`). The screen that
   `interruption-inspect` captures (`capture_interruption_screen`,
-  `placement.py:4336`, stamped at `placement.py:4376`;
+  `placement.py:4343`, stamped at `placement.py:4383`;
   `test_worker_placement.py:781-782`) is checked at
   `test_worker_placement.py:783-785`. Each check fails once 60 seconds have
   passed since its stamp. (2) The AF_UNIX binds of `test_envelope_files.py`
@@ -90,21 +103,25 @@
   (`test_worker_placement.py:4153`), which was this entry's first step for
   (4); this entry records no load run of (4) since. All were seen on main and
   pass in CI (seen during the fix of PR #1383 and in the controller check of
-  PR #1390), (4) before #1400.
+  PR #1390, the `read_scope_snapshot` timeout in a local run of the suite for
+  PR #1408, whose scripts were main's), (4) before #1400.
 - **Why**: a local run of the suite fails for reasons unrelated to a change,
   so a real failure is easy to dismiss with them.
 - **First step**: in `test_envelope_files.py`, create the socket directory
   with `tempfile.mkdtemp(dir="/tmp")` when `len(os.environ.get("TMPDIR", ""))`
-  is over 85; raise the two 10-second subprocess timeouts and the 8-second one
-  of `test_remote_dispatch.py:108` to a module constant read from
-  `COS_TEST_TIMEOUT` (default unchanged); and, in
+  is over 85; raise the two 10-second subprocess timeouts of the tests and the
+  8-second one of `test_remote_dispatch.py:108` to a module constant read from
+  `COS_TEST_TIMEOUT` (default unchanged); take the 10-second timeout of
+  `read_scope_snapshot`'s `git` call (`placement.py:191`) from a module
+  constant of `placement.py` (default 10), which `test_worker_placement.py`
+  sets to the `COS_TEST_TIMEOUT` value when that is given; and, in
   `test_auto_worker_start_journals_intent_and_reads_native_process`, give
   `tasks` and `placement` a logical clock before the fixture runs: a
   `datetime` subclass, patched the way `shifted_clock`
   (`test_worker_placement.py:5803`) patches them, whose `now()` moves 1 ms per
   read and never with wall-clock time. Every check in (a) and (b) then
   compares two readings of that clock, and the stamps come from it too
-  (`intent_at` at `placement.py:4771`, the screen at `placement.py:4376`), so
+  (`intent_at` at `placement.py:4810`, the screen at `placement.py:4383`), so
   no lease or freshness check of the test can fail because of elapsed
   wall-clock time. Also give the test's two fixture processes that end on
   their own after 60 seconds, the native worker
@@ -115,7 +132,7 @@
   61-second delay just before each of the 19 times the test reaches a check of
   (a) or (b) outside every `assertRaises` or `assertRaisesRegex` block failed
   the unchanged test at that check at 18 points; at the post-start
-  `advance_selection` (`placement.py:4819`) the check passed after the lease
+  `advance_selection` (`placement.py:4858`) the check passed after the lease
   had run out, and the unchanged test failed later at `verify_started_attempt`
   (`test_worker_placement.py:541`), because the 60-second worker had exited.
   The changed test passed at all 19 points. Before #1399 to #1401, on a copy
