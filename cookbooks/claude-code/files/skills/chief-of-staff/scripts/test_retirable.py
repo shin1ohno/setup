@@ -310,7 +310,9 @@ class RetirableClassTest(unittest.TestCase):
         self.assertFalse(listed & {'t3p', 't3j', 't4t', 't4x', 't45', 't91'}, listed)
         self.assertEqual(report['retire'], [])
         self.assertTrue(kept)
-        for address in ('t3j', 't4t', 't91'):
+        self.world.hc_add(dict(address='t92', name='build-shell', keep=False, parent='t4t', state='live',
+                               status=None, argv=['/usr/bin/zsh'], labels={}))
+        for address in ('t3j', 't4t', 't91', 't92'):
             self.assertEqual(self.world.classes(T4T, address), {address: 'not-cos'})
 
     def test_t11_identity_mismatch_is_ambiguous(self):
