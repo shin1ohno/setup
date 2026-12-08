@@ -111,10 +111,20 @@ def apt_upgrades_changes
       passed = ((ARGS[:params] || {})[r["name"]] || {})[name.to_sym]
       next if passed.nil? && !pd.key?("default")
       next [pd["node"], edit(ENTRY, /\b#{name}: #{Regexp.escape(passed.inspect)}/, "#{name}: #{other_value(pd, passed).inspect}")] unless passed.nil?
-      changed = r.merge("params" => r["params"].merge(name => pd.merge("default" => other_value(pd, pd["default"]))))
-      [pd["node"], { "roles/#{r["name"]}/role.json" => "#{JSON.pretty_generate(changed)}\n" }]
+      value = other_value(pd, pd["default"])
+      params = r["params"].merge(name => pd.merge("default" => value))
+      # The cookbook refuses auto without its package, which such a role leaves out.
+      params = params.transform_values { |q| q["node"] == "apt_upgrades.unattended_upgrades" ? q.merge("default" => true) : q } if value == "auto"
+      [pd["node"], { "roles/#{r["name"]}/role.json" => "#{JSON.pretty_generate(r.merge("params" => params))}\n" }]
     end
   end
+end
+
+# [mount point, edits that change the last digit of its disk's UUID] for the last
+# of the data_mounts the shim passes.
+def one_disk(mounts)
+  uuid = mounts.last[:uuid]
+  [mounts.last[:path], edit(ENTRY, /#{Regexp.escape(uuid)}/, uuid.sub(/.\z/) { |c| c == "0" ? "1" : "0" })]
 end
 
 # Another value the cookbook accepts, so that compare has to report it.
@@ -145,6 +155,15 @@ puts "== #{ENTRY} (#{ARGS[:machine]})"
 FleetTest.check("T4-7 one tag changed is a node difference") { reported("shim-tag", "(c) node elastic_agent.tags", one_tag) }
 apt_upgrades_changes.each do |path, edits|
   FleetTest.check("T4-7 #{path} changed is a node difference") { reported("shim-apt", "(c) node #{path}:", edits) }
+end
+# The node attribute would differ also if cookbooks/pve-host had compiled
+# nothing (no /etc/pve in the container), so the fstab line has to differ.
+mounts = ((ARGS[:params] || {})["pve-hypervisor"] || {})[:data_mounts]
+if mounts
+  path, edits = one_disk(mounts)
+  FleetTest.check("T4-7 another disk in data_mounts changes the fstab line of #{path}") do
+    reported("shim-disk", "(d) content execute[add #{path} to /etc/fstab]", edits)
+  end
 end
 FleetTest.check("T4-7 one byte of moved content changed is a content difference") { reported("shim-byte", "(d)", one_byte) }
 FleetTest.check("T4-7 a role dropped from the shim is a resource difference") { reported("shim-role", "(a)", one_role_less) }

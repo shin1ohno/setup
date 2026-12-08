@@ -242,14 +242,20 @@ module Fleet
       end
       names = parsed.keys
       parsed.each { |dir, r| errs.concat(validate_role(dir, r, names)) }
-      # Two roles never write one node path (plan section 2.4).
-      owner = {}
+      # Two roles that one machine can hold never write one node path (plan
+      # section 2.4, revision 1 M1). Roles whose platforms have no kind in
+      # common never meet on a machine, so they may share a path.
+      writers = {}
       parsed.each do |dir, r|
         next unless r.is_a?(Hash) && r["params"].is_a?(Hash)
         r["params"].each_value do |pd|
           next unless pd.is_a?(Hash) && pd["node"].is_a?(String)
-          errs << "roles/#{dir}/role.json: node path #{pd["node"]} is also written by #{owner[pd["node"]]}" if owner[pd["node"]] && owner[pd["node"]] != dir
-          owner[pd["node"]] ||= dir
+          others = (writers[pd["node"]] ||= [])
+          others.each do |o|
+            next if o == dir || (Array(parsed[o]["platforms"]) & Array(r["platforms"])).empty?
+            errs << "roles/#{dir}/role.json: node path #{pd["node"]} is also written by #{o}"
+          end
+          others << dir
         end
       end
       [parsed, errs]

@@ -292,6 +292,26 @@
       "cardinality": "n",
       "movable": true,
       "params": {
+        "apt_upgrades_mode": {
+          "default": "observe",
+          "required": false,
+          "type": "string"
+        },
+        "apt_upgrades_needrestart": {
+          "default": false,
+          "required": false,
+          "type": "bool"
+        },
+        "apt_upgrades_unattended_upgrades": {
+          "default": false,
+          "required": false,
+          "type": "bool"
+        },
+        "apt_upgrades_update_lists": {
+          "default": false,
+          "required": false,
+          "type": "bool"
+        },
         "data_mounts": {
           "hardware": true,
           "required": true,
