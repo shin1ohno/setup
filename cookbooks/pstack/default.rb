@@ -1,9 +1,11 @@
 # frozen_string_literal: true
 
 # pstack: a pinned, read-only copy of part of the upstream pstack documents
-# (MIT) plus the worker adapter cos/WORKER.md. Workers read these files by
-# path; nothing here is a skill, a plugin or a command, and no upstream script
-# is vendored. files/VENDOR.md is the only record of the pin: this recipe
+# (MIT) plus the worker adapter cos/WORKER.md and cos/CONTROLLER.md, the
+# overlay that classifies each vendored skill and playbook for the
+# controller's scripts/skill_triggers.py. Workers read these files by path;
+# nothing here is a skill, a plugin or a command, and no upstream script is
+# vendored. files/VENDOR.md is the only record of the pin: this recipe
 # derives the version directory and the file list from it at compile time,
 # and bin/test-claude-distribution checks every vendored byte against it.
 pstack_vendor_md = File.read(File.join(File.dirname(__FILE__), "files", "VENDOR.md"))

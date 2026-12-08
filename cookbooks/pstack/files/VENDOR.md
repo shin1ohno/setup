@@ -2,8 +2,10 @@
 
 The files under `upstream/` are a byte-for-byte copy of part of the upstream
 pstack documents, pinned to one commit. They are MIT-licensed (see
-`upstream/LICENSE`), unlike the rest of this repository. `cos/WORKER.md` and
-`cos/CONTROLLER.md` are this repository's worker and controller adapters for them.
+`upstream/LICENSE`), unlike the rest of this repository. `cos/WORKER.md` is
+this repository's worker adapter for them, and `cos/CONTROLLER.md` the
+controller overlay that classifies each vendored skill and playbook (class,
+events, description digest) for the chief-of-staff `scripts/skill_triggers.py`.
 
 The recipe (`default.rb`) reads this file. The `Commit:`, `Adapter revision:`
 and `Retired:` lines and the manifest lines below decide what it deploys; keep
@@ -14,8 +16,8 @@ Commit: a0ddd1a6e4d568ff68fd6a7c3612192808f19c8e
 Commit date: 2026-12-05T00:36:25Z
 Upstream version: 0.15.51 (`pstack/plugin.json`)
 pstack tree: defc4895e1ba72b7192d051a9560ee9d0c6ad363
-Adapter revision: r5
-Version directory: a0ddd1a6e4d5-r5
+Adapter revision: r6
+Version directory: a0ddd1a6e4d5-r6
 
 ## Deployment
 
@@ -122,37 +124,37 @@ vendored, and the files under `upstream/` must be exactly this list
 | Path | Read by |
 |---|---|
 | `LICENSE` | Required with every copy (MIT) |
-| `skills/poteto-mode/playbooks/bug-fix.md` | Method bug-fix |
-| `skills/tdd/SKILL.md` | Method bug-fix (named by bug-fix) |
-| `skills/poteto-mode/playbooks/refactoring.md` | Method refactoring |
+| `skills/poteto-mode/playbooks/bug-fix.md` | Event bug-fix (cos/CONTROLLER.md) |
+| `skills/tdd/SKILL.md` | Event cheap-test-target; named by bug-fix |
+| `skills/poteto-mode/playbooks/refactoring.md` | Event refactor |
 | `skills/poteto-mode/playbooks/opening-a-pr.md` | Run at the end of bug-fix and refactoring |
 | `skills/architect/SKILL.md` | Named by bug-fix and refactoring |
 | `skills/why/SKILL.md` | Named by bug-fix and blast-radius |
-| `skills/principle-sequence-verifiable-units/SKILL.md` | Named by bug-fix and refactoring; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-model-the-domain/SKILL.md` | Named by refactoring; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-foundational-thinking/SKILL.md` | Named by refactoring; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-redesign-from-first-principles/SKILL.md` | Named by refactoring; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-subtract-before-you-add/SKILL.md` | Named by refactoring; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-laziness-protocol/SKILL.md` | Named by refactoring; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-migrate-callers-then-delete-legacy-apis/SKILL.md` | Named by refactoring; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-prove-it-works/SKILL.md` | Named by refactoring; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-minimize-reader-load/SKILL.md` | Named by refactoring; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-attack-the-premise/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-boundary-discipline/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-build-the-lever/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-encode-lessons-in-structure/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-exhaust-the-design-space/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-experience-first/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-explain-the-number/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-fix-root-causes/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-guard-the-context-window/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-make-operations-idempotent/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-never-block-on-the-human/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-outcome-oriented-execution/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-separate-before-serializing-shared-state/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-test-behavior-not-implementation/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/principle-type-system-discipline/SKILL.md` | Owner's choice to ship every principle; indexed in cos/WORKER.md (Principles) |
-| `skills/blast-radius/SKILL.md` | The reviewer of a Method task |
+| `skills/principle-sequence-verifiable-units/SKILL.md` | Named by bug-fix and refactoring; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-model-the-domain/SKILL.md` | Named by refactoring; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-foundational-thinking/SKILL.md` | Named by refactoring; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-redesign-from-first-principles/SKILL.md` | Named by refactoring; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-subtract-before-you-add/SKILL.md` | Named by refactoring; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-laziness-protocol/SKILL.md` | Named by refactoring; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-migrate-callers-then-delete-legacy-apis/SKILL.md` | Named by refactoring; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-prove-it-works/SKILL.md` | Named by refactoring; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-minimize-reader-load/SKILL.md` | Named by refactoring; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-attack-the-premise/SKILL.md` | Owner's choice to ship every principle; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-boundary-discipline/SKILL.md` | Owner's choice to ship every principle; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-build-the-lever/SKILL.md` | Owner's choice to ship every principle; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-encode-lessons-in-structure/SKILL.md` | Owner's choice to ship every principle; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-exhaust-the-design-space/SKILL.md` | Owner's choice to ship every principle; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-experience-first/SKILL.md` | Owner's choice to ship every principle; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-explain-the-number/SKILL.md` | Owner's choice to ship every principle; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-fix-root-causes/SKILL.md` | Owner's choice to ship every principle; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-guard-the-context-window/SKILL.md` | Owner's choice to ship every principle; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-make-operations-idempotent/SKILL.md` | Owner's choice to ship every principle; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-never-block-on-the-human/SKILL.md` | Owner's choice to ship every principle; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-outcome-oriented-execution/SKILL.md` | Owner's choice to ship every principle; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-separate-before-serializing-shared-state/SKILL.md` | Owner's choice to ship every principle; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-test-behavior-not-implementation/SKILL.md` | Owner's choice to ship every principle; fires on its events in cos/CONTROLLER.md |
+| `skills/principle-type-system-discipline/SKILL.md` | Owner's choice to ship every principle; fires on its events in cos/CONTROLLER.md |
+| `skills/blast-radius/SKILL.md` | Event review-diff: every reviewer brief |
 | `skills/automate-me/SKILL.md` | Owner's choice to vendor non-entry, non-subagent pstack skills |
 | `skills/benchmark-checklist/SKILL.md` | Named by principle-explain-the-number, perf-issue, hillclimb |
 | `skills/bro/SKILL.md` | Owner's choice to vendor non-entry, non-subagent pstack skills |
@@ -238,13 +240,13 @@ destructive deletes (`ketchup-video`, `ketchup`, `make-bot-ui`,
 `autopilot-full`, `autopilot-stack`); and throwaway prototypes (`prototype.md`
 and principles). Skill, principle, playbook (`playbooks/<name>.md`) and
 relative `references/...` paths resolve by the rules in `cos/WORKER.md` under
-"References". The reviewer does not read `cos/WORKER.md`; the review brief
-settles the `how`, arena and unslop references in `blast-radius`.
+"References". Reviewers read `cos/WORKER.md` too: every `Skills:` line names
+it first, so it settles the `how`, arena and unslop references in
+`blast-radius` as it does for any worker.
 
 ## Replacing this version
 
-1. Bump only when no running task or experiment names the current version
-   directory.
+1. Bump only when no running task names the current version directory.
 2. In a clone of the upstream repository outside this repository, compare
    `git rev-parse <new commit>:pstack` with the pstack tree above. If they are
    equal, upstream did not change.
@@ -253,7 +255,10 @@ settles the `how`, arena and unslop references in `blast-radius`.
 4. Copy each file with `git cat-file blob <new commit>:pstack/<path>`. Never
    copy from a working tree and never run an upstream script.
 5. Survey the references of every changed file again and update
-   `cos/WORKER.md` and the section above.
+   `cos/WORKER.md` and the section above. Re-read the trigger of every changed
+   skill or playbook, confirm or change its row's class and events in
+   `cos/CONTROLLER.md`, and give every new file a row; its Desc digest must
+   match (the CoS tests recompute it).
 6. Rewrite `Commit:`, `Commit date:`, `Upstream version:`, `pstack tree:`,
    `Version directory:` and the manifest, and set `Adapter revision:` to r1.
    At the same Commit, any change to the manifest or to the files under

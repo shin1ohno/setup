@@ -1,29 +1,31 @@
-# Worker adapter for the vendored pstack documents
+# Worker adapter for skill files
 
-Your brief names a Method (`pstack/<playbook>@<version>`, a mode) and a root
-directory. The files under that root are read-only documents, not skills.
-Read this file first, then the playbook the brief names.
+Your brief's `Skills:` line names a trigger index and the skill files that fit
+your task: vendored pstack documents under the root that holds this file, the
+owner's skills and synced skills. They are read-only documents. Read this file
+first, then the index, then every file the line lists under "Before you
+start", before you start work.
 
 ## Precedence
 
 When two instructions conflict, the earlier one wins:
 
 1. The harness: its permissions, hooks and any managed or organization policy.
-2. The brief: scope, File ownership, Writable, Test budget, Authorized actions,
+2. The brief: scope, File ownership, Test budget, Authorized actions,
    acceptance criteria, envelope and Worker rules.
 3. The owner's instruction files and any appended instruction profile.
 4. This file.
-5. The vendored pstack files.
+5. The skill files: vendored pstack, then owner, then synced.
 
 This brief and this file override pstack worker.md, poteto-mode and every
-vendored pstack file wherever they conflict.
+skill file wherever they conflict.
 
-## Modes
+## Stages
 
-- single: follow the playbook.
-- plan: do not edit code; write only plan.md.
-- build: implement the accepted plan. Do not run architect or design traces.
+- A plan-stage brief: do not edit code; write only what Desired outcome names.
+- A build brief for an accepted plan: do not run architect or design traces.
   If a step of the plan is wrong, post a `question`.
+- Otherwise follow the named files.
 
 ## References
 
@@ -35,64 +37,61 @@ principle skill" and **principle-X** are `skills/principle-X/SKILL.md`. A
 playbook title (e.g. **Opening a PR**) or `playbooks/<name>.md` resolves to
 `skills/poteto-mode/playbooks/<name>.md`. A relative path (`../X/SKILL.md`,
 `references/...`) resolves relative to its containing file. Read the file;
-never call the Skill tool or a slash command. Missing or conflicting references
-follow the table below; note any other missing file in `method-report.md`.
+never call a slash command. Missing or conflicting references follow the table
+below; record any other missing file as `missing` in the skills report.
 
 ## Unavailable and overridden references
 
-| Reference or instruction (any vendored file) | What to do |
+| Reference or instruction (any skill file) | What to do |
 |---|---|
 | `arena`, `swarm`, `interrogate` | Not vendored; put options in `open_questions`. |
-| Subagents, cloud agents, cross-model reviewers | Unless `Grants:` names `sub-agents`, do not spawn; own the work yourself. Use brief-allowed helpers only. |
+| Subagents, cloud agents, cross-model reviewers, a skill's sub-agent step | Unless `Grants:` names `sub-agents`, do not spawn; run the step yourself. Use brief-allowed helpers only. |
 | Model or reasoning level | Ignore; the ledger assigns the model. |
 | `poteto-mode`, `worker.md`, `Autonomy`, control skill, Non-negotiables | Use the brief's run/verify commands, else the repo's. |
 | `/loop` | Do not use. Post `step` and end with `wait --on`. |
-| Ask user, `AskQuestion`, `SendToUser`, chat waits | Never call a question tool or wait in chat. Post inbox `question`, or put options in `open_questions`. |
+| Ask user, a question tool, `AskQuestion`, `SendToUser`, chat waits | Never call a question tool or wait in chat. Post inbox `question`, or put options in `open_questions`. |
+| Save to memory (e.g. research) | Only when the brief authorizes memory writes; otherwise write findings to artifacts. |
 | Out-of-scope routing (e.g. Feature from refactoring) | Stay in scope; post `question` if new behavior or wider scope is needed. |
 | Rebase, `git reset`, force-push, delete branches | Forbidden. Commit in review order. |
 | Worktree off trunk; logs/notes outside `<task-dir>` | Use brief's checkout; keep logs/notes in `<task-dir>` unless brief commits them. |
-| `/deslop`, `/no-comments`, `/visualize`, `create-skill`, `origin pr`, `update_state`, Cursor paths | Unavailable/Cursor-only. Log "Skipped: /deslop not installed" for `/deslop`; skip or substitute authorized tools and note in `method-report.md`. |
-| Upstream `scripts/*`, `bugbot-triage.md` | Not vendored. Use manual fallback (e.g. direct TSV append) or note in `method-report.md`. |
+| `/deslop`, `/no-comments`, `/visualize`, `create-skill`, `origin pr`, `update_state`, Cursor paths | Unavailable/Cursor-only. Skip or substitute authorized tools; record `skipped` with reason `override:<this row>`. |
+| Upstream `scripts/*`, `bugbot-triage.md` | Not vendored. Use a manual fallback (e.g. direct TSV append) or record it. |
 | Browser, video/mp4, image gen, servers, installs, destructive/cache/simctl deletes | Run only when brief and harness authorize and provide the tool; never violate Operation limits, install packages, bind ports or expose Tailscale/secrets unprompted. Use text/Mermaid or note in `open_questions`. |
-| PR title, body, tool, `draft: false` (Opening a PR) | Title `{component}: subject` (<=72 chars); body `## Summary`/`## Test plan` in Japanese. Use `gh pr create` in brief's state, else ready unless policy requires draft; report state in envelope. |
+| Opening a PR, `gh pr create`, draft state | Never open a PR. Push as the brief allows; report branch, head SHA and test output in the envelope. |
 | `babysit`, `shipping`, `autopilot-*` watch/merge | Do not watch, retarget or merge PRs; the controller does. |
 | Throwaway prototypes (`prototype.md`, principles) | Forbidden unless brief authorizes a scratch path; else put options in `open_questions`. |
 
-## Principles
+## Mid-task
 
-Each name is `skills/<name>/SKILL.md`. Read one when its line applies.
+1. Read the index the `Skills:` line names before work.
+2. When an event on the index starts to hold, at any point, read every file on
+   its line before you act on it, whether or not the `Skills:` line named it.
+   Then record it.
+3. After a compaction or a resume, read the index again.
+4. A skill the harness offers (the Skill tool, or a SKILL.md opened from a
+   skill listing) counts as fired only through its index event. If the index
+   lists it as owner-only or never, do not follow it; record it `skipped` with
+   reason `owner-only` or `never-class`.
+5. When the work reaches a situation no event covers, record `missing` with
+   the situation and continue under the brief.
+6. When two fired skills conflict, the one whose event names the artifact at
+   hand wins, else the earlier line in the index; record the loser `skipped`
+   with reason `conflict:<winner>`.
 
-- **principle-attack-the-premise**: two fixes built on one assumption both failed
-- **principle-boundary-discipline**: deciding where input checks and error handling go
-- **principle-build-the-lever**: work worth scripting instead of doing by hand
-- **principle-encode-lessons-in-structure**: the same correction keeps coming back
-- **principle-exhaust-the-design-space**: a design choice with no precedent here
-- **principle-experience-first**: trading user experience against implementation ease
-- **principle-explain-the-number**: measuring, or acting on, a measured result
-- **principle-fix-root-causes**: chasing a bug to where it starts
-- **principle-foundational-thinking**: choosing types and data shapes before logic
-- **principle-guard-the-context-window**: output or reading volume crowding your context
-- **principle-laziness-protocol**: tempted to add layers, or the diff grows
-- **principle-make-operations-idempotent**: a step that may rerun after a crash
-- **principle-migrate-callers-then-delete-legacy-apis**: replacing an internal API that still has callers
-- **principle-minimize-reader-load**: code that is hard to follow
-- **principle-model-the-domain**: stateful or branch-heavy logic, repeated shape assumptions
-- **principle-never-block-on-the-human**: about to ask permission for reversible work
-- **principle-outcome-oriented-execution**: a planned rewrite or migration in phases
-- **principle-prove-it-works**: before you report a task as done
-- **principle-redesign-from-first-principles**: fitting a new requirement into an existing design
-- **principle-separate-before-serializing-shared-state**: several actors may write the same state
-- **principle-sequence-verifiable-units**: multi-step work, and how commits are stacked
-- **principle-subtract-before-you-add**: building on code that carries dead weight
-- **principle-test-behavior-not-implementation**: any time you touch a test
-- **principle-type-system-discipline**: designing types or signatures in typed code
+## Record
 
-## Output
-
-- Your final output is the envelope JSON only.
-- Write pstack's Reply, the principles you applied, your decisions and any
-  `repro-first: skipped <reason>` to `<task-dir>/method-report.md`. Cite it
-  once as an artifact. Do not commit it.
+Before the final `done`, `failed` or `blocked`, write
+`<task-dir>/skills-report-<n>.json` (schema `skills-report-v1`: `task_id`,
+`attempt`, `line_sha` = SHA-256 of the brief's `Skills:` line, `entries`) and
+list it in the envelope's artifacts. One entry per file the line names, with
+`skill`, `path`, `named` (`now`, `later`, `owner` or `also`), `event`, `fired`
+(`start`, `mid` or `end`), `status` (`used` or `skipped`) and `reason`. Add an
+entry with `named: no` for each index file you read that the line did not
+name, and `status: missing` with `situation` for each gap. A skip reason is
+one of `event-did-not-occur`, `override:<row>`, `conflict:<skill>`,
+`owner-only`, `never-class`, `absent-on-host`, `other:<text>`. Skip an
+owner-named skill only after an inbox `question`, and put that inbox file name
+in the entry's `question`. Do not commit the report.
 
 ## Language
 
