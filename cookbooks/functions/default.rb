@@ -98,6 +98,32 @@ module RecipeHelper
     include_cookbook "gate-report"
   end
 
+  # Entry point of a pve/*.rb shim (role split phase 4): converges a machine
+  # from the literals the shim passes, through the engine converge.rb uses
+  # (lib/fleet/converge.rb). The arguments become the machine's slice, so role
+  # defaults, derived values, checks and order are those of converge.rb.
+  #
+  # roles names the explicit roles (roles/<name>/role.json). The baselines of
+  # the machine's kind are added unless baselines is false. params is {role =>
+  # {param => value}}; facts holds what the resolver would read from the
+  # inventory: kind (default "lxc"), ip, ct_id and peers ({role => {key:, ip:}}).
+  #
+  # Usage:
+  #   fleet_legacy_entry(machine: "samba", roles: ["samba-server"])
+  #   fleet_legacy_entry(machine: "x", roles: [...], params: { "lxc-base" => { journald_enabled: false } })
+  def fleet_legacy_entry(machine:, roles:, params: {}, facts: {}, baselines: true)
+    root = File.expand_path("#{__FILE__}/../../..")
+    %w[slice converge].each do |f|
+      path = "#{root}/lib/fleet/#{f}.rb"
+      eval(File.read(path), nil, path)
+    end
+    slice = ::Fleet::Converge.legacy_slice(
+      role_files: ::Fleet::Converge.load_roles("#{root}/roles"),
+      machine: machine, roles: roles, params: params, facts: facts, baselines: baselines
+    )
+    ::Fleet::Converge.apply(self, slice)
+  end
+
   # Gate-outcome ledger, read by cookbooks/gate-report (included last by every
   # entry recipe). A global because include_cookbook shares one top-level Ruby
   # scope — $gate_events accumulates across all cookbooks within one run.

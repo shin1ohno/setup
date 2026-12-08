@@ -26,7 +26,9 @@
 #                                                        roles, lxc_entry tags and inputs, and the
 #                                                        instance parameters it sets (or the role
 #                                                        defaults it does not override) equal the
-#                                                        machine's; exit 1 on any difference
+#                                                        machine's; for a shim (an entry that calls
+#                                                        fleet_legacy_entry), the roles and parameters
+#                                                        of the slice it passes; exit 1 on any difference
 #   bin/fleet-plan diff --from <file> --to <file>        per machine: roles and parameters, hostnames,
 #                                                        ip, converge, state, ring; push set and canary
 #   --inventory takes an envelope or a plain body. --pinned reads fleet/pin.json
@@ -45,6 +47,7 @@ require_relative "../lib/fleet/resolver"
 require_relative "../lib/fleet/sd_render"
 require_relative "../lib/fleet/inventory"
 require_relative "../lib/fleet/slice"
+require_relative "../lib/fleet/converge"
 
 # Top-level cookbooks of an entry recipe -> the role that now holds them
 # (plan section 2.2). Cookbook names only; the binding itself is read from
@@ -264,6 +267,49 @@ def cookbook_default(dir, hash, key)
   NO_DEFAULT
 end
 
+# Records the fleet_legacy_entry calls of a shim evaluated on it. It offers
+# only what a shim may use; any other recipe method raises NoMethodError.
+class ShimRecorder
+  attr_reader :node, :calls
+
+  def initialize(profile)
+    @node = { profile: profile }
+    @calls = []
+  end
+
+  def include_recipe(_path); end
+
+  def fleet_legacy_entry(**args)
+    @calls << args
+  end
+end
+
+def shim?(path)
+  File.foreach(path).any? { |l| l.start_with?("fleet_legacy_entry(") }
+end
+
+# node[:profile] as cookbooks/host-profile resolves it on a machine whose
+# `hostname -s` is the key: its `fleet` table, with the same match rule.
+def shim_profile(cookbooks_dir, key)
+  table = File.read("#{cookbooks_dir}/host-profile/default.rb")[/^fleet = (\{\n.*?^\})$/m, 1]
+  raise "no fleet table in cookbooks/host-profile/default.rb" unless table
+  label, spec = eval(table).find { |k, e| [e["hostname_override"] || k, *e["aliases"]].any? { |c| c.downcase == key } }
+  { label: label, hostname: key, ip: spec && spec["ip"] }
+end
+
+# [slice the shim passes to the engine, problem or nil]. The shim is
+# evaluated rather than parsed, because it may take a fact from node[:profile].
+def shim_slice(path, key, roles, cookbooks_dir)
+  recorder = ShimRecorder.new(shim_profile(cookbooks_dir, key))
+  recorder.instance_eval(File.read(path), path)
+  return [nil, "#{recorder.calls.size} fleet_legacy_entry calls instead of 1"] unless recorder.calls.size == 1
+  args = recorder.calls.first
+  return [nil, "machine #{args[:machine].inspect} instead of #{key.inspect}"] unless args[:machine] == key
+  [Fleet::Converge.legacy_slice(role_files: roles, **args), nil]
+rescue StandardError => e
+  [nil, "cannot read the shim: #{e.message.lines.first.to_s.chomp}"]
+end
+
 def short(v)
   v.is_a?(String) ? v : JSON.generate(v)
 end
@@ -356,6 +402,29 @@ if opts[:inventory] || opts[:pinned]
       key = by_entry[file] || file.sub(/\.rb\z/, "").sub(/\Alxc-/, "")
       m = machines[key]
       next problems << "#{file}: no inventory entry #{key}" unless m
+      if shim?(path)
+        passed, problem = shim_slice(path, key, roles, opts[:cookbooks_dir])
+        next problems << "#{key}: #{file}: #{problem}" if problem
+        by_kind = Fleet::Resolver.baselines(idx, m["kind"])
+        shim_roles = (passed["roles"].map { |r| r["name"] } - by_kind).sort
+        inv_roles = ((m["roles"] || []).map { |e| e["role"] } - by_kind).sort
+        problems << "#{key}: explicit roles #{inv_roles.join(",")} differ from #{file}'s #{shim_roles.join(",")}" unless shim_roles == inv_roles
+        next unless push.include?(key)
+        begin
+          s = Fleet::Resolver.slice(inventory: body, roles: roles, machine: key)
+        rescue Fleet::Resolver::Error => e
+          next problems << "#{key}: #{e.message}"
+        end
+        in_shim = passed["roles"].map { |r| r["name"] }
+        in_inventory = s["roles"].map { |r| r["name"] }
+        problems << "#{key}: roles #{in_inventory.join(",")} differ from #{file}'s #{in_shim.join(",")}" if in_shim != in_inventory && shim_roles == inv_roles
+        (passed["params"].keys | s["params"].keys).sort.each do |node_path|
+          a = s["params"][node_path]
+          b = passed["params"][node_path]
+          problems << "#{key}: #{node_path} #{a.inspect} differs from #{file}'s #{b.inspect}" unless a == b
+        end
+        next
+      end
       bind = entry_binding(path)
       bind[:unknown].each { |cb| problems << "#{file}: cookbook #{cb} maps to no role (bin/fleet-plan ENTRY_COOKBOOK_ROLES)" }
       base = Fleet::Resolver.baselines(idx, m["kind"])

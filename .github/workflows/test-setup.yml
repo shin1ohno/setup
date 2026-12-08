@@ -668,14 +668,16 @@ jobs:
         # synthetic data (test/fleet/fixtures/inventory-synthetic.json and
         # trees built in temporary directories); tags_test reads the pve/
         # entry recipes of this tree. Each suite ends with positive controls.
-        # The parity suite (T4-6) runs the slice under the mitamae binary the
-        # previous step fetched with ./bin/setup.
+        # The parity suite (T4-6) and converge_test (the engine, converge.rb
+        # and a shim on synthetic roles) use the mitamae binary the previous
+        # step fetched with ./bin/setup.
         ruby bin/fleet-catalog --check
         ruby test/fleet/role_schema_test.rb
         ruby test/fleet/partition_test.rb
         ruby test/fleet/slice_test.rb
         ruby test/fleet/tags_test.rb
         ruby test/fleet/slice_parity_test.rb
+        ruby test/fleet/converge_test.rb
         ruby test/fleet/check_mirror_test.rb
         ruby test/fleet/audit_test.rb
 
@@ -1178,8 +1180,10 @@ jobs:
     # then compares resources, order, node attributes, content digests,
     # guards, notifications and permissions; it runs the head tree twice
     # (determinism) and once without aws (the first converge of a rebuilt
-    # CT), and the negative controls (one parameter, one content byte) must
-    # report a difference. Dependabot PRs get no secrets.
+    # CT), and the negative controls must report a difference: one parameter
+    # and one content byte, and for a shim the mutations plan section 5.4
+    # names for T4-7, T4-8 and T4-13 (test/fleet/shim_controls.rb). Dependabot
+    # PRs get no secrets.
     if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -1216,7 +1220,7 @@ jobs:
         $reference"
           fi
         fi
-        if printf '%s\n' "$changed" | grep -qE '^(test/fleet/(equivalence\.sh|fake-aws|fake-ssh|dump-node\.rb|order-exceptions\.json)|\.github/workflows/test-setup\.yml)$'; then
+        if printf '%s\n' "$changed" | grep -qE '^(test/fleet/(equivalence\.sh|shim_controls\.rb|fake-aws|fake-ssh|dump-node\.rb|order-exceptions\.json)|\.github/workflows/test-setup\.yml)$'; then
           entries="$entries
         $reference"
         fi
@@ -1266,7 +1270,7 @@ jobs:
         done
         exit "$rc"
 
-    - name: Negative controls (one parameter, one content byte) must differ
+    - name: Negative controls (one parameter, one content byte, a shim's mutations) must differ
       if: steps.filter.outputs.run == 'true'
       env:
         FLEET_EQUIV_VALUES: ${{ runner.temp }}/values
@@ -1276,7 +1280,11 @@ jobs:
         for e in $EQUIV_ENTRIES; do
           out="$RUNNER_TEMP/equiv/$(basename "$e" .rb)"
           echo "::group::$e"
-          test/fleet/equivalence.sh control "$PWD" "$e" "$out" || rc=1
+          if grep -q '^fleet_legacy_entry(' "$e"; then
+            ruby test/fleet/shim_controls.rb "$PWD" "$e" "$out" || rc=1
+          else
+            test/fleet/equivalence.sh control "$PWD" "$e" "$out" || rc=1
+          fi
           echo "::endgroup::"
         done
         exit "$rc"

@@ -36,6 +36,39 @@ ENTRIES = {
   "lxc-host-m.rb" => "include_cookbook \"lxc-apm-server\"\ninclude_cookbook \"gate-report\"\n",
 }.freeze
 
+# The same binding as shims (phase 4): what fleet_legacy_entry is called with
+# on a converted machine. host-b and host-c take their address from
+# node[:profile], as an Elasticsearch shim does.
+def es_shim(key)
+  "es_ip = node[:profile][:ip]\nraise \"no ip for \#{node[:profile][:hostname]}\" unless es_ip\n" \
+    "fleet_legacy_entry(\n  machine: \"#{key}\", roles: [\"elasticsearch-node\"], facts: { ip: es_ip },\n" \
+    "  params: { \"elastic-agent\" => { tags: [\"lxc\", \"elasticsearch\", \"#{key}\"] } },\n)\n"
+end
+SHIMS = {
+  "lxc-host-a.rb" => "fleet_legacy_entry(\n  machine: \"host-a\",\n  roles: [\"dev-workstation\", \"self-heal-loops\"],\n" \
+                     "  # a comment (inside the call)\n  params: { \"lxc-base\" => { journald_system_max_use: \"512M\" } },\n)\n",
+  "lxc-host-b.rb" => es_shim("host-b"),
+  "lxc-host-c.rb" => es_shim("host-c"),
+  "hv.rb" => "fleet_legacy_entry(\n  machine: \"host-d\", roles: [\"dns-watchdog\"], facts: { kind: \"pve-host\" },\n" \
+             "  params: {\n    \"pve-hypervisor\" => { service_nic: \"nic1\", data_mounts: [{ path: \"/srv/disk1\", " \
+             "uuid: \"00000000-0000-4000-8000-000000000001\", fstype: \"ext4\", options: \"defaults,nofail\" }] },\n" \
+             "    \"elastic-agent\" => { tags: [\"pve-host\", \"hypervisor\"] },\n  },\n)\n",
+  "lxc-host-f.rb" => "fleet_legacy_entry(\n  machine: \"host-f\", roles: [\"hydra-server\"],\n  facts: { ip: \"198.51.100.15\", peers: {\n" \
+                     "    \"consent-app\" => { key: \"host-g\", ip: \"198.51.100.16\" },\n" \
+                     "    \"observability-stack\" => { key: \"host-h\", ip: \"198.51.100.17\" },\n  } },\n)\n",
+  "lxc-host-g.rb" => "fleet_legacy_entry(machine: \"host-g\", roles: [\"consent-app\"])\n",
+  "lxc-host-h.rb" => "fleet_legacy_entry(machine: \"host-h\", roles: [\"observability-stack\", \"fleet-orchestrator\", \"self-heal-observer\"])\n",
+  "lxc-host-m.rb" => "fleet_legacy_entry(machine: \"host-m\", roles: [\"apm-server\"], baselines: false)\n",
+}.freeze
+# The table of cookbooks/host-profile, with each way it names a host.
+PROFILE = <<~RUBY
+  fleet = {
+    "other" => {},
+    "node-b" => { "hostname_override" => "HOST-B", "ip" => "198.51.100.12" }, # a comment
+    "node-c" => { "aliases" => ["host-c"], "ip" => "198.51.100.13" },
+  }
+RUBY
+
 # A recipe whose fallback holds the hypervisor's data mounts, as the real
 # pve-host cookbook keeps them until phase 7 (symbol keys, a comment, a
 # trailing comma).
@@ -65,16 +98,18 @@ end
 FleetTest.load_lib
 
 # Runs check-mirror on a variant: the block may edit the body, the entries
-# hash, the hosts.json rows and the cookbook text (cb[:text]); cb[:dir] set
-# to a directory uses that cookbooks tree instead. Returns [success?, stdout].
+# hash, the hosts.json rows and the cookbook texts (cb[:text], cb[:profile]);
+# cb[:dir] set to a directory uses that cookbooks tree instead. Returns
+# [success?, stdout].
 def mirror
   Dir.mktmpdir("fleet-mirror") do |dir|
     body = JSON.parse(JSON.generate(BODY))
     entries = ENTRIES.dup
     rows = hosts_rows(body)
-    cb = { text: COOKBOOK.dup, dir: nil }
+    cb = { text: COOKBOOK.dup, profile: PROFILE.dup, dir: nil }
     yield(body, entries, rows, cb) if block_given?
-    FileUtils.mkdir_p(["#{dir}/pve", "#{dir}/cookbooks/hv-base"])
+    FileUtils.mkdir_p(["#{dir}/pve", "#{dir}/cookbooks/hv-base", "#{dir}/cookbooks/host-profile"])
+    File.write("#{dir}/cookbooks/host-profile/default.rb", cb[:profile])
     File.write("#{dir}/cookbooks/hv-base/default.rb", cb[:text])
     entries.each { |f, text| File.write("#{dir}/pve/#{f}", HEAD + text) }
     File.write("#{dir}/hosts.json", JSON.generate(rows))
@@ -187,7 +222,67 @@ FleetTest.check("check-mirror: a managed lxc without an entry recipe is reported
   reported("host-j: managed lxc entry has no entry recipe") { |_b, e, _r| e.delete("lxc-host-j.rb") }
 end
 
+# As mirror and reported, with every SHIMS entry converted first.
+def shim_reported(expect)
+  reported(expect) do |b, e, r, cb|
+    e.merge!(SHIMS)
+    yield(b, e, r, cb)
+  end
+end
+
+FleetTest.check("check-mirror: the same binding written as #{SHIMS.size} shims beside unconverted entries passes with the same output") do
+  ok, out = mirror { |_b, e| e.merge!(SHIMS) }
+  puts out unless ok
+  ok && out == mirror[1]
+end
+FleetTest.check("check-mirror, shim: an explicit role missing from the shim or from the inventory is reported") do
+  shim_reported("host-h: explicit roles fleet-orchestrator,observability-stack,self-heal-observer differ from lxc-host-h.rb's fleet-orchestrator,observability-stack\n") do |_b, e|
+    e["lxc-host-h.rb"] = e["lxc-host-h.rb"].sub(", \"self-heal-observer\"", "")
+  end && shim_reported("host-g: explicit roles consent-app,homebridge differ from lxc-host-g.rb's consent-app") { |b| b["machines"]["host-g"]["roles"] << { "role" => "homebridge" } }
+end
+FleetTest.check("check-mirror, shim: explicit roles are compared on a machine that is not pushed") do
+  shim_reported("host-m: explicit roles apm-server differ from lxc-host-m.rb's kibana") { |_b, e| e["lxc-host-m.rb"] = e["lxc-host-m.rb"].sub("apm-server", "kibana") }
+end
+FleetTest.check("check-mirror, shim: a pushed machine whose shim opts out of the baselines is reported") do
+  shim_reported("host-g: roles consent-app,lxc-base,elastic-agent differ from lxc-host-g.rb's consent-app\n") do |_b, e|
+    e["lxc-host-g.rb"] = e["lxc-host-g.rb"].sub("])", "], baselines: false)")
+  end
+end
+FleetTest.check("check-mirror, shim: a parameter that differs, or that only one side sets, is reported") do
+  shim_reported("host-a: lxc_journald.system_max_use \"512M\" differs from lxc-host-a.rb's \"256M\"") { |_b, e| e["lxc-host-a.rb"] = e["lxc-host-a.rb"].sub("512M", "256M") } &&
+    shim_reported("host-a: lxc_journald.system_max_use \"128M\" differs from lxc-host-a.rb's \"512M\"") { |b| b["machines"]["host-a"]["roles"].pop } &&
+    shim_reported("host-b: elastic_agent.tags [\"lxc\", \"host-b\"] differs") { |b| b["machines"]["host-b"]["roles"][1]["params"]["tags"] = ["lxc", "host-b"] }
+end
+FleetTest.check("check-mirror, shim: a peer address that differs is reported") do
+  shim_reported("host-f: hydra_server.consent_ip \"198.51.100.16\" differs from lxc-host-f.rb's \"198.51.100.99\"") { |_b, e| e["lxc-host-f.rb"] = e["lxc-host-f.rb"].sub("198.51.100.16", "198.51.100.99") }
+end
+FleetTest.check("check-mirror, shim: an address the shim takes from host-profile's table is compared") do
+  shim_reported("host-b: elasticsearch.transport_host \"198.51.100.12\" differs from lxc-host-b.rb's \"198.51.100.98\"") { |_b, _e, _r, cb| cb[:profile] = cb[:profile].sub("100.12", "100.98") }
+end
+FleetTest.check("check-mirror, shim: what the reader cannot evaluate is reported, not skipped") do
+  shim_reported("host-b: lxc-host-b.rb: cannot read the shim: no ip for host-b") { |_b, _e, _r, cb| cb[:profile] = cb[:profile].sub("HOST-B", "host-z") } &&
+    shim_reported("host-g: lxc-host-g.rb: cannot read the shim: undefined method 'include_cookbook'") { |_b, e| e["lxc-host-g.rb"] = "include_cookbook \"extra\"\n" + e["lxc-host-g.rb"] } &&
+    shim_reported("host-g: lxc-host-g.rb: cannot read the shim: host-g: unknown fact") { |_b, e| e["lxc-host-g.rb"] = e["lxc-host-g.rb"].sub("])", "], facts: { colour: 1 })") } &&
+    shim_reported("cannot read the shim: no fleet table") { |_b, _e, _r, cb| cb[:profile] = "HOSTS = {}\n" }
+end
+FleetTest.check("check-mirror, shim: two calls, or another machine's name, are reported") do
+  shim_reported("host-g: lxc-host-g.rb: 2 fleet_legacy_entry calls instead of 1") { |_b, e| e["lxc-host-g.rb"] *= 2 } &&
+    shim_reported("host-g: lxc-host-g.rb: machine \"host-z\" instead of \"host-g\"") { |_b, e| e["lxc-host-g.rb"] = e["lxc-host-g.rb"].sub("host-g", "host-z") }
+end
+FleetTest.check("check-mirror, shim: the repository's host-profile table is readable") do
+  shim_reported("host-b: lxc-host-b.rb: cannot read the shim: no ip for host-b") { |_b, _e, _r, cb| cb[:dir] = "#{FleetTest::REPO}/cookbooks" }
+end
+
 FleetTest.positive_controls(__FILE__, [
+  ["shim: compare roles only", "bin/fleet-plan", "unless a == b", "if false"],
+  ["shim: skip the explicit roles", "bin/fleet-plan", "unless shim_roles == inv_roles", "if false"],
+  ["shim: skip the baselines", "bin/fleet-plan", "if in_shim != in_inventory && shim_roles == inv_roles", "if false"],
+  ["shim: skip facts not given as literals", "bin/fleet-plan", "ip: spec && spec[\"ip\"] }", "ip: nil }"],
+  ["shim: match host-profile's table by key only", "bin/fleet-plan", "[e[\"hostname_override\"] || k, *e[\"aliases\"]]", "[k]"],
+  ["shim: take the first of several calls", "bin/fleet-plan", "unless recorder.calls.size == 1", "if recorder.calls.empty?"],
+  ["shim: ignore the machine name", "bin/fleet-plan", "unless args[:machine] == key", "if false"],
+  ["shim: skip an unreadable shim silently", "bin/fleet-plan", "next problems << \"\#{key}: \#{file}: \#{problem}\" if problem", "next if problem"],
+  ["shim: read a shim as an unconverted entry", "bin/fleet-plan", "      if shim?(path)\n", "      if false\n"],
   ["skip the ip comparison", "bin/fleet-plan", "unless m[\"ip\"] == r[\"host\"]", "if false"],
   ["skip the tags comparison", "bin/fleet-plan", "unless tags == bind[:tags]", "if false"],
   ["skip the instance-parameter comparison", "bin/fleet-plan", "unless want_v == have_v", "if false"],

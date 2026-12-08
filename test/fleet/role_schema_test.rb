@@ -91,7 +91,7 @@ FleetTest.check("T4-2 a consumes {kind, lines} entry (an appliance) is accepted,
     refused(roles, names, "mac-block-tracker", "consumes {kind, lines} needs a known kind") { |r| r["consumes"] = [{ "kind" => "toaster", "lines" => ["x"] }] }
 end
 FleetTest.check("T4-2 a format: template with a placeholder other than <key> is refused (the slice replaces only <key>)") do
-  refused(roles, names, "dev-workstation", "a format: template may use only <key>") { |r| r["params"]["unit_prefix"]["derive"] = "format:ct-<ct_id>" }
+  refused(roles, names, "dev-workstation", "a format: template may use only <key>") { |r| r["params"]["tailscale_ssm_key"]["derive"] = "format:ct-<ct_id>" }
 end
 FleetTest.check("T4-2 the aws-billing names belong to observability-stack, not the elastic-agent baseline") do
   bill = ["/monitoring/elastic/aws-billing/access-key-id", "/monitoring/elastic/aws-billing/secret-access-key"]

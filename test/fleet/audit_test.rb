@@ -78,6 +78,20 @@ FleetTest.check("T4-11 the repository passes the audit with pve/*.rb and role ro
   puts err.lines.first(5).map { |l| "     #{l}" }.join unless st.success?
   st.success? && out.include?("OK: every cookbook is reachable")
 end
+# The audit does not follow a shim's call, so a role whose entry is converted is
+# what keeps its cookbooks reachable: the six the two entries included, and
+# mcp-probe, which only lxc-monitoring includes. Each conversion adds its own.
+FleetTest.check("T4-11 without the role roots, the cookbooks only converted entries used are unreachable in the repository") do
+  Dir.mktmpdir("fleet-audit") do |dir|
+    text = File.read("#{FleetTest::REPO}/#{AUDIT}")
+    next false unless text.scan(" + ROLE_ROOTS)").size == 1
+    File.write("#{dir}/audit", text.sub(" + ROLE_ROOTS)", ")"))
+    out, _, st = Open3.capture3(RbConfig.ruby, "#{dir}/audit", "--root", FleetTest::REPO)
+    unreachable = out[/unreachable\s+: \d+ \(([^)]*)\)/, 1].to_s.split(", ").sort
+    puts "     unreachable: #{unreachable.join(", ")}"
+    !st.success? && unreachable == %w[auto-mitamae-orchestrator lxc-dev-workstation lxc-monitoring mac-block-tracker mcp-probe self-heal-loops self-heal-observer]
+  end
+end
 
 FleetTest.positive_controls(__FILE__, [
   ["drop the role roots", AUDIT, "(exclude_pve ? [] : Dir[\"pve/*.rb\"].sort) + ROLE_ROOTS)", "(exclude_pve ? [] : Dir[\"pve/*.rb\"].sort))"],

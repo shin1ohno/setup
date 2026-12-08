@@ -183,9 +183,11 @@ FleetTest.check("T4-5 agent inputs of co-held roles switch on the elastic-agent 
   %w[prometheus synthetics stack_monitoring aws_billing].all? { |i| p["elastic_agent.enable_#{i}_integration"] == true } &&
     slice(inv, "host-g")["params"].keys.grep(/enable_/).empty?
 end
-FleetTest.check("T4-5 the dev-workstation unit names, hostname and tailscale key are derived from the key") do
+# The role body builds its unit names from lxc_dev.hostname; converge_test.rb
+# compiles it and checks the names.
+FleetTest.check("T4-5 the dev-workstation hostname (which names its units) and tailscale key are derived from the key") do
   p = slice(inv, "host-a")["params"]
-  p["lxc_dev.unit_prefix"] == "lxc-host-a" && p["lxc_dev.hostname"] == "host-a" &&
+  p["lxc_dev.hostname"] == "host-a" &&
     p["lxc_dev.tailscale_ssm_key"] == "/tailscale/host-a-auth-key" && p["lxc_dev.tailscale_tag"] == "tag:dev-host" &&
     p["codex_cli.remote_control"] == true && p["herdr_core.manage_history"] == true
 end
