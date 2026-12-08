@@ -28,7 +28,9 @@ Use its verified session/socket/pane or `hc:<server>#<terminal>` explicitly as
 `--owner`; `--current`, focus, inherited IDs alone, hand-built keys, and user
 assertions are never caller proof. Start a Codex controller with `--no-daemon`.
 If verification fails, dispatch is blocked; report the failure without selecting
-another pane ([references/hc-route.md](references/hc-route.md)).
+another pane ([references/hc-route.md](references/hc-route.md)). The worker route
+(`hc` or `herdr1`) is derived from this result; never choose it or ask the owner
+([references/profiles.md](references/profiles.md), "Route derivation").
 
 Before dispatch, the controller may inspect only skills, routing and capability,
 Herdr context/topology, its ledger, and Linear routing/tracking metadata
@@ -55,8 +57,8 @@ in the background to reclaim clones and caches of terminal tasks.
 | [references/ledger.md](references/ledger.md) | dispatch, ledger ops, inbox, envelopes, checks, merging, pruning |
 | [references/brief.md](references/brief.md) | writing any worker or reviewer brief, negative conditions, plugin evals |
 | [references/herdr1-route.md](references/herdr1-route.md) | Herdr 1 route: launch, per-worker wait loop, reason table, close/resume |
-| [references/hc-route.md](references/hc-route.md) | owner-approved Herdr 2 (`hc`) route: identity, launch, wait, retirement |
-| [references/profiles.md](references/profiles.md) | preparing a launch plan (`bin/worker-profile`), route launches, fallback scan |
+| [references/hc-route.md](references/hc-route.md) | controller verified in Herdr 2 (`hc`): identity, launch, wait, retirement |
+| [references/profiles.md](references/profiles.md) | route derivation, preparing a launch plan (`bin/worker-profile`), route launches, fallback scan |
 | [references/agy.md](references/agy.md) | `agy` controller (invocation, Stop guard, secrets) and `agy` workers |
 | [references/remote.md](references/remote.md) | remote worker through a saved Herdr machine only |
 | [references/procedures.md](references/procedures.md) | detailed intake, monitoring, cutover, pane-closing, and review procedures |

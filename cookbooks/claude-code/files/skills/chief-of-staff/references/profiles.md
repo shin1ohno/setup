@@ -8,13 +8,64 @@ choice to every `attempt` as `--profile <profile>`; `tasks.py` has no default,
 so the ledger always records it. Profiles apply only to workers the controller
 launches. A session the owner opens directly keeps the full instruction set.
 
+### Route derivation
+
+The controller's own terminal decides the worker route. Run
+`caller-context.py resolve` right before the reservation and use only its result,
+never an environment variable, focus, an earlier ledger route or a user statement:
+
+| `resolve` result | Route | `worker-open` session |
+|---|---|---|
+| `hc-foreground-ancestry` | `hc` | `--hc-session <server>` |
+| `foreground-ancestry` or `foreground-resume-session` | `herdr1` | `--herdr-session <session>` |
+| unverified, or any other method | none: dispatch stops | none |
+
+`attempt` repeats this check itself. Omit `--route` to take the derived route; a
+different terminal route, or a verified controller that is not the task owner, is
+refused before an attempt is reserved. The attempt records `route_decision`
+(method, owner, session, derived route, and `agent_reason` for a fallback).
+A remote machine is a destination the request names, not a fallback: follow
+remote.md from a Herdr 1 controller.
+
+1. Use the derived route.
+2. If it fails before a start, repair it on the same route: list again, or use
+   `group-reconcile` / `group-settle` (herdr1-route.md).
+3. If that does not help, use `--route agent` only when all of these hold, also
+   when the owner asked for the Agent tool from the beginning:
+   - the harness is Claude and the task is not `auto-v1`;
+   - the `--route agent` plan says `launch_ready: true` and is passed as `--plan`;
+   - no terminal start was attempted or is unknown in the request/action lineage;
+   - the request needs neither a separate pane (`--fresh-worker`) nor a remote machine;
+   - the controller is verified.
+
+   Put the cause in `--reason` and name the switch in the next report. The ledger
+   enforces these conditions except the remote one, which it cannot see: check
+   that against the request, and check for a start made outside `worker-open`.
+4. Otherwise stop and report the cause and the action it needs.
+
+Never move between `hc` and `herdr1`, to another hc namespace or machine, or into
+the controller's tab. These cases stop:
+
+| Case | Action |
+|---|---|
+| Caller unverified, `HC_SOCKET` set, or processes changed during the check | Report the `resolve` error; `agent` is not allowed either |
+| Verified owner differs from the task owner | Reserve nothing; resume after a proper handoff |
+| hc core or Herdr socket was replaced | Keep the allocator's refusal |
+| Start result unknown (`start_unknown`) | No restart or switch; use `reconcile-start`, or `recover-start` where hc-route.md allows it |
+| Inherited worker is on the other route | Do not reuse it. Confirm it ended, then start a fresh worker if attempts remain |
+| `auto-v1`, Codex or agy without a usable terminal route | Stop; `agent` is not available |
+| Profile isolation is a criterion and `launch_ready` is false | Stop |
+| Remote machine unreachable, or its data boundary not approved | Stop; never substitute a local worker |
+| hc controller to a saved Herdr 1 machine | Refused until it is tested on a real machine |
+| Trust or permission dialog | Report it; never answer it |
+
 ### Prepare and read the plan
 
-Before each fresh launch, select the harness, profile, model, effort, reason
-and route, then prepare a plan with `bin/worker-profile` from a setup
+Before each fresh launch, select the harness, profile, model, effort and reason,
+take the derived route, then prepare a plan with `bin/worker-profile` from a setup
 checkout whose `main` matches the applied claude-code cookbook (on pro-dev
 `~/ManagedProjects/setup`). Pass those selected values, the task cwd, a new
-unique directory under the task directory, and the selected launch route:
+unique directory under the task directory, and that route:
 `hc` for an hc terminal, `agent` for the Agent tool,
 `herdr1` for a Herdr 1 pane. Every flag except `--catalog` is required; without
 `--route` the plan always says `launch_ready: false`. Pass the call as an argv
@@ -122,12 +173,11 @@ path depends on the cwd, as today. Codex writes rollouts under
   closing `---` and blank line equals the plan's `instruction_sha256`. Then call
   the Agent tool with `subagent_type: "profile-<profile>"` and the attempt's
   `model` and `effort`. Record `attempt --route agent` and `observe` as in the
-  Agent-tool bullet in dispatch.md ("Model and effort per attempt"). When the gate fails, use the Agent tool as today
-  (no `profile-` subagent type).
+  Agent-tool bullet in dispatch.md ("Model and effort per attempt"). When the gate fails, do not use the
+  Agent tool; stop as in "Route derivation".
 
 A route that cannot carry the profile text, the model and the effort together
-cannot meet a profile-isolated acceptance; use another route or report that
-blocker. The same rendered artifact supplies every route.
+cannot meet a profile-isolated acceptance; report that blocker. The same rendered artifact supplies every route.
 
 ### Before any fallback
 

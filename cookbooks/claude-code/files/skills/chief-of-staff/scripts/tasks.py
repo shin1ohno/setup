@@ -253,6 +253,11 @@ def parser():
     reconcile.add_argument('--group-key',required=True,type=nonempty)
     reconcile.add_argument('--generation',required=True,type=positive)
     reconcile.add_argument('--evidence',required=True,type=Path)
+    restore=sub.add_parser('group-restore',help='Return a displaced hc generation to service when its recorded drift names no location')
+    restore.add_argument('--owner',required=True,type=nonempty)
+    restore.add_argument('--hc-session',required=True,type=nonempty)
+    restore.add_argument('--group-key',required=True,type=nonempty)
+    restore.add_argument('--generation',required=True,type=positive)
     settle_group=sub.add_parser('group-settle',help='Settle an ambiguous owned generation that native readback shows was never created')
     settle_group.add_argument('--owner',required=True,type=nonempty)
     settle_route=settle_group.add_mutually_exclusive_group(required=True)
@@ -282,7 +287,7 @@ def parser():
     journal = sub.add_parser("journal", help="Append one line to today's controller journal")
     journal.add_argument("--owner", required=True, type=nonempty)
     journal.add_argument("--text", required=True, type=nonempty)
-    for name in ("show", "attempt", "bind", "update", "reported", "extend", "workspace", "quota", "interruption-inspect", "reconcile-start", "quota-interrupt", "quota-clear", "quota-resolve", "continuation-plan", "policy-question", "policy-release", "policy-scan", "policy-dialog", "receive", "observe",
+    for name in ("show", "attempt", "bind", "update", "reported", "extend", "workspace", "quota", "interruption-inspect", "reconcile-start", "recover-start", "quota-interrupt", "quota-clear", "quota-resolve", "continuation-plan", "policy-question", "policy-release", "policy-scan", "policy-dialog", "receive", "observe",
                  "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "worker-start", "helper-start", "placement-prune", "settle", "launch-command", "wait-on"):
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
@@ -335,8 +340,9 @@ def parser():
             cmd.add_argument("--model", required=True, type=nonempty)
             cmd.add_argument("--reason", required=True, type=nonempty)
             cmd.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"))
-            cmd.add_argument("--route", choices=("hc", "herdr1", "agent", "herdr"), default="herdr",
-                             help="Launch route; herdr is a legacy unspecified terminal route")
+            cmd.add_argument("--route", choices=("hc", "herdr1", "agent", "herdr"),
+                             help="Omit to use the route derived from the verified controller; another terminal "
+                                  "route is refused, agent is a conditional fallback, herdr is legacy herdr1")
             cmd.add_argument("--default-plan", type=nonempty,
                              help="Prepared native default plan for agy")
             cmd.add_argument("--plan", type=nonempty,
@@ -407,6 +413,8 @@ def parser():
             source.add_argument('--rollout-sha256', type=nonempty)
             cmd.add_argument('--screen-sha256', type=nonempty)
             cmd.add_argument('--remainder', required=True, type=nonempty)
+            cmd.add_argument('--session-id', type=nonempty,
+                             help='agy: candidate native session, bound only through its own transcript')
         elif name == 'quota-clear':
             cmd.add_argument('--inspection-file', required=True, type=Path)
             cmd.add_argument('--inspection-sha256', required=True, type=nonempty)
@@ -1358,6 +1366,40 @@ def linear_audit(root, owner):
     return {"tasks": lag, "parents": overdue, "waivers": waiver_records(tasks, owner)}
 
 
+def admit_route(task, args):
+    """Fill or check the attempt route from the live controller, before anything is reserved."""
+    derived = placement.derive_route(placement.caller_proof(task['owner']))
+    if args.route is None:
+        args.route = derived['route']
+    requested = 'herdr1' if args.route == 'herdr' else args.route
+    if requested not in {derived['route'], 'agent'}:
+        raise ValueError(f"worker route {args.route} differs from {derived['route']}, the route derived from the "
+                         "verified controller; never switch between hc and herdr1")
+    return derived
+
+
+def terminal_start_attempted(attempt):
+    """False only when the ledger shows that no terminal worker process can exist for this attempt."""
+    if attempt.get('route') == 'agent':
+        return False
+    member = attempt.get('placement')
+    return (member is not None and member.get('state') != 'reserved') or any(attempt.get(field) for field in (
+        'pane', 'terminal_id', 'session', 'native_session', 'observed_session', 'native_start',
+        'native_started', 'start_unknown', 'helpers'))
+
+
+def require_agent_fallback(root, task, lineage, plan):
+    """Ledger-visible conditions for the Agent tool; callers already refused auto-v1, Codex, agy and a failed proof."""
+    if task.get('fresh_worker'):
+        raise ValueError('agent fallback is forbidden: the request needs a separate pane')
+    if (plan or {}).get('launch_ready') is not True:
+        raise ValueError('agent fallback requires a launch_ready agent plan')
+    for member in lineage['members']:
+        prior = task if member['task'] == task['id'] else read_task(root, member['task'])
+        if any(terminal_start_attempted(attempt) for attempt in prior.get('attempts', [])):
+            raise ValueError('agent fallback is forbidden after a terminal start was attempted or is unknown')
+
+
 def lineage_snapshot(root, task):
     origin = task.get('origin')
     if not origin:
@@ -1809,6 +1851,40 @@ def selection_inputs(root, task, document, at, *, allow_reserved=False, pending_
     return result
 
 
+def start_consumed_lease(task, decision, *, pending_start=None, started=False):
+    """True when the reserved attempt journaled its native start intent while this lease was valid.
+
+    The lease authorizes one start. Finishing that same start after the intent (process readback,
+    publication, start receipt) is not a new dispatch: an expiry that falls while the native create
+    call is still running must not abandon the live worker (2026-12-08, hc t52). Only the in-flight
+    start may continue: the caller must present the intent token of an allocation whose native
+    process already has a saved creation receipt, or the start must already be receipted when
+    `started` is set. The check before the native run itself stays strict.
+    """
+    attempt = (task.get('attempts') or [None])[-1] or {}
+    start = attempt.get('native_start') or {}
+    saved = task.get('quota_selection') or {}
+    if (saved.get('reservation') != {'attempt': attempt.get('number'), 'nonce': attempt.get('nonce')}
+            or (saved.get('source') or {}).get('sha256') != start.get('selection_source_sha256')):
+        return False
+    if start.get('state') == 'intent':
+        token_hash = hashlib.sha256(pending_start.encode()).hexdigest() if isinstance(pending_start, str) else None
+        member = attempt.get('placement') or {}
+        if token_hash is None or token_hash != start.get('intent_token_sha256'):
+            return False
+        if member.get('state') != 'started' or not member.get('creation_receipt'):
+            return False
+    elif not (started and start.get('state') == 'started' and attempt.get('native_started') is True):
+        return False
+    try:
+        intent_at = datetime.fromisoformat(start['intent_at'])
+    except (KeyError, TypeError, ValueError):
+        return False
+    issued, expires = decision.get('issued_at'), decision.get('expires_at')
+    return (intent_at.tzinfo is not None and type(issued) is int and type(expires) is int
+            and issued <= intent_at.timestamp() < expires)
+
+
 def verify_current_selection(root, task, *, allow_reserved=False, pending_allocation=None, pending_start=None):
     """Recompute a registered, unexpired selection from its actual source and native receipts."""
     saved = task.get('quota_selection') or {}
@@ -1828,7 +1904,10 @@ def verify_current_selection(root, task, *, allow_reserved=False, pending_alloca
     old = saved.get('decision') or {}
     if (type(old.get('issued_at')) is not int or type(old.get('expires_at')) is not int
             or not old['issued_at'] <= at < old['expires_at'] or old['expires_at'] > old['issued_at'] + 60):
-        raise ValueError('quota selection lease expired or is invalid')
+        if not (type(old.get('issued_at')) is int and type(old.get('expires_at')) is int
+                and old['issued_at'] <= at and old['expires_at'] <= old['issued_at'] + 60
+                and start_consumed_lease(task, old, pending_start=pending_start)):
+            raise ValueError('quota selection lease expired or is invalid')
     current = selection_inputs(root, task, document, at, allow_reserved=allow_reserved,
                                pending_allocation=pending_allocation, pending_start=pending_start)
     decision = current['decision']
@@ -1856,7 +1935,10 @@ def advance_selection(root, task, *, pending_allocation=None, pending_start=None
     old_decision = saved.get('decision') or {}
     if (type(old_decision.get('issued_at')) is not int or type(old_decision.get('expires_at')) is not int
             or not old_decision['issued_at'] <= at < old_decision['expires_at']):
-        raise ValueError('selection transition lease expired')
+        if not (type(old_decision.get('issued_at')) is int and type(old_decision.get('expires_at')) is int
+                and old_decision['issued_at'] <= at
+                and start_consumed_lease(task, old_decision, pending_start=pending_start, started=True)):
+            raise ValueError('selection transition lease expired')
     current = selection_inputs(root, task, document, at, allow_reserved=True,
                                pending_allocation=pending_allocation, pending_start=pending_start)
     old_context, new_context = saved.get('context') or {}, current['context']
@@ -2144,6 +2226,38 @@ def settle_past_attempt(root, task, args):
                                              evidence_class=placement.LEGACY_SETTLEMENT_CLASS)
 
 
+def bind_agy_session(root, task, attempt, session):
+    """Bind a stopped agy attempt to a native session proven by that session's own transcript.
+
+    A UUID from the hook state, the resume hint or the controller is only a candidate:
+    agy.native_identity must find the frozen original and turn prompts in it, at or after the
+    reservation. Settlement and quota-interrupt share this proof. Returns the stop proof.
+    """
+    if not session or not re.fullmatch(UUID, session):
+        raise ValueError('agy settlement requires a canonical native session')
+    if not hasattr(placement, 'verify_agy_settlement'):
+        raise ValueError('agy start receipt verification is unavailable')
+    start_receipt = placement.verify_agy_settlement(root, task, attempt, session)
+    native_root = Path.home() / '.gemini' / 'antigravity-cli'
+    transcript = native_root / 'brain' / session / '.system_generated' / 'logs' / 'transcript.jsonl'
+    metadata = native_root / 'cache' / 'conversation_metadata.json'
+    first = next((a.get('original_launch_request') for a in task['attempts']
+                  if a.get('kind') == 'agy' and a.get('original_launch_request')), None)
+    if not first:
+        raise ValueError('agy original request is not frozen')
+    try:
+        identity = agy.native_identity(transcript, metadata,
+            attempt['execution_context']['execution_cwd'], first['prompt'],
+            attempt['turn_launch_request']['prompt'], attempt['created_at'],
+            reuse=attempt.get('reuse', False))
+    except OSError as error:
+        raise ValueError('agy native session evidence is unavailable') from error
+    attempt['native_session'] = session
+    attempt['identity_verified'] = {k: v for k, v in identity.items() if k != 'records'}
+    attempt['identity_verified']['start_receipt'] = start_receipt
+    return start_receipt
+
+
 def run(args, root):
     if args.command in {"project-get", "project-set"}:
         key = repository_key(args.cwd)
@@ -2162,6 +2276,8 @@ def run(args, root):
         return closable(args, root)
     if args.command == 'group-reconcile':
         return placement.reconcile_container(root,args)
+    if args.command == 'group-restore':
+        return placement.restore_group(root, args)
     if args.command == 'group-settle':
         return placement.settle_ambiguous_group(root,args)
     if args.command == "prs":
@@ -2326,6 +2442,8 @@ def run(args, root):
                 raise ValueError('active attempt execution cwd changed')
         if task.get('workspace_mode') == 'repository_write':
             placement.verify_workspace_binding(root, task, Path.home())
+    if args.command == 'attempt':
+        derived_route = admit_route(task, args)
     if ((getattr(args, 'kind', None) == 'agy') or
             (task.get('attempts') and task['attempts'][-1].get('kind') == 'agy')) and args.command in {
                 'attempt', 'launch-command', 'bind', 'worker-open', 'helper-open',
@@ -2605,7 +2723,8 @@ def run(args, root):
                         raise ValueError('selection renewal requires the verified active worker')
                 elif attempt.get('placement'):
                     member = attempt['placement']
-                    placement.verify_allocated_shell(root, task, attempt, member.get('pane'), member.get('terminal_id'))
+                    if not placement.unstarted_hc_reservation(root, task, attempt):
+                        placement.verify_allocated_shell(root, task, attempt, member.get('pane'), member.get('terminal_id'))
             at = int(datetime.now(timezone.utc).timestamp())
             proposal = selection_inputs(root, task, document, at, allow_reserved=continuing)
             outcome = proposal['decision']['outcome']
@@ -2728,6 +2847,23 @@ def run(args, root):
         task.setdefault('hc_start_reconciliations', []).append(result['reconciliation'])
         task['state'] = 'needs-user'
         event(task, 'Reconciled ambiguous hc start; owner decision required', [result['reconciliation']['receipt']])
+    elif args.command == 'recover-start':
+        if not args.owner or not task.get('attempts'):
+            raise ValueError('start recovery requires the owned current attempt')
+        result['recovery'] = placement.recover_hc_start(root, task)
+        task.setdefault('hc_start_recoveries', []).append(result['recovery'])
+        if result['recovery']['outcome'] == 'finished':
+            task['state'] = 'needs-user'
+            event(task, 'Released the group of a finished unpublished hc start; owner decision required',
+                  [result['recovery']['receipt']])
+        elif result['recovery']['outcome'] == 'unproven':
+            task['state'] = 'needs-user'
+            event(task, 'No saved proof names the worker process of ' + result['recovery']['terminal_id']
+                  + '; owner decision required', [result['recovery']['receipt']])
+        else:
+            event(task, 'Recovered hc start: ' + ('published ' if result['recovery']['layout'] == 'placed'
+                                                  else 'left without a tab ') + result['recovery']['terminal_id']
+                  + ' and wrote its start receipt', [result['recovery']['receipt']])
     elif args.command == 'interruption-inspect':
         if not args.owner or task.get('quota_policy') != 'auto-v1' or not task.get('attempts'):
             raise ValueError('interruption inspection requires an owned auto-v1 attempt')
@@ -2793,6 +2929,15 @@ def run(args, root):
                     and current.get('remainder_digest') == remainder_digest):
                 return {'task': task, 'quota_episode': current, 'already_recorded': True}
             raise ValueError('an active quota interruption already exists')
+        candidate = getattr(args, 'session_id', None)
+        if candidate is not None:
+            bound = attempt.get('native_session') or attempt.get('observed_session')
+            if harness != 'agy':
+                raise ValueError('quota interruption session binding requires an agy attempt')
+            if bound and bound != candidate:
+                raise ValueError('quota interruption session differs from the bound native session')
+            if not bound:
+                bind_agy_session(root, task, attempt, candidate)
         verifier = getattr(placement, 'verify_quota_interruption', None)
         if verifier is None:
             raise ValueError('native interruption binding verification is unavailable')
@@ -3194,27 +3339,11 @@ def run(args, root):
         elif task.get('quota_policy') == 'auto-v1':
             raise ValueError('settlement requires a verified native start and end')
         if attempt.get('kind') == 'agy':
-            session = args.session_id or attempt.get('observed_session')
-            if not session or not re.fullmatch(UUID, session):
-                raise ValueError('agy settlement requires a canonical native session')
-            if not hasattr(placement, 'verify_agy_settlement'):
-                raise ValueError('agy start receipt verification is unavailable')
-            start_receipt = placement.verify_agy_settlement(root, task, attempt, session)
-            native_end = start_receipt
-            native_root = Path.home() / '.gemini' / 'antigravity-cli'
-            transcript = native_root / 'brain' / session / '.system_generated' / 'logs' / 'transcript.jsonl'
-            metadata = native_root / 'cache' / 'conversation_metadata.json'
-            first = next((a.get('original_launch_request') for a in task['attempts']
-                          if a.get('kind') == 'agy' and a.get('original_launch_request')), None)
-            if not first:
-                raise ValueError('agy original request is not frozen')
-            identity = agy.native_identity(transcript, metadata,
-                attempt['execution_context']['execution_cwd'], first['prompt'],
-                attempt['turn_launch_request']['prompt'], attempt['created_at'],
-                reuse=attempt.get('reuse', False))
-            attempt['native_session'] = session
-            attempt['identity_verified'] = {k: v for k, v in identity.items() if k != 'records'}
-            attempt['identity_verified']['start_receipt'] = start_receipt
+            bound = attempt.get('native_session')
+            session = args.session_id or bound or attempt.get('observed_session')
+            if bound and session != bound:
+                raise ValueError('agy settlement session differs from the bound native session')
+            native_end = bind_agy_session(root, task, attempt, session)
         elif args.session_id:
             if not re.fullmatch(UUID, args.session_id):
                 raise ValueError("native session must be a UUID")
@@ -3336,6 +3465,8 @@ def run(args, root):
                     raise ValueError('retry requires verified settlement of prior worker and helpers')
             for prior in prior_task.get('attempts', []):
                 if prior.get('kind') != args.kind:
+                    if placement.verify_quota_successor(task, prior_task, prior, args.kind) is True:
+                        continue
                     verifier = getattr(placement, 'verify_legacy_reroute', None)
                     if verifier is None or verifier(root, prior_task, prior, args.kind) is not True:
                         raise ValueError('legacy reroute requires settled native quota and complete policy coverage')
@@ -3380,6 +3511,9 @@ def run(args, root):
                 raise ValueError("plan route must match the attempt route")
             if launch.get("harness") != args.kind or not launch.get("launch_ready"):
                 raise ValueError("attempt requires a ready plan for the requested harness")
+        if args.route == 'agent':
+            require_agent_fallback(root, task, lineage, previous.get('launch_plan') if args.reuse_agent
+                                   else launch if args.plan is not None else None)
         if task.get('quota_policy') == 'auto-v1' and args.kind == 'claude':
             frozen = previous.get('launch_plan') if args.reuse_agent and previous else (launch if args.plan else None)
             validate_claude_session_reservation(root, task, frozen, args.reuse_agent, previous)
@@ -3398,7 +3532,8 @@ def run(args, root):
             "kind": args.kind, "model": args.model, "reason": args.reason,
             "requested_model": args.model, "effort": args.effort,
             "observed_model": None, "observed_effort": None,
-            "route": args.route, "plan": plan, "profile": args.profile, "session": None,
+            "route": args.route, "route_decision": derived_route,
+            "plan": plan, "profile": args.profile, "session": None,
             "pane": None, "created_at": now(),
             # Goes into the brief; every inbox message must carry it.
             "nonce": secrets.token_hex(8),
@@ -3412,6 +3547,8 @@ def run(args, root):
                                   "artifact_roots": [str(task_path(root, task['id']).parent), task['cwd']],
                                   "read_scope_before": read_scope},
         }
+        if args.route == 'agent':
+            attempt['route_decision'] = {**derived_route, 'agent_reason': args.reason}
         if agy_plan:
             attempt['default_plan'], attempt['default_launch_plan'] = agy_plan
         if args.reuse_agent:
@@ -3746,7 +3883,9 @@ def run(args, root):
                 and (task.get('attempts') or [{}])[-1].get('binding_state') == 'allocated_not_started'):
             raise ValueError('allocated shell has not started a native worker')
         if task.get('quota_policy') == 'auto-v1' and args.state in {'running', 'reviewing', 'accepted'}:
-            verifier = getattr(placement, 'verify_started_attempt', None)
+            # Acceptance judges finished work: it needs the recorded start, not a live worker in its place.
+            verifier = getattr(placement, 'verify_started_receipt' if args.state == 'accepted'
+                               else 'verify_started_attempt', None)
             if not task.get('attempts') or verifier is None or verifier(root, task, task['attempts'][-1]) is not True:
                 raise ValueError('native start proof is unavailable for this state')
         if args.state == 'accepted' and task.get('denied_operations') and task.get('attempts'):

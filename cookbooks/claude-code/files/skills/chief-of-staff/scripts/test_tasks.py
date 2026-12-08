@@ -1,4 +1,4 @@
-from test_quota import legacy_new_args
+from test_quota import fixture_caller, legacy_new_args
 import tasks as task_api
 import hashlib
 """Exercise ledger guarantees through the same CLI used by both harnesses."""
@@ -28,7 +28,8 @@ class TasksTest(unittest.TestCase):
         for path in (home / '.codex/config.toml', home / '.agents/codex-homes/dev/config.toml'):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(trust)
-        self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=self.tmp.name + "/state")
+        self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=self.tmp.name + "/state",
+                        COS_CALLER_CONTEXT=fixture_caller(self.tmp.name, "/socket#w1:p1"))
         self.task = self.call("new", "--owner", "/socket#w1:p1", "--topic", "A topic",
                               "--cwd", self.tmp.name, "--scope", "Local edits only",
                               "--acceptance", "Actual test passes", "--contract", "legacy")["task"]["id"]
@@ -203,10 +204,15 @@ class TasksTest(unittest.TestCase):
         path.write_text(json.dumps({"route": route, "harness": "codex", "launch_ready": True}))
         return str(path)
 
-    def test_default_route_preserves_legacy_callers(self):
+    def test_omitted_route_is_derived_and_explicit_legacy_route_is_kept(self):
         attempt = self.attempt('claude')
-        self.assertEqual(attempt["route"], "herdr")
+        self.assertEqual(attempt["route"], "herdr1")
         self.assertIsNone(attempt["plan"])
+        self.update("reviewing")
+        self.update("retry")
+        legacy = self.call("attempt", self.task, "--profile", "dev", "--kind", "claude", "--model", "default",
+                           "--reason", "Old caller", "--route", "herdr")["attempt"]
+        self.assertEqual((legacy["route"], legacy["route_decision"]["route"]), ("herdr", "herdr1"))
 
     def test_reuse_inherits_plan_when_omitted_or_identical(self):
         plan = self.plan_file()
@@ -229,6 +235,7 @@ class TasksTest(unittest.TestCase):
         self.assertIsNone(self.reserve_route("herdr1", "--reuse-agent")["attempt"]["plan"])
 
     def test_reuse_cannot_replace_plan_or_route(self):
+        fixture_caller(self.tmp.name, "/socket#w1:p1", "hc")
         self.reserve_route("hc", "--plan", self.plan_file(route="hc"))
         self.retry_route()
         error = self.reserve_route("hc", "--reuse-agent", "--plan",

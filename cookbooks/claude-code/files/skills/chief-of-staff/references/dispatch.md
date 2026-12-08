@@ -283,7 +283,7 @@ depart from. For example: `--reason "Research, many sources / agy; using Codex
 because the source exists only there"`.
 
 Record the choice with `attempt --kind ... --model ... --effort ...
---profile <profile> --route <hc|herdr1|agent> [--plan <absolute-launch-plan.json>]
+--profile <profile> [--route <derived-route|agent>] [--plan <absolute-launch-plan.json>]
 --reason ... --owner ...` (the reason names
 the table row and any escalation). Record observed values only from evidence:
 
@@ -296,7 +296,9 @@ the table row and any escalation). Record observed values only from evidence:
     with `-- --session-id <new-uuid>` names the file in advance. `observe`
     reads `.message.model` and the top-level `.effort` of each assistant entry
     written since the attempt was reserved, skipping `<synthetic>` and
-    sidechain entries.
+    sidechain entries. A `cwd` below the launch directory (after the
+    worker's own `cd`) is accepted only when every level is a real directory
+    of the same checkout: no symlink, no nested `.git`.
   - Codex: `~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<session-id>.jsonl`
     (local date). `observe` reads `.payload.model` and `.payload.effort` of each
     `turn_context` entry written since the attempt was reserved; Codex 0.166+
@@ -313,7 +315,7 @@ the table row and any escalation). Record observed values only from evidence:
   pane. Two workers launched with the same prompt in the same directory during
   the same attempt are indistinguishable, so give each launch a distinct
   prompt (the task-specific brief path already does).
-- Agent-tool route: `attempt --route agent`, then `bind --session
+- Agent-tool route (conditional fallback, profiles.md): `attempt --route agent --plan <plan>`, then `bind --session
   <returned-native-agent-id>` rather than inventing a pane. A synchronous Agent
   call returns its id only when the worker finishes, so bind and record
   `running` then, with a note saying so. Then run `observe <task-id> --owner <owner> --transcript <path>` on

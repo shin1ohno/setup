@@ -1,17 +1,19 @@
 # Herdr 2 (`hc`) route
 
-Load when the owner approves the Herdr 2 (`hc` / `herdr-core`) route for this
-session. Everything below was observed on pro-dev on 2026-11-07. Check the
+Load when the controller runs in a Herdr 2 (`hc` / `herdr-core`) terminal.
+Everything below was observed on pro-dev on 2026-11-07. Check the
 installed `hc --help` and the `herdr-core` skill before relying on any flag.
 
 For `agy` controllers and `agy` workers on local `hc` (start constraints,
 caller `harness`, Stop guard, worker state hooks, `VARIANTS`, launch and
 retirement), see [references/agy.md](agy.md).
 
-## Approval and identity
+## Route and identity
 
-The `hc` route is not a default. The owner approves it in each session; without
-that approval use the Herdr 1 route in `herdr1-route.md`.
+The route is derived, never chosen or asked. A controller verified as
+`hc-foreground-ancestry` uses `hc`; one verified in a Herdr 1 pane uses
+`herdr1`. If verification fails, dispatch is blocked. Never switch between
+`hc` and `herdr1` as a fallback. Order and stops: profiles.md ("Route derivation").
 
 Herdr 1 panes and Herdr 2 terminals are separate systems: a pane ID is not a
 terminal ID, and neither CLI controls the other's processes. A session running
@@ -61,6 +63,58 @@ recipe before `bind` or `observe`. A lost response is `start_unknown`: use
 `tasks.py reconcile-start <task> --owner <owner>` to inspect the same
 allocation; do not retry or invent a missing creation receipt. A matched
 process without the original response remains `needs-user`.
+
+The 60-second selection lease must hold when the start intent is journaled.
+If it ends while `hc run` is still creating that worker, worker-open finishes
+the same start (publication, readback, start receipt) and keeps the
+reservation, but the expired lease authorizes nothing else: renew it with
+`tasks.py quota --selection-file` before `bind`. A live hc terminal without a
+tab in the document has not moved; it does not displace its group.
+
+Right after `hc run`, worker-open saves which process it started (PID, start
+time, executable) as `placement-<n>/<allocation>.process.json`. The start receipt
+and any recovery must match that process: the terminal can later show another one
+with the same binary and arguments.
+
+When worker-open stopped after `hc run` returned its creation receipt but before
+the start receipt (an older ledger, a crash, or a refused or timed-out
+publication), the attempt is an intent or `start_unknown`. Register the same
+selection request again if the attempt lost it, then run
+`tasks.py recover-start <task> --owner <owner>` from the controller, with the
+PATH that opened it. It edits no JSON by hand and runs, kills or moves nothing.
+It refuses unless the start intent, its lineage order, the creation receipt, the
+registry entry, the frozen recipe and the exact hc terminal identity all match,
+and any group displacement is exactly this unpublished terminal. A live worker
+whose hc status is `idle` or `done` must also pass the native process readback
+against the intent's executable and boot ticks, and be the saved process. The
+`outcome` field of the result tells what happened:
+
+- `started`: the worker has its start receipt and `start` journal entry, and gets
+  the reservation back when the registered request is unchanged. A worker that was
+  never published gets its reserved tab. A publication that timed out is never
+  repeated: `layout` is `placed` if the write arrived, otherwise `absent`, and the
+  worker runs on without a tab.
+- `unproven`: the worker is live but has no saved process, as in every start that
+  stopped under an older ledger. Nothing is adopted, published or released; the
+  task becomes `needs-user`. Do not write the proof by hand. If the group is
+  displaced, see `group-restore` under Cleanup.
+- `finished`: the terminal ended unpublished. Only its group returns to ready; the
+  attempt stays `start_unknown` and the task becomes `needs-user`.
+
+Each writes `hc-start-recovery-*.json` in the task directory. A `working` or
+`blocked` terminal is refused, so retry after its turn ends. After `started`, run
+`update --state running --evidence <receipt>`, then `observe` and `receive`; the
+attempt keeps the pane that worker-open recorded, so it needs neither a selection
+renewal nor a `bind`. If recover-start stops partway, a second run never repeats
+the document write or the start receipt. It refuses once the publication was
+confirmed or a start receipt exists, and the attempt stays `start_unknown` for an
+owner decision.
+
+A native installer may re-point the recipe program (`claude` on PATH) while
+started workers still run the old binary. Their checks then use the binary their
+start receipt proved, and the process must still run exactly that file; a
+selection registered after the update may name the binary the program resolves
+to now. New starts always use the current resolution.
 A missing ready profile retains the documented `source: legacy-native` fallback:
 record its reason, kind/model/effort/profile, explicit native flags, cwd and the
 same four launch fields. That fallback cannot satisfy a profile-isolation criterion.
@@ -111,6 +165,13 @@ conflict rereads/reapplies the same intent, at most three times. A timeout reads
 back before resolution; transport failure never causes another native run.
 Started terminals/receipts remain recorded and require a watcher even when
 publication fails: read tasks.py show and arm that recorded address immediately.
+
+The layout shows a terminal; it does not identify one. A terminal whose leaf was
+never published or was dropped by the app keeps its binding, and its exact hc
+identity is enough to verify, settle or interrupt it. Only a leaf in another
+space or tab means that the worker moved. For `auto-v1`, `update --state running`
+and `reviewing` need the live worker. `accepted` needs the passing check, the
+verified controller as caller and the recorded start; the worker may have finished.
 
 An attached consuming UI is required to verify placement/geometry/focus. Labels
 or a terminal-list exit code alone are synthetic/API evidence, never UI proof.
@@ -252,6 +313,22 @@ and displaced groups preserve all bindings/receipts; explicit group-reconcile,
 group-settle for an ambiguous creation that left nothing, and subsequent new
 generations follow herdr1-route.md. Old active allocations do
 not restart automatically.
+
+A displaced group whose `drift` in `worker-spaces.json` has a null `workspace_id`
+and `tab_id` did not move: an earlier version recorded a live worker without a
+leaf this way. Its verified creator returns it to service with:
+
+```text
+python3 <skill>/scripts/tasks.py group-restore --owner <verified-owner> --hc-session <s> \
+  --group-key <full-key> --generation <n>
+```
+
+This repeats every group check on a fresh inventory, changes no terminal or
+layout, and keeps the old record under `restorations`. It refuses any other
+displacement; use group-reconcile for those.
+
+A `worker-open` that the displaced group refused has created nothing. Register
+its same selection file again with `quota`, then repeat `worker-open`.
 
 A later correction reserves `attempt --reuse-agent` with the same recorded
 harness/model/effort/profile/route and creates a new terminal. Resume the recorded

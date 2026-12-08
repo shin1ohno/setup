@@ -1,4 +1,4 @@
-from test_quota import legacy_new_args
+from test_quota import fixture_caller, legacy_new_args
 """No worker launch: observe model/effort from synthetic herdr-route session logs.
 
 Fixtures carry only the fields the parser reads (type, timestamp, session and
@@ -35,6 +35,7 @@ class HerdrObserveTest(unittest.TestCase):
             path.write_text(trusted)
         self.owner = "hc:default#t1"
         self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=str(base / "state"))
+        self.base = base
         result = self.call("new", "--owner", self.owner, "--topic", "Fixture",
                            "--cwd", str(self.root), "--scope", "fixture only",
                            "--acceptance", "fixture check")
@@ -58,6 +59,7 @@ class HerdrObserveTest(unittest.TestCase):
     def start(self, kind="claude", model="sonnet", effort="medium", bind=True, route="herdr", plan=None):
         if kind == 'codex' and route == 'herdr' and plan is None:
             route = 'herdr1'
+        self.env['COS_CALLER_CONTEXT'] = fixture_caller(self.base, self.owner, 'hc' if route == 'hc' else 'herdr1')
         self.mutate("attempt", "--profile", "dev", "--kind", kind, "--model", model, "--effort", effort,
                     "--reason", "fixture", "--route", route,
                     *(["--plan", str(plan)] if plan else []))
