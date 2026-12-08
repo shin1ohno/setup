@@ -38,7 +38,9 @@ STUB_HC = textwrap.dedent('''\
         print(json.dumps({"error": {"kind": "not_found", "message": "no terminal"}}))
         sys.exit(0)
     if args[0] == "get":
-        out = {"address": term["address"], "state": term["state"], "name": term["name"]}
+        out = {"address": term["address"], "state": term["state"], "name": term["name"],
+               "created_ms": term.get("created_ms", 1796664726510), "parent": term.get("parent", "t1"),
+               "labels": term.get("labels", {}), "keep": False}
         if term["state"] == "live":
             out["status"] = {"state": term["status"]}
         print(json.dumps(out))
@@ -60,6 +62,26 @@ STUB_TASKS = textwrap.dedent('''\
     root = os.environ["STUB_ROOT"]
     with open(os.path.join(root, "calls.log"), "a") as log:
         log.write(json.dumps(["tasks.py"] + sys.argv[1:]) + "\\n")
+    if sys.argv[1] == "retirable":
+        # Answers for the terminal in terminal.json; retirable-mode (JSON) can lie about the class,
+        # name another task, fail, or change the terminal right after answering (a race).
+        path = os.path.join(root, "terminal.json")
+        term = json.load(open(path))
+        spec_path = os.path.join(root, "retirable-mode")
+        spec = json.load(open(spec_path)) if os.path.exists(spec_path) else {}
+        if spec.get("exit"):
+            print(json.dumps({"error": "hc unreachable"}), file=sys.stderr)
+            sys.exit(1)
+        labels = term.get("labels", {})
+        kind = ("retire-outside" if labels.get("cos.ledger") == "outside"
+                else "retire-finished" if term["state"] == "finished" else "retire-now")
+        row = {"address": term["address"], "name": term["name"], "class": spec.get("class", kind),
+               "task_id": spec.get("task_id", os.environ["STUB_TASK"]),
+               "created_ms": term.get("created_ms", 1796664726510), "root": spec.get("root", os.environ["COS_STATE_DIR"])}
+        term.update(spec.get("after", {}))
+        json.dump(term, open(path, "w"))
+        print(json.dumps({"terminals": [row]}))
+        sys.exit(0)
     mode = open(os.path.join(root, "prune-mode")).read().strip()
     if mode == "ok":
         print(json.dumps({"publication": {"applied": True}, "retained_anchor": "t2", "receipt": {"pane": "t9"}}))
@@ -94,12 +116,17 @@ class RetireWorkerTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_script(self, state="live", status="done", name=f"cos-{TASK}-1",
-                   prune="ok", ignore_kill=False, ignore_rm=False, args=None):
+                   prune="ok", ignore_kill=False, ignore_rm=False, args=None, terminal=None, retirable=None):
         (self.root / "terminal.json").write_text(json.dumps(dict(
             address=ADDRESS, state=state, status=status, name=name,
-            ignore_kill=ignore_kill, ignore_rm=ignore_rm)))
+            ignore_kill=ignore_kill, ignore_rm=ignore_rm, **(terminal or {}))))
         (self.root / "prune-mode").write_text(prune)
-        env = dict(os.environ, STUB_ROOT=str(self.root), RETIRE_WORKER_WAIT_S="2",
+        mode = self.root / "retirable-mode"
+        if retirable is None:
+            mode.unlink(missing_ok=True)
+        else:
+            mode.write_text(json.dumps(retirable))
+        env = dict(os.environ, STUB_ROOT=str(self.root), RETIRE_WORKER_WAIT_S="2", STUB_TASK=TASK,
                    COS_STATE_DIR=str(self.root / "state"),
                    PATH=str(self.root / "bin") + os.pathsep + os.environ.get("PATH", ""))
         env.pop("HC_SOCKET", None)
@@ -239,6 +266,138 @@ class RetireWorkerTest(unittest.TestCase):
                 result, calls = self.run_script(args=args)
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(calls, [])
+
+    # --- The pre-kill retirable check (plan 87a217115737471b, T19-T21) ---------------------
+
+    def assert_nothing_changed(self, result, calls):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refused", result.stderr)
+        for verb in ("kill", "placement-prune", "rm"):
+            self.assertNotIn(verb, self.verbs(calls))
+        self.assert_not_removed(calls)
+
+    def test_t19_retirable_ambiguous_or_another_task_refuses_before_kill(self):
+        for spec in ({"class": "ambiguous"}, {"class": "unrecorded"}, {"class": "retire-now", "task_id": "fedcba9876543210"},
+                     {"exit": True}):
+            with self.subTest(retirable=spec):
+                (self.root / "calls.log").write_text("")
+                result, calls = self.run_script(retirable=spec)
+                self.assert_nothing_changed(result, calls)
+                self.assertEqual(self.verbs(calls), ["get", "retirable"])
+                retirable = calls[1]
+                self.assertEqual(retirable, ["tasks.py", "retirable", "--owner", OWNER, "--hc-session", SESSION,
+                                             "--address", ADDRESS])
+
+    def test_t20_foreign_working_or_gate_blocked_is_refused_before_any_change(self):
+        for kind in ("foreign", "working", "orphan", "gate-blocked:observe", "anchor", "retire-outside"):
+            with self.subTest(retirable=kind):
+                (self.root / "calls.log").write_text("")
+                result, calls = self.run_script(retirable={"class": kind})
+                self.assert_nothing_changed(result, calls)
+
+    def test_t21_status_or_identity_change_after_the_check_is_refused_before_kill(self):
+        """Race R1/R3: retirable answered retire-now, then the worker resumed or was replaced."""
+        for after in ({"status": "working"}, {"status": "blocked"}, {"created_ms": 1},
+                      {"name": f"cos-{TASK}-2"}):
+            with self.subTest(after=after):
+                (self.root / "calls.log").write_text("")
+                result, calls = self.run_script(retirable={"after": after})
+                self.assert_nothing_changed(result, calls)
+                self.assertEqual(self.verbs(calls), ["get", "retirable", "get"])
+
+    def test_t21_retire_worker_sets_the_ledger_root_retirable_read(self):
+        root = self.root / "state-v2"
+        log = self.root / "env.log"
+        (self.root / "skill" / "scripts" / "tasks.py").write_text(
+            STUB_TASKS.replace('\nmode = open(', '\nopen(os.path.join(root, "env.log"), "a").write(os.environ["COS_STATE_DIR"] + "\\n")\nmode = open(', 1))
+        result, calls = self.run_script(retirable={"root": str(root)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.read_text().splitlines(), [str(root)])
+
+    # --- Outside-ledger workers: retire-worker.sh --outside (T22-T26) ----------------------
+
+    OUTSIDE = dict(labels={"cos.ledger": "outside", "cos.task": "730a45bb056846a9", "cos.outcome": "accepted"},
+                   parent="t1")
+
+    def run_outside(self, labels=None, parent="t1", state="live", status="done", retirable=None):
+        terminal = dict(self.OUTSIDE, parent=parent)
+        if labels is not None:
+            terminal["labels"] = labels
+        return self.run_script(state=state, status=status, name="cos-rs-s44rv-oob", terminal=terminal,
+                               retirable=retirable, args=["--outside", OWNER, SESSION, ADDRESS])
+
+    def test_t22_outside_happy_path_kills_waits_removes_and_never_prunes(self):
+        result, calls = self.run_outside()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        verbs = self.verbs(calls)
+        self.assertEqual(verbs[:3], ["get", "retirable", "get"])
+        self.assertLess(verbs.index("kill"), verbs.index("rm"))
+        self.assertEqual(verbs[-2:], ["rm", "get"])
+        self.assertNotIn("placement-prune", verbs)
+        self.assertTrue(all(c[1] == SESSION for c in calls if c[0] == "hc"))
+        self.assertIn("retired-outside: " + ADDRESS, result.stdout)
+        self.assertIn("730a45bb056846a9", result.stdout)
+        (self.root / "calls.log").write_text("")
+        finished, calls = self.run_outside(state="finished", status=None)
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertEqual(self.verbs(calls), ["get", "retirable", "get", "rm", "get"])
+
+    def assert_outside_control(self):
+        """Positive control: the same fixture with every gate satisfied retires."""
+        result, calls = self.run_outside()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("rm", self.verbs(calls))
+        (self.root / "calls.log").write_text("")
+
+    def test_t23_outside_without_an_outcome_label_is_refused(self):
+        self.assert_outside_control()
+        for retirable in (None, {"class": "outside-open"}, {"class": "retire-outside"}):
+            for outcome in (None, "merged"):
+                with self.subTest(retirable=retirable, outcome=outcome):
+                    (self.root / "calls.log").write_text("")
+                    labels = {"cos.ledger": "outside", "cos.task": "x"}
+                    if outcome:
+                        labels["cos.outcome"] = outcome
+                    result, calls = self.run_outside(labels=labels, retirable=retirable or {"class": "retire-outside"})
+                    self.assert_nothing_changed(result, calls)
+
+    def test_t24_outside_of_another_parent_is_refused(self):
+        self.assert_outside_control()
+        for retirable in ({"class": "foreign"}, {"class": "retire-outside"}):
+            with self.subTest(retirable=retirable):
+                (self.root / "calls.log").write_text("")
+                result, calls = self.run_outside(parent="t7", retirable=retirable)
+                self.assert_nothing_changed(result, calls)
+
+    def test_t25_outside_with_an_allocation_tab_or_role_label_is_refused(self):
+        self.assert_outside_control()
+        for extra in ({"cos.allocation": "a"}, {"herdr.tab": "cos-tab-a"}, {"cos.role": "helper"}):
+            with self.subTest(label=extra):
+                (self.root / "calls.log").write_text("")
+                labels = dict(self.OUTSIDE["labels"], **extra)
+                result, calls = self.run_outside(labels=labels, retirable={"class": "retire-outside"})
+                self.assert_nothing_changed(result, calls)
+
+    def test_t26_outside_while_working_is_refused_before_any_change(self):
+        for status in ("working", "blocked", "unknown"):
+            with self.subTest(status=status):
+                (self.root / "calls.log").write_text("")
+                result, calls = self.run_outside(status=status)
+                self.assert_nothing_changed(result, calls)
+                self.assertEqual(self.verbs(calls), ["get"])
+
+    def test_t22_outside_arguments_and_ledger_classes_are_refused(self):
+        for args in (["--outside", OWNER, SESSION], ["--outside", "hc:other#t1", SESSION, ADDRESS],
+                     ["--outside", "/socket#w1:p1", SESSION, ADDRESS]):
+            with self.subTest(args=args):
+                result, calls = self.run_script(args=args)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(calls, [])
+        for kind in ("retire-now", "retire-finished", "outside-open"):
+            with self.subTest(retirable=kind):
+                (self.root / "calls.log").write_text("")
+                result, calls = self.run_outside(retirable={"class": kind})
+                self.assert_nothing_changed(result, calls)
 
 
 if __name__ == "__main__":
