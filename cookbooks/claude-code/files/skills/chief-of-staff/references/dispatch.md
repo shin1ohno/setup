@@ -283,7 +283,7 @@ depart from. For example: `--reason "Research, many sources / agy; using Codex
 because the source exists only there"`.
 
 Record the choice with `attempt --kind ... --model ... --effort ...
---profile <profile> --route <hc|herdr1|agent> [--plan <absolute-launch-plan.json>]
+--profile <profile> [--route <derived-route|agent>] [--plan <absolute-launch-plan.json>]
 --reason ... --owner ...` (the reason names
 the table row and any escalation). Record observed values only from evidence:
 
@@ -313,7 +313,7 @@ the table row and any escalation). Record observed values only from evidence:
   pane. Two workers launched with the same prompt in the same directory during
   the same attempt are indistinguishable, so give each launch a distinct
   prompt (the task-specific brief path already does).
-- Agent-tool route: `attempt --route agent`, then `bind --session
+- Agent-tool route (conditional fallback, profiles.md): `attempt --route agent --plan <plan>`, then `bind --session
   <returned-native-agent-id>` rather than inventing a pane. A synchronous Agent
   call returns its id only when the worker finishes, so bind and record
   `running` then, with a note saying so. Then run `observe <task-id> --owner <owner> --transcript <path>` on

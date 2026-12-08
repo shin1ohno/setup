@@ -1,4 +1,4 @@
-from test_quota import legacy_new_args
+from test_quota import fixture_caller, legacy_new_args
 """No worker launch: validate new contracts and old persisted tasks through CLI."""
 import json
 import os
@@ -28,7 +28,8 @@ class EnvelopeTest(unittest.TestCase):
         for path in (home / '.codex/config.toml', home / '.agents/codex-homes/dev/config.toml'):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(trust)
-        self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=str(self.root / "state"))
+        self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=str(self.root / "state"),
+                        COS_CALLER_CONTEXT=fixture_caller(self.root, self.owner))
         result = self.call("new", "--owner", self.owner, "--topic", "Fixture",
                            "--cwd", str(self.root), "--scope", "fixture only",
                            "--acceptance", "fixture check")

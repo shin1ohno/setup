@@ -287,6 +287,15 @@ gate('G18-registry-publication-state','open_allocation',"member['publication_sta
 gate('G18-unique-publication-state','recorded_publication_state',"len(saved)!=1",'test_hc_publication_journal_requires_unique_member')
 
 
+gate('G40-derived-route','admit_route',"requested not in {derived['route'], 'agent'}",'test_attempt_refuses_a_route_other_than_the_derived_one_before_reservation',module='tasks.py')
+gate('G40-caller','admit_route',"placement.caller_proof(task['owner'])",'test_attempt_refuses_an_unverified_or_foreign_controller_on_every_route',"placement.native([sys.executable, 'caller', 'resolve'])",'tasks.py')
+gate('G40-proof-method','derive_route',"proof.get('verified') is not True",'test_route_is_derived_only_from_a_resolved_proof')
+gate('G40-agent-start','require_agent_fallback',"any(terminal_start_attempted(attempt) for attempt in prior.get('attempts', []))",'test_agent_fallback_is_refused_after_a_terminal_start_was_attempted',module='tasks.py')
+gate('G40-agent-plan','require_agent_fallback',"(plan or {}).get('launch_ready') is not True",'test_agent_fallback_needs_every_condition',module='tasks.py')
+gate('G40-agent-pane','require_agent_fallback',"task.get('fresh_worker')",'test_agent_fallback_needs_every_condition',module='tasks.py')
+text_gate('G40-hc-machine',C+'scripts/placement.py',"    if crossed:\n","    if False:\n",P+'test_hc_controller_cannot_open_a_saved_herdr1_machine')
+
+
 def mutate(source,row):
     if row['function']=='text':
         if source.count(row['old'])!=1:raise ValueError(row['id']+': expected one production text match')

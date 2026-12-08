@@ -1,4 +1,4 @@
-from test_quota import legacy_new_args
+from test_quota import fixture_caller, legacy_new_args
 import tasks as task_api
 import hashlib
 """Exercise ledger guarantees through the same CLI used by both harnesses."""
@@ -28,7 +28,8 @@ class TasksTest(unittest.TestCase):
         for path in (home / '.codex/config.toml', home / '.agents/codex-homes/dev/config.toml'):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(trust)
-        self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=self.tmp.name + "/state")
+        self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=self.tmp.name + "/state",
+                        COS_CALLER_CONTEXT=fixture_caller(self.tmp.name, "/socket#w1:p1"))
         self.task = self.call("new", "--owner", "/socket#w1:p1", "--topic", "A topic",
                               "--cwd", self.tmp.name, "--scope", "Local edits only",
                               "--acceptance", "Actual test passes", "--contract", "legacy")["task"]["id"]

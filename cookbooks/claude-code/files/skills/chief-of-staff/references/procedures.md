@@ -215,16 +215,17 @@ verified controller and target. New workers, reviewers, resumes and authorized
 helpers receive separate tabs in the recorded dedicated workspace/space for that
 controller and target. Running legacy workers remain in their original places.
 
-Prepare a launch plan with `bin/worker-profile prepare --route <hc|agent|herdr1>`
-and use it when `launch_ready: true`; preserve the documented native fallback
+Prepare a launch plan with `bin/worker-profile prepare --route <derived-route>`
+(profiles.md, "Route derivation") and use it when `launch_ready: true`; preserve the documented native fallback
 and record its reason. Reports and the Stop hook write files; new workers never
 type into controller input. Individual settled retirement remains separate from
 the read-only `closable --containers` preview: the build never bulk-closes a
 group or retires its anchor.
 
 The profile-isolated Agent route (`subagent_type: profile-<profile>`) is used
-only when the attempt's Claude launch plan says `launch_ready: true` (prepared
-with `--route agent`); a missing tool or unsupported isolation capability blocks
+only as the fallback of profiles.md ("Route derivation"), when all its conditions
+hold, including a Claude plan with `launch_ready: true` (prepared with
+`--route agent`); a missing tool or unsupported isolation capability blocks
 that route, not permission checks.
 
 ### Helper delegation

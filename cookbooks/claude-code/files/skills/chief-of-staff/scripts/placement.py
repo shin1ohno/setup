@@ -874,6 +874,20 @@ def proof_owner(proof):
     return proof.get('owner') or (str(proof.get('socket', ''))+'#'+str(proof.get('pane_id', '')))
 
 
+ROUTE_BY_METHOD = {'hc-foreground-ancestry': ('hc', 'server'),
+                   'foreground-ancestry': ('herdr1', 'session'),
+                   'foreground-resume-session': ('herdr1', 'session')}
+
+
+def derive_route(proof):
+    """Turn a resolved caller proof into the only local terminal route it permits."""
+    route, field = ROUTE_BY_METHOD.get(proof.get('method'), (None, None))
+    session = proof.get(field) if field else None
+    if proof.get('verified') is not True or not isinstance(session, str) or not session:
+        raise ValueError('no worker route: the controller is unverified or used an unsupported proof method')
+    return dict(route=route, session=session, owner=proof_owner(proof), method=proof['method'])
+
+
 def target_native(target, *args, raw=False):
     if target['route'] == 'hc':
         if 'HC_SOCKET' in os.environ:
@@ -2969,6 +2983,12 @@ def open_allocation(root, task, args, save_task):
     route = 'herdr1' if attempt.get('route', 'herdr') == 'herdr' else attempt['route']
     if route != backend.target['route']:
         raise ValueError('allocation route differs from reserved attempt')
+    # Local adapters already require the controller's own endpoint, so only a saved machine can cross here.
+    # A helper may hold a visual proof, which authenticates Herdr 1 but derives no route.
+    crossed = (backend.target['machine_id'] and backend.proof.get('method') == 'hc-foreground-ancestry' if helper
+               else derive_route(backend.proof)['route'] != backend.target['route'])
+    if crossed:
+        raise ValueError('an hc controller cannot dispatch to a saved Herdr 1 machine')
     if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Hc) and helper:
         raise ValueError('hc helper native-start verification is unavailable')
     recipe = launch_recipe(root, task, attempt, args, helper, authorization)
