@@ -2030,6 +2030,24 @@ class PlacementTest(unittest.TestCase):
         registry_path.write_bytes(context['registry_raw'])
         self.assertEqual(self.recover(task)['recovery']['outcome'], 'finished')
 
+    def assert_recovery_keeps_a_foreign_rewrite(self, task):
+        """Another writer hands the task over while recover-start proves the process: refuse, keep it."""
+        import placement
+        path, original = self.root / task / 'task.json', placement.attest_live_process
+        before, rewritten = path.read_bytes(), []
+        def attest(*args, **kwargs):
+            proof = original(*args, **kwargs)
+            if not rewritten:
+                tasks.save_task(self.root, dict(tasks.read_task(self.root, task), owner='hc:fixture#t9'))
+                rewritten.append(path.read_bytes())
+            return proof
+        with patch.object(placement, 'attest_live_process', attest):
+            self.assert_refused('recovery owner, attempt or allocation changed', lambda: tasks.run(
+                tasks.parser().parse_args(['recover-start', task, '--owner', self.owner]), self.root))
+        self.assertEqual([path.read_bytes()], rewritten)
+        self.assertEqual(list((self.root / task).glob('placement-*/*.start.json')), [])
+        path.write_bytes(before)
+
     def test_hc_start_recovery_rechecks_its_ledger_before_publication(self):
         import placement
         context = self.recovery_ready_state()
@@ -2049,6 +2067,8 @@ class PlacementTest(unittest.TestCase):
         member = next(m for m in group['members'] if m['allocation_id'] == context['allocation'])
         self.assertEqual(member['publication_state'], 'started')
         writes, _started = self.recovery_writes(context)
+        # Without a tab there is no publication to recheck before; the start receipt is the first write.
+        self.assert_recovery_keeps_a_foreign_rewrite(task)
         recovery = self.must_run('recover-start', task, '--owner', self.owner)['recovery']
         self.assertEqual((recovery['outcome'], recovery['layout']), ('started', 'absent'))
         self.assertEqual(self.recovery_writes(context), (writes, True))
@@ -4944,6 +4964,7 @@ for line in sys.stdin:
         world.terminals[pane]['foreground']['pid'] = state['processes'][0].pid
         # The write that timed out was applied after all.
         world.doc = state['lost']
+        self.assert_recovery_keeps_a_foreign_rewrite(task)
         recovery = self.must_run('recover-start', task, '--owner', self.owner)['recovery']
         self.assertEqual((recovery['outcome'], recovery['layout']), ('started', 'placed'))
         self.assertEqual(self.native_mutations(world), before)

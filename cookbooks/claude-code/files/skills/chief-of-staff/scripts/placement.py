@@ -3152,13 +3152,15 @@ def recover_hc_start(root, task):
         process, outcome = None, 'finished'
     else:
         raise ValueError('recovery terminal is neither live nor an unpublished finished terminal')
-    def recheck():
+    def recheck_ledger():
         current = json.loads(read_bytes(Path(root) / task['id'] / 'task.json'))
         latest = (current.get('attempts') or [{}])[-1]
         if (current.get('owner') != task['owner'] or owner_epoch(current) != owner_epoch(task)
                 or latest.get('number') != attempt['number'] or latest.get('nonce') != attempt['nonce']
                 or latest.get('placement') != member or latest.get('native_start') != start):
             raise ValueError('recovery owner, attempt or allocation changed')
+    def recheck():
+        recheck_ledger()
         if (backend.verify_terminal(member).get('state') != 'live'
                 or attest() != process):
             raise ValueError('recovery process changed before publication')
@@ -3179,6 +3181,8 @@ def recover_hc_start(root, task):
                 raise ValueError('recovery publication readback differs')
         if attest() != process:
             raise ValueError('recovery process changed during publication')
+        # The publication callback runs only before a document write, and not every recovery writes one.
+        recheck_ledger()
         start_doc = {'schema': 'hc-native-start-v1', 'task': task['id'], 'attempt': attempt['number'],
                      'nonce': attempt['nonce'], 'allocation_id': member['allocation_id'],
                      'terminal_id': member['terminal_id'], 'created_ms': member['created_ms'],

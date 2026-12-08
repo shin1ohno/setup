@@ -271,6 +271,13 @@ SPACE='test_hc_start_recovery_refuses_controller_space_and_listed_or_published_f
 gate('X11-recover-controller-space','recover_hc_start',"group['workspace_id'] in controller_spaces(root, backend, inventory)",SPACE)
 gate('X12-recover-pane-in-document','recover_hc_start',"publication == 'not-started' and member['pane'] in inventory['panes']",SPACE)
 gate('X13-recover-recheck-ledger','recover_hc_start',"current.get('owner') != task['owner'] or owner_epoch(current) != owner_epoch(task) or latest.get('number') != attempt['number'] or latest.get('nonce') != attempt['nonce'] or latest.get('placement') != member or latest.get('native_start') != start",'test_hc_start_recovery_rechecks_its_ledger_before_publication')
+# The ledger is read again before the document write and, on every path, before the start receipt.
+RECHECK="        recheck_ledger()\n        start_doc = {"
+LEDGER=P+'test_hc_start_recovery_rechecks_its_ledger_before_publication'
+text_gate('X13-recheck-before-write',C+'scripts/placement.py',"            backend.dispatch_recheck = recheck\n","",LEDGER)
+text_gate('X13-recheck-without-tab',C+'scripts/placement.py',RECHECK,RECHECK.replace('recheck_ledger()',"if result['layout'] == 'placed': recheck_ledger()"),LEDGER)
+text_gate('X13-recheck-arrived-tab',C+'scripts/placement.py',RECHECK,RECHECK.replace('recheck_ledger()',"if result['layout'] == 'absent': recheck_ledger()"),
+          P+'test_timed_out_publication_is_recovered_only_in_its_own_place')
 gate('X14-recover-restore-condition','recover_hc_start',"selection.get('reservation') in (None, reservation)",FORGED,'True')
 gate('X15-recover-intent-scope','recover_hc_start',"any(intent.get(key) != value for key, value in wanted.items())",FORGED)
 gate('X16-recover-finished-unpublished','recover_hc_start',"terminal.get('state') == 'finished' and publication == 'not-started'",SPACE,"terminal.get('state') == 'finished'")
