@@ -63,7 +63,7 @@ gate('G08-old-missing','open_allocation',"state != 'ready' or item is None",'tes
 gate('G09-location','reconcile_group',"item is not None and (relocated(backend, member, item) or item.get('pane_id') != member.get('native_pane', member['pane']))",'test_moved_member_is_drift_and_never_rebound')
 NO_LEAF='test_hc_member_without_a_layout_leaf_is_not_a_moved_member'
 gate('G09-no-leaf','relocated',"isinstance(backend, Hc) and item.get('workspace_id') is None and item.get('tab_id') is None",NO_LEAF)
-gate('G09-no-leaf-hc-only','relocated',"isinstance(backend, Hc)",NO_LEAF,'True')
+gate('G09-no-leaf-hc-only','relocated',"isinstance(backend, Hc)",'test_only_an_hc_terminal_without_any_place_is_not_relocated','True')
 gate('G09-other-place','relocated',"item.get('workspace_id') != member['workspace_id'] or item.get('tab_id') != member['tab_id']",NO_LEAF)
 gate('G09-terminal','Herdr.locate',"item is not None and item.get('terminal_id') == member.get('terminal_id')",'test_locate_refuses_name_only_replacement',"item is not None")
 gate('G10-binding','validate_binding',"item is None or relocated(backend, member, item)",'test_helper_registration_each_allocation_association')
@@ -236,6 +236,49 @@ text_gate('G23-board-escape',C+'scripts/board.rb',r'JSON.generate(data).gsub("<"
 text_gate('G23-board-read',C+'scripts/board.rb','read_json(File.join(root, "worker-spaces.json"), LIMITS[:placement])','JSON.parse(File.read(File.join(root, "worker-spaces.json")))','test_board.PlacementBoardTest.test_invalid_registry_is_bounded_and_never_runs_native_tools')
 gate('R01-remote-hc-observe','run','remote_hc_binding(attempt)','test_hc_remote_branch_and_exact_start_cwd','False','tasks.py')
 GATES[-1]['test']='test_tasks.RemoteHcObserveTest.test_hc_remote_branch_and_exact_start_cwd'
+# 2026-12-08 t52: a lease expiring during `hc run` finishes only that start; an unpublished
+# start never displaces its group; recover-start acts only on receipt-bound identity.
+gate('L01-expired-lease-after-start','start_consumed_lease',"started and start.get('state') == 'started' and attempt.get('native_started') is True",'test_hc_lease_expiry_during_native_run_finishes_the_same_start','True','tasks.py')
+gate('L02-expired-lease-before-run','start_consumed_lease',"member.get('state') != 'started' or not member.get('creation_receipt')",'test_hc_lease_expiry_before_native_run_still_refuses_creation','False','tasks.py')
+gate('G09-unpublished','relocated',"isinstance(backend, Hc) and item.get('workspace_id') is None and item.get('tab_id') is None",'test_unpublished_hc_start_does_not_displace_its_group')
+gate('R02-recovery-intent-hash','recover_hc_start',"hashlib.sha256(raw).hexdigest() != reference.get('sha256')",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
+gate('R02-recovery-registry','recover_hc_start',"{k: v for k, v in matches[0].items() if k not in progress} != {k: v for k, v in member.items() if k not in progress}",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
+gate('R02-recovery-drift','recover_hc_start',"group.get('drift') != unpublished",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
+gate('R02-recovery-status','recover_hc_start',"status not in RECOVERABLE_HC_STATUS",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
+gate('R02-recovery-argv','recover_hc_start',"launch['argv']",'test_hc_start_recovery_publishes_idle_worker_with_receipts',"hc_worker_foreground(backend, member)['argv']")
+gate('R02-recovery-predates','recover_hc_start',"int(proof['start_identity']) <= intent['intent_boot_ticks']",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
+gate('R02-recovery-terminal','recover_hc_start',"terminal = backend.verify_terminal(member)",'test_hc_start_recovery_releases_group_of_finished_terminal_only',"terminal = backend.call('get', '--json', member['pane'])")
+gate('R03-renew-unstarted-hc','run',"placement.unstarted_hc_reservation(root, task, attempt)",'test_hc_reserved_allocation_without_group_renews_its_selection','False','tasks.py')
+gate('P01-relinked-current','verify_hc_started_attempt',"identity.get('native_executable') != resolve_program_path(launch['argv'][0], search_path=search_path, cwd=launch.get('cwd'))",'test_hc_started_worker_survives_a_native_update_of_its_program')
+gate('P02-frozen-program-name','attest_live_process',"frozen_start and program == expected_argv[0]",'test_hc_started_worker_survives_a_native_update_of_its_program','frozen_start')
+# Review 17ff51f3bc334e96 (X01-X21): every remaining gate of the lease, the unpublished-member
+# exemption, the reserved-allocation renewal and recover-start has its own killing test.
+LEASE='test_expired_lease_covers_only_the_start_it_journaled'
+gate('X01-lease-reservation-source','start_consumed_lease',"saved.get('reservation') != {'attempt': attempt.get('number'), 'nonce': attempt.get('nonce')} or (saved.get('source') or {}).get('sha256') != start.get('selection_source_sha256')",LEASE,'False','tasks.py')
+gate('X02-lease-token-hash','start_consumed_lease',"token_hash is None or token_hash != start.get('intent_token_sha256')",LEASE,'False','tasks.py')
+gate('X03-lease-intent-window','start_consumed_lease',"issued <= intent_at.timestamp() < expires",LEASE,'True','tasks.py')
+gate('X04-verify-60s-cap','verify_current_selection',"old['expires_at'] <= old['issued_at'] + 60",'test_expired_lease_fallback_keeps_the_sixty_second_cap','True','tasks.py')
+RESERVED='test_hc_reserved_allocation_renewal_requires_its_unstarted_proof'
+gate('X05-unstarted-always','run',"not placement.unstarted_hc_reservation(root, task, attempt)",RESERVED,'False','tasks.py')
+gate('X06-unstarted-lineage','unstarted_hc_reservation',"len(relevant) == 1 and relevant[0].get('kind') == 'allocation_intent' and relevant[0].get('task_id') == task['id'] and relevant[0].get('attempt') == attempt['number'] and relevant[0].get('nonce') == attempt.get('nonce')",RESERVED,'True')
+PLACELESS='test_only_an_hc_terminal_without_any_place_is_not_relocated'
+gate('X07-placeless-space','relocated',"item.get('workspace_id') is None",PLACELESS,'True')
+gate('X08-placeless-tab','relocated',"item.get('tab_id') is None",PLACELESS,'True')
+FORGED='test_hc_start_recovery_refuses_forged_scope_or_journal'
+gate('X09-recover-lineage-order','recover_hc_start',"not entries.index(allocations[0]) < entries.index(intents[0])",FORGED)
+gate('X10-recover-launch-binding','recover_hc_start',"hashlib.sha256(read_bytes(args.launch_file, limit=1024 * 1024)).hexdigest() != binding.get('sha256') or hashlib.sha256(compact(launch).encode()).hexdigest() != binding.get('recipe_sha256')",FORGED)
+SPACE='test_hc_start_recovery_refuses_controller_space_and_listed_or_published_finished_terminal'
+gate('X11-recover-controller-space','recover_hc_start',"group['workspace_id'] in controller_spaces(root, backend, inventory)",SPACE)
+gate('X12-recover-pane-in-document','recover_hc_start',"publication == 'not-started' and member['pane'] in inventory['panes']",SPACE)
+gate('X13-recover-recheck-ledger','recover_hc_start',"current.get('owner') != task['owner'] or owner_epoch(current) != owner_epoch(task) or latest.get('number') != attempt['number'] or latest.get('nonce') != attempt['nonce'] or latest.get('placement') != member or latest.get('native_start') != start",'test_hc_start_recovery_rechecks_its_ledger_before_publication')
+gate('X14-recover-restore-condition','recover_hc_start',"selection.get('reservation') in (None, reservation)",FORGED,'True')
+gate('X15-recover-intent-scope','recover_hc_start',"any(intent.get(key) != value for key, value in wanted.items())",FORGED)
+gate('X16-recover-finished-unpublished','recover_hc_start',"terminal.get('state') == 'finished' and publication == 'not-started'",SPACE,"terminal.get('state') == 'finished'")
+gate('X17-recover-task-state','recover_hc_start',"task.get('state') not in {'starting', 'running', 'needs-user'}",FORGED)
+gate('X18-recover-start-state','recover_hc_start',"start.get('state') not in {'intent', 'unknown'} or bool(attempt.get('start_unknown')) != ambiguous",FORGED)
+text_gate('X19-recover-attest-after-publish',C+'scripts/placement.py',"        if attest() != process:\n            raise ValueError('recovery process changed during publication')\n",'',P+'test_hc_start_recovery_reattests_the_process_after_publication')
+gate('X20-recover-group-reconciliation','recover_hc_start',"group is None or group.get('generation') != member.get('generation') or group.get('reconciliation')",FORGED,'group is None')
+gate('X21-recover-placement-drift','recover_hc_start',"attempt.get('placement_drift') not in (None, unpublished)",FORGED)
 
 
 gate('G01-controller-socket','Herdr.inventory',"not self.machine and ('socket: '+self.target['socket_or_core']) not in status.splitlines()",'test_herdr_inventory_rechecks_controller_socket')
@@ -305,37 +348,32 @@ text_gate('G41-stopped-no-leaf',C+'scripts/placement.py',"if relocated(backend, 
           "if (backend.inventory()['panes'].get(member['pane']) or {}).get('tab_id') != member['tab_id']:",
           P+'test_finished_hc_worker_settles_and_interrupts_after_its_leaf_vanished')
 
-# reconcile-start records a lost start only from its receipts, journal and live process.
-LOST='test_hc_lost_start_is_recorded_without_a_selection_or_second_process'
-UNPROVEN='test_hc_start_recovery_refuses_every_unproven_start'
-gate('G42-ambiguous-only','recover_hc_start',"target.get('route') != 'hc' or not attempt.get('start_unknown') or attempt.get('native_started') or start.get('state') != 'unknown'",LOST)
-gate('G42-journal','recover_hc_start',"[entry['kind'] for entry in journal] != ['allocation_intent', 'start_intent', 'ambiguous_start'] or any(entry.get('allocation_id') != member['allocation_id'] for entry in journal)",UNPROVEN)
-gate('G42-target','recover_hc_start',"backend.target != target",UNPROVEN)
-gate('G42-receipts','recover_hc_start',"validate_record(root, backend, member)",UNPROVEN,'None')
-gate('G42-registered','recover_hc_start',"len(registered) != 1 or any(registered[0].get(key) != member.get(key) for key in ('task_id', 'attempt', 'role', 'creation_receipt', 'creation_sha256', 'native_receipt', 'native_sha256'))",UNPROVEN)
-gate('G42-one-terminal','recover_hc_start',"[address for address, item in inventory['terminals'].items() if item['labels'].get('cos.allocation') == member['allocation_id']] != [member['pane']]",UNPROVEN)
-gate('G42-location','recover_hc_start',"item is None or relocated(backend, member, item)",UNPROVEN)
-gate('G42-process','recover_hc_start',"verify_pending_hc_start(root, task, attempt, recovering=True)",UNPROVEN,"dict(pid=member['pid'])")
-gate('G42-frozen-executable','verify_pending_hc_start',"intent if recovering else (((task.get('quota_selection') or {}).get('context', {}).get('plans') or {}).get(attempt['kind']) or {})",'test_hc_start_recovery_follows_a_lease_that_expired_after_the_process_started',
-     "((task.get('quota_selection') or {}).get('context', {}).get('plans') or {}).get(attempt['kind']) or {}")
-gate('G42-unbound-selection','recover_hc_start',"task.pop('quota_selection', None)",LOST,'None')
-gate('G42-receipt-order','read_hc_started_receipt',"recovered is not None and [hashlib.sha256(compact(entry).encode()).hexdigest() for entry in entries[entries.index(intents[0]):entries.index(starts[0])] if entry.get('kind') == 'ambiguous_start'] != [recovered]",'test_recovered_hc_start_receipt_must_follow_its_ambiguous_start')
-gate('G42-recovered-identity','verify_hc_started_attempt',"document if document.get('recovered_ambiguous_start') else started_native_identity(task, attempt)",LOST,'started_native_identity(task, attempt)')
-text_gate('G42-selection-still-required',C+'scripts/placement.py',"identity = document if document.get('recovered_ambiguous_start') else started_native_identity(task, attempt)",
-          'identity = document','test_takeover.HandedOffAgyObserveTest.test_missing_selection_without_handoff_is_still_refused')
-text_gate('G42-dispatch',C+'scripts/tasks.py',"if member.get('creation_receipt') and member.get('native_receipt'):",'if False:',P+LOST)
-
-# A refused worker-open that created nothing can renew its selection; any created object still needs its proof.
-RENEW=P+'test_worker_refused_by_a_displaced_group_opens_after_the_group_is_restored'
-UNCREATED="uncreated = member.get('state') == 'reserved' and not any("
-text_gate('G46-renew-uncreated',C+'scripts/tasks.py','                    if not uncreated:\n','                    if True:\n',RENEW)
-text_gate('G46-renew-state',C+'scripts/tasks.py',UNCREATED,'uncreated = not any(',RENEW)
-text_gate('G46-renew-created',C+'scripts/tasks.py',UNCREATED,UNCREATED.replace('any','all'),RENEW)
-
-# PATH says what a new process would run; /proc says what this one runs.
-gate('G43-updated-path','attest_live_process',"program != expected_program",'test_live_worker_stays_verified_after_its_binary_is_updated_on_path','True')
-text_gate('G43-other-program',C+'scripts/placement.py',"if program != expected_program:",'if False:',
-          'test_agy_dispatch.AgyDispatchTest.test_live_process_proof_brackets_exact_native_argv')
+# recover-start adopts only the process that worker-open proved right after `hc run` (review B1).
+TWIN='test_hc_start_recovery_refuses_a_newer_twin_of_the_live_worker'
+NO_PROOF='test_hc_start_recovery_without_a_process_proof_needs_the_owner'
+PROOF='test_hc_process_proof_names_exactly_its_own_start'
+TIMED_OUT='test_timed_out_publication_is_recovered_without_a_second_write_or_process'
+gate('G42-proven-process','recover_hc_start',"process != proven",TWIN)
+gate('G42-proven-process-timeout','recover_hc_start',"process != proven",'test_timed_out_publication_is_recovered_only_in_its_own_place')
+gate('G42-proven-at-open','open_allocation',"process != proven",'test_worker_open_refuses_a_process_that_changed_during_publication')
+gate('G42-proof-saved','open_allocation',"record_hc_process_proof(root, task, attempt, proven)",TWIN,'None')
+text_gate('G42-proof-checkpoint',C+'scripts/placement.py',"            record_hc_process_proof(root, task, attempt, proven)\n            save_task(root, task)\n            save_registry(root, registry)\n",
+          "            record_hc_process_proof(root, task, attempt, proven)\n",P+'test_worker_open_killed_after_the_process_proof_is_recovered')
+gate('G42-proof-missing','recover_hc_start',"proven is None",NO_PROOF)
+text_gate('G42-proof-missing-guess',C+'scripts/placement.py',"        proven = read_hc_process_proof(root, task, attempt)\n",
+          "        proven = read_hc_process_proof(root, task, attempt) or attest()\n",P+NO_PROOF)
+text_gate('G42-unproven-group',C+'scripts/placement.py',"if outcome != 'unproven' and group['state'] == 'displaced':","if group['state'] == 'displaced':",P+NO_PROOF)
+text_gate('G42-unproven-drift',C+'scripts/placement.py',"    if outcome != 'unproven':\n        attempt.pop('placement_drift', None)","    if True:\n        attempt.pop('placement_drift', None)",P+NO_PROOF)
+text_gate('G42-unproven-owner',C+'scripts/tasks.py',"elif result['recovery']['outcome'] == 'unproven':\n            task['state'] = 'needs-user'\n","elif result['recovery']['outcome'] == 'unproven':\n",P+NO_PROOF)
+gate('G42-proof-path','read_hc_process_proof',"reference.get('path') != str(creation_path(root, member).with_suffix('.process.json'))",PROOF)
+gate('G42-proof-hash','read_hc_process_proof',"hashlib.sha256(raw).hexdigest() != reference.get('sha256')",PROOF)
+gate('G42-proof-scope','read_hc_process_proof',"document != hc_process_proof_document(task, attempt, member, process)",PROOF)
+# A publication that timed out is accepted but never repeated, and only where it belongs.
+gate('G42-timeout-accepted','recover_hc_start',"member.get('publication_state') not in {'not-started', 'started'}",TIMED_OUT,"member.get('publication_state') != 'not-started'")
+gate('G42-publication-known','recover_hc_start',"member.get('publication_state') not in {'not-started', 'started'}",FORGED)
+gate('G42-timeout-not-repeated','recover_hc_start',"publication == 'started' and member['pane'] not in inventory['panes']",TIMED_OUT)
+gate('G42-timeout-moved','recover_hc_start',"member['pane'] not in inventory['panes']",'test_timed_out_publication_is_recovered_only_in_its_own_place','True')
+gate('G42-unpublished-is-published','recover_hc_start',"publication == 'started'",TWIN,'True')
 
 # Acceptance checks the recorded start for its controller, not the worker's place.
 ACCEPT='test_accept_needs_the_recorded_start_but_not_a_located_worker'
@@ -402,6 +440,7 @@ def main():
     rows=[r for r in GATES if not args.gate or any(r['id'].startswith(g) for g in args.gate)]
     if not rows:raise ValueError('no selected gates')
     template=args.output/'_template'
+    # bin/test-claude-distribution (G23) also reads the vendored pstack cookbook (#1392).
     for cookbook in ['claude-code','codex-cli','herdr','pstack']:
         shutil.copytree(repo/'cookbooks'/cookbook,template/'cookbooks'/cookbook,ignore=shutil.ignore_patterns('__pycache__'))
     pin=template/'cookbooks/lxc-es-memory/files/ai-memory.pin';pin.parent.mkdir(parents=True)

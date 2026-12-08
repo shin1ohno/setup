@@ -174,6 +174,69 @@ def legacy_new_args(root, owner):
             '--owner-request-ref', str(receipt), '--action-id', ident, '--workspace-mode', 'no_repository']
 
 
+class ClaudeCheckoutCwdTest(unittest.TestCase):
+    """A worker that runs `cd` inside its frozen checkout moves later transcript rows (2026-12-08)."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.cwd = str(self.base / 'repo')
+        (self.base / 'repo' / '.git').mkdir(parents=True)
+        self.sub = self.base / 'repo' / 'skills' / 'scripts'
+        self.sub.mkdir(parents=True)
+        (self.base / 'repo' / 'vendor' / 'other' / '.git').mkdir(parents=True)
+        (self.base / 'outside').mkdir()
+        (self.base / 'repo' / 'link').symlink_to(self.base / 'outside')
+        self.session = str(uuid.uuid4())
+        self.config = self.base / 'config'
+        self.path = self.config / 'projects' / ''.join(c if c.isalnum() or c == '-' else '-' for c in self.cwd) / (self.session + '.jsonl')
+        self.path.parent.mkdir(parents=True)
+        self.start = '2026-01-01T00:00:00+00:00'
+        self.row = {'type': 'user', 'sessionId': self.session, 'cwd': self.cwd,
+                    'timestamp': '2026-01-01T00:00:01+00:00', 'message': {'content': 'exact prompt'}}
+
+    def later(self, cwd, **extra):
+        row = {'type': 'assistant', 'sessionId': self.session, 'cwd': cwd, 'uuid': str(uuid.uuid4()),
+               'timestamp': '2026-01-01T00:00:02+00:00', 'message': {'model': 'opus', 'content': []}, **extra}
+        self.path.write_text(json.dumps(self.row) + '\n' + json.dumps(row) + '\n')
+
+    def identify(self):
+        return quota.claude_session_identity(self.config, self.cwd, self.session, 'exact prompt', self.start)
+
+    def scan(self):
+        return quota.scan_claude(self.path, self.session, self.cwd, self.start, settled=True,
+                                 decision_at=int(datetime.fromisoformat('2026-01-01T00:00:03+00:00').timestamp()))
+
+    def test_frozen_cwd_and_its_subdirectories_are_accepted(self):
+        for cwd in (self.cwd, str(self.sub.parent), str(self.sub)):
+            with self.subTest(cwd=cwd):
+                self.later(cwd)
+                self.assertEqual(self.identify()['cwd'], self.cwd)
+                self.assertEqual(self.scan()['coverage'], 'coverage_clear')
+        # A quota row written from a subdirectory is the worker's own evidence, not an unknown source.
+        self.later(str(self.sub), isApiErrorMessage=True, error='rate_limit', apiErrorStatus=429,
+                   quotaLimits={'status': 'rejected', 'rateLimitType': 'five_hour', 'isUsingOverage': False,
+                                'resetsAt': 4102444800})
+        result = self.scan()
+        self.assertEqual(result['coverage'], 'coverage_clear')
+        self.assertEqual([item['signal']['status'] for item in result['quota_observations']], ['exhausted'])
+
+    def test_cwd_outside_the_frozen_checkout_is_refused(self):
+        outside = [str(self.base / 'outside'), str(self.base), self.cwd + '-sibling', '/',
+                   str(self.base / 'repo' / 'vendor' / 'other'), str(self.base / 'repo' / 'vendor' / 'other' / 'x'),
+                   str(self.base / 'repo' / 'link'), str(self.sub / 'missing'), str(self.sub) + '/../..',
+                   'skills/scripts']
+        (self.base / 'repo' / 'vendor' / 'other' / 'x').mkdir()
+        (self.base / 'repo-sibling').mkdir()
+        for cwd in outside:
+            with self.subTest(cwd=cwd):
+                self.later(cwd)
+                with self.assertRaisesRegex(ValueError, 'cwd differs from frozen cwd'):
+                    self.identify()
+                with self.assertRaisesRegex(ValueError, 'cwd is invalid'):
+                    self.scan()
+
+
 class AgyContractTest(unittest.TestCase):
     def test_agy_requires_auto_v1_and_envelope_v1_at_every_ingress(self):
         tasks.require_agy_contract({'contract': 'envelope-v1', 'quota_policy': 'auto-v1'})

@@ -459,7 +459,7 @@ class HandedOffAgyObserveTest(unittest.TestCase):
 
     def test_missing_selection_without_handoff_is_still_refused(self):
         for route, reason in (('hc', 'hc native executable identity changed'),
-                              ('herdr1', 'executable stat is invalid')):
+                              ('herdr1', 'native foreground executable differs')):
             fixture, _, task, transcript, _, _ = self.started(route)
             saved = tasks.read_task(fixture.root, task)
             saved.pop('quota_selection')

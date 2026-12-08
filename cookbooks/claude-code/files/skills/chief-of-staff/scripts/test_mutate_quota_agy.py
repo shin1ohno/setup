@@ -675,6 +675,12 @@ MUTATIONS = [
     ('agy_credit_skip_reset', 'quota.py', '                expiry = min(expiry, reset)\n', '                pass\n', 'test_agy_credit_exhaustion.CrossTaskSkipTest.test_skip_ends_on_reset_or_recorded_clearance'),
     ('agy_credit_skip_owner', 'quota.py', "        if not isinstance(task, dict) or task.get('owner') != owner:\n", '        if not isinstance(task, dict):\n', 'test_agy_credit_exhaustion.CrossTaskSkipTest.test_only_same_owner_host_and_recognized_agy_evidence_counts'),
     ('agy_credit_skip_evidence_hash', 'quota.py', "            if (hashlib.sha256(raw).hexdigest() != episode.get('trigger_sha256')\n                    or episode['trigger_match'] not in raw.decode('utf-8', errors='replace').lower()):\n                continue\n", '', 'test_agy_credit_exhaustion.CrossTaskSkipTest.test_only_same_owner_host_and_recognized_agy_evidence_counts'),
+    ('claude_cwd_containment', 'quota.py', "    if relative == '.' or relative == '..' or relative.startswith('../') or os.path.isabs(relative):\n", "    if relative == '.':\n", 'test_quota.ClaudeCheckoutCwdTest.test_cwd_outside_the_frozen_checkout_is_refused'),
+    ('claude_cwd_nested_checkout', 'quota.py', "        if not stat.S_ISDIR(mode) or os.path.lexists(os.path.join(current, '.git')):\n", '        if not stat.S_ISDIR(mode):\n', 'test_quota.ClaudeCheckoutCwdTest.test_cwd_outside_the_frozen_checkout_is_refused'),
+    ('claude_cwd_symlink', 'quota.py', '            mode = os.lstat(current).st_mode\n', '            mode = os.stat(current).st_mode\n', 'test_quota.ClaudeCheckoutCwdTest.test_cwd_outside_the_frozen_checkout_is_refused'),
+    ('claude_identity_checkout_cwd', 'quota.py', "if row.get('cwd') is not None and not claude_cwd_inside_checkout(row.get('cwd'), cwd):", 'if False:', 'test_quota.ClaudeCheckoutCwdTest.test_cwd_outside_the_frozen_checkout_is_refused'),
+    ('claude_scan_checkout_cwd', 'quota.py', 'if ((not child and not claude_cwd_inside_checkout(native_cwd, cwd))', 'if ((not child and False)', 'test_quota.ClaudeCheckoutCwdTest.test_cwd_outside_the_frozen_checkout_is_refused'),
+    ('claude_quota_checkout_cwd', 'quota.py', 'or (not child_id and not claude_cwd_inside_checkout(native_cwd, cwd))', 'or (not child_id and native_cwd != cwd)', 'test_quota.ClaudeCheckoutCwdTest.test_frozen_cwd_and_its_subdirectories_are_accepted'),
 ]
 
 

@@ -57,24 +57,62 @@ artifact; the allocator uses argv/env_set/env_unset/cwd, never its command strin
 For `auto-v1`, register the current quota selection first. The allocator writes
 an allocation-linked start intent before `hc run`, then binds its creation
 receipt and two live foreground/process readbacks to the same intent and frozen
-recipe before `bind` or `observe`.
+recipe before `bind` or `observe`. A lost response is `start_unknown`: use
+`tasks.py reconcile-start <task> --owner <owner>` to inspect the same
+allocation; do not retry or invent a missing creation receipt. A matched
+process without the original response remains `needs-user`.
 
-If `worker-open` fails after `hc run`, the attempt is `start_unknown`. Never run
-it again; use `tasks.py reconcile-start <task> --owner <owner>`:
+The 60-second selection lease must hold when the start intent is journaled.
+If it ends while `hc run` is still creating that worker, worker-open finishes
+the same start (publication, readback, start receipt) and keeps the
+reservation, but the expired lease authorizes nothing else: renew it with
+`tasks.py quota --selection-file` before `bind`. A live hc terminal without a
+tab in the document has not moved; it does not displace its group.
 
-- Both creation receipts were saved (`placement-<n>/<allocation>.json` and
-  `.native.json`) and the worker is live: the command checks the intent, the
-  journal, that one terminal carries the allocation, and the process behind it.
-  It then records the start. It needs no quota selection, starts and publishes
-  nothing, and leaves the task state as it was. `worker-open` already recorded
-  the terminal, so skip `bind`, which needs a bound selection, and continue with
-  `update --state running` and `observe`. If `update` reports a displaced group,
-  see `group-restore` under Cleanup first.
-- The `hc run` response was lost: the command only inspects the allocation and
-  sets `needs-user`, even when a process matches. Do not invent the receipt.
+Right after `hc run`, worker-open saves which process it started (PID, start
+time, executable) as `placement-<n>/<allocation>.process.json`. The start receipt
+and any recovery must match that process: the terminal can later show another one
+with the same binary and arguments.
 
-A worker that finished before its start was recorded cannot be recovered.
+When worker-open stopped after `hc run` returned its creation receipt but before
+the start receipt (an older ledger, a crash, or a refused or timed-out
+publication), the attempt is an intent or `start_unknown`. Register the same
+selection request again if the attempt lost it, then run
+`tasks.py recover-start <task> --owner <owner>` from the controller, with the
+PATH that opened it. It edits no JSON by hand and runs, kills or moves nothing.
+It refuses unless the start intent, its lineage order, the creation receipt, the
+registry entry, the frozen recipe and the exact hc terminal identity all match,
+and any group displacement is exactly this unpublished terminal. A live worker
+whose hc status is `idle` or `done` must also pass the native process readback
+against the intent's executable and boot ticks, and be the saved process. The
+`outcome` field of the result tells what happened:
 
+- `started`: the worker has its start receipt and `start` journal entry, and gets
+  the reservation back when the registered request is unchanged. A worker that was
+  never published gets its reserved tab. A publication that timed out is never
+  repeated: `layout` is `placed` if the write arrived, otherwise `absent`, and the
+  worker runs on without a tab.
+- `unproven`: the worker is live but has no saved process, as in every start that
+  stopped under an older ledger. Nothing is adopted, published or released; the
+  task becomes `needs-user`. Do not write the proof by hand. If the group is
+  displaced, see `group-restore` under Cleanup.
+- `finished`: the terminal ended unpublished. Only its group returns to ready; the
+  attempt stays `start_unknown` and the task becomes `needs-user`.
+
+Each writes `hc-start-recovery-*.json` in the task directory. A `working` or
+`blocked` terminal is refused, so retry after its turn ends. After `started`, run
+`update --state running --evidence <receipt>`, then `observe` and `receive`; the
+attempt keeps the pane that worker-open recorded, so it needs neither a selection
+renewal nor a `bind`. If recover-start stops partway, a second run never repeats
+the document write or the start receipt. It refuses once the publication was
+confirmed or a start receipt exists, and the attempt stays `start_unknown` for an
+owner decision.
+
+A native installer may re-point the recipe program (`claude` on PATH) while
+started workers still run the old binary. Their checks then use the binary their
+start receipt proved, and the process must still run exactly that file; a
+selection registered after the update may name the binary the program resolves
+to now. New starts always use the current resolution.
 A missing ready profile retains the documented `source: legacy-native` fallback:
 record its reason, kind/model/effort/profile, explicit native flags, cwd and the
 same four launch fields. That fallback cannot satisfy a profile-isolation criterion.
