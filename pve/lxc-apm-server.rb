@@ -16,6 +16,7 @@
 
 include_recipe "../cookbooks/functions/default"
 
-# baselines: false keeps this CT without lxc-base and elastic-agent. It is not in
-# the auto-mitamae hosts.json either, so it converges only by hand.
-fleet_legacy_entry(machine: "apm-server", roles: ["apm-server"], baselines: false)
+# The kind baselines (lxc-base: node-exporter + auto-mitamae-target, and
+# elastic-agent) come from the engine, as for every other LXC; they converge
+# after the apm-server role (order 100 < 200 < 300).
+fleet_legacy_entry(machine: "apm-server", roles: ["apm-server"])
