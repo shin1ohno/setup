@@ -22,13 +22,16 @@ module FleetTest
   # The tree under test: the repository, or a mutant copy of it.
   ROOT = ENV["FLEET_ROOT"] || REPO
   FIXTURES = "#{ROOT}/test/fleet/fixtures".freeze
-  COPIED = %w[bin/fleet-plan bin/fleet-catalog bin/audit-cookbook-reachability converge.rb lib/fleet test/fleet roles pve
+  COPIED = %w[bin/fleet-plan bin/fleet-catalog bin/fleet-pin bin/audit-cookbook-reachability converge.rb lib/fleet test/fleet roles pve
               cookbooks/lxc-monitoring cookbooks/functions cookbooks/host-profile cookbooks/gate-report
               cookbooks/apt-upgrades cookbooks/auto-mitamae-orchestrator/files/hosts.json
-              config/host-policy.json cookbooks/ssh-keys/files/aws-config.json].freeze
+              config/host-policy.json cookbooks/ssh-keys/files/aws-config.json .github/workflows/test-setup.yml
+              cookbooks/claude-code/files/skills/self-heal-resolve/SKILL.md].freeze
   @failed = []
 
   def self.check(name)
+    # A focused mutant runs only the case it names (positive_controls).
+    return true if ENV["FLEET_ROOT"] && ENV["FLEET_CASE"] && !name.include?(ENV["FLEET_CASE"])
     ok = begin
       yield
     rescue Exception => e # rubocop:disable Lint/RescueException -- a case must never abort the suite
@@ -45,6 +48,7 @@ module FleetTest
     load "#{ROOT}/lib/fleet/sd_render.rb"
     load "#{ROOT}/lib/fleet/inventory.rb"
     load "#{ROOT}/lib/fleet/slice.rb"
+    load "#{ROOT}/lib/fleet/pin.rb"
   end
 
   # Runs a tool of the tree under test with CRuby: [stdout, stderr, status].
@@ -81,6 +85,53 @@ module FleetTest
     shim.args
   end
 
+  # The binding that gives every pushed machine of an inventory body the same
+  # slice through a shim: {relative path => text} of pve/*.rb, hosts.json and
+  # host-profile's table. As in the repository, an Elasticsearch shim takes its
+  # address from node[:profile]; every other fact is a literal.
+  def self.shim_binding(body, role_files)
+    idx = Fleet::Resolver.role_index(role_files)
+    machines = body["machines"]
+    files = {}
+    table = []
+    rows = Fleet::Inventory.push_set(body).map do |key|
+      m = machines[key]
+      named = (m["roles"] || []).to_h { |e| [e["role"], e["params"] || {}] }
+      explicit = named.keys - Fleet::Resolver.baselines(idx, m["kind"])
+      derived = explicit.flat_map { |r| ((idx[r] || {})["params"] || {}).values.filter_map { |pd| pd["derive"] } }
+      facts = {}
+      facts["kind: "] = m["kind"].inspect unless m["kind"] == "lxc"
+      if derived.include?("ip")
+        facts["ip: "] = explicit.include?("elasticsearch-node") ? "node[:profile][:ip]" : m["ip"].inspect
+        table << "  #{key.inspect} => { \"ip\" => #{m["ip"].inspect} },\n" if explicit.include?("elasticsearch-node")
+      end
+      peers = derived.grep(/\Aip_of:/).to_h do |d|
+        role = d.sub("ip_of:", "")
+        holder = Fleet::Resolver.holders(body, idx, role).find { |h| h[1] == "active" }&.first
+        [role, { "key" => holder, "ip" => (machines[holder] || {})["ip"] }]
+      end
+      facts["peers: "] = peers.inspect unless peers.empty?
+      params = named.reject { |_, ps| ps.empty? }
+      files["pve/lxc-#{key}.rb"] = "include_recipe \"../cookbooks/functions/default\"\n\nfleet_legacy_entry(\n  machine: #{key.inspect},\n" \
+                                   "  roles: #{explicit.inspect},\n  params: #{params.inspect},\n" \
+                                   "  facts: { #{facts.map { |k, v| k + v }.join(", ")} },\n)\n"
+      row = { "host" => m["ip"], "user" => "root", "role" => "pve/lxc-#{key}.rb", "label" => key }
+      row["ct_id"] = m["ct_id"] if m["ct_id"]
+      row["canary"] = true if m["ring"] == "canary"
+      row
+    end
+    files["cookbooks/host-profile/default.rb"] = "fleet = {\n  \"other\" => {},\n#{table.join}}\n"
+    files["cookbooks/auto-mitamae-orchestrator/files/hosts.json"] = JSON.pretty_generate(rows) + "\n"
+    files
+  end
+
+  def self.write_files(dir, files)
+    files.each do |rel, text|
+      FileUtils.mkdir_p(File.dirname("#{dir}/#{rel}"))
+      File.write("#{dir}/#{rel}", text)
+    end
+  end
+
   def self.copy_tree(dest)
     COPIED.each do |rel|
       src = "#{REPO}/#{rel}"
@@ -94,7 +145,9 @@ module FleetTest
   # Each edit must match exactly once unless marked :all (then at least once).
   # from = nil creates the file with the content `to` (it must not exist yet).
   # Mutants run on up to four threads and are reported in list order.
-  def self.positive_controls(test_file, mutants)
+  # focus: each mutant starts with the name (or a part of it) of the one case
+  # that must fail; only that case runs, which keeps a long suite short.
+  def self.positive_controls(test_file, mutants, focus: false)
     return if ENV["FLEET_ROOT"]
     results = []
     queue = Queue.new
@@ -103,7 +156,7 @@ module FleetTest
     workers = Array.new([Etc.nprocessors, 4].min) do
       Thread.new do
         while (m, i = queue.pop)
-          results[i] = run_mutant(test_file, *m)
+          results[i] = focus ? run_mutant(test_file, *m.drop(1), only: m.first) : run_mutant(test_file, *m)
         end
       end
     end
@@ -112,7 +165,7 @@ module FleetTest
   end
 
   # [case name, caught?] of one mutant.
-  def self.run_mutant(test_file, name, *rest)
+  def self.run_mutant(test_file, name, *rest, only: nil)
     edits = rest.first.is_a?(Array) ? rest.first : [rest]
     Dir.mktmpdir("fleet-mutant") do |dir|
       copy_tree(dir)
@@ -131,7 +184,7 @@ module FleetTest
         end
         File.open(path, "w") { |f| f.write(all ? text.gsub(from) { to } : text.sub(from) { to }) }
       end
-      out, status = Open3.capture2e({ "FLEET_ROOT" => dir, "FLEET_REPO" => REPO }, RbConfig.ruby, File.expand_path(test_file).sub(REPO, dir))
+      out, status = Open3.capture2e({ "FLEET_ROOT" => dir, "FLEET_REPO" => REPO, "FLEET_CASE" => only }, RbConfig.ruby, File.expand_path(test_file).sub(REPO, dir))
       failing = out.lines.grep(/^FAIL /).map { |l| l.sub(/^FAIL /, "").strip }
       ["mutant '#{name}' is caught by: #{failing.empty? ? "nothing" : failing.join("; ")}", !status.success? && !failing.empty?]
     end

@@ -29,6 +29,20 @@
 #                                                        machine's; for a shim (an entry that calls
 #                                                        fleet_legacy_entry), the roles and parameters
 #                                                        of the slice it passes; exit 1 on any difference
+#   bin/fleet-plan compare-shim [<key>...] --inventory <file>|--pinned [--push-set F] [--entries-dir D]
+#                                                        for each key, or for every machine that has a
+#                                                        hosts.json row: the slice from the inventory
+#                                                        against the slice its shim passes (roles with
+#                                                        their order, every parameter, derived ones
+#                                                        included, and the facts the shim gives). The
+#                                                        shim is evaluated under a stub
+#                                                        fleet_legacy_entry, with node[:profile] filled
+#                                                        from host-profile's table for the key, so a fact
+#                                                        it takes at run time is compared too. Prints
+#                                                        names only (check-mirror prints the values);
+#                                                        exit 1 on any difference. bin/fleet-pin runs it
+#                                                        before a pin, and it is the gate before a
+#                                                        machine's row is deleted (phase 5, G1)
 #   bin/fleet-plan diff --from <file> --to <file>        per machine: roles and parameters, hostnames,
 #                                                        ip, converge, state, ring; push set and canary
 #   --inventory takes an envelope or a plain body. --pinned reads fleet/pin.json
@@ -78,7 +92,7 @@ opts = {
 parser = OptionParser.new do |o|
   o.banner = "usage: bin/fleet-plan (table | where <service> | targets <service> [--file-sd] | check-scrape) " \
              "(--registry <file> | --ssm) [--push-set <hosts.json>]\n" \
-             "       bin/fleet-plan (table | slice <key> | check-mirror) (--inventory <file> | --pinned)\n" \
+             "       bin/fleet-plan (table | slice <key> | check-mirror | compare-shim [<key>...]) (--inventory <file> | --pinned)\n" \
              "       bin/fleet-plan diff --from <inventory> --to <inventory>"
   o.on("--registry FILE") { |v| opts[:registry] = v }
   o.on("--ssm") { opts[:ssm] = true }
@@ -313,12 +327,50 @@ rescue StandardError => e
   [nil, "cannot read the shim: #{e.message.lines.first.to_s.chomp}"]
 end
 
+# [node path, inventory value, shim value] of every parameter on which the
+# slice a shim passes and the inventory's slice differ.
+def param_differences(passed, s)
+  out = []
+  (passed["params"].keys | s["params"].keys).sort.each do |node_path|
+    a = s["params"][node_path]
+    b = passed["params"][node_path]
+    out << [node_path, a, b] unless a == b
+  end
+  out
+end
+
+# What differs between the two slices, by name. A shim gives only the facts
+# its roles derive a value from, so a fact it leaves out is not compared.
+def slice_differences(passed, s)
+  out = []
+  out << "roles" unless passed["roles"] == s["roles"]
+  param_differences(passed, s).each { |node_path, _a, _b| out << "param #{node_path}" }
+  %w[ip ct_id].each { |f| out << "fact #{f}" unless passed["facts"][f].nil? || passed["facts"][f] == s["facts"][f] }
+  out << "fact peers" unless passed["facts"]["peers"] == s["facts"]["peers"]
+  out
+end
+
+# compare-shim for one hosts.json row: [differences, slice].
+def compare_shim(row, body, roles, opts)
+  key = row["label"]
+  path = "#{opts[:entries_dir]}/#{File.basename(row["role"].to_s)}"
+  return [["no entry recipe #{File.basename(path)}"]] unless File.file?(path)
+  return [["#{File.basename(path)} is not a shim"]] unless shim?(path)
+  passed, problem = shim_slice(path, key, roles, opts[:cookbooks_dir])
+  return [["#{File.basename(path)}: #{problem}"]] if problem
+  s = Fleet::Resolver.slice(inventory: body, roles: roles, machine: key)
+  return [["planned in the inventory, so it has no slice"]] if s.nil?
+  [slice_differences(passed, s), s]
+rescue Fleet::Resolver::Error => e
+  [["the inventory gives no slice: #{e.message}"]]
+end
+
 def short(v)
   v.is_a?(String) ? v : JSON.generate(v)
 end
 
 case cmd
-when "slice", "check-mirror"
+when "slice", "check-mirror", "compare-shim"
   abort parser.banner unless opts[:inventory].nil? ^ opts[:pinned].nil?
 when "diff"
   abort parser.banner unless opts[:from] && opts[:to]
@@ -382,6 +434,24 @@ if opts[:inventory] || opts[:pinned]
       abort "fleet-plan: #{e.message}"
     end
     puts Fleet::Resolver.canonical_json(s)
+  when "compare-shim"
+    rows = JSON.parse(File.read(opts[:push_set]))
+    keys = args.empty? ? rows.map { |r| r["label"] } : args
+    different = 0
+    keys.each do |key|
+      row = rows.find { |r| r["label"] == key }
+      problems, s = row ? compare_shim(row, body, roles, opts) : [["no hosts.json row"]]
+      problems.each { |p| puts "differs\t#{key}\t#{p}" }
+      puts "equal\t#{key}\t#{s["roles"].size} roles, #{s["params"].size} parameters" if problems.empty?
+      different += 1 unless problems.empty?
+    end
+    if different.zero?
+      puts "OK: #{keys.size} machine(s) with a hosts.json row have the same slice in the inventory and in their shim"
+    else
+      warn "FAIL: #{different} of #{keys.size} machine(s) differ; change the shim or publish a new inventory version " \
+           "(bin/fleet-plan check-mirror prints the values)"
+      exit 1
+    end
   when "check-mirror"
     problems = []
     rows = JSON.parse(File.read(opts[:push_set]))
@@ -421,10 +491,8 @@ if opts[:inventory] || opts[:pinned]
         in_shim = passed["roles"].map { |r| r["name"] }
         in_inventory = s["roles"].map { |r| r["name"] }
         problems << "#{key}: roles #{in_inventory.join(",")} differ from #{file}'s #{in_shim.join(",")}" if in_shim != in_inventory && shim_roles == inv_roles
-        (passed["params"].keys | s["params"].keys).sort.each do |node_path|
-          a = s["params"][node_path]
-          b = passed["params"][node_path]
-          problems << "#{key}: #{node_path} #{a.inspect} differs from #{file}'s #{b.inspect}" unless a == b
+        param_differences(passed, s).each do |node_path, in_inv, in_file|
+          problems << "#{key}: #{node_path} #{in_inv.inspect} differs from #{file}'s #{in_file.inspect}"
         end
         next
       end

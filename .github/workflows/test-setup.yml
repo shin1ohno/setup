@@ -575,6 +575,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
+        fetch-depth: 2 # the pin steps compare the merge commit with its first parent
 
     - name: Set up Ruby
       uses: ruby/setup-ruby@78c62f2208e480ce3d5ae4dfd9b9e181acf48b63 # v1.344.0
@@ -681,6 +682,40 @@ jobs:
         ruby test/fleet/check_mirror_test.rb
         ruby test/fleet/audit_test.rb
         ruby test/fleet/apt_upgrades_params_test.rb
+
+    - name: Pin and shim comparison suites (role split phase 4, T4-9, T4-10, T4-12, T5-6)
+      run: |
+        # bin/fleet-pin in synthetic setup and home-monitor clones, with
+        # stand-ins for aws, curl, hostname and terraform, and bin/fleet-plan
+        # compare-shim on synthetic shims and this tree's Elasticsearch shims.
+        # pin_test also runs the two steps below on fixture pull requests.
+        # Both suites end with positive controls.
+        ruby test/fleet/pin_test.rb
+        ruby test/fleet/compare_shim_test.rb
+
+    - name: Role files fit the pinned inventory (fleet-pin verify --offline)
+      env:
+        EVENT: ${{ github.event_name }}
+      run: |
+        # fleet/pin.json and fleet/pinned-roles.json: their shape and digests,
+        # and every role.json of this tree against the pinned holders. A pull
+        # request run checks out the merge commit, whose first parent is the
+        # base branch: the rules for a changed pin compare with it. A push or
+        # manual run has no base, so those rules are skipped there.
+        base=()
+        if [ "$EVENT" = pull_request ]; then
+          git rev-parse --verify --quiet 'HEAD^2^{commit}' > /dev/null || { echo "HEAD is not GitHub's merge commit"; exit 1; }
+          base=(--base 'HEAD^1')
+        fi
+        ruby bin/fleet-pin verify --offline "${base[@]}"
+
+    - name: Self-heal branches leave the pin and the role files alone (fleet-pin guard-branch)
+      if: github.event_name == 'pull_request'
+      env:
+        HEAD_REF: ${{ github.head_ref }}
+      run: |
+        # Boundary 9 of the self-heal-resolve skill, for fix/self-heal-* only.
+        ruby bin/fleet-pin guard-branch --branch "$HEAD_REF" --base 'HEAD^1'
 
     - name: auto-mitamae per-SHA apply-state scenarios (ADR 0009)
       run: |
@@ -1316,6 +1351,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
+        fetch-depth: 2 # the pin step compares the merge commit with its first parent
 
     - name: Configure AWS credentials via OIDC
       uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
@@ -1436,6 +1472,25 @@ jobs:
         # do not run this job; the CT 111 alert FleetSdPushSetUnscraped covers
         # them at CT 111's next converge.
         ruby bin/fleet-plan check-scrape --ssm
+
+    - name: The pinned inventory version in SSM (fleet-pin verify --online, role split phase 4)
+      env:
+        EVENT: ${{ github.event_name }}
+      run: |
+        # Reads the pinned version of /host-registry/inventory: digest, length,
+        # inputs and the recomputed fleet/pinned-roles.json, every managed
+        # machine with this tree's roles, and every hosts.json row against its
+        # shim (compare-shim). A pull request that changes the pin is also
+        # compared with the version its base pins: no holder change of a
+        # movable: false role, no canary without dev-workstation. The render
+        # needs home-monitor, so it runs on the seat (--render) and its output
+        # goes in the pull request.
+        base=()
+        if [ "$EVENT" = pull_request ]; then
+          git rev-parse --verify --quiet 'HEAD^2^{commit}' > /dev/null || { echo "HEAD is not GitHub's merge commit"; exit 1; }
+          base=(--base 'HEAD^1')
+        fi
+        ruby bin/fleet-pin verify --online --oidc "${base[@]}"
 
     # =============================================================================
     # Phase B-4: /host-registry/outputs/* validation

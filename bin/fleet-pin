@@ -1,0 +1,500 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#
+# Writes and checks the pin (role split phase 4, plan section 1.2): which
+# version of SSM /host-registry/inventory this setup commit activates. The two
+# files, their meaning and the rules are described in lib/fleet/pin.rb.
+#
+#   bin/fleet-pin --version N [--home-monitor DIR] [--allow-seat-change]
+#       Writes fleet/pin.json and fleet/pinned-roles.json for version N. Run by
+#       an operator on a seat: a machine with a fleet principal and a
+#       home-monitor clone (default ~/ManagedProjects/home-monitor). It never
+#       commits or pushes. It refuses, and writes nothing, unless
+#        1. the caller is user/fleet/<key of this machine>, with the profile
+#           pve-bootstrap-ssm (never the default credential chain);
+#        2. version N exists; its date and author are printed;
+#        3. the envelope decodes and its body has the envelope's digest;
+#        4. setup accepts the body's schema and, when the schema differs from the
+#           current pin's, the installed fleet orchestrator reports that it does;
+#        5. a commit on the clone's origin/main holds the three inputs the body
+#           names by digest;
+#        6. scripts/render-inventory.sh renders exactly the same bytes from it;
+#        7. every managed machine resolves with the roles of this tree, no
+#           movable: false role changes its holders, no machine with a hosts.json
+#           row changes its slice (bin/fleet-plan compare-shim), and no canary
+#           loses dev-workstation (--allow-seat-change accepts that one);
+#        8. the operator reads the difference to the current pin and types N.
+#
+#   bin/fleet-pin verify --offline [--base REV]
+#       Needs no AWS; a required check on every pull request. The shape of both
+#       files and their digests, and the role files of this tree against the
+#       pinned summary. With --base, the rules for a changed pin against that
+#       commit's: the summary changes only with the body digest; the version only
+#       with the digest, the home-monitor commit and an input digest; the digest
+#       only with the version; not ACCEPTED_SCHEMAS and the schema together.
+#
+#   bin/fleet-pin verify --online [--render] [--base REV] [--allow-seat-change]
+#       Reads the pinned version and repeats steps 2 to 7 for the pin in this
+#       tree, plus: the inputs and the summary equal the body's. The comparisons
+#       of step 7 are against the pin of REV (default on a seat: the merge base
+#       with origin/main). Steps 5 and 6 run with --render, from
+#       home_monitor_commit; CI cannot reach home-monitor and leaves them out.
+#       --oidc is for CI: it uses the job's credentials instead of the seat's.
+#
+#   bin/fleet-pin guard-branch --branch NAME --base REV
+#       Fails when NAME is a self-heal loop branch (fix/self-heal-*) and the
+#       commit changes a path of boundary 9 of the self-heal-resolve skill.
+#
+# Pin runbook:
+#   1. git -C <home-monitor> fetch origin. This reads CodeCommit, which no fleet
+#      principal can: the fetch uses the operator's admin profile. bin/fleet-pin
+#      itself never fetches and needs no admin credential.
+#   2. On a branch from origin/main: bin/fleet-pin --version N; commit both files
+#      unchanged.
+#   3. bin/fleet-pin verify --online --render; put its output in the body of the
+#      pull request. Every pull request that changes fleet/ needs it, and merges
+#      only with a green ssm-validation.
+#   A machine that still has a hosts.json row takes a new value only when the
+#   same pull request changes its shim.
+#   To undo a pin, revert its pull request or pin another version; a corrected
+#   digest for the same version is refused. A version whose body changed while
+#   its inputs did not (another Terraform version rendered it) cannot be pinned:
+#   change an input, for example a description, and publish again.
+#
+# What this does not stop: files written by hand that name a real version with
+# its real digest, inputs and summary pass every check but the render and the
+# prompt. The pin guards against accidents, not against who can merge here.
+require "digest"
+require "json"
+require "open3"
+require "optparse"
+require "rbconfig"
+require "tmpdir"
+
+Encoding.default_external = Encoding::UTF_8
+
+REPO = File.expand_path("..", __dir__)
+require_relative "../lib/fleet/inventory"
+require_relative "../lib/fleet/slice"
+require_relative "../lib/fleet/pin"
+
+PROFILE = "pve-bootstrap-ssm"
+ORCHESTRATOR_ROLE = "fleet-orchestrator"
+ORCHESTRATOR_MAX_AGE = 15 * 60
+
+USAGE = "usage: bin/fleet-pin --version N [--home-monitor DIR] [--allow-seat-change]\n" \
+        "       bin/fleet-pin verify --offline [--base REV]\n" \
+        "       bin/fleet-pin verify --online [--render [--home-monitor DIR] | --oidc] [--base REV] [--allow-seat-change]\n" \
+        "       bin/fleet-pin guard-branch --branch NAME --base REV"
+
+def usage(problem)
+  warn "fleet-pin: #{problem}"
+  warn USAGE
+  exit 2
+end
+
+def refuse(*problems)
+  problems.flatten.each { |p| warn "fleet-pin: refused: #{p}" }
+  exit 1
+end
+
+# Refuses with every problem of a step, or goes on.
+def require_none(problems)
+  refuse(problems) unless problems.empty?
+end
+
+def capture(*cmd)
+  out, err, status = Open3.capture3(*cmd, stdin_data: "", binmode: true)
+  [out, err.force_encoding(Encoding::UTF_8).scrub, status.success?]
+rescue Errno::ENOENT => e
+  ["", e.message, false]
+end
+
+def git(dir, *args)
+  capture("git", "-C", dir, *args)
+end
+
+# ---- AWS ----
+
+# The seat's profile on every call; only --oidc (CI) leaves it out.
+def aws(opts, *args)
+  region = JSON.parse(File.read("#{REPO}/cookbooks/ssh-keys/files/aws-config.json"))["aws_region"]
+  cmd = ["timeout", "30", "aws", *args, "--region", region, "--output", "json"]
+  cmd += ["--profile", PROFILE] unless opts[:oidc]
+  out, err, ok = capture(*cmd)
+  refuse "aws #{args[0, 2].join(" ")} failed: #{err.lines.last.to_s.strip}" unless ok
+  JSON.parse(out)
+end
+
+# Step 1: the fleet principal's machine key.
+def fleet_principal(opts)
+  arn = aws(opts, "sts", "get-caller-identity")["Arn"].to_s
+  arn[%r{\Aarn:aws:iam::\d{12}:user/fleet/([a-z0-9-]+)\z}, 1] || refuse("the caller is #{arn.split(":").last}, not user/fleet/<this machine>")
+end
+
+# Steps 2 and 3: one version, decoded.
+def fetch(opts, version)
+  param = aws(opts, "ssm", "get-parameter", "--name", "#{Fleet::Inventory::PARAMETER}:#{version}")["Parameter"]
+  refuse "asked for version #{version}, got #{param["Version"]}" unless param["Version"] == version
+  Fleet::Inventory.decode_envelope(param["Value"])
+rescue Fleet::Inventory::Error => e
+  refuse "version #{version}: #{e.message}"
+end
+
+def print_history(opts, version)
+  history = aws(opts, "ssm", "get-parameter-history", "--name", Fleet::Inventory::PARAMETER)["Parameters"]
+  entry = history.find { |p| p["Version"] == version } or refuse "version #{version} is not in the parameter's history"
+  puts "version #{version}: written #{entry["LastModifiedDate"]} by #{entry["LastModifiedUser"].to_s.split(":").last}"
+end
+
+def check_seat(principal, body)
+  host = capture("hostname", "-s").first.strip
+  key = Fleet::Pin.machine_of(body, host)
+  refuse "the inventory has no single machine with hostname #{host}" unless key
+  refuse "the caller is user/fleet/#{principal}, but this machine is #{key}" unless principal == key
+  puts "seat: user/fleet/#{key}"
+end
+
+# ---- step 4: the installed orchestrator ----
+
+# Both series come from CT 111's node_exporter; the orchestrator writes them
+# every cycle, held cycles included.
+def orchestrator_problems(current_body, roles, schema)
+  idx = Fleet::Resolver.role_index(roles)
+  holders = Fleet::Resolver.holders(current_body, idx, ORCHESTRATOR_ROLE).select { |h| h[1] == "active" }
+  return ["the current pin has #{holders.size} active #{ORCHESTRATOR_ROLE} holders, not one"] unless holders.size == 1
+  key = holders.first.first
+  out, _, ok = capture("curl", "--silent", "--show-error", "--fail", "--max-time", "10", "http://#{current_body["machines"][key]["ip"]}:9100/metrics")
+  return ["cannot read the orchestrator's metrics on #{key}, so schema #{schema} cannot be pinned"] unless ok
+  accepted = out[/^fleet_orchestrator_info\{[^}]*\baccepted_schemas="([^"]*)"/, 1].to_s.split(/[,\s]+/)
+  written = out[/^fleet_orchestrator_cycle_timestamp_seconds(?:\{[^}]*\})?\s+(\S+)/, 1].to_f
+  problems = []
+  problems << "the orchestrator on #{key} does not accept schema #{schema}" unless accepted.include?(schema.to_s)
+  problems << "the orchestrator on #{key} last reported more than 15 minutes ago" if Time.now.to_f - written > ORCHESTRATOR_MAX_AGE
+  problems
+end
+
+# ---- steps 5 and 6: home-monitor ----
+
+def input_digests(dir, commit)
+  Fleet::Pin::INPUT_FILES.transform_values do |path|
+    bytes, _, ok = git(dir, "show", "#{commit}:#{path}")
+    ok ? Digest::SHA256.hexdigest(bytes) : nil
+  end
+end
+
+# The newest commit whose three inputs have the body's digests. Only commits
+# that change an input are looked at, so one that changes the lock hides nothing.
+def find_commit(dir, source)
+  list, err, ok = git(dir, "log", "--format=%H", "origin/main", "--", *Fleet::Pin::INPUT_FILES.values)
+  refuse "cannot read origin/main of #{dir}: #{err.lines.last.to_s.strip}" unless ok
+  list.split("\n").find { |c| input_digests(dir, c) == source } ||
+    refuse("no commit on origin/main of #{dir} has the inputs this body names (applied from an unpushed or dirty tree, or the clone needs a fetch)")
+end
+
+def render_problems(dir, commit, bytes)
+  out, err, ok = capture("timeout", "120", "#{dir}/scripts/render-inventory.sh", "--repo", dir, commit)
+  return ["home-monitor #{commit} does not render: #{err.lines.last.to_s.strip}"] unless ok
+  err.each_line { |l| puts l }
+  return [] if out == bytes
+  ["home-monitor #{commit} renders #{out.bytesize} bytes that differ from the #{bytes.bytesize} bytes in SSM"]
+end
+
+def note_catalogue(dir, commit, source)
+  catalogue = Digest::SHA256.file("#{REPO}/roles/catalog.json").hexdigest
+  puts "note: the body was published with another roles/catalog.json than this tree's; the roles of this tree decide" unless source["role_catalog_sha256"] == catalogue
+  return unless commit
+  lock, _, ok = git(dir, "show", "#{commit}:contracts/role-catalog.lock.json")
+  locked = ok ? JSON.parse(lock)["setup_commit"].to_s : ""
+  return if Fleet::Pin.hex?(locked, 40) && git(REPO, "merge-base", "--is-ancestor", locked, "HEAD")[2]
+  puts "note: the setup commit home-monitor's catalogue lock names is not an ancestor of HEAD"
+end
+
+# ---- step 7 ----
+
+def with_files(bodies)
+  Dir.mktmpdir("fleet-pin") do |dir|
+    yield(bodies.map.with_index { |b, i| "#{dir}/#{i}.json".tap { |f| File.binwrite(f, b["bytes"]) } })
+  end
+end
+
+def fleet_plan(*args)
+  capture(RbConfig.ruby, "#{REPO}/bin/fleet-plan", *args)
+end
+
+# The candidate (or pinned) body with this tree's roles, and against the body
+# of the pin before it (nil: first pin).
+def assignment_problems(opts, decoded, previous, roles)
+  problems = Fleet::Pin.plan_problems(decoded["body"], roles)
+  return problems unless problems.empty?
+  if previous
+    problems += Fleet::Pin.holder_problems(previous["body"], decoded["body"], roles)
+    problems += Fleet::Pin.seat_problems(previous["body"], decoded["body"], roles) unless opts[:allow_seat_change]
+  end
+  with_files([decoded]) do |file,|
+    out, err, ok = fleet_plan("compare-shim", "--inventory", file)
+    puts out.lines.last if ok
+    next if ok
+    different = out.lines.grep(/^differs\t/).map { |l| "compare-shim: #{l.chomp.split("\t").drop(1).join(": ")}" }
+    problems += different.empty? ? ["compare-shim failed: #{err.lines.last.to_s.strip}"] : different
+  end
+  problems
+end
+
+def print_diff(previous, decoded)
+  with_files([previous, decoded]) do |from, to|
+    out, err, ok = fleet_plan("diff", "--from", from, "--to", to)
+    refuse "bin/fleet-plan diff failed: #{err.lines.last.to_s.strip}" unless ok
+    puts "difference to the pin before:", out.lines.map { |l| "  #{l}" }.join
+  end
+end
+
+# ---- the pin files ----
+
+def describe(pin)
+  inv = pin["inventory"]
+  "version #{inv["version"]}, schema #{inv["schema"]}, #{inv["bytes"]} bytes, sha256 #{inv["sha256"]}, home-monitor #{pin["home_monitor_commit"]}"
+end
+
+# {"pin", "summary", "roles_text"} of a pair of files, or nil when neither
+# exists. Refuses one without the other, and any malformed pair.
+def pair(pin_text, roles_text, where)
+  return nil if pin_text.nil? && roles_text.nil?
+  refuse "#{where} has only one of #{Fleet::Pin::PIN_FILE} and #{Fleet::Pin::ROLES_FILE}" if pin_text.nil? || roles_text.nil?
+  pin, summary, problems = Fleet::Pin.parse(pin_text, roles_text)
+  refuse(problems.map { |p| "#{where}: #{p}" }) unless problems.empty?
+  { "pin" => pin, "summary" => summary, "roles_text" => roles_text }
+end
+
+def pair_in_tree
+  texts = [Fleet::Pin::PIN_FILE, Fleet::Pin::ROLES_FILE].map { |f| File.file?("#{REPO}/#{f}") ? File.read("#{REPO}/#{f}") : nil }
+  pair(*texts, "this tree")
+end
+
+def commit_of(rev)
+  sha, _, ok = git(REPO, "rev-parse", "--verify", "--quiet", "#{rev}^{commit}")
+  ok ? sha.strip : refuse("no commit #{rev} in this clone")
+end
+
+# A file of a commit, or nil when the commit does not have it.
+def file_at(commit, path)
+  listed, err, ok = git(REPO, "ls-tree", "--name-only", commit, "--", path)
+  refuse "cannot read #{commit}: #{err.lines.last.to_s.strip}" unless ok
+  return nil if listed.strip.empty?
+  text, err, ok = git(REPO, "show", "#{commit}:#{path}")
+  refuse "cannot read #{path} of #{commit}: #{err.lines.last.to_s.strip}" unless ok
+  text.force_encoding(Encoding::UTF_8)
+end
+
+def pair_at(commit)
+  pair(file_at(commit, Fleet::Pin::PIN_FILE), file_at(commit, Fleet::Pin::ROLES_FILE), "commit #{commit[0, 12]}")
+end
+
+def load_roles
+  Dir.glob("#{REPO}/roles/*/role.json").sort.map { |f| JSON.parse(File.read(f)) }
+end
+
+# A reader never sees a half-written file: the new one replaces the old by name.
+def replace(path, bytes)
+  tmp = "#{path}.tmp.#{$$}"
+  File.binwrite(tmp, bytes)
+  File.rename(tmp, path)
+ensure
+  File.delete(tmp) if tmp && File.exist?(tmp)
+end
+
+# ---- commands ----
+
+def write(opts)
+  version = opts[:version]
+  principal = fleet_principal(opts)
+  decoded = fetch(opts, version)
+  body = decoded["body"]
+  print_history(opts, version)
+  check_seat(principal, body)
+
+  roles = load_roles
+  current = pair_in_tree
+  previous = nil
+  if current
+    previous = fetch(opts, current["pin"]["inventory"]["version"])
+    require_none(Fleet::Pin.body_problems(current["pin"], current["roles_text"], previous).map { |p| "current pin: #{p}" })
+    if current["pin"]["inventory"]["schema"] != body["schema"]
+      require_none(orchestrator_problems(previous["body"], roles, body["schema"]))
+    end
+  end
+
+  source = body["source"]
+  unless source.is_a?(Hash) && Fleet::Pin::INPUT_KEYS.all? { |k| Fleet::Pin.hex?(source[k], 64) }
+    refuse "the body does not name its three inputs by digest"
+  end
+  commit = find_commit(opts[:home_monitor], source)
+  require_none(render_problems(opts[:home_monitor], commit, decoded["bytes"]))
+  puts "home-monitor #{commit} renders the same #{decoded["bytes"].bytesize} bytes"
+
+  note_catalogue(opts[:home_monitor], commit, source)
+  require_none(assignment_problems(opts, decoded, previous, roles))
+  roles_text = Fleet::Pin.summary_bytes(Fleet::Pin.summary(decoded))
+  pin = Fleet::Pin.build(version: version, decoded: decoded, commit: commit, roles_bytes: roles_text)
+  # What the required check would refuse in the pull request, before the prompt.
+  require_none(Fleet::Pin.change_problems(current, { "pin" => pin, "roles_text" => roles_text })) if current
+
+  puts "candidate: #{describe(pin)}"
+  if previous
+    print_diff(previous, decoded)
+  else
+    puts "first pin, nothing to compare with; managed machines:"
+    body["machines"].sort.each do |key, m|
+      next unless m["managed"] == true
+      named = (m["roles"] || []).map { |e| e["role"] }
+      puts "  #{[key, m["kind"], m["state"], m["ring"], m["converge"]["mode"], named.join(",")].join("\t")}"
+    end
+  end
+  refuse "confirming a pin needs a terminal" unless $stdin.tty?
+  print "Type the version number to write the pin: "
+  $stdout.flush
+  refuse "not confirmed" unless $stdin.gets.to_s.strip == version.to_s
+
+  Dir.mkdir("#{REPO}/fleet") unless Dir.exist?("#{REPO}/fleet")
+  replace("#{REPO}/#{Fleet::Pin::ROLES_FILE}", roles_text)
+  replace("#{REPO}/#{Fleet::Pin::PIN_FILE}", Fleet::Pin.pin_bytes(pin))
+  puts "wrote #{Fleet::Pin::ROLES_FILE} and #{Fleet::Pin::PIN_FILE}; commit both unchanged, then run bin/fleet-pin verify --online --render"
+end
+
+def pinned_in_tree
+  pair_in_tree || refuse("#{Fleet::Pin::PIN_FILE} and #{Fleet::Pin::ROLES_FILE} do not exist")
+end
+
+def change_problems_since(base, now)
+  was = pair_at(base)
+  return [] unless was
+  accepted = Fleet::Pin.accepted_schemas(file_at(base, "lib/fleet/inventory.rb").to_s)
+  Fleet::Pin.change_problems(was, now) + Fleet::Pin.schema_change_problems(was["pin"], now["pin"], accepted)
+rescue Fleet::Pin::Error => e
+  ["commit #{base[0, 12]}: #{e.message}"]
+end
+
+def verify_offline(opts)
+  base = opts[:base] && commit_of(opts[:base])
+  now = pinned_in_tree
+  roles = load_roles
+  problems = Fleet::Pin.role_problems(now["summary"], roles)
+  problems += change_problems_since(base, now) if base
+  require_none(problems)
+  puts "pin: #{describe(now["pin"])}"
+  puts "OK: both files are well formed and the #{roles.size} roles of this tree fit the #{now["summary"]["roles"].size} pinned ones"
+  puts base ? "OK: the change since #{base[0, 12]} follows the pin rules" : "no --base: the rules for a changed pin were not checked"
+end
+
+def verify_online(opts)
+  principal = fleet_principal(opts) unless opts[:oidc]
+  base = if opts[:base] then commit_of(opts[:base])
+         elsif !opts[:oidc]
+           merge_base, _, ok = git(REPO, "merge-base", "HEAD", "origin/main")
+           ok ? merge_base.strip : refuse("no merge base with origin/main; give --base")
+         end
+  now = pinned_in_tree
+  pin = now["pin"]
+  puts "pin: #{describe(pin)}"
+  decoded = fetch(opts, pin["inventory"]["version"])
+  unless opts[:oidc]
+    print_history(opts, pin["inventory"]["version"])
+    check_seat(principal, decoded["body"])
+  end
+  require_none(Fleet::Pin.body_problems(pin, now["roles_text"], decoded))
+  puts "OK: version #{pin["inventory"]["version"]} has the pin's digest, length, schema and inputs; #{Fleet::Pin::ROLES_FILE} equals its recomputation"
+
+  roles = load_roles
+  was = base && pair_at(base)
+  previous = was && fetch(opts, was["pin"]["inventory"]["version"])
+  require_none(Fleet::Pin.body_problems(was["pin"], was["roles_text"], previous).map { |p| "pin of #{base[0, 12]}: #{p}" }) if was
+  if was && !opts[:oidc] && was["pin"]["inventory"]["schema"] != pin["inventory"]["schema"]
+    require_none(orchestrator_problems(previous["body"], roles, pin["inventory"]["schema"]))
+  end
+
+  if opts[:render]
+    commit = pin["home_monitor_commit"]
+    dir = opts[:home_monitor]
+    refuse "home-monitor #{commit} is not on origin/main of #{dir}" unless git(dir, "merge-base", "--is-ancestor", commit, "origin/main")[2]
+    refuse "home-monitor #{commit} does not hold the pinned inputs" unless input_digests(dir, commit) == pin["inputs"]
+    require_none(render_problems(dir, commit, decoded["bytes"]))
+    puts "OK: home-monitor #{commit} is on origin/main and renders the same #{decoded["bytes"].bytesize} bytes"
+  end
+
+  note_catalogue(opts[:home_monitor], opts[:render] && pin["home_monitor_commit"], decoded["body"]["source"])
+  problems = Fleet::Pin.role_problems(now["summary"], roles) + assignment_problems(opts, decoded, previous, roles)
+  problems += change_problems_since(base, now) if base
+  require_none(problems)
+  if previous
+    print_diff(previous, decoded)
+  else
+    puts base ? "no pin in #{base[0, 12]}: this is the first pin" : "no --base: not compared with an earlier pin"
+  end
+  puts "OK: every managed machine resolves with the roles of this tree"
+end
+
+def guard_branch(opts)
+  unless opts[:branch].start_with?(Fleet::Pin::SELF_HEAL_BRANCH)
+    puts "OK: not a #{Fleet::Pin::SELF_HEAL_BRANCH}* branch"
+    return
+  end
+  # --no-renames: a moved file is listed under its old path too.
+  changed, err, ok = git(REPO, "diff", "--name-only", "--no-renames", "-z", commit_of(opts[:base]), "HEAD")
+  refuse "cannot list the changed files: #{err.lines.last.to_s.strip}" unless ok
+  hits = changed.force_encoding(Encoding::UTF_8).split("\0").select { |f| Fleet::Pin::GUARDED.any? { |g| File.fnmatch?(g, f, File::FNM_PATHNAME) } }
+  require_none(hits.map { |f| "a self-heal branch changes #{f} (boundary 9 of the self-heal-resolve skill: the owner changes it)" })
+  puts "OK: the self-heal branch changes no path of boundary 9"
+end
+
+opts = { home_monitor: "#{Dir.home}/ManagedProjects/home-monitor" }
+begin
+  args = OptionParser.new do |o|
+    o.banner = USAGE
+    o.on("--version N", Integer) { |v| opts[:version] = v }
+    o.on("--home-monitor DIR") { |v| opts[:home_monitor] = File.expand_path(v) }
+    o.on("--allow-seat-change") { opts[:allow_seat_change] = true }
+    o.on("--offline") { opts[:offline] = true }
+    o.on("--online") { opts[:online] = true }
+    o.on("--render") { opts[:render] = true }
+    o.on("--oidc") { opts[:oidc] = true }
+    o.on("--base REV") { |v| opts[:base] = v }
+    o.on("--branch NAME") { |v| opts[:branch] = v }
+  end.parse(ARGV)
+rescue OptionParser::ParseError => e
+  usage e.message
+end
+
+# The options each command takes; anything else is a mistake, not a no-op.
+def allow(opts, *allowed)
+  extra = opts.keys - allowed - [:home_monitor]
+  usage "--#{extra.first.to_s.tr("_", "-")} does not belong to this command" unless extra.empty?
+end
+
+begin
+  case args
+  when []
+    allow(opts, :version, :allow_seat_change)
+    usage "--version N is required" unless opts[:version]
+    usage "--version must be 1 or more" unless opts[:version] >= 1
+    write(opts)
+  when ["verify"]
+    if opts[:offline]
+      allow(opts, :offline, :base)
+      verify_offline(opts)
+    elsif opts[:online]
+      allow(opts, :online, :render, :oidc, :base, :allow_seat_change)
+      usage "--render runs on a seat, not with --oidc" if opts[:render] && opts[:oidc]
+      verify_online(opts)
+    else
+      usage "verify needs --offline or --online"
+    end
+  when ["guard-branch"]
+    allow(opts, :branch, :base)
+    usage "guard-branch needs --branch and --base" unless opts[:branch] && opts[:base]
+    guard_branch(opts)
+  else
+    usage "unknown command #{args.join(" ")}"
+  end
+rescue Fleet::Inventory::Error, Fleet::Resolver::Error, Fleet::Pin::Error => e
+  refuse e.message
+end
