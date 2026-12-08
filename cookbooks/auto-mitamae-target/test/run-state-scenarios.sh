@@ -836,7 +836,9 @@ for rows in no-canary-row empty absent; do
     assert_eq "s9 hosts.json $rows → normal cycle, converge canary first" "canary.invalid converge $EXP canary stdin=$ODIGEST|canary fleet newhost|pass" "$(head -1 "$PUSHES")|$(contacted)|$(gate)"
 done
 
-# A converge canary must prove SHA, body and machine.
+# A converge canary must prove SHA, body and machine. fleet still has its row: a
+# held canary holds the legacy machines too.
+fixture "$(row fleet)"
 OTHER=$(printf 'b%.0s' {1..64})
 canary_case() { # label, expected gate, reply
     run_orch "$3"
