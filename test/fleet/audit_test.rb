@@ -81,11 +81,13 @@ end
 # The audit does not follow a shim's call, so a role whose entry is converted is
 # what keeps its cookbooks reachable: the ones only those entries included, and
 # the ones only such a cookbook uses (mcp-probe, consent-app, lxc-shared-user).
-# Each conversion adds its own.
+# Each conversion adds its own. With the PVE host, the last entry that called
+# lxc_entry, came the cookbooks of roles/lxc-core (node-exporter, timezone, ...).
 ROLE_ONLY = %w[
-  auto-mitamae-orchestrator consent-app lxc-consent lxc-dev-workstation lxc-elasticsearch lxc-es-memory lxc-homebridge
-  lxc-hydra lxc-kibana lxc-monitoring lxc-pro-router lxc-roon lxc-roon-mcp lxc-samba lxc-shared-user
-  lxc-systemd-hardening-fix lxc-weave mac-block-tracker mcp-probe self-heal-loops self-heal-observer unbound
+  apt-upgrades auto-mitamae-orchestrator auto-mitamae-target consent-app lan-vpc-route lxc-consent lxc-dev-workstation
+  lxc-elasticsearch lxc-es-memory lxc-homebridge lxc-hydra lxc-kibana lxc-mask-unsupported-units lxc-monitoring
+  lxc-pro-router lxc-roon lxc-roon-mcp lxc-samba lxc-shared-user lxc-systemd-hardening-fix lxc-weave mac-block-tracker
+  mcp-probe node-exporter pve-host self-heal-loops self-heal-observer timezone unbound unbound-watchdog
 ].freeze
 FleetTest.check("T4-11 without the role roots, the cookbooks only converted entries used are unreachable in the repository") do
   Dir.mktmpdir("fleet-audit") do |dir|

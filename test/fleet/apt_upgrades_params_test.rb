@@ -93,7 +93,7 @@ FleetTest.check("T4-14 a shim writes no node attribute beside its fleet_legacy_e
   end
   puts "     #{shims.size} shims"
   bad.each { |b| puts "     #{b}" }
-  shims.size >= 17 && bad.empty?
+  shims.size >= 18 && bad.empty?
 end
 
 BASE = "roles/lxc-base/role.json"

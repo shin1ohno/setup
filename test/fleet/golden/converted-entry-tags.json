@@ -12,6 +12,7 @@
   "monitoring": {"tags": ["lxc", "monitoring"], "inputs": ["aws_billing", "prometheus", "stack_monitoring", "synthetics"]},
   "pro-dev": {"tags": ["lxc", "pro-dev", "dev-workstation"], "inputs": []},
   "pro-router": {"tags": ["lxc", "pro-router", "tailscale"], "inputs": []},
+  "pve-host": {"tags": ["pve-host", "hypervisor"], "inputs": []},
   "roon": {"tags": ["lxc", "roon", "privileged"], "inputs": []},
   "roon-mcp": {"tags": ["lxc", "roon-mcp"], "inputs": []},
   "samba": {"tags": ["lxc", "samba"], "inputs": []},
