@@ -376,7 +376,8 @@ def main():
     rows=[r for r in GATES if not args.gate or any(r['id'].startswith(g) for g in args.gate)]
     if not rows:raise ValueError('no selected gates')
     template=args.output/'_template'
-    for cookbook in ['claude-code','codex-cli','herdr']:
+    # bin/test-claude-distribution (G23) also reads the vendored pstack cookbook (#1392).
+    for cookbook in ['claude-code','codex-cli','herdr','pstack']:
         shutil.copytree(repo/'cookbooks'/cookbook,template/'cookbooks'/cookbook,ignore=shutil.ignore_patterns('__pycache__'))
     pin=template/'cookbooks/lxc-es-memory/files/ai-memory.pin';pin.parent.mkdir(parents=True)
     shutil.copy2(repo/'cookbooks/lxc-es-memory/files/ai-memory.pin',pin)
