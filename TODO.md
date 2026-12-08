@@ -6,19 +6,32 @@
   4cad980da6ed3a4bc44293ffe5cdb7c8a79fc1f0; the files are in the `scripts`
   directory of the chief-of-staff skill.
 - **Failure class**: pre-existing failures that come from the test
-  environment, not from the code. (1) Under load, three subprocess calls
-  with a 10-second timeout run out: two in the tests (`test_envelopes.py:52`,
-  `test_takeover.py:103`), and the `git` call of `read_scope_snapshot`
-  (`placement.py:180`, timeout at `placement.py:190-191`, turned into `read-only
-  scope Git status is unavailable` at `placement.py:192-193`), which
-  `test_worker_placement.py`'s `test_hc_recipe_each_preflight_binding`
-  (`test_worker_placement.py:4218`) reaches through `fresh_worker`
+  environment, not from the code. (1) Under load, subprocess calls with a
+  10-second timeout run out: two in the tests (`test_envelopes.py:52`,
+  `test_takeover.py:103`), and the `git` calls of two helpers in
+  `placement.py` that `test_worker_placement.py`'s
+  `test_hc_recipe_each_preflight_binding` (`test_worker_placement.py:4218`)
+  reaches in each of its five cases through `fresh_worker`
   (`test_worker_placement.py:4220`, `test_worker_placement.py:3245`),
   `live_worker` (`test_worker_placement.py:3176`) and the fixture's `attempt` of
-  a `repository_read` task (`test_worker_placement.py:2429`, `tasks.py:3609`):
-  the snapshot runs `git status --porcelain=v1 -z --untracked-files=all` on the
-  fixture repository (`placement.py:222`, `placement.py:199`), and a loaded host
-  can take longer than 10 seconds for it. Also `test_worker_placement.py`'s
+  a Codex `repository_read` task on route `hc` (`test_worker_placement.py:2404`,
+  `test_worker_placement.py:2429`). The `git` helper of `codex_repository`
+  (`placement.py:68`, timeout at `placement.py:80`, run at
+  `placement.py:83-84`, turned into `Codex cwd is not a valid local repository`
+  at `placement.py:85-86`) runs four `git rev-parse` calls (`placement.py:88`,
+  `placement.py:90`, `placement.py:93`, `placement.py:94`) each time
+  `codex_trust_evidence` (`placement.py:122`, call at `placement.py:124`) runs
+  without a deadline: first from the attempt's Codex branch (`tasks.py:3558`),
+  then from `run` for later commands (`tasks.py:2571`) and from
+  `recheck_dispatch` (`placement.py:3280`), 9 times per case, so 180 calls over
+  the test. The `git` helper of `read_scope_snapshot` (`placement.py:180`,
+  timeout at `placement.py:190-191`, turned into `read-only scope Git status is
+  unavailable` at `placement.py:192-193`) runs five `git` calls per case, 25
+  over the test, from the same attempt (`tasks.py:3609`), among them `git status
+  --porcelain=v1 -z --untracked-files=all` on the fixture repository
+  (`placement.py:222`, `placement.py:199`). A loaded host can take longer than
+  10 seconds for any of these calls; a slow `rev-parse` has not been seen, only
+  the `read_scope_snapshot` timeout. Also `test_worker_placement.py`'s
   `test_auto_worker_start_journals_intent_and_reads_native_process`
   (`test_worker_placement.py:462`) fails when one of two 60-second windows
   runs out. (a) The quota selection lease: its fixture registers a selection
@@ -111,10 +124,16 @@
   with `tempfile.mkdtemp(dir="/tmp")` when `len(os.environ.get("TMPDIR", ""))`
   is over 85; raise the two 10-second subprocess timeouts of the tests and the
   8-second one of `test_remote_dispatch.py:108` to a module constant read from
-  `COS_TEST_TIMEOUT` (default unchanged); take the 10-second timeout of
-  `read_scope_snapshot`'s `git` call (`placement.py:191`) from a module
-  constant of `placement.py` (default 10), which `test_worker_placement.py`
-  sets to the `COS_TEST_TIMEOUT` value when that is given; and, in
+  `COS_TEST_TIMEOUT` (default unchanged); take the 10-second timeouts of the
+  `git` helpers of `codex_repository` (both 10s at `placement.py:80`, so a
+  deadline still caps it) and `read_scope_snapshot` (`placement.py:191`) from
+  one module constant of `placement.py` (default 10), which
+  `test_worker_placement.py` sets to the `COS_TEST_TIMEOUT` value when that is
+  given (on copies of 4cad980d with `COS_TEST_TIMEOUT=30`, one
+  `rev-parse --is-bare-repository` or one `read_scope_snapshot` status call
+  slowed to 11 seconds failed `test_hc_recipe_each_preflight_binding` at
+  `placement.py:86` or `placement.py:193` without this change, and with it the
+  test passed); and, in
   `test_auto_worker_start_journals_intent_and_reads_native_process`, give
   `tasks` and `placement` a logical clock before the fixture runs: a
   `datetime` subclass, patched the way `shifted_clock`
