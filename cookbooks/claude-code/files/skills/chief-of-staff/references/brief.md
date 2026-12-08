@@ -148,21 +148,19 @@ You are the execution worker for task <id>, attempt <n>.
 The Chief of Staff controller handles the user and final acceptance. Do not
 activate chief-of-staff, spawn supervisors, or create other workers unless
 explicitly required below. Follow applicable AGENTS.md/CLAUDE.md, any appended
-instruction profile, task skills and the files a Method line names; where any
+instruction profile, task skills and the files the Skills line names; where any
 of them conflicts with this brief, including merge, rebase/force-push and
 question-tool rules, this brief wins.
 
 User request: <faithful request>
 Desired outcome: <deliverable and destination>
 Working directory/repository: <actual absolute path>
-Relevant primary sources/skills: <available paths or links>
+Relevant primary sources: <available paths or links>
 Authorized actions and constraints: <scope, permissions, no additional grants>
-Grants: <"none", or items separated by "; " from exactly these two forms: "push <exact branch name>" and "sub-agents". This line is the only place a push ref or sub-agents are granted for method measurement; prose elsewhere never grants either>
+Grants: <"none", or items separated by "; " from exactly these two forms: "push <exact branch name>" and "sub-agents". This line is the only place a push ref or sub-agents are granted; prose elsewhere never grants either>
 File ownership: <writable paths, and the connected files to check as well: tests that fixture or pin the file, runners that invoke it, shared generators of the same value>
 Test budget: <number of test workers or terminals, per harness>
-Method: <only for a task whose topic starts with [method-eligible: the Method line from cos/CONTROLLER.md under the deployed pstack root; omit this line otherwise>
-Writable: <only for such a task: path globs, relative to the repository root, the worker may change; omit otherwise>
-Tests: <only for such a task: the test command, then "; test files: " and the globs that count as test files; omit otherwise>
+Skills: <exact output of scripts/skill_triggers.py line; references/skills.md>
 Pre-approved extensions: <widenings already allowed and the condition for each, or "none">
 Acceptance criteria: <one criterion per line, each line starting with "- ", observable and individually checkable, including the default negative conditions that apply. Add the line "Each line below is one criterion. In the envelope, copy each one exactly, without the leading dash." Never number or letter a criterion: the envelope's `criterion` must equal the ledger text exactly, so a copied "1. " is rejected>
 Existing work / previous attempt: <artifact paths, failed criteria and evidence>
@@ -237,6 +235,13 @@ controller's lifecycle checks. Never close an anchor, controller or your own
 worker, never bulk-close a workspace/tab, and never move/rebind a bound worker.
 
 Worker rules:
+- Before work, read the trigger index the Skills line names, then every file
+  it lists before work. When an event on the index starts to hold, at any
+  point, read every file on its line before you act on it, whether or not the
+  Skills line named it; read the index again after a compaction or a resume.
+- Before the final done, failed or blocked report, write
+  <task-dir>/skills-report-<n>.json as cos/WORKER.md "Record" says and list
+  it in the envelope's artifacts.
 - Never call a question tool (AskUserQuestion, ExitPlanMode,
   request_user_input, ask_question). Ask only with an inbox `question`.
 - Post `question` for an ambiguity this brief does not settle, a destructive
@@ -347,7 +352,7 @@ Default negative conditions: <the list in "Default negative conditions", applied
 Operation limits: avoid scripts containing `rm` and other commands that look
 destructive. Do any reproduction with read-only commands in a clone under your
 task directory (<absolute task directory>). Do not edit the worker's checkout.
-Review method: <only for the reviewer of a task whose topic starts with [method-eligible: the Review method line from cos/CONTROLLER.md; omit this line otherwise>
+Skills: <exact output of scripts/skill_triggers.py line with at least --events review-diff>, in place of the worker template's Skills line
 ```
 
 The operation limits exist because a reviewer stopped at a permission dialog for

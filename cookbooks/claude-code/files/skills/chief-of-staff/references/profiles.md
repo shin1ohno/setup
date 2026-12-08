@@ -116,7 +116,10 @@ Never build a shell string from them. The route's own additions stay as today
 and come after the plan argv: the prompt, then for implementation and document
 Claude workers `--settings ~/.claude/worker-floor/<impl|docs>.json`, then for
 implementation workers `--tools Bash,Read,Edit,Write,Skill,ToolSearch` (plus `,Agent` when the brief grants in-process subagents)
-(last, because it is variadic). The plan argv already carries the model and
+(last, because it is variadic). On hc and herdr1 `prepare` always records this
+suffix as the plan's `worker_floor` (`--floor docs` for document workers), and
+`tasks.py attempt` refuses a Claude terminal plan without it and stores it as the
+attempt's `launch_options`; omit `--launch-options`. The plan argv already carries the model and
 effort flags. After the first turn, run `observe --transcript <log>
 --launch-prompt <prompt>` as on every Herdr route. The Claude session log
 path depends on the cwd, as today. Codex writes rollouts under
@@ -178,6 +181,31 @@ path depends on the cwd, as today. Codex writes rollouts under
 
 A route that cannot carry the profile text, the model and the effort together
 cannot meet a profile-isolated acceptance; report that blocker. The same rendered artifact supplies every route.
+
+### Minimal-load floor and kits (SH1-608)
+
+`prepare` with `--events`, `--task-kind`, `--scope` or `--kits name:reason,...`
+(instead of `--profile`) composes the worker floor plus the kits that
+`instructions/kits.json` selects; the plan records `kits`, `kit_reasons`,
+`kits_sha`, `kit_delivery` and `kit_file`. Delivery per route:
+
+- Claude hc/herdr1: push. `instructions.claude.md` (floor + kits) is the
+  `--append-system-prompt-file`, with `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`.
+- Codex: the `worker` home (its AGENTS.md is the floor) plus the kits as
+  `-c developer_instructions=...`.
+- Agent tool: `subagent_type: "profile-floor"` carries the floor; the kits are
+  pulled from `kits.md`.
+- agy: `~/.gemini/AGENTS.md` is the neutral floor; the kits are pulled from `kits.md`.
+
+Pass the plan to `skill_triggers.py line --kits <plan>`: the attempt's index
+then names the pull file, the at-trigger reads and one `kit:<name>` entry per
+kit for `skills-report-<n>.json`. A composed plan stays `launch_ready false`
+until its (harness, route) pair is in `KIT_CANARIED` in `bin/worker-profile`,
+added only after `bin/kit-canary` passed on that route. The Agent route
+switches from `profile-<profile>` to `profile-floor` behind the same gate;
+until then the static `profile-*` agents and `--profile` presets stay the
+default. `bin/cos-controller` starts a controller with the floor plus
+core-controller, memory, delegation and ja-writing; use it only after a canary.
 
 ### Before any fallback
 

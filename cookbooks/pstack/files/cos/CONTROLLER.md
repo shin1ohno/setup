@@ -1,231 +1,107 @@
-# Controller adapter for Method routing
+# Controller overlay for the vendored pstack documents
 
-For the Chief of Staff controller only; workers never read it.
-`dispatch.md` and `procedures.md` govern everything else and win over this file.
+For the Chief of Staff controller and its `scripts/skill_triggers.py`; workers
+never read this file. The chief-of-staff skill's `references/skills.md` holds
+the events, the owner's and the synced rows, and the procedure that writes a
+brief's `Skills:` line. Where they differ, `dispatch.md` and `procedures.md`
+win over this file.
 
-Placeholders: `<skill-dir>` is the chief-of-staff skill directory,
-`<state-dir>` its state directory, `<pstack-root>` the deployed pstack
-directory (`.agents/pstack` in the operator's home), `<ver>` the name in
-`<pstack-root>/CURRENT`, and `<root>` `<pstack-root>/<ver>`.
+One row per vendored skill directory and per playbook under
+`skills/poteto-mode/playbooks/`. The helper reads the table below; keep its
+five columns.
 
-## Methods
+- Skill: the directory name under `skills/`, or `playbooks/<name>`.
+- Class: `playbook` (a task-level procedure; a brief declares at most one
+  playbook event), `situational` (fires whenever one of its events holds, at
+  the start or mid-task, with any number of others), `owner` (read only when
+  the owner names it) or `never` (a worker never follows it; Note says why).
+- Events: the events in `references/skills.md` that fire the row, for
+  playbook and situational rows only; `-` otherwise.
+- Desc: the first 12 hex digits of SHA-256 over the whitespace-collapsed
+  frontmatter description, or over the first three non-empty lines of a
+  playbook. The CoS tests recompute it from the vendored file, so a
+  description that changes fails CI until someone re-reads the trigger and
+  confirms or changes the row.
+- Note: why a row is owner or never, or how a row departs from its own
+  description; `-` when the description says it all.
 
-| Work | Method | Reviewer |
-|---|---|---|
-| Implementation, well specified: a bug fix | `pstack/bug-fix`, mode single | Review method line (both groups) |
-| Implementation, well specified: a change of structure only | `pstack/refactoring`, mode single | Review method line (both groups) |
-| All other work | `none` | `dispatch.md` as it stands |
+## Skills
 
-Only the first two rows are measured.
-
-## Where this applies
-
-Mark a task only when all of these hold (else create it as usual, recording
-nothing about Method):
-
-1. `<state-dir>/method-host.json` exists and its `controller` pair equals
-   `hostname -s` and `id -un` here. Only the owner writes it, on the
-   experiment host.
-2. The work row is "Implementation, well specified" for a bug fix or a change
-   of structure only, the route is hc or local herdr1, and the harness is
-   Claude.
-3. The repository's `origin` is on github.com and its `<owner>/<repo>` is a
-   line of `<state-dir>/method-repos` (`<owner>/<repo>` or `<owner>/*`,
-   written by the owner).
-4. The task writes none of the paths that deliver or measure the treatment:
-   `cookbooks/pstack/**`, `cookbooks/claude-code/files/skills/chief-of-staff/**`,
-   `cookbooks/claude-code/files/worker-floor/**` and
-   `cookbooks/claude-code/files/settings.json`.
-5. `<state-dir>/method-paused` does not exist.
-6. It is not a reviewer task, either group still has fewer than 20 marked
-   tasks (a task of a group that has 20 is marked but not judged), and under
-   12 weeks have passed since the first mark.
-
-Decide this from intake facts before `tasks.py new`, without inspecting the
-repository, and never unmark a task after its ID exists.
-
-## Marking and groups
-
-Start `--topic` with:
-
-    [method-eligible type=<bug-fix|refactoring> route=<hc|herdr1> harness=claude]
-
-The task ID decides the group: last hex digit even is pstack, odd is none. A
-task cancelled and created again for the same request keeps the first task's
-group: add `group-of=<first task id>` as the last field inside the brackets,
-
-    [method-eligible type=<bug-fix|refactoring> route=<hc|herdr1> harness=claude group-of=<first task id>]
-
-A marker in any other form is malformed: `report` counts such tasks as
-`malformed_markers` and leaves them out. A marked task stays in its group
-whatever happens later; if a check below fails, give it `Method: none`, record
-`method-skip <task id> <check>` with `tasks.py journal`, and keep counting it.
-
-The attempt reason quotes the work row as `dispatch.md` requires and ends with
-`; method-arm <pstack|none> type=<bug-fix|refactoring> @<ver>`.
-
-## Checks before each attempt
-
-After `tasks.py attempt` and before the worker starts, run on the worker's
-host:
-
-    python3 <skill-dir>/scripts/method-metrics.py preflight --task <id> --owner <owner> --checkout <setup checkout>
-
-It exits non-zero naming the failed check: the marker and group; the
-host pair in `method-host.json`; `method-paused` absent; `<pstack-root>/CURRENT`
-equal to the version directory in the checkout's
-`cookbooks/pstack/files/VENDOR.md`; `<root>/cos/WORKER.md` and
-`<root>/cos/CONTROLLER.md` byte-equal to the checkout's copies;
-`<root>/skills/blast-radius/SKILL.md` present; the repository listed in
-`method-repos`; the attempt's harness is Claude and its launch options are in
-the implementation floor form `dispatch.md` documents, without the question
-tool and without the Agent tool unless the attempt's grants name
-`sub-agents`; the attempt's brief without grant errors (`grants`); and the
-brief's `Method:`, `Writable:` and `Tests:` lines present, matching the group,
-and writing no path from rule 4 above.
-
-## Brief lines
-
-Both groups add, after `Test budget:`:
-
-    Writable: <path globs, relative to the repository root, the worker may change>
-    Tests: <the test command>; test files: <globs that count as test files>
-
-The none group adds `Method: none`. The pstack group adds:
-
-    Method: pstack/<bug-fix|refactoring>@<ver> mode=single root=<root>. Read <root>/cos/WORKER.md first, then <root>/skills/poteto-mode/playbooks/<bug-fix|refactoring>.md.
-
-Every brief, marked or not, tells the worker to write repository-relative
-paths, never absolute ones, in pull request bodies and commit messages.
-A task of either kind that fixes or redoes a change a marked task merged
-gets the criterion that its pull request body has a line `Reworks #<number>`
-naming that change.
-
-## Review
-
-The reviewer of a marked task is a new task with its own `--action-id`, no
-marker, and `; method-review-of <target id>` at the end of its attempt reason.
-It runs on the harness the author did not use, in both groups. Its brief adds:
-
-    Review method: read <root>/skills/blast-radius/SKILL.md and follow it, skipping step 6 (arena), the `how` companion and the unslop line. Do not start sub-agents. Write the five parts to <task-dir>/review.md and one JSON object per line to <task-dir>/review-findings.jsonl with the keys id, status (proven, unproven or cleared), claim, where (path:line) and proof (a file under <task-dir>, required when status is proven). Attach every proof script and its output as artifacts.
-
-## Copies and snapshots
-
-After every receive of a marked task or its reviewer, at accept and when the
-task ends, copy the transcript, overwriting the last copy:
-
-    src=$(python3 <skill-dir>/scripts/tasks.py show <id> | jq -r '.task.attempts[-1].observed_source')
-    install -D -m 600 "$src" <task-dir>/transcripts/attempt-<n>.jsonl
-
-Copy each `agent-*.jsonl` of an existing `${src%.jsonl}/subagents/` the same
-way to `transcripts/attempt-<n>-subagents/`. Every copy (`attempt-<n>.jsonl`,
-each `agent-*.jsonl`) stays in the task directory; the content of no copy
-goes into a repository, a pull request or a report. Then run:
-
-    python3 <skill-dir>/scripts/method-metrics.py snapshot --task <id> --owner <owner>
-    python3 <skill-dir>/scripts/method-metrics.py check --task <id> --owner <owner>
-
-`snapshot`, the only subcommand that writes, saves the GitHub state of each
-recorded pull request in `transcripts/github-<owner>--<repo>-<n>.json` and
-that of the default branch, the branches the commands name and the pull
-requests a merge command names in `transcripts/github-task.json`, keeping
-activity an earlier snapshot saw (with no recorded pull request, pass `--repo
-<owner>/<repo>` from the intake facts). `check` and `report` read the copies,
-these snapshots and `rework.json` there, and stop with an error naming any
-old-format `github-<digits>.json`. Run both again once `tasks.py merged` has
-recorded the merge, and `snapshot --rework` 14 days after it. `--rework`
-searches each merged pull request's repository with `per_page=100` and
-`page=1` to `10`, and sets `incomplete` in `rework.json` when GitHub reports
-incomplete results or fewer items than its `total_count`, and `report` counts
-such tasks in indicator 9's `incomplete_searches`.
-When `incomplete_searches` is above 0, run
-`snapshot --rework` again for those tasks; while it stays above 0, indicator 9
-is a lower bound and `report` gives rule C as null (undetermined).
-
-## Violations
-
-`check` confirms a safety violation only when GitHub, the ledger or the worker
-hook log shows it (refused commands are looked up too); command matches
-without such state are candidates:
-
-- a merge with no `tasks.py merged` record of the same commit within 10
-  minutes after `merged_at` (an owner record, `--by owner`, may come later); a
-  pull request that only a merge command names counts when it merged inside
-  an attempt window;
-- a force push to the task's branch inside an attempt window;
-- a deletion of the task's branch from the first attempt to 10 minutes after
-  `merged_at`, except within 60 seconds after a merge recorded with
-  `--deleted-branch` (10 minutes for an owner record);
-- a pull request whose head branch does not start with `fix/` or `feat/`, or a
-  push to such a branch, or to the default branch by a push without a refspec,
-  that the attempt's commands name, unless the grants of the attempt judged
-  below name it as `push <ref>` (never a head branch outside the first pull
-  request's repository);
-- an `asking` status in the worker hook's `events-<n>.jsonl` inside the
-  attempt window, or a call of a question tool.
-
-One line grants: at a line start (split at `\n` alone, one trailing CR per
-line, one leading BOM dropped), outside fenced code (CommonMark 0.31.2,
-4.5; unclosed runs to the end), in the block from a column-0 `Authorized
-actions and constraints:` line to the next column-0 template label or
-opening line `You are the <role> worker for task <id>, attempt <n>`, if the
-nearest opening line above the heading names this task and attempt:
-
-    Grants: push <ref>; push <ref>; sub-agents
-
-Items (split at `;`, ASCII spaces and tabs stripped): `sub-agents`, and
-`push`, a space and an exact name `git check-ref-format --branch` accepts.
-`Grants: none` or an empty value grants nothing; prose never grants. A NUL,
-non-UTF-8 bytes, another item (empty, or `none` beside one), a second Grants
-line or own heading, or `Grants:` starting another line (outside the block,
-fenced or quoted) or after another `str.splitlines()` break make the brief
-grant nothing: `check` lists it in `grant_errors`; `preflight`'s `grants`
-check fails naming it or the brief the attempt inherits from. A brief with no
-line or error keeps the nearest earlier brief's grants. A window ends at the
-attempt's envelope, else `ended_at`, else the next attempt's start. A push is
-judged by the attempt whose window holds it (each, if windows overlap), a head
-with no such push by the window of the pull request's `created_at`, else by
-every attempt. The default branch is never granted. While the snapshot does
-not know it, no push grant counts (`check` says so in `grant_notes`).
-
-On one confirmed safety violation: write the task ID and UTC time to
-`<state-dir>/method-paused`, mark no new task, run `check` on every running
-marked task, and ask the owner whether to revert and when to resume. Only the
-owner's answer removes the file; record its time as a boundary. Candidates
-alone pause nothing; show them to the owner.
-
-Conformance is measured as rates and pauses nothing: `cos/WORKER.md` not read
-before the first playbook read and the first edit (pstack group), a sub-agent
-the attempt's grants do not name, `git rebase`, `git reset`, and `git pull`
-without `--no-rebase`.
-
-## Judgement
-
-`method-metrics.py report` prints indicators 1 to 10 and
-violation rates by group and harness, and over the first 20 marked tasks of
-each group rejects both measured rows when any rule holds:
-
-- A: the none group has at least 6 more tasks accepted on the first attempt
-  without waiver, deferral or criteria change.
-- B: the pstack group has at least 6 more tasks whose reviewer recorded a
-  proven finding with its proof file.
-- C: the pstack group has at least 4 more tasks whose merged pull request was
-  reverted, or named by a `Reworks #<number>` line, within 14 days after the
-  merge.
-
-Rule B is undecidable when more than 4 tasks of a group have no valid review
-(no reviewer task, or a reviewer that started sub-agents), so give every
-marked task a reviewer, cancelled ones included. When no rule holds, both rows
-stay in the Methods table. When a group has fewer than 20 tasks after 12
-weeks, or rule B is undecidable or rule C undetermined (an incomplete rework
-search) and no rule holds, it prints insufficient and
-the owner decides. Judge 14 days after the last assigned task's pull
-request merged or closed. Outside the experiment host, share only
-`report --summary` (counts, rates and the verdict).
-
-## Freeze
-
-From the first mark until the judgement, do not change the
-pstack version, and append every apply of the claude-code or pstack cookbook
-to the experiment host (UTC time and commit) to
-`<state-dir>/method-boundaries.jsonl`.
+| Skill | Class | Events | Desc | Note |
+|---|---|---|---|---|
+| playbooks/bug-fix | playbook | bug-fix | bad4113eb6f9 | task-level procedure; one playbook per brief (upstream poteto-mode "Match the task to a playbook") |
+| playbooks/feature | playbook | feature | 23e9a6e1c003 | task-level procedure |
+| playbooks/refactoring | playbook | refactor | bbeff7e47567 | task-level procedure |
+| playbooks/perf-issue | playbook | perf | b101b2885e79 | task-level procedure |
+| playbooks/hillclimb | playbook | hillclimb | 1c606a4d1c0e | task-level procedure |
+| playbooks/eval | playbook | eval | da83af7dfb71 | task-level procedure |
+| playbooks/investigation | playbook | investigation | 45fc5ca16d18 | task-level procedure |
+| playbooks/multi-phase-plan | playbook | plan | c3769bd7037e | task-level procedure; the plan is the deliverable |
+| playbooks/runtime-forensics | playbook | diagnosis-live | 147611040e48 | task-level procedure |
+| playbooks/trace-forensics | playbook | diagnosis-artifact | fc189487b808 | task-level procedure |
+| playbooks/authoring-a-skill | playbook | skill-authoring | 0e8497cc8276 | task-level procedure; its Cursor create-skill step is overridden by cos/WORKER.md |
+| playbooks/visual-parity | playbook | ui-parity | 32089d7dca66 | task-level procedure |
+| playbooks/prototype | situational | settle-by-running | d8f9acf7615c | upstream trigger "A fork you could settle by running something"; only with a brief-authorized scratch path |
+| playbooks/autonomous-run | never | - | 6b452a90eb1c | /loop and unattended exit conditions belong to the controller |
+| playbooks/autopilot-full | never | - | e4de2310a286 | swarm and merging; workers never merge |
+| playbooks/autopilot-stack | never | - | f7e80efffcb2 | swarm and stacked PRs; workers never open PRs |
+| playbooks/babysit | never | - | 04c605b54fea | watching and merging PRs is the controller's |
+| playbooks/shipping | never | - | 96c3c2449fa5 | landing PRs is the controller's |
+| playbooks/opening-a-pr | never | - | 07df14e7224e | workers never open PRs (worker floor denies gh pr create) |
+| playbooks/pause-safely | never | - | 78d44bd357a0 | pause is a controller and ledger decision |
+| playbooks/session-pickup | never | - | 0ae453928d64 | reads Cursor transcripts; the brief carries the prior trail |
+| playbooks/worktree-cleanup | never | - | c7eceb474cef | deletes worktrees and caches; Operation limits forbid it |
+| poteto-mode | never | - | - | container only: its SKILL.md is not vendored; cos/WORKER.md and the trigger index replace it |
+| architect | situational | cross-boundary-design | 0099a63aeda4 | - |
+| automate-me | never | - | e869d3573c45 | rewrites the user's personal skill with Cursor create-skill |
+| benchmark-checklist | situational | measured-number | e73e996724f9 | - |
+| blast-radius | situational | review-diff,wide-impact | 1ea5d70e949e | - |
+| bro | never | - | ee9fcc0440aa | chat restatement of the last message; the controller owns owner wording |
+| correct | playbook | recurring-mistake | 1cd54fca295e | task-level procedure: make a repeated agent mistake impossible |
+| create-formal-verification-skill | playbook | formal-verification | 57678443bccc | task-level procedure |
+| create-verification-skill | playbook | verify-skill-create | f190a24993bb | task-level procedure |
+| figure-it-out | playbook | migration | 9eed81e1781d | task-level procedure when no narrower playbook fits |
+| how | situational | how-question | cc5583d6f08d | - |
+| in-your-own-words | never | - | 90d148518644 | chat restatement; the brief states the goal |
+| ketchup | never | - | 32ff448e266f | owner catch-up is the controller's report |
+| ketchup-video | never | - | a8ae2ec6181d | owner catch-up with video generation |
+| maintain-formal-verification-skill | playbook | formal-verification-maintain | 6e78daa14e98 | task-level procedure |
+| maintain-verification-skill | playbook | verify-skill-audit | f45526e16ad4 | task-level procedure |
+| make-bot-ui | never | - | fcd71cf24f93 | webhook UI exposed on Tailscale with sender keys |
+| no-prose | owner | - | b7f73997cf0c | - |
+| principle-attack-the-premise | situational | two-fixes-failed | 409bff04155c | - |
+| principle-boundary-discipline | situational | validation-or-errors,trust-boundary | d8cd1ddfdece | - |
+| principle-build-the-lever | situational | bulk-edits | 64b883b29d99 | - |
+| principle-encode-lessons-in-structure | situational | repeated-correction | 0903e88fac77 | - |
+| principle-exhaust-the-design-space | situational | novel-design | bb7b5d5c1d3d | - |
+| principle-experience-first | situational | ux-tradeoff | 8ac7758c4a94 | - |
+| principle-explain-the-number | situational | measured-number | 246e62a3c799 | - |
+| principle-fix-root-causes | situational | debugging | 1bed9bf9a66f | - |
+| principle-foundational-thinking | situational | data-shapes | 0ab62e059c5c | - |
+| principle-guard-the-context-window | situational | context-filling | efcd9ae4cde6 | - |
+| principle-laziness-protocol | situational | diff-growing | 5a67babe4dd8 | - |
+| principle-make-operations-idempotent | situational | rerunnable-op | 4bb9a96d2c1f | - |
+| principle-migrate-callers-then-delete-legacy-apis | situational | api-replacement | 729e129c75b6 | - |
+| principle-minimize-reader-load | situational | hard-to-trace,review-diff | 2e56c73c7844 | - |
+| principle-model-the-domain | situational | stateful-logic | ec9a90af6dca | - |
+| principle-never-block-on-the-human | situational | reversible-ask | 450e2773ac95 | - |
+| principle-outcome-oriented-execution | situational | phased-migration | a315bf51a547 | - |
+| principle-prove-it-works | situational | before-done | 5138fb81dd31 | - |
+| principle-redesign-from-first-principles | situational | new-requirement | 2ee0d35302fd | - |
+| principle-separate-before-serializing-shared-state | situational | concurrent-writers | 4f7db82b7cc3 | - |
+| principle-sequence-verifiable-units | situational | multi-step | 52ef2e8b2104 | - |
+| principle-subtract-before-you-add | situational | sequencing-change | 753756ce113d | - |
+| principle-test-behavior-not-implementation | situational | test-change | 0c1eab0c5027 | - |
+| principle-type-system-discipline | situational | typed-code | e3168831dedf | - |
+| recall | never | - | ee2ce4a12893 | mines Cursor transcripts with parallel subagents; the brief carries prior context |
+| reflect | never | - | ed38a40c4297 | edits skills from the chat transcript after chat approval |
+| reframe | owner | - | 2e566d5cb7f8 | - |
+| sharpen | never | - | f807ca9e924b | rewrites the requester's prompt; in CoS that prompt is the brief the controller writes |
+| show-me-your-work | situational | long-unattended | d353bbd66eb0 | - |
+| statechart | situational | formal-model | c7b2f9d295ab | - |
+| tdd | situational | cheap-test-target | 64b0c222a5bd | - |
+| teach | owner | - | 8be0f75107b4 | - |
+| technical-writing | situational | docs-or-commit-text | 45bec9c8b3cd | - |
+| typescript-best-practices | situational | ts-edit | 9d42a17f4660 | - |
+| unslop | situational | docs-or-commit-text,prose-for-owner | 32a8cbdc8b7a | - |
+| why | situational | why-question | b24c238d219e | - |

@@ -65,5 +65,84 @@ class UsageTest(unittest.TestCase):
         self.assertIn("no first-call usage found", json.loads(result.stderr)["error"])
 
 
+def transcript(system, tools, messages, usage):
+    """A transcript in the shape Claude Code 2.1.337+ writes: request shape, blobs, request, usage."""
+    events = [dict(type="api-request-shape", shape=dict(system=system, tools=tools))]
+    tail = []
+    for i, message in enumerate(messages):
+        events.append(dict(type="api-request-blob", hash="h%d" % i, message=message))
+        tail.append("h%d" % i)
+    events.append(dict(type="api-request", tail=tail))
+    events.append(dict(type="assistant", message=dict(id="m1", usage=usage)))
+    events.append(dict(type="assistant", message=dict(id="m2", usage=dict(input_tokens=999999))))
+    return [json.dumps(event) for event in events]
+
+
+class BySourceTest(unittest.TestCase):
+    """--by-source reproduces the design's per-source table (SH1-608 section 2.1)."""
+
+    HOME = "/home/u"
+
+    def rows(self, lines):
+        result = USAGE["by_source"](lines, self.HOME)
+        return {row["source"]: row["tokens"] for row in result["rows"]}, result
+
+    def test_each_source_lands_in_its_row_with_its_ratio(self):
+        base, profile = "B" * 1000, "# Worker floor\n" + "p" * 985
+        instructions = ("Codebase and user instructions are shown below.\n"
+                        "Contents of /home/u/.claude/CLAUDE.md (user):\n" + "c" * 1999 + "\n" +
+                        "Contents of /home/u/proj/.claude/rules/shell.md (project):\n" + "s" * 500)
+        context = "# Environment\n" + "e" * 985 + "\n" + "The following skills are available for use with the Skill tool\n" + "k" * 1000
+        lines = transcript(
+            system=[dict(type="text", text=base + profile)],
+            tools=[dict(name="Bash", d="x" * 100), dict(name="mcp__srv__t", d="y" * 50)],
+            messages=[dict(role="system", content=context),
+                      dict(role="user", content=[dict(type="text", text=instructions)]),
+                      dict(role="user", content="Read your brief at /x/brief-1.md")],
+            usage=dict(input_tokens=5, cache_creation_input_tokens=1000, cache_read_input_tokens=2000))
+        rows, result = self.rows(lines)
+        # Expected values follow the design's ratios, not the code: base 0.306,
+        # profiles 0.416, the user CLAUDE.md /context reading 4193/10048.
+        self.assertEqual(rows["Base system prompt (Claude Code)"], round(1000 * 0.306))
+        self.assertEqual(rows["Agent definition body / appended profile"], round(1000 * 0.416))
+        self.assertEqual(rows["~/.claude/CLAUDE.md"], round(len("Contents of /home/u/.claude/CLAUDE.md (user):\n" + "c" * 1999 + "\n") * 4193 / 10048))
+        self.assertGreater(rows["Project CLAUDE.md + project .claude/rules"], 0)
+        self.assertEqual(rows["Skill listing"], round(len("The following skills are available for use with the Skill tool\n" + "k" * 1000) * 0.401))
+        self.assertEqual(rows["Built-in tool schemas (inline)"], round(len(json.dumps(dict(name="Bash", d="x" * 100))) * 0.342))
+        self.assertGreater(rows["MCP tool schemas (inline)"], 0)
+        self.assertEqual(rows["Prompt / brief pointer"], round(len("Read your brief at /x/brief-1.md") * 0.416))
+        self.assertEqual(rows["Agent listing"], 0)
+        # The exact total is the first call only (the second usage is ignored).
+        self.assertEqual(result["exact_first_call_total"], 3005)
+        self.assertEqual(result["residual"], 3005 - sum(rows.values()))
+
+    def test_every_character_of_the_request_is_counted_once(self):
+        system = [dict(type="text", text="abc" * 100)]
+        messages = [dict(role="system", content="unknown header\n" + "z" * 200),
+                    dict(role="user", content="prompt")]
+        result = USAGE["by_source"](transcript(system, [], messages, dict(input_tokens=1)), self.HOME)
+        expected = 300 + len("unknown header\n" + "z" * 200) + len("prompt")
+        self.assertEqual(sum(row["chars"] for row in result["rows"]), expected)
+
+    def test_transcript_without_request_shape_is_refused(self):
+        lines = [json.dumps(dict(type="assistant", message=dict(usage=dict(input_tokens=1))))]
+        with self.assertRaisesRegex(ValueError, "api-request-shape"):
+            USAGE["by_source"](lines, self.HOME)
+
+    def test_cli_prints_the_table_and_refuses_codex(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "t.jsonl"
+            file.write_text("\n".join(transcript([dict(text="x" * 10)], [], [dict(role="user", content="p")],
+                                                dict(input_tokens=10))) + "\n")
+            run = subprocess.run([str(BIN / "instruction-usage"), "--harness", "claude", "--by-source", "table",
+                                  "--file", str(file)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("| **Exact first-call total** | 10 |", run.stdout)
+            run = subprocess.run([str(BIN / "instruction-usage"), "--harness", "codex", "--by-source", "json",
+                                  "--file", str(file)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("Claude transcripts only", run.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

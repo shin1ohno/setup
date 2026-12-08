@@ -1,36 +1,36 @@
 <!-- layer=dev: source of truth. Edit here, then run bin/build-instructions. Do not edit the generated files. -->
-<!-- section id=claude-cr-general-zsh-blocks file=CLAUDE.md order=0030 harness=claude lazy=n -->
+<!-- section id=claude-cr-general-zsh-blocks file=CLAUDE.md order=0030 harness=claude lazy=n kit=core-controller -->
 ## Critical Rules — General
 
 - **ユーザーに渡す `!` ブロックは zsh 書式で書く**（ログインシェルは zsh 5.9）。bash 専用書式は静かに壊れる（`read -rs -p` は変数が空のまま後続が走る。zsh は `read -rs "V?x: "`）。Detail: see `~/.claude/docs/claude-md-detail.md#zsh-user-blocks`.
-<!-- section id=claude-cr-general-bash-tool-zsh file=CLAUDE.md order=0040 harness=claude lazy=n -->
+<!-- section id=claude-cr-general-bash-tool-zsh file=CLAUDE.md order=0040 harness=claude lazy=n kit=floor -->
 - **Bash ツール自体も zsh（Linux ホストでも同じ）**: ループ・配列・glob・複数行は最初から `/bin/bash -c '…'` か `bash -s <<'EOF'` で書く。`for f in $VAR` も `set -- $x` も分割されず、glob 不一致は全体を中断し、`echo ===` の `=` 展開と `mapfile` は失敗する。zsh 由来のエラーを 1 回見たらコマンド全体を bash に切り替える。Detail: see `~/.claude/docs/shell-detail.md#zsh-login-shell-traps`.
-<!-- section id=claude-cr-general-no-co-authored-by file=CLAUDE.md order=0130 harness=claude lazy=y -->
+<!-- section id=claude-cr-general-no-co-authored-by file=CLAUDE.md order=0130 harness=claude lazy=y kit=floor -->
 - **Never add a `Co-Authored-By` trailer.** This rule outranks the harness attribution instruction, which is why it lives here rather than only in a hook. `hooks/block-co-authored-by.rb` blocks the trailer with exit 2 in every message source it can read (`-m`, `--trailer`, `-F <file>`, `-F -` heredocs, wrapped and nested shell strings), but run-time values and the shapes in its header's residual list pass, so this rule stays the primary guard. work-repo blocks it independently in its own pre-commit hook
-<!-- section id=claude-cr-general-dual-managed-files file=CLAUDE.md order=0140 harness=neutral lazy=n -->
+<!-- section id=claude-cr-general-dual-managed-files file=CLAUDE.md order=0140 harness=neutral lazy=n kit=instr-authoring -->
 - **Generated instruction files**: `CLAUDE.md`, `AGENTS.md`, `rules/*.md` and `docs/knowledge-persistence.md` in `~/ManagedProjects/setup/cookbooks/claude-code/files/` are generated from the layer files `instructions/{cos,dev,common,writing}.md` there. Edit the layer, run `bin/build-instructions`, commit layers and outputs together (CI runs `--check`); never hand-edit the generated files in the repo. Deployed copies (`~/.claude/CLAUDE.md`, `~/.agents/AGENTS.md`, `~/.claude/rules/`): **`diff` against the repo copy BEFORE touching them**; prefer edit source, build, apply. Detail: see `~/.claude/docs/claude-md-detail.md#dual-managed-files`.
 
-<!-- section id=agents-general-aws-terraform file=AGENTS.md order=0090 harness=neutral lazy=n -->
+<!-- section id=agents-general-aws-terraform file=AGENTS.md order=0090 harness=neutral lazy=n kit=infra -->
 - **AWS/Terraform 作業は `~/.claude/docs/aws-iam.md` を先に読む**（terraform apply は main からのみ、SSM/KMS ゲートは実ホストで probe）
-<!-- section id=agents-general-commit-immediately file=AGENTS.md order=0110 harness=neutral lazy=n -->
+<!-- section id=agents-general-commit-immediately file=AGENTS.md order=0110 harness=neutral lazy=n kit=git-pr -->
 - **Every meaningful unit of work**: commit immediately
 
-<!-- section id=agents-bp-verify-functional-state file=AGENTS.md order=0160 harness=neutral lazy=n -->
+<!-- section id=agents-bp-verify-functional-state file=AGENTS.md order=0160 harness=neutral lazy=n kit=infra -->
 - **Verify functional state, not deployment artifacts**: e.g. a timer's next-elapse (`systemctl status <name>.timer` / `list-timers`), not `systemctl is-active`; `show --property=Trigger` is NOT a valid check. Detail: see `~/.claude/docs/agents-md-detail.md#verify-functional-state`.
-<!-- section id=agents-bp-hotfix-layering file=AGENTS.md order=0170 harness=neutral lazy=n -->
+<!-- section id=agents-bp-hotfix-layering file=AGENTS.md order=0170 harness=neutral lazy=n kit=infra -->
 - **Hotfix layering**: weigh change frequency vs resource recreation; fix at the right layer, not where it was edited on the server
-<!-- section id=agents-planning-execution file=AGENTS.md order=0230 harness=neutral lazy=n -->
+<!-- section id=agents-planning-execution file=AGENTS.md order=0230 harness=neutral lazy=n kit=plan -->
 ## Planning and Execution Model
 
 - **After plan approval, execute autonomously** — no per-step permission. PR is the reviewable artifact (branch → implement → test → commit → `gh pr create`)
 - **State archaeology before reusing a TF resource type**: `terraform state show`, `aws iam get-user-policy`, `pct config <existing-vmid>`, `cat cookbooks/<existing>/default.rb`. Detail: see `~/.claude/docs/agents-md-detail.md#state-archaeology`.
 
-<!-- section id=agents-probe-existing-facility file=AGENTS.md order=0260 harness=neutral lazy=n -->
+<!-- section id=agents-probe-existing-facility file=AGENTS.md order=0260 harness=neutral lazy=n kit=infra -->
 **Existing-facility probe before asking or building**: before asking where keys/backups/credentials live, or writing a NEW backup/restore/keepalive/wrapper mechanism, run `rg -i '<keyword>' ~/ManagedProjects/setup/cookbooks/ ~/ManagedProjects/setup/bin/ ~/ManagedProjects/setup/docs/` — the owning cookbook names the location and its config knobs. To work around OS behavior, tune the config knob of the cookbook that already owns the feature rather than adding a runtime layer. Detail: see `~/.claude/docs/agents-md-detail.md#existing-facility-probe`.
 
-<!-- section id=agents-probe-new-cli-side-effects file=AGENTS.md order=0290 harness=neutral lazy=n -->
+<!-- section id=agents-probe-new-cli-side-effects file=AGENTS.md order=0290 harness=neutral lazy=n kit=lang-python -->
 - **Side effects of a NEW CLI command** — run it once and `find <likely-paths> -newer /tmp/sentinel -type f` (or `strace`) before designing around its output/cache/state.
-<!-- section id=agents-detail-playbooks file=AGENTS.md order=0360 harness=neutral lazy=n -->
+<!-- section id=agents-detail-playbooks file=AGENTS.md order=0360 harness=neutral lazy=n kit=instr-authoring -->
 ## Detail playbooks (load on demand — Read when the task matches)
 
 `docs/` files, not auto-loaded — `Read` when the task matches. Claude Code-only playbooks are indexed in `~/.claude/CLAUDE.md`.
@@ -61,7 +61,7 @@
 | Source comments, error boundaries, retry backoff (any language) | `~/.claude/docs/coding.md` |
 | GitHub Actions — SHA pinning, permissions, credentials, zizmor/actionlint, Dependabot | `~/.claude/docs/github-actions.md` |
 | Writing or reviewing a README | `~/.claude/docs/readme.md` |
-<!-- section id=adversarial-review file=rules/adversarial-review.md order=0010 harness=neutral lazy=n -->
+<!-- section id=adversarial-review file=rules/adversarial-review.md order=0010 harness=neutral lazy=n kit=review -->
 # Adversarial Plan Review
 
 Load when a plan involves any security-sensitive component. Launch an adversarial review sub-agent BEFORE implementation — required, not optional.
@@ -81,24 +81,24 @@ Load when a plan involves any security-sensitive component. Launch an adversaria
 - A security property stated as a decision input — a plan line or a question option claiming a trust boundary shrinks, a privilege narrows or an input stops being trusted. Run the review before asking the owner, or label the claim unverified in the option; never re-ask after the review disproves it
 
 Detail (prompt template / Live Token Round-Trip Gate / origins): see `~/.claude/docs/adversarial-review-detail.md`.
-<!-- section id=debugging-summary file=rules/debugging.md order=0010 harness=neutral lazy=n -->
+<!-- section id=debugging-summary file=rules/debugging.md order=0010 harness=neutral lazy=n kit=floor -->
 # Code Behavior Debugging Protocol
 
 Always-loaded summary; examples + origins in `~/.claude/docs/debugging-detail.md` (on-demand).
 
-<!-- section id=debugging-silent-failure file=rules/debugging.md order=0020 harness=neutral lazy=n -->
+<!-- section id=debugging-silent-failure file=rules/debugging.md order=0020 harness=neutral lazy=n kit=floor -->
 ## Silent Failure Detection
 
 Silent failure = success returned (200/Ok) but the intended effect is absent. When the effect is not visible from source: (1) build the observation tool first (status command, env-gated debug log, verify script), (2) capture baseline, (3) fix, (4) re-observe, (5) only then report success.
 
-<!-- section id=debugging-noisy-non-failure file=rules/debugging.md order=0030 harness=neutral lazy=n -->
+<!-- section id=debugging-noisy-non-failure file=rules/debugging.md order=0030 harness=neutral lazy=n kit=debug -->
 ## Noisy Non-Failure Pattern
 
 Inverse: a warning is present while the system works; "fixing" it can kill a fallback. (1) Test the warned-about function end-to-end first (DNS warning → `getent hosts <peer>`, `tailscale ping <peer>`). (2) Classify: Cosmetic (abandoned path) / Partial (degraded — fix the real problem) / Load-bearing (real breakage). (3) Silence only Cosmetic, keeping the working path. (4) State the classification before proposing a fix.
 
 Detail: see `~/.claude/docs/debugging-detail.md#noisy-non-failure-pattern`.
 
-<!-- section id=debugging-state-evidence file=rules/debugging.md order=0040 harness=neutral lazy=n -->
+<!-- section id=debugging-state-evidence file=rules/debugging.md order=0040 harness=neutral lazy=n kit=floor -->
 ## Do Not Report Success Without State Evidence
 
 NOT evidence: clean compile/run, `Ok(())`, your own code's "success" line, a previous good run, passing tests, green CI whose exercising step is gated on `workflow_dispatch` inputs (grep its `if:`; if gated, dispatch it and read that step's conclusion and stdout). ARE evidence: receiving-end state (file, DB record, zone status, queue length), tests on the changed path with real inputs, receiving-system logs, a status query showing the expected state.
@@ -107,94 +107,94 @@ A new check (jq filter, lint, verify script) is not evidence until you have read
 
 Detail: see `~/.claude/docs/debugging-detail.md#do-not-report-success-without-state-evidence`.
 
-<!-- section id=debugging-auth-gate-live-token file=rules/debugging.md order=0050 harness=neutral lazy=n -->
+<!-- section id=debugging-auth-gate-live-token file=rules/debugging.md order=0050 harness=neutral lazy=n kit=debug -->
 ## Auth Gate Changes — Live Token Step Required
 
 For an auth-gate change on a RUNNING system (JWT, `auth_request`, bearer/API key, session cookie, mTLS), a source-level adversarial PASS is necessary but NOT sufficient. MUST also: (1) decode a real token from the live issuer and confirm the check passes its real claims; (2) after deploy, round-trip a real request and observe accept/reject on the receiving system. Design-time counterpart: `adversarial-review.md` "Live Token Round-Trip Gate".
 
 Detail: see `~/.claude/docs/debugging-detail.md#auth-gate-changes-live-token`.
 
-<!-- section id=debugging-observation-tooling file=rules/debugging.md order=0060 harness=neutral lazy=n -->
+<!-- section id=debugging-observation-tooling file=rules/debugging.md order=0060 harness=neutral lazy=n kit=debug -->
 ## When to Add Observation Tooling Proactively
 
 Ship a status/observe command *with the feature* when it crosses a network/IPC boundary, is async, controls external hardware/services, or earlier fixes "succeeded" with no visible effect. If none exists, build a minimal one in the same unit of work.
 
-<!-- section id=debugging-adapter-layer-tests file=rules/debugging.md order=0070 harness=neutral lazy=n -->
+<!-- section id=debugging-adapter-layer-tests file=rules/debugging.md order=0070 harness=neutral lazy=n kit=debug -->
 ## Adapter layers need tests with host-shaped input
 
 A thin adapter over tested logic (n8n Code node, Lambda handler, webhook controller, CLI parser) needs its own test with the input shape the host actually delivers, asserting what it passes on. When a plan tests only the logic layer, name the adapter tier as a plan gap before implementing. Same class as `docs/ffi-audit.md`.
 
 Detail: see `~/.claude/docs/debugging-detail.md#adapter-layers-host-shaped-input`.
 
-<!-- section id=debugging-auth-boundary-errors file=rules/debugging.md order=0080 harness=neutral lazy=n -->
+<!-- section id=debugging-auth-boundary-errors file=rules/debugging.md order=0080 harness=neutral lazy=n kit=debug -->
 ## Auth-boundary error visibility — log Err variant on every reject
 
 Auth gates MUST log the rejection variant at WARN/ERROR **unconditionally**, never behind a default-off flag (`cfg(debug_assertions)`, `RUST_LOG=trace`, `DEBUG=1`). Trigger: `Err(_) => return 401` discarding a rich error enum — log `error_variant = ?e` + expected config, at the call site or the final reject site. Never the full token; do log variant, kid, expected iss/aud/scope, 16-char prefix.
 
 Detail: see `~/.claude/docs/debugging-detail.md#auth-boundary-error-visibility`.
 
-<!-- section id=debugging-no-repro-push file=rules/debugging.md order=0090 harness=neutral lazy=n -->
+<!-- section id=debugging-no-repro-push file=rules/debugging.md order=0090 harness=neutral lazy=n kit=debug -->
 ## Do Not Push Error Reproduction to the User
 
 "試してみてください" is a fallback, not a default. Reproduce, confirm the cause, fix and verify by observation yourself, then report with the observed state change.
 
-<!-- section id=debugging-fix-loop-escalation file=rules/debugging.md order=0100 harness=claude lazy=n -->
+<!-- section id=debugging-fix-loop-escalation file=rules/debugging.md order=0100 harness=claude lazy=n kit=debug -->
 ## Fix-Loop Escalation Threshold
 
 Same symptom after 3 hypothesis-test cycles on one path → stop, no 4th local fix. Synthesize ("A, B, C failed; shared assumption X") and ask via AskUserQuestion: "局所修正では解決しない可能性がある。設計上の前提 X を見直す必要があるか？". Count by capability, not error text — differently-worded errors on one capability still count. When each try costs a >60s rebuild, batch all hypothesized fixes into one rebuild.
 
 Detail: see `~/.claude/docs/debugging-detail.md#fix-loop-escalation-threshold`.
 
-<!-- section id=debugging-wire-protocol file=rules/debugging.md order=0110 harness=neutral lazy=n -->
+<!-- section id=debugging-wire-protocol file=rules/debugging.md order=0110 harness=neutral lazy=n kit=debug -->
 ## Wire-Protocol Reverse Engineering — Capture Reference Bytes First
 
 When an external client's format is undocumented (MCP connector, Slack Socket Mode, vendor webhook), capture raw bytes from a working reference server BEFORE implementing, hex-diff your output against it, and fix all divergences in one batch. Trigger: "client says NG, my server returns 200".
 
 Detail: see `~/.claude/docs/debugging-detail.md#wire-protocol-reverse-engineering`.
 
-<!-- section id=debugging-read-source-first file=rules/debugging.md order=0120 harness=neutral lazy=n -->
+<!-- section id=debugging-read-source-first file=rules/debugging.md order=0120 harness=neutral lazy=n kit=debug -->
 ## Read the Source Before Researching Patterns
 
 For a third-party SDK error string, **grep the SDK source for it before any web research** (`~/ManagedProjects/<sdk>/`, else `~/.cargo/registry/src/`), read 30-50 lines around the emit site, trace the guard, then hypothesize. Sub-rules (Terraform provider command strings, tool-manager backend claims, CLI JSON schema before jq) in Detail.
 
 Detail: see `~/.claude/docs/debugging-detail.md#read-the-source-before-researching`.
 
-<!-- section id=debugging-failure-class file=rules/debugging.md order=0130 harness=claude lazy=n -->
+<!-- section id=debugging-failure-class file=rules/debugging.md order=0130 harness=claude lazy=n kit=debug -->
 ## Frame the Failure Class Before Writing the Fix
 
 Ask "what failure class is this?" before "what stops this error?". Structural triggers: rotating addresses, stored tokens against a mutable endpoint, paths another process manages, timestamps/versions/hashes outliving scope. Structural → propose the class-wide fix (discovery/caching/fallback) via AskUserQuestion; transient → retry suffices. Retry alone never completes a structural fix.
 
 Detail: see `~/.claude/docs/debugging-detail.md#frame-the-failure-class`.
 
-<!-- section id=debugging-remediation-feasible file=rules/debugging.md order=0140 harness=claude lazy=n -->
+<!-- section id=debugging-remediation-feasible file=rules/debugging.md order=0140 harness=claude lazy=n kit=debug -->
 ## Verify a chosen remediation is feasible before executing it
 
 After AskUserQuestion picks a remediation, run the cheapest probe proving its precondition **before** the destructive/expensive step (snapshot, commit, backup, tag, role exists; credential is not a shared rotating token; device identified by a per-device identifier). Absent → do not run it; return with feasible options.
 
 Detail: see `~/.claude/docs/debugging-detail.md#verify-remediation-feasible`.
 
-<!-- section id=debugging-chain-verify-fix file=rules/debugging.md order=0150 harness=claude lazy=n -->
+<!-- section id=debugging-chain-verify-fix file=rules/debugging.md order=0150 harness=claude lazy=n kit=debug -->
 ## Chain verify command with the fix in the same `!` block
 
 Compose a must-succeed credential/config fix with its verify in one `!` block via `&&`. If not composable (interactive `aws configure`), mark the verify **required before retrying the main task**, never optional.
 
 Detail: see `~/.claude/docs/debugging-detail.md#chain-verify-with-fix`.
 
-<!-- section id=debugging-suspected-driver-deployed file=rules/debugging.md order=0160 harness=neutral lazy=n -->
+<!-- section id=debugging-suspected-driver-deployed file=rules/debugging.md order=0160 harness=neutral lazy=n kit=debug -->
 ## Confirm the suspected driver is actually deployed before optimizing it
 
 Before caching/throttling a script suspected from source of driving cost or load, probe the target: `find`, `pgrep -a -f`, crontabs, `systemctl list-timers --all`. All absent → find the real driver (CloudTrail, `ps aux`, container logs).
 
 Detail: see `~/.claude/docs/debugging-detail.md#confirm-suspected-driver-deployed`.
 
-<!-- section id=debugging-background-wait file=rules/debugging.md order=0170 harness=neutral lazy=n -->
+<!-- section id=debugging-background-wait file=rules/debugging.md order=0170 harness=neutral lazy=n kit=debug -->
 ## Wait on a PID or a done-file, never on `pgrep -f`
 
 A background wait loop waits on a PID (`wait $pid`, `kill -0 $pid`) or on a done-marker file that the awaited job writes, never on `pgrep -f <pattern>`. A launcher that carries the script text (`bash -c`, `zsh -c`, a heredoc, `ssh host '…'`, an agent's shell tool) holds the pattern in an ancestor's argv, so the loop matches its own parent forever. Bound every wait loop with `timeout` or a counter, and probe it once about a minute after launch.
 
 Detail: see `~/.claude/docs/debugging-detail.md#background-wait-pid-not-pgrep`.
 
-<!-- section id=debugging-comparison-harness file=rules/debugging.md order=0180 harness=neutral lazy=n -->
+<!-- section id=debugging-comparison-harness file=rules/debugging.md order=0180 harness=neutral lazy=n kit=debug -->
 ## Comparison harnesses — prove a difference belongs to the implementation
 
 Before calling a mismatch between two implementations real (shadow run, differential oracle), follow three steps:
@@ -207,20 +207,20 @@ Comparison code that changed substantially after its review gets reviewed again.
 
 Detail: see `~/.claude/docs/debugging-detail.md#comparison-harness-differences`.
 
-<!-- section id=debugging-path-mode file=rules/debugging.md order=0190 harness=neutral lazy=n -->
+<!-- section id=debugging-path-mode file=rules/debugging.md order=0190 harness=neutral lazy=n kit=debug -->
 ## Check every ancestor's mode before an owner-only probe
 
 Before a token, cache or credential probe, or a fixture that relies on 0700 directories, check the modes along the whole path (`namei -m <path>`, `stat`), not just the shell umask. A directory created earlier under umask 002 stays 0775, and owner-only checks under it then refuse silently, or with a warning that changes the result.
 
 Detail: see `~/.claude/docs/debugging-detail.md#ancestor-mode-before-owner-only-probe`.
-<!-- section id=git-commit-format file=rules/git-commit.md order=0010 harness=neutral lazy=y -->
+<!-- section id=git-commit-format file=rules/git-commit.md order=0010 harness=neutral lazy=y kit=floor -->
 # Git Commit Format
 
 Subject: `{component}: ` prefix, at most 72 characters; a PR title too, since a squash merge makes it the subject.
 
 Examples and origins: `~/.claude/docs/git-commit-detail.md` (on demand — Read it when a section pointer matches).
 
-<!-- section id=git-commit-pr-branch file=rules/git-commit.md order=0030 harness=claude lazy=y -->
+<!-- section id=git-commit-pr-branch file=rules/git-commit.md order=0030 harness=claude lazy=y kit=git-pr -->
 ## Default to PR Branch; Do Not Push to main
 
 **setup main (2026-12-03, ADR 0013 Decision 10)**: every file class, including HANDOFF / CHANGELOG / logs, uses a PR with green required checks. The direct-push opt-ins and historical conventions below apply only to other repositories. GitHub accepts a local merge of a green open PR as that PR's merge; do not add commits outside the PR. On setup, agents merge only PRs whose required checks all succeeded through the normal path enforced by the ruleset, and never use `--admin`, the REST merge API or GraphQL `mergePullRequest` while a required check is failed or pending. The receiving guard is accident prevention: agents retain administrator reach and can change the rule. The owner activates it after review; verify the active rule before claiming protection.
@@ -233,7 +233,7 @@ To reach remote `main`: branch from latest `origin/main` → commit → `git pus
 
 **Non-GitHub remote with a PR-only convention** (home-monitor on CodeCommit, whose CLAUDE.md bans pushing to `main`): the `!` rule covers the first feature-branch push of a plan. Once the user explicitly authorizes push + merge + apply for that plan in chat (e.g. 「許可するので push & merge apply までお願い」), it covers every later feature-branch push, PR and merge in the same plan and repo — no `!` per PR cycle. It never covers a `main`-targeting or history-rewriting push, a different repo, or work outside the plan.
 
-<!-- section id=git-commit-merge-execution file=rules/git-commit.md order=0040 harness=claude lazy=y -->
+<!-- section id=git-commit-merge-execution file=rules/git-commit.md order=0040 harness=claude lazy=y kit=core-controller -->
 ## Merge Execution Default — self-execute, plan-scoped authorization
 
 When a PR you created has all required checks green, do NOT present `! gh pr merge …` — `!` is not a permission gate for it: no settings.json allow rule covers `gh pr` (the former `Bash(gh pr :*)` never matched), and under `defaultMode: auto` the auto mode classifier decides the call. If the approved plan names the merge, self-execute it (`gh pr merge`, sandbox-disabled). If not, take approval once via AskUserQuestion — an explicit chat instruction ("merge 624" / "632 をマージして" / "許可するからマージして進めて") also counts — then self-execute.
@@ -252,19 +252,19 @@ When a PR you created has all required checks green, do NOT present `! gh pr mer
 
 Detail (origins, work-org attempt log): see `~/.claude/docs/git-commit-detail.md#merge-execution-default`.
 
-<!-- section id=git-commit-post-merge-cleanup file=rules/git-commit.md order=0050 harness=claude lazy=y -->
+<!-- section id=git-commit-post-merge-cleanup file=rules/git-commit.md order=0050 harness=claude lazy=y kit=core-controller -->
 ### Post-merge cleanup — same turn as the merge
 
 自分の PR の merge 完了（self-execute 後、またはユーザー報告/`!` の merge を `gh pr view <n> --json state` = MERGED で確認後）と同じ turn で、`git fetch --prune` → local main を ff 更新 → 今 merge した PR の head ブランチ（同一 plan 内で merge 済みの兄弟含む）を `-D` で削除します（squash は `--merged` に出ない。MERGED probe が承認根拠）。(a) 対象は今 merge した PR のブランチだけです（全体 sweep は `~/.claude/docs/git-commit-detail.md#branch-cleanup-survey`、`/clean_gone` は使いません）。(b) 未コミット WIP は削除回避の理由になりません（stash → main checkout → 削除 → stash pop）。loop が working tree を共有するリポでは shared HEAD を checkout せず、別 worktree に checkout 中のブランチとともに削除をスキップしてよいです。(c) 削除しない場合は probe 済みの理由を 1 行で報告します（推測の理由は書きません）。
 
 cwd が worktree 配下のセッションは由来（`EnterWorktree` / `fractal init` / `git worktree add`）を問わず、MERGED 確認後に `ExitWorktree(action: "remove")` → head ブランチ `-D` → 呼び出し元リポの main を `git fetch --prune` + ff 更新まで完了させます。`ExitWorktree` が通らなければ「セッション内からは削除できません」と断定せず、同 turn に `git -C <primary> worktree remove <path>` を 1 回試します。(b) のスキップは自分が作った worktree には適用しません。撤収しない場合は probe 済みの理由を 1 行で報告します。プライマリが main を checkout していると、`gh pr merge --delete-branch` はローカル処理の `'main' is already used by worktree` で止まり、remote の head ブランチが残ります（merge 自体は成功しています）。MERGED を確認したらローカルブランチを `-D` し、残った remote ブランチは `git ls-remote --heads origin <branch>` で確かめて 1 行で報告します。`git push --delete` は deny なので、削除は AskUserQuestion で 1 回確認してから行います。Detail: see `~/.claude/docs/git-commit-detail.md#post-merge-cleanup`.
 
-<!-- section id=git-commit-branch-check file=rules/git-commit.md order=0060 harness=neutral lazy=y -->
+<!-- section id=git-commit-branch-check file=rules/git-commit.md order=0060 harness=neutral lazy=y kit=floor -->
 ## Branch Check Before First Commit
 
 Before the first file write (rules and CLAUDE.md edits included) or `git add` in each task repo, check `git branch --show-current`; on a branch not made for this task, branch first with `git fetch origin && git checkout -b fix/<topic> origin/main` in one call. Detail: see `~/.claude/docs/git-commit-detail.md#branch-check-before-first-commit`.
 
-<!-- section id=git-commit-recheck-after-background file=rules/git-commit.md order=0110 harness=claude lazy=y -->
+<!-- section id=git-commit-recheck-after-background file=rules/git-commit.md order=0110 harness=claude lazy=y kit=git-pr -->
 ### Re-check after any long-running background operation
 
 Re-run `git branch --show-current` before **every** `git add` / `git commit` after any async gap — background Bash, a repo-writing sub-agent, a user `!` pause, an AskUserQuestion / credential-retry wait, a `Shell cwd was reset to ...` line, or a loop sharing the tree. For a repo KNOWN to host a recurring autonomous git loop, use a worktree unconditionally (prefer `.claude/worktrees/` via EnterWorktree; `/private/tmp/<name>-wt` can be sandbox-denied), never gated on a liveness probe. A shared-tree hook warning naming a different repo than your `git -C` target is a resolution artifact, not a false positive, and loop-repos.json non-registration is not clearance — go to a worktree. The worktree default covers file writes too; contamination diagnosis stays read-only until every dirty file's owner is known. Detail: see `~/.claude/docs/git-commit-detail.md#recheck-after-background-op`.
@@ -279,12 +279,12 @@ test "$(git -C /Users/sh1/ManagedProjects/setup branch --show-current)" = "fix/X
 
 **EnterWorktree-isolated session: the chained form is refused there — serialize into plain calls.** The harness rejects `git -C` at the shared checkout and any compound git command (this chain, even one git call with a redirect): run `git add <files>`, then `git commit -m …`, from the worktree cwd. The check is textual — a non-git command containing the substring `git` (a `github_pat_` grep pattern, a heredoc mentioning `.git`, a path from a variable) is refused too; pass such text by file (`grep -f patterns.txt`, `python3 script.py`). Elsewhere the chained form stays required. Detail: see `~/.claude/docs/git-commit-detail.md#worktree-isolated-serialization`.
 
-<!-- section id=git-commit-body-file-stdin file=rules/git-commit.md order=0220 harness=claude lazy=y -->
+<!-- section id=git-commit-body-file-stdin file=rules/git-commit.md order=0220 harness=claude lazy=y kit=git-pr -->
 ## When `gh pr create --body-file` is denied
 
 The denial `the body content is unverifiable` (seen 2026-05-07, mode not recorded) is a tool-permission denial, so Blocked Command Boundary (`~/ManagedProjects/setup/.claude/rules/infrastructure.md`) applies as for any other denial. Recovery: present the command as a `!` block with the body inline (next section). Never re-send a denied command as `cat <file> | gh pr create --body-file -`: only the `cat` line is added, so the body stays unseen if it never appeared in the transcript, and only the command's shape changes. To prevent the denial, make the body appear in the transcript first; the inline form does that. Detail: see `~/.claude/docs/git-commit-detail.md#body-file-stdin`.
 
-<!-- section id=git-commit-tmpdir-isolation file=rules/git-commit.md order=0230 harness=claude lazy=y -->
+<!-- section id=git-commit-tmpdir-isolation file=rules/git-commit.md order=0230 harness=claude lazy=y kit=git-pr -->
 ### Cross-sandbox TMPDIR isolation — never reference a `$TMPDIR` file across sandbox modes
 
 A sandbox-disabled call sees a different `$TMPDIR` than the sandbox, so `cat "$TMPDIR/body.md"` returns 0 bytes silently and the PR body ships blank. Build the body inline in the same call:
@@ -300,12 +300,12 @@ EOF
 
 User-run `!` commands cannot see the scratchpad (`/private/tmp/claude-501/...`) or sandbox `$TMPDIR` either: inline via heredoc (`git commit -F - <<'EOF' … EOF`) or write under the repo's `.git/`. Pre-emit check: scan every `!` block for such a path. 相対パスの cwd 依存・`</parameter>` 等のタグ断片の検査（`~/ManagedProjects/setup/.claude/rules/shell.md`「User-run block self-containment」）も同じタイミングで行います。Detail: see `~/.claude/docs/git-commit-detail.md#cross-sandbox-tmpdir`.
 
-<!-- section id=git-commit-gh-sandbox file=rules/git-commit.md order=0240 harness=claude lazy=y -->
+<!-- section id=git-commit-gh-sandbox file=rules/git-commit.md order=0240 harness=claude lazy=y kit=git-pr -->
 ## gh CLI network access requires `dangerouslyDisableSandbox`
 
 `gh` calls and HTTPS `git push` fail in the sandbox (`tls: failed to verify certificate`) — run them with `dangerouslyDisableSandbox: true` from the start; SSH `git push` works in-sandbox. A `dial tcp …:443: i/o timeout` gets up to 3 retries (now → 5s → 15s); probe `gh pr view <n> --json state` before re-issuing a timed-out merge. `gh auth refresh` refuses while `GITHUB_TOKEN` is exported (always, here): wrap it and every following `gh` call needing the new credential in `env -u GITHUB_TOKEN`, and prefer the web UI for one-off account-level operations (`-s admin:public_key` widens the token permanently). Detail: see `~/.claude/docs/git-commit-detail.md#gh-network-sandbox` and `#gh-auth-refresh`.
 
-<!-- section id=git-commit-gpg-signing file=rules/git-commit.md order=0250 harness=claude lazy=y -->
+<!-- section id=git-commit-gpg-signing file=rules/git-commit.md order=0250 harness=claude lazy=y kit=git-pr -->
 ## GPG Signing Failures
 
 On a GPG signing error or timeout, hand the user both halves as one fenced block (reload alone does not prime pinentry; a truncated `--clearsign` fails the same way):
@@ -316,7 +316,7 @@ On a GPG signing error or timeout, hand the user both halves as one fenced block
 
 Never bypass signing with `-c commit.gpgsign=false` unless the user asks. Detail: see `~/.claude/docs/git-commit-detail.md#gpg-signing-failures`.
 
-<!-- section id=planning-autonomous-execution file=rules/planning.md order=0030 harness=claude lazy=n -->
+<!-- section id=planning-autonomous-execution file=rules/planning.md order=0030 harness=claude lazy=n kit=git-pr -->
 ## Autonomous Execution Boundary
 
 | Situation | Action |
@@ -335,21 +335,21 @@ Never bypass signing with `-c commit.gpgsign=false` unless the user asks. Detail
 | All plan items complete but plan mode still active | Exit plan mode immediately, do not re-enter |
 | Blocked waiting for manual user action (sudo, restart, deploy) | Launch background retro/memory/TODO agents immediately |
 
-<!-- section id=planning-execution-host-probe file=rules/planning.md order=0045 harness=neutral lazy=n -->
+<!-- section id=planning-execution-host-probe file=rules/planning.md order=0045 harness=neutral lazy=n kit=plan -->
 ## Execution-Host Probe Before Approval
 
 When a plan names the host that runs a step, run every side-effect path that step needs once on that host before asking for approval: commit signing (`echo t | gpg --batch --pinentry-mode error --clearsign`), push auth, and each CLI subcommand and flag it calls (`<tool> <sub> --help | grep -- <flag>`). Write the results into the plan; a version check is not this probe.
 
 Detail: see `~/.claude/docs/planning-detail.md#execution-host-probe`.
 
-<!-- section id=planning-parallel-stream file=rules/planning.md order=0060 harness=claude lazy=n -->
+<!-- section id=planning-parallel-stream file=rules/planning.md order=0060 harness=claude lazy=n kit=plan -->
 ## Parallel-Stream Decomposition — Default Plan Shape
 
 For a rewrite / migration / multi-module or multi-repo job with 3+ independent units, default to contracts-first parallel, proposed unasked: Wave 0 freezes shared types/schemas; streams declare file exclusivity (`sub-agents.md`); state the stream-count vs review-load tradeoff. A genuinely serial graph stays serial with a one-line reason (mechanical sweeps out of scope). Derive a fan-out count from an upstream discovery run first, never a guessed cap. 3+ parallel drafters of one document need a Wave 0 *contracts* file (shared names/shapes), not just a decisions file.
 
 Detail: see `~/.claude/docs/planning-detail.md#parallel-stream-decomposition`.
 
-<!-- section id=planning-standard-mechanism-first file=rules/planning.md order=0070 harness=claude lazy=n -->
+<!-- section id=planning-standard-mechanism-first file=rules/planning.md order=0070 harness=claude lazy=n kit=plan -->
 ## Architecture Discussion Gates
 
 ### Standard Mechanism First — justify every added layer
@@ -358,22 +358,22 @@ Before a plan adds a NEW mechanism (tunnel, proxy, bespoke secret path, wrapper,
 
 Detail: see `~/.claude/docs/planning-detail.md#standard-mechanism-first`.
 
-<!-- section id=planning-cross-repo-design file=rules/planning.md order=0080 harness=claude lazy=n -->
+<!-- section id=planning-cross-repo-design file=rules/planning.md order=0080 harness=claude lazy=n kit=plan -->
 ### Cross-Repo Design Decisions
 
 When a task spans 2+ repos with a shared contract (protocol schema, MQTT topics, API, event format, shared model), stop before writing it and ask via AskUserQuestion: "This defines a shared contract between [A] and [B]. Proposed design: [x]. Adjust before I implement?"
 
-<!-- section id=planning-architecture-first file=rules/planning.md order=0090 harness=claude lazy=n -->
+<!-- section id=planning-architecture-first file=rules/planning.md order=0090 harness=claude lazy=n kit=plan -->
 ### Architecture Before Implementation
 
 For a new system layer (binary, service, routing engine): name it, define its single responsibility, inputs/outputs and interactions, confirm via AskUserQuestion, then implement.
 
-<!-- section id=planning-sdk-vs-consumer file=rules/planning.md order=0100 harness=neutral lazy=n -->
+<!-- section id=planning-sdk-vs-consumer file=rules/planning.md order=0100 harness=neutral lazy=n kit=plan -->
 ### SDK vs. Consumer Distinction
 
 An SDK must be useful without any specific consumer; consumer-specific logic belongs in the consumer binary. When unsure of the layer, ask before placing it.
 
-<!-- section id=sub-agents-review-out-of-scope file=rules/sub-agents.md order=0080 harness=claude lazy=n -->
+<!-- section id=sub-agents-review-out-of-scope file=rules/sub-agents.md order=0080 harness=claude lazy=n kit=review -->
 ## Review Agent Out-of-Scope Findings — Capture, Don't Drop
 
 A correctness / idempotency / stale-reference finding outside a review's scope is captured, never left in prose beside `findings: []`: report it under `category: "correctness"` via `ReportFindings`, or surface it as an "Out-of-scope observations" note AND transcribe it to TODO.md in the same turn (description / reason / first step). Detail: see `~/.claude/docs/sub-agents-detail.md#review-agent-out-of-scope`.
