@@ -136,7 +136,7 @@ Cross-project store (user attributes, preferences, possessions, durable facts, t
 
 Run `recall` at conversation start, **before** responding to the first message; also before decisions on the same topic/product/tech, on errors, and for investment/business questions. Scope with `type` (`fact` user attributes, `knowledge` technical/product insight, `episode` prior sessions); `top_k=5` focused, `top_k=15` broad.
 
-**No search needed**: trivial edits, typo fixes, and git operations only.
+**No search needed**: trivial edits, typo fixes, and git operations only. Merging, closing or releasing a PR is not exempt: recall that repository's pending decisions and holds first.
 
 ### When to Save (WRITE)
 
