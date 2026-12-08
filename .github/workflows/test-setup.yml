@@ -1026,10 +1026,14 @@ jobs:
           exit 1
         fi
 
+    # TMPDIR stays the runner's default (/tmp). SqliteItemStore refuses a ledger directory with a
+    # group- or world-accessible ancestor inside $HOME, and $RUNNER_TEMP lies under /home/runner, so
+    # with TMPDIR="$RUNNER_TEMP" every baseline store was refused. On failure, print the baseline log.
     - name: Ledger invariant negative controls
       run: |
-        TMPDIR="$RUNNER_TEMP" python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_ledger_invariants.py \
-          --output "$RUNNER_TEMP/ledger-mutations"
+        out="$RUNNER_TEMP/ledger-mutations"
+        python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_ledger_invariants.py \
+          --output "$out" || { tail -n 60 "$out/00-baseline.log"; exit 1; }
 
   cos-placement-mutations:
     runs-on: ubuntu-latest
