@@ -160,6 +160,31 @@ Dir.mktmpdir("distribution-graph-") do |home|
       ["link", "#{codex_home}/auth.json"],
     ]
   end
+  # The minimal-load floor and kits (SH1-608): the floor views, one file per
+  # generated kit view, the profile-floor agent with its guard, and the Codex
+  # worker home whose AGENTS.md is the neutral floor.
+  expected_profile_resources << ["directory", "#{home}/.agents/kits"]
+  %w[claude codex].each do |harness|
+    expected_profile_resources << ["file", "#{home}/.agents/profiles/floor.#{harness}.md"]
+  end
+  Dir.glob(File.join(COOKBOOK, "files/instructions/generated/kits/*.md")).each do |path|
+    expected_profile_resources << ["file", "#{home}/.agents/kits/#{File.basename(path)}"]
+  end
+  worker_home = "#{home}/.agents/codex-homes/worker"
+  expected_profile_resources += [
+    ["remote_file", "#{home}/.claude/worker-floor/guard.rb"],
+    ["file", "#{home}/.claude/agents/profile-floor.md"],
+    ["directory", worker_home], ["file", "#{worker_home}/AGENTS.md"], ["file", "#{worker_home}/config.toml"],
+    ["link", "#{worker_home}/auth.json"],
+  ]
+  floor_agent = profiles.rows.find { |kind, name, _| kind == "file" && name == "#{home}/.claude/agents/profile-floor.md" }
+  floor_text = floor_agent[2]["content"][0]
+  %w[omitClaudeMd:\ true disallowedTools:\ Agent worker-floor/guard.rb #\ Worker\ floor].each do |needle|
+    raise "profile-floor.md lacks #{needle}" unless floor_text.include?(needle)
+  end
+  worker_agents = profiles.rows.find { |kind, name, _| kind == "file" && name == "#{worker_home}/AGENTS.md" }
+  raise "the Codex worker home AGENTS.md must be the neutral floor" unless
+    worker_agents[2]["content"][0] == File.read(File.join(COOKBOOK, "files/instructions/generated/floor.codex.md"))
   actual_profile_resources = profiles.rows.map { |kind, name, _| [kind, name] }
   raise "worker-profile resources changed: #{actual_profile_resources.sort - expected_profile_resources.sort} / " \
         "#{expected_profile_resources.sort - actual_profile_resources.sort}" unless

@@ -9,7 +9,7 @@
 profiles = %w(common dev cos writing)
 codex_homes = "#{node[:setup][:home]}/.agents/codex-homes"
 
-%w(.agents .agents/profiles .claude .claude/agents).each do |name|
+%w(.agents .agents/profiles .agents/kits .claude .claude/agents).each do |name|
   directory "#{node[:setup][:home]}/#{name}" do
     owner node[:setup][:user]
     group node[:setup][:group]
@@ -30,6 +30,14 @@ profiles.each do |profile|
   end
   raise "Codex #{profile} profile exceeds 32768 bytes" if contents[profile]["codex"].bytesize > 32768
 end
+
+# The minimal-load floor and kits (SH1-608), rendered by bin/build-instructions:
+# floor.<harness>.md is the worker floor, kits/<kit>.<harness>.md one kit each.
+generated = File.join(File.dirname(__FILE__), "files/instructions/generated")
+floor = %w(claude codex).to_h { |harness| [harness, File.read(File.join(generated, "floor.#{harness}.md"))] }
+raise "Codex floor exceeds 32768 bytes" if floor["codex"].bytesize > 32768
+kit_files = Dir.glob(File.join(generated, "kits", "*.md")).sort.to_h { |path| [File.basename(path), File.read(path)] }
+raise "no generated kit files; run bin/build-instructions" if kit_files.empty?
 
 # Read the same defaults and user preamble as the main Codex config generator.
 # claude-code runs before codex-cli, so reading ~/.codex/config.toml would use
@@ -93,4 +101,72 @@ profiles.each do |profile|
   link "#{home}/auth.json" do
     to "#{node[:setup][:home]}/.codex/auth.json"
   end
+end
+
+floor.each do |harness, content|
+  file "#{node[:setup][:home]}/.agents/profiles/floor.#{harness}.md" do
+    content content
+    owner node[:setup][:user]
+    group node[:setup][:group]
+    mode "644"
+  end
+end
+
+kit_files.each do |name, content|
+  file "#{node[:setup][:home]}/.agents/kits/#{name}" do
+    content content
+    owner node[:setup][:user]
+    group node[:setup][:group]
+    mode "644"
+  end
+end
+
+# The Agent route cannot pass --settings, so profile-floor applies the
+# worker-floor Bash deny list with this PreToolUse hook (it reads impl.json).
+remote_file "#{node[:setup][:home]}/.claude/worker-floor/guard.rb" do
+  source "files/worker-floor/guard.rb"
+  owner node[:setup][:user]
+  group node[:setup][:group]
+  mode "755"
+end
+
+# The minimal-load Agent-route worker: the floor only, no CLAUDE.md, no Agent
+# tool, and the guard hook. Its kits are read from the plan's kits.md, which the
+# trigger index names. Used only once ("claude", "agent") is in
+# KIT_CANARIED (bin/worker-profile); the profile-* agents stay as they are.
+file "#{node[:setup][:home]}/.claude/agents/profile-floor.md" do
+  content "---\nname: profile-floor\ndescription: Minimal-load worker (floor only; reads the kits its brief's trigger index names)\n" \
+          "omitClaudeMd: true\ndisallowedTools: Agent\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n" \
+          "        - type: command\n          command: \"~/.claude/hooks/ruby-shim ~/.claude/worker-floor/guard.rb\"\n" \
+          "---\n\n#{floor["claude"]}"
+  owner node[:setup][:user]
+  group node[:setup][:group]
+  mode "644"
+end
+
+# The minimal-load Codex worker home: AGENTS.md is the neutral floor; each
+# launch passes its kits as -c developer_instructions (bin/worker-profile).
+worker_home = "#{codex_homes}/worker"
+directory worker_home do
+  owner node[:setup][:user]
+  group node[:setup][:group]
+  mode "700"
+end
+
+file "#{worker_home}/AGENTS.md" do
+  content floor["codex"]
+  owner node[:setup][:user]
+  group node[:setup][:group]
+  mode "644"
+end
+
+file "#{worker_home}/config.toml" do
+  content "check_for_update_on_startup = false\nproject_doc_max_bytes = 0\ncli_auth_credentials_store = \"file\"\n#{permission_policy}#{project_trust}"
+  owner node[:setup][:user]
+  group node[:setup][:group]
+  mode "600"
+end
+
+link "#{worker_home}/auth.json" do
+  to "#{node[:setup][:home]}/.codex/auth.json"
 end

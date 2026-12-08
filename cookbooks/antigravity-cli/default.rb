@@ -44,19 +44,20 @@ end
 end
 
 # agy reads its global rules from ~/.gemini/AGENTS.md and, in the CLI only,
-# global skills from ~/.gemini/skills/. The claude-code cookbook deploys the
-# shared layer to ~/.agents/ (AGENTS.md and skills/), which Claude Code and Codex
-# already read; link both here so the three agents load the same text. The links
+# global skills from ~/.gemini/skills/. The claude-code cookbook deploys both
+# under ~/.agents/. Rules are the neutral worker floor (profiles/floor.codex.md,
+# minimal-load design SH1-608, owner decision 2026-12-09): agy has no per-launch
+# rules option, so the floor is what every agy session gets, and a task's kits
+# are read from the paths its brief names. Skills stay the shared skills/. The links
 # are created even if the targets do not exist yet, so cookbook order does not
 # matter. A hand-made file or directory is moved aside under a timestamped name,
 # never overwritten; a symlink pointing elsewhere is replaced (`ln -s` onto a
 # symlink to a directory would otherwise nest the new link inside it).
 {
-  "AGENTS.md" => "-f",
-  "skills" => "-d",
-}.each do |name, test_flag|
+  "AGENTS.md" => ["-f", "#{home}/.agents/profiles/floor.codex.md"],
+  "skills" => ["-d", "#{home}/.agents/skills"],
+}.each do |name, (test_flag, target)|
   path = "#{gemini_dir}/#{name}"
-  target = "#{home}/.agents/#{name}"
 
   execute "preserve existing ~/.gemini/#{name} before linking" do
     command "mv #{path} #{path}.pre-agents-link.$(date +%Y%m%d%H%M%S)"

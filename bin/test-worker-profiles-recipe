@@ -72,6 +72,7 @@ class WorkerProfilesRecipeTest(unittest.TestCase):
         cookbook = self.root / "cookbook"
         shutil.copytree(GENERATED, cookbook / "files/instructions/generated")
         shutil.copy(RECIPE, cookbook / "worker-profiles.rb")
+        shutil.copytree(REPO / "cookbooks/claude-code/files/worker-floor", cookbook / "files/worker-floor")
         generator = self.root / "codex-cli/files/generate_config.sh"
         generator.parent.mkdir(parents=True)
         shutil.copy(REPO / "cookbooks/codex-cli/files/generate_config.sh", generator)
@@ -106,6 +107,21 @@ class WorkerProfilesRecipeTest(unittest.TestCase):
             agents = output.split("file[%s/AGENTS.md] exist" % home, 1)[1]
             agents = agents.split("file[%s/config.toml]" % home, 1)[0]
             self.assertIn("Shared Agent Instructions", agents)
+
+    def test_floor_agent_and_codex_worker_home_carry_the_floor(self):
+        code, output = self.dry_run(RECIPE)
+        self.assertEqual(code, 0, output)
+        home = self.home / ".agents/codex-homes/worker"
+        agents = output.split("file[%s/AGENTS.md] exist" % home, 1)[1].split("file[%s/config.toml]" % home, 1)[0]
+        for sentinel in ["Safety floor: permissions", "Safety floor: git", "Safety floor: secrets"]:
+            self.assertIn(sentinel, agents)
+        agent = output.split("file[%s] exist" % (self.home / ".claude/agents/profile-floor.md"), 1)[1]
+        agent = agent.split("directory[%s]" % home, 1)[0]
+        for needle in ["omitClaudeMd: true", "disallowedTools: Agent", "worker-floor/guard.rb", "# Worker floor",
+                       "Safety floor: git"]:
+            self.assertIn(needle, agent)
+        for kit in ["git-pr", "lang-ruby", "core-controller"]:
+            self.assertIn("file[%s]" % (self.home / ".agents/kits" / (kit + ".claude.md")), output)
 
     def test_auth_json_links_to_the_shared_file_store(self):
         # A dry-run reports a link's target only when it differs from the
@@ -155,7 +171,7 @@ puts JSON.generate(graph.rows.select { |kind, name, _| kind == "file" && name.en
             self.assertEqual(set(tomllib.loads(main.read_text()).get('projects', {})), expected_set)
             rows = json.loads(subprocess.check_output([os.environ.get('RUBY', 'ruby'), str(graph), str(self.home)],
                                                       env=env, text=True))
-            self.assertEqual(len(rows), 4)
+            self.assertEqual(len(rows), 5)  # four profile homes and the worker home
             for _, _, attributes in rows:
                 config = tomllib.loads(attributes['content'][0])
                 self.assertEqual(set(config.get('projects', {})), expected_set)
