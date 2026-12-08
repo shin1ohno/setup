@@ -315,13 +315,13 @@ refuse() { # status, extra tokens
 
 # Row identity: the hosts.json rows of the checked-out commit whose host is one
 # of this machine's addresses. A missing file has no rows (role split phase 6
-# deletes it); an unreadable one, or no jq, proves nothing, so both forms are
-# refused.
+# deletes it); an unreadable one, no jq, or a machine that cannot name its
+# addresses proves nothing, so both forms are refused.
 hosts_json=cookbooks/auto-mitamae-orchestrator/files/hosts.json
 own_rows=""
 if [[ -e "$hosts_json" ]]; then
     addresses=$(hostname -I) || addresses=""
-    if ! own_rows=$(jq -r --arg addresses "$addresses" '
+    if [[ ! "$addresses" =~ [^[:space:]] ]] || ! own_rows=$(jq -r --arg addresses "$addresses" '
             [$addresses | splits("[[:space:]]+") | select(. != "")] as $own
             | .[] | select(.host as $h | any($own[]; . == $h)) | "\(.label) \(.role)"' "$hosts_json"); then
         refuse identity_mismatch "self=none"
@@ -352,8 +352,9 @@ if [[ "$form" == converge ]]; then
         fi
         refuse "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]# }"
     fi
-    if [[ ! "$verdict" =~ ^status=ok\ inventory=([a-f0-9]{64})\ version=([0-9]+)\ source=(stdin|cache)\ machine=([a-z0-9-]+)$ ]]; then
-        echo "mitamae-runner: cannot read the verdict of bin/fleet-verify" >&2
+    if [[ ! "$verdict" =~ ^status=ok\ inventory=([a-f0-9]{64})\ version=([0-9]+)\ source=(stdin|cache)\ machine=([a-z0-9-]+)$ \
+          || "${BASH_REMATCH[4]}" != "$machine" ]]; then
+        echo "mitamae-runner: the verdict of bin/fleet-verify is not one for $machine" >&2
         refuse inventory_invalid
     fi
     inventory="${BASH_REMATCH[1]}"
