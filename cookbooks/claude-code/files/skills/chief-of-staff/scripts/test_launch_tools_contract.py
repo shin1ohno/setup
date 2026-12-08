@@ -10,6 +10,8 @@ from unittest.mock import patch
 import tasks
 
 REFS = Path(__file__).resolve().parents[1] / 'references'
+# The setup source of the worker floors (cookbooks/claude-code/files/worker-floor); absent in a deployed copy.
+FLOOR_SOURCE = Path(__file__).resolve().parents[3] / 'worker-floor'
 TOOL_DOCS = (REFS / 'dispatch.md', REFS / 'profiles.md')
 BASE = 'Bash,Read,Edit,Write,Skill,ToolSearch'
 LEGACY = BASE + ',Agent,AskUserQuestion'
@@ -99,6 +101,22 @@ class LaunchToolsContractTest(unittest.TestCase):
         for harness in ('codex', 'agy'):
             with self.subTest(harness=harness), self.assertRaisesRegex(ValueError, 'must be empty'):
                 self.validate(self.impl(BASE), harness)
+
+
+class WorkerFloorDenyTest(unittest.TestCase):
+    """Workers push a branch; only the controller opens a pull request (pr_gate.py open)."""
+
+    @unittest.skipUnless(FLOOR_SOURCE.is_dir(), 'runs in the setup checkout, where the floor source lives')
+    def test_floors_deny_opening_a_pull_request_in_every_merge_spelling(self):
+        for name in ('impl.json', 'docs.json'):
+            deny = json.loads((FLOOR_SOURCE / name).read_text())['permissions']['deny']
+            merge = [rule for rule in deny if 'pr merge' in rule]
+            with self.subTest(floor=name):
+                self.assertEqual(merge, ['Bash(gh pr merge:*)', 'Bash(gh -R * pr merge*)',
+                                         'Bash(gh --repo * pr merge*)', 'Bash(gh --repo=* pr merge*)'])
+                for verb in ('create', 'ready', 'reopen'):
+                    self.assertEqual([rule for rule in deny if 'pr ' + verb in rule],
+                                     [rule.replace('pr merge', 'pr ' + verb) for rule in merge], verb)
 
 
 if __name__ == '__main__':

@@ -1,4 +1,4 @@
-from test_quota import legacy_new_args
+from test_quota import fixture_caller, legacy_new_args
 """Execute the documented remote blocks against local, isolated host-shaped fakes."""
 import json
 import copy
@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 DOC = Path(__file__).resolve().parents[1] / 'references' / 'remote.md'
 
@@ -211,8 +212,9 @@ except OSError:sys.exit(1)
             task=tasks.run(tasks.parser().parse_args(['new','--owner',world.owner,'--topic','remote',
                 '--cwd',str(self.root),'--scope','fixture','--acceptance','fixture',
                 '--linear-waiver','fixture', *legacy_new_args(state, world.owner)]),state)['task']
-            tasks.run(tasks.parser().parse_args(['attempt',task['id'],'--owner',world.owner,
-                '--kind','claude','--model','haiku','--effort','low','--profile','common','--reason','fixture']),state)
+            with patch.dict(os.environ,COS_CALLER_CONTEXT=fixture_caller(self.root,world.owner)):
+                tasks.run(tasks.parser().parse_args(['attempt',task['id'],'--owner',world.owner,
+                    '--kind','claude','--model','haiku','--effort','low','--profile','common','--reason','fixture']),state)
             return tasks.read_task(state,task['id'])
         scripts=Path(__file__).resolve().parent
         self.ledger.write_text('''import sys,os,json,pickle

@@ -14,8 +14,8 @@ Commit: a0ddd1a6e4d568ff68fd6a7c3612192808f19c8e
 Commit date: 2026-12-05T00:36:25Z
 Upstream version: 0.15.51 (`pstack/plugin.json`)
 pstack tree: defc4895e1ba72b7192d051a9560ee9d0c6ad363
-Adapter revision: r4
-Version directory: a0ddd1a6e4d5-r4
+Adapter revision: r5
+Version directory: a0ddd1a6e4d5-r5
 
 ## Deployment
 
