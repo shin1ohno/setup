@@ -82,7 +82,8 @@ AUTHORIZED_LABEL = "Authorized actions and constraints:"
 SECTION_LABELS = ("User request:", "Desired outcome:", "Working directory/repository:",
                   "Relevant primary sources/skills:", "File ownership:", "Test budget:", "Method:", "Writable:",
                   "Tests:", "Pre-approved extensions:", "Acceptance criteria:", "Existing work / previous attempt:",
-                  "Controller pane:", "Notification mode:", "Task directory:", "Attempt nonce:", "Inbox helper:",
+                  "Controller pane:", "Notification mode:", "Task directory:", "Work root:", "Attempt nonce:",
+                  "Inbox helper:",
                   "Already given (past context in this brief):")
 OPENING = re.compile(r"You are the [a-z-]+ worker for task ([^\s,]+), attempt ([0-9]+)(?![0-9])")
 FENCE_OPEN = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
