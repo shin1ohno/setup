@@ -1,0 +1,18 @@
+{
+  "format": "fleet-pin",
+  "pin_schema": 1,
+  "inventory": {
+    "parameter": "/host-registry/inventory",
+    "version": 2,
+    "schema": 3,
+    "sha256": "5821ec2444adf2b2bbb13989de8a6277ee005df45bf58934959623cb60ad545f",
+    "bytes": 7936
+  },
+  "home_monitor_commit": "c1163ab883268884c43b3e02e1e9a19c192f8d02",
+  "inputs": {
+    "devices_json_sha256": "1271fe6f4987f34ff3f82ade245b1bf3e2fae68cf4ee7fb0088c6c0e52ebb107",
+    "role_catalog_sha256": "8512010ae987bdd6c3c06fcceb342072c34470a1f5482681c81030d0ed26af73",
+    "renderer_sha256": "8e063ef3b474786055f043f5872b960866b385f2c0a8f0196670b7634a5a7c2a"
+  },
+  "pinned_roles_sha256": "d703d7ff9343e5e136aca3284c84e1b6b9f6a85fb39c89685227c3f1d9b8e312"
+}

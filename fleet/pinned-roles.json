@@ -1,0 +1,244 @@
+{
+ "format": "fleet-pinned-roles",
+ "inventory_sha256": "5821ec2444adf2b2bbb13989de8a6277ee005df45bf58934959623cb60ad545f",
+ "machines_by_kind": {
+  "lxc": {
+   "active": 18,
+   "draining": 0
+  },
+  "macos": {
+   "active": 3,
+   "draining": 0
+  },
+  "pve-host": {
+   "active": 1,
+   "draining": 0
+  }
+ },
+ "roles": {
+  "apm-server": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "consent-app": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "dev-workstation": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "dns-resolver": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "dns-watchdog": {
+   "pve-host": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "elastic-agent": {
+   "lxc": {
+    "active": 3,
+    "draining": 0,
+    "params": {
+     "tags": {
+      "holders": 3,
+      "type": "string-list"
+     }
+    }
+   },
+   "pve-host": {
+    "active": 1,
+    "draining": 0,
+    "params": {
+     "tags": {
+      "holders": 1,
+      "type": "string-list"
+     }
+    }
+   }
+  },
+  "elasticsearch-node": {
+   "lxc": {
+    "active": 3,
+    "draining": 0,
+    "params": {
+     "apt_upgrades_on_calendar": {
+      "holders": 3,
+      "type": "string"
+     }
+    }
+   }
+  },
+  "fleet-orchestrator": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "homebridge": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "hydra-server": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "kibana": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "lxc-base": {
+   "lxc": {
+    "active": 3,
+    "draining": 0,
+    "params": {
+     "apt_upgrades_mode": {
+      "holders": 1,
+      "type": "string"
+     },
+     "journald_enabled": {
+      "holders": 1,
+      "type": "bool"
+     },
+     "journald_system_max_use": {
+      "holders": 1,
+      "type": "string"
+     }
+    }
+   }
+  },
+  "mac-block-tracker": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "memory-mirror-client": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "memory-store": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "observability-stack": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "obsidian-sync": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "pve-hypervisor": {
+   "pve-host": {
+    "active": 1,
+    "draining": 0,
+    "params": {
+     "data_mounts": {
+      "holders": 1,
+      "type": "object-list"
+     },
+     "service_nic": {
+      "holders": 1,
+      "type": "string"
+     }
+    }
+   }
+  },
+  "roon-mcp": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "roon-server": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "s3-backup": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "samba-server": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "self-heal-loops": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "self-heal-observer": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "subnet-router": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "weave": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  }
+ }
+}
