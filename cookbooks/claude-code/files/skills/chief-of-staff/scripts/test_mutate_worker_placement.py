@@ -422,6 +422,8 @@ gate('P04-effort','retirement_gate',"attempt.get('observed_effort') != attempt.g
 gate('P05-settled','retirement_gate',"not task.get('worker_settled')",RETIREMENT_GATE)
 gate('P06-uuid','retirement_gate',"not re.fullmatch('[0-9a-f-]{36}', attempt.get('native_session') or attempt.get('observed_session') or '')",RETIREMENT_GATE)
 gate('P07-placement','retirement_gate',"not member or member['target']['route'] != 'hc' or member['role'] == 'anchor'",RETIREMENT_GATE)
+# P07 must also fail T9: a record whose placement says anchor is never a retire class.
+GATES.append(dict(GATES[-1],id='P07-placement-T9',test='test_retirable.RetirableClassTest.test_t09_anchor_is_never_listed_for_retirement'))
 
 
 def mutate(source,row):
