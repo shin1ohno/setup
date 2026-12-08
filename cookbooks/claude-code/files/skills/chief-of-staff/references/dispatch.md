@@ -189,17 +189,16 @@ capability-sensitive task failed on opus / high, or on the owner's request; its
 usage-credit consent prompt can stall an unattended pane for up to 5 minutes,
 and the controller never answers that prompt.
 
-### Method routing
+### Pstack skills in briefs
 
-An implementation task can also carry a Method: vendored pstack documents the
-worker reads before it works. `cos/CONTROLLER.md` in the deployed pstack root
-(`.agents/pstack/<name in CURRENT>/` in the operator's home) decides which
-tasks are marked, how the groups are assigned, the extra brief and reviewer
-lines, the transcript copies and the measurement. Read it before `tasks.py new`
-for an implementation task; a host without its Method record marks nothing. A
-Method changes neither the work-type row nor the reason convention below; a
-marked attempt's reason ends with
-`; method-arm <pstack|none> type=<bug-fix|refactoring> @<version>`.
+Every worker and reviewer brief has one `Pstack:` line naming the vendored
+pstack files that fit the task's purpose. `cos/CONTROLLER.md` in the deployed
+pstack root (`.agents/pstack/<name in CURRENT>/` in the operator's home) lists
+the purposes, their files and the cap. Pick one primary purpose, top-down, and
+at most one condition; paste the output of `scripts/pstack_skills.py line
+--purpose <p> [--purpose <c>]`, then run `pstack_skills.py check --brief
+<brief file>` before launch. A purpose changes neither the work-type row nor
+the reason convention.
 
 ### Plan stage and build stage
 

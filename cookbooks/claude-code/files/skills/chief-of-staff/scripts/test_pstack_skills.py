@@ -324,5 +324,64 @@ class MutationTest(Base):
                         self.edit_controller(lambda t: t.replace("Cap: 1 files, 32768 bytes.", cap_line))
 
 
+REFERENCES = SKILL_DIR / "references"
+# The Method experiment's names; none may come back (pstack purpose routing retired it).
+RETIRED = ("method-eligible", "method-arm", "method-review-of", "method-metrics", "method-host.json", "method-repos",
+           "method-paused", "Review method")
+
+
+class ReferenceTest(unittest.TestCase):
+    def test_brief_template_has_one_pstack_line(self):
+        """T6"""
+        text = (REFERENCES / "brief.md").read_text(encoding="utf-8")
+        worker = text[text.index("You are the execution worker for task <id>"):text.index("## Reviewer brief")]
+        reviewer = text[text.index("## Reviewer brief"):]
+        for name, block in (("worker", worker), ("reviewer", reviewer)):
+            with self.subTest(block=name):
+                self.assertEqual(len(re.findall(r"^Pstack: ", block, re.M)), 1)
+        self.assertIn("Pstack: <the exact output of scripts/pstack_skills.py line for this task's purposes", worker)
+        self.assertIn("Pstack: <the exact output of scripts/pstack_skills.py line --purpose review>", reviewer)
+        self.assertIn("task skills and the files the Pstack line names;", " ".join(worker.split()))
+        for label in ("Method", "Writable", "Tests", "Review method"):
+            with self.subTest(label=label):
+                self.assertNotRegex(text, r"(?m)^%s: " % label)
+        grants = re.findall(r"(?m)^Grants: .*$", text)
+        self.assertEqual(len(grants), 1)
+        self.assertNotIn("method", grants[0].lower())
+        self.assertIn('"push <exact branch name>" and "sub-agents"', grants[0])
+
+    def test_dispatch_and_procedures_use_the_helper(self):
+        """T7"""
+        dispatch = (REFERENCES / "dispatch.md").read_text(encoding="utf-8")
+        section = dispatch[dispatch.index("### Pstack skills in briefs\n"):]
+        section = " ".join(section[:section.index("\n### ", 5)].split())
+        self.assertIn("pstack_skills.py line --purpose <p> [--purpose <c>]", section)
+        self.assertIn("pstack_skills.py check --brief <brief file>", section)
+        self.assertIn("cos/CONTROLLER.md", section)
+        self.assertNotIn("Method routing", dispatch)
+        procedures = " ".join((REFERENCES / "procedures.md").read_text(encoding="utf-8").split())
+        self.assertIn('(dispatch.md, "Pstack skills in briefs")', procedures)
+        self.assertIn("`pstack_skills.py check --brief` passes before launch", procedures)
+
+    def test_experiment_tokens_are_gone(self):
+        """T8: scans the CoS sources and pstack cos/; positive control finds today's names"""
+        files = [SKILL_DIR / "SKILL.md", REPO / "cookbooks/claude-code/chief-of-staff-skill.rb", PSTACK / "VENDOR.md"]
+        files += sorted(REFERENCES.glob("*.md")) + sorted((PSTACK / "cos").glob("*.md"))
+        files += [p for p in sorted(HERE.glob("*.py")) if p.name != Path(__file__).name]
+        self.assertGreater(len(files), 30)
+        found = {}
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            for token in RETIRED:
+                if token in text:
+                    found.setdefault(str(path.relative_to(REPO)), []).append(token)
+        self.assertEqual(found, {})
+        # Positive control: the same scan sees the names that replaced them.
+        brief = (REFERENCES / "brief.md").read_text(encoding="utf-8")
+        dispatch = (REFERENCES / "dispatch.md").read_text(encoding="utf-8")
+        self.assertIn("Pstack:", brief)
+        self.assertIn("pstack_skills.py", dispatch)
+
+
 if __name__ == "__main__":
     unittest.main()
