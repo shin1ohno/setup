@@ -75,6 +75,21 @@ def proc_read_race(process, leaf, error=None):
         yield raced
 
 
+
+FLOOR_TOOLS = 'Bash,Read,Edit,Write,Skill,ToolSearch'
+
+
+def deploy_worker_floor(home):
+    """S1 (SH1-608): the worker floor as default.rb deploys it, beside its setup source; returns the suffix."""
+    floor = home / '.claude/worker-floor'
+    source = home / 'ManagedProjects/setup/cookbooks/claude-code/files/worker-floor'
+    for directory in (floor, source):
+        directory.mkdir(parents=True, exist_ok=True)
+        for name in ('impl.json', 'docs.json'):
+            (directory / name).write_text('{"permissions": {"deny": []}}\n')
+            (directory / name).chmod(0o644)
+    return ['--settings', str(floor / 'impl.json'), '--tools', FLOOR_TOOLS]
+
 class NativeWorld:
     """A receiver: creation changes topology/focus, never just an exit code."""
     def __init__(self, route='herdr1'):
@@ -477,7 +492,8 @@ class PlacementTest(unittest.TestCase):
         current_attempt = tasks.read_task(self.root, task)['attempts'][-1]
         expected = ['claude', '--name', current_attempt['agent'], '--model', 'opus', '--effort', 'high',
                     '--append-system-prompt-file', str(self.home / '.agents/profiles/dev.claude.md'),
-                    '--session-id', current_attempt['launch_plan']['native_session_id'], 'fixture prompt']
+                    '--session-id', current_attempt['launch_plan']['native_session_id'], 'fixture prompt',
+                    *current_attempt['launch_options']]
         expected_name = [None]
         original = world.native
         def native(argv, **kwargs):
@@ -820,7 +836,8 @@ class PlacementTest(unittest.TestCase):
         current_attempt = tasks.read_task(self.root, task)['attempts'][-1]
         expected = ['claude', '--name', current_attempt['agent'], '--model', 'opus', '--effort', 'high',
                     '--append-system-prompt-file', str(self.home / '.agents/profiles/dev.claude.md'),
-                    '--session-id', current_attempt['launch_plan']['native_session_id'], 'fixture prompt']
+                    '--session-id', current_attempt['launch_plan']['native_session_id'], 'fixture prompt',
+                    *current_attempt['launch_options']]
         foreground_reads = [0]
         foreground_frame = [None]
         worker_process = [None]
@@ -1395,7 +1412,8 @@ class PlacementTest(unittest.TestCase):
         attempt = tasks.read_task(self.root, task)['attempts'][-1]
         expected = ['claude', '--name', attempt['agent'], '--model', 'opus', '--effort', 'high',
                     '--append-system-prompt-file', str(self.home / '.agents/profiles/dev.claude.md'),
-                    '--session-id', attempt['launch_plan']['native_session_id'], 'fixture prompt']
+                    '--session-id', attempt['launch_plan']['native_session_id'], 'fixture prompt',
+                    *attempt['launch_options']]
         skew = [0]
         class Clock(real_datetime):
             @classmethod
@@ -1528,7 +1546,8 @@ class PlacementTest(unittest.TestCase):
             reservation={'attempt': attempt['number'], 'nonce': attempt['nonce']},
             expected=['claude', '--name', attempt['agent'], '--model', 'opus', '--effort', 'high',
             '--append-system-prompt-file', str(self.home / '.agents/profiles/dev.claude.md'),
-            '--session-id', attempt['launch_plan']['native_session_id'], 'fixture prompt'])
+            '--session-id', attempt['launch_plan']['native_session_id'], 'fixture prompt',
+                    *attempt['launch_options']])
         context['args'] = tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
                                                     '--hc-session', 'fixture', '--launch-file', str(launch_file)])
         with patch.object(placement, 'new_group', side_effect=ValueError('fixture group refusal')):
@@ -2425,6 +2444,8 @@ class PlacementTest(unittest.TestCase):
         recipe = dict(route=route, harness=kind, profile='dev', launch_ready=True,
                       argv=argv,
                       env_set={}, env_unset=[])
+        if kind == 'claude' and route in ('hc', 'herdr1'):
+            recipe['worker_floor'] = deploy_worker_floor(self.home)
         plan.write_text(json.dumps(recipe))
         tasks.run(tasks.parser().parse_args(['attempt', new['id'], '--owner', self.owner,
             '--kind', kind, '--model', 'model', '--effort', 'low', '--profile', 'dev',
@@ -2469,6 +2490,7 @@ class PlacementTest(unittest.TestCase):
                 'claude_config_home': str(self.home / '.claude'),
                 'argv': ['claude', '--model', 'opus', '--effort', 'high', '--append-system-prompt-file', str(profile),
                          '--session-id', native_session],
+                'worker_floor': deploy_worker_floor(self.home),
                 'env_set': {'CLAUDE_CODE_DISABLE_CLAUDE_MDS': '1'}, 'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL']}
         plan_file.write_text(json.dumps(plan))
         selection = {'schema': 'quota-selection-request-v1', 'task_id': task['id'],
