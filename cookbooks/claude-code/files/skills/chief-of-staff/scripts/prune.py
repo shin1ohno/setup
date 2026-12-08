@@ -662,7 +662,8 @@ class CrossCitations:
         home = str(Path.home())
         if live.startswith(home + "/"):
             forms.append(re.escape("~" + live[len(home):]))
-        pattern = re.compile("(?:%s)/([0-9a-f]{16})/[^\\s'\"`<>()\\[\\]{},;|*]+" % "|".join(forms))
+        # Zero-width, so `a.log、/<root>/<id>/b.log` yields both paths.
+        pattern = re.compile("(?=(?:%s)/([0-9a-f]{16})/([^\\s'\"`<>()\\[\\]{},;|*]+))" % "|".join(forms))
         index, sources = {}, []
         for child in sorted(self.root.iterdir()):
             if child.is_symlink():
@@ -677,22 +678,23 @@ class CrossCitations:
                                 and not f.is_symlink() and f.suffix.lower() in TEXT_SUFFIXES]
                 except OSError:
                     pass
-        seen = {path for _owner, path in sources}
+        seen, resolved = {path for _owner, path in sources}, {}
         while sources:  # breadth first; each level resolved in task order (Inventory caches one)
             named = []
             for owner, path in sources:
                 size = self.disk.file(path)
                 text = self.disk.text(path) if size is not None and size <= TEXT_LIMIT else None
-                for match in pattern.finditer(text or ""):
-                    rel = match.group(0)[match.start(1) - match.start(0) + 17:]
-                    named.append((match.group(1), rel, owner, str(self.disk.live(path))))
+                citer = str(self.disk.live(path))
+                named += {(m.group(1), m.group(2), owner): citer for m in pattern.finditer(text or "")}.items()
             sources = []
-            for task, rel, owner, citer in sorted(named, key=lambda n: n[:2]):
-                found = cited_file(self.disk, str(self.root / task / rel))
+            for (task, rel, owner), citer in sorted(named, key=lambda n: n[0][:2]):
+                if (task, rel) not in resolved:
+                    resolved[task, rel] = cited_file(self.disk, str(self.root / task / rel))
+                found = resolved[task, rel]
                 if found is None:
                     continue
                 if task != owner:
-                    index.setdefault(task, []).append((str(self.disk.live(found)), citer))
+                    index.setdefault(task, {}).setdefault(str(self.disk.live(found)), citer)
                 if found not in seen and found.suffix.lower() in TEXT_SUFFIXES:
                     seen.add(found)
                     sources.append((task, found))
@@ -708,7 +710,7 @@ class CrossCitations:
                     self.error = error
             if self.error is not None:
                 raise RuntimeError(f"cross-task citation index failed: {self.error!r}")
-        return self.index.get(task_id, [])
+        return list(self.index.get(task_id, {}).items())
 
 
 def references(task_dir, task, disk, targets, root, external=()):

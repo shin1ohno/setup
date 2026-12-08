@@ -523,11 +523,15 @@ class WorkerTreeTest(PruneTest):
         (task_dir / "probes.json").write_text(json.dumps({"out": json.dumps({"file": str(escaped)})}))
         review = self.task("f" * 16, state="running")
         self.write(review / "evidence" / "index.md", f"input: {deep}\n")
-        (review / "review-1.md").write_text(f"See {review / 'evidence' / 'index.md'}.\n")
+        second = self.write(task_dir / "build" / "second.log", "named second in a joined list\n")
+        age(task_dir / "build", 9)
+        (review / "review-1.md").write_text(f"See {review / 'evidence' / 'index.md'}.\n"
+                                            f"ログ: {deep}、{second}、\n")
         out = self.run_prune(self.id, "--apply")
         self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
         self.assert_cited_survive(task_dir, {backtrace: b"raise\n", wide: b"print(1)\n",
                                              joined: b"smoke\n", escaped: b"{}\n",
+                                             second: b"named second in a joined list\n",
                                              deep: b"named only by another task's tree\n"})
 
     def test_long_word_runs_and_binary_records_stay_fast(self):
