@@ -123,6 +123,17 @@ class ImportExportTests(unittest.TestCase):
         self.assertEqual(counts["C5 evidence"]["resolved"], 1)
         self.assertEqual(counts["C6 lineage"]["spent_compared"], 1)
 
+    def test_checks_pass_on_a_read_only_frozen_copy(self):
+        """The task directory's frozen copy is read-only (files 0400, directories 0500), as the M3 freeze made it."""
+        paths = sorted(self.frozen.rglob("*"), key=lambda p: len(p.parts), reverse=True) + [self.frozen]
+        modes = {path: path.stat().st_mode for path in paths}
+        self.addCleanup(lambda: [path.chmod(mode) for path, mode in sorted(modes.items(), key=lambda kv: len(kv[0].parts))])
+        for path in paths:
+            path.chmod(0o500 if path.is_dir() else 0o400)
+        report = conservation.run_all(self.frozen, self.store, self.blobs, self.work / "read-only")
+        self.assertEqual({c["check"]: c["failures"] for c in report["checks"] if not c["pass"]}, {})
+        self.assertEqual({c["check"]: c for c in report["checks"]}["C6 lineage"]["spent_compared"], 1)
+
     def test_each_negative_control_fails_its_check(self):
         outcomes = conservation.negative_controls(self.frozen, str(self.db), self.blobs, self.work / "neg")
         self.assertEqual(len(outcomes), 10)

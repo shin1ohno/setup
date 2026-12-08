@@ -710,9 +710,6 @@ UPSTREAM_DEPLOY = {'SKILL.md', 'agents/openai.yaml', 'references/agy.md', 'refer
                    'references/profiles.md', 'references/remote.md', 'references/report.md',
                    'references/supervision-handoff.md', 'scripts/board.rb', 'scripts/inbox.py',
                    'scripts/placement.py', 'scripts/prune.py', 'scripts/takeover.py', 'scripts/tasks.py'}
-# Ledger v2 M3 modules (design 5898e407e00a4d22): deployed, read by nothing until a later step routes tasks.py.
-LEDGER_V2_DEPLOY = {'scripts/item_store.py', 'scripts/ledger_conservation.py', 'scripts/ledger_core.py',
-                    'scripts/ledger_export.py', 'scripts/ledger_import.py', 'scripts/ledger_model.py', 'scripts/sigv4.py'}
 # references/dispatch.md work-type rows: agy prioritized on auto-v1, CoS itself stays Claude.
 F7FE2EC_ROWS = """\
 | CoS itself | Claude | opus / high | none |
@@ -770,7 +767,7 @@ class DeploymentContractTest(unittest.TestCase):
         self.assertEqual(len(lists), 1, 'exactly one deployed remote_file allow-list')
         deployed = lists[0]
         self.assertEqual(len(deployed), len(set(deployed)))
-        self.assertEqual(set(deployed), UPSTREAM_DEPLOY | {'scripts/quota.py', 'scripts/agy.py', 'scripts/watch.py', 'scripts/retire-worker.sh', 'scripts/reconcile-scan.py', 'scripts/method-metrics.py', 'scripts/pr_gate.py'} | LEDGER_V2_DEPLOY)
+        self.assertEqual(set(deployed), UPSTREAM_DEPLOY | {'scripts/quota.py', 'scripts/agy.py', 'scripts/watch.py', 'scripts/retire-worker.sh', 'scripts/reconcile-scan.py', 'scripts/method-metrics.py', 'scripts/pr_gate.py', 'scripts/item_store.py', 'scripts/ledger_conservation.py', 'scripts/ledger_core.py', 'scripts/ledger_export.py', 'scripts/ledger_import.py', 'scripts/ledger_model.py', 'scripts/sigv4.py'})
         self.assertFalse([name for name in deployed if name.startswith(('evals/', 'scripts/test_'))])
         self.assertEqual(recipe.count('remote_file '), 1)
         self.assertIn('mode "644"', recipe.split('remote_file ', 1)[1].split('end', 1)[0])

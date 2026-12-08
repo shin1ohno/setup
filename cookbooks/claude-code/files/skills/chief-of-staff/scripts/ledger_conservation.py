@@ -208,8 +208,30 @@ def c5_evidence(frozen_root, exported_root, frozen):
     return result("C5 evidence", failures, **dict(totals))
 
 
-def c6_lineage(frozen_root, exported_root, frozen, store):
+def lineage_view(frozen_root, work):
+    """A byte-identical copy of the frozen task.json files and .quota-lineage with the owner-only modes tasks.py
+    requires (an index file must be exactly 0600). The frozen copy itself is read-only (0400/0500) and is never
+    chmod-ed; only C6 reads it through this view."""
+    view = fresh_dir(work, "lineage-view")
+    copied = 0
+    sources = sorted(Path(frozen_root).glob(".quota-lineage/*.jsonl")) + sorted(Path(frozen_root).glob("*/task.json"))
+    for source in sources:
+        target = view / source.relative_to(frozen_root)
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        data = source.read_bytes()
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+        if hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(data).digest():
+            raise RuntimeError(f"lineage view copy differs: {source}")
+        copied += 1
+    return view, copied
+
+
+def c6_lineage(frozen_root, exported_root, frozen, store, view=None):
+    """view: lineage_view(frozen_root, work)[0]; tasks.py reads the frozen side through it."""
     tasks = load_tasks_module()
+    frozen_root = view or frozen_root
     failures, totals = [], Counter()
     origins = {}
     for task_id, (task, _raw) in frozen.items():
@@ -362,7 +384,8 @@ def run_all(frozen_root, store, blob_dir, work):
     export_receipt = export_ledger(store, exported, blob_dir)
     checks = [c1_census(frozen, store), c2_counts(frozen, store), c3_projection(frozen, store),
               c4_worker_facts(frozen_root, frozen, store), c5_evidence(frozen_root, exported, frozen),
-              c6_lineage(frozen_root, exported, frozen, store), c7_linear(frozen_root, store),
+              c6_lineage(frozen_root, exported, frozen, store, lineage_view(frozen_root, work)[0]),
+              c7_linear(frozen_root, store),
               c8_journal(frozen_root, store), c9_idempotency(frozen_root, store, blob_dir),
               c10_round_trip(frozen_root, exported, frozen)]
     return {"export": export_receipt, "checks": checks}
@@ -393,6 +416,7 @@ def first_item(store, like):
 def negative_controls(frozen_root, store_path, blob_dir, work):
     frozen = frozen_tasks(frozen_root)
     work = fresh_dir(work, "negative")
+    view, _copied = lineage_view(frozen_root, work)
     outcomes = []
 
     def control(name, inject, check):
@@ -436,7 +460,7 @@ def negative_controls(frozen_root, store_path, blob_dir, work):
     control("C5 lost evidence file", drop("T#%|FILE#%"),
             lambda s: c5_evidence(frozen_root, export_of(s, "c5"), frozen))
     control("C6 truncated lineage chain", corrupt_lineage,
-            lambda s: c6_lineage(frozen_root, export_of(s, "c6"), frozen, s))
+            lambda s: c6_lineage(frozen_root, export_of(s, "c6"), frozen, s, view))
     control("C7 lost linear record", drop("REC#linear|%"), lambda s: c7_linear(frozen_root, s))
     control("C8 lost journal line", drop("J#%|L#%"), lambda s: c8_journal(frozen_root, s))
     control("C9 partial earlier import", drop("T#%|EV#%"), lambda s: c9_idempotency(frozen_root, s, blob_dir))
