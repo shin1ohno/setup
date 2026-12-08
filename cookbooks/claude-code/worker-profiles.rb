@@ -122,13 +122,8 @@ kit_files.each do |name, content|
 end
 
 # The Agent route cannot pass --settings, so profile-floor applies the
-# worker-floor Bash deny list with this PreToolUse hook (it reads impl.json).
-remote_file "#{node[:setup][:home]}/.claude/worker-floor/guard.rb" do
-  source "files/worker-floor/guard.rb"
-  owner node[:setup][:user]
-  group node[:setup][:group]
-  mode "755"
-end
+# worker-floor Bash deny list with the PreToolUse hook guard.rb (it reads
+# impl.json); default.rb deploys it with the other worker-floor files.
 
 # The minimal-load Agent-route worker: the floor only, no CLAUDE.md, no Agent
 # tool, and the guard hook. Its kits are read from the plan's kits.md, which the

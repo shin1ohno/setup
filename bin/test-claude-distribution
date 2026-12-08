@@ -108,6 +108,11 @@ Dir.mktmpdir("distribution-graph-") do |home|
       "group" => ["fixture-group"], "mode" => ["755"], "action" => [:create],
     }]
   end
+  # SH1-608: guard.rb, the profile-floor agent's PreToolUse hook, joins the worker-floor list.
+  old.rows << ["remote_file", "#{home}/.claude/worker-floor/guard.rb", {
+    "source" => ["files/worker-floor/guard.rb"], "owner" => ["fixture-user"],
+    "group" => ["fixture-group"], "mode" => ["644"], "action" => [:create],
+  }]
   current = Graph.new(home)
   current.evaluate(File.read(File.join(COOKBOOK, "default.rb")), File.join(COOKBOOK, "default.rb"))
 
@@ -172,7 +177,6 @@ Dir.mktmpdir("distribution-graph-") do |home|
   end
   worker_home = "#{home}/.agents/codex-homes/worker"
   expected_profile_resources += [
-    ["remote_file", "#{home}/.claude/worker-floor/guard.rb"],
     ["file", "#{home}/.claude/agents/profile-floor.md"],
     ["directory", worker_home], ["file", "#{worker_home}/AGENTS.md"], ["file", "#{worker_home}/config.toml"],
     ["link", "#{worker_home}/auth.json"],

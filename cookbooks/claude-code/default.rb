@@ -290,7 +290,9 @@ directory "#{node[:setup][:home]}/.claude/worker-floor" do
   action :create
 end
 
-%w(impl.json docs.json).each do |file_name|
+# guard.rb is the profile-floor agent's PreToolUse hook (worker-profiles.rb),
+# run through ruby-shim, so its mode needs no execute bit.
+%w(impl.json docs.json guard.rb).each do |file_name|
   remote_file "#{node[:setup][:home]}/.claude/worker-floor/#{file_name}" do
     source "files/worker-floor/#{file_name}"
     owner node[:setup][:user]
