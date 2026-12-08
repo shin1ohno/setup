@@ -919,6 +919,7 @@ break_inventory() { # condition, after fixture()
         schema)          OSCHEMA=4 set_machines "${ALL_MACHINES[@]}"; commit_orch ;;
         schema_cached)   OSCHEMA=4 set_machines "${ALL_MACHINES[@]}"; commit_orch; cp "$OBODY" "$O/fleet/inventory-$OVERSION.json" ;;
         schema_of_pin)   pin_json "$OVERSION" "$OBODY" 4 > "$OSRC/fleet/pin.json"; commit_orch ;;
+        schema_text)     OSCHEMA='"3"' set_machines "${ALL_MACHINES[@]}"; pin_json "$OVERSION" "$OBODY" 3 > "$OSRC/fleet/pin.json"; commit_orch ;;
         pin_absent)      mv "$OSRC/fleet/pin.json" "$O/removed-pin"; commit_orch ;;
         pin_invalid)     echo '{"format": "fleet-pin"}' > "$OSRC/fleet/pin.json"; commit_orch ;;
     esac
@@ -944,6 +945,7 @@ altered_cache ok fetch_failed
 schema ok schema_unsupported
 schema_cached ok schema_unsupported
 schema_of_pin ok schema_unsupported
+schema_text ok schema_unsupported
 pin_absent missing -
 pin_invalid invalid -
 CONDITIONS
