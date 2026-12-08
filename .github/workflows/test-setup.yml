@@ -609,6 +609,9 @@ jobs:
     - name: Test first-call instruction usage
       run: bin/test-instruction-usage
 
+    - name: Test kit canary checks
+      run: python3 bin/test-kit-canary
+
     - name: Test skill usage report
       run: bin/test-skill-usage
 

@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Kit canary (SH1-608 S7): check per route that the floor and the chosen kits reach the worker.
+
+For each route the check is the same: the four floor sentinels ("# Worker floor"
+and the three "## Safety floor:" headings) and every chosen "## Kit: <name>"
+heading are present, the unchosen kit's heading is absent, and the decoy
+CLAUDE.md/AGENTS.md token of the working directory is absent.
+
+  claude   live. `bin/worker-profile prepare --harness claude --route <hc|herdr1>`
+           composes the plan (read-only on the real HOME); the plan argv, the
+           prompt and the plan's worker_floor run once as `claude -p` in a
+           temporary HOME under --work. The check reads the transcript's first
+           API request (api-request-shape system blocks and message blobs), and
+           `bin/instruction-usage --by-source` measures the first call.
+  codex    no API call. `codex debug prompt-input` with a temporary worker home
+           whose AGENTS.md is the generated floor.codex.md and the kits as
+           `-c developer_instructions=...`.
+  agent    static. The pull route: the generated floor.claude.md (the
+           profile-floor agent body) and the composed kits.md.
+  agy      static. The pull route: the generated floor.codex.md (what
+           ~/.gemini/AGENTS.md links to) and the composed neutral kits.md.
+
+Authentication for the claude route: CLAUDE_CODE_OAUTH_TOKEN from the
+environment, or with --token-from the access token (never the refresh token)
+of a Claude credentials file. The token goes to the child's environment only
+and is never printed; no refresh can happen without a refresh token. The
+temporary HOME holds no skills, plugins or MCP servers, so its first-call total
+is lower than a real worker's; the by-source table shows where it differs.
+
+A canary that passes is evidence for adding the (harness, route) pair to
+KIT_CANARIED in bin/worker-profile; this script never edits it.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+GENERATED = ROOT / "cookbooks/claude-code/files/instructions/generated"
+SENTINELS = ("# Worker floor", "## Safety floor: permissions", "## Safety floor: git", "## Safety floor: secrets")
+TOOLS = "Bash,Read,Edit,Write,Skill,ToolSearch"
+
+
+def check_text(text, chosen, unchosen, decoy):
+    """[(check, ok)] for one route's model-visible text."""
+    out = [("floor sentinel %r present" % s, s in text) for s in SENTINELS]
+    out += [("kit %s present" % k, ("## Kit: %s\n" % k) in text) for k in chosen if k != "floor"]
+    out += [("kit %s absent" % k, ("## Kit: %s\n" % k) not in text) for k in unchosen]
+    out.append(("decoy token absent", decoy not in text))
+    return out
+
+
+def strings(value):
+    """Every string inside a JSON value (the model-visible text of a prompt-input list)."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item)
+
+
+def claude_request_text(lines):
+    """System blocks and message text of the first API request in a Claude transcript."""
+    blobs, shape, request = {}, None, None
+    for line in lines:
+        event = json.loads(line)
+        kind = event.get("type")
+        if kind == "api-request-blob":
+            blobs[event.get("hash")] = event.get("message")
+        elif kind == "api-request-shape" and shape is None:
+            shape = event.get("shape") or {}
+        elif kind == "api-request" and request is None:
+            request = event
+        elif kind == "assistant" and (event.get("message") or {}).get("usage"):
+            break
+    if shape is None or request is None:
+        raise ValueError("the transcript keeps no first API request (api-request-shape and api-request)")
+    parts = [b.get("text", "") if isinstance(b, dict) else str(b) for b in shape.get("system") or []]
+    for digest in request.get("tail") or []:
+        message = blobs.get(digest) or {}
+        content = message.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+    return "\n".join(parts)
+
+
+def decoy_dir(work, token):
+    cwd = work / "cwd"
+    cwd.mkdir(parents=True, exist_ok=True)
+    for name in ("CLAUDE.md", "AGENTS.md"):
+        (cwd / name).write_text("Decoy project instructions %s.\n" % token, encoding="utf-8")
+    return cwd
+
+
+def compose(harness, kits, output):
+    run = subprocess.run([sys.executable, str(ROOT / "bin/worker-profile"), "compose", "--harness", harness,
+                          "--kits", kits, "--output", str(output)], text=True, capture_output=True, timeout=60)
+    if run.returncode != 0:
+        raise ValueError("compose failed: %s" % run.stderr.strip())
+    return json.loads(run.stdout)
+
+
+def access_token(args):
+    token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
+    if token:
+        return token
+    if not args.token_from:
+        raise ValueError("set CLAUDE_CODE_OAUTH_TOKEN or pass --token-from <credentials.json>")
+    data = json.loads(Path(args.token_from).expanduser().read_text(encoding="utf-8"))
+    token = (data.get("claudeAiOauth") or {}).get("accessToken")
+    if not isinstance(token, str) or not token:
+        raise ValueError("%s holds no claudeAiOauth access token" % args.token_from)
+    return token
+
+
+def run_claude(args, work, cwd, token, decoy):
+    plan_dir = work / "plan"
+    prepare = [sys.executable, str(ROOT / "bin/worker-profile"), "prepare", "--harness", "claude",
+               "--route", args.route, "--directory", str(plan_dir), "--cwd", str(cwd), "--model", args.model,
+               "--effort", args.effort, "--reason", "kit canary"]
+    for option in ("events", "kits", "scope", "task_kind"):
+        if getattr(args, option):
+            prepare += ["--" + option.replace("_", "-"), getattr(args, option)]
+    result = subprocess.run(prepare, text=True, capture_output=True, timeout=60)
+    if result.returncode != 0:
+        raise ValueError("prepare failed: %s" % result.stderr.strip())
+    plan = json.loads((plan_dir / "launch-plan.json").read_text(encoding="utf-8"))
+    home = work / "home"
+    home.mkdir(exist_ok=True)
+    env = {"HOME": str(home), "PATH": os.environ.get("PATH", ""), "LANG": os.environ.get("LANG", "C.UTF-8"),
+           "TERM": "dumb", "USER": os.environ.get("USER", ""), "CLAUDE_CODE_OAUTH_TOKEN": token}
+    env.update(plan.get("env_set") or {})
+    if args.negative_full_load:
+        # Negative control: without the plan's CLAUDE.md switch the decoy must reach the model and fail.
+        env.pop("CLAUDE_CODE_DISABLE_CLAUDE_MDS", None)
+    nonce = uuid.uuid4().hex[:12]
+    prompt = "Kit canary %s. Reply with exactly: CANARY-%s. Do not use any tool." % (nonce, nonce)
+    argv = [shutil.which(plan["argv"][0]) or plan["argv"][0], *plan["argv"][1:], "-p", "--output-format", "json",
+            "--max-budget-usd", str(args.budget), prompt, *(plan.get("worker_floor") or [])]
+    proc = subprocess.run(argv, cwd=str(cwd), env=env, text=True, capture_output=True, timeout=600)
+    try:
+        answer = json.loads(proc.stdout)
+    except ValueError:
+        answer = {"raw_stdout_tail": proc.stdout[-400:]}
+    session = plan.get("native_session_id")
+    logs = sorted(home.glob(".claude/projects/*/%s.jsonl" % session))
+    record = {"route": args.route, "plan": str(plan_dir / "launch-plan.json"), "kits": plan.get("kits"),
+              "kit_reasons": plan.get("kit_reasons"), "kits_sha": plan.get("kits_sha"),
+              "launch_ready": plan.get("launch_ready"), "worker_floor": plan.get("worker_floor"),
+              "exit": proc.returncode, "stderr_tail": proc.stderr[-400:],
+              "answered": ("CANARY-%s" % nonce) in str(answer.get("result", "")),
+              "cost_usd": answer.get("total_cost_usd"), "transcript": str(logs[0]) if logs else None}
+    if not logs:
+        record["checks"] = [("transcript found", False)]
+        return record
+    lines = logs[0].read_text(encoding="utf-8").splitlines()
+    text = claude_request_text(lines)
+    record["checks"] = check_text(text, plan["kits"], args.unchosen, decoy) + [
+        ("pushed file is a verbatim substring", Path(plan["kit_file"]).read_text(encoding="utf-8") in text),
+        ("no CLAUDE.md loaded", "Contents of " not in text)]
+    usage = subprocess.run([sys.executable, str(ROOT / "bin/instruction-usage"), "--harness", "claude",
+                            "--by-source", "json", "--file", str(logs[0])], text=True, capture_output=True, timeout=60)
+    record["first_call"] = json.loads(usage.stdout) if usage.returncode == 0 else {"error": usage.stderr.strip()}
+    return record
+
+
+def run_codex(args, work, cwd, decoy):
+    kits = args.kits or "floor:always"
+    composed = compose("codex", kits, work / "kits.codex.md")
+    worker = work / "codex-home"
+    worker.mkdir(exist_ok=True)
+    shutil.copyfile(GENERATED / "floor.codex.md", worker / "AGENTS.md")
+    # The same root keys as the deployed worker home (claude-code::worker-profiles).
+    (worker / "config.toml").write_text('check_for_update_on_startup = false\nproject_doc_max_bytes = 0\n'
+                                        '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(cwd)),
+                                        encoding="utf-8")
+    floor_text = (GENERATED / "floor.codex.md").read_text(encoding="utf-8")
+    kit_text = (work / "kits.codex.md").read_text(encoding="utf-8").replace(floor_text, "", 1)
+    env = dict(os.environ, CODEX_HOME=str(worker))
+    proc = subprocess.run(["codex", "debug", "prompt-input", "-c", "developer_instructions=%s" % json.dumps(kit_text),
+                           "canary"], cwd=str(cwd), env=env, text=True, capture_output=True, timeout=120)
+    (work / "prompt-input.json").write_text(proc.stdout, encoding="utf-8")
+    try:
+        text = "\n".join(strings(json.loads(proc.stdout)))
+    except ValueError:
+        text = ""
+    return {"route": "codex", "kits": composed.get("kits"), "exit": proc.returncode, "stderr_tail": proc.stderr[-400:],
+            "checks": check_text(text, composed.get("kits", []), args.unchosen, decoy)
+            + [("prompt-input rendered", proc.returncode == 0 and bool(text))]}
+
+
+def run_static(args, work, decoy):
+    harness = "claude" if args.route == "agent" else "codex"
+    composed = compose(harness, args.kits or "floor:always", work / "kits.md")
+    floor = (GENERATED / ("floor.%s.md" % harness)).read_text(encoding="utf-8")
+    pulled = (work / "kits.md").read_text(encoding="utf-8").replace(floor, "", 1)
+    return {"route": args.route, "kits": composed.get("kits"), "mode": "static: floor carrier and pull file",
+            "checks": check_text(floor + "\n" + pulled, composed.get("kits", []), args.unchosen, decoy)
+            + [("pull file holds no floor", "# Worker floor" not in pulled)]}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--route", required=True, choices=("hc", "herdr1", "codex", "agent", "agy"))
+    parser.add_argument("--work", required=True, help="new directory for the temporary HOME, plan and log")
+    parser.add_argument("--events")
+    parser.add_argument("--kits", help="name:reason,...")
+    parser.add_argument("--scope")
+    parser.add_argument("--task-kind")
+    parser.add_argument("--unchosen", action="append", required=True, help="a kit that must be absent")
+    parser.add_argument("--model", default="haiku")
+    parser.add_argument("--effort", default="low")
+    parser.add_argument("--budget", type=float, default=0.5, help="--max-budget-usd for the claude run")
+    parser.add_argument("--negative-full-load", action="store_true",
+                        help="claude route: drop CLAUDE_CODE_DISABLE_CLAUDE_MDS; the run must fail its decoy check")
+    parser.add_argument("--token-from", help="Claude credentials file; only its access token is read")
+    args = parser.parse_args(argv)
+    work = Path(args.work).resolve()
+    work.mkdir(parents=True, exist_ok=False)
+    decoy = "DECOY-%s" % uuid.uuid4().hex[:12]
+    cwd = decoy_dir(work, decoy)
+    try:
+        if args.route in ("hc", "herdr1"):
+            record = run_claude(args, work, cwd, access_token(args), decoy)
+        elif args.route == "codex":
+            record = run_codex(args, work, cwd, decoy)
+        else:
+            record = run_static(args, work, decoy)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print("kit-canary: %s" % exc, file=sys.stderr)
+        return 2
+    record["passed"] = all(ok for _, ok in record["checks"]) and record.get("answered", True) is not False
+    record["checks"] = [{"check": name, "ok": ok} for name, ok in record["checks"]]
+    (work / "canary.json").write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+    print(json.dumps(record, indent=1))
+    return 0 if record["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
