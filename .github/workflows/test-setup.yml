@@ -660,7 +660,7 @@ jobs:
         ruby test/fleet/sd_render_test.rb
         ruby test/fleet/render_under_mitamae_test.rb
 
-    - name: Role catalogue, slice and audit roots (role split phase 4, T4-1 to T4-3, T4-5, T4-6, T4-11)
+    - name: Role catalogue, slice and audit roots (role split phase 4, T4-1 to T4-3, T4-5, T4-6, T4-11, T4-14)
       run: |
         # roles/*/role.json, the generated roles/catalog.json that home-monitor
         # locks by digest, lib/fleet/{inventory,slice}.rb, bin/fleet-plan's
@@ -680,6 +680,7 @@ jobs:
         ruby test/fleet/converge_test.rb
         ruby test/fleet/check_mirror_test.rb
         ruby test/fleet/audit_test.rb
+        ruby test/fleet/apt_upgrades_params_test.rb
 
     - name: auto-mitamae per-SHA apply-state scenarios (ADR 0009)
       run: |
