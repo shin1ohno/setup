@@ -90,8 +90,8 @@ execute "generate and deploy codex config.toml" do
     '
   CMD
   user node[:setup][:user]
-  # work-claude: the overlay is the only writer of this file there (memory-work
-  # and finreg only), so servers.yml's personal servers never reach it.
+  # work-claude: the overlay is the only writer of this file there (work stores
+  # only), so servers.yml's personal servers never reach it.
   not_if { node.dig(:profile, :label) == "work-claude" }
 end
 
