@@ -159,6 +159,17 @@ def guard_holds(store, guard):
     return first is None or first.get("source_sha256") == guard["source_sha256"]
 
 
+def sendable(key, attrs):
+    """True when an item passes the client-side checks RemoteSink applies before sending."""
+    try:
+        item = {"pk": key[0], "sk": key[1], **attrs}
+        validate_item(item)
+        model.scan_secrets(item, "item")
+    except model.Rejected:
+        return False
+    return True
+
+
 def valid_guard(guard):
     return (guard is None or (isinstance(guard, dict) and set(guard) == {"task", "source_sha256"}
             and isinstance(guard["task"], str) and model.TASK_ID.fullmatch(guard["task"]) is not None
@@ -201,30 +212,62 @@ def import_items(store, items, guard=None):
     return results
 
 
+def settled(task):
+    """A task in a terminal state whose report was delivered: the only tasks the shadow loop imports."""
+    return task.get("state") in model.TERMINAL and not task.get("report_pending", True)
+
+
+def _entry_times(folder):
+    """lstat times of a folder and its direct entries; never follows a symlink (a dangling one is fine)."""
+    times = [os.lstat(folder).st_mtime]
+    with os.scandir(folder) as entries:
+        times.extend(entry.stat(follow_symlinks=False).st_mtime for entry in entries)
+    return times
+
+
 def quiescent(task_dir, task, now, quiet_seconds):
-    """The shadow loop's selection (review B2): a task in a terminal state, already reported, whose files
-    have not changed for quiet_seconds. Live tasks reach the service through dual write (M6) and the
-    final quiesced import at the authority flip, never through this loop."""
-    if task.get("state") not in model.TERMINAL or task.get("report_pending", True):
+    """The shadow loop's selection (review B2): a settled task whose files have not changed for
+    quiet_seconds. Live tasks reach the service through dual write (M6) and the final quiesced import at
+    the authority flip, never through this loop.
+
+    Only what the importer reads is looked at, by lstat (review NB1, NB2): the task dir and its direct
+    entries (task.json, worker files), inbox/ and inbox/read/, and the evidence files. Worker trees can
+    hold tens of thousands of files and the importer reads none of them, so they are never walked. An
+    OSError (permissions, a dir removed while scanned) is the caller's per-task skip."""
+    if not settled(task):
         return False
-    newest = max((path.stat().st_mtime for path in task_dir.rglob("*")), default=0)
-    return max(newest, task_dir.stat().st_mtime) <= now - quiet_seconds
+    times = _entry_times(task_dir)
+    for folder in (task_dir / "inbox", task_dir / "inbox" / "read"):
+        if folder.is_dir() and not folder.is_symlink():
+            times.extend(_entry_times(folder))
+    for rel in evidence_paths(task):
+        try:
+            times.append(os.lstat(task_dir / rel).st_mtime)
+        except FileNotFoundError:
+            continue   # the importer skips a missing evidence file too
+    return max(times) <= now - quiet_seconds
 
 
 class Importer:
     def __init__(self, store, blob_dir=None, *, sink=None, ttl=None, loop=False, now=None,
-                 quiet_seconds=LOOP_QUIET_SECONDS):
+                 quiet_seconds=LOOP_QUIET_SECONDS, manifest=None, stop=None):
         """store: an ItemStore for the local mode; sink: a callable (items, guard) -> results (RemoteSink)
         for the remote mode. ttl (epoch seconds) is stamped on every item, for the smoke namespace
         (design 4.6). loop=True is the 5-minute shadow loop: only quiescent terminal tasks (quiescent()),
         and none of the shared mutable items (lineage heads, Linear parents, records, today's journal),
-        which wait for the quiesced import at the authority flip."""
+        which wait for the quiesced import at the authority flip.
+        manifest (loop mode): a task it records as imported, or refused as changed, with the same
+        task.json sha256 is passed over after reading task.json alone; the scan resumes at its cursor.
+        stop: a callable that is true once the run's budget is spent; checked before every task, so the
+        local scan is bounded by --deadline too (review NB2)."""
         self.store, self.blob_dir, self.ttl = store, blob_dir, ttl
         self.sink = sink or (lambda items, guard=None: import_items(self.store, items, guard))
         self.loop, self.now, self.quiet_seconds = loop, now, quiet_seconds
+        self.manifest, self.stop = manifest, stop
         self.added, self.existing = Counter(), Counter()
         self.conflicts, self.errors = [], []
-        self.skipped_live, self.changed = [], []
+        self.skipped_live, self.changed, self.skipped_error = [], [], []
+        self.passed = 0
         self.pending = []
 
     def put(self, key, attrs, kind):
@@ -270,6 +313,13 @@ class Importer:
 
     def task(self, root, task_dir):
         raw = (task_dir / "task.json").read_bytes()
+        done = self.loop and self.manifest and self.manifest.done(task_dir.name, hashlib.sha256(raw).hexdigest())
+        if done == "changed":
+            self.changed.append(task_dir.name)
+            return None
+        if done:
+            self.passed += 1
+            return None
         try:
             task = json.loads(raw)
         except ValueError:
@@ -278,8 +328,8 @@ class Importer:
         if not isinstance(task, dict) or task.get("id") != task_dir.name:
             self.errors.append({"task": task_dir.name, "error": "task.json id differs from its directory"})
             return None
-        if self.loop and not quiescent(task_dir, task, self.now if self.now is not None else time.time(),
-                                       self.quiet_seconds):
+        if self.loop and not (settled(task) and quiescent(task_dir, task, self.now if self.now is not None
+                                                          else time.time(), self.quiet_seconds)):
             self.skipped_live.append(task["id"])
             return None
         events, source_sha = task_events(task, raw)
@@ -287,6 +337,12 @@ class Importer:
             self.errors.append({"task": task["id"], "error": "task.json is not in tasks.py's save format"})
         tid = task["id"]
         guard = {"task": tid, "source_sha256": source_sha}
+        errors_before, conflicts_before = len(self.errors), len(self.conflicts)
+        if self.store is None and not sendable(model.event_key(tid, 1), {"doc": model.event_doc(events[0]),
+                                                                       "source_sha256": source_sha}):
+            # The guard rests on EV#1: without it on the server, later events could land unguarded (review N-a).
+            self.errors.append({"task": tid, "error": "the imported snapshot (EV#1) is withheld; task not sent"})
+            return None
         for event in events:
             self.put(model.event_key(tid, event["seq"]), {"doc": model.event_doc(event),
                      **({"source_sha256": source_sha} if event["seq"] == 1 else {})}, "event")
@@ -296,8 +352,9 @@ class Importer:
         for pane in sorted(model.bound_panes(task)):
             for owner in sorted(model.owners_of(task)):
                 self.put(model.pane_key(owner, pane), {"task": tid, "attempt": 0}, "pane")
-        for path in task_dir.rglob("*"):
-            if path.is_file() and path.parent.name == "read" and path.parent.parent.name == "inbox":
+        read = task_dir / "inbox" / "read"
+        for path in sorted(read.iterdir()) if read.is_dir() else []:
+            if path.is_file():
                 number = int(INBOX_ATTEMPT.match(path.name).group(1)) if INBOX_ATTEMPT.match(path.name) else 0
                 self.put(model.ack_key(tid, number, path.name), {"at": "imported"}, "ack")
         partitions = set()
@@ -334,6 +391,8 @@ class Importer:
         self.put(model.head_key(tid), model.head_attrs(task, seq), "head")
         if not self.flush(guard):
             return None
+        if self.loop and self.manifest and (len(self.errors), len(self.conflicts)) == (errors_before, conflicts_before):
+            self.manifest.record_imported(tid, source_sha)
         return task
 
     def worker_files(self, task_dir):
@@ -414,11 +473,34 @@ class Importer:
     def run(self, root):
         root = Path(root)
         tasks = []
-        for task_dir in sorted(path for path in root.iterdir() if TASK_DIR.fullmatch(path.name)):
-            if (task_dir / "task.json").is_file():
+        task_dirs = sorted(path for path in root.iterdir() if TASK_DIR.fullmatch(path.name))
+        cursor = self.manifest.cursor if self.loop and self.manifest else None
+        if cursor:   # resume where the last run's budget ended, then wrap around
+            task_dirs = [path for path in task_dirs if path.name >= cursor] + \
+                        [path for path in task_dirs if path.name < cursor]
+        for task_dir in task_dirs:
+            if self.stop and self.stop():
+                if self.loop and self.manifest:
+                    self.manifest.record_cursor(task_dir.name)
+                raise BudgetSpent("scan")
+            try:
+                if not (task_dir / "task.json").is_file():
+                    continue
                 task = self.task(root, task_dir)
-                if task:
-                    tasks.append(task)
+            except BudgetSpent:
+                if self.loop and self.manifest:
+                    self.manifest.record_cursor(task_dir.name)
+                raise
+            except OSError as error:   # one unreadable task never stops the run (review NB1)
+                self.pending = []
+                self.skipped_error.append({"task": task_dir.name, "error": error.__class__.__name__})
+                if not self.loop:
+                    self.errors.append({"task": task_dir.name, "error": error.__class__.__name__})
+                continue
+            if task:
+                tasks.append(task)
+        if self.loop and self.manifest:
+            self.manifest.record_cursor(None)
         if not self.loop:
             self.linear_parents(tasks)
             self.lineage(root, tasks)
@@ -432,7 +514,8 @@ class Importer:
                 "added_by_kind": dict(sorted(self.added.items())),
                 "existing_by_kind": dict(sorted(self.existing.items())),
                 "conflicts": self.conflicts, "errors": self.errors,
-                "skipped_live": len(self.skipped_live), "changed_after_import": self.changed}
+                "skipped_live": len(self.skipped_live), "changed_after_import": self.changed,
+                "skipped_error": self.skipped_error, "already_imported": self.passed}
 
 
 def model_state_kinds():
@@ -681,16 +764,18 @@ class Manifest:
 
     def __init__(self, path, target):
         self.path, self.target = (Path(path) if path else None), target
-        self.held, self.conflicts, self.changed = {}, {}, {}
+        self.held, self.conflicts, self.changed, self.imported = {}, {}, {}, {}
+        self.cursor = None
         self.unsaved = []
         if not self.path:
             return
         try:
             data = json.loads(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
             if isinstance(data, dict) and data.get("target") == target:
-                held, conflicts, changed = data.get("held", {}), data.get("conflicts", {}), data.get("changed", {})
-                if isinstance(held, dict) and isinstance(conflicts, dict) and isinstance(changed, dict):
-                    self.held, self.conflicts, self.changed = held, conflicts, changed
+                parts = [data.get(name, {}) for name in ("held", "conflicts", "changed", "imported")]
+                if all(isinstance(part, dict) for part in parts):
+                    self.held, self.conflicts, self.changed, self.imported = parts
+                    self.cursor = data.get("cursor") if isinstance(data.get("cursor"), str) else None
         except (ValueError, OSError):
             pass
         try:
@@ -717,10 +802,29 @@ class Manifest:
             self.conflicts[entry["k"]] = {"digest": entry["d"], "held_by": entry.get("h")}
         elif entry["s"] == "changed":
             self.changed[entry["k"]] = entry["d"]
+        elif entry["s"] == "imported":
+            self.imported[entry["k"]] = entry["d"]
+        elif entry["s"] == "cursor":
+            self.cursor = entry["k"] if isinstance(entry["k"], str) else None
 
     def _note(self, entry):
         self._apply(entry)
         self.unsaved.append(entry)
+
+    def done(self, task_id, source_sha):
+        """"imported" or "changed" when the task was imported whole, or refused as changed, from these
+        very task.json bytes; None otherwise."""
+        if self.imported.get(task_id) == source_sha:
+            return "imported"
+        return "changed" if self.changed.get(task_id) == source_sha else None
+
+    def record_imported(self, task_id, source_sha):
+        self._note({"t": self.target, "s": "imported", "k": task_id, "d": source_sha})
+        self.commit()
+
+    def record_cursor(self, task_id):
+        if task_id != self.cursor:
+            self._note({"t": self.target, "s": "cursor", "k": task_id})
 
     def changed_task(self, guard):
         return bool(guard) and self.changed.get(guard["task"]) == guard["source_sha256"]
@@ -733,8 +837,12 @@ class Manifest:
             self.unsaved = []
             return
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with open(self.log_path, "a", encoding="utf-8") as stream:
+        with open(self.log_path, "a+", encoding="utf-8") as stream:
             os.fchmod(stream.fileno(), 0o600)
+            if stream.tell():   # end a torn line from a killed run, so this append stays readable (N-c)
+                stream.seek(stream.tell() - 1)
+                if stream.read(1) != "\n":
+                    stream.write("\n")
             stream.write("".join(json.dumps(entry, separators=(",", ":")) + "\n" for entry in self.unsaved))
             stream.flush()
             os.fsync(stream.fileno())
@@ -771,8 +879,9 @@ class Manifest:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd, temporary = tempfile.mkstemp(prefix=".manifest-", dir=self.path.parent)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump({"schema": 2, "target": self.target, "held": self.held, "conflicts": self.conflicts,
-                       "changed": self.changed}, stream, separators=(",", ":"))
+            json.dump({"schema": 3, "target": self.target, "held": self.held, "conflicts": self.conflicts,
+                       "changed": self.changed, "imported": self.imported, "cursor": self.cursor},
+                      stream, separators=(",", ":"))
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, self.path)
@@ -797,7 +906,7 @@ class RemoteSink:
         self.deadline, self.clock, self.started = deadline, clock, clock()
         self.requests, self.sent, self.cached, self.added, self.withheld = 0, 0, 0, 0, 0
 
-    def _budget_left(self):
+    def budget_left(self):
         if self.max_requests is not None and self.requests >= self.max_requests:
             return False
         return self.deadline is None or self.clock() - self.started < self.deadline
@@ -808,7 +917,7 @@ class RemoteSink:
         for attempt in range(RETRIES + 1):
             if self.requests and self.pace:
                 self.sleep(self.pace)
-            if not self._budget_left():
+            if not self.budget_left():
                 if kind:   # the service was failing: surface it rather than end the run quietly (review N3)
                     raise model.Unavailable(kind, "control function failing when the run budget ended")
                 raise BudgetSpent(self.requests)
@@ -912,6 +1021,10 @@ def load_remote_config(path, hostname=None):
     if not REGION.fullmatch(region):
         raise model.Unavailable("unconfigured", "config region is not an AWS region name")
     parts = urllib.parse.urlsplit(urls["control"])
+    try:
+        parts.port
+    except ValueError:
+        raise model.Unavailable("unconfigured", "control URL has a malformed port") from None
     host_pattern = FUNCTION_URL_HOST.replace("{region}", re.escape(region))
     if (parts.scheme != "https" or parts.username or parts.password or parts.port or parts.query
             or parts.fragment or parts.path not in ("", "/") or not re.fullmatch(host_pattern, parts.hostname or "")):
@@ -925,7 +1038,8 @@ def remote_import(root, sink, *, ttl=None, loop=False, now=None, quiet_seconds=L
     """Run the importer through a RemoteSink. Returns the receipt; complete is False when the run stopped
     at its request or time budget (the next run continues). loop=True selects the shadow loop's tasks
     (Importer). The manifest is committed after every request; save() only compacts it."""
-    importer = Importer(None, None, sink=sink, ttl=ttl, loop=loop, now=now, quiet_seconds=quiet_seconds)
+    importer = Importer(None, None, sink=sink, ttl=ttl, loop=loop, now=now, quiet_seconds=quiet_seconds,
+                        manifest=sink.manifest, stop=lambda: not sink.budget_left())
     complete = True
     try:
         receipt = importer.run(root)
@@ -983,7 +1097,8 @@ def main(argv=None):
         Path(args.receipt).write_text(text + "\n", encoding="utf-8")
     summary = {key: receipt[key] for key in ("tasks", "added", "existing")}
     summary |= {"conflicts": len(receipt["conflicts"]), "errors": len(receipt["errors"]),
-                "skipped_live": receipt["skipped_live"], "changed_after_import": len(receipt["changed_after_import"])}
+                "skipped_live": receipt["skipped_live"], "changed_after_import": len(receipt["changed_after_import"]),
+                "skipped_error": len(receipt["skipped_error"]), "already_imported": receipt["already_imported"]}
     summary |= {key: receipt[key] for key in ("complete", "requests", "sent", "cached", "server_added")
                 if key in receipt}
     print(json.dumps(summary))

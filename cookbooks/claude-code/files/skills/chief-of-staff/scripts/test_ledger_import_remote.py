@@ -342,6 +342,107 @@ class RemoteImportCases:
             remote_import(self.ledger, self.sink(opener=opener))
         self.assertEqual(caught.exception.kind, "network")
 
+    # Review NB1 / NB2: the loop's selection on a ledger shaped like the real one.
+    def settled_copy(self, task_id):
+        """A settled task like T2 under another id, with no lineage (so its items are its own)."""
+        task = json.loads((self.ledger / T2 / "task.json").read_bytes())
+        for field in ("origin", "lineage"):
+            task.pop(field, None)
+        task["id"] = task_id
+        folder = self.ledger / task_id
+        folder.mkdir(mode=0o700)
+        (folder / "task.json").write_bytes(model.render_task(task))
+        return folder
+
+    def heads(self, ids):
+        return [task_id for task_id in ids if self.store.get(*model.head_key(task_id))]
+
+    def test_a_dangling_symlink_in_one_task_does_not_stop_the_others(self):
+        good = [self.settled_copy("a" * 16), self.settled_copy("c" * 16)]
+        broken = self.settled_copy("b" * 16)
+        (broken / "work" / "repo").mkdir(parents=True)
+        (broken / "work" / "repo" / "link").symlink_to(broken / "gone")
+        (broken / "dangling").symlink_to(broken / "gone-too")
+        receipt = remote_import(self.ledger, self.sink(), loop=True, now=time.time() + 3600)
+        self.assertTrue(receipt["complete"])
+        self.assertEqual(self.heads([path.name for path in good] + [broken.name]),
+                         [good[0].name, good[1].name, broken.name])
+
+    def test_an_unreadable_task_is_skipped_with_its_error_class_and_the_run_goes_on(self):
+        good = [self.settled_copy("a" * 16), self.settled_copy("c" * 16)]
+        locked = self.settled_copy("b" * 16)
+        (locked / "inbox").mkdir()
+        (locked / "inbox").chmod(0)
+        self.addCleanup((locked / "inbox").chmod, 0o700)
+        receipt = remote_import(self.ledger, self.sink(), loop=True, now=time.time() + 3600)
+        self.assertEqual(receipt["skipped_error"], [{"task": locked.name, "error": "PermissionError"}])
+        self.assertEqual(self.heads([path.name for path in good]), [path.name for path in good])
+        self.assertEqual(receipt["errors"], [])
+
+    def test_the_deadline_bounds_the_scan_and_repeated_runs_converge(self):
+        ids = [f"{n:016x}" for n in range(0xa0, 0xa8)]
+        for task_id in ids:
+            self.settled_copy(task_id)
+        manifest_path = self.base / "manifest.json"
+        ticks = [0]
+
+        def clock():   # every look at the clock costs one second: the scan itself spends the budget
+            ticks[0] += 1
+            return ticks[0]
+        runs = []
+        for _ in range(20):
+            ticks[0] = 0
+            receipt = remote_import(self.ledger, self.sink(manifest=Manifest(manifest_path, URL), deadline=12,
+                                                           clock=clock), loop=True, now=time.time() + 3600)
+            runs.append(receipt)
+            self.assertLessEqual(ticks[0], 12 + ledger_import.RETRIES + 2)   # bounded work per run
+            if receipt["complete"]:
+                break
+        self.assertGreater(len(runs), 2)
+        self.assertTrue(runs[-1]["complete"])
+        self.assertEqual(self.heads(ids + [T2]), ids + [T2])
+        steady = remote_import(self.ledger, self.sink(manifest=Manifest(manifest_path, URL)), loop=True,
+                               now=time.time() + 3600)
+        self.assertEqual((steady["requests"], steady["already_imported"]), (0, len(ids) + 1))
+
+    def test_a_scan_with_nothing_to_send_still_stops_at_the_deadline(self):
+        ids = [f"{n:016x}" for n in range(0xb0, 0xb6)]
+        for task_id in ids:
+            self.settled_copy(task_id)
+        now = [0.0]
+
+        def slow_clock():
+            now[0] += 50.0   # each task's look costs 50 s (a large tree on the old code)
+            return now[0]
+        receipt = remote_import(self.ledger, self.sink(deadline=200, clock=slow_clock), loop=True,
+                                now=time.time() - 3600)   # nothing is quiet yet: no request is ever made
+        self.assertEqual(receipt["requests"], 0)
+        self.assertFalse(receipt["complete"])
+        self.assertLess(receipt["skipped_live"], len(ids) + 2)
+
+
+    def test_a_task_whose_snapshot_is_withheld_sends_nothing(self):
+        """Review N-a: the guard rests on EV#1, so a task without it on the server sends no item at all."""
+        folder = self.settled_copy("d" * 16)
+        task = json.loads((folder / "task.json").read_bytes())
+        task["topic"] = "key " + "AK" + "IA" + "ABCDEFGHIJKLMNOP"
+        (folder / "task.json").write_bytes(model.render_task(task))
+        receipt = remote_import(self.ledger, self.sink(), loop=True, now=time.time() + 3600)
+        self.assertEqual(self.store.query("T#" + "d" * 16), [])
+        self.assertIn({"task": "d" * 16, "error": "the imported snapshot (EV#1) is withheld; task not sent"},
+                      receipt["errors"])
+        self.assertFalse(any(b"ABCDEFGHIJKLMNOP" in body for body in self.url.bodies))
+
+    def test_an_append_after_a_torn_log_line_stays_readable(self):
+        """Review N-c."""
+        path = self.base / "manifest.json"
+        manifest = Manifest(path, URL)
+        manifest.log_path.write_text('{"t":"' + URL + '","s":"held","k":"a\\tb","d":"x', encoding="utf-8")
+        manifest.record({"pk": "P", "sk": "S"}, {"status": "added"})
+        manifest.commit()
+        self.assertIn("P\tS", Manifest(path, URL).held)
+
+
 class SqliteRemoteImport(RemoteImportCases, unittest.TestCase):
     def make_store(self, name="server.sqlite3"):
         store = SqliteItemStore(self.base / name)
@@ -406,6 +507,7 @@ class RemoteConfigTests(unittest.TestCase):
             "other region": {"urls": {"control": good.replace("ap-northeast-1", "us-east-1")}},
             "userinfo": {"urls": {"control": good.replace("https://", "https://u:p@")}},
             "port": {"urls": {"control": good.replace(".aws/", ".aws:8443/")}},
+            "port that is not a number": {"urls": {"control": good.replace(".aws/", ".aws:x/")}},
             "region carries a host": {"region": "x.attacker.example/#"},
             "other role": {"roles": {"controller": "arn:aws:iam::123456789012:role/admin"}},
             "urls is a string": {"urls": good},
