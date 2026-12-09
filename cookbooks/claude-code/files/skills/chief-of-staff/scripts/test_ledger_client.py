@@ -1,0 +1,390 @@
+"""ledger_client.py: config and boundary checks, the bounded SigV4 transport and its error mapping, the circuit
+breaker, the outbox (order, flock, idempotent replay, parking), the status file and doctor."""
+
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import ledger_client as client  # noqa: E402
+import ledger_model as model  # noqa: E402
+import sigv4  # noqa: E402
+
+REGION = "ap-northeast-1"
+URL = {"control": "https://" + "c" * 32 + ".lambda-url.ap-northeast-1.on.aws/",
+       "read": "https://" + "r" * 32 + ".lambda-url.ap-northeast-1.on.aws/",
+       "work": "https://" + "w" * 32 + ".lambda-url.ap-northeast-1.on.aws/"}
+ROLES = {"controller": "arn:aws:iam::123456789012:role/cos-ledger-controller",
+         "reader": "arn:aws:iam::123456789012:role/cos-ledger-reader",
+         "worker": "arn:aws:iam::123456789012:role/cos-ledger-worker"}
+CONFIG = {"schema": 1, "boundary": "personal", "backend": "dual", "region": REGION, "urls": URL, "roles": ROLES,
+          "source_profile": "pve-bootstrap-ssm", "session_name": "pro-dev"}
+CREDS = sigv4.Credentials("AKIDEXAMPLEKEY01", "secret-for-tests", "token-for-tests")
+
+
+class Reply(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+
+def http_error(url, status, payload):
+    return urllib.error.HTTPError(url, status, "x", {}, io.BytesIO(json.dumps(payload).encode()))
+
+
+class FixedCredentials:
+    def __init__(self):
+        self.timeouts = []
+
+    def credentials(self, timeout=None):
+        self.timeouts.append(timeout)
+        return CREDS
+
+
+class Service:
+    """A function URL fake: records requests; answers from `script` (status, payload) or with result."""
+
+    def __init__(self, script=(), result=None, delay=0.0):
+        self.script, self.result, self.delay, self.requests = list(script), result, delay, []
+
+    def __call__(self, request, timeout=None):
+        self.requests.append((request, timeout))
+        if self.delay:
+            time.sleep(self.delay)
+        if self.script:
+            status, payload = self.script.pop(0)
+            if status == "oserror":
+                raise OSError("connection refused")
+            if status != 200:
+                raise http_error(request.full_url, status, payload)
+            return Reply(json.dumps(payload).encode())
+        return Reply(json.dumps({"result": self.result if self.result is not None else {"ok": True}}).encode())
+
+
+def remote(service, **kwargs):
+    return client.RemoteLedger(CONFIG, FixedCredentials(), opener=service, **kwargs)
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "config.json"
+
+    def test_an_absent_config_is_files(self):
+        self.assertEqual(client.read_config(self.path), {"backend": "files"})
+
+    def test_files_and_dual_are_read_and_other_backends_fail_closed(self):
+        for backend in ("files", "dual"):
+            self.path.write_text(json.dumps({**CONFIG, "backend": backend}))
+            self.assertEqual(client.read_config(self.path)["backend"], backend)
+        for text in ('{"backend": "dynamodb"}', '{"backend": "sqlite"}', "[]", "{not json"):
+            self.path.write_text(text)
+            with self.assertRaises(client.ConfigError):
+                client.read_config(self.path)
+
+    def test_the_environment_names_the_config_file(self):
+        self.path.write_text(json.dumps({**CONFIG, "backend": "dual"}))
+        with mock.patch.dict(os.environ, {client.CONFIG_ENV: str(self.path)}):
+            self.assertEqual(client.read_config()["backend"], "dual")
+
+    def test_a_personal_config_passes_and_each_broken_field_is_refused(self):
+        self.assertIs(client.remote_config(CONFIG, "pro-dev"), CONFIG)
+        broken = [
+            {"boundary": "work"},
+            {"region": "tokyo"},
+            {"source_profile": ""},
+            {"session_name": None},
+            {"urls": {**URL, "control": "http://" + "c" * 32 + ".lambda-url.ap-northeast-1.on.aws/"}},
+            {"urls": {**URL, "read": "https://" + "r" * 32 + ".lambda-url.us-east-1.on.aws/"}},
+            {"urls": {**URL, "control": "https://evil.example/"}},
+            {"urls": {**URL, "control": URL["control"] + "x?y=1"}},
+            {"roles": {**ROLES, "controller": ROLES["reader"]}},
+        ]
+        for change in broken:
+            with self.subTest(change=change), self.assertRaises(model.Unavailable) as caught:
+                client.remote_config({**CONFIG, **change}, "pro-dev")
+            self.assertEqual(caught.exception.kind, "unconfigured")
+
+    def test_work_hosts_never_reach_the_service(self):
+        for host in ("dgyk09tw31", "sh1-dev-instance-1"):
+            with self.assertRaises(model.Unavailable):
+                client.remote_config(CONFIG, host)
+
+
+class TransportTests(unittest.TestCase):
+    def test_a_call_is_a_signed_post_of_the_handler_wire_format(self):
+        service = Service(result={"epoch": 3})
+        self.assertEqual(remote(service).claim_lease("hc:default#t1", "pro-dev"), 3)
+        request, timeout = service.requests[0]
+        self.assertEqual((request.full_url, request.get_method()), (URL["control"], "POST"))
+        self.assertEqual(json.loads(request.data), {"op": "lease", "v": 1, "controller": "hc:default#t1",
+                                                    "holder": "pro-dev"})
+        headers = {name.lower(): value for name, value in request.header_items()}
+        self.assertIn("Credential=AKIDEXAMPLEKEY01/", headers["authorization"])
+        self.assertIn(f"/{REGION}/lambda/aws4_request", headers["authorization"])
+        self.assertEqual(headers["x-amz-security-token"], "token-for-tests")
+        self.assertLessEqual(timeout, client.TIMEOUT)
+
+    def test_reads_go_to_the_read_function(self):
+        service = Service(result={"seq": 4})
+        self.assertEqual(remote(service).head("0123456789abcdef"), {"seq": 4})
+        self.assertEqual(service.requests[0][0].full_url, URL["read"])
+
+    def test_answers_map_to_the_closed_error_set(self):
+        cases = [
+            ((409, {"error": "conflict", "reason": "conflict", "current_seq": 7}), model.Conflict),
+            ((422, {"error": "rejected", "detail": "invalid transition"}), model.Rejected),
+            ((422, {"error": "secret", "field": "command.payload.note"}), model.SecretDetected),
+            ((426, {"error": "upgrade", "supported": [1]}), model.Rejected),
+            ((403, {"error": "forbidden", "detail": "no"}), client.Forbidden),
+            ((503, {"error": "unavailable", "kind": "throttled"}), model.Unavailable),
+            ((429, {"Message": "Too Many Requests"}), model.Unavailable),
+            ((500, {"error": "internal"}), model.Unavailable),
+            (("oserror", {}), model.Unavailable),
+        ]
+        for script, error in cases:
+            with self.subTest(script=script), self.assertRaises(error) as caught:
+                remote(Service([script])).submit({"type": "update"})
+            if error is model.Conflict:
+                self.assertEqual(caught.exception.current_seq, 7)
+            if error is model.SecretDetected:
+                self.assertEqual(caught.exception.field, "command.payload.note")
+        with self.assertRaises(model.Unavailable) as caught:
+            remote(Service([(503, {"error": "unavailable", "kind": "throttled"})])).submit({})
+        self.assertEqual(caught.exception.kind, "throttled")
+
+    def test_a_secret_never_leaves_the_host(self):
+        service = Service()
+        with self.assertRaises(model.SecretDetected):
+            remote(service).submit({"type": "update", "payload": {"note": "AKIA" + "A" * 16}})
+        self.assertEqual(service.requests, [])
+
+    def test_a_hanging_service_is_cut_at_the_deadline(self):
+        stop = threading.Event()
+
+        def hang(request, timeout=None):
+            stop.wait(10)
+            return Reply(b'{"result": {}}')
+        self.addCleanup(stop.set)
+        started = time.monotonic()
+        with self.assertRaises(model.Unavailable) as caught:
+            remote(hang, timeout=0.3).head("0123456789abcdef")
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(caught.exception.kind, "network")
+
+    def test_the_credential_refresh_shares_the_deadline(self):
+        credentials = FixedCredentials()
+        client.RemoteLedger(CONFIG, credentials, opener=Service(), timeout=1.5).head("0123456789abcdef")
+        self.assertTrue(0 < credentials.timeouts[0] <= 1.5)
+
+    def test_an_expired_login_is_unavailable_credentials_expired(self):
+        import aws_creds
+
+        class Expired:
+            def credentials(self, timeout=None):
+                raise aws_creds.CredentialError("credentials_expired", "run aws login")
+        with self.assertRaises(model.Unavailable) as caught:
+            client.RemoteLedger(CONFIG, Expired(), opener=Service()).head("0123456789abcdef")
+        self.assertEqual(caught.exception.kind, "credentials_expired")
+
+
+class LocalStateTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state = Path(directory.name) / "state"
+        self.now = 1_000_000.0
+        self.outbox = client.Outbox(self.state / "outbox")
+        self.breaker = client.Breaker(self.state / "breaker.json", now=lambda: self.now)
+
+    def entry(self, n):
+        return {"v": 1, "function": "control", "op": "journal", "request_id": f"r{n}",
+                "arguments": {"day": "2026-12-10", "text": f"line {n}"}}
+
+    def sent_texts(self, service):
+        return [json.loads(request.data)["text"] for request, _ in service.requests]
+
+    def test_the_breaker_stays_open_for_sixty_seconds_across_processes(self):
+        self.assertTrue(self.breaker.allows())
+        self.breaker.trip("network")
+        other = client.Breaker(self.state / "breaker.json", now=lambda: self.now)
+        self.now += 59.9
+        self.assertFalse(other.allows())
+        self.now += 0.2
+        self.assertTrue(other.allows())
+        self.assertEqual(stat.S_IMODE((self.state / "breaker.json").stat().st_mode), 0o600)
+
+    def test_entries_are_private_and_drained_in_queue_order(self):
+        for n in range(5):
+            self.outbox.put(self.entry(n))
+        self.assertEqual(stat.S_IMODE(self.outbox.dir.stat().st_mode), 0o700)
+        for name in self.outbox.names():
+            self.assertEqual(stat.S_IMODE((self.outbox.dir / name).stat().st_mode), 0o600)
+        service = Service()
+        summary = client.drain(self.outbox, remote(service), self.breaker)
+        self.assertEqual(self.sent_texts(service), [f"line {n}" for n in range(5)])
+        self.assertEqual((summary["sent"], summary["left"]), (5, 0))
+
+    def test_a_failure_keeps_the_rest_in_order_and_trips_the_breaker(self):
+        for n in range(4):
+            self.outbox.put(self.entry(n))
+        service = Service([(200, {"result": {}}), (503, {"error": "unavailable", "kind": "busy"})])
+        summary = client.drain(self.outbox, remote(service), self.breaker)
+        self.assertEqual((summary["sent"], summary["left"], summary["stopped"]), (1, 3, "unavailable:busy"))
+        self.assertFalse(self.breaker.allows())
+        blocked = Service()
+        self.assertEqual(client.drain(self.outbox, remote(blocked), self.breaker)["stopped"], "breaker")
+        self.assertEqual(blocked.requests, [])
+        self.now += client.BREAKER_SECONDS
+        resumed = Service()
+        client.drain(self.outbox, remote(resumed), self.breaker)
+        self.assertEqual(self.sent_texts(resumed), ["line 1", "line 2", "line 3"])
+        self.assertTrue(self.breaker.allows())
+
+    def test_a_refused_request_is_parked_with_its_reason_and_does_not_block_the_rest(self):
+        for n in range(3):
+            self.outbox.put(self.entry(n))
+        service = Service([(200, {"result": {}}), (422, {"error": "rejected", "detail": "bad day"})])
+        summary = client.drain(self.outbox, remote(service), self.breaker)
+        self.assertEqual((summary["sent"], summary["parked"], summary["left"]), (2, 1, 0))
+        parked = self.outbox.parked()
+        self.assertEqual(len(parked), 1)
+        record = json.loads((self.outbox.parked_dir / parked[0]).read_text())
+        self.assertEqual(record["request_id"], "r1")
+        self.assertIn("bad day", record["parked"])
+        self.assertTrue(self.breaker.allows())
+
+    def test_an_entry_answered_busy_again_and_again_is_parked_in_the_end(self):
+        for n in range(2):
+            self.outbox.put(self.entry(n))
+        first = self.outbox.names()[0]
+        busy = (503, {"error": "unavailable", "kind": "busy"})
+        for attempt in range(1, client.BUSY_PARK):
+            summary = client.drain(self.outbox, remote(Service([busy])), self.breaker)
+            self.assertEqual((summary["parked"], summary["left"]), (0, 2))
+            self.assertEqual((self.outbox.names()[0], self.outbox.read(first)["busy"]), (first, attempt))
+            self.now += client.BREAKER_SECONDS
+        summary = client.drain(self.outbox, remote(Service([busy])), self.breaker)
+        self.assertEqual((summary["parked"], summary["left"]), (1, 1))
+        self.assertIn("busy", json.loads((self.outbox.parked_dir / first).read_text())["parked"])
+        self.now += client.BREAKER_SECONDS
+        service = Service()
+        client.drain(self.outbox, remote(service), self.breaker)
+        self.assertEqual(self.sent_texts(service), ["line 1"])
+
+    def test_a_snapshot_fallback_is_sent_when_the_service_lacks_the_task_or_diverged(self):
+        entry = {**self.entry(0), "op": "submit", "arguments": {"command": {"request_id": "e"}},
+                 "fallback": {"command": {"request_id": "e-s"}}}
+        for answer in ((422, {"error": "rejected", "detail": "unknown task"}),
+                       (409, {"error": "conflict", "reason": "mirror_diverged", "current_seq": 4})):
+            self.outbox.put(entry)
+            service = Service([answer, (200, {"result": {"seq": 5}})])
+            summary = client.drain(self.outbox, remote(service), self.breaker)
+            sent = [json.loads(request.data)["command"]["request_id"] for request, _ in service.requests]
+            self.assertEqual((sent, summary["resynced"], summary["left"]), (["e", "e-s"], 1, 0))
+        self.outbox.put(entry)   # any other refusal is parked without the fallback
+        service = Service([(409, {"error": "conflict", "reason": "cancelled", "current_seq": None})])
+        self.assertEqual(client.drain(self.outbox, remote(service), self.breaker)["parked"], 1)
+        self.assertEqual(len(service.requests), 1)
+
+    def test_the_deadline_stops_a_drain_between_requests(self):
+        for n in range(3):
+            self.outbox.put(self.entry(n))
+        ticks = iter(0.6 * n for n in range(100))   # each check of the clock is 0.6 s later
+        service = Service()
+        summary = client.drain(self.outbox, remote(service, clock=lambda: 0.0), self.breaker, deadline=1.0,
+                               clock=lambda: next(ticks))
+        self.assertEqual((summary["stopped"], summary["sent"], summary["left"]), ("budget", 2, 1))
+        self.assertEqual(self.sent_texts(service), ["line 0", "line 1"])
+
+    def test_a_second_drain_does_not_wait_for_the_first(self):
+        self.outbox.put(self.entry(0))
+        with self.outbox.lock() as held:
+            self.assertTrue(held)
+            summary = client.drain(self.outbox, remote(Service()), self.breaker)
+        self.assertEqual((summary["stopped"], summary["left"]), ("busy", 1))
+
+    def test_a_drain_in_another_process_is_excluded_by_flock(self):
+        self.outbox.put(self.entry(0))
+        script = ("import sys, time; sys.path.insert(0, sys.argv[1]); import ledger_client as c\n"
+                  "with c.Outbox(sys.argv[2]).lock() as held:\n"
+                  "    print(held, flush=True); time.sleep(1.5)\n")
+        holder = subprocess.Popen([sys.executable, "-c", script, str(HERE), str(self.outbox.dir)],
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.wait)
+        self.assertEqual(holder.stdout.readline().strip(), "True")
+        self.assertEqual(client.drain(self.outbox, remote(Service()), self.breaker)["stopped"], "busy")
+        holder.wait()
+        self.assertEqual(client.drain(self.outbox, remote(Service()), self.breaker)["left"], 0)
+
+    def test_the_status_file_reports_depth_breaker_and_outcomes(self):
+        self.outbox.put(self.entry(0))
+        self.breaker.trip("network")
+        status = client.write_status(self.state, "hc:default#t4x", "dual", self.outbox, self.breaker,
+                                     {"stopped": "unavailable:network", "sent": 0}, now=lambda: self.now)
+        path = self.state / "status-hc_default_t4x.json"
+        self.assertEqual(json.loads(path.read_text()), status)
+        self.assertEqual((status["outbox"], status["backend"], status["last_error"]["kind"]),
+                         (1, "dual", "unavailable:network"))
+        self.assertEqual(status["breaker_open_until"], self.now + client.BREAKER_SECONDS)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+
+class DoctorTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+        self.config = self.base / "config.json"
+        patcher = mock.patch.dict(os.environ, {client.STATE_ENV: str(self.base / "state")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_files_mode_reports_without_a_request(self):
+        self.config.write_text(json.dumps({**CONFIG, "backend": "files"}))
+        report = client.doctor(self.config, host="pro-dev",
+                               remote_factory=lambda: self.fail("files mode must not reach the service"))
+        self.assertEqual((report["ok"], report["backend"], report["outbox"]), (True, "files", 0))
+
+    def test_dual_mode_probes_the_read_function(self):
+        self.config.write_text(json.dumps(CONFIG))
+        service = Service([(422, {"error": "rejected", "detail": "unknown task"})])
+        report = client.doctor(self.config, host="pro-dev", remote_factory=lambda: remote(service))
+        self.assertFalse(report["ok"])
+        self.assertTrue(report["reachable"])
+        self.assertEqual(service.requests[0][0].full_url, URL["read"])
+        ok = client.doctor(self.config, host="pro-dev", remote_factory=lambda: remote(Service(result={"seq": 1})))
+        self.assertEqual((ok["ok"], ok["reachable"]), (True, True))
+
+    def test_a_work_boundary_or_host_is_refused_before_any_request(self):
+        self.config.write_text(json.dumps({**CONFIG, "boundary": "work"}))
+        report = client.doctor(self.config, host="pro-dev", remote_factory=lambda: self.fail("no request"))
+        self.assertEqual((report["ok"], report["reachable"]), (False, False))
+        self.config.write_text(json.dumps(CONFIG))
+        report = client.doctor(self.config, host="dgyk09tw31", remote_factory=lambda: self.fail("no request"))
+        self.assertIn("unconfigured", report["error"])
+
+    def test_an_unreachable_service_is_reported(self):
+        self.config.write_text(json.dumps(CONFIG))
+        report = client.doctor(self.config, host="pro-dev", remote_factory=lambda: remote(Service([("oserror", {})])))
+        self.assertEqual((report["ok"], report["reachable"]), (False, False))
+
+
+if __name__ == "__main__":
+    unittest.main()

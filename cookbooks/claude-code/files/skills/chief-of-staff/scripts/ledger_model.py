@@ -50,6 +50,7 @@ EVENT_TYPES = frozenset({
     "quota", "quota-interrupt", "quota-clear", "quota-resolve",
     "policy-question", "policy-release", "policy-scan", "policy-dialog",
     "placement-prune",
+    "mirror",
 })
 
 ALWAYS_FIELDS = frozenset({"updated_at"})
@@ -101,6 +102,9 @@ COMMAND_FIELDS = {
     "policy-scan": frozenset({"denied_operations", "violating_workers", "attempts"}),
     "policy-dialog": frozenset({"denied_operations", "violating_workers", "attempts"}),
     "placement-prune": frozenset({"attempts", "hc_start_recoveries"}),
+    # M6 dual write: the change a files write made, computed by the client from the task.json bytes it wrote.
+    # Files are authoritative in dual mode, so the event may touch any field; history stays append-only.
+    "mirror": ANY_FIELD,
 }
 # Event types allowed to change `state`, and how (design 6.2, per-task state machine).
 STATE_RULES = {
@@ -163,6 +167,25 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
+# A controller id `<endpoint>#<pane>` whose endpoint is `<session>` or `<session>/...` belongs to that role
+# session; any other id (`hc:<name>#<pane>`, `/socket/path#<pane>`) to the legacy controller host. The same
+# rule as lambda_handler.Caller.owns (QUALIFIED_ENDPOINT there; test_ledger_mirror checks they agree).
+QUALIFIED_ENDPOINT = re.compile(r"([A-Za-z0-9+=,.@_-]{2,64})(?:/.*)?", re.S)
+
+
+def controller_session(owner):
+    """The role session a controller id belongs to: its qualifying session name, or None for the legacy host.
+    The kernel's mirror command uses it to keep a mirror inside the caller's own controllers."""
+    endpoint = owner.rpartition("#")[0] or owner
+    qualified = QUALIFIED_ENDPOINT.fullmatch(endpoint)
+    return qualified.group(1) if qualified else None
+
+
+def task_digest(task):
+    """sha256 of a task's canonical JSON: the dual-write mirror's compare-and-swap value (key order aside)."""
+    return hashlib.sha256(canonical(task).encode("utf-8")).hexdigest()
+
+
 def event_doc(event):
     """An event as stored: compact JSON that keeps key order, so replay reproduces tasks.py's key order
     in nested objects too. Use canonical() only for digests and comparisons."""
@@ -211,6 +234,12 @@ def validate_event(event):
     allowed = COMMAND_FIELDS[event["type"]]
     allowed = None if allowed is ANY_FIELD else allowed | ALWAYS_FIELDS
     for op in event.get("changes", []):
+        if event["type"] == "mirror" and isinstance(op, dict) and op.get("op") == "order":
+            # M6: files key order is part of the task.json bytes; only a mirror event may restate it.
+            if op.get("path") != [] or not isinstance(op.get("value"), list) or not all(
+                    isinstance(key, str) for key in op["value"]):
+                raise Rejected("an order change names every top-level key")
+            continue
         if not isinstance(op, dict) or op.get("op") not in OP_KINDS:
             raise Rejected("event change must be a set, remove or append operation")
         path = op.get("path")
@@ -238,6 +267,11 @@ def _walk(document, path):
 def apply_changes(projection, changes):
     result = copy.deepcopy(projection)
     for op in changes:
+        if op["op"] == "order":
+            if sorted(op["value"]) != sorted(result) or len(set(op["value"])) != len(op["value"]):
+                raise Rejected("an order change must name each task field once")
+            result = {key: result[key] for key in op["value"]}
+            continue
         try:
             parent, last = _walk(result, op["path"])
             if op["op"] == "set":
@@ -325,6 +359,37 @@ def task_changes(before, after):
                    for key, value in after.items()]
         return changes, list(new_history)
     return diff_ops(strip(before), strip(after)), new_history[len(old_history):]
+
+
+def mirror_changes(before, after):
+    """(changes, history) of a mirror event: they turn before into after with after's exact key order.
+
+    task_changes appends new keys at the end of a dict and rewrites a nested dict only when its shared keys
+    changed order. tasks.py can also move a key (pop, then set) or insert one between others, and key order
+    is part of the task.json bytes. So the result is replayed here: a top-level field that does not come out
+    with the same bytes is set whole (a set keeps an existing key's place), and a top-level order that still
+    differs gets one closing `order` change, which only mirror events may carry (validate_event)."""
+    changes = []
+    shared = [key for key in after if key in before]
+    if [key for key in before if key in after] != shared:
+        order = shared + [key for key in before if key not in after]
+        changes.append({"op": "order", "path": [], "value": order})
+        before = {key: before[key] for key in order}
+    more, history = task_changes(before, after)
+    changes += more
+    trial = apply_changes(before, more)
+    trial["history"] = list(before.get("history") or []) + list(history)
+    for key, value in after.items():
+        if key != "history" and key in trial and json.dumps(trial[key], ensure_ascii=False) != json.dumps(
+                value, ensure_ascii=False):
+            changes.append({"op": "set", "path": [key], "value": value})
+            trial[key] = value
+    if list(trial) != list(after):
+        changes.append({"op": "order", "path": [], "value": list(after)})
+        trial = {key: trial[key] for key in after}
+    if render_task(trial) != render_task(after):
+        raise Rejected("the files write cannot be expressed as one mirror change")
+    return changes, history
 
 
 # ---------------------------------------------------------------------------------------------------------
