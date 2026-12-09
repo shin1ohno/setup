@@ -17,7 +17,7 @@ Usage: ledger_import.py --from <state dir> --to sqlite:<path> [--blobs <dir>] [-
 The importer reads the source and never writes, locks or deletes anything in it.
 
 Remote mode (M5, design 13): the same items go to the control function's `import` command, at most 100 per
-request, signed with SigV4 as the cos-ledger-controller role (RoleSession below). The function puts each
+request, signed with SigV4 as the cos-ledger-controller role (aws_creds.RoleSession). The function puts each
 item only if it is absent (import_items, the same code the local mode runs), so the import stays idempotent on
 the server. Every task's items carry a guard (its task.json sha256): the server refuses the task whole when
 its imported snapshot came from other bytes, so a changed task never gets events past an older HEAD. A local
@@ -30,8 +30,6 @@ import argparse
 import base64
 import http.client
 from collections import Counter
-from dataclasses import dataclass
-from datetime import datetime
 import hashlib
 import json
 import os
@@ -39,13 +37,11 @@ from pathlib import Path
 import re
 import sys
 import socket
-import subprocess
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
 
 import ledger_model as model
 import sigv4
@@ -533,150 +529,19 @@ def open_store(spec):
 
 
 # ---------------------------------------------------------------------------------------------------------
-# Role credentials (design 9.1, 9.2, 11.1: the aws_creds part, kept here until the deploy list gains a file)
-#
-# base_credentials(profile) asks the AWS CLI for the profile's credentials
-# (`aws configure export-credentials --profile <p> --format process`), so static keys and `aws login`
-# sessions both work without botocore. RoleSession assumes a ledger role (STS query API signed by sigv4.py,
-# XML from STS over HTTPS parsed with xml.etree) and caches it in a 0600 file under a 0700 directory,
-# refreshed five minutes before expiry. Errors name the profile, role and AWS error code, never a secret.
+# Role credentials live in aws_creds.py (design 11.1). The client side below imports it lazily, and these
+# names stay reachable as ledger_import.<name> for existing callers, so the Lambda bundle (which vendors
+# this file but not aws_creds.py) never imports it.
 
-STS_VERSION = "2011-06-15"
-REFRESH_MARGIN = 300
-SESSION_SECONDS = 3600
+CREDENTIAL_NAMES = frozenset({"STS_VERSION", "REFRESH_MARGIN", "SESSION_SECONDS", "CredentialError", "Session",
+                              "base_credentials", "assume_role", "RoleSession"})
 
 
-class CredentialError(Exception):
-    """kind is one of: unconfigured (the CLI or profile is missing), credentials_expired (the base
-    credential was refused), denied (STS refused this role or session name), network."""
-
-    def __init__(self, kind, detail=""):
-        super().__init__(f"{kind}: {detail}" if detail else kind)
-        self.kind = kind
-        self.detail = detail
-
-
-@dataclass(frozen=True)
-class Session:
-    credentials: sigv4.Credentials
-    expires: float
-
-    def fresh(self, now):
-        return self.expires - REFRESH_MARGIN > now
-
-
-def _epoch(text):
-    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
-
-
-def base_credentials(profile, run=subprocess.run):
-    """The profile's credentials as the AWS CLI resolves them; never echoes the CLI's output on error."""
-    try:
-        done = run(["aws", "configure", "export-credentials", "--profile", profile, "--format", "process"],
-                   capture_output=True, text=True, timeout=60)
-    except FileNotFoundError:
-        raise CredentialError("unconfigured", "aws CLI not found") from None
-    except subprocess.TimeoutExpired:
-        raise CredentialError("network", f"export-credentials for profile {profile} timed out") from None
-    if done.returncode != 0:
-        stderr = done.stderr or ""
-        kind = "credentials_expired" if ("expired" in stderr.lower() or "login" in stderr.lower()) else "unconfigured"
-        raise CredentialError(kind, f"export-credentials failed for profile {profile} (exit {done.returncode})")
-    try:
-        data = json.loads(done.stdout)
-        return sigv4.Credentials(data["AccessKeyId"], data["SecretAccessKey"], data.get("SessionToken"))
-    except (ValueError, KeyError, TypeError):
-        raise CredentialError("unconfigured", f"export-credentials for profile {profile} returned no keys") from None
-
-
-def _sts_error_code(raw):
-    try:
-        node = ET.fromstring(raw).find(".//{*}Error/{*}Code")
-        return node.text if node is not None else ""
-    except ET.ParseError:
-        return ""
-
-
-def assume_role(base, role_arn, session_name, *, region, duration=SESSION_SECONDS,
-                opener=urllib.request.urlopen, now=time.time):
-    """STS AssumeRole signed with the base credentials. Returns a Session; raises CredentialError."""
-    url = f"https://sts.{region}.amazonaws.com/"
-    body = urllib.parse.urlencode({"Action": "AssumeRole", "Version": STS_VERSION, "RoleArn": role_arn,
-                                   "RoleSessionName": session_name,
-                                   "DurationSeconds": str(duration)}).encode("ascii")
-    headers = sigv4.sign("POST", url, {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
-                         body, region=region, service="sts", credentials=base)
-    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with opener(request, timeout=15) as response:
-            raw = response.read()
-    except urllib.error.HTTPError as error:
-        code = _sts_error_code(error.read() or b"")
-        if code in {"ExpiredToken", "InvalidClientTokenId", "SignatureDoesNotMatch"}:
-            raise CredentialError("credentials_expired", f"{code} assuming {role_arn}") from None
-        raise CredentialError("denied", f"{code or error.code} assuming {role_arn} as {session_name}") from None
-    except (urllib.error.URLError, OSError) as error:
-        raise CredentialError("network", f"STS unreachable: {getattr(error, 'reason', error)}") from None
-    root = ET.fromstring(raw)
-    found = {name: root.find(f".//{{*}}Credentials/{{*}}{name}") for name in
-             ("AccessKeyId", "SecretAccessKey", "SessionToken", "Expiration")}
-    if any(node is None or not node.text for node in found.values()):
-        raise CredentialError("denied", f"AssumeRole on {role_arn} returned no credentials")
-    return Session(sigv4.Credentials(found["AccessKeyId"].text, found["SecretAccessKey"].text,
-                                     found["SessionToken"].text), _epoch(found["Expiration"].text))
-
-
-def _private_dir(path):
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
-
-
-class RoleSession:
-    """Role credentials for one (profile, role, session name), cached in cache_path (0600)."""
-
-    def __init__(self, profile, role_arn, session_name, *, region, cache_path=None,
-                 base=base_credentials, assume=assume_role, now=time.time):
-        self.profile, self.role_arn, self.session_name, self.region = profile, role_arn, session_name, region
-        self.cache_path = Path(cache_path) if cache_path else None
-        self._base, self._assume, self._now = base, assume, now
-        self._session = None
-
-    def _load(self):
-        if not self.cache_path or not self.cache_path.is_file():
-            return None
-        try:
-            data = json.loads(self.cache_path.read_text(encoding="utf-8"))
-            if data.get("role") != self.role_arn or data.get("session") != self.session_name:
-                return None
-            return Session(sigv4.Credentials(data["access_key"], data["secret_key"], data.get("session_token")),
-                           float(data["expires"]))
-        except (ValueError, KeyError, TypeError, OSError):
-            return None
-
-    def _save(self, session):
-        if not self.cache_path:
-            return
-        _private_dir(self.cache_path.parent)
-        record = {"role": self.role_arn, "session": self.session_name, "expires": session.expires,
-                  "access_key": session.credentials.access_key, "secret_key": session.credentials.secret_key,
-                  "session_token": session.credentials.session_token}
-        fd, temporary = tempfile.mkstemp(prefix=".creds-", dir=self.cache_path.parent)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            json.dump(record, stream)
-        os.replace(temporary, self.cache_path)
-
-    def credentials(self):
-        now = self._now()
-        if self._session is None or not self._session.fresh(now):
-            cached = self._load()
-            if cached is not None and cached.fresh(now):
-                self._session = cached
-            else:
-                self._session = self._assume(self._base(self.profile), self.role_arn, self.session_name,
-                                             region=self.region)
-                self._save(self._session)
-        return self._session.credentials
+def __getattr__(name):
+    if name in CREDENTIAL_NAMES:
+        import aws_creds
+        return getattr(aws_creds, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -1053,10 +918,16 @@ def remote_import(root, sink, *, ttl=None, loop=False, now=None, quiet_seconds=L
     return receipt
 
 
+def credential_error():
+    import aws_creds
+    return aws_creds.CredentialError
+
+
 def open_remote(spec, args):
     config = load_remote_config(spec[len("remote:"):])
     state = Path(os.environ.get("COS_LEDGER_STATE") or "~/.local/state/cos-ledger").expanduser()
-    session = RoleSession(config["source_profile"], config["roles"]["controller"], config["session_name"],
+    import aws_creds
+    session = aws_creds.RoleSession(config["source_profile"], config["roles"]["controller"], config["session_name"],
                                     region=config["region"], cache_path=state / "creds" / "import.json")
     manifest = Manifest(args.manifest or state / "import-manifest.json", config["urls"]["control"])
     return RemoteSink(config["urls"]["control"], session, region=config["region"], manifest=manifest,
@@ -1085,7 +956,7 @@ def main(argv=None):
         try:
             sink = open_remote(args.to, args)
             receipt = remote_import(Path(args.source), sink, ttl=ttl, loop=args.loop)
-        except (model.Unavailable, model.Rejected, Forbidden, CredentialError) as error:
+        except (model.Unavailable, model.Rejected, Forbidden, credential_error()) as error:
             print(json.dumps({"error": error.__class__.__name__, "detail": str(error)}), file=sys.stderr)
             return 2
     else:
