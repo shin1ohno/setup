@@ -410,6 +410,34 @@ class HandlerCases:
         status, payload, _ = self.call("control", CONTROLLER_ARN, {"type": "import", "items": [item]})
         self.assertEqual((status, payload), (200, {"results": [{"status": "added"}]}))
 
+    def test_b1_only_the_importer_session_may_import(self):
+        forged = "9a9a9a9a9a9a9a9a"
+        items = [{"pk": "T#" + forged, "sk": "HEAD", "owner": "hc:default#t4x", "seq": 1, "state": "running"},
+                 {"pk": "O#hc:default#t4x", "sk": "L#" + forged, "task": forged, "state": "running"},
+                 {"pk": "C#hc:never-leased#t9", "sk": "LEASE", "epoch": 7, "holder": ""}]
+        status, payload, _ = self.call("control", MAC_ARN, {"type": "import", "items": items})
+        self.assertEqual((status, payload.get("error")), (403, "forbidden"))
+        self.assertIsNone(self.store.get("T#" + forged, "HEAD"))
+        self.assertEqual(self.ok("read", READER_ARN, {"op": "live", "owner": "hc:default#t4x"}), [])
+        self.assertIsNone(self.store.get(*model.lease_key("hc:never-leased#t9")))
+        status, payload, _ = self.call("control", CONTROLLER_ARN, {"type": "import", "items": items})
+        self.assertEqual((status, payload), (200, {"results": [{"status": "added"}] * 3}))
+        allowed = {"ROLE": "control", "IMPORT_SESSIONS": "mac.mini, other"}   # the environment sets the sessions
+        item = {"pk": "T#" + OTHER_TASK, "sk": "MSG#y", "body": "imported"}
+        status, _payload, _ = self.call("control", CONTROLLER_ARN, {"type": "import", "items": [item]}, environ=allowed)
+        self.assertEqual(status, 403)
+        status, payload, _ = self.call("control", MAC_ARN, {"type": "import", "items": [item]}, environ=allowed)
+        self.assertEqual((status, payload), (200, {"results": [{"status": "added"}]}))
+
+    def test_a_hook_event_key_resent_with_another_line_is_409(self):
+        self.started()
+        self.ok("work", worker_arn(), {"op": "hook_event", "key": "e1", "line": "first"})
+        self.assertTrue(self.ok("work", worker_arn(), {"op": "hook_event", "key": "e1", "line": "first"})["existing"])
+        status, payload, _ = self.call("work", worker_arn(), {"op": "hook_event", "key": "e1", "line": "second"})
+        self.assertEqual((status, payload.get("error")), (409, "conflict"))
+        self.assertEqual(self.store.get(model.worker_pk(TASK, 1), "HE#e1")["body"], "first")
+
+
     def test_n2_a_hook_event_is_size_capped_and_needs_the_live_attempt(self):
         self.started()
         status, _payload, _ = self.call("work", worker_arn(), {"op": "hook_event", "key": "big",
@@ -459,6 +487,8 @@ class HandlerCases:
             "cursor ms is a string": json.dumps({"op": "changes", "cursor": {"ms": "x"}}),
             "cursor seen is not keys": json.dumps({"op": "changes",
                                                    "cursor": {"ms": int(time.time() * 1000), "seen": [1]}}),
+            "cursor seen has non-ASCII digits": json.dumps({"op": "changes", "cursor": {
+                "ms": int(time.time() * 1000), "seen": ["\u00b2" * 13 + "#x"]}}),
         }
         for name, body in cases.items():
             with self.subTest(name):

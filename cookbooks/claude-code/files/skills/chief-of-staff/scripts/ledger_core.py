@@ -36,6 +36,7 @@ JOURNAL_TEXT_LIMIT = 16 * 1024
 LEASE_HOLDER_LIMIT = 256
 BLOB_LOCATION_LIMIT = 1024
 DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+FEED_MS = re.compile(r"[0-9]{13}")   # ASCII digits only: str.isdigit() also accepts "²", which int() refuses
 JOURNAL_KEY = re.compile(r"([0-9]{13})#([A-Za-z0-9_-]{8,64})")   # writer-chosen line key: <epoch ms>#<id>
 CONTROLLER_COMMANDS = frozenset(model.EVENT_TYPES - {"created", "imported", "imported-entry"} | {"new"})
 WORKER_STATE_KINDS = {"CHK": model.CHECKLIST_LIMIT, "HOOK": model.HOOK_STATE_LIMIT, "DIG": model.HOOK_STATE_LIMIT}
@@ -843,7 +844,8 @@ class LocalLedger:
     def hook_event(self, task_id, attempt, key, line, nonce=None):
         """One hook event line of a live attempt (design 9.4 steps 6-7): at most HOOK_EVENT_LIMIT bytes,
         written only while the attempt exists, is the task's latest and has not ended. With a nonce the
-        check is the full _attempt_live one; without, the session-scoped caller is trusted for the nonce."""
+        check is the full _attempt_live one; without, the session-scoped caller is trusted for the nonce.
+        A resend with the same key and line is `existing`; the same key with another line is a Conflict."""
         if not FACT_KEY.fullmatch(key or ""):
             raise Rejected("hook event key must be a file-name-safe identifier")
         if len(line.encode()) > HOOK_EVENT_LIMIT:
@@ -863,6 +865,9 @@ class LocalLedger:
             if any(r == "ConditionalCheckFailed" for r in cancelled.reasons[1:3]):
                 raise Rejected("the attempt is not live or its nonce does not match") from None
             if cancelled.reasons and cancelled.reasons[0] == "ConditionalCheckFailed":
+                existing = self.store.get(item["pk"], item["sk"])
+                if existing is not None and existing.get("sha256") != item["sha256"]:
+                    raise Conflict(None, "hook event key reused with a different line") from None
                 return Posted((item["pk"], item["sk"]), existing=True, applied=False)
             raise
         return Posted((item["pk"], item["sk"]))
@@ -970,7 +975,7 @@ class LocalLedger:
         cursor = cursor or {"ms": ctx.now_ms - FEED_WINDOW_MS, "seen": []}
         if (not isinstance(cursor, dict) or type(cursor.get("ms")) is not int or cursor["ms"] < 0
                 or not isinstance(cursor.get("seen", []), list)
-                or not all(type(sk) is str and sk[:13].isdigit() and len(sk) >= 13 for sk in cursor.get("seen", []))):
+                or not all(type(sk) is str and FEED_MS.fullmatch(sk[:13]) for sk in cursor.get("seen", []))):
             raise Rejected("cursor is {ms: int, seen: [feed keys]}")
         if ctx.now_ms - cursor["ms"] > 2 * 86400 * 1000:
             return [], {"ms": ctx.now_ms, "seen": [], "refresh": True}
