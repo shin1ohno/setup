@@ -874,6 +874,7 @@ jobs:
         python3 bin/test-worker-profiles
         python3 bin/test-worker-profiles-recipe
         python3 bin/test-git-instruction-canary
+        ruby bin/test-worker-floor-guard
 
     - name: Herdr caller identity and delegation policy regressions
       run: |
