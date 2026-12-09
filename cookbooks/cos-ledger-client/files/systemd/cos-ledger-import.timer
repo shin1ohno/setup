@@ -1,0 +1,13 @@
+[Unit]
+Description=cos-ledger shadow import every 5 minutes
+
+[Timer]
+# Type=oneshot has a ~zero active window, so OnUnitActiveSec would leave the timer dead: the next run is
+# 5 min after the previous one finished (same shape as ccs-sweep.timer).
+OnBootSec=5min
+OnActiveSec=2min
+OnUnitInactiveSec=5min
+Unit=cos-ledger-import.service
+
+[Install]
+WantedBy=timers.target

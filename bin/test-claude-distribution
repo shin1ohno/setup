@@ -8,6 +8,7 @@ require "json"
 require "open3"
 require "shellwords"
 require "tmpdir"
+require "yaml"
 
 ROOT = File.expand_path("..", __dir__)
 COOKBOOK = File.join(ROOT, "cookbooks/claude-code")
@@ -186,6 +187,18 @@ Dir.mktmpdir("distribution-graph-") do |home|
   %w[omitClaudeMd:\ true disallowedTools:\ Agent worker-floor/guard.rb #\ Worker\ floor].each do |needle|
     raise "profile-floor.md lacks #{needle}" unless floor_text.include?(needle)
   end
+  # The guard hook fails closed: Claude Code runs the command when a PreToolUse
+  # hook times out (default 600 s), cannot start or exits other than 0/2, unless
+  # the entry sets onFailure: block. Read the entry from the parsed front matter.
+  front = floor_text[/\A---\n(.*?)\n---\n/m, 1] or raise "profile-floor.md has no front matter"
+  pre_tool_use = Array(YAML.safe_load(front).dig("hooks", "PreToolUse"))
+  guard_hooks = pre_tool_use.select { |group| group["matcher"] == "Bash" }.flat_map { |group| Array(group["hooks"]) }
+  guard_hooks = guard_hooks.select { |hook| hook["command"].to_s.include?("worker-floor/guard.rb") }
+  raise "profile-floor.md must run worker-floor/guard.rb from exactly one Bash PreToolUse hook" unless guard_hooks.size == 1
+  raise "the profile-floor guard hook must set onFailure: block, got #{guard_hooks[0]["onFailure"].inspect}" unless
+    guard_hooks[0]["onFailure"] == "block"
+  raise "the profile-floor guard hook must set a timeout of 1..60 s, got #{guard_hooks[0]["timeout"].inspect}" unless
+    guard_hooks[0]["timeout"].is_a?(Integer) && guard_hooks[0]["timeout"].between?(1, 60)
   worker_agents = profiles.rows.find { |kind, name, _| kind == "file" && name == "#{worker_home}/AGENTS.md" }
   raise "the Codex worker home AGENTS.md must be the neutral floor" unless
     worker_agents[2]["content"][0] == File.read(File.join(COOKBOOK, "files/instructions/generated/floor.codex.md"))
@@ -238,7 +251,8 @@ Dir.mktmpdir("distribution-graph-") do |home|
       references/procedures.md references/profiles.md references/remote.md references/report.md
       references/skills.md references/supervision-handoff.md scripts/agy.py scripts/board.rb scripts/inbox.py scripts/placement.py scripts/pr_gate.py
       scripts/prune.py scripts/quota.py scripts/reconcile-scan.py scripts/retire-worker.sh scripts/skill_triggers.py scripts/takeover.py scripts/tasks.py
-      scripts/watch.py]
+      scripts/watch.py scripts/item_store.py scripts/lambda_handler.py scripts/ledger_client.py scripts/ledger_conservation.py scripts/ledger_core.py scripts/ledger_export.py
+      scripts/ledger_import.py scripts/ledger_model.py scripts/ledger_store.py scripts/ledger_store.rb scripts/sigv4.py scripts/aws_creds.py]
     cos_files = graph.rows.select { |kind, name, _|
       kind == "remote_file" && name.start_with?("#{home}/.agents/skills/chief-of-staff/")
     }

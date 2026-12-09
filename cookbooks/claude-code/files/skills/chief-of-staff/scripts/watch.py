@@ -49,6 +49,18 @@ import json
 import os
 import sys
 
+try:
+    import ledger_store
+except ModuleNotFoundError as error:  # run with -I, or loaded by path: the module beside this file
+    if error.name != "ledger_store":
+        raise
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("ledger_store", Path(__file__).with_name("ledger_store.py"))
+    ledger_store = importlib.util.module_from_spec(spec)
+    sys.modules["ledger_store"] = ledger_store
+    spec.loader.exec_module(ledger_store)
+
 
 LIVE_STATES = ("starting", "running")
 WAKE_KINDS = ("question", "done", "failed", "blocked", "wait")
@@ -63,9 +75,7 @@ SWEEP_TIMEOUT = 120
 
 
 def state_root():
-    from pathlib import Path
-    return Path(os.environ.get(
-        "COS_STATE_DIR", "~/.local/state/chief-of-staff")).expanduser().resolve()
+    return ledger_store.default_root()
 
 
 def caller_context():
@@ -79,20 +89,20 @@ def owner_key(owner):
     return hashlib.sha256(owner.encode("utf-8")).hexdigest()[:16]
 
 
-def record_path(root, owner):
-    return root / "watchers" / (owner_key(owner) + ".json")
+def record_name(owner):
+    return owner_key(owner) + ".json"
 
 
-def seen_path(root, owner):
-    return root / "watchers" / (owner_key(owner) + ".seen.json")
+def seen_name(owner):
+    return owner_key(owner) + ".seen.json"
 
 
-def pr_events_path(root, owner):
-    return root / "watchers" / (owner_key(owner) + ".pr-events.jsonl")
+def pr_events_name(owner):
+    return owner_key(owner) + ".pr-events.jsonl"
 
 
-def pr_seen_path(root, owner):
-    return root / "watchers" / (owner_key(owner) + ".pr-seen.json")
+def pr_seen_name(owner):
+    return owner_key(owner) + ".pr-seen.json"
 
 
 def pr_gate_path():
@@ -126,18 +136,16 @@ def may_be_live(raw):
     return False
 
 
-def scan(root):
+def scan(store):
     """Every task, of any owner, in a live state whose latest attempt has not ended."""
     try:
-        names = sorted(os.listdir(root))
+        names = store.task_names()
     except OSError:
         return []
     found = []
     for name in names:
-        path = os.path.join(root, name, "task.json")
         try:
-            with open(path, "rb") as stream:
-                raw = stream.read()
+            raw = store.read_task_bytes(name)
         except OSError:
             continue
         if not may_be_live(raw):
@@ -164,35 +172,13 @@ def scan(root):
     return found
 
 
-def live_attempts(root, owner):
+def live_attempts(store, owner):
     """Tasks of owner in a live state whose latest attempt has not ended."""
-    return [item for item in scan(root) if item["owner"] == owner]
+    return [item for item in scan(store) if item["owner"] == owner]
 
 
 def public(item):
     return {key: item[key] for key in ("task", "attempt", "route")}
-
-
-def write_json(path, data):
-    """Atomic private write."""
-    import tempfile
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(data, stream, ensure_ascii=False)
-            stream.write("\n")
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-
-
-def read_json(path, default):
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return default
 
 
 def inbox_contract():
@@ -206,23 +192,12 @@ def inbox_contract():
     return module
 
 
-def inbox_kind(inbox, name, item, box):
+def inbox_kind(store, name, item, box):
     """The kind of a message `tasks.py inbox` would list (its inbox_item checks), else None."""
-    import stat
     if not box.NAME.fullmatch(name) or int(name.split("-", 1)[0]) != item["count"]:
         return None
-    try:
-        descriptor = os.open(inbox / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
-                             os.O_CLOEXEC | os.O_NOCTTY)
-    except OSError:
-        return None
-    try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            return None
-        data = os.read(descriptor, box.FILE_LIMIT + 1)
-    finally:
-        os.close(descriptor)
-    if len(data) > box.FILE_LIMIT:
+    data = store.read_inbox_file(item["task"], name, box.FILE_LIMIT)
+    if data is None or len(data) > box.FILE_LIMIT:
         return None
     try:
         body = json.loads(data.decode("utf-8"))
@@ -246,18 +221,17 @@ def inbox_kind(inbox, name, item, box):
     return body["kind"]
 
 
-def inbox_wake(task_dir, item, seen, box):
+def inbox_wake(store, item, seen, box):
     """Kind of the first unseen waking message, marking each message seen."""
-    inbox = task_dir / "inbox"
     try:
-        names = sorted(os.listdir(inbox))
+        names = store.inbox_names(item["task"])
     except OSError:
         return None
     for name in names:
         if name in seen:
             continue
         seen.add(name)
-        kind = inbox_kind(inbox, name, item, box)
+        kind = inbox_kind(store, name, item, box)
         if kind in WAKE_KINDS:
             return kind
     return None
@@ -290,18 +264,22 @@ def terminal_condition(terminal):
     return "blocked" if isinstance(status, dict) and status.get("state") == "blocked" else "ok"
 
 
-def pr_event(root, owner):
-    """The first PR window event not yet reported, as wake text, marking it reported; else None."""
+def pr_event(store, owner):
+    """The first PR window event not yet reported, as wake text, marking it reported; else None.
+
+    `store` may also be a ledger root path: test_pr_gate and other callers outside watch.py pass one."""
+    if not isinstance(store, ledger_store.FileStore):
+        store = ledger_store.open(store)
     try:
-        lines = pr_events_path(root, owner).read_bytes().splitlines()
+        lines = store.read_watcher_bytes(pr_events_name(owner)).splitlines()
     except OSError:
         return None
-    seen = read_json(pr_seen_path(root, owner), 0)
+    seen = store.read_watcher(pr_seen_name(owner), 0)
     if type(seen) is not int or not 0 <= seen <= len(lines):
         seen = 0
     if seen >= len(lines):
         return None
-    write_json(pr_seen_path(root, owner), seen + 1)
+    store.write_watcher(pr_seen_name(owner), seen + 1)
     try:
         event = json.loads(lines[seen])
     except ValueError:
@@ -342,23 +320,20 @@ def wait(args):
     from datetime import datetime, timedelta, timezone
     import signal
     import time
-    root = state_root()
+    store = ledger_store.open(state_root())
     owner = args.owner
-    items = live_attempts(root, owner)
+    items = live_attempts(store, owner)
     if not items:
         print("wake: no live attempts for " + owner)
         return 0
     box = inbox_contract()
-    record = record_path(root, owner)
+    record = record_name(owner)
     started = datetime.now(timezone.utc)
     pid = os.getpid()
 
     def remove_record():
-        if read_json(record, {}).get("pid") == pid:
-            try:
-                record.unlink()
-            except FileNotFoundError:
-                pass
+        if store.read_watcher(record, {}).get("pid") == pid:
+            store.remove_watcher(record)
 
     def terminate(signum, _frame):
         raise SystemExit(128 + signum)
@@ -370,29 +345,28 @@ def wait(args):
     seen_inbox = {}
     try:
         while True:
-            items = live_attempts(root, owner)
+            items = live_attempts(store, owner)
             if not items:
                 print("wake: no live attempts for " + owner)
                 return 0
             tasks = [public(item) for item in items]
             if tasks != written:
-                write_json(record, {"owner": owner, "pid": pid, "started_at": iso(started),
+                store.write_watcher(record, {"owner": owner, "pid": pid, "started_at": iso(started),
                                     "expires_at": iso(started + timedelta(seconds=args.max_seconds)),
                                     "tasks": tasks})
                 written = tasks
-            event = pr_event(root, owner)
+            event = pr_event(store, owner)
             if event:
                 print("wake: " + event)
                 return 0
-            reported = read_json(seen_path(root, owner), [])
+            reported = store.read_watcher(seen_name(owner), [])
             reported = [r for r in reported if isinstance(r, dict)] if isinstance(reported, list) else []
             for item in items:
-                task_dir = root / item["task"]
                 label = "%s attempt %s" % (item["task"], item["attempt"])
-                if (task_dir / ("envelope-%s.json" % item["attempt"])).exists():
+                if store.has_artifact(item["task"], "envelope-%s.json" % item["attempt"]):
                     print("wake: envelope " + label)
                     return 0
-                kind = inbox_wake(task_dir, item, seen_inbox.setdefault(item["task"], set()), box)
+                kind = inbox_wake(store, item, seen_inbox.setdefault(item["task"], set()), box)
                 if kind:
                     print("wake: %s from %s" % (kind, label))
                     return 0
@@ -403,12 +377,12 @@ def wait(args):
                 if condition == "ok":
                     kept = [r for r in reported if {k: r.get(k) for k in key} != key]
                     if kept != reported:
-                        write_json(seen_path(root, owner), kept)
+                        store.write_watcher(seen_name(owner), kept)
                         reported = kept
                 elif condition in ("blocked", "gone"):
                     entry = dict(key, condition=condition)
                     if entry not in reported:
-                        write_json(seen_path(root, owner), reported + [entry])
+                        store.write_watcher(seen_name(owner), reported + [entry])
                         print("wake: terminal %s is %s (%s)" % (item["terminal"], condition, label))
                         return 0
             remaining = deadline - time.monotonic()
@@ -445,9 +419,9 @@ def pid_alive(pid):
     return True
 
 
-def armed(root, owner):
+def armed(store, owner):
     from datetime import datetime, timezone
-    record = read_json(record_path(root, owner), None)
+    record = store.read_watcher(record_name(owner), None)
     if not isinstance(record, dict) or record.get("owner") != owner:
         return False
     try:
@@ -461,7 +435,8 @@ def armed(root, owner):
 
 def status(args):
     root = state_root()
-    items = scan(root) if root.is_dir() else []
+    store = ledger_store.open(root)
+    items = scan(store) if root.is_dir() else []
     if not args.owner and all(item["route"] == "agent" for item in items):
         # Nothing of any owner could need guarding: skip the owner resolution.
         print(json.dumps({"owner": None, "live": None, "unguarded": [], "armed": None}))
@@ -470,7 +445,7 @@ def status(args):
     live = [public(item) for item in items if item["owner"] == owner]
     unguarded = [item for item in live if item["route"] != "agent"]
     print(json.dumps({"owner": owner, "live": live, "unguarded": unguarded,
-                      "armed": armed(root, owner)}))
+                      "armed": armed(store, owner)}))
     return 0
 
 
