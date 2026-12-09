@@ -14,7 +14,10 @@ import json
 import os
 from pathlib import Path
 import sys
+import shutil
+import subprocess
 import tempfile
+import time
 import unittest
 import uuid
 
@@ -35,6 +38,9 @@ TASK = "a1b2c3d4e5f60718"
 OTHER_TASK = "0f0e0d0c0b0a0908"
 CONTROLLER_ARN = f"arn:aws:sts::{ACCOUNT}:assumed-role/cos-ledger-controller/pro-dev"
 READER_ARN = f"arn:aws:sts::{ACCOUNT}:assumed-role/cos-ledger-reader/pro-dev"
+MAC_ARN = f"arn:aws:sts::{ACCOUNT}:assumed-role/cos-ledger-controller/mac.mini"
+MAC_OWNER = "mac.mini#w9:p9"          # a host-qualified controller id of the mac.mini session
+OTHER_ACCOUNT = "210987654321"
 SENTINEL = "body-sentinel-7f3a"
 SECRET = "ghp_" + "A1b2C3d4" * 4 + "Zz9Y"
 
@@ -49,7 +55,7 @@ def event(body, caller, *, method="POST", b64=False):
         raw = base64.b64encode(raw.encode()).decode()
     return {"version": "2.0", "rawPath": "/", "body": raw, "isBase64Encoded": b64,
             "headers": {"x-probe-header": "header-sentinel-91c2", "content-type": "application/json"},
-            "requestContext": {"http": {"method": method},
+            "requestContext": {"accountId": ACCOUNT, "http": {"method": method},
                                "authorizer": {"iam": {"userArn": caller, "accountId": ACCOUNT}}}}
 
 
@@ -60,6 +66,20 @@ class Exploding:
         raise RuntimeError("leaky-detail-55aa")
 
     query = get
+
+
+class Counting:
+    """Passes every call to the store and counts the Query calls (the per-request read cost)."""
+
+    def __init__(self, inner):
+        self.inner, self.queries = inner, 0
+
+    def query(self, *args, **kwargs):
+        self.queries += 1
+        return self.inner.query(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
 
 
 class HandlerCases:
@@ -75,9 +95,13 @@ class HandlerCases:
 
     def call(self, role, caller, body, *, store=None, environ=None, **kwargs):
         """-> (status, payload, headers). Appends the request's stdout lines to self.logs."""
+        return self.raw(role, event(body, caller, **kwargs), store=store, environ=environ)
+
+    def raw(self, role, sent, *, store=None, environ=None):
+        """One prepared event through the entry point -> (status, payload, headers)."""
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            answer = lambda_handler.lambda_handler(event(body, caller, **kwargs), None,
+            answer = lambda_handler.lambda_handler(sent, None,
                                                    environ={"ROLE": role} if environ is None else environ,
                                                    store=self.store if store is None else store)
         lines = out.getvalue().splitlines()
@@ -341,7 +365,8 @@ class HandlerCases:
     def test_an_unexpected_error_is_500_and_its_message_is_not_logged(self):
         status, payload, _ = self.call("read", READER_ARN, {"op": "task", "task_id": TASK}, store=Exploding())
         self.assertEqual((status, payload), (500, {"error": "internal"}))
-        self.assertEqual(self.logs[-1]["exception"], "RuntimeError")
+        self.assertEqual((self.logs[-1]["outcome"], self.logs[-1]["status"], self.logs[-1]["exception"]),
+                         ("internal_error", 500, "RuntimeError"))
         self.assertNotIn("leaky-detail-55aa", json.dumps(self.logs))
 
     def test_each_request_logs_role_outcome_and_caller_but_never_body_or_headers(self):
@@ -358,6 +383,179 @@ class HandlerCases:
         logged = json.dumps(self.logs)
         self.assertNotIn(SENTINEL, logged)
         self.assertNotIn("header-sentinel-91c2", logged)
+
+    # ---------------------------------------------------------------------------------------------------
+    # Hardening after review 3dcca185406a4f9b (N1-N8); each case failed on the handler of 9d12354c
+
+    def test_n1_a_controller_session_acts_only_as_its_own_controllers(self):
+        self.assertEqual(self.lease(), 1)   # pro-dev owns today's unqualified ids
+        status, payload, _ = self.call("control", MAC_ARN, {"op": "lease", "controller": OWNER})
+        self.assertEqual((status, payload.get("error")), (403, "forbidden"))
+        self.assertEqual(self.store.get(*model.lease_key(OWNER))["epoch"], 1)
+        status, _payload, _ = self.call("control", CONTROLLER_ARN, {"op": "lease", "controller": MAC_OWNER})
+        self.assertEqual(status, 403)   # review I1: pro-dev claiming a Mac controller
+        self.assertIsNone(self.store.get(*model.lease_key(MAC_OWNER)))
+        self.assertEqual(self.ok("control", MAC_ARN, {"op": "lease", "controller": MAC_OWNER})["epoch"], 1)
+        status, _payload, _ = self.call("control", MAC_ARN, self.command(
+            "new", topic="t", cwd="/tmp", scope="s", acceptance=["a"]))   # actor OWNER belongs to pro-dev
+        self.assertEqual(status, 403)
+        self.assertIsNone(self.head())
+        status, _payload, _ = self.call("control", MAC_ARN, {
+            "op": "inbox_ack", "controller": OWNER, "lease_epoch": 1, "task_id": TASK, "attempt": 1, "message": "m"})
+        self.assertEqual(status, 403)
+        created = self.ok("control", CONTROLLER_ARN, self.command(
+            "new", topic="t", cwd="/tmp", scope="s", acceptance=["a"]))
+        self.assertEqual(created["seq"], 1)
+        item = {"pk": "T#" + OTHER_TASK, "sk": "MSG#x", "body": "imported"}   # the importer's own session
+        status, payload, _ = self.call("control", CONTROLLER_ARN, {"type": "import", "items": [item]})
+        self.assertEqual((status, payload), (200, {"results": [{"status": "added"}]}))
+
+    def test_b1_only_the_importer_session_may_import(self):
+        forged = "9a9a9a9a9a9a9a9a"
+        items = [{"pk": "T#" + forged, "sk": "HEAD", "owner": "hc:default#t4x", "seq": 1, "state": "running"},
+                 {"pk": "O#hc:default#t4x", "sk": "L#" + forged, "task": forged, "state": "running"},
+                 {"pk": "C#hc:never-leased#t9", "sk": "LEASE", "epoch": 7, "holder": ""}]
+        status, payload, _ = self.call("control", MAC_ARN, {"type": "import", "items": items})
+        self.assertEqual((status, payload.get("error")), (403, "forbidden"))
+        self.assertIsNone(self.store.get("T#" + forged, "HEAD"))
+        self.assertEqual(self.ok("read", READER_ARN, {"op": "live", "owner": "hc:default#t4x"}), [])
+        self.assertIsNone(self.store.get(*model.lease_key("hc:never-leased#t9")))
+        status, payload, _ = self.call("control", CONTROLLER_ARN, {"type": "import", "items": items})
+        self.assertEqual((status, payload), (200, {"results": [{"status": "added"}] * 3}))
+        allowed = {"ROLE": "control", "IMPORT_SESSIONS": "mac.mini, other"}   # the environment sets the sessions
+        item = {"pk": "T#" + OTHER_TASK, "sk": "MSG#y", "body": "imported"}
+        status, _payload, _ = self.call("control", CONTROLLER_ARN, {"type": "import", "items": [item]}, environ=allowed)
+        self.assertEqual(status, 403)
+        status, payload, _ = self.call("control", MAC_ARN, {"type": "import", "items": [item]}, environ=allowed)
+        self.assertEqual((status, payload), (200, {"results": [{"status": "added"}]}))
+
+    def test_a_hook_event_key_resent_with_another_line_is_409(self):
+        self.started()
+        self.ok("work", worker_arn(), {"op": "hook_event", "key": "e1", "line": "first"})
+        self.assertTrue(self.ok("work", worker_arn(), {"op": "hook_event", "key": "e1", "line": "first"})["existing"])
+        status, payload, _ = self.call("work", worker_arn(), {"op": "hook_event", "key": "e1", "line": "second"})
+        self.assertEqual((status, payload.get("error")), (409, "conflict"))
+        self.assertEqual(self.store.get(model.worker_pk(TASK, 1), "HE#e1")["body"], "first")
+
+
+    def test_n2_a_hook_event_is_size_capped_and_needs_the_live_attempt(self):
+        self.started()
+        status, _payload, _ = self.call("work", worker_arn(), {"op": "hook_event", "key": "big",
+                                                               "line": "x" * (100 * 1024)})
+        self.assertEqual(status, 422)
+        self.assertIsNone(self.store.get(model.worker_pk(TASK, 1), "HE#big"))
+        for arn in (worker_arn(OTHER_TASK, 7), worker_arn(TASK, 2)):   # no such task; no such attempt
+            with self.subTest(arn=arn):
+                status, payload, _ = self.call("work", arn, {"op": "hook_event", "key": "e1", "line": "{}"})
+                self.assertEqual((status, payload.get("error")), (422, "rejected"))
+        self.assertEqual(self.store.query(model.worker_pk(OTHER_TASK, 7)), [])
+        self.assertEqual(self.store.query(model.worker_pk(TASK, 2)), [])
+        self.assertFalse(self.ok("work", worker_arn(), {"op": "hook_event", "key": "e1", "line": "{}"})["existing"])
+
+    def test_n3_secret_shaped_lease_holder_blob_location_and_other_fields_are_refused(self):
+        status, payload, _ = self.call("control", CONTROLLER_ARN, {"op": "lease", "controller": OWNER,
+                                                                    "holder": "pid 1 " + SECRET})
+        self.assertEqual((status, payload), (422, {"error": "secret", "field": "holder"}))
+        self.assertIsNone(self.store.get(*model.lease_key(OWNER)))
+        nonce = self.started()
+        sha = "c" * 64
+        for role, caller in (("control", CONTROLLER_ARN), ("work", worker_arn())):
+            with self.subTest(role=role):
+                status, payload, _ = self.call(role, caller, {"op": "blob_commit", "sha256": sha, "size": 3,
+                                                              "location": "s3://elsewhere/" + SECRET})
+                self.assertEqual((status, payload), (422, {"error": "secret", "field": "location"}))
+        self.assertIsNone(self.store.get(*model.blob_key(sha)))
+        status, payload, _ = self.call("work", worker_arn(), {"op": "post", "kind": "MSG", "key": "k",
+                                                              "nonce": nonce, "body": "x", "note": SECRET})
+        self.assertEqual((status, payload), (422, {"error": "secret", "field": "note"}))
+        status, _payload, _ = self.call("control", CONTROLLER_ARN, {"op": "journal", "day": "2026-12-10",
+                                                                     "text": "x" * (20 * 1024)})
+        self.assertEqual(status, 422)
+        self.assertEqual(self.store.query(model.journal_pk("2026-12-10")), [])
+        self.assertNotIn(SECRET, json.dumps(self.logs))
+
+    def test_n4_malformed_requests_are_422_never_500(self):
+        deep = "[" * 100000 + "]" * 100000
+        cases = {
+            "op is a list": json.dumps({"op": ["lease"], "controller": OWNER}),
+            "op is an object": json.dumps({"op": {"x": 1}}),
+            "invalid base64": ("b64", "!!!not base64!!!"),
+            "invalid UTF-8": ("b64", base64.b64encode(b'{"op":"lease","controller":"\xff\xfe"}').decode()),
+            "deep nesting": '{"op":"lease","controller":' + deep + "}",
+            "NaN": '{"op":"lease","controller":"x","expected_epoch":NaN}',
+            "lone surrogate": '{"op":"journal","day":"2026-12-10","text":"\\ud800"}',
+            "cursor ms is a string": json.dumps({"op": "changes", "cursor": {"ms": "x"}}),
+            "cursor seen is not keys": json.dumps({"op": "changes",
+                                                   "cursor": {"ms": int(time.time() * 1000), "seen": [1]}}),
+            "cursor seen has non-ASCII digits": json.dumps({"op": "changes", "cursor": {
+                "ms": int(time.time() * 1000), "seen": ["\u00b2" * 13 + "#x"]}}),
+        }
+        for name, body in cases.items():
+            with self.subTest(name):
+                role = "read" if "cursor" in name else "control"
+                caller = READER_ARN if role == "read" else CONTROLLER_ARN
+                if isinstance(body, tuple):
+                    sent = event("{}", caller)
+                    sent.update(body=body[1], isBase64Encoded=True)
+                    answer = self.raw(role, sent)
+                else:
+                    answer = self.raw(role, event(body, caller))
+                self.assertEqual((answer[0], answer[1].get("error")), (422, "rejected"))
+                self.assertNotIn("exception", self.logs[-1])
+        self.assertIsNone(self.store.get(*model.lease_key(OWNER)))
+        self.assertEqual(self.store.query(model.journal_pk("2026-12-10")), [])
+
+    def test_n6_changes_reads_a_bounded_number_of_feed_partitions_per_call(self):
+        now_ms = int(time.time() * 1000)
+        for name, at in (("old", now_ms - 46 * 3600 * 1000), ("new", now_ms - 10 * 60 * 1000)):
+            key = model.feed_key(at, name)
+            self.store.put_if_absent({"pk": key[0], "sk": key[1], "kind": name, "task": TASK})
+        counting = Counting(self.store)
+        cursor, found, calls = {"ms": now_ms - 47 * 3600 * 1000, "seen": []}, [], 0
+        while True:
+            counting.queries = 0
+            result = self.ok("read", READER_ARN, {"op": "changes", "cursor": cursor}, store=counting)
+            calls += 1
+            self.assertLessEqual(counting.queries, 6)
+            found += [item["kind"] for item in result["changes"]]
+            cursor = result["cursor"]
+            if not cursor.get("more"):
+                break
+            self.assertLess(calls, 20)
+        self.assertEqual(found, ["old", "new"])
+
+    def test_n6_an_oversized_request_is_refused_before_any_write(self):
+        status, payload, _ = self.call("control", CONTROLLER_ARN, {"op": "journal", "day": "2026-12-10",
+                                                                    "text": "x" * (300 * 1024)})
+        self.assertEqual((status, payload.get("error")), (422, "rejected"))
+        self.assertEqual(self.store.query(model.journal_pk("2026-12-10")), [])
+
+    def test_n6_a_journal_resend_with_its_key_adds_one_line(self):
+        body = {"op": "journal", "day": "2026-12-10", "text": "note one", "key": "1796800000000#a1b2c3d4"}
+        first = self.ok("control", CONTROLLER_ARN, body)
+        again = self.ok("control", CONTROLLER_ARN, body)
+        self.assertEqual((first["existing"], again["existing"]), (False, True))
+        lines = self.ok("read", READER_ARN, {"op": "journal_lines", "day": "2026-12-10"})
+        self.assertEqual([line["text"] for line in lines], ["note one\n"])
+        status, payload, _ = self.call("control", CONTROLLER_ARN, {**body, "text": "other"})
+        self.assertEqual((status, payload.get("error")), (409, "conflict"))
+        self.assertEqual(len(self.store.query(model.journal_pk("2026-12-10"))), 1)
+
+    def test_n7_a_caller_of_another_account_is_refused(self):
+        for role, arn in (("control", f"arn:aws:sts::{OTHER_ACCOUNT}:assumed-role/cos-ledger-controller/pro-dev"),
+                          ("read", f"arn:aws:sts::{OTHER_ACCOUNT}:assumed-role/cos-ledger-reader/pro-dev")):
+            with self.subTest(role=role):
+                body = {"op": "lease", "controller": OWNER} if role == "control" else {"op": "head", "task_id": TASK}
+                status, payload, _ = self.call(role, arn, body)
+                self.assertEqual((status, payload.get("error")), (403, "forbidden"))
+        self.assertIsNone(self.store.get(*model.lease_key(OWNER)))
+        status, _payload, _ = self.call("control", CONTROLLER_ARN, {"op": "lease", "controller": OWNER, "v": True})
+        self.assertEqual(status, 426)
+        throttled = FaultyItemStore(self.store, [model.Unavailable("throttled", "x")])
+        item = {"pk": "T#" + TASK, "sk": "MSG#x", "body": "imported"}
+        status, payload, headers = self.call("control", CONTROLLER_ARN, {"type": "import", "items": [item]},
+                                             store=throttled)
+        self.assertEqual((status, payload["kind"], headers.get("retry-after")), (503, "throttled", "2"))
 
 
 class RuntimeWiring(unittest.TestCase):
@@ -392,6 +590,115 @@ class RuntimeWiring(unittest.TestCase):
         body = json.loads(request.data)
         self.assertEqual((body["TableName"], body["ConsistentRead"]), ("cos-ledger", True))
         self.assertNotIn("test-secret", out.getvalue() + answer["body"])
+
+
+RUNTIME_ENVIRON = {"TABLE": "cos-ledger", "AWS_REGION": "ap-northeast-1", "AWS_ACCESS_KEY_ID": "ASIA-TEST-KEY",
+                   "AWS_SECRET_ACCESS_KEY": "test-secret", "AWS_SESSION_TOKEN": "test-session-token"}
+LAMBDA_TIMEOUT = 10.0   # home-monitor cos-ledger.tf: timeout = 10 on all three functions
+
+
+class LambdaContext:
+    """The parts of the Lambda context the handler reads; remaining time drops as calls consume it."""
+    invoked_function_arn = f"arn:aws:lambda:ap-northeast-1:{ACCOUNT}:function:cos-ledger-control"
+
+    def __init__(self, seconds=LAMBDA_TIMEOUT):
+        self.left = seconds
+
+    def get_remaining_time_in_millis(self):
+        return int(self.left * 1000)
+
+
+class Deadlines(unittest.TestCase):
+    """N5: a stuck DynamoDB call must end as 503 with its log line while the invocation still has time."""
+
+    def run_handler(self, urlopen, body, role, caller, context=None):
+        import urllib.request
+        from unittest import mock
+        out = io.StringIO()
+        with mock.patch.object(urllib.request, "urlopen", urlopen), contextlib.redirect_stdout(out):
+            answer = lambda_handler.lambda_handler(event(body, caller), context,
+                                                   environ={"ROLE": role, **RUNTIME_ENVIRON})
+        return answer, [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_each_dynamodb_call_is_bounded_well_below_the_lambda_timeout(self):
+        timeouts = []
+
+        def capture(request, timeout=None):
+            timeouts.append(timeout)
+            return Response(200, b"{}")
+
+        answer, _logs = self.run_handler(capture, {"op": "head", "task_id": TASK}, "read", READER_ARN)
+        self.assertEqual(answer["statusCode"], 200)
+        self.assertEqual(len(timeouts), 1)
+        self.assertLessEqual(timeouts[0], LAMBDA_TIMEOUT / 3)
+
+    def test_a_stuck_dynamodb_answers_503_and_logs_before_the_invocation_ends(self):
+        import socket
+        context = LambdaContext()
+        calls = []
+
+        def stuck(request, timeout=None):
+            calls.append(timeout)
+            context.left -= timeout   # the call hangs for its whole timeout
+            raise socket.timeout("timed out")
+
+        answer, logs = self.run_handler(stuck, {"op": "lease", "controller": OWNER}, "control", CONTROLLER_ARN,
+                                        context)
+        self.assertEqual((answer["statusCode"], json.loads(answer["body"])["kind"]), (503, "network"))
+        self.assertEqual(answer["headers"].get("retry-after"), "1")
+        self.assertEqual([(line["outcome"], line["status"]) for line in logs], [("unavailable:network", 503)])
+        self.assertGreater(len(calls), 0)
+        self.assertGreaterEqual(context.left, 1.0, f"time left after the calls {calls}")
+
+
+VENDORED = ("lambda_handler.py", "ledger_model.py", "ledger_core.py", "item_store.py", "sigv4.py", "ledger_import.py")
+VENDORED_PROBE = r"""
+import io, json, sys, urllib.request, contextlib
+sys.path.insert(0, sys.argv[1])        # the vendored directory only (-I drops the script and user paths)
+sys.modules["sqlite3"] = None          # a runtime without the sqlite3 module
+import lambda_handler
+
+class Answer:
+    status = 200
+    def __init__(self, body): self.body = body
+    def read(self): return self.body
+    def __enter__(self): return self
+    def __exit__(self, *args): return False
+
+sent = []
+def urlopen(request, timeout=None):
+    sent.append(json.loads(request.data)["TableName"])
+    return Answer(b"{}")
+
+urllib.request.urlopen = urlopen
+account = "123456789012"
+caller = f"arn:aws:sts::{account}:assumed-role/cos-ledger-reader/pro-dev"
+event = {"version": "2.0", "body": json.dumps({"op": "head", "task_id": "a1b2c3d4e5f60718"}),
+         "isBase64Encoded": False, "requestContext": {"accountId": account, "http": {"method": "POST"},
+                                                      "authorizer": {"iam": {"userArn": caller}}}}
+environ = {"ROLE": "read", "TABLE": "cos-ledger", "AWS_REGION": "ap-northeast-1",
+           "AWS_ACCESS_KEY_ID": "k", "AWS_SECRET_ACCESS_KEY": "s"}
+with contextlib.redirect_stdout(io.StringIO()):
+    answer = lambda_handler.lambda_handler(event, None, environ=environ)
+print(json.dumps({"status": answer["statusCode"], "body": json.loads(answer["body"]), "tables": sent,
+                  "sqlite3_loaded": sys.modules.get("sqlite3") is not None}))
+"""
+
+
+class VendoredRuntime(unittest.TestCase):
+    """N8: the six vendored files alone, in a Python without sqlite3, serve a DynamoDB-only route."""
+
+    def test_the_vendored_files_serve_a_read_without_sqlite3(self):
+        source = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as directory:
+            for name in VENDORED:
+                shutil.copy2(source / name, directory)
+            self.assertEqual(sorted(os.listdir(directory)), sorted(VENDORED))
+            done = subprocess.run([sys.executable, "-I", "-B", "-c", VENDORED_PROBE, directory], cwd=directory,
+                                  capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        self.assertEqual(json.loads(done.stdout), {"status": 200, "body": {"result": None}, "tables": ["cos-ledger"],
+                                                   "sqlite3_loaded": False})
 
 
 class SqliteHandler(HandlerCases, unittest.TestCase):
@@ -451,7 +758,7 @@ class HandlerUrl(FunctionUrl):
         with contextlib.redirect_stdout(out):
             answer = lambda_handler.lambda_handler(
                 {"version": "2.0", "rawPath": "/", "body": request.data.decode("utf-8"), "isBase64Encoded": False,
-                 "requestContext": {"http": {"method": request.get_method()},
+                 "requestContext": {"accountId": ACCOUNT, "http": {"method": request.get_method()},
                                     "authorizer": {"iam": {"userArn": caller, "accountId": ACCOUNT}}}},
                 None, environ={"ROLE": self.role}, store=self.store)
         self.logs.extend(json.loads(line) for line in out.getvalue().splitlines())
