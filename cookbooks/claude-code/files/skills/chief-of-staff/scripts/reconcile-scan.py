@@ -12,12 +12,12 @@ Runs `tasks.py list` / `linear-audit` (offline) and `gh pr view`; changes nothin
 import argparse
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ledger_store  # noqa: E402
 from tasks import TERMINAL, root_dir  # noqa: E402
 
 TASKS = Path(__file__).with_name("tasks.py")
@@ -50,15 +50,9 @@ def scan(tasks, pr_state, now, stale_hours):
     return findings
 
 
-def read_tasks(root):
+def read_tasks(store):
     """Every task.json under the state directory, any owner; unreadable ones are skipped."""
-    tasks = []
-    for path in sorted(root.glob("*/task.json")):
-        try:
-            tasks.append(json.loads(path.read_text()))
-        except (OSError, ValueError):
-            continue
-    return tasks
+    return list(store.iter_tasks(skip_unreadable=True))
 
 
 def run_json(*args):
@@ -71,7 +65,8 @@ def main(argv=None):
     parser.add_argument("--owner", help="verified controller owner; adds the owner-scoped linear-audit")
     parser.add_argument("--stale-hours", type=float, default=72)
     args = parser.parse_args(argv)
-    tasks = read_tasks(root_dir())
+    store = ledger_store.open(root_dir())
+    tasks = read_tasks(store)
     findings = scan(tasks, gh_pr_state, datetime.now(timezone.utc), args.stale_hours)
     parents = []
     if args.owner:
@@ -81,10 +76,7 @@ def main(argv=None):
     report = {"generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
               "owner": args.owner, "tasks_scanned": len(tasks), "findings": findings,
               "parents_to_review": parents}
-    path = root_dir() / "reconcile-report.json"
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=1))
-    os.replace(tmp, path)
+    path = store.replace_root_text("reconcile-report.json", json.dumps(report, ensure_ascii=False, indent=1))
     counts = {}
     for f in findings:
         counts[f["class"]] = counts.get(f["class"], 0) + 1

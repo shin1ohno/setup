@@ -36,6 +36,7 @@ require "optparse"
 require "securerandom"
 require "time"
 require "tmpdir"
+require_relative "ledger_store"
 
 module Board
   DEFAULT_PORT = 47_100
@@ -188,9 +189,9 @@ module Board
 
   # Times of the hook events in events-<n>.jsonl (newest 64 KiB). Only the
   # timestamps are used; the event text never reaches the page.
-  def event_times(dir, number)
+  def event_times(files, number)
     data = begin
-      read_tail(File.join(dir, "events-#{number}.jsonl"), LIMITS[:events])
+      read_tail(files.events(number), LIMITS[:events])
     rescue Unreadable
       nil
     end
@@ -229,10 +230,10 @@ module Board
     clean(value, limit)
   end
 
-  def inbox_messages(dir, task)
+  def inbox_messages(files, task)
     attempts = task["attempts"]
     found = []
-    [File.join(dir, "inbox"), File.join(dir, "inbox", "read")].each do |box|
+    files.inbox_boxes.each do |box|
       next unless real_dir?(box)
 
       entries(box).filter_map { |name| (m = INBOX_NAME.match(name)) && [m[2].to_i, name, m[1].to_i] }
@@ -274,8 +275,8 @@ module Board
 
   # The current attempt's checklist when its task ID, attempt and nonce match
   # the ledger; otherwise nil plus the reason.
-  def checklist(dir, task, number)
-    path = File.join(dir, "checklist-#{number}.json")
+  def checklist(files, task, number)
+    path = files.checklist(number)
     body = begin
       read_json(path, LIMITS[:checklist])
     rescue Unreadable => e
@@ -394,7 +395,7 @@ module Board
       waits: (WORKING + NEEDS + ["accepted"]).include?(state) }
   end
 
-  def task_row(dir, task, now, prs, registry = {}, ledger = {})
+  def task_row(files, task, now, prs, registry = {}, ledger = {})
     id = task["id"]
     attempts = task["attempts"]
     number = attempts.size
@@ -403,19 +404,19 @@ module Board
     owner = str(task["owner"], 200)
     topic = str(task["topic"], 400) || "(no topic)"
 
-    state_file = number.positive? ? soft_json(File.join(dir, "state-#{number}.json"), LIMITS[:state]) : nil
+    state_file = number.positive? ? soft_json(files.state(number), LIMITS[:state]) : nil
     state_file = nil unless state_file.is_a?(Hash) && state_file["attempt"] == number &&
                             (state_file["task_id"].nil? || state_file["task_id"] == id)
     status = state_file && %w[working idle blocked asking error ended].include?(state_file["status"]) ? state_file["status"] : nil
     status_at = state_file && time(state_file["updated_at"])
-    digest = number.positive? ? soft_json(File.join(dir, "digest-#{number}.json"), LIMITS[:digest]) : nil
+    digest = number.positive? ? soft_json(files.digest(number), LIMITS[:digest]) : nil
     digest = nil unless digest.is_a?(Hash) && digest["attempt"] == number
-    events = number.positive? ? event_times(dir, number) : []
+    events = number.positive? ? event_times(files, number) : []
     milestones = state_file && state_file["milestones"].is_a?(Array) ? state_file["milestones"] : []
 
-    messages = inbox_messages(dir, task)
+    messages = inbox_messages(files, task)
     current = messages.select { |m| m[:attempt] == number }
-    list, checklist_error = number.positive? ? checklist(dir, task, number) : [nil, nil]
+    list, checklist_error = number.positive? ? checklist(files, task, number) : [nil, nil]
     history = (task["history"].is_a?(Array) ? task["history"] : []).select { |h| h.is_a?(Hash) }
 
     # --- section and what the owner must decide
@@ -461,7 +462,7 @@ module Board
     finished_step = last_message && last_message[:kind] == "step" &&
                     (m = last_message[:step].to_s.match(%r{\A([0-9]+)/([0-9]+)\z})) && m[1] == m[2]
     envelope_file = number.positive? && begin
-      File.lstat(File.join(dir, "envelope-#{number}.json")).file?
+      File.lstat(files.envelope(number)).file?
     rescue SystemCallError
       false
     end
@@ -548,7 +549,7 @@ module Board
       who = str(a["agent"], 120) || str(a["kind"], 20) || "worker"
       timeline << { at: at, color: "grey", text: "Attempt #{index + 1}: #{who} (#{str(a['kind'], 20) || '?'}, #{str(a['route'], 20) || '?'})" }
       prompt = begin
-        read_file(File.join(dir, "launch-prompt-#{index + 1}.txt"), LIMITS[:prompt])
+        read_file(files.launch_prompt(index + 1), LIMITS[:prompt])
       rescue Unreadable
         nil
       end
@@ -727,12 +728,12 @@ module Board
     [target_text, location, state].reject(&:empty?).join("; ")
   end
 
-  def board(root, prs, now: Time.now.utc)
+  def board(store, prs, now: Time.now.utc)
     rows = []
     errors = []
     registry = {}
     begin
-      saved = read_json(File.join(root, "worker-spaces.json"), LIMITS[:placement])
+      saved = read_json(store.root_file("worker-spaces.json"), LIMITS[:placement])
       if saved
         raise Unreadable, "worker-spaces.json has an invalid schema" unless saved.is_a?(Hash) && saved["version"] == 1 && saved["groups"].is_a?(Hash)
 
@@ -744,28 +745,28 @@ module Board
     record_error = ->(name, e) { errors << { task: name, reason: e.is_a?(Unreadable) ? e.message : "#{e.class}: #{str(e.message, 200)}" } }
     # Two passes: a row may name another task it waits for (wait-on).
     loaded = []
-    entries(root).sort.each do |name|
+    store.task_names.sort.each do |name|
       next unless TASK_ID.match?(name)
 
-      dir = File.join(root, name)
+      files = store.task_files(name)
       begin
-        raise Unreadable, "task directory is not a real directory" unless real_dir?(dir)
+        raise Unreadable, "task directory is not a real directory" unless real_dir?(files.dir)
 
-        task = read_json(File.join(dir, "task.json"), LIMITS[:task])
+        task = read_json(files.record, LIMITS[:task])
         next if task.nil? # a directory without a ledger record yet
 
         raise Unreadable, "task.json is not an object" unless task.is_a?(Hash)
         raise Unreadable, "task.json id does not match its directory" unless task["id"] == name
 
         task["attempts"] = [] unless task["attempts"].is_a?(Array)
-        loaded << [name, dir, task]
+        loaded << [name, files, task]
       rescue StandardError => e
         record_error.call(name, e)
       end
     end
     ledger = loaded.to_h { |name, _, task| [name, task] }
-    loaded.each do |name, dir, task|
-      rows << task_row(dir, task, now, prs, registry, ledger)
+    loaded.each do |name, files, task|
+      rows << task_row(files, task, now, prs, registry, ledger)
     rescue StandardError => e
       record_error.call(name, e)
     end
@@ -789,7 +790,7 @@ module Board
         rows: live.sort_by { |r| [-start.call(r), r[:id]] } + idle.sort_by { |r| [-recency.call(r), r[:id]] } }
     end
     groups = groups.sort_by { |g| [g[:rows].any? { |r| r[:section] != "idle" } ? 0 : 1, g[:owner] ? 0 : 1, g[:label]] }
-    { generated_at: iso(now), poll_seconds: POLL_SECONDS, state_dir: File.basename(root),
+    { generated_at: iso(now), poll_seconds: POLL_SECONDS, state_dir: File.basename(store.root),
       gh: prs.enabled?, needs_you: needs.sort_by { |r| -recency.call(r) }, groups: groups,
       errors: errors }
   end
@@ -1642,7 +1643,7 @@ module Board
     diff.zero?
   end
 
-  def handle(req, res, root, prs, token)
+  def handle(req, res, store, prs, token)
     unless loopback_host?(req["host"])
       headers(res, "text/plain; charset=utf-8")
       res.status = 403
@@ -1669,7 +1670,7 @@ module Board
         return
       end
       headers(res, "application/json; charset=utf-8")
-      res.body = JSON.generate(board(root, prs))
+      res.body = JSON.generate(board(store, prs))
     else
       headers(res, "text/plain; charset=utf-8")
       res.status = 404
@@ -1677,7 +1678,7 @@ module Board
     end
   end
 
-  def serve(options, root, prs)
+  def serve(options, store, prs)
     begin
       require "webrick"
     rescue LoadError
@@ -1690,7 +1691,7 @@ module Board
     # Every request, including `OPTIONS *` that WEBrick would answer itself,
     # goes through handle(): Host check, then GET only, then the token.
     server_class = Class.new(WEBrick::HTTPServer) do
-      define_method(:service) { |req, res| Board.handle(req, res, root, prs, token) }
+      define_method(:service) { |req, res| Board.handle(req, res, store, prs, token) }
     end
     server = server_class.new(
       BindAddress: options[:bind], Port: options[:port], DoNotReverseLookup: true,
@@ -1699,7 +1700,7 @@ module Board
     port = server.listeners.first.addr[1]
     host = options[:bind].include?(":") ? "[#{options[:bind]}]" : options[:bind]
     %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
-    $stdout.puts "Agent Board: http://#{host}:#{port}/#t=#{token} (state #{root}; #{prs.enabled? ? 'gh on' : 'gh off'}; Ctrl-C stops)"
+    $stdout.puts "Agent Board: http://#{host}:#{port}/#t=#{token} (state #{store.root}; #{prs.enabled? ? 'gh on' : 'gh off'}; Ctrl-C stops)"
     $stdout.flush
     server.start
   ensure
@@ -1714,10 +1715,10 @@ module Board
     candidate == root || candidate.start_with?("#{root}/")
   end
 
-  def snapshot(out, root, prs)
-    abort "board.rb: --snapshot must be outside the state directory #{root}" if inside?(out, root)
+  def snapshot(out, store, prs)
+    abort "board.rb: --snapshot must be outside the state directory #{store.root}" if inside?(out, store.root)
 
-    html = page(SecureRandom.hex(16), board(root, prs))
+    html = page(SecureRandom.hex(16), board(store, prs))
     dir = File.dirname(File.expand_path(out))
     temporary = File.join(dir, ".board-#{SecureRandom.hex(6)}.tmp")
     File.open(temporary, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0o600) { |f| f.write(html) }
@@ -1753,19 +1754,24 @@ module Board
       warn "board.rb: --port must be 0 to 65535"
       exit 2
     end
-    root = File.expand_path(options[:state_dir] || ENV["COS_STATE_DIR"] || "~/.local/state/chief-of-staff")
+    root = LedgerStore.default_root(options[:state_dir])
     unless File.directory?(root)
       warn "board.rb: state directory #{root} does not exist"
       exit 2
     end
-    root = File.realpath(root)
+    begin
+      store = LedgerStore.open(File.realpath(root))
+    rescue LedgerStore::ConfigError => e
+      warn "board.rb: #{e.message}"
+      exit 2
+    end
 
     if options[:snapshot]
-      snapshot(options[:snapshot], root, PrCache.new(enabled: options[:gh], background: false))
+      snapshot(options[:snapshot], store, PrCache.new(enabled: options[:gh], background: false))
     elsif options[:dump]
-      $stdout.puts JSON.pretty_generate(board(root, PrCache.new(enabled: options[:gh], background: false)))
+      $stdout.puts JSON.pretty_generate(board(store, PrCache.new(enabled: options[:gh], background: false)))
     else
-      serve(options, root, PrCache.new(enabled: options[:gh]))
+      serve(options, store, PrCache.new(enabled: options[:gh]))
     end
   end
 end

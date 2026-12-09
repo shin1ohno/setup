@@ -18,7 +18,6 @@ git cannot answer for is kept. Dry-run unless --apply.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-import fcntl
 import gzip
 import hashlib
 import json
@@ -32,6 +31,7 @@ import sys
 import threading
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ledger_store  # noqa: E402
 from tasks import TERMINAL, root_dir, work_base  # noqa: E402
 
 DAY = 86400
@@ -855,6 +855,7 @@ class CrossCitations:
 
     def __init__(self, root, disk):
         self.root, self.disk, self.lock, self.index, self.error = root, disk, threading.Lock(), None, None
+        self.store = ledger_store.FileStore(root)
 
     def trees(self, task):
         """Names of a task directory's subdirectories that are not records."""
@@ -869,9 +870,9 @@ class CrossCitations:
                 continue
             if child.is_file():
                 sources.append((None, child, "root"))
-            elif child.is_dir() and (child / "task.json").is_file():
+            elif child.is_dir() and self.store.has_task(child.name):
                 try:
-                    work_dirs[child.name] = attempt_work_dirs(json.loads((child / "task.json").read_text()))
+                    work_dirs[child.name] = attempt_work_dirs(json.loads(self.store.read_task_text(child.name)))
                 except (OSError, ValueError):
                     work_dirs[child.name] = []
                 sources += [(child.name, child / "task.json", "record")]
@@ -1422,12 +1423,14 @@ def main():
     for task_id in args.task_ids:
         if not re.fullmatch(r"[a-f0-9]{16}", task_id):
             cli.error(f"invalid task ID: {task_id}")
-    root = root_dir()
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock = (root / ".prune.lock").open("a")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+        store = ledger_store.open(root_dir())
+    except ledger_store.ConfigError as error:
+        print(json.dumps({"status": "error", "detail": str(error)}))
+        return 1
+    root = store.root
+    lock = store.try_prune_lock()  # held until exit
+    if lock is None:
         print(json.dumps({"status": "busy", "detail": "another prune is running"}))
         return 0
     disk = Inventory(args.inventory.resolve(), root) if args.inventory else Disk()
@@ -1446,21 +1449,20 @@ def main():
         borrowed = {(root / b.relative_to(disk.source)) if inside(b, disk.source) else b: v
                     for b, v in borrowed.items()}
     if args.terminal:
-        dirs = sorted(p.parent for p in root.glob("*/task.json"))
+        dirs = store.task_dirs()
     else:
-        dirs = [root / task_id for task_id in args.task_ids]
+        dirs = [store.entry_dir(task_id) for task_id in args.task_ids]
     skipped = {"missing": [], "unreadable": [], "not-terminal": [], "busy": [], "symlink": []}
     work = []
     for task_dir in dirs:
-        record = task_dir / "task.json"
         if task_dir.is_symlink() or (task_dir.exists() and task_dir.resolve() != task_dir):
             skipped["symlink"].append(task_dir.name)
             continue
-        if not record.is_file():
+        if not store.has_task(task_dir.name):
             skipped["missing"].append(task_dir.name)
             continue
         try:
-            task = json.loads(record.read_text())
+            task = json.loads(store.read_task_text(task_dir.name))
             state = task.get("state")
         except (OSError, ValueError, AttributeError):
             skipped["unreadable"].append(task_dir.name)
