@@ -1343,7 +1343,8 @@ jobs:
         done
         # A declaration of test/fleet/expected-content-changes.json that names
         # an entry this run did not compare would never be found stale above.
-        test/fleet/equivalence.sh declarations $EQUIV_ENTRIES || rc=1
+        read -ra compared <<< "$EQUIV_ENTRIES"
+        test/fleet/equivalence.sh declarations "${compared[@]}" || rc=1
         exit "$rc"
 
     - name: Negative controls (one parameter, one content byte, a shim's mutations) must differ
