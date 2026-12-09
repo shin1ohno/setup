@@ -739,9 +739,10 @@ FLEET = parse_fleet(HOST_PROFILE)
 
 # edge-agent targets the bare-metal / laptop fleet only. sh1-cloud is guarded
 # out of linux.rb, and the ES LXCs ship their logs through lxc_entry's
-# elastic-agent tags instead.
+# elastic-agent tags instead. work-claude is a container inside work-pro and
+# carries no edge-agent of its own.
 def edge_agent_exempt?(label)
-  label == "sh1-cloud" || label =~ /\Aes-\d\z/
+  label == "sh1-cloud" || label == "work-claude" || label =~ /\Aes-\d\z/
 end
 
 # --- check 9: FLEET <-> edge-agent config consistency -----------------------
