@@ -12,22 +12,44 @@ every write is a conditional put-if-absent, and a task's HEAD is written last. A
 0 items, and a run that stopped anywhere is completed by the next one (C9).
 
 Usage: ledger_import.py --from <state dir> --to sqlite:<path> [--blobs <dir>] [--receipt <file>]
+       ledger_import.py --from <state dir> --to remote:<config.json> [--loop] [--manifest <file>]
+                        [--max-requests N] [--deadline SECONDS] [--ttl-seconds N] [--receipt <file>]
 The importer reads the source and never writes, locks or deletes anything in it.
+
+Remote mode (M5, design 13): the same items go to the control function's `import` command, at most 100 per
+request, signed with SigV4 as the cos-ledger-controller role (RoleSession below). The function puts each
+item only if it is absent (import_items, the same code the local mode runs), so the import stays idempotent on
+the server. Every task's items carry a guard (its task.json sha256): the server refuses the task whole when
+its imported snapshot came from other bytes, so a changed task never gets events past an older HEAD. A local
+manifest, committed after every request, remembers what the server already holds, so a 5-minute loop sends
+only new items; --max-requests and --deadline bound one run, and the next run continues where it stopped.
+--loop (the timer) imports only quiescent terminal tasks.
 """
 
 import argparse
 import base64
+import http.client
 from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import socket
+import subprocess
 import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 
 import ledger_model as model
-from item_store import Absent, Cancelled, Put, SqliteItemStore
+import sigv4
+from item_store import Absent, Cancelled, MAX_OPERATIONS, Put, SqliteItemStore, item_size, validate_item
 
 TASK_DIR = re.compile(r"[a-f0-9]{16}")
 WORKER_FILES = {
@@ -40,6 +62,15 @@ WORKER_FILES = {
 INBOX_ATTEMPT = re.compile(r"([0-9]+)-")
 RECORDS = {"linear-parents.json": "parents", "linear-projects.json": "projects"}
 IMPORT_ACTOR = "import"
+CONTROLLER_ROLE = "cos-ledger-controller"
+CONTROLLER_CALLER = re.compile(r"arn:aws:sts::[0-9]{12}:assumed-role/" + CONTROLLER_ROLE + r"/[A-Za-z0-9+=,.@_-]{2,64}")
+REQUEST_BYTES = 3 * 1024 * 1024     # below the function URL's 6 MB request limit and the 4 MB transaction limit
+DENIED_HOSTS = frozenset({"dgyk09tw31", "sh1-dev-instance-1"})   # design 4.4: work hosts never reach AWS
+RETRIES = 3
+REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]")
+FUNCTION_URL_HOST = r"[a-z0-9]{32}\.lambda-url\.{region}\.on\.aws"
+CONTROLLER_ROLE_ARN = re.compile(r"arn:aws:iam::[0-9]{12}:role/" + CONTROLLER_ROLE)
+LOOP_QUIET_SECONDS = 600
 
 
 def body_attrs(raw):
@@ -99,66 +130,219 @@ def write_blob(blob_dir, raw, sha):
     return target
 
 
+def existing_result(item, current):
+    return {"status": "existing", "same": current == item, "held_by": current.get("task") if current else None}
+
+
+def _chunks(items, limit=MAX_OPERATIONS, budget=REQUEST_BYTES):
+    """Consecutive runs of at most `limit` items and about `budget` bytes of canonical JSON."""
+    chunk, size = [], 0
+    for item in items:
+        weight = item_size(item) + 2
+        if chunk and (len(chunk) >= limit or size + weight > budget):
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(item)
+        size += weight
+    if chunk:
+        yield chunk
+
+
+def guard_holds(store, guard):
+    """A task's import guard: the server's EV#1 (the imported snapshot) must come from the same task.json
+    bytes the client read, or be absent. A task whose file changed after an earlier (possibly partial)
+    import is refused whole, so no run can add events past an older HEAD or a HEAD over an older snapshot
+    (review B2)."""
+    if not guard:
+        return True
+    first = store.get(*model.event_key(guard["task"], 1))
+    return first is None or first.get("source_sha256") == guard["source_sha256"]
+
+
+def sendable(key, attrs):
+    """True when an item passes the client-side checks RemoteSink applies before sending."""
+    try:
+        item = {"pk": key[0], "sk": key[1], **attrs}
+        validate_item(item)
+        model.scan_secrets(item, "item")
+    except model.Rejected:
+        return False
+    return True
+
+
+def valid_guard(guard):
+    return (guard is None or (isinstance(guard, dict) and set(guard) == {"task", "source_sha256"}
+            and isinstance(guard["task"], str) and model.TASK_ID.fullmatch(guard["task"]) is not None
+            and isinstance(guard["source_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", guard["source_sha256"])))
+
+
+def import_items(store, items, guard=None):
+    """Put each item only if its key is absent; never overwrite. One result per item, in order:
+    {"status": "added"} or {"status": "existing", "same": bool, "held_by": task}; every item is
+    {"status": "changed"} when the task guard does not hold (nothing is written then).
+
+    Absent items go in transactions of at most 100 puts, each under an Absent condition. A cancelled
+    transaction (another writer created one of its items meanwhile) falls back to one conditional put per
+    item, so the result never depends on the batching. The local mode and the control function's `import`
+    command both run this function, so they keep the same idempotency."""
+    if not guard_holds(store, guard):
+        return [{"status": "changed"} for _item in items]
+    results = [None] * len(items)
+    absent = []
+    for index, item in enumerate(items):
+        current = store.get(item["pk"], item["sk"])
+        if current is None:
+            absent.append(index)
+        else:
+            results[index] = existing_result(item, current)
+    position = 0
+    for chunk in _chunks([items[index] for index in absent]):
+        indexes = absent[position:position + len(chunk)]
+        position += len(chunk)
+        try:
+            store.transact([Put(item, Absent()) for item in chunk])
+            for index in indexes:
+                results[index] = {"status": "added"}
+        except Cancelled:
+            for index, item in zip(indexes, chunk):
+                if store.put_if_absent(item):
+                    results[index] = {"status": "added"}
+                else:
+                    results[index] = existing_result(item, store.get(item["pk"], item["sk"]))
+    return results
+
+
+def settled(task):
+    """A task in a terminal state whose report was delivered: the only tasks the shadow loop imports."""
+    return task.get("state") in model.TERMINAL and not task.get("report_pending", True)
+
+
+def _entry_times(folder):
+    """lstat times of a folder and its direct entries; never follows a symlink (a dangling one is fine)."""
+    times = [os.lstat(folder).st_mtime]
+    with os.scandir(folder) as entries:
+        times.extend(entry.stat(follow_symlinks=False).st_mtime for entry in entries)
+    return times
+
+
+def quiescent(task_dir, task, now, quiet_seconds):
+    """The shadow loop's selection (review B2): a settled task whose files have not changed for
+    quiet_seconds. Live tasks reach the service through dual write (M6) and the final quiesced import at
+    the authority flip, never through this loop.
+
+    Only what the importer reads is looked at, by lstat (review NB1, NB2): the task dir and its direct
+    entries (task.json, worker files), inbox/ and inbox/read/, and the evidence files. Worker trees can
+    hold tens of thousands of files and the importer reads none of them, so they are never walked. An
+    OSError (permissions, a dir removed while scanned) is the caller's per-task skip."""
+    if not settled(task):
+        return False
+    times = _entry_times(task_dir)
+    for folder in (task_dir / "inbox", task_dir / "inbox" / "read"):
+        if folder.is_dir() and not folder.is_symlink():
+            times.extend(_entry_times(folder))
+    for rel in evidence_paths(task):
+        try:
+            times.append(os.lstat(task_dir / rel).st_mtime)
+        except FileNotFoundError:
+            continue   # the importer skips a missing evidence file too
+    return max(times) <= now - quiet_seconds
+
+
 class Importer:
-    def __init__(self, store, blob_dir=None):
-        self.store, self.blob_dir = store, blob_dir
+    def __init__(self, store, blob_dir=None, *, sink=None, ttl=None, loop=False, now=None,
+                 quiet_seconds=LOOP_QUIET_SECONDS, manifest=None, stop=None):
+        """store: an ItemStore for the local mode; sink: a callable (items, guard) -> results (RemoteSink)
+        for the remote mode. ttl (epoch seconds) is stamped on every item, for the smoke namespace
+        (design 4.6). loop=True is the 5-minute shadow loop: only quiescent terminal tasks (quiescent()),
+        and none of the shared mutable items (lineage heads, Linear parents, records, today's journal),
+        which wait for the quiesced import at the authority flip.
+        manifest (loop mode): a task it records as imported, or refused as changed, with the same
+        task.json sha256 is passed over after reading task.json alone; the scan resumes at its cursor.
+        stop: a callable that is true once the run's budget is spent; checked before every task, so the
+        local scan is bounded by --deadline too (review NB2)."""
+        self.store, self.blob_dir, self.ttl = store, blob_dir, ttl
+        self.sink = sink or (lambda items, guard=None: import_items(self.store, items, guard))
+        self.loop, self.now, self.quiet_seconds = loop, now, quiet_seconds
+        self.manifest, self.stop = manifest, stop
         self.added, self.existing = Counter(), Counter()
         self.conflicts, self.errors = [], []
+        self.skipped_live, self.changed, self.skipped_error = [], [], []
+        self.passed = 0
         self.pending = []
 
     def put(self, key, attrs, kind):
         """Queue one item; flush() writes it only if absent. Nothing is ever overwritten."""
-        self.pending.append(({"pk": key[0], "sk": key[1], **attrs}, kind))
+        item = {"pk": key[0], "sk": key[1], **attrs}
+        if self.ttl is not None:
+            item["ttl"] = self.ttl
+        self.pending.append((item, kind))
 
-    def _existing(self, item, kind, current):
+    def _existing(self, item, kind, result):
         self.existing[kind] += 1
-        if current != item and kind not in {"pane"}:
+        if not result["same"] and kind not in {"pane"}:
             self.conflicts.append({"kind": kind, "key": [item["pk"], item["sk"]],
-                                   "held_by": current.get("task") if current else None,
-                                   "wanted_by": item.get("task")})
+                                   "held_by": result.get("held_by"), "wanted_by": item.get("task")})
 
-    def flush(self):
-        """Write the queued items that are absent, up to 100 per transaction, each under an Absent condition.
-
-        A batch that is cancelled (another writer created one of its items meanwhile) falls back to one
-        conditional put per item, so the result never depends on the batching."""
+    def flush(self, guard=None):
+        """Send the queued items to the sink once each (a key queued twice counts as existing). Returns
+        False when the task guard refused them (nothing was written)."""
         queued, self.pending = self.pending, []
         first = {}
         for item, kind in queued:
             key = (item["pk"], item["sk"])
             if key in first:
-                self._existing(item, kind, first[key][0])
+                self._existing(item, kind, existing_result(item, first[key][0]))
             else:
                 first[key] = (item, kind)
-        absent = []
-        for key, (item, kind) in first.items():
-            current = self.store.get(*key)
-            if current is None:
-                absent.append((item, kind))
+        entries = list(first.values())
+        if not entries:
+            return True
+        results = self.sink([item for item, _kind in entries], guard=guard)
+        if any(result["status"] == "changed" for result in results):
+            self.changed.append(guard["task"] if guard else None)
+            return False
+        for (item, kind), result in zip(entries, results):
+            if result["status"] == "added":
+                self.added[kind] += 1
+            elif result["status"] == "existing":
+                self._existing(item, kind, result)
             else:
-                self._existing(item, kind, current)
-        for start in range(0, len(absent), 100):
-            chunk = absent[start:start + 100]
-            try:
-                self.store.transact([Put(item, Absent()) for item, _kind in chunk])
-                self.added.update(kind for _item, kind in chunk)
-            except Cancelled:
-                for item, kind in chunk:
-                    if self.store.put_if_absent(item):
-                        self.added[kind] += 1
-                    else:
-                        self._existing(item, kind, self.store.get(item["pk"], item["sk"]))
+                self.errors.append({"key": [item["pk"], item["sk"]], "kind": kind,
+                                    "error": result.get("reason", result["status"])})
+        return True
 
     def task(self, root, task_dir):
         raw = (task_dir / "task.json").read_bytes()
-        task = json.loads(raw)
-        if task.get("id") != task_dir.name:
+        done = self.loop and self.manifest and self.manifest.done(task_dir.name, hashlib.sha256(raw).hexdigest())
+        if done == "changed":
+            self.changed.append(task_dir.name)
+            return None
+        if done:
+            self.passed += 1
+            return None
+        try:
+            task = json.loads(raw)
+        except ValueError:
+            self.errors.append({"task": task_dir.name, "error": "task.json is not JSON (being written?)"})
+            return None
+        if not isinstance(task, dict) or task.get("id") != task_dir.name:
             self.errors.append({"task": task_dir.name, "error": "task.json id differs from its directory"})
+            return None
+        if self.loop and not (settled(task) and quiescent(task_dir, task, self.now if self.now is not None
+                                                          else time.time(), self.quiet_seconds)):
+            self.skipped_live.append(task["id"])
             return None
         events, source_sha = task_events(task, raw)
         if model.render_task(model.project(events)) != raw:
             self.errors.append({"task": task["id"], "error": "task.json is not in tasks.py's save format"})
         tid = task["id"]
+        guard = {"task": tid, "source_sha256": source_sha}
+        errors_before, conflicts_before = len(self.errors), len(self.conflicts)
+        if self.store is None and not sendable(model.event_key(tid, 1), {"doc": model.event_doc(events[0]),
+                                                                       "source_sha256": source_sha}):
+            # The guard rests on EV#1: without it on the server, later events could land unguarded (review N-a).
+            self.errors.append({"task": tid, "error": "the imported snapshot (EV#1) is withheld; task not sent"})
+            return None
         for event in events:
             self.put(model.event_key(tid, event["seq"]), {"doc": model.event_doc(event),
                      **({"source_sha256": source_sha} if event["seq"] == 1 else {})}, "event")
@@ -168,8 +352,9 @@ class Importer:
         for pane in sorted(model.bound_panes(task)):
             for owner in sorted(model.owners_of(task)):
                 self.put(model.pane_key(owner, pane), {"task": tid, "attempt": 0}, "pane")
-        for path in task_dir.rglob("*"):
-            if path.is_file() and path.parent.name == "read" and path.parent.parent.name == "inbox":
+        read = task_dir / "inbox" / "read"
+        for path in sorted(read.iterdir()) if read.is_dir() else []:
+            if path.is_file():
                 number = int(INBOX_ATTEMPT.match(path.name).group(1)) if INBOX_ATTEMPT.match(path.name) else 0
                 self.put(model.ack_key(tid, number, path.name), {"at": "imported"}, "ack")
         partitions = set()
@@ -201,9 +386,13 @@ class Importer:
                 write_blob(self.blob_dir, data, sha)
                 self.put(model.blob_key(sha), {"size": len(data), "location": "local"}, "blob")
             self.put(("T#" + tid, "FILE#" + rel), {"sha256": sha, "size": len(data)}, "evidence")
-        self.flush()
+        if not self.flush(guard):
+            return None
         self.put(model.head_key(tid), model.head_attrs(task, seq), "head")
-        self.flush()
+        if not self.flush(guard):
+            return None
+        if self.loop and self.manifest and (len(self.errors), len(self.conflicts)) == (errors_before, conflicts_before):
+            self.manifest.record_imported(tid, source_sha)
         return task
 
     def worker_files(self, task_dir):
@@ -284,20 +473,49 @@ class Importer:
     def run(self, root):
         root = Path(root)
         tasks = []
-        for task_dir in sorted(path for path in root.iterdir() if TASK_DIR.fullmatch(path.name)):
-            if (task_dir / "task.json").is_file():
+        task_dirs = sorted(path for path in root.iterdir() if TASK_DIR.fullmatch(path.name))
+        cursor = self.manifest.cursor if self.loop and self.manifest else None
+        if cursor:   # resume where the last run's budget ended, then wrap around
+            task_dirs = [path for path in task_dirs if path.name >= cursor] + \
+                        [path for path in task_dirs if path.name < cursor]
+        for task_dir in task_dirs:
+            if self.stop and self.stop():
+                if self.loop and self.manifest:
+                    self.manifest.record_cursor(task_dir.name)
+                raise BudgetSpent("scan")
+            try:
+                if not (task_dir / "task.json").is_file():
+                    continue
                 task = self.task(root, task_dir)
-                if task:
-                    tasks.append(task)
-        self.linear_parents(tasks)
-        self.lineage(root, tasks)
-        self.records(root)
-        self.journal(root)
+            except BudgetSpent:
+                if self.loop and self.manifest:
+                    self.manifest.record_cursor(task_dir.name)
+                raise
+            except OSError as error:   # one unreadable task never stops the run (review NB1)
+                self.pending = []
+                self.skipped_error.append({"task": task_dir.name, "error": error.__class__.__name__})
+                if not self.loop:
+                    self.errors.append({"task": task_dir.name, "error": error.__class__.__name__})
+                continue
+            if task:
+                tasks.append(task)
+        if self.loop and self.manifest:
+            self.manifest.record_cursor(None)
+        if not self.loop:
+            self.linear_parents(tasks)
+            self.lineage(root, tasks)
+            self.records(root)
+            self.journal(root)
         self.flush()
-        return {"tasks": len(tasks), "added": sum(self.added.values()), "existing": sum(self.existing.values()),
+        return self.receipt(len(tasks))
+
+    def receipt(self, tasks):
+        return {"tasks": tasks, "added": sum(self.added.values()), "existing": sum(self.existing.values()),
                 "added_by_kind": dict(sorted(self.added.items())),
                 "existing_by_kind": dict(sorted(self.existing.items())),
-                "conflicts": self.conflicts, "errors": self.errors}
+                "conflicts": self.conflicts, "errors": self.errors,
+                "skipped_live": len(self.skipped_live), "changed_after_import": self.changed,
+                "skipped_error": self.skipped_error, "already_imported": self.passed}
 
 
 def model_state_kinds():
@@ -310,8 +528,539 @@ def import_ledger(root, store, blob_dir=None):
 
 def open_store(spec):
     if not spec.startswith("sqlite:"):
-        raise SystemExit("--to must be sqlite:<path> (the DynamoDB import runs through the control function, M5)")
+        raise SystemExit("--to must be sqlite:<path> or remote:<config.json>")
     return SqliteItemStore(spec[len("sqlite:"):])
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Role credentials (design 9.1, 9.2, 11.1: the aws_creds part, kept here until the deploy list gains a file)
+#
+# base_credentials(profile) asks the AWS CLI for the profile's credentials
+# (`aws configure export-credentials --profile <p> --format process`), so static keys and `aws login`
+# sessions both work without botocore. RoleSession assumes a ledger role (STS query API signed by sigv4.py,
+# XML from STS over HTTPS parsed with xml.etree) and caches it in a 0600 file under a 0700 directory,
+# refreshed five minutes before expiry. Errors name the profile, role and AWS error code, never a secret.
+
+STS_VERSION = "2011-06-15"
+REFRESH_MARGIN = 300
+SESSION_SECONDS = 3600
+
+
+class CredentialError(Exception):
+    """kind is one of: unconfigured (the CLI or profile is missing), credentials_expired (the base
+    credential was refused), denied (STS refused this role or session name), network."""
+
+    def __init__(self, kind, detail=""):
+        super().__init__(f"{kind}: {detail}" if detail else kind)
+        self.kind = kind
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class Session:
+    credentials: sigv4.Credentials
+    expires: float
+
+    def fresh(self, now):
+        return self.expires - REFRESH_MARGIN > now
+
+
+def _epoch(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def base_credentials(profile, run=subprocess.run):
+    """The profile's credentials as the AWS CLI resolves them; never echoes the CLI's output on error."""
+    try:
+        done = run(["aws", "configure", "export-credentials", "--profile", profile, "--format", "process"],
+                   capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        raise CredentialError("unconfigured", "aws CLI not found") from None
+    except subprocess.TimeoutExpired:
+        raise CredentialError("network", f"export-credentials for profile {profile} timed out") from None
+    if done.returncode != 0:
+        stderr = done.stderr or ""
+        kind = "credentials_expired" if ("expired" in stderr.lower() or "login" in stderr.lower()) else "unconfigured"
+        raise CredentialError(kind, f"export-credentials failed for profile {profile} (exit {done.returncode})")
+    try:
+        data = json.loads(done.stdout)
+        return sigv4.Credentials(data["AccessKeyId"], data["SecretAccessKey"], data.get("SessionToken"))
+    except (ValueError, KeyError, TypeError):
+        raise CredentialError("unconfigured", f"export-credentials for profile {profile} returned no keys") from None
+
+
+def _sts_error_code(raw):
+    try:
+        node = ET.fromstring(raw).find(".//{*}Error/{*}Code")
+        return node.text if node is not None else ""
+    except ET.ParseError:
+        return ""
+
+
+def assume_role(base, role_arn, session_name, *, region, duration=SESSION_SECONDS,
+                opener=urllib.request.urlopen, now=time.time):
+    """STS AssumeRole signed with the base credentials. Returns a Session; raises CredentialError."""
+    url = f"https://sts.{region}.amazonaws.com/"
+    body = urllib.parse.urlencode({"Action": "AssumeRole", "Version": STS_VERSION, "RoleArn": role_arn,
+                                   "RoleSessionName": session_name,
+                                   "DurationSeconds": str(duration)}).encode("ascii")
+    headers = sigv4.sign("POST", url, {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
+                         body, region=region, service="sts", credentials=base)
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with opener(request, timeout=15) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as error:
+        code = _sts_error_code(error.read() or b"")
+        if code in {"ExpiredToken", "InvalidClientTokenId", "SignatureDoesNotMatch"}:
+            raise CredentialError("credentials_expired", f"{code} assuming {role_arn}") from None
+        raise CredentialError("denied", f"{code or error.code} assuming {role_arn} as {session_name}") from None
+    except (urllib.error.URLError, OSError) as error:
+        raise CredentialError("network", f"STS unreachable: {getattr(error, 'reason', error)}") from None
+    root = ET.fromstring(raw)
+    found = {name: root.find(f".//{{*}}Credentials/{{*}}{name}") for name in
+             ("AccessKeyId", "SecretAccessKey", "SessionToken", "Expiration")}
+    if any(node is None or not node.text for node in found.values()):
+        raise CredentialError("denied", f"AssumeRole on {role_arn} returned no credentials")
+    return Session(sigv4.Credentials(found["AccessKeyId"].text, found["SecretAccessKey"].text,
+                                     found["SessionToken"].text), _epoch(found["Expiration"].text))
+
+
+def _private_dir(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+class RoleSession:
+    """Role credentials for one (profile, role, session name), cached in cache_path (0600)."""
+
+    def __init__(self, profile, role_arn, session_name, *, region, cache_path=None,
+                 base=base_credentials, assume=assume_role, now=time.time):
+        self.profile, self.role_arn, self.session_name, self.region = profile, role_arn, session_name, region
+        self.cache_path = Path(cache_path) if cache_path else None
+        self._base, self._assume, self._now = base, assume, now
+        self._session = None
+
+    def _load(self):
+        if not self.cache_path or not self.cache_path.is_file():
+            return None
+        try:
+            data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            if data.get("role") != self.role_arn or data.get("session") != self.session_name:
+                return None
+            return Session(sigv4.Credentials(data["access_key"], data["secret_key"], data.get("session_token")),
+                           float(data["expires"]))
+        except (ValueError, KeyError, TypeError, OSError):
+            return None
+
+    def _save(self, session):
+        if not self.cache_path:
+            return
+        _private_dir(self.cache_path.parent)
+        record = {"role": self.role_arn, "session": self.session_name, "expires": session.expires,
+                  "access_key": session.credentials.access_key, "secret_key": session.credentials.secret_key,
+                  "session_token": session.credentials.session_token}
+        fd, temporary = tempfile.mkstemp(prefix=".creds-", dir=self.cache_path.parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(record, stream)
+        os.replace(temporary, self.cache_path)
+
+    def credentials(self):
+        now = self._now()
+        if self._session is None or not self._session.fresh(now):
+            cached = self._load()
+            if cached is not None and cached.fresh(now):
+                self._session = cached
+            else:
+                self._session = self._assume(self._base(self.profile), self.role_arn, self.session_name,
+                                             region=self.region)
+                self._save(self._session)
+        return self._session.credentials
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Server side: the control function's `import` command (design 13, M5)
+
+class Forbidden(Exception):
+    """HTTP 403: the caller is not a cos-ledger-controller session."""
+
+
+def handle_import(store, request, caller):
+    """One `import` command: (status, body). Only a controller role session may import; every item is
+    validated and scanned for secret shapes (design 9.5) before anything is written, and a rejected item
+    is reported in its own result without stopping the others."""
+    if not CONTROLLER_CALLER.fullmatch(caller or ""):
+        return 403, {"error": "forbidden", "detail": "import needs a cos-ledger-controller session"}
+    items = request.get("items") if isinstance(request, dict) else None
+    if request.get("type") != "import" or not isinstance(items, list) or not 1 <= len(items) <= MAX_OPERATIONS:
+        return 422, {"error": "rejected", "detail": f"an import carries 1 to {MAX_OPERATIONS} items"}
+    guard = request.get("guard")
+    if not valid_guard(guard):
+        return 422, {"error": "rejected", "detail": "guard is {task, source_sha256}"}
+    results, accepted, positions = [None] * len(items), [], []
+    for index, item in enumerate(items):
+        try:
+            if not isinstance(item, dict):
+                raise model.Rejected("an item is an object")
+            validate_item(item)
+            model.scan_secrets(item, "item")
+        except model.Rejected as error:
+            results[index] = {"status": "rejected", "reason": str(error)}
+            continue
+        accepted.append(item)
+        positions.append(index)
+    try:
+        if not guard_holds(store, guard):
+            return 200, {"results": [{"status": "changed"} for _item in items]}
+        for index, result in zip(positions, import_items(store, accepted, guard) if accepted else []):
+            results[index] = result
+    except model.Unavailable as error:
+        return 503, {"error": "unavailable", "kind": error.kind}
+    return 200, {"results": results}
+
+
+def function_url_event(store, event):
+    """A Lambda function URL event (payload v2.0) for the control function's import route -> its response.
+    The caller comes from requestContext.authorizer.iam (set by Lambda after SigV4), never from the body."""
+    context = event.get("requestContext") or {}
+    caller = ((context.get("authorizer") or {}).get("iam") or {}).get("userArn", "")
+    method = (context.get("http") or {}).get("method", "")
+    body = event.get("body") or ""
+    if event.get("isBase64Encoded"):
+        body = base64.b64decode(body).decode("utf-8")
+    if method != "POST":
+        status, payload = 405, {"error": "method"}
+    else:
+        try:
+            request = json.loads(body)
+        except ValueError:
+            request = None
+        if not isinstance(request, dict):
+            status, payload = 422, {"error": "rejected", "detail": "the body is a JSON object"}
+        else:
+            status, payload = handle_import(store, request, caller)
+    return {"statusCode": status, "headers": {"content-type": "application/json"},
+            "body": json.dumps(payload, ensure_ascii=False)}
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Client side: remote mode
+
+class BudgetSpent(Exception):
+    """This run reached --max-requests or --deadline; the next run continues (keys are idempotent)."""
+
+
+class Manifest:
+    """Items the server is known to hold, by key and digest, so the loop resends only what changed.
+    A key whose item differed on the server is remembered as a conflict with its digest, and a task the
+    guard refused as changed with its source sha256, so each is reported without a request until the
+    local file changes again.
+
+    commit() appends what the last request taught to <path>.log (one JSON line per entry, fsynced), so a
+    run killed at any point (TimeoutStartSec, shutdown, OOM) keeps every finished request (review B1).
+    save() folds the log into <path> atomically and then empties the log; replaying a log over a base
+    that already holds it is harmless."""
+
+    def __init__(self, path, target):
+        self.path, self.target = (Path(path) if path else None), target
+        self.held, self.conflicts, self.changed, self.imported = {}, {}, {}, {}
+        self.cursor = None
+        self.unsaved = []
+        if not self.path:
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
+            if isinstance(data, dict) and data.get("target") == target:
+                parts = [data.get(name, {}) for name in ("held", "conflicts", "changed", "imported")]
+                if all(isinstance(part, dict) for part in parts):
+                    self.held, self.conflicts, self.changed, self.imported = parts
+                    self.cursor = data.get("cursor") if isinstance(data.get("cursor"), str) else None
+        except (ValueError, OSError):
+            pass
+        try:
+            lines = self.log_path.read_text(encoding="utf-8").splitlines() if self.log_path.is_file() else []
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                self._apply(json.loads(line))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue   # a torn last line from a killed run
+
+    @property
+    def log_path(self):
+        return self.path.with_name(self.path.name + ".log")
+
+    def _apply(self, entry):
+        if entry["t"] != self.target:
+            return
+        if entry["s"] == "held":
+            self.held[entry["k"]] = entry["d"]
+            self.conflicts.pop(entry["k"], None)
+        elif entry["s"] == "conflict":
+            self.conflicts[entry["k"]] = {"digest": entry["d"], "held_by": entry.get("h")}
+        elif entry["s"] == "changed":
+            self.changed[entry["k"]] = entry["d"]
+        elif entry["s"] == "imported":
+            self.imported[entry["k"]] = entry["d"]
+        elif entry["s"] == "cursor":
+            self.cursor = entry["k"] if isinstance(entry["k"], str) else None
+
+    def _note(self, entry):
+        self._apply(entry)
+        self.unsaved.append(entry)
+
+    def done(self, task_id, source_sha):
+        """"imported" or "changed" when the task was imported whole, or refused as changed, from these
+        very task.json bytes; None otherwise."""
+        if self.imported.get(task_id) == source_sha:
+            return "imported"
+        return "changed" if self.changed.get(task_id) == source_sha else None
+
+    def record_imported(self, task_id, source_sha):
+        self._note({"t": self.target, "s": "imported", "k": task_id, "d": source_sha})
+        self.commit()
+
+    def record_cursor(self, task_id):
+        if task_id != self.cursor:
+            self._note({"t": self.target, "s": "cursor", "k": task_id})
+
+    def changed_task(self, guard):
+        return bool(guard) and self.changed.get(guard["task"]) == guard["source_sha256"]
+
+    def record_changed(self, guard):
+        self._note({"t": self.target, "s": "changed", "k": guard["task"], "d": guard["source_sha256"]})
+
+    def commit(self):
+        if not self.path or not self.unsaved:
+            self.unsaved = []
+            return
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(self.log_path, "a+", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            if stream.tell():   # end a torn line from a killed run, so this append stays readable (N-c)
+                stream.seek(stream.tell() - 1)
+                if stream.read(1) != "\n":
+                    stream.write("\n")
+            stream.write("".join(json.dumps(entry, separators=(",", ":")) + "\n" for entry in self.unsaved))
+            stream.flush()
+            os.fsync(stream.fileno())
+        self.unsaved = []
+
+    @staticmethod
+    def key(item):
+        return item["pk"] + "\t" + item["sk"]
+
+    @staticmethod
+    def digest(item):
+        return hashlib.sha256(model.canonical(item).encode("utf-8")).hexdigest()[:32]
+
+    def known(self, item):
+        key, digest = self.key(item), self.digest(item)
+        if self.held.get(key) == digest:
+            return {"status": "existing", "same": True, "held_by": None}
+        conflict = self.conflicts.get(key)
+        if conflict and conflict.get("digest") == digest:
+            return {"status": "existing", "same": False, "held_by": conflict.get("held_by")}
+        return None
+
+    def record(self, item, result):
+        key, digest = self.key(item), self.digest(item)
+        if result["status"] == "added" or (result["status"] == "existing" and result["same"]):
+            self._note({"t": self.target, "s": "held", "k": key, "d": digest})
+        elif result["status"] == "existing":
+            self._note({"t": self.target, "s": "conflict", "k": key, "d": digest, "h": result.get("held_by")})
+
+    def save(self):
+        if not self.path:
+            return
+        self.commit()
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".manifest-", dir=self.path.parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump({"schema": 3, "target": self.target, "held": self.held, "conflicts": self.conflicts,
+                       "changed": self.changed, "imported": self.imported, "cursor": self.cursor},
+                      stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, self.path)
+        with open(self.log_path, "w", encoding="utf-8"):
+            pass
+
+
+class RemoteSink:
+    """Sends items to the control function's `import` command, SigV4-signed with role credentials.
+
+    credentials: an object with .credentials() -> sigv4.Credentials (RoleSession).
+    Errors: Forbidden (403, the role may not import), model.Rejected (4xx), model.Unavailable after
+    RETRIES retries of 429/5xx/network (or when the budget ends while retrying), BudgetSpent once
+    max_requests requests were sent or `deadline` seconds have passed since the sink was made (keep it
+    well under the unit's TimeoutStartSec, review B1)."""
+
+    def __init__(self, url, credentials, *, region, manifest=None, max_requests=None, pace=0.0, deadline=None,
+                 opener=urllib.request.urlopen, sleep=time.sleep, clock=time.monotonic):
+        self.url, self.credentials, self.region = url, credentials, region
+        self.manifest = manifest or Manifest(None, url)
+        self.max_requests, self.pace, self.opener, self.sleep = max_requests, pace, opener, sleep
+        self.deadline, self.clock, self.started = deadline, clock, clock()
+        self.requests, self.sent, self.cached, self.added, self.withheld = 0, 0, 0, 0, 0
+
+    def budget_left(self):
+        if self.max_requests is not None and self.requests >= self.max_requests:
+            return False
+        return self.deadline is None or self.clock() - self.started < self.deadline
+
+    def _post(self, payload):
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        kind = None
+        for attempt in range(RETRIES + 1):
+            if self.requests and self.pace:
+                self.sleep(self.pace)
+            if not self.budget_left():
+                if kind:   # the service was failing: surface it rather than end the run quietly (review N3)
+                    raise model.Unavailable(kind, "control function failing when the run budget ended")
+                raise BudgetSpent(self.requests)
+            headers = sigv4.sign("POST", self.url, {"Content-Type": "application/json"}, data,
+                                 region=self.region, service="lambda", credentials=self.credentials.credentials())
+            request = urllib.request.Request(self.url, data=data, headers=headers, method="POST")
+            self.requests += 1
+            try:
+                with self.opener(request, timeout=30) as response:
+                    answer = json.loads(response.read() or b"{}")
+                if isinstance(answer, dict):
+                    return answer
+                kind = "network"
+            except urllib.error.HTTPError as error:
+                try:
+                    body = json.loads(error.read() or b"{}")
+                except ValueError:
+                    body = {}
+                if error.code == 403:
+                    raise Forbidden(body.get("detail") or body.get("Message") or "forbidden") from None
+                if error.code == 503 and body.get("error") == "not_deployed":
+                    raise model.Unavailable("unconfigured", "the control function is not deployed") from None
+                if error.code not in {429, 500, 502, 503, 504}:
+                    raise model.Rejected(f"HTTP {error.code}: {body.get('detail') or body.get('error') or ''}") from None
+                kind = "throttled" if error.code == 429 or body.get("kind") == "throttled" else "network"
+            except (urllib.error.URLError, OSError, socket.timeout, http.client.HTTPException, ValueError):
+                kind = "network"
+            if attempt < RETRIES:
+                self.sleep(min(8.0, 2 ** attempt) * (0.5 + random_fraction()))
+        raise model.Unavailable(kind, f"control function after {RETRIES} retries")
+
+    def __call__(self, items, guard=None):
+        if self.manifest.changed_task(guard):
+            return [{"status": "changed"} for _item in items]
+        results = [None] * len(items)
+        outgoing = []
+        for index, item in enumerate(items):
+            known = self.manifest.known(item)
+            if known is not None:
+                results[index] = known
+                self.cached += 1
+                continue
+            try:
+                validate_item(item)
+                model.scan_secrets(item, "item")   # a blocked value never leaves the host (design 9.5)
+            except model.Rejected as error:
+                results[index] = {"status": "rejected", "reason": str(error)}
+                self.withheld += 1
+                continue
+            outgoing.append(index)
+        position = 0
+        for chunk in _chunks([items[index] for index in outgoing]):
+            indexes = outgoing[position:position + len(chunk)]
+            position += len(chunk)
+            response = self._post({"type": "import", "items": chunk, **({"guard": guard} if guard else {})})
+            answers = response.get("results")
+            if not isinstance(answers, list) or len(answers) != len(chunk) or not all(
+                    isinstance(answer, dict) and "status" in answer for answer in answers):
+                raise model.Rejected("the import response does not answer every item")
+            self.sent += len(chunk)
+            if any(answer["status"] == "changed" for answer in answers):
+                self.manifest.record_changed(guard)
+                self.manifest.commit()
+                return [{"status": "changed"} for _item in items]
+            for index, item, result in zip(indexes, chunk, answers):
+                results[index] = result
+                self.manifest.record(item, result)
+                self.added += result.get("status") == "added"
+            self.manifest.commit()
+        return results
+
+
+def random_fraction():
+    return int.from_bytes(os.urandom(2), "big") / 65535
+
+
+def load_remote_config(path, hostname=None):
+    """The cos-ledger-client config (design 4.4), checked to fail closed: a work boundary or a work host
+    never reaches AWS."""
+    try:
+        config = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise model.Unavailable("unconfigured", f"{path}: {error.__class__.__name__}") from None
+    if not isinstance(config, dict) or config.get("boundary") != "personal":
+        raise model.Unavailable("unconfigured", "remote import needs boundary personal")
+    host = (hostname if hostname is not None else socket.gethostname().split(".")[0]).lower()
+    if host in DENIED_HOSTS:
+        raise model.Unavailable("unconfigured", f"host {host} never reaches the personal ledger")
+    for field in ("region", "source_profile", "session_name"):
+        if not isinstance(config.get(field), str) or not config[field]:
+            raise model.Unavailable("unconfigured", f"config has no {field}")
+    # The session name is the fleet user's own name: the deployed controller trust allows
+    # RoleSessionName = ${aws:username} only (home-monitor cos-ledger.tf), so on pro-dev it is "pro-dev".
+    urls, roles = config.get("urls"), config.get("roles")
+    if not isinstance(urls, dict) or not isinstance(roles, dict) or not isinstance(urls.get("control"), str) \
+            or not isinstance(roles.get("controller"), str):
+        raise model.Unavailable("unconfigured", "config has no control URL or controller role")
+    # Checked before any credential is fetched or any signed request leaves the host (review B3): the
+    # region goes into the STS URL and the control URL receives the session token.
+    region = config["region"]
+    if not REGION.fullmatch(region):
+        raise model.Unavailable("unconfigured", "config region is not an AWS region name")
+    parts = urllib.parse.urlsplit(urls["control"])
+    try:
+        parts.port
+    except ValueError:
+        raise model.Unavailable("unconfigured", "control URL has a malformed port") from None
+    host_pattern = FUNCTION_URL_HOST.replace("{region}", re.escape(region))
+    if (parts.scheme != "https" or parts.username or parts.password or parts.port or parts.query
+            or parts.fragment or parts.path not in ("", "/") or not re.fullmatch(host_pattern, parts.hostname or "")):
+        raise model.Unavailable("unconfigured", "control URL is not an https Lambda function URL in the region")
+    if not CONTROLLER_ROLE_ARN.fullmatch(roles["controller"]):
+        raise model.Unavailable("unconfigured", "controller role is not cos-ledger-controller")
+    return config
+
+
+def remote_import(root, sink, *, ttl=None, loop=False, now=None, quiet_seconds=LOOP_QUIET_SECONDS):
+    """Run the importer through a RemoteSink. Returns the receipt; complete is False when the run stopped
+    at its request or time budget (the next run continues). loop=True selects the shadow loop's tasks
+    (Importer). The manifest is committed after every request; save() only compacts it."""
+    importer = Importer(None, None, sink=sink, ttl=ttl, loop=loop, now=now, quiet_seconds=quiet_seconds,
+                        manifest=sink.manifest, stop=lambda: not sink.budget_left())
+    complete = True
+    try:
+        receipt = importer.run(root)
+    except BudgetSpent:
+        complete = False
+        receipt = importer.receipt(None)
+    finally:
+        sink.manifest.save()
+    receipt.update({"complete": complete, "requests": sink.requests, "sent": sink.sent, "cached": sink.cached,
+                    "withheld": sink.withheld, "server_added": sink.added})
+    return receipt
+
+
+def open_remote(spec, args):
+    config = load_remote_config(spec[len("remote:"):])
+    state = Path(os.environ.get("COS_LEDGER_STATE") or "~/.local/state/cos-ledger").expanduser()
+    session = RoleSession(config["source_profile"], config["roles"]["controller"], config["session_name"],
+                                    region=config["region"], cache_path=state / "creds" / "import.json")
+    manifest = Manifest(args.manifest or state / "import-manifest.json", config["urls"]["control"])
+    return RemoteSink(config["urls"]["control"], session, region=config["region"], manifest=manifest,
+                      max_requests=args.max_requests, pace=args.pace, deadline=args.deadline)
 
 
 def main(argv=None):
@@ -320,15 +1069,39 @@ def main(argv=None):
     cli.add_argument("--to", required=True)
     cli.add_argument("--blobs")
     cli.add_argument("--receipt")
+    cli.add_argument("--manifest", help="remote mode: items the server holds (default <state>/import-manifest.json)")
+    cli.add_argument("--max-requests", type=int, default=None, help="remote mode: stop after this many requests")
+    cli.add_argument("--pace", type=float, default=4.0,
+                     help="remote mode: seconds between requests (100 items / 4 s = 25 writes/s, design 8.4)")
+    cli.add_argument("--deadline", type=float, default=None,
+                     help="remote mode: stop starting requests after this many seconds (under TimeoutStartSec)")
+    cli.add_argument("--loop", action="store_true",
+                     help="remote mode: the shadow loop: only quiescent terminal tasks, no shared mutable items")
+    cli.add_argument("--ttl-seconds", type=int, default=None,
+                     help="stamp ttl = now + N on every item (smoke namespace, design 4.6)")
     args = cli.parse_args(argv)
-    store = open_store(args.to)
-    blob_dir = args.blobs or str(Path(args.to[len("sqlite:"):]).expanduser().parent / "blobs")
-    receipt = import_ledger(Path(args.source), store, blob_dir)
+    ttl = int(time.time()) + args.ttl_seconds if args.ttl_seconds else None
+    if args.to.startswith("remote:"):
+        try:
+            sink = open_remote(args.to, args)
+            receipt = remote_import(Path(args.source), sink, ttl=ttl, loop=args.loop)
+        except (model.Unavailable, model.Rejected, Forbidden, CredentialError) as error:
+            print(json.dumps({"error": error.__class__.__name__, "detail": str(error)}), file=sys.stderr)
+            return 2
+    else:
+        store = open_store(args.to)
+        blob_dir = args.blobs or str(Path(args.to[len("sqlite:"):]).expanduser().parent / "blobs")
+        receipt = Importer(store, blob_dir, ttl=ttl).run(Path(args.source))
     text = json.dumps(receipt, indent=2, ensure_ascii=False)
     if args.receipt:
         Path(args.receipt).write_text(text + "\n", encoding="utf-8")
-    print(json.dumps({key: receipt[key] for key in ("tasks", "added", "existing")} |
-                     {"conflicts": len(receipt["conflicts"]), "errors": len(receipt["errors"])}))
+    summary = {key: receipt[key] for key in ("tasks", "added", "existing")}
+    summary |= {"conflicts": len(receipt["conflicts"]), "errors": len(receipt["errors"]),
+                "skipped_live": receipt["skipped_live"], "changed_after_import": len(receipt["changed_after_import"]),
+                "skipped_error": len(receipt["skipped_error"]), "already_imported": receipt["already_imported"]}
+    summary |= {key: receipt[key] for key in ("complete", "requests", "sent", "cached", "server_added")
+                if key in receipt}
+    print(json.dumps(summary))
     return 0 if not receipt["errors"] else 1
 
 
