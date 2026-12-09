@@ -42,6 +42,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 import ledger_model as model
 
@@ -53,6 +54,7 @@ BACKENDS = ("files", "dual")
 PROTOCOL = 1
 TIMEOUT = 2.0                 # design 12: 2 s connect timeout; here it bounds the whole call
 BREAKER_SECONDS = 60          # design 12: 60 s circuit breaker
+BUSY_PARK = 5                 # an entry the kernel answers busy this many times is parked
 PROCESS_BUDGET = 2.0          # a command is never slowed by more than this, however many writes it makes
 DENIED_HOSTS = frozenset({"dgyk09tw31", "sh1-dev-instance-1"})   # design 4.4
 REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]")
@@ -337,7 +339,8 @@ def open_inproc(config):
         event = {"version": "2.0", "rawPath": "/", "body": request.data.decode("utf-8"), "isBase64Encoded": False,
                  "requestContext": {"http": {"method": request.get_method()},
                                     "authorizer": {"iam": {"userArn": INPROC_CALLER, "accountId": INPROC_ACCOUNT}}}}
-        answer = lambda_handler.handle(event, role=functions[request.full_url], store=store, log=lambda _line: None)
+        answer = lambda_handler.handle(event, role=functions[request.full_url], store=store, log=lambda _line: None,
+                                       account=INPROC_ACCOUNT)
         if answer["statusCode"] != 200:
             raise urllib.error.HTTPError(request.full_url, answer["statusCode"], "error", {},
                                          io.BytesIO(answer["body"].encode("utf-8")))
@@ -444,6 +447,10 @@ class Outbox:
     def read(self, name):
         return read_json(self.dir / name)
 
+    def rewrite(self, name, entry):
+        """Replace a queued entry in place (same name, so it keeps its place in the queue)."""
+        write_private(self.dir / name, entry, sort_keys=False)
+
     def remove(self, name):
         with contextlib.suppress(FileNotFoundError):
             (self.dir / name).unlink()
@@ -495,10 +502,25 @@ def drain(outbox, remote, breaker, *, deadline=None, blocking=False, clock=time.
                 summary["parked"] += 1
                 continue
             try:
-                result = remote.call(entry["function"], entry["op"], deadline=deadline, **entry["arguments"])
+                try:
+                    result = remote.call(entry["function"], entry["op"], deadline=deadline, **entry["arguments"])
+                except (model.Conflict, model.Rejected) as error:
+                    if not (isinstance(entry.get("fallback"), dict) and _wants_snapshot(error)):
+                        raise
+                    result = remote.call(entry["function"], entry["op"], deadline=deadline, **entry["fallback"])
+                    summary["resynced"] = summary.get("resynced", 0) + 1
             except model.Unavailable as error:
                 breaker.trip(error.kind)
                 summary["stopped"] = "unavailable:" + error.kind
+                if error.kind == "busy":
+                    # The kernel answers busy when a write kept failing its conditions; a condition that
+                    # fails every time (an index item the plan does not expect) must not hold the queue.
+                    entry["busy"] = entry.get("busy", 0) + 1
+                    if entry["busy"] >= BUSY_PARK:
+                        outbox.park(name, f"Unavailable: busy {entry['busy']} times")
+                        summary["parked"] += 1
+                    else:
+                        outbox.rewrite(name, entry)
                 break
             except (model.LedgerError, Forbidden) as error:
                 outbox.park(name, f"{type(error).__name__}: {error}")
@@ -534,9 +556,49 @@ _SPENT = {"seconds": 0.0}   # network time this process has spent on the mirror
 
 
 def mirror_request(before_raw, after_raw, command):
-    """The submit request that mirrors one files write, or None when nothing changed. Filled in by the
-    dual-write transport (question-1)."""
-    raise NotImplementedError
+    """The outbox entry that mirrors one files write of a task (design 13 M6), or None when the bytes did not
+    change. The request is the kernel's `mirror` command (ledger_core.plan_mirror) over the control
+    function's submit: the change the files write made (model.mirror_changes of the parsed before and after
+    task.json), the tasks.py command's name and the before and after digests. The request id is fixed when
+    the entry is queued, so every resend of the entry is idempotent (REQ#). The actor is the task's owner
+    before the write (the controller that wrote it); the control function accepts it only from that
+    controller's own session. `fallback` carries the whole task instead of the change; drain() sends it when
+    the service lacks the task or holds it in another state."""
+    if before_raw == after_raw:
+        return None
+    after = json.loads(after_raw)
+    before = json.loads(before_raw) if before_raw else {}
+    task_id, owner = after["id"], (before or after).get("owner") or ""
+    before_sha = model.task_digest(before) if before else None
+    after_sha = model.task_digest(after)
+    request_id = "m6-" + uuid.uuid4().hex
+    common = {"source": command or "unknown", "before_sha256": before_sha, "after_sha256": after_sha}
+    if before:
+        try:
+            changes, history = model.mirror_changes(before, after)
+            payload = {**common, "event": {"at": after.get("updated_at") or "", "changes": changes,
+                                           "history": history}}
+        except model.Rejected:   # e.g. history rewritten: let the kernel judge the whole task
+            payload = {**common, "snapshot": after}
+    else:
+        payload = {**common, "snapshot": after}
+
+    def command_for(body, rid):
+        return {"command": {"type": "mirror", "task_id": task_id, "request_id": rid, "actor": owner,
+                            "payload": body}}
+    entry = {"v": 1, "function": "control", "op": "submit", "request_id": request_id, "task_id": task_id,
+             "owner": owner, "arguments": command_for(payload, request_id)}
+    if before:
+        # Its own request id: a replay of the event after a committed snapshot must not meet the snapshot's
+        # REQ# digest (it finds the service already at after_sha256 and is a no-op instead).
+        entry["fallback"] = command_for({**common, "snapshot": after}, request_id + "-s")
+    return entry
+
+
+def _wants_snapshot(error):
+    if isinstance(error, model.Conflict):
+        return error.reason == "mirror_diverged"
+    return isinstance(error, model.Rejected) and "unknown task" in str(error)
 
 
 class Mirror:

@@ -269,6 +269,39 @@ class LocalStateTests(unittest.TestCase):
         self.assertIn("bad day", record["parked"])
         self.assertTrue(self.breaker.allows())
 
+    def test_an_entry_answered_busy_again_and_again_is_parked_in_the_end(self):
+        for n in range(2):
+            self.outbox.put(self.entry(n))
+        first = self.outbox.names()[0]
+        busy = (503, {"error": "unavailable", "kind": "busy"})
+        for attempt in range(1, client.BUSY_PARK):
+            summary = client.drain(self.outbox, remote(Service([busy])), self.breaker)
+            self.assertEqual((summary["parked"], summary["left"]), (0, 2))
+            self.assertEqual((self.outbox.names()[0], self.outbox.read(first)["busy"]), (first, attempt))
+            self.now += client.BREAKER_SECONDS
+        summary = client.drain(self.outbox, remote(Service([busy])), self.breaker)
+        self.assertEqual((summary["parked"], summary["left"]), (1, 1))
+        self.assertIn("busy", json.loads((self.outbox.parked_dir / first).read_text())["parked"])
+        self.now += client.BREAKER_SECONDS
+        service = Service()
+        client.drain(self.outbox, remote(service), self.breaker)
+        self.assertEqual(self.sent_texts(service), ["line 1"])
+
+    def test_a_snapshot_fallback_is_sent_when_the_service_lacks_the_task_or_diverged(self):
+        entry = {**self.entry(0), "op": "submit", "arguments": {"command": {"request_id": "e"}},
+                 "fallback": {"command": {"request_id": "e-s"}}}
+        for answer in ((422, {"error": "rejected", "detail": "unknown task"}),
+                       (409, {"error": "conflict", "reason": "mirror_diverged", "current_seq": 4})):
+            self.outbox.put(entry)
+            service = Service([answer, (200, {"result": {"seq": 5}})])
+            summary = client.drain(self.outbox, remote(service), self.breaker)
+            sent = [json.loads(request.data)["command"]["request_id"] for request, _ in service.requests]
+            self.assertEqual((sent, summary["resynced"], summary["left"]), (["e", "e-s"], 1, 0))
+        self.outbox.put(entry)   # any other refusal is parked without the fallback
+        service = Service([(409, {"error": "conflict", "reason": "cancelled", "current_seq": None})])
+        self.assertEqual(client.drain(self.outbox, remote(service), self.breaker)["parked"], 1)
+        self.assertEqual(len(service.requests), 1)
+
     def test_the_deadline_stops_a_drain_between_requests(self):
         for n in range(3):
             self.outbox.put(self.entry(n))
