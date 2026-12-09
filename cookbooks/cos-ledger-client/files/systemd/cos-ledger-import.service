@@ -1,0 +1,14 @@
+[Unit]
+Description=cos-ledger shadow import (files ledger -> control function, design 5898e407e00a4d22 M5)
+Documentation=https://github.com/shin1ohno/setup/tree/main/cookbooks/cos-ledger-client
+
+[Service]
+Type=oneshot
+# Files stay authoritative (M5 shadow): the importer only reads the state directory and puts absent
+# items through the control function. The manifest makes an unchanged ledger send nothing; --max-requests
+# bounds one run (60 requests x 100 items, paced 4 s), and the next run continues where it stopped.
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -B %h/.agents/skills/chief-of-staff/scripts/ledger_import.py --from %h/.local/state/chief-of-staff --to remote:%h/.config/cos-ledger/config.json --max-requests 60 --receipt %h/.local/state/cos-ledger/import-receipt.json
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=290

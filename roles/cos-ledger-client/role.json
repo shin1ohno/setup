@@ -1,0 +1,15 @@
+{
+  "name": "cos-ledger-client",
+  "platforms": [
+    "lxc"
+  ],
+  "cardinality": "n",
+  "movable": false,
+  "order": 120,
+  "params": {},
+  "secrets": {
+    "fleet": [
+      "/cos-ledger/client-config"
+    ]
+  }
+}
