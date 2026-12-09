@@ -1034,6 +1034,15 @@ jobs:
           echo "the remote-inproc DynamoDB Local fixture did not run every case" >&2
           exit 1
         fi
+        # The Lambda handler (lambda_handler.py): every role, route and error code, and the importer client
+        # straight into the handler, on DynamoDB Local; same "every case ran" rule.
+        handler="$RUNNER_TEMP/ledger-lambda-handler-dynamodb.log"
+        python3 -m unittest -v test_lambda_handler.DynamoHandler test_lambda_handler.DynamoImporterThroughHandler \
+          2>&1 | tee "$handler"
+        if ! grep -qE '^Ran [1-9][0-9]* tests? in ' "$handler" || ! grep -qx 'OK' "$handler"; then
+          echo "the Lambda handler DynamoDB Local fixture did not run every case" >&2
+          exit 1
+        fi
 
     # TMPDIR stays the runner's default (/tmp). SqliteItemStore refuses a ledger directory with a
     # group- or world-accessible ancestor inside $HOME, and $RUNNER_TEMP lies under /home/runner, so
