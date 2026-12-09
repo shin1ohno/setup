@@ -16,7 +16,7 @@
 #       caller's AWS credentials; CI uses the OIDC reader role, which may read
 #       /host-registry/* only). Without them the stub answers a placeholder,
 #       which the JSON-parsing readers (ssh-keys) refuse.
-#   test/fleet/equivalence.sh compare <a.json> <b.json>
+#   test/fleet/equivalence.sh compare <a.json> <b.json> [<entry>]
 #       (a) the resource multiset `type[name] action`, (b) their order; a
 #       resource test/fleet/order-exceptions.json lists may move only across
 #       the resources its may_cross names, (c) the node attributes, (d) a
@@ -24,7 +24,15 @@
 #       resource its guards (only_if, not_if), notifications, subscriptions
 #       and mode, owner, group, user and cwd. A Unix time in seconds inside
 #       a name or a content is masked. Prints every difference; exit 1 when
-#       there is one.
+#       there is one. With <entry> (base against head), a content change
+#       test/fleet/expected-content-changes.json declares for that entry
+#       (owner decision 2026-12-10, S5 role-equivalence) is accepted as
+#       exactly its declared base and head digests; a declaration that
+#       matches no difference, or a malformed file, is itself a difference
+#       (test/fleet/expected_changes.rb).
+#   test/fleet/equivalence.sh declarations <entry>...
+#       the declarations file is well formed and every declaration naming one
+#       entry names one of the entries this run compared.
 #   test/fleet/equivalence.sh gates <a.json> (with-aws | no-aws)
 #       with-aws: every gate answered ok (a stub that stopped answering, or a
 #       gate skipped as already satisfied, would hide the gated resources in
@@ -122,8 +130,11 @@ run() { # tree entry outdir label [--no-aws]
   [[ "$(cat "$out/$label.exit")" == "0" && -s "$out/$label.json" ]]
 }
 
-compare() { # a.json b.json
-  ruby -EUTF-8:UTF-8 -rjson -rdigest - "$1" "$2" "$here/order-exceptions.json" <<'RUBY'
+compare() { # a.json b.json [entry]
+  # With an entry (the base against the head of that entry), the content
+  # changes test/fleet/expected-content-changes.json declares for it are
+  # accepted; without one (head against head, a negative control) none is.
+  ruby -EUTF-8:UTF-8 -rjson -rdigest - "$1" "$2" "$here/order-exceptions.json" "${3:-}" "${FLEET_EQUIV_EXPECTED:-$here/expected-content-changes.json}" "$here/expected_changes.rb" <<'RUBY'
 a, b = ARGV[0, 2].map { |f| JSON.parse(File.read(f)) }
 exc = JSON.parse(File.read(ARGV[2]))["order_exceptions"]
 skip = exc.map { |e| "#{e["resource"]} #{e["action"]}" }
@@ -160,11 +171,26 @@ na, nb = flat.(a["node"]).to_h, flat.(b["node"]).to_h
 (na.keys | nb.keys).sort.each { |k| diffs << "(c) node #{k}: #{na[k] || "-"} vs #{nb[k] || "-"}" unless na[k] == nb[k] }
 dig = ->(d) { d["resources"].select { |r| r.key?("content") }.map { |r| [vol.("#{r["type"]}[#{r["name"]}]"), Digest::SHA256.hexdigest(vol.(r["content"]))] }.tally }
 da, db = dig.(a), dig.(b)
-(da.keys | db.keys).each { |k| diffs << "(d) content #{k[0]}: #{k[1][0, 12]} #{da[k] || 0} vs #{db[k] || 0}" unless da[k] == db[k] }
+# Content changes a pull request declares (expected_changes.rb): exactly the
+# declared (entry, resource, base digest, head digest) pairs are accepted; a
+# declaration that matches nothing, or a malformed file, is a difference.
+accepted, notes = {}, []
+entry = ARGV[3].to_s
+unless entry.empty?
+  require ARGV[5]
+  begin
+    accepted, notes, stale = ExpectedChanges.apply(ExpectedChanges.load(ARGV[4]), entry, da, db)
+    stale.each { |m| diffs << "(d) #{m}" }
+  rescue ExpectedChanges::Malformed => e
+    diffs << "(d) expected-content-changes.json is malformed: #{e.message}"
+  end
+end
+(da.keys | db.keys).each { |k| diffs << "(d) content #{k[0]}: #{k[1][0, 12]} #{da[k] || 0} vs #{db[k] || 0}" unless da[k] == db[k] || accepted[k] }
 meta = ->(d) { d["resources"].map { |r| [vol.("#{r["type"]}[#{r["name"]}]"), vol.(JSON.generate(r["meta"] || {}))] }.tally }
 ma, mb = meta.(a), meta.(b)
 (ma.keys | mb.keys).each { |k| diffs << "(e) guards/notifications/permissions #{k[0]}: #{k[1][0, 160]} #{ma[k] || 0} vs #{mb[k] || 0}" unless ma[k] == mb[k] }
 puts "compare: #{ia.size} vs #{ib.size} resources, #{na.size} node paths, #{da.size} contents, #{ma.size} guard/permission sets"
+notes.each { |n| puts "NOTE #{n}" }
 diffs.each { |d| puts "DIFF #{d}" }
 puts(diffs.empty? ? "EQUAL" : "DIFFERENT: #{diffs.size}")
 exit(diffs.empty? ? 0 : 1)
@@ -218,7 +244,7 @@ entry() { # base head entry outdir
   gates "$out/head-no-aws.json" no-aws || fail=1
   branch "$out/base.json" "$out/base.log" || fail=1
   branch "$out/head.json" "$out/head.log" || fail=1
-  echo "== base vs head ($e)"; compare "$out/base.json" "$out/head.json" || fail=1
+  echo "== base vs head ($e)"; compare "$out/base.json" "$out/head.json" "$e" || fail=1
   echo "== head vs head ($e)"; compare "$out/head.json" "$out/head-again.json" || fail=1
   echo "distinct resources executed: base $(count "$out/base.log"), head $(count "$out/head.log")"
   echo "::group::distinct resources executed by head ($e)"; list "$out/head.log"; echo "::endgroup::"
@@ -283,7 +309,7 @@ privileged() { # base head entry outdir
     if grep -q 'lxc-mask-unsupported-units: privileged CT' "$out/$l.log"; then echo "branch $l: privileged CT -> OK"
     else echo "branch $l: no privileged-CT log line -> FAIL"; fail=1; fi
   done
-  echo "== base vs head, privileged CT ($e)"; compare "$out/base.json" "$out/head.json" || fail=1
+  echo "== base vs head, privileged CT ($e)"; compare "$out/base.json" "$out/head.json" "$e" || fail=1
   return $fail
 }
 
@@ -309,6 +335,7 @@ RUBY
 cmd="${1:-}"; shift || true
 case "$cmd" in
   run|compare|gates|branch|list|entry|control|privileged) "$cmd" "$@" ;;
+  declarations) ruby -EUTF-8:UTF-8 "$here/expected_changes.rb" check "${FLEET_EQUIV_EXPECTED:-$here/expected-content-changes.json}" "$@" ;;
   privileged-control) privileged_control "$@" ;;
   fetch-registry) fetch_registry "$@" ;;
   count) count "$@" ;;

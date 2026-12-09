@@ -2,6 +2,8 @@
 
 **Status**: Proposed (2026-09-07、adversarial 設計レビュー + 実装 diff レビュー反映済み — `0009-review-design.md`, `0009-review-diff.md`) — supersedes the time-only stamp of ADR 0006 (ADR 0006 の二段階カデンス自体は維持)
 
+**Amended**: 2026-12-09（role split phase 5、末尾の Amendment 1: 成功証跡のキーに inventory digest と machine key を追加）
+
 ## Context
 
 ADR 0006 は `mitamae-runner.sh` に「drift>0 なら即 converge、drift==0 なら reconcile 窓まで
@@ -202,3 +204,38 @@ CI の `syntax-check` job（ubuntu）でこのスクリプトを実行する。
 | D6 | gate 引継ぎテストが実装を消しても PASS、陳腐化した pass が残る | 採用 | 2 台目 canary を 3 秒遅延させ途中 publish を実観測するテスト。`auto_mitamae_canary_gate_timestamp_seconds` を新設し `AutoMitamaeCanaryGateStale`（15 分）で陳腐化を検出 |
 | D7 | gate 引継ぎは tmp_out に持てば小さい | 採用 | 上記 D4 |
 | D8 | 「sshd が env を落とす」は設定上の裏付けなし | 採用 | `SSH_CONNECTION` が設定されていれば override を unset（forced-command を含む全 ssh セッション）。コメントを訂正。ハーネスに ssh セッション模擬 |
+
+## Amendment 1（2026-12-09、role split phase 5 step 5.1）: 証跡のキーは SHA・inventory digest・machine key
+
+`hosts.json` の行を持たないマシンは、entry recipe ではなく `converge.rb` で収束します。適用内容は commit と、
+その commit の `fleet/pin.json` が指す inventory 本文と、マシンのキーで決まります。そこで runner は
+`converge <sha> <key>` を受け付け、成功証跡にもこの 3 つを記録します。
+
+状態ファイルに 2 行を追加します。
+
+```
+last_success_role=converge            （従来の pve/<x>.rb も有効）
+last_success_inventory=<64hex>        （従来形式では空）
+last_success_machine=<key>            （従来形式では空）
+```
+
+`up_to_date` の条件 2 は、`last_success_sha` と `last_success_role` に加えて `last_success_inventory` が pin の digest、
+`last_success_machine` が引数のキーと一致することです。従来形式では両辺とも空なので、判定は変わりません。
+
+- **slice の digest をキーにしない理由**: pin は commit に含まれるので、同じ SHA なら同じ本文です。SHA・本文の digest・
+  キーが決まれば slice も決まり、runner に Ruby は要りません。slice の digest は `converge.rb` が
+  `/var/lib/fleet/applied.json` に記録します。
+- **応答**: 本文を受理した応答には `inventory=<64hex> machine=<key> source=stdin|cache` が付き、`success` と `up_to_date`
+  には `verified_inventory=<64hex>` も付きます。既存のフィールドは変わりません。
+- **拒否**: `pin_missing`、`inventory_mismatch`、`inventory_missing`、`inventory_unsupported`、`inventory_invalid`、
+  `identity_mismatch`、`legacy_row_present` は、いずれも mitamae を呼ぶ前に返ります。状態ファイルは変わりません。
+- **従来形式の制限**: `pve/<x>.rb <sha>` は、その SHA の `hosts.json` に、role が一致し `host` がこのマシンのアドレスである
+  行があるときだけ動きます。
+- **`jq` への依存**: 本編は runner に `jq` を足さない方針でした。状態ファイルは今も `key=value` のままですが、`hosts.json` と
+  pin を読むために `jq` が必要です。稼働中の全 CT と PVE ホストに `jq` があることを確認しました（2026-12-09）。
+- **移行**: 以前の状態ファイルには追加の 2 行がありませんが、従来形式のコマンドには有効なので、runner の更新だけでは余分な
+  converge は起きません。
+- **Rollback**: 以前の runner は追加の 2 行を未知のキーと読み、記録全体を無効にします。そのためホストは 1 回だけ余分に
+  converge します。`hosts.json` から行を消した後に戻す場合は、先に行を戻します。以前の runner は `converge` を拒否するためです。
+
+orchestrator 側の gate（converge のときに `inventory` と `machine` も照合する）は step 5.2 で変更します。
