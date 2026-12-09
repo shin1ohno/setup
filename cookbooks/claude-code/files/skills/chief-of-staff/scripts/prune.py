@@ -719,12 +719,16 @@ class Names:
         self.home = str(Path.home())
         self.work = str(work_base())
         self.root_prefix, self.work_prefix = self.root + "/", self.work + "/"
-        tilde = [("~" + p[len(self.home):] + "/") for p in (self.live_root, self.work)
-                 if p.startswith(self.home + "/")]
-        # A record can name a file in a tree only through one of these, or a path relative
-        # to its task directory (see needles); a record without any is not tokenized.
-        self.markers = tuple(dict.fromkeys([self.live_root + "/", self.work + "/", *tilde,
-                                            "$HOME", "${HOME}", "$COS_", "${COS_"]))
+        under_home = [p[len(self.home):] + "/" for p in (self.live_root, self.work)
+                      if p.startswith(self.home + "/")]
+        variables = [f"{d}{n}" for n in ("COS_STATE_DIR", "COS_WORK_DIR", "COS_WORK_ROOT")
+                     for d in ("$", "${")]
+        # A record can name a file in a tree only through one of these (a definition's value
+        # holds one too), or a path relative to its task directory (references' needles); a
+        # record or state-root file without any is not tokenized.
+        self.markers = tuple(dict.fromkeys([
+            self.live_root + "/", self.work + "/", *variables,
+            *(prefix + rest for rest in under_home for prefix in ("~", "$HOME", "${HOME}"))]))
 
     def inward(self, path):
         """A live ledger path as the same path under the frozen root (a frozen run)."""
