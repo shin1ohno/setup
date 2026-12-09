@@ -756,10 +756,23 @@ class ReviewFindingsTest(WorkerTreeTest):
     """
 
     def run_prune(self, *args, ok=True):
-        # Settle block counts first: on ZFS st_blocks of a just-written file changes when the
-        # transaction group commits, which the tree fingerprint would read as a change.
-        os.sync()
+        self.settle_blocks()
         return super().run_prune(*args, ok=ok)
+
+    def settle_blocks(self):
+        """Wait until what the test wrote has reached disk. On ZFS st_blocks of a new file
+        stays at 1 until its transaction group commits, a few seconds later, and the tree
+        fingerprint counts disk bytes, so a commit between prune's survey and its last look
+        reads as "changed since inspection". os.sync() does not wait for that commit here
+        (an LXC container on ZFS). A barrier does: an incompressible file written after the
+        fixture shows its full block count only once a commit that covers the fixture is done.
+        """
+        barrier = self.tmp / ".settle-blocks"
+        barrier.write_bytes(os.urandom(8192))
+        deadline = time.monotonic() + 60
+        while os.lstat(barrier).st_blocks * 512 < 8192 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        barrier.unlink()
 
     def big(self, path, tag):
         path.parent.mkdir(parents=True, exist_ok=True)
