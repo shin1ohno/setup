@@ -974,7 +974,7 @@ class LocalLedger:
             raise Rejected("cursor is {ms: int, seen: [feed keys]}")
         if ctx.now_ms - cursor["ms"] > 2 * 86400 * 1000:
             return [], {"ms": ctx.now_ms, "seen": [], "refresh": True}
-        start = max(cursor["ms"] - FEED_WINDOW_MS, 0)
+        start = cursor["ms"] - FEED_WINDOW_MS   # >= 0: an older cursor took the refresh branch above
         seen = set(cursor.get("seen", []))
         hour_ms = 3600 * 1000
         hours = list(range(start - start % hour_ms, ctx.now_ms + 1, hour_ms))
