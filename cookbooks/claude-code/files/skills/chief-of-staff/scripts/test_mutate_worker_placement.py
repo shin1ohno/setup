@@ -233,7 +233,7 @@ text_gate('G22-machine',C+'references/remote.md','worker-open "$task" --owner "$
 text_gate('G22-per-task',C+'references/remote.md','python3 "$ledger" worker-open "$task" --owner "$owner" --herdr-session "$remote_session" --machine "$machine" --remote-cwd "$remote_dir" > "$local_dir/open-$attempt.json"','herdr --machine "$machine" workspace create --cwd "$remote_dir" --label "$worker" --no-focus > "$local_dir/open-$attempt.json"','test_remote_dispatch.RemoteDispatchTest.test_document_allocator_reuses_saved_target_and_controller_helpers')
 text_gate('G23-distribution','cookbooks/claude-code/chief-of-staff-skill.rb',' scripts/placement.py ',' ',P+'test_exact_distribution_includes_allocator')
 text_gate('G23-board-escape',C+'scripts/board.rb',r'JSON.generate(data).gsub("<", "\\u003c").gsub(">", "\\u003e").gsub("&", "\\u0026")','JSON.generate(data)','test_board.PlacementBoardTest.test_safe_placement_facts_band_and_legacy')
-text_gate('G23-board-read',C+'scripts/board.rb','read_json(File.join(root, "worker-spaces.json"), LIMITS[:placement])','JSON.parse(File.read(File.join(root, "worker-spaces.json")))','test_board.PlacementBoardTest.test_invalid_registry_is_bounded_and_never_runs_native_tools')
+text_gate('G23-board-read',C+'scripts/board.rb','read_json(store.root_file("worker-spaces.json"), LIMITS[:placement])','JSON.parse(File.read(store.root_file("worker-spaces.json")))','test_board.PlacementBoardTest.test_invalid_registry_is_bounded_and_never_runs_native_tools')
 gate('R01-remote-hc-observe','run','remote_hc_binding(attempt)','test_hc_remote_branch_and_exact_start_cwd','False','tasks.py')
 GATES[-1]['test']='test_tasks.RemoteHcObserveTest.test_hc_remote_branch_and_exact_start_cwd'
 # 2026-12-08 t52: a lease expiring during `hc run` finishes only that start; an unpublished
@@ -305,7 +305,7 @@ gate('G05-session-fingerprint','inventory_fingerprint',"group is not None and gr
 gate('G32-unlabeled-controller','authorize_helper_caller',"(attempt.get('placement') or {}).get('workspace_id') is not None",'test_delegated_legacy_requires_controller_attestation','True')
 gate('G13-member-anywhere','containers',"any(item.get('terminal_id',item.get('address'))==member['terminal_id'] and item.get('state')!='finished' for item in native_members)",'test_preview_refuses_moved_or_unsettled_members')
 gate('G13-hc-foreground-pid','Hc.anchor_ok',"item.get('foreground', {}).get('pid') != item.get('pid')",'test_preview_hidden_hc_and_foreground_are_refused')
-gate('D3-root-alias','root_dir',"Path(os.environ.get('COS_STATE_DIR', '~/.local/state/chief-of-staff')).expanduser().resolve()",'test_symlinked_cos_state_dir_remains_compatible',"Path(os.environ.get('COS_STATE_DIR', '~/.local/state/chief-of-staff')).expanduser().absolute()",'tasks.py')
+gate('D3-root-alias','default_root',"Path(os.environ.get('COS_STATE_DIR', DEFAULT_ROOT)).expanduser().resolve()",'test_symlinked_cos_state_dir_remains_compatible',"Path(os.environ.get('COS_STATE_DIR', DEFAULT_ROOT)).expanduser().absolute()",'ledger_store.py')
 
 gate('G05-unacknowledged','discard_empty_intent',"not group.get('creation_rejected')",'test_empty_timeout_remains_ambiguous')
 gate('G05-pre-dispatch','discard_empty_intent',"group.get('pre_dispatch_refused')",'test_pre_dispatch_refusal_does_not_poison_target')

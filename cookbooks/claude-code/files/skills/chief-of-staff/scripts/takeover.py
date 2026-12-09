@@ -23,6 +23,17 @@ from pathlib import Path
 import subprocess
 import sys
 
+try:
+    import ledger_store
+except ModuleNotFoundError as error:  # run with -I, or loaded by path: the module beside this file
+    if error.name != "ledger_store":
+        raise
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ledger_store", Path(__file__).with_name("ledger_store.py"))
+    ledger_store = importlib.util.module_from_spec(spec)
+    sys.modules["ledger_store"] = ledger_store
+    spec.loader.exec_module(ledger_store)
+
 TASKS = Path(__file__).with_name("tasks.py")
 CALLER = Path(os.environ.get(
     "COS_CALLER_CONTEXT", "~/.agents/skills/herdr/caller-context.py")).expanduser()
@@ -40,8 +51,7 @@ class Refused(Exception):
 
 
 def state_root():
-    return Path(os.environ.get(
-        "COS_STATE_DIR", "~/.local/state/chief-of-staff")).expanduser().resolve()
+    return ledger_store.default_root()
 
 
 def run_json(argv, timeout):
@@ -141,12 +151,13 @@ def takeover(args):
         raise Refused(f"caller {caller} is not --to {args.target}")
     if args.source == args.target and not args.dry_run:
         raise Refused("--from and --to are the same owner")
-    root = state_root()
+    store = ledger_store.open(state_root())
+    root = store.root
     listed = ledger(args.timeout, "list", "--owner", args.source)["tasks"]
     moving = [summary(root, task) for task in selected(listed, args.include_report_pending)]
     # Each run writes its own files, so a rerun after a failure keeps the earlier record.
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    out = Path(args.out).expanduser() if args.out else root / f"takeover-{stamp}"
+    out = Path(args.out).expanduser() if args.out else store.root_path(f"takeover-{stamp}")
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     kind = "dry-run" if args.dry_run else "run"
     moved_file = out / f"moved-{kind}-{stamp}.json"

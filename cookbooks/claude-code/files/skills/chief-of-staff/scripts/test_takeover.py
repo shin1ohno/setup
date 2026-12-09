@@ -220,6 +220,7 @@ class TakeoverTest(unittest.TestCase):
         directory = Path(self.tmp.name) / f"inject-{mode}"
         directory.mkdir()
         (directory / "takeover.py").write_text((SCRIPTS / "takeover.py").read_text())
+        (directory / "ledger_store.py").write_text((SCRIPTS / "ledger_store.py").read_text())
         (directory / "tasks.py").write_text(INJECTOR)
         self.env.update(REAL_TASKS=str(SCRIPTS / "tasks.py"), INJECT_MODE=mode, INJECT_AT="2",
                         INJECT_COUNTER=str(directory / "count"))

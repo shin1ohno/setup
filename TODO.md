@@ -1,5 +1,23 @@
 # TODO
 
+## The ledger journal can land in the caller's working directory (Low)
+
+- **Failure class**: `ledger_store.directory_fd(path, create=True)` creates
+  only the last component. When an ancestor of `<root>/journal` is missing it
+  yields None, and `FileStore.append_journal` then calls
+  `os.open(day, ..., dir_fd=None)`, which resolves the day file against the
+  process working directory (cookbooks/claude-code/files/skills/chief-of-staff/scripts/ledger_store.py,
+  `directory_fd` and `append_journal`). The code moved unchanged from
+  tasks.py in M2 (pure refactor), so the behaviour predates the seam. Seen once
+  while writing test_ledger_store_contract.py: a journal line landed in the
+  scripts directory when the test root had no parent.
+- **Why**: `tasks.py journal` runs under `lock()`, which creates the root
+  first, so today it cannot happen through the CLI; any caller that appends
+  without the lock would write outside the ledger.
+- **First step**: in `append_journal`, raise ValueError when
+  `directory_fd` yields None (or create the parents 0700 as `lock()`
+  does), with a contract test that the journal never writes outside the root.
+
 ## First converges can still stop at once on the apt lists and archives locks (Medium)
 
 - **Failure class**: the apt-daily collision that stopped CT 116's converge
