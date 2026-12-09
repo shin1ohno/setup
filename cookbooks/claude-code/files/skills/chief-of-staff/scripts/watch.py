@@ -265,7 +265,11 @@ def terminal_condition(terminal):
 
 
 def pr_event(store, owner):
-    """The first PR window event not yet reported, as wake text, marking it reported; else None."""
+    """The first PR window event not yet reported, as wake text, marking it reported; else None.
+
+    `store` may also be a ledger root path: test_pr_gate and other callers outside watch.py pass one."""
+    if not isinstance(store, ledger_store.FileStore):
+        store = ledger_store.open(store)
     try:
         lines = store.read_watcher_bytes(pr_events_name(owner)).splitlines()
     except OSError:
