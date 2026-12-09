@@ -251,8 +251,8 @@ Dir.mktmpdir("distribution-graph-") do |home|
       references/procedures.md references/profiles.md references/remote.md references/report.md
       references/skills.md references/supervision-handoff.md scripts/agy.py scripts/board.rb scripts/inbox.py scripts/placement.py scripts/pr_gate.py
       scripts/prune.py scripts/quota.py scripts/reconcile-scan.py scripts/retire-worker.sh scripts/skill_triggers.py scripts/takeover.py scripts/tasks.py
-      scripts/watch.py scripts/item_store.py scripts/lambda_handler.py scripts/ledger_conservation.py scripts/ledger_core.py scripts/ledger_export.py
-      scripts/ledger_import.py scripts/ledger_model.py scripts/ledger_store.py scripts/ledger_store.rb scripts/sigv4.py]
+      scripts/watch.py scripts/item_store.py scripts/lambda_handler.py scripts/ledger_client.py scripts/ledger_conservation.py scripts/ledger_core.py scripts/ledger_export.py
+      scripts/ledger_import.py scripts/ledger_model.py scripts/ledger_store.py scripts/ledger_store.rb scripts/sigv4.py scripts/aws_creds.py]
     cos_files = graph.rows.select { |kind, name, _|
       kind == "remote_file" && name.start_with?("#{home}/.agents/skills/chief-of-staff/")
     }

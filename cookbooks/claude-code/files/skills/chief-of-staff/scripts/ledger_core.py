@@ -478,9 +478,9 @@ def _head_condition(cmd, head, event_type, before, after):
     return All(tuple(conds))
 
 
-def _index_ops(task_id, before, after, seq, add):
+def _index_ops(task_id, before, after, seq, add, new_seq=None):
     old = model.owned_index(task_id, before, seq) if before else {}
-    new = model.owned_index(task_id, after, seq + 1)
+    new = model.owned_index(task_id, after, seq + 1 if new_seq is None else new_seq)
     for key, attrs in new.items():
         item = {"pk": key[0], "sk": key[1], **attrs}
         if key not in old:
@@ -583,6 +583,8 @@ def plan(cmd, snap, ctx):
         if request["digest"] != cmd.digest():
             raise Rejected("request_id was already used for a different command")
         return WriteSet([], json.loads(request["doc"]), noop=True)
+    if cmd.type == "mirror":
+        return plan_mirror(cmd, snap, ctx)
     head = snap.head(cmd.task_id)
     event_type = "created" if cmd.type == "new" else cmd.type
     if cmd.type == "new":
@@ -652,6 +654,136 @@ def plan(cmd, snap, ctx):
     feed = model.feed_key(ctx.now_ms, ctx.new_id())
     add("feed", Put({"pk": feed[0], "sk": feed[1], "kind": event_type, "task": cmd.task_id,
                      "attempt": len(after.get("attempts") or []), "owner": after["owner"], "seq": seq + 1,
+                     "ttl": ctx.now + FEED_TTL}, Absent()))
+    return WriteSet(ops, response, roles=roles)
+
+
+MIRROR_SNAPSHOT_LIMIT = 192 * 1024   # a snapshot travels in one request (lambda_handler.REQUEST_LIMIT, 256 KiB)
+MIRROR_SOURCE = re.compile(r"[a-z][a-z0-9-]{0,63}")   # the tasks.py command name
+
+
+def _mirror_events(cmd, task, at, source):
+    """The events that create, from the files' snapshot, a task the service does not hold: seq 1 `imported`
+    with every field (history emptied, as ledger_import.task_events), then the history in `imported-entry`
+    chunks that each stay under the event payload cap."""
+    changes = [{"op": "set", "path": [key], "value": [] if key == "history" else value} for key, value in task.items()]
+    refs = [{"mirror": "snapshot", "source": source}]
+    events = [model.make_event("imported", cmd.task_id, 1, request_id=cmd.request_id, actor=cmd.actor, at=at,
+                               changes=changes, refs=refs)]
+    chunk = []
+    for entry in task.get("history") or []:
+        if chunk and len(model.event_doc({"history": chunk + [entry]}).encode("utf-8")) > model.EVENT_PAYLOAD_LIMIT - 4096:
+            events.append(model.make_event("imported-entry", cmd.task_id, len(events) + 1, request_id=cmd.request_id,
+                                           actor=cmd.actor, at=at, history=chunk, refs=refs))
+            chunk = []
+        chunk.append(entry)
+    if chunk:
+        events.append(model.make_event("imported-entry", cmd.task_id, len(events) + 1, request_id=cmd.request_id,
+                                       actor=cmd.actor, at=at, history=chunk, refs=refs))
+    return events
+
+
+def plan_mirror(cmd, snap, ctx):
+    """The dual write of design 13 M6: apply one files write, as the client computed it, to the service.
+
+    Files are authoritative in dual mode, so the kernel neither re-plans the command nor checks the state
+    machine: it applies the client's change verbatim and keeps HEAD, the owned indices, the pane and Linear
+    sentinels, REQ# and the feed in step. It needs no lease. What still binds it:
+    - authority: the control function lets a controller session submit only as an actor it owns
+      (lambda_handler._own); here the task's current owner and its owner after the change must belong to
+      the actor's session too (model.controller_session), so a mirror never touches, or hands a task to,
+      another session's controller;
+    - concurrency: HEAD is written under Eq(seq) and Eq(owner) (Absent for a new task), every event, REQ#
+      and the feed item under Absent, and cmd.expected_seq is honoured as for other commands;
+    - content: plan() has scanned the payload for secrets; each event stays under EVENT_PAYLOAD_LIMIT, a
+      snapshot under MIRROR_SNAPSHOT_LIMIT, and the result must equal the files' task (after_sha256).
+    Payload: source (the tasks.py command), before_sha256 / after_sha256 (model.task_digest of the task
+    before and after the files write; before is null for a new task), and either
+      event: {"at", "changes", "history"} from model.mirror_changes(before, after), or
+      snapshot: the whole task after the write, for a task the service lacks or holds in another state.
+    An event for a task the service lacks is Rejected("unknown task"); an event whose before is not the
+    service's task is Conflict("mirror_diverged"). The client then resends the snapshot."""
+    p = cmd.payload
+    after_sha, before_sha, source = p.get("after_sha256"), p.get("before_sha256"), p.get("source")
+    if not isinstance(after_sha, str) or not model.SHA256.fullmatch(after_sha):
+        raise Rejected("a mirror needs after_sha256")
+    if before_sha is not None and not (isinstance(before_sha, str) and model.SHA256.fullmatch(before_sha)):
+        raise Rejected("before_sha256 is a sha256 or null")
+    if not isinstance(source, str) or not MIRROR_SOURCE.fullmatch(source):
+        raise Rejected("a mirror names its tasks.py command in source")
+    session = model.controller_session(cmd.actor)
+    head = snap.head(cmd.task_id)
+    if head is not None:
+        if model.controller_session(head["owner"]) != session:
+            raise Rejected("mutation requires this task's verified controller owner")
+        if cmd.expected_seq is not None and cmd.expected_seq != head["seq"]:
+            raise Conflict(head["seq"])
+    current = snap.projection(cmd.task_id) if head is not None else {}
+    seq = head["seq"] if head is not None else 0
+    response = {"task_id": cmd.task_id, "seq": seq, "type": "mirror", "applied": False}
+    if head is not None and model.task_digest(current) == after_sha:
+        return WriteSet([], response, noop=True)   # the service already holds this files state
+    snapshot, event = p.get("snapshot"), p.get("event")
+    if isinstance(snapshot, dict):
+        if len(canonical(snapshot).encode("utf-8")) > MIRROR_SNAPSHOT_LIMIT:
+            raise Rejected(f"a mirror snapshot exceeds {MIRROR_SNAPSHOT_LIMIT} bytes")
+        if snapshot.get("id") != cmd.task_id or model.task_digest(snapshot) != after_sha:
+            raise Rejected("the mirror snapshot is not the task named by after_sha256")
+        if head is None:
+            events = _mirror_events(cmd, snapshot, snapshot.get("created_at") or ctx.at, source)
+        else:
+            changes, history = model.mirror_changes(current, snapshot)
+            events = [model.make_event("mirror", cmd.task_id, seq + 1, request_id=cmd.request_id, actor=cmd.actor,
+                                       at=ctx.at, changes=changes, history=history,
+                                       refs=[{"mirror": "resync", "source": source}])]
+    elif isinstance(event, dict):
+        if head is None:
+            raise Rejected("unknown task")
+        if model.task_digest(current) != before_sha:
+            raise Conflict(seq, "mirror_diverged")
+        changes, history = event.get("changes", []), event.get("history", [])
+        if not isinstance(changes, list) or not isinstance(history, list):
+            raise Rejected("a mirror event carries changes and history lists")
+        events = [model.make_event("mirror", cmd.task_id, seq + 1, request_id=cmd.request_id, actor=cmd.actor,
+                                   at=ctx.at, changes=changes, history=history, refs=[{"source": source}])]
+    else:
+        raise Rejected("a mirror carries an event or a snapshot")
+    after = current
+    for item in events:
+        after = model.apply(after, item)
+    if model.task_digest(after) != after_sha:
+        raise Rejected("the mirror does not reproduce the files")
+    if model.controller_session(after.get("owner") or "") != session:
+        raise Rejected("a mirror may not hand a task to another session's controller")
+    new_seq = events[-1]["seq"]
+    response = {**response, "seq": new_seq, "applied": True}
+    ops, roles = [], {}
+
+    def add(role, op):
+        roles[len(ops)] = role
+        ops.append(op)
+
+    attrs = model.head_attrs(after, new_seq)
+    if head is None:
+        add("head", Put({"pk": "T#" + cmd.task_id, "sk": "HEAD", **attrs}, Absent()))
+    else:
+        removed = tuple(sorted(set(head) - set(attrs) - {"pk", "sk"}))
+        add("head", Update(model.head_key(cmd.task_id), attrs, removed,
+                           All((Eq("seq", seq), Eq("owner", head["owner"])))))
+    for item in events:
+        add("head", Put({"pk": "T#" + cmd.task_id, "sk": model.event_key(cmd.task_id, item["seq"])[1],
+                         "doc": model.event_doc(item)}, Absent()))
+    request_item = {"pk": "T#" + cmd.task_id, "sk": "REQ#" + cmd.request_id, "doc": canonical(response),
+                    "digest": cmd.digest(), "ttl": ctx.now + REQUEST_TTL}
+    add("request", Put(request_item, Absent()))
+    _index_ops(cmd.task_id, current, after, seq, add, new_seq=new_seq)
+    # A task new to the service takes the pane sentinels of its attempts under its owner (a rebind origin or
+    # a former owner's pane, which ledger_import also records, stays for the import to add).
+    _pane_ops(cmd, snap, current or {"owner": after.get("owner")}, after, add)
+    _linear_ops(cmd, snap, current, after, add)
+    feed = model.feed_key(ctx.now_ms, ctx.new_id())
+    add("feed", Put({"pk": feed[0], "sk": feed[1], "kind": "mirror", "task": cmd.task_id,
+                     "attempt": len(after.get("attempts") or []), "owner": after.get("owner"), "seq": new_seq,
                      "ttl": ctx.now + FEED_TTL}, Absent()))
     return WriteSet(ops, response, roles=roles)
 

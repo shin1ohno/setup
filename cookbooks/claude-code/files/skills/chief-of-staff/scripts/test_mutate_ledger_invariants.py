@@ -143,6 +143,18 @@ MUTATIONS = [
          "            if not parts:\n                return None\n"),
         ("item_store.py", '            if not cond.values:\n                pk = self.name("pk")\n', '            if False:\n                pk = self.name("pk")\n')],
      ["test_ledger_conformance.DynamoLocalConformance.test_condition_edge_cases_behave_the_same"]),
+    ("mirror: HEAD seq and owner CAS, REQ# and EV# create-only", [
+        ("ledger_core.py", 'All((Eq("seq", seq), Eq("owner", head["owner"])))', OPEN),
+        ("ledger_core.py", 'add("request", Put(request_item, Absent()))', f'add("request", Put(request_item, {OPEN}))')],
+     ["test_ledger_mirror.MirrorKernelTests.test_every_write_is_one_transaction_under_head_seq_and_request_absent"]),
+    ("mirror: the caller session's controllers only", [
+        ("ledger_core.py", 'if model.controller_session(head["owner"]) != session:', "if False:"),
+        ("ledger_core.py", 'if model.controller_session(after.get("owner") or "") != session:', "if False:")],
+     ["test_ledger_mirror.MirrorKernelTests.test_another_sessions_task_and_its_head_stay_untouched",
+      "test_ledger_mirror.MirrorThroughHandlerTests.test_a_session_cannot_mirror_into_another_sessions_task"]),
+    ("mirror: the result must be the files' task", [
+        ("ledger_core.py", "if model.task_digest(after) != after_sha:", "if False:")],
+     ["test_ledger_mirror.MirrorKernelTests.test_a_change_that_does_not_reproduce_the_files_is_refused"]),
     ("SigV4 canonical request", [("sigv4.py", 'canonical_headers = "".join(f"{name.lower()}:', 'canonical_headers = "".join(f"{name}:')],
      ["test_item_store.SigV4Tests.test_aws_published_example"]),
 ]
