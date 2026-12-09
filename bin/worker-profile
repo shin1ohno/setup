@@ -85,7 +85,9 @@ def catalog_supports(path, model, effort):
     spec = importlib.util.spec_from_file_location('cos_catalog_evidence', evidence_path)
     evidence = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(evidence)
-    raw = evidence.read_regular(path, limit=1024 * 1024)
+    # 4 MiB: a real ~/.codex/models_cache.json passed 1 MiB. The plan records
+    # the sha256 of exactly these bytes, which placement checks again.
+    raw = evidence.read_regular(path, limit=4 * 1024 * 1024)
     catalog = json.loads(raw)
     for item in catalog["models"]:
         if item["slug"] == model:

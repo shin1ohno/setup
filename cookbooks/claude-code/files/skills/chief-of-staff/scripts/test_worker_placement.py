@@ -244,6 +244,75 @@ class NativeWorld:
 
 
 class PlacementTest(unittest.TestCase):
+    def test_codex_quota_plan_catalog_bound_is_four_mib_and_hash_checked(self):
+        # TC18 (a): the saved Codex catalog may pass 1 MiB (a real models_cache.json
+        # does) but not 4 MiB, and its sha256 must still match the prepared plan.
+        import placement
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / 'home'
+            root = Path(tmp) / 'state'
+            task_id = '0123456789abcdef'
+            cwd = home / 'work'
+            task = {'id': task_id, 'owner': 'hc:default#t1', 'cwd': str(cwd), 'source_cwd': str(cwd),
+                    'workspace_mode': 'repository_read', 'origin': {'receipt_sha256': 'a' * 64}}
+            profile_home = home / '.agents/codex-homes/common'
+            profile_home.mkdir(parents=True)
+            setup = home / 'ManagedProjects/setup'
+            source = setup / 'cookbooks/claude-code/files/instructions/generated'
+            source.mkdir(parents=True)
+            (source / 'common.codex.md').write_bytes(b'common profile\n')
+            (profile_home / 'AGENTS.md').write_bytes(b'common profile\n')
+            task_dir = root / task_id
+            task_dir.mkdir(parents=True)
+            installed = {'native_executable': str(home / 'bin/codex'), 'native_executable_stat': {'ino': 1}}
+            trust = {'common_dir': str(cwd / '.git')}
+            repository = {'common_dir': str(cwd / '.git'), 'root': str(setup), 'main_root': str(setup)}
+
+            def catalog(name, size):
+                document = {'models': [{'slug': 'm', 'supported_reasoning_levels': [{'effort': 'high'}]}],
+                            'pad': ''}
+                document['pad'] = 'x' * (size - len(json.dumps(document)))
+                path = task_dir / name
+                path.write_text(json.dumps(document))
+                self.assertEqual(path.stat().st_size, size)
+                return path
+
+            def plan(path, digest=None):
+                return {'task_id': task_id, 'owner_epoch': placement.owner_epoch(task),
+                        'origin_receipt_sha256': 'a' * 64, 'harness': 'codex', 'route': 'hc',
+                        'launch_ready': True, 'cwd': str(cwd), 'profile': 'common', 'model': 'm',
+                        'effort': 'high', 'profile_file': str(profile_home / 'AGENTS.md'),
+                        'codex_home': str(profile_home), 'env_set': {'CODEX_HOME': str(profile_home)},
+                        'env_unset': ['CLAUDE_CODE_EFFORT_LEVEL', 'OPENAI_API_KEY', 'CODEX_API_KEY'],
+                        'argv': ['codex', '--no-daemon', '-C', str(cwd), '-m', 'm',
+                                 '-c', 'model_reasoning_effort="high"', '-c', 'project_doc_max_bytes=0'],
+                        'codex_trust': trust, 'source_root': str(source),
+                        'instruction_bytes': len(b'common profile\n'),
+                        'instruction_sha256': hashlib.sha256(b'common profile\n').hexdigest(),
+                        'catalog_path': str(path),
+                        'catalog_sha256': digest or hashlib.sha256(path.read_bytes()).hexdigest(),
+                        'native_executable': installed['native_executable'], 'installed_codex': installed,
+                        'native_executable_stat': installed['native_executable_stat']}
+
+            with patch.object(Path, 'home', return_value=home), \
+                    patch.object(placement, 'codex_repository', return_value=repository), \
+                    patch.object(placement, 'codex_trust_evidence', return_value=trust), \
+                    patch.object(placement, 'inspect_installed_codex', return_value=installed):
+                def verdict(path, digest=None):
+                    try:
+                        return placement.verify_quota_plan(root, task, plan(path, digest), 'b' * 64)
+                    except ValueError as error:
+                        return 'refused: ' + str(error).split(':')[0]
+
+                self.assertIs(verdict(catalog('small.json', 4096)), True)
+                over_one = catalog('over-1mib.json', 1024 * 1024 + 4096)
+                self.assertIs(verdict(over_one), True, 'a catalog over 1 MiB and within 4 MiB is accepted')
+                self.assertIs(verdict(catalog('at-4mib.json', 4 * 1024 * 1024)), True)
+                self.assertEqual(verdict(catalog('over-4mib.json', 4 * 1024 * 1024 + 1)),
+                                 'refused: record exceeds size limit')
+                self.assertIs(verdict(over_one, 'c' * 64), False,
+                              'a catalog whose sha256 differs from the plan is refused')
+
     def test_claude_fresh_uuid_cannot_be_reused_and_unbound_resume_is_refused(self):
         self.world()
         task_id = self.auto_claude_task()

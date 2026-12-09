@@ -408,6 +408,10 @@ gate('G40-agent-start','require_agent_fallback',"any(terminal_start_attempted(at
 gate('G40-agent-plan','require_agent_fallback',"(plan or {}).get('launch_ready') is not True",'test_agent_fallback_needs_every_condition',module='tasks.py')
 gate('G40-agent-pane','require_agent_fallback',"task.get('fresh_worker')",'test_agent_fallback_needs_every_condition',module='tasks.py')
 text_gate('G40-hc-machine',C+'scripts/placement.py',"    if crossed:\n","    if False:\n",P+'test_hc_controller_cannot_open_a_saved_herdr1_machine')
+# TC18 (c): the saved Codex catalog bound is 4 MiB; back at 1 MiB a real
+# models_cache.json (just over 1 MiB) is refused.
+text_gate('G46-catalog-limit',C+'scripts/placement.py',"raw = read_bytes(catalog, limit=4 * 1024 * 1024)",
+          "raw = read_bytes(catalog, limit=1024 * 1024)",P+'test_codex_quota_plan_catalog_bound_is_four_mib_and_hash_checked')
 
 
 def mutate(source,row):
