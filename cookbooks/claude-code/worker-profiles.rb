@@ -124,6 +124,10 @@ end
 # The Agent route cannot pass --settings, so profile-floor applies the
 # worker-floor Bash deny list with the PreToolUse hook guard.rb (it reads
 # impl.json); default.rb deploys it with the other worker-floor files.
+# The hook fails closed: Claude Code runs the command when a PreToolUse hook
+# times out (default 600 s), cannot start or exits other than 0/2, unless the
+# entry sets onFailure: block. The 30 s timeout is far above the guard's run
+# time (it scans its 64 KiB command cap in under a second).
 
 # The minimal-load Agent-route worker: the floor only, no CLAUDE.md, no Agent
 # tool, and the guard hook. Its kits are read from the plan's kits.md, which the
@@ -133,6 +137,7 @@ file "#{node[:setup][:home]}/.claude/agents/profile-floor.md" do
   content "---\nname: profile-floor\ndescription: Minimal-load worker (floor only; reads the kits its brief's trigger index names)\n" \
           "omitClaudeMd: true\ndisallowedTools: Agent\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n" \
           "        - type: command\n          command: \"~/.claude/hooks/ruby-shim ~/.claude/worker-floor/guard.rb\"\n" \
+          "          timeout: 30\n          onFailure: block\n" \
           "---\n\n#{floor["claude"]}"
   owner node[:setup][:user]
   group node[:setup][:group]

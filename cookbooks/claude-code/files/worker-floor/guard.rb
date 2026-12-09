@@ -10,12 +10,20 @@
 # Each deny entry is `Bash(<prefix>:*)` (the command or one of its &&, ||, ;,
 # | or newline segments starts with <prefix>) or `Bash(<glob>)` (File.fnmatch,
 # where * also matches /). A match exits 2 with the entry on stderr, which
-# Claude Code shows the model and blocks the call. Unreadable input or an
-# unreadable deny list also exits 2: the guard fails closed.
+# Claude Code shows the model and blocks the call.
+#
+# The guard fails closed: unreadable input, an unreadable deny list, a command
+# over MAX_COMMAND_BYTES and any exception at all exit 2. Claude Code treats
+# every other exit code, a timeout and a hook that cannot start as a
+# non-blocking error and runs the command, so the hook entry in
+# worker-profiles.rb also sets `onFailure: block` and a timeout.
 #
 # Usage: guard.rb [impl.json]   (stdin: the PreToolUse event JSON)
 
-require "json"
+# 64 KiB. The largest of 20 269 real worker commands was 42 598 bytes (p99
+# 6 844), and the guard scans a 64 KiB command in well under a second, so the
+# cap refuses no real command and keeps every scan far inside the hook timeout.
+MAX_COMMAND_BYTES = 65_536
 
 def deny_entries(path)
   JSON.parse(File.read(path)).fetch("permissions").fetch("deny").filter_map do |entry|
@@ -36,13 +44,19 @@ def denied_by(entry, segment)
   end
 end
 
-def main(argv, input)
+def main(argv, stdin)
+  require "json"
   impl = argv.first || File.join(__dir__, "impl.json")
   entries = deny_entries(impl)
-  event = JSON.parse(input)
+  event = JSON.parse(stdin.read)
   return 0 unless event["tool_name"] == "Bash"
 
   command = event.dig("tool_input", "command").to_s
+  if command.bytesize > MAX_COMMAND_BYTES
+    warn "worker floor: the command is #{command.bytesize} bytes, over the guard's #{MAX_COMMAND_BYTES}-byte " \
+         "limit, so it is refused without a scan. Split it into smaller commands."
+    return 2
+  end
   segments(command).each do |segment|
     entry = entries.find { |candidate| denied_by(candidate, segment) }
     next unless entry
@@ -52,9 +66,16 @@ def main(argv, input)
     return 2
   end
   0
-rescue JSON::ParserError, KeyError, SystemCallError, TypeError, NoMethodError => e
-  warn "worker floor guard failed closed: #{e.class}: #{e.message}"
+# Every exception class, not only StandardError: NoMemoryError, ScriptError
+# (a failed require), SignalException (a kill) and the rest would otherwise
+# exit 1, which lets the command run.
+rescue Exception => e # rubocop:disable Lint/RescueException
+  begin
+    warn "worker floor guard failed closed: #{e.class}: #{e.message}"
+  rescue Exception # rubocop:disable Lint/RescueException, Lint/SuppressedException
+    # stderr itself failed; still deny.
+  end
   2
 end
 
-exit main(ARGV, $stdin.read) if $PROGRAM_NAME == __FILE__
+exit main(ARGV, $stdin) if $PROGRAM_NAME == __FILE__
