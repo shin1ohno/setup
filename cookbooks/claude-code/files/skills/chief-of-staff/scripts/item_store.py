@@ -11,6 +11,9 @@ conditions, so a WriteSet behaves the same on either backend.
 Item values are restricted to str, int, bool, None and lists of str. Nested documents travel as a JSON
 string attribute (`doc`), so both backends store byte-identical values and no DynamoDB number or nesting
 normalisation can change them.
+
+sqlite3 is imported only when a SqliteItemStore is opened: the Lambda functions use DynamoItemStore alone
+and must not depend on the runtime shipping the sqlite3 module.
 """
 
 from dataclasses import dataclass, field
@@ -18,7 +21,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import sqlite3
 import stat
 import time
 
@@ -254,6 +256,8 @@ class SqliteItemStore:
         self.clock = clock
         # Test seam: called inside the write transaction after the conditions held, before any write.
         self.after_conditions = None
+        import sqlite3
+        self.operational_error = sqlite3.OperationalError
         fresh = not self.path.exists()
         self.connection = sqlite3.connect(self.path, timeout=busy_timeout_ms / 1000, isolation_level=None,
                                           check_same_thread=False)
@@ -310,7 +314,7 @@ class SqliteItemStore:
     def _begin(self):
         try:
             self.connection.execute("BEGIN IMMEDIATE")
-        except sqlite3.OperationalError as error:
+        except self.operational_error as error:
             if "locked" in str(error) or "busy" in str(error):
                 raise Unavailable("busy", str(error)) from None
             raise
@@ -335,7 +339,7 @@ class SqliteItemStore:
                 else:
                     self._write(after)
             self.connection.execute("COMMIT")
-        except sqlite3.OperationalError as error:
+        except self.operational_error as error:
             if self.connection.in_transaction:
                 self.connection.execute("ROLLBACK")
             if "locked" in str(error) or "busy" in str(error):
@@ -456,12 +460,25 @@ class DynamoItemStore:
     """The DynamoDB JSON API over stdlib HTTPS with SigV4 (sigv4.py); no boto3 (design 11.2)."""
 
     def __init__(self, table, *, endpoint, region="ap-northeast-1", credentials=None, clock=time.time,
-                 timeout=10):
+                 timeout=10, remaining=None, reserve=0.0):
+        """timeout bounds each HTTPS call (seconds). remaining, when given, is a callable returning the
+        seconds left to the caller (the Lambda invocation); every call is then also bounded by remaining()
+        minus reserve, and a call with no time left fails as Unavailable("network") without being sent, so
+        the caller still has `reserve` seconds to answer 503 and log it before its own timeout."""
         import sigv4
         self.sigv4 = sigv4
         self.table, self.endpoint, self.region = table, endpoint.rstrip("/"), region
         self.credentials = credentials or sigv4.Credentials("local", "local")
         self.clock, self.timeout = clock, timeout
+        self.remaining, self.reserve = remaining, reserve
+
+    def _call_timeout(self):
+        if self.remaining is None:
+            return self.timeout
+        left = self.remaining() - self.reserve
+        if left < 0.05:
+            raise Unavailable("network", "no time left for a DynamoDB call before the invocation deadline")
+        return min(self.timeout, left)
 
     def _now(self):
         return int(self.clock())
@@ -469,13 +486,14 @@ class DynamoItemStore:
     def call(self, target, body):
         import urllib.error
         import urllib.request
+        timeout = self._call_timeout()
         data = json.dumps(body).encode("utf-8")
         headers = {"Content-Type": "application/x-amz-json-1.0", "X-Amz-Target": "DynamoDB_20120810." + target}
         signed = self.sigv4.sign("POST", self.endpoint + "/", headers, data, region=self.region,
                                  service="dynamodb", credentials=self.credentials)
         request = urllib.request.Request(self.endpoint + "/", data=data, headers=signed, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.loads(response.read() or b"{}")
         except urllib.error.HTTPError as error:
             payload = json.loads(error.read() or b"{}")
