@@ -1,0 +1,7 @@
+{
+  "comment": "Content changes a pull request makes on purpose to a file, template or remote_file a recipe installs, so that role-equivalence (test/fleet/equivalence.sh compare, check (d)) accepts them and nothing else. Owner decision 2026-12-10, S5 role-equivalence: declare them in a file. An entry names the pve recipe it applies to, or * when every compared entry is meant; resource is the type[name] of the dump; base and head are the 12-hex digest prefixes the failing run prints in its `(d) content` lines (base: the tip of the base branch, head: the pull request); reason is one line that carries the owner-decision pointer. A declaration whose head digest is not the actual head's, one that matches no difference of an entry it applies to (the change landed in the base: delete the entry), and a file of any other shape each fail the job. Rules and tests: test/fleet/expected_changes.rb, test/fleet/expected_changes_test.rb.",
+  "declarations": [
+    {"entry": "*", "resource": "remote_file[/root/.setup_shin1ohno/auto-mitamae-target/mitamae-runner.sh]", "base": "c9418d36845f", "head": "5aa189625192",
+     "reason": "auto-mitamae-target converges from the pinned inventory (SH1-469 phase 5, setup PR 1428); owner decision 2026-12-10, S5 role-equivalence"}
+  ]
+}
