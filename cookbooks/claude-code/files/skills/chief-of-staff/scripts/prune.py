@@ -21,7 +21,6 @@ from datetime import datetime, timezone
 import fcntl
 import gzip
 import hashlib
-import itertools
 import json
 import os
 from pathlib import Path
@@ -614,7 +613,7 @@ class Inventory(Disk):
 TRAILING = ".:,;!?'\"\\"
 PATH_MAX = 4096  # no longer citation can name a file (Linux PATH_MAX)
 CUTS = 16  # cut points tried per citation, from the left
-PIECES = 32  # joined paths tried per token
+PIECES = 32  # joined relative paths tried per token; joined `/` and `~/` paths have no cap
 # Where a second path joined to a first starts: after non-ASCII punctuation
 # (`a.log、b.log`, `a.log、/b.log`) or a JSON escape (`a.json\\n/b.json`,
 # `a.log\\u3001b.log`); zero-width, so a long non-ASCII run is scanned once.
@@ -632,11 +631,24 @@ UPPER = re.compile(r"[A-Z][A-Z0-9_]*")
 TASK_ID = re.compile(r"[0-9a-f]{16}")
 
 
+def joined_starts(whole):
+    """Offsets in whole where a joined path starts: every one before `/` or `~/`, and
+    the first PIECES of the others (a Japanese sentence has one before each ASCII word)."""
+    relative = 0
+    for match in JOINED.finditer(whole):
+        start = match.start()
+        if whole.startswith(("/", "~/"), start):
+            yield start
+        elif relative < PIECES:
+            relative += 1
+            yield start
+
+
 def tokens(text):
     for match in PATH_TOKEN.finditer(text):
         whole = match.group(0)
-        pieces = [whole[:PATH_MAX]] + [whole[m.start():m.start() + PATH_MAX] for m in
-                                       itertools.islice(JOINED.finditer(whole), PIECES)]
+        pieces = [whole[:PATH_MAX]] + [whole[start:start + PATH_MAX]
+                                       for start in joined_starts(whole)]
         for token in pieces:
             token = token.rstrip(TRAILING)
             tail = token[-64:]  # a citation suffix is short; bound the anchored search
@@ -1269,8 +1281,11 @@ def prune_task(task_dir, task, args, root, now, borrowed, disk=None, external=No
         drop_caches = [c for c in caches if not any(inside(c, r) for r in top)]
         if trees_aged:
             trees = plan_trees(task_dir, areas, disk, borrowed, now, args, top + drop_caches)
-        targets = top + drop_caches + [t for t, s in trees.items() if s["decision"].startswith("delete")]
-        cited = references(task_dir, task, disk, targets, root, external)
+        going = [t for t, s in trees.items() if s["decision"].startswith("delete")]
+        # Other tasks and the state root are read (the whole-ledger index, built once per
+        # run) only when a tree goes: a closure-time run only drops checkouts and caches.
+        cited = references(task_dir, task, disk, top + drop_caches + going, root,
+                           external if going else ())
         result["cited"] = {str(disk.live(p)): c for p, c in sorted(cited.items())}
         if args.apply:
             failed = keep_cited(top + drop_caches, cited, task_dir, result, now)

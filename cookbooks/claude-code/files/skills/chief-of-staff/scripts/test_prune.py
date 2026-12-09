@@ -1029,6 +1029,72 @@ class ReviewFindingsTest(WorkerTreeTest):
         self.assertFalse(small.exists())
         self.assertFalse((task_dir / "kept" / "manifest.json").exists())
 
+    def test_absolute_path_after_many_joins_in_one_token_is_kept(self):
+        # Re-review B1: a relative path in a Japanese sentence runs to the next space as one
+        # token, and every `あa` adds a split point before an ASCII word. The cap on those
+        # split points must not drop the absolute path that follows them.
+        task_dir = self.aged_task()
+        cited = {}
+        for joins in (10, 40):
+            big = self.big(task_dir / "scratch" / f"big-{joins}.bin", f"after {joins} joins")
+            (task_dir / f"report-{joins}.md").write_text(
+                "see evidence/a.txt" + "あa" * joins + "は" + str(big) + " です\n")
+            cited[big] = big.read_bytes()
+        age(task_dir / "scratch", 9)
+        out = self.run_prune(self.id, "--apply")
+        self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
+        self.assert_cited_survive(task_dir, cited)
+
+    def run_logging_reads(self, *args):
+        """prune.py's CLI in a child process that logs each file Disk.text reads."""
+        self.settle_blocks()
+        log = self.tmp / f"reads-{time.monotonic_ns()}.txt"
+        code = ("import sys\nsys.path.insert(0, sys.argv[1])\nimport prune\n"
+                "text, log = prune.Disk.text, sys.argv[2]\n"
+                "def logged(self, path, *rest):\n"
+                "    with open(log, 'a') as out:\n"
+                "        out.write(str(path) + '\\n')\n"
+                "    return text(self, path, *rest)\n"
+                "prune.Disk.text = logged\n"
+                "sys.argv = ['prune.py'] + sys.argv[3:]\n"
+                "sys.exit(prune.main())\n")
+        result = subprocess.run([sys.executable, "-c", code, str(SCRIPT.parent), str(log), *args],
+                                env=self.env, text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        reads = log.read_text().splitlines() if log.exists() else []
+        return json.loads(result.stdout), reads
+
+    def test_closure_prune_without_a_due_tree_reads_no_other_task(self):
+        # Re-review N3: `prune.py <task-id> --apply` at closure drops checkouts and caches; it
+        # must not read the whole ledger (other tasks' records and trees, the state root).
+        task_dir = self.task(self.id)
+        modules = self.write(task_dir / "web" / "node_modules" / "x.js", "x\n")
+        self.write(task_dir / "scratch" / "notes.md", "a tree, not due yet\n")
+        for i in range(5):
+            other = self.task(f"{i:016x}")
+            self.write(other / "out" / "note.txt", "another task's tree\n")
+            (other / "report-1.md").write_text(f"see {other / 'out' / 'note.txt'}\n")
+        self.write(self.root / "designs" / "x" / "design.md", "a state-root design\n")
+        out, reads = self.run_logging_reads(self.id, "--apply")
+        self.assertEqual((out["deleted"], out["trees_deleted"], out["errors"]), (1, 0, 0), out)
+        self.assertFalse(modules.parent.exists())
+        self.assertTrue((task_dir / "scratch" / "notes.md").exists())
+        self.assertTrue(reads, "the task's own records are read")
+        self.assertEqual([r for r in reads if not Path(r).is_relative_to(task_dir)], [])
+
+        # A task whose tree is due still reads the other tasks: their citation keeps the file.
+        aged = self.aged_task("c" * 16)
+        cited = self.big(aged / "scratch" / "result.bin", "cited by another task")
+        content = cited.read_bytes()
+        junk = self.big(aged / "scratch" / "junk.bin", "uncited")
+        age(aged / "scratch", 9)
+        (self.root / ("0" * 16) / "review-1.md").write_text(f"The result is in `{cited}`.\n")
+        out, reads = self.run_logging_reads("c" * 16, "--apply")
+        self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
+        self.assertFalse(junk.exists())
+        self.assertTrue(any(r.startswith(str(self.root / ("0" * 16))) for r in reads), reads)
+        self.assert_cited_survive(aged, {cited: content})
+
 
 # ReviewFindingsTest reuses WorkerTreeTest's fixtures, not its tests.
 for _name in dir(WorkerTreeTest):
