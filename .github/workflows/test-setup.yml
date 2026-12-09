@@ -980,6 +980,62 @@ jobs:
           | sort -z \
           | env PYTHONPATH=cookbooks/claude-code/files/skills/chief-of-staff/scripts xargs -0 -P 4 -n 1 python3 -m unittest -v
 
+  # Ledger v2 M3 (design 5898e407e00a4d22 section 4.6): one conformance suite against SqliteItemStore
+  # and DynamoItemStore on DynamoDB Local, plus the invariant negative controls on both. Offline: no AWS
+  # account or credentials are involved; DynamoDB Local accepts any signature.
+  cos-ledger-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    services:
+      dynamodb:
+        image: amazon/dynamodb-local@sha256:6ada631ec7aa5fc83446855eb17233e3dad184fec47477e8140c6c569cfe0c86
+        ports:
+          - 8000:8000
+    env:
+      COS_LEDGER_DYNAMODB_ENDPOINT: http://127.0.0.1:8000
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Wait for DynamoDB Local
+      run: |
+        for _ in $(seq 1 60); do
+          if curl -s -o /dev/null http://127.0.0.1:8000/; then exit 0; fi
+          sleep 1
+        done
+        echo "DynamoDB Local did not answer on 127.0.0.1:8000" >&2
+        exit 1
+
+    # pipefail: the default `bash -e` shell would take tee's exit status and hide a failing test.
+    # A skipped case still passes unittest, so the DynamoDB Local class runs on its own and its
+    # summary must be exactly "OK" (a skip prints "OK (skipped=N)") after at least one case ran.
+    # The verbose per-case lines are not parsed: a warning on stderr can split "... ok" off its line.
+    - name: Ledger conformance on SQLite and DynamoDB Local
+      run: |
+        set -o pipefail
+        export PYTHONPATH=cookbooks/claude-code/files/skills/chief-of-staff/scripts
+        python3 -m unittest -v test_ledger_conformance.SqliteConformance test_item_store test_ledger_model \
+          test_ledger_import 2>&1 | tee "$RUNNER_TEMP/ledger-conformance.log"
+        dynamo="$RUNNER_TEMP/ledger-conformance-dynamodb.log"
+        python3 -m unittest -v test_ledger_conformance.DynamoLocalConformance 2>&1 | tee "$dynamo"
+        if ! grep -qE '^Ran [1-9][0-9]* tests? in ' "$dynamo" || ! grep -qx 'OK' "$dynamo"; then
+          echo "the DynamoDB Local fixture did not run every conformance case" >&2
+          exit 1
+        fi
+
+    # TMPDIR stays the runner's default (/tmp). SqliteItemStore refuses a ledger directory with a
+    # group- or world-accessible ancestor inside $HOME, and $RUNNER_TEMP lies under /home/runner, so
+    # with TMPDIR="$RUNNER_TEMP" every baseline store was refused. On failure, print the baseline log.
+    - name: Ledger invariant negative controls
+      run: |
+        out="$RUNNER_TEMP/ledger-mutations"
+        python3 cookbooks/claude-code/files/skills/chief-of-staff/scripts/test_mutate_ledger_invariants.py \
+          --output "$out" || { tail -n 60 "$out/00-baseline.log"; exit 1; }
+
   cos-placement-mutations:
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""Pure domain model of the Chief of Staff ledger (design 5898e407e00a4d22 sections 4.1, 5.2 and 6.2).
+
+Nothing here does I/O. The module holds the closed event enum, the COMMAND_FIELDS registry, the state
+machine, the reducer that turns events into today's task.json projection, the invariant predicates the
+planner checks, the item keys of the single-table layout and the closed error set of the storage seam.
+
+The projection is today's task.json dict, key order included: the reducer applies operations with the same
+dict semantics tasks.py uses (a set keeps an existing key's position, a new key goes last, a removal drops
+it), so render_task(project(events)) is byte-identical to the file tasks.py would have saved.
+"""
+
+import copy
+import hashlib
+import json
+import re
+
+# Copied from tasks.py:57-67 and checked equal by test_ledger_model.py; tasks.py keeps its own copy until
+# the M9 authority flip moves callers here (design section 13).
+TRANSITIONS = {
+    "queued": {"needs-user", "cancelled"},
+    "starting": {"running", "reviewing", "retry", "needs-user", "cancelled"},
+    "running": {"reviewing", "retry", "needs-user", "cancelled"},
+    "reviewing": {"accepted", "retry", "needs-user", "cancelled"},
+    "retry": {"needs-user", "cancelled"},
+    "needs-user": {"starting", "running", "reviewing", "retry", "cancelled"},
+    "accepted": set(),
+    "cancelled": set(),
+}
+TERMINAL = frozenset({"accepted", "cancelled"})
+LIVE_STATES = frozenset({"starting", "running", "reviewing"})
+# tasks.py:3504 reserves a new attempt only from these states, and the reservation moves the task to starting.
+RESERVE_FROM = frozenset({"queued", "retry", "needs-user"})
+
+TASK_ID = re.compile(r"[a-f0-9]{16}")
+SHA256 = re.compile(r"[a-f0-9]{64}")
+EVENT_PAYLOAD_LIMIT = 64 * 1024      # D0:382
+ENVELOPE_LIMIT = 16 * 1024
+INBOX_TEXT_LIMIT = 1200
+CHECKLIST_LIMIT = 32 * 1024
+HOOK_STATE_LIMIT = 64 * 1024
+
+# Closed event enum (D0:271-273): one member per ledger command, plus imported and imported-entry for the
+# migration. The quota-*, policy-* and placement-* families are spelled out with tasks.py's command names.
+EVENT_TYPES = frozenset({
+    "created", "imported", "imported-entry",
+    "attempt", "bind", "worker-open", "worker-start", "update", "observe", "receive", "check", "accepted",
+    "reported", "pr", "pr-closed", "merged", "handoff", "criteria", "wait-on", "extend", "settle",
+    "linear-attach", "linear-sync",
+    "quota", "quota-interrupt", "quota-clear", "quota-resolve",
+    "policy-question", "policy-release", "policy-scan", "policy-dialog",
+    "placement-prune",
+})
+
+ALWAYS_FIELDS = frozenset({"updated_at"})
+# Top-level task fields each event type may touch. `history` is never a field of an operation: the reducer
+# appends event.history, so history is append-only by construction. created and imported set whole tasks.
+# The per-command sets below are this module's reading of tasks.py's commands [推測 for the commands the M3
+# planner does not build itself]; M9 re-derives them from tasks.py's mutation tests before callers move here.
+TASK_FIELDS = frozenset({
+    "id", "owner", "topic", "cwd", "scope", "acceptance", "state", "max_attempts", "attempts", "history",
+    "fresh_worker", "contract", "created_at", "last_report", "report_pending", "updated_at", "envelope",
+    "envelope_sha256", "envelope_receipt", "linear", "quota_policy", "legacy_reason", "source_cwd",
+    "workspace_mode", "origin", "lineage", "denied_operations", "violating_workers", "pr", "slug",
+    "task_kind", "workspace_receipt", "quota_selection_history", "worker_settled", "quota_selection",
+    "envelope_deferred", "interruption_inspections", "hc_start_recoveries", "budget_extension",
+})
+ANY_FIELD = None  # imported copies whatever fields the frozen task.json holds
+_ENVELOPE = {"envelope", "envelope_sha256", "envelope_receipt", "envelope_deferred", "worker_settled"}
+COMMAND_FIELDS = {
+    "created": TASK_FIELDS,
+    "imported": ANY_FIELD,
+    "imported-entry": frozenset(),
+    "attempt": frozenset({"attempts", "state", "lineage", "slug", "quota_selection",
+                          "quota_selection_history"} | _ENVELOPE),
+    "bind": frozenset({"attempts"}),
+    "worker-open": frozenset({"attempts"}),
+    "worker-start": frozenset({"attempts"}),
+    "update": frozenset({"state", "report_pending", "worker_settled", "attempts"}),
+    "accepted": frozenset({"state", "report_pending", "worker_settled", "attempts", "envelope_deferred"}),
+    "observe": frozenset({"attempts"}),
+    "receive": frozenset({"attempts"} | _ENVELOPE),
+    "check": frozenset({"attempts"}),
+    "reported": frozenset({"report_pending", "last_report"}),
+    "pr": frozenset({"pr"}),
+    "pr-closed": frozenset({"pr"}),
+    "merged": frozenset({"pr"}),
+    "handoff": frozenset({"owner"}),
+    "criteria": frozenset({"acceptance", "attempts"}),
+    "wait-on": frozenset({"attempts"}),
+    "extend": frozenset({"max_attempts", "budget_extension"}),
+    "settle": frozenset({"worker_settled", "attempts"}),
+    "linear-attach": frozenset({"linear"}),
+    "linear-sync": frozenset({"linear"}),
+    "quota": frozenset({"quota_selection", "quota_selection_history", "quota_policy", "attempts"}),
+    "quota-interrupt": frozenset({"quota_selection", "attempts", "interruption_inspections"}),
+    "quota-clear": frozenset({"quota_selection", "attempts"}),
+    "quota-resolve": frozenset({"quota_selection", "quota_selection_history", "attempts"}),
+    "policy-question": frozenset({"denied_operations", "violating_workers", "attempts"}),
+    "policy-release": frozenset({"denied_operations", "violating_workers", "attempts"}),
+    "policy-scan": frozenset({"denied_operations", "violating_workers", "attempts"}),
+    "policy-dialog": frozenset({"denied_operations", "violating_workers", "attempts"}),
+    "placement-prune": frozenset({"attempts", "hc_start_recoveries"}),
+}
+# Event types allowed to change `state`, and how (design 6.2, per-task state machine).
+STATE_RULES = {
+    "update": {state: targets - {"accepted"} for state, targets in TRANSITIONS.items()},
+    "accepted": {state: {"accepted"} for state, targets in TRANSITIONS.items() if "accepted" in targets},
+    "attempt": {state: {"starting"} for state in RESERVE_FROM},
+}
+OP_KINDS = ("set", "remove", "append")
+
+# Shapes that must never enter the ledger (design 9.5). The value is never echoed: SecretDetected names
+# only the field.
+SECRET_PATTERNS = (
+    re.compile(r"AKIA[0-9A-Z]{16}"), re.compile(r"ASIA[0-9A-Z]{16}"),
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{36}"), re.compile(r"github_pat_[A-Za-z0-9_]{40,}"),
+    re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}"), re.compile(r"xox[abpors]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+)
+
+
+class LedgerError(Exception):
+    """Base of the closed error set of the storage seam (design 4.2)."""
+
+
+class Conflict(LedgerError):
+    """HTTP 409: the caller's expected_seq (or another compare-and-swap input) is stale."""
+
+    def __init__(self, current_seq, reason="conflict"):
+        super().__init__(f"{reason}: current seq {current_seq}")
+        self.current_seq = current_seq
+        self.reason = reason
+
+
+class Rejected(LedgerError):
+    """HTTP 422: the command breaks a rule; the text is today's ValueError message."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class SecretDetected(Rejected):
+    """HTTP 422 naming the field that looked like a secret, never its value."""
+
+    def __init__(self, field):
+        super().__init__(f"secret-shaped value in {field}")
+        self.field = field
+
+
+class Unavailable(LedgerError):
+    KINDS = ("network", "credentials_expired", "throttled", "busy", "region", "unconfigured")
+
+    def __init__(self, kind, detail=""):
+        if kind not in self.KINDS:
+            raise ValueError(f"unknown Unavailable kind: {kind}")
+        super().__init__(f"{kind}: {detail}" if detail else kind)
+        self.kind = kind
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def event_doc(event):
+    """An event as stored: compact JSON that keeps key order, so replay reproduces tasks.py's key order
+    in nested objects too. Use canonical() only for digests and comparisons."""
+    return json.dumps(event, separators=(",", ":"), ensure_ascii=False)
+
+
+def sha256_text(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def render_task(projection):
+    """Today's task.json bytes (tasks.py save_task: json.dump indent=2, ensure_ascii=False, newline)."""
+    return (json.dumps(projection, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def scan_secrets(value, field="payload"):
+    """Raise SecretDetected for the first secret-shaped string inside value."""
+    if isinstance(value, str):
+        if any(pattern.search(value) for pattern in SECRET_PATTERNS):
+            raise SecretDetected(field)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            scan_secrets(item, f"{field}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            scan_secrets(item, f"{field}[{index}]")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Events and the reducer
+
+def make_event(event_type, task_id, seq, *, request_id, actor, at, changes=(), history=(), refs=()):
+    event = {"type": event_type, "task_id": task_id, "seq": seq, "request_id": request_id, "actor": actor,
+             "at": at, "history": list(history), "changes": list(changes), "refs": list(refs)}
+    validate_event(event)
+    return event
+
+
+def validate_event(event):
+    if event.get("type") not in EVENT_TYPES:
+        raise Rejected(f"unknown event type: {event.get('type')!r}")
+    if not isinstance(event.get("task_id"), str) or not TASK_ID.fullmatch(event["task_id"]):
+        raise Rejected("invalid task ID")
+    if type(event.get("seq")) is not int or event["seq"] < 1:
+        raise Rejected("event seq must be a positive integer")
+    allowed = COMMAND_FIELDS[event["type"]]
+    allowed = None if allowed is ANY_FIELD else allowed | ALWAYS_FIELDS
+    for op in event.get("changes", []):
+        if not isinstance(op, dict) or op.get("op") not in OP_KINDS:
+            raise Rejected("event change must be a set, remove or append operation")
+        path = op.get("path")
+        if not isinstance(path, list) or not path or not isinstance(path[0], str):
+            raise Rejected("event change path must start with a task field")
+        if allowed is not None and path[0] not in allowed:
+            raise Rejected(f"{event['type']} may not change {path[0]}")
+        if path[0] == "history" and not (event["type"] in {"created", "imported"} and op == {
+                "op": "set", "path": ["history"], "value": []}):
+            raise Rejected("history is append-only")
+    if not isinstance(event.get("history"), list):
+        raise Rejected("event history must be a list")
+    if len(event_doc(event).encode("utf-8")) > EVENT_PAYLOAD_LIMIT:
+        raise Rejected(f"event payload exceeds {EVENT_PAYLOAD_LIMIT} bytes; store it as a blob reference")
+    return event
+
+
+def _walk(document, path):
+    node = document
+    for step in path[:-1]:
+        node = node[step]
+    return node, path[-1]
+
+
+def apply_changes(projection, changes):
+    result = copy.deepcopy(projection)
+    for op in changes:
+        try:
+            parent, last = _walk(result, op["path"])
+            if op["op"] == "set":
+                if isinstance(parent, list) and last == len(parent):
+                    parent.append(copy.deepcopy(op["value"]))
+                else:
+                    parent[last] = copy.deepcopy(op["value"])
+            elif op["op"] == "remove":
+                if isinstance(parent, dict):
+                    parent.pop(last, None)
+                else:
+                    del parent[last]
+            else:
+                target = parent[last]
+                if not isinstance(target, list):
+                    raise Rejected("append needs a list")
+                target.append(copy.deepcopy(op["value"]))
+        except (KeyError, IndexError, TypeError) as error:
+            raise Rejected(f"event change does not fit the task: {op['path']}") from error
+    return result
+
+
+def apply(projection, event):
+    """Pure reducer: projection after event. The empty projection is {}."""
+    validate_event(event)
+    if event["type"] in {"created", "imported"}:
+        if projection:
+            raise Rejected("a task is created once")
+    elif not projection:
+        raise Rejected("unknown task")
+    result = apply_changes(projection, event["changes"])
+    if event["history"]:
+        if "history" not in result:
+            raise Rejected("history must be initialised by created or imported")
+        result["history"].extend(copy.deepcopy(event["history"]))
+    return result
+
+
+def project(events):
+    projection = {}
+    for expected, event in enumerate(sorted(events, key=lambda row: row["seq"]), 1):
+        if event["seq"] != expected:
+            raise Rejected(f"event log has a gap at seq {expected}")
+        projection = apply(projection, event)
+    return projection
+
+
+def diff_ops(before, after, path=()):
+    """Compact set/remove/append operations that turn before into after under the reducer's dict rules.
+
+    Lists that only grew become appends; dicts recurse key by key, unless their shared keys changed order,
+    in which case the whole dict is set so the projection keeps tasks.py's key order."""
+    if isinstance(before, dict) and isinstance(after, dict):
+        shared_before = [key for key in before if key in after]
+        shared_after = [key for key in after if key in before]
+        if shared_before != shared_after:
+            return [{"op": "set", "path": list(path), "value": after}]
+        ops = [{"op": "remove", "path": [*path, key]} for key in before if key not in after]
+        for key, value in after.items():
+            if key not in before:
+                ops.append({"op": "set", "path": [*path, key], "value": value})
+            elif before[key] != value or type(before[key]) is not type(value):
+                ops.extend(diff_ops(before[key], value, (*path, key)))
+        return ops
+    if isinstance(before, list) and isinstance(after, list) and path:
+        if after[:len(before)] == before:
+            return [{"op": "append", "path": list(path), "value": value} for value in after[len(before):]]
+        if len(after) == len(before):
+            ops = []
+            for index, (old, new) in enumerate(zip(before, after)):
+                if old != new or type(old) is not type(new):
+                    ops.extend(diff_ops(old, new, (*path, index)))
+            return ops
+    return [{"op": "set", "path": list(path), "value": after}]
+
+
+def task_changes(before, after):
+    """(changes, new history entries) of one event; history must only grow."""
+    old_history, new_history = before.get("history", []), after.get("history", [])
+    if new_history[:len(old_history)] != old_history:
+        raise Rejected("history is append-only")
+    strip = lambda document: {key: value for key, value in document.items() if key != "history"}
+    if not before:
+        changes = [{"op": "set", "path": [key], "value": [] if key == "history" else value}
+                   for key, value in after.items()]
+        return changes, list(new_history)
+    return diff_ops(strip(before), strip(after)), new_history[len(old_history):]
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Invariant predicates (per task). Each returns None or today's message.
+
+def transition_violation(event_type, before, after):
+    old, new = before.get("state"), after.get("state")
+    if event_type in {"created", "imported", "imported-entry"} or old == new:
+        return None
+    rule = STATE_RULES.get(event_type)
+    if rule is None:
+        return f"{event_type} may not change state"
+    if new not in rule.get(old, set()):
+        if event_type == "attempt":
+            return "reconcile the existing attempt before reserving another"
+        return f"invalid transition: {old} -> {new}"
+    return None
+
+
+def attempts_violation(event_type, before, after):
+    old, new = before.get("attempts", []), after.get("attempts", [])
+    if event_type in {"created", "imported", "imported-entry"}:
+        return None
+    if len(new) < len(old):
+        return "attempts are never removed"
+    if [a.get("number") for a in new[:len(old)]] != [a.get("number") for a in old]:
+        return "attempt numbers never change"
+    added = new[len(old):]
+    if added and event_type != "attempt":
+        return "only attempt reserves an attempt"
+    if len(added) > 1:
+        return "one attempt per reservation"
+    for index, attempt in enumerate(added, len(old) + 1):
+        if attempt.get("number") != index:
+            return "attempt numbers must be contiguous"
+    return None
+
+
+def owner_violation(event_type, before, after):
+    if event_type in {"created", "imported", "handoff"}:
+        return None
+    if before.get("owner") != after.get("owner"):
+        return "only handoff changes the owner"
+    if before.get("id") != after.get("id"):
+        return "the task ID never changes"
+    return None
+
+
+def linear_violation(event_type, before, after):
+    old, new = before.get("linear") or {}, after.get("linear") or {}
+    if event_type in {"created", "imported"}:
+        return None
+    if old and (old.get("child"), old.get("parent")) != (new.get("child"), new.get("parent")):
+        return "Linear identifiers are already attached"
+    return None
+
+
+def require_passing_check(attempt, check_id, receipt):
+    """tasks.py:1085-1098: envelope-v1 acceptance cites the latest check recorded after the receipt."""
+    checks = attempt.get("checks") or []
+    if not checks:
+        return "acceptance requires a check recorded for this attempt; run `check` first"
+    latest = checks[-1]
+    if not receipt or latest.get("envelope_receipt") != receipt:
+        return "record a check after receiving the current envelope"
+    if latest.get("exit_status") != 0:
+        return ("the latest recorded check failed (exit " + str(latest.get("exit_status")) +
+                "); fix and record a new check")
+    if check_id != latest.get("id"):
+        return "pass --check with the ID printed by the latest `check` call"
+    return None
+
+
+def task_violations(event_type, before, after):
+    return [message for message in (
+        transition_violation(event_type, before, after), attempts_violation(event_type, before, after),
+        owner_violation(event_type, before, after), linear_violation(event_type, before, after))
+        if message]
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Lineage (tasks.py:1481-1574): the chain format and the spent count.
+
+def lineage_origin_key(origin):
+    key = json.dumps([origin["request_key"], origin["action_id"]], ensure_ascii=False,
+                     separators=(",", ":")).encode()
+    return hashlib.sha256(key).hexdigest()
+
+
+def lineage_row(sequence, previous, event_item):
+    """One chain line exactly as tasks.py append_lineage_index writes it; returns (line, sha256)."""
+    row = {"sequence": sequence, "previous": previous, "event": event_item}
+    digest = hashlib.sha256(json.dumps(row, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    line = json.dumps({**row, "sha256": digest}, sort_keys=True, separators=(",", ":")) + "\n"
+    return line, digest
+
+
+def verify_lineage_chain(lines, origin=None):
+    """Re-verify a chain the way tasks.py read_lineage_index does. Returns (entries, heads)."""
+    entries, heads, previous = [], [], None
+    for number, line in enumerate(lines, 1):
+        row = json.loads(line)
+        content = {"sequence": number, "previous": previous, "event": row["event"]}
+        digest = hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if type(row.get("sequence")) is not int or row != {**content, "sha256": digest}:
+            raise Rejected("lineage execution chain changed")
+        if origin and (row["event"].get("request_key"), row["event"].get("action_id")) != (
+                origin["request_key"], origin["action_id"]):
+            raise Rejected("lineage execution index contains foreign scope")
+        entries.append(row["event"])
+        heads.append(digest)
+        previous = digest
+    return entries, heads
+
+
+def lineage_spent_keys(member_attempts, entries):
+    """The spent set of tasks.py lineage_snapshot: member attempts plus reserve entries, as 'task:n'."""
+    spent = {f"{task}:{number}" for task, numbers in member_attempts.items() for number in numbers}
+    spent.update(f"{entry['task_id']}:{entry['attempt']}" for entry in entries if entry.get("kind") == "reserve")
+    return sorted(spent)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Item keys of the single table (design 5.2)
+
+def head_key(task_id):
+    return ("T#" + task_id, "HEAD")
+
+
+def event_key(task_id, seq):
+    return ("T#" + task_id, f"EV#{seq:08d}")
+
+
+def attempt_key(task_id, number):
+    return ("T#" + task_id, f"A#{number:04d}")
+
+
+def check_key(task_id, number, check_id):
+    return ("T#" + task_id, f"CK#{number:04d}#{check_id}")
+
+
+def pr_key(task_id, repo, number):
+    return ("T#" + task_id, f"PR#{repo}#{number}")
+
+
+def request_key(task_id, request_id):
+    return ("T#" + task_id, "REQ#" + request_id)
+
+
+def ack_key(task_id, number, message):
+    return ("T#" + task_id, f"ACK#{number:04d}#{message}")
+
+
+def live_key(owner, task_id):
+    return ("O#" + owner, "L#" + task_id)
+
+
+def done_key(month, task_id):
+    return ("DONE#" + month, task_id)
+
+
+def open_pr_key(repo, task_id, number):
+    return ("PR#OPEN", f"{repo}#{task_id}#{number}")
+
+
+def lease_key(controller):
+    return ("C#" + controller, "LEASE")
+
+
+def lineage_head_key(origin_key):
+    return ("LIN#" + origin_key, "HEAD")
+
+
+def lineage_entry_key(origin_key, sequence):
+    return ("LIN#" + origin_key, f"E#{sequence:06d}")
+
+
+def linear_child_key(child):
+    return ("U#LINEAR", "CHILD#" + child)
+
+
+def linear_parent_key(parent):
+    return ("U#LINEAR", "PARENT#" + parent)
+
+
+def pane_key(owner, pane):
+    """Fresh-worker sentinel: panes are unique per controller socket (tasks.py:3714-3727)."""
+    return ("U#PANE#" + owner.rpartition("#")[0], pane)
+
+
+def worker_pk(task_id, attempt):
+    return f"W#{task_id}#{attempt}"
+
+
+def index_key(kind, name):
+    """Enumeration index (one partition per kind): IDX#TASK, IDX#LIN and IDX#JOURNAL list what exists,
+    so export and list --all reach every task, lineage and journal day by key. Written once, create-only."""
+    return ("IDX#" + kind, name)
+
+
+def blob_key(sha256):
+    return ("BLOB#" + sha256, "META")
+
+
+def record_key(name):
+    return ("REC#linear", name)
+
+
+def journal_pk(day):
+    return "J#" + day
+
+
+def feed_key(epoch_ms, unique):
+    from datetime import datetime, timezone
+    hour = datetime.fromtimestamp(epoch_ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H")
+    return ("FEED#" + hour, f"{epoch_ms:013d}#{unique}")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Projection -> per-task index items (design 5.2). The planner diffs these between before and after.
+
+def task_month(projection):
+    stamp = (projection.get("last_report") or {}).get("at") or projection.get("updated_at") or ""
+    return stamp[:7]
+
+
+def head_attrs(projection, seq):
+    attempts = projection.get("attempts") or []
+    attrs = {"seq": seq, "state": projection.get("state"), "owner": projection.get("owner"),
+             "attempts_n": len(attempts), "report_pending": bool(projection.get("report_pending", True)),
+             "max_attempts": projection.get("max_attempts"), "topic": (projection.get("topic") or "")[:120],
+             "updated_at": projection.get("updated_at")}
+    if attempts and projection.get("state") in LIVE_STATES:
+        attrs["live_attempt"] = len(attempts)
+    if projection.get("origin"):
+        attrs["origin_key"] = lineage_origin_key(projection["origin"])
+    if (projection.get("linear") or {}).get("child"):
+        attrs["linear_child"] = projection["linear"]["child"]
+    if projection.get("envelope_sha256"):
+        attrs["envelope_sha256"] = projection["envelope_sha256"]
+    return attrs
+
+
+def owned_index(task_id, projection, seq):
+    """Items owned by one task: their writes are serialized by the HEAD seq condition."""
+    items = {index_key("TASK", task_id): {"task": task_id}}
+    for attempt in projection.get("attempts") or []:
+        number = attempt.get("number")
+        attrs = {"number": number}
+        for field in ("nonce", "pane", "kind", "ended_at", "session"):
+            if attempt.get(field) is not None:
+                attrs[field] = attempt[field]
+        items[attempt_key(task_id, number)] = attrs
+        for check in attempt.get("checks") or []:
+            items[check_key(task_id, number, check["id"])] = {
+                "doc": canonical(check), "passed": bool(check.get("passed")),
+                "sha256": check.get("sha256") or "", "file": check.get("file") or ""}
+    for entry in projection.get("pr") or []:
+        outcome = "merged" if "merge" in entry else ("closed" if "closed" in entry else None)
+        attrs = {"url": entry["url"], "doc": canonical(entry)}
+        if outcome:
+            attrs["outcome"] = outcome
+        items[pr_key(task_id, entry["repo"], entry["number"])] = attrs
+        if outcome is None:
+            items[open_pr_key(entry["repo"], task_id, entry["number"])] = {
+                "task": task_id, "url": entry["url"], "deadline_at": entry.get("deadline_at") or "",
+                "head": entry.get("head") or ""}
+    terminal_reported = projection.get("state") in TERMINAL and not projection.get("report_pending", True)
+    if not terminal_reported:
+        items[live_key(projection["owner"], task_id)] = {
+            "task": task_id, "state": projection.get("state"), "topic": (projection.get("topic") or "")[:120],
+            "attempt": len(projection.get("attempts") or []),
+            "report_pending": bool(projection.get("report_pending", True)), "seq": seq}
+    else:
+        items[done_key(task_month(projection), task_id)] = {
+            "task": task_id, "state": projection.get("state"), "owner": projection.get("owner"),
+            "topic": (projection.get("topic") or "")[:120], "seq": seq}
+    if (projection.get("linear") or {}).get("child"):
+        items[linear_child_key(projection["linear"]["child"])] = {"task": task_id}
+    return items
+
+
+def bound_panes(projection):
+    """Every pane this task ever bound: attempt panes and rebind origins (tasks.py:3714-3727)."""
+    panes = {attempt["pane"] for attempt in projection.get("attempts") or [] if attempt.get("pane")}
+    panes.update(entry["rebind"]["from"] for entry in projection.get("history") or []
+                 if isinstance(entry.get("rebind"), dict) and entry["rebind"].get("from"))
+    return panes
+
+
+def owners_of(projection):
+    owners = {projection["owner"]}
+    owners.update(entry["handoff"][key] for entry in projection.get("history") or []
+                  if isinstance(entry.get("handoff"), dict) for key in ("from", "to") if entry["handoff"].get(key))
+    return owners
