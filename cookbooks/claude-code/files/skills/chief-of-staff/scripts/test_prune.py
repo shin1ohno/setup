@@ -755,6 +755,12 @@ class ReviewFindingsTest(WorkerTreeTest):
     survives only if prune reads the citation. Run with the default options.
     """
 
+    def run_prune(self, *args, ok=True):
+        # Settle block counts first: on ZFS st_blocks of a just-written file changes when the
+        # transaction group commits, which the tree fingerprint would read as a change.
+        os.sync()
+        return super().run_prune(*args, ok=ok)
+
     def big(self, path, tag):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(tag.encode() + b"\n" + b"x" * BIG)

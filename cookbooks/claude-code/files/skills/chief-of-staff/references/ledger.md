@@ -275,29 +275,17 @@ history entry for `--trees-after-days` (7), each task subdirectory except
 records (`inbox`, `pruned`, `kept`, `transcripts`, `placement-*`, `plan*`,
 `controller*`) and each child of the work area goes, unless it holds a checkout
 that stays, lends git objects or changed within those days. First, each file in
-it that something names is copied to `<task>/kept/<absolute path>`, its sha256
-verified, and `<task>/kept/manifest.json` (path, size, sha256) written; a failed
-copy keeps the tree; directories cited are not expanded. Citers are every task's
-task.json and records (any suffix, up to 64 MiB: top-level files, `inbox`,
-`plan*`, `controller*`, `placement-*`, `transcripts`), every state-root file at
-any depth (`.git`, `node_modules`, `target` aside), and, transitively, every file
-so named. A citation is an absolute, `~/`, `$HOME/`, `$COS_STATE_DIR/`,
-`$COS_WORK_ROOT/` or `$COS_WORK_DIR/` path, a name defined in the same file
-(`T = /abs` then `T/x`, `$T/x`, `${T}/x`), a path relative to the citing file
-or its task directory, and, inside a tree, a bare file name next to the citing
-file; paths joined by full-width punctuation or a JSON escape (`\u3001`) count
-separately. Every other regular file of 1 MiB or less in the tree, outside
-`.git`, `node_modules` and `target`, is kept the same way (first-run safeguard;
-`--keep-small-bytes 0` turns it off). `--inventory DIR` dry-runs a frozen copy.
+it a task.json, record (any suffix, record dirs too), state-root file or file so
+named cites (prune `Names`), and any other file of 1 MiB or less outside
+`.git`, `node_modules`, `target` (`--keep-small-bytes`), goes to
+`<task>/kept/<absolute path>` (`kept/manifest.json`, sha256); a failed copy
+keeps the tree. `--inventory`: frozen copy.
 
 A change since inspection, a refused `git worktree remove`, a mount below, a
 symlink, an outside worktree or a checkout git cannot read keeps the path
-(`kept`, `trees_kept`). A tree is renamed to `.pruning-<UTC>-<name>` and
-surveyed again before it goes, so a write by path after that lands in a new
-directory. Each changing run writes `<task>/pruned-<UTC>.json` before it
-removes anything (`status` `removing`) and again after (`done`); a task in use
-is skipped; a run while `.prune.lock` is held reports `busy`. A second run
-changes nothing.
+(`kept`, `trees_kept`); trees go via `.pruning-*`. `pruned-<UTC>.json` is
+written before and after; a busy task is skipped, a held `.prune.lock`
+reports `busy`. A second run changes nothing.
 
 ## Writing an independent check
 
