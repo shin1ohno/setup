@@ -43,6 +43,8 @@ new_case() { # new_case [watch.py source] -> fresh HOME and state directory
   STATE="$HOME_DIR/.local/state/chief-of-staff"
   mkdir -p "$STATE" "$HOME_DIR/.agents/skills/chief-of-staff/scripts" "$HOME_DIR/.agents/skills/herdr"
   cp "${1:-$WATCH_SRC}" "$HOME_DIR/.agents/skills/chief-of-staff/scripts/watch.py"
+  # watch.py reads the ledger through ledger_store.py, deployed beside it.
+  cp "$(dirname "$WATCH_SRC")/ledger_store.py" "$HOME_DIR/.agents/skills/chief-of-staff/scripts/ledger_store.py"
   printf 'import json\nprint(json.dumps({"verified": True, "owner": "%s"}))\n' "$OWNER" \
     > "$HOME_DIR/.agents/skills/herdr/caller-context.py"
 }

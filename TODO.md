@@ -1,5 +1,23 @@
 # TODO
 
+## The ledger journal can land in the caller's working directory (Low)
+
+- **Failure class**: `ledger_store.directory_fd(path, create=True)` creates
+  only the last component. When an ancestor of `<root>/journal` is missing it
+  yields None, and `FileStore.append_journal` then calls
+  `os.open(day, ..., dir_fd=None)`, which resolves the day file against the
+  process working directory (cookbooks/claude-code/files/skills/chief-of-staff/scripts/ledger_store.py,
+  `directory_fd` and `append_journal`). The code moved unchanged from
+  tasks.py in M2 (pure refactor), so the behaviour predates the seam. Seen once
+  while writing test_ledger_store_contract.py: a journal line landed in the
+  scripts directory when the test root had no parent.
+- **Why**: `tasks.py journal` runs under `lock()`, which creates the root
+  first, so today it cannot happen through the CLI; any caller that appends
+  without the lock would write outside the ledger.
+- **First step**: in `append_journal`, raise ValueError when
+  `directory_fd` yields None (or create the parents 0700 as `lock()`
+  does), with a contract test that the journal never writes outside the root.
+
 ## First converges can still stop at once on the apt lists and archives locks (Medium)
 
 - **Failure class**: the apt-daily collision that stopped CT 116's converge
@@ -36,24 +54,112 @@
 
 ## chief-of-staff tests: environment and load failures in the cos-ledger-tests suite (Low)
 
+- **Cites**: every `file:line` below refers to commit
+  4cad980da6ed3a4bc44293ffe5cdb7c8a79fc1f0; the files are in the `scripts`
+  directory of the chief-of-staff skill unless the cite gives a path from the
+  repository root.
 - **Failure class**: pre-existing failures that come from the test
-  environment, not from the code. (1) Under load, the two subprocess calls
-  with a 10-second timeout (`test_envelopes.py:52`, `test_takeover.py:103`)
-  run out, and `test_worker_placement.py`'s
+  environment, not from the code. (1) Under load, a subprocess call or a wait
+  with a 10-second timeout runs out. One run of the cos-ledger-tests command on
+  a copy of 4cad980d reaches these 10-second timeouts (the counts are calls in
+  that run; the unittest discover run reaches the same sites with the same
+  counts, except 70 `hc get` calls of the polling `terminal_condition` in place
+  of 66). Test side, in the test process: `call` at `test_envelopes.py:51-52`
+  (443 calls, also from `test_ledger_revisions.py` and `test_envelope_files.py`,
+  which import it at `test_ledger_revisions.py:7` and
+  `test_envelope_files.py:12`), `ledger` at `test_takeover.py:102-103` (308),
+  `run_script` at `test_inbox.py:45-47` (189, with the timeout passed again at
+  `test_inbox.py:227` and `test_inbox.py:239`), `call` at `test_tasks.py:49-50`
+  (391) and the single calls at `test_tasks.py:153` (2), `test_tasks.py:278` (2)
+  and `test_tasks.py:444-446` (1), `call` at `test_observe_herdr.py:51-52` (217)
+  and `test_observe_herdr.py:407-410` (1), `call` at `test_observe.py:35-36`
+  (49), `call` at `test_conditional_review.py:50-55` (75),
+  `test_agy_dispatch.py:56` (1), the `communicate` calls at `test_watch.py:349`,
+  `test_watch.py:365`, `test_watch.py:379`, `test_watch.py:383` and
+  `test_watch.py:390` (1 each), the 10-second deadline loops at
+  `test_watch.py:331` (in `start`, 4), `test_watch.py:360` (1) and
+  `test_watch.py:374` (1), and the `wait` at `test_board.py:1300` (1). The
+  `wait` in `stop` at `test_board.py:1227` (12) is caught: the process is then
+  killed and waited for again (`test_board.py:1228-1230`), so its expiry cannot
+  fail a test on its own. Helper side: the `git` helper of `codex_repository`
+  (`placement.py:68`, timeout at `placement.py:80`; 7572 calls), the `git`
+  helper of `read_scope_snapshot` (`placement.py:180`, timeout at
+  `placement.py:190-191`; 1155), the `git` helper of `workspace_facts`
+  (`placement.py:162`, run at `placement.py:165-166`; 57, all from
+  `test_quota.py`: 33 through `verify_workspace_binding`, `placement.py:340`,
+  and 24 from `run`'s workspace branch, `tasks.py:2755`), `mise which codex` in
+  `inspect_installed_codex` (`placement.py:385`, run at `placement.py:388-389`;
+  13, from `test_quota.py`), the default timeout of `native`
+  (`placement.py:792`, run at `placement.py:794-795`; 234: 223 through
+  `caller_proof`, `placement.py:816`, from `admit_route`, `tasks.py:1449`, 6
+  called by `test_worker_placement.py` directly, 3 through `Herdr.call`,
+  `placement.py:1523-1525`, and 2 through `Hc.call`, `placement.py:1635-1636`,
+  these 5 by way of the test's stand-in `failing`,
+  `test_worker_placement.py:4637-4641`), the connection deadline of `Connect`
+  (`placement.py:1394`; 5, all in
+  `test_connect_newline_protocol_namespace_and_bounds`, whose first connection
+  at `test_worker_placement.py:4144` keeps it; see (4)), `mise which` in
+  `resolve_mise_shim` (`placement.py:2661`, run at `placement.py:2667-2668`; 27,
+  from `test_agy_dispatch.py` and `test_worker_placement.py` through
+  `resolve_program_path`, `placement.py:2706`), the `herdr` helper of `closable`
+  (`tasks.py:1213-1215`; 261, from `test_pane_lifecycle.py` through `run`,
+  `tasks.py:2354`), the `git` helper of `repository_key` (`tasks.py:1311`, run
+  at `tasks.py:1314-1315`; 130, from `test_linear.py` and `test_quota.py`), `hc
+  get` in `terminal_condition` (run at `watch.py:270-271`, timeout `HC_TIMEOUT`
+  at `watch.py:55`; 66, in `watch.py` children of `test_watch.py`) and the `gh
+  pr view` deadline of `PrCache#view` (loop at `board.rb:889-899`, timeout
+  `GH_TIMEOUT` at `board.rb:44`; 9, in `board.rb`
+  children of `test_board.py`). The last two catch an expiry (`watch.py:272-273`
+  returns `None`, `board.rb:908` returns `nil`), so a test fails there only when
+  it needs that answer. The helpers run in the test process when a test calls
+  them or `tasks.run` directly, as for example `test_worker_placement.py`,
+  `test_pane_lifecycle.py` (`test_pane_lifecycle.py:91`),
+  `test_conditional_review.py` (`test_conditional_review.py:81`) and
+  `test_envelopes.py` (`test_envelopes.py:64`) do, and in the `tasks.py`
+  children that the test-side `call` helpers start (912 of the
+  `codex_repository` calls, 40 of the `read_scope_snapshot` calls and 187 of the
+  `native` calls). `test_worker_placement.py`'s
+  `test_hc_recipe_each_preflight_binding` (`test_worker_placement.py:4218`)
+  reaches two of them in each of its five cases. `codex_trust_evidence`
+  (`placement.py:122`, call of `codex_repository` at `placement.py:124`) runs 9
+  times per case without a deadline, and each run makes four `git rev-parse`
+  calls (`placement.py:88`, `placement.py:90`, `placement.py:93`,
+  `placement.py:94`), so 180 calls over the test: once from the attempt's Codex
+  branch (`tasks.py:3558`) in the fixture's `attempt` of a Codex
+  `repository_read` task on route `hc` (`test_worker_placement.py:2404`,
+  `test_worker_placement.py:2429`), which `live_worker`
+  (`test_worker_placement.py:3176`) runs for `fresh_worker`
+  (`test_worker_placement.py:3245`, called at `test_worker_placement.py:4220`);
+  twice from `run` for later commands (`tasks.py:2571`) in `open`
+  (`test_worker_placement.py:2629`, `test_worker_placement.py:2634`), called
+  from `live_worker` at `test_worker_placement.py:3178`; twice the same way from
+  the test's `helper_call` (`test_worker_placement.py:3224`, called at
+  `test_worker_placement.py:4224` and `test_worker_placement.py:4230`); and
+  four times from `recheck_dispatch` (`placement.py:3280`) inside
+  `open_allocation` for that `open`'s `worker-open` (`tasks.py:3470`). The calls
+  run at `placement.py:83-84`, and a timeout there is turned into `Codex cwd is
+  not a valid local repository` at `placement.py:85-86`. The `read_scope_snapshot` helper
+  runs five `git` calls per case, 25 over the test, from the same attempt
+  (`tasks.py:3609`), among them `git status --porcelain=v1 -z
+  --untracked-files=all` on the fixture repository (`placement.py:222`,
+  `placement.py:199`); a timeout there is turned into `read-only scope Git
+  status is unavailable` at `placement.py:192-193`. A loaded host can take
+  longer than 10 seconds for any of these calls. Also
+  `test_worker_placement.py`'s
   `test_auto_worker_start_journals_intent_and_reads_native_process`
   (`test_worker_placement.py:462`) fails when one of two 60-second windows
   runs out. (a) The quota selection lease: its fixture registers a selection
   (`test_worker_placement.py:2482`), and the test then compares the clock with
-  that lease in two functions. `verify_current_selection` (`tasks.py:1886`,
-  clock read at `tasks.py:1901`, check at `tasks.py:1903-1908`) is reached 14
-  times: once from `run`'s `attempt` branch (`tasks.py:3411`, from
+  that lease in two functions. `verify_current_selection` (`tasks.py:1966`,
+  clock read at `tasks.py:1981`, check at `tasks.py:1983-1988`) is reached 14
+  times: once from `run`'s `attempt` branch (`tasks.py:3519`, from
   `test_worker_placement.py:2484`); 12 times from `verify_auto_dispatch`
   (`placement.py:632`, call at `placement.py:641`), which `run` calls for
   `launch-command`, `bind`, `worker-open`, `worker-start` and the helper
-  commands (`tasks.py:2464-2470`) and `recheck_dispatch` calls again
+  commands (`tasks.py:2576-2582`) and `recheck_dispatch` calls again
   (`placement.py:3253`, call at `placement.py:3288`); and once from
   `open_allocation` (`placement.py:3297`, call at `placement.py:3464`) for
-  `worker-open` (`tasks.py:3362`, from `test_worker_placement.py:522`). Three
+  `worker-open` (`tasks.py:3470`, from `test_worker_placement.py:522`). Three
   of the `placement.py:641` calls run inside a block that expects an error:
   two inside the `assertRaisesRegex` of the held `worker-start`
   (`test_worker_placement.py:528-529`), whose message check would still report
@@ -61,45 +167,45 @@
   `worker-start` (`test_worker_placement.py:649-650`), which hides an expiry
   there. So 13 calls (11 from `placement.py:641`) run outside an
   `assertRaises`, and 11 (9) outside every `assertRaises` or
-  `assertRaisesRegex` block. `advance_selection` (`tasks.py:1921`, clock read
-  at `tasks.py:1932`, check at `tasks.py:1934-1939`, `selection transition
+  `assertRaisesRegex` block. `advance_selection` (`tasks.py:2001`, clock read
+  at `tasks.py:2012`, check at `tasks.py:2014-2019`, `selection transition
   lease expired`), which keeps `issued_at` and never extends `expires_at`
-  (`tasks.py:1951-1952`), is reached six times, none inside such a block: from
+  (`tasks.py:2031-2032`), is reached six times, none inside such a block: from
   `open_allocation` for `worker-open` at `placement.py:3439`,
   `placement.py:3482` and `placement.py:3567`; from `run`'s `bind` branch at
-  `tasks.py:3640` (from `test_worker_placement.py:524`); and from
-  `start_worker` (`placement.py:4724`) for `worker-start` at
-  `placement.py:4785` and `placement.py:4819` (from
+  `tasks.py:3750` (from `test_worker_placement.py:524`); and from
+  `start_worker` (`placement.py:4763`) for `worker-start` at
+  `placement.py:4824` and `placement.py:4858` (from
   `test_worker_placement.py:535`). Since #1399 both checks let an expired
-  lease pass when `start_consumed_lease` (`tasks.py:1852`) shows that the
+  lease pass when `start_consumed_lease` (`tasks.py:1932`) shows that the
   reserved attempt journaled its native start intent while the lease was
   valid: in `verify_current_selection` only for a call that presents the
   intent token of an allocation whose process has a creation receipt
-  (`tasks.py:1905-1907`), in `advance_selection` also once the start is
-  receipted (`tasks.py:1936-1938`). In this test only the post-start
-  `advance_selection` at `placement.py:4819` qualifies, because the native
+  (`tasks.py:1985-1987`), in `advance_selection` also once the start is
+  receipted (`tasks.py:2016-2018`). In this test only the post-start
+  `advance_selection` at `placement.py:4858` qualifies, because the native
   start is already `started` there, so that check passes after the lease runs
-  out; every other check of (a), the in-start one at `placement.py:4785`
+  out; every other check of (a), the in-start one at `placement.py:4824`
   included, fails then. The recorded failure, `quota selection lease expired
   or is invalid`, hit the `open_allocation` call at `placement.py:3464` during
   `worker-open`. The lease is the `expires_at` that `quota.selection_proposal`
   sets (`quota.py:325`, `quota.py:331`): at most 60 seconds of wall-clock time
   counted from the selection's issue time (`issued_at`, taken at
-  `tasks.py:2694`), earlier when an available quota signal's observation plus
+  `tasks.py:2809`), earlier when an available quota signal's observation plus
   60 seconds or `valid_until` comes first (`quota.py:319`) or an exhausted
   signal's `reset` comes first (`quota.py:320-321`), counting only the
   candidates up to the selected one (`quota.py:324`). No subprocess timeout
   controls it. (b) The freshness window of `run`'s `quota-interrupt` branch
-  (`tasks.py:2842`, clock read at `tasks.py:2912`, check at
-  `tasks.py:2921-2922`, `quota interruption requires fresh bound native
+  (`tasks.py:2957`, clock read at `tasks.py:3036`, check at
+  `tasks.py:3045-3046`, `quota interruption requires fresh bound native
   evidence`), reached twice and never exempted. The registered receipt `later`
   (`test_worker_placement.py:748`) is stamped with the native start's
   `intent_at` plus 2 microseconds (`test_worker_placement.py:732-734`) and is
   checked at `test_worker_placement.py:772-774`, after six
   `verify_quota_interruption` calls (five at
-  `test_worker_placement.py:754-767`, one at `tasks.py:2901`). The screen that
+  `test_worker_placement.py:754-767`, one at `tasks.py:3025`). The screen that
   `interruption-inspect` captures (`capture_interruption_screen`,
-  `placement.py:4336`, stamped at `placement.py:4376`;
+  `placement.py:4343`, stamped at `placement.py:4383`;
   `test_worker_placement.py:781-782`) is checked at
   `test_worker_placement.py:783-785`. Each check fails once 60 seconds have
   passed since its stamp. (2) The AF_UNIX binds of `test_envelope_files.py`
@@ -122,23 +228,69 @@
   (`placement.py:1394`). #1400 keeps 0.25 s only for the `timeout` mode and
   gives the modes that expect another error 8 seconds
   (`test_worker_placement.py:4153`), which was this entry's first step for
-  (4); this entry records no load run of (4) since. All were seen on main and
-  pass in CI (seen during the fix of PR #1383 and in the controller check of
-  PR #1390), (4) before #1400.
+  (4); this entry records no load run of (4) since. Seen on main, where the
+  suite passes in CI: the timeouts at `test_envelopes.py:52` and
+  `test_takeover.py:103`, the two 60-second windows, (2) and (3) (during the fix
+  of PR #1383 and in the controller check of PR #1390), the
+  `read_scope_snapshot` status timeout (in a local run of the suite for PR
+  #1408, whose scripts were main's) and (4) before #1400. In a loaded local run
+  of the suite on a copy whose scripts are 4cad980d's, `test_inbox.py:46` ran
+  out once and `test_envelopes.py:52` twice. The other timeouts of (1), the
+  `codex_repository` `rev-parse` calls among them, are reached but have not been
+  seen to run out.
 - **Why**: a local run of the suite fails for reasons unrelated to a change,
   so a real failure is easy to dismiss with them.
-- **First step**: in `test_envelope_files.py`, create the socket directory
-  with `tempfile.mkdtemp(dir="/tmp")` when `len(os.environ.get("TMPDIR", ""))`
-  is over 85; raise the two 10-second subprocess timeouts and the 8-second one
-  of `test_remote_dispatch.py:108` to a module constant read from
-  `COS_TEST_TIMEOUT` (default unchanged); and, in
+- **First step**: in `test_envelope_files.py`, create the socket directory with
+  `tempfile.mkdtemp(dir="/tmp")` when `len(os.environ.get("TMPDIR", ""))` is
+  over 85; add a module `timeouts.py` to the scripts directory, list it as
+  `scripts/timeouts.py` in every deploy list that `test_deploy_lists_agree`
+  (`test_skill_layout.py:167-177`) keeps equal (the `%w(...)` list at
+  `cookbooks/claude-code/chief-of-staff-skill.rb:13`, `expected_cos_files` at
+  `bin/test-claude-distribution:205-210` and the set added to `UPSTREAM_DEPLOY`
+  at `test_agy_dispatch.py:770`), so the deployed `tasks.py` and `watch.py` can
+  import it, and have its `seconds(default=10)` return `COS_TEST_TIMEOUT` as a
+  number when that variable is set and `default` otherwise, read at each call,
+  and use it in
+  place of the literal at every timeout of (1): on the test side at
+  `test_envelopes.py:52`, `test_takeover.py:103`, `test_inbox.py:45` (default
+  `None`, meaning `seconds()`), `test_inbox.py:227`, `test_inbox.py:239`,
+  `test_tasks.py:50`, `test_tasks.py:153`, `test_tasks.py:278`,
+  `test_tasks.py:446`, `test_observe_herdr.py:52`, `test_observe_herdr.py:410`,
+  `test_observe.py:36`, `test_conditional_review.py:55`,
+  `test_agy_dispatch.py:56`, `test_watch.py:331`, `test_watch.py:349`,
+  `test_watch.py:360`, `test_watch.py:365`, `test_watch.py:374`,
+  `test_watch.py:379`, `test_watch.py:383`, `test_watch.py:390`,
+  `test_board.py:1227`, `test_board.py:1230` and `test_board.py:1300`, with
+  `seconds(8)` for the 8-second timeout of `test_remote_dispatch.py:108`; on the
+  helper side at `placement.py:80`, `placement.py:162`, `placement.py:385`,
+  `placement.py:2661` and `tasks.py:1311` (each keeps `min(seconds(), deadline -
+  now)`, so a deadline still caps it), at `placement.py:191`,
+  `placement.py:1394`, `tasks.py:1215` and `watch.py:55`, and as the default of
+  `native` and `Herdr.call` (`placement.py:792`, `placement.py:1523-1524`,
+  `timeout=None` meaning `seconds()`; `Hc.call`, `placement.py:1635-1636`,
+  passes no timeout and so gets `native`'s); `board.rb:44` reads the same
+  variable.
+  The runner sets the variable once in the environment: the test process reads
+  it from `os.environ`, and every test module that starts `tasks.py`, `watch.py`
+  or `board.rb` builds the child's environment from `os.environ` (for example
+  `test_envelopes.py:31`, `test_inbox.py:35`, `test_tasks.py:31`,
+  `test_takeover.py:76`, `test_watch.py:61`, `test_board.py:370`), so the
+  children read the same value. Nothing is assigned or patched, so
+  `fresh_worker`'s `patch.stopall()` (`test_worker_placement.py:3243`) cannot
+  undo it. On copies of 4cad980d with `COS_TEST_TIMEOUT=30` and one call slowed
+  to 11 seconds (a `rev-parse --is-bare-repository` and a `read_scope_snapshot`
+  status call in `test_hc_recipe_each_preflight_binding`, a `run_script` child
+  in `test_inbox.py`'s `setUp`, and the in-process `read_scope_snapshot` status
+  call of `test_conditional_review.py:81`), the unchanged tests failed at
+  `placement.py:86`, `placement.py:193`, `test_inbox.py:46-47` and
+  `placement.py:193`, and with this change all four passed; and, in
   `test_auto_worker_start_journals_intent_and_reads_native_process`, give
   `tasks` and `placement` a logical clock before the fixture runs: a
   `datetime` subclass, patched the way `shifted_clock`
   (`test_worker_placement.py:5803`) patches them, whose `now()` moves 1 ms per
   read and never with wall-clock time. Every check in (a) and (b) then
   compares two readings of that clock, and the stamps come from it too
-  (`intent_at` at `placement.py:4771`, the screen at `placement.py:4376`), so
+  (`intent_at` at `placement.py:4810`, the screen at `placement.py:4383`), so
   no lease or freshness check of the test can fail because of elapsed
   wall-clock time. Also give the test's two fixture processes that end on
   their own after 60 seconds, the native worker
@@ -149,15 +301,16 @@
   61-second delay just before each of the 19 times the test reaches a check of
   (a) or (b) outside every `assertRaises` or `assertRaisesRegex` block failed
   the unchanged test at that check at 18 points; at the post-start
-  `advance_selection` (`placement.py:4819`) the check passed after the lease
+  `advance_selection` (`placement.py:4858`) the check passed after the lease
   had run out, and the unchanged test failed later at `verify_started_attempt`
   (`test_worker_placement.py:541`), because the 60-second worker had exited.
   The changed test passed at all 19 points. Before #1399 to #1401, on a copy
   of PR #1398's branch with this change, in the order unchanged, changed,
   changed, unchanged, under 64 and under 128 busy loops pinned to the test's
   CPU, the changed test passed all four runs (up to 600 seconds) and the
-  unchanged test failed all four at a lease or freshness check. Close when the
-  suite passes with a 98-character `TMPDIR` and under `stress -c <cores>`.
+  unchanged test failed all four at a lease or freshness check. Close when, with
+  `COS_TEST_TIMEOUT=60` set, the suite passes with a 98-character `TMPDIR` and
+  under `stress -c <cores>`.
 
 ## chief-of-staff ledger: a merged needs-user task cannot be accepted (Low)
 

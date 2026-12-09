@@ -1,0 +1,1000 @@
+#!/usr/bin/env python3
+"""Kernel planner and in-process ledger over an ItemStore (design 5898e407e00a4d22 sections 4.1, 6 and 7).
+
+plan(command, snapshot) is pure: it turns one command and the strongly read items it depends on into a
+WriteSet, a list of conditional operations that one ItemStore.transact commits atomically (one
+TransactWriteItems on DynamoDB, one BEGIN IMMEDIATE transaction on SQLite). Every item the plan depended
+on appears in the WriteSet, as a write with an Eq/Absent condition or as a Check, so a commit can only
+succeed if nothing the plan read has changed.
+
+LocalLedger runs read -> plan -> transact and maps the outcome to the closed error set: a cancelled
+REQ# put is a replay, a cancelled HEAD condition is Conflict, a cancelled sentinel is re-planned (and then
+rejected with today's message), and busy/throttled/conflicting transactions are retried at most three
+times with jitter. Nothing in setup calls this module yet; M2 wires ledger_store.py to it.
+"""
+
+from dataclasses import dataclass, field
+import hashlib
+import json
+import random
+import re
+import secrets
+import time
+from datetime import datetime, timezone
+
+import ledger_model as model
+from ledger_model import Conflict, Rejected, Unavailable, canonical
+from item_store import Absent, All, Cancelled, Check, Delete, Eq, In, Lt, Present, Put, Update
+
+REQUEST_TTL = 30 * 86400
+FEED_TTL = 3 * 86400
+HOOK_EVENT_TTL = 30 * 86400
+FEED_WINDOW_MS = 60 * 1000
+RETRIES = 3
+HOOK_EVENT_LIMIT = model.HOOK_STATE_LIMIT    # one hook event line, like the HOOK state it digests
+JOURNAL_TEXT_LIMIT = 16 * 1024
+LEASE_HOLDER_LIMIT = 256
+BLOB_LOCATION_LIMIT = 1024
+DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+FEED_MS = re.compile(r"[0-9]{13}")   # ASCII digits only: str.isdigit() also accepts "²", which int() refuses
+JOURNAL_KEY = re.compile(r"([0-9]{13})#([A-Za-z0-9_-]{8,64})")   # writer-chosen line key: <epoch ms>#<id>
+CONTROLLER_COMMANDS = frozenset(model.EVENT_TYPES - {"created", "imported", "imported-entry"} | {"new"})
+WORKER_STATE_KINDS = {"CHK": model.CHECKLIST_LIMIT, "HOOK": model.HOOK_STATE_LIMIT, "DIG": model.HOOK_STATE_LIMIT}
+FACT_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+ISSUE = re.compile(r"[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*")
+PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/"
+                    r"([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,9})")
+MERGE_SHA = re.compile(r"[0-9a-f]{40}")
+PR_CLOSE_REASONS = ("deadline", "red", "head-changed", "dirty", "draft", "owner-window", "external")
+
+
+@dataclass(frozen=True)
+class Command:
+    type: str
+    task_id: str
+    request_id: str
+    actor: str
+    lease_epoch: int | None = None
+    expected_seq: int | None = None
+    payload: dict = field(default_factory=dict)
+
+    def digest(self):
+        return hashlib.sha256(canonical({"type": self.type, "task_id": self.task_id, "actor": self.actor,
+                                          "payload": self.payload}).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Fact:
+    """A worker fact (K2). key is chosen by the writer; seq orders last-writer-wins state."""
+    task_id: str
+    attempt: int
+    nonce: str | None
+    kind: str
+    key: str = ""
+    body: str = ""
+    seq: int = 0
+
+
+@dataclass
+class WriteSet:
+    ops: list
+    response: dict
+    noop: bool = False
+    roles: dict = field(default_factory=dict)   # index in ops -> "request" | "head" | "sentinel" | "fact"
+
+
+@dataclass(frozen=True)
+class Committed:
+    task_id: str
+    seq: int
+    response: dict
+    replayed: bool = False
+
+
+@dataclass(frozen=True)
+class Posted:
+    key: tuple
+    existing: bool = False
+    applied: bool = True
+
+
+@dataclass(frozen=True)
+class Context:
+    at: str
+    now: int
+    now_ms: int
+    new_id: object
+
+
+class Missing(Exception):
+    """The planner needs an item the snapshot did not load; LocalLedger reads it and plans again."""
+
+    def __init__(self, keys):
+        super().__init__(f"needs {len(keys)} more items")
+        self.keys = list(keys)
+
+
+class Snapshot:
+    """Items a plan may depend on, all read strongly: the task partition plus named extra keys."""
+
+    def __init__(self, task_items, extra=None, partitions=()):
+        self.task_items = {(item["pk"], item["sk"]): item for item in task_items}
+        self.extra = dict(extra or {})
+        self.partitions = set(partitions)
+
+    def get(self, key):
+        if key in self.task_items:
+            return self.task_items[key]
+        if key in self.extra:
+            return self.extra[key]
+        if key[0] in self.partitions:
+            return None
+        raise Missing([key])
+
+    def need(self, keys):
+        missing = [key for key in keys if key not in self.task_items and key not in self.extra
+                   and key[0] not in self.partitions]
+        if missing:
+            raise Missing(missing)
+        return [self.get(key) for key in keys]
+
+    def head(self, task_id):
+        return self.task_items.get(model.head_key(task_id))
+
+    def events(self, task_id):
+        prefix = "T#" + task_id
+        return [json.loads(item["doc"]) for (pk, sk), item in sorted(self.task_items.items())
+                if pk == prefix and sk.startswith("EV#")]
+
+    def projection(self, task_id):
+        events = self.events(task_id)
+        return model.project(events) if events else {}
+
+
+def context(clock=time.time, new_id=None):
+    now = clock()
+    return Context(at=datetime.fromtimestamp(int(now), timezone.utc).isoformat(timespec="seconds"),
+                   now=int(now), now_ms=int(now * 1000), new_id=new_id or (lambda: secrets.token_hex(16)))
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Command builders: pure (before projection, payload) -> after projection. Messages are today's tasks.py
+# ValueError texts so callers and docs keep their meaning.
+
+def history_entry(ctx, state, note, evidence=None, **extra):
+    return {"at": ctx.at, "state": state, "note": note, "evidence": list(evidence or []), **extra}
+
+
+def _event(task, ctx, note, evidence=None, **extra):
+    task["updated_at"] = ctx.at
+    task["history"].append(history_entry(ctx, task["state"], note, evidence, **extra))
+
+
+def build_new(cmd, before, snap, ctx):
+    p = cmd.payload
+    for name in ("topic", "cwd", "scope"):
+        if not isinstance(p.get(name), str) or not p[name].strip():
+            raise Rejected(f"--{name} is required")
+    task = {"id": cmd.task_id, "owner": cmd.actor, "topic": p["topic"], "cwd": p["cwd"], "scope": p["scope"],
+            "acceptance": list(p.get("acceptance") or []), "state": "queued",
+            "max_attempts": int(p.get("max_attempts", 3)), "attempts": [], "history": [],
+            "fresh_worker": bool(p.get("fresh_worker", True)), "contract": p.get("contract", "envelope-v1"),
+            "created_at": ctx.at, "last_report": None, "report_pending": False, "updated_at": ctx.at}
+    if p.get("slug"):
+        task["slug"] = p["slug"]
+    if p.get("origin"):
+        task["origin"] = dict(p["origin"])
+        task["lineage"] = {"members": [], "spent_attempts": 0, "history_complete": False, "index_head": None}
+    task["history"].append(history_entry(ctx, "queued", "Task created"))
+    return task, {}
+
+
+def build_update(cmd, before, snap, ctx):
+    p, task = cmd.payload, json.loads(json.dumps(before))
+    state = p.get("state")
+    if state == "accepted":
+        raise Rejected("acceptance uses the accepted command")
+    if state not in model.TRANSITIONS.get(task["state"], set()):
+        raise Rejected("invalid transition: " + str(task["state"]) + " -> " + str(state))
+    if state in {"starting", "running", "reviewing", "retry"} and not p.get("evidence"):
+        raise Rejected("this transition requires observed evidence")
+    if task["attempts"] and task["attempts"][-1].get("ended_at") and state in {"starting", "running", "reviewing"}:
+        raise Rejected("criteria ended this attempt; reserve a new attempt")
+    if state == "starting" and not task["attempts"]:
+        raise Rejected("reserve an attempt before resuming startup")
+    if state in {"running", "reviewing"} and not (
+            task["attempts"] and (task["attempts"][-1].get("pane") or task["attempts"][-1].get("session"))):
+        raise Rejected("bind the observed pane before recording execution")
+    if state == "needs-user":
+        task["worker_settled"] = False
+    task["state"] = state
+    if state in model.TERMINAL or state == "needs-user":
+        task["report_pending"] = True
+    _event(task, ctx, p.get("note", ""), p.get("evidence"))
+    return task, {}
+
+
+def build_accepted(cmd, before, snap, ctx):
+    p, task = cmd.payload, json.loads(json.dumps(before))
+    if "accepted" not in model.TRANSITIONS.get(task["state"], set()):
+        raise Rejected("invalid transition: " + str(task["state"]) + " -> accepted")
+    if not p.get("evidence"):
+        raise Rejected("this transition requires observed evidence")
+    if task.get("contract") == "envelope-v1":
+        envelope = task.get("envelope") or {}
+        if not envelope:
+            raise Rejected("acceptance requires a received envelope")
+        if not p.get("waived_by_owner"):
+            if envelope.get("status") != "done" or not all(
+                    c.get("status") == "pass" for c in envelope.get("criteria", [])):
+                raise Rejected("acceptance requires a complete passing envelope and independent review")
+            message = model.require_passing_check(task["attempts"][-1], p.get("check"), task.get("envelope_receipt"))
+            if message:
+                raise Rejected(message)
+    task["state"] = "accepted"
+    task["report_pending"] = True
+    _event(task, ctx, p.get("note", ""), p.get("evidence"))
+    return task, {}
+
+
+def lineage_for(snap, task):
+    """The LIN# head item the command depends on, or None for a task without origin."""
+    if not task.get("origin"):
+        return None, None
+    origin_key = model.lineage_origin_key(task["origin"])
+    item, = snap.need([model.lineage_head_key(origin_key)])
+    return origin_key, item
+
+
+def build_attempt(cmd, before, snap, ctx):
+    p, task = cmd.payload, json.loads(json.dumps(before))
+    if task["state"] not in model.RESERVE_FROM:
+        raise Rejected("reconcile the existing attempt before reserving another")
+    origin_key, lineage = lineage_for(snap, task)
+    spent = len(lineage["spent_keys"]) if lineage else len(task["attempts"])
+    if spent >= task["max_attempts"]:
+        raise Rejected("attempt budget exhausted over request lineage; explicit user extension required")
+    number = len(task["attempts"]) + 1
+    fields = {key: value for key, value in (p.get("attempt") or {}).items()
+              if key not in {"number", "nonce", "pane", "created_at", "checks"}}
+    attempt = {"number": number, **fields, "pane": None, "created_at": ctx.at,
+               "nonce": p.get("nonce") or ctx.new_id()[:16]}
+    for name in ("envelope", "worker_settled", "envelope_receipt", "envelope_sha256", "envelope_deferred"):
+        task.pop(name, None)
+    task["attempts"].append(attempt)
+    task["state"] = "starting"
+    _event(task, ctx, p.get("reason", "Attempt reserved"))
+    return task, {"attempt": number, "nonce": attempt["nonce"]}
+
+
+def build_bind(cmd, before, snap, ctx):
+    p, task = cmd.payload, json.loads(json.dumps(before))
+    if not task["attempts"]:
+        raise Rejected("reserve an attempt before binding")
+    attempt, pane = task["attempts"][-1], p.get("pane")
+    if p.get("session"):
+        if attempt.get("session") not in (None, p["session"]):
+            raise Rejected("session already bound")
+        attempt["session"] = p["session"]
+    extra = {}
+    if pane and attempt.get("pane") != pane:
+        if task.get("fresh_worker") and pane == task["owner"].rpartition("#")[2]:
+            raise Rejected("fresh worker cannot use the controller pane")
+        if attempt.get("pane") is not None:
+            if not p.get("rebind") or not p.get("evidence"):
+                raise Rejected("pane already bound; use --rebind with evidence")
+            extra["rebind"] = {"from": attempt["pane"], "to": pane}
+        attempt["pane"] = pane
+    elif p.get("rebind"):
+        raise Rejected("--rebind requires a change from an already bound pane")
+    _event(task, ctx, p.get("note", "Bound " + str(pane or p.get("session"))), p.get("evidence"), **extra)
+    return task, {}
+
+
+def envelope_item(snap, task_id, number):
+    item, = snap.need([(model.worker_pk(task_id, number), "ENV")])
+    return item
+
+
+def build_receive(cmd, before, snap, ctx):
+    p, task = cmd.payload, json.loads(json.dumps(before))
+    if not task["attempts"]:
+        raise Rejected("no attempt to receive from")
+    number = task["attempts"][-1]["number"]
+    item = envelope_item(snap, task["id"], number)
+    if item is None:
+        raise Rejected("no envelope has been published for the current attempt")
+    if p.get("sha256") != item["sha256"]:
+        raise Rejected("the envelope sha256 does not match the published envelope")
+    task["envelope"] = json.loads(item["body"])
+    task["envelope_sha256"] = item["sha256"]
+    task["envelope_receipt"] = ctx.new_id()[:32]
+    _event(task, ctx, "Received envelope " + item["sha256"][:12])
+    return task, {"receipt": task["envelope_receipt"]}
+
+
+def build_check(cmd, before, snap, ctx):
+    p, task = cmd.payload, json.loads(json.dumps(before))
+    if not task["attempts"]:
+        raise Rejected("no attempt to check")
+    if type(p.get("exit_status")) is not int or not model.SHA256.fullmatch(str(p.get("sha256"))):
+        raise Rejected("a check needs an exit status and the output's sha256")
+    check = {"id": ctx.new_id()[:12], "at": ctx.at, "file": p.get("file", ""), "sha256": p["sha256"],
+             "exit_status": p["exit_status"], "passed": p["exit_status"] == 0, "note": p.get("note", ""),
+             "envelope_receipt": task.get("envelope_receipt")}
+    if p.get("covers"):
+        check["covers"] = list(p["covers"])
+    task["attempts"][-1].setdefault("checks", []).append(check)
+    _event(task, ctx, "Recorded check " + check["id"])
+    return task, {"check": check["id"]}
+
+
+def build_reported(cmd, before, snap, ctx):
+    task = json.loads(json.dumps(before))
+    task["last_report"] = {"at": ctx.at, "note": cmd.payload.get("note", "")}
+    task["report_pending"] = False
+    _event(task, ctx, "Reported to user: " + cmd.payload.get("note", ""))
+    return task, {}
+
+
+def build_pr(cmd, before, snap, ctx):
+    p, task = cmd.payload, json.loads(json.dumps(before))
+    match = PR_URL.fullmatch(p.get("url") or "")
+    if not match or match.group(2) in {".", ".."}:
+        raise Rejected("--url must be https://github.com/<owner>/<repo>/pull/<number>")
+    prs = task.setdefault("pr", [])
+    if any(entry["url"] == p["url"] for entry in prs):
+        return before, {"added": False}
+    prs.append({"url": p["url"], "repo": match.group(1) + "/" + match.group(2), "number": int(match.group(3)),
+                "added_at": ctx.at, **(p.get("gate") or {})})
+    _event(task, ctx, "Pull request recorded: " + p["url"])
+    return task, {"added": True}
+
+
+def build_pr_closed(cmd, before, snap, ctx):
+    p, task = cmd.payload, json.loads(json.dumps(before))
+    if p.get("reason") not in PR_CLOSE_REASONS:
+        raise Rejected("--reason must be one of " + ", ".join(PR_CLOSE_REASONS))
+    if not MERGE_SHA.fullmatch(p.get("head") or ""):
+        raise Rejected("--head must be a 40-hex commit")
+    entry = next((e for e in task.get("pr", []) if e["url"] == p.get("url")), None)
+    if entry is None:
+        raise Rejected("record the pull request with `pr` before `pr-closed`")
+    if "merge" in entry:
+        raise Rejected("a merge is already recorded for " + p["url"])
+    if "closed" in entry:
+        if (entry["closed"].get("reason"), entry["closed"].get("head")) == (p["reason"], p["head"]):
+            return before, {"added": False}
+        raise Rejected("a different close is already recorded for " + p["url"])
+    closed = {"reason": p["reason"], "head": p["head"], "at": p.get("at") or ctx.at}
+    entry["closed"] = dict(closed, recorded_at=ctx.at)
+    _event(task, ctx, "Pull request closed by the PR window gate (" + p["reason"] + "), branch kept: " + p["url"],
+           pr_closed=dict(closed, url=p["url"]))
+    return task, {"added": True}
+
+
+def build_merged(cmd, before, snap, ctx):
+    p, task = cmd.payload, json.loads(json.dumps(before))
+    if not MERGE_SHA.fullmatch(p.get("sha") or ""):
+        raise Rejected("--sha must be the 40-hex merge commit")
+    entry = next((e for e in task.get("pr", []) if e["url"] == p.get("url")), None)
+    if entry is None:
+        raise Rejected("record the pull request with `pr` before `merged`")
+    if "closed" in entry:
+        raise Rejected("the pull request is recorded closed by the PR window gate: " + p["url"])
+    merge = {"sha": p["sha"], "by": p.get("by", "controller"), "deleted_branch": bool(p.get("deleted_branch"))}
+    if "merge" in entry:
+        if {key: entry["merge"].get(key) for key in merge} == merge:
+            return before, {"added": False}
+        raise Rejected("a different merge is already recorded for " + p["url"])
+    entry["merge"] = dict(merge, recorded_at=ctx.at)
+    _event(task, ctx, ("Owner" if merge["by"] == "owner" else "Controller") + " merge recorded: " + p["url"],
+           merge=dict(merge, url=p["url"]))
+    return task, {"added": True}
+
+
+def build_handoff(cmd, before, snap, ctx):
+    p, task = cmd.payload, json.loads(json.dumps(before))
+    target = p.get("to")
+    if not isinstance(target, str) or not target or target == task["owner"]:
+        raise Rejected("handoff needs a different target controller")
+    lease, = snap.need([model.lease_key(target)])
+    if lease is None:
+        raise Rejected("the target controller holds no lease")
+    _event(task, ctx, p.get("note", "Handoff to " + target), p.get("evidence"),
+           handoff={"from": task["owner"], "to": target})
+    task["owner"] = target
+    return task, {"to": target}
+
+
+def issue_identifier(value):
+    if not isinstance(value, str) or not ISSUE.fullmatch(value):
+        raise Rejected("Linear identifier must be a team key and positive issue number (SH1-173)")
+    return value.upper()
+
+
+def build_linear_attach(cmd, before, snap, ctx):
+    p, task = cmd.payload, json.loads(json.dumps(before))
+    child, parent = issue_identifier(p.get("child")), issue_identifier(p.get("parent"))
+    if child == parent:
+        raise Rejected("Linear child must differ from parent")
+    if task.get("linear"):
+        raise Rejected("Linear identifiers are already attached")
+    owner_of_child, parent_as_child, child_as_parent = snap.need(
+        [model.linear_child_key(child), model.linear_child_key(parent), model.linear_parent_key(child)])
+    if owner_of_child is not None:
+        raise Rejected("Linear child already belongs to a task")
+    if parent_as_child is not None or child_as_parent is not None:
+        raise Rejected("Linear parent and child roles must not overlap")
+    snap.need([model.linear_parent_key(parent)])
+    task["linear"] = {"child": child, "parent": parent, "state": None, "history": []}
+    _event(task, ctx, "Linear attached: " + p.get("note", ""))
+    return task, {}
+
+
+def build_generic(cmd, before, snap, ctx):
+    """Any other event type: tasks.py computes the change (D0 7.2) and the kernel checks it."""
+    p = cmd.payload
+    allowed = model.COMMAND_FIELDS.get(cmd.type) or frozenset()
+    for op in p.get("changes") or []:
+        field = (op.get("path") or [None])[0] if isinstance(op, dict) else None
+        if field == "history":
+            raise Rejected("history is append-only")
+        if field not in allowed | model.ALWAYS_FIELDS:
+            raise Rejected(f"{cmd.type} may not change {field}")
+    task = model.apply_changes(before, p.get("changes") or [])
+    task["updated_at"] = ctx.at
+    task["history"] = before["history"] + list(p.get("history") or [])
+    return task, {}
+
+
+BUILDERS = {
+    "new": build_new, "update": build_update, "accepted": build_accepted, "attempt": build_attempt,
+    "bind": build_bind, "worker-open": build_bind, "receive": build_receive, "check": build_check,
+    "reported": build_reported, "pr": build_pr, "pr-closed": build_pr_closed, "merged": build_merged,
+    "handoff": build_handoff, "linear-attach": build_linear_attach,
+}
+
+
+# ---------------------------------------------------------------------------------------------------------
+# The planner
+
+def _lease_check(snap, controller, epoch):
+    key = model.lease_key(controller)
+    lease, = snap.need([key])
+    if lease is None or epoch is None or lease.get("epoch") != epoch:
+        raise Conflict(lease.get("epoch") if lease else None, "lease_superseded")
+    return Check(key, Eq("epoch", epoch))
+
+
+def _head_condition(cmd, head, event_type, before, after):
+    conds = [Eq("seq", head["seq"]), Eq("owner", cmd.actor)]
+    if before["state"] != after["state"]:
+        allowed = sorted(state for state, targets in model.STATE_RULES.get(event_type, {}).items()
+                         if after["state"] in targets)
+        conds.append(In("state", tuple(allowed)))
+    if event_type == "attempt":
+        conds.append(Eq("attempts_n", len(before["attempts"])))
+    return All(tuple(conds))
+
+
+def _index_ops(task_id, before, after, seq, add):
+    old = model.owned_index(task_id, before, seq) if before else {}
+    new = model.owned_index(task_id, after, seq + 1)
+    for key, attrs in new.items():
+        item = {"pk": key[0], "sk": key[1], **attrs}
+        if key not in old:
+            add("sentinel" if key[0] in {"U#LINEAR", "PR#OPEN"} or key[0].startswith("O#") else "owned",
+                Put(item, Absent()))
+        elif old[key] != attrs:
+            if key[1].startswith("PR#") and "outcome" in attrs and "outcome" not in old[key]:
+                add("sentinel", Update(key, attrs, (), Absent("outcome")))
+            else:
+                add("owned", Put(item))
+    for key in old:
+        if key not in new:
+            add("sentinel", Delete(key, Present()))
+
+
+def _pane_ops(cmd, snap, before, after, add):
+    """Fresh-worker panes are unique per controller socket, forever; handoff carries them to the new socket."""
+    previous = {a["number"]: a.get("pane") for a in before.get("attempts") or []}
+    changed = [a for a in after.get("attempts") or [] if a.get("pane") and previous.get(a["number"]) != a["pane"]]
+    for attempt in changed:
+        key = model.pane_key(after["owner"], attempt["pane"])
+        existing, = snap.need([key])
+        if after.get("fresh_worker") and (existing is not None or attempt["pane"] in model.bound_panes(before)):
+            raise Rejected("fresh worker cannot use a previously bound pane")
+        if existing is None:
+            add("sentinel", Put({"pk": key[0], "sk": key[1], "task": cmd.task_id, "attempt": attempt["number"]},
+                                Absent()))
+    if before.get("owner") != after.get("owner"):
+        for pane in sorted(model.bound_panes(after)):
+            key = model.pane_key(after["owner"], pane)
+            if model.pane_key(before["owner"], pane) == key:
+                continue
+            existing, = snap.need([key])
+            if existing is None:
+                add("sentinel", Put({"pk": key[0], "sk": key[1], "task": cmd.task_id, "attempt": 0}, Absent()))
+
+
+def _linear_ops(cmd, snap, before, after, add):
+    old, new = before.get("linear") or {}, after.get("linear") or {}
+    if not new or old.get("child") == new.get("child"):
+        return
+    child, parent = new["child"], new["parent"]
+    for key in (model.linear_child_key(parent), model.linear_parent_key(child)):
+        add("sentinel", Check(key, Absent()))
+    key = model.linear_parent_key(parent)
+    record, = snap.need([key])
+    if record is None:
+        add("sentinel", Put({"pk": key[0], "sk": key[1], "tasks": [cmd.task_id], "ver": 1}, Absent()))
+    else:
+        add("sentinel", Update(key, {"tasks": sorted(set(record["tasks"]) | {cmd.task_id}), "ver": record["ver"] + 1},
+                          (), Eq("ver", record["ver"])))
+
+
+def _lineage_ops(cmd, snap, before, after, add):
+    """New members and reservations append to the LIN# chain under the head's version (tasks.py 1541-1621)."""
+    if not after.get("origin"):
+        return
+    added = after["attempts"][len(before.get("attempts") or []):]
+    if before and not added:
+        return
+    origin_key, head = lineage_for(snap, after)
+    origin = after["origin"]
+    if not before:
+        entry = {"kind": "member", "task_id": cmd.task_id, "origin_receipt_sha256": origin.get("receipt_sha256")}
+    else:
+        entry = {"kind": "reserve", "task_id": cmd.task_id, "attempt": added[0]["number"], "nonce": added[0]["nonce"]}
+    entry = {**entry, "request_key": origin["request_key"], "action_id": origin["action_id"]}
+    sequence = (head["entries"] if head else 0) + 1
+    line, digest = model.lineage_row(sequence, head["chain_head"] if head else None, entry)
+    spent = set(head["spent_keys"] if head else [])
+    members = set(head["members"] if head else [])
+    if entry["kind"] == "reserve":
+        spent.add(f"{cmd.task_id}:{entry['attempt']}")
+    members.add(cmd.task_id)
+    attrs = {"origin_key": origin_key, "spent_keys": sorted(spent), "members": sorted(members),
+             "chain_head": digest, "entries": sequence, "ver": (head["ver"] if head else 0) + 1}
+    key = model.lineage_head_key(origin_key)
+    if head is None:
+        add("sentinel", Put({"pk": key[0], "sk": key[1], **attrs}, Absent()))
+        index = model.index_key("LIN", origin_key)
+        add("sentinel", Put({"pk": index[0], "sk": index[1], "origin_key": origin_key}, Absent()))
+    else:
+        add("sentinel", Update(key, attrs, (), Eq("ver", head["ver"])))
+    entry_key = model.lineage_entry_key(origin_key, sequence)
+    add("sentinel", Put({"pk": entry_key[0], "sk": entry_key[1], "line": line, "sha256": digest}, Absent()))
+    after["lineage"] = {**(after.get("lineage") or {}), "index_head": digest}
+
+
+def plan(cmd, snap, ctx):
+    """Pure: one controller command plus its snapshot -> WriteSet. Raises Conflict, Rejected or Missing."""
+    if cmd.type not in CONTROLLER_COMMANDS:
+        raise Rejected(f"unknown command: {cmd.type!r}")
+    if not model.TASK_ID.fullmatch(cmd.task_id or ""):
+        raise Rejected("invalid task ID")
+    if not cmd.request_id:
+        raise Rejected("a command needs a request_id")
+    model.scan_secrets(cmd.payload)
+    request = snap.get(model.request_key(cmd.task_id, cmd.request_id))
+    if request is not None:
+        if request["digest"] != cmd.digest():
+            raise Rejected("request_id was already used for a different command")
+        return WriteSet([], json.loads(request["doc"]), noop=True)
+    head = snap.head(cmd.task_id)
+    event_type = "created" if cmd.type == "new" else cmd.type
+    if cmd.type == "new":
+        if head is not None:
+            raise Rejected("task already exists")
+        before, seq = {}, 0
+    else:
+        if head is None:
+            raise Rejected("unknown task")
+        if head["owner"] != cmd.actor:
+            raise Rejected("mutation requires this task's verified controller owner")
+        if cmd.expected_seq is not None and cmd.expected_seq != head["seq"]:
+            raise Conflict(head["seq"])
+        before, seq = snap.projection(cmd.task_id), head["seq"]
+    lease = _lease_check(snap, cmd.actor, cmd.lease_epoch)
+    after, extra = BUILDERS.get(cmd.type, build_generic)(cmd, before, snap, ctx)
+    if after is before:
+        return WriteSet([], {"task_id": cmd.task_id, "seq": seq, "type": event_type, **extra}, noop=True)
+    after = json.loads(json.dumps(after))
+    lineage_ops = []
+    _lineage_ops(cmd, snap, before, after, lambda role, op: lineage_ops.append((role, op)))
+    violations = model.task_violations(event_type, before, after)
+    if violations:
+        raise Rejected(violations[0])
+    if event_type == "accepted" and after.get("contract") == "envelope-v1" and not cmd.payload.get("waived_by_owner"):
+        message = model.require_passing_check(after["attempts"][-1], cmd.payload.get("check"),
+                                              after.get("envelope_receipt"))
+        if message:
+            raise Rejected(message)
+    changes, history = model.task_changes(before, after)
+    event = model.make_event(event_type, cmd.task_id, seq + 1, request_id=cmd.request_id, actor=cmd.actor,
+                             at=ctx.at, changes=changes, history=history)
+    if model.apply(before, event) != after:
+        raise Rejected("event does not reproduce the planned projection")
+    response = {"task_id": cmd.task_id, "seq": seq + 1, "type": event_type, **extra}
+    ops, roles = [], {}
+
+    def add(role, op):
+        roles[len(ops)] = role
+        ops.append(op)
+
+    attrs = model.head_attrs(after, seq + 1)
+    if head is None:
+        add("head", Put({"pk": "T#" + cmd.task_id, "sk": "HEAD", **attrs}, Absent()))
+    else:
+        removed = tuple(sorted(set(head) - set(attrs) - {"pk", "sk"}))
+        add("head", Update(model.head_key(cmd.task_id), attrs, removed,
+                           _head_condition(cmd, head, event_type, before, after)))
+    add("head", Put({"pk": "T#" + cmd.task_id, "sk": model.event_key(cmd.task_id, seq + 1)[1],
+                     "doc": model.event_doc(event)}, Absent()))
+    add("request", Put({"pk": "T#" + cmd.task_id, "sk": "REQ#" + cmd.request_id, "doc": canonical(response),
+                        "digest": cmd.digest(), "ttl": ctx.now + REQUEST_TTL}, Absent()))
+    add("lease", lease)
+    for role, op in lineage_ops:
+        add(role, op)
+    _index_ops(cmd.task_id, before, after, seq, add)
+    _pane_ops(cmd, snap, before, after, add)
+    _linear_ops(cmd, snap, before, after, add)
+    if event_type == "handoff":
+        # Section 6.2 handoff row: the target's lease must still be the one the plan saw at commit.
+        target_key = model.lease_key(after["owner"])
+        target_lease, = snap.need([target_key])
+        add("lease", Check(target_key, Eq("epoch", target_lease["epoch"])))
+    if event_type == "receive":
+        key = (model.worker_pk(cmd.task_id, after["attempts"][-1]["number"]), "ENV")
+        add("sentinel", Check(key, Eq("sha256", after["envelope_sha256"])))
+    feed = model.feed_key(ctx.now_ms, ctx.new_id())
+    add("feed", Put({"pk": feed[0], "sk": feed[1], "kind": event_type, "task": cmd.task_id,
+                     "attempt": len(after.get("attempts") or []), "owner": after["owner"], "seq": seq + 1,
+                     "ttl": ctx.now + FEED_TTL}, Absent()))
+    return WriteSet(ops, response, roles=roles)
+
+
+def plan_lease(controller, holder, snap, ctx, expected_epoch=None):
+    key = model.lease_key(controller)
+    lease, = snap.need([key])
+    epoch = lease["epoch"] if lease else 0
+    if expected_epoch is not None and expected_epoch != epoch:
+        raise Conflict(epoch, "lease_superseded")
+    attrs = {"epoch": epoch + 1, "holder": holder, "since": ctx.at}
+    if lease is None:
+        op = Put({"pk": key[0], "sk": key[1], **attrs}, Absent())
+    else:
+        op = Update(key, attrs, (), Eq("epoch", epoch))
+    return WriteSet([op], {"controller": controller, "epoch": epoch + 1}, roles={0: "head"})
+
+
+def _attempt_live(task_id, attempt, nonce):
+    """Worker facts are accepted only from the live attempt: latest, nonce matching, not ended (design 6.2).
+
+    The nonce is required: a fact without one would otherwise pass on the task ID and attempt number
+    alone. An attempt item without a nonce (legacy import) fails Eq and so accepts no worker facts."""
+    if type(nonce) is not str or not nonce:
+        raise Rejected("a worker fact needs the attempt nonce")
+    return [Check(model.attempt_key(task_id, attempt), All((Eq("nonce", nonce), Absent("ended_at")))),
+            Check(model.head_key(task_id), Eq("attempts_n", attempt))]
+
+
+def plan_fact(fact, ctx, artifacts=()):
+    """Worker writes: only W# and FEED# items are written; controller items are only checked."""
+    if type(fact.attempt) is not int or fact.attempt < 1 or not model.TASK_ID.fullmatch(fact.task_id or ""):
+        raise Rejected("a fact needs a task ID and a positive attempt")
+    model.scan_secrets(fact.body, "body")
+    pk = model.worker_pk(fact.task_id, fact.attempt)
+    digest = model.sha256_text(fact.body)
+    ops = []
+    if fact.kind == "MSG":
+        if not FACT_KEY.fullmatch(fact.key):
+            raise Rejected("message key must be a file-name-safe identifier")
+        if len(fact.body.encode()) > model.INBOX_TEXT_LIMIT * 4:
+            raise Rejected("inbox message exceeds the size limit")
+        ops.append(Put({"pk": pk, "sk": "MSG#" + fact.key, "body": fact.body, "sha256": digest}, Absent()))
+    elif fact.kind in WORKER_STATE_KINDS:
+        if len(fact.body.encode()) > WORKER_STATE_KINDS[fact.kind]:
+            raise Rejected(f"{fact.kind} exceeds {WORKER_STATE_KINDS[fact.kind]} bytes")
+        if type(fact.seq) is not int or fact.seq < 1:
+            raise Rejected("worker state needs a positive monotonic seq")
+        ops.append(Put({"pk": pk, "sk": fact.kind, "body": fact.body, "sha256": digest, "ver": fact.seq},
+                       Lt("ver", fact.seq)))
+    elif fact.kind == "ENV":
+        if len(fact.body.encode()) > model.ENVELOPE_LIMIT:
+            raise Rejected(f"envelope exceeds {model.ENVELOPE_LIMIT} bytes")
+        if len(artifacts) > 12:
+            raise Rejected("an envelope cites at most 12 artifacts")
+        ops.append(Put({"pk": pk, "sk": "ENV", "body": fact.body, "sha256": digest}, Absent()))
+    else:
+        raise Rejected(f"unknown fact kind {fact.kind!r}")
+    ops.extend(_attempt_live(fact.task_id, fact.attempt, fact.nonce))
+    for sha in artifacts:
+        ops.append(Check(model.blob_key(sha), Present()))
+    if fact.kind != "HOOK" and fact.kind != "DIG":
+        feed = model.feed_key(ctx.now_ms, ctx.new_id())
+        ops.append(Put({"pk": feed[0], "sk": feed[1], "kind": fact.kind, "task": fact.task_id,
+                        "attempt": fact.attempt, "key": fact.key, "ttl": ctx.now + FEED_TTL}, Absent()))
+    for op in ops:
+        if not isinstance(op, Check) and not (op.key[0].startswith("W#") or op.key[0].startswith("FEED#")):
+            raise AssertionError("a worker plan wrote a controller item")
+    return WriteSet(ops, {"key": [pk, ops[0].key[1]], "sha256": digest}, roles={0: "fact", 1: "attempt", 2: "attempt"})
+
+
+# ---------------------------------------------------------------------------------------------------------
+# LocalLedger: read -> plan -> transact
+
+class LocalLedger:
+    def __init__(self, store, *, clock=time.time, new_id=None, sleep=time.sleep, rng=None):
+        self.store, self.clock, self.sleep = store, clock, sleep
+        self.new_id = new_id or (lambda: secrets.token_hex(16))
+        self.rng = rng or random.Random()
+
+    def _ctx(self):
+        return context(self.clock, self.new_id)
+
+    def _backoff(self, attempt):
+        self.sleep(self.rng.uniform(0, 0.05 * (2 ** attempt)))
+
+    def _snapshot(self, task_id):
+        return Snapshot(self.store.query("T#" + task_id), partitions=["T#" + task_id])
+
+    def _run(self, build_snapshot, planner, token):
+        """Plan, load what the plan asks for, commit; retry transient failures at most RETRIES times."""
+        failures = 0
+        snap = build_snapshot()
+        while True:
+            try:
+                writeset = planner(snap)
+            except Missing as missing:
+                for key in missing.keys:
+                    snap.extra[key] = self.store.get(*key)
+                continue
+            if writeset.noop:
+                return writeset, True
+            try:
+                self.store.transact(writeset.ops, token)
+                return writeset, False
+            except Cancelled as cancelled:
+                roles = {writeset.roles.get(i) for i, r in enumerate(cancelled.reasons) if r == "ConditionalCheckFailed"}
+                transient = any(r == "TransactionConflict" for r in cancelled.reasons)
+                if not roles and not transient:
+                    raise
+                failures += 1
+                if failures > RETRIES:
+                    raise Unavailable("busy", "conflicting writers kept cancelling the transaction") from None
+                if transient:
+                    self._backoff(failures)
+            except Unavailable as unavailable:
+                if unavailable.kind not in {"busy", "throttled", "network"}:
+                    raise
+                failures += 1
+                if failures > RETRIES:
+                    raise
+                self._backoff(failures)
+            extra = dict(snap.extra)
+            snap = build_snapshot()
+            snap.extra.update({key: self.store.get(*key) for key in extra})
+
+    # Controller commands (K1)
+    def claim_lease(self, controller, holder="", expected_epoch=None):
+        if len(holder.encode()) > LEASE_HOLDER_LIMIT:
+            raise Rejected(f"holder exceeds {LEASE_HOLDER_LIMIT} bytes")
+        model.scan_secrets(holder, "holder")
+        key = model.lease_key(controller)
+        writeset, _ = self._run(lambda: Snapshot([], {key: self.store.get(*key)}),
+                                lambda snap: plan_lease(controller, holder, snap, self._ctx(), expected_epoch),
+                                "lease:" + controller + ":" + str(expected_epoch))
+        return writeset.response["epoch"]
+
+    def submit(self, cmd):
+        ctx = self._ctx()
+        writeset, replayed = self._run(lambda: self._snapshot(cmd.task_id), lambda snap: plan(cmd, snap, ctx),
+                                       cmd.request_id)
+        return Committed(cmd.task_id, writeset.response.get("seq", 0), writeset.response, replayed)
+
+    create = submit
+
+    # Worker facts (K2)
+    def _fact(self, fact, artifacts=()):
+        ctx = self._ctx()
+        writeset = plan_fact(fact, ctx, artifacts)
+        key = tuple(writeset.response["key"])
+        failures = 0
+        while True:
+            try:
+                self.store.transact(writeset.ops, "")
+                return Posted(key)
+            except Cancelled as cancelled:
+                if any(r == "ConditionalCheckFailed" for r in cancelled.reasons[1:3]):
+                    raise Rejected("the attempt is not live or its nonce does not match") from None
+                if cancelled.reasons and cancelled.reasons[0] == "ConditionalCheckFailed":
+                    existing = self.store.get(*key)
+                    if fact.kind in WORKER_STATE_KINDS:
+                        if existing is not None and existing.get("ver", 0) >= fact.seq:
+                            return Posted(key, existing=True, applied=False)
+                    elif existing is not None:
+                        if existing["sha256"] == writeset.response["sha256"]:
+                            return Posted(key, existing=True, applied=False)
+                        raise Conflict(None, "fact key reused with a different body") from None
+                if any(r == "ConditionalCheckFailed" for r in cancelled.reasons[3:3 + len(artifacts)]):
+                    raise Rejected("an envelope artifact is not a committed blob") from None
+                if not any(r == "TransactionConflict" for r in cancelled.reasons):
+                    raise
+                failures += 1
+            except Unavailable as unavailable:
+                if unavailable.kind not in {"busy", "throttled", "network"}:
+                    raise
+                failures += 1
+            if failures > RETRIES:
+                raise Unavailable("busy", "worker fact could not be committed")
+            self._backoff(failures)
+
+    def post(self, fact):
+        return self._fact(fact)
+
+    def put_state(self, fact):
+        return self._fact(fact)
+
+    def publish_envelope(self, task_id, attempt, nonce, body, artifacts=()):
+        return self._fact(Fact(task_id, attempt, nonce, "ENV", "", body), tuple(artifacts))
+
+    def hook_event(self, task_id, attempt, key, line, nonce=None):
+        """One hook event line of a live attempt (design 9.4 steps 6-7): at most HOOK_EVENT_LIMIT bytes,
+        written only while the attempt exists, is the task's latest and has not ended. With a nonce the
+        check is the full _attempt_live one; without, the session-scoped caller is trusted for the nonce.
+        A resend with the same key and line is `existing`; the same key with another line is a Conflict."""
+        if not FACT_KEY.fullmatch(key or ""):
+            raise Rejected("hook event key must be a file-name-safe identifier")
+        if len(line.encode()) > HOOK_EVENT_LIMIT:
+            raise Rejected(f"hook event exceeds {HOOK_EVENT_LIMIT} bytes")
+        model.scan_secrets(line, "line")
+        ctx = self._ctx()
+        item = {"pk": model.worker_pk(task_id, attempt), "sk": "HE#" + key, "body": line,
+                "sha256": model.sha256_text(line), "ttl": ctx.now + HOOK_EVENT_TTL}
+        if nonce is None:
+            live = [Check(model.attempt_key(task_id, attempt), All((Present(), Absent("ended_at")))),
+                    Check(model.head_key(task_id), Eq("attempts_n", attempt))]
+        else:
+            live = _attempt_live(task_id, attempt, nonce)
+        try:
+            self.store.transact([Put(item, Absent()), *live], "")
+        except Cancelled as cancelled:
+            if any(r == "ConditionalCheckFailed" for r in cancelled.reasons[1:3]):
+                raise Rejected("the attempt is not live or its nonce does not match") from None
+            if cancelled.reasons and cancelled.reasons[0] == "ConditionalCheckFailed":
+                existing = self.store.get(item["pk"], item["sk"])
+                if existing is not None and existing.get("sha256") != item["sha256"]:
+                    raise Conflict(None, "hook event key reused with a different line") from None
+                return Posted((item["pk"], item["sk"]), existing=True, applied=False)
+            raise
+        return Posted((item["pk"], item["sk"]))
+
+    def blob_commit(self, sha256, size, location=""):
+        if not model.SHA256.fullmatch(sha256 or ""):
+            raise Rejected("blob key must be a sha256")
+        if type(size) is not int or size < 0:
+            raise Rejected("blob size must be a non-negative integer")
+        if len(location.encode()) > BLOB_LOCATION_LIMIT:
+            raise Rejected(f"blob location exceeds {BLOB_LOCATION_LIMIT} bytes")
+        model.scan_secrets(location, "location")
+        key = model.blob_key(sha256)
+        return Posted(key, existing=not self.store.put_if_absent(
+            {"pk": key[0], "sk": key[1], "size": int(size), "location": location}))
+
+    def inbox_ack(self, controller, lease_epoch, task_id, attempt, message):
+        key = model.ack_key(task_id, attempt, message)
+        msg = (model.worker_pk(task_id, attempt), "MSG#" + message)
+        ctx = self._ctx()
+        snap = Snapshot([], {model.lease_key(controller): self.store.get(*model.lease_key(controller))})
+        head = self.store.get(*model.head_key(task_id))
+        owner_error = "mutation requires this task's verified controller owner"
+        if head is None or head["owner"] != controller:
+            raise Rejected(owner_error)
+        # The owner read above is re-checked at commit (design 6.1 step 2): a handoff that commits
+        # between the read and this transaction cancels it, so a former owner cannot ack.
+        ops = [Put({"pk": key[0], "sk": key[1], "at": ctx.at}, Absent()), Check(msg, Present()),
+               _lease_check(snap, controller, lease_epoch),
+               Check(model.head_key(task_id), Eq("owner", controller))]
+        try:
+            self.store.transact(ops, "")
+            return Posted(key)
+        except Cancelled as cancelled:
+            def failed(index):
+                return index < len(cancelled.reasons) and cancelled.reasons[index] == "ConditionalCheckFailed"
+            if failed(3):
+                raise Rejected(owner_error) from None
+            if failed(0):
+                return Posted(key, existing=True, applied=False)
+            if failed(1):
+                raise Rejected("no such unread inbox entry") from None
+            raise Conflict(None, "lease_superseded") from None
+
+    def journal(self, day, text, key=None):
+        """Append one journal line. key (`<epoch ms>#<id>`, chosen by the writer as for K2 facts) makes the
+        append idempotent: a resend with the same key and text is `existing`, with other text a Conflict.
+        Without a key the server picks one, so a resend appends a second line."""
+        if not DAY.fullmatch(day or ""):
+            raise Rejected("journal day is YYYY-MM-DD")
+        if len(text.encode()) > JOURNAL_TEXT_LIMIT:
+            raise Rejected(f"journal text exceeds {JOURNAL_TEXT_LIMIT} bytes")
+        model.scan_secrets(text, "text")
+        ctx = self._ctx()
+        if key is None:
+            key = f"{ctx.now_ms:013d}#{ctx.new_id()}"
+        elif not JOURNAL_KEY.fullmatch(key):
+            raise Rejected("journal key is <13-digit epoch ms>#<8-64 letters, digits, _ or ->")
+        item = {"pk": model.journal_pk(day), "sk": "N#" + key, "text": text + "\n"}
+        index = model.index_key("JOURNAL", day)
+        self.store.put_if_absent({"pk": index[0], "sk": index[1], "day": day})
+        if not self.store.put_if_absent(item):
+            existing = self.store.get(item["pk"], item["sk"])
+            if existing is not None and existing.get("text") == item["text"]:
+                return Posted((item["pk"], item["sk"]), existing=True, applied=False)
+            raise Conflict(None, "journal key reused with a different text")
+        return Posted((item["pk"], item["sk"]))
+
+    # Reads: strongly consistent, base table only
+    def task(self, task_id):
+        events = [json.loads(item["doc"]) for item in self.store.query("T#" + task_id, prefix="EV#")]
+        if not events:
+            raise Rejected("unknown task")
+        return model.project(events)
+
+    def head(self, task_id):
+        return self.store.get(*model.head_key(task_id))
+
+    def live(self, owner):
+        return self.store.query("O#" + owner, prefix="L#")
+
+    def done(self, month, after=None):
+        return self.store.query("DONE#" + month, start=after)
+
+    def open_prs(self, repo=None):
+        return self.store.query("PR#OPEN", prefix=(repo + "#") if repo else "")
+
+    def facts(self, task_id, attempt, kind="", after=None):
+        return self.store.query(model.worker_pk(task_id, attempt), prefix=kind, start=after)
+
+    def inbox(self, task_id, attempt):
+        acked = {item["sk"].split("#", 2)[2] for item in self.store.query("T#" + task_id, prefix=f"ACK#{attempt:04d}#")}
+        return [item for item in self.facts(task_id, attempt, "MSG#") if item["sk"][4:] not in acked]
+
+    def journal_lines(self, day):
+        return self.store.query(model.journal_pk(day))
+
+    def changes(self, cursor=None, max_hours=None):
+        """At-least-once change feed (design 7.2): re-read an overlap window and drop keys already seen.
+
+        max_hours bounds the hourly FEED# partitions one call reads. A call that stops early returns
+        "more": true and a cursor at the end of what it read (less the overlap window), so the next call
+        continues from there; nothing is skipped and the cost of one call is at most max_hours queries."""
+        ctx = self._ctx()
+        cursor = cursor or {"ms": ctx.now_ms - FEED_WINDOW_MS, "seen": []}
+        if (not isinstance(cursor, dict) or type(cursor.get("ms")) is not int or cursor["ms"] < 0
+                or not isinstance(cursor.get("seen", []), list)
+                or not all(type(sk) is str and FEED_MS.fullmatch(sk[:13]) for sk in cursor.get("seen", []))):
+            raise Rejected("cursor is {ms: int, seen: [feed keys]}")
+        if ctx.now_ms - cursor["ms"] > 2 * 86400 * 1000:
+            return [], {"ms": ctx.now_ms, "seen": [], "refresh": True}
+        start = cursor["ms"] - FEED_WINDOW_MS   # >= 0: an older cursor took the refresh branch above
+        seen = set(cursor.get("seen", []))
+        hour_ms = 3600 * 1000
+        hours = list(range(start - start % hour_ms, ctx.now_ms + 1, hour_ms))
+        more = max_hours is not None and len(hours) > max_hours
+        if more:
+            hours = hours[:max_hours]
+        found = []
+        for hour in hours:
+            pk = model.feed_key(hour, "x")[0]
+            found.extend(item for item in self.store.query(pk, start=f"{start:013d}") if item["sk"] not in seen)
+        newest = max([cursor["ms"]] + [int(item["sk"][:13]) for item in found])
+        if more:
+            newest = max(newest, hours[-1] + hour_ms - FEED_WINDOW_MS)
+        keep = sorted({sk for sk in seen | {item["sk"] for item in found} if int(sk[:13]) >= newest - FEED_WINDOW_MS})
+        result = {"ms": newest, "seen": keep}
+        if more:
+            result["more"] = True
+        return found, result

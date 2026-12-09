@@ -20,8 +20,8 @@ FleetTest.check("T4-2 every roles/*/role.json passes the schema (#{roles.size} r
   puts load_errors.map { |e| "     #{e}" }.join("\n") unless load_errors.empty?
   load_errors.empty?
 end
-FleetTest.check("T4-2 the catalogue holds 26 assignable roles, 3 of them baselines") do
-  roles.size == 26 && roles.values.count { |r| r.key?("baseline") } == 3
+FleetTest.check("T4-2 the catalogue holds 27 assignable roles, 3 of them baselines") do
+  roles.size == 27 && roles.values.count { |r| r.key?("baseline") } == 3
 end
 FleetTest.check("T4-2 the role bundles (roles/<x> without role.json) are not roles") do
   %w[core extras foundation llm lxc-core manage network programming server].none? { |b| roles.key?(b) }
@@ -154,7 +154,7 @@ end
 FleetTest.check("T4-1 bin/fleet-catalog --check passes on the committed roles/catalog.json") do
   out, err, st = FleetTest.run("bin/fleet-catalog", "--check")
   puts "     #{err.strip}" unless st.success?
-  st.success? && out.include?("26 roles")
+  st.success? && out.include?("27 roles")
 end
 FleetTest.check("T4-1 a role.json edited without regenerating fails --check") do
   Dir.mktmpdir("fleet-catalog") do |dir|
