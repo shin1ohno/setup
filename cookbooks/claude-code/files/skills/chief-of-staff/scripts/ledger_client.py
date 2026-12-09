@@ -1,0 +1,660 @@
+#!/usr/bin/env python3
+"""The ledger client for personal hosts (design 5898e407e00a4d22 sections 4.1, 4.4, 9, 11.1, 12; step M6).
+
+Pieces, each usable on its own:
+
+- read_config(): ~/.config/cos-ledger/config.json (COS_LEDGER_CONFIG in tests), rendered by the
+  cos-ledger-client cookbook. "backend" is "files" (default; also when the file is absent) or "dual".
+  remote_config() fails closed (Unavailable "unconfigured") unless the boundary is personal, the host is
+  not a work host and the URLs, roles and region have the deployed shapes.
+- RemoteLedger: the function URLs, SigV4-signed as the cos-ledger-controller role (aws_creds.RoleSession).
+  Every request is {"op": <name>, "v": 1, ...arguments} (lambda_handler.py). Each call is bounded by a
+  deadline (2 s by default): connect, DNS, credentials and the answer all fit in it, or the call raises
+  Unavailable("network"). HTTP answers map back to the seam's closed error set (Conflict, Rejected,
+  SecretDetected, Unavailable) plus Forbidden.
+- Breaker: a 60 s circuit breaker shared by every process of the host (<state>/breaker.json). After a
+  failure no request leaves the host until it has elapsed.
+- Outbox: <state>/outbox/<ns>-<pid>-<id>.json, one 0600 file per request, written atomically; drain()
+  sends them in name order under flock(<state>/outbox/.lock). A request that the service refuses for good
+  (409, 422, 403) is parked under outbox/parked/ with the reason, so it never blocks the ones behind it.
+  Requests carry idempotent request ids, so a replay after a lost answer changes nothing on the service.
+- Mirror: the dual write (M6). The ledger seam calls mirror.task_saved(before, after) after each files
+  write of a task; the files stay authoritative. The mirror queues one request, then drains the outbox
+  within what is left of the process's 2 s network budget. It never raises and never prints: a service
+  failure only leaves the request queued and is reported in status-<controller>.json and by doctor.
+- CLI: drain, status and doctor.
+
+The state directory is ~/.local/state/cos-ledger (COS_LEDGER_STATE). Standard library only.
+"""
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import ledger_model as model
+
+CONFIG_ENV = "COS_LEDGER_CONFIG"
+DEFAULT_CONFIG = "~/.config/cos-ledger/config.json"
+STATE_ENV = "COS_LEDGER_STATE"
+DEFAULT_STATE = "~/.local/state/cos-ledger"
+BACKENDS = ("files", "dual")
+PROTOCOL = 1
+TIMEOUT = 2.0                 # design 12: 2 s connect timeout; here it bounds the whole call
+BREAKER_SECONDS = 60          # design 12: 60 s circuit breaker
+PROCESS_BUDGET = 2.0          # a command is never slowed by more than this, however many writes it makes
+DENIED_HOSTS = frozenset({"dgyk09tw31", "sh1-dev-instance-1"})   # design 4.4
+REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]")
+FUNCTION_URL_HOST = r"[a-z0-9]{32}\.lambda-url\.{region}\.on\.aws"
+ROLE_ARN = r"arn:aws:iam::[0-9]{12}:role/cos-ledger-{name}"
+FUNCTIONS = {"control": "controller", "read": "controller"}       # function -> client role (design 9.2)
+RETRYABLE = {"busy", "throttled", "network", "region", "credentials_expired", "unconfigured"}
+
+
+class ConfigError(ValueError):
+    """The client config cannot be read as a JSON object, or names a backend this build cannot run."""
+
+
+class Forbidden(Exception):
+    """HTTP 403: the role may not call this function or operation."""
+
+
+def config_path():
+    return Path(os.environ.get(CONFIG_ENV) or DEFAULT_CONFIG).expanduser()
+
+
+def state_dir():
+    return Path(os.environ.get(STATE_ENV) or DEFAULT_STATE).expanduser()
+
+
+def read_config(path=None):
+    """The client config; {"backend": "files"} when the file is absent. Raises ConfigError for a file that
+    cannot be read or parsed, is not an object, or names a backend other than files and dual (a host that
+    a later step has moved elsewhere never silently falls back to files)."""
+    path = Path(path) if path is not None else config_path()
+    try:
+        raw = path.read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        return {"backend": "files"}
+    except OSError as error:
+        raise ConfigError(f"ledger client config {path} cannot be read: {type(error).__name__}") from None
+    try:
+        config = json.loads(raw)
+    except ValueError:
+        raise ConfigError(f"ledger client config {path} is not valid JSON") from None
+    if not isinstance(config, dict):
+        raise ConfigError(f"ledger client config {path} must be a JSON object")
+    backend = config.get("backend", "files")
+    if backend not in BACKENDS:
+        raise ConfigError(f"ledger backend {json.dumps(backend)} in {path} is not supported by this build; "
+                          f"it runs {' and '.join(BACKENDS)}")
+    return config
+
+
+def hostname():
+    return socket.gethostname().split(".")[0].lower()
+
+
+def remote_config(config, host=None):
+    """config, checked before any credential is read or any request leaves the host (design 4.4, 9.7).
+    Raises Unavailable("unconfigured") naming the first problem."""
+    def refuse(reason):
+        raise model.Unavailable("unconfigured", reason)
+
+    if config.get("boundary") != "personal":
+        refuse("the ledger service needs boundary personal")
+    if (host if host is not None else hostname()) in DENIED_HOSTS:
+        refuse("a work host never reaches the personal ledger")
+    for name in ("region", "source_profile", "session_name"):
+        if not isinstance(config.get(name), str) or not config[name]:
+            refuse(f"config has no {name}")
+    region = config["region"]
+    if not REGION.fullmatch(region):
+        refuse("config region is not an AWS region name")
+    urls, roles = config.get("urls"), config.get("roles")
+    if not isinstance(urls, dict) or not isinstance(roles, dict):
+        refuse("config has no urls or roles")
+    host_pattern = FUNCTION_URL_HOST.replace("{region}", re.escape(region))
+    for function in FUNCTIONS:
+        url = urls.get(function)
+        parts = urllib.parse.urlsplit(url if isinstance(url, str) else "")
+        try:
+            port = parts.port
+        except ValueError:
+            port = "bad"
+        if (parts.scheme != "https" or parts.username or parts.password or port or parts.query
+                or parts.fragment or parts.path not in ("", "/") or not re.fullmatch(host_pattern, parts.hostname or "")):
+            refuse(f"{function} URL is not an https Lambda function URL in the region")
+    if not re.fullmatch(ROLE_ARN.replace("{name}", "controller"), str(roles.get("controller") or "")):
+        refuse("controller role is not cos-ledger-controller")
+    return config
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Transport
+
+def _bounded(work, seconds):
+    """work() in a daemon thread, waited for at most seconds. A call still running then is abandoned (every
+    request is idempotent, so a late success changes nothing) and reported as Unavailable("network")."""
+    box = {}
+
+    def run():
+        try:
+            box["value"] = work()
+        except BaseException as error:   # noqa: BLE001 - re-raised in the caller's thread
+            box["error"] = error
+
+    thread = threading.Thread(target=run, name="cos-ledger-call", daemon=True)
+    thread.start()
+    thread.join(max(0.0, seconds))
+    if thread.is_alive():
+        raise model.Unavailable("network", f"no answer within {seconds:.1f} s")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def _error_for(status, body):
+    """The seam's error for a non-200 function URL answer (lambda_handler.py's table)."""
+    kind = body.get("error") if isinstance(body, dict) else None
+    if status == 403:
+        return Forbidden(body.get("detail") or body.get("Message") or "forbidden")
+    if status == 409:
+        return model.Conflict(body.get("current_seq"), body.get("reason") or "conflict")
+    if status == 422 and kind == "secret":
+        return model.SecretDetected(body.get("field") or "payload")
+    if status in (422, 400, 405, 413, 426):
+        return model.Rejected(f"HTTP {status}: {body.get('detail') or kind or ''}".rstrip(": "))
+    if status == 429 or (status == 503 and body.get("kind") == "throttled"):
+        return model.Unavailable("throttled", f"HTTP {status}")
+    if status == 503 and body.get("kind") in {"busy", "unconfigured", "region", "network"}:
+        return model.Unavailable(body["kind"], f"HTTP {status}")
+    return model.Unavailable("network", f"HTTP {status}")
+
+
+class RemoteLedger:
+    """Operations on the function URLs (lambda_handler.py's wire format).
+
+    credentials: an object with .credentials(timeout=None) -> sigv4.Credentials (aws_creds.RoleSession).
+    opener: urllib.request.urlopen or a fake with the same (request, timeout) signature."""
+
+    def __init__(self, config, credentials, *, opener=urllib.request.urlopen, timeout=TIMEOUT, clock=time.monotonic):
+        self.urls, self.region = config["urls"], config["region"]
+        self.credentials, self.opener, self.timeout, self.clock = credentials, opener, timeout, clock
+
+    def call(self, function, op, *, deadline=None, **arguments):
+        """POST {"op", "v": 1, ...arguments} to the function and return its result. deadline: a clock()
+        value after which the call must have ended (default now + timeout)."""
+        import sigv4
+        if function not in self.urls:
+            raise model.Unavailable("unconfigured", f"no URL for the {function} function")
+        url = self.urls[function]
+        payload = {"op": op, "v": PROTOCOL, **arguments}
+        model.scan_secrets(arguments, "request")   # design 9.5: a blocked value never leaves the host
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        deadline = self.clock() + self.timeout if deadline is None else deadline
+
+        def left():
+            return deadline - self.clock()
+
+        def work():
+            try:
+                credentials = self.credentials.credentials(timeout=left())
+            except Exception as error:   # aws_creds.CredentialError; imported lazily with the session
+                kind = getattr(error, "kind", None)
+                if kind is None:
+                    raise
+                raise model.Unavailable({"denied": "unconfigured"}.get(kind, kind), str(error)) from None
+            headers = sigv4.sign("POST", url, {"Content-Type": "application/json"}, data, region=self.region,
+                                 service="lambda", credentials=credentials)
+            request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            try:
+                with self.opener(request, timeout=max(0.05, left())) as response:
+                    raw = response.read()
+            except urllib.error.HTTPError as error:
+                try:
+                    body = json.loads(error.read() or b"{}")
+                except ValueError:
+                    body = {}
+                raise _error_for(error.code, body if isinstance(body, dict) else {}) from None
+            except (urllib.error.URLError, OSError, ValueError) as error:
+                raise model.Unavailable("network", type(error).__name__) from None
+            try:
+                answer = json.loads(raw or b"{}")
+            except ValueError:
+                raise model.Unavailable("network", "the answer is not JSON") from None
+            if not isinstance(answer, dict) or "result" not in answer:
+                raise model.Unavailable("network", "the answer has no result")
+            return answer["result"]
+
+        if left() <= 0:
+            raise model.Unavailable("network", "no time left for the call")
+        return _bounded(work, left())
+
+    # The seam's operations used by M6; M7 adds the reads it needs.
+    def submit(self, command, deadline=None):
+        return self.call("control", "submit", command=command, deadline=deadline)
+
+    def claim_lease(self, controller, holder="", expected_epoch=None, deadline=None):
+        arguments = {"controller": controller, "holder": holder}
+        if expected_epoch is not None:
+            arguments["expected_epoch"] = expected_epoch
+        return self.call("control", "lease", deadline=deadline, **arguments)["epoch"]
+
+    def task(self, task_id, deadline=None):
+        return self.call("read", "task", task_id=task_id, deadline=deadline)
+
+    def head(self, task_id, deadline=None):
+        return self.call("read", "head", task_id=task_id, deadline=deadline)
+
+
+def open_remote(config, *, opener=urllib.request.urlopen, host=None):
+    """RemoteLedger for a checked config, with the controller role's session cached under the state dir."""
+    if config.get("transport") == "inproc":
+        return open_inproc(config)
+    import aws_creds
+    remote_config(config, host)
+    session = aws_creds.RoleSession(config["source_profile"], config["roles"]["controller"],
+                                    config["session_name"], region=config["region"],
+                                    cache_path=state_dir() / "creds" / "controller.json")
+    return RemoteLedger(config, session, opener=opener)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# remote-inproc (design 4.6): the function URLs answered in this process by lambda_handler over a local SQLite
+# store. Test-only: honoured only when COS_LEDGER_CONFIG names the config, never from the default path, so a
+# host's real config cannot select it. The requests are SigV4-signed with fixed test credentials and the
+# signature is verified before the handler runs, so the signing and the event parsing are exercised.
+#   "transport": "inproc", "inproc_store": <sqlite path>,
+#   "inproc_fail": <path>: while that file exists, every request fails as its first word says:
+#                  503 (the default), 500, 429, refused (no connection) or hang (no answer).
+
+INPROC_ACCOUNT = "123456789012"
+INPROC_CALLER = f"arn:aws:sts::{INPROC_ACCOUNT}:assumed-role/cos-ledger-controller/pro-dev"
+
+
+class _Static:
+    def __init__(self, credentials):
+        self.value = credentials
+
+    def credentials(self, timeout=None):
+        return self.value
+
+
+class _Reply:
+    def __init__(self, body):
+        self.body = body
+
+    def read(self):
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+def open_inproc(config):
+    import io
+    import sigv4
+    if not os.environ.get(CONFIG_ENV):
+        raise model.Unavailable("unconfigured", "the inproc transport is for tests (COS_LEDGER_CONFIG) only")
+    import lambda_handler
+    from item_store import SqliteItemStore
+    store = SqliteItemStore(config["inproc_store"])
+    credentials = sigv4.Credentials("AKIDINPROCTEST01", "inproc-test-secret", "inproc-test-token")
+    functions = {url: name for name, url in config["urls"].items()}
+    fail = Path(config["inproc_fail"]) if config.get("inproc_fail") else None
+
+    def opener(request, timeout=None):
+        if fail is not None and fail.exists():
+            mode = (fail.read_text().split() or ["503"])[0]
+            if mode == "refused":
+                raise urllib.error.URLError("connection refused (inproc_fail)")
+            if mode == "hang":
+                time.sleep((timeout or TIMEOUT) + 1)
+                raise urllib.error.URLError("timed out (inproc_fail)")
+            raise urllib.error.HTTPError(request.full_url, int(mode), "inproc_fail", {},
+                                         io.BytesIO(b'{"error": "unavailable", "kind": "network"}'))
+        headers = {name.lower(): value for name, value in request.header_items()}
+        moment = datetime_from_amz(headers["x-amz-date"])
+        resigned = sigv4.sign("POST", request.full_url, {"Content-Type": headers["content-type"]}, request.data,
+                              region=config["region"], service="lambda", credentials=credentials, now=moment)
+        if resigned["Authorization"] != headers.get("authorization"):
+            raise urllib.error.HTTPError(request.full_url, 403, "signature", {}, io.BytesIO(b'{"Message": "Forbidden"}'))
+        event = {"version": "2.0", "rawPath": "/", "body": request.data.decode("utf-8"), "isBase64Encoded": False,
+                 "requestContext": {"http": {"method": request.get_method()},
+                                    "authorizer": {"iam": {"userArn": INPROC_CALLER, "accountId": INPROC_ACCOUNT}}}}
+        answer = lambda_handler.handle(event, role=functions[request.full_url], store=store, log=lambda _line: None)
+        if answer["statusCode"] != 200:
+            raise urllib.error.HTTPError(request.full_url, answer["statusCode"], "error", {},
+                                         io.BytesIO(answer["body"].encode("utf-8")))
+        return _Reply(answer["body"].encode("utf-8"))
+
+    remote = RemoteLedger(config, _Static(credentials), opener=opener)
+    remote.store = store
+    return remote
+
+
+def datetime_from_amz(stamp):
+    from datetime import datetime, timezone
+    return datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Local state: private files, the breaker, the outbox, the status file
+
+def private_dir(path):
+    path = Path(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def write_private(path, data, sort_keys=True):
+    """Atomic 0600 JSON write (temporary file beside path, fsync, rename). Outbox entries keep their key
+    order (sort_keys=False): a task snapshot's key order is part of the task.json bytes it mirrors."""
+    path = Path(path)
+    private_dir(path.parent)
+    fd, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(data, stream, ensure_ascii=False, sort_keys=sort_keys)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def read_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+class Breaker:
+    """A circuit breaker shared by the host's processes: after a failure, no request for `seconds`."""
+
+    def __init__(self, path, *, seconds=BREAKER_SECONDS, now=time.time):
+        self.path, self.seconds, self.now = Path(path), seconds, now
+
+    def state(self):
+        data = read_json(self.path, {})
+        return data if isinstance(data, dict) else {}
+
+    def open_until(self):
+        value = self.state().get("open_until", 0)
+        return value if isinstance(value, (int, float)) else 0
+
+    def allows(self):
+        return self.now() >= self.open_until()
+
+    def trip(self, kind):
+        write_private(self.path, {"open_until": self.now() + self.seconds, "kind": kind,
+                                  "tripped_at": self.now()})
+
+    def reset(self):
+        if self.open_until() or self.path.exists():
+            write_private(self.path, {"open_until": 0, "kind": None, "tripped_at": None})
+
+
+class Outbox:
+    """One 0600 JSON file per queued request, sent in name order (time of queueing, then pid)."""
+
+    def __init__(self, directory):
+        self.dir = Path(directory)
+        self.parked_dir = self.dir / "parked"
+
+    def put(self, entry):
+        private_dir(self.dir)
+        digest = hashlib.sha256(entry["request_id"].encode()).hexdigest()[:12]
+        name = f"{time.time_ns():020d}-{os.getpid():07d}-{digest}.json"
+        write_private(self.dir / name, entry, sort_keys=False)
+        return name
+
+    def names(self):
+        try:
+            return sorted(name for name in os.listdir(self.dir) if name.endswith(".json") and not name.startswith("."))
+        except FileNotFoundError:
+            return []
+
+    def parked(self):
+        try:
+            return sorted(name for name in os.listdir(self.parked_dir) if name.endswith(".json"))
+        except FileNotFoundError:
+            return []
+
+    def read(self, name):
+        return read_json(self.dir / name)
+
+    def remove(self, name):
+        with contextlib.suppress(FileNotFoundError):
+            (self.dir / name).unlink()
+
+    def park(self, name, reason):
+        entry = self.read(name) or {}
+        write_private(self.parked_dir / name, {**entry, "parked": reason}, sort_keys=False)
+        self.remove(name)
+
+    @contextlib.contextmanager
+    def lock(self, blocking=False):
+        """flock on <outbox>/.lock; yields False instead of waiting when another drain holds it."""
+        import fcntl
+        private_dir(self.dir)
+        descriptor = os.open(self.dir / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            except BlockingIOError:
+                yield False
+                return
+            yield True
+        finally:
+            os.close(descriptor)
+
+
+def controller_file_name(owner):
+    return "status-" + (re.sub(r"[^A-Za-z0-9._-]", "_", owner or "unknown") or "unknown") + ".json"
+
+
+def drain(outbox, remote, breaker, *, deadline=None, blocking=False, clock=time.monotonic):
+    """Send queued requests in order until the outbox is empty, the deadline passes, the breaker is open
+    or the service fails. Returns a summary dict; never raises for a service failure."""
+    summary = {"sent": 0, "replayed": 0, "parked": 0, "stopped": None}
+    with outbox.lock(blocking) as held:
+        if not held:
+            summary.update(stopped="busy", left=len(outbox.names()))
+            return summary
+        for name in outbox.names():
+            if deadline is not None and clock() >= deadline:
+                summary["stopped"] = "budget"
+                break
+            if not breaker.allows():
+                summary["stopped"] = "breaker"
+                break
+            entry = outbox.read(name)
+            if not isinstance(entry, dict) or not isinstance(entry.get("arguments"), dict):
+                outbox.park(name, "unreadable outbox entry")
+                summary["parked"] += 1
+                continue
+            try:
+                result = remote.call(entry["function"], entry["op"], deadline=deadline, **entry["arguments"])
+            except model.Unavailable as error:
+                breaker.trip(error.kind)
+                summary["stopped"] = "unavailable:" + error.kind
+                break
+            except (model.LedgerError, Forbidden) as error:
+                outbox.park(name, f"{type(error).__name__}: {error}")
+                summary["parked"] += 1
+                continue
+            outbox.remove(name)
+            breaker.reset()
+            summary["sent"] += 1
+            summary["replayed"] += bool(isinstance(result, dict) and result.get("replayed"))
+    summary["left"] = len(outbox.names())
+    return summary
+
+
+def write_status(state, owner, backend, outbox, breaker, summary, now=time.time):
+    """<state>/status-<controller>.json: what the hooks and the board read (design 11.1)."""
+    path = Path(state) / controller_file_name(owner)
+    previous = read_json(path, {}) or {}
+    status = {"controller": owner, "backend": backend, "updated_at": now(), "outbox": len(outbox.names()),
+              "parked": len(outbox.parked()), "breaker_open_until": breaker.open_until() or None,
+              "last_ok": previous.get("last_ok"), "last_error": previous.get("last_error")}
+    if summary.get("sent"):
+        status["last_ok"] = now()
+    if summary.get("stopped") and summary["stopped"] not in {"budget", "busy"}:
+        status["last_error"] = {"at": now(), "kind": summary["stopped"]}
+    write_private(path, status)
+    return status
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Dual write (M6)
+
+_SPENT = {"seconds": 0.0}   # network time this process has spent on the mirror
+
+
+def mirror_request(before_raw, after_raw, command):
+    """The submit request that mirrors one files write, or None when nothing changed. Filled in by the
+    dual-write transport (question-1)."""
+    raise NotImplementedError
+
+
+class Mirror:
+    """The dual write behind the ledger seam: files first (the caller already wrote them), then the service.
+
+    task_saved() never raises and never prints; every failure ends in the outbox and the status file."""
+
+    def __init__(self, config, *, state=None, remote_factory=None, clock=time.monotonic, now=time.time,
+                 budget=PROCESS_BUDGET, spent=None):
+        self.config = config
+        self.state = Path(state) if state is not None else state_dir()
+        self.outbox = Outbox(self.state / "outbox")
+        self.breaker = Breaker(self.state / "breaker.json", now=now)
+        self.remote_factory = remote_factory or (lambda: open_remote(config))
+        self.clock, self.now, self.budget = clock, now, budget
+        self.spent = _SPENT if spent is None else spent
+        self.last = None
+
+    def task_saved(self, before_raw, after_raw, command=None):
+        try:
+            request = mirror_request(before_raw, after_raw, command)
+            if request is None:
+                return None
+            self.outbox.put(request)
+            self.last = self._drain(request.get("owner"))
+            return self.last
+        except Exception as error:   # noqa: BLE001 - files are authoritative; the mirror never fails a command
+            self.last = {"stopped": "error:" + type(error).__name__}
+            with contextlib.suppress(Exception):
+                write_private(self.state / "mirror-error.json", {"at": self.now(), "error": type(error).__name__})
+            return self.last
+
+    def _drain(self, owner):
+        left = self.budget - self.spent["seconds"]
+        summary = {"sent": 0, "replayed": 0, "parked": 0, "stopped": "budget"}
+        if left > 0 and self.breaker.allows():
+            started = self.clock()
+            try:
+                remote = self.remote_factory()
+            except model.Unavailable as error:
+                remote = None
+                summary["stopped"] = "unavailable:" + error.kind
+            if remote is not None:
+                summary = drain(self.outbox, remote, self.breaker, deadline=started + left, clock=self.clock)
+            self.spent["seconds"] += self.clock() - started
+        elif not self.breaker.allows():
+            summary["stopped"] = "breaker"
+        summary.setdefault("left", len(self.outbox.names()))
+        write_status(self.state, owner, self.config.get("backend"), self.outbox, self.breaker, summary, self.now)
+        return summary
+
+
+# ---------------------------------------------------------------------------------------------------------
+# CLI
+
+def doctor(config_file=None, *, opener=urllib.request.urlopen, host=None, remote_factory=None, now=time.time):
+    """A report of the client's state; probes the read function when the backend is dual."""
+    report = {"config": str(config_file or config_path()), "state": str(state_dir())}
+    try:
+        config = read_config(config_file)
+    except ConfigError as error:
+        return {**report, "ok": False, "error": str(error)}
+    report.update({"backend": config.get("backend", "files"), "boundary": config.get("boundary"),
+                   "host": host if host is not None else hostname()})
+    outbox, breaker = Outbox(state_dir() / "outbox"), Breaker(state_dir() / "breaker.json", now=now)
+    report.update({"outbox": len(outbox.names()), "parked": len(outbox.parked()),
+                   "breaker_open_until": breaker.open_until() or None})
+    if report["backend"] == "files":
+        return {**report, "ok": True}
+    try:
+        remote_config(config, host)
+        remote = (remote_factory or (lambda: open_remote(config, opener=opener, host=host)))()
+        started = now()
+        remote.head("0" * 16)
+        report.update({"reachable": True, "latency_ms": int((now() - started) * 1000)})
+    except model.Unavailable as error:
+        return {**report, "ok": False, "reachable": False, "error": f"unavailable:{error.kind}: {error}"}
+    except (model.LedgerError, Forbidden) as error:
+        return {**report, "ok": False, "reachable": True, "error": f"{type(error).__name__}: {error}"}
+    report["ok"] = report["parked"] == 0
+    return report
+
+
+def main(argv=None):
+    cli = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = cli.add_subparsers(dest="command", required=True)
+    drain_cli = sub.add_parser("drain", help="send queued requests (flock; waits for another drain)")
+    drain_cli.add_argument("--seconds", type=float, default=60.0, help="stop starting requests after this long")
+    sub.add_parser("status", help="print the outbox, breaker and status files")
+    sub.add_parser("doctor", help="check the config, the boundary and the read function")
+    args = cli.parse_args(argv)
+    try:
+        if args.command == "doctor":
+            report = doctor()
+            print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+            return 0 if report.get("ok") else 1
+        config = read_config()
+        outbox, breaker = Outbox(state_dir() / "outbox"), Breaker(state_dir() / "breaker.json")
+        if args.command == "status":
+            statuses = {path.name: read_json(path) for path in sorted(state_dir().glob("status-*.json"))}
+            print(json.dumps({"backend": config.get("backend", "files"), "outbox": len(outbox.names()),
+                              "parked": outbox.parked(), "breaker_open_until": breaker.open_until() or None,
+                              "status": statuses}, ensure_ascii=False, sort_keys=True))
+            return 0
+        if config.get("backend", "files") == "files" and not outbox.names():
+            print(json.dumps({"sent": 0, "left": 0, "stopped": None}))
+            return 0
+        remote = open_remote(config)
+        # An explicit drain is the recovery step (design 12): it tries now, whatever the breaker says; a
+        # failure trips the breaker again for the commands that follow.
+        breaker.reset()
+        summary = drain(outbox, remote, breaker, deadline=time.monotonic() + args.seconds, blocking=True)
+        print(json.dumps(summary, sort_keys=True))
+        return 0 if summary["left"] == 0 else 2
+    except (ConfigError, model.Unavailable) as error:
+        print(json.dumps({"error": type(error).__name__, "detail": str(error)}), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

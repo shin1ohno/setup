@@ -164,8 +164,66 @@ def read_task(root, task_id):
     return normalize_linear(ledger_at(root).read_task(task_id))
 
 
+COMMAND = {"name": None}   # the running tasks.py command; main() sets it, the dual write names its events by it
+_MIRRORS = {}
+
+
+def dual_mirror(root):
+    """The dual-write mirror for root (design 13, M6), or None in files mode.
+
+    ~/.config/cos-ledger/config.json (COS_LEDGER_CONFIG) selects the backend: absent or "files" means
+    files only; "dual" mirrors every task write of the ledger root it names ("ledger_root", default the
+    real ledger) to the service, so a test ledger under another root is never mirrored. An unreadable
+    config or an unknown backend raises ValueError (fail closed). Cached per config file version."""
+    path = Path(os.environ.get("COS_LEDGER_CONFIG") or "~/.config/cos-ledger/config.json").expanduser()
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    key = (str(path), info.st_mtime_ns, info.st_size, str(Path(root).resolve()))
+    if key not in _MIRRORS:
+        client = load_ledger_client()
+        config = client.read_config(path)
+        mirror = None
+        if config.get("backend") == "dual":
+            ledger_root = Path(config.get("ledger_root") or ledger_store.DEFAULT_ROOT).expanduser().resolve()
+            if ledger_root == Path(root).resolve():
+                mirror = client.Mirror(config)
+        _MIRRORS[key] = mirror
+    return _MIRRORS[key]
+
+
+def load_ledger_client():
+    try:
+        import ledger_client
+    except ModuleNotFoundError as error:
+        if error.name not in {'ledger_client', 'ledger_model'}:
+            raise
+        directory = str(Path(__file__).resolve().parent)
+        if directory not in sys.path:
+            sys.path.insert(0, directory)
+        import ledger_client
+    return ledger_client
+
+
 def save_task(root, task):
-    ledger_at(root).save_task(task)
+    """Write task.json through the ledger seam; in dual mode, then mirror the write to the service.
+    The files write is authoritative: the mirror never raises, prints or changes the result."""
+    store = ledger_at(root)
+    mirror = dual_mirror(root)
+    if mirror is None:
+        store.save_task(task)
+        return
+    try:
+        before = store.task_path(task["id"]).read_bytes()
+    except OSError:
+        before = None
+    store.save_task(task)
+    try:
+        after = store.task_path(task["id"]).read_bytes()
+    except OSError:
+        return
+    mirror.task_saved(before, after, COMMAND["name"])
 
 
 def event(task, note, evidence=None):
@@ -4050,6 +4108,7 @@ def run(args, root):
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    COMMAND["name"] = args.command
     try:
         root = root_dir()
         store = ledger_at(root)
@@ -4062,6 +4121,7 @@ def main(argv=None):
             with store.shared_lock():
                 result = run(args, root)
         else:
+            dual_mirror(root)   # a bad client config fails the command before it writes anything
             with store.lock():
                 result = run(args, root)
         print(json.dumps(result, ensure_ascii=False))

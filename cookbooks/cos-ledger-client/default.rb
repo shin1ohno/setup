@@ -4,11 +4,14 @@
 # (design 5898e407e00a4d22 sections 4.4, 11.1 and 13) on personal Linux hosts.
 #
 # Places, for the workstation user:
-#   ~/.config/cos-ledger/config.json   (0600) boundary personal, backend files,
+#   ~/.config/cos-ledger/config.json   (0600) boundary personal, the backend,
 #       the function URLs, role ARNs and region from SSM /cos-ledger/client-config
 #       (Terraform in home-monitor writes it; not secret), the base profile and
-#       the role session name. backend stays "files" until a host's cutover
-#       (design 4.4), so nothing but the importer reads the AWS part yet.
+#       the role session name. The backend is "files" unless the host is listed
+#       in dual_hosts below (design 13, M6): "dual" makes tasks.py mirror every
+#       task write to the control function after the files write, which stays
+#       authoritative (ledger_client.py). An existing config gets the backend
+#       set in place, without an AWS call, whenever the list changes.
 #   ~/.local/state/cos-ledger/         (0700) role credential cache, manifest,
 #       last receipt (ledger_import.py remote mode)
 #   ~/.config/systemd/user/cos-ledger-import.{service,timer}: a user timer that
@@ -37,9 +40,14 @@
 
 excluded_labels = %w[air work-pro sh1-cloud]
 client_user = "shin1ohno"
+# Hosts (short host names) whose tasks.py mirrors task writes to the ledger
+# service (backend "dual", design 13 M6). Empty: every host runs "files". The
+# controller adds a host here after the M6 gates pass; rollback is removing it.
+dual_hosts = %w[]
 
 label = node[:profile][:label]
 hostname = node[:profile][:hostname]
+backend = dual_hosts.include?(hostname) ? "dual" : "files"
 
 if excluded_labels.include?(label)
   MItamae.logger.warn("cos-ledger-client: host '#{hostname}' (label=#{label}) is outside the personal ledger — skipping.")
@@ -99,7 +107,7 @@ end
 render_config = <<~PY.strip
   import json, sys
   s = json.load(sys.stdin)
-  json.dump({"schema": 1, "boundary": "personal", "backend": "files", "region": s["region"],
+  json.dump({"schema": 1, "boundary": "personal", "backend": sys.argv[3], "region": s["region"],
              "urls": s["functions"], "roles": s["roles"], "source_profile": sys.argv[1],
              "session_name": sys.argv[2]}, sys.stdout, indent=2, sort_keys=True)
   print()
@@ -119,7 +127,7 @@ require_external_auth(
       umask 077
       aws ssm get-parameter --name /cos-ledger/client-config --query Parameter.Value --output text \\
         --profile #{aws_profile} --region #{aws_region} \\
-        | python3 -I -c '#{render_config}' #{aws_profile} #{hostname} > #{config_temp_path}
+        | python3 -I -c '#{render_config}' #{aws_profile} #{hostname} #{backend} > #{config_temp_path}
       test -s #{config_temp_path}
     SH
   end
@@ -140,6 +148,30 @@ end
 file config_temp_path do
   action :delete
   only_if "test -f #{config_temp_path}"
+end
+
+# The generator above is skipped once a config exists, so the backend of an
+# existing config is set here, locally and atomically (0600 kept), whenever it
+# differs from the host's entry in dual_hosts.
+set_backend = <<~PY.strip
+  import json, os, sys, tempfile
+  path, backend = sys.argv[1], sys.argv[2]
+  config = json.load(open(path))
+  config["backend"] = backend
+  fd, tmp = tempfile.mkstemp(prefix=".config-", dir=os.path.dirname(path))
+  with os.fdopen(fd, "w") as out:
+      os.fchmod(out.fileno(), 0o600)
+      json.dump(config, out, indent=2, sort_keys=True)
+      print(file=out)
+  os.replace(tmp, path)
+PY
+
+execute "set cos-ledger client backend #{backend}" do
+  command "python3 -I -c '#{set_backend}' #{config_path} #{backend}"
+  user target_user
+  only_if "test -f #{config_path}"
+  not_if "python3 -I -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get(\"backend\") != sys.argv[2])' " \
+         "#{config_path} #{backend}"
 end
 
 %w[cos-ledger-import.service cos-ledger-import.timer].each do |unit|
