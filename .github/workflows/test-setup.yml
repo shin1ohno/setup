@@ -61,6 +61,9 @@ jobs:
     - name: Test shell completion profile migration
       run: python3 bin/test-shell-completion
 
+    - name: work-claude entry reaches no package, root, sudo, systemd or personal-MCP step
+      run: python3 bin/test-claude-container-reach
+
     - name: Check bin scripts are executable
       run: |
         test -x bin/setup
