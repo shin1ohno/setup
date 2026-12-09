@@ -773,8 +773,9 @@ def plan_mirror(cmd, snap, ctx):
     for item in events:
         add("head", Put({"pk": "T#" + cmd.task_id, "sk": model.event_key(cmd.task_id, item["seq"])[1],
                          "doc": model.event_doc(item)}, Absent()))
-    add("request", Put({"pk": "T#" + cmd.task_id, "sk": "REQ#" + cmd.request_id, "doc": canonical(response),
-                        "digest": cmd.digest(), "ttl": ctx.now + REQUEST_TTL}, Absent()))
+    request_item = {"pk": "T#" + cmd.task_id, "sk": "REQ#" + cmd.request_id, "doc": canonical(response),
+                    "digest": cmd.digest(), "ttl": ctx.now + REQUEST_TTL}
+    add("request", Put(request_item, Absent()))
     _index_ops(cmd.task_id, current, after, seq, add, new_seq=new_seq)
     # A task new to the service takes the pane sentinels of its attempts under its owner (a rebind origin or
     # a former owner's pane, which ledger_import also records, stays for the import to add).
