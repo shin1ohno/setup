@@ -4,7 +4,8 @@
 
 - **Cites**: every `file:line` below refers to commit
   4cad980da6ed3a4bc44293ffe5cdb7c8a79fc1f0; the files are in the `scripts`
-  directory of the chief-of-staff skill.
+  directory of the chief-of-staff skill unless the cite gives a path from the
+  repository root.
 - **Failure class**: pre-existing failures that come from the test
   environment, not from the code. (1) Under load, a subprocess call or a wait
   with a 10-second timeout runs out. One run of the cos-ledger-tests command on
@@ -32,14 +33,17 @@
   (`placement.py:68`, timeout at `placement.py:80`; 7572 calls), the `git`
   helper of `read_scope_snapshot` (`placement.py:180`, timeout at
   `placement.py:190-191`; 1155), the `git` helper of `workspace_facts`
-  (`placement.py:162`, run at `placement.py:165-166`; 57, from `test_quota.py`
-  through `verify_workspace_binding`, `placement.py:340`), `mise which codex` in
+  (`placement.py:162`, run at `placement.py:165-166`; 57, all from
+  `test_quota.py`: 33 through `verify_workspace_binding`, `placement.py:340`,
+  and 24 from `run`'s workspace branch, `tasks.py:2755`), `mise which codex` in
   `inspect_installed_codex` (`placement.py:385`, run at `placement.py:388-389`;
   13, from `test_quota.py`), the default timeout of `native`
-  (`placement.py:792`, run at `placement.py:794-795`; 234, of them 223 through
-  `caller_proof`, `placement.py:816`, from `admit_route`, `tasks.py:1449`, and
-  the others from `test_worker_placement.py` directly or through `Connect.call`,
-  `placement.py:1523-1525`), the connection deadline of `Connect`
+  (`placement.py:792`, run at `placement.py:794-795`; 234: 223 through
+  `caller_proof`, `placement.py:816`, from `admit_route`, `tasks.py:1449`, 6
+  called by `test_worker_placement.py` directly, 3 through `Herdr.call`,
+  `placement.py:1523-1525`, and 2 through `Hc.call`, `placement.py:1635-1636`,
+  these 5 by way of the test's stand-in `failing`,
+  `test_worker_placement.py:4637-4641`), the connection deadline of `Connect`
   (`placement.py:1394`; 5, all in
   `test_connect_newline_protocol_namespace_and_bounds`, whose first connection
   at `test_worker_placement.py:4144` keeps it; see (4)), `mise which` in
@@ -49,9 +53,10 @@
   (`tasks.py:1213-1215`; 261, from `test_pane_lifecycle.py` through `run`,
   `tasks.py:2354`), the `git` helper of `repository_key` (`tasks.py:1311`, run
   at `tasks.py:1314-1315`; 130, from `test_linear.py` and `test_quota.py`), `hc
-  get` in `terminal_condition` (`watch.py:55`, run at `watch.py:270-271`; 66, in
-  `watch.py` children of `test_watch.py`) and the `gh pr view` deadline of
-  `PrCache#view` (`board.rb:44`, loop at `board.rb:889-899`; 9, in `board.rb`
+  get` in `terminal_condition` (run at `watch.py:270-271`, timeout `HC_TIMEOUT`
+  at `watch.py:55`; 66, in `watch.py` children of `test_watch.py`) and the `gh
+  pr view` deadline of `PrCache#view` (loop at `board.rb:889-899`, timeout
+  `GH_TIMEOUT` at `board.rb:44`; 9, in `board.rb`
   children of `test_board.py`). The last two catch an expiry (`watch.py:272-273`
   returns `None`, `board.rb:908` returns `nil`), so a test fails there only when
   it needs that answer. The helpers run in the test process when a test calls
@@ -72,12 +77,12 @@
   `repository_read` task on route `hc` (`test_worker_placement.py:2404`,
   `test_worker_placement.py:2429`), which `live_worker`
   (`test_worker_placement.py:3176`) runs for `fresh_worker`
-  (`test_worker_placement.py:4220`, `test_worker_placement.py:3245`); twice from
-  `run` for later commands (`tasks.py:2571`) in `live_worker`'s `open`
-  (`test_worker_placement.py:3178`, `test_worker_placement.py:2629`,
-  `test_worker_placement.py:2634`); twice the same way from the test's
-  `helper_call` (`test_worker_placement.py:4224`,
-  `test_worker_placement.py:4230`, through `test_worker_placement.py:3224`); and
+  (`test_worker_placement.py:3245`, called at `test_worker_placement.py:4220`);
+  twice from `run` for later commands (`tasks.py:2571`) in `open`
+  (`test_worker_placement.py:2629`, `test_worker_placement.py:2634`), called
+  from `live_worker` at `test_worker_placement.py:3178`; twice the same way from
+  the test's `helper_call` (`test_worker_placement.py:3224`, called at
+  `test_worker_placement.py:4224` and `test_worker_placement.py:4230`); and
   four times from `recheck_dispatch` (`placement.py:3280`) inside
   `open_allocation` for that `open`'s `worker-open` (`tasks.py:3470`). The calls
   run at `placement.py:83-84`, and a timeout there is turned into `Codex cwd is
@@ -185,9 +190,15 @@
   so a real failure is easy to dismiss with them.
 - **First step**: in `test_envelope_files.py`, create the socket directory with
   `tempfile.mkdtemp(dir="/tmp")` when `len(os.environ.get("TMPDIR", ""))` is
-  over 85; add a module `timeouts.py` to the scripts directory whose
-  `seconds(default=10)` returns `COS_TEST_TIMEOUT` as a number when that
-  variable is set and `default` otherwise, read at each call, and use it in
+  over 85; add a module `timeouts.py` to the scripts directory, list it as
+  `scripts/timeouts.py` in every deploy list that `test_deploy_lists_agree`
+  (`test_skill_layout.py:167-177`) keeps equal (the `%w(...)` list at
+  `cookbooks/claude-code/chief-of-staff-skill.rb:13`, `expected_cos_files` at
+  `bin/test-claude-distribution:205-210` and the set added to `UPSTREAM_DEPLOY`
+  at `test_agy_dispatch.py:770`), so the deployed `tasks.py` and `watch.py` can
+  import it, and have its `seconds(default=10)` return `COS_TEST_TIMEOUT` as a
+  number when that variable is set and `default` otherwise, read at each call,
+  and use it in
   place of the literal at every timeout of (1): on the test side at
   `test_envelopes.py:52`, `test_takeover.py:103`, `test_inbox.py:45` (default
   `None`, meaning `seconds()`), `test_inbox.py:227`, `test_inbox.py:239`,
@@ -203,8 +214,10 @@
   `placement.py:2661` and `tasks.py:1311` (each keeps `min(seconds(), deadline -
   now)`, so a deadline still caps it), at `placement.py:191`,
   `placement.py:1394`, `tasks.py:1215` and `watch.py:55`, and as the default of
-  `native` and `Connect.call` (`placement.py:792`, `placement.py:1523-1524`,
-  `timeout=None` meaning `seconds()`); `board.rb:44` reads the same variable.
+  `native` and `Herdr.call` (`placement.py:792`, `placement.py:1523-1524`,
+  `timeout=None` meaning `seconds()`; `Hc.call`, `placement.py:1635-1636`,
+  passes no timeout and so gets `native`'s); `board.rb:44` reads the same
+  variable.
   The runner sets the variable once in the environment: the test process reads
   it from `os.environ`, and every test module that starts `tasks.py`, `watch.py`
   or `board.rb` builds the child's environment from `os.environ` (for example
