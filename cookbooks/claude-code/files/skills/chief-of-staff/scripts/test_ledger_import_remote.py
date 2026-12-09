@@ -14,6 +14,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import uuid
@@ -26,10 +27,10 @@ import sigv4  # noqa: E402
 from item_store import DynamoItemStore, SqliteItemStore  # noqa: E402
 from ledger_import import (Forbidden, Importer, Manifest, RemoteSink, load_remote_config,  # noqa: E402
                            remote_import)
-from test_ledger_import import T1, build_ledger, write  # noqa: E402
+from test_ledger_import import T1, T2, build_ledger, write  # noqa: E402
 
 REGION = "ap-northeast-1"
-URL = "https://control.example.lambda-url.ap-northeast-1.on.aws/"
+URL = "https://" + "c" * 32 + ".lambda-url.ap-northeast-1.on.aws/"
 ACCOUNT = "123456789012"
 CONTROLLER = sigv4.Credentials("test-controller-key", "controller-secret", "token-c")
 READER = sigv4.Credentials("test-reader-key", "reader-secret", "token-r")
@@ -246,11 +247,109 @@ class RemoteImportCases:
         self.assertEqual({item.get("ttl") for item in items}, {4_000_000_000})
 
 
+    # Review B1: a run killed by TimeoutStartSec, shutdown or OOM runs no `finally`.
+    def test_a_run_killed_midway_resumes_where_it_stopped(self):
+        path = self.base / "state" / "manifest.json"
+
+        class Killed(BaseException):
+            pass
+
+        def opener(request, timeout=None):
+            if len(self.url.bodies) == 3:
+                raise Killed()
+            return self.url(request, timeout)
+        manifest = Manifest(path, URL)
+        manifest.save = lambda: None   # SIGTERM: the end-of-run save never happens
+        with self.assertRaises(Killed):
+            remote_import(self.ledger, self.sink(manifest=manifest, opener=opener))
+        held_after_kill = len(Manifest(path, URL).held)
+        resumed = remote_import(self.ledger, self.sink(manifest=Manifest(path, URL)))
+        self.assertGreater(held_after_kill, 0)
+        self.assertEqual(resumed["cached"], held_after_kill)
+        self.assertTrue(resumed["complete"])
+        self.assertEqual(self.items_of(self.store), self.items_of(self.local_reference()))
+
+    def test_a_deadline_ends_the_run_before_the_unit_timeout(self):
+        now = [0.0]
+
+        def opener(request, timeout=None):
+            now[0] += 100.0   # each request takes 100 s of wall clock
+            return self.url(request, timeout)
+        receipt = remote_import(self.ledger, self.sink(opener=opener, deadline=250, clock=lambda: now[0]))
+        self.assertFalse(receipt["complete"])
+        self.assertEqual(receipt["requests"], 3)
+
+    # Review B2: a live ledger must never leave events past HEAD, or a HEAD over an older snapshot.
+    def change_task(self, task_id, note):
+        path = self.ledger / task_id / "task.json"
+        task = json.loads(path.read_bytes())
+        task["history"].append({"at": "2026-12-10T00:00:00+00:00", "state": task["state"], "note": note,
+                                "evidence": []})
+        task["updated_at"] = "2026-12-10T00:00:00+00:00"
+        path.write_bytes(model.render_task(task))
+
+    def assert_events_end_at_head(self, task_id):
+        head = self.store.get(*model.head_key(task_id))
+        seqs = [json.loads(item["doc"])["seq"] for item in self.store.query("T#" + task_id, prefix="EV#")]
+        self.assertEqual(max(seqs, default=0), head["seq"] if head else max(seqs, default=0))
+        return head, seqs
+
+    def test_a_task_changed_after_its_import_is_refused_whole(self):
+        remote_import(self.ledger, self.sink())
+        head_before, seqs_before = self.assert_events_end_at_head(T2)
+        self.change_task(T2, "reported again")
+        again = remote_import(self.ledger, self.sink())
+        head_after, seqs_after = self.assert_events_end_at_head(T2)
+        self.assertEqual((head_after, seqs_after), (head_before, seqs_before))
+        self.assertIn(T2, again["changed_after_import"])
+        self.assertEqual(again["added_by_kind"].get("event", 0), 0)
+
+    def test_a_task_changed_between_a_stopped_run_and_its_resume_gets_no_head(self):
+        manifest_path = self.base / "manifest.json"
+        # T1 takes two requests (its items, its HEAD); T2's items are the third; the run stops before T2's HEAD.
+        remote_import(self.ledger, self.sink(manifest=Manifest(manifest_path, URL), max_requests=3))
+        self.assertIsNone(self.store.get(*model.head_key(T2)))
+        self.change_task(T2, "changed while the import was paused")
+        resumed = remote_import(self.ledger, self.sink(manifest=Manifest(manifest_path, URL)))
+        self.assertIsNone(self.store.get(*model.head_key(T2)))
+        self.assertIn(T2, resumed["changed_after_import"])
+        again = remote_import(self.ledger, self.sink(manifest=Manifest(manifest_path, URL)))
+        self.assertEqual(again["requests"], 0)   # the refused task is remembered by its sha: no request
+        self.assertIn(T2, again["changed_after_import"])
+
+    def test_the_loop_imports_only_quiescent_terminal_tasks(self):
+        later = time.time() + 3600
+        receipt = remote_import(self.ledger, self.sink(), loop=True, now=later, quiet_seconds=600)
+        self.assertEqual((receipt["tasks"], receipt["skipped_live"]), (1, 1))
+        self.assertIsNotNone(self.store.get(*model.head_key(T2)))
+        self.assertEqual(self.store.query("T#" + T1), [])
+        self.assertEqual(self.store.query(model.journal_pk("2026-12-08")), [])   # shared items wait for the flip
+        fresh = FunctionUrl(self.make_second_store())
+        busy = remote_import(self.ledger, self.sink(opener=fresh), loop=True, now=time.time(), quiet_seconds=600)
+        self.assertEqual((busy["tasks"], busy["skipped_live"], fresh.bodies), (0, 2, []))
+
+    def test_a_manifest_of_the_wrong_shape_starts_empty(self):
+        path = self.base / "manifest.json"
+        path.write_text(json.dumps({"target": URL, "held": [], "conflicts": {}}), encoding="utf-8")
+        receipt = remote_import(self.ledger, self.sink(manifest=Manifest(path, URL)))
+        self.assertTrue(receipt["complete"])
+        self.assertEqual(receipt["cached"], 0)
+
+    def test_a_non_json_answer_is_unavailable(self):
+        def opener(request, timeout=None):
+            return Response(200, b"<html>gateway</html>")
+        with self.assertRaises(model.Unavailable) as caught:
+            remote_import(self.ledger, self.sink(opener=opener))
+        self.assertEqual(caught.exception.kind, "network")
+
 class SqliteRemoteImport(RemoteImportCases, unittest.TestCase):
-    def make_store(self):
-        store = SqliteItemStore(self.base / "server.sqlite3")
+    def make_store(self, name="server.sqlite3"):
+        store = SqliteItemStore(self.base / name)
         self.addCleanup(store.close)
         return store
+
+    def make_second_store(self):
+        return self.make_store("second.sqlite3")
 
 
 def _endpoint_reason():
@@ -279,11 +378,14 @@ class DynamoRemoteImport(RemoteImportCases, unittest.TestCase):
         self.addCleanup(store.delete_table)
         return store
 
+    def make_second_store(self):
+        return self.make_store()
+
 
 class RemoteConfigTests(unittest.TestCase):
     def config(self, **changes):
         data = {"schema": 1, "boundary": "personal", "backend": "files", "region": REGION,
-                "urls": {"control": URL}, "roles": {"controller": "arn:aws:iam::1:role/cos-ledger-controller"},
+                "urls": {"control": URL}, "roles": {"controller": "arn:aws:iam::123456789012:role/cos-ledger-controller"},
                 "source_profile": "pve-bootstrap-ssm", "session_name": "pro-dev"} | changes
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -293,6 +395,27 @@ class RemoteConfigTests(unittest.TestCase):
 
     def test_a_personal_config_on_a_personal_host_loads(self):
         self.assertEqual(load_remote_config(self.config(), hostname="pro-dev")["session_name"], "pro-dev")
+
+    def test_a_url_or_region_that_could_carry_a_token_elsewhere_fails_closed(self):
+        """Review B3: checked before any credential is fetched or any signed request is sent."""
+        good = "https://" + "a" * 32 + ".lambda-url.ap-northeast-1.on.aws/"
+        variants = {
+            "plain http": {"urls": {"control": good.replace("https", "http")}},
+            "foreign host": {"urls": {"control": "https://attacker.example/"}},
+            "lookalike host": {"urls": {"control": "https://" + "a" * 32 + ".lambda-url.ap-northeast-1.on.aws.attacker.example/"}},
+            "other region": {"urls": {"control": good.replace("ap-northeast-1", "us-east-1")}},
+            "userinfo": {"urls": {"control": good.replace("https://", "https://u:p@")}},
+            "port": {"urls": {"control": good.replace(".aws/", ".aws:8443/")}},
+            "region carries a host": {"region": "x.attacker.example/#"},
+            "other role": {"roles": {"controller": "arn:aws:iam::123456789012:role/admin"}},
+            "urls is a string": {"urls": good},
+        }
+        self.assertEqual(load_remote_config(self.config(urls={"control": good}), hostname="pro-dev")["urls"]["control"],
+                         good)
+        for name, change in variants.items():
+            with self.subTest(name), self.assertRaises(model.Unavailable) as caught:
+                load_remote_config(self.config(**change), hostname="pro-dev")
+            self.assertEqual(caught.exception.kind, "unconfigured")
 
     def test_the_work_boundary_and_work_hosts_fail_closed(self):
         for path, host in ((self.config(boundary="work"), "pro-dev"), (self.config(), "DGYK09TW31"),

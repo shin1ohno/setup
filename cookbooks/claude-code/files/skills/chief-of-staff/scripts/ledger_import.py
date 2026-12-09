@@ -12,19 +12,23 @@ every write is a conditional put-if-absent, and a task's HEAD is written last. A
 0 items, and a run that stopped anywhere is completed by the next one (C9).
 
 Usage: ledger_import.py --from <state dir> --to sqlite:<path> [--blobs <dir>] [--receipt <file>]
-       ledger_import.py --from <state dir> --to remote:<config.json> [--manifest <file>] [--max-requests N]
-                        [--ttl-seconds N] [--receipt <file>]
+       ledger_import.py --from <state dir> --to remote:<config.json> [--loop] [--manifest <file>]
+                        [--max-requests N] [--deadline SECONDS] [--ttl-seconds N] [--receipt <file>]
 The importer reads the source and never writes, locks or deletes anything in it.
 
 Remote mode (M5, design 13): the same items go to the control function's `import` command, at most 100 per
 request, signed with SigV4 as the cos-ledger-controller role (RoleSession below). The function puts each
 item only if it is absent (import_items, the same code the local mode runs), so the import stays idempotent on
-the server. A local manifest remembers which items the server already holds, so a 5-minute loop sends only new
-or changed items; --max-requests bounds one run, and the next run continues where it stopped.
+the server. Every task's items carry a guard (its task.json sha256): the server refuses the task whole when
+its imported snapshot came from other bytes, so a changed task never gets events past an older HEAD. A local
+manifest, committed after every request, remembers what the server already holds, so a 5-minute loop sends
+only new items; --max-requests and --deadline bound one run, and the next run continues where it stopped.
+--loop (the timer) imports only quiescent terminal tasks.
 """
 
 import argparse
 import base64
+import http.client
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
@@ -63,6 +67,10 @@ CONTROLLER_CALLER = re.compile(r"arn:aws:sts::[0-9]{12}:assumed-role/" + CONTROL
 REQUEST_BYTES = 3 * 1024 * 1024     # below the function URL's 6 MB request limit and the 4 MB transaction limit
 DENIED_HOSTS = frozenset({"dgyk09tw31", "sh1-dev-instance-1"})   # design 4.4: work hosts never reach AWS
 RETRIES = 3
+REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]")
+FUNCTION_URL_HOST = r"[a-z0-9]{32}\.lambda-url\.{region}\.on\.aws"
+CONTROLLER_ROLE_ARN = re.compile(r"arn:aws:iam::[0-9]{12}:role/" + CONTROLLER_ROLE)
+LOOP_QUIET_SECONDS = 600
 
 
 def body_attrs(raw):
@@ -140,14 +148,34 @@ def _chunks(items, limit=MAX_OPERATIONS, budget=REQUEST_BYTES):
         yield chunk
 
 
-def import_items(store, items):
+def guard_holds(store, guard):
+    """A task's import guard: the server's EV#1 (the imported snapshot) must come from the same task.json
+    bytes the client read, or be absent. A task whose file changed after an earlier (possibly partial)
+    import is refused whole, so no run can add events past an older HEAD or a HEAD over an older snapshot
+    (review B2)."""
+    if not guard:
+        return True
+    first = store.get(*model.event_key(guard["task"], 1))
+    return first is None or first.get("source_sha256") == guard["source_sha256"]
+
+
+def valid_guard(guard):
+    return (guard is None or (isinstance(guard, dict) and set(guard) == {"task", "source_sha256"}
+            and isinstance(guard["task"], str) and model.TASK_ID.fullmatch(guard["task"]) is not None
+            and isinstance(guard["source_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", guard["source_sha256"])))
+
+
+def import_items(store, items, guard=None):
     """Put each item only if its key is absent; never overwrite. One result per item, in order:
-    {"status": "added"} or {"status": "existing", "same": bool, "held_by": task}.
+    {"status": "added"} or {"status": "existing", "same": bool, "held_by": task}; every item is
+    {"status": "changed"} when the task guard does not hold (nothing is written then).
 
     Absent items go in transactions of at most 100 puts, each under an Absent condition. A cancelled
     transaction (another writer created one of its items meanwhile) falls back to one conditional put per
     item, so the result never depends on the batching. The local mode and the control function's `import`
     command both run this function, so they keep the same idempotency."""
+    if not guard_holds(store, guard):
+        return [{"status": "changed"} for _item in items]
     results = [None] * len(items)
     absent = []
     for index, item in enumerate(items):
@@ -173,14 +201,30 @@ def import_items(store, items):
     return results
 
 
+def quiescent(task_dir, task, now, quiet_seconds):
+    """The shadow loop's selection (review B2): a task in a terminal state, already reported, whose files
+    have not changed for quiet_seconds. Live tasks reach the service through dual write (M6) and the
+    final quiesced import at the authority flip, never through this loop."""
+    if task.get("state") not in model.TERMINAL or task.get("report_pending", True):
+        return False
+    newest = max((path.stat().st_mtime for path in task_dir.rglob("*")), default=0)
+    return max(newest, task_dir.stat().st_mtime) <= now - quiet_seconds
+
+
 class Importer:
-    def __init__(self, store, blob_dir=None, *, sink=None, ttl=None):
-        """store: an ItemStore for the local mode; sink: a callable items -> results (RemoteSink) for the
-        remote mode. ttl (epoch seconds) is stamped on every item, for the smoke namespace (design 4.6)."""
+    def __init__(self, store, blob_dir=None, *, sink=None, ttl=None, loop=False, now=None,
+                 quiet_seconds=LOOP_QUIET_SECONDS):
+        """store: an ItemStore for the local mode; sink: a callable (items, guard) -> results (RemoteSink)
+        for the remote mode. ttl (epoch seconds) is stamped on every item, for the smoke namespace
+        (design 4.6). loop=True is the 5-minute shadow loop: only quiescent terminal tasks (quiescent()),
+        and none of the shared mutable items (lineage heads, Linear parents, records, today's journal),
+        which wait for the quiesced import at the authority flip."""
         self.store, self.blob_dir, self.ttl = store, blob_dir, ttl
-        self.sink = sink or (lambda items: import_items(self.store, items))
+        self.sink = sink or (lambda items, guard=None: import_items(self.store, items, guard))
+        self.loop, self.now, self.quiet_seconds = loop, now, quiet_seconds
         self.added, self.existing = Counter(), Counter()
         self.conflicts, self.errors = [], []
+        self.skipped_live, self.changed = [], []
         self.pending = []
 
     def put(self, key, attrs, kind):
@@ -196,8 +240,9 @@ class Importer:
             self.conflicts.append({"kind": kind, "key": [item["pk"], item["sk"]],
                                    "held_by": result.get("held_by"), "wanted_by": item.get("task")})
 
-    def flush(self):
-        """Send the queued items to the sink once each (a key queued twice counts as existing)."""
+    def flush(self, guard=None):
+        """Send the queued items to the sink once each (a key queued twice counts as existing). Returns
+        False when the task guard refused them (nothing was written)."""
         queued, self.pending = self.pending, []
         first = {}
         for item, kind in queued:
@@ -208,8 +253,11 @@ class Importer:
                 first[key] = (item, kind)
         entries = list(first.values())
         if not entries:
-            return
-        results = self.sink([item for item, _kind in entries])
+            return True
+        results = self.sink([item for item, _kind in entries], guard=guard)
+        if any(result["status"] == "changed" for result in results):
+            self.changed.append(guard["task"] if guard else None)
+            return False
         for (item, kind), result in zip(entries, results):
             if result["status"] == "added":
                 self.added[kind] += 1
@@ -218,17 +266,27 @@ class Importer:
             else:
                 self.errors.append({"key": [item["pk"], item["sk"]], "kind": kind,
                                     "error": result.get("reason", result["status"])})
+        return True
 
     def task(self, root, task_dir):
         raw = (task_dir / "task.json").read_bytes()
-        task = json.loads(raw)
-        if task.get("id") != task_dir.name:
+        try:
+            task = json.loads(raw)
+        except ValueError:
+            self.errors.append({"task": task_dir.name, "error": "task.json is not JSON (being written?)"})
+            return None
+        if not isinstance(task, dict) or task.get("id") != task_dir.name:
             self.errors.append({"task": task_dir.name, "error": "task.json id differs from its directory"})
+            return None
+        if self.loop and not quiescent(task_dir, task, self.now if self.now is not None else time.time(),
+                                       self.quiet_seconds):
+            self.skipped_live.append(task["id"])
             return None
         events, source_sha = task_events(task, raw)
         if model.render_task(model.project(events)) != raw:
             self.errors.append({"task": task["id"], "error": "task.json is not in tasks.py's save format"})
         tid = task["id"]
+        guard = {"task": tid, "source_sha256": source_sha}
         for event in events:
             self.put(model.event_key(tid, event["seq"]), {"doc": model.event_doc(event),
                      **({"source_sha256": source_sha} if event["seq"] == 1 else {})}, "event")
@@ -271,9 +329,11 @@ class Importer:
                 write_blob(self.blob_dir, data, sha)
                 self.put(model.blob_key(sha), {"size": len(data), "location": "local"}, "blob")
             self.put(("T#" + tid, "FILE#" + rel), {"sha256": sha, "size": len(data)}, "evidence")
-        self.flush()
+        if not self.flush(guard):
+            return None
         self.put(model.head_key(tid), model.head_attrs(task, seq), "head")
-        self.flush()
+        if not self.flush(guard):
+            return None
         return task
 
     def worker_files(self, task_dir):
@@ -359,15 +419,20 @@ class Importer:
                 task = self.task(root, task_dir)
                 if task:
                     tasks.append(task)
-        self.linear_parents(tasks)
-        self.lineage(root, tasks)
-        self.records(root)
-        self.journal(root)
+        if not self.loop:
+            self.linear_parents(tasks)
+            self.lineage(root, tasks)
+            self.records(root)
+            self.journal(root)
         self.flush()
-        return {"tasks": len(tasks), "added": sum(self.added.values()), "existing": sum(self.existing.values()),
+        return self.receipt(len(tasks))
+
+    def receipt(self, tasks):
+        return {"tasks": tasks, "added": sum(self.added.values()), "existing": sum(self.existing.values()),
                 "added_by_kind": dict(sorted(self.added.items())),
                 "existing_by_kind": dict(sorted(self.existing.items())),
-                "conflicts": self.conflicts, "errors": self.errors}
+                "conflicts": self.conflicts, "errors": self.errors,
+                "skipped_live": len(self.skipped_live), "changed_after_import": self.changed}
 
 
 def model_state_kinds():
@@ -547,6 +612,9 @@ def handle_import(store, request, caller):
     items = request.get("items") if isinstance(request, dict) else None
     if request.get("type") != "import" or not isinstance(items, list) or not 1 <= len(items) <= MAX_OPERATIONS:
         return 422, {"error": "rejected", "detail": f"an import carries 1 to {MAX_OPERATIONS} items"}
+    guard = request.get("guard")
+    if not valid_guard(guard):
+        return 422, {"error": "rejected", "detail": "guard is {task, source_sha256}"}
     results, accepted, positions = [None] * len(items), [], []
     for index, item in enumerate(items):
         try:
@@ -560,7 +628,9 @@ def handle_import(store, request, caller):
         accepted.append(item)
         positions.append(index)
     try:
-        for index, result in zip(positions, import_items(store, accepted) if accepted else []):
+        if not guard_holds(store, guard):
+            return 200, {"results": [{"status": "changed"} for _item in items]}
+        for index, result in zip(positions, import_items(store, accepted, guard) if accepted else []):
             results[index] = result
     except model.Unavailable as error:
         return 503, {"error": "unavailable", "kind": error.kind}
@@ -595,24 +665,80 @@ def function_url_event(store, event):
 # Client side: remote mode
 
 class BudgetSpent(Exception):
-    """This run reached --max-requests; the next run continues (keys are idempotent)."""
+    """This run reached --max-requests or --deadline; the next run continues (keys are idempotent)."""
 
 
 class Manifest:
     """Items the server is known to hold, by key and digest, so the loop resends only what changed.
-    A key whose item differed on the server is remembered as a conflict with its digest, so it is
-    reported every run without a request until the local item changes again."""
+    A key whose item differed on the server is remembered as a conflict with its digest, and a task the
+    guard refused as changed with its source sha256, so each is reported without a request until the
+    local file changes again.
+
+    commit() appends what the last request taught to <path>.log (one JSON line per entry, fsynced), so a
+    run killed at any point (TimeoutStartSec, shutdown, OOM) keeps every finished request (review B1).
+    save() folds the log into <path> atomically and then empties the log; replaying a log over a base
+    that already holds it is harmless."""
 
     def __init__(self, path, target):
         self.path, self.target = (Path(path) if path else None), target
-        self.held, self.conflicts = {}, {}
-        if self.path and self.path.is_file():
+        self.held, self.conflicts, self.changed = {}, {}, {}
+        self.unsaved = []
+        if not self.path:
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
+            if isinstance(data, dict) and data.get("target") == target:
+                held, conflicts, changed = data.get("held", {}), data.get("conflicts", {}), data.get("changed", {})
+                if isinstance(held, dict) and isinstance(conflicts, dict) and isinstance(changed, dict):
+                    self.held, self.conflicts, self.changed = held, conflicts, changed
+        except (ValueError, OSError):
+            pass
+        try:
+            lines = self.log_path.read_text(encoding="utf-8").splitlines() if self.log_path.is_file() else []
+        except OSError:
+            lines = []
+        for line in lines:
             try:
-                data = json.loads(self.path.read_text(encoding="utf-8"))
-                if data.get("target") == target:
-                    self.held, self.conflicts = data.get("held", {}), data.get("conflicts", {})
-            except (ValueError, OSError, AttributeError):
-                self.held, self.conflicts = {}, {}
+                self._apply(json.loads(line))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue   # a torn last line from a killed run
+
+    @property
+    def log_path(self):
+        return self.path.with_name(self.path.name + ".log")
+
+    def _apply(self, entry):
+        if entry["t"] != self.target:
+            return
+        if entry["s"] == "held":
+            self.held[entry["k"]] = entry["d"]
+            self.conflicts.pop(entry["k"], None)
+        elif entry["s"] == "conflict":
+            self.conflicts[entry["k"]] = {"digest": entry["d"], "held_by": entry.get("h")}
+        elif entry["s"] == "changed":
+            self.changed[entry["k"]] = entry["d"]
+
+    def _note(self, entry):
+        self._apply(entry)
+        self.unsaved.append(entry)
+
+    def changed_task(self, guard):
+        return bool(guard) and self.changed.get(guard["task"]) == guard["source_sha256"]
+
+    def record_changed(self, guard):
+        self._note({"t": self.target, "s": "changed", "k": guard["task"], "d": guard["source_sha256"]})
+
+    def commit(self):
+        if not self.path or not self.unsaved:
+            self.unsaved = []
+            return
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(self.log_path, "a", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write("".join(json.dumps(entry, separators=(",", ":")) + "\n" for entry in self.unsaved))
+            stream.flush()
+            os.fsync(stream.fileno())
+        self.unsaved = []
 
     @staticmethod
     def key(item):
@@ -634,20 +760,24 @@ class Manifest:
     def record(self, item, result):
         key, digest = self.key(item), self.digest(item)
         if result["status"] == "added" or (result["status"] == "existing" and result["same"]):
-            self.held[key] = digest
-            self.conflicts.pop(key, None)
+            self._note({"t": self.target, "s": "held", "k": key, "d": digest})
         elif result["status"] == "existing":
-            self.conflicts[key] = {"digest": digest, "held_by": result.get("held_by")}
+            self._note({"t": self.target, "s": "conflict", "k": key, "d": digest, "h": result.get("held_by")})
 
     def save(self):
         if not self.path:
             return
+        self.commit()
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd, temporary = tempfile.mkstemp(prefix=".manifest-", dir=self.path.parent)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump({"schema": 1, "target": self.target, "held": self.held, "conflicts": self.conflicts},
-                      stream, separators=(",", ":"))
+            json.dump({"schema": 2, "target": self.target, "held": self.held, "conflicts": self.conflicts,
+                       "changed": self.changed}, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary, self.path)
+        with open(self.log_path, "w", encoding="utf-8"):
+            pass
 
 
 class RemoteSink:
@@ -655,29 +785,43 @@ class RemoteSink:
 
     credentials: an object with .credentials() -> sigv4.Credentials (RoleSession).
     Errors: Forbidden (403, the role may not import), model.Rejected (4xx), model.Unavailable after
-    RETRIES retries of 429/5xx/network, BudgetSpent once max_requests requests were sent."""
+    RETRIES retries of 429/5xx/network (or when the budget ends while retrying), BudgetSpent once
+    max_requests requests were sent or `deadline` seconds have passed since the sink was made (keep it
+    well under the unit's TimeoutStartSec, review B1)."""
 
-    def __init__(self, url, credentials, *, region, manifest=None, max_requests=None, pace=0.0,
-                 opener=urllib.request.urlopen, sleep=time.sleep):
+    def __init__(self, url, credentials, *, region, manifest=None, max_requests=None, pace=0.0, deadline=None,
+                 opener=urllib.request.urlopen, sleep=time.sleep, clock=time.monotonic):
         self.url, self.credentials, self.region = url, credentials, region
         self.manifest = manifest or Manifest(None, url)
         self.max_requests, self.pace, self.opener, self.sleep = max_requests, pace, opener, sleep
+        self.deadline, self.clock, self.started = deadline, clock, clock()
         self.requests, self.sent, self.cached, self.added, self.withheld = 0, 0, 0, 0, 0
+
+    def _budget_left(self):
+        if self.max_requests is not None and self.requests >= self.max_requests:
+            return False
+        return self.deadline is None or self.clock() - self.started < self.deadline
 
     def _post(self, payload):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        kind = None
         for attempt in range(RETRIES + 1):
-            if self.max_requests is not None and self.requests >= self.max_requests:
-                raise BudgetSpent(self.requests)
             if self.requests and self.pace:
                 self.sleep(self.pace)
+            if not self._budget_left():
+                if kind:   # the service was failing: surface it rather than end the run quietly (review N3)
+                    raise model.Unavailable(kind, "control function failing when the run budget ended")
+                raise BudgetSpent(self.requests)
             headers = sigv4.sign("POST", self.url, {"Content-Type": "application/json"}, data,
                                  region=self.region, service="lambda", credentials=self.credentials.credentials())
             request = urllib.request.Request(self.url, data=data, headers=headers, method="POST")
             self.requests += 1
             try:
                 with self.opener(request, timeout=30) as response:
-                    return json.loads(response.read() or b"{}")
+                    answer = json.loads(response.read() or b"{}")
+                if isinstance(answer, dict):
+                    return answer
+                kind = "network"
             except urllib.error.HTTPError as error:
                 try:
                     body = json.loads(error.read() or b"{}")
@@ -690,13 +834,15 @@ class RemoteSink:
                 if error.code not in {429, 500, 502, 503, 504}:
                     raise model.Rejected(f"HTTP {error.code}: {body.get('detail') or body.get('error') or ''}") from None
                 kind = "throttled" if error.code == 429 or body.get("kind") == "throttled" else "network"
-            except (urllib.error.URLError, OSError, socket.timeout) as error:
-                kind, _reason = "network", getattr(error, "reason", error)
+            except (urllib.error.URLError, OSError, socket.timeout, http.client.HTTPException, ValueError):
+                kind = "network"
             if attempt < RETRIES:
                 self.sleep(min(8.0, 2 ** attempt) * (0.5 + random_fraction()))
         raise model.Unavailable(kind, f"control function after {RETRIES} retries")
 
-    def __call__(self, items):
+    def __call__(self, items, guard=None):
+        if self.manifest.changed_task(guard):
+            return [{"status": "changed"} for _item in items]
         results = [None] * len(items)
         outgoing = []
         for index, item in enumerate(items):
@@ -717,15 +863,21 @@ class RemoteSink:
         for chunk in _chunks([items[index] for index in outgoing]):
             indexes = outgoing[position:position + len(chunk)]
             position += len(chunk)
-            response = self._post({"type": "import", "items": chunk})
+            response = self._post({"type": "import", "items": chunk, **({"guard": guard} if guard else {})})
             answers = response.get("results")
-            if not isinstance(answers, list) or len(answers) != len(chunk):
+            if not isinstance(answers, list) or len(answers) != len(chunk) or not all(
+                    isinstance(answer, dict) and "status" in answer for answer in answers):
                 raise model.Rejected("the import response does not answer every item")
             self.sent += len(chunk)
+            if any(answer["status"] == "changed" for answer in answers):
+                self.manifest.record_changed(guard)
+                self.manifest.commit()
+                return [{"status": "changed"} for _item in items]
             for index, item, result in zip(indexes, chunk, answers):
                 results[index] = result
                 self.manifest.record(item, result)
                 self.added += result.get("status") == "added"
+            self.manifest.commit()
         return results
 
 
@@ -740,7 +892,7 @@ def load_remote_config(path, hostname=None):
         config = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise model.Unavailable("unconfigured", f"{path}: {error.__class__.__name__}") from None
-    if config.get("boundary") != "personal":
+    if not isinstance(config, dict) or config.get("boundary") != "personal":
         raise model.Unavailable("unconfigured", "remote import needs boundary personal")
     host = (hostname if hostname is not None else socket.gethostname().split(".")[0]).lower()
     if host in DENIED_HOSTS:
@@ -748,24 +900,38 @@ def load_remote_config(path, hostname=None):
     for field in ("region", "source_profile", "session_name"):
         if not isinstance(config.get(field), str) or not config[field]:
             raise model.Unavailable("unconfigured", f"config has no {field}")
-    if not (config.get("urls") or {}).get("control") or not (config.get("roles") or {}).get("controller"):
+    # The session name is the fleet user's own name: the deployed controller trust allows
+    # RoleSessionName = ${aws:username} only (home-monitor cos-ledger.tf), so on pro-dev it is "pro-dev".
+    urls, roles = config.get("urls"), config.get("roles")
+    if not isinstance(urls, dict) or not isinstance(roles, dict) or not isinstance(urls.get("control"), str) \
+            or not isinstance(roles.get("controller"), str):
         raise model.Unavailable("unconfigured", "config has no control URL or controller role")
+    # Checked before any credential is fetched or any signed request leaves the host (review B3): the
+    # region goes into the STS URL and the control URL receives the session token.
+    region = config["region"]
+    if not REGION.fullmatch(region):
+        raise model.Unavailable("unconfigured", "config region is not an AWS region name")
+    parts = urllib.parse.urlsplit(urls["control"])
+    host_pattern = FUNCTION_URL_HOST.replace("{region}", re.escape(region))
+    if (parts.scheme != "https" or parts.username or parts.password or parts.port or parts.query
+            or parts.fragment or parts.path not in ("", "/") or not re.fullmatch(host_pattern, parts.hostname or "")):
+        raise model.Unavailable("unconfigured", "control URL is not an https Lambda function URL in the region")
+    if not CONTROLLER_ROLE_ARN.fullmatch(roles["controller"]):
+        raise model.Unavailable("unconfigured", "controller role is not cos-ledger-controller")
     return config
 
 
-def remote_import(root, sink, *, ttl=None):
+def remote_import(root, sink, *, ttl=None, loop=False, now=None, quiet_seconds=LOOP_QUIET_SECONDS):
     """Run the importer through a RemoteSink. Returns the receipt; complete is False when the run stopped
-    at its request budget (the next run continues)."""
-    importer = Importer(None, None, sink=sink, ttl=ttl)
+    at its request or time budget (the next run continues). loop=True selects the shadow loop's tasks
+    (Importer). The manifest is committed after every request; save() only compacts it."""
+    importer = Importer(None, None, sink=sink, ttl=ttl, loop=loop, now=now, quiet_seconds=quiet_seconds)
     complete = True
     try:
         receipt = importer.run(root)
     except BudgetSpent:
         complete = False
-        receipt = {"tasks": None, "added": sum(importer.added.values()), "existing": sum(importer.existing.values()),
-                   "added_by_kind": dict(sorted(importer.added.items())),
-                   "existing_by_kind": dict(sorted(importer.existing.items())),
-                   "conflicts": importer.conflicts, "errors": importer.errors}
+        receipt = importer.receipt(None)
     finally:
         sink.manifest.save()
     receipt.update({"complete": complete, "requests": sink.requests, "sent": sink.sent, "cached": sink.cached,
@@ -780,7 +946,7 @@ def open_remote(spec, args):
                                     region=config["region"], cache_path=state / "creds" / "import.json")
     manifest = Manifest(args.manifest or state / "import-manifest.json", config["urls"]["control"])
     return RemoteSink(config["urls"]["control"], session, region=config["region"], manifest=manifest,
-                      max_requests=args.max_requests, pace=args.pace)
+                      max_requests=args.max_requests, pace=args.pace, deadline=args.deadline)
 
 
 def main(argv=None):
@@ -793,6 +959,10 @@ def main(argv=None):
     cli.add_argument("--max-requests", type=int, default=None, help="remote mode: stop after this many requests")
     cli.add_argument("--pace", type=float, default=4.0,
                      help="remote mode: seconds between requests (100 items / 4 s = 25 writes/s, design 8.4)")
+    cli.add_argument("--deadline", type=float, default=None,
+                     help="remote mode: stop starting requests after this many seconds (under TimeoutStartSec)")
+    cli.add_argument("--loop", action="store_true",
+                     help="remote mode: the shadow loop: only quiescent terminal tasks, no shared mutable items")
     cli.add_argument("--ttl-seconds", type=int, default=None,
                      help="stamp ttl = now + N on every item (smoke namespace, design 4.6)")
     args = cli.parse_args(argv)
@@ -800,7 +970,7 @@ def main(argv=None):
     if args.to.startswith("remote:"):
         try:
             sink = open_remote(args.to, args)
-            receipt = remote_import(Path(args.source), sink, ttl=ttl)
+            receipt = remote_import(Path(args.source), sink, ttl=ttl, loop=args.loop)
         except (model.Unavailable, model.Rejected, Forbidden, CredentialError) as error:
             print(json.dumps({"error": error.__class__.__name__, "detail": str(error)}), file=sys.stderr)
             return 2
@@ -812,7 +982,8 @@ def main(argv=None):
     if args.receipt:
         Path(args.receipt).write_text(text + "\n", encoding="utf-8")
     summary = {key: receipt[key] for key in ("tasks", "added", "existing")}
-    summary |= {"conflicts": len(receipt["conflicts"]), "errors": len(receipt["errors"])}
+    summary |= {"conflicts": len(receipt["conflicts"]), "errors": len(receipt["errors"]),
+                "skipped_live": receipt["skipped_live"], "changed_after_import": len(receipt["changed_after_import"])}
     summary |= {key: receipt[key] for key in ("complete", "requests", "sent", "cached", "server_added")
                 if key in receipt}
     print(json.dumps(summary))

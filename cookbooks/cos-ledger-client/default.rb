@@ -12,11 +12,13 @@
 #   ~/.local/state/cos-ledger/         (0700) role credential cache, manifest,
 #       last receipt (ledger_import.py remote mode)
 #   ~/.config/systemd/user/cos-ledger-import.{service,timer}: a user timer that
-#       runs ledger_import.py in remote mode 5 minutes after each run ends.
+#       runs ledger_import.py in remote loop mode 5 minutes after each run ends
+#       (quiescent terminal tasks only; see the unit's comments).
 #
-# Session name: the controller role trusts user/fleet/<key> only with
+# Session name: the deployed controller trust allows user/fleet/<key> only with
 # RoleSessionName = ${aws:username} (home-monitor cos-ledger.tf), and a fleet
-# user is named after its machine, so the session name is the host name.
+# user is named after its machine, so the session name is the host name
+# ("pro-dev"), not a purpose-specific name such as "import.pro-dev".
 #
 # Work hosts (work-pro, sh1-cloud) and air are skipped: work data never goes to
 # the personal account (design 9.7). ledger_import.py refuses the work

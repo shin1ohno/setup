@@ -4,11 +4,16 @@ Documentation=https://github.com/shin1ohno/setup/tree/main/cookbooks/cos-ledger-
 
 [Service]
 Type=oneshot
-# Files stay authoritative (M5 shadow): the importer only reads the state directory and puts absent
-# items through the control function. The manifest makes an unchanged ledger send nothing; --max-requests
-# bounds one run (60 requests x 100 items, paced 4 s), and the next run continues where it stopped.
+# Files stay authoritative (M5 shadow). --loop imports only terminal, reported tasks whose files have been
+# quiet for 10 minutes, and refuses a task whose file changed after an earlier import; live tasks reach the
+# service through dual write (M6) and the quiesced import at the authority flip. The manifest is committed
+# after every request, and --deadline stops starting requests well before TimeoutStartSec, so a run that
+# ends early (budget, timeout, shutdown) loses nothing and the next run continues where it stopped.
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/bin/python3 -B %h/.agents/skills/chief-of-staff/scripts/ledger_import.py --from %h/.local/state/chief-of-staff --to remote:%h/.config/cos-ledger/config.json --max-requests 60 --receipt %h/.local/state/cos-ledger/import-receipt.json
+# The user manager exports the forwarded agent sockets; the importer and its `aws` child must not inherit
+# them (same as codex-remote-control-watch.service).
+UnsetEnvironment=SSH_AUTH_SOCK GPG_AGENT_INFO
+ExecStart=/usr/bin/python3 -B %h/.agents/skills/chief-of-staff/scripts/ledger_import.py --from %h/.local/state/chief-of-staff --to remote:%h/.config/cos-ledger/config.json --loop --max-requests 60 --deadline 200 --receipt %h/.local/state/cos-ledger/import-receipt.json
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=290
