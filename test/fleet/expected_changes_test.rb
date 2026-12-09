@@ -185,7 +185,9 @@ FleetTest.check("declarations: a malformed file fails") do
 end
 
 FleetTest.check("the repository's own declarations file is well formed") do
-  out, status = Open3.capture2e(RbConfig.ruby, "#{FleetTest::ROOT}/test/fleet/expected_changes.rb", "check", "#{FleetTest::ROOT}/test/fleet/expected-content-changes.json", "pve/lxc-es-0.rb")
+  own = "#{FleetTest::ROOT}/test/fleet/expected-content-changes.json"
+  named = JSON.parse(File.read(own))["declarations"].map { |d| d["entry"] }.uniq
+  out, status = Open3.capture2e(RbConfig.ruby, "#{FleetTest::ROOT}/test/fleet/expected_changes.rb", "check", own, "pve/lxc-es-0.rb", *named.reject { |e| e == "*" })
   puts out unless status.success?
   status.success?
 end
