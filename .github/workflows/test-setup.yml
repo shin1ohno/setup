@@ -1026,6 +1026,14 @@ jobs:
           echo "the DynamoDB Local fixture did not run every conformance case" >&2
           exit 1
         fi
+        # remote-inproc (design 4.6): the importer's remote mode through the in-process control function
+        # onto DynamoDB Local; same "every case ran" rule.
+        remote="$RUNNER_TEMP/ledger-remote-inproc-dynamodb.log"
+        python3 -m unittest -v test_ledger_import_remote.DynamoRemoteImport 2>&1 | tee "$remote"
+        if ! grep -qE '^Ran [1-9][0-9]* tests? in ' "$remote" || ! grep -qx 'OK' "$remote"; then
+          echo "the remote-inproc DynamoDB Local fixture did not run every case" >&2
+          exit 1
+        fi
 
     # TMPDIR stays the runner's default (/tmp). SqliteItemStore refuses a ledger directory with a
     # group- or world-accessible ancestor inside $HOME, and $RUNNER_TEMP lies under /home/runner, so
