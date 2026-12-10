@@ -788,15 +788,6 @@ class RemoteReads:
         """{id: task} for every id the service knows (the others are in self.missing); raises ReadFallback."""
         return self._read(command, lambda deadline: self._tasks(list(ids), deadline))
 
-    def open_pr_tasks(self, command=None):
-        """{id: task} for every task with a pull request that has no merge or close record (PR#OPEN)."""
-        def work(deadline):
-            items = self._call("open_prs", deadline)
-            if not isinstance(items, list):
-                raise ReadFallback("error", "open_prs answer is not a list")
-            return self._tasks(sorted({item["task"] for item in items}), deadline)
-        return self._read(command, work)
-
     def record_feed(self, owner):
         """feed-<controller>.json in the client state: the source of the last read, for the hooks."""
         last = self.last or {}
@@ -830,7 +821,7 @@ class RemoteReads:
                 if self.remote is None:
                     self.remote = self.remote_factory()
                 result = work(deadline)
-            outcome.update(count=len(result), missing=len(self.missing))
+            outcome.update(count=len(result), missing=len(self.missing), missing_ids=self.missing[:20])
             return result
         except ReadFallback as fallback:
             outcome.update(source="files", reason=fallback.reason, detail=fallback.detail)
@@ -920,8 +911,9 @@ class RemoteReads:
         self._feed(deadline)
         found = {}
         for task_id in ids:
-            if not TASK_ID.fullmatch(task_id):
-                raise ReadFallback("error", "not a task id")
+            if not TASK_ID.fullmatch(task_id):   # a directory the files list but no task id names: its file
+                self.missing.append(task_id)
+                continue
             entry = read_json(self._entry(task_id))
             task = entry.get("task") if isinstance(entry, dict) else None
             if not isinstance(task, dict) or task.get("id") != task_id:
@@ -982,8 +974,12 @@ def parity(root, found):
     """The parity check of M7: the remote records of every task equal its task.json (parsed, key order too)."""
     differ = []
     for task_id in task_ids(root):
+        path = Path(root) / task_id / "task.json"
+        if path.is_symlink() or not path.is_file():   # never open a FIFO or follow a link
+            differ.append({"task": task_id, "why": "not a regular file"})
+            continue
         try:
-            text = (Path(root) / task_id / "task.json").read_text(encoding="utf-8")
+            text = path.read_text(encoding="utf-8")
             local = json.loads(text)
         except (OSError, ValueError):
             differ.append({"task": task_id, "why": "unreadable file"})

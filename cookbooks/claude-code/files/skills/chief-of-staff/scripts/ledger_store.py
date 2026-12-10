@@ -34,7 +34,7 @@ profile or session name, or any value that names an AWS ARN or endpoint); backen
 the store with `ledger_export.py --from sqlite:<path> --to files:<dir>` and point COS_STATE_DIR at <dir>.
 
 Step M7 adds remote reads: when the client config (backend "dual") also sets "reads": "remote" for this
-root, read_tasks() and read_open_pr_tasks() take task records from the read function through
+root, read_tasks() takes task records from the read function through
 ledger_client.RemoteReads, and the files answer whenever it cannot (ledger_client's "Remote reads" section).
 The files stay authoritative and every write still goes to them; rollback is to drop "reads".
 
@@ -253,21 +253,6 @@ def task_file(store, task_id, encoding=None, skip_unreadable=False, ordered=True
         if skip_unreadable:
             return None
         raise
-
-
-def read_open_pr_tasks(store, command=None):
-    """The tasks with a pull request lacking a merge or close record, in id order, from the read function
-    (PR#OPEN); None when remote reads are not selected or the service cannot answer (read the files)."""
-    reads = remote_reads(store.root) if type(store) is FileStore else None
-    if reads is None:
-        return None
-    try:
-        found = reads.open_pr_tasks(command=command)
-    except reads.Fallback:
-        return None
-    if reads.missing:   # PR#OPEN names a task the service cannot read: let the files answer
-        return None
-    return [found[task_id] for task_id in sorted(found)]
 
 
 def plain_directory(path, create=False):
