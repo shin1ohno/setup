@@ -207,8 +207,9 @@ class BlobEnvelopeFileTest(unittest.TestCase):
         for digest in (hashlib.sha256(linked).hexdigest(), hashlib.sha256(big).hexdigest(), corrupt):
             _stdout, stderr = self.receive_ref(digest)
             self.assertIn("artifact blob is refused", stderr)
-        good = self.blobs.put(b"good evidence")
-        self.receive_ref(good, success=True)
+        good = self.directory / "good-evidence.txt"
+        good.write_bytes(b"good evidence")
+        self.receive_ref(fixtures.inbox_blob(self, good), success=True)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,9 @@
 - C5 runs tasks.py end to end on each store: a check output, a worker report and the envelope's artifacts
   round-trip through blobs byte for byte, and every evidence row resolves; one removed blob fails C5.
 - Without the "blobs" option, a blob reference is refused exactly as on main and nothing is recorded.
+- Review fixes (task 8754156b931e4484): B2/S05 containment of `inbox.py blob` and of references
+  (ContainmentTest), B1/S10/S10b the SQLite sweep keeping FILE#/BLOB# blobs (SqlitePruneTest), and N1/S08a an
+  s3 store that cannot be opened degrading to recorded copy errors (UnavailableS3Test).
 
 Set COS_LEDGER_EVIDENCE=<dir> to keep the C5 results and the guard table there.
 """
@@ -374,7 +377,53 @@ import sys
 sys.path.insert(0, sys.argv[1])
 import tasks
 # Negative control: the blob reference guard removed (a well-formed reference is accepted unread).
-tasks.blob_reference = lambda store, value, what: tasks.ledger_store.parse_blob_ref(value)
+tasks.blob_reference = lambda store, value, what, *_context: tasks.ledger_store.parse_blob_ref(value)
+sys.exit(tasks.main(sys.argv[2:]))
+'''
+
+CONTAINMENT_DRIVER = r'''
+import sys
+sys.path.insert(0, sys.argv[1])
+import tasks
+
+
+class Everything:
+    def __contains__(self, _sha):
+        return True
+
+
+# Negative control (review B2): the reference containment guard removed (every stored blob counts as contained).
+tasks.ledger_store.contained_blob_shas = lambda *_args, **_kwargs: Everything()
+sys.exit(tasks.main(sys.argv[2:]))
+'''
+
+INBOX_DRIVER = r'''
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import inbox
+# Negative control (review B2): inbox.py blob's containment guard removed (every path lies inside the roots).
+inbox.attempt_roots = lambda _directory, _args: [Path("/")]
+sys.exit(inbox.main(sys.argv[2:]))
+'''
+
+PRUNE_DRIVER = r'''
+import sys
+sys.path.insert(0, sys.argv[1])
+import prune
+# Negative control (review B1): the item store's FILE#/BLOB# shas left out of the keep set.
+prune.ledger_store.item_store_blob_shas = lambda _ledger: None
+sys.argv = ["prune.py", *sys.argv[2:]]
+sys.exit(prune.main())
+'''
+
+HOST_DRIVER = r'''
+import sys
+sys.path.insert(0, sys.argv[1])
+import ledger_client
+import tasks
+# A work host's name (ledger_client.DENIED_HOSTS): the personal ledger service is refused on it.
+ledger_client.hostname = lambda: "dgyk09tw31"
 sys.exit(tasks.main(sys.argv[2:]))
 '''
 
@@ -408,17 +457,19 @@ class LedgerFlow:
         self.addCleanup(patcher.stop)
         return store.open_blobs(config) if blobs else None
 
-    def patched_call(self, *args):
-        done = subprocess.run([sys.executable, "-c", DRIVER, str(HERE), *args], env=self.env, capture_output=True,
-                              text=True, timeout=30)
+    def patched_call(self, *args, driver=DRIVER):
+        done = subprocess.run([sys.executable, "-c", driver, str(HERE), *args], env=self.env, capture_output=True,
+                              text=True, timeout=60)
         return done
 
     def report_blob(self, blobs, data):
-        """The worker's report as a blob: inbox.py blob for the local store, the controller's store for s3."""
+        """The worker's report as a blob, and how the envelope cites it: inbox.py blob and the reference for the
+        local store; for s3 the report is cited by path and receive copies it through the in-process service
+        (a worker's s3 `inbox.py blob` needs the work function, which WorkerS3BlobTest covers)."""
         report = self.directory / "report.md"
         report.write_bytes(data)
         if blobs.kind != "local":
-            return store.blob_ref(blobs.put_file(report)), report
+            return str(report), store.blob_ref(sha(data)), report
         task = self.call("show", self.task)["task"]
         nonce = task["attempts"][-1]["nonce"]
         done = subprocess.run([sys.executable, str(INBOX), "blob", "--task-dir", str(self.directory),
@@ -427,7 +478,7 @@ class LedgerFlow:
         self.assertEqual(done.returncode, 0, done.stderr)
         answer = json.loads(done.stdout)
         self.assertEqual((answer["sha256"], answer["size"], answer["store"]), (sha(data), len(data), "local"))
-        return answer["blob"], report
+        return answer["blob"], answer["blob"], report
 
 
 class C5Flow(LedgerFlow):
@@ -439,18 +490,18 @@ class C5Flow(LedgerFlow):
         self.start()
 
     def test_c5_check_report_and_envelope_round_trip_byte_identically(self):
-        report_ref, report = self.report_blob(self.blobs, "# report\n\nsynthetic findings, no worker\n".encode())
+        cited, report_ref, report = self.report_blob(self.blobs, "# report\n\nsynthetic findings, no worker\n".encode())
         attempt = len(self.call("show", self.task)["task"]["attempts"])
         brief = self.directory / f"brief-{attempt}.md"
         brief.write_text("synthetic brief for the fixture attempt\n")
-        envelope_path = self.envelope(artifacts=[str(self.evidence), report_ref],
+        envelope_path = self.envelope(artifacts=[str(self.evidence), cited],
                                       criteria=[{"criterion": "fixture check", "status": "pass",
-                                                 "evidence": report_ref}])
+                                                 "evidence": cited}])
         received = self.mutate("receive", "--file", str(envelope_path))
         stored = received["blobs"]
         self.assertEqual(stored["envelope"], sha(envelope_path.read_bytes()))
         self.assertEqual(stored["evidence"], {str(self.evidence): sha(self.evidence.read_bytes()),
-                                              report_ref: store.parse_blob_ref(report_ref),
+                                              cited: store.parse_blob_ref(report_ref),
                                               str(brief): sha(brief.read_bytes())})
         self.assertNotIn("errors", stored)
         log = self.directory / "check-0.log"
@@ -472,7 +523,9 @@ class C5Flow(LedgerFlow):
         c5 = store.c5_blobs(task, self.blobs)
         rows = store.task_evidence(task)
         self.assertEqual((c5["resolved"], c5["failures"]), (len(rows), []))
-        self.assertEqual(len(rows), 8)   # 2 checks, envelope, 3 receive rows, the artifact and evidence refs
+        # 2 checks, envelope, 3 receive rows, and (local, where the envelope cites the report by reference) the
+        # artifact and evidence references.
+        self.assertEqual(len(rows), 8 if self.blobs.kind == "local" else 6)
 
         # Negative control: one stored blob removed (the first check's output) fails C5 for that row only.
         self.drop(sha(log.read_bytes()))
@@ -599,6 +652,118 @@ class InboxBlobTest(LedgerFlow, unittest.TestCase):
         self.assertIn("another ledger root", done.stderr)
 
 
+class ContainmentTest(LedgerFlow, unittest.TestCase):
+    """Review B2 (scenario S05): `inbox.py blob` stores only a file inside the task directory or the live
+    attempt's checkout or work root, and a reference is accepted only for a blob this task already holds or this
+    attempt stored through `inbox.py blob`; each guard has a negative control."""
+
+    def setUp(self):
+        self.setUp_fixture()
+        self.blobs = self.configure("local")
+        self.start()
+        task = self.call("show", self.task)["task"]
+        self.attempt, self.nonce = len(task["attempts"]), task["attempts"][-1]["nonce"]
+        self.identity = ["--task-dir", str(self.directory), "--task-id", self.task,
+                         "--attempt", str(self.attempt), "--nonce", self.nonce]
+        self.outside = self.root / "home" / ".config" / "gh-like-hosts.yml"
+        self.outside.parent.mkdir(parents=True)
+        self.outside.write_bytes(b"github.com:\n  oauth_token: fixture-not-a-token\n")
+
+    def inbox(self, *args, driver=None):
+        command = ([sys.executable, "-c", driver, str(HERE), "blob"] if driver else
+                   [sys.executable, str(INBOX), "blob"])
+        return subprocess.run([*command, *self.identity, *args], env=self.env, capture_output=True, text=True,
+                              timeout=30)
+
+    def test_inbox_blob_refuses_a_file_outside_the_roots_and_stores_it_without_the_guard(self):
+        digest = sha(self.outside.read_bytes())
+        link = self.directory / "linked.yml"
+        link.symlink_to(self.outside)
+        for name in (str(self.outside), str(link)):
+            done = self.inbox("--file", name)
+            self.assertEqual(done.returncode, 1, name)
+            answer = json.loads(done.stdout)
+            self.assertEqual(answer["status"], "refused")
+            self.assertIn("inside the task directory or the attempt's checkout", answer["error"])
+        self.assertFalse(self.blobs.exists(digest))
+        self.assertFalse((self.directory / f"blob-refs-{self.attempt}.jsonl").exists())
+        wrong = list(self.identity)
+        wrong[-1] = "0" * 16
+        done = subprocess.run([sys.executable, str(INBOX), "blob", *wrong, "--file", str(self.evidence)],
+                              env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertIn("live attempt", json.loads(done.stdout)["error"])
+        control = self.inbox("--file", str(self.outside), driver=INBOX_DRIVER)
+        record_guard("inbox blob: a file outside the task and checkout (review B2, S05)", "refused",
+                     "served" if control.returncode == 0 else "refused")
+        self.assertEqual(control.returncode, 0, control.stderr)
+        self.assertTrue(self.blobs.exists(digest))
+
+    def test_a_reference_to_an_uncontained_blob_is_refused_and_accepted_without_the_guard(self):
+        digest = self.blobs.put(self.outside.read_bytes())   # stored by another route (another task, by hand)
+        ref = store.blob_ref(digest)
+        refused = self.mutate("receive", "--file", str(self.envelope(artifacts=[str(self.evidence), ref])),
+                              ok=False)
+        self.assertIn("artifact blob is not contained evidence of this attempt: " + ref, refused["error"])
+        refused = self.mutate("check", "--file", ref, "--exit-status", "0", "--note", "x", ok=False)
+        self.assertIn("check file blob is not contained evidence of this attempt: " + ref, refused["error"])
+        # A provenance line naming an outside source is not trusted: tasks.py checks its roots again.
+        forged = {"sha256": digest, "file": str(self.outside), "nonce": self.nonce, "at": "2026-12-11T00:00:00Z"}
+        (self.directory / f"blob-refs-{self.attempt}.jsonl").write_text(json.dumps(forged) + "\n")
+        self.mutate("check", "--file", ref, "--exit-status", "0", "--note", "x", ok=False)
+        control = self.patched_call("check", self.task, "--owner", self.owner, "--file", ref, "--exit-status", "0",
+                                    "--note", "guard removed", driver=CONTAINMENT_DRIVER)
+        record_guard("reference to a blob this attempt did not store (review B2, S05)", "refused",
+                     "served" if control.returncode == 0 else "refused")
+        self.assertEqual(control.returncode, 0, control.stderr)
+
+    def test_positive_control_a_contained_file_stored_by_inbox_blob_is_received_by_reference(self):
+        report = self.directory / "report.md"
+        report.write_bytes(b"contained report\n")
+        done = self.inbox("--file", str(report))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        ref = json.loads(done.stdout)["blob"]
+        received = self.mutate("receive", "--file", str(self.envelope(artifacts=[str(self.evidence), ref])))
+        self.assertEqual(received["blobs"]["evidence"][ref], sha(b"contained report\n"))
+
+
+class UnavailableS3Test(LedgerFlow, unittest.TestCase):
+    """Review N1 (scenario S08a): an s3 option whose service cannot be opened (no service fields, or a denied
+    host) never gives a traceback: path checks and receives proceed with the copy error recorded (decision 6),
+    and references are refused with a JSON error."""
+
+    def setUp(self):
+        self.setUp_fixture()
+        self.configure(None)
+        self.start()
+        self.config_path.write_text(json.dumps({"schema": 1, "boundary": "personal", "backend": "files",
+                                                "ledger_root": str(self.root / "state"),
+                                                "blobs": {"store": "s3"}}))
+
+    def run_both(self, driver=None):
+        log = self.directory / "check-0.log"
+        log.write_text("check output")
+        args = ("check", self.task, "--owner", self.owner, "--file", str(log), "--exit-status", "0", "--note", "x")
+        checked = self.patched_call(*args, driver=driver) if driver else subprocess.run(
+            [sys.executable, str(TASKS), *args], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertNotIn("Traceback", checked.stderr)
+        self.assertIn("blob store unavailable: Unavailable", json.loads(checked.stdout)["blob"]["error"])
+        ref = store.blob_ref(sha(b"anything"))
+        refused = self.mutate("check", "--file", ref, "--exit-status", "0", "--note", "x", ok=False)
+        self.assertIn("check file blob is refused: " + ref, refused["error"])
+        return json.loads(checked.stdout)
+
+    def test_missing_service_fields_degrade_to_recorded_copy_errors(self):
+        self.run_both()
+        task = self.call("show", self.task)["task"]
+        self.assertEqual(len(task["attempts"][-1]["checks"]), 1)   # the path check is recorded
+        received = self.mutate("receive", "--file", str(self.envelope()))
+        self.assertTrue(received["blobs"]["errors"])
+
+    def test_a_denied_host_degrades_the_same_way(self):
+        self.run_both(driver=HOST_DRIVER)
+
+
 class PruneBlobTest(LedgerFlow, unittest.TestCase):
     def setUp(self):
         self.setUp_fixture()
@@ -656,6 +821,76 @@ class PruneBlobTest(LedgerFlow, unittest.TestCase):
         done = subprocess.run([sys.executable, str(PRUNE), "--blobs", "--terminal"], env=self.env,
                               capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 2)
+
+
+class SqlitePruneTest(LedgerFlow, unittest.TestCase):
+    """Review B1 (scenarios S10 and S10b): on the work-pro shape (SQLite ledger after the M4w import, local blobs
+    in the import's own directory) the sweep keeps every sha256 a FILE# or BLOB# item names, so the C10 rollback
+    export still restores every imported file."""
+
+    def setUp(self):
+        self.setUp_fixture()
+        self.configure(None)
+        self.start()
+        self.state = self.root / "state"
+        self.log = self.directory / "check-0.log"
+
+    def run_script(self, name, *args, driver=None):
+        command = [sys.executable, "-c", driver, str(HERE)] if driver else [sys.executable, str(HERE / name)]
+        return subprocess.run([*command, *args], env=self.env, capture_output=True, text=True, timeout=120)
+
+    def import_and_age(self):
+        work = self.root / "cos-ledger"
+        work.mkdir(mode=0o700)
+        self.db = work / "ledger.sqlite3"
+        done = self.run_script("ledger_import.py", "--from", str(self.state), "--to", "sqlite:" + str(self.db))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.blob_dir = work / "blobs"
+        self.config_path.write_text(json.dumps({"backend": "sqlite", "boundary": "work", "path": str(self.db),
+                                                "ledger_root": str(self.state),
+                                                "blobs": {"store": "local", "dir": str(self.blob_dir)}}))
+        past = time.time() - 30 * 86400
+        for path in (self.blob_dir / "sha256").rglob("*"):
+            if path.is_file():
+                os.utime(path, (past, past))
+
+    def export_restores_check_file(self, name):
+        done = self.run_script("ledger_export.py", "--from", "sqlite:" + str(self.db),
+                               "--to", "files:" + str(self.root / name))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return (self.root / name / self.task / "check-0.log").is_file()
+
+    def test_s10_imported_evidence_changed_since_its_check_survives_the_sweep(self):
+        self.log.write_bytes(b"check output as recorded")
+        self.mutate("check", "--file", str(self.log), "--exit-status", "0", "--note", "x")
+        self.log.write_bytes(b"check output appended after the check\n")   # changed-since-check
+        current = sha(self.log.read_bytes())
+        self.import_and_age()
+        self.assertTrue(store.LocalBlobStore(self.blob_dir).exists(current))
+        self.assertTrue(self.export_restores_check_file("export-before"))
+        dry = json.loads(self.run_script("prune.py", "--blobs").stdout)
+        self.assertNotIn(current, dry["would_remove"])
+        self.assertGreaterEqual(dry["item_store_shas"], 1)
+        applied = self.run_script("prune.py", "--blobs", "--apply")
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        applied = json.loads(applied.stdout)
+        self.assertNotIn(current, applied["removed"])
+        self.assertTrue(self.export_restores_check_file("export-after"))
+        keep("prune-blobs-sqlite.json", {"S10_dry_run": dry, "S10_apply": applied})
+        control = self.run_script(None, "--blobs", "--apply", driver=PRUNE_DRIVER)
+        removed = json.loads(control.stdout)["removed"]
+        record_guard("prune on SQLite: an imported FILE# blob (review B1, S10)", "refused",
+                     "served" if current in removed else "refused")
+        self.assertIn(current, removed)
+        self.assertFalse(self.export_restores_check_file("export-after-control"))
+
+    def test_s10b_positive_control_unchanged_import_is_kept(self):
+        self.log.write_bytes(b"check output unchanged since the check")
+        self.mutate("check", "--file", str(self.log), "--exit-status", "0", "--note", "x")
+        self.import_and_age()
+        applied = json.loads(self.run_script("prune.py", "--blobs", "--apply").stdout)
+        self.assertNotIn(sha(self.log.read_bytes()), applied["removed"])
+        self.assertTrue(self.export_restores_check_file("export-after"))
 
 
 # The worker's S3 path: inbox.py blob through the work function with the attempt's own credentials.
