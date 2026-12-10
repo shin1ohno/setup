@@ -709,12 +709,13 @@ jobs:
         ruby test/fleet/pin_test.rb
         ruby test/fleet/compare_shim_test.rb
 
-    - name: Declared content changes of role-equivalence (role split phase 5, owner decision 2026-12-10)
+    - name: Declared differences of role-equivalence (role split phase 5, owner decisions 2026-12-10)
       run: |
         # test/fleet/expected-content-changes.json and equivalence.sh compare's
-        # use of it, on synthetic dumps: a declared pair passes; a changed head
-        # byte, an extra difference, a stale declaration and a malformed file
-        # each fail for their own reason. Ends with positive controls.
+        # use of it, on synthetic dumps: a declared (a) copy count, (d) content
+        # digest or (e) guard change passes; a changed value, a wrong count, an
+        # extra difference, a stale declaration and a malformed file each fail
+        # for their own reason. Ends with positive controls.
         ruby test/fleet/expected_changes_test.rb
 
     - name: Role files fit the pinned inventory (fleet-pin verify --offline)
