@@ -92,8 +92,8 @@ class PlaceNamesTest(unittest.TestCase):
         # The task id and allocation id stay in the terminal labels.
         for member in (build, review, plan, helper):
             labels = world.terminals[member['pane']]['labels']
-            self.assertEqual(labels['cos.task'], member['task_id'])
-            self.assertEqual(labels['cos.allocation'], member['allocation_id'])
+            self.assertEqual(labels.get('cos.task'), member['task_id'])
+            self.assertEqual(labels.get('cos.allocation'), member['allocation_id'])
             self.assertEqual(labels['herdr.tab'], member['tab_id'])
         self.assertTrue(self.open(build['task_id'], 'hc')['already_open'])
 
