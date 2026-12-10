@@ -167,6 +167,58 @@ FleetTest.check("a declaration accepts one difference: a second copy of the chan
   fails_with(compare(BASE, head, GOOD), "DIFF (declared) stale declaration", "DIFF (d) content #{RUNNER}: #{hex(V1)} 0 vs 2")
 end
 
+# ---- one copy, one declaration ------------------------------------------------------------
+
+V0B = "echo old runner, variant\n"
+M0 = { "mode" => "0644" }.freeze
+M1 = { "mode" => "0640" }.freeze
+M2 = { "mode" => "0600" }.freeze
+
+def runner_m(content, meta) = resource("/root/.setup_shin1ohno/auto-mitamae-target/mitamae-runner.sh", content, "meta" => meta)
+
+FleetTest.check("two declarations over two distinct base copies pass: a copy is consumed once each") do
+  two = dump(runner(V0), runner(V0B), sd(SD0))
+  passes_with(compare(two, dump(runner(V1), runner(V2), sd(SD0)), doc(decl("pve/lxc-a.rb", RUNNER, V0, V1), decl("pve/lxc-a.rb", RUNNER, V0B, V2))),
+              "content change #{RUNNER} #{hex(V0)} -> #{hex(V1)}", "content change #{RUNNER} #{hex(V0B)} -> #{hex(V2)}")
+end
+
+FleetTest.check("a base copy is consumed by one declaration only: a second declaration of the same base copy is stale") do
+  # base one copy (V0, M0); head two copies (V1, M1) and (V2, M2); (a) 1 -> 2, (d) V0 -> V1 and V0 -> V2, (e) M0 -> M1 and M0 -> M2.
+  d = doc(copies("pve/lxc-a.rb", RUNNER, "create", 1, 2), decl("pve/lxc-a.rb", RUNNER, V0, V1), decl("pve/lxc-a.rb", RUNNER, V0, V2),
+          guards("pve/lxc-a.rb", RUNNER, M0, M1), guards("pve/lxc-a.rb", RUNNER, M0, M2))
+  fails_with(compare(dump(runner_m(V0, M0), sd(SD0)), dump(runner_m(V1, M1), runner_m(V2, M2), sd(SD0)), d),
+             "NOTE declared content change #{RUNNER} #{hex(V0)} -> #{hex(V1)}", "NOTE declared meta change #{RUNNER} #{JSON.generate(M0)} -> #{JSON.generate(M1)}",
+             "DIFF (declared) stale declaration for pve/lxc-a.rb: #{RUNNER} #{hex(V0)} -> #{hex(V2)}: the declared base value is not what the dump holds",
+             "DIFF (declared) stale declaration for pve/lxc-a.rb: #{RUNNER} #{JSON.generate(M0)} -> #{JSON.generate(M2)}: the declared base value is not what the dump holds",
+             "DIFF (d) content #{RUNNER}: #{hex(V2)} 0 vs 1", "DIFFERENT: 4")
+end
+
+FleetTest.check("a head copy is consumed by one declaration only: a second declaration of the same head copy is stale") do
+  d = doc(copies("pve/lxc-a.rb", RUNNER, "create", 2, 1), decl("pve/lxc-a.rb", RUNNER, V0, V1), decl("pve/lxc-a.rb", RUNNER, V0B, V1),
+          guards("pve/lxc-a.rb", RUNNER, M0, M2), guards("pve/lxc-a.rb", RUNNER, M1, M2))
+  fails_with(compare(dump(runner_m(V0, M0), runner_m(V0B, M1), sd(SD0)), dump(runner_m(V1, M2), sd(SD0)), d),
+             "NOTE declared content change #{RUNNER} #{hex(V0)} -> #{hex(V1)}",
+             "DIFF (declared) stale declaration for pve/lxc-a.rb: #{RUNNER} #{hex(V0B)} -> #{hex(V1)}: the declared head value is not what the dump holds",
+             "DIFF (declared) stale declaration for pve/lxc-a.rb: #{RUNNER} #{JSON.generate(M1)} -> #{JSON.generate(M2)}: the declared head value is not what the dump holds",
+             "DIFF (d) content #{RUNNER}: #{hex(V0B)} 1 vs 0", "DIFFERENT: 4")
+end
+
+FleetTest.check("a declared digest is a prefix of the real one: a 12-digit slice from inside it is stale") do
+  slice = ->(text) { Digest::SHA256.hexdigest(text)[1, 12] }
+  next false if slice.(V0) == hex(V0) || slice.(V1) == hex(V1) # the control needs a slice that is not the prefix
+  head = dump(runner(V1), sd(SD0))
+  on_head = fails_with(compare(BASE, head, doc(decl("pve/lxc-a.rb", RUNNER, V0, V1).merge("head" => slice.(V1)))),
+                       "DIFF (declared) stale declaration for pve/lxc-a.rb: #{RUNNER} #{hex(V0)} -> #{slice.(V1)}: the declared head value is not what the dump holds",
+                       "DIFF (d) content #{RUNNER}: #{hex(V1)} 0 vs 1", absent: ["NOTE"])
+  on_head && fails_with(compare(BASE, head, doc(decl("pve/lxc-a.rb", RUNNER, V0, V1).merge("base" => slice.(V0)))),
+                        "DIFF (declared) stale declaration for pve/lxc-a.rb: #{RUNNER} #{slice.(V0)} -> #{hex(V1)}: the declared base value is not what the dump holds",
+                        "DIFF (d) content #{RUNNER}: #{hex(V0)} 1 vs 0", absent: ["NOTE"])
+end
+
+FleetTest.check("a stale content declaration names each differing copy as the (d) line does: 12 hex digits") do
+  fails_with(compare(BASE, dump(runner(V2), sd(SD0)), GOOD), "this resource differs as #{hex(V0)} 1 vs 0; #{hex(V2)} 0 vs 1; fix or delete it")
+end
+
 # ---- kind content, one side only ----------------------------------------------------------
 
 # The shape of a file that a role split deletes: content on the base, none on the head.
@@ -264,6 +316,46 @@ FleetTest.check("a resource declared absent on the head passes beside its guards
   passes_with(compare(A_HEAD, A_BASE, d), "resource change #{DIR} create: 1 -> 0 copies", "meta change #{DIR} #{JSON.generate(MODE)} -> absent")
 end
 
+# ---- (b) the crossing an order exception allows -------------------------------------------
+
+BOOT = "execute[install bootstrap deps]"
+FUNCTIONS = "cookbooks/functions/default.rb"
+ONLY = "(only directory resources of #{FUNCTIONS} are allowed)"
+
+def boot = plain("execute", "install bootstrap deps", {}, action: ["run"]).merge("content" => "apt-get install x")
+def fdir(name = "/etc/fleet") = dir(name).merge("recipe" => FUNCTIONS)
+
+FleetTest.check("an order exception may cross the directories functions declares, in either direction") do
+  passes_with(compare(dump(boot, fdir, sd(SD0)), dump(fdir, boot, sd(SD0)), doc)) && passes_with(compare(dump(fdir, boot, sd(SD0)), dump(boot, fdir, sd(SD0)), doc))
+end
+
+FleetTest.check("an order exception may not cross a resource of another type, in either direction") do
+  fails_with(compare(dump(boot, runner(V0), sd(SD0)), dump(runner(V0), boot, sd(SD0)), doc), "DIFF (b) #{BOOT} run moved across #{RUNNER} create #{ONLY}", "DIFFERENT: 1") &&
+    fails_with(compare(dump(runner(V0), boot, sd(SD0)), dump(boot, runner(V0), sd(SD0)), doc), "DIFF (b) #{BOOT} run moved across #{RUNNER} create #{ONLY}", "DIFFERENT: 1")
+end
+
+FleetTest.check("an order exception may not cross a directory of another recipe, in either direction") do
+  fails_with(compare(dump(boot, dir, sd(SD0)), dump(dir, boot, sd(SD0)), doc), "DIFF (b) #{BOOT} run moved across #{DIR} create #{ONLY}", "DIFFERENT: 1") &&
+    fails_with(compare(dump(dir, boot, sd(SD0)), dump(boot, dir, sd(SD0)), doc), "DIFF (b) #{BOOT} run moved across #{DIR} create #{ONLY}", "DIFFERENT: 1")
+end
+
+FleetTest.check("an order exception may not cross a resource of the functions recipe that is not a directory") do
+  held = resource("/root/held.yml", "held\n", "recipe" => FUNCTIONS)
+  fails_with(compare(dump(boot, held, sd(SD0)), dump(held, boot, sd(SD0)), doc), "DIFF (b) #{BOOT} run moved across remote_file[/root/held.yml] create #{ONLY}", "DIFFERENT: 1")
+end
+
+FleetTest.check("a crossing is reported only when no (a) difference is: the count difference comes first") do
+  fails_with(compare(dump(boot, runner(V0), sd(SD0)), dump(runner(V0), boot, sd(SD0), dir), doc), "DIFF (a) resource #{DIR} create: 0 vs 1", absent: ["moved across"])
+end
+
+FleetTest.check("a declared one-sided order exception is not compared across: the side that lacks it has nothing to cross") do
+  d = ->(base, head, content_base, content_head) { doc(copies("pve/lxc-a.rb", BOOT, "run", base, head), guards("pve/lxc-a.rb", BOOT, base.zero? ? nil : {}, head.zero? ? nil : {}), decl("pve/lxc-a.rb", BOOT, content_base, content_head)) }
+  with = dump(runner(V0), boot, sd(SD0))
+  without = dump(runner(V0), sd(SD0))
+  passes_with(compare(without, with, d.(0, 1, nil, "apt-get install x")), "resource change #{BOOT} run: 0 -> 1 copies") &&
+    passes_with(compare(with, without, d.(1, 0, "apt-get install x", nil)), "resource change #{BOOT} run: 1 -> 0 copies")
+end
+
 # ---- kind meta (e) ------------------------------------------------------------------------
 
 E_BASE = dump(install("install a", G0), install("install b", G0), sd(SD0))
@@ -310,6 +402,11 @@ FleetTest.check("a guard longer than the 160 printed bytes is compared in full")
   decl_gl1 = doc(guards("pve/lxc-a.rb", INST, G0, GL1))
   ok = passes_with(compare(dump(install("install a", G0)), dump(install("install a", GL1)), decl_gl1), "meta change #{INST}")
   ok && fails_with(compare(dump(install("install a", G0)), dump(install("install a", GL2)), decl_gl1), "DIFF (declared) stale declaration", absent: ["NOTE"])
+end
+
+FleetTest.check("a stale guard declaration names each differing copy as the (e) line does: the first 160 bytes of a long guard") do
+  out = compare(dump(install("install a", G0)), dump(install("install a", GL1)), doc(guards("pve/lxc-a.rb", INST, G0, GL2)))
+  fails_with(out, "this resource differs as #{JSON.generate(G0)} 1 vs 0; #{JSON.generate(GL1)[0, 160]} 0 vs 1; fix or delete it", absent: ["#{JSON.generate(GL1)[0, 161]} 0 vs 1"])
 end
 
 FleetTest.check("a wrong guard count fails: two copies of the resource carry the new guard") do
@@ -397,6 +494,12 @@ MALFORMED = {
   "a guard that is not an object" => [JSON.generate(doc(guards("*", DIR, "mode 0755", MODE))), "is not a JSON object or null"],
   "a guard declared absent on both sides" => [JSON.generate(doc(guards("*", DIR, nil, nil))), "base and head are both null"],
   "the same guard on both sides" => [JSON.generate(doc(guards("*", DIR, MODE, MODE))), "base and head are the same"],
+  "a declaration that is a string" => [JSON.generate(doc("x")), "declarations[0] is not an object"],
+  "a declaration that is null" => [JSON.generate(doc(nil)), "declarations[0] is not an object"],
+  "a declaration that is an array" => [JSON.generate(doc([])), "declarations[0] is not an object"],
+  "a content base that is an integer" => [bad(base: 1), "declarations[0].base 1 is not 12 lowercase hex digits or null"],
+  "a content head that is true" => [bad(head: true), "declarations[0].head true is not 12 lowercase hex digits or null"],
+  "a content base that is an array" => [bad(base: [hex(V0)]), "is not 12 lowercase hex digits or null"],
 }.freeze
 
 MALFORMED.each do |name, (text, why)|
@@ -414,6 +517,13 @@ end
 
 FleetTest.check("declarations: an entry that was not compared is stale") do
   fails_with(declarations(doc(decl("pve/lxc-z.rb", SD, SD0, SD1)), "pve/lxc-a.rb"), "DIFF stale declaration: pve/lxc-z.rb #{SD} names an entry this run did not compare", "FAIL", absent: ["OK ("])
+end
+
+FleetTest.check("declarations: a content digest that is not a string is malformed, not a crash") do
+  [{ "base" => 1 }, { "head" => true }, { "base" => [hex(V0)] }].all? do |over|
+    fails_with(declarations(doc(decl("*", RUNNER, V0, V1).merge(over)), "pve/lxc-a.rb"),
+               "DIFF expected-content-changes.json is malformed: declarations[0].#{over.keys.first} #{over.values.first.inspect} is not 12 lowercase hex digits or null", absent: ["NoMethodError", "OK ("])
+  end
 end
 
 FleetTest.check("declarations: a malformed file fails") do
@@ -442,6 +552,27 @@ FleetTest.positive_controls(__FILE__, [
   ["a content declaration with a null base is stale", "take a null side for a match whatever the side holds", RULES, "next(side.empty? ? :absent : nil) if want.nil?", "next(:absent) if want.nil?"],
   ["a stale declaration fails: the change already", "report no stale declaration", RULES, "stale << \"stale declaration for", "notes << \"stale declaration for"],
   ["a stale declaration fails: the change already", "do not report the stale declarations", APPLY, "stale.each { |m| diffs << \"(declared) \#{m}\" }", "nil"],
+  # one copy, one declaration
+  ["a base copy is consumed by one declaration only", "let a copy be consumed by any number of declarations", RULES, "same.(k, want) && !taken[k] &&", "same.(k, want) &&"],
+  ["a head copy is consumed by one declaration only", "let a copy be consumed by any number of declarations", RULES, "same.(k, want) && !taken[k] &&", "same.(k, want) &&"],
+  ["two declarations over two distinct base copies pass", "let one declaration per kind consume a copy", RULES, "same.(k, want) && !taken[k] &&", "same.(k, want) && taken.empty? &&"],
+  ["a declared digest is a prefix of the real one", "find a declared digest anywhere in the real one", RULES, "k[1].start_with?(want)", "k[1].include?(want)"],
+  ["a stale content declaration names each differing copy", "print the whole digest of a differing copy", RULES, "k[1][0, d[\"kind\"] == \"content\" ? 12 : 160]", "k[1][0, 160]"],
+  ["a stale content declaration names each differing copy", "print the first differing copy only", RULES, "seen = changed.map {", "seen = changed.first(1).map {"],
+  ["a stale guard declaration names each differing copy", "print 12 bytes of a guard", RULES, "k[1][0, d[\"kind\"] == \"content\" ? 12 : 160]", "k[1][0, 12]"],
+  ["a stale guard declaration names each differing copy", "print the whole guard", RULES, "k[1][0, d[\"kind\"] == \"content\" ? 12 : 160]", "k[1]"],
+  # (b) the crossing an order exception allows
+  ["an order exception may cross the directories", "allow a crossing of every resource but the named type", APPLY, "t == cross[\"type\"] && rec == cross[\"recipe\"]", "t != cross[\"type\"] && rec == cross[\"recipe\"]"],
+  ["an order exception may cross the directories", "report the resources the crossing may cross", APPLY, "bad = moved.reject {", "bad = moved.select {"],
+  ["an order exception may cross the directories", "name no crossing as allowed", APPLY, "cross = e[\"may_cross\"] || {}", "cross = {}"],
+  ["an order exception may not cross a directory of another recipe", "allow a crossing of the named type or the named recipe", APPLY, "t == cross[\"type\"] && rec == cross[\"recipe\"]", "t == cross[\"type\"] || rec == cross[\"recipe\"]"],
+  ["an order exception may not cross a resource of the functions recipe", "allow a crossing of the named type or the named recipe", APPLY, "t == cross[\"type\"] && rec == cross[\"recipe\"]", "t == cross[\"type\"] || rec == cross[\"recipe\"]"],
+  ["an order exception may not cross a resource of another type", "see only what the base has before the resource", APPLY, "moved = (pa - pb) + (pb - pa)", "moved = pa - pb"],
+  ["an order exception may not cross a resource of another type", "see only what the head has before the resource", APPLY, "moved = (pa - pb) + (pb - pa)", "moved = pb - pa"],
+  ["a crossing is reported only when no (a) difference is", "check the crossing beside other differences", APPLY, "if diffs.empty?\n  exc.each", "if true\n  exc.each"],
+  ["a declared one-sided order exception", "skip the resource only when both sides lack it", APPLY, "next if pa.nil? || pb.nil?", "next if pa.nil? && pb.nil?"],
+  ["a declared one-sided order exception", "skip the resource only when the base lacks it", APPLY, "next if pa.nil? || pb.nil?", "next if pa.nil?"],
+  ["a declared one-sided order exception", "skip the resource only when the head lacks it", APPLY, "next if pa.nil? || pb.nil?", "next if pb.nil?"],
   # kind resource (a)
   ["a wrong head count fails", "ignore the head count", RULES, "if na == d[\"base\"] && nb == d[\"head\"]", "if na == d[\"base\"]"],
   ["a wrong base count fails", "ignore the base count", RULES, "if na == d[\"base\"] && nb == d[\"head\"]", "if nb == d[\"head\"]"],
@@ -467,7 +598,11 @@ FleetTest.positive_controls(__FILE__, [
   # the file
   ["malformed: text that is not JSON", "swallow the parse error", RULES, "raise Malformed, \"not JSON: ", "return [] if true; raise Malformed, \"not JSON: "],
   ["malformed: a missing file", "take a missing file for no declarations", RULES, "raise Malformed, \"\#{path} does not exist\" unless File.file?(path)", "return [] unless File.file?(path)"],
-  ["malformed: a digest that is not 12", "accept any digest", RULES, "unless v.nil? || v =~ DIGEST }", "unless true }"],
+  ["malformed: a digest that is not 12", "accept any digest", RULES, "unless v.nil? || (v.is_a?(String) && v.match?(DIGEST)) }", "unless true }"],
+  ["malformed: a content base that is an integer", "match a digest without checking it is a string", RULES, "(v.is_a?(String) && v.match?(DIGEST))", "v =~ DIGEST"],
+  ["malformed: a content head that is true", "match a digest without checking it is a string", RULES, "(v.is_a?(String) && v.match?(DIGEST))", "v =~ DIGEST"],
+  ["declarations: a content digest that is not a string", "match a digest without checking it is a string", RULES, "(v.is_a?(String) && v.match?(DIGEST))", "v =~ DIGEST"],
+  ["malformed: a declaration that is", "accept a declaration that is not an object", RULES, "unless d.is_a?(Hash)", "if false"],
   ["malformed: a reason without", "do not require the pointer", RULES, "unless d[\"reason\"] =~ POINTER", "if false"],
   ["malformed: the same declaration twice", "accept a duplicate", RULES, ".join(\" \")}\" if dup", ".join(\" \")}\" if false"],
   ["malformed: a declaration with an extra key", "ignore extra keys", RULES, "unless d.keys.sort == KEYS[kind].sort", "unless (KEYS[kind] - d.keys).empty?"],

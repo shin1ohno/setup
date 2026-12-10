@@ -29,6 +29,13 @@
 #     (base count - 1, head count + 1); a resource declaration needs the
 #     counts to be exactly the declared two. A null side needs the resource
 #     to have no entry of that check on that side at all;
+#   * limit of (d) and (e): they declare only the swap of ONE distinct copy
+#     for ONE distinct copy (the count of a (type, name, content or guard)
+#     changes by exactly 1 on each side, and a copy is consumed by one
+#     declaration only). Two or more identical copies changing at once, or
+#     one copy replaced by several, cannot be declared in (d) or (e) although
+#     (a) counts them. This fails closed (the difference stays reported); a
+#     pull request that needs it extends this mechanism;
 #   * a declaration that is not matched (the bytes changed after it was
 #     written, the change landed in the base, it was never needed) is stale
 #     and fails, so a declaration neither hides drift nor outlives its pull
@@ -47,6 +54,10 @@
 # Values are copied from a failing run: (a) and (d) lines print them as they
 # are, (e) lines print the first 160 bytes (the full value is
 # `jq -c '.resources[] | select(.type == "T" and .name == "N") | .meta'`).
+# compare tallies a 10-digit number that starts with 1 (a Unix time) as
+# <epoch>, so when a (e) value holds one inside a string, copy the value as the
+# DIFF or NOTE line prints it, not the jq output (a bare number of that shape
+# cannot be declared).
 #
 #   ruby test/fleet/expected_changes.rb check <file> <entry>...
 #       the file is well formed, and every declaration naming one entry names
@@ -100,7 +111,7 @@ module ExpectedChanges
     base, head = d["base"], d["head"]
     case kind
     when "content"
-      [["base", base], ["head", head]].each { |k, v| raise Malformed, "#{at}.#{k} #{v.inspect} is not 12 lowercase hex digits or null" unless v.nil? || v =~ DIGEST }
+      [["base", base], ["head", head]].each { |k, v| raise Malformed, "#{at}.#{k} #{v.inspect} is not 12 lowercase hex digits or null" unless v.nil? || (v.is_a?(String) && v.match?(DIGEST)) }
     when "resource"
       raise Malformed, "#{at}.action #{d["action"].inspect} is not an action list like create or create,delete" unless d["action"] =~ /\A[a-z_]+(,[a-z_]+)*\z/
       [["base", base], ["head", head]].each { |k, v| raise Malformed, "#{at}.#{k} #{v.inspect} is not a copy count (an integer, 0 or more)" unless v.is_a?(Integer) && v >= 0 }
