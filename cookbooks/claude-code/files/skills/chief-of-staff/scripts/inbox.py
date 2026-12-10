@@ -12,6 +12,14 @@ replaced atomically, with a capped log of item state changes. The Agent Board
 (board.rb) shows it and checks the task ID, attempt and nonce against the
 ledger again.
 
+With COS_LEDGER_MODE=work in the worker's environment (ledger step M8), each
+post and checklist is also queued to the attempt's outbox and sent to the
+cos-ledger work function with the attempt's own credentials (scripts/cosl);
+the files above are written first and stay what the controller reads. Any
+other value, or none, is the files default and the rollback: nothing else
+runs. A ledger failure never fails the post; the result names it under
+"ledger".
+
 The inbox gives cooperating workers a structured, attributable channel. It is
 not an authentication boundary: a worker runs as the same OS user as the
 controller and can write any file in the state directory.
@@ -48,6 +56,7 @@ CHECKLIST_ITEMS = 30
 CHECKLIST_CHILDREN = 15
 CHECKLIST_LEAVES = 80
 CHECKLIST_CHANGES = 200
+LEDGER_CHECKLIST_LIMIT = 32 * 1024   # ledger_model.CHECKLIST_LIMIT
 NONCE = re.compile(r"[0-9a-f]{16}")
 STEP = re.compile(r"[0-9]{1,3}/[0-9]{1,3}")
 # <attempt>-<time_ns>-<random hex>.json; the reader accepts nothing else.
@@ -78,6 +87,23 @@ def clean(value, limit=None):
     if limit is not None:
         value = value.encode("utf-8")[:limit].decode("utf-8", "ignore")
     return value
+
+
+def ledger_copy(args, label, op, arguments):
+    """Work mode only (COS_LEDGER_MODE=work): queue the fact and drain it within cosl's inline budget.
+    Returns cosl's summary, or None in files mode. Never raises: the files are already written."""
+    if os.environ.get("COS_LEDGER_MODE") != "work":
+        return None
+    try:
+        from importlib.machinery import SourceFileLoader
+        path = Path(__file__).resolve().with_name("cosl")
+        loader = SourceFileLoader("cos_cosl_for_inbox", str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cosl = importlib.util.module_from_spec(spec)
+        loader.exec_module(cosl)
+        return cosl.queue_and_drain(args.task_id, int(args.attempt), label, op, arguments, nonce=args.nonce)
+    except Exception as error:  # noqa: BLE001 - the ledger copy never fails the files write
+        return {"queued": False, "stopped": "error:" + type(error).__name__}
 
 
 def task_id_pattern():
@@ -225,7 +251,12 @@ def post(args):
             os.unlink(temporary, dir_fd=inbox)
     finally:
         os.close(inbox)
-    return {"posted": name, "inbox": str(Path(args.task_dir) / "inbox")}
+    result = {"posted": name, "inbox": str(Path(args.task_dir) / "inbox")}
+    ledger = ledger_copy(args, "msg", "post", {"kind": "MSG", "key": name[:-len(".json")],
+                                               "body": data.decode("utf-8").rstrip("\n")})
+    if ledger is not None:
+        result["ledger"] = ledger
+    return result
 
 
 def checklist_items(raw):
@@ -387,9 +418,21 @@ def record_checklist(args):
             raise
     finally:
         os.close(directory)
-    return {"recorded": name, "leaves": checklist_leaves(items),
-            "done": sum(1 for leaf in checklist_leaf_items(items) if leaf["state"] == "done"),
-            "changes": len(body["changes"])}
+    result = {"recorded": name, "leaves": checklist_leaves(items),
+              "done": sum(1 for leaf in checklist_leaf_items(items) if leaf["state"] == "done"),
+              "changes": len(body["changes"])}
+    ledger = None
+    if os.environ.get("COS_LEDGER_MODE") == "work":
+        # The ledger's CHK limit is half the file's: drop the oldest changes until it fits.
+        copy = dict(body)
+        text = data.decode("utf-8").rstrip("\n")
+        while len(text.encode("utf-8")) > LEDGER_CHECKLIST_LIMIT and copy["changes"]:
+            copy["changes"] = copy["changes"][1:]
+            text = json.dumps(copy, ensure_ascii=False, sort_keys=True)
+        ledger = ledger_copy(args, "chk", "put_state", {"kind": "CHK", "seq": time.time_ns(), "body": text})
+    if ledger is not None:
+        result["ledger"] = ledger
+    return result
 
 
 def main(argv=None):
