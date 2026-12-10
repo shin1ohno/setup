@@ -41,9 +41,13 @@
 excluded_labels = %w[air work-pro sh1-cloud]
 client_user = "shin1ohno"
 # Hosts (short host names) whose tasks.py mirrors task writes to the ledger
-# service (backend "dual", design 13 M6). Empty: every host runs "files". The
+# service (backend "dual", design 13 M6); every other host runs "files". The
 # controller adds a host here after the M6 gates pass; rollback is removing it.
-dual_hosts = %w[]
+# pro-dev was enabled after its M6 gates passed: home-monitor PR 213 re-vendored
+# the ledger kernel into the Lambda and was applied, and `ledger_client.py
+# doctor` on pro-dev reports ok. cookbooks/cos-ledger-client/test/
+# test-dual-hosts.rb pins this list.
+dual_hosts = %w[pro-dev]
 
 label = node[:profile][:label]
 hostname = node[:profile][:hostname]
