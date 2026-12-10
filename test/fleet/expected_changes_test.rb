@@ -176,6 +176,12 @@ FleetTest.check("declarations: well formed, every named entry compared, passes")
   status.zero? && out.include?("OK (2 declaration(s))")
 end
 
+FleetTest.check("declarations: an empty list is well formed (no pull request declares anything)") do
+  status, out = declarations(doc, "pve/lxc-a.rb")
+  puts out unless status.zero?
+  status.zero? && out.include?("OK (0 declaration(s))") && !out.include?("DIFF")
+end
+
 FleetTest.check("declarations: an entry that was not compared is stale") do
   fails_with(declarations(doc(decl("pve/lxc-z.rb", SD, SD0, SD1)), "pve/lxc-a.rb"), "DIFF stale declaration: pve/lxc-z.rb #{SD} names an entry this run did not compare", "FAIL", absent: ["OK ("])
 end
