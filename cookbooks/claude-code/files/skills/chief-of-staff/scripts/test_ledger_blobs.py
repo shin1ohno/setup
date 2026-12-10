@@ -198,7 +198,7 @@ class LocalStoreTest(StoreContract, unittest.TestCase):
         self.assertTrue(victim.exists())
         with mock.patch.object(store, "blob_key", lambda value: value):
             self.blobs.remove(key)
-        record_guard("local: path traversal (remove ../../../victim.txt)",
+        record_guard("local: path traversal (remove ../../victim.txt)",
                      "refused", "served" if not victim.exists() else "refused")
         self.assertFalse(victim.exists(), "the guard-free control must reach the file outside the store")
 
