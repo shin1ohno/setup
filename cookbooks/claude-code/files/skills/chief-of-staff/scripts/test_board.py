@@ -1524,5 +1524,90 @@ class PlacementBoardTest(BoardCase):
         self.assertFalse(marker.exists())
 
 
+
+# ---------------------------------------------------------------------------------------------------------
+# The same cases against remote-inproc (ledger design 13, M7): the client config selects "reads": "remote",
+# every fixture task.json is mirrored into the in-process service before board.rb runs (as the dual write
+# does), and each --dump-json or --snapshot must have taken its task records from the read function
+# (`ledger_client.py reads snapshot`, recorded in reads.json), not fallen back to the files.
+
+class RemoteInproc:
+    def setUp(self):
+        super().setUp()
+        self.services = {}
+
+    def service_for(self, root):
+        """One in-process service per ledger root a case dumps (the standard fixture, the demo roots)."""
+        import test_ledger_reads
+        root = Path(root).resolve()
+        if root not in self.services:
+            folder = self.base / ("service-%d" % len(self.services))
+            folder.mkdir(mode=0o700)
+            self.services[root] = test_ledger_reads.Service(folder, root)
+        return self.services[root]
+
+    def run_board(self, *args, env=None, timeout=60, ok=True):
+        env = dict(env or {})
+        root = args[args.index("--state-dir") + 1] if "--state-dir" in args else env.get("COS_STATE_DIR")
+        if root is None or not Path(root).is_dir():   # never the real ledger; nothing to serve for a bad root
+            return super().run_board(*args, env=env, timeout=timeout, ok=ok)
+        service = self.service_for(root)
+        service.sync()
+        reads = service.client_state / "reads.json"
+        if reads.exists():
+            reads.unlink()
+        result = super().run_board(*args, env={**env, **service.env()}, timeout=timeout, ok=ok)
+        if ok and ("--dump-json" in args or "--snapshot" in args):
+            read = service.reads("reads-snapshot")
+            self.assertIsNotNone(read, "board.rb read nothing through the service")
+            # A fixture the kernel refuses to mirror (the ownerless task, a malformed file, a FIFO) is unknown
+            # to the service; board.rb reads that task alone from its file. A refused change to a task the
+            # service already holds is a parked write: the service is behind, the files answer.
+            if service.parked():
+                self.assertEqual((read["source"], read["reason"]), ("files", "outbox"), read)
+                return result
+            self.assertEqual(read["source"], "remote", read)
+            self.assertEqual(sorted(read["missing_ids"]), sorted(service.refused & set(read["missing_ids"])), read)
+            self.assertEqual(read["missing"], len({name for name in service.refused
+                                                   if os.path.lexists(Path(root) / name / "task.json")}), read)
+        return result
+
+
+class RemoteInprocSectionTest(RemoteInproc, SectionTest):
+    pass
+
+
+class RemoteInprocWaitOnTest(RemoteInproc, WaitOnTest):
+    pass
+
+
+class RemoteInprocMalformedTest(RemoteInproc, MalformedTest):
+    pass
+
+
+class RemoteInprocReadOnlyTest(RemoteInproc, ReadOnlyTest):
+    pass
+
+
+class RemoteInprocEscapingTest(RemoteInproc, EscapingTest):
+    pass
+
+
+class RemoteInprocDemoTest(RemoteInproc, DemoTest):
+    pass
+
+
+class RemoteInprocDetailColumnsTest(RemoteInproc, DetailColumnsTest):
+    pass
+
+
+class RemoteInprocCommandLineTest(RemoteInproc, CommandLineTest):
+    pass
+
+
+class RemoteInprocPlacementBoardTest(RemoteInproc, PlacementBoardTest):
+    pass
+
+
 if __name__ == "__main__":
     unittest.main()
