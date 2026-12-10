@@ -1,0 +1,181 @@
+# frozen_string_literal: true
+#
+# Which hosts get which cos-ledger-client binding (binding.rb, design 13 M4w/M6/M11), run on the module the
+# recipe evaluates, plus the mac_hosts pin in default.rb.
+#
+#   ruby cookbooks/cos-ledger-client/test/test-binding.rb [<binding.rb> [<default.rb>]]
+#   ruby cookbooks/cos-ledger-client/test/test-binding.rb --mutations
+#
+# --mutations is the negative control: it removes each guard from a copy of binding.rb and requires this
+# suite to FAIL on the copy (a work label, an unlisted Mac and a Linux host must each be caught).
+require "rbconfig"
+require "tmpdir"
+
+DIR = File.expand_path("..", __dir__)
+EXPECTED_MAC_HOSTS = [].freeze
+
+MUTATIONS = [
+  ["work label no longer selects the work boundary",
+   "if WORK_LABELS.include?(label) || WORK_HOSTNAMES.include?(hostname) || boundary == \"work\"",
+   "if WORK_HOSTNAMES.include?(hostname) || boundary == \"work\""],
+  ["work boundary check removed", "return { kind: \"work\" }\n", "nil\n"],
+  ["unlisted Mac guard removed", "unless mac_hosts.include?(name)", "unless true"],
+  ["Linux host treated as a Mac", "    if darwin\n", "    if true\n"],
+  ["Mac binding not limited to darwin (label match on Linux)", "    if darwin\n", "    if darwin || mac_hosts.include?(label)\n"],
+  ["Mac session name not host-qualified", "session_name: \"mac.\#{name}\"", "session_name: name"],
+  ["Mac owner qualifier dropped", "owner_host: \"mac.\#{name}\"", "owner_host: nil"],
+].freeze
+
+if ARGV.first == "--mutations"
+  source = File.read(File.join(DIR, "binding.rb"), encoding: "UTF-8")
+  failures = 0
+  MUTATIONS.each do |name, from, to|
+    abort "mutation #{name.inspect}: anchor not found exactly once" unless source.scan(from).size == 1
+    Dir.mktmpdir("cos-ledger-binding") do |tmp|
+      path = File.join(tmp, "binding.rb")
+      File.write(path, source.sub(from) { to }, encoding: "UTF-8")
+      out = IO.popen([RbConfig.ruby, __FILE__, path, File.join(DIR, "default.rb")], err: [:child, :out], &:read)
+      # Caught only by a failing check, not by a crash or a load error of the mutated copy.
+      caught = !$?.success? && out =~ /^FAIL / && out =~ /^\d+ passed, [1-9]\d* failed$/
+      failures += 1 unless caught
+      first = out.lines.grep(/\AFAIL/).first.to_s.strip
+      puts "#{caught ? "caught " : "MISSED "} #{name}#{caught ? " — #{first}" : ""}"
+    end
+  end
+  puts "#{MUTATIONS.size - failures}/#{MUTATIONS.size} mutations caught"
+  exit(failures == 0 ? 0 : 1)
+end
+
+binding_path = ARGV[0] || File.join(DIR, "binding.rb")
+default_path = ARGV[1] || File.join(DIR, "default.rb")
+eval(File.read(binding_path, encoding: "UTF-8"), TOPLEVEL_BINDING, binding_path) # rubocop:disable Security/Eval
+
+$pass = 0
+$fail = 0
+def check(name)
+  if yield
+    $pass += 1
+    puts "ok   #{name}"
+  else
+    $fail += 1
+    puts "FAIL #{name}"
+  end
+rescue StandardError => e
+  $fail += 1
+  puts "FAIL #{name}: #{e.class}: #{e.message}"
+end
+
+def decide(label:, hostname:, darwin:, mac_hosts:, dual_hosts: %w[pro-dev], boundary: nil)
+  CosLedgerClientBinding.decide(label: label, hostname: hostname, darwin: darwin, boundary: boundary,
+                                dual_hosts: dual_hosts, mac_hosts: mac_hosts)
+end
+
+text = File.read(default_path, encoding: "UTF-8")
+assignments = text.scan(/^mac_hosts = %w\[([^\]]*)\]$/)
+mac_hosts = assignments.size == 1 ? assignments.first.first.split : nil
+puts "     mac_hosts: #{mac_hosts.inspect}"
+check("mac_hosts is assigned once, as a %w[] literal") { assignments.size == 1 }
+check("mac_hosts lists exactly #{EXPECTED_MAC_HOSTS.inspect} (no Mac is bound before its canary)") do
+  mac_hosts == EXPECTED_MAC_HOSTS
+end
+check("default.rb decides through CosLedgerClientBinding.decide with mac_hosts and dual_hosts") do
+  text.include?("ledger_binding = ::CosLedgerClientBinding.decide(") &&
+    text.include?("dual_hosts: dual_hosts, mac_hosts: mac_hosts")
+end
+check("default.rb returns before any resource for a skipped host") do
+  text =~ /^if ledger_binding\[:kind\] == "skip"\n.*\n  return\nend$/
+end
+
+# The list as it is today: every Mac is skipped and keeps files.
+%w[neo mini].each do |mac|
+  check("#{mac} is skipped while mac_hosts is #{mac_hosts.inspect}") do
+    decide(label: mac == "neo" ? "neo" : nil, hostname: mac == "neo" ? "ohnos-macbook" : "mini", darwin: true,
+           mac_hosts: mac_hosts || [])[:kind] == "skip"
+  end
+end
+
+listed = %w[neo mini]
+neo = decide(label: "neo", hostname: "ohnos-macbook", darwin: true, mac_hosts: listed)
+check("listed neo (label) renders the personal Mac binding") { neo[:kind] == "personal" && neo[:platform] == "darwin" }
+check("neo: session mac.neo, owner_host mac.neo") { neo[:session_name] == "mac.neo" && neo[:owner_host] == "mac.neo" }
+check("neo: aws login profile default, no timer, backend files") do
+  neo[:source_profile] == "default" && neo[:timer] == false && neo[:backend] == "files"
+end
+mini = decide(label: nil, hostname: "mini", darwin: true, mac_hosts: listed)
+check("listed mini (hostname, no label) is mac.mini") do
+  mini[:kind] == "personal" && mini[:session_name] == "mac.mini" && mini[:owner_host] == "mac.mini"
+end
+check("neo and mini never share an owner qualifier") { neo[:owner_host] != mini[:owner_host] }
+check("a listed Mac in dual_hosts gets backend dual") do
+  decide(label: "neo", hostname: "x", darwin: true, mac_hosts: listed, dual_hosts: %w[pro-dev neo])[:backend] == "dual"
+end
+
+# Negative controls: none of these may get the personal Mac binding.
+[["work-pro (label)", "work-pro", "dgyk09tw31"], ["work-pro (hostname only)", nil, "dgyk09tw31"],
+ ["sh1-cloud", "sh1-cloud", "sh1-dev-instance-1"], ["work-claude", "work-claude", "work-claude"]].each do |name, l, h|
+  check("#{name} on darwin is the work boundary even when listed in mac_hosts") do
+    decide(label: l, hostname: h, darwin: true, mac_hosts: [*listed, "work-pro", "work-claude", "sh1-cloud",
+                                                            "dgyk09tw31"])[:kind] == "work"
+  end
+end
+check("the boundary attribute work wins over a listed Mac") do
+  decide(label: "neo", hostname: "x", darwin: true, mac_hosts: listed, boundary: "work")[:kind] == "work"
+end
+[["pro", "pro"], [nil, "studio"], [nil, "neo2"], ["air", "air"]].each do |l, h|
+  check("unlisted Mac #{(l || h).inspect} is skipped (stays on files)") do
+    decide(label: l, hostname: h, darwin: true, mac_hosts: listed)[:kind] == "skip"
+  end
+end
+linux = decide(label: nil, hostname: "pro-dev", darwin: false, mac_hosts: [*listed, "pro-dev"])
+check("Linux pro-dev never gets the Mac binding, even if named in mac_hosts") do
+  linux[:kind] == "personal" && linux[:platform] == "linux" && linux[:owner_host].nil? && linux[:mac].nil?
+end
+check("Linux pro-dev keeps session pro-dev, the fleet profile, the timer and backend dual") do
+  linux[:session_name] == "pro-dev" && linux[:source_profile].nil? && linux[:timer] && linux[:backend] == "dual"
+end
+check("a Linux host labelled like a Mac (neo) gets no owner qualifier") do
+  b = decide(label: "neo", hostname: "neo", darwin: false, mac_hosts: listed)
+  b[:platform] == "linux" && b[:owner_host].nil? && b[:session_name] == "neo"
+end
+check("air is skipped on Linux") { decide(label: "air", hostname: "air", darwin: false, mac_hosts: listed)[:kind] == "skip" }
+check("a listed Mac name that is not a host label is refused") do
+  begin
+    decide(label: "Bad Name", hostname: "x", darwin: true, mac_hosts: ["Bad Name"])
+    false
+  rescue RuntimeError
+    true
+  end
+end
+
+# The config generator itself (the render_config heredoc in default.rb), fed an SSM value of the deployed
+# shape, with the arguments the recipe passes for a listed Mac and for pro-dev.
+require "json"
+require "open3"
+heredoc = text[/^render_config = <<~PY\.strip\n(.*?)^PY$/m, 1]
+check("default.rb has the render_config generator") { heredoc }
+if heredoc
+  script = heredoc.gsub(/^  /, "")
+  ssm = JSON.generate("functions" => { "control" => "https://c", "read" => "https://r", "work" => "https://w" },
+                      "region" => "ap-northeast-1", "roles" => { "controller" => "arn:c" })
+  render = lambda do |*args|
+    out, status = Open3.capture2("python3", "-I", "-c", script, *args, stdin_data: ssm)
+    status.success? ? JSON.parse(out) : nil
+  end
+  mac = render.call(*[neo[:source_profile], neo[:session_name], neo[:backend], neo[:owner_host]].compact.map(&:to_s))
+  check("a listed Mac's rendered config: personal, session mac.neo, profile default, owner_host mac.neo") do
+    mac && mac["boundary"] == "personal" && mac["session_name"] == "mac.neo" &&
+      mac["source_profile"] == "default" && mac["owner_host"] == "mac.neo" && mac["backend"] == "files" &&
+      mac["urls"]["control"] == "https://c"
+  end
+  dev = render.call("pve-bootstrap-ssm", "pro-dev", "dual")
+  check("pro-dev's rendered config has no owner_host (its ids stay unqualified)") do
+    dev && !dev.key?("owner_host") && dev["session_name"] == "pro-dev" && dev["backend"] == "dual"
+  end
+end
+check("the recipe passes owner_host to the generator only when the binding has one") do
+  text.include?('owner_host_arg = ledger_binding[:owner_host] ? " #{ledger_binding[:owner_host]}" : ""') &&
+    text.include?("\#{session_name} \#{backend}\#{owner_host_arg} >")
+end
+
+puts "#{$pass} passed, #{$fail} failed"
+exit($fail == 0 ? 0 : 1)

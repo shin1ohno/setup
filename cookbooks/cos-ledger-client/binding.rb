@@ -1,0 +1,55 @@
+# frozen_string_literal: true
+#
+# Which cos-ledger-client binding a host gets (design 5898e407e00a4d22 sections 4.4, 9.6, 9.7, 13 M4w/M6/M11).
+# Pure: no resource, no command, no node access, so cookbooks/cos-ledger-client/test/test-binding.rb runs the
+# same code the recipe runs (default.rb loads this file with eval, as converge.rb loads lib/fleet).
+#
+#   CosLedgerClientBinding.decide(label:, hostname:, darwin:, boundary:, dual_hosts:, mac_hosts:)
+#
+# returns one Hash:
+#   {kind: "work"}                                   work boundary: local SQLite config, nothing personal
+#   {kind: "skip", reason: ...}                      nothing is rendered; the scripts stay on files
+#   {kind: "personal", platform:, mac:, session_name:, source_profile:, owner_host:, backend:, timer:}
+#
+# Order matters and each step is a guard:
+# 1. A work label, a work hostname or the boundary attribute "work" is the work boundary, on any platform.
+#    The attribute can only add the work boundary; nothing here makes a work host personal.
+# 2. Excluded labels (air) get nothing.
+# 3. A Mac (darwin) is personal only when its name is listed in mac_hosts (M11). Its name is the host-profile
+#    label (neo) or, without a label, the short hostname (mini): a Mac's gethostname is not stable, so the
+#    label wins (memory-mirror does the same). Any other Mac, listed or not elsewhere, is skipped and keeps no
+#    config (ledger_store and ledger_client read an absent config as files). A Mac's session name and owner
+#    qualifier are mac.<name>, the only session names the controller role's trust allows for the Macs'
+#    user/sh1admin principal (home-monitor cos-ledger.tf; design 9.2), its base profile is the `aws login`
+#    profile "default" (design 9.6), and it gets no import timer (systemd; the importer runs on pro-dev).
+# 4. Every other host is a personal Linux host (M5/M6): session name = host name; source_profile nil means
+#    the fleet profile of ssh-keys/files/aws-config.json, which the recipe reads only for personal hosts.
+module ::CosLedgerClientBinding
+  EXCLUDED_LABELS = %w[air].freeze
+  WORK_LABELS = %w[work-pro sh1-cloud work-claude].freeze
+  WORK_HOSTNAMES = %w[dgyk09tw31 sh1-dev-instance-1].freeze # host-profile's hostname_override of work-pro, sh1-cloud
+  MAC_NAME = /\A[a-z][a-z0-9-]{0,30}\z/
+  MAC_PROFILE = "default"
+
+  def self.decide(label:, hostname:, darwin:, boundary:, dual_hosts:, mac_hosts:)
+    if WORK_LABELS.include?(label) || WORK_HOSTNAMES.include?(hostname) || boundary == "work"
+      return { kind: "work" }
+    end
+    return { kind: "skip", reason: "excluded label #{label}" } if EXCLUDED_LABELS.include?(label)
+
+    if darwin
+      name = label || hostname
+      unless mac_hosts.include?(name)
+        return { kind: "skip", reason: "personal Mac #{name.inspect} is not listed in mac_hosts (M11)" }
+      end
+      raise "cos-ledger-client: Mac name #{name.inspect} is not a host label" unless name.to_s =~ MAC_NAME
+
+      return { kind: "personal", platform: "darwin", mac: name, session_name: "mac.#{name}",
+               source_profile: MAC_PROFILE, owner_host: "mac.#{name}",
+               backend: dual_hosts.include?(name) ? "dual" : "files", timer: false }
+    end
+
+    { kind: "personal", platform: "linux", mac: nil, session_name: hostname, source_profile: nil,
+      owner_host: nil, backend: dual_hosts.include?(hostname) ? "dual" : "files", timer: true }
+  end
+end
