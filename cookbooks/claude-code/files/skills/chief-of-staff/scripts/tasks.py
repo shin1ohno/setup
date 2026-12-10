@@ -1161,8 +1161,9 @@ def read_envelope(path, task, root, allow_deferred=False, stored=None):
 
     With the blobs option (M10) an artifact or evidence item may be a `blob:sha256:<hex>` reference, accepted
     only when the store serves bytes that hash to it. After the envelope is valid, its bytes and every cited
-    file are stored as blobs, and `stored` (a dict, when given) receives {"envelope": sha256, "evidence":
-    {cited value: sha256}} plus "errors" for copies that failed; the files stay authoritative.
+    file are stored as blobs, with the attempt's brief (brief-<n>.md in the task directory, when it is a regular
+    file), and `stored` (a dict, when given) receives {"envelope": sha256, "evidence": {cited value or brief path:
+    sha256}} plus "errors" for copies that failed; the files stay authoritative.
     """
     blobs = blob_store(root)
     roots = attempt_evidence_roots(task, root)
@@ -1226,19 +1227,21 @@ def read_envelope(path, task, root, allow_deferred=False, stored=None):
     if not isinstance(questions, list) or len(questions) > 8 or any(not isinstance(q, str) or len(q.encode("utf-8")) > 600 for q in questions):
         raise ValueError("invalid open questions")
     if blobs is not None and stored is not None:
-        stored.update(envelope_blobs(blobs, data, digest, envelope))
+        brief = task_path(root, task["id"]).parent / ("brief-%d.md" % len(task["attempts"]))
+        extra = [str(brief)] if brief.is_file() and not brief.is_symlink() else []
+        stored.update(envelope_blobs(blobs, data, digest, envelope, extra))
     return envelope, digest
 
 
-def envelope_blobs(store, data, digest, envelope):
-    """The receive record of the blob copies of a valid envelope and of the files it cites (M10)."""
+def envelope_blobs(store, data, digest, envelope, extra=()):
+    """The receive record of the blob copies of a valid envelope, the files it cites and extra files (M10)."""
     record, errors = {"evidence": {}}, {}
     try:
         sha = store.put(data)
         record["envelope"] = sha if sha == digest else None
     except Exception as error:  # noqa: BLE001 - a copy; the envelope file stays authoritative
         errors["envelope"] = type(error).__name__ + ": " + " ".join(str(error).split())[:200]
-    cited = list(envelope["artifacts"]) + [c["evidence"] for c in envelope["criteria"]]
+    cited = list(envelope["artifacts"]) + [c["evidence"] for c in envelope["criteria"]] + list(extra)
     for value in dict.fromkeys(cited):
         sha = ledger_store.parse_blob_ref(value)
         if sha:

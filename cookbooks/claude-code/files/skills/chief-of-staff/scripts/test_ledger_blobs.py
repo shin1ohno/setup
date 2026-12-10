@@ -440,6 +440,9 @@ class C5Flow(LedgerFlow):
 
     def test_c5_check_report_and_envelope_round_trip_byte_identically(self):
         report_ref, report = self.report_blob(self.blobs, "# report\n\nsynthetic findings, no worker\n".encode())
+        attempt = len(self.call("show", self.task)["task"]["attempts"])
+        brief = self.directory / f"brief-{attempt}.md"
+        brief.write_text("synthetic brief for the fixture attempt\n")
         envelope_path = self.envelope(artifacts=[str(self.evidence), report_ref],
                                       criteria=[{"criterion": "fixture check", "status": "pass",
                                                  "evidence": report_ref}])
@@ -447,7 +450,8 @@ class C5Flow(LedgerFlow):
         stored = received["blobs"]
         self.assertEqual(stored["envelope"], sha(envelope_path.read_bytes()))
         self.assertEqual(stored["evidence"], {str(self.evidence): sha(self.evidence.read_bytes()),
-                                              report_ref: store.parse_blob_ref(report_ref)})
+                                              report_ref: store.parse_blob_ref(report_ref),
+                                              str(brief): sha(brief.read_bytes())})
         self.assertNotIn("errors", stored)
         log = self.directory / "check-0.log"
         log.write_bytes(b"synthetic controller check output\nexit 0\n")
@@ -459,7 +463,7 @@ class C5Flow(LedgerFlow):
 
         # Byte identity: each file and the bytes its blob serves.
         pairs = {"check output": log, "report": report, "envelope artifact": self.evidence,
-                 "envelope": envelope_path}
+                 "envelope": envelope_path, "brief": brief}
         identical = {name: self.blobs.get(sha(path.read_bytes())) == path.read_bytes() for name, path in pairs.items()}
         self.assertEqual(identical, dict.fromkeys(pairs, True))
 
@@ -468,7 +472,7 @@ class C5Flow(LedgerFlow):
         c5 = store.c5_blobs(task, self.blobs)
         rows = store.task_evidence(task)
         self.assertEqual((c5["resolved"], c5["failures"]), (len(rows), []))
-        self.assertEqual(len(rows), 7)   # 2 checks, envelope, 2 receive rows, the artifact and evidence refs
+        self.assertEqual(len(rows), 8)   # 2 checks, envelope, 3 receive rows, the artifact and evidence refs
 
         # Negative control: one stored blob removed (the first check's output) fails C5 for that row only.
         self.drop(sha(log.read_bytes()))
