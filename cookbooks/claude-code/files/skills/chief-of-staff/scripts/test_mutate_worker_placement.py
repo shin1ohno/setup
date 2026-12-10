@@ -193,7 +193,7 @@ gate('G17-rpc-core','Hc.attest_connection',"hello['core']['id'] != self.target['
 gate('G17-rpc-controller','Hc.attest_connection',"controller.get('address') != self.controller",'test_document_connection_core_controller_and_cas_receiving_checks')
 gate('G17-rpc-state','Hc.attest_connection',"controller.get('state') != 'live'",'test_document_connection_core_controller_and_cas_receiving_checks')
 gate('G17-duplicate','document_shape',"address in terminals",'test_document_shapes_ownership_and_adopted_leaf')
-gate('G17-selection','Hc.intent',"space['name'] = group['name']",'test_hc_exact_labels_native_identity_and_cas',"space['name'] = group['name']; value['selection']=group['workspace_id']")
+gate('G17-selection','Hc.intent',"space['name'] = space_name(group)",'test_hc_exact_labels_native_identity_and_cas',"space['name'] = space_name(group); value['selection']=group['workspace_id']")
 
 
 gate('G39-foreign','displaced_inventory',"any(item.get('terminal_id') not in known for item in space['panes'])",'test_displaced_native_identity_each_field_and_complete_hc_inventory')
@@ -424,6 +424,25 @@ gate('P06-uuid','retirement_gate',"not re.fullmatch('[0-9a-f-]{36}', attempt.get
 gate('P07-placement','retirement_gate',"not member or member['target']['route'] != 'hc' or member['role'] == 'anchor'",RETIREMENT_GATE)
 # P07 must also fail T9: a record whose placement says anchor is never a retire class.
 GATES.append(dict(GATES[-1],id='P07-placement-T9',test='test_retirable.RetirableClassTest.test_t09_anchor_is_never_listed_for_retirement'))
+
+# SH1-663 (hc-route.md "Where a worker is placed"): readable names, the document readback after
+# worker-open and the creator-only visibility report.
+NAMES='test_worker_place_names.PlaceNamesTest.'
+for identifier,function,expression,test,replacement in [
+        ('G43-space-name','new_group',"worker_space_name(backend.controller_title(), backend.controller)",
+         'test_new_group_space_and_tab_names_for_build_review_plan_and_helper','None'),
+        ('G43-tab-name','open_allocation',"worker_tab_name(task, helper)",
+         'test_new_group_space_and_tab_names_for_build_review_plan_and_helper',"member['label']"),
+        ('G43-task-label','Hc.labels',"member['role'] != 'anchor' and member.get('task_id')",
+         'test_new_group_space_and_tab_names_for_build_review_plan_and_helper','False'),
+        ('G43-readback','open_allocation',"require_visible(readback['document'], group, member)",
+         'test_worker_open_fails_closed_when_the_document_lacks_the_tab','None'),
+        ('G43-report-creator','visibility_report',"group.get('creator_owner') != args.owner or group.get('target') != backend.target",
+         'test_report_lists_present_and_missing_for_the_creator_only_and_writes_nothing','False'),
+        ('G43-republish-absent','republish_group',"not all(seen.values())",
+         'test_group_reconcile_restores_a_removed_space_with_versioned_write_and_readback','False')]:
+    GATES.append(dict(id=identifier,function=function,expression=expression,replacement=replacement,
+                      module='placement.py',test=NAMES+test))
 
 
 def mutate(source,row):

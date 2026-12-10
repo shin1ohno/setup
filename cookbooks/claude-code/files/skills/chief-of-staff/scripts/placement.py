@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 
@@ -996,7 +997,7 @@ def native_identity(target, pane):
             foreground=process_facts(foreground.get('argv')), cwd=foreground.get('cwd') or item.get('cwd'),
             workspace_id=labels.get('herdr.space'), tab_id=labels.get('herdr.tab'),
             labels={key:value for key,value in labels.items() if key in
-                {'herdr.space','herdr.tab','cos.owner','cos.allocation','cos.role'}})
+                {'herdr.space','herdr.tab','cos.owner','cos.allocation','cos.role','cos.task'}})
     if not target['machine_id']:
         status = target_native(target, 'status', 'server', raw=True)
         if ('socket: '+target['socket_or_core']) not in status.splitlines():
@@ -1759,7 +1760,14 @@ class Hc:
     def labels(self, group, member):
         labels = {'herdr.space': group['workspace_id'], 'herdr.tab': member['tab_id'], 'cos.owner': group['key']}
         labels.update({'cos.role': 'anchor'} if member['role'] == 'anchor' else {'cos.allocation': member['allocation_id']})
+        if member['role'] != 'anchor' and member.get('task_id'):
+            labels['cos.task'] = member['task_id']
         return labels
+
+    def controller_title(self):
+        """The controller terminal's title as hc get reports it, or None."""
+        title = self.call('get', '--json', self.controller).get('title')
+        return title if isinstance(title, str) else None
 
     def create_group(self, group, cwd):
         return self.run(group, group['anchor'], cwd, None)
@@ -1856,7 +1864,7 @@ class Hc:
         if not spaces:
             if any(tab.get('id') == member['tab_id'] for s in value['spaces'] for tab in s['tabs']):
                 raise ValueError('foreign tab ID collision')
-            space = dict(id=group['workspace_id'], name=group['name'], folder=group['cwd'], tabs=[])
+            space = dict(id=group['workspace_id'], name=space_name(group), folder=group['cwd'], tabs=[])
             value['spaces'].append(space)
         else:
             space = spaces[0]
@@ -1882,7 +1890,7 @@ class Hc:
             tab = dict(id=member['tab_id'], name=member['label'], root=dict(id=member['tab_id'], type='row',
                 children=[dict(id=member['doc_pane'], type='block', content=dict(terminal=member['pane']))]))
             space['tabs'].append(tab)
-        space['name'] = group['name']
+        space['name'] = space_name(group)
         if len(compact(value).encode()) > DOC_LIMIT:
             raise ValueError('document exceeds 1 MiB')
         return value
@@ -1984,6 +1992,90 @@ class Hc:
                     if intent(actual['value'])==actual['value']:
                         return dict(version=actual['version'],reconciled=True)
                     raise ValueError('prune publication remains ambiguous')
+
+
+SHORT_TITLE_LIMIT = 30
+TASK_KIND_WORDS = ('build', 'plan', 'ops', 'research', 'review', 'helper')
+
+
+def display_text(value):
+    """One line of display text: control characters out, whitespace collapsed, leading glyphs dropped.
+
+    Claude Code and Codex put a status glyph (a star or a braille spinner) in front of their
+    terminal titles; a space name written once must not keep the glyph of that moment.
+    """
+    text = ''.join(' ' if unicodedata.category(ch)[0] == 'C' else ch for ch in str(value or ''))
+    text = ' '.join(text.split())
+    while text and unicodedata.category(text[0]) == 'So':
+        text = text[1:].lstrip()
+    return text
+
+
+def worker_space_name(title, controller):
+    """`Workers · <controller title>`, or `Workers · <controller address>` when the title is empty."""
+    return 'Workers · ' + (display_text(title) or controller)
+
+
+def space_name(group):
+    """The document name of a group's space: the readable name of a new group, else the stable name."""
+    return group.get('space_name') or group['name']
+
+
+def short_title(text, limit=SHORT_TITLE_LIMIT):
+    """At most `limit` characters of text, cut at a word; a first word longer than that is cut."""
+    words, kept = text.split(), ''
+    for word in words:
+        candidate = (kept + ' ' + word).strip()
+        if len(candidate) > limit:
+            break
+        kept = candidate
+    if not kept and words:
+        kept = words[0][:limit]
+    return kept.rstrip(' ,;:-')
+
+
+def worker_role(task, helper):
+    if helper:
+        return 'helper'
+    return task.get('task_kind') if task.get('task_kind') in {'review', 'plan'} else 'build'
+
+
+def worker_tab_name(task, helper):
+    """`<Linear ID> <short title> · <role>`: the hc tab name of a new worker or helper allocation."""
+    linear = display_text((task.get('linear') or {}).get('child')) or str(task['id'])[:8]
+    topic = display_text(task.get('topic'))
+    prefix = re.match(r'(\w+)\s*:\s*', topic)
+    if prefix and prefix.group(1).lower() in TASK_KIND_WORDS:
+        topic = topic[prefix.end():]
+    topic = re.sub(r'\(\s*' + re.escape(linear) + r'\s*\)|\b' + re.escape(linear) + r'\b', ' ', topic)
+    title = short_title(' '.join(topic.replace('()', ' ').split()))
+    return ' '.join(part for part in (linear, title) if part) + ' · ' + worker_role(task, helper)
+
+
+def document_visibility(document, group, member):
+    """What the herdr-app document shows of one allocation: its space, its tab in that space and
+    the terminal's pane in that tab. Yebisu and the official app draw only these."""
+    spaces = [s for s in document.get('spaces', []) if isinstance(s, dict) and s.get('id') == group['workspace_id']]
+    tabs = [t for t in (spaces[0].get('tabs', []) if spaces else [])
+            if isinstance(t, dict) and t.get('id') == member.get('tab_id')]
+    pane = bool(tabs) and any(address == member.get('pane') for _, address in leaves(tabs[0].get('root')))
+    return dict(space=bool(spaces), tab=bool(tabs), pane=pane)
+
+
+def require_visible(document, group, member):
+    """Refuse unless the document holds the allocation's space, tab and pane (hc-route.md)."""
+    seen = document_visibility(document, group, member)
+    missing = [part for part in ('space', 'tab', 'pane') if not seen[part]]
+    if missing:
+        raise ValueError(
+            'herdr-app document readback lacks the %s of allocation %s (space %s, tab %s, terminal %s), '
+            'so Yebisu cannot show it; the terminal and its receipts stay recorded. Report: tasks.py '
+            'group-reconcile --report --owner %s --hc-session %s; republish: tasks.py group-reconcile '
+            '--owner %s --hc-session %s --group-key %s --generation %s --evidence <file>' % (
+                ', '.join(missing), member.get('allocation_id'), group['workspace_id'], member.get('tab_id'),
+                member.get('pane'), group['creator_owner'], group['target']['session'], group['creator_owner'],
+                group['target']['session'], group['key'], group['generation']))
+    return seen
 
 
 def adapter(owner, args, proof=None):
@@ -2595,6 +2687,7 @@ def new_group(root, registry, key, task, backend, previous=None):
         anchor['labels'] = backend.labels(group, anchor)
         anchor['expected_parent'] = backend.controller
         anchor['publication_state']='not-started'
+        group['space_name'] = worker_space_name(backend.controller_title(), backend.controller)
     inventory = backend.inventory()
     if isinstance(backend, Hc) and any(terminal['labels'].get('herdr.space') == group['workspace_id']
                                       for terminal in inventory['terminals'].values()):
@@ -3536,6 +3629,8 @@ def open_allocation(root, task, args, save_task):
             label=task['id']+'-'+str(attempt['number'])+('-helper'+str(record['ordinal']) if helper else '-worker'),
             agent_name=(record.get('agent') or ('cos-h-'+secrets.token_hex(8))) if helper else attempt['agent'],
             kind=record['kind'])
+        if isinstance(backend, Hc):
+            member['label'] = worker_tab_name(task, helper)
         if launch_binding:
             member['launch_binding'] = launch_binding
         record['placement'] = member
@@ -3624,7 +3719,10 @@ def open_allocation(root, task, args, save_task):
             save_task(root, task)
         member['publication_receipt'] = publish_created(root,registry,group,member,backend)
         validate_record(root, backend, member)
-        item = backend.locate(member, backend.inventory())
+        readback = backend.inventory()
+        if isinstance(backend, Hc):
+            require_visible(readback['document'], group, member)
+        item = backend.locate(member, readback)
         if item is None or item.get('workspace_id') != member['workspace_id'] or item.get('tab_id') != member['tab_id']:
             raise ValueError('allocation native location readback differs')
         if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Herdr):
@@ -5075,12 +5173,129 @@ def displaced_inventory(root,group,backend,inventory):
     return observed
 
 
+def visibility_report(root, args):
+    """Read-only: what the herdr-app document shows of every group the verified owner created here.
+
+    One complete inventory (hc ls/get and one doc.get); nothing is written. Groups of other creators or
+    other targets are not listed.
+    """
+    backend = adapter(args.owner, args)
+    if not isinstance(backend, Hc):
+        raise ValueError('the visibility report reads the herdr-app document of the hc route')
+    registry = read_registry(root)
+    inventory = backend.inventory()
+    document = inventory['document']
+    groups, missing = [], []
+    for key in sorted(registry['groups']):
+        group = registry['groups'][key]
+        if group.get('creator_owner') != args.owner or group.get('target') != backend.target:
+            continue
+        spaces = [s for s in document['spaces'] if group.get('workspace_id') and s['id'] == group['workspace_id']]
+        members = []
+        for member in [group['anchor'], *group['members']]:
+            if not member.get('pane'):
+                continue
+            state = (inventory['terminals'].get(member['pane']) or {}).get('state', 'absent')
+            seen = document_visibility(document, group, member)
+            row = dict(allocation_id=member['allocation_id'], role=member['role'], task_id=member.get('task_id'),
+                       tab_id=member.get('tab_id'), tab_name=member.get('label'), pane=member['pane'],
+                       terminal_state=state, tab_present=seen['tab'], pane_present=seen['pane'],
+                       visible=all(seen.values()))
+            members.append(row)
+            if state == 'live' and not row['visible']:
+                missing.append(dict(group_key=key, generation=group['generation'], allocation_id=row['allocation_id'],
+                                    role=row['role'], task_id=row['task_id'], pane=row['pane'],
+                                    absent=[part for part in ('space', 'tab', 'pane') if not seen[part]]))
+        entry = dict(group_key=key, generation=group['generation'], state=group['state'],
+                     workspace_id=group.get('workspace_id'), space_name=space_name(group),
+                     space_present=bool(spaces), document_space_name=spaces[0].get('name') if spaces else None,
+                     members=members)
+        if group['state'] == 'ready' and any(item['group_key'] == key for item in missing):
+            entry['next'] = ('tasks.py group-reconcile --owner %s --hc-session %s --group-key %s --generation %s '
+                             '--evidence <file>' % (args.owner, backend.target['session'], key, group['generation']))
+        groups.append(entry)
+    return dict(read_only=True, owner=args.owner, target=backend.target, groups=groups, missing=missing)
+
+
+def republish_group(root, registry, group, backend, args):
+    """Put a ready hc generation's missing space or member tabs back into the herdr-app document.
+
+    The writes are worker-open's: Hc.publish (version-checked doc.set, three conflict rereads, readback),
+    then a fresh inventory must show every republished allocation. Nothing is run, killed or moved.
+    """
+    if group['target'] != backend.target or group['generation'] != args.generation:
+        raise ValueError('republication requires this exact ready target/generation')
+    evidence = Path(args.evidence)
+    if not evidence.is_absolute() or not evidence.is_relative_to(Path(root)):
+        raise ValueError('reconciliation evidence must be a contained absolute regular artifact')
+    digest = hashlib.sha256(read_bytes(evidence)).hexdigest()
+    check_receipt(group)
+    anchor = group['anchor']
+    validate_record(root, backend, anchor)
+    if group['workspace_id'] != anchor['workspace_id']:
+        raise ValueError('group workspace differs from anchor receipt')
+    inventory = backend.inventory()
+    if group['workspace_id'] in controller_spaces(root, backend, inventory):
+        raise ValueError('controller space is forbidden')
+    if backend.locate(anchor, inventory) is None:
+        raise ValueError('the anchor terminal is gone; the next worker-open opens a new generation')
+    absent, skipped = [], []
+    for member in [anchor, *group['members']]:
+        if not member.get('pane'):
+            continue
+        if member is not anchor:
+            if member.get('state') != 'ready' and member.get('publication_state') != 'done':
+                skipped.append(dict(allocation_id=member['allocation_id'],
+                                    reason='publication unresolved; finish it with worker-open or recover-start'))
+                continue
+            validate_record(root, backend, member)
+        item = backend.locate(member, inventory)
+        if item is None:
+            skipped.append(dict(allocation_id=member['allocation_id'], reason='terminal finished or removed'))
+            continue
+        if relocated(backend, member, item):
+            raise ValueError('a live member was moved; never relocate it: '+member['allocation_id'])
+        seen = document_visibility(inventory['document'], group, member)
+        if not all(seen.values()):
+            absent.append((member, seen))
+    if not absent:
+        return dict(reconciled=True, republished=[], skipped=skipped, group_key=group['key'],
+                    generation=group['generation'])
+    publications = []
+    for member, seen in absent:
+        publications.append(dict(allocation_id=member['allocation_id'], before=seen,
+                                 result=backend.publish(group, member)))
+    after = backend.inventory()
+    for member, _ in absent:
+        require_visible(after['document'], group, member)
+    backend.anchor_ok(anchor, backend.locate(anchor, after))
+    identity = secrets.token_hex(16)
+    body = dict(version=1, purpose='missing-layout-republication', owner=args.owner, target=backend.target,
+                group_key=group['key'], generation=group['generation'], space_name=space_name(group),
+                evidence=dict(path=str(evidence), sha256=digest), republished=publications, skipped=skipped)
+    path = Path(root)/'worker-spaces'/group['key']/('g'+str(group['generation']))/('republished-'+identity+'.json')
+    write_json(path, body, exclusive=True)
+    record = dict(id=identity, path=str(path), sha256=hashlib.sha256(read_bytes(path)).hexdigest())
+    group.setdefault('republications', []).append(record)
+    save_registry(root, registry)
+    return dict(reconciled=True, republished=[item['allocation_id'] for item in publications], skipped=skipped,
+                group_key=group['key'], generation=group['generation'], receipt=record)
+
+
 def reconcile_container(root,args):
+    if getattr(args,'report',False):
+        if any(getattr(args,name,None) is not None for name in ('group_key','generation','evidence')):
+            raise ValueError('group-reconcile --report takes only --owner and --hc-session')
+        return visibility_report(root,args)
+    if any(getattr(args,name,None) is None for name in ('group_key','generation','evidence')):
+        raise ValueError('group-reconcile needs --group-key, --generation and --evidence (or --report)')
     backend=adapter(args.owner,args)
     registry=read_registry(root)
     group=registry['groups'].get(args.group_key)
     if not group or group['creator_owner']!=args.owner or args.group_key!=group['key'] or group['key']!=group_key(args.owner,backend.target):
         raise ValueError('only the verified creator/controller can reconcile this group')
+    if group['state']=='ready' and isinstance(backend,Hc):
+        return republish_group(root,registry,group,backend,args)
     if group['target']!=backend.target or group['generation']!=args.generation or group['state']!='displaced':
         raise ValueError('reconciliation requires this exact displaced target/generation')
     evidence=Path(args.evidence)
