@@ -338,6 +338,40 @@ class QueueingTests(WorkerLedgerCase):
         self.assertEqual([item["body"] for item in self.facts(kind="ENV")], [envelope.read_text()])
 
 
+class CoslCommandTests(WorkerLedgerCase):
+    def cosl(self, *args, env=None):
+        return subprocess.run([sys.executable, "-I", "-B", str(COSL), *args], env=env or dict(os.environ), text=True,
+                              capture_output=True, timeout=30)
+
+    def test_creds_remove_deletes_the_attempt_file(self):
+        path = self.state / "creds" / f"{TASK}.1.json"
+        self.assertTrue(path.is_file())
+        done = self.cosl("creds", "--remove", "--task-id", TASK, "--attempt", "1")
+        self.assertEqual((done.returncode, json.loads(done.stdout)), (0, {"removed": True}), done.stderr)
+        self.assertFalse(path.exists())
+
+    def test_creds_refuses_a_work_boundary_before_any_aws_call(self):
+        self.config_path.write_text(json.dumps({**self.config, "transport": None, "boundary": "work"}))
+        env = dict(os.environ, PATH="/nonexistent")          # an aws CLI call would fail differently
+        done = self.cosl("creds", "--task-id", TASK, "--attempt", "2", env=env)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("boundary personal", done.stderr)
+        self.assertFalse((self.state / "creds" / f"{TASK}.2.json").exists())
+
+    def test_brief_prints_only_a_local_brief(self):
+        missing = self.cosl("brief", "--task-id", TASK, "--attempt", "1")
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("no read function", missing.stderr)
+        (self.tasks_root / TASK / "brief-1.md").write_text("the brief\n")
+        self.assertEqual(self.cosl("brief", "--task-id", TASK, "--attempt", "1").stdout, "the brief\n")
+
+    def test_identity_is_checked(self):
+        for task_id, attempt in (("XYZ", "1"), (TASK, "0"), (TASK, "1000")):
+            done = self.cosl("observe", "--task-id", task_id, "--attempt", attempt)
+            self.assertEqual(done.returncode, 1, (task_id, attempt))
+        self.assertFalse((self.state / "worker").exists())
+
+
 class AttemptCredentialTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

@@ -411,6 +411,7 @@ def parser():
     sub = cli.add_subparsers(dest="command", required=True)
     creds = sub.add_parser("creds", help="assume w.<task>.<n> from this host's base credential; write the 0600 file")
     _identity(creds)
+    creds.add_argument("--remove", action="store_true", help="delete the attempt's credential file (receive, retry)")
     brief = sub.add_parser("brief", help="print the attempt's brief (the task directory's brief-<n>.md)")
     _identity(brief)
     brief.add_argument("--task-dir", help="task directory holding brief-<n>.md (default COS_STATE_DIR/<task>)")
@@ -466,6 +467,11 @@ def main(argv=None):
                 raise Refused(f"{path} is not here; a remote worker gets its brief from the controller's dispatch "
                               "until briefs become blobs (M10): the worker role has no read function")
             sys.stdout.write(path.read_text(encoding="utf-8"))
+            return 0
+        if args.command == "creds" and args.remove:
+            import aws_creds
+            removed = aws_creds.remove_attempt_credentials(client.state_dir(), args.task_id, args.attempt)
+            print(json.dumps({"removed": removed}))
             return 0
         if args.command == "creds":
             import aws_creds
