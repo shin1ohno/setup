@@ -5,9 +5,17 @@
 
 # mcp is a per-OS split cookbook (macOS also renders Claude Desktop's config);
 # claude-code itself runs on both, so dispatch rather than naming one recipe.
-include_platform_cookbook "mcp"
+# work-claude (the work container on work-pro, claude-container.rb) skips it:
+# mcp registers every servers.yml server, personal stores included, and pulls
+# in awscli and a `sudo -- env` wrapper the container's sudo shim refuses. The
+# overlay writes that container's MCP config instead. `dig`, not
+# `node[:profile][:label]`: bin/test-claude-distribution evaluates this recipe
+# with a node that has no :profile.
+include_platform_cookbook "mcp" unless node.dig(:profile, :label) == "work-claude"
 
-claude_path = "#{node[:setup][:home]}/.local/bin/claude"
+# work-claude's image pins Claude Code at /usr/local/bin/claude (auto-updater
+# off), so the native installer below finds it and skips.
+claude_path = node.dig(:profile, :label) == "work-claude" ? "/usr/local/bin/claude" : "#{node[:setup][:home]}/.local/bin/claude"
 profile_dir = "#{node[:setup][:root]}/profile.d"
 
 # Remove legacy profile that aliases claude to mise shim

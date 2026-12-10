@@ -31,7 +31,7 @@
 # hand the profile over through the process environment, so the generator must
 # run without an `execute ... user` (see the gate below).
 
-excluded_labels = %w[air work-pro sh1-cloud]
+excluded_labels = %w[air work-pro sh1-cloud work-claude]
 mirror_hostnames = %w[mini pro-dev]
 mirror_user = "shin1ohno"
 

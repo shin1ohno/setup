@@ -19,6 +19,8 @@ include_recipe "common"
 
 ss = node[:session_search]
 return if ss[:skip]
+# work-claude has no systemd: the container's init runs the sweep instead.
+return if node.dig(:profile, :label) == "work-claude"
 
 ss_user = ss[:user]
 home = ss[:home]
