@@ -850,11 +850,83 @@ def native(argv, env=None, raw=False, timeout=10):
     return data.decode() if raw else json.loads(data)
 
 
+# Host-qualified controller ids (design 5898e407e00a4d22 M11). A personal Mac's client config carries
+# "owner_host": "mac.<name>" (cookbook cos-ledger-client, listed Macs only). Its controllers then own the
+# ledger as `mac.<name>/<local id>`: the local id is what the caller-context helper resolves (`hc:<ns>#<t>`,
+# `<socket>#<pane>`), so two hosts never share an owner id, a fresh-worker pane sentinel (U#PANE#<endpoint>)
+# or a lease key. `mac.<name>#<pane>` (no local endpoint) is accepted as a qualified id too; it is what the
+# control function's QUALIFIED_ENDPOINT also accepts. Without owner_host (pro-dev, every host today) ids stay
+# unqualified and nothing below changes them. Unqualified ids belong to the legacy controller host (pro-dev),
+# as lambda_handler.Caller.owns rules.
+OWNER_HOST = re.compile(r'mac\.[a-z][a-z0-9-]{0,30}')
+LEDGER_CONFIG_ENV = 'COS_LEDGER_CONFIG'
+LEDGER_CONFIG = '~/.config/cos-ledger/config.json'
+
+
+def owner_host(path=None):
+    """This host's owner qualifier, mac.<name>, from the ledger client config; None when it has none.
+
+    An absent or unreadable config, or one without owner_host, means None: today's unqualified ids. A config
+    that names owner_host is checked and refused (ValueError) unless it is a personal config whose
+    session_name is the same mac.<name>: a Mac must never fall back to unqualified ids by a typo."""
+    path = Path(path or os.environ.get(LEDGER_CONFIG_ENV) or LEDGER_CONFIG).expanduser()
+    try:
+        config = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(config, dict) or 'owner_host' not in config:
+        return None
+    host = config['owner_host']
+    if (not isinstance(host, str) or not OWNER_HOST.fullmatch(host) or config.get('boundary') != 'personal'
+            or config.get('session_name') != host):
+        raise ValueError('ledger config owner_host must be mac.<name>, equal to session_name, on a personal host')
+    return host
+
+
+def split_owner(owner):
+    """(qualifier, local id) of a controller id. qualifier is mac.<name> for a host-qualified id, else None;
+    the local id is None for the bare `mac.<name>#<pane>` form."""
+    if not isinstance(owner, str) or '#' not in owner:
+        raise ValueError('a controller owner id is <endpoint>#<pane>')
+    endpoint, _, pane = owner.rpartition('#')
+    head, slash, rest = endpoint.partition('/')
+    if OWNER_HOST.fullmatch(head):
+        if not pane:
+            raise ValueError('a host-qualified owner id needs a pane')
+        if not slash:
+            return head, None
+        if not rest or OWNER_HOST.fullmatch(rest.partition('/')[0]):
+            raise ValueError('a host-qualified owner id names one host and a local id')
+        return head, rest+'#'+pane
+    if OWNER_HOST.fullmatch(endpoint.split('/')[0]) or not pane:
+        raise ValueError('malformed controller owner id')
+    return None, owner
+
+
+def qualify_owner(local, host=None):
+    """The ledger owner id of a local controller id on this host (host: owner_host())."""
+    qualifier, _ = split_owner(local)
+    if qualifier is not None:
+        raise ValueError('the caller resolved an already host-qualified id')
+    return local if host is None else host+'/'+local
+
+
+def local_owner(owner, host=None):
+    """The local controller id of an owner that belongs to this host; ValueError for another host's id."""
+    qualifier, local = split_owner(owner)
+    if qualifier != host:
+        raise ValueError('controller owner %s belongs to %s, not this host (%s)'
+                         % (owner, qualifier or 'the legacy controller host', host or 'unqualified'))
+    if local is None:
+        raise ValueError('controller owner %s names no local endpoint on this host' % owner)
+    return local
+
+
 def caller_proof(owner):
     caller = Path(os.environ.get('COS_CALLER_CONTEXT',
                   '~/.agents/skills/herdr/caller-context.py')).expanduser()
     proof = native([sys.executable, str(caller), 'resolve'])
-    found = proof.get('owner') or (str(proof.get('socket', ''))+'#'+str(proof.get('pane_id', '')))
+    found = proof_owner(proof)
     if not proof.get('verified') or found != owner:
         raise ValueError('placement requires the verified controller owner')
     return proof
@@ -911,7 +983,10 @@ def resolve_helper_caller(mode):
 
 
 def proof_owner(proof):
-    return proof.get('owner') or (str(proof.get('socket', ''))+'#'+str(proof.get('pane_id', '')))
+    """The ledger owner id a caller proof stands for: the resolved local id, host-qualified on a Mac."""
+    local = proof.get('owner') or (str(proof.get('socket', ''))+'#'+str(proof.get('pane_id', '')))
+    host = owner_host()
+    return local if host is None else qualify_owner(local, host)
 
 
 ROUTE_BY_METHOD = {'hc-foreground-ancestry': ('hc', 'server'),
@@ -1022,7 +1097,7 @@ def snapshot_identity(snapshot):
 
 
 def controller_identity(target, owner):
-    endpoint, _, pane = owner.rpartition('#')
+    endpoint, _, pane = local_owner(owner, owner_host()).rpartition('#')
     if ((target['route'] == 'hc' and endpoint != 'hc:'+target['session'])
             or (target['route'] == 'herdr1' and not target['machine_id'] and endpoint != target['socket_or_core'])):
         raise ValueError('controller owner is not on the authority endpoint')
@@ -1191,7 +1266,8 @@ def requested_target(task, args, authority=None):
         status = native(['hc','server','status','--json'], env=dict(os.environ, HC_SESSION=session))
         target = dict(route=route,session=session,socket_or_core=status['core']['id'],machine_id=None)
     else:
-        target = dict(route=route,session=session,socket_or_core=task['owner'].rpartition('#')[0],machine_id=machine)
+        target = dict(route=route,session=session,
+                      socket_or_core=local_owner(task['owner'], owner_host()).rpartition('#')[0],machine_id=machine)
     if (route != target['route'] or session != target['session'] or machine != target['machine_id']):
         raise ValueError('requested helper target differs from recorded authority')
     if ('herdr1' if attempt.get('route','herdr') == 'herdr' else attempt['route']) != route:
@@ -1543,7 +1619,7 @@ def owned_tab(tab):
 class Herdr:
     def __init__(self, owner, session, machine, proof):
         self.owner, self.proof, self.machine = owner, proof, machine
-        socket, _, pane = owner.rpartition('#')
+        socket, _, pane = local_owner(owner, owner_host()).rpartition('#')
         if machine:
             profiles = native(['herdr', 'machine', 'list', '--json'])
             profile = [p for p in profiles if p.get('id') == machine and p.get('enabled')]
@@ -1664,7 +1740,7 @@ class Hc:
             raise ValueError('HC_SOCKET override is forbidden')
         self.owner, self.proof = owner, proof
         if (machine or proof.get('server') != session
-                or owner != 'hc:'+session+'#'+str(proof.get('terminal_id'))):
+                or local_owner(owner, owner_host()) != 'hc:'+session+'#'+str(proof.get('terminal_id'))):
             raise ValueError('hc namespace/controller differs from caller proof')
         self.env = dict(os.environ, HC_SESSION=session)
         self.controller = proof['terminal_id']
@@ -2389,9 +2465,15 @@ def controller_spaces(root, backend, inventory, quick=False):
     """
     controllers = {backend.controller} if backend.controller else set()
     records = _task_records(root) if quick else (read_bytes(path) for path in Path(root).glob('*/task.json'))
+    host = owner_host()
     for data in records:
         task = json.loads(data)
         owner = task.get('owner', '')
+        if host is not None:   # M11: only this host's own controllers are local; another host's id is skipped
+            try:
+                owner = local_owner(owner, host)
+            except ValueError:
+                continue
         prefix, _, identity = owner.rpartition('#')
         if ((backend.target['route'] == 'hc' and prefix == 'hc:'+backend.target['session'])
                 or (backend.target['route'] == 'herdr1' and prefix == backend.target['socket_or_core'])):
