@@ -159,5 +159,57 @@ assert set(opened)==set(closed),(opened,closed)
             tasks.envelope_bytes(file, [self.root])
 
 
+
+class BlobEnvelopeFileTest(unittest.TestCase):
+    """Ledger M10: a blob reference that is a symlink, oversize or corrupt is refused at receive, the lock is
+    released, and a stored blob is accepted (positive control)."""
+
+    setUp_fixture = fixtures.EnvelopeTest.setUp
+    call = fixtures.EnvelopeTest.call
+    mutate = fixtures.EnvelopeTest.mutate
+    start = fixtures.EnvelopeTest.start
+    envelope = fixtures.EnvelopeTest.envelope
+    bounded_receive = EnvelopeFileTest.bounded_receive
+
+    def setUp(self):
+        self.setUp_fixture()
+        import json
+        sys.path.insert(0, str(Path(tasks.__file__).parent))
+        import ledger_store
+        self.ledger_store = ledger_store
+        blob_dir = self.root / "cos-ledger" / "blobs"
+        config = self.root / "client-config.json"
+        config.write_text(json.dumps({"backend": "files", "ledger_root": str(self.root / "state"),
+                                      "blobs": {"store": "local", "dir": str(blob_dir), "limit": 64}}))
+        self.env["COS_LEDGER_CONFIG"] = str(config)
+        self.blobs = ledger_store.LocalBlobStore(blob_dir, 64)
+        self.start()
+
+    def receive_ref(self, digest, success=False):
+        return self.bounded_receive(self.envelope(artifacts=[str(self.evidence), "blob:sha256:" + digest]),
+                                    success=success)
+
+    def test_link_oversize_and_corrupt_blobs_are_refused_and_release_the_lock(self):
+        import hashlib
+        self.blobs.put(b"seed")
+        linked = b"linked bytes"
+        outside = self.root / "outside.bin"
+        outside.write_bytes(linked)
+        link = self.blobs.location(hashlib.sha256(linked).hexdigest())
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(outside)
+        big = b"b" * 65
+        path = self.blobs.location(hashlib.sha256(big).hexdigest())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(big)
+        corrupt = self.blobs.put(b"will be corrupted")
+        self.blobs.location(corrupt).write_bytes(b"was corrupted!!!!")
+        for digest in (hashlib.sha256(linked).hexdigest(), hashlib.sha256(big).hexdigest(), corrupt):
+            _stdout, stderr = self.receive_ref(digest)
+            self.assertIn("artifact blob is refused", stderr)
+        good = self.blobs.put(b"good evidence")
+        self.receive_ref(good, success=True)
+
+
 if __name__ == "__main__":
     unittest.main()
