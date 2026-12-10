@@ -213,14 +213,39 @@ def blob_store(root):
         config = ledger_store.read_client_config(path) or {}
         store = None
         if config.get("blobs") is not None and ledger_store.ledger_root_of(config) == Path(root).resolve():
-            store = ledger_store.open_blobs(config)
+            try:
+                store = ledger_store.open_blobs(config)
+            except ledger_store.ConfigError:
+                raise
+            except Exception as error:  # noqa: BLE001 - review N1: degrade, never a traceback
+                store = UnavailableBlobs(error)
         _BLOBS[key] = store
     return _BLOBS[key]
 
 
-def blob_reference(store, value, what):
-    """Resolve a `blob:sha256:<hex>` reference: the sha256 when the store serves verified bytes for it, else
-    ValueError naming what was refused (missing, corrupt, oversize, not a regular file, unreachable)."""
+class UnavailableBlobs:
+    """A configured blob store that could not be opened (an s3 option without its service fields, a denied host,
+    no credentials). Decision 6 holds: copies fail and are recorded, references are refused."""
+
+    kind = "unavailable"
+
+    def __init__(self, error):
+        self.reason = type(error).__name__ + ": " + " ".join(str(error).split())[:200]
+
+    def put(self, _data):
+        raise ledger_store.BlobError("blob store unavailable: " + self.reason)
+
+    put_file = put
+
+    def get(self, _sha):
+        raise ledger_store.BlobError("blob store unavailable: " + self.reason)
+
+
+def blob_reference(store, value, what, task, root):
+    """Resolve a `blob:sha256:<hex>` reference: the sha256 when the store serves verified bytes for it and the
+    blob is contained evidence of this task (ledger_store.contained_blob_shas: already in the record, or stored by
+    `inbox.py blob` for the live attempt after its containment check), else ValueError naming what was refused
+    (missing, corrupt, oversize, not a regular file, unreachable, not contained)."""
     sha = ledger_store.parse_blob_ref(value)
     try:
         store.get(sha)
@@ -228,6 +253,10 @@ def blob_reference(store, value, what):
         raise ValueError(f"{what} blob is refused: {value}: {error}") from None
     except Exception as error:  # noqa: BLE001 - ledger_model.Unavailable and friends: fail closed
         raise ValueError(f"{what} blob cannot be read: {value}: {type(error).__name__}") from None
+    roots = attempt_evidence_roots(task, root)   # main's containment roots, and its historical-context gate
+    if sha not in ledger_store.contained_blob_shas(task, task_path(root, task["id"]).parent, roots):
+        raise ValueError(f"{what} blob is not contained evidence of this attempt: {value}; store it with "
+                         "`inbox.py blob` from the task directory or the attempt's checkout")
     return sha
 
 
@@ -1082,7 +1111,7 @@ def check_file(path, task, root):
     it is accepted only when the store serves bytes that hash to it, and is recorded as the reference."""
     store = blob_store(root)
     if store is not None and ledger_store.parse_blob_ref(str(path)):
-        return str(path), blob_reference(store, str(path), "check file")
+        return str(path), blob_reference(store, str(path), "check file", task, root)
     roots = attempt_evidence_roots(task, root)
     if not path.is_absolute():
         raise ValueError("check file must be an absolute path")
@@ -1189,7 +1218,7 @@ def read_envelope(path, task, root, allow_deferred=False, stored=None):
         if not isinstance(value, str) or len(value) > 4096:
             raise ValueError("invalid evidence path")
         if blobs is not None and ledger_store.parse_blob_ref(value):
-            blob_reference(blobs, value, "artifact")
+            blob_reference(blobs, value, "artifact", task, root)
             return
         p = Path(value)
         if not p.is_absolute() or not p.is_file() or not any(p.resolve().is_relative_to(r) for r in roots):

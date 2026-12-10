@@ -650,10 +650,14 @@ def open_blobs(config, **remote):
     return ledger_client.open_blob_store(config, **remote)
 
 
-def read_regular(path, limit):
-    """The bytes of the regular file at path (resolved once, then opened without following a symlink), at
-    most limit of them; BlobError for anything else."""
+def read_regular(path, limit, roots=None):
+    """The bytes of the regular file at path (resolved once, then opened by descriptor without following a
+    symlink at any level), at most limit of them; BlobError for anything else. With roots, the resolved path must
+    lie inside one of them (main's containment rule for evidence), else BlobError."""
     resolved = Path(path).resolve(strict=True)
+    if roots is not None and not any(resolved.is_relative_to(Path(root)) for root in roots):
+        raise BlobError("blob source must be a regular file inside the task directory or the attempt's checkout "
+                        "or work root: %s" % resolved)
     with directory_fd(resolved.parent) as parent:
         if parent is None:
             raise BlobError("blob source directory vanished: %s" % resolved.parent)
@@ -684,6 +688,69 @@ def _read_at_most(descriptor, count):
     return b"".join(chunks)
 
 
+BLOB_PROVENANCE = "blob-refs-%d.jsonl"   # in the task directory, one line per `inbox.py blob` of that attempt
+BLOB_PROVENANCE_LIMIT = 256 * 1024
+
+
+def record_provenance(task_fd, attempt, entry):
+    """Append one provenance line ({"sha256", "file", "nonce", "at"}) to blob-refs-<attempt>.jsonl in the task
+    directory open at task_fd (0600, never through a link)."""
+    descriptor = os.open(BLOB_PROVENANCE % attempt, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW |
+                         os.O_CLOEXEC | os.O_NONBLOCK, 0o600, dir_fd=task_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise BlobError("the blob provenance file must be a regular file")
+        os.write(descriptor, (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"))
+    finally:
+        os.close(descriptor)
+
+
+def provenance_shas(task_dir, attempt, nonce, roots=None):
+    """The sha256s `inbox.py blob` recorded for this attempt and nonce after its containment check; an absent,
+    linked, oversize or unreadable file gives none. With roots, an entry counts only when the source path it
+    records lies inside one of them (the reader checks containment again rather than trust the writer)."""
+    try:
+        with directory_fd(Path(task_dir).absolute()) as directory:
+            if directory is None:
+                return set()
+            descriptor = os.open(BLOB_PROVENANCE % attempt, BLOB_FILE_FLAGS, dir_fd=directory)
+    except (OSError, ValueError):
+        return set()
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > BLOB_PROVENANCE_LIMIT:
+            return set()
+        raw = _read_at_most(descriptor, BLOB_PROVENANCE_LIMIT)
+    finally:
+        os.close(descriptor)
+    found = set()
+    for line in raw.decode("utf-8", "replace").splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not (isinstance(entry, dict) and entry.get("nonce") == nonce and
+                BLOB_SHA.fullmatch(str(entry.get("sha256")))):
+            continue
+        source = entry.get("file")
+        if roots is not None and not (isinstance(source, str) and Path(source).is_absolute() and
+                                      any(Path(source).is_relative_to(Path(root)) for root in roots)):
+            continue
+        found.add(entry["sha256"])
+    return found
+
+
+def contained_blob_shas(task, task_dir, roots=None):
+    """The blobs a reference of the task's live attempt may name (review B2): what the task record already holds
+    as contained evidence (task_evidence: check outputs, receive copies, earlier references) and what
+    `inbox.py blob` stored for this attempt after its containment check (provenance_shas)."""
+    found = {sha for _what, sha in task_evidence(task) if isinstance(sha, str)}
+    attempts = task.get("attempts") or []
+    if attempts:
+        found |= provenance_shas(task_dir, len(attempts), attempts[-1].get("nonce"), roots)
+    return found
+
+
 def task_blob_shas(task):
     """Every sha256 a task record can name a blob by: any 64-hex string in it (check sha256s, envelope sha256s,
     receive blob records) and every blob reference inside a string. Over-inclusive on purpose: the blob sweep
@@ -705,6 +772,26 @@ def task_blob_shas(task):
                 walk(item)
 
     walk(task)
+    return found
+
+
+def item_store_blob_shas(ledger):
+    """On an item-store ledger (SqliteStore: work-pro after M4w), every sha256 a FILE# item (imported evidence,
+    ledger_import.py) or a BLOB# item (BLOB#<sha256>/META) names; the C10 export (ledger_export.py) restores FILE#
+    files from the same blob directory, so the sweep must keep them. None for a files ledger. Raises when the
+    store cannot be read, so the sweep stops instead of deleting what it could not check."""
+    items = getattr(ledger, "items", None)
+    connection = getattr(items, "connection", None)
+    if items is None:
+        return None
+    if connection is None:
+        raise BlobError("the ledger's item store cannot be scanned for FILE#/BLOB# items")
+    found = set()
+    rows = connection.execute("SELECT pk, sk, body FROM items WHERE sk LIKE 'FILE#%' OR pk LIKE 'BLOB#%'")
+    for pk, sk, body in rows:
+        if pk.startswith("BLOB#") and BLOB_SHA.fullmatch(pk[len("BLOB#"):]):
+            found.add(pk[len("BLOB#"):])
+        found.update(re.findall(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", body or ""))
     return found
 
 

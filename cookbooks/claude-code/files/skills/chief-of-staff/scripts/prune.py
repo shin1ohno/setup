@@ -16,7 +16,8 @@ git cannot answer for is kept. Dry-run unless --apply.
 
 --blobs (ledger step M10) sweeps the local blob store instead: a blob that no task
 record names (ledger_store.task_blob_shas: check and envelope sha256s, receive blob
-records, blob:sha256 references) and that is older than --blob-grace-days goes. It
+records, blob:sha256 references), and on an item-store (SQLite) ledger no FILE# or
+BLOB# item names, and that is older than --blob-grace-days goes. It
 stops before removing anything when a task record cannot be read. Blob references
 are never read as paths, so a task's prune leaves blobs alone. Without the ledger
 client config's "blobs" option, or with the s3 store (whose expiry belongs to the
@@ -1442,8 +1443,16 @@ def sweep_blobs(ledger, blobs, *, apply, grace_days, now):
     if unreadable:
         return {"status": "error", "detail": "task records cannot be read; no blob was removed",
                 "unreadable": unreadable}
+    try:
+        items = ledger_store.item_store_blob_shas(ledger)
+    except Exception as error:  # noqa: BLE001 - an unreadable item store stops the sweep (fail closed)
+        return {"status": "error", "detail": "the item store cannot be read; no blob was removed: %s"
+                % type(error).__name__}
+    if items is not None:
+        referenced |= items   # FILE# and BLOB# items: imported evidence the C10 export restores (review B1)
     result = {"status": "ok", "apply": apply, "tasks": tasks, "blobs": 0, "referenced": 0, "young": 0,
-              "removed": [], "would_remove": [], "removed_bytes": 0, "strays": []}
+              "removed": [], "would_remove": [], "removed_bytes": 0, "strays": [],
+              "item_store_shas": None if items is None else len(items)}
     cutoff = now - grace_days * DAY
     for entry in blobs.entries():
         sha = entry["sha256"]
