@@ -163,8 +163,16 @@ class RoleSession:
                 self._session = cached
             else:
                 bounded = {} if timeout is None else {"timeout": max(0.1, timeout)}
-                base = self._base(self.profile, **bounded)
-                self._session = self._assume(base, self.role_arn, self.session_name, region=self.region,
-                                             **bounded)
-                self._save(self._session)
+                self._refresh(bounded)
         return self._session.credentials
+
+    def refresh(self, timeout=None):
+        """A new role session whatever the cache holds (the base credentials, then AssumeRole), cached like
+        any other. ledger_client doctor times it against the mirror's 2 s budget."""
+        self._refresh({} if timeout is None else {"timeout": max(0.1, timeout)})
+        return self._session.credentials
+
+    def _refresh(self, bounded):
+        base = self._base(self.profile, **bounded)
+        self._session = self._assume(base, self.role_arn, self.session_name, region=self.region, **bounded)
+        self._save(self._session)

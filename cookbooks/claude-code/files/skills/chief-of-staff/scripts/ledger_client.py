@@ -16,8 +16,17 @@ Pieces, each usable on its own:
   failure no request leaves the host until it has elapsed.
 - Outbox: <state>/outbox/<ns>-<pid>-<id>.json, one 0600 file per request, written atomically; drain()
   sends them in name order under flock(<state>/outbox/.lock). A request that the service refuses for good
-  (409, 422, 403) is parked under outbox/parked/ with the reason, so it never blocks the ones behind it.
-  Requests carry idempotent request ids, so a replay after a lost answer changes nothing on the service.
+  (409, 422, or a 403 from the handler) is parked under outbox/parked/ with the reason, so it never blocks the
+  ones behind it. So is an entry that the function answered with an internal error (500) or busy BUSY_PARK
+  times: it fails on its own content, not because the service is down. A 403 from the function URL's IAM
+  layer ({"Message": "Forbidden"}: clock skew, an expired session, IAM propagation) is retryable
+  (credentials_expired): it trips the breaker and the queue waits. Requests carry idempotent request ids, so
+  a replay after a lost answer changes nothing on the service.
+  Ordering assumption: entries of one task must reach the service in the order the files were written. The
+  outbox gives that by name (time_ns at queueing, then pid), which holds unless the wall clock steps back
+  between two writes or a parked entry is put back by hand. In those cases only a snapshot fallback can land
+  late, and the kernel refuses one that its event log has already passed (Conflict "mirror_stale",
+  ledger_core.plan_mirror), so the entry is parked and the service is never rolled back.
 - Mirror: the dual write (M6). The ledger seam calls mirror.task_saved(before, after) after each files
   write of a task; the files stay authoritative. The mirror queues one request, then drains the outbox
   within what is left of the process's 2 s network budget. It never raises and never prints: a service
@@ -69,7 +78,15 @@ class ConfigError(ValueError):
 
 
 class Forbidden(Exception):
-    """HTTP 403: the role may not call this function or operation."""
+    """HTTP 403 from the handler ({"error": "forbidden"}): the role may not call this function or operation."""
+
+
+class InternalError(model.Unavailable):
+    """HTTP 500 {"error": "internal"}: the handler failed on this request. Retryable like any network failure,
+    but drain() counts it per entry and parks an entry that keeps failing (a poison entry)."""
+
+    def __init__(self, detail="HTTP 500 internal"):
+        super().__init__("network", detail)
 
 
 def config_path():
@@ -170,8 +187,14 @@ def _bounded(work, seconds):
 def _error_for(status, body):
     """The seam's error for a non-200 function URL answer (lambda_handler.py's table)."""
     kind = body.get("error") if isinstance(body, dict) else None
+    if status == 403 and kind == "forbidden":
+        return Forbidden(body.get("detail") or "forbidden")
     if status == 403:
-        return Forbidden(body.get("detail") or body.get("Message") or "forbidden")
+        # Not the handler's answer: the function URL's IAM layer refused the signature ({"Message":
+        # "Forbidden"}) - clock skew, an expired or not yet propagated session. Design 12: queue and retry.
+        return model.Unavailable("credentials_expired", "HTTP 403 from the function URL")
+    if status == 500 and kind == "internal":
+        return InternalError()
     if status == 409:
         return model.Conflict(body.get("current_seq"), body.get("reason") or "conflict")
     if status == 422 and kind == "secret":
@@ -512,12 +535,14 @@ def drain(outbox, remote, breaker, *, deadline=None, blocking=False, clock=time.
             except model.Unavailable as error:
                 breaker.trip(error.kind)
                 summary["stopped"] = "unavailable:" + error.kind
-                if error.kind == "busy":
-                    # The kernel answers busy when a write kept failing its conditions; a condition that
-                    # fails every time (an index item the plan does not expect) must not hold the queue.
-                    entry["busy"] = entry.get("busy", 0) + 1
-                    if entry["busy"] >= BUSY_PARK:
-                        outbox.park(name, f"Unavailable: busy {entry['busy']} times")
+                # The kernel answers busy when a write kept failing its conditions, and the handler 500 when
+                # it failed on this request; either may fail every time for this entry (an index item the plan
+                # does not expect, a task the kernel cannot index), and such an entry must not hold the queue.
+                counter = "internal" if isinstance(error, InternalError) else "busy" if error.kind == "busy" else None
+                if counter:
+                    entry[counter] = entry.get(counter, 0) + 1
+                    if entry[counter] >= BUSY_PARK:
+                        outbox.park(name, f"Unavailable: {counter} {entry[counter]} times")
                         summary["parked"] += 1
                     else:
                         outbox.rewrite(name, entry)
@@ -654,8 +679,13 @@ class Mirror:
 # ---------------------------------------------------------------------------------------------------------
 # CLI
 
-def doctor(config_file=None, *, opener=urllib.request.urlopen, host=None, remote_factory=None, now=time.time):
-    """A report of the client's state; probes the read function when the backend is dual."""
+def doctor(config_file=None, *, opener=urllib.request.urlopen, host=None, remote_factory=None, now=time.time,
+           clock=time.monotonic):
+    """A report of the client's state; probes the read function when the backend is dual.
+
+    In dual mode it also times a full credential refresh (the AWS CLI's export-credentials, then STS
+    AssumeRole: what the first mirror of each hour pays) and the read, and reports them against the mirror's
+    PROCESS_BUDGET in "timing" (review N6). Credentials without a refresh (the inproc transport) report none."""
     report = {"config": str(config_file or config_path()), "state": str(state_dir())}
     try:
         config = read_config(config_file)
@@ -671,15 +701,43 @@ def doctor(config_file=None, *, opener=urllib.request.urlopen, host=None, remote
     try:
         remote_config(config, host)
         remote = (remote_factory or (lambda: open_remote(config, opener=opener, host=host)))()
-        started = now()
+        refresh = getattr(getattr(remote, "credentials", None), "refresh", None)
+        refresh_ms = None
+        if callable(refresh):
+            started = clock()
+            try:
+                refresh(timeout=REFRESH_PROBE_SECONDS)
+            except Exception as error:   # aws_creds.CredentialError, mapped as RemoteLedger.call maps it
+                kind = getattr(error, "kind", None)
+                if kind is None:
+                    raise
+                raise model.Unavailable({"denied": "unconfigured"}.get(kind, kind), str(error)) from None
+            finally:
+                refresh_ms = round((clock() - started) * 1000)
+                report["credential_refresh_ms"] = refresh_ms
+        started = clock()
         remote.head("0" * 16)
-        report.update({"reachable": True, "latency_ms": int((now() - started) * 1000)})
+        report.update({"reachable": True, "latency_ms": round((clock() - started) * 1000)})
+        report["timing"] = timing_line(refresh_ms, report["latency_ms"])
     except model.Unavailable as error:
         return {**report, "ok": False, "reachable": False, "error": f"unavailable:{error.kind}: {error}"}
     except (model.LedgerError, Forbidden) as error:
         return {**report, "ok": False, "reachable": True, "error": f"{type(error).__name__}: {error}"}
     report["ok"] = report["parked"] == 0
     return report
+
+
+REFRESH_PROBE_SECONDS = 30.0   # doctor measures the refresh unbounded by the mirror's budget, up to this
+
+
+def timing_line(refresh_ms, read_ms, budget_ms=int(PROCESS_BUDGET * 1000)):
+    """doctor's one-line verdict: does a credential refresh plus one request fit the mirror's budget?"""
+    if refresh_ms is None:
+        return f"credential refresh: none (fixed credentials); read {read_ms} ms of the {budget_ms} ms mirror budget"
+    total = refresh_ms + read_ms
+    verdict = "within" if total <= budget_ms else "OVER"
+    return (f"credential refresh {refresh_ms} ms + read {read_ms} ms = {total} ms: {verdict} the {budget_ms} ms "
+            f"mirror budget")
 
 
 def main(argv=None):

@@ -154,6 +154,13 @@ class RoleSessionTimeoutTests(unittest.TestCase):
         self.session().credentials()
         self.assertEqual(self.calls, [("base", {}), ("assume", {})])
 
+    def test_refresh_takes_a_new_session_even_when_the_cache_is_fresh(self):
+        self.session().credentials(timeout=1)
+        self.calls.clear()
+        self.session().refresh(timeout=2.5)
+        self.assertEqual(self.calls, [("base", {"timeout": 2.5}), ("assume", {"timeout": 2.5})])
+        self.assertEqual(stat.S_IMODE(self.cache.stat().st_mode), 0o600)
+
     def test_a_cached_session_needs_no_call_and_stays_private(self):
         first = self.session().credentials(timeout=1)
         self.calls.clear()
