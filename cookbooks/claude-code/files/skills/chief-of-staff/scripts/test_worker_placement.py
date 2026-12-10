@@ -3558,6 +3558,36 @@ class PlacementTest(unittest.TestCase):
         self.assertEqual(len([c for c in world.calls if c[:2]==['rpc','doc.set']]),calls)
         self.assertFalse(any('kill' in c or 'rm' in c or 'close' in c or 'stop' in c for c in world.calls))
 
+    def test_retirable_and_placement_prune_share_their_refusals(self):
+        """B1 (review e11d7ad4783b4811): on a real hc placement, tasks.py retirable lists the worker for
+        retirement only while placement-prune's own preconditions pass, and names the same refusal."""
+        import placement
+        world=self.world('hc');task=self.task('hc')
+        member=copy.deepcopy(self.open(task,'hc')['placement'])
+        current=tasks.read_task(self.root,task);current['state']='cancelled';tasks.save_task(self.root,current)
+        world.terminals[member['pane']].update(keep=False,status={'state':'done'})
+        def found(terminal):  # the argv root allow-list has its own tests (test_retirable T14)
+            if terminal.get('address')!=member['pane']: return None
+            return dict(root=self.root,task=tasks.read_task(self.root,task))
+        def row():
+            with patch.object(tasks,'worker_ledger_record',found):
+                rows=[r for r in tasks.retirable(self.owner,'fixture')['terminals'] if r['address']==member['pane']]
+            self.assertEqual(len(rows),1,rows);return rows[0]
+        before=len(world.calls)
+        self.assertEqual(row()['class'],'retire-now')
+        writes=[c for c in world.calls[before:] if c[:2]==['rpc','doc.set'] or (c[0]=='hc' and c[1] not in ('server','ls','get'))]
+        self.assertEqual(writes,[])
+        registry=placement.read_registry(self.root)
+        group=registry['groups'][member['group_key']]
+        group['generation']+=1;placement.save_registry(self.root,registry)
+        world.terminals[member['pane']]['state']='finished'
+        args=tasks.parser().parse_args(['placement-prune',task,'--owner',self.owner,'--hc-session','fixture'])
+        with self.assertRaises(ValueError) as refused:tasks.run(args,self.root)
+        blocked=row()
+        self.assertEqual(blocked['class'],'gate-blocked:prune')
+        self.assertIn(str(refused.exception),blocked['prune_refusal'])
+        self.assertEqual(tasks.read_task(self.root,task)['attempts'][-1]['placement'],member)
+
     def test_finished_anchor_is_never_pruned_as_an_ordinary_member(self):
         import placement
         world,task,worker=self.live_worker('hc');backend=self.authorization(task,'hc')['backend']
@@ -3566,6 +3596,51 @@ class PlacementTest(unittest.TestCase):
         world.terminals[anchor['pane']]['state']='finished';before=copy.deepcopy(world.doc)
         with self.assertRaises(ValueError):backend.prune_finished(group,anchor)
         self.assertEqual(world.doc,before)
+
+    def test_retirement_gate_table(self):
+        """T1: placement-prune and tasks.py retirable share one gate; each prune refusal is one row."""
+        import placement
+        def record(state, attempt_change=None, drop=(), **task_change):
+            attempt = dict(number=1, requested_model='opus', observed_model='claude-opus-5-5',
+                           effort='high', observed_effort='high', native_session=None,
+                           observed_session='0bd6908c-fed8-4dd0-9956-8ce05d7f695b',
+                           placement=dict(target=dict(route='hc'), role='worker', pane='t9'),
+                           helpers=[dict(ordinal=1, placement=dict(target=dict(route='hc'), role='helper', pane='t8'))])
+            attempt.update(attempt_change or {})
+            for key in drop:
+                attempt.pop(key)
+            task = dict(id='0123456789abcdef', state=state, envelope_receipt='abee6ffdab344386',
+                        worker_settled=True, attempts=[attempt])
+            task.update(task_change)
+            return task
+        refusals = [
+            ('running is not complete', record('running'), None, 'state'),
+            ('starting is not complete', record('starting'), None, 'state'),
+            ('queued is not complete', record('queued'), None, 'state'),
+            ('reviewing without a received envelope', record('reviewing', envelope_receipt=None), None, 'receive'),
+            ('reviewing with another observed model', record('reviewing', {'observed_model': 'claude-sonnet-5-5'}), None, 'observe'),
+            ('reviewing never observed', record('reviewing', {'observed_model': None}), None, 'observe'),
+            ('reviewing with another observed effort', record('reviewing', {'observed_effort': 'low'}), None, 'observe'),
+            ('needs-user not settled', record('needs-user', worker_settled=False), None, 'settle'),
+            ('needs-user without a native UUID', record('needs-user', {'observed_session': 'not-a-session'}), None, 'settle'),
+            ('no placement', record('accepted', drop=('placement',)), None, 'placement'),
+            ('placement on another route', record('accepted', {'placement': dict(target=dict(route='herdr1'), role='worker')}), None, 'placement'),
+            ('anchor allocation', record('cancelled', {'placement': dict(target=dict(route='hc'), role='anchor')}), None, 'placement'),
+            ('helper ordinal not recorded', record('accepted'), 2, 'placement'),
+        ]
+        for name, task, ordinal, reason in refusals:
+            with self.subTest(refused=name):
+                with self.assertRaises(placement.RetirementRefused) as caught:
+                    placement.retirement_gate(task, tasks.model_matches, ordinal)
+                self.assertEqual(caught.exception.reason, reason)
+        passes = [('reviewing, received and observed', record('reviewing'), None, 't9'),
+                  ('settled needs-user', record('needs-user'), None, 't9'),
+                  ('accepted', record('accepted'), None, 't9'),
+                  ('cancelled', record('cancelled'), None, 't9'),
+                  ('recorded helper', record('accepted'), 1, 't8')]
+        for name, task, ordinal, pane in passes:
+            with self.subTest(passes=name):
+                self.assertEqual(placement.retirement_gate(task, tasks.model_matches, ordinal)['placement']['pane'], pane)
 
     def test_saved_machine_cwd_receipt_and_no_local_fallback(self):
         world=self.world();task=self.task(kind='claude')

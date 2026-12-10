@@ -302,6 +302,11 @@ def parser():
     sweep.add_argument("--machine", type=nonempty)
     sweep.add_argument("--containers", action="store_true", help="Read-only retained group preview")
     sweep.add_argument("--adopt", action="store_true", help="Persist proven missing terminal identities")
+    retire = sub.add_parser("retirable", help="Read-only: retirement class and next command of every cos-* hc terminal")
+    retire.add_argument("--owner", required=True, type=nonempty, help="the asking controller's hc owner key")
+    retire.add_argument("--hc-session", required=True, type=nonempty)
+    retire.add_argument("--address", type=nonempty,
+                        help="classify only this terminal; the caller must resolve to --owner")
     reconcile=sub.add_parser('group-reconcile',help='Record explicit reconciliation of a displaced owned generation')
     reconcile.add_argument('--owner',required=True,type=nonempty)
     route=reconcile.add_mutually_exclusive_group(required=True)
@@ -1276,6 +1281,369 @@ def closable(args, root):
     return {"candidates": candidates, "adoptions": [c for c in candidates if c["adoption"]],
             "read_only": not args.adopt,
             "note": "Recheck owner, terminal identity and idle/done immediately before closing."}
+
+
+# Retirement of hc workers (references/hc-route.md "Cleanup"). `retirable` starts from hc, not from
+# the ledger: one `hc ls --all --json`, one `hc get --json` per cos-* terminal, and only the task each
+# terminal's argv names (COS_STATE_DIR, COS_WORKER_TASK_ID, written by placement.sanitized).
+RETIRE_CLASSES = ("retire-now", "retire-finished", "retire-outside")
+SETTLED_STATUSES = ("done", "idle")
+OUTSIDE_OUTCOMES = ("accepted", "cancelled")
+OUTSIDE_FORBIDDEN_LABELS = ("cos.allocation", "herdr.tab", "cos.role")
+HC_OWNER = re.compile(r"hc:([A-Za-z0-9_.-]+)#(t[0-9a-z]+)")
+INSPECT = "inspect; do not retire"
+SCRIPTS = Path(__file__).resolve().parent
+SAFE_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-][A-Za-z0-9_@%+=:,./#-]*")
+
+
+def word(value):
+    """Shell word: owner keys such as hc:default#t4t stay readable, anything else is quoted."""
+    value = str(value)
+    return value if SAFE_WORD.fullmatch(value) else shlex.quote(value)
+
+
+def hc_owner(owner):
+    """(namespace, address) of an hc owner key hc:<namespace>#<address>, else None."""
+    match = HC_OWNER.fullmatch(owner) if isinstance(owner, str) else None
+    return (match.group(1), match.group(2)) if match else None
+
+
+def worker_environment(argv):
+    """The KEY=VALUE assignments an `env` launcher sets before the program (placement.sanitized)."""
+    if not isinstance(argv, list) or not argv or not isinstance(argv[0], str) or Path(argv[0]).name != "env":
+        return {}
+    found, index = {}, 1
+    while index < len(argv) and isinstance(argv[index], str):
+        if argv[index] == "-u":
+            index += 2
+            continue
+        match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", argv[index], re.S)
+        if not match:
+            break
+        found[match.group(1)] = match.group(2)
+        index += 1
+    return found
+
+
+def allowed_root(value):
+    """A ledger root a worker's argv names, if it resolves inside ~/.local/state/; else None."""
+    if not isinstance(value, str) or not value.startswith("/"):
+        return None
+    try:
+        resolved = Path(value).resolve(strict=True)
+        base = (Path.home() / ".local" / "state").resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return resolved if base in resolved.parents and resolved.is_dir() else None
+
+
+def worker_ledger_record(terminal):
+    """(root, task) named by a worker terminal's argv, or None when it names none it may read."""
+    env = worker_environment(terminal.get("argv"))
+    task_id = env.get("COS_WORKER_TASK_ID")
+    root = allowed_root(env.get("COS_STATE_DIR"))
+    if root is None or not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
+        return None
+    path = root / task_id / "task.json"
+    try:
+        task = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    except (OSError, ValueError):
+        return None
+    return dict(root=root, task=task) if isinstance(task, dict) and task.get("id") == task_id else None
+
+
+def same_allocation(terminal, attempt, member, root, task_id, session, core):
+    """The terminal is the latest attempt's recorded hc allocation: pane, created_ms, name, root, core."""
+    target = member.get("target") or {}
+    receipt = member.get("creation_receipt")
+    return (attempt.get("route") == "hc" and target.get("route") == "hc"
+            and target.get("session") == session and target.get("socket_or_core") == core
+            and member.get("core_id", core) == core
+            and member.get("pane") == terminal.get("address")
+            and type(member.get("created_ms")) is int and member.get("created_ms") == terminal.get("created_ms")
+            and member.get("agent_name") == terminal.get("name") and attempt.get("agent") == terminal.get("name")
+            and isinstance(receipt, str) and Path(receipt).parent.parent.resolve() == root / task_id)
+
+
+def retirement_reason(task, matches=model_matches):
+    """None when the shared retirement gate passes, else the reason it names."""
+    try:
+        placement.retirement_gate(task, matches)
+    except placement.RetirementRefused as refusal:
+        return refusal.reason
+    except (KeyError, TypeError, IndexError, AttributeError):
+        return "placement"
+    return None
+
+
+def clearing_step(reason, task, root):
+    """The ledger step that clears a gate refusal (plan section 3, gate-blocked).
+
+    A queued, running or retry task with no envelope on disk has no step that clears it: its idle
+    worker may be waiting on an inbox question, so the row says inspect, and cancelling the task is
+    an owner decision, never a printed command (review N1).
+    """
+    if reason != "state":
+        return reason
+    if task.get("state") == "starting":
+        return "recover-start"
+    attempts = task.get("attempts") or [{}]
+    number = attempts[-1].get("number") or len(attempts)
+    if (root / task["id"] / ("envelope-%s.json" % number)).is_file():
+        return "receive"
+    return "inspect"
+
+
+def ledger_command(root, *argv):
+    return "COS_STATE_DIR=%s python3 %s %s" % (word(root), word(SCRIPTS / "tasks.py"), " ".join(word(a) for a in argv))
+
+
+def step_command(step, task, owner, root):
+    task_id = task["id"]
+    number = ((task.get("attempts") or [{}])[-1]).get("number") or 1
+    commands = {
+        "recover-start": ("recover-start", task_id, "--owner", owner),
+        "receive": ("receive", task_id, "--owner", owner, "--file", str(root / task_id / ("envelope-%s.json" % number))),
+        "observe": ("observe", task_id, "--owner", owner, "--transcript", "<worker transcript>"),
+        "settle": ("settle", task_id, "--owner", owner, "--evidence", "<evidence>", "--note", "<why>"),
+    }
+    if step == "inspect":
+        return "%s: task %s is %s and its worker may still be needed; cancelling it is an owner decision" % (
+            INSPECT, task_id, task.get("state"))
+    return ledger_command(root, *commands[step]) if step in commands else INSPECT
+
+
+def retire_command(task_id, owner, session, address):
+    return "bash %s %s %s %s %s" % (word(SCRIPTS / "retire-worker.sh"), task_id, word(owner), word(session), word(address))
+
+
+def classify_terminal(terminal, caller, session, core, states, found, matches=model_matches):
+    """One class of plan section 3 for one hc terminal. Pure: no hc call, no file access.
+
+    terminal: `hc get --json` of it; caller: the asking controller's owner key; session: the hc
+    namespace; core: its current core id; states: address -> state for every local terminal of
+    `hc ls --all`; found: worker_ledger_record(terminal) (dict(root, task)) or None.
+    """
+    labels = terminal.get("labels") if isinstance(terminal.get("labels"), dict) else {}
+    status = terminal.get("status")
+    status = status.get("state") if isinstance(status, dict) else status
+    name = terminal.get("name")
+    address = terminal.get("address")
+    row = dict(address=address, name=name, hc_state=terminal.get("state"), hc_status=status,
+               parent=terminal.get("parent"), created_ms=terminal.get("created_ms"),
+               since_ms=terminal.get("finished_ms") or terminal.get("status_ms") or terminal.get("created_ms"),
+               labels={key: value for key, value in labels.items() if key.startswith("cos.")},
+               root=None, task_id=None, task_state=None, owner=None, owner_state=None, gate=None)
+
+    def result(kind, command=None):
+        row["class"], row["next"] = kind, command
+        return row
+
+    if not isinstance(name, str) or not name.startswith("cos-") or terminal.get("keep") is not False:
+        return result("not-cos")
+    if name.startswith("cos-anchor-") or labels.get("cos.role") == "anchor":
+        return result("anchor")
+    if terminal.get("state") not in ("live", "finished"):
+        return result("ambiguous", INSPECT)
+    if terminal.get("state") == "live" and status not in SETTLED_STATUSES:
+        return result("working")
+    mine = hc_owner(caller)
+    if labels.get("cos.ledger") == "outside":
+        row.update(task_id=labels.get("cos.task"), owner=caller)
+        if any(key in labels for key in OUTSIDE_FORBIDDEN_LABELS):
+            return result("ambiguous", INSPECT)
+        parent = terminal.get("parent")
+        own_outside = bool(mine) and mine[0] == session and parent == mine[1]
+        if not own_outside:
+            row.update(owner=None, owner_state=states.get(parent) or "absent")
+            if row["owner_state"] == "live":
+                return result("foreign")
+            return result("orphan", "inspect; outside the ledger there is no takeover: parent %s is %s"
+                          % (parent, row["owner_state"]))
+        if labels.get("cos.outcome") in OUTSIDE_OUTCOMES:
+            return result("retire-outside", "bash %s --outside %s %s %s" % (
+                word(SCRIPTS / "retire-worker.sh"), word(caller), word(session), word(address)))
+        return result("outside-open", "HC_SESSION=%s hc label %s cos.outcome=accepted" % (word(session), word(address)))
+    if not found:
+        return result("unrecorded")
+    root, task = found["root"], found["task"]
+    attempts = task.get("attempts") if isinstance(task.get("attempts"), list) else []
+    attempt = attempts[-1] if attempts and isinstance(attempts[-1], dict) else {}
+    member = attempt.get("placement") if isinstance(attempt.get("placement"), dict) else {}
+    row.update(root=str(root), task_id=task.get("id"), task_state=task.get("state"), owner=task.get("owner"))
+    if not same_allocation(terminal, attempt, member, root, task.get("id"), session, core):
+        return result("ambiguous", INSPECT)
+    reason = retirement_reason(task, matches)
+    row["gate"] = reason or "pass"
+    if task.get("owner") != caller:
+        theirs = hc_owner(task.get("owner"))
+        same_core = bool(theirs) and theirs[0] == session
+        row["owner_state"] = (states.get(theirs[1]) or "absent") if same_core else "unknown"
+        if same_core and row["owner_state"] != "live":
+            return result("orphan", "COS_STATE_DIR=%s python3 %s --from %s --to %s --include-retirement-due "
+                          "--note %s --dry-run" % (word(root), word(SCRIPTS / "takeover.py"), word(task["owner"]),
+                                                   word(caller), word("<owner decision file>")))
+        return result("foreign")
+    row["owner_state"] = states.get(mine[1]) if mine else None
+    if reason:
+        step = clearing_step(reason, task, root)
+        return result("gate-blocked:" + step, step_command(step, task, caller, root))
+    command = retire_command(task["id"], caller, session, address)
+    return result("retire-finished" if terminal.get("state") == "finished" else "retire-now", command)
+
+
+def hc_inventory(session, address=None, seen=None):
+    """Read-only hc view: core id, every local terminal's state, and `hc get` of the cos-* ones.
+
+    seen, when given, keeps every answer by its argv, as JSON text, for SnapshotHc to reuse.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    if "HC_SOCKET" in os.environ:
+        raise ValueError("HC_SOCKET override is forbidden")
+    env = dict(os.environ, HC_SESSION=session)
+    seen = {} if seen is None else seen
+
+    def call(*argv):
+        answer = placement.native(["hc", *argv], env=env)
+        seen[argv] = json.dumps(answer)
+        return answer
+
+    core = call("server", "status", "--json")["core"]["id"]
+    listed = call("ls", "--all", "--json")
+    if (not isinstance(listed, dict) or listed.get("hidden_finished") != 0
+            or not isinstance(listed.get("terminals"), list)):
+        raise ValueError("incomplete hc terminal list")
+    states, names = {}, {}
+    for item in listed["terminals"]:
+        key = item.get("address") if isinstance(item, dict) else None
+        if not isinstance(key, str) or "/" in key:
+            continue
+        if key in states:
+            raise ValueError("duplicate hc terminal address")
+        states[key], names[key] = item.get("state"), item.get("name")
+    if address is not None:
+        if address not in states:
+            raise ValueError("terminal %s is not in the hc list" % address)
+        wanted = [address]
+    else:
+        wanted = sorted(key for key, value in names.items() if isinstance(value, str) and value.startswith("cos-"))
+    with ThreadPoolExecutor(max_workers=max(1, min(8, len(wanted)))) as pool:
+        details = list(pool.map(lambda key: call("get", "--json", key), wanted))
+    for key, detail in zip(wanted, details):
+        if (not isinstance(detail, dict) or detail.get("address") != key or detail.get("state") != states[key]
+                or detail.get("name") != names[key]):
+            raise ValueError("hc terminal %s changed while it was listed" % key)
+    return dict(core=core, states=states, details=details)
+
+
+class SnapshotHc(placement.Hc):
+    """placement.Hc for retirable's prune check: reads only, each answered once per run.
+
+    Every hc call is `server status`, `ls --all` or `get --json`; any other verb raises before hc
+    runs, and retirable never calls prune_finished or publish, the only document writers. Answers
+    retirable already read are reused (one snapshot, as the classes are). The owner key names the
+    controller whose groups are checked; reads need no caller proof (retire-worker.sh verifies the
+    caller with --address before it kills anything).
+    """
+    READS = (("server", "status"), ("ls", "--all"), ("get", "--json"))
+
+    def __init__(self, owner, session, seen):
+        mine = hc_owner(owner)
+        if not mine or mine[0] != session:
+            raise ValueError("the prune check needs an hc owner in this namespace")
+        self.seen = seen
+        super().__init__(owner, session, None, dict(server=session, terminal_id=mine[1]))
+
+    def call(self, *args):
+        if tuple(args[:2]) not in self.READS:
+            raise ValueError("retirable's prune check is read-only: refused hc %s" % args[0])
+        if args not in self.seen:
+            self.seen[args] = json.dumps(placement.native(["hc", *args], env=self.env))
+        return json.loads(self.seen[args])
+
+
+def prune_blocked(row, error, member=None):
+    """Turn a retire-now/retire-finished row into gate-blocked:prune with the refusal placement-prune would make."""
+    refusal = "%s: %s" % (type(error).__name__, error)
+    hint = ""
+    if isinstance(member, dict) and member.get("group_key") and member.get("generation"):
+        hint = "; for a displaced or missing group: group-reconcile --group-key %s --generation %s (hc-route.md)" % (
+            member["group_key"], member["generation"])
+    row.update({"class": "gate-blocked:prune", "gate": "prune", "prune_refusal": refusal[:300],
+                "next": "%s: placement-prune would refuse (%s)%s" % (INSPECT, refusal[:300], hint)})
+
+
+def prune_check(candidates, owner, session, seen):
+    """Run placement-prune's read-only preconditions on each (row, found) candidate (review B1).
+
+    The same placement.py code placement-prune runs before it mutates: prune_preconditions, then
+    Hc.prune_check (identity, not finished-ness: retire-worker.sh kills a live worker first) and
+    Hc.prune_tab on the document. Any refusal, or a backend that cannot be read, makes the row
+    gate-blocked:prune, so the hook and the printed commands never name a retire that must fail.
+    The inventory and document are read once, and the ledger scan and registry once per root.
+    """
+    try:
+        backend = SnapshotHc(owner, session, seen)
+        inventory = backend.inventory()
+        document = placement.document_shape(inventory["document"])
+    except Exception as error:  # noqa: BLE001 - any failure leaves no row retirable (fails closed)
+        for row, _ in candidates:
+            prune_blocked(row, error)
+        return
+    spaces, registries = {}, {}
+    for row, found in candidates:
+        attempts = found["task"].get("attempts") or [{}]
+        member = attempts[-1].get("placement") if isinstance(attempts[-1], dict) else None  # for the hint only
+        try:
+            root = found["root"]
+            if root not in spaces:
+                spaces[root] = placement.controller_spaces(root, backend, inventory, quick=True)
+            if root not in registries:
+                registries[root] = placement.read_registry(root)
+            _, member, _, _, _, _ = placement.prune_preconditions(
+                root, found["task"], lambda: backend, model_matches, inventory=inventory, spaces=spaces[root],
+                registry=registries[root])
+            backend.prune_check(member, finished=False)
+            backend.prune_tab(document, member)
+        except Exception as error:  # noqa: BLE001 - a refusal of any kind keeps the row out of retirement
+            prune_blocked(row, error, member)
+
+
+def retirable(owner, session, address=None):
+    """Read-only retirement classes of every cos-* hc terminal (plan 87a217115737471b, section 3).
+
+    No lock and no write. Any hc error raises (fails closed: no candidates). With `address`, only
+    that terminal is classified, and the caller must resolve to `owner` through the managed
+    caller-context helper (retire-worker.sh's check; COS_CALLER_CONTEXT is refused, review N4).
+    A retire-now or retire-finished row whose placement-prune would refuse is gate-blocked:prune.
+    """
+    if address is not None:
+        mine = hc_owner(owner)
+        if not mine or mine[0] != session:
+            raise ValueError("retirable --address requires an hc owner in --hc-session")
+        proof = placement.resolve_helper_caller("resolve")
+        if (placement.proof_owner(proof) != owner or proof.get("server", session) != session
+                or str(proof.get("terminal_id", mine[1])) != mine[1]):
+            raise ValueError("caller proof names another hc terminal")
+    seen = {}
+    inventory = hc_inventory(session, address, seen)
+    rows, candidates = [], []
+    for detail in inventory["details"]:
+        found = worker_ledger_record(detail)
+        row = classify_terminal(detail, owner, session, inventory["core"], inventory["states"], found)
+        if address is not None or row["class"] != "not-cos":
+            rows.append(row)
+        if row["class"] in ("retire-now", "retire-finished"):
+            candidates.append((row, found))
+    if candidates:
+        prune_check(candidates, owner, session, seen)
+    counts = {}
+    for row in rows:
+        counts[row["class"]] = counts.get(row["class"], 0) + 1
+    return {"owner": owner, "hc_session": session, "core": inventory["core"], "read_only": True,
+            "terminals": rows, "counts": counts,
+            "retire": [row for row in rows if row["class"] in RETIRE_CLASSES],
+            "note": "Classes are a snapshot; retire-worker.sh re-reads hc right before hc kill."}
 
 
 LINEAR_STATES = ("Todo", "In Progress", "In Review", "Done", "Canceled")
@@ -2339,6 +2707,8 @@ def run(args, root):
         return linear_audit(root, args.owner)
     if args.command == "closable":
         return closable(args, root)
+    if args.command == "retirable":
+        return retirable(args.owner, args.hc_session, args.address)
     if args.command == 'group-reconcile':
         return placement.reconcile_container(root,args)
     if args.command == 'group-restore':
@@ -4114,7 +4484,10 @@ def main(argv=None):
         store = ledger_at(root)
         # Readers never create or chmod the lock file and never write the ledger.
         readers = {"linear-audit", "project-get", "inbox", "prs"}
-        if (args.command in readers or (args.command == 'closable' and args.containers and not args.adopt)) and not store.lock_exists():
+        if args.command == "retirable":
+            # Reads hc and the task files its terminals name, in any root: no lock is opened.
+            result = run(args, root)
+        elif (args.command in readers or (args.command == 'closable' and args.containers and not args.adopt)) and not store.lock_exists():
             result = run(args, root)
         elif args.command in readers or (args.command == "closable" and not args.adopt):
             # Even chmod/open-for-write of .lock is forbidden for a read-only sweep.
