@@ -26,6 +26,14 @@
         "lxc"
       ]
     },
+    "cos-ledger-client": {
+      "cardinality": "n",
+      "movable": false,
+      "params": {},
+      "platforms": [
+        "lxc"
+      ]
+    },
     "dev-workstation": {
       "cardinality": "n",
       "movable": false,

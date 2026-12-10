@@ -52,6 +52,15 @@ import subprocess
 import sys
 import time
 
+try:
+    import ledger_store
+except ModuleNotFoundError as error:  # run with -I, or loaded by path: the module beside this file
+    if error.name != "ledger_store":
+        raise
+    spec = importlib.util.spec_from_file_location("ledger_store", Path(__file__).with_name("ledger_store.py"))
+    ledger_store = importlib.util.module_from_spec(spec)
+    sys.modules["ledger_store"] = ledger_store
+    spec.loader.exec_module(ledger_store)
 
 DEADLINE = 600
 MARGIN = 30
@@ -102,7 +111,12 @@ class Env:
 
 
 def state_root():
-    return Path(os.environ.get("COS_STATE_DIR", "~/.local/state/chief-of-staff")).expanduser().resolve()
+    return ledger_store.default_root()
+
+
+def state_store():
+    """The ledger store (ledger_store.open reads <root>/config.json)."""
+    return ledger_store.open(state_root())
 
 
 def owner_key(owner):
@@ -144,23 +158,23 @@ def ledger(argv):
         return tasks.run(args, root)
 
 
-def read_task(root, task_id):
+def read_task(store, task_id):
     if not re.fullmatch(r"[0-9a-f]{16}", task_id or ""):
         raise ValueError("invalid task ID")
-    return json.loads((root / task_id / "task.json").read_text(encoding="utf-8"))
+    return store.read_task(task_id)
 
 
-def armed_entries(root):
+def armed_entries(store):
     """(task, entry) for every ledger pull request opened through `open`; task files without one are skipped
     from their bytes, so a sweep over a large ledger parses only the few files that can match."""
     found = []
     try:
-        names = sorted(os.listdir(root))
+        names = store.task_names()
     except OSError:
         return found
     for name in names:
         try:
-            raw = (root / name / "task.json").read_bytes()
+            raw = store.read_task_bytes(name)
         except OSError:
             continue
         if b'"deadline_at"' not in raw:
@@ -177,16 +191,16 @@ def armed_entries(root):
     return found
 
 
-def open_entries(root):
+def open_entries(store):
     """(task, entry) for every ledger pull request with neither a merge nor a close record."""
     found = []
     try:
-        names = sorted(os.listdir(root))
+        names = store.task_names()
     except OSError:
         return found
     for name in names:
         try:
-            raw = (root / name / "task.json").read_bytes()
+            raw = store.read_task_bytes(name)
         except OSError:
             continue
         if b'"pr"' not in raw:
@@ -203,10 +217,10 @@ def open_entries(root):
     return found
 
 
-def activation_time(root):
+def activation_time(store):
     """The gate's activation time, or None: armed pull requests recorded earlier are only reported."""
     try:
-        record = json.loads((root / "pr-gate-activation.json").read_text(encoding="utf-8"))
+        record = json.loads(store.read_root_text("pr-gate-activation.json"))
         return epoch(record["activated_at"])
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
@@ -324,16 +338,10 @@ def branch_deleted(env, repo, branch, cwd=None):
     return code != 0 and ("404" in err or "Not Found" in err)
 
 
-def notify(root, owner, record):
+def notify(store, owner, record):
     """Append one event that wakes the owner's watch.py run."""
-    directory = root / "watchers"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = directory / (owner_key(owner) + ".pr-events.jsonl")
-    descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        os.write(descriptor, (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
-    finally:
-        os.close(descriptor)
+    store.append_watcher(owner_key(owner) + ".pr-events.jsonl",
+                         (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
 def journal(owner, text):
@@ -343,7 +351,7 @@ def journal(owner, text):
         pass
 
 
-def record_merged(env, task, entry, pr, cwd, root, by, events):
+def record_merged(env, task, entry, pr, cwd, store, by, events):
     sha = (pr.get("mergeCommit") or {}).get("oid") or ""
     if not SHA.fullmatch(sha):
         return None
@@ -354,11 +362,11 @@ def record_merged(env, task, entry, pr, cwd, root, by, events):
     journal(task["owner"], "PR window: merged %s at %s; task %s" % (entry["url"], sha[:12], task["id"]))
     action = {"action": "merged", "url": entry["url"], "task": task["id"], "sha": sha, "by": by}
     if events:
-        notify(root, task["owner"], dict(action, at=iso(env.now())))
+        notify(store, task["owner"], dict(action, at=iso(env.now())))
     return action
 
 
-def close(env, task, entry, reason, cwd, root, events):
+def close(env, task, entry, reason, cwd, store, events):
     """Close the pull request, keeping its branch, then record pr-closed. None when GitHub did not close it."""
     comment = ("Chief of Staff PR window: closed (%s). Branch %s is kept; a retry opens a new pull request."
                % (reason, entry["branch"]))
@@ -367,7 +375,7 @@ def close(env, task, entry, reason, cwd, root, events):
     if after is None:
         return None
     if after["state"] == "MERGED":
-        return record_merged(env, task, entry, after, cwd, root, "owner" if entry["merge_mode"] == "owner"
+        return record_merged(env, task, entry, after, cwd, store, "owner" if entry["merge_mode"] == "owner"
                              else "controller", events)
     if after["state"] != "CLOSED":
         return None
@@ -378,11 +386,11 @@ def close(env, task, entry, reason, cwd, root, events):
             % (entry["url"], reason, entry["branch"], task["id"]))
     action = {"action": "closed", "url": entry["url"], "task": task["id"], "reason": reason}
     if events:
-        notify(root, task["owner"], dict(action, at=iso(env.now())))
+        notify(store, task["owner"], dict(action, at=iso(env.now())))
     return action
 
 
-def record_external(env, task, entry, pr, root, events):
+def record_external(env, task, entry, pr, store, events):
     """Record a pull request closed outside the gate (by a person, or by a gate run that died before its record),
     so it leaves the armed set and the controller learns of it."""
     head = pr.get("headRefOid") if SHA.fullmatch(pr.get("headRefOid") or "") else entry["head"]
@@ -392,12 +400,12 @@ def record_external(env, task, entry, pr, root, events):
             % (entry["url"], entry["branch"], task["id"]))
     action = {"action": "closed", "url": entry["url"], "task": task["id"], "reason": "external"}
     if events:
-        notify(root, task["owner"], dict(action, at=iso(env.now())))
+        notify(store, task["owner"], dict(action, at=iso(env.now())))
     return action
 
 
-def find_entry(root, task_id, url):
-    task = read_task(root, task_id)
+def find_entry(store, task_id, url):
+    task = read_task(store, task_id)
     entry = next((e for e in task.get("pr") or [] if e.get("url") == url), None)
     if entry is None or not entry.get("deadline_at"):
         raise ValueError("no pull request opened through the PR window gate is recorded at " + url)
@@ -408,11 +416,11 @@ def guard(env, task_id, url, out=None):
     """Poll until the pull request is merged or closed; returns the exit code (3: gave up, sweep is the
     backstop)."""
     out = out or sys.stdout
-    root = state_root()
-    cwd = str(root / task_id)
+    store = state_store()
+    cwd = str(store.entry_dir(task_id))
     required = None
     while True:
-        task, entry = find_entry(root, task_id, url)
+        task, entry = find_entry(store, task_id, url)
         if "merge" in entry or "closed" in entry:
             print(json.dumps({"guard": "recorded", "url": url}), file=out, flush=True)
             return 0
@@ -430,9 +438,9 @@ def guard(env, task_id, url, out=None):
         print(json.dumps({"guard": action, "why": why, "url": url, "at": iso(now)}), file=out, flush=True)
         try:
             if action == "gone":
-                record_external(env, task, entry, pr, root, True)
+                record_external(env, task, entry, pr, store, True)
                 return 0
-            if act(env, task, entry, pr, action, why, cwd, root):
+            if act(env, task, entry, pr, action, why, cwd, store):
                 return 0
         except ValueError as error:
             # A sweep may have recorded the same pull request first; the next pass reads its record.
@@ -440,13 +448,13 @@ def guard(env, task_id, url, out=None):
         env.sleep(POLL)
 
 
-def act(env, task, entry, pr, action, why, cwd, root):
+def act(env, task, entry, pr, action, why, cwd, store):
     """Carry out one guard decision; True once a merge or close is recorded."""
     if action == "record-merged":
-        return bool(record_merged(env, task, entry, pr, cwd, root,
+        return bool(record_merged(env, task, entry, pr, cwd, store,
                                   "owner" if entry["merge_mode"] == "owner" else "controller", True))
     if action == "close":
-        return bool(close(env, task, entry, why, cwd, root, True))
+        return bool(close(env, task, entry, why, cwd, store, True))
     if action == "merge":
         subject = "%s (#%s)" % (pr.get("title") or entry["branch"], entry["number"])
         env.run(["gh", "pr", "merge", str(entry["number"]), "--repo", entry["repo"], "--squash", "--subject",
@@ -454,17 +462,17 @@ def act(env, task, entry, pr, action, why, cwd, root):
         # A merge call that failed or timed out merged nothing: only a MERGED readback is recorded.
         after = view(env, entry["repo"], entry["number"], cwd)
         if after is not None and after["state"] == "MERGED":
-            return bool(record_merged(env, task, entry, after, cwd, root, "controller", True))
+            return bool(record_merged(env, task, entry, after, cwd, store, "controller", True))
     return False
 
 
 def sweep(env, owner=None):
     """One pass: close every armed, open, overdue pull request; record a merge a dead guard missed."""
-    root = state_root()
+    store = state_store()
     now = env.now()
-    activated = activation_time(root)
+    activated = activation_time(store)
     actions = []
-    for task, entry in armed_entries(root):
+    for task, entry in armed_entries(store):
         if owner is not None and task.get("owner") != owner:
             continue
         if "merge" in entry or "closed" in entry:
@@ -474,20 +482,20 @@ def sweep(env, owner=None):
         deadline = epoch(entry["deadline_at"])
         if now < deadline - MARGIN:
             continue
-        cwd = str(root / task["id"])
+        cwd = str(store.entry_dir(task["id"]))
         pr = view(env, entry["repo"], entry["number"], cwd)
         if pr is None:
             actions.append({"action": "unread", "url": entry["url"], "task": task["id"]})
             continue
         try:
             if pr["state"] == "MERGED":
-                done = record_merged(env, task, entry, pr, cwd, root,
+                done = record_merged(env, task, entry, pr, cwd, store,
                                      "owner" if entry["merge_mode"] == "owner" else "controller", False)
             elif pr["state"] == "OPEN":
                 done = close(env, task, entry, "owner-window" if entry["merge_mode"] == "owner" else "deadline",
-                             cwd, root, False)
+                             cwd, store, False)
             elif pr["state"] == "CLOSED":
-                done = record_external(env, task, entry, pr, root, False)
+                done = record_external(env, task, entry, pr, store, False)
             else:
                 continue
         except ValueError as error:
@@ -497,9 +505,9 @@ def sweep(env, owner=None):
     return {"actions": actions}
 
 
-def preflight(env, root, args):
+def preflight(env, store, args):
     """Every refusal of `open`; returns (task, repo, base). Nothing is created here."""
-    task = read_task(root, args.task_id)
+    task = read_task(store, args.task_id)
     if task.get("owner") != args.owner:
         raise Refused("the task belongs to another controller")
     if not SHA.fullmatch(args.sha):
@@ -542,7 +550,7 @@ def preflight(env, root, args):
         raise Refused("gh pr list failed for " + repo)
     if same:
         raise Refused("a pull request is already open for %s: %s" % (args.branch, same[0].get("url")))
-    for other_task, entry in open_entries(root):
+    for other_task, entry in open_entries(store):
         if entry.get("repo") != repo:
             continue
         other = gh_json(env, ["gh", "pr", "view", str(entry["number"]), "--repo", repo, "--json", "state,files"],
@@ -567,8 +575,8 @@ def abandon(env, repo, number, cwd, why):
 
 
 def open_pr(env, args):
-    root = state_root()
-    task, repo, base = preflight(env, root, args)
+    store = state_store()
+    task, repo, base = preflight(env, store, args)
     repo_dir = str(args.repo_dir)
     code, out, err = env.run(["gh", "pr", "create", "--repo", repo, "--base", base, "--head", args.branch,
                               "--title", args.title, "--body-file", str(args.body_file)], repo_dir)
@@ -598,11 +606,11 @@ def open_pr(env, args):
                                                                         "NOT closed, close it by hand", error)) from error
     journal(args.owner, "PR window: opened %s at %s, deadline %s; task %s" % (url, args.sha[:12], deadline,
                                                                             task["id"]))
-    task_dir = root / task["id"]
+    task_dir = store.entry_dir(task["id"])
     log = task_dir / ("pr-gate-%d.log" % number)
     pid = env.spawn([sys.executable, str(Path(__file__).resolve()), "guard", task["id"], "--url", url], str(log),
                     str(task_dir))
-    (task_dir / ("pr-gate-%d.pid" % number)).write_text("%d\n" % pid, encoding="utf-8")
+    store.write_artifact_text(task["id"], "pr-gate-%d.pid" % number, "%d\n" % pid)
     return {"url": url, "number": number, "created_at": pr["createdAt"], "deadline_at": deadline,
             "close_by": iso(epoch(pr["createdAt"]) + DEADLINE - MARGIN), "guard_pid": pid, "log": str(log)}
 
@@ -628,14 +636,14 @@ def ci_p90(env, repo, workflow, required):
 
 
 def report(env, args):
-    root = state_root()
+    store = state_store()
     now = env.now()
     listed = gh_json(env, ["gh", "pr", "list", "--repo", args.repo, "--state", "open", "--limit", "100", "--json",
                            "number,url,createdAt,headRefName,isDraft"])
     if not isinstance(listed, list):
         raise ValueError("gh pr list failed for " + args.repo)
     ledger_ties = {}
-    for task, entry in open_entries(root):
+    for task, entry in open_entries(store):
         ledger_ties[entry.get("url")] = (task, entry)
     rows = []
     overdue = False

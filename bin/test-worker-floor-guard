@@ -1,0 +1,201 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Cases for the worker-floor guard (cookbooks/claude-code/files/worker-floor/
+# guard.rb), the profile-floor agent's PreToolUse hook.
+#
+# Each case runs the guard as Claude Code does: the PreToolUse event JSON on
+# stdin and the deny list (impl.json) as its argument. Claude Code blocks the
+# call only on exit 2; exit 0 lets it run, and so does any other exit, a kill
+# by a signal or a timeout unless the hook entry says onFailure: block. So a
+# deny case passes only on exit 2 with a reason on stderr, an allow case only
+# on exit 0, and every case must finish within its time limit.
+#
+#   baseline     the deny list itself: one case per impl.json entry, the
+#                command separators the guard splits on, commands that must
+#                keep running, and malformed input
+#   fail-closed  a command over the size cap, a command at the cap (allowed,
+#                and scanned quickly), and exceptions of every kind injected
+#                into the guard while it runs (NoMemoryError, ScriptError,
+#                SignalException, a real SIGTERM, an encoding error)
+#
+# Usage: bin/test-worker-floor-guard [--guard PATH] [--impl PATH] [--results FILE]
+#   --guard    the guard to test (default: the cookbook's guard.rb); pass an
+#              older guard.rb to see which cases it fails
+#   --impl     the deny list (default: the cookbook's impl.json)
+#   --results  write every case and its outcome as JSON
+# Exit 1 when any case fails.
+
+require "json"
+require "open3"
+require "optparse"
+require "rbconfig"
+require "tmpdir"
+
+ROOT = File.expand_path("..", __dir__)
+FLOOR = File.join(ROOT, "cookbooks/claude-code/files/worker-floor")
+# The hook entry's timeout is 30 s (cookbooks/claude-code/worker-profiles.rb);
+# a case must finish in a third of it so a loaded host still stays inside.
+TIME_LIMIT = 10
+# The size cap the guard enforces, from the requirement (64 KiB).
+CAP = 65_536
+
+options = { guard: File.join(FLOOR, "guard.rb"), impl: File.join(FLOOR, "impl.json"), results: nil }
+OptionParser.new do |parser|
+  parser.on("--guard PATH") { |value| options[:guard] = File.expand_path(value) }
+  parser.on("--impl PATH") { |value| options[:impl] = File.expand_path(value) }
+  parser.on("--results FILE") { |value| options[:results] = File.expand_path(value) }
+end.parse!
+
+def bash(command)
+  JSON.generate("tool_name" => "Bash", "tool_input" => { "command" => command })
+end
+
+cases = []
+add = lambda do |group, id, expect, stdin: nil, command: nil, fault: nil, utf8: true, impl: nil|
+  cases << { group: group, id: id, expect: expect, stdin: stdin || bash(command), fault: fault, utf8: utf8,
+             impl: impl }
+end
+
+# baseline: every impl.json deny entry, by a command it is meant to stop.
+{
+  "gh pr merge 123 --squash" => "gh pr merge:*",
+  "gh -R owner/repo pr merge 123" => "gh -R * pr merge*",
+  "gh --repo owner/repo pr merge 123" => "gh --repo * pr merge*",
+  "gh --repo=owner/repo pr merge 123" => "gh --repo=* pr merge*",
+  "gh pr create --fill --base main" => "gh pr create:*",
+  "gh -R owner/repo pr create --fill" => "gh -R * pr create*",
+  "gh --repo owner/repo pr create --fill" => "gh --repo * pr create*",
+  "gh --repo=owner/repo pr create --fill" => "gh --repo=* pr create*",
+  "gh pr ready 123" => "gh pr ready:*",
+  "gh -R owner/repo pr ready 123" => "gh -R * pr ready*",
+  "gh --repo owner/repo pr ready 123" => "gh --repo * pr ready*",
+  "gh --repo=owner/repo pr ready 123" => "gh --repo=* pr ready*",
+  "gh pr reopen 123" => "gh pr reopen:*",
+  "gh -R owner/repo pr reopen 123" => "gh -R * pr reopen*",
+  "gh --repo owner/repo pr reopen 123" => "gh --repo * pr reopen*",
+  "gh --repo=owner/repo pr reopen 123" => "gh --repo=* pr reopen*",
+  "git push origin +fix/x" => "git push origin +*",
+  "git push -u origin +fix/x" => "git push -u origin +*",
+  "git -C /tmp/w push origin +fix/x" => "git -C * push origin +*",
+  "git -C /tmp/w push -u origin +fix/x" => "git -C * push -u origin +*",
+  "git push origin fix/a +fix/b" => "git push *+*",
+  "git -C /tmp/w push origin fix/a +fix/b" => "git -C * push *+*",
+}.each { |command, entry| add.call("baseline", "deny #{entry}", :deny, command: command) }
+
+# baseline: a denied command behind each separator the guard splits on.
+["git status && gh pr merge 1", "false || gh pr create --fill", "true; gh pr ready 2",
+ "echo x | gh pr reopen 3", "ls\ngit push origin +fix/x"].each do |command|
+  add.call("baseline", "deny segment: #{command.inspect}", :deny, command: command)
+end
+
+# baseline: commands that must keep running.
+["git status", "gh pr view 123", "gh pr list --state open", "git push -u origin fix/x",
+ "git -C /tmp/w push origin fix/x", "echo merge the branch", "echo 日本語のテキスト"].each do |command|
+  add.call("baseline", "allow #{command}", :allow, command: command)
+end
+add.call("baseline", "allow a non-Bash tool", :allow, stdin: JSON.generate("tool_name" => "Read", "tool_input" => {}))
+
+# baseline: malformed input and an unreadable deny list fail closed.
+add.call("baseline", "deny invalid event JSON", :deny, stdin: "{not json")
+add.call("baseline", "deny a missing deny list", :deny, command: "git status", impl: "/nonexistent/impl.json")
+
+# fail-closed: the size cap. Over the cap is refused even when harmless; at
+# the cap the guard scans, in the worst shape for its splitter, in time.
+add.call("fail-closed", "deny a harmless command one byte over the cap", :deny,
+         command: "echo #{"a" * (CAP + 1 - 5)}")
+add.call("fail-closed", "deny an over-cap command ending in gh pr merge", :deny,
+         command: "#{"ls; " * (CAP / 4)}gh pr merge 1")
+add.call("fail-closed", "allow a harmless command exactly at the cap", :allow,
+         command: "echo #{"a" * (CAP - 5)}")
+add.call("fail-closed", "allow 8192 separators at the cap, in time", :allow, command: "gh -R a;" * (CAP / 8))
+
+# fail-closed: an exception of each kind raised while the guard runs. The
+# injector replaces JSON.parse, which the guard calls on every event.
+%w[NoMemoryError LoadError NotImplementedError Interrupt SystemStackError SecurityError RuntimeError].each do |name|
+  add.call("fail-closed", "deny on #{name} raised inside the guard", :deny, command: "git status", fault: name)
+end
+add.call("fail-closed", "deny on a real SIGTERM inside the guard", :deny, command: "git status", fault: "SIGTERM")
+add.call("fail-closed", "deny on an encoding error (no -E UTF-8, non-ASCII event)", :deny,
+         command: "echo 日本語", utf8: false)
+
+def run_case(options, kase, injector)
+  argv = [RbConfig.ruby]
+  argv += ["-E", "UTF-8"] if kase[:utf8]
+  argv += ["-r", injector] if kase[:fault]
+  argv += [options[:guard], kase[:impl] || options[:impl]]
+  env = { "GUARD_FAULT" => kase[:fault].to_s, "LANG" => "C", "LC_ALL" => "C", "RUBYOPT" => nil }
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  Open3.popen3(env, *argv) do |stdin, stdout, stderr, wait|
+    writer = Thread.new do
+      stdin.write(kase[:stdin])
+    rescue Errno::EPIPE
+      nil
+    ensure
+      stdin.close
+    end
+    out = Thread.new { stdout.read }
+    err = Thread.new { stderr.read }
+    unless wait.join(TIME_LIMIT)
+      Process.kill("KILL", wait.pid)
+      wait.join
+    end
+    writer.join
+    status = wait.value
+    secs = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(2)
+    { status: status, stdout: out.value, stderr: err.value, secs: secs }
+  end
+end
+
+def verdict(kase, run)
+  status = run[:status]
+  got = if run[:secs] >= TIME_LIMIT then "timeout"
+        elsif status.signaled? then "signal #{Signal.signame(status.termsig)}"
+        elsif status.exitstatus == 2 then "deny"
+        elsif status.exitstatus.zero? then "allow"
+        else "exit #{status.exitstatus}"
+        end
+  pass = case kase[:expect]
+         when :deny then got == "deny" && !run[:stderr].strip.empty?
+         when :allow then got == "allow"
+         end
+  [got, pass]
+end
+
+results = Dir.mktmpdir("worker-floor-guard") do |dir|
+  injector = File.join(dir, "inject.rb")
+  File.write(injector, <<~RUBY)
+    require "json"
+    module GuardFault
+      def parse(*)
+        name = ENV.fetch("GUARD_FAULT")
+        if name == "SIGTERM"
+          Process.kill("TERM", Process.pid)
+          sleep 5
+        end
+        raise Object.const_get(name), "injected by bin/test-worker-floor-guard"
+      end
+    end
+    JSON.singleton_class.prepend(GuardFault)
+  RUBY
+  cases.map do |kase|
+    run = run_case(options, kase, injector)
+    got, pass = verdict(kase, run)
+    puts format("%-4s %-11s %-6s got %-12s %5.2fs  %s", pass ? "PASS" : "FAIL", kase[:group], kase[:expect], got,
+                run[:secs], kase[:id])
+    { group: kase[:group], id: kase[:id], expect: kase[:expect], got: got, pass: pass, secs: run[:secs],
+      command_bytes: JSON.parse(kase[:stdin]).dig("tool_input", "command").to_s.bytesize,
+      stderr: run[:stderr][0, 300] }
+  rescue JSON::ParserError
+    { group: kase[:group], id: kase[:id], expect: kase[:expect], got: got, pass: pass, secs: run[:secs],
+      stderr: run[:stderr][0, 300] }
+  end
+end
+
+File.write(options[:results], JSON.pretty_generate(guard: options[:guard], cases: results)) if options[:results]
+results.group_by { |r| r[:group] }.each do |group, rows|
+  puts "#{group}: #{rows.count { |r| r[:pass] }}/#{rows.size} passed"
+end
+failed = results.reject { |r| r[:pass] }
+puts "total: #{results.size - failed.size}/#{results.size} passed (guard #{options[:guard]})"
+exit(failed.empty? ? 0 : 1)
