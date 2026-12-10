@@ -7,6 +7,12 @@ sessions both work without botocore. assume_role() calls STS AssumeRole over the
 sigv4.py, and parses the XML answer with xml.etree. RoleSession caches the role session in a 0600 file
 under a 0700 directory and refreshes it five minutes before it expires.
 
+Attempt-scoped worker credentials (design 9.4, step M8): issue_attempt_credentials() assumes cos-ledger-worker
+with the session name w.<task16>.<n> and caches the session in <state>/creds/<task>.<n>.json (0600), the file a
+worker's COS_LEDGER_CREDS names. AttemptCredentials reads that file on the worker side and never refreshes it: a
+worker holds no base credential, so an expired file is CredentialError("credentials_expired") and the worker's
+facts wait in its outbox until the controller (or `cosl creds` on a remote worker host) renews the file.
+
 Errors name the profile, the role and the AWS error code, never a secret. Split out of ledger_import.py
 (M6); ledger_import.py re-exports these names lazily, so the Lambda bundle, which vendors ledger_import.py
 but not this file, never imports it.
@@ -17,6 +23,8 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -176,3 +184,112 @@ class RoleSession:
         base = self._base(self.profile, **bounded)
         self._session = self._assume(base, self.role_arn, self.session_name, region=self.region, **bounded)
         self._save(self._session)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Attempt-scoped worker credentials (design 9.4, step M8)
+
+WORKER_SESSION = re.compile(r"w\.([a-f0-9]{16})\.([1-9][0-9]{0,3})")
+WORKER_ROLE = re.compile(r"arn:aws:iam::[0-9]{12}:role/cos-ledger-worker")
+EXPIRY_SKEW = 30   # seconds: a file this close to its expiry is treated as expired (clock skew, request time)
+
+
+def attempt_session_name(task_id, attempt):
+    """w.<task16>.<n>: at most 2 + 16 + 1 + 4 = 23 characters (design 9.4 step 2)."""
+    name = f"w.{task_id}.{attempt}"
+    if type(attempt) is not int or not WORKER_SESSION.fullmatch(name):
+        raise CredentialError("unconfigured", "a worker session needs a 16-hex task ID and an attempt from 1 to 9999")
+    return name
+
+
+def attempt_creds_path(state, task_id, attempt):
+    """<state>/creds/<task>.<n>.json: outside every work tree (design 9.4 step 3)."""
+    attempt_session_name(task_id, attempt)
+    return Path(state) / "creds" / f"{task_id}.{attempt}.json"
+
+
+def issue_attempt_credentials(config, task_id, attempt, *, state, base=base_credentials, assume=assume_role,
+                              now=time.time, timeout=None):
+    """Assume cos-ledger-worker as w.<task>.<n> from config's source_profile and write the attempt's credential
+    file (0600, under a 0700 directory). Run by the controller host at worker-open and every 45 minutes while
+    the attempt is live, or by `cosl creds` on a remote worker host from that host's own base credential.
+    Returns (path, expires epoch). Raises CredentialError; nothing secret is returned or printed."""
+    role = (config.get("roles") or {}).get("worker")
+    if not isinstance(role, str) or not WORKER_ROLE.fullmatch(role):
+        raise CredentialError("unconfigured", "config has no cos-ledger-worker role")
+    for name in ("source_profile", "region"):
+        if not isinstance(config.get(name), str) or not config[name]:
+            raise CredentialError("unconfigured", f"config has no {name}")
+    path = attempt_creds_path(state, task_id, attempt)
+    session = RoleSession(config["source_profile"], role, attempt_session_name(task_id, attempt),
+                          region=config["region"], cache_path=path, base=base, assume=assume, now=now)
+    session.refresh(timeout)
+    return path, session._session.expires
+
+
+def remove_attempt_credentials(state, task_id, attempt):
+    """Delete the attempt's credential file (design 9.4 step 7: the controller does it at receive or retry).
+    Returns True when a file was removed."""
+    try:
+        attempt_creds_path(state, task_id, attempt).unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+class AttemptCredentials:
+    """A worker's view of its attempt credential file: read, checked, never refreshed.
+
+    credentials() raises CredentialError: unconfigured for a file that is missing its fields, is not a regular
+    private (no group or other access) file or names another session than w.<task>.<n>; credentials_expired for
+    a missing file or one at most EXPIRY_SKEW seconds from expiry. The worker's facts then stay queued."""
+
+    def __init__(self, path, task_id, attempt, *, now=time.time):
+        self.path, self.now = Path(path), now
+        self.session_name = attempt_session_name(task_id, attempt)
+
+    def expires(self):
+        """The file's expiry (epoch seconds) or None; reads no key material into the answer."""
+        try:
+            return float(self._record()["expires"])
+        except (CredentialError, KeyError, TypeError, ValueError):
+            return None
+
+    def _record(self):
+        try:
+            descriptor = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            raise CredentialError("credentials_expired",
+                                  f"no credential file for {self.session_name}; renew it (cosl creds)") from None
+        except OSError as error:
+            raise CredentialError("unconfigured", f"credential file for {self.session_name}: {error.strerror}") from None
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                raise CredentialError("unconfigured", f"credential file for {self.session_name} is not a private file")
+            with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+                descriptor = None
+                data = json.load(stream)
+        except ValueError:
+            raise CredentialError("unconfigured", f"credential file for {self.session_name} is not JSON") from None
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+        if not isinstance(data, dict):
+            raise CredentialError("unconfigured", f"credential file for {self.session_name} is not an object")
+        if data.get("session") != self.session_name:
+            raise CredentialError("unconfigured", f"credential file is not for {self.session_name}")
+        return data
+
+    def credentials(self, timeout=None):
+        data = self._record()
+        try:
+            expires = float(data["expires"])
+            credentials = sigv4.Credentials(data["access_key"], data["secret_key"], data.get("session_token"))
+        except (KeyError, TypeError, ValueError):
+            raise CredentialError("unconfigured", f"credential file for {self.session_name} lacks fields") from None
+        if expires - EXPIRY_SKEW <= self.now():
+            raise CredentialError("credentials_expired",
+                                  f"credentials for {self.session_name} expired; renew them (cosl creds or the "
+                                  f"controller's watch) and drain")
+        return credentials
