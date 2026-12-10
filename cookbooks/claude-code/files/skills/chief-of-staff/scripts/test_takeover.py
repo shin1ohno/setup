@@ -511,6 +511,8 @@ class RetirementDueTakeoverTest(unittest.TestCase):
         skill.mkdir()
         bindir.mkdir()
         (skill / "takeover.py").write_text((SCRIPTS / "takeover.py").read_text())
+        # takeover.py loads the ledger seam from beside itself (M2).
+        (skill / "ledger_store.py").write_text((SCRIPTS / "ledger_store.py").read_text())
         (skill / "tasks.py").write_text(RETIRABLE_WRAPPER)
         (bindir / "hc").write_text(OWNER_HC)
         (bindir / "hc").chmod(0o755)
