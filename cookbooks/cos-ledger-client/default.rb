@@ -1,9 +1,38 @@
 # frozen_string_literal: true
 #
-# cos-ledger-client — the ledger client config and the M5 shadow-import loop
-# (design 5898e407e00a4d22 sections 4.4, 11.1 and 13) on personal Linux hosts.
+# cos-ledger-client — the Chief of Staff ledger client config (design 5898e407e00a4d22 sections 4.4, 9.7,
+# 11.1 and 13). Two bindings, chosen by the host's boundary.
 #
-# Places, for the workstation user:
+# WORK BOUNDARY (step M4w; work-pro, and the work hosts sh1-cloud and work-claude): a local SQLite ledger.
+#   ~/.config/cos-ledger/config.json (0600):
+#       {"backend": "sqlite", "boundary": "work", "path": "~/.local/state/cos-ledger/ledger.sqlite3", "schema": 1}
+#   ~/.local/state/cos-ledger/ (0700): the SQLite file, its blobs and backups (sqlite_store.py). ~/.local and
+#       ~/.local/state become 0700 too: the store refuses a database under a directory others can read.
+#   Nothing else: no AWS call, no SSM read, no profile, region, role ARN or function URL, no systemd unit or
+#   timer. Work data never goes to the personal account (design 9.7). ledger_store.py refuses a work config
+#   that carries any personal AWS field or names a non-local backend (C13), so a hand edit fails closed too.
+#   A host is on the work boundary when its host-profile label is a work label, its short hostname is a
+#   work hostname, or node[:cos_ledger_client][:boundary] is "work". The attribute can only add the work
+#   boundary; a work host never becomes personal. node[:cos_ledger_client][:work_backend] is "sqlite"
+#   (default) or "files". The role binds work-pro through the fleet inventory (role platform macos); its
+#   converge is manual (home-monitor contracts/devices.json), so nothing flips until the owner runs it.
+#
+#   Before converging this on work-pro (design 4.5 steps 1-4, on work-pro itself): quiesce, freeze a copy
+#   of ~/.local/state/chief-of-staff, `ledger_import.py --from <frozen copy> --to sqlite:<path>`, and run
+#   C1-C10 (ledger_conservation.py) and `sqlite_store.py doctor` (C13) against it.
+#
+#   ROLLBACK (design 4.5, M4w row):
+#   - Before any command has run on SQLite: converge with work_backend "files" (or set "backend": "files"
+#     in the config). The file ledger directory was never written by the import.
+#   - After commands have run on SQLite: export the store back to the file layout, then point the scripts
+#     at it (C10 proves the export reproduces the files):
+#       python3 ~/.agents/skills/chief-of-staff/scripts/ledger_export.py \
+#         --from sqlite:$HOME/.local/state/cos-ledger/ledger.sqlite3 --to files:<new empty dir>
+#     then converge with work_backend "files" and run with COS_STATE_DIR=<new dir> (or move it into place).
+#   - Check either way: `python3 ~/.agents/skills/chief-of-staff/scripts/sqlite_store.py doctor` reports
+#     the backend and boundary and exits 0 only for a clean SQLite work ledger.
+#
+# PERSONAL BOUNDARY (personal Linux hosts, M5/M6). Places, for the workstation user:
 #   ~/.config/cos-ledger/config.json   (0600) boundary personal, the backend,
 #       the function URLs, role ARNs and region from SSM /cos-ledger/client-config
 #       (Terraform in home-monitor writes it; not secret), the base profile and
@@ -17,15 +46,15 @@
 #   ~/.config/systemd/user/cos-ledger-import.{service,timer}: a user timer that
 #       runs ledger_import.py in remote loop mode 5 minutes after each run ends
 #       (quiescent terminal tasks only; see the unit's comments).
+# Personal Macs join at M11 and are skipped until then; air is skipped.
 #
 # Session name: the deployed controller trust allows user/fleet/<key> only with
 # RoleSessionName = ${aws:username} (home-monitor cos-ledger.tf), and a fleet
 # user is named after its machine, so the session name is the host name
 # ("pro-dev"), not a purpose-specific name such as "import.pro-dev".
 #
-# Work hosts (work-pro, sh1-cloud) and air are skipped: work data never goes to
-# the personal account (design 9.7). ledger_import.py refuses the work
-# boundary and the work host names again at run time.
+# ledger_import.py and ledger_client.py refuse the work boundary and the work
+# host names again at run time.
 #
 # Target user: an unattended converge runs as root, so the workstation user is
 # resolved as memory-mirror does. The AWS gate pins the fleet profile from
@@ -34,11 +63,13 @@
 # environment is not dropped by sudo, and its output is a temp file that a
 # remote_file places with the user's owner.
 #
-# Verify after apply: `systemctl --user list-timers cos-ledger-import.timer`
+# Verify after apply (personal): `systemctl --user list-timers cos-ledger-import.timer`
 # shows a NEXT time, and ~/.local/state/cos-ledger/import-receipt.json has
 # "complete": true after the first full run.
 
-excluded_labels = %w[air work-pro sh1-cloud]
+excluded_labels = %w[air]
+work_labels = %w[work-pro sh1-cloud work-claude]
+work_hostnames = %w[dgyk09tw31 sh1-dev-instance-1] # host-profile's hostname_override of work-pro, sh1-cloud
 client_user = "shin1ohno"
 # Hosts (short host names) whose tasks.py mirrors task writes to the ledger
 # service (backend "dual", design 13 M6); every other host runs "files". The
@@ -52,9 +83,20 @@ dual_hosts = %w[pro-dev]
 label = node[:profile][:label]
 hostname = node[:profile][:hostname]
 backend = dual_hosts.include?(hostname) ? "dual" : "files"
+work = work_labels.include?(label) || work_hostnames.include?(hostname) ||
+       node.dig(:cos_ledger_client, :boundary) == "work"
+work_backend = node.dig(:cos_ledger_client, :work_backend) || "sqlite"
+unless %w[sqlite files].include?(work_backend)
+  raise "cos-ledger-client: work_backend must be \"sqlite\" or \"files\", not #{work_backend.inspect}"
+end
 
-if excluded_labels.include?(label)
-  MItamae.logger.warn("cos-ledger-client: host '#{hostname}' (label=#{label}) is outside the personal ledger — skipping.")
+if !work && excluded_labels.include?(label)
+  MItamae.logger.warn("cos-ledger-client: host '#{hostname}' (label=#{label}) is outside the ledger — skipping.")
+  return
+end
+
+if !work && !platform_value(darwin: false, linux: true)
+  MItamae.logger.warn("cos-ledger-client: personal Mac '#{hostname}' (label=#{label.inspect}) joins at M11 — skipping.")
   return
 end
 
@@ -75,13 +117,46 @@ else
   target_group = node[:setup][:group]
 end
 
+config_dir = "#{target_home}/.config/cos-ledger"
+config_path = "#{config_dir}/config.json"
+state_dir = "#{target_home}/.local/state/cos-ledger"
+
+if work
+  directory "#{target_home}/.config" do
+    owner target_user
+    group target_group
+  end
+
+  # SqliteItemStore refuses a database below a group- or world-accessible directory of the user's own
+  # between the home and the file (design 4.3, item_store._private_path), so ~/.local and ~/.local/state
+  # are 0700 on a work host, like the two ledger directories.
+  ["#{target_home}/.local", "#{target_home}/.local/state", config_dir, state_dir].each do |dir|
+    directory dir do
+      owner target_user
+      group target_group
+      mode "700"
+    end
+  end
+
+  # The whole file is rewritten, so a personal field left by hand never survives a converge.
+  work_config = { "backend" => work_backend, "boundary" => "work",
+                  "path" => "~/.local/state/cos-ledger/ledger.sqlite3", "schema" => 1 }
+  file config_path do
+    content JSON.pretty_generate(work_config) + "\n"
+    owner target_user
+    group target_group
+    mode "600"
+  end
+
+  MItamae.logger.info("cos-ledger-client: host '#{hostname}' (label=#{label.inspect}) is on the work boundary — " \
+                      "local #{work_backend} ledger, no AWS, no timer.")
+  return
+end
+
 aws_config = JSON.parse(File.read(File.join(File.dirname(__FILE__), "..", "ssh-keys", "files", "aws-config.json")))
 aws_profile = aws_config["aws_profile"]
 aws_region = aws_config["aws_region"]
 
-config_dir = "#{target_home}/.config/cos-ledger"
-config_path = "#{config_dir}/config.json"
-state_dir = "#{target_home}/.local/state/cos-ledger"
 unit_dir = "#{target_home}/.config/systemd/user"
 config_temp_path = "#{node[:setup][:root]}/cos-ledger-client-config.json"
 

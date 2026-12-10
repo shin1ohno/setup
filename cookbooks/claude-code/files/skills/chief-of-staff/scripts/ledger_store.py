@@ -19,6 +19,20 @@ Every script reaches the ledger through the store that `open(root)` returns. M2 
 file or one that is not a JSON object is refused with ConfigError (a ValueError), so a host never
 silently falls back to files once a later step has moved it elsewhere.
 
+Step M4w adds `SqliteStore` (sqlite_store.py) for a work-boundary host (design 4.3-4.5). The client config
+that the cos-ledger-client cookbook renders, ~/.config/cos-ledger/config.json ($COS_LEDGER_CONFIG in tests),
+selects it for the ledger root it names ("ledger_root", default ~/.local/state/chief-of-staff):
+
+    {"schema": 1, "boundary": "work", "backend": "sqlite", "path": "~/.local/state/cos-ledger/ledger.sqlite3"}
+
+Any other client backend ("files", or "dual", which tasks.py's mirror handles) leaves the root on files, and
+a root that is not the config's ledger root (a test ledger) always stays on its own config.json. Every
+config read here passes the work boundary guard, which fails closed (ConfigError): boundary "work" runs only
+a local backend ("files" or "sqlite") and carries no personal AWS field (function URLs, role ARNs, region,
+profile or session name, or any value that names an AWS ARN or endpoint); backend "sqlite" needs boundary
+"work" and an absolute path. Rollback (design 4.5): set the client config's backend to "files", or export
+the store with `ledger_export.py --from sqlite:<path> --to files:<dir>` and point COS_STATE_DIR at <dir>.
+
 Standard library only; module-level imports stay cheap because watch.py's status runs inside hooks.
 """
 
@@ -31,8 +45,17 @@ import stat
 
 DEFAULT_ROOT = "~/.local/state/chief-of-staff"
 CONFIG_NAME = "config.json"
-BACKENDS = ("files",)
+BACKENDS = ("files", "sqlite")
 TASK_ID = re.compile(r"[a-f0-9]{16}")
+CLIENT_CONFIG_ENV = "COS_LEDGER_CONFIG"
+DEFAULT_CLIENT_CONFIG = "~/.config/cos-ledger/config.json"
+WORK_BOUNDARY = "work"
+BOUNDARIES = (None, "personal", WORK_BOUNDARY)
+LOCAL_BACKENDS = ("files", "sqlite")   # what a work-boundary host may run: nothing leaves the host
+# Client config keys that only the personal AWS backend reads (ledger_client.remote_config, design 4.4).
+AWS_KEYS = ("urls", "roles", "region", "source_profile", "session_name", "profile", "aws_profile")
+# A value naming an AWS ARN or endpoint: IAM role ARNs, Lambda function URLs, any amazonaws.com host.
+AWS_VALUE = re.compile(r"arn:aws[a-z-]*:|lambda-url\.|\.on\.aws\b|amazonaws\.com", re.IGNORECASE)
 
 
 class ConfigError(ValueError):
@@ -44,34 +67,125 @@ def default_root():
     return Path(os.environ.get("COS_STATE_DIR", DEFAULT_ROOT)).expanduser().resolve()
 
 
-def read_config(root):
-    """The backend selection for root; {"backend": "files"} when <root>/config.json is absent."""
-    path = Path(root) / CONFIG_NAME
+def aws_fields(config):
+    """Where a config carries something of the personal AWS backend: AWS_KEYS at the top level and every
+    value (at any depth, keys included) that names an AWS ARN or endpoint; dotted paths, sorted."""
+    found = {key for key in AWS_KEYS if key in config}
+
+    def walk(value, where):
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                if AWS_VALUE.search(str(key)):
+                    found.add(where + str(key))
+                walk(inner, where + str(key) + ".")
+        elif isinstance(value, list):
+            for index, inner in enumerate(value):
+                walk(inner, where + str(index) + ".")
+        elif isinstance(value, str) and AWS_VALUE.search(value):
+            found.add(where.rstrip("."))
+
+    walk(config, "")
+    return sorted(found)
+
+
+def check_boundary(config, path):
+    """Refuse (ConfigError) a config that could route work data off the host (design 4.4, 9.7, C13)."""
+    boundary, backend = config.get("boundary"), config.get("backend", "files")
+    if boundary not in BOUNDARIES:
+        raise ConfigError("ledger config %s: boundary %s is neither \"personal\" nor \"work\""
+                          % (path, json.dumps(boundary, ensure_ascii=False)))
+    if boundary == WORK_BOUNDARY:
+        if backend not in LOCAL_BACKENDS:
+            raise ConfigError("ledger config %s: boundary \"work\" runs only a local backend (\"files\" or "
+                              "\"sqlite\"), not %s" % (path, json.dumps(backend, ensure_ascii=False)))
+        found = aws_fields(config)
+        if found:
+            raise ConfigError("ledger config %s: boundary \"work\" carries no personal AWS field; found %s"
+                              % (path, ", ".join(found)))
+    if backend == "sqlite":
+        if boundary != WORK_BOUNDARY:
+            raise ConfigError("ledger config %s: backend \"sqlite\" is for boundary \"work\"" % path)
+        location = config.get("path")
+        if not isinstance(location, str) or not Path(location).expanduser().is_absolute():
+            raise ConfigError("ledger config %s: backend \"sqlite\" needs an absolute \"path\" (~ allowed)" % path)
+    return config
+
+
+def _read_object(path, what):
+    """The JSON object at path; None when the file (or its directory) is absent; ConfigError otherwise."""
     try:
         raw = path.read_bytes()
     except (FileNotFoundError, NotADirectoryError):
-        # No config (or no root yet): files, and the command meets the root exactly as before M2.
-        return {"backend": "files"}
+        return None
     except OSError as error:
-        raise ConfigError("ledger config %s cannot be read: %s" % (path, type(error).__name__)) from None
+        raise ConfigError("%s %s cannot be read: %s" % (what, path, type(error).__name__)) from None
     try:
         config = json.loads(raw)
     except ValueError:
-        raise ConfigError("ledger config %s is not valid JSON" % path) from None
+        raise ConfigError("%s %s is not valid JSON" % (what, path)) from None
     if not isinstance(config, dict):
-        raise ConfigError("ledger config %s must be a JSON object" % path)
+        raise ConfigError("%s %s must be a JSON object" % (what, path))
+    return config
+
+
+def read_config(root):
+    """The backend selection in <root>/config.json; {"backend": "files"} when the file is absent."""
+    path = Path(root) / CONFIG_NAME
+    config = _read_object(path, "ledger config")
+    if config is None:
+        # No config (or no root yet): files, and the command meets the root exactly as before M2.
+        return {"backend": "files"}
     backend = config.get("backend")
     if backend not in BACKENDS:
         raise ConfigError('ledger backend %s in %s is not supported yet; only "files" is'
                           % (json.dumps(backend, ensure_ascii=False), path))
-    return config
+    return check_boundary(config, path)
 
 
-def open(root=None):  # noqa: A001 - the seam's documented entry point (design 4.4)
-    """The store for root (default_root() when None), as <root>/config.json selects."""
+def client_config_path():
+    return Path(os.environ.get(CLIENT_CONFIG_ENV) or DEFAULT_CLIENT_CONFIG).expanduser()
+
+
+def read_client_config(path=None):
+    """The client config (the cos-ledger-client cookbook's file) after the boundary guard; None when absent."""
+    path = Path(path) if path is not None else client_config_path()
+    config = _read_object(path, "ledger client config")
+    return None if config is None else check_boundary(config, path)
+
+
+def ledger_root_of(config):
+    return Path(config.get("ledger_root") or DEFAULT_ROOT).expanduser().resolve()
+
+
+def open(root=None, *, client_config=None):  # noqa: A001 - the seam's documented entry point (design 4.4)
+    """The store for root (default_root() when None): SqliteStore when the client config selects sqlite for
+    this root, else what <root>/config.json selects. The two must agree when both name the backend."""
     root = default_root() if root is None else Path(root)
-    read_config(root)
+    config = read_config(root)
+    client = read_client_config(client_config)
+    if client is not None and client.get("backend") == "sqlite" and ledger_root_of(client) == root.resolve():
+        if (root / CONFIG_NAME).exists() and config.get("backend") != "sqlite":
+            raise ConfigError("ledger config %s selects %s but the client config selects \"sqlite\" for this root"
+                              % (root / CONFIG_NAME, json.dumps(config.get("backend"), ensure_ascii=False)))
+        config = client
+    if config.get("backend") == "sqlite":
+        return open_sqlite(root, config)
     return FileStore(root)
+
+
+def open_sqlite(root, config):
+    """SqliteStore over config["path"]; its locks and watcher records stay under root. Imported on demand,
+    so a files host never loads sqlite3 or the kernel."""
+    import sys
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import sqlite_store
+    path = Path(config["path"]).expanduser()
+    try:
+        return sqlite_store.SqliteStore(path, FileStore(root))
+    except OSError as error:
+        raise ConfigError("ledger sqlite store %s cannot be opened: %s" % (path, error)) from None
 
 
 def plain_directory(path, create=False):

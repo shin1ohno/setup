@@ -33,8 +33,9 @@ def task(task_id, **fields):
 
 class LedgerStoreContract:
     """Backend-neutral cases. A binding provides make_store(root), post_inbox(store, task_id, name, data),
-    corrupt_task(task_id) (an unparsable record) and second_holder_refused() (True when another holder
-    cannot take the ledger lock now)."""
+    corrupt_task(task_id) (an unparsable record), second_holder_refused() (True when another holder
+    cannot take the ledger lock now) and assert_reposted_name_refused(task_id, name) (a message posted
+    again under an acknowledged name never becomes a second unread entry)."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -148,9 +149,7 @@ class LedgerStoreContract:
                 inbox.read(first, 8192)
         with self.assertRaisesRegex(ValueError, "^no such unread inbox entry$"):
             self.store.ack_inbox(A, first)
-        self.post_inbox(self.store, A, first, b"{}")
-        with self.assertRaisesRegex(ValueError, "^inbox/read already holds an entry with this name$"):
-            self.store.ack_inbox(A, first)
+        self.assert_reposted_name_refused(A, first)
 
     def test_inbox_read_refuses_oversized_entries(self):
         self.store.save_task(task(A))
@@ -198,6 +197,11 @@ class FileStoreContract(LedgerStoreContract, unittest.TestCase):
         path = self.store.task_path(task_id)
         path.parent.mkdir(mode=0o700)
         path.write_text('{"id": "%s", ' % task_id)
+
+    def assert_reposted_name_refused(self, task_id, name):
+        self.post_inbox(self.store, task_id, name, b"{}")
+        with self.assertRaisesRegex(ValueError, "^inbox/read already holds an entry with this name$"):
+            self.store.ack_inbox(task_id, name)
 
 
 class FileLayoutTest(unittest.TestCase):
@@ -329,7 +333,7 @@ class OpenTest(unittest.TestCase):
     def test_other_backends_and_bad_configs_are_refused(self):
         cases = {
             '{"backend": "dynamodb"}': 'ledger backend "dynamodb" in %s is not supported yet; only "files" is',
-            '{"backend": "sqlite", "path": "x"}': 'ledger backend "sqlite" in %s is not supported yet; only "files" is',
+            '{"backend": "sqlite", "path": "x"}': 'ledger config %s: backend "sqlite" is for boundary "work"',
             '{"schema": 1}': 'ledger backend null in %s is not supported yet; only "files" is',
             '["files"]': "ledger config %s must be a JSON object",
             '{"backend": ': "ledger config %s is not valid JSON",
