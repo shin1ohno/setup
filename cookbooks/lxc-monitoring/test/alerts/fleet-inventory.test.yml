@@ -1,0 +1,189 @@
+# promtool test rules for alerts/fleet-inventory.yml (role split phase 5, T5-4).
+# The expected samples are the ALERTS series of the firing alerts, so each case
+# pins every label: severity, and notify="email" for the alerts that must reach
+# the owner. Every alert is checked just before and just after it may fire, and
+# the healthy fleet fires nothing. Synthetic addresses only.
+rule_files:
+- ../../files/alerts/fleet-inventory.yml
+evaluation_interval: 1m
+tests:
+# healthy: nothing fires in two hours
+- interval: 1m
+  input_series:
+  - series: fleet_pin_status{job="node-monitoring",instance="198.51.100.11:9100",result="ok"}
+    values: 1x120
+  - series: fleet_pin_status{job="node-monitoring",instance="198.51.100.11:9100",result="missing"}
+    values: 0x120
+  - series: fleet_pin_status{job="node-monitoring",instance="198.51.100.11:9100",result="invalid"}
+    values: 0x120
+  - series: fleet_pin_status{job="node-monitoring",instance="198.51.100.11:9100",result="fetch_failed"}
+    values: 0x120
+  - series: fleet_inventory_status{job="node-monitoring",instance="198.51.100.11:9100",result="ok"}
+    values: 1x120
+  - series: fleet_inventory_status{job="node-monitoring",instance="198.51.100.11:9100",result="fetch_failed"}
+    values: 0x120
+  - series: fleet_inventory_status{job="node-monitoring",instance="198.51.100.11:9100",result="digest_mismatch"}
+    values: 0x120
+  - series: fleet_inventory_status{job="node-monitoring",instance="198.51.100.11:9100",result="schema_unsupported"}
+    values: 0x120
+  - series: fleet_push_set_size{job="node-monitoring",instance="198.51.100.11:9100"}
+    values: 18x120
+  - series: auto_mitamae_last_apply_inventory_info{job="node-monitoring",instance="198.51.100.11:9100",host="alpha",inventory="aaaaaaaa",source="stdin"}
+    values: 1x120
+  - series: fleet_applied_info{job="node-alpha",instance="198.51.100.12:9100",host="alpha",machine="alpha"}
+    values: 1x120
+  promql_expr_test:
+  - eval_time: 2h
+    expr: ALERTS{alertstate="firing"}
+    exp_samples: []
+# pin missing: after 15 minutes
+- interval: 1m
+  input_series:
+  - series: fleet_pin_status{job="node-monitoring",instance="198.51.100.11:9100",result="ok"}
+    values: 0x20
+  - series: fleet_pin_status{job="node-monitoring",instance="198.51.100.11:9100",result="missing"}
+    values: 1x20
+  promql_expr_test:
+  - eval_time: 14m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples: []
+  - eval_time: 16m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples:
+    - labels: ALERTS{alertname="FleetPinUnusable",alertstate="firing",component="fleet-inventory",severity="critical",notify="email",result="missing"}
+      value: 1
+# pin invalid: after 15 minutes
+- interval: 1m
+  input_series:
+  - series: fleet_pin_status{job="node-monitoring",instance="198.51.100.11:9100",result="ok"}
+    values: 0x20
+  - series: fleet_pin_status{job="node-monitoring",instance="198.51.100.11:9100",result="invalid"}
+    values: 1x20
+  promql_expr_test:
+  - eval_time: 14m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples: []
+  - eval_time: 16m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples:
+    - labels: ALERTS{alertname="FleetPinUnusable",alertstate="firing",component="fleet-inventory",severity="critical",notify="email",result="invalid"}
+      value: 1
+# pin fetch_failed: after 15 minutes
+- interval: 1m
+  input_series:
+  - series: fleet_pin_status{job="node-monitoring",instance="198.51.100.11:9100",result="ok"}
+    values: 0x20
+  - series: fleet_pin_status{job="node-monitoring",instance="198.51.100.11:9100",result="fetch_failed"}
+    values: 1x20
+  promql_expr_test:
+  - eval_time: 14m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples: []
+  - eval_time: 16m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples:
+    - labels: ALERTS{alertname="FleetPinUnusable",alertstate="firing",component="fleet-inventory",severity="critical",notify="email",result="fetch_failed"}
+      value: 1
+# fetch_failed: after 30 minutes
+- interval: 1m
+  input_series:
+  - series: fleet_inventory_status{job="node-monitoring",instance="198.51.100.11:9100",result="fetch_failed"}
+    values: 1x35
+  promql_expr_test:
+  - eval_time: 29m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples: []
+  - eval_time: 31m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples:
+    - labels: ALERTS{alertname="FleetInventoryUnavailable",alertstate="firing",component="fleet-inventory",severity="critical",notify="email"}
+      value: 1
+# digest_mismatch: at once, and only while it lasts
+- interval: 1m
+  input_series:
+  - series: fleet_inventory_status{job="node-monitoring",instance="198.51.100.11:9100",result="digest_mismatch"}
+    values: 0x4 1x4 0x4
+  promql_expr_test:
+  - eval_time: 4m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples: []
+  - eval_time: 5m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples:
+    - labels: ALERTS{alertname="FleetInventoryDigestMismatch",alertstate="firing",component="fleet-inventory",severity="critical",notify="email"}
+      value: 1
+  - eval_time: 11m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples: []
+# schema_unsupported: after 15 minutes
+- interval: 1m
+  input_series:
+  - series: fleet_inventory_status{job="node-monitoring",instance="198.51.100.11:9100",result="schema_unsupported"}
+    values: 1x20
+  promql_expr_test:
+  - eval_time: 14m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples: []
+  - eval_time: 16m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples:
+    - labels: ALERTS{alertname="FleetInventorySchemaUnsupported",alertstate="firing",component="fleet-inventory",severity="critical",notify="email"}
+      value: 1
+# identity mismatch: at once, with the machine
+- interval: 1m
+  input_series:
+  - series: fleet_identity_mismatch{job="node-monitoring",instance="198.51.100.11:9100",host="alpha"}
+    values: _x5 1x4
+  promql_expr_test:
+  - eval_time: 4m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples: []
+  - eval_time: 5m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples:
+    - labels: ALERTS{alertname="FleetIdentityMismatch",alertstate="firing",component="fleet-inventory",severity="critical",notify="email",host="alpha"}
+      value: 1
+# a push answered from the host's cache: after 10 minutes
+- interval: 1m
+  input_series:
+  - series: auto_mitamae_last_apply_inventory_info{job="node-monitoring",instance="198.51.100.11:9100",host="alpha",inventory="aaaaaaaa",source="cache"}
+    values: 1x15
+  - series: auto_mitamae_last_apply_inventory_info{job="node-monitoring",instance="198.51.100.11:9100",host="beta",inventory="aaaaaaaa",source="stdin"}
+    values: 1x15
+  promql_expr_test:
+  - eval_time: 9m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples: []
+  - eval_time: 11m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples:
+    - labels: ALERTS{alertname="FleetStdinFallback",alertstate="firing",component="fleet-inventory",severity="warning",host="alpha"}
+      value: 1
+# a row outside the push set: after 15 minutes
+- interval: 1m
+  input_series:
+  - series: fleet_legacy_row_orphan{job="node-monitoring",instance="198.51.100.11:9100",label="alpha"}
+    values: 1x20
+  promql_expr_test:
+  - eval_time: 14m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples: []
+  - eval_time: 16m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples:
+    - labels: ALERTS{alertname="FleetLegacyRowOrphan",alertstate="firing",component="fleet-inventory",severity="warning",label="alpha"}
+      value: 1
+# role residue: after an hour, with the machine and the role
+- interval: 1m
+  input_series:
+  - series: fleet_role_residue{job="node-alpha",instance="198.51.100.12:9100",host="alpha",role="old-role"}
+    values: 1x70
+  promql_expr_test:
+  - eval_time: 59m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples: []
+  - eval_time: 61m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples:
+    - labels: ALERTS{alertname="FleetRoleResidue",alertstate="firing",component="fleet-inventory",severity="warning",host="alpha",role="old-role"}
+      value: 1

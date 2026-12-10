@@ -6,7 +6,7 @@ groups:
         # Persistent cookbook failure on a single host. Excludes sha_mismatch
         # (race during PR merge propagation, auto-recovers in ~1 cycle) and
         # ssh_unreachable (orchestrator-side transient, often network).
-        expr: auto_mitamae_last_apply_status{result=~"mitamae_fail|git_fetch_fail|invalid_command"} == 1
+        expr: auto_mitamae_last_apply_status{result=~"mitamae_fail|git_fetch_fail|invalid_command|pin_missing|inventory_mismatch|inventory_missing|inventory_unsupported|inventory_invalid|identity_mismatch|legacy_row_present"} == 1
         for: 10m
         labels:
           severity: warning
@@ -15,7 +15,9 @@ groups:
           summary: "{{ $labels.host }} mitamae apply failing 10m+ ({{ $labels.result }})"
           description: |
             Host {{ $labels.host }} has been in apply state `{{ $labels.result }}` for 10+ minutes.
-            cookbook bug, missing dependency, or runtime config drift.
+            cookbook bug, missing dependency, or runtime config drift. pin_*, inventory_*,
+            identity_mismatch and legacy_row_present are refusals before mitamae runs: check
+            fleet/pin.json, the machine's inventory entry and its hosts.json row.
             Runbook: ssh root@192.168.1.10 'pct exec <ct> -- tail -80 /tmp/auto-mitamae.log'
 
       - alert: AutoMitamaeApplyStale
@@ -125,8 +127,8 @@ groups:
         # Phase 3: canary host's apply has failed for 10m+, so the
         # orchestrator is aborting fleet rollout on every cycle. Either a
         # cookbook bug landed (the design case — fix in next commit) or the
-        # canary host is itself broken (then move canary marker elsewhere).
-        expr: auto_mitamae_canary_last_status{result=~"mitamae_fail|git_fetch_fail|invalid_command"} == 1
+        # canary host is itself broken (then move the canary elsewhere).
+        expr: auto_mitamae_canary_last_status{result=~"mitamae_fail|git_fetch_fail|invalid_command|pin_missing|inventory_mismatch|inventory_missing|inventory_unsupported|inventory_invalid|identity_mismatch|legacy_row_present"} == 1
         for: 10m
         labels:
           severity: critical
@@ -136,8 +138,8 @@ groups:
           description: |
             The canary host's mitamae apply has been in `{{ $labels.result }}` for 10+ minutes.
             Orchestrator is aborting every cycle at the canary gate to prevent fleet-wide propagation.
-            Either fix the cookbook bug (then next commit triggers re-apply) or rotate the
-            canary marker in hosts.json if the canary host itself is broken.
+            Either fix the cookbook bug (then next commit triggers re-apply) or move the canary
+            (ring: canary in the pinned inventory) if the canary host itself is broken.
             Runbook: ssh root@192.168.1.10 'pct exec 104 -- tail -80 /tmp/auto-mitamae.log'
 
       - alert: AutoMitamaeCanaryHeld

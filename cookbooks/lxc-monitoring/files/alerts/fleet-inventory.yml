@@ -1,0 +1,132 @@
+# The pinned inventory on its way to the fleet (role split phase 5, plan 6.3).
+#
+# Input: fleet-inventory.prom and auto-mitamae.prom, which orchestrator.sh writes
+# on CT 111 every cycle (5 minutes), and fleet-applied.prom, which converge.rb
+# writes on each machine.
+#
+# Delivery: severity critical alone reaches nobody (see fleet-sd.yml). The critical
+# alerts here carry notify: email and are on the alertname allowlist of
+# alertmanager/alertmanager.yml.tmpl. The warnings stay in Prometheus.
+#
+# While hosts.json at the expected SHA has a canary row, an unusable pin or
+# inventory stops the machines without a row only. Without one it stops every push.
+groups:
+  - name: fleet-inventory
+    rules:
+      # missing, invalid, or fetch_failed (the mirror on CT 111 cannot supply the
+      # expected SHA; the cycle is skipped).
+      - alert: FleetPinUnusable
+        expr: max by (result) (fleet_pin_status{result!="ok"}) == 1
+        for: 15m
+        labels:
+          severity: critical
+          notify: email
+          component: fleet-inventory
+        annotations:
+          summary: "fleet/pin.json is unusable at the expected SHA ({{ $labels.result }})"
+          description: >
+            The orchestrator cannot tell which inventory version to push, so
+            machines without a hosts.json row are not converged. For missing or
+            invalid, revert the commit that changed fleet/pin.json. For
+            fetch_failed, check that CT 111 reaches github.com and that
+            /var/lib/fleet/setup.git is writable.
+
+      - alert: FleetInventoryUnavailable
+        expr: max(fleet_inventory_status{result="fetch_failed"}) == 1
+        for: 30m
+        labels:
+          severity: critical
+          notify: email
+          component: fleet-inventory
+        annotations:
+          summary: "CT 111 cannot fetch the pinned inventory from SSM"
+          description: >
+            The pinned version is not in the cache of CT 111 and cannot be read
+            from SSM. An SSM outage needs no action. If the version no longer
+            exists, pin a current one with bin/fleet-pin.
+
+      # At once: one cycle is enough to say that the parameter was changed.
+      - alert: FleetInventoryDigestMismatch
+        expr: max(fleet_inventory_status{result="digest_mismatch"}) == 1
+        labels:
+          severity: critical
+          notify: email
+          component: fleet-inventory
+        annotations:
+          summary: "the pinned inventory version in SSM is not the body that was pinned"
+          description: >
+            The bytes of the pinned version of /host-registry/inventory do not
+            have the SHA-256 and length in fleet/pin.json. Nothing was cached or
+            pushed from them. Find the writer with aws ssm get-parameter-history
+            before changing the pin. Then revert the pin PR, or pin a different
+            version with bin/fleet-pin.
+
+      - alert: FleetInventorySchemaUnsupported
+        expr: max(fleet_inventory_status{result="schema_unsupported"}) == 1
+        for: 15m
+        labels:
+          severity: critical
+          notify: email
+          component: fleet-inventory
+        annotations:
+          summary: "the orchestrator on CT 111 cannot read the schema of the pinned inventory"
+          description: >
+            The schema of the pinned body is not the one in fleet/pin.json, or
+            not in the accepted_schemas of fleet_orchestrator_info. Revert the
+            pin. If only the orchestrator on CT 111 is behind, converge it from
+            the PVE host with bin/fleet-apply monitoring.
+
+      # At once. Stays until the machine passes the check or leaves the push set.
+      - alert: FleetIdentityMismatch
+        expr: max by (host) (fleet_identity_mismatch) == 1
+        labels:
+          severity: critical
+          notify: email
+          component: fleet-inventory
+        annotations:
+          summary: "the address of {{ $labels.host }} leads to another machine"
+          description: >
+            The hosts.json row of {{ $labels.host }} and its inventory ip differ,
+            or the machine that answered is not {{ $labels.host }}. Nothing was
+            applied. Fix the entry in home-monitor contracts/devices.json and
+            re-pin, or fix the row in hosts.json.
+
+      - alert: FleetStdinFallback
+        expr: max by (host) (auto_mitamae_last_apply_inventory_info{source="cache"}) == 1
+        for: 10m
+        labels:
+          severity: warning
+          component: fleet-inventory
+        annotations:
+          summary: "{{ $labels.host }} converges from its cached inventory"
+          description: >
+            The orchestrator pushed to {{ $labels.host }}, but the inventory did
+            not arrive on stdin, so the runner used its cached copy of the pinned
+            version. The next pin will fail there with inventory_missing. Check
+            the ssh call in orchestrator.sh and test the path with probe-stdin.
+
+      - alert: FleetLegacyRowOrphan
+        expr: max by (label) (fleet_legacy_row_orphan) == 1
+        for: 15m
+        labels:
+          severity: warning
+          component: fleet-inventory
+        annotations:
+          summary: "hosts.json has a row for {{ $labels.label }}, which is not in the push set"
+          description: >
+            {{ $labels.label }} is not pushed: the pinned inventory does not
+            list it as a managed push machine. Delete the row, or correct the
+            entry in home-monitor and re-pin.
+
+      - alert: FleetRoleResidue
+        expr: max by (host, role) (fleet_role_residue) == 1
+        for: 1h
+        labels:
+          severity: warning
+          component: fleet-inventory
+        annotations:
+          summary: "{{ $labels.host }} still has what role {{ $labels.role }} installed"
+          description: >
+            The machine no longer holds {{ $labels.role }}, and converge.rb does
+            not remove what the role left behind. Clean it up by hand, then
+            delete the role from residue in /var/lib/fleet/applied.json.

@@ -1,4 +1,165 @@
 {
   "comment": "Differences a pull request makes on purpose to what an entry recipe converges, so that role-equivalence (test/fleet/equivalence.sh compare, checks (a), (d), (e)) accepts them and nothing else. Owner decisions 2026-12-10, S5 role-equivalence: declare them in this file. Every declaration has entry (the pve recipe, or * for every compared entry), kind, resource (the type[name] of the dump), base, head and reason (one line with the pointer: owner decision YYYY-MM-DD and where it was decided). kind resource (a): also action (as the dump prints it, e.g. create), base and head are the copy counts of `type[name] action` (integers). kind content (d): base and head are the 12-hex digest prefixes of the failing run's `(d) content` lines, null when the resource has no content on that side. kind meta (e): base and head are the guards, notifications and permissions of the resource as a JSON object, exactly as dump-node.rb wrote them (`jq -c '.resources[] | select(.type == \"T\" and .name == \"N\") | .meta'` of the dump; key order counts), null when the resource is absent on that side. base is the tip of the base branch, head the pull request. A declaration is accepted only when both values are exactly the dump's; another digest, guard or count of the same resource is a difference. A declaration whose values are not the actual ones, one that matches no difference of an entry it applies to (the change landed in the base: delete the entry), a duplicate, an unknown key and a file of any other shape each fail the job. A * declaration is stale in every compared entry that does not show the difference. Node attributes and the order of other resources cannot be declared. Rules and tests: test/fleet/expected_changes.rb, test/fleet/expected_changes_test.rb.",
-  "declarations": []
+  "declarations": [
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "resource",
+      "resource": "directory[/etc/fleet]",
+      "action": "create",
+      "base": 0,
+      "head": 1,
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    },
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "resource",
+      "resource": "directory[/var/lib/fleet]",
+      "action": "create",
+      "base": 0,
+      "head": 1,
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    },
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "resource",
+      "resource": "file[/usr/local/bin/bootstrap-lxc-creds]",
+      "action": "create",
+      "base": 1,
+      "head": 0,
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    },
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "resource",
+      "resource": "file[/usr/local/bin/bootstrap-lxc-creds]",
+      "action": "delete",
+      "base": 0,
+      "head": 1,
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    },
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "resource",
+      "resource": "remote_file[/root/deploy/monitoring/alerts/fleet-inventory.yml]",
+      "action": "create",
+      "base": 0,
+      "head": 1,
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    },
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "content",
+      "resource": "remote_file[/root/deploy/monitoring/alerts/auto-mitamae.yml]",
+      "base": "28c6a1ce01fb",
+      "head": "8d0115a1a711",
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    },
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "content",
+      "resource": "remote_file[/root/deploy/monitoring/alertmanager-src/alertmanager.yml.tmpl]",
+      "base": "a01d71918c42",
+      "head": "87add7cc5a9d",
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    },
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "content",
+      "resource": "remote_file[/root/.setup_shin1ohno/auto-mitamae-orchestrator/orchestrator.sh]",
+      "base": "df82bbde1a8c",
+      "head": "7ae24f973e99",
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    },
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "content",
+      "resource": "execute[install orchestrator.sh to /usr/local/bin/orchestrator.sh]",
+      "base": "f72da22e3e09",
+      "head": "06798ac243fe",
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    },
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "content",
+      "resource": "file[/usr/local/bin/bootstrap-lxc-creds]",
+      "base": "7b98774069d8",
+      "head": null,
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    },
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "content",
+      "resource": "remote_file[/root/deploy/monitoring/alerts/fleet-inventory.yml]",
+      "base": null,
+      "head": "fefbeea8f14f",
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    },
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "meta",
+      "resource": "execute[install orchestrator.sh to /usr/local/bin/orchestrator.sh]",
+      "base": {
+        "not_if": "diff -q /root/.setup_shin1ohno/auto-mitamae-orchestrator/orchestrator.sh /usr/local/bin/orchestrator.sh 2>/dev/null"
+      },
+      "head": {
+        "not_if": "diff -q /root/.setup_shin1ohno/auto-mitamae-orchestrator/orchestrator.sh /usr/local/bin/orchestrator.sh 2>/dev/null && test -s /etc/auto-mitamae/orchestrator-sha"
+      },
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    },
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "meta",
+      "resource": "file[/usr/local/bin/bootstrap-lxc-creds]",
+      "base": {
+        "mode": "0755",
+        "owner": "root",
+        "group": "root"
+      },
+      "head": {},
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    },
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "meta",
+      "resource": "remote_file[/root/deploy/monitoring/alerts/fleet-inventory.yml]",
+      "base": null,
+      "head": {
+        "notifies": [
+          [
+            "run",
+            "execute[restart monitoring]",
+            "delay"
+          ]
+        ],
+        "mode": "0644",
+        "owner": "root",
+        "group": "root"
+      },
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    },
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "meta",
+      "resource": "directory[/var/lib/fleet]",
+      "base": null,
+      "head": {
+        "mode": "0755",
+        "owner": "root",
+        "group": "root"
+      },
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    },
+    {
+      "entry": "pve/lxc-monitoring.rb",
+      "kind": "meta",
+      "resource": "directory[/etc/fleet]",
+      "base": null,
+      "head": {
+        "mode": "0755",
+        "owner": "root",
+        "group": "root"
+      },
+      "reason": "owner decision 2026-12-10: S5-2 (5.2) of role split SH1-469, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:611 and ~/.local/state/chief-of-staff/74b0a410146045cd/decisions.md S5-2 items 3-4 and answer-5.md (1); the orchestrator-sha write and the extra not_if guard were confirmed by the owner 2026-12-10"
+    }
+  ]
 }

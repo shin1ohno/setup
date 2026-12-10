@@ -15,6 +15,10 @@
 # TOCTOU races (drift-checker observes SHA, orchestrator passes it through,
 # runner verifies before checkout).
 #
+# The push set comes from the inventory that fleet/pin.json names at the SHA being
+# pushed (orchestrator.sh). `touch /etc/fleet/hold` on this machine stops every
+# push; remove the file to resume.
+#
 # Linux only — Phase 4 will define a separate macOS pull track.
 
 include_cookbook "awscli::linux"
@@ -31,6 +35,7 @@ ORCHESTRATOR_KNOWN_HOSTS_PATH = "/root/.ssh/known_hosts.orchestrator"
 ORCHESTRATOR_SSM_PATH         = "/ssh-keys/orchestrator/private"
 HOSTS_JSON_TARGET             = "/etc/auto-mitamae/hosts.json"
 ORCHESTRATOR_BIN              = "/usr/local/bin/orchestrator.sh"
+ORCHESTRATOR_SHA_FILE         = "/etc/auto-mitamae/orchestrator-sha"
 DRIFT_CHECKER_BIN             = "/usr/local/bin/drift-checker.sh"
 WATCHDOG_BIN                  = "/usr/local/bin/orchestrator-watchdog.sh"
 BOOTSTRAP_LXC_CREDS_BIN       = "/usr/local/bin/bootstrap-lxc-creds"
@@ -69,6 +74,18 @@ directory "/etc/auto-mitamae" do
   mode "0755"
 end
 
+# /var/lib/fleet: the orchestrator's bare mirror of setup and its inventory bodies,
+# both made by orchestrator.sh, and this machine's own converge record.
+# /etc/fleet: for the operator's switch files, hold and sd-allow-shrink. Only the
+# operator creates those.
+%w[/var/lib/fleet /etc/fleet].each do |dir|
+  directory dir do
+    owner "root"
+    group "root"
+    mode "0755"
+  end
+end
+
 # Stage scripts under setup_root, then install with explicit perms.
 %w[orchestrator.sh drift-checker.sh orchestrator-watchdog.sh].each do |script|
   remote_file "#{node[:setup][:root]}/auto-mitamae-orchestrator/#{script}" do
@@ -79,10 +96,14 @@ end
   end
 end
 
+# The setup commit goes next to it, for fleet_orchestrator_info{setup_sha}: the
+# installed script lags the SHA it pushes.
 execute "install orchestrator.sh to #{ORCHESTRATOR_BIN}" do
   command "sudo install -m 0755 -o root -g root " \
-          "#{node[:setup][:root]}/auto-mitamae-orchestrator/orchestrator.sh #{ORCHESTRATOR_BIN}"
-  not_if "diff -q #{node[:setup][:root]}/auto-mitamae-orchestrator/orchestrator.sh #{ORCHESTRATOR_BIN} 2>/dev/null"
+          "#{node[:setup][:root]}/auto-mitamae-orchestrator/orchestrator.sh #{ORCHESTRATOR_BIN} && " \
+          "git -C #{File.expand_path("../../..", __FILE__)} rev-parse HEAD | sudo tee #{ORCHESTRATOR_SHA_FILE} > /dev/null"
+  not_if "diff -q #{node[:setup][:root]}/auto-mitamae-orchestrator/orchestrator.sh #{ORCHESTRATOR_BIN} 2>/dev/null && " \
+         "test -s #{ORCHESTRATOR_SHA_FILE}"
 end
 
 execute "install drift-checker.sh to #{DRIFT_CHECKER_BIN}" do
@@ -97,23 +118,14 @@ execute "install orchestrator-watchdog.sh to #{WATCHDOG_BIN}" do
   not_if "diff -q #{node[:setup][:root]}/auto-mitamae-orchestrator/orchestrator-watchdog.sh #{WATCHDOG_BIN} 2>/dev/null"
 end
 
-# Phase B-2: deploy bin/bootstrap-lxc-creds to /usr/local/bin/ on the
-# monitoring host (CT 111). orchestrator.sh's ensure_creds() step calls
-# this when an LXC's pve-bootstrap-ssm profile is invalid (e.g. after
-# B-1 IAM rotation). content is read from setup/bin/bootstrap-lxc-creds
-# (the canonical location for manual operator use) so a single source-
-# of-truth is maintained — the file resource embeds the script content
-# at compile time, eliminating any chance of drift between the manual
-# tool and the orchestrator-deployed copy.
+# The orchestrator does not seed credentials; bin/bootstrap-lxc-creds runs on the
+# PVE host. Removes the copy earlier versions of this cookbook installed here.
 file BOOTSTRAP_LXC_CREDS_BIN do
-  action :create
-  owner "root"
-  group "root"
-  mode "0755"
-  content File.read(File.expand_path("../../../bin/bootstrap-lxc-creds", __FILE__))
+  action :delete
 end
 
-# hosts.json — root:root 0644 so cron can read it.
+# orchestrator.sh reads hosts.json from its mirror at the SHA it pushes. This copy
+# stays for other readers until role split phase 6.
 remote_file HOSTS_JSON_TARGET do
   source "files/hosts.json"
   owner "root"
