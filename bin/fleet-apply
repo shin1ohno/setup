@@ -1,0 +1,242 @@
+#!/usr/bin/env bash
+# bin/fleet-apply — converge one machine from the PVE host, without the
+# orchestrator and without mitamae-runner (role split phase 5). Use it to try a
+# commit on one machine, when a runner refuses valid commands or the orchestrator
+# cannot reach it, and to build a new CT.
+#
+#   bin/fleet-apply [--sha <40-hex>] [--inventory <file>] [--dry-run] <key>
+#   bin/fleet-apply --legacy [--sha <40-hex>] [--inventory <file>] [--dry-run] <key>
+#   bin/fleet-apply --bootstrap [--sha <40-hex>] [--inventory <file>] <key>
+#
+#   <key>           the machine's key in the fleet inventory
+#   (no mode)       converge.rb, after the CT's pve-bootstrap-ssm profile has
+#                   answered that it is user/fleet/<key>
+#   --legacy        the machine's entry recipe, pve/lxc-<key>.rb (pve/pve-host.rb
+#                   for the PVE host), with or without a hosts.json row; until
+#                   phase 6
+#   --bootstrap     a CT fresh from the template: install the packages, clone
+#                   setup, converge once without credentials, then stop with
+#                   exit 10 and print how to seed them. An interrupted run can be
+#                   repeated; a CT that has converged or holds credentials is
+#                   refused
+#   --sha SHA       the commit to apply, on origin/main; default: its head
+#   --inventory F   read the inventory from a file instead of SSM: the decoded body,
+#                   not the envelope SSM stores. It still has to be the pinned one
+#   --dry-run       mitamae --dry-run. Fails when an auth gate was skipped, since
+#                   the run then shows less than a converge would do. It moves the
+#                   machine's checkout to SHA, and writes nothing else that stays
+#
+# The inventory is the version fleet/pin.json names at SHA. bin/fleet-verify checks
+# it twice: here, before the CT id is read from it, against the pin and catalogue of
+# SHA (this checkout may be older); and on the machine, together with its hostname.
+#
+# On the machine everything runs under the runner's lock, with stdin from
+# /dev/null: on a terminal, require_external_auth would ask, or switch to another
+# profile, while holding the lock. A real converge first deletes the runner's
+# apply-state, so the runner never reports this run as verified: the next
+# orchestrator cycle converges again and reports the real result.
+#
+# Exit status: 0 done; 1 a step or the converge failed; 2 refused or usage error;
+# 3 the dry run skipped an auth gate; 10 bootstrapped, credentials are next;
+# 75 the runner's lock stayed busy.
+#
+# Test hooks (test/bin/fleet-apply.sh): FLEET_APPLY_TARGET_ROOT, a directory
+# prefixed to every path on the machine, FLEET_APPLY_PVE_DIR,
+# FLEET_APPLY_LOCK_WAIT_SEC and FLEET_APPLY_SETUP_URL.
+
+set -euo pipefail
+
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+TARGET_ROOT="${FLEET_APPLY_TARGET_ROOT:-}"
+PVE_DIR="${FLEET_APPLY_PVE_DIR:-/etc/pve}"
+LOCK_WAIT_SEC="${FLEET_APPLY_LOCK_WAIT_SEC:-900}"
+SETUP_URL="${FLEET_APPLY_SETUP_URL:-https://github.com/shin1ohno/setup.git}"
+MAIN_REF=refs/fleet-apply/main
+MAX_INVENTORY_BYTES=65536
+
+usage() { sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+die() { echo "fleet-apply: $*" >&2; exit 2; }
+fail() { echo "fleet-apply: $*" >&2; exit 1; }
+
+mode=converge dry_run=0 sha="" inventory="" key=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --legacy|--bootstrap) [[ "$mode" == converge ]] || die "--legacy and --bootstrap exclude each other"; mode="${1#--}"; shift ;;
+    --dry-run) dry_run=1; shift ;;
+    --sha|--inventory) [[ $# -ge 2 ]] || die "$1 needs a value"; printf -v "${1#--}" '%s' "$2"; shift 2 ;;
+    -h|--help) usage ;;
+    -*) die "unknown option $1" ;;
+    *) [[ -z "$key" ]] || die "one machine at a time"; key="$1"; shift ;;
+  esac
+done
+[[ -n "$key" ]] || usage
+[[ "$key" =~ ^[a-z][a-z0-9-]{0,62}$ ]] || die "not a machine key: [$key]"
+[[ -z "$sha" || "$sha" =~ ^[a-f0-9]{40}$ ]] || die "not a full commit SHA: [$sha]"
+[[ -z "$inventory" || -f "$inventory" ]] || die "no inventory file $inventory"
+[[ "$mode" != bootstrap || "$dry_run" -eq 0 ]] || die "--bootstrap has no dry run: it starts with installing packages"
+
+# Elsewhere the PVE host's own roles would converge on whatever machine this is.
+command -v pct >/dev/null 2>&1 && [[ -d "$PVE_DIR" ]] || die "run this on the PVE host (no pct or no $PVE_DIR here)"
+
+# A ref of its own: the runner fetches and reads origin/main in this checkout
+# under its lock, which this fetch does not take.
+git -C "$REPO" fetch --quiet --no-write-fetch-head --refmap= origin "+refs/heads/main:$MAIN_REF" \
+  || fail "cannot fetch main into $REPO"
+[[ -n "$sha" ]] || sha=$(git -C "$REPO" rev-parse "$MAIN_REF")
+git -C "$REPO" merge-base --is-ancestor "$sha" "$MAIN_REF" 2>/dev/null || die "$sha is not on origin/main"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/fleet-apply.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+body="$work/inventory.json"
+
+# One byte above the limit shows that a body is too large, without holding it all.
+cap=$((MAX_INVENTORY_BYTES + 1)) decoded=0
+if [[ -n "$inventory" ]]; then
+  head -c "$cap" "$inventory" > "$body"
+else
+  version=$(git -C "$REPO" show "$sha:fleet/pin.json" | jq -r '.inventory.version') || die "no readable fleet/pin.json at $sha"
+  [[ "$version" =~ ^[1-9][0-9]{0,8}$ ]] || die "fleet/pin.json at $sha names no inventory version"
+  timeout 30 aws ssm get-parameter --name "/host-registry/inventory:$version" --query Parameter.Value --output text \
+      --profile pve-bootstrap-ssm --region ap-northeast-1 > "$work/envelope.json" \
+    || fail "cannot read inventory version $version from SSM (--inventory <file> takes a decoded copy)"
+  jq -r '.body' "$work/envelope.json" | base64 -d | gzip -dc | head -c "$cap" > "$body" || decoded=$?
+fi
+# The size first: cutting a larger body short fails the pipeline too.
+[[ "$(wc -c < "$body")" -le "$MAX_INVENTORY_BYTES" ]] || die "the inventory is larger than $MAX_INVENTORY_BYTES bytes"
+[[ "$decoded" -eq 0 ]] || fail "inventory version $version does not decode"
+[[ "$(jq -r '.format? // empty' "$body" 2>/dev/null)" != fleet-inventory ]] \
+  || die "$inventory is the envelope SSM stores; --inventory takes the decoded body"
+"$REPO/bin/fleet-verify" --no-identity --sha "$sha" --inventory "$body" >/dev/null || die "the inventory is not the one $sha pins"
+
+# Only from here on is the body trusted.
+machine=$(jq -c --arg key "$key" '.machines[$key] // empty' "$body")
+[[ -n "$machine" ]] || die "$key is not in the inventory"
+# Not a tab: read merges whitespace separators, and an empty field would vanish.
+IFS='|' read -r managed state kind ct_id < <(jq -r '[.managed, .state, .kind, .ct_id] | map(. // "-" | tostring) | join("|")' <<<"$machine")
+[[ "$managed" == true ]] || die "$key is not a managed machine"
+[[ "$state" == active || "$state" == draining ]] || die "$key is in state [$state]; only active and draining machines converge"
+case "$kind" in
+  lxc)
+    [[ "$ct_id" =~ ^[1-9][0-9]*$ ]] || die "$key has no CT id in the inventory"
+    entry="pve/lxc-$key.rb" ;;
+  pve-host)
+    [[ "$mode" != bootstrap ]] || die "--bootstrap builds a CT, and $key is the PVE host"
+    entry=pve/pve-host.rb ;;
+  *) die "$key is of kind $kind, which the PVE host cannot enter" ;;
+esac
+recipe=converge.rb
+[[ "$mode" != legacy ]] || recipe="$entry"
+
+# The script the machine runs: the values, quoted by printf, then fixed text.
+target_script() {
+  printf '%s=%q\n' root "$TARGET_ROOT" key "$key" mode "$mode" dry_run "$dry_run" sha "$sha" recipe "$recipe" \
+    lock_wait "$LOCK_WAIT_SEC" setup_url "$SETUP_URL" body_gz "$(gzip -9nc < "$body" | base64 -w0)"
+  cat <<'SCRIPT'
+set -euo pipefail
+refuse() { echo "fleet-apply: $*" >&2; exit 2; }
+
+# pct exec hands on the caller's environment, where AWS_ACCESS_KEY_ID would win
+# over AWS_PROFILE, and a PATH without /usr/local/bin, where awscli v2 is.
+unset "${!AWS_@}"
+export AWS_PROFILE=pve-bootstrap-ssm HOME="$root/root" USER=root LOGNAME=root
+export PATH="$root/usr/local/sbin:$root/usr/local/bin:$PATH"
+setup="$root/root/setup"
+fleet_dir="$root/var/lib/fleet"
+
+exec 9>"$root/var/lock/auto-mitamae.lock"
+flock -w "$lock_wait" 9 || { echo "fleet-apply: the runner's lock was busy for ${lock_wait}s" >&2; exit 75; }
+
+caller_arn() { timeout 30 aws sts get-caller-identity --profile pve-bootstrap-ssm --query Arn --output text; }
+
+if [[ "$mode" == bootstrap ]]; then
+  [[ ! -e "$fleet_dir/applied.json" ]] || refuse "$key has converged before; use bin/fleet-apply $key"
+  # The files first: sts also fails without a network, or with another key's pair.
+  if grep -qsE '^[[:space:]]*\[[[:space:]]*(profile[[:space:]]+)?pve-bootstrap-ssm[[:space:]]*\]' \
+      "$root/root/.aws/credentials" "$root/root/.aws/config"; then
+    refuse "$key already has a pve-bootstrap-ssm profile; use bin/fleet-apply $key"
+  fi
+  if command -v aws >/dev/null && [[ "$(caller_arn 2>/dev/null || true)" == *":user/fleet/$key" ]]; then
+    refuse "$key already holds its credentials; use bin/fleet-apply $key"
+  fi
+  export DEBIAN_FRONTEND=noninteractive
+  # The template's package lists name versions the mirror no longer has.
+  apt-get update
+  apt-get install -y git curl ca-certificates sudo jq openssl
+  [[ -e "$setup" ]] || git clone --quiet "$setup_url" "$setup"
+fi
+
+[[ -d "$setup/.git" ]] || refuse "no checkout at $setup; a new CT starts with --bootstrap"
+cd "$setup"
+git fetch --quiet origin main
+git merge-base --is-ancestor "$sha" origin/main || refuse "$sha is not on this machine's origin/main"
+# checkout would carry them along, and the converge would not be the one of sha.
+[[ -z "$(git status --porcelain --untracked-files=no)" ]] || refuse "tracked files in $setup have local changes"
+git checkout --quiet --detach "$sha"
+[[ "$mode" != bootstrap ]] || ./bin/setup
+[[ -x bin/mitamae ]] || refuse "no bin/mitamae in $setup; run bin/setup there"
+
+body=$(mktemp "$root/tmp/fleet-apply.XXXXXX")
+log=$(mktemp "$root/tmp/fleet-apply.XXXXXX")
+trap 'rm -f "$body" "$log"' EXIT
+base64 -d <<<"$body_gz" | gzip -dc > "$body"
+verdict=$(./bin/fleet-verify --inventory "$body" --machine "$key") || refuse "refused on the machine: $verdict"
+[[ "$verdict" =~ ^status=ok\ .*\ version=([0-9]+)\  ]] || refuse "cannot read the verdict of bin/fleet-verify: $verdict"
+version="${BASH_REMATCH[1]}"
+
+if [[ "$mode" == converge ]]; then
+  arn=$(caller_arn) || refuse "the pve-bootstrap-ssm profile of $key does not work; seed it with bin/bootstrap-lxc-creds"
+  [[ "$arn" == *":user/fleet/$key" ]] || refuse "the pve-bootstrap-ssm profile of $key is ${arn##*:}, not user/fleet/$key"
+fi
+
+inventory="$body"
+if [[ "$dry_run" -eq 0 ]]; then
+  inventory="$fleet_dir/inventory-$version.json"
+  mkdir -p "$fleet_dir"
+  cat "$body" > "$inventory.tmp.$$"
+  chmod 0644 "$inventory.tmp.$$"
+  mv -f "$inventory.tmp.$$" "$inventory"
+fi
+if [[ "$recipe" == converge.rb ]]; then
+  export FLEET_INVENTORY="$inventory" FLEET_MACHINE="$key"
+fi
+
+if [[ "$dry_run" -eq 1 ]]; then
+  ./bin/mitamae local "$recipe" --dry-run 2>&1 | tee "$log" || exit 1
+  # mitamae's own warnings only: the diff of a deployed document may quote one.
+  if grep -qE '^[^ ]* WARN : .*skipping auth-gated (block|work)' "$log"; then
+    echo "fleet-apply: the dry run skipped an auth gate, so it does not show the whole converge" >&2
+    exit 3
+  fi
+else
+  rm -f "$root/var/lib/auto-mitamae/apply-state"
+  ./bin/mitamae local "$recipe" || exit 1
+fi
+SCRIPT
+}
+
+where="CT $ct_id"
+enter=(pct exec "$ct_id" --)
+if [[ "$kind" == pve-host ]]; then where=local enter=(); fi
+label="$key ($where) $recipe @ $sha"
+[[ "$dry_run" -eq 0 ]] || label+=" (dry run)"
+echo "==> $label"
+rc=0
+"${enter[@]}" bash -c "$(target_script)" </dev/null || rc=$?
+if [[ "$rc" -ne 0 ]]; then
+  echo "<== $label: FAILED (exit $rc)" >&2
+  case "$rc" in 2|3|75) exit "$rc" ;; *) exit 1 ;; esac
+fi
+echo "<== $label: ok"
+
+if [[ "$mode" == bootstrap ]]; then
+  cat <<NEXT
+
+$key has converged once, without credentials. Next, from an operator machine:
+  { aws ssm get-parameter --name /home-monitor/iam/fleet/$key/access-key-id     --with-decryption --query Parameter.Value --output text --profile sh1admn
+    aws ssm get-parameter --name /home-monitor/iam/fleet/$key/secret-access-key --with-decryption --query Parameter.Value --output text --profile sh1admn
+  } | bin/bootstrap-lxc-creds --profile pve-bootstrap-ssm --stdin --expect-arn user/fleet/$key $ct_id
+and then here:
+  bin/fleet-apply $key
+NEXT
+  exit 10
+fi

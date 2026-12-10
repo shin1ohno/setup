@@ -56,12 +56,12 @@
 #      config for a label nobody resolves is dead weight that reads as coverage.
 #      Exempt: sh1-cloud (guarded out of linux.rb) and es-N (ES LXCs are not
 #      edge-agent targets).
-#  10. [WARN] hosts.json <-> pve/*.rb <-> FLEET drift — the orchestrator only
-#      converges hosts listed in auto-mitamae-orchestrator/files/hosts.json, so a
-#      pve/lxc-*.rb absent from it is a CT that never auto-applies, and a
-#      hosts.json role pointing at a missing recipe fails at push time. Also
-#      cross-checks the es-N FLEET `ip` against the hosts.json `host` — two
-#      hand-maintained copies of one address.
+#  10. [WARN] hosts.json role without a recipe — a machine with a row in
+#      auto-mitamae-orchestrator/files/hosts.json converges through that row's
+#      entry recipe, so a path that does not exist fails at push time. A
+#      pve/lxc-*.rb without a row is no drift: deleting the row switches the
+#      machine to converge.rb (role split phase 5). The es-N addresses are
+#      compared by bin/fleet-plan check-identity.
 #  11. [WARN] `case node[:platform]` with no `else` — an unknown platform falls
 #      through to nil instead of failing, so the recipe converges "successfully"
 #      with an unset path/package. Heredoc bodies are skipped so shell `if` in an
@@ -775,14 +775,9 @@ else
   end
 end
 
-# --- check 10: hosts.json <-> pve/*.rb <-> FLEET consistency [WARN] ---------
+# --- check 10: every hosts.json role is a recipe of this repo [WARN] --------
 #
-# The auto-mitamae orchestrator converges exactly the hosts listed in
-# hosts.json, so drift here is invisible: a pve/lxc-*.rb missing from the list
-# is a CT that never auto-applies (it looks managed because its recipe exists),
-# and a role path pointing at a deleted recipe fails only at push time.
-
-PVE_HOSTS_EXEMPT = %w[].to_set
+# A role path pointing at a deleted recipe fails only at push time.
 
 if !File.file?(HOSTS_JSON)
   add(warnings, HOSTS_JSON, 1,
@@ -805,7 +800,6 @@ else
       hit ? hit + 1 : 1
     end
 
-    # (i) every declared role recipe must exist
     hosts.each do |entry|
       role = entry["role"].to_s
       next if role.empty? || File.file?(role)
@@ -813,35 +807,6 @@ else
       add(warnings, HOSTS_JSON, line_of.call(role),
           "role #{role.inspect} (label #{entry["label"].inspect}) does not exist " \
           "in the repo — mitamae-runner fails on this host every cycle.")
-    end
-
-    # (ii) every LXC recipe must be in the orchestrator's fleet
-    declared = hosts.map { |h| h["role"] }.compact.to_set
-    Dir["pve/lxc-*.rb"].sort.each do |recipe|
-      next if PVE_HOSTS_EXEMPT.include?(recipe) || declared.include?(recipe)
-
-      add(warnings, recipe, 1,
-          "no #{HOSTS_JSON} entry — this CT is never auto-converged, so cookbook " \
-          "changes reach it only on a manual apply. Add an entry, or list the " \
-          "recipe in bin/lint-cookbooks PVE_HOSTS_EXEMPT with the opt-out reason.")
-    end
-
-    # (iii) the ES transport IPs live in two hand-maintained copies
-    by_label = {}
-    hosts.each { |h| by_label[h["label"]] = h }
-    %w[es-0 es-1 es-2].each do |label|
-      meta = FLEET[label]
-      next unless meta
-
-      fleet_ip = meta[:src][/"ip"\s*=>\s*"([^"]+)"/, 1]
-      json_ip  = by_label[label] && by_label[label]["host"]
-      next if fleet_ip && json_ip && fleet_ip == json_ip
-
-      add(warnings, HOST_PROFILE, meta[:line],
-          "FLEET #{label} ip=#{fleet_ip.inspect} disagrees with #{HOSTS_JSON} " \
-          "host=#{json_ip.inspect}. The ES node publishes the FLEET value as its " \
-          "transport_host while the orchestrator SSHes to the hosts.json one, so " \
-          "a split sends the cluster and its converger to different addresses.")
     end
   end
 end

@@ -1,17 +1,20 @@
-# Registry-generated node_exporter scrape targets for CT 111 (Linear SH1-487,
-# phase 2). Renders #{deploy_dir}/sd/node.json, which prometheus.yml reads
-# through file_sd, from SSM /host-registry/devices intersected with the push
-# set (auto-mitamae-orchestrator hosts.json) and roles/*/role.json; see
+# Generated node_exporter scrape targets for CT 111 (Linear SH1-487, phase 2).
+# Renders #{deploy_dir}/sd/node.json, which prometheus.yml reads through file_sd,
+# from the push set of the pinned inventory and roles/*/role.json; see
 # lib/fleet/sd_render.rb for the keep-last-good rules.
 #
-# This must never stop the CT 111 converge (a revert of the switch-over has to
-# converge even when the registry is unreachable) and never raise: so the
-# library is loaded with eval (mitamae has no require) at converge time,
-# inside the same `rescue Exception` as the fetch and the render. A bare
-# rescue would miss NotImplementedError and SyntaxError (ScriptError in
-# mruby). Every outcome lands in /var/lib/node_exporter/textfile/fleet-sd.prom
-# (alerts/fleet-sd.yml). Prometheus re-reads the file on change, so nothing
-# here notifies a restart.
+# The inventory is the body of the version fleet/pin.json names in this checkout,
+# from /var/lib/fleet. orchestrator.sh, which runs on this machine, puts it there
+# before it pushes a commit; bin/fleet-apply does so too. bin/fleet-verify checks
+# it, so a missing, altered or unsupported body is a failed fetch: the file is kept.
+#
+# This must never stop the CT 111 converge (a revert has to converge even when the
+# inventory cannot be read) and never raise: so the library is loaded with eval
+# (mitamae has no require) at converge time, inside the same `rescue Exception` as
+# the fetch and the render. A bare rescue would miss NotImplementedError and
+# SyntaxError (ScriptError in mruby). Every outcome lands in
+# /var/lib/node_exporter/textfile/fleet-sd.prom (alerts/fleet-sd.yml). Prometheus
+# re-reads the file on change, so nothing here notifies a restart.
 #
 # node[:fleet_sd] overrides any path below; only test/fleet uses it.
 fleet_sd_override = node[:fleet_sd] || {}
@@ -22,30 +25,29 @@ local_ruby_block "render fleet file_sd targets" do
   block do
     t = {}
     begin
-      aws = JSON.parse(File.read("#{fleet_sd_repo}/cookbooks/ssh-keys/files/aws-config.json"))
       t = {
         lib_dir: "#{fleet_sd_repo}/lib/fleet",
         roles_dir: "#{fleet_sd_repo}/roles",
-        push_set: "#{fleet_sd_repo}/cookbooks/auto-mitamae-orchestrator/files/hosts.json",
         alerts_dir: "#{fleet_sd_repo}/cookbooks/lxc-monitoring/files/alerts",
         prometheus_yml: "#{fleet_sd_repo}/cookbooks/lxc-monitoring/files/prometheus.yml",
         policy: "#{fleet_sd_repo}/config/host-policy.json",
         sd_path: "#{fleet_sd_home}/deploy/monitoring/sd/node.json",
         status_path: "/var/lib/node_exporter/textfile/fleet-sd.prom",
         allow_shrink_file: "/etc/fleet/sd-allow-shrink",
-        fetch_command: ["timeout", "30", "aws", "ssm", "get-parameter", "--name", "/host-registry/devices",
-                        "--query", "Parameter.Value", "--output", "text",
-                        "--profile", aws["aws_profile"], "--region", aws["aws_region"]],
+        pin: "#{fleet_sd_repo}/fleet/pin.json",
+        verify: "#{fleet_sd_repo}/bin/fleet-verify",
+        inventory_dir: "/var/lib/fleet",
       }
       fleet_sd_override.each { |k, v| t[k.to_sym] = v }
-      eval(File.read("#{t[:lib_dir]}/resolver.rb"))
-      eval(File.read("#{t[:lib_dir]}/sd_render.rb"))
-      inputs = ::Fleet::SdRender.inputs(roles_dir: t[:roles_dir], push_set: t[:push_set], alerts_dir: t[:alerts_dir],
+      %w[resolver inventory sd_render].each { |f| eval(File.read("#{t[:lib_dir]}/#{f}.rb")) }
+      inputs = ::Fleet::SdRender.inputs(roles_dir: t[:roles_dir], alerts_dir: t[:alerts_dir],
                                         prometheus_yml: t[:prometheus_yml], policy: t[:policy])
       fetch = lambda do
-        out, err, status = Open3.capture3(*t[:fetch_command])
-        raise "registry fetch exited #{status.exitstatus}: #{err.strip}" unless status.success?
-        out
+        pin = ::Fleet::Inventory.check_pin_shape(JSON.parse(File.read(t[:pin])))
+        path = "#{t[:inventory_dir]}/inventory-#{pin["inventory"]["version"]}.json"
+        _out, err, status = Open3.capture3(t[:verify], "--no-identity", "--inventory", path)
+        raise err.lines.first.to_s.strip unless status.success?
+        File.read(path)
       end
       result, meta = ::Fleet::SdRender.run(sd_path: t[:sd_path], status_path: t[:status_path], fetch: fetch,
                                            inputs: inputs, allow_shrink: File.exist?(t[:allow_shrink_file]))

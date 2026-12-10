@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 #
-# T10 and T14 of the phase 2 plan (Linear SH1-487): Fleet::SdRender under
-# CRuby in a temp directory. The render must never delete, empty or partly
+# T10 and T14 of the phase 2 plan (Linear SH1-487) and T5-5 of the role split
+# plan: Fleet::SdRender under CRuby in a temp directory. The render must never delete, empty or partly
 # write the file_sd file, and must report every outcome in the textfile.
 # Positive controls at the end: each mutant must fail a case.
 #
@@ -10,10 +10,17 @@ require_relative "helper"
 
 FleetTest.load_lib
 S = Fleet::SdRender
-registry_text = File.read("#{FleetTest::FIXTURES}/registry-synthetic.json")
-push_set = FleetTest.fixture("hosts-synthetic.json")
+# The four machines of registry-synthetic.json and hosts-synthetic.json, plus a
+# planned and a manual one that have an address.
+inventory_text = File.read("#{FleetTest::FIXTURES}/inventory-scrape.json")
+with_machines = lambda do |&edit|
+  inv = JSON.parse(inventory_text)
+  edit.call(inv["machines"])
+  -> { JSON.generate(inv) }
+end
+no_push = with_machines.call { |ms| ms.each_value { |m| m["converge"] = { "mode" => "manual" } if m["managed"] } }
 golden = File.read("#{FleetTest::ROOT}/test/fleet/golden/node-synthetic.json")
-inputs = S.inputs(roles_dir: "#{FleetTest::ROOT}/roles", push_set: "#{FleetTest::FIXTURES}/hosts-synthetic.json",
+inputs = S.inputs(roles_dir: "#{FleetTest::ROOT}/roles",
                   alerts_dir: "#{FleetTest::FIXTURES}/alerts", prometheus_yml: "#{FleetTest::FIXTURES}/prometheus-synthetic.yml",
                   policy: "#{FleetTest::FIXTURES}/host-policy-synthetic.json")
 groups = ->(n) { "[\n" + (1..n).map { |i| JSON.generate({ "targets" => ["198.51.100.#{100 + i}:9100"], "labels" => { "job" => "node-old-#{i}", "host" => "old-#{i}" } }) }.join(",\n") + "\n]\n" }
@@ -32,7 +39,32 @@ def render(current:, fetch:, inputs:, allow_shrink: false, status_dir: nil)
       inode_before: inode_before, inode: File.exist?(sd) ? File.stat(sd).ino : nil, leftovers: Dir.glob("#{dir}/*.tmp") }
   end
 end
-ok_fetch = -> { registry_text }
+ok_fetch = -> { inventory_text }
+
+# T5-5 — the inventory's push set
+FleetTest.check("T5-5 the render of the inventory equals the golden file of T9 for the same machines") do
+  render(current: nil, fetch: ok_fetch, inputs: inputs)[:after] == golden
+end
+FleetTest.check("T5-5 a planned and a manual machine are no targets and are not reported unscraped") do
+  machines = JSON.parse(inventory_text)["machines"]
+  r = render(current: nil, fetch: ok_fetch, inputs: inputs)
+  hosts = JSON.parse(r[:after]).map { |g| g["labels"]["host"] }
+  machines["host-e"]["state"] == "planned" && machines["host-f"]["converge"]["mode"] == "manual" &&
+    [machines["host-e"], machines["host-f"]].all? { |m| m["ip"] } &&
+    (hosts & %w[host-e host-f]).empty? && !r[:status].include?("fleet_sd_unscraped{")
+end
+FleetTest.check("T5-5 a planned machine becomes a target once it is active") do
+  r = render(current: golden, fetch: with_machines.call { |ms| ms["host-e"]["state"] = "active" }, inputs: inputs)
+  r[:result] == "ok" && JSON.parse(r[:after]).any? { |g| g["targets"] == ["198.51.100.14:9100"] && g["labels"]["job"] == "node-host-e" }
+end
+FleetTest.check("T5-5 a push-set machine whose kind has no node-metrics provider is reported unscraped") do
+  r = render(current: golden, fetch: with_machines.call { |ms| ms["host-i"]["converge"] = { "mode" => "push", "user" => "root" } }, inputs: inputs)
+  r[:result] == "ok" && r[:after] == golden && r[:status].include?("fleet_sd_unscraped{label=\"host-i\",reason=\"kind\"} 1")
+end
+FleetTest.check("T5-5 a registry body (no machines) keeps the file and reports fetch_failed") do
+  r = render(current: golden, fetch: -> { File.read("#{FleetTest::FIXTURES}/registry-synthetic.json") }, inputs: inputs)
+  r[:result] == "fetch_failed" && r[:after] == golden && r[:meta]["error"].include?("no machines")
+end
 
 # T10 — the jobs alert rules name
 FleetTest.check("T10 alert_jobs on the real alert files equals every exact job=\"node-…\" they contain") do
@@ -60,17 +92,17 @@ FleetTest.check("T14 (1b) a fetch that returns garbage keeps the file and report
   r = render(current: groups.call(4), fetch: -> { "An error occurred (AccessDenied)" }, inputs: inputs)
   r[:result] == "fetch_failed" && r[:after] == groups.call(4)
 end
-FleetTest.check("T14 (2) a registry with no target keeps the file and reports validation_failed") do
-  r = render(current: groups.call(4), fetch: ok_fetch, inputs: inputs.merge(push_set: []))
+FleetTest.check("T14 (2) an inventory with no target keeps the file and reports validation_failed") do
+  r = render(current: groups.call(4), fetch: no_push, inputs: inputs)
   r[:result] == "validation_failed" && r[:after] == groups.call(4)
 end
 FleetTest.check("T14 (2b) no file and no target: nothing is written, not even an empty list") do
-  r = render(current: nil, fetch: ok_fetch, inputs: inputs.merge(push_set: []))
+  r = render(current: nil, fetch: no_push, inputs: inputs)
   r[:result] == "validation_failed" && r[:after].nil?
 end
 FleetTest.check("T14 (3) a resolver error keeps the file, reports resolver_error and the unscraped host, and raises nothing") do
-  push = push_set + [{ "host" => "198.51.100.16", "label" => "host-f" }]
-  r = render(current: groups.call(4), fetch: ok_fetch, inputs: inputs.merge(push_set: push))
+  no_ip = with_machines.call { |ms| ms["host-f"] = ms["host-b"].reject { |k, _| k == "ip" } }
+  r = render(current: groups.call(4), fetch: no_ip, inputs: inputs)
   r[:result] == "resolver_error" && r[:after] == groups.call(4) &&
     r[:status].include?("fleet_sd_render_status{result=\"resolver_error\"} 1") &&
     r[:status].include?("fleet_sd_unscraped{label=\"host-f\",reason=\"no_ip\"} 1")
@@ -111,15 +143,13 @@ FleetTest.check("T14 (5) two targets fewer are written with the shrink override"
   r[:result] == "ok" && r[:after] == golden
 end
 FleetTest.check("T14 (2c) an empty body is rejected even when no alert rule names a job") do
-  r = render(current: nil, fetch: ok_fetch, inputs: inputs.merge(push_set: [], alert_jobs: []))
+  r = render(current: nil, fetch: no_push, inputs: inputs.merge(alert_jobs: []))
   r[:result] == "validation_failed" && r[:after].nil? && r[:meta]["error"].include?("no targets")
 end
-FleetTest.check("T14 (5c) a push-set host gone from the registry: one target fewer is written and reported missing") do
-  reg = JSON.parse(registry_text)
-  reg["devices"].delete("host-c")
-  r = render(current: golden, fetch: -> { JSON.generate(reg) }, inputs: inputs)
+FleetTest.check("T14 (5c) a host gone from the inventory: one target fewer is written, and nothing is unscraped") do
+  r = render(current: golden, fetch: with_machines.call { |ms| ms.delete("host-c") }, inputs: inputs)
   r[:result] == "ok" && JSON.parse(r[:after]).size == 3 && !r[:after].include?("host-c") &&
-    r[:status].include?("fleet_sd_unscraped{label=\"host-c\",reason=\"missing\"} 1") && r[:status].include?("fleet_sd_targets 3")
+    !r[:status].include?("fleet_sd_unscraped{") && r[:status].include?("fleet_sd_targets 3")
 end
 FleetTest.check("T14 (6) the file is replaced by tmp + rename (new inode, no .tmp left)") do
   r = render(current: groups.call(5), fetch: ok_fetch, inputs: inputs)
@@ -128,11 +158,14 @@ end
 FleetTest.check("T14 status: ok series, timestamp, ignored count; no unscraped series when clean") do
   s = render(current: nil, fetch: ok_fetch, inputs: inputs)[:status]
   S::RESULTS.all? { |res| s.include?("fleet_sd_render_status{result=\"#{res}\"} #{res == "ok" ? 1 : 0}") } &&
-    s.include?("fleet_sd_render_timestamp_seconds 1700000000") && s.include?("fleet_sd_ignored_entries 8") &&
+    s.include?("fleet_sd_render_timestamp_seconds 1700000000") && s.include?("fleet_sd_ignored_entries 5") &&
     !s.include?("fleet_sd_unscraped{")
 end
 
 FleetTest.positive_controls(__FILE__, [
+  ["take a machine without an ip for scraped", "lib/fleet/sd_render.rb", "machines[k][\"ip\"].to_s }", "machines[k][\"ip\"] }"],
+  ["use every managed machine instead of the push set", "lib/fleet/sd_render.rb",
+   "Inventory.push_set(inventory).map", "machines.keys.sort.select { |k| machines[k][\"managed\"] }.map"],
   ["write unconditionally", "lib/fleet/sd_render.rb", "if action == :write", "if true"],
   ["drop the count guard", "lib/fleet/sd_render.rb", "if before && groups.size < before - MAX_SHRINK && !allow_shrink", "if false"],
   ["let the resolver exception escape the render", "lib/fleet/sd_render.rb",

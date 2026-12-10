@@ -144,15 +144,20 @@ jobs:
 
     - name: Every push-set host is scraped (fleet-plan check-scrape, SH1-487)
       run: |
-        # The node_exporter targets are rendered on CT 111 from this registry
-        # and hosts.json (cookbooks/lxc-monitoring/fleet_sd.rb). A hosts.json
-        # host that no target covers (missing from the registry, a kind with
-        # no node-metrics provider, no ip, or an ip that differs from
-        # hosts.json) fails here unless config/host-policy.json lists it under
-        # unmonitored_by_node_exporter. Registry republishes in home-monitor
-        # do not run this job; the CT 111 alert FleetSdPushSetUnscraped covers
-        # them at CT 111's next converge.
-        ruby bin/fleet-plan check-scrape --ssm
+        # The node_exporter targets are rendered on CT 111 from the push set of
+        # the pinned inventory (cookbooks/lxc-monitoring/fleet_sd.rb). A machine
+        # of that set that no target covers (a kind with no node-metrics
+        # provider, or no ip) fails here unless config/host-policy.json lists it
+        # under unmonitored_by_node_exporter. A home-monitor publish changes
+        # nothing until a setup commit pins it, and that commit runs this job.
+        ruby bin/fleet-plan check-scrape --pinned
+
+    - name: Elasticsearch node addresses equal the pinned inventory (fleet-plan check-identity)
+      run: |
+        # host-profile's fleet table gives each es-* node its transport address.
+        # bin/check-host-configs compares it with hosts.json only while the node
+        # still has a row there.
+        ruby bin/fleet-plan check-identity --pinned
 
     - name: The pinned inventory version in SSM (fleet-pin verify --online, role split phase 4)
       env:
