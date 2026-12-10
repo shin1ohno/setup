@@ -33,6 +33,11 @@ profile or session name, or any value that names an AWS ARN or endpoint); backen
 "work" and an absolute path. Rollback (design 4.5): set the client config's backend to "files", or export
 the store with `ledger_export.py --from sqlite:<path> --to files:<dir>` and point COS_STATE_DIR at <dir>.
 
+Step M7 adds remote reads: when the client config (backend "dual") also sets "reads": "remote" for this
+root, read_tasks() and read_open_pr_tasks() take task records from the read function through
+ledger_client.RemoteReads, and the files answer whenever it cannot (ledger_client's "Remote reads" section).
+The files stay authoritative and every write still goes to them; rollback is to drop "reads".
+
 Standard library only; module-level imports stay cheap because watch.py's status runs inside hooks.
 """
 
@@ -186,6 +191,83 @@ def open_sqlite(root, config):
         return sqlite_store.SqliteStore(path, FileStore(root))
     except OSError as error:
         raise ConfigError("ledger sqlite store %s cannot be opened: %s" % (path, error)) from None
+
+
+_READS = {}
+
+
+def _sibling(name):
+    """A module beside this file, importable under -I too (watch.py and the hooks run it that way)."""
+    import sys
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    return __import__(name)
+
+
+def remote_reads(root, client_config=None):
+    """ledger_client.RemoteReads when the client config selects "reads": "remote" for this ledger root (design
+    13, M7), else None. Cached per config file version and root, so one process keeps one connection and cache
+    handle. A config that sets reads but cannot run them (another backend, an unknown value) is refused with
+    ConfigError (fail closed); an absent config or reads "files" costs one stat and one small read."""
+    path = Path(client_config) if client_config is not None else client_config_path()
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    key = (str(path), info.st_mtime_ns, info.st_size, str(Path(root).resolve()))
+    if key not in _READS:
+        config = read_client_config(path)
+        reads = None
+        if config is not None and config.get("reads", "files") != "files":
+            client = _sibling("ledger_client")
+            try:
+                reads = client.open_reads(path, root)
+            except client.ConfigError as error:
+                raise ConfigError(str(error)) from None
+        _READS[key] = reads
+    return _READS[key]
+
+
+def read_tasks(store, command=None, **options):
+    """Every task of the ledger in path order (FileStore.iter_tasks's order and options): from the read function
+    when remote reads are selected for the store's root and it answers, else from the store's files."""
+    reads = remote_reads(store.root) if type(store) is FileStore else None
+    if reads is not None:
+        ids = [path.name for path in store.task_dirs()]
+        try:
+            found = reads.tasks(ids, command=command)
+        except reads.Fallback:
+            pass
+        else:
+            return [task for task in (found[task_id] if task_id in found else task_file(store, task_id, **options)
+                                      for task_id in ids) if task is not None]
+    return list(store.iter_tasks(**options))
+
+
+def task_file(store, task_id, encoding=None, skip_unreadable=False, ordered=True):
+    """One task read from its file as iter_tasks reads it: for a task the service does not know."""
+    try:
+        return json.loads((store.root / task_id / "task.json").read_text(encoding=encoding))
+    except (OSError, ValueError):
+        if skip_unreadable:
+            return None
+        raise
+
+
+def read_open_pr_tasks(store, command=None):
+    """The tasks with a pull request lacking a merge or close record, in id order, from the read function
+    (PR#OPEN); None when remote reads are not selected or the service cannot answer (read the files)."""
+    reads = remote_reads(store.root) if type(store) is FileStore else None
+    if reads is None:
+        return None
+    try:
+        found = reads.open_pr_tasks(command=command)
+    except reads.Fallback:
+        return None
+    if reads.missing:   # PR#OPEN names a task the service cannot read: let the files answer
+        return None
+    return [found[task_id] for task_id in sorted(found)]
 
 
 def plain_directory(path, create=False):
