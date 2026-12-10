@@ -19,8 +19,8 @@ record names (ledger_store.task_blob_shas: check and envelope sha256s, receive b
 records, blob:sha256 references) and that is older than --blob-grace-days goes. It
 stops before removing anything when a task record cannot be read. Blob references
 are never read as paths, so a task's prune leaves blobs alone. Without the ledger
-client config's "blobs" option, or with the s3 store (the bucket lifecycle expires
-objects), --blobs changes nothing.
+client config's "blobs" option, or with the s3 store (whose expiry belongs to the
+bucket's lifecycle rules), --blobs changes nothing.
 """
 
 import argparse
@@ -1475,7 +1475,8 @@ def main_blobs(args):
         print(json.dumps({"status": "ok", "blobs": "not configured"}))
         return 0
     if settings["store"] != "local":
-        print(json.dumps({"status": "ok", "blobs": "s3: objects expire by the bucket lifecycle; nothing to sweep"}))
+        # No client deletes from the bucket: expiry belongs to its lifecycle rules (design 10, a home-monitor change).
+        print(json.dumps({"status": "ok", "blobs": "s3: not swept here; the bucket's lifecycle rules own expiry"}))
         return 0
     lock = ledger.try_prune_lock()  # held until exit
     if lock is None:
