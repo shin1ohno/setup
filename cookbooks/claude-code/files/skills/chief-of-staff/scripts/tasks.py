@@ -766,7 +766,7 @@ def record_merge(task, url, sha, deleted_branch, by):
 
 def list_prs(root, owner):
     rows = []
-    for task in ledger_tasks(root):
+    for task in read_ledger_tasks(root):
         if task["owner"] != owner or task["state"] in TERMINAL:
             continue
         for entry in task.get("pr", []):
@@ -1725,6 +1725,12 @@ def ledger_tasks(root):
     return [normalize_linear(task) for task in ledger_at(root).iter_tasks()]
 
 
+def read_ledger_tasks(root):
+    """ledger_tasks for the read commands (list, prs, linear-audit): from the read function when the client
+    config selects remote reads for this root (design 13, M7), else, and whenever it cannot answer, the files."""
+    return [normalize_linear(task) for task in ledger_store.read_tasks(ledger_at(root), command=COMMAND["name"])]
+
+
 def parent_records(root):
     records = {}
     for identifier, record in read_records(root, "linear-parents.json").items():
@@ -1762,7 +1768,7 @@ def attach_linear(root, task, child, parent):
 
 
 def linear_audit(root, owner):
-    tasks = ledger_tasks(root)
+    tasks = read_ledger_tasks(root)
     tracked = [t for t in tasks if t.get("linear")]
     owned = [t for t in tracked if t["owner"] == owner]
     lag = []
@@ -2855,7 +2861,7 @@ def run(args, root):
         save_task(root, task)
         return {"task": task, "directory": str(directory)}
     if args.command == "list":
-        tasks = ledger_tasks(root)
+        tasks = read_ledger_tasks(root)
         return {"waivers": waiver_records(tasks, args.owner), "tasks": [task for task in tasks if task["owner"] == args.owner
                           and (args.all or task["state"] not in TERMINAL
                                or task.get("report_pending", True))]}

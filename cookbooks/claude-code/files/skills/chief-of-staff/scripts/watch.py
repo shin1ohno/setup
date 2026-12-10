@@ -34,6 +34,10 @@ While it runs, <state>/watchers/<key>.json (key: the first 16 hex digits of
 sha256(owner)) holds {owner, pid, started_at, expires_at, tasks}, written
 atomically and removed on every exit path, SIGTERM included.
 
+With "reads": "remote" in the ledger client config (design 13, M7), `run` takes its live set from the read
+function and its change feed (watched_attempts) and records the source in the client state's
+feed-<controller>.json for the hooks; worker messages and envelopes are still files until M8.
+
 `watch.py status [--owner OWNER]` is read-only. It prints {owner, live,
 unguarded, armed}: live attempts, the non-agent ones among them (the harness
 notifies the controller when an agent-route worker finishes), and whether a
@@ -165,27 +169,65 @@ def scan(store):
             task = json.loads(raw)
         except ValueError:
             continue
-        if not isinstance(task, dict):
-            continue
-        attempts = task.get("attempts")
-        if task.get("state") not in LIVE_STATES or not isinstance(attempts, list) or not attempts:
-            continue
-        last = attempts[-1]
-        if not isinstance(last, dict) or last.get("ended_at"):
-            continue
-        found.append({"task": task.get("id") or name,
-                      "attempt": last.get("number") or len(attempts),
-                      "route": last.get("route") or "herdr",
-                      "terminal": last.get("terminal_id") or last.get("pane"),
-                      "owner": task.get("owner"),
-                      "count": len(attempts),
-                      "nonce": last.get("nonce")})
+        item = live_item(task, name)
+        if item is not None:
+            found.append(item)
     return found
+
+
+def live_item(task, name):
+    """The watch item of a task in a live state whose latest attempt has not ended, else None."""
+    if not isinstance(task, dict):
+        return None
+    attempts = task.get("attempts")
+    if task.get("state") not in LIVE_STATES or not isinstance(attempts, list) or not attempts:
+        return None
+    last = attempts[-1]
+    if not isinstance(last, dict) or last.get("ended_at"):
+        return None
+    return {"task": task.get("id") or name,
+            "attempt": last.get("number") or len(attempts),
+            "route": last.get("route") or "herdr",
+            "terminal": last.get("terminal_id") or last.get("pane"),
+            "owner": task.get("owner"),
+            "count": len(attempts),
+            "nonce": last.get("nonce")}
+
+
+def file_item(store, name):
+    """live_item of one task.json, read as scan() reads it (a task the service does not know)."""
+    try:
+        task = json.loads(store.read_task_bytes(name))
+    except (OSError, ValueError):
+        return None
+    return live_item(task, name)
 
 
 def live_attempts(store, owner):
     """Tasks of owner in a live state whose latest attempt has not ended."""
     return [item for item in scan(store) if item["owner"] == owner]
+
+
+def watched_attempts(store, owner):
+    """live_attempts for `run`. When the client config selects remote reads for this root (design 13 M7 and
+    7.2), the task records come from the read function through the read cache that the change feed keeps
+    current (one `changes` request per poll when nothing changed), and feed-<controller>.json in the client
+    state records the source, with stale: true when the files had to answer. Otherwise, and whenever the
+    service cannot answer, the files are scanned as before. `status` never calls this: the hooks run it and
+    must not wait on the network."""
+    reads = ledger_store.remote_reads(store.root) if type(store) is ledger_store.FileStore else None
+    if reads is None:
+        return live_attempts(store, owner)
+    ids = [path.name for path in store.task_dirs()]
+    try:
+        found = reads.tasks(ids, command="watch")
+        items = [item for item in (live_item(found[task_id], task_id) if task_id in found
+                                   else file_item(store, task_id) for task_id in ids)
+                 if item is not None and item["owner"] == owner]
+    except reads.Fallback:
+        items = live_attempts(store, owner)
+    reads.record_feed(owner)
+    return items
 
 
 def public(item):
@@ -333,7 +375,7 @@ def wait(args):
     import time
     store = ledger_store.open(state_root())
     owner = args.owner
-    items = live_attempts(store, owner)
+    items = watched_attempts(store, owner)
     if not items:
         print("wake: no live attempts for " + owner)
         return 0
@@ -356,7 +398,7 @@ def wait(args):
     seen_inbox = {}
     try:
         while True:
-            items = live_attempts(store, owner)
+            items = watched_attempts(store, owner)
             if not items:
                 print("wake: no live attempts for " + owner)
                 return 0
