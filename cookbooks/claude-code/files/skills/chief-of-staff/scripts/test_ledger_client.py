@@ -287,6 +287,49 @@ class LocalStateTests(unittest.TestCase):
         client.drain(self.outbox, remote(service), self.breaker)
         self.assertEqual(self.sent_texts(service), ["line 1"])
 
+    def test_n1_an_entry_the_function_keeps_failing_on_is_parked_and_the_rest_still_drain(self):
+        # Review 2fa457780a0140b9 N1 (C5): the handler answers 500 {"error": "internal"} for this entry every
+        # time. It may hold the queue for a while (it could be an outage), but not for ever.
+        for n in range(3):
+            self.outbox.put(self.entry(n))
+        poison = self.outbox.names()[0]
+
+        def service(request, timeout=None):
+            sent.append(json.loads(request.data)["text"])
+            if sent[-1] == "line 0":
+                raise http_error(request.full_url, 500, {"error": "internal"})
+            return Reply(b'{"result": {}}')
+        for attempt in range(1, client.BUSY_PARK):
+            sent = []
+            summary = client.drain(self.outbox, remote(service), self.breaker)
+            self.assertEqual((sent, summary["parked"], summary["left"]), (["line 0"], 0, 3))
+            self.assertFalse(self.breaker.allows())
+            self.now += client.BREAKER_SECONDS
+        sent = []
+        summary = client.drain(self.outbox, remote(service), self.breaker)
+        self.assertEqual((summary["parked"], self.outbox.parked()), (1, [poison]))
+        self.assertIn("internal", json.loads((self.outbox.parked_dir / poison).read_text())["parked"])
+        self.now += client.BREAKER_SECONDS
+        sent = []
+        summary = client.drain(self.outbox, remote(service), self.breaker)
+        self.assertEqual((sent, summary["sent"], summary["left"]), (["line 1", "line 2"], 2, 0))
+
+    def test_n2_an_iam_layer_403_keeps_the_queue_and_a_handler_403_parks(self):
+        # Review N2 (C6): the function URL's IAM layer answers 403 {"Message": "Forbidden"} for clock skew or an
+        # expired session; design 12 queues those. Only the handler's own 403 is a refusal for good.
+        for n in range(3):
+            self.outbox.put(self.entry(n))
+        summary = client.drain(self.outbox, remote(Service([(403, {"Message": "Forbidden"})])), self.breaker)
+        self.assertEqual((summary["parked"], summary["left"], summary["stopped"]),
+                         (0, 3, "unavailable:credentials_expired"))
+        self.assertEqual(self.outbox.parked(), [])
+        self.assertFalse(self.breaker.allows())
+        self.now += client.BREAKER_SECONDS
+        service = Service([(403, {"error": "forbidden", "detail": "no"})])
+        summary = client.drain(self.outbox, remote(service), self.breaker)
+        self.assertEqual((summary["parked"], summary["sent"], summary["left"]), (1, 2, 0))
+        self.assertEqual(self.sent_texts(service), ["line 0", "line 1", "line 2"])
+
     def test_a_snapshot_fallback_is_sent_when_the_service_lacks_the_task_or_diverged(self):
         entry = {**self.entry(0), "op": "submit", "arguments": {"command": {"request_id": "e"}},
                  "fallback": {"command": {"request_id": "e-s"}}}
@@ -379,6 +422,41 @@ class DoctorTests(unittest.TestCase):
         self.config.write_text(json.dumps(CONFIG))
         report = client.doctor(self.config, host="dgyk09tw31", remote_factory=lambda: self.fail("no request"))
         self.assertIn("unconfigured", report["error"])
+
+    def test_n6_dual_mode_times_a_credential_refresh_against_the_mirror_budget(self):
+        self.config.write_text(json.dumps(CONFIG))
+        for refresh, read, verdict in ((1.7, 0.5, "OVER"), (0.3, 0.2, "within")):
+            ticks = [100.0]
+
+            class Refreshing(FixedCredentials):
+                def refresh(self, timeout=None):
+                    ticks[0] += refresh
+                    return CREDS
+
+            def service(request, timeout=None, read=read):
+                ticks[0] += read
+                return Reply(b'{"result": {"seq": 1}}')
+            with self.subTest(verdict=verdict):
+                report = client.doctor(self.config, host="pro-dev", clock=lambda: ticks[0],
+                                       remote_factory=lambda: client.RemoteLedger(CONFIG, Refreshing(), opener=service))
+                total = int(round((refresh + read) * 1000))
+                self.assertEqual((report["credential_refresh_ms"], report["latency_ms"]),
+                                 (int(round(refresh * 1000)), int(round(read * 1000))))
+                self.assertIn(f"= {total} ms: {verdict} the 2000 ms mirror budget", report["timing"])
+                self.assertTrue(report["ok"])
+
+    def test_n6_a_failed_refresh_is_reported_like_any_credential_error(self):
+        import aws_creds
+        self.config.write_text(json.dumps(CONFIG))
+
+        class Expired(FixedCredentials):
+            def refresh(self, timeout=None):
+                raise aws_creds.CredentialError("credentials_expired", "run aws login")
+        report = client.doctor(self.config, host="pro-dev",
+                               remote_factory=lambda: client.RemoteLedger(CONFIG, Expired(), opener=Service()))
+        self.assertEqual((report["ok"], report["reachable"]), (False, False))
+        self.assertIn("credentials_expired", report["error"])
+        self.assertIn("credential_refresh_ms", report)
 
     def test_an_unreachable_service_is_reported(self):
         self.config.write_text(json.dumps(CONFIG))
