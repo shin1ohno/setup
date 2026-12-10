@@ -420,7 +420,8 @@ class StatusTest(WatchCase):
         self.task("a1" * 8)
         data = self.read("--owner", OWNER)
         expected = [{"task": "a1" * 8, "attempt": 1, "route": "hc"}]
-        self.assertEqual(data, {"owner": OWNER, "live": expected, "unguarded": expected, "armed": False})
+        self.assertEqual(data, {"owner": OWNER, "live": expected, "unguarded": expected, "armed": False,
+                                "retirement": None})
 
     def test_armed(self):
         self.task("a2" * 8)
@@ -503,7 +504,7 @@ class StatusTest(WatchCase):
         self.assertEqual((failed.returncode, failed.stdout), (1, ""))
         del self.env["FAKE_CALLER_FAIL"]
         self.assertEqual(self.read(), {"owner": OWNER, "live": [{"task": "d2" * 8, "attempt": 1, "route": "agent"}],
-                                       "unguarded": [], "armed": False})
+                                       "unguarded": [], "armed": False, "retirement": None})
 
     def test_byte_prefilter_matches_full_parse(self):
         """The raw-bytes shortcut never hides a live task, whatever the file's layout."""
@@ -535,6 +536,151 @@ class StatusTest(WatchCase):
         self.assertEqual(sorted(p.relative_to(self.state) for p in self.state.rglob("*")), before)
 
 
+# A fast stand-in for hc: pre-rendered answers, one `cat` per call (FAKE_HC_FAIL breaks one verb);
+# `hc connect` serves the read-only document RPC from the same directory (test_retirable.World.export).
+SH_HC = """#!/bin/sh
+d=$FAKE_HC_WORLD_DIR
+case "$FAKE_HC_FAIL" in ?*) case "$*" in *"$FAKE_HC_FAIL"*) echo '{"error":{"kind":"transport"}}' >&2; exit 2;; esac;; esac
+case "$1 $2" in
+  "server status") exec cat "$d/server.json" ;;
+  "ls --all") exec cat "$d/ls.json" ;;
+  "get --json") [ -f "$d/get-$3.json" ] && exec cat "$d/get-$3.json"; echo '{"error":{"kind":"not_found"}}' >&2; exit 3 ;;
+  "connect --session") exec python3 -I -S "$d/connect.py" "$d" ;;
+esac
+exit 64
+"""
+
+
+class RetirementStatusTest(unittest.TestCase):
+    """T31-T33: `status` reports what tasks.py retirable lists (plan 87a217115737471b)."""
+
+    def setUp(self):
+        import test_retirable
+        self.fixture = test_retirable
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.world = world = test_retirable.World(self.base)
+        for address in ("t3j", "t4t", "t4x"):
+            world.controller(address)
+        world.controller("t45", state="finished")
+        self.T4T = test_retirable.T4T
+        self.ids = dict(
+            due=world.worker("t60", "accepted", self.T4T),
+            reviewing=world.worker("t61", "reviewing", self.T4T),
+            finished=world.worker("t50", "cancelled", self.T4T, hc_state="finished", status=None),
+            blocked=world.worker("t54", "running", self.T4T, task_change={"envelope_receipt": None}),
+            orphan=world.worker("t4r", "accepted", test_retirable.T45, root=world.v2),
+            working=world.worker("t6k", "accepted", self.T4T, status="working"))
+        world.outside("t56", "t4t")
+        world.outside("t57", "t4t", outcome="accepted", name="cos-cosfix-1208")
+        world.anchor("t4y", "t4t")
+        self.running = world.v1 / ("a1" * 8)
+        self.running.mkdir()
+        (self.running / "task.json").write_text(json.dumps({
+            "id": "a1" * 8, "owner": self.T4T, "state": "running",
+            "attempts": [{"number": 1, "route": "hc", "pane": "t70"}]}, indent=2))
+        self.render()
+        hc = self.base / "bin" / "hc"
+        hc.parent.mkdir()
+        hc.write_text(SH_HC)
+        hc.chmod(0o755)
+        self.env = dict(os.environ, HOME=str(world.home), COS_STATE_DIR=str(world.v1),
+                        FAKE_HC_WORLD_DIR=str(self.base / "hc-world"), PYTHONDONTWRITEBYTECODE="1",
+                        PATH=str(hc.parent) + os.pathsep + os.environ.get("PATH", ""))
+        for key in ("HC_SOCKET", "FAKE_HC_FAIL"):
+            self.env.pop(key, None)
+
+    def render(self):
+        self.world.export(self.base / "hc-world")
+
+    def status(self, *extra, ok=True):
+        result = subprocess.run([sys.executable, str(WATCH), "status", "--owner", self.T4T, *extra],
+                                capture_output=True, text=True, env=self.env, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_t31_status_reports_the_retirement_summary(self):
+        data = self.status()
+        self.assertEqual(sorted(item["task"] for item in data["unguarded"]), sorted(["a1" * 8, self.ids["blocked"]]))
+        summary = data["retirement"]
+        self.assertEqual({key: summary[key] for key in ("due", "finished", "outside", "outside_open", "orphan",
+                                                         "blocked")},
+                         {"due": ["t60", "t61"], "finished": ["t50"], "outside": ["t57"], "outside_open": ["t56"],
+                          "orphan": ["t4r"], "blocked": ["t54"]})
+        retire = {row["address"]: row for row in summary["retire"]}
+        self.assertEqual(sorted(retire), ["t50", "t57", "t60", "t61"])
+        self.assertEqual((retire["t60"]["class"], retire["t60"]["task_state"], retire["t60"]["task_id"]),
+                         ("retire-now", "accepted", self.ids["due"]))
+        self.assertEqual(retire["t61"]["task_state"], "reviewing")
+        self.assertEqual(retire["t60"]["command"], self.fixture.retire_command(self.ids["due"], self.T4T, "t60"))
+        self.assertIn("--outside", retire["t57"]["command"])
+        only = self.status("--retirement-only")
+        self.assertEqual(only, {"owner": self.T4T, "retirement": summary})
+
+    def test_t31_non_hc_owner_has_no_retirement(self):
+        result = subprocess.run([sys.executable, str(WATCH), "status", "--owner", "/s#w1:p1", "--retirement-only"],
+                                capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual(json.loads(result.stdout), {"owner": "/s#w1:p1", "retirement": None})
+
+    def test_t32_hc_error_gives_null_and_the_rest_unchanged(self):
+        healthy = self.status()
+        for failing in ("ls", "server", "get"):
+            with self.subTest(failing=failing):
+                self.env["FAKE_HC_FAIL"] = failing
+                broken = self.status()
+                self.assertIsNone(broken.pop("retirement"))
+                self.assertEqual(broken, {key: value for key, value in healthy.items() if key != "retirement"})
+                self.assertEqual(self.status("--retirement-only"), {"owner": self.T4T, "retirement": None})
+
+    def test_t33_status_with_retirement_writes_nothing(self):
+        def tree():
+            return sorted((str(p.relative_to(self.base)), p.stat().st_mtime_ns) for p in self.base.rglob("*"))
+        before = tree()
+        self.status()
+        self.status("--retirement-only")
+        self.assertEqual(tree(), before)
+
+    def test_t31_retirement_part_adds_under_half_a_second(self):
+        """1,100 task directories and 30 terminals, most of them workers ready to retire: the retirement part,
+        prune check included (hc reads, one document read, one owner scan of the root), stays under 0.5 s."""
+        world = self.world
+        for index in range(1100 - len(list(world.v1.iterdir()))):
+            task_dir = world.v1 / ("%016x" % (0xb000000000000000 + index))
+            task_dir.mkdir()
+            (task_dir / "task.json").write_text(json.dumps({"id": task_dir.name, "owner": self.T4T,
+                                                            "state": "accepted", "attempts": []}, indent=2))
+        added = 30 - sum(1 for t in world.hc.terminals.values() if (t.get("name") or "").startswith("cos-"))
+        for index in range(added):
+            world.worker("t8%s" % format(index, "x"), "accepted", self.T4T)
+        self.render()
+        # Wall time on a host running ~6x more processes than cores measures the scheduler, so the
+        # added work is measured as CPU time (this process and its hc children); wall time is held
+        # to the same bound whenever the host is not oversubscribed (load average <= cores).
+        probe = ("import json, resource, sys, time\nsys.path.insert(0, sys.argv[1])\n"
+                 "def cpu():\n    own, kids = (resource.getrusage(who) for who in "
+                 "(resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN))\n"
+                 "    return own.ru_utime + own.ru_stime + kids.ru_utime + kids.ru_stime\n"
+                 "import watch\nstarted, used = time.monotonic(), cpu()\nsummary = watch.retirement(sys.argv[2])\n"
+                 "print(json.dumps([time.monotonic() - started, cpu() - used, summary]))\n")
+        env = dict(self.env)
+        env.pop("PYTHONDONTWRITEBYTECODE")
+        runs = []
+        for _ in range(4):  # the first run may compile tasks.py; the best of the others is the steady cost
+            result = subprocess.run([sys.executable, "-c", probe, str(WATCH.parent), self.T4T], capture_output=True,
+                                    text=True, env=env, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            wall, cpu, summary = json.loads(result.stdout)
+            self.assertEqual(len(summary["retire"]), 4 + added)
+            runs.append((round(wall, 3), round(cpu, 3)))
+        load, cores = os.getloadavg()[0], os.cpu_count() or 1
+        sys.stderr.write("retirement part, 1,100 task dirs and 30 terminals: (wall s, cpu s) %r; load %.1f on %d cores\n"
+                         % (runs, load, cores))
+        self.assertLess(min(cpu for _, cpu in runs[1:]), 0.5, runs)
+        if load <= cores:
+            self.assertLess(min(wall for wall, _ in runs[1:]), 0.5, runs)
+
+
 class HookSuiteTest(unittest.TestCase):
     """Run the hook-side suite here, so the CI ledger step covers both hooks too."""
 
@@ -543,6 +689,15 @@ class HookSuiteTest(unittest.TestCase):
         result = subprocess.run(["bash", str(hooks / "test-warn-cos-unarmed-watch.sh"),
                                  str(hooks / "warn-cos-unarmed-watch.rb"), str(hooks / "post-compact-remind.rb"),
                                  str(WATCH)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout[-3000:] + result.stderr[-1000:])
+        self.assertRegex(result.stdout, r"passed=\d+ failed=0")
+
+    def test_retirement_hook(self):
+        """T34-T40: warn-cos-retirement-due.rb against the real watch.py and tasks.py and a fake hc."""
+        hooks = WATCH.resolve().parents[3] / "hooks"
+        result = subprocess.run(["bash", str(hooks / "test-warn-cos-retirement-due.sh"),
+                                 str(hooks / "warn-cos-retirement-due.rb"), str(WATCH.resolve().parent)],
+                                capture_output=True, text=True, timeout=600)
         self.assertEqual(result.returncode, 0, result.stdout[-3000:] + result.stderr[-1000:])
         self.assertRegex(result.stdout, r"passed=\d+ failed=0")
 

@@ -72,7 +72,7 @@ gate('G11-workspace-focus','Herdr.create_group',"'--no-focus'",'test_controller_
 gate('G11-tab-focus','Herdr.create_member',"'--no-focus'",'test_controller_and_focused_worker_geometry_unchanged',"'--focus'")
 gate('G11-split','Herdr.create_member',"['tab', 'create', '--workspace', group['workspace_id'], '--cwd', cwd, '--label', member['label'], '--no-focus']",'test_controller_and_focused_worker_geometry_unchanged',"['pane', 'split', '--pane', self.controller, '--cwd', cwd]")
 gate('G11-focus-restore','Herdr.create_member',"self.call(*args)",'test_controller_and_focused_worker_geometry_unchanged',"(self.call(*args),self.call('pane','focus',self.controller))[0]")
-gate('G14-anchor-retirement','Hc.prune_finished',"member.get('role') == 'anchor'",'test_finished_anchor_is_never_pruned_as_an_ordinary_member')
+gate('G14-anchor-retirement','Hc.prune_check',"member.get('role') == 'anchor'",'test_finished_anchor_is_never_pruned_as_an_ordinary_member')
 gate('G12-live','containers',"item.get('agent') or item.get('reported') or item.get('status') is not None",'test_empty_anchor_positive_and_every_live_agent_negative')
 gate('G13-controller','containers',"group['workspace_id'] in controller_spaces(root, backend, inventory)",'test_preview_foreign_controller_foreground_and_incomplete_inventory')
 gate('G13-foreign','containers',"len(items) != 1 or len(space['tabs']) != 1 or items[0].get('terminal_id') != group['anchor']['terminal_id']",'test_preview_foreign_controller_foreground_and_incomplete_inventory')
@@ -412,6 +412,18 @@ text_gate('G40-hc-machine',C+'scripts/placement.py',"    if crossed:\n","    if 
 # models_cache.json (just over 1 MiB) is refused.
 text_gate('G46-catalog-limit',C+'scripts/placement.py',"raw = read_bytes(catalog, limit=4 * 1024 * 1024)",
           "raw = read_bytes(catalog, limit=1024 * 1024)",P+'test_codex_quota_plan_catalog_bound_is_four_mib_and_hash_checked')
+
+# The retirement gate that placement-prune and tasks.py retirable share (plan 87a217115737471b, P01-P07).
+RETIREMENT_GATE='test_retirement_gate_table'
+gate('P01-state','retirement_gate',"task['state'] not in {'reviewing', 'needs-user', 'accepted', 'cancelled'}",RETIREMENT_GATE)
+gate('P02-envelope','retirement_gate',"not task.get('envelope_receipt')",RETIREMENT_GATE)
+gate('P03-model','retirement_gate',"not model_matches(attempt.get('requested_model'), attempt.get('observed_model'))",RETIREMENT_GATE)
+gate('P04-effort','retirement_gate',"attempt.get('observed_effort') != attempt.get('effort')",RETIREMENT_GATE)
+gate('P05-settled','retirement_gate',"not task.get('worker_settled')",RETIREMENT_GATE)
+gate('P06-uuid','retirement_gate',"not re.fullmatch('[0-9a-f-]{36}', attempt.get('native_session') or attempt.get('observed_session') or '')",RETIREMENT_GATE)
+gate('P07-placement','retirement_gate',"not member or member['target']['route'] != 'hc' or member['role'] == 'anchor'",RETIREMENT_GATE)
+# P07 must also fail T9: a record whose placement says anchor is never a retire class.
+GATES.append(dict(GATES[-1],id='P07-placement-T9',test='test_retirable.RetirableClassTest.test_t09_anchor_is_never_listed_for_retirement'))
 
 
 def mutate(source,row):

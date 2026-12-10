@@ -277,6 +277,21 @@ promises autonomous wake then. Handoff arms successor watches before yielding.
 
 ## Cleanup
 
+`tasks.py retirable --owner OWNER --hc-session NAMESPACE` is the read-only list
+of what to retire. It reads `hc ls --all --json`, one `hc get --json` per
+`cos-*` terminal and only the task that terminal's argv names
+(`COS_STATE_DIR` inside `~/.local/state/`, `COS_WORKER_TASK_ID`); it takes no
+lock and fails closed on any hc error. Each terminal gets one class (procedures.md,
+pane-closing checklist) and the exact next command. The retirement gate is the
+one `placement-prune` applies. Before it prints a `retire-worker.sh` command, it
+also runs the read-only part of `placement-prune` on that worker, with the same
+placement.py code (`prune_preconditions`, then the terminal and tab checks of
+`prune_finished`): the receipts, the root's group registry and generation, the
+anchor, the controller spaces (the owner of every task.json in that root) and
+the herdr-app document from one `hc connect` `doc.get`. Any refusal makes the row
+`gate-blocked:prune` with the refusal in `prune_refusal`, so the Stop hook never
+asks for a retirement that `placement-prune` would stop.
+
 Retire individual workers only after the existing envelope/receive/observe or
 explicit needs-user settlement/no-background-work/native-UUID gates and a fresh
 exact core/address/created_ms/name/harness check. A live working/blocked/unknown
@@ -300,8 +315,12 @@ leaves the task outside reviewing, needs-user, accepted and cancelled; repair
 the envelope or record `settle`), keep the terminal `finished`, then prune, then
 `hc rm`. Use `scripts/retire-worker.sh`, run as
 `bash <skill>/scripts/retire-worker.sh TASK OWNER NAMESPACE ADDRESS`: it refuses
-a terminal that is not settled or not named `cos-TASK-`, and stops before
-`hc rm` when the prune fails. Never join kill, prune and rm with `;` or a pipe
+a terminal that is not settled or not named `cos-TASK-`, asks
+`retirable --address` for class `retire-now` or `retire-finished` of TASK,
+re-reads the terminal right before `hc kill` (same created_ms and name, still
+done, idle or finished), prunes with the ledger root `retirable` read, and stops
+before `hc rm` when the prune fails. hc has no compare-and-kill: input typed into
+the worker between that re-read and `hc kill` is not detected. Never join kill, prune and rm with `;` or a pipe
 that discards the prune exit status.
 
 `closable --containers --owner OWNER --hc-session NAMESPACE` is read-only. Every
@@ -344,6 +363,24 @@ command in the controller, never inside the core's minimal-PATH terminal.
 A supervision-paused needs-user worker is not retired merely because hc shows
 an idle prompt: confirm it has no outstanding work and record `settle` with its
 native session UUID first, or resume monitoring the still-live worker directly.
+
+### Outside the ledger
+
+A worker started with plain `hc run` for a review or a quick fix has no ledger
+task. Start it from your terminal (its parent by default) with
+`hc run --label cos.ledger=outside --label cos.task=<id or note>`, without
+`cos.allocation`, `herdr.tab` or `cos.role` labels. While it has no outcome,
+`retirable` lists it as `outside-open` and `reconcile-scan.py` reports it after
+six hours. When you
+accept or drop its result, label the outcome with
+`HC_SESSION=NAMESPACE hc label ADDRESS cos.outcome=accepted` (or `cancelled`);
+`retirable` then lists it as `retire-outside` and the Stop hook blocks until you
+run `bash <skill>/scripts/retire-worker.sh --outside OWNER NAMESPACE ADDRESS`.
+That checks the class, the parent (your terminal), the outcome and the absence
+of allocation labels, then runs kill, the wait for `finished`, `hc rm` and the
+`not_found` check, and writes no ledger record. Another controller's outside
+worker is `foreign`; one whose parent is gone is an `orphan` with no takeover
+path: inspect it and ask the owner.
 
 ## Never run
 

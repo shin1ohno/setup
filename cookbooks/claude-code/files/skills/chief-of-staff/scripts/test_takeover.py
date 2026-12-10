@@ -471,5 +471,168 @@ class HandedOffAgyObserveTest(unittest.TestCase):
                 self.observe(fixture, task, fixture.owner, transcript)
 
 
+OLD_HC, NEW_HC = "hc:default#t45", "hc:default#t3j"
+RETIRABLE_WRAPPER = """import json, os, sys
+if sys.argv[1] == "retirable":
+    with open(os.environ["RETIRABLE_LOG"], "a") as log:
+        log.write(json.dumps(sys.argv[1:]) + "\\n")
+    print(open(os.environ["FAKE_RETIRABLE"]).read())
+    sys.exit(0)
+os.execv(sys.executable, [sys.executable, os.environ["REAL_TASKS"], *sys.argv[1:]])
+"""
+OWNER_HC = """#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["HC_LOG"], "a") as log:
+    log.write(json.dumps([os.environ.get("HC_SESSION")] + sys.argv[1:]) + "\\n")
+state = os.environ["FAKE_OWNER_STATE"]
+if sys.argv[1:3] != ["get", "--json"] or state == "error":
+    sys.stderr.write(json.dumps({"error": {"kind": "transport", "message": "injected"}}))
+    sys.exit(2)
+if state == "absent":
+    sys.stderr.write(json.dumps({"error": {"kind": "not_found", "message": "terminal not found"}}))
+    sys.exit(1)
+print(json.dumps({"address": sys.argv[3], "state": state, "name": None}))
+"""
+
+
+class RetirementDueTakeoverTest(unittest.TestCase):
+    """T28-T30: --include-retirement-due adopts a dead hc owner's due workers (plan 87a217115737471b)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.state = self.base / "state"
+        home = self.base / "home"
+        self.repo = home / "ManagedProjects" / "repo"
+        self.repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        skill, bindir = self.base / "skill", self.base / "bin"
+        skill.mkdir()
+        bindir.mkdir()
+        (skill / "takeover.py").write_text((SCRIPTS / "takeover.py").read_text())
+        # takeover.py loads the ledger seam from beside itself (M2).
+        (skill / "ledger_store.py").write_text((SCRIPTS / "ledger_store.py").read_text())
+        (skill / "tasks.py").write_text(RETIRABLE_WRAPPER)
+        (bindir / "hc").write_text(OWNER_HC)
+        (bindir / "hc").chmod(0o755)
+        self.script = skill / "takeover.py"
+        self.env = dict(os.environ, HOME=str(home), COS_STATE_DIR=str(self.state),
+                        COS_CALLER_CONTEXT=fixture_caller(self.base, NEW_HC), REAL_TASKS=str(SCRIPTS / "tasks.py"),
+                        FAKE_RETIRABLE=str(self.base / "retirable.json"), RETIRABLE_LOG=str(self.base / "retirable.log"),
+                        HC_LOG=str(self.base / "hc.log"), FAKE_OWNER_STATE="absent",
+                        PATH=str(bindir) + os.pathsep + os.environ.get("PATH", ""))
+        self.env.pop("HC_SOCKET", None)
+        self.open = self.new_task("Still running")
+        self.due = self.terminal_task("Accepted and reported, worker due")
+        self.blocked = self.terminal_task("Accepted and reported, gate blocked")
+        self.elsewhere = self.terminal_task("Accepted and reported, worker of another root")
+        self.idle = self.terminal_task("Accepted and reported, no worker")
+        self.stranger = self.terminal_task("Accepted and reported, worker of another dead owner")
+        root = str(self.state.resolve())
+        row = dict(**{"class": "orphan"}, owner=OLD_HC, owner_state="absent", gate="pass", root=root)
+        (self.base / "retirable.json").write_text(json.dumps({"terminals": [
+            dict(row, address="t4r", task_id=self.due),
+            dict(row, address="t4s", task_id=self.blocked, gate="observe"),
+            dict(row, address="t4u", task_id=self.elsewhere, root=str(self.base / "other-root")),
+            dict(row, **{"class": "foreign"}, address="t4z", task_id=self.idle, owner_state="live"),
+            dict(row, address="t4v", task_id=self.stranger, owner="hc:default#t46"),
+        ]}))
+
+    def ledger(self, *args):
+        if args[0] == "new":
+            args += ("--contract", "legacy", "--linear-waiver", "Owner waived Linear for synthetic fixture")
+            args += tuple(legacy_new_args(self.state, OLD_HC))
+        result = subprocess.run([sys.executable, str(SCRIPTS / "tasks.py"), *args], env=self.env,
+                                text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def new_task(self, topic):
+        return self.ledger("new", "--owner", OLD_HC, "--topic", topic, "--cwd", str(self.repo),
+                           "--scope", "Local edits only", "--acceptance", "Actual test passes")["task"]["id"]
+
+    def terminal_task(self, topic):
+        """An accepted, reported task; the fixture writes the state its worker reached."""
+        task_id = self.new_task(topic)
+        path = self.state / task_id / "task.json"
+        task = json.loads(path.read_text())
+        task.update(state="accepted", report_pending=False)
+        path.write_text(json.dumps(task))
+        return task_id
+
+    def owners(self):
+        return {task: self.ledger("show", task)["task"]["owner"]
+                for task in (self.open, self.due, self.blocked, self.elsewhere, self.idle, self.stranger)}
+
+    def takeover(self, *extra):
+        result = subprocess.run([sys.executable, str(self.script), "--from", OLD_HC, "--to", NEW_HC,
+                                 "--note", "Owner decision file decision.json",
+                                 "--out", str(self.base / "out"), *extra],
+                                env=self.env, text=True, capture_output=True, timeout=120)
+        return result
+
+    def lines(self, name):
+        path = self.base / name
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_t28_moves_terminal_tasks_whose_worker_is_due_from_an_absent_owner(self):
+        for owner_state in ("absent", "finished"):
+            with self.subTest(owner_state=owner_state):
+                self.env["FAKE_OWNER_STATE"] = owner_state
+                dry = self.takeover("--include-retirement-due", "--dry-run")
+                self.assertEqual(dry.returncode, 0, dry.stderr)
+                report = json.loads(dry.stdout)
+                self.assertEqual(report["selected"], 2)
+                self.assertEqual(report["retirement_due"], [self.due])
+        result = self.takeover("--include-retirement-due")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["moved"], 2)
+        self.assertEqual(self.owners(), {self.open: NEW_HC, self.due: NEW_HC, self.blocked: OLD_HC,
+                                         self.elsewhere: OLD_HC, self.idle: OLD_HC, self.stranger: OLD_HC})
+        self.assertEqual(self.lines("retirable.log")[-1],
+                         ["retirable", "--owner", NEW_HC, "--hc-session", "default"])
+        self.assertEqual(self.lines("hc.log")[-1], ["default", "get", "--json", "t45"])
+
+    def test_t29_a_live_owner_terminal_is_refused_and_nothing_moves(self):
+        before = self.owners()
+        for owner_state in ("live", "error"):
+            with self.subTest(owner_state=owner_state):
+                self.env["FAKE_OWNER_STATE"] = owner_state
+                for extra in (("--dry-run",), ()):
+                    result = self.takeover("--include-retirement-due", *extra)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    error = json.loads(result.stderr)["error"]
+                    self.assertIn("t45", error)
+                    if owner_state == "live":
+                        self.assertIn("is live", error)
+        self.assertEqual(self.owners(), before)
+        self.assertEqual(self.lines("retirable.log"), [])
+        self.env["FAKE_OWNER_STATE"] = "absent"
+        herdr1 = subprocess.run([sys.executable, str(self.script), "--from", OLD, "--to", NEW_HC, "--note", "x",
+                                 "--include-retirement-due", "--dry-run"],
+                                env=self.env, text=True, capture_output=True, timeout=60)
+        self.assertEqual(herdr1.returncode, 1)
+        self.assertIn("hc owner", json.loads(herdr1.stderr)["error"])
+        # Review N3: --from and --to in two hc namespaces is refused even for a verified caller.
+        other = "hc:other#t3j"
+        (self.base / "other-caller").mkdir()
+        env = dict(self.env, COS_CALLER_CONTEXT=fixture_caller(self.base / "other-caller", other))
+        split = subprocess.run([sys.executable, str(self.script), "--from", OLD_HC, "--to", other, "--note", "x",
+                                "--include-retirement-due", "--dry-run"],
+                               env=env, text=True, capture_output=True, timeout=60)
+        self.assertEqual(split.returncode, 1, split.stdout)
+        self.assertIn("one namespace", json.loads(split.stderr)["error"])
+        self.assertEqual(self.owners(), before)
+
+    def test_t30_without_the_flag_terminal_tasks_stay(self):
+        result = self.takeover()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["moved"], 1)
+        self.assertEqual(self.owners(), {self.open: NEW_HC, self.due: OLD_HC, self.blocked: OLD_HC,
+                                         self.elsewhere: OLD_HC, self.idle: OLD_HC, self.stranger: OLD_HC})
+        self.assertEqual((self.lines("retirable.log"), self.lines("hc.log")), ([], []))
+
+
 if __name__ == "__main__":
     unittest.main()

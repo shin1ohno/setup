@@ -173,8 +173,9 @@ a prior passing `tasks.py check` in a separate command; read-only review tasks
 skip it. Report outcome, artifact/link, justifying checks, and limitations.
 
 Never close a working agent, another live controller's pane, or an
-ambiguous/unrecorded pane; close settled panes only per the pane-closing
-checklist ([references/procedures.md](references/procedures.md)) and run
+ambiguous/unrecorded pane. On accept/cancel/settle/wake, run
+`scripts/tasks.py retirable`; retire what it lists with the command it prints
+(Stop hook enforced; Herdr 1: procedures.md). Run
 `scripts/prune.py <task-id> --apply` after terminal closure. Never merge,
 deploy, post messages, or spend money beyond the original task's authorization
 (prior authorization remains valid). A PR is a task's last step and is open
