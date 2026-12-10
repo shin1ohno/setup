@@ -20,6 +20,14 @@ other value, or none, is the files default and the rollback: nothing else
 runs. A ledger failure never fails the post; the result names it under
 "ledger".
 
+`inbox.py blob` (ledger step M10) stores one report or evidence file as a
+content-addressed blob and prints its `blob:sha256:<hex>` reference, which an
+envelope may cite as an artifact or evidence. It runs only when the ledger
+client config (COS_LEDGER_CONFIG, default ~/.config/cos-ledger/config.json)
+sets the "blobs" option for this ledger: a local blob directory, or S3 through
+the work function with the attempt's credentials (COS_LEDGER_MODE=work). Without
+the option it is refused and nothing else changes.
+
 The inbox gives cooperating workers a structured, attributable channel. It is
 not an authentication boundary: a worker runs as the same OS user as the
 controller and can write any file in the state directory.
@@ -106,6 +114,15 @@ def ledger_copy(args, label, op, arguments):
         return {"queued": False, "stopped": "error:" + type(error).__name__}
 
 
+def ledger_store_module():
+    """ledger_store.py beside this file (python3 -I does not add the script's directory to sys.path)."""
+    directory = str(Path(__file__).resolve().parent)
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
+    import ledger_store
+    return ledger_store
+
+
 def task_id_pattern():
     """The ledger's own task ID pattern, loaded from tasks.py beside this file."""
     path = Path(__file__).resolve().with_name("tasks.py")
@@ -145,6 +162,13 @@ def parser():
     tasks.add_argument("--items", required=True,
                        help='JSON list of {"text", "state", "children"?}, or - to read it from '
                             "stdin; children are one level of {\"text\", \"state\"}")
+    blob = sub.add_parser("blob", help="Store a report or evidence file as a blob (ledger M10) and print "
+                                       "its blob:sha256 reference")
+    blob.add_argument("--task-dir", required=True, help="Absolute task directory from the brief")
+    blob.add_argument("--task-id", required=True)
+    blob.add_argument("--attempt", required=True)
+    blob.add_argument("--nonce", required=True, help="Attempt nonce from the brief")
+    blob.add_argument("--file", required=True, help="Absolute path of the regular file to store")
     return cli
 
 
@@ -257,6 +281,56 @@ def post(args):
     if ledger is not None:
         result["ledger"] = ledger
     return result
+
+
+def worker_blob_store(args, store, config):
+    """The blob store for this worker: the local directory, or S3 through the work function signed with the
+    attempt's own credentials (cosl), which needs COS_LEDGER_MODE=work."""
+    settings = store.blob_settings(config)
+    if settings["store"] == "local":
+        return store.open_blobs(config)
+    if os.environ.get("COS_LEDGER_MODE") != "work":
+        raise Refused("s3 blobs from a worker need COS_LEDGER_MODE=work (the attempt's own credentials)")
+    from importlib.machinery import SourceFileLoader
+    loader = SourceFileLoader("cos_cosl_for_blob", str(Path(__file__).resolve().with_name("cosl")))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    cosl = importlib.util.module_from_spec(spec)
+    loader.exec_module(cosl)
+    import aws_creds
+    import ledger_client
+    task_id, attempt = args.task_id, int(args.attempt)
+    credentials = aws_creds.AttemptCredentials(cosl.creds_path(task_id, attempt), task_id, attempt)
+    remote = cosl.open_work(config, credentials)
+    return ledger_client.open_blob_store(config, remote=remote, write_function="work")
+
+
+def store_blob(args):
+    identity(args)
+    if not Path(args.file).is_absolute():
+        raise Refused("--file must be an absolute path")
+    os.close(open_task_dir(args.task_dir, args.task_id))
+    store = ledger_store_module()
+    try:
+        config = store.read_client_config()
+    except store.ConfigError as error:
+        raise Refused(str(error)) from None
+    if config is None or config.get("blobs") is None:
+        raise Refused('blob storage is not configured: the ledger client config sets no "blobs" option')
+    if store.ledger_root_of(config) != Path(args.task_dir).resolve().parent:
+        raise Refused("blob storage is configured for another ledger root")
+    try:
+        blobs = worker_blob_store(args, store, config)
+        data = store.read_regular(args.file, blobs.limit)
+        sha = blobs.put(data)
+    except Refused:
+        raise
+    except store.BlobError as error:
+        raise Refused(f"blob not stored: {error}") from None
+    except FileNotFoundError:
+        raise Refused("--file does not exist") from None
+    except Exception as error:  # noqa: BLE001 - Unavailable, SecretDetected, a missing credential file
+        raise Refused(f"blob not stored: {type(error).__name__}: {error}") from None
+    return {"blob": store.blob_ref(sha), "sha256": sha, "size": len(data), "store": blobs.kind}
 
 
 def checklist_items(raw):
@@ -438,7 +512,7 @@ def record_checklist(args):
 def main(argv=None):
     try:
         args = parser().parse_args(argv)
-        result = record_checklist(args) if args.command == "tasks" else post(args)
+        result = {"tasks": record_checklist, "blob": store_blob}.get(args.command, post)(args)
     except Refused as error:
         print("inbox.py: refused: " + " ".join(str(error).split()), file=sys.stderr)
         return 1

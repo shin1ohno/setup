@@ -1,0 +1,700 @@
+"""Blob offload (design 5898e407e00a4d22 step M10) on both stores, with a negative control for every guard.
+
+- The store contract runs against LocalBlobStore (the files-backed and work-pro store) and against
+  RemoteBlobStore over the in-process service (ledger_client.open_inproc: blob_commit through the real
+  lambda_handler, InprocS3 standing in for blob_prepare/blob_get and the bucket).
+- Each refusal (corrupt, missing, oversize, path traversal, symlink) is shown twice: refused with the guard,
+  and served or carried out once the guard is removed (patched out), so the case is evidence for that guard.
+- C5 runs tasks.py end to end on each store: a check output, a worker report and the envelope's artifacts
+  round-trip through blobs byte for byte, and every evidence row resolves; one removed blob fails C5.
+- Without the "blobs" option, a blob reference is refused exactly as on main and nothing is recorded.
+
+Set COS_LEDGER_EVIDENCE=<dir> to keep the C5 results and the guard table there.
+"""
+
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import ledger_client as client  # noqa: E402
+import ledger_model as model  # noqa: E402
+import ledger_store as store  # noqa: E402
+import test_envelopes  # noqa: E402
+
+TASKS = HERE / "tasks.py"
+INBOX = HERE / "inbox.py"
+PRUNE = HERE / "prune.py"
+REGION = "ap-northeast-1"
+URLS = {name: "https://" + name[0] * 32 + f".lambda-url.{REGION}.on.aws/" for name in ("control", "read", "work")}
+ROLES = {name: f"arn:aws:iam::123456789012:role/cos-ledger-{name}" for name in ("controller", "reader", "worker")}
+GUARDS = {}
+
+
+def evidence_dir():
+    value = os.environ.get("COS_LEDGER_EVIDENCE")
+    if not value:
+        return None
+    path = Path(value)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def keep(name, data):
+    where = evidence_dir()
+    if where is not None:
+        (where / name).write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def personal_config(base, **extra):
+    """A personal client config on the in-process transport, with s3 blobs."""
+    config = {"schema": 1, "boundary": "personal", "backend": "files", "region": REGION, "urls": URLS,
+              "roles": ROLES, "source_profile": "test", "session_name": "pro-dev", "transport": "inproc",
+              "inproc_store": str(base / "service.sqlite3"), "inproc_bucket": str(base / "bucket"),
+              "blobs": {"store": "s3"}}
+    config.update(extra)
+    return config
+
+
+def outcome(action):
+    """'refused' when action raises BlobError (or ValueError), else 'served'."""
+    try:
+        action()
+    except (store.BlobError, ValueError):
+        return "refused"
+    return "served"
+
+
+def record_guard(name, guarded, removed):
+    GUARDS[name] = {"with_guard": guarded, "guard_removed": removed}
+
+
+def tearDownModule():
+    if GUARDS:
+        keep("guards.json", GUARDS)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# The store contract, on both stores
+
+class StoreContract:
+    LIMIT = 4096
+
+    def make_store(self):
+        raise NotImplementedError
+
+    def object_path(self, digest):
+        raise NotImplementedError
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="cos-blobs-")
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name).resolve()
+        self.blobs = self.make_store()
+
+    def test_round_trip_is_byte_identical_and_idempotent(self):
+        for data in (b"", b"text report\n", bytes(range(256)) * 3, "日本語のレポート\n".encode()):
+            digest = self.blobs.put(data)
+            self.assertEqual(digest, sha(data))
+            self.assertEqual(self.blobs.get(digest), data)
+            self.assertEqual(self.blobs.put(data), digest)
+            self.assertTrue(self.blobs.exists(digest))
+
+    def test_put_file_reads_the_file_bytes(self):
+        source = self.base / "check-output.log"
+        source.write_bytes(b"exit 0\n" * 10)
+        self.assertEqual(self.blobs.get(self.blobs.put_file(source)), source.read_bytes())
+
+    def test_a_missing_blob_is_refused(self):
+        with self.assertRaises(store.BlobMissing):
+            self.blobs.get(sha(b"never stored"))
+        self.assertFalse(self.blobs.exists(sha(b"never stored")))
+
+    def test_a_key_that_is_not_a_sha256_is_refused(self):
+        for key in ("../../etc/passwd", "A" * 64, "0" * 63, sha(b"x") + "/", "", None):
+            with self.assertRaises(store.BlobError):
+                self.blobs.get(key)
+
+    def test_a_corrupt_blob_is_refused_and_served_without_the_digest_guard(self):
+        digest = self.blobs.put(b"original evidence")
+        self.object_path(digest).write_bytes(b"tampered evidence")
+        guarded = outcome(lambda: self.blobs.get(digest))
+        with mock.patch.object(store, "blob_verified", lambda data, _sha: data):
+            removed = outcome(lambda: self.blobs.get(digest))
+            self.assertEqual(self.blobs.get(digest), b"tampered evidence")
+        record_guard(f"{self.blobs.kind}: corrupt (hash mismatch)", guarded, removed)
+        self.assertEqual((guarded, removed), ("refused", "served"))
+
+    def test_an_oversize_blob_is_refused_on_both_sides_and_served_without_the_size_guard(self):
+        with self.assertRaises(store.BlobError):
+            self.blobs.put(b"x" * (self.LIMIT + 1))
+        digest = self.blobs.put(b"small")
+        big = b"y" * (self.LIMIT + 10)
+        big_sha = sha(big)
+        path = self.object_path(big_sha)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(big)
+        self.plant_meta(big_sha, len(big))
+        guarded = outcome(lambda: self.blobs.get(big_sha))
+        # The size guard is the size check plus the bounded read; both are removed for the control.
+        bounded = store._read_at_most
+        with mock.patch.object(store, "blob_within_limit", lambda size, limit: None), \
+                mock.patch.object(store, "_read_at_most", lambda fd, _count: bounded(fd, 1 << 30)), \
+                mock.patch.object(client, "_read_limited", lambda r, _count: r.read()):
+            removed = outcome(lambda: self.blobs.get(big_sha))
+        record_guard(f"{self.blobs.kind}: oversize", guarded, removed)
+        self.assertEqual((guarded, removed), ("refused", "served"))
+        self.assertEqual(self.blobs.get(digest), b"small")
+
+    def plant_meta(self, digest, size):
+        """The service's record of a blob planted behind its back (s3 only)."""
+
+
+class LocalStoreTest(StoreContract, unittest.TestCase):
+    def make_store(self):
+        return store.LocalBlobStore(self.base / "state" / "blobs", self.LIMIT)
+
+    def object_path(self, digest):
+        return self.blobs.location(digest)
+
+    def test_objects_are_private_under_umask_022(self):
+        old = os.umask(0o022)
+        try:
+            digest = self.blobs.put(b"private")
+        finally:
+            os.umask(old)
+        path = self.blobs.location(digest)
+        self.assertEqual(path, self.base / "state" / "blobs" / "sha256" / digest[:2] / digest)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        for directory in (path.parent, path.parent.parent, path.parent.parent.parent):
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700, directory)
+
+    def test_a_corrupt_copy_is_replaced_by_put(self):
+        digest = self.blobs.put(b"good")
+        self.blobs.location(digest).write_bytes(b"bad!")
+        self.assertEqual(self.blobs.put(b"good"), digest)
+        self.assertEqual(self.blobs.get(digest), b"good")
+
+    def test_traversal_never_leaves_the_store_and_does_without_the_key_guard(self):
+        victim = self.base / "victim.txt"
+        victim.write_text("outside the store")
+        self.blobs.put(b"seed")          # the store and one shard exist
+        key = "../../victim.txt"    # from <store>/sha256/.. (the store itself): <base>/victim.txt
+        self.assertEqual(outcome(lambda: self.blobs.remove(key)), "refused")
+        self.assertTrue(victim.exists())
+        with mock.patch.object(store, "blob_key", lambda value: value):
+            self.blobs.remove(key)
+        record_guard("local: path traversal (remove ../../../victim.txt)",
+                     "refused", "served" if not victim.exists() else "refused")
+        self.assertFalse(victim.exists(), "the guard-free control must reach the file outside the store")
+
+    def plant_link(self, data):
+        """An object name that is a symlink to a file outside the store holding the right bytes."""
+        outside = self.base / "outside.bin"
+        outside.write_bytes(data)
+        path = self.blobs.location(sha(data))
+        self.blobs.put(b"seed")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(outside)
+        return sha(data)
+
+    def test_a_symlinked_object_is_refused_and_served_without_nofollow(self):
+        digest = self.plant_link(b"linked evidence")
+        guarded = outcome(lambda: self.blobs.get(digest))
+        with mock.patch.object(store, "BLOB_FILE_FLAGS", store.BLOB_FILE_FLAGS & ~os.O_NOFOLLOW):
+            removed = outcome(lambda: self.blobs.get(digest))
+        record_guard("local: symlinked object", guarded, removed)
+        self.assertEqual((guarded, removed), ("refused", "served"))
+
+    def test_a_symlinked_shard_directory_is_refused_and_served_without_nofollow(self):
+        data = b"evidence in a linked shard"
+        digest = sha(data)
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / digest).write_bytes(data)
+        self.blobs.put(b"seed")
+        (self.blobs.dir / "sha256" / digest[:2]).symlink_to(elsewhere)
+        guarded = outcome(lambda: self.blobs.get(digest))
+        with mock.patch.object(store, "BLOB_DIR_FLAGS", store.BLOB_DIR_FLAGS & ~os.O_NOFOLLOW):
+            removed = outcome(lambda: self.blobs.get(digest))
+        record_guard("local: symlinked shard directory", guarded, removed)
+        self.assertEqual((guarded, removed), ("refused", "served"))
+        with self.assertRaises(store.BlobError):
+            self.blobs.put(data)      # nor is a write let through the link
+
+    def test_a_symlinked_store_directory_is_refused(self):
+        real = self.base / "real-blobs"
+        real.mkdir()
+        (self.base / "linked").symlink_to(real)
+        linked = store.LocalBlobStore(self.base / "linked", self.LIMIT)
+        with self.assertRaises(ValueError):
+            linked.put(b"data")
+        self.assertEqual(list(real.iterdir()), [])
+
+    def test_entries_list_blobs_and_strays_without_following_links(self):
+        digest = self.blobs.put(b"listed")
+        self.plant_link(b"a link")
+        (self.blobs.dir / "sha256" / "zz").write_text("stray file")
+        rows = {row["name"]: row for row in self.blobs.entries()}
+        self.assertEqual(rows[digest[:2] + "/" + digest]["kind"], "blob")
+        linked = sha(b"a link")
+        self.assertEqual(rows[linked[:2] + "/" + linked]["kind"], "stray")
+        self.assertEqual(rows["zz"]["kind"], "stray")
+
+    def test_read_regular_refuses_special_and_oversize_files(self):
+        os.mkfifo(self.base / "fifo")
+        for path in (self.base / "fifo", self.base):
+            with self.assertRaises(store.BlobError):
+                store.read_regular(path, self.LIMIT)
+        (self.base / "big").write_bytes(b"z" * (self.LIMIT + 1))
+        with self.assertRaises(store.BlobError):
+            store.read_regular(self.base / "big", self.LIMIT)
+
+
+class InprocStoreTest(StoreContract, unittest.TestCase):
+    """RemoteBlobStore over the in-process service: blob_commit goes through lambda_handler."""
+
+    def make_store(self):
+        self.config = personal_config(self.base, blobs={"store": "s3", "limit": self.LIMIT})
+        path = self.base / "config.json"
+        path.write_text(json.dumps(self.config))
+        patcher = mock.patch.dict(os.environ, {client.CONFIG_ENV: str(path)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        blobs = store.open_blobs(self.config)
+        self.assertIsInstance(blobs, client.RemoteBlobStore)
+        return blobs
+
+    def object_path(self, digest):
+        return Path(self.config["inproc_bucket"]) / client.blob_object_key(digest)
+
+    def plant_meta(self, digest, size):
+        self.blobs.remote.call("control", "blob_commit", sha256=digest, size=size,
+                               location=client.blob_object_key(digest))
+
+    def test_the_service_records_each_committed_blob(self):
+        digest = self.blobs.put(b"committed")
+        meta = self.blobs.remote.store.get(*model.blob_key(digest))
+        self.assertEqual((meta["size"], meta["location"]), (9, client.blob_object_key(digest)))
+
+    def test_s3_refuses_a_body_that_does_not_match_its_checksum(self):
+        shim = self.blobs.presigner
+        digest = sha(b"right")
+        ticket = shim.prepare(digest, 5)
+        request = client.urllib.request.Request(ticket["url"], data=b"wrong", method="PUT",
+                                                headers={"x-amz-checksum-sha256": client.blob_checksum(digest)})
+        with self.assertRaises(store.BlobError):
+            self.blobs._send(request)
+        self.assertFalse(self.object_path(digest).exists())
+
+    def test_an_object_without_a_committed_record_is_missing(self):
+        path = self.object_path(sha(b"orphan"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"orphan")
+        with self.assertRaises(store.BlobMissing):
+            self.blobs.get(sha(b"orphan"))
+
+    def test_a_secret_shaped_text_blob_never_leaves_the_host(self):
+        data = b"log line with ghp_" + b"a" * 36 + b"\n"
+        with self.assertRaises(model.SecretDetected):
+            self.blobs.put(data)
+        self.assertFalse(self.object_path(sha(data)).exists())
+        self.assertIsNone(self.blobs.remote.store.get(*model.blob_key(sha(data))))
+
+    def test_an_unreachable_service_commits_nothing(self):
+        with mock.patch.object(self.blobs.remote, "call", side_effect=model.Unavailable("network", "down")):
+            with self.assertRaises(model.Unavailable):
+                self.blobs.put(b"queued later")
+        self.assertIsNone(self.blobs.remote.store.get(*model.blob_key(sha(b"queued later"))))
+
+
+# ---------------------------------------------------------------------------------------------------------
+# The option and the boundary
+
+class OptionTest(unittest.TestCase):
+    def test_unset_is_none_and_each_malformed_option_fails_closed(self):
+        self.assertIsNone(store.blob_settings({"backend": "files"}))
+        self.assertIsNone(store.open_blobs({"backend": "dual", "boundary": "personal"}))
+        self.assertEqual(store.blob_settings({"blobs": {"store": "local", "dir": "/x"}}),
+                         {"store": "local", "dir": "/x", "limit": store.BLOB_LIMIT})
+        for blobs in ([], {"store": "nfs"}, {"store": "local", "dir": "relative"}, {"store": "local", "x": 1},
+                      {"store": "local", "dir": "/x", "limit": store.BLOB_LIMIT + 1},
+                      {"store": "local", "dir": "/x", "limit": True}, {"store": "s3", "dir": "/x"}):
+            with self.assertRaises(store.ConfigError, msg=blobs):
+                store.blob_settings({"boundary": "personal", "blobs": blobs})
+
+    def test_the_work_boundary_runs_only_local_blobs(self):
+        work = {"schema": 1, "boundary": "work", "backend": "sqlite", "path": "/x/ledger.sqlite3"}
+        self.assertIsNotNone(store.check_boundary(dict(work, blobs={"store": "local", "dir": "/x/blobs"}), "c"))
+        s3 = dict(work, blobs={"store": "s3"})
+        guarded = outcome(lambda: store.check_boundary(s3, "c"))
+        with mock.patch.object(store, "blob_settings", lambda config, path=None: None):
+            removed = outcome(lambda: store.check_boundary(s3, "c"))
+        record_guard("config: s3 blobs on the work boundary", guarded, removed)
+        self.assertEqual((guarded, removed), ("refused", "served"))
+
+    def test_the_local_store_never_loads_the_network_modules(self):
+        code = ("import sys; sys.path.insert(0, %r); import ledger_store; b = ledger_store.open_blobs({'blobs': {'store': 'local', 'dir': %r}}); "
+                "b.get(b.put(b'x')); print(sorted(m for m in ('ledger_client', 'urllib.request', 'http.client', "
+                "'socket') if m in sys.modules))")
+        with tempfile.TemporaryDirectory() as directory:
+            done = subprocess.run([sys.executable, "-I", "-c", code % (str(HERE), directory + "/blobs")],
+                                  capture_output=True, text=True, timeout=30,
+                                  env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(HERE)})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), "[]")
+
+    def test_references_parse_only_the_exact_form(self):
+        digest = sha(b"r")
+        self.assertEqual(store.parse_blob_ref("blob:sha256:" + digest), digest)
+        for value in ("blob:sha256:" + digest.upper(), "blob:sha256:" + digest + "x", "/blob:sha256:" + digest,
+                      "blob:sha1:" + digest[:40], None, 7):
+            self.assertIsNone(store.parse_blob_ref(value))
+
+
+# ---------------------------------------------------------------------------------------------------------
+# tasks.py, inbox.py and prune.py end to end; C5 on both stores
+
+DRIVER = r'''
+import sys
+sys.path.insert(0, sys.argv[1])
+import tasks
+# Negative control: the blob reference guard removed (a well-formed reference is accepted unread).
+tasks.blob_reference = lambda store, value, what: tasks.ledger_store.parse_blob_ref(value)
+sys.exit(tasks.main(sys.argv[2:]))
+'''
+
+
+class LedgerFlow:
+    """test_envelopes' private-ledger fixture plus a client config naming its root."""
+
+    setUp_fixture = test_envelopes.EnvelopeTest.setUp
+    call = test_envelopes.EnvelopeTest.call
+    mutate = test_envelopes.EnvelopeTest.mutate
+    start = test_envelopes.EnvelopeTest.start
+    envelope = test_envelopes.EnvelopeTest.envelope
+
+    def configure(self, blobs):
+        """Write the client config: files backend (or the in-process service for s3) with the given option."""
+        self.config_path = self.root / "client-config.json"
+        state = self.root / "state"
+        if blobs is None:
+            config = {"backend": "files", "ledger_root": str(state)}
+        elif blobs == "local":
+            config = {"backend": "files", "ledger_root": str(state),
+                      "blobs": {"store": "local", "dir": str(self.root / "cos-ledger" / "blobs")}}
+        else:
+            config = personal_config(self.root, backend="dual", ledger_root=str(state))
+            config["inproc_fail"] = str(self.root / "inproc-fail")
+        self.config = config
+        self.config_path.write_text(json.dumps(config))
+        self.env.update(COS_LEDGER_CONFIG=str(self.config_path), COS_LEDGER_STATE=str(self.root / "client-state"))
+        patcher = mock.patch.dict(os.environ, {"COS_LEDGER_CONFIG": str(self.config_path)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return store.open_blobs(config) if blobs else None
+
+    def patched_call(self, *args):
+        done = subprocess.run([sys.executable, "-c", DRIVER, str(HERE), *args], env=self.env, capture_output=True,
+                              text=True, timeout=30)
+        return done
+
+    def report_blob(self, blobs, data):
+        """The worker's report as a blob: inbox.py blob for the local store, the controller's store for s3."""
+        report = self.directory / "report.md"
+        report.write_bytes(data)
+        if blobs.kind != "local":
+            return store.blob_ref(blobs.put_file(report)), report
+        task = self.call("show", self.task)["task"]
+        nonce = task["attempts"][-1]["nonce"]
+        done = subprocess.run([sys.executable, str(INBOX), "blob", "--task-dir", str(self.directory),
+                               "--task-id", self.task, "--attempt", str(len(task["attempts"])), "--nonce", nonce,
+                               "--file", str(report)], env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        answer = json.loads(done.stdout)
+        self.assertEqual((answer["sha256"], answer["size"], answer["store"]), (sha(data), len(data), "local"))
+        return answer["blob"], report
+
+
+class C5Flow(LedgerFlow):
+    MODE = None
+
+    def setUp(self):
+        self.setUp_fixture()
+        self.blobs = self.configure(self.MODE)
+        self.start()
+
+    def test_c5_check_report_and_envelope_round_trip_byte_identically(self):
+        report_ref, report = self.report_blob(self.blobs, "# report\n\nsynthetic findings, no worker\n".encode())
+        envelope_path = self.envelope(artifacts=[str(self.evidence), report_ref],
+                                      criteria=[{"criterion": "fixture check", "status": "pass",
+                                                 "evidence": report_ref}])
+        received = self.mutate("receive", "--file", str(envelope_path))
+        stored = received["blobs"]
+        self.assertEqual(stored["envelope"], sha(envelope_path.read_bytes()))
+        self.assertEqual(stored["evidence"], {str(self.evidence): sha(self.evidence.read_bytes()),
+                                              report_ref: store.parse_blob_ref(report_ref)})
+        self.assertNotIn("errors", stored)
+        log = self.directory / "check-0.log"
+        log.write_bytes(b"synthetic controller check output\nexit 0\n")
+        checked = self.mutate("check", "--file", str(log), "--exit-status", "0", "--note", "fixture")
+        self.assertEqual(checked["blob"], store.blob_ref(sha(log.read_bytes())))
+        by_ref = self.mutate("check", "--file", report_ref, "--exit-status", "0", "--note", "by reference")
+        self.assertEqual((by_ref["check"]["file"], by_ref["check"]["sha256"]),
+                         (report_ref, store.parse_blob_ref(report_ref)))
+
+        # Byte identity: each file and the bytes its blob serves.
+        pairs = {"check output": log, "report": report, "envelope artifact": self.evidence,
+                 "envelope": envelope_path}
+        identical = {name: self.blobs.get(sha(path.read_bytes())) == path.read_bytes() for name, path in pairs.items()}
+        self.assertEqual(identical, dict.fromkeys(pairs, True))
+
+        task = self.call("show", self.task)["task"]
+        self.assertEqual(task["history"][-3]["blobs"], stored)   # the receive entry, before the two checks
+        c5 = store.c5_blobs(task, self.blobs)
+        rows = store.task_evidence(task)
+        self.assertEqual((c5["resolved"], c5["failures"]), (len(rows), []))
+        self.assertEqual(len(rows), 7)   # 2 checks, envelope, 2 receive rows, the artifact and evidence refs
+
+        # Negative control: one stored blob removed (the first check's output) fails C5 for that row only.
+        self.drop(sha(log.read_bytes()))
+        broken = store.c5_blobs(task, self.blobs)
+        self.assertEqual([f["sha256"] for f in broken["failures"]], [sha(log.read_bytes())])
+        keep(f"c5-{self.blobs.kind}.json", {
+            "store": self.blobs.kind, "task": self.task, "rows": rows, "identical": identical, "c5": c5,
+            "negative_control_one_blob_removed": broken})
+        if self.MODE == "s3":
+            import ledger_conservation
+            from item_store import SqliteItemStore
+            service = SqliteItemStore(self.config["inproc_store"])
+            try:
+                parity = ledger_conservation.c3_projection(
+                    ledger_conservation.frozen_tasks(self.root / "state"), service)
+            finally:
+                service.close()
+            self.assertTrue(parity["pass"], parity)
+
+    def test_a_missing_or_corrupt_blob_reference_is_refused_and_passes_without_the_guard(self):
+        """receive and check refuse the reference; with tasks.blob_reference removed (DRIVER) the same check
+        is recorded, so the refusal is the guard's doing."""
+        missing = store.blob_ref(sha(b"never stored"))
+        stored = self.blobs.put(b"stored then corrupted")
+        self.corrupt(stored, b"stored then CORRUPTED")
+        for name, ref in (("missing", missing), ("corrupt", store.blob_ref(stored))):
+            path = self.envelope(artifacts=[str(self.evidence), ref])
+            refused = self.mutate("receive", "--file", str(path), ok=False)
+            self.assertIn("artifact blob is refused: " + ref, refused["error"])
+            self.assertEqual(self.call("show", self.task)["task"]["state"], "running")
+            refused = self.mutate("check", "--file", ref, "--exit-status", "0", "--note", "x", ok=False)
+            self.assertIn("check file blob is refused: " + ref, refused["error"])
+            control = self.patched_call("check", self.task, "--owner", self.owner, "--file", ref,
+                                        "--exit-status", "0", "--note", "guard removed")
+            record_guard(f"{self.blobs.kind}: {name} blob reference (receive and check)",
+                         "refused", "served" if control.returncode == 0 else "refused")
+            self.assertEqual(control.returncode, 0, control.stderr)
+            self.assertEqual(json.loads(control.stdout)["check"]["file"], ref)
+
+    def drop(self, digest):
+        if self.blobs.kind == "local":
+            self.blobs.remove(digest)
+        else:
+            (Path(self.config["inproc_bucket"]) / client.blob_object_key(digest)).unlink()
+
+    def corrupt(self, digest, data):
+        path = (self.blobs.location(digest) if self.blobs.kind == "local"
+                else Path(self.config["inproc_bucket"]) / client.blob_object_key(digest))
+        path.write_bytes(data)
+
+
+class LocalC5Test(C5Flow, unittest.TestCase):
+    MODE = "local"
+
+
+class InprocC5Test(C5Flow, unittest.TestCase):
+    MODE = "s3"
+
+
+class OptionUnsetTest(LedgerFlow, unittest.TestCase):
+    """Without the option, a reference is refused exactly as on main and nothing is recorded or stored."""
+
+    def setUp(self):
+        self.setUp_fixture()
+        self.configure(None)
+        self.start()
+
+    def test_references_are_refused_as_paths_and_nothing_is_recorded(self):
+        ref = store.blob_ref(sha(self.evidence.read_bytes()))
+        path = self.envelope(artifacts=[ref])
+        refused = self.mutate("receive", "--file", str(path), ok=False)
+        self.assertIn("artifact must be a regular file inside the task or checkout: " + ref, json.dumps(refused))
+        received = self.mutate("receive", "--file", str(self.envelope()))
+        self.assertNotIn("blobs", received)
+        log = self.directory / "check-0.log"
+        log.write_text("exit 0")
+        checked = self.mutate("check", "--file", str(log), "--exit-status", "0", "--note", "x")
+        self.assertNotIn("blob", checked)
+        self.mutate("check", "--file", ref, "--exit-status", "0", "--note", "x", ok=False)
+        task = self.call("show", self.task)["task"]
+        self.assertFalse(any("blobs" in entry for entry in task["history"]))
+        self.assertFalse((self.root / "cos-ledger").exists())
+
+    def test_inbox_blob_is_refused(self):
+        task = self.call("show", self.task)["task"]
+        done = subprocess.run([sys.executable, str(INBOX), "blob", "--task-dir", str(self.directory), "--task-id",
+                               self.task, "--attempt", str(len(task["attempts"])),
+                               "--nonce", task["attempts"][-1]["nonce"], "--file", str(self.evidence)],
+                              env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn('sets no "blobs" option', done.stderr)
+
+
+class InboxBlobTest(LedgerFlow, unittest.TestCase):
+    def setUp(self):
+        self.setUp_fixture()
+        self.blobs = self.configure("local")
+        self.start()
+        task = self.call("show", self.task)["task"]
+        self.identity = ["--task-dir", str(self.directory), "--task-id", self.task,
+                         "--attempt", str(len(task["attempts"])), "--nonce", task["attempts"][-1]["nonce"]]
+
+    def inbox(self, *args):
+        return subprocess.run([sys.executable, str(INBOX), "blob", *self.identity, *args], env=self.env,
+                              capture_output=True, text=True, timeout=30)
+
+    def test_refusals(self):
+        (self.directory / "big.bin").write_bytes(b"0" * 10)
+        cases = {"relative": ["--file", "report.md"], "missing": ["--file", str(self.directory / "none")],
+                 "directory": ["--file", str(self.directory)]}
+        for name, args in cases.items():
+            done = self.inbox(*args)
+            self.assertEqual(done.returncode, 1, name)
+            self.assertIn("refused", done.stderr, name)
+        config = json.loads(self.config_path.read_text())
+        config["blobs"]["limit"] = 5
+        self.config_path.write_text(json.dumps(config))
+        done = self.inbox("--file", str(self.directory / "big.bin"))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("exceeds the 5 byte limit", done.stderr)
+        config["ledger_root"] = str(self.root / "another-ledger")
+        self.config_path.write_text(json.dumps(config))
+        done = self.inbox("--file", str(self.evidence))
+        self.assertIn("another ledger root", done.stderr)
+
+
+class PruneBlobTest(LedgerFlow, unittest.TestCase):
+    def setUp(self):
+        self.setUp_fixture()
+        self.blobs = self.configure("local")
+        self.start()
+        log = self.directory / "check-0.log"
+        log.write_bytes(b"referenced check output")
+        self.mutate("check", "--file", str(log), "--exit-status", "0", "--note", "x")
+        self.referenced = sha(log.read_bytes())
+        self.orphan_old = self.blobs.put(b"unreferenced and old")
+        self.orphan_young = self.blobs.put(b"unreferenced and young")
+        past = time.time() - 8 * 86400
+        for digest in (self.referenced, self.orphan_old):
+            os.utime(self.blobs.location(digest), (past, past))
+
+    def prune(self, *args, env=None):
+        done = subprocess.run([sys.executable, str(PRUNE), "--blobs", *args], env=env or self.env,
+                              capture_output=True, text=True, timeout=60)
+        return done.returncode, json.loads(done.stdout)
+
+    def test_dry_run_then_apply_removes_only_old_unreferenced_blobs(self):
+        code, dry = self.prune()
+        self.assertEqual((code, dry["would_remove"], dry["removed"]), (0, [self.orphan_old], []))
+        self.assertTrue(self.blobs.exists(self.orphan_old))
+        code, applied = self.prune("--apply")
+        self.assertEqual((code, applied["removed"], applied["referenced"], applied["young"]),
+                         (0, [self.orphan_old], 1, 1))
+        self.assertFalse(self.blobs.exists(self.orphan_old))
+        self.assertTrue(self.blobs.exists(self.referenced))
+        self.assertTrue(self.blobs.exists(self.orphan_young))
+        keep("prune-blobs.json", {"dry_run": dry, "apply": applied})
+
+    def test_reference_guard_negative_control(self):
+        import prune
+        with mock.patch.object(store, "task_blob_shas", lambda task: set()):
+            result = prune.sweep_blobs(store.open(self.root / "state"), self.blobs, apply=True, grace_days=7,
+                                       now=time.time())
+        record_guard("prune: a referenced blob kept by the sweep", "refused",
+                     "served" if self.referenced in result["removed"] else "refused")
+        self.assertIn(self.referenced, result["removed"])
+
+    def test_an_unreadable_task_record_stops_the_sweep(self):
+        (self.directory / "task.json").write_text("{not json")
+        code, result = self.prune("--apply")
+        self.assertEqual((code, result["status"], result["unreadable"]), (1, "error", [self.task]))
+        self.assertTrue(self.blobs.exists(self.orphan_old))
+
+    def test_without_the_option_nothing_is_swept(self):
+        self.config_path.write_text(json.dumps({"backend": "files", "ledger_root": str(self.root / "state")}))
+        code, result = self.prune("--apply")
+        self.assertEqual((code, result), (0, {"status": "ok", "blobs": "not configured"}))
+        self.assertTrue(self.blobs.exists(self.orphan_old))
+
+    def test_blobs_takes_no_task_selection(self):
+        done = subprocess.run([sys.executable, str(PRUNE), "--blobs", "--terminal"], env=self.env,
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 2)
+
+
+# The worker's S3 path: inbox.py blob through the work function with the attempt's own credentials.
+import test_worker_ledger as worker  # noqa: E402
+
+
+class WorkerS3BlobTest(worker.WorkerLedgerCase):
+    def setUp(self):
+        super().setUp()
+        self.config.update(blobs={"store": "s3"}, inproc_bucket=str(self.base / "bucket"),
+                           ledger_root=str(self.tasks_root))
+        self.config_path.write_text(json.dumps(self.config))
+
+    def blob(self, path, env=None):
+        return self.inbox("blob", "--task-dir", str(self.tasks_root / worker.TASK), "--task-id", worker.TASK,
+                          "--attempt", "1", "--nonce", worker.NONCE, "--file", str(path), env=env)
+
+    def test_a_report_blob_committed_by_the_worker_lets_its_envelope_cite_it(self):
+        report = self.tasks_root / worker.TASK / "report.md"
+        report.write_bytes(b"worker report\n")
+        done = self.blob(report)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        answer = json.loads(done.stdout)
+        self.assertEqual((answer["sha256"], answer["store"]), (sha(b"worker report\n"), "s3"))
+        controller_blobs = client.open_blob_store(self.config, remote=self.controller)
+        self.assertEqual(controller_blobs.get(answer["sha256"]), b"worker report\n")
+        session = worker.aws_creds.AttemptCredentials(worker.cosl.creds_path(worker.TASK, 1, self.state),
+                                                      worker.TASK, 1)
+        remote = worker.cosl.open_work(self.config, session)
+        body = json.dumps({"task_id": worker.TASK, "attempt": 1})
+        with self.assertRaises(model.Rejected):
+            remote.call("work", "publish_envelope", task_id=worker.TASK, attempt=1, nonce=worker.NONCE, body=body,
+                        artifacts=[sha(b"not a committed blob")])
+        posted = remote.call("work", "publish_envelope", task_id=worker.TASK, attempt=1, nonce=worker.NONCE,
+                             body=body, artifacts=[answer["sha256"]])
+        self.assertFalse(posted.get("existing"))
+
+    def test_s3_from_a_worker_needs_work_mode(self):
+        env = dict(os.environ, COS_LEDGER_MODE="files")
+        done = self.blob(self.tasks_root / worker.TASK / "task.json", env=env)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("COS_LEDGER_MODE=work", done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

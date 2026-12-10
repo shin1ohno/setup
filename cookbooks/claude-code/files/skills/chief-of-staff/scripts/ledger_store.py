@@ -832,11 +832,18 @@ class LocalBlobStore:
         sha256 = hashlib.sha256(data).hexdigest()
         try:
             self.get(sha256)
-            return sha256
         except BlobMissing:
             pass
         except BlobError:
             pass   # corrupt or not a regular file: replaced by rename below (rename never follows a link)
+        else:
+            # A verified copy is kept; its mtime is renewed so the blob sweep (prune.py --blobs) counts a blob
+            # that was just cited again as young, even before the citing record is saved.
+            with self._shard(sha256) as shard:
+                if shard is not None:
+                    with contextlib.suppress(OSError):
+                        os.utime(sha256, dir_fd=shard, follow_symlinks=False)
+            return sha256
         with self._shard(sha256, create=True) as shard:
             temporary = ".tmp-" + secrets.token_hex(8)
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
