@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -632,6 +633,291 @@ class RetirementDueTakeoverTest(unittest.TestCase):
         self.assertEqual(self.owners(), {self.open: NEW_HC, self.due: OLD_HC, self.blocked: OLD_HC,
                                          self.elsewhere: OLD_HC, self.idle: OLD_HC, self.stranger: OLD_HC})
         self.assertEqual((self.lines("retirable.log"), self.lines("hc.log")), ([], []))
+
+
+
+# ---------------------------------------------------------------------------------------------------------
+# M11: cross-host handoff through the ledger service (remote-inproc: lambda_handler over SQLite, SigV4-signed
+# requests answered in this process), host-qualified owner ids, and the credentials_expired path.
+
+import contextlib  # noqa: E402
+import io  # noqa: E402
+import socket  # noqa: E402
+import uuid  # noqa: E402
+
+import ledger_client  # noqa: E402
+import ledger_model  # noqa: E402
+
+ACCOUNT = ledger_client.INPROC_ACCOUNT
+URLS = {name: "https://" + name[0] * 32 + ".lambda-url.ap-northeast-1.on.aws/" for name in ("control", "read", "work")}
+ROLES = {name: f"arn:aws:iam::{ACCOUNT}:role/cos-ledger-{name}" for name in ("controller", "reader", "worker")}
+DEV = "hc:default#t4x"              # pro-dev's controller: unqualified, owned by the legacy session pro-dev
+NEO = "mac.neo#1"                   # a host-qualified controller id of the mac.neo session (bare form)
+NEO_LOCAL = "hc:default#t1"         # what the caller-context helper resolves on neo
+NEO_CALLER = "mac.neo/" + NEO_LOCAL  # the verified caller's ledger id on neo (placement.proof_owner)
+
+
+def arn(session):
+    return f"arn:aws:sts::{ACCOUNT}:assumed-role/cos-ledger-controller/{session}"
+
+
+class CrossHostServiceTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.service = self.base / "service.sqlite3"
+        self.hosts = {}
+        for host, session, local, extra in (("dev", "pro-dev", DEV, {}),
+                                            ("neo", "mac.neo", NEO_LOCAL, {"owner_host": "mac.neo"}),
+                                            ("mini", "mac.mini", NEO_LOCAL, {"owner_host": "mac.mini"})):
+            home = self.base / host
+            (home / "state").mkdir(parents=True)
+            config = {"schema": 1, "boundary": "personal", "backend": "dual", "region": "ap-northeast-1",
+                      "urls": URLS, "roles": ROLES, "source_profile": "test", "session_name": session,
+                      "transport": "inproc", "inproc_store": str(self.service), "cross_host": True, **extra}
+            (home / "config.json").write_text(json.dumps(config))
+            caller = home / "caller-context.py"
+            caller.write_text("print(" + repr(json.dumps({"verified": True, "owner": local})) + ")\n")
+            self.hosts[host] = {"session": session, "home": home, "config": config, "caller": caller}
+        self.ssh = []
+        real_run = subprocess.run
+
+        def recording_run(argv, *args, **kwargs):
+            self.ssh.append(argv) if Path(str(argv[0])).name in ("ssh", "scp", "mosh") else None
+            return real_run(argv, *args, **kwargs)
+        patcher = patch.object(takeover.subprocess, "run", recording_run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @contextlib.contextmanager
+    def on(self, host, **config):
+        """Run as `host`: its ledger client config, caller, state and service session."""
+        h = self.hosts[host]
+        if config:
+            (h["home"] / "config.json").write_text(json.dumps({**h["config"], **config}))
+        env = {"HOME": str(h["home"]), "COS_LEDGER_CONFIG": str(h["home"] / "config.json"),
+               "COS_CALLER_CONTEXT": str(h["caller"]), "COS_STATE_DIR": str(h["home"] / "state"),
+               "COS_LEDGER_STATE": str(h["home"] / "ledger-state")}
+        # takeover.CALLER is read from COS_CALLER_CONTEXT at import time; in process it is patched directly.
+        with patch.dict(os.environ, env), patch.object(ledger_client, "INPROC_CALLER", arn(h["session"])), \
+                patch.object(takeover, "CALLER", h["caller"]):
+            yield
+        if config:
+            (h["home"] / "config.json").write_text(json.dumps(h["config"]))
+
+    def run_takeover(self, host, *argv, **config):
+        out, err = io.StringIO(), io.StringIO()
+        with self.on(host, **config), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = takeover.main(list(argv))
+        text = out.getvalue() if code == 0 else err.getvalue()
+        return code, json.loads(text)
+
+    def remote(self, host):
+        with self.on(host):
+            remote = ledger_client.open_inproc(self.hosts[host]["config"])
+        session = self.hosts[host]["session"]
+
+        class Bound:   # every call made with the host's own session
+            def __getattr__(_self, name):
+                method = getattr(remote, name)
+
+                def call(*args, **kwargs):
+                    with patch.object(ledger_client, "INPROC_CALLER", arn(session)):
+                        return method(*args, **kwargs)
+                return call
+        return Bound()
+
+    def new_task(self, host, owner, topic):
+        remote = self.remote(host)
+        epoch = remote.claim_lease(owner, holder="fixture")
+        task_id = uuid.uuid4().hex[:16]
+        remote.submit({"type": "new", "task_id": task_id, "request_id": "fx-" + uuid.uuid4().hex,
+                       "actor": owner, "lease_epoch": epoch,
+                       "payload": {"topic": topic, "cwd": "/tmp", "scope": "s", "acceptance": ["a"]}})
+        return task_id
+
+    def owner_of(self, task_id):
+        return self.remote("dev").head(task_id)["owner"]
+
+    def live(self, owner):
+        return sorted(item["task"] for item in self.remote("dev").call("read", "live", owner=owner))
+
+    def test_a_mac_task_is_listed_and_moved_to_pro_dev_and_back_with_no_ssh(self):
+        tasks_ = sorted([self.new_task("neo", NEO, "neo work 1"), self.new_task("neo", NEO, "neo work 2")])
+        code, lease = self.run_takeover("dev", "--via-service", "--claim-lease", "--to", DEV)
+        self.assertEqual((code, lease["claimed"], lease["session"]), (0, DEV, "pro-dev"), lease)
+        # pro-dev lists neo's tasks through the read function.
+        code, listed = self.run_takeover("dev", "--via-service", "--from", NEO, "--to", DEV, "--note", "n",
+                                         "--dry-run")
+        self.assertEqual((code, listed["selected"]), (0, 2), listed)
+        self.assertEqual(sorted(item["id"] for item in json.loads(Path(listed["moved_file"]).read_text())), tasks_)
+        # neo pushes them to pro-dev's controller (a controller of the mac.neo session is the caller).
+        code, pushed = self.run_takeover("neo", "--via-service", "--from", NEO, "--to", DEV,
+                                         "--note", "M11 fixture: neo hands to pro-dev", "--pace", "0")
+        self.assertEqual((code, pushed["moved"], pushed["session"]), (0, 2, "mac.neo"), pushed)
+        self.assertEqual({t: self.owner_of(t) for t in tasks_}, {t: DEV for t in tasks_})
+        self.assertEqual((self.live(DEV), self.live(NEO)), (tasks_, []))
+        receipts = json.loads(Path(pushed["receipts_file"]).read_text())
+        self.assertEqual((receipts["failure"], receipts["not_moved"], receipts["to"]), (None, [], DEV))
+        # ... and pro-dev pushes them back to neo's controller.
+        code, back = self.run_takeover("dev", "--via-service", "--from", DEV, "--to", NEO,
+                                       "--note", "M11 fixture: back to neo", "--pace", "0")
+        self.assertEqual((code, back["moved"]), (0, 2), back)
+        self.assertEqual((self.live(NEO), self.live(DEV)), (tasks_, []))
+        for task_id in tasks_:
+            history = self.remote("neo").task(task_id)["history"]
+            self.assertEqual([h["handoff"] for h in history if "handoff" in h],
+                             [{"from": NEO, "to": DEV}, {"from": DEV, "to": NEO}])
+        self.assertEqual(self.ssh, [])
+
+    def test_pull_from_another_host_is_refused_by_takeover_and_by_the_service(self):
+        task_id = self.new_task("neo", NEO, "neo work")
+        self.run_takeover("dev", "--via-service", "--claim-lease", "--to", DEV)
+        code, refused = self.run_takeover("dev", "--via-service", "--from", NEO, "--to", DEV, "--note", "pull")
+        self.assertEqual(code, 1)
+        self.assertIn("pull is not supported", refused["error"])
+        self.assertIn("mac.neo", refused["error"])
+        self.assertEqual(self.owner_of(task_id), NEO)
+        # Not only takeover.py: the control function refuses pro-dev's session acting as neo's controller.
+        with self.assertRaises(ledger_client.Forbidden):
+            self.remote("dev").submit({"type": "handoff", "task_id": task_id, "request_id": "pull-1",
+                                       "actor": NEO, "lease_epoch": 1, "payload": {"to": DEV, "note": "pull"}})
+        with self.assertRaises(ledger_client.Forbidden):
+            self.remote("mini").claim_lease(NEO, holder="mini posing as neo")
+        self.assertEqual(self.owner_of(task_id), NEO)
+
+    def test_owner_ids_of_two_hosts_never_collide(self):
+        # The same local id on pro-dev and on neo is two controllers: DEV and mac.neo/hc:default#t4x.
+        same_local = "hc:default#t4x"
+        (self.hosts["neo"]["caller"]).write_text(
+            "print(" + repr(json.dumps({"verified": True, "owner": same_local})) + ")\n")
+        neo_id = "mac.neo/" + same_local
+        code, dev_lease = self.run_takeover("dev", "--via-service", "--claim-lease", "--to", DEV)
+        self.assertEqual(code, 0, dev_lease)
+        code, refused = self.run_takeover("neo", "--via-service", "--claim-lease", "--to", same_local)
+        self.assertEqual(code, 1)
+        self.assertIn("is not --to", refused["error"])   # neo's caller is the qualified id
+        code, neo_lease = self.run_takeover("neo", "--via-service", "--claim-lease", "--to", neo_id)
+        self.assertEqual((code, neo_lease["claimed"], neo_lease["epoch"]), (0, neo_id, 1), neo_lease)
+        dev_task, neo_task = self.new_task("dev", DEV, "dev work"), self.new_task("neo", neo_id, "neo work")
+        self.assertEqual((self.live(DEV), self.live(neo_id)), ([dev_task], [neo_task]))
+        # neo's session can never write as the unqualified id, which is pro-dev's.
+        with self.assertRaises(ledger_client.Forbidden):
+            self.remote("neo").claim_lease(same_local, holder="neo posing as pro-dev")
+        self.assertNotEqual(ledger_model.lease_key(DEV), ledger_model.lease_key(neo_id))
+        self.assertNotEqual(ledger_model.pane_key(DEV, "t9"), ledger_model.pane_key(neo_id, "t9"))
+
+    def test_a_caller_outside_this_hosts_session_is_refused(self):
+        # A personal host whose session is not pro-dev and that has no owner_host: its unqualified caller id
+        # belongs to pro-dev's session in the service, so it may neither list nor move as this host.
+        task_id = self.new_task("neo", NEO, "neo work")
+        code, refused = self.run_takeover("dev", "--via-service", "--from", NEO, "--to", DEV, "--note", "n",
+                                          "--dry-run", session_name="lxc-x")
+        self.assertEqual(code, 1)
+        self.assertIn("is not a controller of this host's session lxc-x", refused["error"])
+        self.assertEqual(self.owner_of(task_id), NEO)
+
+    def test_service_mode_is_off_without_cross_host_and_lists_nothing(self):
+        task_id = self.new_task("neo", NEO, "neo work")
+        code, refused = self.run_takeover("neo", "--via-service", "--from", NEO, "--to", DEV, "--note", "n",
+                                          cross_host=None)
+        self.assertEqual(code, 1)
+        self.assertIn('"cross_host": true', refused["error"])
+        self.assertEqual(self.owner_of(task_id), NEO)
+
+    def test_a_target_without_a_service_lease_stops_the_run_with_receipts(self):
+        first, second = self.new_task("neo", NEO, "one"), self.new_task("neo", NEO, "two")
+        code, failed = self.run_takeover("neo", "--via-service", "--from", NEO, "--to", DEV, "--note", "n",
+                                         "--pace", "0")
+        self.assertEqual(code, 1)
+        report = json.loads(failed["error"])
+        self.assertEqual(report["moved"], 0)
+        self.assertIn("holds no lease", report["failure"]["error"])
+        receipts = json.loads(Path(report["receipts_file"]).read_text())
+        self.assertEqual(sorted(receipts["not_moved"]), sorted([first, second]))
+        self.assertEqual((self.owner_of(first), self.owner_of(second)), (NEO, NEO))
+
+
+class CredentialsExpiredTest(unittest.TestCase):
+    """An expired base session (`aws login` lasts 12 h; all of mini's were expired when probed) stops a
+    cross-host run before any request leaves the host, with the re-login hint (design 9.6, 12)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.state = base / "ledger-state"
+        (self.state / "creds").mkdir(parents=True, mode=0o700)
+        # The role session cached by an earlier run, expired an hour ago.
+        (self.state / "creds" / "controller.json").write_text(json.dumps({
+            "role": ROLES["controller"], "session": "mac.neo", "expires": time.time() - 3600,
+            "access_key": "ASIA" + "EXAMPLE" * 2, "secret_key": "expired-fixture", "session_token": "expired"}))
+        config = {"schema": 1, "boundary": "personal", "backend": "dual", "region": "ap-northeast-1",
+                  "urls": URLS, "roles": ROLES, "source_profile": "default", "session_name": "mac.neo",
+                  "owner_host": "mac.neo", "cross_host": True}
+        (base / "config.json").write_text(json.dumps(config))
+        (base / "caller.py").write_text(
+            "print(" + repr(json.dumps({"verified": True, "owner": NEO_LOCAL})) + ")\n")
+        fakebin = base / "bin"
+        fakebin.mkdir()
+        self.calls = base / "aws-calls.log"
+        # What the AWS CLI prints for an expired `aws login` session (exit 255).
+        (fakebin / "aws").write_text(
+            "#!/bin/sh\n"
+            f"echo \"$*\" >> {self.calls}\n"
+            "echo 'Error when retrieving token from sso: Token has expired and refresh failed. "
+            "Your session has expired. Please reauthenticate using aws login.' >&2\n"
+            "exit 255\n")
+        (fakebin / "aws").chmod(0o755)
+        self.env = {"HOME": str(base), "COS_LEDGER_CONFIG": str(base / "config.json"),
+                    "COS_CALLER_CONTEXT": str(base / "caller.py"), "COS_STATE_DIR": str(base / "state"),
+                    "COS_LEDGER_STATE": str(self.state), "PATH": f"{fakebin}:{os.environ['PATH']}"}
+        self.connects = []
+        real_connect = socket.socket.connect
+
+        def no_network(sock, address):
+            self.connects.append(address)
+            raise OSError("network disabled in CredentialsExpiredTest")
+        patcher = patch.object(socket.socket, "connect", no_network)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.real_connect = real_connect
+
+    def run_takeover(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, self.env), patch.object(takeover, "CALLER", Path(self.env["COS_CALLER_CONTEXT"])), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = takeover.main(list(argv))
+        return code, json.loads(out.getvalue() if code == 0 else err.getvalue())
+
+    def test_an_expired_session_is_credentials_expired_with_the_relogin_hint_and_nothing_leaves(self):
+        for argv in (["--from", NEO, "--to", DEV, "--note", "n", "--dry-run"],
+                     ["--from", NEO, "--to", DEV, "--note", "n"],
+                     ["--claim-lease", "--to", NEO_CALLER]):
+            with self.subTest(argv=argv):
+                code, refused = self.run_takeover("--via-service", *argv)
+                self.assertEqual(code, 1, refused)
+                self.assertIn("credentials_expired", refused["error"])
+                self.assertIn("aws login", refused["error"])
+                self.assertNotIn("expired-fixture", refused["error"])
+        # The base profile was asked (the `aws login` profile "default"), and no request left the host.
+        self.assertEqual(self.calls.read_text().split("\n")[0],
+                         "configure export-credentials --profile default --format process")
+        self.assertEqual(self.connects, [])
+        self.assertFalse(any((Path(self.env["COS_STATE_DIR"])).glob("takeover-*/receipts-*")))
+
+    def test_negative_control_a_fresh_session_gets_past_the_credentials(self):
+        # Same fixture with the cached session still valid: the run then fails on the (disabled) network,
+        # not on credentials, so the test above is about the expiry and nothing else.
+        record = json.loads((self.state / "creds" / "controller.json").read_text())
+        record["expires"] = time.time() + 3600
+        (self.state / "creds" / "controller.json").write_text(json.dumps(record))
+        code, refused = self.run_takeover("--via-service", "--from", NEO, "--to", DEV, "--note", "n", "--dry-run")
+        self.assertEqual(code, 1, refused)
+        self.assertNotIn("credentials_expired", refused["error"])
+        self.assertIn("network", refused["error"])
+        self.assertFalse(self.calls.exists())
 
 
 if __name__ == "__main__":

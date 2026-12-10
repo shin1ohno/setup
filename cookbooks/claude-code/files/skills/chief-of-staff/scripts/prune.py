@@ -13,6 +13,15 @@ entry or report names inside it, and every regular file of --keep-small-bytes or
 less outside .git, node_modules and target, is copied to <task>/kept/, its sha256
 checked, and <task>/kept/manifest.json updated. Task records always stay. Anything
 git cannot answer for is kept. Dry-run unless --apply.
+
+--blobs (ledger step M10) sweeps the local blob store instead: a blob that no task
+record names (ledger_store.task_blob_shas: check and envelope sha256s, receive blob
+records, blob:sha256 references), and on an item-store (SQLite) ledger no FILE# or
+BLOB# item names, and that is older than --blob-grace-days goes. It
+stops before removing anything when a task record cannot be read. Blob references
+are never read as paths, so a task's prune leaves blobs alone. Without the ledger
+client config's "blobs" option, or with the s3 store (whose expiry belongs to the
+bucket's lifecycle rules), --blobs changes nothing.
 """
 
 import argparse
@@ -1415,6 +1424,79 @@ def guarded(task_dir, *rest):
         return empty_result(task_dir, repr(error))
 
 
+BLOB_GRACE_DAYS = 7  # D0 7.5: an unreferenced blob is collected after seven days
+
+
+def sweep_blobs(ledger, blobs, *, apply, grace_days, now):
+    """Remove (with apply) or list the local blobs no task record names and older than grace_days."""
+    referenced, unreadable, tasks = set(), [], 0
+    for name in ledger.task_names():
+        if not ledger_store.TASK_ID.fullmatch(name) or not ledger.has_task(name):
+            continue
+        try:
+            task = json.loads(ledger.read_task_text(name, encoding="utf-8"))
+        except (OSError, ValueError):
+            unreadable.append(name)
+            continue
+        tasks += 1
+        referenced |= ledger_store.task_blob_shas(task)
+    if unreadable:
+        return {"status": "error", "detail": "task records cannot be read; no blob was removed",
+                "unreadable": unreadable}
+    try:
+        items = ledger_store.item_store_blob_shas(ledger)
+    except Exception as error:  # noqa: BLE001 - an unreadable item store stops the sweep (fail closed)
+        return {"status": "error", "detail": "the item store cannot be read; no blob was removed: %s"
+                % type(error).__name__}
+    if items is not None:
+        referenced |= items   # FILE# and BLOB# items: imported evidence the C10 export restores (review B1)
+    result = {"status": "ok", "apply": apply, "tasks": tasks, "blobs": 0, "referenced": 0, "young": 0,
+              "removed": [], "would_remove": [], "removed_bytes": 0, "strays": [],
+              "item_store_shas": None if items is None else len(items)}
+    cutoff = now - grace_days * DAY
+    for entry in blobs.entries():
+        sha = entry["sha256"]
+        if sha is None:
+            result["strays"].append(entry["name"])
+            continue
+        result["blobs"] += 1
+        if sha in referenced:
+            result["referenced"] += 1
+        elif entry["mtime"] > cutoff:
+            result["young"] += 1
+        elif not apply:
+            result["would_remove"].append(sha)
+        elif blobs.remove(sha):
+            result["removed"].append(sha)
+            result["removed_bytes"] += entry["size"]
+    return result
+
+
+def main_blobs(args):
+    try:
+        ledger = ledger_store.open(root_dir())
+        config = ledger_store.read_client_config()
+    except ledger_store.ConfigError as error:
+        print(json.dumps({"status": "error", "detail": str(error)}))
+        return 1
+    settings = ledger_store.blob_settings(config) if config else None
+    if settings is None or ledger_store.ledger_root_of(config) != Path(ledger.root).resolve():
+        print(json.dumps({"status": "ok", "blobs": "not configured"}))
+        return 0
+    if settings["store"] != "local":
+        # No client deletes from the bucket: expiry belongs to its lifecycle rules (design 10, a home-monitor change).
+        print(json.dumps({"status": "ok", "blobs": "s3: not swept here; the bucket's lifecycle rules own expiry"}))
+        return 0
+    lock = ledger.try_prune_lock()  # held until exit
+    if lock is None:
+        print(json.dumps({"status": "busy", "detail": "another prune is running"}))
+        return 0
+    result = sweep_blobs(ledger, ledger_store.LocalBlobStore(settings["dir"], settings["limit"]), apply=args.apply,
+                         grace_days=args.blob_grace_days, now=datetime.now(timezone.utc).timestamp())
+    print(json.dumps(result, indent=1))
+    return 0 if result["status"] == "ok" else 1
+
+
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("task_ids", nargs="*", metavar="task-id")
@@ -1430,12 +1512,22 @@ def parser():
     cli.add_argument("--inventory", type=Path, metavar="DIR",
                      help="Dry run against a frozen copy: tree listings in DIR (no --apply)")
     cli.add_argument("--verbose", action="store_true", help="Print every path, not only counts")
+    cli.add_argument("--blobs", action="store_true",
+                     help="Sweep the local blob store (ledger M10) instead of task trees")
+    cli.add_argument("--blob-grace-days", type=int, default=BLOB_GRACE_DAYS, metavar="DAYS",
+                     help="Keep an unreferenced blob this long after it was last stored")
     return cli
 
 
 def main():
     cli = parser()
     args = cli.parse_args()
+    if args.blobs:
+        if args.task_ids or args.terminal or args.inventory:
+            cli.error("--blobs sweeps the blob store; it takes no task IDs, --terminal or --inventory")
+        if args.blob_grace_days < 0:
+            cli.error("--blob-grace-days must be zero or more")
+        return main_blobs(args)
     if bool(args.task_ids) == args.terminal:
         cli.error("give task IDs or --terminal, not both")
     if args.unsaved_after_days < 0 or args.trees_after_days < 0 or args.keep_small_bytes < 0:

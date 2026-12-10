@@ -6183,5 +6183,108 @@ for line in sys.stdin:
         mismatch_pgid = dict(multi, foreground_process_group_id=999)
         self.assertIsNone(placement.primary_foreground_process(mismatch_pgid))
 
+
+placement = tasks.placement
+
+
+class HostQualifiedOwnerTest(unittest.TestCase):
+    """M11: controller ids on a Mac whose ledger client config carries owner_host are mac.<name>/<local id>;
+    without owner_host nothing changes (design 5898e407e00a4d22 M11)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config = Path(self.tmp.name) / 'config.json'
+        patcher = patch.dict(os.environ, {'COS_LEDGER_CONFIG': str(self.config)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write(self, **config):
+        self.config.write_text(json.dumps(config))
+
+    def mac(self, name='neo'):
+        self.write(boundary='personal', backend='files', session_name='mac.' + name, owner_host='mac.' + name)
+
+    def test_no_owner_host_keeps_ids_unqualified(self):
+        for config in (None, {'backend': 'files'}, {'boundary': 'personal', 'session_name': 'pro-dev'}):
+            if config is None:
+                self.config.unlink(missing_ok=True)
+            else:
+                self.write(**config)
+            self.assertIsNone(placement.owner_host())
+            self.assertEqual(placement.proof_owner({'owner': 'hc:default#t1'}), 'hc:default#t1')
+            self.assertEqual(placement.proof_owner({'socket': '/s', 'pane_id': 'w1:p1'}), '/s#w1:p1')
+            self.assertEqual(placement.local_owner('hc:default#t1'), 'hc:default#t1')
+        self.config.write_text('not json')
+        self.assertIsNone(placement.owner_host())
+
+    def test_a_mac_qualifies_its_callers(self):
+        self.mac()
+        self.assertEqual(placement.owner_host(), 'mac.neo')
+        self.assertEqual(placement.proof_owner({'owner': 'hc:default#t1'}), 'mac.neo/hc:default#t1')
+        self.assertEqual(placement.proof_owner({'socket': '/run/h.sock', 'pane_id': 'w1:p2'}),
+                         'mac.neo//run/h.sock#w1:p2')
+        self.assertEqual(placement.local_owner('mac.neo/hc:default#t1', 'mac.neo'), 'hc:default#t1')
+        self.assertEqual(placement.local_owner('mac.neo//run/h.sock#w1:p2', 'mac.neo'), '/run/h.sock#w1:p2')
+
+    def test_ids_of_different_hosts_never_collide(self):
+        local = 'hc:default#t4x'
+        ids = {placement.qualify_owner(local, host) for host in (None, 'mac.neo', 'mac.mini')}
+        self.assertEqual(len(ids), 3)
+        self.assertEqual({placement.split_owner(owner)[0] for owner in ids}, {None, 'mac.neo', 'mac.mini'})
+        # The fresh-worker pane sentinel and the lease key are per id, so they differ too.
+        import ledger_model
+        self.assertEqual(len({ledger_model.pane_key(owner, 't9') for owner in ids}), 3)
+        self.assertEqual(len({ledger_model.lease_key(owner) for owner in ids}), 3)
+        # The control function reads the same ids the same way (lambda_handler.Caller.owns).
+        self.assertEqual([ledger_model.controller_session(owner) for owner in sorted(ids, key=str)],
+                         [None, 'mac.mini', 'mac.neo'])
+
+    def test_bare_host_qualified_ids_parse(self):
+        self.assertEqual(placement.split_owner('mac.neo#1'), ('mac.neo', None))
+        self.assertEqual(placement.split_owner('mac.mini#w9:p9'), ('mac.mini', None))
+        with self.assertRaisesRegex(ValueError, 'no local endpoint'):
+            placement.local_owner('mac.neo#1', 'mac.neo')
+        for bad in ('mac.neo/mac.mini/hc:x#t1', 'mac.neo/#t1', 'mac.neo#', 'no-pane'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                placement.split_owner(bad)
+
+    def test_another_hosts_id_is_never_local(self):
+        self.mac()
+        for owner in ('hc:default#t1', 'mac.mini/hc:default#t1', '/s#w1:p1'):
+            with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, 'not this host'):
+                placement.local_owner(owner, 'mac.neo')
+        with self.assertRaisesRegex(ValueError, 'not this host'):
+            placement.local_owner('mac.neo/hc:default#t1', None)   # pro-dev never treats a Mac id as its own
+        target = dict(route='hc', session='default', socket_or_core='core', machine_id=None)
+        with self.assertRaisesRegex(ValueError, 'not this host'):
+            placement.controller_identity(target, 'mac.mini/hc:default#t1')
+
+    def test_caller_proof_accepts_the_qualified_owner_only_on_its_mac(self):
+        caller = Path(self.tmp.name) / 'caller.py'
+        caller.write_text('print(' + repr(json.dumps({'verified': True, 'owner': 'hc:default#t1'})) + ')\n')
+        with patch.dict(os.environ, {'COS_CALLER_CONTEXT': str(caller)}):
+            self.mac()
+            self.assertEqual(placement.caller_proof('mac.neo/hc:default#t1')['owner'], 'hc:default#t1')
+            for wrong in ('hc:default#t1', 'mac.mini/hc:default#t1'):
+                with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, 'verified controller owner'):
+                    placement.caller_proof(wrong)
+            self.config.unlink()   # the same caller on a host without owner_host: today's behaviour
+            self.assertEqual(placement.caller_proof('hc:default#t1')['owner'], 'hc:default#t1')
+            with self.assertRaisesRegex(ValueError, 'verified controller owner'):
+                placement.caller_proof('mac.neo/hc:default#t1')
+
+    def test_a_malformed_owner_host_is_refused_not_ignored(self):
+        for config in ({'boundary': 'personal', 'session_name': 'mac.neo', 'owner_host': 'neo'},
+                       {'boundary': 'personal', 'session_name': 'mac.mini', 'owner_host': 'mac.neo'},
+                       {'boundary': 'work', 'session_name': 'mac.neo', 'owner_host': 'mac.neo'},
+                       {'boundary': 'personal', 'session_name': 'mac.Neo', 'owner_host': 'mac.Neo'},
+                       {'boundary': 'personal', 'owner_host': 'mac.neo'}):
+            self.write(**config)
+            with self.subTest(config=config), self.assertRaisesRegex(ValueError, 'owner_host'):
+                placement.owner_host()
+            with self.assertRaisesRegex(ValueError, 'owner_host'):
+                placement.proof_owner({'owner': 'hc:default#t1'})
+
 if __name__ == '__main__':
     unittest.main()

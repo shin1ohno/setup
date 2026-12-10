@@ -182,6 +182,36 @@ path depends on the cwd, as today. Codex writes rollouts under
 A route that cannot carry the profile text, the model and the effort together
 cannot meet a profile-isolated acceptance; report that blocker. The same rendered artifact supplies every route.
 
+### Ledger work mode (step M8, opt-in)
+
+Worker facts go to the cos-ledger work function only with
+`COS_LEDGER_MODE=work` in the worker's environment; leave it unset (or `files`)
+on every route by default, which is also the rollback. To opt an attempt in on a
+host whose `~/.config/cos-ledger/config.json` is personal and has the work URL
+and worker role:
+
+1. Issue the attempt's credentials on the controller host:
+   `python3 scripts/cosl creds --task-id T --attempt N` assumes
+   `cos-ledger-worker` as `w.<task16>.<n>` from the config's source profile and
+   writes `~/.local/state/cos-ledger/creds/<task>.<n>.json` (0600, 1 h); it
+   prints the path and expiry, never a key. Renew it the same way every 45
+   minutes while the attempt is live; delete it at `receive` or `retry` with
+   `cosl creds --remove`. `watch.py` does not renew it yet (owned by the M7
+   change), so an opted-in attempt longer than an hour queues until renewal.
+2. Add `COS_LEDGER_MODE=work` and `COS_LEDGER_CREDS=<that file>` to the worker's
+   `env_set` beside `COS_WORKER_TASK_ID` and `COS_WORKER_ATTEMPT`.
+
+`inbox.py`, `cos-worker-state.rb` (and `agy-cos-hook.rb` through it) and
+`cos-worker-stop-notify.rb` then also queue MSG, CHK, HOOK, hook events, DIG and
+the envelope in `~/.local/state/cos-ledger/worker/<task>.<n>/outbox/`, after the
+task-directory files, which stay what the controller reads. The hooks spawn
+`cosl drain` detached and never wait. Expired or missing credentials, an
+offline host or a failing function leave the facts queued; `cosl observe
+--task-id T --attempt N` shows the queue, parked entries and the credential
+expiry, and `cosl drain` sends them after renewal. The work function takes the
+attempt from the session name, so a fact naming another attempt is refused
+(403) and parked.
+
 ### Minimal-load floor and kits (SH1-608)
 
 `prepare` with `--events`, `--task-kind`, `--scope` or `--kits name:reason,...`

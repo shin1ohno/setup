@@ -193,6 +193,85 @@ def dual_mirror(root):
     return _MIRRORS[key]
 
 
+_BLOBS = {}
+
+
+def blob_store(root):
+    """The blob store (design M10) for root, or None when the client config sets no "blobs" option.
+
+    Like the dual mirror, the option applies only to the ledger root the config names ("ledger_root", default
+    the real ledger), so a test ledger under another root never writes blobs. The config passes the ledger seam's
+    boundary guard (ledger_store.read_client_config): a malformed option, or s3 blobs outside boundary personal,
+    raises ValueError (fail closed). Cached per config file version."""
+    path = ledger_store.client_config_path()
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    key = (str(path), info.st_mtime_ns, info.st_size, str(Path(root).resolve()))
+    if key not in _BLOBS:
+        config = ledger_store.read_client_config(path) or {}
+        store = None
+        if config.get("blobs") is not None and ledger_store.ledger_root_of(config) == Path(root).resolve():
+            try:
+                store = ledger_store.open_blobs(config)
+            except ledger_store.ConfigError:
+                raise
+            except Exception as error:  # noqa: BLE001 - review N1: degrade, never a traceback
+                store = UnavailableBlobs(error)
+        _BLOBS[key] = store
+    return _BLOBS[key]
+
+
+class UnavailableBlobs:
+    """A configured blob store that could not be opened (an s3 option without its service fields, a denied host,
+    no credentials). Decision 6 holds: copies fail and are recorded, references are refused."""
+
+    kind = "unavailable"
+
+    def __init__(self, error):
+        self.reason = type(error).__name__ + ": " + " ".join(str(error).split())[:200]
+
+    def put(self, _data):
+        raise ledger_store.BlobError("blob store unavailable: " + self.reason)
+
+    put_file = put
+
+    def get(self, _sha):
+        raise ledger_store.BlobError("blob store unavailable: " + self.reason)
+
+
+def blob_reference(store, value, what, task, root):
+    """Resolve a `blob:sha256:<hex>` reference: the sha256 when the store serves verified bytes for it and the
+    blob is contained evidence of this task (ledger_store.contained_blob_shas: already in the record, or stored by
+    `inbox.py blob` for the live attempt after its containment check), else ValueError naming what was refused
+    (missing, corrupt, oversize, not a regular file, unreachable, not contained)."""
+    sha = ledger_store.parse_blob_ref(value)
+    try:
+        store.get(sha)
+    except ledger_store.BlobError as error:
+        raise ValueError(f"{what} blob is refused: {value}: {error}") from None
+    except Exception as error:  # noqa: BLE001 - ledger_model.Unavailable and friends: fail closed
+        raise ValueError(f"{what} blob cannot be read: {value}: {type(error).__name__}") from None
+    roots = attempt_evidence_roots(task, root)   # main's containment roots, and its historical-context gate
+    if sha not in ledger_store.contained_blob_shas(task, task_path(root, task["id"]).parent, roots):
+        raise ValueError(f"{what} blob is not contained evidence of this attempt: {value}; store it with "
+                         "`inbox.py blob` from the task directory or the attempt's checkout")
+    return sha
+
+
+def blob_copy(store, path, digest):
+    """Store the file at path as a blob (files stay authoritative): the reference, or {"error": ...} when the
+    store refused it, could not be reached, or the file no longer hashes to digest. Never raises."""
+    try:
+        sha = store.put_file(path)
+    except Exception as error:  # noqa: BLE001 - the blob is a copy; its failure never fails the command
+        return {"error": type(error).__name__ + ": " + " ".join(str(error).split())[:200]}
+    if digest is not None and sha != digest:
+        return {"error": "the file changed after it was hashed"}
+    return ledger_store.blob_ref(sha)
+
+
 def load_ledger_client():
     try:
         import ledger_client
@@ -1026,7 +1105,13 @@ def attempt_evidence_roots(task, root):
 
 
 def check_file(path, task, root):
-    """Hash a contained regular evidence file so later edits are detectable."""
+    """Hash a contained regular evidence file so later edits are detectable.
+
+    With the blobs option (M10), a `blob:sha256:<hex>` reference is a check output already stored as a blob:
+    it is accepted only when the store serves bytes that hash to it, and is recorded as the reference."""
+    store = blob_store(root)
+    if store is not None and ledger_store.parse_blob_ref(str(path)):
+        return str(path), blob_reference(store, str(path), "check file", task, root)
     roots = attempt_evidence_roots(task, root)
     if not path.is_absolute():
         raise ValueError("check file must be an absolute path")
@@ -1097,12 +1182,19 @@ def record_cleared_wait(task, cleared):
         task["history"][-1]["cleared_wait"] = cleared
 
 
-def read_envelope(path, task, root, allow_deferred=False):
+def read_envelope(path, task, root, allow_deferred=False, stored=None):
     """Validate structure and evidence locations; never claim artifact quality.
 
     allow_deferred admits a done envelope whose non-passing criteria are all
     unverified; the caller records them as owner-deferred to a controller check.
+
+    With the blobs option (M10) an artifact or evidence item may be a `blob:sha256:<hex>` reference, accepted
+    only when the store serves bytes that hash to it. After the envelope is valid, its bytes and every cited
+    file are stored as blobs, with the attempt's brief (brief-<n>.md in the task directory, when it is a regular
+    file), and `stored` (a dict, when given) receives {"envelope": sha256, "evidence": {cited value or brief path:
+    sha256}} plus "errors" for copies that failed; the files stay authoritative.
     """
+    blobs = blob_store(root)
     roots = attempt_evidence_roots(task, root)
     data = envelope_bytes(path, roots)
     digest = hashlib.sha256(data).hexdigest()
@@ -1125,6 +1217,9 @@ def read_envelope(path, task, root, allow_deferred=False):
     def artifact(value):
         if not isinstance(value, str) or len(value) > 4096:
             raise ValueError("invalid evidence path")
+        if blobs is not None and ledger_store.parse_blob_ref(value):
+            blob_reference(blobs, value, "artifact", task, root)
+            return
         p = Path(value)
         if not p.is_absolute() or not p.is_file() or not any(p.resolve().is_relative_to(r) for r in roots):
             raise ValueError(f"artifact must be a regular file inside the task or checkout: {value}")
@@ -1160,7 +1255,37 @@ def read_envelope(path, task, root, allow_deferred=False):
     questions = envelope["open_questions"]
     if not isinstance(questions, list) or len(questions) > 8 or any(not isinstance(q, str) or len(q.encode("utf-8")) > 600 for q in questions):
         raise ValueError("invalid open questions")
+    if blobs is not None and stored is not None:
+        brief = task_path(root, task["id"]).parent / ("brief-%d.md" % len(task["attempts"]))
+        extra = [str(brief)] if brief.is_file() and not brief.is_symlink() else []
+        stored.update(envelope_blobs(blobs, data, digest, envelope, extra))
     return envelope, digest
+
+
+def envelope_blobs(store, data, digest, envelope, extra=()):
+    """The receive record of the blob copies of a valid envelope, the files it cites and extra files (M10)."""
+    record, errors = {"evidence": {}}, {}
+    try:
+        sha = store.put(data)
+        record["envelope"] = sha if sha == digest else None
+    except Exception as error:  # noqa: BLE001 - a copy; the envelope file stays authoritative
+        errors["envelope"] = type(error).__name__ + ": " + " ".join(str(error).split())[:200]
+    cited = list(envelope["artifacts"]) + [c["evidence"] for c in envelope["criteria"]] + list(extra)
+    for value in dict.fromkeys(cited):
+        sha = ledger_store.parse_blob_ref(value)
+        if sha:
+            record["evidence"][value] = sha
+            continue
+        copy = blob_copy(store, Path(value).resolve(), None)
+        if isinstance(copy, dict):
+            errors[value] = copy["error"]
+        else:
+            record["evidence"][value] = ledger_store.parse_blob_ref(copy)
+    if record.get("envelope") is None:
+        record.pop("envelope", None)
+    if errors:
+        record["errors"] = errors
+    return record
 
 
 def same_worker(references):
@@ -4264,9 +4389,10 @@ def run(args, root):
             event(task, 'Exclusion violation detected before envelope receipt')
             save_task(root, task)
             raise ValueError('exclusion violation requires an owner decision')
+        stored = {}
         try:
             envelope, digest = read_envelope(args.file, task, root,
-                                             allow_deferred=bool(args.deferred_by_owner))
+                                             allow_deferred=bool(args.deferred_by_owner), stored=stored)
         except (ValueError, OSError, KeyError, TypeError) as error:
             event(task, "Receive refused: " + str(error), [str(args.file)])
             task["history"][-1]["previous_envelope"] = task.pop("envelope", None)
@@ -4296,8 +4422,13 @@ def run(args, root):
             task["history"][-1]["previous_envelope_deferred"] = previous_deferred
         if args.deferred_by_owner:
             task["history"][-1]["envelope_deferred"] = dict(task["envelope_deferred"])
+        if stored:
+            task["history"][-1]["blobs"] = stored
         save_task(root, task)
-        return {"task_id": task["id"], "state": task["state"], "envelope": envelope}
+        result = {"task_id": task["id"], "state": task["state"], "envelope": envelope}
+        if stored:
+            result["blobs"] = stored
+        return result
     elif args.command == "check":
         if task["state"] not in {"running", "reviewing"}:
             raise ValueError("check requires a running or reviewing attempt")
@@ -4319,6 +4450,9 @@ def run(args, root):
             if stray is not None:
                 raise ValueError("--covers names a criterion that is not owner-deferred: " + repr(stray[:80]))
         path, digest = check_file(args.file, task, root)
+        blobs = blob_store(root)
+        if blobs is not None:
+            result["blob"] = path if ledger_store.parse_blob_ref(path) else blob_copy(blobs, Path(path), digest)
         record = {
             "id": uuid.uuid4().hex[:12], "at": now(), "file": path, "sha256": digest,
             "exit_status": args.exit_status, "passed": args.exit_status == 0,

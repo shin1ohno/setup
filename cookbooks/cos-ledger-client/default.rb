@@ -46,7 +46,22 @@
 #   ~/.config/systemd/user/cos-ledger-import.{service,timer}: a user timer that
 #       runs ledger_import.py in remote loop mode 5 minutes after each run ends
 #       (quiescent terminal tasks only; see the unit's comments).
-# Personal Macs join at M11 and are skipped until then; air is skipped.
+# Air is skipped.
+#
+# PERSONAL MACS (M11; neo, mini). A Mac gets the personal config only when its
+# name (host-profile label, else short hostname) is listed in mac_hosts below;
+# every other Mac, and every Mac while the list is empty, is skipped and keeps
+# no config, so its scripts stay on files. A listed Mac's config differs from a
+# Linux host's in four fields: session_name and owner_host are "mac.<name>"
+# (the only Mac session names the controller role trusts; owner_host makes the
+# Mac's controller ids host-qualified, `mac.<name>/<local id>`, so they never
+# collide with pro-dev's), source_profile is "default" (the Macs' `aws login`
+# profile, design 9.6), and there is no import timer. backend follows
+# dual_hosts as on Linux. binding.rb holds the decision; test/test-binding.rb
+# runs it with negative controls. Enable a Mac only after home-monitor's trust
+# for mac.<name> is applied and the Mac can run `aws login`; rollback is
+# removing it from mac_hosts and deleting ~/.config/cos-ledger on that Mac
+# (design 13 M11: "the Mac keeps no ledger").
 #
 # Session name: the deployed controller trust allows user/fleet/<key> only with
 # RoleSessionName = ${aws:username} (home-monitor cos-ledger.tf), and a fleet
@@ -67,9 +82,6 @@
 # shows a NEXT time, and ~/.local/state/cos-ledger/import-receipt.json has
 # "complete": true after the first full run.
 
-excluded_labels = %w[air]
-work_labels = %w[work-pro sh1-cloud work-claude]
-work_hostnames = %w[dgyk09tw31 sh1-dev-instance-1] # host-profile's hostname_override of work-pro, sh1-cloud
 client_user = "shin1ohno"
 # Hosts (short host names) whose tasks.py mirrors task writes to the ledger
 # service (backend "dual", design 13 M6); every other host runs "files". The
@@ -79,26 +91,35 @@ client_user = "shin1ohno"
 # doctor` on pro-dev reports ok. cookbooks/cos-ledger-client/test/
 # test-dual-hosts.rb pins this list.
 dual_hosts = %w[pro-dev]
+# Personal Macs (label, else short hostname) that get the personal config (M11).
+# Empty: no Mac is bound. Add neo / mini only after home-monitor's controller
+# trust for mac.<name> is applied; cookbooks/cos-ledger-client/test/
+# test-binding.rb pins this list.
+mac_hosts = %w[]
+
+unless Object.const_defined?(:CosLedgerClientBinding)
+  binding_path = File.join(File.dirname(__FILE__), "binding.rb")
+  eval(File.read(binding_path), nil, binding_path) # rubocop:disable Security/Eval
+end
 
 label = node[:profile][:label]
 hostname = node[:profile][:hostname]
-backend = dual_hosts.include?(hostname) ? "dual" : "files"
-work = work_labels.include?(label) || work_hostnames.include?(hostname) ||
-       node.dig(:cos_ledger_client, :boundary) == "work"
+ledger_binding = ::CosLedgerClientBinding.decide(
+  label: label, hostname: hostname, darwin: platform_value(darwin: true, linux: false),
+  boundary: node.dig(:cos_ledger_client, :boundary), dual_hosts: dual_hosts, mac_hosts: mac_hosts,
+)
+work = ledger_binding[:kind] == "work"
 work_backend = node.dig(:cos_ledger_client, :work_backend) || "sqlite"
 unless %w[sqlite files].include?(work_backend)
   raise "cos-ledger-client: work_backend must be \"sqlite\" or \"files\", not #{work_backend.inspect}"
 end
 
-if !work && excluded_labels.include?(label)
-  MItamae.logger.warn("cos-ledger-client: host '#{hostname}' (label=#{label}) is outside the ledger — skipping.")
+if ledger_binding[:kind] == "skip"
+  MItamae.logger.warn("cos-ledger-client: host '#{hostname}' (label=#{label.inspect}): #{ledger_binding[:reason]} — skipping.")
   return
 end
-
-if !work && !platform_value(darwin: false, linux: true)
-  MItamae.logger.warn("cos-ledger-client: personal Mac '#{hostname}' (label=#{label.inspect}) joins at M11 — skipping.")
-  return
-end
+backend = ledger_binding[:backend]
+session_name = ledger_binding[:session_name]
 
 if run_command("id -u", error: false).stdout.strip == "0"
   target_user = client_user
@@ -154,7 +175,7 @@ if work
 end
 
 aws_config = JSON.parse(File.read(File.join(File.dirname(__FILE__), "..", "ssh-keys", "files", "aws-config.json")))
-aws_profile = aws_config["aws_profile"]
+aws_profile = ledger_binding[:source_profile] || aws_config["aws_profile"]
 aws_region = aws_config["aws_region"]
 
 unit_dir = "#{target_home}/.config/systemd/user"
@@ -164,8 +185,9 @@ directory node[:setup][:root] do
   mode "755"
 end
 
-["#{target_home}/.config", "#{target_home}/.local", "#{target_home}/.local/state",
- "#{target_home}/.config/systemd", unit_dir].each do |dir|
+personal_dirs = ["#{target_home}/.config", "#{target_home}/.local", "#{target_home}/.local/state"]
+personal_dirs += ["#{target_home}/.config/systemd", unit_dir] if ledger_binding[:timer]
+personal_dirs.each do |dir|
   directory dir do
     owner target_user
     group target_group
@@ -182,15 +204,22 @@ end
 
 # The SSM value is {"functions": {control, read, work}, "region", "roles": {...}};
 # the client config renames functions to urls (design 4.4) and adds the boundary,
-# backend, base profile and session name.
+# backend, base profile and session name, and on a Mac the owner qualifier
+# (owner_host, M11; takeover.py and placement.py read it).
 render_config = <<~PY.strip
   import json, sys
   s = json.load(sys.stdin)
-  json.dump({"schema": 1, "boundary": "personal", "backend": sys.argv[3], "region": s["region"],
-             "urls": s["functions"], "roles": s["roles"], "source_profile": sys.argv[1],
-             "session_name": sys.argv[2]}, sys.stdout, indent=2, sort_keys=True)
+  config = {"schema": 1, "boundary": "personal", "backend": sys.argv[3], "region": s["region"],
+            "urls": s["functions"], "roles": s["roles"], "source_profile": sys.argv[1],
+            "session_name": sys.argv[2]}
+  if len(sys.argv) > 4:
+      config["owner_host"] = sys.argv[4]
+  json.dump(config, sys.stdout, indent=2, sort_keys=True)
   print()
 PY
+owner_host_arg = ledger_binding[:owner_host] ? " #{ledger_binding[:owner_host]}" : ""
+config_markers = ['"urls"', '"session_name": "' + session_name + '"', '"source_profile"']
+config_markers << '"owner_host": "' + ledger_binding[:owner_host] + '"' if ledger_binding[:owner_host]
 
 require_external_auth(
   tool_name: "AWS SSM access for /cos-ledger/client-config (profile=#{aws_profile}, region=#{aws_region})",
@@ -198,7 +227,7 @@ require_external_auth(
                  "--output text --profile #{aws_profile} --region #{aws_region} >/dev/null 2>&1",
   instructions: "Profile #{aws_profile} needs ssm:GetParameter on /cos-ledger/client-config, which " \
                 "home-monitor cos-ledger.tf grants to the fleet user of each ledger host. Then press Enter to retry.",
-  skip_if: -> { file_has_all?(config_path, ['"urls"', '"session_name": "' + hostname + '"', '"source_profile"']) },
+  skip_if: -> { file_has_all?(config_path, config_markers) },
 ) do
   execute "generate cos-ledger client config" do
     command <<~SH
@@ -206,7 +235,7 @@ require_external_auth(
       umask 077
       aws ssm get-parameter --name /cos-ledger/client-config --query Parameter.Value --output text \\
         --profile #{aws_profile} --region #{aws_region} \\
-        | python3 -I -c '#{render_config}' #{aws_profile} #{hostname} #{backend} > #{config_temp_path}
+        | python3 -I -c '#{render_config}' #{aws_profile} #{session_name} #{backend}#{owner_host_arg} > #{config_temp_path}
       test -s #{config_temp_path}
     SH
   end
@@ -247,10 +276,16 @@ PY
 
 execute "set cos-ledger client backend #{backend}" do
   command "python3 -I -c '#{set_backend}' #{config_path} #{backend}"
-  user target_user
+  user target_user unless ledger_binding[:mac] # a Mac applies as the workstation user itself
   only_if "test -f #{config_path}"
   not_if "python3 -I -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get(\"backend\") != sys.argv[2])' " \
          "#{config_path} #{backend}"
+end
+
+# The import timer is systemd and runs only on personal Linux hosts; a Mac stops here.
+unless ledger_binding[:timer]
+  MItamae.logger.info("cos-ledger-client: personal Mac '#{ledger_binding[:mac]}' — config only (backend #{backend}), no timer.")
+  return
 end
 
 %w[cos-ledger-import.service cos-ledger-import.timer].each do |unit|

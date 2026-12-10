@@ -13,7 +13,9 @@
 # - Worker state recording (reusing cos-worker-state.rb): records agy Stop and
 #   run_command PostToolUse events into <task-dir>/state-<n>.json and
 #   events-<n>.jsonl with harness: "agy", under the same regex, sanitization,
-#   300-byte field and 256 KiB event-log caps. Always prints {}.
+#   300-byte field and 256 KiB event-log caps. Always prints {}. With
+#   COS_LEDGER_MODE=work, cos-worker-state.rb also queues each recorded event in
+#   the attempt's ledger outbox and spawns cosl's drain detached (step M8).
 #
 # Never prints environment values or hook payload text. Always exits 0.
 

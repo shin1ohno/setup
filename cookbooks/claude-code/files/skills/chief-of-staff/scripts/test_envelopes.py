@@ -555,5 +555,89 @@ class EnvelopeTest(unittest.TestCase):
         self.assertNotIn("controller_verified", task["history"][-1])
 
 
+
+def inbox_blob(case, path):
+    """Store a file through `inbox.py blob` for the case's live attempt (the contained route, review B2)."""
+    task = case.call("show", case.task)["task"]
+    done = subprocess.run([sys.executable, str(SCRIPT.with_name("inbox.py")), "blob", "--task-dir",
+                           str(case.directory), "--task-id", case.task, "--attempt", str(len(task["attempts"])),
+                           "--nonce", task["attempts"][-1]["nonce"], "--file", str(path)],
+                          env=case.env, capture_output=True, text=True, timeout=30)
+    case.assertEqual(done.returncode, 0, done.stderr)
+    return json.loads(done.stdout)["sha256"]
+
+
+class BlobArtifactEnvelopeTest(unittest.TestCase):
+    """Ledger M10: an envelope may cite blob:sha256 artifacts and evidence when the client config sets the
+    "blobs" option for this ledger; without it the same envelope is refused as before."""
+
+    setUp_fixture = EnvelopeTest.setUp
+    call = EnvelopeTest.call
+    mutate = EnvelopeTest.mutate
+    start = EnvelopeTest.start
+    envelope = EnvelopeTest.envelope
+
+    def setUp(self):
+        self.setUp_fixture()
+        import hashlib
+        self.blob_dir = self.root / "cos-ledger" / "blobs"
+        self.config = self.root / "client-config.json"
+        self.env["COS_LEDGER_CONFIG"] = str(self.config)
+        data = b"worker evidence stored as a blob"
+        self.ref = "blob:sha256:" + hashlib.sha256(data).hexdigest()
+        self.data = data
+        self.start()
+
+    def write_config(self, blobs):
+        config = {"backend": "files", "ledger_root": str(self.root / "state")}
+        if blobs:
+            config["blobs"] = {"store": "local", "dir": str(self.blob_dir)}
+        self.config.write_text(json.dumps(config))
+
+    def store_blob(self):
+        """The worker's route: a file in the task directory stored with `inbox.py blob`."""
+        source = self.directory / "blob-evidence.bin"
+        source.write_bytes(self.data)
+        return inbox_blob(self, source)
+
+    def put_blob(self):
+        """Another route into the store (another task, by hand): not this attempt's contained evidence."""
+        sys.path.insert(0, str(SCRIPT.parent))
+        import ledger_store
+        return ledger_store.LocalBlobStore(self.blob_dir).put(self.data)
+
+    def blob_envelope(self):
+        return self.envelope(artifacts=[str(self.evidence), self.ref],
+                             criteria=[dict(criterion="fixture check", status="pass", evidence=self.ref)])
+
+    def test_blob_artifacts_and_evidence_are_received_with_the_option(self):
+        self.write_config(True)
+        self.store_blob()
+        result = self.mutate("receive", "--file", str(self.blob_envelope()))
+        self.assertEqual(result["envelope"]["artifacts"][1], self.ref)
+        self.assertEqual(result["blobs"]["evidence"][self.ref], self.ref.split(":")[-1])
+        task = self.call("show", self.task)["task"]
+        self.assertEqual(task["history"][-1]["blobs"], result["blobs"])
+
+    def test_an_unstored_blob_artifact_is_refused_with_the_option(self):
+        self.write_config(True)
+        refused = self.mutate("receive", "--file", str(self.blob_envelope()), ok=False)
+        self.assertIn("artifact blob is refused: " + self.ref, refused["error"])
+
+    def test_a_blob_this_attempt_did_not_store_is_refused_with_the_option(self):
+        self.write_config(True)
+        self.put_blob()
+        refused = self.mutate("receive", "--file", str(self.blob_envelope()), ok=False)
+        self.assertIn("artifact blob is not contained evidence of this attempt: " + self.ref, refused["error"])
+
+    def test_without_the_option_a_blob_artifact_is_refused_as_before(self):
+        self.write_config(False)
+        self.put_blob()
+        refused = self.mutate("receive", "--file", str(self.blob_envelope()), ok=False)
+        self.assertEqual(refused["error"], "artifact must be a regular file inside the task or checkout: " + self.ref)
+        result = self.mutate("receive", "--file", str(self.envelope()))
+        self.assertNotIn("blobs", result)
+
+
 if __name__ == "__main__":
     unittest.main()

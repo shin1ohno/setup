@@ -316,6 +316,20 @@ Do not paste full logs or documents into the controller response. Leave the
 terminal ready for review.
 ```
 
+### Ledger work mode (step M8, opt-in)
+
+The template above does not change with the ledger. Worker facts reach the
+cos-ledger work function only when the worker's environment sets
+`COS_LEDGER_MODE=work` (profiles.md, "Ledger work mode"); unset or `files` is
+the default and the rollback. In work mode `inbox.py post` and `tasks` still
+write the task directory first, then queue the same message or checklist to the
+attempt outbox and send it with the attempt's own credentials (`scripts/cosl`).
+The helper's output gains a `ledger` field; a queued or failed ledger copy never
+needs a retry or a second post, and the controller keeps reading the inbox
+files. A brief never carries credentials or the credential file's content: the
+environment names the file (`COS_LEDGER_CREDS`), and the nonce line above stays
+the only attempt secret in the brief.
+
 ## Default negative conditions
 
 Add these to a task's acceptance criteria by default, each one that applies as

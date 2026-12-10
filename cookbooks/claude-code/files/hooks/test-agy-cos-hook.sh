@@ -292,6 +292,38 @@ expect_silent "controller session with --role worker prints {}"
 [ ! -e "$STATE/$T/state-$ATTEMPT.json" ]
 check "controller session with --role worker writes no state file" $?
 
+# --- ledger step M8: agy worker events reach the outbox (COS_LEDGER_MODE=work) --
+
+new_case; mkdir -p "$STATE/$T"
+LEDGER="$HOME_DIR/.local/state/cos-ledger"
+run_agy "$HOOK" "$(post_cmd_payload 'git commit -m "feat: agy hook"')" --event post-tool-use --role worker -- \
+  COS_WORKER_TASK_ID=$T COS_WORKER_ATTEMPT=$ATTEMPT COS_STATE_DIR="$STATE"
+expect_silent "files mode (default): agy worker post-tool-use prints {}"
+[ -f "$STATE/$T/state-$ATTEMPT.json" ] && [ ! -e "$LEDGER" ]
+check "files mode (default): state written, no ledger state" $? "$(find "$LEDGER" 2>&1 | head -3)"
+
+new_case; mkdir -p "$STATE/$T"
+LEDGER="$HOME_DIR/.local/state/cos-ledger"; OB="$LEDGER/worker/$T.$ATTEMPT/outbox"
+run_agy "$HOOK" "$(post_cmd_payload 'git commit -m "feat: agy hook"')" --event post-tool-use --role worker -- \
+  COS_WORKER_TASK_ID=$T COS_WORKER_ATTEMPT=$ATTEMPT COS_STATE_DIR="$STATE" COS_LEDGER_MODE=work
+expect_silent "work mode: agy worker post-tool-use prints {}"
+run_agy "$HOOK" "$(stop_payload false NO_TOOL_CALL '')" --event stop --role worker -- \
+  COS_WORKER_TASK_ID=$T COS_WORKER_ATTEMPT=$ATTEMPT COS_STATE_DIR="$STATE" COS_LEDGER_MODE=work
+expect_silent "work mode: agy worker stop prints {}"
+"$PYTHON" -c 'import glob, json, os, sys
+ob, sf = sys.argv[1], sys.argv[2]
+hooks = sorted(glob.glob(os.path.join(ob, "*-hook-*.json")))
+events = sorted(glob.glob(os.path.join(ob, "*-he-*.json")))
+assert len(hooks) == 1 and len(events) == 2, (hooks, events)
+entry = json.load(open(hooks[0]))
+assert entry["op"] == "put_state" and entry["arguments"]["kind"] == "HOOK", entry
+assert json.loads(entry["arguments"]["body"]) == json.load(open(sf)), "HOOK body is the state file"
+assert json.loads(entry["arguments"]["body"])["harness"] == "agy"
+' "$OB" "$STATE/$T/state-$ATTEMPT.json"
+check "work mode: agy events queue one HOOK state (the latest) and two hook events" $? "$(ls "$OB" 2>&1)"
+! grep -rqF "super-secret-csrf-value" "$LEDGER"
+check "work mode: no environment value reaches the outbox" $?
+
 # --- hooks.json & cookbook wiring ---------------------------------------------
 
 "$PYTHON" -c '
