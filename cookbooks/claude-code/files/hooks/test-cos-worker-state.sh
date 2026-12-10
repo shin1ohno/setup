@@ -492,5 +492,71 @@ after=$(wc -c < "$EF" | tr -d ' ')
 [ "$before" = "$after" ] && [ "$(jget "$SF" 'd["status"]')" = ended ] && agy_quiet
 check "agy event log stops at 256 KiB while state still updates" $? "before=$before after=$after"
 
+# --- ledger step M8: the outbox (COS_LEDGER_MODE=work only) -----------------
+SCRIPTS="$HERE/../skills/chief-of-staff/scripts"
+outbox_of() { printf '%s/worker/%s.%s/outbox' "$1" "$TASK" "${2:-$ATTEMPT}"; }
+entries() { # entries <outbox> [label] ; queued entry files
+  find "$1" -maxdepth 1 -type f -name "*-${2:-*}-*.json" 2>/dev/null | wc -l | tr -d ' '
+}
+
+for v in unset files WORK dual; do
+  new_case; L="$D/ledger$CASE"
+  if [ "$v" = unset ]; then fire "$PR_BASH" "COS_LEDGER_STATE=$L"; else fire "$PR_BASH" "COS_LEDGER_STATE=$L" "COS_LEDGER_MODE=$v"; fi
+  [ ! -e "$L" ] && [ ! -e "$D/home/.local/state/cos-ledger" ] && [ "$(jget "$SF" 'd["status"]')" = blocked ] && quiet
+  check "COS_LEDGER_MODE=$v: files only, no ledger state" $? "$(find "$L" "$D/home/.local" 2>&1 | head -5)"
+done
+
+new_case; L="$D/ledger$CASE"; OB=$(outbox_of "$L")
+fire "$PR_BASH" "COS_LEDGER_STATE=$L" "COS_LEDGER_MODE=work"
+[ "$(entries "$OB" hook)" = 1 ] && [ "$(entries "$OB" he)" = 1 ] && [ "$(jget "$SF" 'd["status"]')" = blocked ] && quiet
+check "work mode: files written, then one HOOK state and one hook event queued" $? "$(ls -la "$OB" 2>&1) out=$HOOK_OUT"
+HE=$(find "$OB" -name '*-he-*.json' | head -1); HS=$(find "$OB" -name '*-hook-*.json' | head -1)
+[ "$(jget "$HS" 'd["op"]')" = put_state ] && [ "$(jget "$HS" 'd["function"]')" = work ] \
+  && [ "$(jget "$HS" 'd["arguments"]["kind"]')" = HOOK ] && [ "$(jget "$HS" 'd["arguments"]["task_id"]')" = "$TASK" ] \
+  && [ "$(jget "$HS" 'd["arguments"]["attempt"]')" = "$ATTEMPT" ] && [ "$(jget "$HS" 'd["arguments"]["seq"].is_a?(Integer)')" = true ]
+check "the HOOK entry is a put_state for this attempt with an integer seq" $? "$(cat "$HS" 2>&1)"
+"$RUBY" -rjson -e 'e = JSON.parse(File.read(ARGV[0])); s = JSON.parse(File.read(ARGV[1])); exit(JSON.parse(e["arguments"]["body"]) == s ? 0 : 1)' "$HS" "$SF"
+check "the HOOK body is the state file as written" $?
+"$RUBY" -rjson -e 'e = JSON.parse(File.read(ARGV[0])); l = File.readlines(ARGV[1]).last; exit(JSON.parse(e["arguments"]["line"]) == JSON.parse(l) && e["op"] == "hook_event" && e["arguments"]["key"].match?(/\A[0-9]+-[0-9a-f]{8}\z/) && !e["arguments"].key?("nonce") ? 0 : 1)' "$HE" "$EF"
+check "the hook event entry is the event line, keyed, without a nonce" $? "$(cat "$HE" 2>&1)"
+[ "$(stat -c %a "$HS" 2>/dev/null || stat -f %Lp "$HS")" = 600 ] && [ "$(stat -c %a "$OB" 2>/dev/null || stat -f %Lp "$OB")" = 700 ]
+check "outbox entries are 0600 in a 0700 directory" $?
+fire "$NOTE_IDLE" "COS_LEDGER_STATE=$L" "COS_LEDGER_MODE=work"
+[ "$(entries "$OB" hook)" = 1 ] && [ "$(entries "$OB" he)" = 2 ] \
+  && [ "$("$RUBY" -rjson -e 'print JSON.parse(JSON.parse(File.read(Dir[File.join(ARGV[0], "*-hook-*.json")].first))["arguments"]["body"])["last_event"]' "$OB")" = Notification ]
+check "a newer state replaces the queued one; events accumulate" $? "$(ls "$OB")"
+
+new_case; L="$D/ledger$CASE"; mkdir -p "$L" "$D/elsewhere$CASE"; ln -s "$D/elsewhere$CASE" "$L/worker"
+fire "$PR_BASH" "COS_LEDGER_STATE=$L" "COS_LEDGER_MODE=work"
+[ "$(files_in "$D/elsewhere$CASE")" = 0 ] && [ "$(jget "$SF" 'd["status"]')" = blocked ] && quiet
+check "symlinked ledger worker directory: nothing queued through it, files still written" $?
+
+new_case; L="$D/ledger$CASE"; OB=$(outbox_of "$L"); mkdir -p "$OB"
+"$RUBY" -e 'File.write(ARGV[0], "x" * (256 * 1024 - 10))' "$OB/00000000000000000001-0000001-he-00000000.json"
+fire "$PR_BASH" "COS_LEDGER_STATE=$L" "COS_LEDGER_MODE=work"
+[ "$(entries "$OB")" = 1 ] && [ "$(jget "$SF" 'd["status"]')" = blocked ] && quiet
+check "outbox at 256 KiB: nothing more queued, files still written" $? "$(ls "$OB")"
+
+new_case; L="$D/ledger$CASE"
+fire "$PR_BASH" "COS_LEDGER_STATE=relative" "COS_LEDGER_MODE=work"
+[ ! -e relative ] && [ "$(jget "$SF" 'd["status"]')" = blocked ] && quiet
+check "relative COS_LEDGER_STATE: nothing queued" $?
+
+# End to end: the spawned cosl drain sends the queued facts to the work function
+# through the in-process handler (remote-inproc), and the read function shows them.
+new_case; L="$D/e2e$CASE"; mkdir -m 700 "$L"
+CONFIG=$(PYTHONPATH= /usr/bin/python3 -I "$SCRIPTS/test_worker_ledger.py" --fixture "$L" "$TASK" 1 "$STATE")
+SF="$STATE/$TASK/state-1.json"; OB=$(outbox_of "$L/state" 1)
+fire "$PR_BASH" "COS_WORKER_ATTEMPT=1" "COS_LEDGER_STATE=$L/state" "COS_LEDGER_MODE=work" "COS_LEDGER_CONFIG=$CONFIG"
+for _ in $(seq 1 100); do [ "$(entries "$OB")" = 0 ] && [ -f "$L/state/worker/$TASK.1/status.json" ] && break; sleep 0.1; done
+FACTS=$(/usr/bin/python3 -I "$SCRIPTS/test_worker_ledger.py" --facts "$CONFIG" "$TASK" 1)
+"$RUBY" -rjson -e '
+  f = JSON.parse(ARGV[0]); s = JSON.parse(File.read(ARGV[1]))
+  hook = f.find { |i| i["sk"] == "HOOK" }; he = f.select { |i| i["sk"].start_with?("HE#") }
+  exit(hook && JSON.parse(hook["body"]) == s && he.size == 1 ? 0 : 1)' "$FACTS" "$SF"
+check "work mode end to end: the spawned drain delivers HOOK state and the event to the read function" $? \
+  "facts=$FACTS outbox=$(ls "$OB" 2>&1) status=$(cat "$L/state/worker/$TASK.1/status.json" 2>&1)"
+quiet; check "end to end: the hook stays silent and exits 0" $? "out=$HOOK_OUT"
+
 printf '\npassed=%s failed=%s\n' "$pass" "$fail"
 [ "$fail" = 0 ]

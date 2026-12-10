@@ -70,6 +70,24 @@ an owner instruction; it is a cue to run the remote wait and checks below. In
 the Worker rules, a remote worker reads "inbox `question`" as that one-line
 `question:` report.
 
+Ledger work mode (step M8, opt-in, **not live-verified**: the remote canary on
+mini with no ssh call is still open). A remote host that has its own personal
+ledger client config and a base credential the worker role trusts can report
+without the task directory through `scripts/cosl`, deployed with the skill:
+`cosl creds --task-id T --attempt N` assumes `w.<task16>.<n>` from the host's
+own base credential and prints the 0600 file to export as `COS_LEDGER_CREDS`
+with `COS_LEDGER_MODE=work`. Then `cosl post` (the inbox kinds and limits),
+`cosl tasks`, `cosl publish --envelope <file>`, `cosl observe` and `cosl drain`
+replace the inbox helper; each takes `--task-id`, `--attempt` and, to write,
+the brief's `--nonce`. Facts queue in the remote host's outbox when the
+credentials expire or the host is offline, and drain after `cosl creds`. The
+controller reads them from the read function, not from the local task
+directory. `cosl brief` prints only a local `brief-<n>.md`: the worker role has
+no read function, so the brief still arrives by the dispatch until M10. Without
+work mode the rules above stand unchanged. A work host (`sh1-cloud`,
+`dgyk09tw31`) never gets a ledger config; cosl refuses it before any credential
+is read.
+
 ```bash
 # remote-phase: directory
 set -euo pipefail
