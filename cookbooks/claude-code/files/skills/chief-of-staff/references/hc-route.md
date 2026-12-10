@@ -53,6 +53,68 @@ named `herdr-app` space per controller/target and one tab per worker/helper,
 reviewer or resumed allocation. It never splits a controller or existing worker,
 selects/restores focus, starts another core or invents `hc tab/workspace` commands.
 
+### Where a worker is placed
+
+The rule below decides the space, tab and pane of every worker the allocator
+opens. Yebisu and the official app read the same `herdr-app` document
+(yebisu `docs/herdr-app-document.md`, H-1 to H-8). They draw a space, a tab and a
+pane only when the document's tree holds them. A terminal that has
+`herdr.space`/`herdr.tab` labels but no leaf in the tree shows in no tab.
+
+- **Space.** Each controller gets one dedicated space per target, which is the
+  allocation group's space. Its id stays `cos-workers-<group key>-g<generation>`.
+  A new generation gets a new id only when the old space is gone. A new group's
+  space is named `Workers · <controller title>`, where the title is the
+  controller terminal's `title` from `hc get --json <controller>`. Leading
+  status glyphs are dropped and whitespace is collapsed. When the title is
+  empty, the name is `Workers · <controller address>`, for example
+  `Workers · t4x`. A group created before this rule keeps its
+  `cos-workers-<hash12>` name: nothing is renamed.
+- **Tab.** Each worker, helper, reviewer or resumed allocation gets its own tab
+  with one pane. The allocator never splits a pane, so a tab never holds a
+  second pane. The tab name is `<Linear ID> <short title> · <role>`, for example
+  `SH1-663 readable Workers space and tab · build`. The Linear ID is the task's
+  Linear child, or the first 8 characters of the task id when the task has none.
+  The short title is the task topic without a leading kind word (`Build:`) or
+  the Linear ID. It is cut at a word boundary to at most 30 characters. The role
+  is `helper` for `helper-open`. Otherwise it is `review` or `plan` from the
+  task's `--task-kind`, and `build` for every other kind (build, ops, research
+  or none). The group's first tab is the anchor shell `Workers`. Existing tabs
+  keep their names.
+- **Identity.** Names are for display only. The allocation is identified by the
+  terminal labels: `herdr.space`, `herdr.tab`, `cos.owner`, `cos.allocation`
+  and, for allocations opened under this rule, `cos.task=<task id>`.
+- **Visibility check.** After worker-open publishes the tab, it reads the
+  document again (`doc.get`, the allocator's own reader). It requires the space
+  id, the tab id and the terminal's pane. If one is missing, worker-open fails
+  closed with `herdr-app document readback lacks ...`. The terminal, its
+  receipts and its binding stay recorded, so arm the watcher on the recorded
+  address, as for any publication failure.
+- **Report.** `tasks.py group-reconcile --report --owner <owner> --hc-session <s>`
+  is read-only: `hc ls`/`hc get` and one `doc.get`. For every group whose
+  verified creator is `<owner>` on this core, it lists whether the space is in
+  the document and, for each member, its terminal state and whether its tab
+  and pane are present. Live members that cannot be seen are listed under
+  `missing`. It writes nothing and lists no other controller's group.
+- **Recovery.** For a `ready` group whose space, or a live member's tab, is
+  missing from the document, run
+  `tasks.py group-reconcile --owner <owner> --hc-session <s> --group-key <key> --generation <n> --evidence <file>`.
+  It republishes the missing space and tabs through the same write gates as
+  worker-open: a version-checked `doc.set` that rereads up to three times on a
+  conflict, a readback, an exact native identity check of every terminal, the
+  controller-space exclusion and the refusal of foreign tabs. The anchor is
+  republished first. The command runs, kills and moves nothing. It skips
+  terminals that are finished or removed and allocations whose publication is
+  unresolved (finish those with worker-open or `recover-start`). It refuses a
+  terminal that was moved to another space or tab. It saves
+  `worker-spaces/<key>/g<n>/republished-<id>.json`. After a failed worker-open,
+  run worker-open again: it returns `already_open`. A displaced group still
+  goes through the displaced-group reconciliation under Cleanup. Yebisu removes
+  the pane of a terminal that has ended, then a tab or space left empty
+  ("Ended terminals leave the document" in the Yebisu document), so a space
+  whose terminals all ended does not come back. The next worker-open opens a
+  new generation.
+
 Prepare the task's launch-command JSON in the controller with its actual PATH,
 then open it through the ledger. The file must be a regular contained task
 artifact; the allocator uses argv/env_set/env_unset/cwd, never its command string.
@@ -140,7 +202,8 @@ The native process command remains an argv array, with the controller as parent:
 ```text
 hc run --json --bg --name <reserved-name> --cwd <task-cwd> --parent <controller-address> \
   --outlive-parent --no-notify --label herdr.space=<owned-space-id> --label herdr.tab=<allocation-tab-id> \
-  --label cos.owner=<full-group-key> --label cos.allocation=<allocation-id> -- /usr/bin/env \
+  --label cos.owner=<full-group-key> --label cos.allocation=<allocation-id> \
+  --label cos.task=<task-id> -- /usr/bin/env \
   -u <env_unset> [...] PATH=<controller-PATH> <env_set> [...] <native-argv> <prompt> <route-options>
 ```
 

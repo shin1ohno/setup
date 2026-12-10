@@ -307,15 +307,20 @@ def parser():
     retire.add_argument("--hc-session", required=True, type=nonempty)
     retire.add_argument("--address", type=nonempty,
                         help="classify only this terminal; the caller must resolve to --owner")
-    reconcile=sub.add_parser('group-reconcile',help='Record explicit reconciliation of a displaced owned generation')
+    reconcile=sub.add_parser('group-reconcile',help='Record explicit reconciliation of a displaced owned generation, '
+                             'republish the missing space or tabs of a ready hc generation, or (--report) list '
+                             'what the herdr-app document shows of every owned group')
     reconcile.add_argument('--owner',required=True,type=nonempty)
     route=reconcile.add_mutually_exclusive_group(required=True)
     route.add_argument('--herdr-session',type=nonempty)
     route.add_argument('--hc-session',type=nonempty)
     reconcile.add_argument('--machine',type=nonempty)
-    reconcile.add_argument('--group-key',required=True,type=nonempty)
-    reconcile.add_argument('--generation',required=True,type=positive)
-    reconcile.add_argument('--evidence',required=True,type=Path)
+    # Required unless --report; placement.reconcile_container refuses a missing one.
+    reconcile.add_argument('--group-key',type=nonempty)
+    reconcile.add_argument('--generation',type=positive)
+    reconcile.add_argument('--evidence',type=Path)
+    reconcile.add_argument('--report',action='store_true',
+                           help='Read-only: whether each owned group space, member tab and pane is in the herdr-app document')
     restore=sub.add_parser('group-restore',help='Return a displaced hc generation to service when its recorded drift names no location')
     restore.add_argument('--owner',required=True,type=nonempty)
     restore.add_argument('--hc-session',required=True,type=nonempty)
@@ -4484,6 +4489,9 @@ def main(argv=None):
         store = ledger_at(root)
         # Readers never create or chmod the lock file and never write the ledger.
         readers = {"linear-audit", "project-get", "inbox", "prs"}
+        if args.command == "group-reconcile" and args.report:
+            # The document visibility report reads hc and the registry only (hc-route.md).
+            readers = readers | {"group-reconcile"}
         if args.command == "retirable":
             # Reads hc and the task files its terminals name, in any root: no lock is opened.
             result = run(args, root)

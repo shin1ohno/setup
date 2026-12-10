@@ -3001,7 +3001,9 @@ class PlacementTest(unittest.TestCase):
         owned = world.doc['spaces'][1]
         self.assertEqual(owned['id'], first['workspace_id'])
         self.assertEqual(len(owned['tabs']), 2)
-        self.assertTrue(owned['name'].startswith('cos-workers-'))
+        # A new group's space is named after the controller (hc-route.md); its id keeps the group key.
+        self.assertEqual(owned['name'], 'Workers · t1')
+        self.assertTrue(owned['id'].startswith('cos-workers-'))
         self.assertIn('concurrent', world.doc)
         self.assertEqual(world.input, '所有者の書きかけです'.encode())
         repeated = self.open(first['task_id'], 'hc')
