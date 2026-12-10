@@ -4,10 +4,10 @@
     {
       "entry": "pve/lxc-monitoring.rb",
       "kind": "content",
-      "resource": "remote_file[/root/deploy/monitoring/alerts/fleet-sd.yml]",
-      "base": "789163ba3adf",
-      "head": "c74a285cd656",
-      "reason": "owner decision 2026-12-10: S5-3 (5.3) of role split SH1-469, the two alert texts of fleet-sd.yml granted in ~/.local/state/chief-of-staff/74b0a410146045cd/answer-7.md (option A) and decisions.md S5-3 item 5, plan ~/.local/state/chief-of-staff/designs/role-split-2026-12-03/phases-3-6-plan.md:612"
+      "resource": "remote_file[/etc/auto-mitamae/hosts.json]",
+      "base": "5c9b65c0daf6",
+      "head": "35ac95a54abd",
+      "reason": "owner decision 2026-12-10: apm-server (CT 116) stays mode=manual and is not auto-converged (CI-compile-only), so its hosts.json row is deleted to clear the alert FleetLegacyRowOrphan; decided in the role split SH1-469 phase 5 plan, decisions-phases-3-6-2026-12-05.md Q11 as superseded by this decision, and the row was added by PR #1422"
     }
   ]
 }
