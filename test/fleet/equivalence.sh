@@ -24,12 +24,12 @@
 #       resource its guards (only_if, not_if), notifications, subscriptions
 #       and mode, owner, group, user and cwd. A Unix time in seconds inside
 #       a name or a content is masked. Prints every difference; exit 1 when
-#       there is one. With <entry> (base against head), a content change
+#       there is one. With <entry> (base against head), the differences
 #       test/fleet/expected-content-changes.json declares for that entry
-#       (owner decision 2026-12-10, S5 role-equivalence) is accepted as
-#       exactly its declared base and head digests; a declaration that
-#       matches no difference, or a malformed file, is itself a difference
-#       (test/fleet/expected_changes.rb).
+#       (owner decisions 2026-12-10, S5 role-equivalence) are accepted, each
+#       as exactly its declared values: (a) copy counts, (d) digests, (e)
+#       guard values. A declaration that matches no difference, or a
+#       malformed file, is itself a difference (test/fleet/expected_changes.rb).
 #   test/fleet/equivalence.sh declarations <entry>...
 #       the declarations file is well formed and every declaration naming one
 #       entry names one of the entries this run compared.
@@ -131,9 +131,9 @@ run() { # tree entry outdir label [--no-aws]
 }
 
 compare() { # a.json b.json [entry]
-  # With an entry (the base against the head of that entry), the content
-  # changes test/fleet/expected-content-changes.json declares for it are
-  # accepted; without one (head against head, a negative control) none is.
+  # With an entry (the base against the head of that entry), the differences
+  # test/fleet/expected-content-changes.json declares for it are accepted;
+  # without one (head against head, a negative control) none is.
   ruby -EUTF-8:UTF-8 -rjson -rdigest - "$1" "$2" "$here/order-exceptions.json" "${3:-}" "${FLEET_EQUIV_EXPECTED:-$here/expected-content-changes.json}" "$here/expected_changes.rb" <<'RUBY'
 a, b = ARGV[0, 2].map { |f| JSON.parse(File.read(f)) }
 exc = JSON.parse(File.read(ARGV[2]))["order_exceptions"]
@@ -142,13 +142,33 @@ skip = exc.map { |e| "#{e["resource"]} #{e["action"]}" }
 # command (rbenv's backup path) differs on every run.
 vol = ->(t) { t.to_s.gsub(/\b1[0-9]{9}\b/, "<epoch>") }
 ids = ->(d) { d["resources"].map { |r| vol.("#{r["type"]}[#{r["name"]}] #{r["action"].join(",")}") } }
-diffs = []
 ia, ib = ids.(a), ids.(b)
 ca, cb = ia.tally, ib.tally
-(ca.keys | cb.keys).sort.each do |k|
-  diffs << "(a) resource #{k}: #{ca[k] || 0} vs #{cb[k] || 0}" unless ca[k] == cb[k]
+dig = ->(d) { d["resources"].select { |r| r.key?("content") }.map { |r| [vol.("#{r["type"]}[#{r["name"]}]"), Digest::SHA256.hexdigest(vol.(r["content"]))] }.tally }
+da, db = dig.(a), dig.(b)
+meta = ->(d) { d["resources"].map { |r| [vol.("#{r["type"]}[#{r["name"]}]"), vol.(JSON.generate(r["meta"] || {}))] }.tally }
+ma, mb = meta.(a), meta.(b)
+# Differences a pull request declares (expected_changes.rb): exactly the
+# declared (a) copy counts, (d) digests and (e) guard values are accepted; a
+# declaration that matches nothing, or a malformed file, is a difference.
+accepted, notes, stale = { "resource" => {}, "content" => {}, "meta" => {} }, [], []
+malformed = nil
+entry = ARGV[3].to_s
+unless entry.empty?
+  require ARGV[5]
+  begin
+    accepted, notes, stale = ExpectedChanges.apply(ExpectedChanges.load(ARGV[4]), entry, { "resource" => [ca, cb], "content" => [da, db], "meta" => [ma, mb] })
+  rescue ExpectedChanges::Malformed => e
+    malformed = e.message
+  end
 end
-oa, ob = ia - skip, ib - skip
+diffs = []
+(ca.keys | cb.keys).sort.each do |k|
+  diffs << "(a) resource #{k}: #{ca[k] || 0} vs #{cb[k] || 0}" unless ca[k] == cb[k] || accepted["resource"][k]
+end
+# The order of every resource but the declared ones (their position is not compared).
+declared = accepted["resource"].keys
+oa, ob = ia - skip - declared, ib - skip - declared
 if diffs.empty? && oa != ob
   i = (0...[oa.size, ob.size].min).find { |n| oa[n] != ob[n] } || [oa.size, ob.size].min
   diffs << "(b) order differs at position #{i}: #{oa[i].inspect} vs #{ob[i].inspect}"
@@ -158,7 +178,7 @@ end
 if diffs.empty?
   exc.each do |e|
     id = "#{e["resource"]} #{e["action"]}"
-    pa, pb = [[a, ia], [b, ib]].map { |d, ids_| n = ids_.index(id); n ? d["resources"][0, n].each_with_index.map { |r, j| [ids_[j], r["type"], r["recipe"]] } : nil }
+    pa, pb = [[a, ia], [b, ib]].map { |d, ids_| n = ids_.index(id); n ? d["resources"][0, n].each_with_index.map { |r, j| [ids_[j], r["type"], r["recipe"]] }.reject { |x| declared.include?(x[0]) } : nil }
     next if pa.nil? || pb.nil?
     moved = (pa - pb) + (pb - pa)
     cross = e["may_cross"] || {}
@@ -169,26 +189,10 @@ end
 flat = ->(h, pre = "") { h.is_a?(Hash) ? h.flat_map { |k, v| flat.(v, "#{pre}#{k}.") } : [[pre.chomp("."), JSON.generate(h)]] }
 na, nb = flat.(a["node"]).to_h, flat.(b["node"]).to_h
 (na.keys | nb.keys).sort.each { |k| diffs << "(c) node #{k}: #{na[k] || "-"} vs #{nb[k] || "-"}" unless na[k] == nb[k] }
-dig = ->(d) { d["resources"].select { |r| r.key?("content") }.map { |r| [vol.("#{r["type"]}[#{r["name"]}]"), Digest::SHA256.hexdigest(vol.(r["content"]))] }.tally }
-da, db = dig.(a), dig.(b)
-# Content changes a pull request declares (expected_changes.rb): exactly the
-# declared (entry, resource, base digest, head digest) pairs are accepted; a
-# declaration that matches nothing, or a malformed file, is a difference.
-accepted, notes = {}, []
-entry = ARGV[3].to_s
-unless entry.empty?
-  require ARGV[5]
-  begin
-    accepted, notes, stale = ExpectedChanges.apply(ExpectedChanges.load(ARGV[4]), entry, da, db)
-    stale.each { |m| diffs << "(d) #{m}" }
-  rescue ExpectedChanges::Malformed => e
-    diffs << "(d) expected-content-changes.json is malformed: #{e.message}"
-  end
-end
-(da.keys | db.keys).each { |k| diffs << "(d) content #{k[0]}: #{k[1][0, 12]} #{da[k] || 0} vs #{db[k] || 0}" unless da[k] == db[k] || accepted[k] }
-meta = ->(d) { d["resources"].map { |r| [vol.("#{r["type"]}[#{r["name"]}]"), vol.(JSON.generate(r["meta"] || {}))] }.tally }
-ma, mb = meta.(a), meta.(b)
-(ma.keys | mb.keys).each { |k| diffs << "(e) guards/notifications/permissions #{k[0]}: #{k[1][0, 160]} #{ma[k] || 0} vs #{mb[k] || 0}" unless ma[k] == mb[k] }
+diffs << "(declared) expected-content-changes.json is malformed: #{malformed}" if malformed
+stale.each { |m| diffs << "(declared) #{m}" }
+(da.keys | db.keys).each { |k| diffs << "(d) content #{k[0]}: #{k[1][0, 12]} #{da[k] || 0} vs #{db[k] || 0}" unless da[k] == db[k] || accepted["content"][k] }
+(ma.keys | mb.keys).each { |k| diffs << "(e) guards/notifications/permissions #{k[0]}: #{k[1][0, 160]} #{ma[k] || 0} vs #{mb[k] || 0}" unless ma[k] == mb[k] || accepted["meta"][k] }
 puts "compare: #{ia.size} vs #{ib.size} resources, #{na.size} node paths, #{da.size} contents, #{ma.size} guard/permission sets"
 notes.each { |n| puts "NOTE #{n}" }
 diffs.each { |d| puts "DIFF #{d}" }

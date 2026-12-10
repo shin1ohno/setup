@@ -64,7 +64,7 @@ end
 # probe exercises the same path git will, rather than a proxy for it.
 execute "git config --global commit.gpgsign false" do
   user node[:setup][:user]
-  only_if { node[:profile][:label] == "sh1-cloud" }
+  only_if { %w[sh1-cloud work-claude].include?(node.dig(:profile, :label)) }
   not_if 'k=$(git config --global --get user.signingkey) && [ -n "$k" ] && ' \
          'printf x | gpg --batch --yes -bsau "$k" -o /dev/null >/dev/null 2>&1 || ' \
          'git config --global --get commit.gpgsign | grep -qx false'

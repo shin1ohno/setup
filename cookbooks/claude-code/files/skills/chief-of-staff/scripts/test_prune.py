@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 SCRIPT = Path(__file__).with_name("prune.py")
@@ -1094,6 +1095,166 @@ class ReviewFindingsTest(WorkerTreeTest):
         self.assertFalse(junk.exists())
         self.assertTrue(any(r.startswith(str(self.root / ("0" * 16))) for r in reads), reads)
         self.assert_cited_survive(aged, {cited: content})
+
+
+class BorrowScanTest(PruneTest):
+    """The borrowed-object scan finds what the old whole-root find found, without listing plain trees."""
+
+    OLD_FIND = ["find", "{root}", "(", "-name", "node_modules", "-o", "-path", "*/objects/pack",
+                "-o", "-path", "*/objects/[0-9a-f][0-9a-f]", ")", "-type", "d", "-prune", "-o",
+                "-type", "f", "(", "-path", "*/objects/info/alternates", "-o", "-path", "*.git/config",
+                ")", "-print"]
+
+    def borrowed(self, **kwargs):
+        sys.path.insert(0, str(SCRIPT.parent))
+        import prune
+        return prune.borrowed_object_dirs(self.root, **kwargs)
+
+    def old_files(self):
+        argv = [a.format(root=self.root) for a in self.OLD_FIND]
+        return set(subprocess.run(argv, capture_output=True, text=True, check=True).stdout.split())
+
+    def new_files(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        import prune
+        seen = []
+        real_run = subprocess.run
+
+        def spy(argv, *args, **kwargs):
+            if argv[0] == "find":
+                seen.append(argv)
+            return real_run(argv, *args, **kwargs)
+
+        with mock.patch.object(prune.subprocess, "run", spy):
+            prune.borrowed_object_dirs(self.root)
+        self.assertEqual(len(seen), 1, seen)
+        return set(real_run(seen[0], capture_output=True, text=True, check=True).stdout.split())
+
+    def bulk(self, directory, dirs=30, files=10):
+        """A large subtree that holds no repository: leaf directories full of files."""
+        for n in range(dirs):
+            leaf = directory / f"d{n % 5}" / f"leaf{n}"
+            leaf.mkdir(parents=True, exist_ok=True)
+            for f in range(files):
+                (leaf / f"f{f}.txt").write_text("x\n")
+
+    def lend(self, task_dir, where, source=None):
+        source = source or self.clone(task_dir, "checkout")
+        borrower = task_dir / "attempt-1" / where
+        borrower.parent.mkdir(parents=True, exist_ok=True)
+        git(self.tmp, "clone", "-q", "--shared", str(source), str(borrower))
+        return source, borrower
+
+    def objects(self, source):
+        return (source / ".git" / "objects").resolve()
+
+    def test_large_plain_subtree_is_not_listed(self):
+        if os.geteuid() == 0:
+            self.skipTest("root opens every directory")
+        task_dir = self.task("a" * 16)
+        source, _ = self.lend(task_dir, "shared")
+        plain = self.task("b" * 16, state="running") / "attempt-1" / "plain-copy"
+        self.bulk(plain)
+        leaves = [d for d in plain.glob("*/leaf*")]
+        for leaf in leaves:
+            leaf.chmod(0o000)  # opening one fails; the old find stopped on it
+        self.addCleanup(lambda: [leaf.chmod(0o700) for leaf in leaves])
+        self.assertEqual(self.borrowed(), {self.objects(source): "alternates-source"})
+        out = self.run_prune("a" * 16, "--apply")
+        self.assertEqual(out["kept"].get("alternates-source"), 1, out)
+
+    def test_same_files_as_the_old_find_on_a_mixed_root(self):
+        task_dir = self.task("a" * 16)
+        source, _ = self.lend(task_dir, "shared")
+        self.lend(task_dir, "a/b/c/d/e/f/g/h/deep", source)  # (a) no depth limit
+        nested_parent = self.clone(task_dir, "outer")
+        git(self.tmp, "clone", "-q", "--shared", str(source), str(nested_parent / "inner"))  # (b)
+        bare = task_dir / "attempt-1" / "mirror.git"
+        git(self.tmp, "clone", "-q", "--shared", "--bare", str(source), str(bare))
+        parent = task_dir / "attempt-1" / "parent"
+        git(self.tmp, "init", "-q", str(parent))
+        git(self.tmp, "clone", "-q", "--shared", "--bare", str(source), str(parent / ".git" / "modules" / "sub"))
+        self.bulk(task_dir / "attempt-1" / "plain-copy")
+        old = self.old_files()
+        self.assertGreaterEqual(len(old), 5, old)
+        self.assertEqual(self.new_files(), old)
+        self.assertEqual(self.borrowed(), {self.objects(source): "alternates-source"})
+
+    def test_clone_far_below_the_root_still_protects_its_source(self):
+        task_dir = self.task("a" * 16)
+        source, _ = self.lend(task_dir, "a/b/c/d/e/f/g/h/i/deep")
+        out = self.run_prune("a" * 16, "--apply")
+        self.assertEqual(out["kept"].get("alternates-source"), 1, out)
+        self.assertTrue(source.exists())
+
+    def test_clone_nested_in_another_work_tree_still_protects_its_source(self):
+        task_dir = self.task("a" * 16)
+        source = self.clone(task_dir, "checkout")
+        outer = self.clone(task_dir, "outer")
+        (outer / "vendor").mkdir()
+        git(self.tmp, "clone", "-q", "--shared", str(source), str(outer / "vendor" / "inner"))
+        self.assertEqual(self.borrowed(), {self.objects(source): "alternates-source"})
+        out = self.run_prune("a" * 16, "--apply")
+        self.assertEqual(out["kept"].get("alternates-source"), 1, out)
+        self.assertTrue(source.exists())
+
+    def test_unreadable_directory_that_may_hold_a_clone_refuses_the_prune(self):
+        if os.geteuid() == 0:
+            self.skipTest("root opens every directory")
+        task_dir = self.task("a" * 16)
+        source, _ = self.lend(task_dir, "shared")
+        other = self.task("b" * 16, state="running") / "attempt-1" / "closed"
+        (other / "sub").mkdir(parents=True)  # has a subdirectory, so it is listed
+        other.chmod(0o000)
+        self.addCleanup(other.chmod, 0o700)
+        self.assertIsNone(self.borrowed())
+        out = self.run_prune("a" * 16, "--apply", ok=False)
+        self.assertEqual(out["status"], "error", out)
+        self.assertTrue(source.exists())
+
+    def test_prune_is_not_used_where_link_counts_do_not_count_subdirectories(self):
+        if os.geteuid() == 0:
+            self.skipTest("root opens every directory")
+        sys.path.insert(0, str(SCRIPT.parent))
+        import prune
+        task_dir = self.task("a" * 16)
+        self.lend(task_dir, "shared")
+        leaf = task_dir / "attempt-1" / "plain" / "leaf"
+        leaf.mkdir(parents=True)
+        leaf.chmod(0o000)
+        self.addCleanup(leaf.chmod, 0o700)
+        with mock.patch.object(prune, "counts_subdirectories", lambda root: False):
+            self.assertIsNone(prune.borrowed_object_dirs(self.root))
+        self.assertIsNotNone(prune.borrowed_object_dirs(self.root))
+        self.assertTrue(prune.counts_subdirectories(self.root))
+
+    def test_submodule_alternates_source_stays(self):
+        task_dir = self.task("a" * 16)
+        source = self.clone(task_dir, "checkout")
+        parent = task_dir / "attempt-1" / "parent"
+        git(self.tmp, "init", "-q", str(parent))
+        git(self.tmp, "clone", "-q", "--shared", "--bare", str(source), str(parent / ".git" / "modules" / "sub"))
+        self.assertEqual(self.borrowed(), {self.objects(source): "alternates-source"})
+
+    def test_bare_repository_without_a_git_suffix_is_found(self):
+        task_dir = self.task("a" * 16)
+        source = self.clone(task_dir, "checkout")
+        git(self.tmp, "clone", "-q", "--shared", "--bare", str(source), str(task_dir / "attempt-1" / "mirror"))
+        self.assertEqual(self.borrowed(), {self.objects(source): "alternates-source"})
+
+    def test_bare_promisor_borrower_is_found(self):
+        task_dir = self.task("a" * 16)
+        source = self.clone(task_dir, "checkout")
+        git(source, "config", "uploadpack.allowFilter", "true")
+        partial = self.root / ("d" * 16) / "attempt-1" / "partial.git"
+        self.task("d" * 16)
+        git(self.tmp, "clone", "-q", "--bare", "--filter=blob:none", f"file://{source}", str(partial))
+        self.assertEqual(self.borrowed().get(self.objects(source)), "promisor-source")
+
+
+for _name in dir(PruneTest):
+    if _name.startswith("test_") and _name not in BorrowScanTest.__dict__:
+        setattr(BorrowScanTest, _name, None)
 
 
 # ReviewFindingsTest reuses WorkerTreeTest's fixtures, not its tests.
