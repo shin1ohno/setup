@@ -16,6 +16,23 @@ live. A refusal, timeout or unreadable answer stops at that task; the run's
 receipts file still records what moved, the failure and what did not move. Tasks
 already moved are no longer listed under --from, so running the same command
 again moves only the rest, and writes new files instead of replacing the old ones.
+
+Host-qualified owners (design 5898e407e00a4d22 M11): on a Mac whose ledger client config carries owner_host
+mac.<name>, the verified caller is `mac.<name>/<local id>` (placement.proof_owner), so --to and --from name
+host-qualified ids there; elsewhere ids are unqualified as before.
+
+--via-service moves tasks through the ledger service instead of tasks.py: a cross-host handoff with no ssh.
+It is PUSH ONLY (controller decision B, 2026-12-11): the service lets a controller session act only as its
+own controllers, and the kernel's handoff must be submitted by the task's current owner, so --from must belong
+to this host's session and the verified caller must be a controller of that session too (as in the files
+mode, where the caller vouches for the move); --to may be a controller of any host that holds a service lease
+(`--via-service --claim-lease --to <me>` claims it). --dry-run lists any host's live tasks. Pulling another host's tasks
+(a dead Mac's, for instance) is refused with the reason: it needs a kernel `takeover` command that is a
+separate, reviewed follow-up. The mode is off unless the ledger client config has "cross_host": true; set it
+only where the service is authoritative for --from's tasks (design 13 M9), because this mode changes the
+service only and leaves this host's files ledger as it was. Handoffs are paced (--pace, 2 per second by
+default; design 8.4, D9). An expired base session (`aws login` lasts 12 hours) stops the run before anything
+moves, with the re-login hint.
 """
 
 import argparse
@@ -26,22 +43,37 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
+import uuid
 
-try:
-    import ledger_store
-except ModuleNotFoundError as error:  # run with -I, or loaded by path: the module beside this file
-    if error.name != "ledger_store":
-        raise
+
+def _sibling(name):
+    """Import a module of this directory, also when run with -I or loaded by path."""
+    try:
+        return __import__(name)
+    except ModuleNotFoundError as error:
+        if error.name != name:
+            raise
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:   # its own sibling imports (ledger_model, sigv4, ...) resolve the same way
+        sys.path.append(here)
     import importlib.util
-    spec = importlib.util.spec_from_file_location("ledger_store", Path(__file__).with_name("ledger_store.py"))
-    ledger_store = importlib.util.module_from_spec(spec)
-    sys.modules["ledger_store"] = ledger_store
-    spec.loader.exec_module(ledger_store)
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+ledger_store = _sibling("ledger_store")
 
 TASKS = Path(__file__).with_name("tasks.py")
 CALLER = Path(os.environ.get(
     "COS_CALLER_CONTEXT", "~/.agents/skills/herdr/caller-context.py")).expanduser()
 TERMINAL = {"accepted", "cancelled"}
+LEGACY_SESSION = "pro-dev"   # the session that owns unqualified ids (lambda_handler.LEGACY_CONTROLLER_SESSION)
+PACE = 0.5                   # seconds between two service handoffs: 2 per second (design 8.4, D9)
+RELOGIN = "run `aws login` (or `aws login --remote` over ssh) on this host, then run takeover.py again"
 HC_OWNER = re.compile(r"hc:([A-Za-z0-9_.-]+)#(t[0-9a-z]+)")
 HANDOFF_FIELDS = ("quota_policy", "quota_selection", "quota_selection_history", "quota_rpc_history", "quota_episode",
                   "quota_episode_history", "policy_hold", "policy_events", "policy_releases",
@@ -81,16 +113,27 @@ def ledger(timeout, *args):
     return run_json([sys.executable, str(TASKS), *args], timeout)
 
 
+def placement():
+    return _sibling("placement")
+
+
 def caller_owner(timeout):
-    """Return the ledger owner key of the verified caller, or raise."""
+    """Return the ledger owner key of the verified caller, or raise. On a Mac with owner_host in its ledger
+    client config the key is host-qualified (mac.<name>/<local id>, M11)."""
     found = run_json([sys.executable, str(CALLER), "resolve"], timeout)
     if not found.get("verified"):
         raise Refused("caller context is not verified")
     if found.get("owner"):
-        return found["owner"]
-    if found.get("socket") and found.get("pane_id"):
-        return f"{found['socket']}#{found['pane_id']}"
-    raise Refused("caller context names no owner")
+        local = found["owner"]
+    elif found.get("socket") and found.get("pane_id"):
+        local = f"{found['socket']}#{found['pane_id']}"
+    else:
+        raise Refused("caller context names no owner")
+    ids = placement()
+    try:
+        return ids.qualify_owner(local, ids.owner_host())
+    except ValueError as error:
+        raise Refused(str(error)) from None
 
 
 def selected(tasks, include_report_pending, retirement_due=()):
@@ -130,10 +173,16 @@ def owner_terminal_state(owner, timeout):
 
 def retirement_due(source, target, root, timeout):
     """Terminal tasks of a dead --from owner whose hc worker is due for retirement in this root."""
-    found, mine = HC_OWNER.fullmatch(source), HC_OWNER.fullmatch(target)
+    ids = placement()
+    try:   # both must be this host's controllers; their local ids carry the hc namespace and terminal
+        host = ids.owner_host()
+        local_source, local_target = ids.local_owner(source, host), ids.local_owner(target, host)
+    except ValueError:
+        local_source = local_target = ""
+    found, mine = HC_OWNER.fullmatch(local_source), HC_OWNER.fullmatch(local_target)
     if not found or not mine or found.group(1) != mine.group(1):
-        raise Refused("--include-retirement-due needs an hc owner for --from and --to in one namespace")
-    state = owner_terminal_state(source, timeout)
+        raise Refused("--include-retirement-due needs an hc owner for --from and --to in one namespace on this host")
+    state = owner_terminal_state(local_source, timeout)
     if state == "live":
         raise Refused(f"owner terminal {found.group(2)} is live on this core; it still owns its workers")
     rows = ledger(timeout, "retirable", "--owner", target, "--hc-session", found.group(1))["terminals"]
@@ -168,11 +217,19 @@ def summary(root, task):
 
 def parse(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--from", dest="source", required=True, help="Current ledger owner key")
+    parser.add_argument("--from", dest="source", help="Current ledger owner key")
     parser.add_argument("--to", dest="target", required=True,
-                        help="New ledger owner key; must be the verified caller")
-    parser.add_argument("--note", required=True,
-                        help="Why the work moves; cite the owner's decision file")
+                        help="New ledger owner key; must be the verified caller (with --via-service: any "
+                             "host's controller holding a service lease; the caller is on --from's host)")
+    parser.add_argument("--note", help="Why the work moves; cite the owner's decision file")
+    parser.add_argument("--via-service", action="store_true",
+                        help="Move through the ledger service (cross-host, push only; needs \"cross_host\": "
+                             "true in the ledger client config)")
+    parser.add_argument("--claim-lease", action="store_true",
+                        help="With --via-service: claim the service lease of --to (the verified caller) so "
+                             "another host can hand tasks to it; moves nothing")
+    parser.add_argument("--pace", type=float, default=PACE,
+                        help=f"Seconds between two service handoffs (default {PACE}: 2 per second)")
     parser.add_argument("--out", help="Directory for this run's moved and receipts files")
     parser.add_argument("--dry-run", action="store_true", help="List what would move; change nothing")
     parser.add_argument("--include-report-pending", action="store_true",
@@ -183,10 +240,22 @@ def parse(argv):
     parser.add_argument("--timeout", type=float, default=60.0,
                         help="Seconds allowed for each helper call (default 60)")
     args = parser.parse_args(argv)
-    if not args.note.strip():
-        parser.error("--note must not be blank")
+    if args.claim_lease:
+        if not args.via_service:
+            parser.error("--claim-lease needs --via-service")
+        if args.source or args.dry_run or args.include_report_pending or args.include_retirement_due:
+            parser.error("--claim-lease takes only --to")
+    else:
+        if not args.source:
+            parser.error("--from is required")
+        if args.note is None or not args.note.strip():
+            parser.error("--note must not be blank")
+    if args.via_service and args.include_retirement_due:
+        parser.error("--include-retirement-due works on this host's files ledger only")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.pace < 0:
+        parser.error("--pace must not be negative")
     return args
 
 
@@ -194,7 +263,153 @@ def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
+# ---------------------------------------------------------------------------------------------------------
+# --via-service: cross-host handoff through the ledger service (M11, push only)
+
+def _service_error(error, what):
+    """A seam error as a Refused that says what to do; credentials_expired names the re-login."""
+    kind = getattr(error, "kind", None)
+    if kind == "credentials_expired":
+        return Refused(f"{what}: credentials_expired ({error}); {RELOGIN}")
+    if kind is not None:
+        return Refused(f"{what}: unavailable ({kind}: {error})")
+    return Refused(f"{what}: {type(error).__name__}: {error}")
+
+
+def service_context(timeout):
+    """(client, config, session, host qualifier, verified caller) for --via-service, or Refused."""
+    client = _sibling("ledger_client")
+    try:
+        config = client.read_config()
+    except client.ConfigError as error:
+        raise Refused(str(error)) from None
+    if config.get("cross_host") is not True:
+        raise Refused("cross-host handoff is off on this host: the ledger client config has no "
+                      "\"cross_host\": true (M11; set it only where the service is authoritative for the "
+                      "tasks that move, design 13 M9)")
+    if config.get("boundary") != "personal" or not isinstance(config.get("session_name"), str):
+        raise Refused("cross-host handoff needs a personal ledger client config with a session_name")
+    ids = placement()
+    try:
+        host = ids.owner_host()
+    except ValueError as error:
+        raise Refused(str(error)) from None
+    session = config["session_name"]
+    if host is not None and host != session:
+        raise Refused("owner_host and session_name differ in the ledger client config")
+    return client, config, session, host, caller_owner(timeout)
+
+
+def session_of(owner):
+    """The service session an owner id belongs to: its qualifying session (mac.<name>) or, for an unqualified
+    id, the legacy controller host's session."""
+    try:
+        placement().split_owner(owner)
+    except ValueError as error:
+        raise Refused(f"{owner}: {error}") from None
+    # The service's own rule (ledger_model.controller_session = lambda_handler.Caller.owns), not a local copy.
+    return _sibling("ledger_model").controller_session(owner) or LEGACY_SESSION
+
+
+def open_service(client, config):
+    try:
+        return client.open_remote(config)
+    except Exception as error:   # model.Unavailable for a refused config; the seam's errors carry .kind
+        raise _service_error(error, "the ledger service cannot be opened") from None
+
+
+def claim_service_lease(args):
+    client, config, session, _host, caller = service_context(args.timeout)
+    if caller != args.target:
+        raise Refused(f"caller {caller} is not --to {args.target}")
+    if session_of(args.target) != session:
+        raise Refused(f"--to {args.target} belongs to session {session_of(args.target)}, not this host ({session})")
+    remote = open_service(client, config)
+    try:
+        epoch = remote.claim_lease(args.target, holder="takeover.py --claim-lease")
+    except Exception as error:
+        raise _service_error(error, f"claiming the service lease of {args.target}") from None
+    return {"via_service": True, "claimed": args.target, "epoch": epoch, "session": session}
+
+
+def service_takeover(args):
+    client, config, session, _host, caller = service_context(args.timeout)
+    if session_of(caller) != session:
+        raise Refused(f"the verified caller {caller} is not a controller of this host's session {session}")
+    if args.source == args.target:
+        raise Refused("--from and --to are the same owner")
+    # Listing (--dry-run) reads any host's live tasks: the read function has no owner restriction. A move is
+    # a push by the owning host: the service accepts a handoff only from the session that owns --from.
+    if not args.dry_run and session_of(args.source) != session:
+        raise Refused(f"pull is not supported: --from {args.source} belongs to session {session_of(args.source)}, "
+                      f"not this host ({session}). The ledger service lets only the owning session move a task, "
+                      f"so a cross-host move is a push: a controller of {session_of(args.source)} runs takeover.py "
+                      f"--via-service --from {args.source} --to <its new owner>. Taking over a dead host's tasks "
+                      f"needs the kernel `takeover` command, a separate reviewed follow-up (decision B).")
+    remote = open_service(client, config)
+    try:
+        listed = remote.call("read", "live", owner=args.source)
+    except Exception as error:
+        raise _service_error(error, f"listing the tasks of {args.source} in the service") from None
+    moving = [{"id": item["task"], "state": item.get("state"), "seq": item.get("seq"),
+               "topic": (item.get("topic") or "")[:160], "report_pending": bool(item.get("report_pending"))}
+              for item in listed
+              if item.get("state") not in TERMINAL or (args.include_report_pending and item.get("report_pending"))]
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    store = ledger_store.open(state_root())
+    out = Path(args.out).expanduser() if args.out else store.root_path(f"takeover-{stamp}")
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    kind = "dry-run" if args.dry_run else "run"
+    moved_file = out / f"moved-service-{kind}-{stamp}.json"
+    receipts_file = None if args.dry_run else out / f"receipts-service-{stamp}.json"
+    write_json(moved_file, moving)
+    receipts, failure, epoch = [], None, None
+    if not args.dry_run:
+        try:
+            try:
+                if moving:   # the kernel checks the actor's lease; claiming it renews this controller's own
+                    epoch = remote.claim_lease(args.source, holder="takeover.py --via-service")
+            except Exception as error:
+                raise _service_error(error, f"claiming the service lease of {args.source}") from None
+            for index, item in enumerate(moving):
+                if index and args.pace:
+                    time.sleep(args.pace)
+                command = {"type": "handoff", "task_id": item["id"], "request_id": "m11-" + uuid.uuid4().hex,
+                           "actor": args.source, "lease_epoch": epoch, "expected_seq": item["seq"],
+                           "payload": {"to": args.target, "note": args.note}}
+                try:
+                    result = remote.submit(command)
+                except Exception as error:
+                    # A lost answer may still have committed; the service's task record is the truth.
+                    failure = {"id": item["id"], "error": str(_service_error(error, "handoff")),
+                               "check": f"the service's task {item['id']} (read function `task`) decides whether it moved"}
+                    break
+                receipts.append({"id": item["id"], "owner": args.target, "seq": result.get("seq"),
+                                 "request_id": command["request_id"], "replayed": result.get("replayed")})
+        except Refused as error:
+            failure = {"id": None, "error": str(error)}
+        finally:
+            done = {item["id"] for item in receipts}
+            write_json(receipts_file, {
+                "via_service": True, "from": args.source, "to": args.target, "note": args.note,
+                "session": session, "lease_epoch": epoch, "moved": receipts, "failure": failure,
+                "files_ledger": "unchanged (the service carries the move; design 13 M9)",
+                "not_moved": [item["id"] for item in moving if item["id"] not in done]})
+    states = {}
+    for item in moving:
+        states[item["state"]] = states.get(item["state"], 0) + 1
+    report = {"dry_run": args.dry_run, "via_service": True, "from": args.source, "to": args.target,
+              "session": session, "selected": len(moving), "moved": len(receipts), "states": states,
+              "failure": failure, "moved_file": str(moved_file),
+              "receipts_file": str(receipts_file) if receipts_file else None}
+    if failure:
+        raise Refused(json.dumps(report, ensure_ascii=False))
+    return report
+
+
 def takeover(args):
+    if args.via_service:
+        return claim_service_lease(args) if args.claim_lease else service_takeover(args)
     caller = caller_owner(args.timeout)
     if caller != args.target:
         raise Refused(f"caller {caller} is not --to {args.target}")
