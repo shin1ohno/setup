@@ -25,6 +25,13 @@
 # starts. This guards against an inherited or accidental environment only: a
 # worker runs as the same OS user as the controller.
 #
+# Ledger step M8: with COS_LEDGER_MODE=work (and only then) the facts this hook
+# sees are also queued in the attempt outbox through cos-worker-state.rb's
+# queue_fact, after their files exist, and cosl's drain is spawned detached:
+# the envelope (publish_envelope, once per envelope content) when it exists, and
+# the digest (put_state DIG) when the detached digest process has written it.
+# The digest's own claude never sees the ledger variables.
+#
 # Never fails the worker's turn: any problem -> no output, exit 0.
 
 TASK_ID_RE = /\A[0-9a-f]{16}\z/
@@ -45,6 +52,8 @@ DIGEST_ENV_UNSET = %w[
   COS_WORKER_TASK_ID COS_WORKER_ATTEMPT COS_CONTROLLER_PANE COS_CONTROLLER_SESSION COS_STATE_DIR
   CLAUDE_CODE_EFFORT_LEVEL RUBYOPT RUBYLIB RUBYPATH
 ].freeze
+CLAUDE_ENV_UNSET = (DIGEST_ENV_UNSET + %w[COS_LEDGER_MODE COS_LEDGER_CREDS COS_LEDGER_STATE COS_LEDGER_CONFIG]).freeze
+ENVELOPE_LEDGER_LIMIT = 16 * 1024
 
 # Same character rules as cos-worker-state.rb.
 ANSI_RE = /\e(?:\[[0-?]*[ -\/]*[@-~]|\][^\a\e]*(?:\a|\e\\)?|[PX^_][^\e]*(?:\e\\)?|[@-Z\\-_])/
@@ -147,7 +156,7 @@ def run_claude(task_dir, prompt)
   input.rewind
   argv = [claude_bin, "-p", "--safe-mode", "--model", "haiku", "--tools", "", "--setting-sources", "", "--strict-mcp-config",
           "--no-session-persistence", "--output-format", "json", "--json-schema", JSON.generate(DIGEST_SCHEMA)]
-  pid = Process.spawn(DIGEST_ENV_UNSET.to_h { |k| [k, nil] }, *argv,
+  pid = Process.spawn(CLAUDE_ENV_UNSET.to_h { |k| [k, nil] }, *argv,
                       in: input, out: output, err: File::NULL, chdir: task_dir, pgroup: true)
   input.close
   output.close
@@ -209,9 +218,47 @@ def digest_main(task_dir, attempt)
   marker = File.join(task_dir, "digest-started-#{attempt}")
   outcome, fields = run_claude(task_dir, digest_prompt(material))
   outcome = write_digest(task_dir, attempt, fields) if fields
+  ledger_digest(task_dir, attempt) if outcome == "written"
   started = File.lstat(marker).mtime
   File.open(marker, File::WRONLY | File::APPEND | File::NOFOLLOW | File::NONBLOCK) { |f| f.puts(outcome) }
   File.utime(started, started, marker)
+end
+
+# Work mode only: queue the digest file's content as put_state DIG.
+def ledger_digest(task_dir, attempt)
+  return unless ENV["COS_LEDGER_MODE"].to_s == "work"
+
+  task = File.basename(task_dir)
+  return unless TASK_ID_RE.match?(task)
+
+  require_relative "cos-worker-state"
+  body = File.read(File.join(task_dir, "digest-#{attempt}.json")).strip
+  seq = Process.clock_gettime(Process::CLOCK_REALTIME, :nanosecond)
+  return unless CosWorkerState.queue_fact(ENV, task, attempt, "dig", "put_state",
+                                          { "kind" => "DIG", "seq" => seq, "body" => body })
+
+  CosWorkerState.spawn_drain(task, attempt)
+end
+
+# Work mode only: queue the envelope once per content (create-only on the service).
+def ledger_envelope(task, attempt, path)
+  return unless ENV["COS_LEDGER_MODE"].to_s == "work"
+
+  require "digest"
+  require_relative "cos-worker-state"
+  body = File.open(path, File::RDONLY | File::NOFOLLOW) { |f| f.read(ENVELOPE_LEDGER_LIMIT + 1) }.to_s
+  return if body.bytesize > ENVELOPE_LEDGER_LIMIT
+
+  marker = "envelope-queued-#{Digest::SHA256.hexdigest(body)[0, 16]}"
+  marker_path = CosWorkerState.ledger_marker(ENV, task, attempt, marker)
+  return if marker_path.nil?
+
+  unless CosWorkerState.queue_fact(ENV, task, attempt, "env", "publish_envelope", { "body" => body })
+    File.unlink(marker_path)   # not queued (outbox full): a later Stop tries again
+    return
+  end
+
+  CosWorkerState.spawn_drain(task, attempt)
 end
 
 def main
@@ -228,7 +275,11 @@ def main
   return unless root.start_with?("/")
 
   task_dir = File.join(root, task)
-  return if envelope_ready?(File.join(task_dir, "envelope-#{attempt}.json"))
+  envelope = File.join(task_dir, "envelope-#{attempt}.json")
+  if envelope_ready?(envelope)
+    ledger_envelope(task, attempt, envelope)
+    return
+  end
 
   start_digest(task_dir, attempt, payload["last_assistant_message"])
 end

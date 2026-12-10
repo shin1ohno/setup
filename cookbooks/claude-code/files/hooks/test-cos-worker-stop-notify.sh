@@ -428,5 +428,48 @@ hostile "all together" "RUBYLIB=$D/evil" "RUBYOPT=-r$D/evil/opt.rb" "RUBYPATH=$D
 wrapped=$(find "$D" -name '*.wrapper' | wc -l)
 [ "$wrapped" = 0 ]; check "the herdr wrapper on PATH never ran" $? "wrapper logs=$wrapped"
 
+# --- ledger step M8: envelope and digest to the outbox (COS_LEDGER_MODE=work) ---
+# The copy requires cos-worker-state.rb beside it for queue_fact, only in work mode:
+# every case above ran without that file, so files mode never loads it.
+cp "$(dirname "$HOOK_SRC")/cos-worker-state.rb" "$D/cos-worker-state.rb"
+outbox_of() { printf '%s/worker/%s.%s/outbox' "$1" "$TASK" "$ATTEMPT"; }
+entries() { find "$1" -maxdepth 1 -type f -name "*-${2:-*}-*.json" 2>/dev/null | wc -l | tr -d ' '; }
+STDIN_PAYLOAD=$(payload)
+
+new_case; L="$D/ledger$CASE"; echo '{"status": "done"}' > "$ENVELOPE"
+fire "COS_LEDGER_STATE=$L"
+[ ! -e "$L" ]; rc=$?; expect_silent "files mode (unset) with an envelope: silent"
+check "files mode (unset): no ledger state" $rc
+new_case; L="$D/ledger$CASE"; echo '{"status": "done"}' > "$ENVELOPE"
+fire "COS_LEDGER_STATE=$L" "COS_LEDGER_MODE=files"
+[ ! -e "$L" ]; check "COS_LEDGER_MODE=files: no ledger state" $?
+
+new_case; L="$D/ledger$CASE"; OB=$(outbox_of "$L"); echo '{"status": "done"}' > "$ENVELOPE"
+fire "COS_LEDGER_STATE=$L" "COS_LEDGER_MODE=work"
+expect_silent "work mode with an envelope: still silent, no controller call"
+ENV_ENTRY=$(find "$OB" -name '*-env-*.json' 2>/dev/null | head -1)
+"$RUBY" -rjson -e 'e = JSON.parse(File.read(ARGV[0])); exit(e["op"] == "publish_envelope" && e["arguments"]["body"] == File.read(ARGV[1]) && e["arguments"]["task_id"] == ARGV[2] && e["arguments"]["attempt"] == 2 && !e["arguments"].key?("nonce") ? 0 : 1)' \
+  "$ENV_ENTRY" "$ENVELOPE" "$TASK" 2>/dev/null
+check "work mode: the envelope is queued as publish_envelope with its exact bytes" $? "$(ls -la "$OB" 2>&1)"
+fire "COS_LEDGER_STATE=$L" "COS_LEDGER_MODE=work"
+[ "$(entries "$OB" env)" = 1 ]; check "a second Stop with the same envelope queues nothing more" $? "$(ls "$OB")"
+echo '{"status": "blocked"}' > "$ENVELOPE"
+fire "COS_LEDGER_STATE=$L" "COS_LEDGER_MODE=work"
+[ "$(entries "$OB" env)" = 2 ]; check "changed envelope content is queued again (the service keeps the first)" $? "$(ls "$OB")"
+
+STDIN_PAYLOAD=$(payload Stop "ran the suite")
+mv "$ACCT/.local/bin/claude.off" "$ACCT/.local/bin/claude"   # back for this case only
+new_case; L="$D/ledger$CASE"; OB=$(outbox_of "$L")
+DIGEST="$STATE/$TASK/digest-$ATTEMPT.json"; DMARK="$STATE/$TASK/digest-started-$ATTEMPT"
+fire "COS_LEDGER_STATE=$L" "COS_LEDGER_MODE=work"
+wait_for "$DMARK" written
+for _ in $(seq 1 50); do [ "$(entries "$OB" dig)" = 1 ] && break; sleep 0.1; done
+DIG_ENTRY=$(find "$OB" -name '*-dig-*.json' 2>/dev/null | head -1)
+"$RUBY" -rjson -e 'e = JSON.parse(File.read(ARGV[0])); exit(e["op"] == "put_state" && e["arguments"]["kind"] == "DIG" && e["arguments"]["body"] == File.read(ARGV[1]).strip && e["arguments"]["seq"].is_a?(Integer) ? 0 : 1)' \
+  "$DIG_ENTRY" "$DIGEST" 2>/dev/null
+check "work mode: the written digest is queued as put_state DIG" $? "marker=$(cat "$DMARK" 2>&1) outbox=$(ls "$OB" 2>&1)"
+[ "$(cat "$LOG.claude.cosenv" 2>/dev/null)" = 0 ]; check "the digest's claude sees no COS_ variable, ledger ones included" $? "cosenv=$(cat "$LOG.claude.cosenv" 2>&1)"
+mv "$ACCT/.local/bin/claude" "$ACCT/.local/bin/claude.off"   # nothing detached outlives the suite
+
 printf '\npassed=%s failed=%s\n' "$pass" "$fail"
 [ "$fail" = 0 ]

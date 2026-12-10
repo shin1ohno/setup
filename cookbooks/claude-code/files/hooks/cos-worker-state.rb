@@ -24,6 +24,18 @@
 #   state-<n>.json    the latest status, replaced atomically (temp file + rename)
 #   events-<n>.jsonl  one line per hook event, appended until it reaches 256 KiB
 #
+# Ledger step M8: with COS_LEDGER_MODE=work (and only then) each recorded event
+# is also queued, after the files are written, in the attempt outbox
+# <COS_LEDGER_STATE or ~/.local/state/cos-ledger>/worker/<task>.<n>/outbox/: a
+# put_state HOOK entry with the new state (replacing a queued older one) and a
+# hook_event entry with the event line. Each is one 0600 JSON file written by
+# temp file + rename; the outbox stops taking entries at 256 KiB. The hook then
+# spawns `python3 -I -B <skill>/scripts/cosl drain --quiet` detached (own process
+# group, no inherited descriptors) and never waits or touches the network;
+# cosl sends the entries to the work function with the attempt's credentials.
+# Any other COS_LEDGER_MODE (files is the default and the rollback) writes
+# nothing outside the task directory.
+#
 # Claude payload fields (Claude Code 2.1.330):
 #   PermissionRequest  tool_name, tool_input
 #   Notification       notification_type, message
@@ -79,7 +91,99 @@ module CosWorkerState
     |\bbin/(?:test|lint|verify)[\w-]*
   }x
 
+  LEDGER_OUTBOX_CAP_BYTES = 256 * 1024
+  LEDGER_OUTBOX_NAME_RE = /\A[0-9]{20}-[0-9]{7}-(msg|env|he|chk|hook|dig)-[0-9a-f]{8,32}\.json\z/
+  LEDGER_STATE_LABELS = %w[chk hook dig].freeze
+  # Fixed interpreter paths: an inherited PATH does not choose what the hook runs.
+  LEDGER_PYTHONS = %w[/usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3].freeze
+
   module_function
+
+  def ledger_work?(env = ENV)
+    env["COS_LEDGER_MODE"].to_s == "work"
+  end
+
+  # <state>/worker/<task>.<n>/outbox, created 0700; nil when any level is not a
+  # real directory of this user (a symlink is refused, never followed).
+  def ledger_outbox_dir(env, task, attempt)
+    root = env["COS_LEDGER_STATE"].to_s
+    root = File.expand_path("~/.local/state/cos-ledger") if root.empty?
+    return nil unless root.start_with?("/")
+
+    attempt_dir = File.join(root, "worker", "#{task}.#{attempt}")
+    dirs = [root, File.join(root, "worker"), attempt_dir, File.join(attempt_dir, "outbox")]
+    dirs.each do |dir|
+      begin
+        Dir.mkdir(dir, 0o700)
+      rescue Errno::EEXIST
+        nil
+      end
+      stat = File.lstat(dir)
+      return nil unless stat.directory? && stat.uid == Process.uid
+    end
+    dirs.last
+  rescue SystemCallError
+    nil
+  end
+
+  # Queues one work-function request; true when written. Never raises.
+  def queue_fact(env, task, attempt, label, op, arguments)
+    return false unless ledger_work?(env)
+
+    dir = ledger_outbox_dir(env, task, attempt)
+    return false if dir.nil?
+
+    entry = { "v" => 1, "function" => "work", "op" => op, "request_id" => "m8-#{Random.bytes(12).unpack1('H*')}",
+              "task_id" => task, "attempt" => attempt.to_i,
+              "arguments" => { "task_id" => task, "attempt" => attempt.to_i }.merge(arguments) }
+    data = "#{JSON.generate(entry)}\n"
+    names = Dir.children(dir).select { |n| LEDGER_OUTBOX_NAME_RE.match?(n) }
+    replaced = LEDGER_STATE_LABELS.include?(label) ? names.select { |n| n[LEDGER_OUTBOX_NAME_RE, 1] == label } : []
+    queued = (names - replaced).sum { |n| File.lstat(File.join(dir, n)).size rescue 0 }
+    return false if queued + data.bytesize > LEDGER_OUTBOX_CAP_BYTES
+
+    replaced.each { |n| File.unlink(File.join(dir, n)) rescue nil }
+    ns = Process.clock_gettime(Process::CLOCK_REALTIME, :nanosecond)
+    name = format("%020d-%07d-%s-%s.json", ns, Process.pid, label, Random.bytes(4).unpack1("H*"))
+    tmp = File.join(dir, ".#{name}.tmp")
+    File.open(tmp, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0o600) { |f| f.write(data) }
+    File.rename(tmp, File.join(dir, name))
+    tmp = nil
+    true
+  rescue SystemCallError, JSON::GeneratorError
+    false
+  ensure
+    File.unlink(tmp) if tmp && File.exist?(tmp)
+  end
+
+  # Creates <attempt dir>/<name> once; its path only for the call that created
+  # it, else nil.
+  def ledger_marker(env, task, attempt, name)
+    dir = ledger_outbox_dir(env, task, attempt)
+    return nil if dir.nil?
+
+    path = File.join(File.dirname(dir), name)
+    File.open(path, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0o600, &:close)
+    path
+  rescue SystemCallError
+    nil
+  end
+
+  # Starts cosl's drain detached and returns at once; nothing when cosl or
+  # python3 is not installed (the entries wait for the next drain).
+  def spawn_drain(task, attempt)
+    cosl = File.expand_path("../skills/chief-of-staff/scripts/cosl", __dir__)
+    python = LEDGER_PYTHONS.find { |p| File.executable?(p) }
+    return nil unless python && File.file?(cosl)
+
+    pid = Process.spawn(python, "-I", "-B", cosl, "drain", "--quiet", "--seconds", "30",
+                        "--task-id", task, "--attempt", attempt.to_s,
+                        in: File::NULL, out: File::NULL, err: File::NULL, pgroup: true, close_others: true)
+    Process.detach(pid)
+    pid
+  rescue SystemCallError
+    nil
+  end
 
   def clean(value, limit = FIELD_BYTES)
     return nil if value.nil?
@@ -460,12 +564,20 @@ module CosWorkerState
                end
       return if detail.nil?
 
-      append_event(File.join(task_dir, "events-#{attempt}.jsonl"),
-                   { "at" => at, "event" => state["last_event"], "status" => state["status"], "detail" => cleaner.call(detail) })
+      event = { "at" => at, "event" => state["last_event"], "status" => state["status"], "detail" => cleaner.call(detail) }
+      append_event(File.join(task_dir, "events-#{attempt}.jsonl"), event)
       write_state(task_dir, state_path, state)
+      if ledger_work?(env)
+        ns = Process.clock_gettime(Process::CLOCK_REALTIME, :nanosecond)
+        queued = queue_fact(env, task, attempt, "he", "hook_event",
+                            { "key" => "#{ns}-#{Random.bytes(4).unpack1('H*')}", "line" => JSON.generate(event) })
+        queued = queue_fact(env, task, attempt, "hook", "put_state",
+                            { "kind" => "HOOK", "seq" => ns, "body" => JSON.generate(state) }) || queued
+      end
     ensure
       lock.close
     end
+    spawn_drain(task, attempt) if queued
   end
 
   def parse_cli(argv)
