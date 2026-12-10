@@ -33,6 +33,9 @@ profile or session name, or any value that names an AWS ARN or endpoint); backen
 "work" and an absolute path. Rollback (design 4.5): set the client config's backend to "files", or export
 the store with `ledger_export.py --from sqlite:<path> --to files:<dir>` and point COS_STATE_DIR at <dir>.
 
+Step M10 adds content-addressed blobs behind the client config's "blobs" option (section "blobs" at the end):
+LocalBlobStore here, the s3 store in ledger_client.py. Without the option nothing changes.
+
 Standard library only; module-level imports stay cheap because watch.py's status runs inside hooks.
 """
 
@@ -108,6 +111,7 @@ def check_boundary(config, path):
         location = config.get("path")
         if not isinstance(location, str) or not Path(location).expanduser().is_absolute():
             raise ConfigError("ledger config %s: backend \"sqlite\" needs an absolute \"path\" (~ allowed)" % path)
+    blob_settings(config, path)   # M10: a malformed "blobs" option, or s3 blobs outside boundary personal
     return config
 
 
@@ -531,3 +535,457 @@ class FileStore:
     def lineage_dir(self):
         """Directory of the lineage execution index; tasks.py owns its hash-chain reads and appends."""
         return self.root / ".quota-lineage"
+
+
+# --- blobs (design 5898e407e00a4d22 sections 4.1 K4, 4.3, 5.2, 13 step M10) ------------------------------------
+#
+# Inert unless the client config (the cos-ledger-client cookbook's file, $COS_LEDGER_CONFIG in tests) carries the
+# "blobs" option; without it no blob is written or read and every command behaves as before M10. The option:
+#
+#     "blobs": {"store": "local", "dir": "~/.local/state/cos-ledger/blobs", "limit": <bytes>}   any host, work-pro
+#     "blobs": {"store": "s3", "limit": <bytes>}                       personal hosts, through the ledger service
+#
+# "dir" defaults to ~/.local/state/cos-ledger/blobs and "limit" to BLOB_LIMIT (64 MiB, D0:383), which it may only
+# lower. "s3" needs boundary "personal"; the work boundary runs only the local store (design 4.3, C13). The option
+# applies to the ledger root the config names ("ledger_root"), like the dual mirror. The files are still written:
+# a blob is a content-addressed copy, so removing the option is the rollback.
+#
+# A blob is named by its sha256 and referenced as `blob:sha256:<64 hex>`. The local store keeps it at
+# <dir>/sha256/<aa>/<sha256> (0600, directories 0700). Reads are refused, never served, when the key is not a
+# sha256 (path traversal), a component is a symlink, the object is not a regular file, exceeds the limit or does
+# not hash to its name. Each refusal is a named guard below, so a test can remove it and watch the case pass.
+
+BLOB_REF = re.compile(r"blob:sha256:([0-9a-f]{64})")
+BLOB_SHA = re.compile(r"[0-9a-f]{64}")
+BLOB_LIMIT = 64 * 1024 * 1024
+BLOB_STORES = ("local", "s3")
+BLOB_KEYS = frozenset({"store", "dir", "limit"})
+DEFAULT_BLOB_DIR = "~/.local/state/cos-ledger/blobs"
+# Every directory and object of the local store is opened without following a symlink.
+BLOB_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+BLOB_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOCTTY
+
+
+class BlobError(ValueError):
+    """A blob that is refused: never stored or served partly, unverified or from outside the store."""
+
+
+class BlobMissing(BlobError):
+    """No blob with this sha256 is stored."""
+
+
+def blob_ref(sha256):
+    return "blob:sha256:" + blob_key(sha256)
+
+
+def parse_blob_ref(value):
+    """The sha256 a `blob:sha256:<hex>` reference names, or None for any other value."""
+    match = BLOB_REF.fullmatch(value) if isinstance(value, str) else None
+    return match.group(1) if match else None
+
+
+def blob_key(sha256):
+    """Guard: a blob key is exactly 64 lowercase hex digits, so it can never name a path outside the store."""
+    if not isinstance(sha256, str) or not BLOB_SHA.fullmatch(sha256):
+        raise BlobError("blob key must be a sha256 hex digest")
+    return sha256
+
+
+def blob_within_limit(size, limit):
+    """Guard: refuse an object larger than the store's limit before reading it."""
+    if size > limit:
+        raise BlobError("blob exceeds the %d byte limit" % limit)
+
+
+def blob_verified(data, sha256):
+    """Guard: the bytes must hash to the name they are stored under (a corrupt object is refused)."""
+    import hashlib
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise BlobError("blob content does not match its sha256")
+    return data
+
+
+def blob_settings(config, path="ledger client config"):
+    """config["blobs"] checked, or None when the option is unset. Raises ConfigError for a malformed option."""
+    blobs = config.get("blobs")
+    if blobs is None:
+        return None
+    if not isinstance(blobs, dict):
+        raise ConfigError("ledger config %s: \"blobs\" must be a JSON object" % path)
+    unknown = sorted(set(blobs) - BLOB_KEYS)
+    if unknown:
+        raise ConfigError("ledger config %s: unknown \"blobs\" field %s" % (path, ", ".join(unknown)))
+    store = blobs.get("store")
+    if store not in BLOB_STORES:
+        raise ConfigError("ledger config %s: blobs store %s is neither \"local\" nor \"s3\""
+                          % (path, json.dumps(store, ensure_ascii=False)))
+    limit = blobs.get("limit", BLOB_LIMIT)
+    if type(limit) is not int or not 1 <= limit <= BLOB_LIMIT:
+        raise ConfigError("ledger config %s: blobs limit must be an integer from 1 to %d" % (path, BLOB_LIMIT))
+    if store == "s3":
+        if config.get("boundary") != "personal":
+            raise ConfigError("ledger config %s: blobs store \"s3\" needs boundary \"personal\"" % path)
+        if "dir" in blobs:
+            raise ConfigError("ledger config %s: blobs store \"s3\" takes no \"dir\"" % path)
+        return {"store": "s3", "limit": limit}
+    directory = blobs.get("dir", DEFAULT_BLOB_DIR)
+    if not isinstance(directory, str) or not Path(directory).expanduser().is_absolute():
+        raise ConfigError("ledger config %s: blobs dir must be an absolute path (~ allowed)" % path)
+    return {"store": "local", "dir": directory, "limit": limit}
+
+
+def open_blobs(config, **remote):
+    """The blob store config selects (blob_settings), or None when the option is unset. The s3 store loads
+    ledger_client on demand, so the local store (and a work-boundary host) never imports the network modules."""
+    settings = blob_settings(config)
+    if settings is None:
+        return None
+    if settings["store"] == "local":
+        return LocalBlobStore(settings["dir"], settings["limit"])
+    import sys
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import ledger_client
+    return ledger_client.open_blob_store(config, **remote)
+
+
+def read_regular(path, limit, roots=None):
+    """The bytes of the regular file at path (resolved once, then opened by descriptor without following a
+    symlink at any level), at most limit of them; BlobError for anything else. With roots, the resolved path must
+    lie inside one of them (main's containment rule for evidence), else BlobError."""
+    resolved = Path(path).resolve(strict=True)
+    if roots is not None and not any(resolved.is_relative_to(Path(root)) for root in roots):
+        raise BlobError("blob source must be a regular file inside the task directory or the attempt's checkout "
+                        "or work root: %s" % resolved)
+    with directory_fd(resolved.parent) as parent:
+        if parent is None:
+            raise BlobError("blob source directory vanished: %s" % resolved.parent)
+        try:
+            descriptor = os.open(resolved.name, BLOB_FILE_FLAGS, dir_fd=parent)
+        except OSError:
+            raise BlobError("blob source is not a regular file: %s" % resolved) from None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise BlobError("blob source is not a regular file: %s" % resolved)
+        blob_within_limit(info.st_size, limit)
+        data = _read_at_most(descriptor, limit + 1)
+    finally:
+        os.close(descriptor)
+    blob_within_limit(len(data), limit)
+    return data
+
+
+def _read_at_most(descriptor, count):
+    chunks, left = [], count
+    while left > 0:
+        chunk = os.read(descriptor, min(left, 1 << 20))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        left -= len(chunk)
+    return b"".join(chunks)
+
+
+BLOB_PROVENANCE = "blob-refs-%d.jsonl"   # in the task directory, one line per `inbox.py blob` of that attempt
+BLOB_PROVENANCE_LIMIT = 256 * 1024
+
+
+def record_provenance(task_fd, attempt, entry):
+    """Append one provenance line ({"sha256", "file", "nonce", "at"}) to blob-refs-<attempt>.jsonl in the task
+    directory open at task_fd (0600, never through a link)."""
+    descriptor = os.open(BLOB_PROVENANCE % attempt, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW |
+                         os.O_CLOEXEC | os.O_NONBLOCK, 0o600, dir_fd=task_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise BlobError("the blob provenance file must be a regular file")
+        os.write(descriptor, (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"))
+    finally:
+        os.close(descriptor)
+
+
+def provenance_shas(task_dir, attempt, nonce, roots=None):
+    """The sha256s `inbox.py blob` recorded for this attempt and nonce after its containment check; an absent,
+    linked, oversize or unreadable file gives none. With roots, an entry counts only when the source path it
+    records lies inside one of them (the reader checks containment again rather than trust the writer)."""
+    try:
+        with directory_fd(Path(task_dir).absolute()) as directory:
+            if directory is None:
+                return set()
+            descriptor = os.open(BLOB_PROVENANCE % attempt, BLOB_FILE_FLAGS, dir_fd=directory)
+    except (OSError, ValueError):
+        return set()
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > BLOB_PROVENANCE_LIMIT:
+            return set()
+        raw = _read_at_most(descriptor, BLOB_PROVENANCE_LIMIT)
+    finally:
+        os.close(descriptor)
+    found = set()
+    for line in raw.decode("utf-8", "replace").splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not (isinstance(entry, dict) and entry.get("nonce") == nonce and
+                BLOB_SHA.fullmatch(str(entry.get("sha256")))):
+            continue
+        source = entry.get("file")
+        if roots is not None and not (isinstance(source, str) and Path(source).is_absolute() and
+                                      any(Path(source).is_relative_to(Path(root)) for root in roots)):
+            continue
+        found.add(entry["sha256"])
+    return found
+
+
+def contained_blob_shas(task, task_dir, roots=None):
+    """The blobs a reference of the task's live attempt may name (review B2): what the task record already holds
+    as contained evidence (task_evidence: check outputs, receive copies, earlier references) and what
+    `inbox.py blob` stored for this attempt after its containment check (provenance_shas)."""
+    found = {sha for _what, sha in task_evidence(task) if isinstance(sha, str)}
+    attempts = task.get("attempts") or []
+    if attempts:
+        found |= provenance_shas(task_dir, len(attempts), attempts[-1].get("nonce"), roots)
+    return found
+
+
+def task_blob_shas(task):
+    """Every sha256 a task record can name a blob by: any 64-hex string in it (check sha256s, envelope sha256s,
+    receive blob records) and every blob reference inside a string. Over-inclusive on purpose: the blob sweep
+    keeps whatever this names."""
+    found = set()
+
+    def walk(value):
+        if isinstance(value, str):
+            if BLOB_SHA.fullmatch(value):
+                found.add(value)
+            elif "blob:sha256:" in value:
+                found.update(m.group(1) for m in BLOB_REF.finditer(value))
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                walk(key)
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(task)
+    return found
+
+
+def item_store_blob_shas(ledger):
+    """On an item-store ledger (SqliteStore: work-pro after M4w), every sha256 a FILE# item (imported evidence,
+    ledger_import.py) or a BLOB# item (BLOB#<sha256>/META) names; the C10 export (ledger_export.py) restores FILE#
+    files from the same blob directory, so the sweep must keep them. None for a files ledger. Raises when the
+    store cannot be read, so the sweep stops instead of deleting what it could not check."""
+    items = getattr(ledger, "items", None)
+    connection = getattr(items, "connection", None)
+    if items is None:
+        return None
+    if connection is None:
+        raise BlobError("the ledger's item store cannot be scanned for FILE#/BLOB# items")
+    found = set()
+    rows = connection.execute("SELECT pk, sk, body FROM items WHERE sk LIKE 'FILE#%' OR pk LIKE 'BLOB#%'")
+    for pk, sk, body in rows:
+        if pk.startswith("BLOB#") and BLOB_SHA.fullmatch(pk[len("BLOB#"):]):
+            found.add(pk[len("BLOB#"):])
+        found.update(re.findall(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", body or ""))
+    return found
+
+
+def task_evidence(task):
+    """C5's rows for one task in blob mode: (what, sha256) for every check output, the received envelope, each
+    blob recorded at receive (history "blobs") and each blob reference among the envelope's artifacts and
+    evidence."""
+    rows = []
+    for attempt in task.get("attempts") or []:
+        for check in attempt.get("checks") or []:
+            rows.append(("check " + str(check.get("id")), check.get("sha256")))
+    if task.get("envelope_sha256"):
+        rows.append(("envelope", task["envelope_sha256"]))
+    for entry in task.get("history") or []:
+        blobs = entry.get("blobs") if isinstance(entry, dict) else None
+        if isinstance(blobs, dict):
+            for value, sha in sorted((blobs.get("evidence") or {}).items()):
+                rows.append(("receive " + value, sha))
+    envelope = task.get("envelope") or {}
+    cited = list(envelope.get("artifacts") or []) + [c.get("evidence") for c in envelope.get("criteria") or []
+                                                      if isinstance(c, dict)]
+    for value in cited:
+        sha = parse_blob_ref(value)
+        if sha:
+            rows.append(("reference " + value, sha))
+    return rows
+
+
+def c5_blobs(task, blobs):
+    """C5 in blob mode (D0 section 9): every row of task_evidence resolves to a stored blob with that sha256.
+    Returns {"resolved": n, "failures": [{what, sha256, error}]}."""
+    resolved, failures = 0, []
+    for what, sha in task_evidence(task):
+        try:
+            blobs.get(sha)
+        except Exception as error:   # noqa: BLE001 - every refusal is one C5 failure, named by its class
+            failures.append({"what": what, "sha256": sha, "error": type(error).__name__ + ": " + str(error)})
+        else:
+            resolved += 1
+    return {"resolved": resolved, "failures": failures}
+
+
+class LocalBlobStore:
+    """Content-addressed blobs in one local directory (work-pro, and any host whose config selects it)."""
+
+    kind = "local"
+
+    def __init__(self, directory, limit=BLOB_LIMIT):
+        directory = Path(directory).expanduser().absolute()
+        # Links above the store are resolved once (like an envelope path); inside it every component must be real.
+        self.dir = directory.parent.resolve() / directory.name
+        self.limit = limit
+
+    def location(self, sha256):
+        sha256 = blob_key(sha256)
+        return self.dir / "sha256" / sha256[:2] / sha256
+
+    @contextlib.contextmanager
+    def _shard(self, sha256, create=False):
+        """The descriptor of <dir>/sha256/<aa>, every component a real directory; None when absent."""
+        if create:
+            plain_directory(self.dir.parent, create=True)
+        with directory_fd(self.dir, create=create) as base:
+            if base is None:
+                yield None
+                return
+            descriptors = []
+            try:
+                current = base
+                for part in ("sha256", sha256[:2]):
+                    if create:
+                        try:
+                            os.mkdir(part, mode=0o700, dir_fd=current)
+                        except FileExistsError:
+                            pass
+                    try:
+                        current = os.open(part, BLOB_DIR_FLAGS, dir_fd=current)
+                    except FileNotFoundError:
+                        yield None
+                        return
+                    except OSError:
+                        raise BlobError("blob store directory %s is not a real directory" % part) from None
+                    descriptors.append(current)
+                yield current
+            finally:
+                for descriptor in reversed(descriptors):
+                    os.close(descriptor)
+
+    def get(self, sha256):
+        """The verified bytes of one blob; BlobMissing when absent, BlobError when refused."""
+        sha256 = blob_key(sha256)
+        with self._shard(sha256) as shard:
+            if shard is None:
+                raise BlobMissing("no blob " + sha256)
+            try:
+                descriptor = os.open(sha256, BLOB_FILE_FLAGS, dir_fd=shard)
+            except FileNotFoundError:
+                raise BlobMissing("no blob " + sha256) from None
+            except OSError:
+                raise BlobError("blob %s is not a regular file" % sha256) from None
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise BlobError("blob %s is not a regular file" % sha256)
+            blob_within_limit(info.st_size, self.limit)
+            data = _read_at_most(descriptor, self.limit + 1)
+        finally:
+            os.close(descriptor)
+        blob_within_limit(len(data), self.limit)
+        return blob_verified(data, sha256)
+
+    def exists(self, sha256):
+        try:
+            self.get(sha256)
+        except BlobMissing:
+            return False
+        return True
+
+    def put(self, data):
+        """Store data; returns its sha256. Idempotent: a verified existing copy is kept, a corrupt one replaced."""
+        import hashlib
+        import secrets
+        data = bytes(data)
+        blob_within_limit(len(data), self.limit)
+        sha256 = hashlib.sha256(data).hexdigest()
+        try:
+            self.get(sha256)
+        except BlobMissing:
+            pass
+        except BlobError:
+            pass   # corrupt or not a regular file: replaced by rename below (rename never follows a link)
+        else:
+            # A verified copy is kept; its mtime is renewed so the blob sweep (prune.py --blobs) counts a blob
+            # that was just cited again as young, even before the citing record is saved.
+            with self._shard(sha256) as shard:
+                if shard is not None:
+                    with contextlib.suppress(OSError):
+                        os.utime(sha256, dir_fd=shard, follow_symlinks=False)
+            return sha256
+        with self._shard(sha256, create=True) as shard:
+            temporary = ".tmp-" + secrets.token_hex(8)
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 0o600, dir_fd=shard)
+            try:
+                try:
+                    view = memoryview(data)
+                    while view:
+                        view = view[os.write(descriptor, view):]
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+                os.replace(temporary, sha256, src_dir_fd=shard, dst_dir_fd=shard)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(temporary, dir_fd=shard)
+                raise
+        self.get(sha256)
+        return sha256
+
+    def put_file(self, path):
+        """Store the regular file at path; returns its sha256."""
+        return self.put(read_regular(path, self.limit))
+
+    def remove(self, sha256):
+        """Unlink one blob (the name only, never what a link points to); False when it was absent."""
+        sha256 = blob_key(sha256)
+        with self._shard(sha256) as shard:
+            if shard is None:
+                return False
+            try:
+                os.unlink(sha256, dir_fd=shard)
+            except FileNotFoundError:
+                return False
+        return True
+
+    def entries(self):
+        """Every entry under <dir>/sha256 as {"name", "sha256" (None for a stray), "size", "mtime", "kind"},
+        read with lstat (a link is listed as a link, never followed)."""
+        rows = []
+        top = self.dir / "sha256"
+        try:
+            shards = sorted(os.listdir(top))
+        except FileNotFoundError:
+            return rows
+        for shard in shards:
+            where = top / shard
+            info = os.lstat(where)
+            if not stat.S_ISDIR(info.st_mode):
+                rows.append({"name": shard, "sha256": None, "size": info.st_size, "mtime": info.st_mtime,
+                             "kind": "stray"})
+                continue
+            for name in sorted(os.listdir(where)):
+                info = os.lstat(where / name)
+                good = (BLOB_SHA.fullmatch(name) is not None and name[:2] == shard and stat.S_ISREG(info.st_mode))
+                rows.append({"name": shard + "/" + name, "sha256": name if good else None, "size": info.st_size,
+                             "mtime": info.st_mtime, "kind": "blob" if good else "stray"})
+        return rows

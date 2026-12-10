@@ -4,7 +4,8 @@
 A worker (Claude Code or Codex) runs `inbox.py post` with the task directory,
 task ID, attempt and attempt nonce from its brief. The message lands as one
 JSON file in <task-dir>/inbox/; the controller reads it with `tasks.py inbox`,
-which validates every field again. This helper never reads or writes task.json.
+which validates every field again. Only `blob` reads task.json (read-only,
+by descriptor, for the live attempt's evidence roots); nothing writes it.
 
 `inbox.py tasks` records the worker's task checklist (up to two levels of
 items, each todo, doing, done or failed) in <task-dir>/checklist-<attempt>.json,
@@ -19,6 +20,18 @@ the files above are written first and stay what the controller reads. Any
 other value, or none, is the files default and the rollback: nothing else
 runs. A ledger failure never fails the post; the result names it under
 "ledger".
+
+`inbox.py blob` (ledger step M10) stores one report or evidence file as a
+content-addressed blob and prints its `blob:sha256:<hex>` reference, which an
+envelope may cite as an artifact or evidence. It runs only when the ledger
+client config (COS_LEDGER_CONFIG, default ~/.config/cos-ledger/config.json)
+sets the "blobs" option for this ledger: a local blob directory, or S3 through
+the work function with the attempt's credentials (COS_LEDGER_MODE=work). Without
+the option it is refused and nothing else changes. The file must lie inside the
+task directory or the live attempt's recorded checkout or work root (the roots
+tasks.py accepts evidence from); it is opened by descriptor without following a
+link, and the stored sha256 is recorded in <task-dir>/blob-refs-<attempt>.jsonl,
+the provenance a later receive requires before it accepts the reference.
 
 The inbox gives cooperating workers a structured, attributable channel. It is
 not an authentication boundary: a worker runs as the same OS user as the
@@ -106,6 +119,15 @@ def ledger_copy(args, label, op, arguments):
         return {"queued": False, "stopped": "error:" + type(error).__name__}
 
 
+def ledger_store_module():
+    """ledger_store.py beside this file (python3 -I does not add the script's directory to sys.path)."""
+    directory = str(Path(__file__).resolve().parent)
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
+    import ledger_store
+    return ledger_store
+
+
 def task_id_pattern():
     """The ledger's own task ID pattern, loaded from tasks.py beside this file."""
     path = Path(__file__).resolve().with_name("tasks.py")
@@ -145,6 +167,13 @@ def parser():
     tasks.add_argument("--items", required=True,
                        help='JSON list of {"text", "state", "children"?}, or - to read it from '
                             "stdin; children are one level of {\"text\", \"state\"}")
+    blob = sub.add_parser("blob", help="Store a report or evidence file as a blob (ledger M10) and print "
+                                       "its blob:sha256 reference")
+    blob.add_argument("--task-dir", required=True, help="Absolute task directory from the brief")
+    blob.add_argument("--task-id", required=True)
+    blob.add_argument("--attempt", required=True)
+    blob.add_argument("--nonce", required=True, help="Attempt nonce from the brief")
+    blob.add_argument("--file", required=True, help="Absolute path of the regular file to store")
     return cli
 
 
@@ -257,6 +286,112 @@ def post(args):
     if ledger is not None:
         result["ledger"] = ledger
     return result
+
+
+def worker_blob_store(args, store, config):
+    """The blob store for this worker: the local directory, or S3 through the work function signed with the
+    attempt's own credentials (cosl), which needs COS_LEDGER_MODE=work."""
+    settings = store.blob_settings(config)
+    if settings["store"] == "local":
+        return store.open_blobs(config)
+    if os.environ.get("COS_LEDGER_MODE") != "work":
+        raise Refused("s3 blobs from a worker need COS_LEDGER_MODE=work (the attempt's own credentials)")
+    from importlib.machinery import SourceFileLoader
+    loader = SourceFileLoader("cos_cosl_for_blob", str(Path(__file__).resolve().with_name("cosl")))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    cosl = importlib.util.module_from_spec(spec)
+    loader.exec_module(cosl)
+    import aws_creds
+    import ledger_client
+    task_id, attempt = args.task_id, int(args.attempt)
+    credentials = aws_creds.AttemptCredentials(cosl.creds_path(task_id, attempt), task_id, attempt)
+    remote = cosl.open_work(config, credentials)
+    return ledger_client.open_blob_store(config, remote=remote, write_function="work")
+
+
+TASK_RECORD_LIMIT = 16 * 1024 * 1024
+
+
+def attempt_roots(directory, args):
+    """The roots a blob source may lie in (review B2), as tasks.py attempt_evidence_roots names them: the task
+    directory, the live attempt's recorded execution cwd (or its placement/launch cwd when both agree, for older
+    attempts) and its work root. The attempt and nonce must be the live attempt's."""
+    try:
+        descriptor = os.open("task.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                             dir_fd=directory)
+    except OSError:
+        raise Refused("--task-dir has no readable ledger task.json") from None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > TASK_RECORD_LIMIT:
+            raise Refused("--task-dir has no readable ledger task.json")
+        chunks = []
+        while chunk := os.read(descriptor, 1 << 20):
+            chunks.append(chunk)
+    finally:
+        os.close(descriptor)
+    try:
+        task = json.loads(b"".join(chunks))
+        attempts = task["attempts"]
+        attempt = attempts[-1]
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise Refused("--task-dir has no readable ledger task.json") from None
+    if not isinstance(attempt, dict) or len(attempts) != int(args.attempt) or attempt.get("nonce") != args.nonce:
+        raise Refused("--attempt and --nonce must name the task's live attempt")
+    roots = [Path(args.task_dir).resolve()]
+    context = attempt.get("execution_context") or {}
+    cwd = context.get("execution_cwd")
+    if cwd is None:
+        placement = (attempt.get("placement") or {}).get("cwd")
+        launch = (attempt.get("launch_plan") or {}).get("cwd")
+        cwd = None if placement and launch and placement != launch else placement or launch
+    for value in (cwd, context.get("work_root")):
+        if isinstance(value, str) and Path(value).is_absolute():
+            try:
+                roots.append(Path(value).resolve(strict=True))
+            except OSError:
+                pass
+    return roots
+
+
+def store_blob(args):
+    identity(args)
+    if not Path(args.file).is_absolute():
+        raise Refused("--file must be an absolute path")
+    directory = open_task_dir(args.task_dir, args.task_id)
+    try:
+        return store_blob_in(args, directory)
+    finally:
+        os.close(directory)
+
+
+def store_blob_in(args, directory):
+    roots = attempt_roots(directory, args)
+    store = ledger_store_module()
+    try:
+        config = store.read_client_config()
+    except store.ConfigError as error:
+        raise Refused(str(error)) from None
+    if config is None or config.get("blobs") is None:
+        raise Refused('blob storage is not configured: the ledger client config sets no "blobs" option')
+    if store.ledger_root_of(config) != Path(args.task_dir).resolve().parent:
+        raise Refused("blob storage is configured for another ledger root")
+    try:
+        data = store.read_regular(args.file, store.blob_settings(config)["limit"], roots)
+        blobs = worker_blob_store(args, store, config)
+        sha = blobs.put(data)
+        store.record_provenance(directory, int(args.attempt), {
+            "sha256": sha, "file": str(Path(args.file).resolve()), "nonce": args.nonce,
+            "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+    except Refused:
+        raise
+    except store.BlobError as error:
+        raise Refused(f"blob not stored: {error}") from None
+    except FileNotFoundError:
+        raise Refused("--file does not exist") from None
+    except Exception as error:  # noqa: BLE001 - Unavailable, SecretDetected, a missing credential file
+        raise Refused(f"blob not stored: {type(error).__name__}: {error}") from None
+    return {"blob": store.blob_ref(sha), "sha256": sha, "size": len(data), "store": blobs.kind}
 
 
 def checklist_items(raw):
@@ -436,14 +571,15 @@ def record_checklist(args):
 
 
 def main(argv=None):
+    args = None
     try:
         args = parser().parse_args(argv)
-        result = record_checklist(args) if args.command == "tasks" else post(args)
-    except Refused as error:
-        print("inbox.py: refused: " + " ".join(str(error).split()), file=sys.stderr)
-        return 1
-    except OSError as error:
-        print("inbox.py: refused: " + " ".join(str(error).split()), file=sys.stderr)
+        result = {"tasks": record_checklist, "blob": store_blob}.get(args.command, post)(args)
+    except (Refused, OSError) as error:
+        text = " ".join(str(error).split())
+        print("inbox.py: refused: " + text, file=sys.stderr)
+        if getattr(args, "command", None) == "blob":   # blob answers in JSON either way (review B2)
+            print(json.dumps({"status": "refused", "error": text}, ensure_ascii=False))
         return 1
     print(json.dumps(result, ensure_ascii=False))
     return 0

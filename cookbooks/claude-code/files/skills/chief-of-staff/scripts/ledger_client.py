@@ -31,6 +31,12 @@ Pieces, each usable on its own:
   write of a task; the files stay authoritative. The mirror queues one request, then drains the outbox
   within what is left of the process's 2 s network budget. It never raises and never prints: a service
   failure only leaves the request queued and is reported in status-<controller>.json and by doctor.
+- Blobs (M10): RemoteBlobStore keeps content-addressed blobs in the S3 bucket through the ledger service, for a
+  personal host whose client config sets "blobs": {"store": "s3"} (ledger_store.blob_settings; without the option
+  nothing here runs). put() asks the service to presign a PUT (blob_prepare), uploads with x-amz-checksum-sha256,
+  then commits BLOB#<sha256> (blob_commit); get() asks for a presigned GET (blob_get) and refuses bytes that exceed
+  the limit or do not hash to the key. blob_prepare and blob_get are not in lambda_handler.py yet (the change is
+  outside this module); the inproc transport answers them with InprocS3, a test stand-in for them and the bucket.
 - CLI: drain, status and doctor.
 
 The state directory is ~/.local/state/cos-ledger (COS_LEDGER_STATE). Standard library only.
@@ -372,6 +378,213 @@ def open_inproc(config):
     remote = RemoteLedger(config, _Static(credentials), opener=opener)
     remote.store = store
     return remote
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Blobs (step M10; design 5.2: blobs/sha256/<aa>/<sha256>, uploaded with a presigned PUT carrying
+# x-amz-checksum-sha256, which S3 checks [W21]).
+
+BLOB_TIMEOUT = 30.0           # one transfer to or from S3; the service calls keep their 2 s bound
+INPROC_S3 = "https://inproc-s3.invalid/"
+
+
+def blob_object_key(sha256):
+    return f"blobs/sha256/{sha256[:2]}/{sha256}"
+
+
+def blob_checksum(sha256):
+    """The x-amz-checksum-sha256 header value: the base64 of the 32-byte digest."""
+    import base64
+    return base64.b64encode(bytes.fromhex(sha256)).decode("ascii")
+
+
+class ServicePresigner:
+    """The service half of the S3 store: blob_prepare on the writing function returns {"exists": true} or
+    {"url", "headers"} (a presigned PUT); blob_get on the read function returns {"url", "size"} (a presigned
+    GET) or 422 "unknown blob". Both are the lambda_handler.py change M10 needs (see the task's open questions)."""
+
+    def __init__(self, remote, write_function="control", read_function="read"):
+        self.remote, self.write_function, self.read_function = remote, write_function, read_function
+
+    def prepare(self, sha256, size):
+        return self.remote.call(self.write_function, "blob_prepare", sha256=sha256, size=size)
+
+    def locate(self, sha256):
+        import ledger_store
+        try:
+            return self.remote.call(self.read_function, "blob_get", sha256=sha256)
+        except model.Rejected as error:
+            if "unknown blob" in str(error):
+                raise ledger_store.BlobMissing("no blob " + sha256) from None
+            raise
+
+
+class RemoteBlobStore:
+    """Blobs in S3 through the ledger service. Errors: ledger_store.BlobError (refused), BlobMissing,
+    model.SecretDetected (a text blob with a secret-shaped string never leaves the host, design 9.5), and
+    model.Unavailable (the service or S3 cannot be reached; nothing is committed)."""
+
+    kind = "s3"
+
+    def __init__(self, remote, presigner, *, transfer=urllib.request.urlopen, write_function="control",
+                 limit=None, timeout=BLOB_TIMEOUT):
+        import ledger_store
+        self.remote, self.presigner, self.transfer = remote, presigner, transfer
+        self.write_function, self.timeout = write_function, timeout
+        self.limit = ledger_store.BLOB_LIMIT if limit is None else limit
+
+    def _send(self, request):
+        import ledger_store
+        try:
+            with self.transfer(request, timeout=self.timeout) as response:
+                return _read_limited(response, self.limit + 1)
+        except urllib.error.HTTPError as error:
+            if request.get_method() == "GET" and error.code == 404:
+                raise ledger_store.BlobMissing("no blob object " + request.full_url.split("?")[0]) from None
+            if error.code == 400:
+                raise ledger_store.BlobError(f"S3 refused the blob {request.get_method()} (HTTP 400)") from None
+            raise model.Unavailable("network", f"blob {request.get_method()} HTTP {error.code}") from None
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            raise model.Unavailable("network", f"blob {request.get_method()} {type(error).__name__}") from None
+
+    def put(self, data):
+        import ledger_store
+        data = bytes(data)
+        ledger_store.blob_within_limit(len(data), self.limit)
+        sha256 = hashlib.sha256(data).hexdigest()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None   # binary blobs are not scanned [推測 residual, design 9.5]
+        if text is not None:
+            model.scan_secrets(text, "blob")
+        ticket = self.presigner.prepare(sha256, len(data))
+        if not isinstance(ticket, dict):
+            raise model.Unavailable("network", "blob_prepare answered no ticket")
+        if not ticket.get("exists"):
+            url, headers = ticket.get("url"), dict(ticket.get("headers") or {})
+            if not isinstance(url, str) or not url.startswith("https://"):
+                raise model.Unavailable("network", "blob_prepare answered no https URL")
+            checksum = blob_checksum(sha256)
+            if {k.lower(): v for k, v in headers.items()}.get("x-amz-checksum-sha256", checksum) != checksum:
+                raise ledger_store.BlobError("blob_prepare signed another checksum")
+            headers["x-amz-checksum-sha256"] = checksum
+            self._send(urllib.request.Request(url, data=data, headers=headers, method="PUT"))
+        self.remote.call(self.write_function, "blob_commit", sha256=sha256, size=len(data),
+                         location=blob_object_key(sha256))
+        return sha256
+
+    def put_file(self, path):
+        import ledger_store
+        return self.put(ledger_store.read_regular(path, self.limit))
+
+    def get(self, sha256):
+        import ledger_store
+        sha256 = ledger_store.blob_key(sha256)
+        ticket = self.presigner.locate(sha256)
+        if not isinstance(ticket, dict) or not isinstance(ticket.get("url"), str):
+            raise model.Unavailable("network", "blob_get answered no URL")
+        if type(ticket.get("size")) is int:
+            ledger_store.blob_within_limit(ticket["size"], self.limit)
+        data = self._send(urllib.request.Request(ticket["url"], method="GET"))
+        ledger_store.blob_within_limit(len(data), self.limit)
+        return ledger_store.blob_verified(data, sha256)
+
+    def exists(self, sha256):
+        import ledger_store
+        try:
+            self.get(sha256)
+        except ledger_store.BlobMissing:
+            return False
+        return True
+
+
+def _read_limited(response, count):
+    chunks, left = [], count
+    while left > 0:
+        chunk = response.read(min(left, 1 << 20))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        left -= len(chunk)
+    return b"".join(chunks)
+
+
+class InprocS3:
+    """Test-only (transport inproc): stands in for the two pieces of the S3 store outside this repository, the
+    service's blob_prepare/blob_get and the bucket. Objects live under config["inproc_bucket"]/<object key>. As
+    S3 does [W21], a PUT whose x-amz-checksum-sha256 does not match its body is refused (400 BadDigest).
+    blob_get answers only for a blob whose BLOB#<sha256> META the in-process handler has committed. blob_commit
+    itself goes to the real lambda_handler through the RemoteLedger."""
+
+    def __init__(self, bucket, store):
+        self.bucket, self.store = Path(bucket), store
+
+    def _url(self, sha256):
+        return INPROC_S3 + blob_object_key(sha256) + "?X-Amz-Expires=300"
+
+    def prepare(self, sha256, size):
+        if self.store.get(*model.blob_key(sha256)) is not None and (self.bucket / blob_object_key(sha256)).is_file():
+            return {"exists": True}
+        return {"url": self._url(sha256), "headers": {"x-amz-checksum-sha256": blob_checksum(sha256)}}
+
+    def locate(self, sha256):
+        import ledger_store
+        meta = self.store.get(*model.blob_key(sha256))
+        if meta is None:
+            raise ledger_store.BlobMissing("no blob " + sha256)
+        return {"url": self._url(sha256), "size": meta["size"]}
+
+    def transfer(self, request, timeout=None):
+        import io
+        key = urllib.parse.urlsplit(request.full_url).path.lstrip("/")
+        path = self.bucket / key
+        if request.get_method() == "PUT":
+            body = request.data or b""
+            headers = {name.lower(): value for name, value in request.header_items()}
+            import base64
+            if headers.get("x-amz-checksum-sha256") != base64.b64encode(hashlib.sha256(body).digest()).decode():
+                raise urllib.error.HTTPError(request.full_url, 400, "BadDigest", {}, io.BytesIO(b"BadDigest"))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+            return _Stream(b"")
+        if not path.is_file():
+            raise urllib.error.HTTPError(request.full_url, 404, "NoSuchKey", {}, io.BytesIO(b"NoSuchKey"))
+        return _Stream(path.read_bytes())
+
+
+class _Stream(_Reply):
+    def __init__(self, body):
+        super().__init__(body)
+        self.offset = 0
+
+    def read(self, count=-1):
+        end = len(self.body) if count is None or count < 0 else self.offset + count
+        chunk = self.body[self.offset:end]
+        self.offset += len(chunk)
+        return chunk
+
+
+def open_blob_store(config, *, remote=None, write_function="control", read_function="read"):
+    """The blob store the client config's "blobs" option selects, or None when it is unset. The s3 store needs a
+    RemoteLedger (open_remote(config) when none is given: the controller's session); a worker passes its
+    work-function RemoteLedger and write_function "work"."""
+    import ledger_store
+    settings = ledger_store.blob_settings(config)
+    if settings is None:
+        return None
+    if settings["store"] == "local":
+        return ledger_store.LocalBlobStore(settings["dir"], settings["limit"])
+    if remote is None:
+        remote = open_remote(config)
+    if config.get("transport") == "inproc":
+        if not os.environ.get(CONFIG_ENV):
+            raise model.Unavailable("unconfigured", "the inproc transport is for tests (COS_LEDGER_CONFIG) only")
+        shim = InprocS3(config["inproc_bucket"], remote.store)
+        return RemoteBlobStore(remote, shim, transfer=shim.transfer, write_function=write_function,
+                               limit=settings["limit"])
+    return RemoteBlobStore(remote, ServicePresigner(remote, write_function, read_function),
+                           write_function=write_function, limit=settings["limit"])
 
 
 def datetime_from_amz(stamp):
