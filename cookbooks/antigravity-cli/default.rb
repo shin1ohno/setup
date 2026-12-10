@@ -121,4 +121,7 @@ execute "generate and deploy antigravity mcp_config.json" do
     '
   CMD
   user node[:setup][:user]
+  # work-claude: the overlay is the only writer of this file there (an empty
+  # server list), so servers.yml's personal servers never reach it.
+  not_if { node.dig(:profile, :label) == "work-claude" }
 end

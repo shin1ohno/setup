@@ -435,6 +435,28 @@ puts JSON.generate(capture.configs)
         self.assertNotIn("argv", manifest)
         self.assertEqual(manifest["plan_file"], str(destination / "launch-plan.json"))
 
+    def test_codex_catalog_over_one_mib_is_accepted_and_over_four_mib_refused(self):
+        # TC18 (b): a real ~/.codex/models_cache.json passes 1 MiB; the bound is 4 MiB.
+        _, homes = self.deploy_fixture()
+        def padded(name, size):
+            document = {"models": [{"slug": "m", "supported_reasoning_levels": [{"effort": "medium"}]}],
+                        "pad": ""}
+            document["pad"] = "x" * (size - len(json.dumps(document)))
+            catalog = self.root / name
+            catalog.write_text(json.dumps(document))
+            self.assertEqual(catalog.stat().st_size, size)
+            return catalog
+        over_one = padded("over-1mib.json", 1024 * 1024 + 4096)
+        result = self.prepare("codex", self.root / "w-over-1mib", self.repo, "m", "--catalog", str(over_one))
+        self.assertEqual(result.returncode, 0, "a catalog over 1 MiB and within 4 MiB is accepted: " + result.stderr)
+        plan = json.loads((self.root / "w-over-1mib/launch-plan.json").read_text())
+        self.assertEqual(plan["catalog_sha256"], hashlib.sha256(over_one.read_bytes()).hexdigest())
+        over_four = padded("over-4mib.json", 4 * 1024 * 1024 + 1)
+        result = self.prepare("codex", self.root / "w-over-4mib", self.repo, "m", "--catalog", str(over_four))
+        self.assertEqual(result.returncode, 1, "a catalog over 4 MiB is refused")
+        self.assertIn("bounded regular file", result.stderr)
+        self.assertFalse((self.root / "w-over-4mib").exists())
+
     def test_codex_prepare_refuses_a_missing_or_stale_home(self):
         catalog = self.codex_catalog("m")
         result = self.prepare("codex", self.root / "w1", self.repo, "m", "--catalog", str(catalog))

@@ -50,7 +50,7 @@
 
 workstation_user = "shin1ohno"
 personal_hostnames = %w[mini pro-dev]
-work_labels = %w[work-pro sh1-cloud]
+work_labels = %w[work-pro sh1-cloud work-claude]
 
 label = node[:profile][:label]
 hostname = node[:profile][:hostname]

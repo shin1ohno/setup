@@ -578,7 +578,9 @@ def verify_quota_plan(root, task, plan, plan_sha256, *, deadline=None):
     task_dir = Path(root) / task['id']
     if not catalog.is_absolute() or not catalog.is_relative_to(task_dir):
         return False
-    raw = read_bytes(catalog, limit=1024 * 1024)
+    # 4 MiB: a real ~/.codex/models_cache.json passed 1 MiB; the sha256 below
+    # still pins the exact bytes the plan was prepared from.
+    raw = read_bytes(catalog, limit=4 * 1024 * 1024)
     if hashlib.sha256(raw).hexdigest() != plan.get('catalog_sha256'):
         return False
     document = json.loads(raw)

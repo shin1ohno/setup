@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""What claude-container.rb reaches, checked against the work-claude image and gates.
+
+work-claude is a container on work-pro where mitamae runs as the owner's user
+(never root) under a sudo shim that runs only `sudo -H -u <self> -- <shell> -c`
+and refuses every other form; the image installs the packages. This test
+follows include_recipe / include_cookbook / include_platform_cookbook from the
+entry (linux recipes, label work-claude), honours the label gates
+  include_... unless node.dig(:profile, :label) == "work-claude"
+  return if node.dig(:profile, :label) == "work-claude"
+  not_if { node.dig(:profile, :label) == "work-claude" }     (skips its block)
+and `return unless node.dig(:codex_cli, :remote_control)`, and fails on:
+  R1 a reached install_package naming a package the image does not install, or
+     a reached `package` that is not the darwin-only `action :remove` +
+     `brew_formula?` pair
+  R2 a reached sudo / systemctl / launchctl outside the allowlist below (lines
+     that sudo only when the apply runs as root), or an entry that sets
+     node[:codex_cli][:remote_control] (systemd user units)
+  R3 a reached resource with `user node[:setup][:system_user]` or `user "root"`
+  R4 a reached recipe naming a files/*.sh that calls sudo
+  R5 mcp/register.rb reached (servers.yml, personal servers included), or the
+     codex-cli / antigravity-cli servers.yml render without the label not_if
+  R6 git/common.rb's `commit.gpgsign false` fallback without an only_if naming
+     work-claude, or without the not_if that tries to sign
+functions/default.rb's helper definitions are not followed (only its top-level
+includes are), and are judged where they are called.
+
+  bin/test-claude-container-reach                 check this tree
+  bin/test-claude-container-reach --containerfile <path>
+                                                  also check IMAGE_PACKAGES
+                                                  against an image's apt list
+  bin/test-claude-container-reach --mutations     each plan mutation, applied
+                                                  to a private copy, must fail
+                                                  with exactly its FAIL lines
+"""
+import argparse
+from collections import Counter
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+ENTRY = "claude-container.rb"
+
+# The apt packages of the work-claude image (the work overlay's Containerfile,
+# which this public repo cannot read in CI). Keep in sync with that file;
+# `--containerfile` checks a copy of it.
+IMAGE_PACKAGES = frozenset("""
+    ca-certificates curl git gh openssh-client python3 jq ripgrep xz-utils less procps
+    git-lfs gnupg ruby ruby-webrick iproute2 socat tmux unzip ncurses-term
+""".split())
+
+GATE_SKIP = 'unless node.dig(:profile, :label) == "work-claude"'
+GATE_RETURN = 'return if node.dig(:profile, :label) == "work-claude"'
+GATE_NOTIF = 'not_if { node.dig(:profile, :label) == "work-claude" }'
+REMOTE_RETURN = 'return unless node.dig(:codex_cli, :remote_control)'
+INCLUDE = re.compile(r'^\s*(include_recipe|include_cookbook|include_platform_cookbook)\s+["\']([^"\']+)["\'](.*)$')
+BLOCK = re.compile(r'^(\s*)(execute|package|file|remote_file|template|directory|link|git|define)\b.*\bdo\s*(\|.*\|)?\s*$')
+
+# (file, fragment of the line, guard expected within the 6 lines above it):
+# these sudo only when the apply runs as root, which work-claude's never does.
+ALLOW_R2 = [
+    ("cookbooks/session-search/common.rb",
+     'deployment_ok = %(if [ "$(id -u)" = 0 ]; then sudo -H -u #{target_user} --', 'if [ "$(id -u)" = 0 ]'),
+    ("cookbooks/session-search/common.rb",
+     'binary_ok = %(if [ "$(id -u)" = 0 ]; then sudo -H -u #{target_user} --', 'if [ "$(id -u)" = 0 ]'),
+    ("cookbooks/session-search/common.rb",
+     "sudo -H -u #{target_user} -- /bin/sh -c '", 'if run_command("id -u", error: false).stdout.strip == "0"'),
+]
+RENDERS = {
+    "cookbooks/codex-cli/default.rb": 'execute "generate and deploy codex config.toml" do',
+    "cookbooks/antigravity-cli/default.rb": 'execute "generate and deploy antigravity mcp_config.json" do',
+}
+GPG_FALLBACK = ("cookbooks/git/common.rb", 'execute "git config --global commit.gpgsign false" do')
+
+
+def target(root, kind, name, current):
+    if kind == "include_recipe":
+        name = name if name.endswith(".rb") else name + ".rb"
+        if name.startswith("cookbooks/"):
+            return name
+        return os.path.normpath(os.path.join(os.path.dirname(current), name))
+    if kind == "include_platform_cookbook":
+        name += "::linux"
+    parts = name.split("::") if "::" in name else [name, "default"]
+    return "cookbooks/" + "/".join(parts) + ".rb"
+
+
+def blocks(lines):
+    """(start, end) line indexes of each `... do` block, matched by indentation."""
+    out = []
+    for i, line in enumerate(lines):
+        m = BLOCK.match(line)
+        if not m:
+            continue
+        indent = len(m.group(1))
+        j = i + 1
+        while j < len(lines) and not (lines[j].strip() == "end" and len(lines[j]) - len(lines[j].lstrip()) == indent):
+            j += 1
+        out.append((i, j))
+    return out
+
+
+def gated_lines(lines):
+    skipped = set()
+    for start, end in blocks(lines):
+        if any(lines[k].strip() == GATE_NOTIF for k in range(start, end + 1)):
+            skipped.update(range(start, end + 1))
+    return skipped
+
+
+def walk(root):
+    """Reached recipe -> its lines, cut at a label or remote_control return."""
+    reached, order, queue = {}, [], [ENTRY]
+    while queue:
+        path = queue.pop(0)
+        if path in reached:
+            continue
+        full = root / path
+        if not full.is_file():
+            raise SystemExit(f"ERROR: {path} is included but does not exist")
+        lines = full.read_text(encoding="utf-8").splitlines()
+        for i, line in enumerate(lines):
+            if line.strip() in (GATE_RETURN, REMOTE_RETURN):
+                lines = lines[:i]
+                break
+        reached[path] = lines
+        order.append(path)
+        helpers = path == "cookbooks/functions/default.rb"
+        for line in lines:
+            m = INCLUDE.match(line)
+            if not m or (helpers and line[:1].isspace()):
+                continue
+            if m.group(3).strip() == GATE_SKIP:
+                continue
+            queue.append(target(root, m.group(1), m.group(2), path))
+    return reached, order
+
+
+def code(line):
+    return line.strip() and not line.strip().startswith("#")
+
+
+def check(root, image_packages):
+    reached, order = walk(root)
+    out = []
+    if "cookbooks/mcp/register.rb" in reached:
+        out.append(("R5", "cookbooks/mcp/register.rb", 0, "reached: renders servers.yml into ~/.claude.json"))
+    for path, head in RENDERS.items():
+        if path not in reached:
+            continue
+        lines = reached[path]
+        index = next((i for i, l in enumerate(lines) if l.strip() == head), None)
+        if index is not None and index not in gated_lines(lines):
+            out.append(("R5", path, index + 1, "servers.yml render without the work-claude not_if"))
+    path, head = GPG_FALLBACK
+    if path in reached:
+        lines = reached[path]
+        span = next(((s, e) for s, e in blocks(lines) if lines[s].strip() == head), None)
+        body = "\n".join(lines[span[0]:span[1] + 1]) if span else ""
+        only_if = re.search(r"only_if [^\n]*work-claude", body)
+        not_if = body.find("not_if ")
+        if not (only_if and not_if >= 0 and "gpg --batch --yes -bsau" in body[not_if:]):
+            out.append(("R6", path, span[0] + 1 if span else 0,
+                        "gpgsign fallback needs an only_if naming work-claude and the not_if that tries to sign"))
+    entry = reached[ENTRY]
+    for i, line in enumerate(entry):
+        if code(line) and "remote_control" in line:
+            out.append(("R2", ENTRY, i + 1, "entry sets node[:codex_cli][:remote_control] (systemd user units)"))
+    for path in order:
+        if path == "cookbooks/functions/default.rb":
+            continue
+        lines = reached[path]
+        skipped = gated_lines(lines)
+        for i, line in enumerate(lines):
+            if i in skipped or not code(line):
+                continue
+            text = line.strip()
+            m = re.match(r'install_package\s+"([^"]+)"', text)
+            if m:
+                body = " ".join(lines[i:i + 4])
+                ubuntu = re.search(r'ubuntu\s+(?:%w\(([^)]*)\)|"([^"]+)")', body)
+                names = (ubuntu.group(1) or ubuntu.group(2)).split() if ubuntu else [m.group(1)]
+                for name in names:
+                    if name not in image_packages:
+                        out.append(("R1", path, i + 1, f"install_package {name} is not in the image"))
+            if re.match(r'package\s+["\(]', text):
+                body = " ".join(lines[i:i + 4])
+                if not ("action :remove" in body and "brew_formula?" in body):
+                    out.append(("R1", path, i + 1, text[:80]))
+            if re.search(r'\buser\s+(node\[:setup\]\[:system_user\]|"root")', text):
+                out.append(("R3", path, i + 1, text[:80]))
+            if path != ENTRY and re.search(r"\bsudo\b|\bsystemctl\b|\blaunchctl\b", text):
+                allowed = any(
+                    file == path and fragment in text
+                    and any(guard in lines[k] for k in range(max(0, i - 6), i + 1))
+                    for file, fragment, guard in ALLOW_R2)
+                if not allowed:
+                    out.append(("R2", path, i + 1, text[:80]))
+            for script in re.findall(r'"([A-Za-z0-9_.-]+\.sh)"', text):
+                shell = root / os.path.dirname(path) / "files" / script
+                if shell.is_file():
+                    for k, shell_line in enumerate(shell.read_text(encoding="utf-8").splitlines(), 1):
+                        if code(shell_line) and re.search(r"\bsudo\b", shell_line):
+                            out.append(("R4", path, i + 1, f"runs {shell.relative_to(root)}:{k}, which calls sudo"))
+    return out, order
+
+
+def containerfile_packages(path):
+    text = Path(path).read_text(encoding="utf-8").replace("\\\n", " ")
+    names = set()
+    for m in re.finditer(r"apt-get install([^\n&|;]*)", text):
+        names.update(w for w in m.group(1).split() if not w.startswith("-"))
+    return names
+
+
+def run(root, containerfile):
+    violations, order = check(root, IMAGE_PACKAGES)
+    if containerfile:
+        apt = containerfile_packages(containerfile)
+        for name in sorted(IMAGE_PACKAGES - apt):
+            violations.append(("R1", "IMAGE_PACKAGES", 0, f"{name} is not installed by {containerfile}"))
+    print(f"{ENTRY} reaches {len(order)} recipes: " + " ".join(order))
+    for rule, path, line, message in violations:
+        print(f"FAIL: {rule} {path}:{line} {message}")
+    if violations:
+        print(f"{len(violations)} violation(s): " + ", ".join(f"{r} {n}" for r, n in sorted(Counter(v[0] for v in violations).items())))
+        return 1
+    print("OK: no package, root, sudo, systemd or personal-MCP step reaches work-claude.")
+    return 0
+
+
+# plan TC11 mutations: (id, file, old, new, the FAIL lines it must produce)
+MUTATIONS = [
+    ("m1-image-git-lfs", "bin/test-claude-container-reach", "\n    git-lfs gnupg", "\n    gnupg",
+     {"R1": 1}),
+    ("m2-mcp-gate", "cookbooks/claude-code/default.rb",
+     'include_platform_cookbook "mcp" unless node.dig(:profile, :label) == "work-claude"\n',
+     'include_platform_cookbook "mcp"\n', {"R5": 1, "R4": 1, "R2": 1}),
+    ("m3-unguarded-systemctl", "cookbooks/claude-code/agents.rb", "# frozen_string_literal: true\n",
+     '# frozen_string_literal: true\nexecute "systemctl --user daemon-reload"\n', {"R2": 1}),
+    ("m4-session-search-return", "cookbooks/session-search/linux.rb",
+     'return if node.dig(:profile, :label) == "work-claude"\n', "", {"R2": 4}),
+    ("m5-codex-not-if", "cookbooks/codex-cli/default.rb",
+     '  not_if { node.dig(:profile, :label) == "work-claude" }\n', "", {"R5": 1}),
+    ("m6-entry-remote-control", ENTRY, 'include_cookbook "codex-cli"\n',
+     'node.reverse_merge!(codex_cli: { remote_control: true })\ninclude_cookbook "codex-cli"\n', {"R2": 1}),
+    ("m7-gpgsign-not-if", "cookbooks/git/common.rb",
+     "  not_if 'k=$(git config --global --get user.signingkey) && [ -n \"$k\" ] && ' \\\n"
+     "         'printf x | gpg --batch --yes -bsau \"$k\" -o /dev/null >/dev/null 2>&1 || ' \\\n"
+     "         'git config --global --get commit.gpgsign | grep -qx false'\n", "", {"R6": 1}),
+]
+
+
+def mutations(root):
+    killed = 0
+    with tempfile.TemporaryDirectory(prefix="claude-container-reach-") as scratch:
+        for ident, rel, old, new, expected in MUTATIONS:
+            copy = Path(scratch) / ident
+            shutil.copytree(root / "cookbooks", copy / "cookbooks", symlinks=True,
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            (copy / "bin").mkdir()
+            shutil.copy2(root / "bin/test-claude-container-reach", copy / "bin/test-claude-container-reach")
+            shutil.copy2(root / ENTRY, copy / ENTRY)
+            file = copy / rel
+            text = file.read_text(encoding="utf-8")
+            if text.count(old) != 1:
+                print(f"{ident} INVALID: expected one match in {rel}, found {text.count(old)}")
+                continue
+            file.write_text(text.replace(old, new, 1), encoding="utf-8")
+            result = subprocess.run([sys.executable, "-B", str(copy / "bin/test-claude-container-reach")],
+                                    capture_output=True, text=True, timeout=120)
+            fails = [line for line in result.stdout.splitlines() if line.startswith("FAIL: ")]
+            got = Counter(line.split()[1] for line in fails)
+            ok = result.returncode == 1 and got == Counter(expected)
+            killed += ok
+            print(f"{ident} {'KILLED' if ok else 'SURVIVED'} (rc={result.returncode}, "
+                  f"expected {dict(expected)}, got {dict(got)})")
+            for line in fails:
+                print("    " + line)
+    print(f"{killed}/{len(MUTATIONS)} mutations killed")
+    return 0 if killed == len(MUTATIONS) else 1
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    cli.add_argument("--containerfile", help="also check IMAGE_PACKAGES against this Containerfile's apt-get install")
+    cli.add_argument("--mutations", action="store_true", help="run each plan mutation on a private copy")
+    args = cli.parse_args()
+    if args.mutations:
+        baseline = run(ROOT, args.containerfile)
+        if baseline:
+            print("baseline must pass before the mutations run")
+            return 1
+        return mutations(ROOT)
+    return run(ROOT, args.containerfile)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

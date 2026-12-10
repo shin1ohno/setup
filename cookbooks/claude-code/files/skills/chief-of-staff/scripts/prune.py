@@ -103,21 +103,39 @@ def live_cwds():
     return cwds or None
 
 
+def counts_subdirectories(root):
+    """True when a directory's link count is 2 plus its subdirectories (ext4, xfs, tmpfs)."""
+    try:
+        with os.scandir(root) as entries:
+            subdirs = sum(entry.is_dir(follow_symlinks=False) for entry in entries)
+        return os.lstat(root).st_nlink == 2 + subdirs
+    except OSError:
+        return False
+
+
 def borrowed_object_dirs(root):
     """Object directories other repositories under root depend on, with the reason.
 
     Two ways to depend on another repository's objects: objects/info/alternates
     (a `git clone --shared`), and a partial clone whose promisor remote is a local
     path, which fetches missing blobs from it on demand.
+
+    The files that can say so are named */objects/info/alternates and *.git/config.
+    A directory with no subdirectories (link count 2) can hold one only when it is
+    named `info` or ends in `.git`, so every other leaf directory is pruned without
+    being opened: the plain trees that fill the state root are never listed. The prune
+    is used only where the link count means what it says (counts_subdirectories).
     """
+    leaf = ["-o", "(", "-links", "2", "!", "-name", "info", "!", "-name", "*.git", ")"]
     for _ in range(2):  # a directory removed mid-walk fails find once
         proc = subprocess.run([
             "find", str(root),
             "(", "-name", "node_modules", "-o", "-path", "*/objects/pack",
-            "-o", "-path", "*/objects/[0-9a-f][0-9a-f]", ")", "-type", "d", "-prune",
+            "-o", "-path", "*/objects/[0-9a-f][0-9a-f]",
+            *(leaf if counts_subdirectories(root) else []), ")", "-type", "d", "-prune",
             "-o", "-type", "f", "(",
-            "-path", "*/objects/info/alternates", "-o", "-path", "*.git/config", ")",
-            "-print",
+            "-path", "*/objects/info/alternates", "-o", "-path", "*.git/config",
+            ")", "-print",
         ], capture_output=True, text=True)
         if proc.returncode == 0:
             break
@@ -125,21 +143,25 @@ def borrowed_object_dirs(root):
         return None
     borrowed = {}
     for name in proc.stdout.splitlines():
-        path = Path(name)
-        try:
-            text = path.read_text(errors="replace")
-        except FileNotFoundError:
-            continue
-        if path.name == "alternates":
-            for line in text.splitlines():
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    borrowed[(path.parent.parent / line).resolve()] = "alternates-source"
-        elif "promisor" in text.lower() or "partialclone" in text.lower():
-            for source in local_promisors(path):
-                for objects in (source / ".git" / "objects", source / "objects"):
-                    borrowed.setdefault(objects.resolve(), "promisor-source")
+        note_sharing(Path(name), borrowed)
     return borrowed
+
+
+def note_sharing(path, borrowed):
+    """Record what one config or alternates file lends from, into borrowed."""
+    try:
+        text = path.read_text(errors="replace")
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    if path.name == "alternates":
+        for line in text.splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                borrowed[(path.parent.parent / line).resolve()] = "alternates-source"
+    elif path.name == "config" and ("promisor" in text.lower() or "partialclone" in text.lower()):
+        for source in local_promisors(path):
+            for objects in (source / ".git" / "objects", source / "objects"):
+                borrowed.setdefault(objects.resolve(), "promisor-source")
 
 
 def local_promisors(config):
