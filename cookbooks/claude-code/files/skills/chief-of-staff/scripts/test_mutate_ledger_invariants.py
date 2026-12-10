@@ -147,11 +147,20 @@ MUTATIONS = [
         ("ledger_core.py", 'All((Eq("seq", seq), Eq("owner", head["owner"])))', OPEN),
         ("ledger_core.py", 'add("request", Put(request_item, Absent()))', f'add("request", Put(request_item, {OPEN}))')],
      ["test_ledger_mirror.MirrorKernelTests.test_every_write_is_one_transaction_under_head_seq_and_request_absent"]),
-    ("mirror: the caller session's controllers only", [
-        ("ledger_core.py", 'if model.controller_session(head["owner"]) != session:', "if False:"),
+    # The two session checks are separate mutations (review 2fa457780a0140b9 N5): each must be caught alone.
+    ("mirror: HEAD owner in the caller session", [
+        ("ledger_core.py", 'if model.controller_session(head["owner"]) != session:', "if False:")],
+     ["test_ledger_mirror.MirrorReviewRegressionTests.test_n5_another_session_cannot_take_a_task_by_naming_itself_the_new_owner"]),
+    ("mirror: owner after the change in the caller session", [
         ("ledger_core.py", 'if model.controller_session(after.get("owner") or "") != session:', "if False:")],
      ["test_ledger_mirror.MirrorKernelTests.test_another_sessions_task_and_its_head_stay_untouched",
       "test_ledger_mirror.MirrorThroughHandlerTests.test_a_session_cannot_mirror_into_another_sessions_task"]),
+    ("mirror: the task keeps its id", [("ledger_core.py", 'if after.get("id") != cmd.task_id:', "if False:")],
+     ["test_ledger_mirror.MirrorReviewRegressionTests.test_n3_an_event_cannot_move_the_task_to_another_id"]),
+    ("mirror: an older snapshot never rolls the service back", [
+        ("ledger_core.py", "if digest is not None and digest != now_sha and digest in held:", "if False:")],
+     ["test_ledger_mirror.MirrorReviewRegressionTests.test_n4_an_older_snapshot_never_rolls_the_service_back",
+      "test_ledger_mirror.MirrorReviewRegressionTests.test_n4_a_write_that_never_reached_the_service_is_refused_once_a_later_one_did"]),
     ("mirror: the result must be the files' task", [
         ("ledger_core.py", "if model.task_digest(after) != after_sha:", "if False:")],
      ["test_ledger_mirror.MirrorKernelTests.test_a_change_that_does_not_reproduce_the_files_is_refused"]),
