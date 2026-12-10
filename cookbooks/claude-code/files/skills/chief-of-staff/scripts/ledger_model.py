@@ -392,6 +392,50 @@ def mirror_changes(before, after):
     return changes, history
 
 
+def mirror_task_violation(task):
+    """None, or why the service cannot hold a mirrored task: a field that HEAD, the owned indices or the pane
+    and Linear sentinels are derived from (head_attrs, owned_index, ledger_core._pane_ops / _linear_ops) has
+    a shape tasks.py never writes. A mirror may set any field (COMMAND_FIELDS["mirror"] is ANY_FIELD), so the
+    kernel checks the result here and refuses it (422) instead of failing while it derives the items (500).
+    Only those fields are checked, and only as loosely as the derivation needs."""
+    def text(value):
+        return value is None or isinstance(value, str)
+
+    def list_of_dicts(value):
+        return value is None or (isinstance(value, list) and all(isinstance(item, dict) for item in value))
+
+    if not isinstance(task.get("owner"), str) or not task["owner"]:
+        return "a mirrored task needs a controller owner"
+    for name in ("id", "state", "topic", "updated_at"):
+        if not text(task.get(name)):
+            return f"a mirrored task's {name} must be a string"
+    if not isinstance(task.get("last_report"), (dict, type(None))) or not text((task.get("last_report") or {}).get("at")):
+        return "a mirrored task's last_report must be an object with a string at"
+    if not isinstance(task.get("history"), list) or not list_of_dicts(task["history"]):
+        return "a mirrored task's history must be a list of objects"
+    if not list_of_dicts(task.get("attempts")):
+        return "a mirrored task's attempts must be a list of objects"
+    for attempt in task.get("attempts") or []:
+        if type(attempt.get("number")) is not int or not text(attempt.get("pane")):
+            return "a mirrored attempt needs an integer number and a string pane"
+        if not list_of_dicts(attempt.get("checks")) or any("id" not in check for check in attempt.get("checks") or []):
+            return "a mirrored attempt's checks must be objects with an id"
+    if not list_of_dicts(task.get("pr")):
+        return "a mirrored task's pr must be a list of objects"
+    for entry in task.get("pr") or []:
+        if not (isinstance(entry.get("url"), str) and isinstance(entry.get("repo"), str)
+                and type(entry.get("number")) is int):
+            return "a mirrored pull request needs a url, a repo and an integer number"
+    linear = task.get("linear")
+    if not isinstance(linear, (dict, type(None))) or ((linear or {}).get("child") and not (
+            isinstance(linear["child"], str) and isinstance(linear.get("parent"), str))):
+        return "a mirrored task's linear must be an object with string child and parent"
+    origin = task.get("origin")
+    if origin and not (isinstance(origin, dict) and "request_key" in origin and "action_id" in origin):
+        return "a mirrored task's origin must name its request_key and action_id"
+    return None
+
+
 # ---------------------------------------------------------------------------------------------------------
 # Invariant predicates (per task). Each returns None or today's message.
 

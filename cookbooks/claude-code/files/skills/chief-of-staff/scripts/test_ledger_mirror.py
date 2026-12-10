@@ -332,6 +332,105 @@ class MirrorThroughHandlerTests(unittest.TestCase):
                     self.assertEqual(caller.owns(owner), expected)
 
 
+class MirrorReviewRegressionTests(unittest.TestCase):
+    """Review 2fa457780a0140b9 N1, N3, N4 and N5, through the control function as the client sends them.
+    The expected answers come from the handler's contract (lambda_handler.py: 422 for a malformed request,
+    409 for a stale compare-and-swap input, 500 only for an unexpected error) and from design 13 M6 (a mirror
+    never moves a task to another id or session, and the service ends up holding the files' task)."""
+
+    setUp = MirrorThroughHandlerTests.setUp
+    state = MirrorThroughHandlerTests.state
+
+    def assert_unchanged(self, before, status, body, expected):
+        self.assertEqual(status, expected, body)
+        self.assertEqual(self.state(), before)
+
+    def malformed(self):
+        """(name, after) pairs: one files write each, whose task the indices cannot be derived from."""
+        at = "2026-12-10T00:00:07+00:00"
+        no_repo = step(self.first, at)
+        no_repo["pr"] = [{"url": "https://github.com/o/r/pull/1", "number": 1}]
+        no_owner = step(self.first, at)
+        del no_owner["owner"]
+        return [("owner int", step(self.first, at, owner=5)), ("owner null", step(self.first, at, owner=None)),
+                ("owner removed", no_owner), ("topic int", step(self.first, at, topic=7)),
+                ("attempts dict", step(self.first, at, attempts={"number": 1})), ("pr without repo", no_repo),
+                ("attempt number text", step(self.first, at, attempts=[{"number": "1", "pane": "w1:p2"}])),
+                ("history entry text", {**step(self.first, at), "history": self.first["history"] + ["x"]})]
+
+    def test_n1_a_malformed_task_is_422_never_500_by_event_and_by_snapshot(self):
+        before = self.state()
+        for name, bad in self.malformed():
+            for fallback in (False, True):
+                with self.subTest(case=name, fallback=fallback):
+                    status, body = call(self.store, "control", CONTROLLER_ARN, mirror(self.first, bad), fallback)
+                    self.assert_unchanged(before, status, body, 422)
+                    self.assertEqual(body["error"], "rejected")
+
+    def test_n1_a_malformed_new_task_is_422(self):
+        for name, bad in self.malformed():
+            if name.startswith("owner"):
+                continue   # the actor is the new task's owner: the handler judges it before the kernel
+            bad = {**bad, "id": "fedcba9876543210"}
+            with self.subTest(case=name):
+                status, body = call(self.store, "control", CONTROLLER_ARN, mirror(None, bad, "new"))
+                self.assertEqual((status, body.get("error")), (422, "rejected"), body)
+                self.assertIsNone(LocalLedger(self.store).head("fedcba9876543210"))
+
+    def test_n3_an_event_cannot_move_the_task_to_another_id(self):
+        before = self.state()
+        other = "bbbbbbbbbbbbbbb2"
+        renamed = step(self.first, "2026-12-10T00:00:07+00:00", id=other)
+        entry = mirror(self.first, renamed)
+        # mirror_request names the task by the after id; the attacker addresses the original task instead.
+        for key in ("arguments", "fallback"):
+            entry[key]["command"]["task_id"] = TASK
+        status, body = call(self.store, "control", CONTROLLER_ARN, entry)
+        self.assert_unchanged(before, status, body, 422)
+        self.assertIsNone(LocalLedger(self.store).head(other))
+
+    def test_n4_an_older_snapshot_never_rolls_the_service_back(self):
+        # Three files states whose writes add no history (ST2 of the review): h0 -> h1 -> h2.
+        h1 = {**self.first, "workspace_mode": "repository", "updated_at": "2026-12-10T00:00:07+00:00"}
+        h2 = {**h1, "workspace_mode": "no_repository", "topic": "Mirror 2", "updated_at": "2026-12-10T00:00:14+00:00"}
+        late = mirror(self.first, h1)    # queued first, delivered last (put back from parked, or clock stepped back)
+        for entry in (late, mirror(h1, h2)):
+            status, body = call(self.store, "control", CONTROLLER_ARN, entry)
+            self.assertEqual(status, 200, body)
+        newest = self.state()
+        self.assertEqual(newest[1], render(h2))
+        # The event itself is a replay now (same request id); its snapshot fallback, with its own id, arrives late.
+        status, body = call(self.store, "control", CONTROLLER_ARN, late, fallback=True)
+        self.assert_unchanged(newest, status, body, 409)
+        self.assertEqual(body["reason"], "mirror_stale")
+
+    def test_n4_a_write_that_never_reached_the_service_is_refused_once_a_later_one_did(self):
+        h1 = {**self.first, "workspace_mode": "repository", "updated_at": "2026-12-10T00:00:07+00:00"}
+        h2 = {**h1, "topic": "Mirror 2", "updated_at": "2026-12-10T00:00:14+00:00"}
+        lost = mirror(self.first, h1)    # parked before it was ever applied
+        later = mirror(h1, h2)
+        status, body = call(self.store, "control", CONTROLLER_ARN, later)
+        self.assertEqual((status, body.get("reason")), (409, "mirror_diverged"), body)
+        status, body = call(self.store, "control", CONTROLLER_ARN, later, fallback=True)   # resync to h2
+        self.assertEqual(status, 200, body)
+        newest = self.state()
+        self.assertEqual(newest[1], render(h2))
+        status, body = call(self.store, "control", CONTROLLER_ARN, lost, fallback=True)
+        self.assert_unchanged(newest, status, body, 409)
+        self.assertEqual(body["reason"], "mirror_stale")
+
+    def test_n5_another_session_cannot_take_a_task_by_naming_itself_the_new_owner(self):
+        before = self.state()
+        stolen = step(self.first, "2026-12-10T00:00:07+00:00", owner=MAC_OWNER)
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                entry = mirror(self.first, stolen, "handoff")
+                entry["arguments"]["command"]["actor"] = entry["fallback"]["command"]["actor"] = MAC_OWNER
+                status, body = call(self.store, "control", MAC_ARN, entry, fallback=fallback)
+                self.assert_unchanged(before, status, body, 422)
+                self.assertEqual(body["error"], "rejected")
+
+
 class MirrorRequestTests(unittest.TestCase):
     def test_no_change_is_no_request(self):
         raw = render(new_task())

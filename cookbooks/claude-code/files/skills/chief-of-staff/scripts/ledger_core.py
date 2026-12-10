@@ -11,6 +11,14 @@ LocalLedger runs read -> plan -> transact and maps the outcome to the closed err
 REQ# put is a replay, a cancelled HEAD condition is Conflict, a cancelled sentinel is re-planned (and then
 rejected with today's message), and busy/throttled/conflicting transactions are retried at most three
 times with jitter. Nothing in setup calls this module yet; M2 wires ledger_store.py to it.
+
+The dual-write mirror (plan_mirror, M6) assumes that the writes of one task reach it in the order the files
+made them: each event applies only to the exact state its before_sha256 names. The order can still break
+(an entry put back from the client's parked outbox, a wall clock that stepped back, since outbox names are
+time ordered), and then only a snapshot could land out of order. So the kernel refuses, as
+Conflict("mirror_stale"), a snapshot whose before or after state the task's event log already passed
+through at an earlier seq: an older snapshot never rolls the service back. A mirror's malformed task is
+Rejected (422), never an internal error.
 """
 
 from dataclasses import dataclass, field
@@ -702,7 +710,26 @@ def plan_mirror(cmd, snap, ctx):
       event: {"at", "changes", "history"} from model.mirror_changes(before, after), or
       snapshot: the whole task after the write, for a task the service lacks or holds in another state.
     An event for a task the service lacks is Rejected("unknown task"); an event whose before is not the
-    service's task is Conflict("mirror_diverged"). The client then resends the snapshot."""
+    service's task is Conflict("mirror_diverged"). The client then resends the snapshot.
+
+    Ordering: the files' states of one task form a chain, and the client sends the writes of one task in the
+    order it made them (ledger_client's outbox order). A snapshot can still arrive late: a parked entry put
+    back into the outbox, or a wall clock that stepped back between two writes. So a snapshot for a task the
+    service holds is refused with Conflict("mirror_stale") when its after_sha256 or before_sha256 names a state
+    the service held at an earlier seq than its current one: the service has already moved past that write,
+    and applying it would roll the task back. The event path needs no such check, since it applies only to
+    the exact state named by before_sha256.
+    Shapes: the result must keep the task's id and have the field shapes the indices are derived from
+    (model.mirror_task_violation); anything else is Rejected (422), never an internal error."""
+    try:
+        return _plan_mirror(cmd, snap, ctx)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+        # mirror_task_violation covers the shapes tasks.py writes; a payload it does not foresee still ends as
+        # a refusal of this one request, not as an internal error that the client would resend for ever.
+        raise Rejected(f"the mirrored task does not fit the service ({type(error).__name__})") from None
+
+
+def _plan_mirror(cmd, snap, ctx):
     p = cmd.payload
     after_sha, before_sha, source = p.get("after_sha256"), p.get("before_sha256"), p.get("source")
     if not isinstance(after_sha, str) or not model.SHA256.fullmatch(after_sha):
@@ -729,6 +756,11 @@ def plan_mirror(cmd, snap, ctx):
             raise Rejected(f"a mirror snapshot exceeds {MIRROR_SNAPSHOT_LIMIT} bytes")
         if snapshot.get("id") != cmd.task_id or model.task_digest(snapshot) != after_sha:
             raise Rejected("the mirror snapshot is not the task named by after_sha256")
+        if head is not None:
+            held, now_sha = _states_held(snap.events(cmd.task_id)), model.task_digest(current)
+            for digest in (after_sha, before_sha):
+                if digest is not None and digest != now_sha and digest in held:
+                    raise Conflict(seq, "mirror_stale")
         if head is None:
             events = _mirror_events(cmd, snapshot, snapshot.get("created_at") or ctx.at, source)
         else:
@@ -753,10 +785,29 @@ def plan_mirror(cmd, snap, ctx):
         after = model.apply(after, item)
     if model.task_digest(after) != after_sha:
         raise Rejected("the mirror does not reproduce the files")
+    if after.get("id") != cmd.task_id:
+        raise Rejected("a mirror may not change the task's id")
+    problem = model.mirror_task_violation(after)
+    if problem:
+        raise Rejected(problem)
     if model.controller_session(after.get("owner") or "") != session:
         raise Rejected("a mirror may not hand a task to another session's controller")
     new_seq = events[-1]["seq"]
     response = {**response, "seq": new_seq, "applied": True}
+    return _mirror_writes(cmd, snap, ctx, head, current, after, events, seq, new_seq, response)
+
+
+def _states_held(events):
+    """{digest: seq} of every state the task's event log passed through before its current (last) one."""
+    projection, held = {}, {}
+    for event in sorted(events, key=lambda row: row["seq"])[:-1]:
+        projection = model.apply(projection, event)
+        held[model.task_digest(projection)] = event["seq"]
+    return held
+
+
+def _mirror_writes(cmd, snap, ctx, head, current, after, events, seq, new_seq, response):
+    """The WriteSet of a checked mirror: HEAD, its events, REQ#, the owned indices, sentinels and the feed."""
     ops, roles = [], {}
 
     def add(role, op):
