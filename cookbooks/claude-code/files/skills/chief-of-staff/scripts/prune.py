@@ -63,8 +63,6 @@ PATH_TOKEN = re.compile(r"(?:~|\.{1,2})?/[^\s'\"`<>()\[\]{},;|*]+"
                         r"|(?<![A-Za-z0-9_.@+-])[A-Za-z0-9_.@+-]+/[^\s'\"`<>()\[\]{},;|*]+")
 CITE_SUFFIX = re.compile(r"(?::\d+(?:[-:]\d+)*|#L\d+(?:-L?\d+)?)$")
 SPACE_MARGIN = 2 * 1024 ** 3
-# How many directory levels below a root the borrowed-object scan descends (0 = no limit).
-BORROW_DEPTH = 6
 TREES_AFTER_DAYS = 7  # owner decision Q7: worker trees go seven days after the task ends
 
 
@@ -105,82 +103,47 @@ def live_cwds():
     return cwds or None
 
 
-def git_dirs_in(directory):
-    """Git directories one directory holds, or None when it is no repository root.
-
-    A `.git` directory, a `.git` file (a linked worktree or submodule checkout: its
-    git directory is read where the main repository is), or a bare repository.
-    """
-    git_dir = directory / ".git"
-    if git_dir.is_dir():
-        return [git_dir]
-    if git_dir.exists():
-        return []
-    if (directory / "HEAD").is_file() and (directory / "objects").is_dir():
-        return [directory]
-    if directory.name.endswith(".git") and (directory / "config").is_file():
-        return [directory]  # the old `*.git/config` match
-    return None
+def counts_subdirectories(root):
+    """True when a directory's link count is 2 plus its subdirectories (ext4, xfs, tmpfs)."""
+    try:
+        with os.scandir(root) as entries:
+            subdirs = sum(entry.is_dir(follow_symlinks=False) for entry in entries)
+        return os.lstat(root).st_nlink == 2 + subdirs
+    except OSError:
+        return False
 
 
-def sharing_files(git_dir):
-    """Files under one git directory that name another repository's objects."""
-    found = [git_dir / "config", git_dir / "objects" / "info" / "alternates"]
-    pending = [git_dir / "modules"]  # a submodule keeps its own objects/info/alternates
-    while pending:
-        try:
-            with os.scandir(pending.pop()) as entries:
-                for entry in entries:
-                    if entry.is_dir(follow_symlinks=False):
-                        if entry.name == "objects":
-                            found.append(Path(entry.path) / "info" / "alternates")
-                        else:
-                            pending.append(Path(entry.path))
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-    return found
-
-
-def borrowed_object_dirs(root, depth=BORROW_DEPTH):
+def borrowed_object_dirs(root):
     """Object directories other repositories under root depend on, with the reason.
 
     Two ways to depend on another repository's objects: objects/info/alternates
     (a `git clone --shared`), and a partial clone whose promisor remote is a local
     path, which fetches missing blobs from it on demand.
 
-    The walk reads directories, not every file: it stops at a repository (its git
-    directory is read, its work tree is not), skips node_modules, and goes at most
-    `depth` levels below root (0 = no limit). Returns None when a directory cannot be read.
+    The files that can say so are named */objects/info/alternates and *.git/config.
+    A directory with no subdirectories (link count 2) can hold one only when it is
+    named `info` or ends in `.git`, so every other leaf directory is pruned without
+    being opened: the plain trees that fill the state root are never listed. The prune
+    is used only where the link count means what it says (counts_subdirectories).
     """
-    borrowed, unreadable = {}, []
-    pending = [(Path(root), 0)]
-    try:
-        while pending:
-            directory, level = pending.pop()
-            try:
-                repos = git_dirs_in(directory)
-                if repos is not None:
-                    for git_dir in repos:
-                        for path in sharing_files(git_dir):
-                            note_sharing(path, borrowed)
-                    continue
-                if depth and level >= depth:
-                    continue
-                with os.scandir(directory) as entries:
-                    for entry in entries:
-                        if entry.name != "node_modules" and entry.is_dir(follow_symlinks=False):
-                            pending.append((Path(entry.path), level + 1))
-            except (FileNotFoundError, NotADirectoryError):
-                continue  # removed mid-walk
-            except PermissionError:
-                # Git cannot read a directory the owner cannot search either, so it
-                # lends and borrows nothing through it; `find` failed the whole scan here.
-                unreadable.append(str(directory))
-    except OSError:
+    leaf = ["-o", "(", "-links", "2", "!", "-name", "info", "!", "-name", "*.git", ")"]
+    for _ in range(2):  # a directory removed mid-walk fails find once
+        proc = subprocess.run([
+            "find", str(root),
+            "(", "-name", "node_modules", "-o", "-path", "*/objects/pack",
+            "-o", "-path", "*/objects/[0-9a-f][0-9a-f]",
+            *(leaf if counts_subdirectories(root) else []), ")", "-type", "d", "-prune",
+            "-o", "-type", "f", "(",
+            "-path", "*/objects/info/alternates", "-o", "-path", "*.git/config",
+            ")", "-print",
+        ], capture_output=True, text=True)
+        if proc.returncode == 0:
+            break
+    else:
         return None
-    if unreadable:
-        print(f"borrowed-object scan skipped {len(unreadable)} unreadable directories "
-              f"(first: {unreadable[0]})", file=sys.stderr)
+    borrowed = {}
+    for name in proc.stdout.splitlines():
+        note_sharing(Path(name), borrowed)
     return borrowed
 
 
@@ -1464,9 +1427,6 @@ def parser():
     cli.add_argument("--keep-small-bytes", type=int, default=KEEP_SMALL, metavar="BYTES",
                      help="Also keep every regular file this small in a tree that goes "
                           "(outside .git, node_modules and target); 0 keeps only cited files")
-    cli.add_argument("--borrow-depth", type=int, default=BORROW_DEPTH, metavar="LEVELS",
-                     help="Directory levels below the state root searched for repositories that "
-                          "borrow objects (0 = no limit; slow on a root with large old task trees)")
     cli.add_argument("--inventory", type=Path, metavar="DIR",
                      help="Dry run against a frozen copy: tree listings in DIR (no --apply)")
     cli.add_argument("--verbose", action="store_true", help="Print every path, not only counts")
@@ -1478,8 +1438,6 @@ def main():
     args = cli.parse_args()
     if bool(args.task_ids) == args.terminal:
         cli.error("give task IDs or --terminal, not both")
-    if args.borrow_depth < 0:
-        cli.error("--borrow-depth must be zero or more")
     if args.unsaved_after_days < 0 or args.trees_after_days < 0 or args.keep_small_bytes < 0:
         cli.error("--unsaved-after-days, --trees-after-days and --keep-small-bytes must be zero or more")
     if args.inventory and args.apply:
@@ -1499,10 +1457,10 @@ def main():
         return 0
     disk = Inventory(args.inventory.resolve(), root) if args.inventory else Disk()
     cwds = live_cwds()
-    borrowed = borrowed_object_dirs(root, args.borrow_depth)
+    borrowed = borrowed_object_dirs(root)
     base = work_base()
     if borrowed is not None and not disk.frozen and base.is_dir() and not inside(base, root):
-        lent = borrowed_object_dirs(base, args.borrow_depth)
+        lent = borrowed_object_dirs(base)
         borrowed = None if lent is None else {**lent, **borrowed}
     if cwds is None or borrowed is None:
         what = ("process working directories" if cwds is None
