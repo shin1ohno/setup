@@ -4,6 +4,8 @@ The same cases run unchanged against LocalLedger(SqliteItemStore) and LocalLedge
 DynamoDB Local. The DynamoDB fixture runs when COS_LEDGER_DYNAMODB_ENDPOINT names a reachable endpoint
 (CI job cos-ledger-conformance); otherwise it is skipped with the reason printed. The SQLite fixture runs
 with socket connections disabled, so the whole suite also proves the SQLite backend uses no network.
+WorkConfigSqliteConformance runs it once more on the item store of the SqliteStore that ledger_store.open()
+selects from a work-boundary client config (step M4w), the way work-pro opens its ledger.
 """
 
 import json
@@ -19,6 +21,8 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ledger_model as model  # noqa: E402
+import ledger_store  # noqa: E402
+import sqlite_store  # noqa: E402
 from ledger_core import Command, Fact, LocalLedger, plan_fact, context  # noqa: E402
 from ledger_import import Importer  # noqa: E402
 from ledger_model import Conflict, Rejected, SecretDetected, Unavailable  # noqa: E402
@@ -679,6 +683,24 @@ class SqliteConformance(ConformanceCases, unittest.TestCase):
         store = SqliteItemStore(Path(self.directory.name) / "ledger.sqlite3", clock=self.clock)
         self.addCleanup(store.close)
         return store
+
+
+class WorkConfigSqliteConformance(SqliteConformance):
+    """The suite on the store a work-boundary client config selects through ledger_store.open() (M4w)."""
+
+    def make_store(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        base = Path(self.directory.name)
+        root = base / "chief-of-staff"
+        config = base / "config.json"
+        config.write_text(json.dumps({"schema": 1, "boundary": "work", "backend": "sqlite",
+                                      "path": str(base / "cos-ledger" / "ledger.sqlite3"), "ledger_root": str(root)}))
+        store = ledger_store.open(root, client_config=config)
+        self.assertIsInstance(store, sqlite_store.SqliteStore)
+        self.addCleanup(store.close)
+        store.items.clock = self.clock   # the suite moves time through its own clock (ttl, feed windows)
+        return store.items
 
 
 REASON = _endpoint_reason()
