@@ -40,7 +40,9 @@ class RegistryTests(unittest.TestCase):
                    "inbox-ack", "new", "project-set", "linear-state", "group-reconcile", "group-restore",
                    "group-settle", "workspace", "interruption-inspect", "reconcile-start", "recover-start",
                    "continuation-plan", "helper", "helper-open", "helper-delegate", "helper-start",
-                   "launch-command"}
+                   "launch-command",
+                   # Reads hc and task files only; main() dispatches it before any lock (no ledger write).
+                   "retirable"}
         missing = sorted(name for name in names - readers if name not in model.EVENT_TYPES)
         self.assertEqual(missing, [])
 
