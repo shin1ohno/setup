@@ -1,5 +1,41 @@
 # TODO
 
+## es env regeneration stops on the missing elastalert-password (Medium)
+
+- **Failure class**: a role or script lists a secret that was never created in
+  SSM, and the consumer runs under `set -e`.
+  cookbooks/lxc-elasticsearch/files/generate_env.sh:39 calls
+  `fetch_ssm "/monitoring/elastic/elastalert-password"` inside a command
+  substitution; `fetch_ssm` returns 1 on a missing parameter (line 26), so the
+  script exits at that line before it writes the env file. `aws ssm
+  describe-parameters` with prefix `/monitoring/elastic/` (2026-12-12) lists 23
+  names and `elastalert-password` is not one of them, while
+  roles/elasticsearch-node/role.json:65 and bootstrap-init.sh:70,545 expect it.
+- **Why**: whether a regenerated env on es-0/1/2 actually aborts is unverified;
+  the elastalert_writer user is created from this value, so a fresh bootstrap
+  would also need it.
+- **First step**: read the live env file on es-0 (`grep -c ELASTALERT_PASSWORD`,
+  shape only) and the cookbook gate that runs generate_env.sh (default.rb near
+  line 437) to see whether it runs on every converge; then either create the
+  SSM parameter (owner) or drop the line and the bootstrap-init.sh use. The
+  home-monitor matrix change that lists the es-* reads (branch
+  fix/fleet-access-matrix-drift) leaves this name out on purpose.
+
+## Roles still declare /host-registry/devices after fleet_sd.rb stopped reading it (Low)
+
+- **Failure class**: a declared read that no code path performs any more.
+  fleet_sd.rb stopped reading /host-registry/devices in cb64631f (2026-12-08)
+  and the last CloudTrail read by the monitoring principal is
+  2026-12-10T06:42Z, but roles/observability-stack/role.json:95 (and
+  roles/dev-workstation/role.json:55, roles/pve-hypervisor/role.json:70) still
+  list it under secrets.fleet. bin/doctor:112 and bin/fleet-plan:572 still read
+  it as operator tooling.
+- **Why**: the role-declared reads feed the home-monitor access matrix and the
+  seed check, so a stale declaration makes a re-seed check a name nothing needs.
+- **First step**: run `git grep -n "host-registry/devices" -- cookbooks lib bin`
+  per role, remove the declaration from the roles whose cookbooks no longer
+  read it, and keep it where bin/ tooling runs under that role.
+
 ## The ledger journal can land in the caller's working directory (Low)
 
 - **Failure class**: `ledger_store.directory_fd(path, create=True)` creates
