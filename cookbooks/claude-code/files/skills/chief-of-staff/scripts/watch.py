@@ -214,8 +214,12 @@ def watched_attempts(store, owner):
     current (one `changes` request per poll when nothing changed), and feed-<controller>.json in the client
     state records the source, with stale: true when the files had to answer. Otherwise, and whenever the
     service cannot answer, the files are scanned as before. `status` never calls this: the hooks run it and
-    must not wait on the network."""
-    reads = ledger_store.remote_reads(store.root) if type(store) is ledger_store.FileStore else None
+    must not wait on the network. A client config that turns unreadable or invalid while the watcher runs
+    leaves it on the files, as before M7 (the other commands report the bad config)."""
+    try:
+        reads = ledger_store.remote_reads(store.root) if type(store) is ledger_store.FileStore else None
+    except (ledger_store.ConfigError, OSError):
+        reads = None
     if reads is None:
         return live_attempts(store, owner)
     ids = [path.name for path in store.task_dirs()]

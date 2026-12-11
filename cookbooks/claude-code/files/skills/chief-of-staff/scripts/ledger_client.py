@@ -53,6 +53,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -912,8 +913,19 @@ class Mirror:
 #     fetched stays cached for the next read);
 #   - the feed cursor is older than the feed keeps (2 days: `changes` answers refresh): the cache is dropped;
 #   - the service answers anything unexpected.
-# A task the service does not know (never mirrored: the kernel refuses an ownerless task, for one) is left out
-# of the answer and listed in RemoteReads.missing; the callers read that task alone from its file.
+# Every record is checked against its task.json before it is served (the files are authoritative, and the
+# service can be behind them with an empty outbox: a process killed between the files write and Outbox.put, a
+# mirror error that Mirror.task_saved swallows, an out-of-band edit or restore; or ahead of them). A record
+# fetched from the service is cached only when it equals the file's parsed content, together with the file's
+# fingerprint (dev, inode, size, mtime_ns, ctime_ns, from fstat of the descriptor that read it); a cached record
+# is served only while a no-follow lstat of task.json still gives that fingerprint, else it is fetched and
+# compared again. A task whose file differs from the service, cannot be parsed or is not a regular file is left
+# out of the answer and listed in RemoteReads.missing (and .diverged); so is a task the service does not know
+# (never mirrored: the kernel refuses an ownerless task, for one). The callers read those tasks from their
+# files, so every answer equals the files' answer.
+# The cache directories are plain 0700 directories checked with lstat: a link or other file there makes the
+# read fall back (reason "cache") and nothing is removed, created or chmodded through it; entries are opened
+# with O_NOFOLLOW, and only names of the cache's own shape are ever removed.
 # Each read records its source in <state>/reads.json ({"last": ..., "commands": {<command>: ...}}). watch.py
 # run also writes feed-<controller>.json, which the hooks read (hooks/cos-watch-status.rb) without starting a
 # process or touching the network.
@@ -923,6 +935,8 @@ READ_CALL_TIMEOUT = 0.5       # one read request: answered within this or abando
 READ_BUDGET = 1.0             # one read, all of its requests: within this or the files answer it
 READ_CACHE = "read-cache"
 FEED_PAGES = 4                # `changes` calls per read before it gives up catching up
+READ_ENTRY_LIMIT = 4 * 1024 * 1024   # a cache entry or task.json larger than this is not read here
+CACHE_NAME = re.compile(r"\.?[0-9a-f]{16}\.json(\.[A-Za-z0-9_]+)?")   # an entry or its _write_cache temp file
 
 
 class ReadFallback(Exception):
@@ -956,6 +970,59 @@ def feed_file_name(owner):
     return "feed-" + controller_file_name(owner)[len("status-"):]
 
 
+def plain_private_dir(path):
+    """path as a plain 0700 directory, created if absent; ReadFallback("cache") when it is a link or anything
+    else. Checked with lstat, so nothing is created or chmodded through a link."""
+    path = Path(path)
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(path, 0o700)
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode):
+        raise ReadFallback("cache", f"{path} is not a plain directory")
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        os.chmod(path, 0o700)   # a real directory (lstat above), not a link target
+    return path
+
+
+def read_plain(path, limit=READ_ENTRY_LIMIT):
+    """(bytes, fingerprint) of a regular file opened without following a link; None for anything else."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            return None
+        data = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+    if len(data) > limit:
+        return None
+    return data, fingerprint(after)
+
+
+def fingerprint(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def lstat_fingerprint(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return fingerprint(info) if stat.S_ISREG(info.st_mode) else None
+
+
+def read_plain_json(path, default=None):
+    found = read_plain(path)
+    if found is None:
+        return default
+    try:
+        return json.loads(found[0].decode("utf-8"))
+    except ValueError:
+        return default
+
+
 def _write_cache(path, data):
     """Atomic 0600 write without fsync: a torn cache file is only re-fetched."""
     path = Path(path)
@@ -984,8 +1051,9 @@ class RemoteReads:
         self.remote_factory = remote_factory or (lambda: open_remote(config))
         self.remote = None
         self.clock, self.now, self.budget, self.call_timeout = clock, now, budget, call_timeout
+        self.root = ledger_root(config)
         self.calls = 0
-        self.missing = []
+        self.missing, self.diverged = [], []
         self.last = None
 
     def identity(self):
@@ -1007,7 +1075,7 @@ class RemoteReads:
         record = {"controller": owner, "at": self.now(), "source": last.get("source"), "reason": last.get("reason"),
                   "stale": last.get("source") != "remote"}
         with contextlib.suppress(Exception):
-            private_dir(self.state)
+            self._state_dir()
             _write_cache(self.state / feed_file_name(owner), record)
         return record
 
@@ -1023,7 +1091,7 @@ class RemoteReads:
     def _read(self, command, work):
         started = self.clock()
         deadline = started + self.budget
-        self.calls, self.missing = 0, []
+        self.calls, self.missing, self.diverged = 0, [], []
         outcome = {"command": command, "source": "remote", "reason": None, "detail": None}
         try:
             if not self.breaker.allows():
@@ -1034,7 +1102,8 @@ class RemoteReads:
                 if self.remote is None:
                     self.remote = self.remote_factory()
                 result = work(deadline)
-            outcome.update(count=len(result), missing=len(self.missing), missing_ids=self.missing[:20])
+            outcome.update(count=len(result), missing=len(self.missing), missing_ids=self.missing[:20],
+                           diverged=len(self.diverged), diverged_ids=self.diverged[:20])
             return result
         except ReadFallback as fallback:
             outcome.update(source="files", reason=fallback.reason, detail=fallback.detail)
@@ -1054,8 +1123,8 @@ class RemoteReads:
             outcome.update(at=self.now(), ms=round((self.clock() - started) * 1000, 1), calls=self.calls)
             self.last = outcome
             with contextlib.suppress(Exception):
-                private_dir(self.state)
-                record = read_json(self.state / "reads.json", {}) or {}
+                self._state_dir()
+                record = read_plain_json(self.state / "reads.json", {}) or {}
                 commands = record.get("commands") if isinstance(record.get("commands"), dict) else {}
                 commands[str(command)] = outcome
                 _write_cache(self.state / "reads.json", {"last": outcome, "commands": commands})
@@ -1064,7 +1133,9 @@ class RemoteReads:
     def _locked(self, deadline):
         """flock on the cache; ReadFallback("busy") when another read holds it past the deadline."""
         import fcntl
-        private_dir(self.cache / "tasks")
+        self._state_dir()
+        plain_private_dir(self.cache)
+        plain_private_dir(self.cache / "tasks")
         descriptor = os.open(self.cache / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             while True:
@@ -1079,17 +1150,30 @@ class RemoteReads:
         finally:
             os.close(descriptor)
 
+    def _state_dir(self):
+        """The client state directory: created 0700 like the mirror's (private_dir) when absent, and a link
+        there is refused rather than followed."""
+        if not os.path.lexists(self.state):
+            private_dir(self.state)
+        if os.path.islink(self.state) or not self.state.is_dir():
+            raise ReadFallback("cache", f"{self.state} is not a plain directory")
+        return self.state
+
     def _entry(self, task_id):
         return self.cache / "tasks" / (task_id + ".json")
 
     def _drop_all(self):
-        for name in os.listdir(self.cache / "tasks"):
-            with contextlib.suppress(FileNotFoundError):
-                (self.cache / "tasks" / name).unlink()
+        """Empty the cache: only names of its own shape (entries and their temporary files), never following a
+        link (unlink removes the link itself)."""
+        folder = plain_private_dir(self.cache / "tasks")
+        for name in os.listdir(folder):
+            if CACHE_NAME.fullmatch(name):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(folder / name)
 
     def _feed(self, deadline):
         """Bring the cache up to the feed: drop the tasks it names, then save the cursor."""
-        meta = read_json(self.cache / "cursor.json", {}) or {}
+        meta = read_plain_json(self.cache / "cursor.json", {}) or {}
         identity = self.identity()
         cursor = meta.get("cursor") if meta.get("identity") == identity else None
         if cursor is None:
@@ -1127,19 +1211,37 @@ class RemoteReads:
             if not TASK_ID.fullmatch(task_id):   # a directory the files list but no task id names: its file
                 self.missing.append(task_id)
                 continue
-            entry = read_json(self._entry(task_id))
+            path = self.root / task_id / "task.json"
+            entry = read_plain_json(self._entry(task_id))
             task = entry.get("task") if isinstance(entry, dict) else None
+            if (isinstance(task, dict) and task.get("id") == task_id and entry.get("file") is not None
+                    and entry.get("file") == lstat_fingerprint(path)):
+                found[task_id] = task   # verified equal to this very file when cached
+                continue
+            try:
+                task = self._call("task", deadline, task_id=task_id)
+            except model.Rejected as error:
+                if "unknown task" not in str(error):
+                    raise
+                self.missing.append(task_id)
+                continue
             if not isinstance(task, dict) or task.get("id") != task_id:
-                try:
-                    task = self._call("task", deadline, task_id=task_id)
-                except model.Rejected as error:
-                    if "unknown task" not in str(error):
-                        raise
-                    self.missing.append(task_id)
-                    continue
-                if not isinstance(task, dict) or task.get("id") != task_id:
-                    raise ReadFallback("error", "the service answered another task")
-                _write_cache(self._entry(task_id), {"task": task})
+                raise ReadFallback("error", "the service answered another task")
+            local = read_plain(path)
+            try:
+                parsed = json.loads(local[0].decode("utf-8")) if local is not None else None
+                # Equal content and key order: the readers print records as they parse them.
+                same = parsed == task and json.dumps(parsed, ensure_ascii=False) == json.dumps(task, ensure_ascii=False)
+            except ValueError:
+                same = False
+            if not same:
+                # The files and the service disagree (or the file is not a readable task): the file answers.
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(self._entry(task_id))
+                self.missing.append(task_id)
+                self.diverged.append(task_id)
+                continue
+            _write_cache(self._entry(task_id), {"task": task, "file": local[1]})
             found[task_id] = task
         return found
 
@@ -1178,14 +1280,16 @@ def reads_cli(args):
         return {"source": "remote", "tasks": found, "missing": reads.missing}, 0
     if args.action == "warm":
         return {"source": "remote", "tasks": len(found), "calls": reads.calls}, 0
-    report = parity(root, found)
+    report = parity(root, found, reads.diverged)
     report["missing"] = reads.missing
     return report, 0 if report["equal"] else 1
 
 
-def parity(root, found):
-    """The parity check of M7: the remote records of every task equal its task.json (parsed, key order too)."""
+def parity(root, found, diverged=()):
+    """The parity check of M7: the remote records of every task equal its task.json (parsed, key order too).
+    diverged: the tasks whose service record the read itself found unequal to the file (never served)."""
     differ = []
+    diverged = set(diverged)
     for task_id in task_ids(root):
         path = Path(root) / task_id / "task.json"
         if path.is_symlink() or not path.is_file():   # never open a FIFO or follow a link
@@ -1196,6 +1300,9 @@ def parity(root, found):
             local = json.loads(text)
         except (OSError, ValueError):
             differ.append({"task": task_id, "why": "unreadable file"})
+            continue
+        if task_id in diverged:
+            differ.append({"task": task_id, "why": "diverged"})
             continue
         if task_id not in found:
             differ.append({"task": task_id, "why": "missing"})
