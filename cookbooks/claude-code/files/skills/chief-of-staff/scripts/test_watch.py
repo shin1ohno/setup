@@ -702,5 +702,77 @@ class HookSuiteTest(unittest.TestCase):
         self.assertRegex(result.stdout, r"passed=\d+ failed=0")
 
 
+
+# ---------------------------------------------------------------------------------------------------------
+# The same cases against remote-inproc (ledger design 13, M7): the client config selects "reads": "remote",
+# every task.json is mirrored into the in-process service before watch.py runs (as the dual write does), and
+# each `run` must have read its live set through the read function (reads.json), not fallen back to files.
+
+class RemoteInproc:
+    status_reads_nothing = False
+
+    def setUp(self):
+        super().setUp()
+        import test_ledger_reads
+        folder = self.base / "service"
+        folder.mkdir(mode=0o700)
+        self.service = test_ledger_reads.Service(folder, self.state)
+        self.env.update(self.service.env())
+
+    def check_read(self):
+        """The read function answered; a fixture the kernel refuses to mirror (two attempts in one pane, say)
+        is unknown to it, and only that task was read from its file."""
+        read = self.service.reads("watch")
+        self.assertIsNotNone(read, "watch.py run read nothing through the service")
+        if self.service.parked():   # a refused change to a task the service holds: the files answer
+            self.assertEqual((read["source"], read["reason"]), ("files", "outbox"), read)
+        else:
+            refused = {name for name in self.service.refused if (self.state / name / "task.json").exists()}
+            self.assertEqual((read["source"], read["reason"], read["missing"] - read["diverged"]),
+                             ("remote", None, len(refused)), read)
+        feed = json.loads((self.service.client_state / ("feed-" + OWNER.replace(":", "_").replace("#", "_")
+                                                        + ".json")).read_text())
+        self.assertEqual((feed["controller"], feed["stale"]), (OWNER, read["source"] != "remote"), feed)
+
+    def run_watch(self, *extra, **options):
+        self.service.sync()
+        result = super().run_watch(*extra, **options)
+        self.check_read()
+        return result
+
+    def start(self):
+        self.service.sync()
+        process = super().start()
+        self.check_read()
+        return process
+
+    def status(self, *extra):
+        self.service.sync()
+        before = (self.service.client_state / "reads.json").read_bytes() \
+            if (self.service.client_state / "reads.json").exists() else None
+        result = super().status(*extra)
+        if self.status_reads_nothing:   # no `run` of this case is alive meanwhile
+            after = (self.service.client_state / "reads.json").read_bytes() \
+                if (self.service.client_state / "reads.json").exists() else None
+            self.assertEqual(after, before, "watch.py status never reads through the service")
+        return result
+
+
+class RemoteInprocRunWakeTest(RemoteInproc, RunWakeTest):
+    pass
+
+
+class RemoteInprocPullRequestWindowTest(RemoteInproc, PullRequestWindowTest):
+    pass
+
+
+class RemoteInprocRunRecordTest(RemoteInproc, RunRecordTest):
+    pass
+
+
+class RemoteInprocStatusTest(RemoteInproc, StatusTest):
+    status_reads_nothing = True
+
+
 if __name__ == "__main__":
     unittest.main()

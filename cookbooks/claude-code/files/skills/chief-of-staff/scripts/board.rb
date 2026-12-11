@@ -25,6 +25,16 @@
 # served. Pull request state comes from `gh pr view` on a background thread,
 # cached PR_TTL seconds per URL; without gh (or with --no-gh) a PR is a link.
 #
+# Remote reads (design 13, M7): when the ledger client config
+# (~/.config/cos-ledger/config.json, $COS_LEDGER_CONFIG) has backend "dual",
+# "reads": "remote" and names this root as its ledger_root, the task records
+# come from `python3 ledger_client.py reads snapshot` (the read function through
+# its feed-kept read cache; no SigV4 in Ruby), bounded by READ_TIMEOUT. Any
+# failure, timeout or a snapshot that the files had to answer means the
+# task.json files are read as before; a task the service does not know is
+# read from its file. Worker files (inbox, state, checklist)
+# stay files until M8.
+#
 # Every string in the ledger, the inbox, the worker state files and the
 # checklist is worker- or controller-derived data. The page builds its DOM with
 # textContent only; the snapshot embeds the JSON with <, > and & escaped.
@@ -50,6 +60,9 @@ module Board
   TRACE_BIN_SECONDS = 5 * 60
   TIMELINE_LIMIT = 200
   INBOX_LIMIT = 400
+  READ_TIMEOUT = 3.0
+  READ_OUTPUT_CAP = 256 * 1024 * 1024
+  CLIENT_CONFIG = "~/.config/cos-ledger/config.json"
 
   TASK_ID = /\A[0-9a-f]{16}\z/
   NONCE = /\A[0-9a-f]{16}\z/
@@ -728,10 +741,66 @@ module Board
     [target_text, location, state].reject(&:empty?).join("; ")
   end
 
+  # The output of argv, or nil on a non-zero exit, more than seconds or more than cap bytes.
+  def capture(argv, seconds, cap)
+    reader, writer = IO.pipe
+    pid = Process.spawn(*argv, in: File::NULL, out: writer, err: File::NULL, pgroup: true)
+    writer.close
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+    output = +""
+    loop do
+      remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      return nil if remaining <= 0
+      next unless reader.wait_readable(remaining)
+
+      chunk = reader.read_nonblock(1 << 20, exception: false)
+      break if chunk.nil?
+      next if chunk == :wait_readable
+
+      output << chunk
+      return nil if output.bytesize > cap
+    end
+    _, status = Process.wait2(pid)
+    pid = nil
+    status.success? ? output : nil
+  ensure
+    reader&.close
+    if pid
+      begin
+        Process.kill("KILL", -pid)
+        Process.wait(pid)
+      rescue SystemCallError
+        nil
+      end
+    end
+  end
+
+  # {id => task record} from the read function when the client config selects
+  # remote reads for this root; nil (read the task.json files) otherwise.
+  def remote_tasks(root, env = ENV)
+    path = File.expand_path(env["COS_LEDGER_CONFIG"].to_s.empty? ? CLIENT_CONFIG : env["COS_LEDGER_CONFIG"])
+    config = JSON.parse(File.read(path, 1 << 20))
+    return nil unless config.is_a?(Hash) && config["reads"] == "remote" && config["backend"] == "dual"
+
+    named = File.realpath(File.expand_path(config["ledger_root"] || LedgerStore::DEFAULT_ROOT))
+    return nil unless named == File.realpath(root)
+
+    script = File.join(__dir__, "ledger_client.py")
+    output = capture(["python3", "-B", "-E", "-s", script, "reads", "snapshot", "--root", named],
+                     READ_TIMEOUT, READ_OUTPUT_CAP)
+    data = output && JSON.parse(output.force_encoding("UTF-8"))
+    return nil unless data.is_a?(Hash) && data["source"] == "remote" && data["tasks"].is_a?(Hash)
+
+    data["tasks"]
+  rescue StandardError
+    nil
+  end
+
   def board(store, prs, now: Time.now.utc)
     rows = []
     errors = []
     registry = {}
+    remote = remote_tasks(store.root)
     begin
       saved = read_json(store.root_file("worker-spaces.json"), LIMITS[:placement])
       if saved
@@ -752,7 +821,8 @@ module Board
       begin
         raise Unreadable, "task directory is not a real directory" unless real_dir?(files.dir)
 
-        task = read_json(files.record, LIMITS[:task])
+        # A task the service does not know is not in the snapshot: its file answers.
+        task = remote&.key?(name) ? remote[name] : read_json(files.record, LIMITS[:task])
         next if task.nil? # a directory without a ledger record yet
 
         raise Unreadable, "task.json is not an object" unless task.is_a?(Hash)

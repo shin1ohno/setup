@@ -12,12 +12,19 @@
 # owner resolution). For the retirement also when one `hc ls` shows no cos-*
 # terminal whose parent is this hc terminal (own_workers?). Local processes only: watch.py reads the ledger and the
 # caller-context helper asks the local hc/herdr server; nothing goes on the network.
+#
+# Remote reads (ledger design 13, M7): `watch.py status` never asks the ledger service, whatever the
+# client config selects. What the feed-driven `watch.py run` knows about the service it writes to
+# feed-<controller>.json in the client state ($COS_LEDGER_STATE, ~/.local/state/cos-ledger); fetch
+# adds it as data["ledger_feed"] (a local file read, size-capped; absent when the file is), and
+# feed_stale? says whether the files had to answer the watcher's last read.
 
 require "json"
 
 module CosWatchStatus
   TIMEOUT_SECONDS = 5.0
   OUTPUT_CAP_BYTES = 1024 * 1024
+  FEED_CAP_BYTES = 64 * 1024
   SCRIPT = "~/.agents/skills/chief-of-staff/scripts/watch.py"
   COMMAND = "python3 #{SCRIPT} run --owner".freeze
 
@@ -88,9 +95,40 @@ module CosWatchStatus
     return nil unless data["unguarded"].is_a?(Array) && [true, false].include?(data["armed"])
     return nil unless data["unguarded"].all? { |i| i.is_a?(Hash) && i["task"].is_a?(String) }
 
+    feed = feed_status(data["owner"], env)
+    data["ledger_feed"] = feed if feed
     data
   rescue StandardError
     nil
+  end
+
+  def ledger_state_dir(env = ENV)
+    dir = env["COS_LEDGER_STATE"].to_s
+    File.expand_path(dir.empty? ? "~/.local/state/cos-ledger" : dir)
+  end
+
+  # ledger_client.feed_file_name: "feed-" + the owner with every character outside [A-Za-z0-9._-] as "_".
+  def feed_file(owner, env = ENV)
+    name = owner.to_s.gsub(/[^A-Za-z0-9._-]/, "_")
+    File.join(ledger_state_dir(env), "feed-#{name.empty? ? 'unknown' : name}.json")
+  end
+
+  # The watcher's feed record for owner ({"controller", "at", "source", "reason", "stale"}), or nil:
+  # absent, a link, not a regular file, over FEED_CAP_BYTES, not JSON or another controller's.
+  def feed_status(owner, env = ENV)
+    path = feed_file(owner, env)
+    info = File.lstat(path)
+    return nil unless info.file? && info.size <= FEED_CAP_BYTES
+
+    data = JSON.parse(File.binread(path, FEED_CAP_BYTES).force_encoding("UTF-8"))
+    data.is_a?(Hash) && data["controller"] == owner ? data : nil
+  rescue StandardError
+    nil
+  end
+
+  def feed_stale?(data)
+    feed = data.is_a?(Hash) ? data["ledger_feed"] : nil
+    feed.is_a?(Hash) && feed["stale"] == true
   end
 
   # Whether one `hc ls` shows a cos-* terminal whose parent is this hc terminal (review

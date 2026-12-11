@@ -164,9 +164,18 @@ def read_task(store, task_id):
     return store.read_task(task_id)
 
 
-def armed_entries(store):
+def armed_entries(store, remote=False):
     """(task, entry) for every ledger pull request opened through `open`; task files without one are skipped
-    from their bytes, so a sweep over a large ledger parses only the few files that can match."""
+    from their bytes, so a sweep over a large ledger parses only the few files that can match.
+
+    remote (the sweep): when the client config selects remote reads (design 13, M7), the task records come from
+    the read function through ledger_client.RemoteReads (ledger_store.read_tasks; the files answer whenever the
+    service cannot, and a task it does not know is read from its file). Every task is read, not only those of
+    the PR#OPEN index, so a task the service lacks can never hide an overdue pull request from the sweep."""
+    if remote and ledger_store.remote_reads(store.root) is not None:
+        return [(task, entry) for task in ledger_store.read_tasks(store, command="pr-gate-sweep", skip_unreadable=True)
+                if isinstance(task, dict) for entry in task.get("pr") or []
+                if isinstance(entry, dict) and entry.get("deadline_at") and entry.get("head")]
     found = []
     try:
         names = store.task_names()
@@ -472,7 +481,7 @@ def sweep(env, owner=None):
     now = env.now()
     activated = activation_time(store)
     actions = []
-    for task, entry in armed_entries(store):
+    for task, entry in armed_entries(store, remote=True):
         if owner is not None and task.get("owner") != owner:
             continue
         if "merge" in entry or "closed" in entry:

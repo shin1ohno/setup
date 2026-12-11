@@ -76,8 +76,9 @@ def retirement_findings(report, now, outside_hours):
 
 
 def read_tasks(store):
-    """Every task.json under the state directory, any owner; unreadable ones are skipped."""
-    return list(store.iter_tasks(skip_unreadable=True))
+    """Every task.json under the state directory, any owner; unreadable ones are skipped. From the read
+    function when the client config selects remote reads for this root (design 13, M7), else the files."""
+    return ledger_store.read_tasks(store, command="reconcile-scan", skip_unreadable=True)
 
 
 def run_json(*args):
