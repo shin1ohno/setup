@@ -1566,10 +1566,13 @@ class RemoteInproc:
             if service.parked():
                 self.assertEqual((read["source"], read["reason"]), ("files", "outbox"), read)
                 return result
+            # A file caught mid-rewrite differs from the service (diverged) and is read from the file too.
             self.assertEqual(read["source"], "remote", read)
-            self.assertEqual(sorted(read["missing_ids"]), sorted(service.refused & set(read["missing_ids"])), read)
-            self.assertEqual(read["missing"], len({name for name in service.refused
-                                                   if os.path.lexists(Path(root) / name / "task.json")}), read)
+            unknown = set(read["missing_ids"]) - set(read["diverged_ids"])
+            self.assertLessEqual(unknown, service.refused, read)
+            self.assertEqual(read["missing"] - read["diverged"],
+                             len({name for name in service.refused
+                                  if os.path.lexists(Path(root) / name / "task.json")}), read)
         return result
 
 

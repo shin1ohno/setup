@@ -728,7 +728,8 @@ class RemoteInproc:
             self.assertEqual((read["source"], read["reason"]), ("files", "outbox"), read)
         else:
             refused = {name for name in self.service.refused if (self.state / name / "task.json").exists()}
-            self.assertEqual((read["source"], read["reason"], read["missing"]), ("remote", None, len(refused)), read)
+            self.assertEqual((read["source"], read["reason"], read["missing"] - read["diverged"]),
+                             ("remote", None, len(refused)), read)
         feed = json.loads((self.service.client_state / ("feed-" + OWNER.replace(":", "_").replace("#", "_")
                                                         + ".json")).read_text())
         self.assertEqual((feed["controller"], feed["stale"]), (OWNER, read["source"] != "remote"), feed)

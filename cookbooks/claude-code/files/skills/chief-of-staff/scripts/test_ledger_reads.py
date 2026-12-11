@@ -318,7 +318,8 @@ class ParityTest(unittest.TestCase):
             path.write_bytes(original)
         drifted = json.loads(drift.stdout)
         self.assertEqual((drift.returncode, drifted["equal"]), (1, False), drifted)
-        self.assertEqual(drifted["differ"], [{"task": path.parent.name, "why": "content"}])
+        # The read itself finds the service record unequal to the file and never serves it (B1).
+        self.assertEqual(drifted["differ"], [{"task": path.parent.name, "why": "diverged"}])
         save("reads-parity-helper.json", {"equal": report, "negative_control": drifted})
 
 
@@ -449,9 +450,11 @@ def scenario_stale_feed(copy):
     got = copy.run(LIST)
     read = copy.read()
     after = copy.run(LIST)   # the next read refills the cache from the service
+    # Without this fallback the record check (B1) still keeps the data equal to the files: the negative control
+    # fails on the missing fallback (reason), not on the data.
     return {"ok": update["code"] == 0 and got["stdout"] == want["stdout"] and read["reason"] == "stale-feed"
             and after["stdout"] == want["stdout"] and copy.read()["source"] == "remote",
-            "same_as_files": got["stdout"] == want["stdout"], "read": read, "next": copy.read()}
+            "data_equal_to_files": got["stdout"] == want["stdout"], "read": read, "next": copy.read()}
 
 
 def scenario_outbox(copy):
@@ -466,9 +469,107 @@ def scenario_outbox(copy):
     read = copy.read()
     queued = sorted(p.name for p in (copy.client_state / "outbox").glob("*.json"))
     return {"ok": update["code"] == 0 and len(queued) == 1 and got["stdout"] == want["stdout"]
-            and read["reason"] == "outbox", "same_as_files": got["stdout"] == want["stdout"], "read": read,
+            and read["reason"] == "outbox", "data_equal_to_files": got["stdout"] == want["stdout"], "read": read,
             "queued": len(queued)}
 
+
+CRASH_IN_PUT = ("import os, sys\nsys.path.insert(0, sys.argv[1])\nimport ledger_client\n"
+                "ledger_client.Outbox.put = lambda self, entry: os._exit(137)\n")
+
+
+def diverged_answer(copy, task_id, want):
+    got = copy.run(LIST)
+    read = copy.read()
+    return {"ok": (got["code"], got["stdout"]) == (0, want["stdout"]) and read["source"] == "remote"
+            and task_id in read["diverged_ids"], "same_as_files": got["stdout"] == want["stdout"], "read": read}
+
+
+def scenario_crash_before_queue(copy):
+    """B1: tasks.py killed after the task.json write and before Outbox.put: files ahead, outbox empty."""
+    task_id = copy.live_task()   # warm: every task cached with its file fingerprint
+    done = subprocess.run([sys.executable, "-c", CRASH_IN_PUT + dual.DRIVER, str(copy.scripts), "701", "update",
+                           task_id, "--state", "reviewing", "--note", "NOTE-BEFORE-CRASH", "--evidence", "pane"],
+                          env=copy.env, capture_output=True, text=True, timeout=30)
+    queued = sorted(p.name for p in (copy.client_state / "outbox").glob("*.json"))
+    want = copy.files_answer(LIST)
+    result = diverged_answer(copy, task_id, want)
+    result.update(update_exit=done.returncode, queued=len(queued), reviewing_in_files='"reviewing"' in want["stdout"])
+    result["ok"] = result["ok"] and done.returncode == 137 and not queued and result["reviewing_in_files"]
+    return result
+
+
+def scenario_file_edited(copy):
+    """B1: task.json edited out of band (a restore, a hand fix) with an empty outbox."""
+    task_id = copy.live_task()
+    path = copy.root / task_id / "task.json"
+    task = json.loads(path.read_text())
+    task["topic"] = "EDITED IN FILES ONLY"
+    path.write_text(json.dumps(task, indent=2, ensure_ascii=False) + "\n")
+    want = copy.files_answer(LIST)
+    result = diverged_answer(copy, task_id, want)
+    result["ok"] = result["ok"] and "EDITED IN FILES ONLY" in want["stdout"]
+    return result
+
+
+def scenario_service_ahead(copy):
+    """B1 reverse: the service holds a newer record than task.json (a mirror committed, the files restored)."""
+    task_id = copy.live_task()
+    path = copy.root / task_id / "task.json"
+    original = path.read_bytes()
+    newer = dict(json.loads(original), topic="NEWER IN SERVICE")
+    entry = ledger_client.mirror_request(original, (json.dumps(newer, indent=2, ensure_ascii=False) + "\n").encode(),
+                                         "scenario")
+    with mock.patch.dict(os.environ, {"COS_LEDGER_CONFIG": str(copy.config),
+                                      "COS_LEDGER_STATE": str(copy.client_state)}):
+        remote = ledger_client.open_inproc(json.loads(copy.config.read_text()))
+        try:
+            remote.call(entry["function"], entry["op"], **entry["arguments"])
+        finally:
+            remote.store.close()
+    want = copy.files_answer(LIST)
+    result = diverged_answer(copy, task_id, want)
+    result["ok"] = result["ok"] and "NEWER IN SERVICE" not in want["stdout"]
+    return result
+
+
+def scenario_linked_cache(copy):
+    """B3: read-cache/tasks is a link to a directory of precious files: never emptied, chmodded or written."""
+    victim = copy.base / "victim"
+    victim.mkdir()
+    for name in ("task.json", "brief-1.md", "notes.txt", "0123456789abcdef.json"):
+        (victim / name).write_text("precious " + name)
+    os.chmod(victim, 0o755)
+    cache = copy.client_state / "read-cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "tasks").symlink_to(victim)
+    before = {name: (victim / name).read_text() for name in os.listdir(victim)}
+    want = copy.files_answer(LIST)
+    got = copy.run(LIST)
+    read = copy.read()
+    after = {name: (victim / name).read_text() for name in os.listdir(victim)}
+    mode = oct(os.stat(victim).st_mode & 0o777)
+    return {"ok": (got["code"], got["stdout"]) == (0, want["stdout"]) and after == before and mode == "0o755"
+            and read["source"] == "files" and read["reason"] == "cache",
+            "victim_after": sorted(after), "victim_mode": mode, "read": read}
+
+
+def scenario_linked_entry(copy):
+    """B3: a cache entry that is a link (here to a forged record with the right fingerprint) is never served."""
+    task_id = copy.live_task()
+    entry = copy.client_state / "read-cache" / "tasks" / (task_id + ".json")
+    record = json.loads(entry.read_text())
+    record["task"] = dict(record["task"], topic="FORGED THROUGH A LINK")
+    forged = copy.base / "forged.json"
+    forged.write_text(json.dumps(record))
+    entry.unlink()
+    entry.symlink_to(forged)
+    want = copy.files_answer(LIST)
+    got = copy.run(LIST)
+    return {"ok": (got["code"], got["stdout"]) == (0, want["stdout"]) and copy.read()["source"] == "remote",
+            "same_as_files": got["stdout"] == want["stdout"], "read": copy.read()}
+
+
+RECORD_CHECK = ('and entry.get("file") == lstat_fingerprint(path)):', 'and True):')
 
 SCENARIOS = {
     # name: (scenario, file, the fallback's code, its removal)
@@ -482,6 +583,18 @@ SCENARIOS = {
                 "if False:\n                raise ReadFallback(\"breaker\""),
     "stale-feed": (scenario_stale_feed, "ledger_client.py", 'if cursor.get("refresh"):', "if False:"),
     "outbox": (scenario_outbox, "ledger_client.py", "if self.outbox.names() or self.outbox.parked():", "if False:"),
+    # B1: the record check against task.json (a cached record served only while the file keeps its fingerprint;
+    # a fetched one only when it equals the file).
+    "crash-before-queue": (scenario_crash_before_queue, "ledger_client.py", *RECORD_CHECK),
+    "file-edited": (scenario_file_edited, "ledger_client.py", *RECORD_CHECK),
+    "service-ahead": (scenario_service_ahead, "ledger_client.py",
+                      "same = parsed == task and json.dumps(", "same = True or json.dumps("),
+    # B3: link-safe cache directories and entries.
+    "linked-cache": (scenario_linked_cache, "ledger_client.py",
+                     "    if not stat.S_ISDIR(info.st_mode):\n        raise ReadFallback(\"cache\"",
+                     "    if False:\n        raise ReadFallback(\"cache\""),
+    "linked-entry": (scenario_linked_entry, "ledger_client.py",
+                     "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK", "os.O_RDONLY | os.O_NONBLOCK"),
 }
 
 
@@ -536,6 +649,21 @@ class FallbackTest(unittest.TestCase):
     def test_outbox_pending(self):
         self.check("outbox")
 
+    def test_files_ahead_after_a_crash_before_the_outbox_entry(self):
+        self.check("crash-before-queue")
+
+    def test_files_edited_behind_the_mirror(self):
+        self.check("file-edited")
+
+    def test_service_ahead_of_the_files(self):
+        self.check("service-ahead")
+
+    def test_linked_cache_directory_is_never_followed(self):
+        self.check("linked-cache")
+
+    def test_linked_cache_entry_is_never_served(self):
+        self.check("linked-entry")
+
     def test_missing_task_reads_the_files(self):
         copy = Copy(self.ledger, private_tmp(self) / "copy", HERE)
         copy.run(LIST)
@@ -548,6 +676,43 @@ class FallbackTest(unittest.TestCase):
         self.assertEqual((got["code"], got["stdout"]), (0, want["stdout"]))
         self.assertEqual((copy.read()["source"], copy.read()["missing"]), ("remote", 1), copy.read())
         self.assertIn("f" * 16, got["stdout"])
+
+
+def watch_with_config_turning_invalid(ledger, scripts, seconds=6, broken_after=2.0):
+    """watch.py run with reads unset (backend dual); the client config turns invalid while it polls."""
+    good = ledger.config.read_text()
+    process = subprocess.Popen([sys.executable, str(Path(scripts) / "watch.py"), "run", "--owner", OWNER,
+                                "--max-seconds", str(seconds), "--interval", "1"], env=ledger.env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        time.sleep(broken_after)
+        ledger.config.write_text('{"backend": "dual", ')   # torn or hand-broken
+        out, err = process.communicate(timeout=60)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+        ledger.config.write_text(good)
+    return {"exit": process.returncode, "stdout": out[-500:], "stderr": err[-500:]}
+
+
+class WatchConfigTest(unittest.TestCase):
+    """B2: with reads unset, watch.py run keeps polling through a client config that turns invalid (as main)."""
+
+    def test_watch_run_survives_a_config_turning_invalid(self):
+        base = private_tmp(self)
+        ledger = build_ledger(base / "ledger")
+        set_reads(ledger, None)
+        real = watch_with_config_turning_invalid(ledger, HERE)
+        mutant_scripts = mutated_scripts(base / "mutant-code", "watch.py",
+                                         "    except (ledger_store.ConfigError, OSError):\n        reads = None",
+                                         "    except ZeroDivisionError:\n        reads = None")
+        mutant = watch_with_config_turning_invalid(ledger, mutant_scripts)
+        save("watch-config-turns-invalid.json", {"real": real, "negative_control": mutant})
+        self.assertEqual(real["exit"], 0, real)
+        self.assertIn("heartbeat", real["stdout"], real)
+        self.assertNotIn("not valid JSON", real["stderr"], real)
+        self.assertEqual(mutant["exit"], 1, f"the check did not notice the guard removed: {mutant}")
 
 
 # ---------------------------------------------------------------------------------------------------------
