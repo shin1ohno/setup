@@ -30,6 +30,15 @@
 #    profile "default" (design 9.6), and it gets no import timer (systemd; the importer runs on pro-dev).
 # 4. Every other host is a personal Linux host (M5/M6): session name = host name; source_profile nil means
 #    the fleet profile of ssh-keys/files/aws-config.json, which the recipe reads only for personal hosts.
+#
+#   CosLedgerClientBinding.blobs_option(attribute:, existing:, kind:)
+#
+# returns the "blobs" value (M10) the config should hold after the converge, or nil for none (default.rb):
+#   attribute false   nil: the option is removed (the M10 rollback)
+#   attribute nil     existing when it is a Hash: a hand-set option survives the converge (SH1-687); its fields
+#                     are checked by ledger_store.blob_settings at run time, which fails closed
+#   attribute Hash    the attribute, stringified: fields store/dir/limit only, store "local" or "s3", and on
+#                     the work boundary "local" only (s3 sends data to the personal account, design 9.7)
 module ::CosLedgerClientBinding
   EXCLUDED_LABELS = %w[air].freeze
   WORK_LABELS = %w[work-pro sh1-cloud work-claude].freeze
@@ -38,6 +47,25 @@ module ::CosLedgerClientBinding
   MAC_PROFILE = "default"
   WORK_BACKENDS = %w[files sqlite].freeze
   DEFAULT_WORK_BACKEND = "files" # SH1-678 N1: sqlite only when chosen explicitly
+  BLOB_FIELDS = %w[store dir limit].freeze # ledger_store.BLOB_KEYS
+  BLOB_STORES = %w[local s3].freeze
+
+  def self.blobs_option(attribute:, existing:, kind:)
+    return nil if attribute == false
+    return (existing.is_a?(Hash) ? existing : nil) if attribute.nil?
+    raise "cos-ledger-client: blobs must be a Hash or false, not #{attribute.inspect}" unless attribute.is_a?(Hash)
+
+    value = {}
+    attribute.each { |key, field| value[key.to_s] = field }
+    unknown = value.keys - BLOB_FIELDS
+    raise "cos-ledger-client: unknown blobs field #{unknown.join(", ")}" unless unknown.empty?
+    unless BLOB_STORES.include?(value["store"])
+      raise "cos-ledger-client: blobs store must be \"local\" or \"s3\", not #{value["store"].inspect}"
+    end
+    raise "cos-ledger-client: a work host may only use blobs store \"local\"" if kind == "work" && value["store"] != "local"
+
+    value
+  end
 
   def self.decide(label:, hostname:, darwin:, boundary:, dual_hosts:, mac_hosts:, work_backend: nil)
     if WORK_LABELS.include?(label) || WORK_HOSTNAMES.include?(hostname) || boundary == "work"

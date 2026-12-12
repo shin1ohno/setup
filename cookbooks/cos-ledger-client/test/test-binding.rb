@@ -29,6 +29,15 @@ MUTATIONS = [
   ["work backend defaults to sqlite", "DEFAULT_WORK_BACKEND = \"files\"", "DEFAULT_WORK_BACKEND = \"sqlite\""],
   ["explicit work_backend ignored", "backend = work_backend || DEFAULT_WORK_BACKEND", "backend = DEFAULT_WORK_BACKEND"],
   ["work_backend validation removed", "unless WORK_BACKENDS.include?(backend)", "unless true"],
+  # SH1-687: the blobs option (M10).
+  ["a hand-set blobs option is dropped when the attribute is unset",
+   "return (existing.is_a?(Hash) ? existing : nil) if attribute.nil?", "return nil if attribute.nil?"],
+  ["a non-Hash existing blobs value is kept", "existing.is_a?(Hash) ? existing : nil", "existing"],
+  ["blobs false no longer removes the option", "return nil if attribute == false\n", "\n"],
+  ["a non-Hash blobs attribute is accepted", "unless attribute.is_a?(Hash)", "unless true"],
+  ["an unknown blobs field is accepted", "unless unknown.empty?", "unless true"],
+  ["any blobs store is accepted", "unless BLOB_STORES.include?(value[\"store\"])", "unless true"],
+  ["a work host may render blobs store s3", "if kind == \"work\" && value[\"store\"] != \"local\"", "if false"],
 ].freeze
 
 if ARGV.first == "--mutations"
@@ -218,6 +227,76 @@ end
 check("the recipe passes owner_host to the generator only when the binding has one") do
   text.include?('owner_host_arg = ledger_binding[:owner_host] ? " #{ledger_binding[:owner_host]}" : ""') &&
     text.include?("\#{session_name} \#{backend}\#{owner_host_arg} >")
+end
+
+# The blobs option (M10, SH1-687): binding.rb blobs_option, and the recipe's use of it.
+hand = { "store" => "local", "dir" => "/srv/blobs", "limit" => 4096 }
+def blobs(attribute, existing, kind = "work")
+  CosLedgerClientBinding.blobs_option(attribute: attribute, existing: existing, kind: kind)
+end
+
+def refused?
+  yield
+  false
+rescue RuntimeError
+  true
+end
+check("blobs unset keeps a hand-set option (work and personal)") do
+  blobs(nil, hand) == hand && blobs(nil, hand, "personal") == hand
+end
+check("blobs unset with no option, or a non-Hash one, renders none") do
+  blobs(nil, nil).nil? && blobs(nil, "local").nil? && blobs(nil, ["local"]).nil?
+end
+check("blobs false removes even a hand-set option") { blobs(false, hand).nil? && blobs(false, nil, "personal").nil? }
+check("a blobs attribute wins over a hand-set option, with string keys") do
+  blobs({ store: "local", limit: 1024 }, hand) == { "store" => "local", "limit" => 1024 }
+end
+check("a personal host may render the s3 store") { blobs({ "store" => "s3" }, nil, "personal") == { "store" => "s3" } }
+check("a work host refuses the s3 store") { refused? { blobs({ "store" => "s3" }, nil) } }
+check("an unknown blobs field is refused") { refused? { blobs({ "store" => "local", "bucket" => "b" }, nil, "personal") } }
+check("a blobs store other than local or s3 is refused") do
+  [nil, "S3", "dynamodb"].all? { |store| refused? { blobs({ "store" => store }, nil, "personal") } }
+end
+check("a blobs attribute that is not a Hash is refused") do
+  ["local", true, ["local"]].all? { |value| refused? { blobs(value, nil, "personal") } }
+end
+check("default.rb asks blobs_option with the attribute, the existing value and the binding kind") do
+  text.include?("::CosLedgerClientBinding.blobs_option(attribute: node.dig(:cos_ledger_client, :blobs),") &&
+    text.include?("existing: existing_blobs, kind: ledger_binding[:kind])")
+end
+check("default.rb carries the decided blobs into the rewritten work config") do
+  text.include?('work_config["blobs"] = blobs if blobs')
+end
+
+# The personal hosts' in-place setter (the set_backend heredoc), run on a config file.
+setter = text[/^set_backend = <<~PY\.strip\n(.*?)^PY$/m, 1]
+check("default.rb has the set_backend setter") { setter }
+if setter
+  script = setter.gsub(/^  /, "")
+  Dir.mktmpdir("cos-ledger-setter") do |dir|
+    path = File.join(dir, "config.json")
+    apply = lambda do |backend, value|
+      system("python3", "-I", "-c", script, path, backend, JSON.generate(value)) && JSON.parse(File.read(path))
+    end
+    File.write(path, JSON.generate("backend" => "files", "boundary" => "personal", "urls" => { "control" => "c" }))
+    set = apply.call("dual", "store" => "s3")
+    check("the setter sets backend and blobs and keeps every other field") do
+      set == { "backend" => "dual", "blobs" => { "store" => "s3" }, "boundary" => "personal", "urls" => { "control" => "c" } }
+    end
+    check("the setter keeps the file mode 0600") { (File.stat(path).mode & 0o777) == 0o600 }
+    before = File.stat(path).ino
+    check("the setter leaves a config that already matches untouched") do
+      apply.call("dual", "store" => "s3") == set && File.stat(path).ino == before
+    end
+    check("the setter removes blobs for null") do
+      apply.call("dual", nil) == { "backend" => "dual", "boundary" => "personal", "urls" => { "control" => "c" } }
+    end
+  end
+end
+check("the recipe passes the decided blobs to the setter and to its not_if as one shell word") do
+  text.scan("\#{config_path} \#{backend} \#{blobs_json}\"\n").size == 2 &&
+    text.include?("(sys.argv[2], json.loads(sys.argv[3]))") &&
+    text.include?(%q(blobs_json = "'#{JSON.generate(blobs).gsub("'") { "'\\\\''" }}'"))
 end
 
 puts "#{$pass} passed, #{$fail} failed"
