@@ -249,6 +249,25 @@ class TransportTests(unittest.TestCase):
             client.RemoteLedger(CONFIG, Expired(), opener=Service()).head("0123456789abcdef")
         self.assertEqual(caught.exception.kind, "credentials_expired")
 
+    def test_n11_a_credential_error_names_its_kind_once(self):
+        # M10 review N11: the error read "unconfigured: unconfigured: export-credentials failed ..." because
+        # the CredentialError's own text already starts with its kind. "denied" maps to unconfigured and keeps
+        # its own word.
+        import aws_creds
+        for kind, expected_kind, text in (
+                ("unconfigured", "unconfigured", "unconfigured: export-credentials failed for profile absent"),
+                ("credentials_expired", "credentials_expired", "credentials_expired: run aws login"),
+                ("denied", "unconfigured", "unconfigured: denied: STS refused the session name")):
+            detail = text.rpartition(": ")[2]
+
+            class Failing:
+                def credentials(self, timeout=None, kind=kind, detail=detail):
+                    raise aws_creds.CredentialError(kind, detail)
+            with self.subTest(kind=kind):
+                with self.assertRaises(model.Unavailable) as caught:
+                    client.RemoteLedger(CONFIG, Failing(), opener=Service()).head("0123456789abcdef")
+                self.assertEqual((caught.exception.kind, str(caught.exception)), (expected_kind, text))
+
 
 class LocalStateTests(unittest.TestCase):
     def setUp(self):
@@ -503,7 +522,8 @@ class DoctorTests(unittest.TestCase):
         report = client.doctor(self.config, host="pro-dev",
                                remote_factory=lambda: client.RemoteLedger(CONFIG, Expired(), opener=Service()))
         self.assertEqual((report["ok"], report["reachable"]), (False, False))
-        self.assertIn("credentials_expired", report["error"])
+        # M10 review N11: the kind is named once (it read "credentials_expired: credentials_expired: ...").
+        self.assertEqual(report["error"], "unavailable:credentials_expired: run aws login")
         self.assertIn("credential_refresh_ms", report)
 
     def test_an_unreachable_service_is_reported(self):

@@ -68,6 +68,21 @@
 # removing it from mac_hosts and deleting ~/.config/cos-ledger on that Mac
 # (design 13 M11: "the Mac keeps no ledger").
 #
+# BLOBS OPTION (M10, SH1-687; both boundaries). node[:cos_ledger_client][:blobs] renders "blobs" in the
+# config: {"store": "local"} (optional "dir", "limit") or, on a personal host only, {"store": "s3"}.
+# binding.rb blobs_option decides; test/converge-work-blobs.sh converges a work host for real into a temp home.
+#   unset   the config keeps the "blobs" it has, also one set by hand: the work config is rewritten on every
+#           converge, but this key is carried over (before SH1-687 it was dropped, so an envelope citing a
+#           reference was refused again and the local store was no longer swept)
+#   a Hash  the option is set to it (a work host refuses store "s3": the converge raises, nothing is written)
+#   false   the option is removed
+# Removing the option is the M10 rollback, and the policy for tasks in flight is the one the scripts already
+# apply without it (decisions 3 and 6 of the M10 task; test_ledger_blobs OptionUnsetTest): files were still
+# written, so every task keeps working from its paths; an envelope that cites a blob:sha256 reference is
+# refused at receive with main's message (a reference is not an absolute path), and its worker resubmits with
+# the paths, which the attempt's blob-refs-<n>.jsonl names; nothing reads, copies or sweeps the blob store, and
+# the converge deletes no blob. Setting the option again resumes copies and the sweep on the same directory.
+#
 # Session name: the deployed controller trust allows user/fleet/<key> only with
 # RoleSessionName = ${aws:username} (home-monitor cos-ledger.tf), and a fleet
 # user is named after its machine, so the session name is the host name
@@ -145,6 +160,15 @@ config_dir = "#{target_home}/.config/cos-ledger"
 config_path = "#{config_dir}/config.json"
 state_dir = "#{target_home}/.local/state/cos-ledger"
 
+# The "blobs" the config holds now (nil when there is no readable config), and the one it gets (BLOBS OPTION).
+existing_blobs = begin
+  JSON.parse(File.read(config_path))["blobs"]
+rescue StandardError
+  nil
+end
+blobs = ::CosLedgerClientBinding.blobs_option(attribute: node.dig(:cos_ledger_client, :blobs),
+                                              existing: existing_blobs, kind: ledger_binding[:kind])
+
 if work
   directory "#{target_home}/.config" do
     owner target_user
@@ -162,9 +186,11 @@ if work
     end
   end
 
-  # The whole file is rewritten, so a personal field left by hand never survives a converge.
+  # The whole file is rewritten, so a personal field left by hand never survives a converge; "blobs" alone is
+  # carried over or set (BLOBS OPTION).
   work_config = { "backend" => work_backend, "boundary" => "work",
                   "path" => "~/.local/state/cos-ledger/ledger.sqlite3", "schema" => 1 }
+  work_config["blobs"] = blobs if blobs
   file config_path do
     content JSON.pretty_generate(work_config) + "\n"
     owner target_user
@@ -263,12 +289,18 @@ end
 
 # The generator above is skipped once a config exists, so the backend of an
 # existing config is set here, locally and atomically (0600 kept), whenever it
-# differs from the host's entry in dual_hosts.
+# differs from the host's entry in dual_hosts, and so is "blobs" (BLOBS OPTION;
+# argv[3] is its JSON, null for none).
 set_backend = <<~PY.strip
   import json, os, sys, tempfile
-  path, backend = sys.argv[1], sys.argv[2]
+  path, backend, blobs = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
   config = json.load(open(path))
+  if (config.get("backend"), config.get("blobs")) == (backend, blobs):
+      sys.exit(0)
   config["backend"] = backend
+  config.pop("blobs", None)
+  if blobs is not None:
+      config["blobs"] = blobs
   fd, tmp = tempfile.mkstemp(prefix=".config-", dir=os.path.dirname(path))
   with os.fdopen(fd, "w") as out:
       os.fchmod(out.fileno(), 0o600)
@@ -277,12 +309,14 @@ set_backend = <<~PY.strip
   os.replace(tmp, path)
 PY
 
+blobs_json = "'#{JSON.generate(blobs).gsub("'") { "'\\''" }}'" # one shell word (no Shellwords in mruby)
 execute "set cos-ledger client backend #{backend}" do
-  command "python3 -I -c '#{set_backend}' #{config_path} #{backend}"
+  command "python3 -I -c '#{set_backend}' #{config_path} #{backend} #{blobs_json}"
   user target_user unless ledger_binding[:mac] # a Mac applies as the workstation user itself
   only_if "test -f #{config_path}"
-  not_if "python3 -I -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get(\"backend\") != sys.argv[2])' " \
-         "#{config_path} #{backend}"
+  not_if "python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); " \
+         "sys.exit((c.get(\"backend\"), c.get(\"blobs\")) != (sys.argv[2], json.loads(sys.argv[3])))' " \
+         "#{config_path} #{backend} #{blobs_json}"
 end
 
 # The import timer is systemd and runs only on personal Linux hosts; a Mac stops here.

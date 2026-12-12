@@ -26,6 +26,10 @@ if os.environ.get("FAKE_CALLER_FAIL"):
     sys.exit("caller probe failed")
 print(os.environ["FAKE_CALLER"])
 """
+# What a copy of takeover.py beside a fake tasks.py needs: the ledger seam (M2) and, since M11, placement.py for
+# the host-qualified owner ids (takeover.placement()). Copies run without PYTHONPATH (CI sets one to the scripts
+# directory), so a module missing here fails the test instead of being found in the source tree (SH1-690).
+SKILL_COPY = ("takeover.py", "ledger_store.py", "placement.py")
 INJECTOR = """import os, pathlib, sys, time
 if sys.argv[1] == "handoff":
     counter = pathlib.Path(os.environ["INJECT_COUNTER"])
@@ -220,9 +224,10 @@ class TakeoverTest(unittest.TestCase):
         """Copy takeover.py beside a tasks.py wrapper that breaks the second handoff."""
         directory = Path(self.tmp.name) / f"inject-{mode}"
         directory.mkdir()
-        (directory / "takeover.py").write_text((SCRIPTS / "takeover.py").read_text())
-        (directory / "ledger_store.py").write_text((SCRIPTS / "ledger_store.py").read_text())
+        for name in SKILL_COPY:
+            (directory / name).write_text((SCRIPTS / name).read_text())
         (directory / "tasks.py").write_text(INJECTOR)
+        self.env.pop("PYTHONPATH", None)
         self.env.update(REAL_TASKS=str(SCRIPTS / "tasks.py"), INJECT_MODE=mode, INJECT_AT="2",
                         INJECT_COUNTER=str(directory / "count"))
         return directory / "takeover.py"
@@ -511,9 +516,8 @@ class RetirementDueTakeoverTest(unittest.TestCase):
         skill, bindir = self.base / "skill", self.base / "bin"
         skill.mkdir()
         bindir.mkdir()
-        (skill / "takeover.py").write_text((SCRIPTS / "takeover.py").read_text())
-        # takeover.py loads the ledger seam from beside itself (M2).
-        (skill / "ledger_store.py").write_text((SCRIPTS / "ledger_store.py").read_text())
+        for name in SKILL_COPY:
+            (skill / name).write_text((SCRIPTS / name).read_text())
         (skill / "tasks.py").write_text(RETIRABLE_WRAPPER)
         (bindir / "hc").write_text(OWNER_HC)
         (bindir / "hc").chmod(0o755)
@@ -524,6 +528,7 @@ class RetirementDueTakeoverTest(unittest.TestCase):
                         HC_LOG=str(self.base / "hc.log"), FAKE_OWNER_STATE="absent",
                         PATH=str(bindir) + os.pathsep + os.environ.get("PATH", ""))
         self.env.pop("HC_SOCKET", None)
+        self.env.pop("PYTHONPATH", None)   # see SKILL_COPY
         self.open = self.new_task("Still running")
         self.due = self.terminal_task("Accepted and reported, worker due")
         self.blocked = self.terminal_task("Accepted and reported, gate blocked")
@@ -625,6 +630,19 @@ class RetirementDueTakeoverTest(unittest.TestCase):
         self.assertEqual(split.returncode, 1, split.stdout)
         self.assertIn("one namespace", json.loads(split.stderr)["error"])
         self.assertEqual(self.owners(), before)
+
+    def test_t31_the_skill_copy_loads_placement_from_itself(self):
+        # SH1-690: since M11 takeover.py loads placement.py (placement()); a copy without it failed t28-t30 as
+        # soon as PYTHONPATH did not name the source tree. The module must come from the copy, not from SCRIPTS.
+        probe = ("import importlib.util, sys\n"
+                 "spec = importlib.util.spec_from_file_location('takeover', sys.argv[1])\n"
+                 "module = importlib.util.module_from_spec(spec)\n"
+                 "spec.loader.exec_module(module)\n"
+                 "print(module.placement().__file__)\n")
+        result = subprocess.run([sys.executable, "-c", probe, str(self.script)], cwd=self.base, env=self.env,
+                                text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Path(result.stdout.strip()).resolve(), (self.script.parent / "placement.py").resolve())
 
     def test_t30_without_the_flag_terminal_tasks_stay(self):
         result = self.takeover()

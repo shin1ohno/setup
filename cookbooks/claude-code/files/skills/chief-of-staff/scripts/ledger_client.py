@@ -271,7 +271,7 @@ class RemoteLedger:
                 kind = getattr(error, "kind", None)
                 if kind is None:
                     raise
-                raise model.Unavailable({"denied": "unconfigured"}.get(kind, kind), str(error)) from None
+                raise credential_unavailable(error) from None
             headers = sigv4.sign("POST", url, {"Content-Type": "application/json"}, data, region=self.region,
                                  service="lambda", credentials=credentials)
             request = urllib.request.Request(url, data=data, headers=headers, method="POST")
@@ -521,11 +521,13 @@ class RemoteBlobStore:
         import ledger_store
         sha256 = ledger_store.blob_key(sha256)
         ticket = self.presigner.locate(sha256)
-        if not isinstance(ticket, dict) or not isinstance(ticket.get("url"), str):
-            raise model.Unavailable("network", "blob_get answered no URL")
+        url = ticket.get("url") if isinstance(ticket, dict) else None
+        if not isinstance(url, str) or not url.startswith("https://"):
+            # As put requires of blob_prepare (M10 review N6): a presigned GET is never sent in the clear.
+            raise model.Unavailable("network", "blob_get answered no https URL")
         if type(ticket.get("size")) is int:
             ledger_store.blob_within_limit(ticket["size"], self.limit)
-        data = self._send(urllib.request.Request(ticket["url"], method="GET"))
+        data = self._send(urllib.request.Request(url, method="GET"))
         ledger_store.blob_within_limit(len(data), self.limit)
         return ledger_store.blob_verified(data, sha256)
 
@@ -602,6 +604,13 @@ class _Stream(_Reply):
         chunk = self.body[self.offset:end]
         self.offset += len(chunk)
         return chunk
+
+
+def credential_unavailable(error):
+    """model.Unavailable for an aws_creds.CredentialError, naming its kind once (M10 review N11: the error's own
+    text already starts with the kind). "denied" maps to "unconfigured" and keeps its own word in the detail."""
+    kind = {"denied": "unconfigured"}.get(error.kind, error.kind)
+    return model.Unavailable(kind, getattr(error, "detail", str(error)) if kind == error.kind else str(error))
 
 
 def open_blob_store(config, *, remote=None, write_function="control", read_function="read"):
@@ -1384,7 +1393,7 @@ def doctor(config_file=None, *, opener=urllib.request.urlopen, host=None, remote
                 kind = getattr(error, "kind", None)
                 if kind is None:
                     raise
-                raise model.Unavailable({"denied": "unconfigured"}.get(kind, kind), str(error)) from None
+                raise credential_unavailable(error) from None
             finally:
                 refresh_ms = round((clock() - started) * 1000)
                 report["credential_refresh_ms"] = refresh_ms
@@ -1393,7 +1402,8 @@ def doctor(config_file=None, *, opener=urllib.request.urlopen, host=None, remote
         report.update({"reachable": True, "latency_ms": round((clock() - started) * 1000)})
         report["timing"] = timing_line(refresh_ms, report["latency_ms"])
     except model.Unavailable as error:
-        return {**report, "ok": False, "reachable": False, "error": f"unavailable:{error.kind}: {error}"}
+        # str(error) already starts with the kind (M10 review N11).
+        return {**report, "ok": False, "reachable": False, "error": f"unavailable:{error}"}
     except (model.LedgerError, Forbidden) as error:
         return {**report, "ok": False, "reachable": True, "error": f"{type(error).__name__}: {error}"}
     report["ok"] = report["parked"] == 0
