@@ -433,7 +433,7 @@ NAMES='test_worker_place_names.PlaceNamesTest.'
 for identifier,function,expression,test,replacement in [
         ('G43-space-name','new_group',"worker_space_name(backend.controller_title(), backend.controller)",
          'test_new_group_space_and_tab_names_for_build_review_plan_and_helper','None'),
-        ('G43-tab-name','open_allocation',"worker_tab_name(task, helper)",
+        ('G43-tab-name','open_allocation',"worker_tab_name(task, record if helper else None)",
          'test_new_group_space_and_tab_names_for_build_review_plan_and_helper',"member['label']"),
         ('G43-task-label','Hc.labels',"member['role'] != 'anchor' and member.get('task_id')",
          'test_new_group_space_and_tab_names_for_build_review_plan_and_helper','False'),
@@ -442,9 +442,23 @@ for identifier,function,expression,test,replacement in [
         ('G43-report-creator','visibility_report',"group.get('creator_owner') != args.owner or group.get('target') != backend.target",
          'test_report_lists_present_and_missing_for_the_creator_only_and_writes_nothing','False'),
         ('G43-republish-absent','republish_group',"not all(seen.values())",
-         'test_group_reconcile_restores_a_removed_space_with_versioned_write_and_readback','False')]:
+         'test_group_reconcile_restores_a_removed_space_with_versioned_write_and_readback','False'),
+        # SH1-667, the review notes of PR 1450.
+        ('N1-layout-drift','reconcile_group',"group['state'] == 'displaced' and was_ready and isinstance(backend, Hc)",
+         'test_group_displaced_only_by_its_absent_layout_is_republished_by_group_reconcile','False'),
+        ('N1-layout-route','reconcile_container',"layout_displaced(group)",
+         'test_group_displaced_only_by_its_absent_layout_is_republished_by_group_reconcile','False'),
+        ('N2-refill','Hc.intent',"t['id'] == member['tab_id'] and empty_tab(t)",
+         'test_group_reconcile_refills_an_own_tab_that_lost_its_pane','False'),
+        ('N2-hint','reconcile_group',"empty_tab(tab) and tab['id'] in own_tabs",
+         'test_group_reconcile_refills_an_own_tab_that_lost_its_pane','False'),
+        ('N5-number','worker_tab_name',"number > 1",
+         'test_second_and_later_helper_tabs_of_one_task_carry_their_number','False')]:
     GATES.append(dict(id=identifier,function=function,expression=expression,replacement=replacement,
                       module='placement.py',test=NAMES+test))
+# A text gate: the AST splice counts columns in characters, and this line holds a non-ASCII '·'.
+text_gate('N4-cap','placement.py',"short_title(display_text(title), SPACE_TITLE_LIMIT)","display_text(title)",
+          NAMES+'test_space_name_caps_the_controller_title_at_40_characters')
 
 
 def mutate(source,row):
