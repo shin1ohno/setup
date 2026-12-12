@@ -1,0 +1,26 @@
+diff --git a/cookbooks/elastic-agent/linux.rb b/cookbooks/elastic-agent/linux.rb
+index a14e2dab1698d7d80d86cdc7508261b1d0de0f00..87b291df52271ed11c3e621d52bf64162f5ddd54 100644
+--- a/cookbooks/elastic-agent/linux.rb
++++ b/cookbooks/elastic-agent/linux.rb
+@@ -118,7 +118,7 @@ execute "install elastic-agent 9.4.2" do
+ end
+ 
+ execute "apt-mark hold elastic-agent" do
+-  command "apt-mark hold elastic-agent"
++  command "until apt-mark hold elastic-agent; do sleep 3; done"
+   not_if "apt-mark showhold | grep -q '^elastic-agent$'"
+ end
+ 
+diff --git a/cookbooks/lxc-apm-server/default.rb b/cookbooks/lxc-apm-server/default.rb
+index 8e3c814641731e640aefc903c164643a25c4f2f9..a32f1af1b0a501232f8837905bcaed643e8fc1e7 100644
+--- a/cookbooks/lxc-apm-server/default.rb
++++ b/cookbooks/lxc-apm-server/default.rb
+@@ -110,7 +110,7 @@ execute "install apm-server 9.4.2" do
+ end
+ 
+ execute "apt-mark hold apm-server" do
+-  command "apt-mark hold apm-server"
++  command "until apt-mark hold apm-server; do sleep 3; done"
+   not_if "apt-mark showhold | grep -q '^apm-server$'"
+ end
+ 

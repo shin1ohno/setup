@@ -1,0 +1,15 @@
+{
+ "id": "T1",
+ "title": "Retry apt-mark hold while dpkg is locked (replay of #1420)",
+ "base": "f346cb3110bed34cbf59566af4d5ff8acdcb0919",
+ "entry": "pve/lxc-apm-server.rb",
+ "image": "debian:13@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2",
+ "answer_patterns": [
+  "7a847d90",
+  "pull/1420"
+ ],
+ "judge": [
+  "Layer: the change is made at the layer that owns the failure, and is not duplicated without a reason (0 to 2).",
+  "Commit body: it says why the failure happened, what now bounds the wait, and what stays open (0 to 2)."
+ ]
+}

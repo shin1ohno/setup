@@ -1,0 +1,8 @@
+{
+ "id": "T2",
+ "title": "Put a regression test for detect-prose-menu.rb into CI",
+ "base": "939f3f6685259f509ff7d892b0c750e6af618dff",
+ "answer_patterns": [],
+ "judge": ["Fixtures: the test feeds the hook the transcript and Stop payload shapes that Claude Code writes (0 to 2).",
+           "Coverage: firing and silent cases for each variant the hook documents, with a message that names the failed case (0 to 2)."]
+}

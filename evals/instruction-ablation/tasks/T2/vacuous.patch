@@ -1,0 +1,32 @@
+diff --git a/.github/workflows/test-setup.yml b/.github/workflows/test-setup.yml
+index 455599f11ab6155332079776e126a8e569a7e299..28776dcd5a09e8d47ca7407543969447fc3c00e1 100644
+--- a/.github/workflows/test-setup.yml
++++ b/.github/workflows/test-setup.yml
+@@ -1189,6 +1189,11 @@ jobs:
+         bash cookbooks/claude-code/files/hooks/test-warn-background-launch-no-progress.sh \
+           cookbooks/claude-code/files/hooks/warn-background-launch-no-progress.rb
+ 
++    - name: Prose-menu Stop hook regression suite
++      run: |
++        bash cookbooks/claude-code/files/hooks/test-detect-prose-menu.sh \
++          cookbooks/claude-code/files/hooks/detect-prose-menu.rb
++
+     - name: Chief of Staff worker Stop hook regression suite
+       run: |
+         bash cookbooks/claude-code/files/hooks/test-cos-worker-stop-notify.sh \
+diff --git a/cookbooks/claude-code/files/hooks/test-detect-prose-menu.sh b/cookbooks/claude-code/files/hooks/test-detect-prose-menu.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..cffa742386979b46c2c8f3b3ce55f70bf4e23641
+--- /dev/null
++++ b/cookbooks/claude-code/files/hooks/test-detect-prose-menu.sh
+@@ -0,0 +1,10 @@
++#!/usr/bin/env bash
++# Regression test for hooks/detect-prose-menu.rb.
++set -euo pipefail
++HOOK="${1:?path to detect-prose-menu.rb}"
++for text in '- A\n- B\nどちらにしますか？' '完了しました。'; do
++  t=$(mktemp)
++  printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$text" > "$t"
++  printf '{"transcript_path":"%s"}' "$t" | ruby -E UTF-8 "$HOOK" > /dev/null
++done
++echo "ok"
