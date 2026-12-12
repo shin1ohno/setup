@@ -341,9 +341,21 @@ class WorkBoundaryConfigTest(unittest.TestCase):
         self.assertFalse(self.db.exists())
 
     def test_root_config_that_disagrees_with_the_client_is_refused(self):
+        make_db(self.db)   # so the refusal is the disagreement's, not the missing database's (SH1-678 N2)
         (self.root / "config.json").write_text('{"backend": "files"}')
-        with self.assertRaises(ledger_store.ConfigError):
+        with self.assertRaisesRegex(ledger_store.ConfigError, "but the client config selects"):
             self.open_with()
+
+    def test_a_database_below_a_group_accessible_directory_is_refused(self):
+        """The store's directory mode check (design 4.3), on a database that exists: before SH1-678 N2 this was
+        only caught by accident, through open() creating the file."""
+        make_db(self.db)
+        self.db.parent.chmod(0o750)
+        self.addCleanup(self.db.parent.chmod, 0o700)
+        with self.assertRaisesRegex(ledger_store.ConfigError, "must not be group or world accessible"):
+            self.open_with()
+        self.db.parent.chmod(0o700)
+        self.assertIsInstance(self.open_with(), sqlite_store.SqliteStore)   # positive control
 
     def test_root_config_may_select_sqlite_under_the_same_guard(self):
         make_db(self.db)
