@@ -1975,3 +1975,18 @@ call die (`bin/bootstrap-lxc-creds:203`). Still open: the comment at
   the follow-up implementation scope.
 - **First step**: capture the Herdr state and start command output at the first `agent_name_not_found` on both
   backends, then trace where the requested name disappears before the documented recovery step.
+
+## dev.md "never cd for git context" disagrees with what pre-commit-test.rb accepts (Low)
+
+- **Failure class**: instruction text and hook behaviour describe the same shape differently.
+  `cookbooks/claude-code/files/instructions/dev.md:272` says never use `cd` to set git
+  context, while `cookbooks/claude-code/files/hooks/pre-commit-test.rb:9` lists
+  `cd X && git commit` among the forms it resolves and tests as a normal commit. Found by the
+  instruction audit (task 61be2475915d43c6, audit.md section 5 item 5; Linear SH1-707).
+- **Why deferred**: the audit-fix task SH1-708 owns only the instruction layers and project
+  rules, not the hooks; whether the hook should warn on the `cd` form or the rule should say
+  the hook tolerates it is a design choice.
+- **First step**: decide which side is the rule. If the rule stands, add a warning for a
+  `cd X && git ...` invocation to pre-commit-test.rb (or a sibling PreToolUse hook) with a
+  test in its regression suite; otherwise reword dev.md:272 to say the hook resolves `cd`
+  but sessions still use `git -C`.

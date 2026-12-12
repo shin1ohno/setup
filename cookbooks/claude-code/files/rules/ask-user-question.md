@@ -31,8 +31,6 @@ Detail: see `~/.claude/docs/ask-user-question-detail.md#pause-items-and-examples
 
 Detail: see `~/.claude/docs/ask-user-question-detail.md#expected-tool-absent`.
 
-**Probe gates moved**: Verify-before-ask, Existing-facility probe, Capability claims and Negative search live in `~/.agents/AGENTS.md` (Probe Discipline, always loaded). Consequence here: a *value* (UDID, hostname, version, field name) is probed, not asked — AskUserQuestion is for *intent* ambiguity.
-
 **Option label / description accuracy**: `grep`/`ls` the actual component identifier before writing labels. **The probe gate covers the description body too** — judgement words ("unused", "safe to delete", "zero loss", "no consumers", "unreachable") fall under AGENTS.md Negative search / Capability claims. An unconfirmed spec with a "(needs measuring)" / "probably" hedge violates the hedge / deferral ban: run the read-only probe in the same turn, then ask. Costs go in as **real numbers** (monthly figure, time delta, per-unit), and any comparison axis a follow-up would add (RAM, downtime, drift window) goes in the first ask. **CLI flag names are values too** — confirm with `<tool> [subcommand] help 2>&1 | grep -- <flag>` or `<tool> --help | grep -- <flag>`. **Executing-agent naming in labels**: name who runs a command（「Claude が `gh pr merge` を実行」/「あなたが `!` で実行」）, never a bare 「私」/ "I" — the auto-mode classifier reads labels verbatim and can attribute 「私」 to the USER, then deny the agent-executed path.
 
 Detail: see `~/.claude/docs/ask-user-question-detail.md#option-label-accuracy`.

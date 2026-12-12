@@ -22,27 +22,17 @@ Detail: see `~/.claude/docs/ruby-detail.md#grep-existing-resource`.
 
 mitamae loads every recipe as Ruby (compile phase) before running any resource (converge phase). All top-level Ruby control flow (`if`, `unless`, `case`, plain method calls) executes at compile time, so any state check that depends on a side effect of a preceding `execute` / `remote_file` / `file` resource sees the **pre-converge** state — the guarded resources are never added to the collection on a clean run (the "needs 2-3 passes to converge" symptom). Two correct patterns: (1) a single-pipeline `execute` doing generate + install + cleanup in one shell command, or (2) resource-level `only_if` / `not_if` (string = shell at converge, Proc = Ruby at converge) — both are lazy; bare top-level Ruby is not.
 
-**Detection** — when modifying or reviewing any cookbook recipe, search for the anti-pattern before declaring the change done:
-
-```
-git grep -nE '^if File\.exist\?|^unless File\.exist\?' cookbooks/
-```
+`bin/lint-cookbooks` check 1 fails a top-level `if/unless File.exist?` in CI.
 
 Detail: see `~/.claude/docs/ruby-detail.md#mitamae-compile-time`.
 
 ## Auth-check gate must match the cookbook's actual invocation profile
 
-When writing a `require_external_auth` (or any auth-check gate) in a cookbook, the `check_command` MUST use the exact same `--profile` and `--region` (and any other identity-affecting flags) as the cookbook's actual operations. A gate that passes against a different identity is a false gate — it lets the cookbook proceed and then silently fail at the real call. Stronger: make the `check_command` attempt the actual resource read the cookbook will need (the real `aws ssm get-parameter --name ... --profile ...`), not a bare `aws sts get-caller-identity`.
+When writing a `require_external_auth` (or any auth-check gate) in a cookbook, the `check_command` MUST use the exact same `--profile` and `--region` (and any other identity-affecting flags) as the cookbook's actual operations; `bin/lint-cookbooks` check 3 fails a profile mismatch, but not a `--region` one. Stronger: make the `check_command` attempt the actual resource read the cookbook will need (the real `aws ssm get-parameter --name ... --profile ...`), not a bare `aws sts get-caller-identity`.
 
 **Validation question**: "if the named profile is absent, does my gate fail?" If the answer is "depends on whether default profile is present", the gate is wrong.
 
-**Detection — run before declaring a cookbook review done**:
-
-```
-git grep -nE 'check_command:' cookbooks/ | grep -v -- '--profile'
-```
-
-Any hit is a false-gate candidate unless the cookbook genuinely uses the default AWS profile exclusively (rare — most service LXCs run with `pve-bootstrap-ssm` profile). Fix: include `--profile <name>` in the `check_command`, sourcing the profile name from `cookbooks/ssh-keys/files/aws-config.json` (host registry 本体は SSM `/host-registry/devices`) like `auto-mitamae-target` does.
+`bin/lint-cookbooks` check 5 fails a gate with no `--profile` or `AWS_PROFILE` unless the file is in its `BARE_OK` list; take the profile name from `cookbooks/ssh-keys/files/aws-config.json`, as `auto-mitamae-target` does.
 
 Detail: see `~/.claude/docs/ruby-detail.md#auth-check-gate-profile`.
 
@@ -115,15 +105,7 @@ Detail: see `~/.claude/docs/ruby-detail.md#ssm-env-skip-if-drift`.
 
 ## mitamae directory/file `owner`/`group` MUST be String, not Integer
 
-mitamae's `directory` and `file` resources accept `owner` / `group` as a **String** only — Integer literals raise `MItamae::Resource::InvalidTypeError: owner attribute should be String` at converge time. The error fires per-resource at apply on the target host, NOT at compile or `mitamae --dry-run` time, so the typo survives `ruby -c`, CI's syntax-check job, and even the cookbook's own dry-run gate. Use the string form even for numeric UIDs (`owner "1000"`) — the only safe form when the UID must match a docker compose `user: "${UID}:${GID}"` directive rather than a `useradd`-created user.
-
-**Detection** — when reviewing or writing a cookbook with bare numeric `owner`/`group`:
-
-```
-git grep -nE 'owner\s+[0-9]+|group\s+[0-9]+' cookbooks/
-```
-
-A non-empty result is a bug. Quote each match.
+`bin/lint-cookbooks` check 2 fails an Integer `owner`/`group` in CI; use the string form even for numeric UIDs (`owner "1000"`).
 
 Detail: see `~/.claude/docs/ruby-detail.md#owner-group-string`.
 
@@ -180,42 +162,10 @@ Detail: see `~/.claude/docs/ruby-detail.md#secret-in-mitamae-diff`.
 
 ## mruby API constraints — File.mtime / File.stat / Integer#zero? / Regexp.last_match(n) not available
 
-mitamae runs on **mruby**, not CRuby, and mruby simply lacks a number of CRuby convenience methods. `ruby -c` (CRuby) accepts every one of them, so the gap only surfaces at converge time. The `File` class is a strict subset:
-
-- **Available**: `File.exist?`, `File.read`, `File.join`, `File.dirname`, `File.basename`, `File.expand_path`
-- **NOT available**: `File.mtime`, `File.stat`, `File.size`, `File.birthtime`, any `File::Stat` methods
-
-Beyond `File`, other core-class methods are missing or narrower:
-
-- **`Integer#zero?` is confirmed absent** — write `== 0`, this codebase's existing idiom (`cookbooks/git/default.rb`'s `dpkg-query` guard).
-- **`Regexp.last_match` takes NO arguments** — `Regexp.last_match(1)` raises `wrong number of arguments (1 for 0) (ArgumentError)`, an *arity* error rather than the `NoMethodError` the other cases give. Read captures through `$1` / `$2` (`cookbooks/functions/default.rb`, `_pinned_profile` and `_auth_diagnosis`). Reference the enclosing METHOD, not a line number: the first version of this pointer cited lines computed against the pre-insertion file and was already stale in the commit that added it.
+mitamae runs on **mruby**, not CRuby, and mruby lacks a number of CRuby convenience methods that `ruby -c` accepts. `bin/lint-cookbooks` check 8 fails the known ones in recipe Ruby (its `MRUBY_ABSENT` table; each message names the replacement, such as a shell guard string for time/age logic, `== 0` and `$1`).
 
 Treat any CRuby convenience method as unconfirmed until it has run under the real mruby binary once. Note the two error shapes: a missing method gives `NoMethodError`, a *narrower signature* gives `ArgumentError` — so do not scan converge logs for `NoMethodError` alone when hunting this class.
 
-CI syntax-check jobs run CRuby (`ruby -c`), which has all of these. A cookbook using `File.mtime`, `File.stat`, `Integer#zero?`, or `Regexp.last_match(1)` passes CI and passes `ruby -c`, then aborts at converge time on every real target. **CI's `test-linux` / `test-macos` dry-run jobs catch it only where the dry-run actually EXECUTES the line** — they do run the real mruby binary, so a red dry-run job on a green `syntax-check` is the signature of this class, but a green dry-run is NOT evidence of absence. The gap is any code the dry-run cannot reach: `require_external_auth` returns early `unless STDIN.tty?`, and CI has no TTY, so nothing behind that gate (the profile auto-discovery / diagnosis helpers) is ever run by CI. `Regexp.last_match(1)` survived undetected there and was found by hitting the same bug in a private overlay. A stub-DSL render does not catch it either: the stub runs under CRuby, so it is only evidence about interpolation and control flow, never about mruby's API surface. For an unreachable-by-CI path, the detection greps below are the only gate.
-
-**Rule**: any time/age/size logic in a `skip_if` / `not_if` / `only_if` guard MUST be expressed as a shell command (string form), not a Ruby Proc:
-
-```ruby
-# WRONG — File.mtime is CRuby only; NoMethodError on mruby
-skip_if: -> { File.exist?(sentinel) && (Time.now - File.mtime(sentinel)) < 86400 }
-
-# RIGHT — delegate time/age logic to bash
-skip_if: "test -f #{sentinel} && find #{sentinel} -mmin -1440 | grep -q ."
-```
-
-The same substitution applies to `Integer#zero?` (use `== 0`) and `Regexp.last_match(n)` (use `$n`) anywhere the value flows through mruby-executed code, guard or not.
-
-**Trigger**: any `not_if` / `only_if` / `skip_if` that references `File.mtime`, `File.stat`, `File.size`, or any `File::Stat` method; any cookbook Ruby calling `.zero?` or `Regexp.last_match(`.
-
-**Detection**:
-
-```bash
-git grep -nE 'File\.(mtime|stat|size|birthtime|ctime|atime)' cookbooks/
-git grep -nE '\.zero\?' cookbooks/
-git grep -nE 'Regexp\.last_match\(' cookbooks/
-```
-
-Any `File.*` hit inside a Proc, or any `.zero?` / `Regexp.last_match(n)` hit in recipe Ruby, is waiting to fire at converge. (Hits inside `files/` scripts run by CRuby — Claude Code hooks, standalone helper scripts — are fine; check which runtime executes the file.)
+CI syntax-check jobs run CRuby (`ruby -c`), which has all of these. A cookbook using `File.mtime`, `File.stat`, `Integer#zero?`, or `Regexp.last_match(1)` passes `ruby -c` (lint check 8 is what fails it in CI), then aborts at converge time on every real target. **CI's `test-linux` / `test-macos` dry-run jobs catch it only where the dry-run actually EXECUTES the line** — they do run the real mruby binary, so a red dry-run job on a green `syntax-check` is the signature of this class, but a green dry-run is NOT evidence of absence. The gap is any code the dry-run cannot reach: `require_external_auth` returns early `unless STDIN.tty?`, and CI has no TTY, so nothing behind that gate (the profile auto-discovery / diagnosis helpers) is ever run by CI. `Regexp.last_match(1)` survived undetected there and was found by hitting the same bug in a private overlay. A stub-DSL render does not catch it either: the stub runs under CRuby, so it is only evidence about interpolation and control flow, never about mruby's API surface. For an unreachable-by-CI path, lint check 8 is the only gate, and it knows only the methods in its table.
 
 Detail: see `~/.claude/docs/ruby-detail.md#mruby-file-api`.
