@@ -6162,6 +6162,38 @@ for line in sys.stdin:
         self.assertFalse(opened['placement'].get('notify'))
         self.assertFalse([call for call in world.calls if '--notify' in call])
 
+    def test_worker_open_ledger_mode_work_puts_the_ledger_variables_into_the_launch(self):
+        """SH1-680 controller wiring: worker-open --ledger-mode work issues the attempt's credentials (stubbed:
+        no AWS) and the launch recipe then carries COS_LEDGER_MODE=work and the recorded paths; the default
+        open carries none of them."""
+        import placement
+        from unittest import mock
+        world = self.world('herdr1')
+        task = self.auto_agy_task()
+        launch, path = self.agy_launch(task)
+        state = self.root / 'cos-ledger'
+        stub = mock.Mock()
+        stub.issue_credentials.return_value = (state / 'creds' / (task + '.1.json'), 4102444800.0)
+        stub.state_root.return_value = state
+        self.agy_native(world, launch)
+        with mock.patch.object(tasks, 'ledger_cosl', return_value=stub), mock.patch.dict(os.environ):
+            os.environ.pop('COS_LEDGER_CONFIG', None)
+            opened = tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                '--herdr-session', 'fixture', '--launch-file', str(path), '--ledger-mode', 'work']), self.root)
+        self.assertEqual(stub.issue_credentials.call_args.args, (task, 1))
+        self.assertEqual(opened['ledger'], {'mode': 'work', 'creds': str(state / 'creds' / (task + '.1.json')),
+                                            'expires': 4102444800.0})
+        current = tasks.read_task(self.root, task)
+        recipe = placement.launch_recipe(self.root, current, current['attempts'][-1],
+                                         type('Args', (), {'hc_session': None, 'launch_file': str(path)})())
+        self.assertEqual({key: value for key, value in recipe['env_set'].items() if key.startswith('COS_LEDGER_')},
+                         {'COS_LEDGER_MODE': 'work', 'COS_LEDGER_CREDS': str(state / 'creds' / (task + '.1.json')),
+                          'COS_LEDGER_STATE': str(state)})
+        del current['attempts'][-1]['ledger']
+        plain = placement.launch_recipe(self.root, current, current['attempts'][-1],
+                                        type('Args', (), {'hc_session': None, 'launch_file': str(path)})())
+        self.assertFalse([key for key in plain['env_set'] if key.startswith('COS_LEDGER_')])
+
     def test_primary_foreground_process_resolves_pgid_leader_and_rejects_ambiguous(self):
         import placement
         multi = {

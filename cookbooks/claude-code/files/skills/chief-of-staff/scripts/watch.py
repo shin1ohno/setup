@@ -38,6 +38,12 @@ With "reads": "remote" in the ledger client config (design 13, M7), `run` takes 
 function and its change feed (watched_attempts) and records the source in the client state's
 feed-<controller>.json for the hooks; worker messages and envelopes are still files until M8.
 
+Ledger work mode (design 9.4 step 5): while `run` polls, it renews the credential file of every live attempt
+that `tasks.py worker-open --ledger-mode work` opted in, once the file is within 15 minutes of its 1-hour expiry
+(so about every 45 minutes), through cosl's renew_credentials. A renewal never wakes the controller; a failed
+one prints one line on stderr and is tried again after RENEW_RETRY seconds. A removed file (receive, retry)
+is never reissued. `status` never renews.
+
 `watch.py status [--owner OWNER]` is read-only. It prints {owner, live,
 unguarded, armed}: live attempts, the non-agent ones among them (the harness
 notifies the controller when an agent-route worker finishes), and whether a
@@ -191,7 +197,17 @@ def live_item(task, name):
             "terminal": last.get("terminal_id") or last.get("pane"),
             "owner": task.get("owner"),
             "count": len(attempts),
-            "nonce": last.get("nonce")}
+            "nonce": last.get("nonce"),
+            "ledger_state": ledger_state(last)}
+
+
+def ledger_state(attempt):
+    """The client state directory of a work-mode attempt's credential file, else None."""
+    ledger = attempt.get("ledger")   # written only by worker-open --ledger-mode work
+    if isinstance(ledger, dict) and not ledger.get("creds_removed_at"):
+        state = ledger.get("state")
+        return state if isinstance(state, str) and state.startswith("/") else None
+    return None
 
 
 def file_item(store, name):
@@ -232,6 +248,42 @@ def watched_attempts(store, owner):
         items = live_attempts(store, owner)
     reads.record_feed(owner)
     return items
+
+
+RENEW_RETRY = 60
+
+
+def ledger_cosl():
+    """scripts/cosl beside this file (loaded only when a live attempt is in ledger work mode)."""
+    from importlib.machinery import SourceFileLoader
+    import importlib.util
+    from pathlib import Path
+    loader = SourceFileLoader("cos_cosl_for_watch", str(Path(__file__).resolve().with_name("cosl")))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def renew_ledger_credentials(items, retry_at, *, now=None, issue=None):
+    """Renew the credential files of the live work-mode attempts that are due. retry_at maps (task, attempt) to
+    the time a failed renewal may be tried again. Returns {(task, attempt): outcome}; never raises."""
+    import time
+    now = now or time.time
+    outcomes = {}
+    for item in items:
+        state = item.get("ledger_state")
+        key = (item["task"], item["attempt"])
+        if not state or retry_at.get(key, 0) > now():
+            continue
+        try:
+            outcomes[key] = ledger_cosl().renew_credentials(item["task"], item["attempt"], state=state, issue=issue,
+                                                            now=now)
+        except Exception as error:  # noqa: BLE001 - CredentialError, Refused, Unavailable, OSError: retry later
+            retry_at[key] = now() + RENEW_RETRY
+            outcomes[key] = "failed"
+            print("ledger: credential renewal for %s attempt %s failed: %s" % (
+                item["task"], item["attempt"], type(error).__name__), file=sys.stderr)
+    return outcomes
 
 
 def public(item):
@@ -400,12 +452,14 @@ def wait(args):
     deadline = time.monotonic() + args.max_seconds
     written = None
     seen_inbox = {}
+    renew_retry = {}
     try:
         while True:
             items = watched_attempts(store, owner)
             if not items:
                 print("wake: no live attempts for " + owner)
                 return 0
+            renew_ledger_credentials(items, renew_retry)
             tasks = [public(item) for item in items]
             if tasks != written:
                 store.write_watcher(record, {"owner": owner, "pid": pid, "started_at": iso(started),

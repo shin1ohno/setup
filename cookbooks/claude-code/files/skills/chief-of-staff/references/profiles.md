@@ -186,20 +186,21 @@ cannot meet a profile-isolated acceptance; report that blocker. The same rendere
 
 Worker facts go to the cos-ledger work function only with
 `COS_LEDGER_MODE=work` in the worker's environment; leave it unset (or `files`)
-on every route by default, which is also the rollback. To opt an attempt in on a
-host whose `~/.config/cos-ledger/config.json` is personal and has the work URL
-and worker role:
+on every route by default, which is also the rollback. To opt a local attempt in
+on a host whose `~/.config/cos-ledger/config.json` is personal and has the work
+URL and worker role, open it with `tasks.py worker-open ... --ledger-mode work`:
 
-1. Issue the attempt's credentials on the controller host:
-   `python3 scripts/cosl creds --task-id T --attempt N` assumes
-   `cos-ledger-worker` as `w.<task16>.<n>` from the config's source profile and
-   writes `~/.local/state/cos-ledger/creds/<task>.<n>.json` (0600, 1 h); it
-   prints the path and expiry, never a key. Renew it the same way every 45
-   minutes while the attempt is live; delete it at `receive` or `retry` with
-   `cosl creds --remove`. `watch.py` does not renew it yet (owned by the M7
-   change), so an opted-in attempt longer than an hour queues until renewal.
-2. Add `COS_LEDGER_MODE=work` and `COS_LEDGER_CREDS=<that file>` to the worker's
-   `env_set` beside `COS_WORKER_TASK_ID` and `COS_WORKER_ATTEMPT`.
+1. worker-open issues the attempt's credentials: it assumes `cos-ledger-worker`
+   as `w.<task16>.<n>` from the config's source profile and writes
+   `~/.local/state/cos-ledger/creds/<task>.<n>.json` (0600, 1 h). It records the
+   path and expiry on the attempt, never a key. A refusal (work boundary, no
+   worker role, AWS error) fails worker-open; `--machine` refuses work mode.
+2. Placement adds `COS_LEDGER_MODE=work`, `COS_LEDGER_CREDS` and
+   `COS_LEDGER_STATE` (and `COS_LEDGER_CONFIG` when the controller has it) to
+   the worker's `env_set` beside `COS_WORKER_TASK_ID` and `COS_WORKER_ATTEMPT`.
+3. `watch.py run` renews the file within 15 minutes of its expiry while the
+   attempt is live. Each tasks.py save deletes it once the attempt has ended
+   (receive, accepted, retry, cancel, `--end-attempt` or a newer attempt).
 
 `inbox.py`, `cos-worker-state.rb` (and `agy-cos-hook.rb` through it) and
 `cos-worker-stop-notify.rb` then also queue MSG, CHK, HOOK, hook events, DIG and

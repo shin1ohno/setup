@@ -95,7 +95,9 @@ module CosWorkerState
   LEDGER_OUTBOX_NAME_RE = /\A[0-9]{20}-[0-9]{7}-(msg|env|he|chk|hook|dig)-[0-9a-f]{8,32}\.json\z/
   LEDGER_STATE_LABELS = %w[chk hook dig].freeze
   # Fixed interpreter paths: an inherited PATH does not choose what the hook runs.
-  LEDGER_PYTHONS = %w[/usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3].freeze
+  # cosl needs Python 3.10+; on a Mac /usr/bin/python3 is the Command Line Tools
+  # 3.9 (or an install dialog), so Homebrew's comes first (cosl exits 3 on 3.9).
+  LEDGER_PYTHONS = %w[/opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3].freeze
 
   module_function
 

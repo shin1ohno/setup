@@ -74,12 +74,12 @@ class WorkerLedgerCase(unittest.TestCase):
         self.base.chmod(0o700)
         self.state = self.base / "cos-ledger"
         self.tasks_root = self.base / "cos"
-        self.fail = self.base / "inproc-fail"
+        self.fail_file = self.base / "inproc-fail"
         self.config_path = self.base / "config.json"
         self.config = {"schema": 1, "boundary": "personal", "backend": "dual", "region": REGION, "urls": URLS,
                        "roles": ROLES, "source_profile": "pve-bootstrap-ssm", "session_name": "pro-dev",
                        "transport": "inproc", "inproc_store": str(self.base / "ledger.sqlite3"),
-                       "inproc_fail": str(self.fail)}
+                       "inproc_fail": str(self.fail_file)}
         self.config_path.write_text(json.dumps(self.config))
         self.env = {client.CONFIG_ENV: str(self.config_path), client.STATE_ENV: str(self.state),
                     "COS_STATE_DIR": str(self.tasks_root), "COS_LEDGER_MODE": "work"}
@@ -299,12 +299,12 @@ class QueueingTests(WorkerLedgerCase):
     def test_offline_queues_and_drains_when_back(self):
         for word in ("refused", "503", "500"):
             with self.subTest(failure=word):
-                self.fail.write_text(word)
+                self.fail_file.write_text(word)
                 done = self.inbox(*self.post_args(text="offline " + word))
                 ledger = json.loads(done.stdout)["ledger"]
                 self.assertEqual((ledger["queued"], ledger["sent"]), (True, 0), ledger)
                 self.assertTrue(ledger["stopped"].startswith("unavailable:"), ledger)
-                self.fail.unlink()
+                self.fail_file.unlink()
                 self.assertEqual(self.drain(reset=True)["left"], 0)
         self.assertEqual(len(self.facts(kind="MSG#")), 3)
 
@@ -370,6 +370,787 @@ class CoslCommandTests(WorkerLedgerCase):
             done = self.cosl("observe", "--task-id", task_id, "--attempt", attempt)
             self.assertEqual(done.returncode, 1, (task_id, attempt))
         self.assertFalse((self.state / "worker").exists())
+
+
+class NonceTests(WorkerLedgerCase):
+    """SH1-680 N2: one post with a mistyped nonce must not become the nonce of later hook facts."""
+
+    def wrong_post(self):
+        args = self.post_args(text="typo")
+        args[args.index("--nonce") + 1] = "0" * 16
+        done = self.inbox(*args)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)["ledger"]
+
+    def test_a_wrong_nonce_post_does_not_poison_later_hook_facts(self):
+        ledger = self.wrong_post()
+        self.assertEqual((ledger["sent"], ledger["parked"]), (0, 1), ledger)     # the typo alone is refused
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.put("hook", "put_state", {"kind": "HOOK", "seq": 7, "body": '{"status": "working"}'})
+        box.put("he", "hook_event", {"key": "200-ab", "line": "{}"})
+        summary = self.drain()
+        self.assertEqual((summary["sent"], summary["parked"], summary["left"]), (2, 0, 0), summary)
+        self.assertEqual({item["sk"] for item in self.facts()}, {"HOOK", "HE#200-ab"})
+        self.assertFalse((self.state / "worker" / f"{TASK}.1" / "nonce").exists())
+
+    def remote_post(self, nonce, key):
+        """cosl post's path on a remote worker host: no task directory, the brief's nonce in the entry."""
+        return cosl.queue_and_drain(TASK, 1, "msg", "post", {"kind": "MSG", "key": key, "body": "{}"}, nonce=nonce,
+                                    state=self.state)
+
+    def test_without_the_task_record_only_an_accepted_nonce_is_used(self):
+        (self.tasks_root / TASK / "task.json").unlink()                             # a remote worker
+        typo = self.remote_post("0" * 16, "1-1-aa")
+        self.assertEqual((typo["sent"], typo["parked"]), (0, 1), typo)
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.put("hook", "put_state", {"kind": "HOOK", "seq": 7, "body": "{}"})
+        summary = self.drain()
+        self.assertEqual((summary["sent"], summary["parked"], summary["waiting_nonce"]), (0, 0, 1), summary)
+        right = self.remote_post(NONCE, "1-2-bb")                                   # accepted: recorded
+        self.assertEqual((right["sent"], right["left"], right["waiting_nonce"]), (2, 0, 0), right)
+        self.assertEqual(json.loads((self.state / "worker" / f"{TASK}.1" / "nonce").read_text()), {"nonce": NONCE})
+        self.assertIn("HOOK", {item["sk"] for item in self.facts()})              # sent in the same drain
+
+    def test_a_malformed_nonce_is_refused_before_anything_is_queued(self):
+        result = self.remote_post("not-a-nonce", "1-3-cc")
+        self.assertEqual((result["queued"], result["stopped"]), (False, "error:Refused"), result)
+        self.assertEqual(cosl.AttemptOutbox(TASK, 1, self.state).names(), [])
+
+    def test_a_malformed_record_or_file_is_no_nonce(self):
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.secure()
+        record = self.tasks_root / TASK / "task.json"
+        data = json.loads(record.read_text())
+        data["attempts"][0]["nonce"] = "not-hex"
+        record.write_text(json.dumps(data))
+        client.write_private(box.root / "nonce", {"nonce": "e" * 16})
+        self.assertEqual(box.nonce(self.tasks_root), "e" * 16)
+        client.write_private(box.root / "nonce", {"nonce": "e" * 15})
+        self.assertIsNone(box.nonce(self.tasks_root))
+
+    def test_a_hook_fact_sent_without_any_nonce_records_none(self):
+        (self.tasks_root / TASK / "task.json").unlink()
+        result = cosl.queue_and_drain(TASK, 1, "he", "hook_event", {"key": "205-aa", "line": "{}"}, state=self.state)
+        self.assertEqual(result["sent"], 1, result)
+        self.assertFalse((self.state / "worker" / f"{TASK}.1" / "nonce").exists())
+
+    def test_a_nonce_is_recorded_only_into_a_real_attempt_directory(self):
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        target = self.base / "elsewhere"
+        target.mkdir(mode=0o700)
+        box.root.parent.mkdir(parents=True, mode=0o700)
+        box.root.symlink_to(target)
+        with self.assertRaises(cosl.Refused):
+            box.write_nonce(NONCE)
+        self.assertEqual(os.listdir(target), [])
+
+    def passes(self, box, remote=None):
+        real = cosl._drain_pass
+        with mock.patch.object(cosl, "_drain_pass", side_effect=real) as counted:
+            summary = cosl.drain(box, remote or self.remote(), client.Breaker(box.root / "breaker.json"))
+        return summary, counted.call_count
+
+    def remote(self):
+        credentials = aws_creds.AttemptCredentials(self.state / "creds" / f"{TASK}.1.json", TASK, 1)
+        return cosl.open_work(self.config, credentials)
+
+    def test_a_drain_passes_again_only_when_a_nonce_arrived_for_waiting_entries(self):
+        (self.tasks_root / TASK / "task.json").unlink()
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.put("hook", "put_state", {"kind": "HOOK", "seq": 1, "body": "{}"})
+        summary, passes = self.passes(box)                                     # waiting, no nonce: one pass
+        self.assertEqual((summary["waiting_nonce"], passes), (1, 1), summary)
+        box.put("msg", "post", {"kind": "MSG", "key": "1-4-aa", "body": "{}", "nonce": NONCE})
+        summary, passes = self.passes(box)                                     # the nonce arrives: a second pass
+        self.assertEqual((summary["sent"], summary["waiting_nonce"], passes), (2, 0, 2), summary)
+        box.put("msg", "post", {"kind": "MSG", "key": "1-5-aa", "body": "{}", "nonce": NONCE})
+        summary, passes = self.passes(box)                                     # nothing waited: one pass
+        self.assertEqual((summary["sent"], passes), (1, 1), summary)
+
+    def test_an_unrecorded_nonce_is_no_reason_to_pass_again(self):
+        (self.tasks_root / TASK / "task.json").unlink()
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.put("hook", "put_state", {"kind": "HOOK", "seq": 1, "body": "{}"})
+        box.put("msg", "post", {"kind": "MSG", "key": "1-6-aa", "body": "{}", "nonce": NONCE})
+        with mock.patch.object(cosl.AttemptOutbox, "write_nonce", side_effect=OSError(28, "No space left")):
+            summary, passes = self.passes(box)
+        self.assertEqual((summary["sent"], summary["waiting_nonce"], passes), (1, 1, 1), summary)
+
+    def test_the_task_record_wins_over_a_stale_nonce_file(self):
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.root.mkdir(parents=True, mode=0o700)
+        client.write_private(box.root / "nonce", {"nonce": "e" * 16})               # written by an M8 inbox.py
+        box.put("hook", "put_state", {"kind": "HOOK", "seq": 9, "body": "{}"})
+        self.assertEqual(self.drain()["sent"], 1)
+
+
+class LostWakeupTests(WorkerLedgerCase):
+    """SH1-680 N3: an entry queued while another drain holds the lock is sent without a later hook event."""
+
+    def test_an_entry_queued_during_a_drain_is_sent_by_the_holder(self):
+        import threading
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.put("he", "hook_event", {"key": "300-aa", "line": "{}"})
+        entered, release = threading.Event(), threading.Event()
+        credentials = aws_creds.AttemptCredentials(self.state / "creds" / f"{TASK}.1.json", TASK, 1)
+        remote = cosl.open_work(self.config, credentials)
+
+        class Slow:
+            def call(self, *args, **kwargs):
+                if not entered.is_set():
+                    entered.set()
+                    release.wait(10)
+                return remote.call(*args, **kwargs)
+        results = {}
+        holder = threading.Thread(target=lambda: results.update(a=cosl.drain(
+            box, Slow(), client.Breaker(box.root / "breaker.json"))))
+        holder.start()
+        self.assertTrue(entered.wait(10))
+        box.put("he", "hook_event", {"key": "300-bb", "line": "{}"})                # the Notification's entry
+        second = cosl.drain(box, remote, client.Breaker(box.root / "breaker.json"))  # the spawned drain
+        self.assertEqual(second["stopped"], "busy", second)
+        release.set()
+        holder.join(20)
+        self.assertEqual((results["a"]["sent"], results["a"]["left"]), (2, 0), results)
+        self.assertEqual({item["sk"] for item in self.facts()}, {"HE#300-aa", "HE#300-bb"})
+        self.assertFalse(box.rerun_requested())
+
+    def remote(self):
+        credentials = aws_creds.AttemptCredentials(self.state / "creds" / f"{TASK}.1.json", TASK, 1)
+        return cosl.open_work(self.config, credentials)
+
+    def test_the_rerun_flag_never_follows_a_link_and_may_be_raised_twice(self):
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.secure()
+        target = self.base / "flag-target"
+        box.rerun_flag.symlink_to(target)
+        box.request_rerun()
+        self.assertFalse(target.exists())
+        self.assertTrue(box.rerun_requested())
+        box.take_rerun()
+        box.request_rerun()
+        box.request_rerun()
+        self.assertTrue(box.rerun_requested())
+
+    def test_a_service_failure_ends_the_drain_even_with_a_rerun_flag(self):
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.put("he", "hook_event", {"key": "302-aa", "line": "{}"})
+
+        class Offline:
+            def call(self, *_args, **_kwargs):
+                box.request_rerun()
+                raise model.Unavailable("network", "offline")
+        summary = cosl.drain(box, Offline(), client.Breaker(box.root / "breaker.json"))
+        self.assertEqual((summary["stopped"], summary["left"]), ("unavailable:network", 1), summary)
+
+    def test_a_blocking_drain_waits_for_the_holder(self):
+        import threading
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.put("he", "hook_event", {"key": "303-aa", "line": "{}"})
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with box.lock(True):
+                held.set()
+                release.wait(10)
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.assertTrue(held.wait(10))
+        threading.Timer(0.5, release.set).start()
+        summary = cosl.drain(box, self.remote(), client.Breaker(box.root / "breaker.json"), blocking=True)
+        holder.join(10)
+        self.assertEqual((summary["sent"], summary["stopped"]), (1, None), summary)
+
+    def test_a_failed_nonce_record_does_not_stop_the_drain(self):
+        (self.tasks_root / TASK / "task.json").unlink()
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.put("msg", "post", {"kind": "MSG", "key": "1-9-aa", "body": "{}", "nonce": NONCE})
+        box.put("he", "hook_event", {"key": "304-aa", "line": "{}"})
+        box.put("msg", "post", {"kind": "MSG", "key": "1-9-bb", "body": "{}", "nonce": NONCE})
+        for failure in (OSError(28, "No space left"), cosl.Refused("a symlinked attempt directory")):
+            with self.subTest(failure=type(failure).__name__):
+                box.put("he", "hook_event", {"key": "304-" + type(failure).__name__, "line": "{}"})
+                key = "1-9-" + type(failure).__name__[:2].lower()
+                box.put("msg", "post", {"kind": "MSG", "key": key, "body": "{}", "nonce": NONCE})
+                with mock.patch.object(cosl.AttemptOutbox, "write_nonce", side_effect=failure):
+                    summary = cosl.drain(box, self.remote(), client.Breaker(box.root / "breaker.json"))
+                self.assertEqual(summary["left"], 0, summary)
+
+    def test_a_rerun_flag_raised_forever_ends_after_max_rounds(self):
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.secure()
+        real = cosl._drain_pass
+        with mock.patch.object(cosl.AttemptOutbox, "rerun_requested", return_value=True), \
+                mock.patch.object(cosl, "_drain_pass", side_effect=real) as counted:
+            summary = cosl.drain(box, self.remote(), client.Breaker(box.root / "breaker.json"))
+        self.assertEqual((summary["stopped"], counted.call_count), (None, 50), summary)   # MAX_ROUNDS
+
+    def test_a_drain_that_finds_the_lock_busy_tries_again(self):
+        """The holder may release between the first try and the flag; the second try then drains."""
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.put("he", "hook_event", {"key": "301-aa", "line": "{}"})
+        real = box.lock
+        tries = []
+
+        @__import__("contextlib").contextmanager
+        def first_busy(blocking=False):
+            tries.append(blocking)
+            if len(tries) == 1:
+                yield False
+                return
+            with real(blocking) as held:
+                yield held
+        box.lock = first_busy
+        credentials = aws_creds.AttemptCredentials(self.state / "creds" / f"{TASK}.1.json", TASK, 1)
+        summary = cosl.drain(box, cosl.open_work(self.config, credentials), client.Breaker(box.root / "breaker.json"))
+        self.assertEqual((summary["sent"], summary["left"], len(tries)), (1, 0, 2), summary)
+
+
+class PathSafetyTests(WorkerLedgerCase):
+    """SH1-680 N4: the Python path refuses what the Ruby hooks refuse."""
+
+    def test_a_symlinked_outbox_is_refused_not_followed(self):
+        target = self.base / "elsewhere"
+        target.mkdir(mode=0o755)
+        target.chmod(0o755)
+        attempt = self.state / "worker" / f"{TASK}.1"
+        attempt.mkdir(parents=True, mode=0o700)
+        (attempt / "outbox").symlink_to(target)
+        done = self.inbox(*self.post_args(text="through a link"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["ledger"]["queued"], False, done.stdout)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+        self.assertEqual(os.listdir(target), [])
+        self.assertTrue((self.tasks_root / TASK / "inbox").is_dir())               # the files are still written
+
+    def test_a_linked_entry_never_copies_its_target_into_parked(self):
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.dir.mkdir(parents=True, mode=0o700)
+        creds = self.state / "creds" / f"{TASK}.1.json"
+        (box.dir / f"{time.time_ns():020d}-0000001-he-deadbeef.json").symlink_to(creds)
+        summary = self.drain()
+        self.assertEqual((summary["parked"], summary["left"]), (1, 0), summary)
+        for path in box.parked_dir.iterdir():
+            self.assertNotIn(SECRET_KEY, path.read_text())
+            self.assertEqual(json.loads(path.read_text()), {"parked": "unreadable outbox entry"})
+        self.assertIn(SECRET_KEY, creds.read_text())                                # the link target is untouched
+
+    def test_a_relative_state_directory_is_refused(self):
+        cwd = self.base / "checkout"
+        cwd.mkdir()
+        env = dict(os.environ, COS_LEDGER_STATE="rel-state")
+        done = subprocess.run([sys.executable, str(INBOX), *self.post_args(text="relative")], env=env, cwd=cwd,
+                              text=True, capture_output=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["ledger"]["queued"], False, done.stdout)
+        self.assertEqual(os.listdir(cwd), [])
+
+    def outbox(self):
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.dir.mkdir(parents=True, mode=0o700)
+        return box
+
+    def entry_name(self, label="he"):
+        return f"{time.time_ns():020d}-0000001-{label}-{uuid.uuid4().hex[:8]}.json"
+
+    def test_a_foreign_owned_level_is_refused(self):
+        with mock.patch.object(cosl.os, "getuid", return_value=os.getuid() + 1):
+            result = cosl.queue_and_drain(TASK, 1, "he", "hook_event", {"key": "k", "line": "{}"}, state=self.state)
+        self.assertEqual((result["queued"], result["stopped"]), (False, "error:Refused"), result)
+        self.assertEqual(cosl.AttemptOutbox(TASK, 1, self.state).names(), [])
+
+    def test_a_symlinked_parked_directory_is_refused(self):
+        box = self.outbox()
+        target = self.base / "elsewhere"
+        target.mkdir(mode=0o755)
+        target.chmod(0o755)
+        (box.dir / "parked").symlink_to(target)
+        (box.dir / self.entry_name()).write_text('{"function": "control"}')
+        summary = self.drain()
+        self.assertTrue(summary["stopped"].startswith("refused:"), summary)
+        self.assertEqual((os.listdir(target), stat.S_IMODE(target.stat().st_mode)), ([], 0o755))
+
+    def test_drain_itself_refuses_a_symlinked_outbox(self):
+        target = self.base / "elsewhere"
+        target.mkdir(mode=0o700)
+        box = cosl.AttemptOutbox(TASK, 1, self.state)
+        box.root.mkdir(parents=True, mode=0o700)
+        box.dir.symlink_to(target)
+        credentials = aws_creds.AttemptCredentials(self.state / "creds" / f"{TASK}.1.json", TASK, 1)
+        with self.assertRaises(cosl.Refused):
+            cosl.drain(box, cosl.open_work(self.config, credentials), client.Breaker(self.base / "breaker.json"))
+        self.assertEqual(os.listdir(target), [])
+
+    def test_a_linked_valid_entry_is_parked_not_sent(self):
+        box = self.outbox()
+        outside = self.base / "outside.json"
+        outside.write_text(json.dumps({"v": 1, "function": "work", "op": "hook_event", "task_id": TASK, "attempt": 1,
+                                       "arguments": {"task_id": TASK, "attempt": 1, "key": "x1", "line": "{}"}}))
+        (box.dir / self.entry_name()).symlink_to(outside)
+        summary = self.drain()
+        self.assertEqual((summary["sent"], summary["parked"], summary["left"]), (0, 1, 0), summary)
+        self.assertEqual(self.facts(), [])
+        self.assertTrue(outside.exists())
+
+    def test_a_dangling_link_is_parked_and_removed(self):
+        box = self.outbox()
+        (box.dir / self.entry_name()).symlink_to(self.base / "nothing-here.json")
+        summary = self.drain()
+        self.assertEqual((summary["parked"], summary["left"]), (1, 0), summary)
+
+    def test_a_directory_under_an_entry_name_does_not_stop_the_drain(self):
+        box = self.outbox()
+        (box.dir / f"{1:020d}-0000001-he-00000000.json").mkdir()
+        box.put("he", "hook_event", {"key": "d1", "line": "{}"})
+        summary = self.drain()
+        self.assertEqual((summary["sent"], summary["parked"]), (1, 1), summary)
+        self.assertEqual([item["sk"] for item in self.facts()], ["HE#d1"])
+
+    def test_misshapen_or_oversized_entries_park_their_reason_only(self):
+        box = self.outbox()
+        (box.dir / self.entry_name()).write_text(json.dumps({"function": "control", "op": "submit", "arguments": {},
+                                                             "secret_key": SECRET_KEY}))
+        big = {"v": 1, "function": "work", "op": "hook_event", "task_id": TASK, "attempt": 1,
+               "arguments": {"task_id": TASK, "attempt": 1, "key": "big", "line": json.dumps("x" * 256 * 1024)}}
+        (box.dir / self.entry_name()).write_text(json.dumps(big))
+        good = {"v": 1, "function": "work", "op": "hook_event", "task_id": TASK, "attempt": 1,
+                "arguments": {"task_id": TASK, "attempt": 1, "key": "m1", "line": "{}"}}
+        for change in ({"function": "control"}, {"op": "put_state"}, {"arguments": ["key", "m1"]}):
+            (box.dir / self.entry_name()).write_text(json.dumps({**good, **change}))
+        summary = self.drain()
+        self.assertEqual((summary["parked"], summary["sent"]), (5, 0), summary)
+        for name in box.parked():
+            self.assertEqual(json.loads((box.parked_dir / name).read_text()), {"parked": "unreadable outbox entry"})
+
+    def test_a_refused_entry_leaves_no_descriptor_open(self):
+        box = self.outbox()
+        names = [f"{n:020d}-0000001-he-0000000{n}.json" for n in (1, 2)]
+        (box.dir / names[0]).mkdir()
+        (box.dir / names[1]).write_bytes(b"x" * (256 * 1024 + 1))
+        before = len(os.listdir("/dev/fd"))
+        for _ in range(5):
+            self.assertEqual([box.read(name) for name in names], [None, None])
+        self.assertEqual(len(os.listdir("/dev/fd")), before)
+
+    def test_a_symlinked_lock_file_is_not_followed(self):
+        box = self.outbox()
+        target = self.base / "lock-target"
+        target.write_text("keep")
+        (box.dir / ".lock").symlink_to(target)
+        result = cosl.queue_and_drain(TASK, 1, "he", "hook_event", {"key": "l1", "line": "{}"}, state=self.state)
+        self.assertNotEqual(result.get("sent"), 1, result)
+        self.assertEqual(self.facts(), [])
+        self.assertEqual(target.read_text(), "keep")
+
+    def test_every_level_is_checked_and_created_private(self):
+        for level in ("state", "worker", "attempt", "outbox"):
+            with self.subTest(level=level):
+                state = self.base / ("levels-" + level)
+                paths = {"state": state, "worker": state / "worker", "attempt": state / "worker" / f"{TASK}.1",
+                         "outbox": state / "worker" / f"{TASK}.1" / "outbox"}
+                target = self.base / ("target-" + level)
+                target.mkdir(mode=0o700)
+                paths[level].parent.mkdir(parents=True, exist_ok=True)
+                paths[level].symlink_to(target)
+                result = cosl.queue_and_drain(TASK, 1, "he", "hook_event", {"key": "v", "line": "{}"}, state=state)
+                self.assertEqual((result["queued"], result["stopped"]), (False, "error:Refused"), result)
+                self.assertEqual(os.listdir(target), [])
+        state = self.base / "levels-fresh"
+        cosl.queue_and_drain(TASK, 1, "he", "hook_event", {"key": "w", "line": "{}"}, state=state)
+        attempt = state / "worker" / f"{TASK}.1"
+        for path in (state, state / "worker", attempt, attempt / "outbox"):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700, path)
+
+    def test_a_fifo_under_an_entry_name_neither_blocks_nor_stops_the_drain(self):
+        import threading
+        box = self.outbox()
+        os.mkfifo(box.dir / f"{1:020d}-0000001-he-00000001.json", 0o600)
+        box.put("he", "hook_event", {"key": "f1", "line": "{}"})
+        done = {}
+        worker = threading.Thread(target=lambda: done.update(summary=self.drain()), daemon=True)
+        worker.start()
+        worker.join(20)
+        self.assertIn("summary", done, "the drain blocked on a FIFO")
+        self.assertEqual((done["summary"]["sent"], done["summary"]["parked"]), (1, 1), done)
+
+    def test_an_entry_gone_since_the_listing_is_skipped_not_parked(self):
+        box = self.outbox()
+        box.put("he", "hook_event", {"key": "g1", "line": "{}"})
+        ghost = f"{1:020d}-0000001-he-0000000f.json"      # listed, then gone before it is read
+        real = cosl.AttemptOutbox.names
+
+        def names(outbox):
+            listed = real(outbox)
+            return sorted([*listed, ghost]) if listed else []
+        with mock.patch.object(cosl.AttemptOutbox, "names", names):
+            summary = self.drain()
+        self.assertEqual((summary["sent"], summary["parked"]), (1, 0), summary)
+        self.assertEqual(box.parked(), [])
+
+    def test_an_entry_that_cannot_be_unlinked_does_not_stop_the_drain(self):
+        box = self.outbox()
+        box.put("he", "hook_event", {"key": "u1", "line": "{}"})
+        real = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path.parent == box.dir and path.name.endswith(".json"):
+                raise PermissionError(1, "Operation not permitted")   # macOS unlink(2) of a directory
+            return real(path, *args, **kwargs)
+        with mock.patch.object(Path, "unlink", unlink):
+            summary = self.drain()
+        self.assertEqual(summary["sent"], 1, summary)
+
+    def test_an_unwritable_level_is_a_refusal_with_no_status(self):
+        with mock.patch.object(cosl, "real_dir", side_effect=PermissionError(13, "Permission denied")):
+            summary = cosl.drain_attempt(TASK, 1, state=self.state, config=self.config)
+        self.assertTrue(summary["stopped"].startswith("refused:"), summary)
+        self.assertFalse((self.state / "worker" / f"{TASK}.1" / "status.json").exists())
+
+    def test_issuance_checks_the_work_config_before_any_credential(self):
+        issue = mock.Mock()
+        remote = {key: value for key, value in self.config.items() if not key.startswith("inproc")}
+        remote.pop("transport")
+        for config in ({**remote, "boundary": "work"},
+                       {**remote, "roles": {**ROLES, "worker": "arn:aws:iam::123456789012:role/other"}}):
+            with self.subTest(config=config.get("boundary")), self.assertRaises(Exception):
+                cosl.issue_credentials(TASK, 1, config=config, state=self.state, issue=issue)
+        with mock.patch.dict(os.environ):
+            os.environ.pop(client.CONFIG_ENV)
+            with self.assertRaises(model.Unavailable):
+                cosl.issue_credentials(TASK, 1, config=self.config, state=self.state, issue=issue)
+        issue.assert_not_called()
+
+    def test_the_credential_helpers_refuse_a_relative_state_directory(self):
+        with self.assertRaises(cosl.Refused):
+            cosl.issue_credentials(TASK, 1, config=self.config, state="relative", issue=mock.Mock())
+        with self.assertRaises(cosl.Refused):
+            cosl.remove_credentials(TASK, 1, state="relative")
+
+    def test_a_symlinked_attempt_directory_gets_no_status_or_breaker(self):
+        target = self.base / "elsewhere"
+        target.mkdir(mode=0o755)
+        (self.state / "worker").mkdir(parents=True, mode=0o700)
+        (self.state / "worker" / f"{TASK}.1").symlink_to(target)
+        summary = cosl.drain_attempt(TASK, 1, state=self.state, reset=True)
+        self.assertTrue(summary["stopped"].startswith("refused:"), summary)
+        self.assertEqual(os.listdir(target), [])
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+
+
+class PythonVersionTests(unittest.TestCase):
+    """SH1-680 N6: cosl needs 3.10+ (sigv4's PEP 604 annotations); an older interpreter gets one line, exit 3."""
+
+    RUN = ("import runpy, sys; sys.version_info = (3, 9, 6, 'final', 0); sys.argv = [sys.argv[1], 'observe', "
+           "'--task-id', 'a1b2c3d4e5f60718', '--attempt', '1']; runpy.run_path(sys.argv[0], run_name='__main__')")
+
+    def test_an_old_interpreter_exits_3_with_one_line(self):
+        with tempfile.TemporaryDirectory() as home:
+            done = subprocess.run([sys.executable, "-I", "-B", "-c", self.RUN, str(COSL)], text=True,
+                                  capture_output=True, timeout=30, env={"HOME": home, "PATH": "/usr/bin:/bin"})
+            self.assertEqual(done.returncode, 3, done.stderr)
+            self.assertEqual(done.stdout, "")
+            self.assertRegex(done.stderr, r"\Acosl: refused: Python 3\.10 or later is required; .+\n\Z")
+            self.assertEqual(os.listdir(home), [])
+
+    def test_loading_it_as_a_module_raises_import_error_not_exit(self):
+        loader = SourceFileLoader("cosl_old_python", str(COSL))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        with mock.patch.object(sys, "version_info", (3, 9, 6, "final", 0)):
+            with self.assertRaises(ImportError):
+                loader.exec_module(module)
+
+
+class RemoteDocTests(unittest.TestCase):
+    """SH1-680 N1: references/remote.md says what the controller reads at this step."""
+
+    TEXT = (SCRIPTS.parent / "references" / "remote.md").read_text(encoding="utf-8")
+
+    def test_it_does_not_promise_that_the_controller_reads_the_read_function(self):
+        text = " ".join(self.TEXT.split())
+        self.assertFalse("controller reads them from the read function" in text)
+        self.assertTrue("still reads the task-directory files" in text)
+        self.assertTrue("not yet a replacement for the inbox helper" in text)
+
+    def test_cosl_is_run_through_python3(self):
+        """cosl is deployed 0644: a bare `cosl ...` command line would not run."""
+        section = self.TEXT[self.TEXT.index("Ledger work mode (step M8"):self.TEXT.index("# remote-phase: directory")]
+        spans = __import__("re").findall(r"`([^`]+)`", section.split("```")[0])
+        commands = [span for span in spans if __import__("re").search(r"\bcosl [a-z]+", span)]
+        self.assertTrue(commands)
+        for command in (" ".join(command.split()) for command in commands):
+            self.assertTrue(command.startswith("python3 ") and "scripts/cosl " in command, command)
+
+
+class ControllerWiringTests(WorkerLedgerCase):
+    """SH1-680: worker-open --ledger-mode work issues the credentials, placement puts the ledger variables into the
+    worker's env_set, receive/retry/cancel delete the file and watch.py renews it while the attempt is live."""
+
+    def setUp(self):
+        super().setUp()
+        import argparse
+        import placement
+        import tasks
+        import watch
+        self.tasks, self.placement, self.watch, self.argparse = tasks, placement, watch, argparse
+        aws_creds.remove_attempt_credentials(self.state, TASK, 1)      # the controller issues it below
+        self.task = {"id": TASK, "state": "running", "attempts": [{"number": 1, "nonce": NONCE}]}
+        self.calls = []
+
+    def issuer(self, expires, real=aws_creds.issue_attempt_credentials):
+        def issue(config, task_id, attempt, *, state, timeout=None):
+            base, assume, calls = fake_session(expires)
+            self.calls.append((task_id, attempt, str(state)))
+            return real(config, task_id, attempt, state=state, base=base, assume=assume, timeout=timeout)
+        return issue
+
+    def open(self, mode="work", machine=None, expires=None):
+        args = self.argparse.Namespace(ledger_mode=mode, machine=machine)
+        return self.tasks.open_ledger_mode(self.task, self.task["attempts"][-1], args,
+                                           issue=self.issuer(expires or time.time() + 3600))
+
+    def env_set(self, recipe=None):
+        recipe = recipe or {"argv": ["claude"], "env_set": {}, "env_unset": []}
+        return self.placement.sanitized(recipe, self.task, self.task["attempts"][-1], self.tasks_root)["env_set"]
+
+    def test_worker_open_in_work_mode_reaches_the_work_function_through_the_worker_env(self):
+        record = self.open()
+        creds = self.state / "creds" / f"{TASK}.1.json"
+        self.assertEqual(self.calls, [(TASK, 1, str(self.state))])
+        self.assertEqual(record["creds"], str(creds))
+        self.assertEqual(stat.S_IMODE(creds.stat().st_mode), 0o600)
+        env = self.env_set({"argv": ["claude"], "env_set": {"COS_LEDGER_MODE": "files", "COS_LEDGER_CREDS": "/x"},
+                            "env_unset": []})
+        self.assertEqual({key: value for key, value in env.items() if key.startswith("COS_LEDGER_")},
+                         {"COS_LEDGER_MODE": "work", "COS_LEDGER_CREDS": str(creds),
+                          "COS_LEDGER_STATE": str(self.state), "COS_LEDGER_CONFIG": str(self.config_path)})
+        worker = {key: value for key, value in os.environ.items() if not key.startswith("COS_LEDGER_")}
+        worker.update(env)
+        done = self.inbox(*self.post_args(text="from the opened worker"), env=worker)
+        self.assertEqual(json.loads(done.stdout)["ledger"]["sent"], 1, done.stdout + done.stderr)
+        self.assertEqual(len(self.facts(kind="MSG#")), 1)
+
+    def test_files_mode_is_the_default_and_sets_nothing(self):
+        for mode in (None, "files"):
+            self.assertIsNone(self.open(mode))
+        self.assertEqual(self.calls, [])
+        env = self.env_set({"argv": ["claude"], "env_set": {"COS_LEDGER_MODE": "work"}, "env_unset": []})
+        self.assertFalse([key for key in env if key.startswith("COS_LEDGER_")], env)
+        self.assertFalse((self.state / "creds" / f"{TASK}.1.json").exists())
+
+    def test_the_record_names_the_expiry_and_omits_an_unset_config(self):
+        stub = mock.Mock()
+        stub.issue_credentials.return_value = (self.state / "creds" / f"{TASK}.1.json", 1234.5)
+        stub.state_root.return_value = self.state
+        with mock.patch.object(self.tasks, "ledger_cosl", return_value=stub):
+            with mock.patch.dict(os.environ):
+                os.environ.pop(client.CONFIG_ENV)
+                record = self.open()
+        self.assertEqual(record, {"mode": "work", "creds": str(self.state / "creds" / f"{TASK}.1.json"),
+                                  "state": str(self.state), "expires": 1234.5})
+        self.assertNotIn("COS_LEDGER_CONFIG", self.env_set())
+
+    def test_a_relative_config_variable_is_recorded_absolute(self):
+        stub = mock.Mock()                                                     # no config is read here
+        stub.issue_credentials.return_value = (self.state / "creds" / f"{TASK}.1.json", 1234.5)
+        stub.state_root.return_value = self.state
+        with mock.patch.object(self.tasks, "ledger_cosl", return_value=stub), \
+                mock.patch.dict(os.environ, {client.CONFIG_ENV: "config.json"}), \
+                mock.patch("os.getcwd", return_value=str(self.base)):
+            record = self.open()
+        self.assertEqual(record["config"], str(self.base / "config.json"))
+        self.assertEqual(self.env_set()["COS_LEDGER_CONFIG"], str(self.base / "config.json"))
+
+    def test_a_malformed_ledger_record_never_stops_a_save(self):
+        self.task["attempts"] = [{"number": 1, "ledger": "work"},
+                                 {"number": 2, "ledger": {"mode": "work", "state": "relative"}},
+                                 {"number": 3}]
+        self.task["state"] = "retry"
+        self.tasks.settle_ledger_credentials(self.task)
+        self.assertEqual(self.task["attempts"][0]["ledger"], "work")
+        self.assertTrue(self.task["attempts"][1]["ledger"]["creds_error"].startswith("Refused: "))
+        self.assertIsNone(self.watch.ledger_state({"ledger": "work"}))
+
+    def test_a_missing_creds_path_is_refused(self):
+        self.open()
+        del self.task["attempts"][-1]["ledger"]["creds"]
+        with self.assertRaisesRegex(ValueError, "absolute creds path"):
+            self.env_set()
+
+    def test_refusals(self):
+        with self.assertRaisesRegex(ValueError, "local worker"):
+            self.open(machine="mini-profile")
+        self.task["attempts"][-1]["ended_at"] = "2026-12-12T00:00:00+00:00"
+        with self.assertRaisesRegex(ValueError, "live attempt"):
+            self.open()
+        del self.task["attempts"][-1]["ended_at"]
+        self.task["state"] = "cancelled"
+        with self.assertRaisesRegex(ValueError, "live attempt"):
+            self.open()
+        self.task["state"] = "running"
+        self.config_path.write_text(json.dumps({**self.config, "transport": None, "boundary": "work"}))
+        with self.assertRaisesRegex(ValueError, "not issued"):
+            self.open()
+        self.assertEqual(self.calls, [])                       # refused before any AWS call
+        self.config_path.write_text(json.dumps(self.config))
+        self.open()
+        with self.assertRaisesRegex(ValueError, "reopen it with --ledger-mode work"):
+            self.open("files")
+        for bad in ("relative.json", "/tmp/a\0b"):
+            self.task["attempts"][-1]["ledger"]["creds"] = bad
+            with self.assertRaisesRegex(ValueError, "absolute creds path"):
+                self.env_set()
+
+    def test_the_parser_takes_ledger_mode_on_worker_open_only(self):
+        parsed = self.tasks.parser().parse_args(["worker-open", TASK, "--hc-session", "s", "--ledger-mode", "work"])
+        self.assertEqual(parsed.ledger_mode, "work")
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
+            self.tasks.parser().parse_args(["helper-open", TASK, "--hc-session", "s", "--ledger-mode", "work"])
+
+    def test_receive_retry_and_cancel_delete_the_file_and_a_live_attempt_keeps_it(self):
+        creds = self.state / "creds" / f"{TASK}.1.json"
+        for state, removed in (("running", False), ("needs-user", False), ("reviewing", True), ("accepted", True),
+                               ("retry", True), ("cancelled", True)):
+            with self.subTest(state=state):
+                self.task = {"id": TASK, "state": "running", "attempts": [{"number": 1, "nonce": NONCE}]}
+                self.open()
+                self.task["state"] = state
+                self.tasks.settle_ledger_credentials(self.task)
+                ledger = self.task["attempts"][-1]["ledger"]
+                self.assertEqual(creds.exists(), not removed)
+                self.assertEqual((bool(ledger.get("creds_removed_at")), ledger.get("creds_removed")),
+                                 (removed, True if removed else None))
+        self.task = {"id": TASK, "state": "running", "attempts": [{"number": 1, "nonce": NONCE}]}
+        self.open()
+        self.task["attempts"][-1]["ended_at"] = "2026-12-12T00:00:00+00:00"   # criteria --end-attempt
+        self.tasks.settle_ledger_credentials(self.task)
+        self.assertFalse(creds.exists())
+        first = self.task["attempts"][-1]["ledger"]["creds_removed_at"]
+        with mock.patch.object(self.tasks, "remove_ledger_credentials") as again:
+            self.tasks.settle_ledger_credentials(self.task)                     # removed once, not again
+        again.assert_not_called()
+        self.assertEqual(self.task["attempts"][-1]["ledger"]["creds_removed_at"], first)
+
+    def test_an_earlier_attempt_loses_its_file_while_the_latest_keeps_its_own(self):
+        self.open()
+        self.task["attempts"].append({"number": 2, "nonce": NONCE})
+        self.tasks.open_ledger_mode(self.task, self.task["attempts"][-1],
+                                    self.argparse.Namespace(ledger_mode="work", machine=None),
+                                    issue=self.issuer(time.time() + 3600))
+        self.tasks.settle_ledger_credentials(self.task)
+        self.assertEqual(self.task["attempts"][0]["ledger"]["creds_removed"], True)
+        self.assertNotIn("creds_removed_at", self.task["attempts"][1]["ledger"])
+        self.assertFalse((self.state / "creds" / f"{TASK}.1.json").exists())
+        self.assertTrue((self.state / "creds" / f"{TASK}.2.json").exists())
+
+    def test_a_failed_removal_is_reported_and_retried(self):
+        self.open()
+        self.task["state"] = "retry"
+        with mock.patch.object(aws_creds, "remove_attempt_credentials", side_effect=PermissionError("denied")):
+            self.tasks.settle_ledger_credentials(self.task)
+        ledger = self.task["attempts"][-1]["ledger"]
+        self.assertEqual(ledger["creds_error"], "PermissionError: denied")
+        self.assertNotIn("creds_removed_at", ledger)
+        self.tasks.settle_ledger_credentials(self.task)
+        self.assertFalse((self.state / "creds" / f"{TASK}.1.json").exists())
+        self.assertNotIn("creds_error", ledger)
+
+    def test_the_retry_command_deletes_the_file_through_the_cli(self):
+        script = SCRIPTS / "tasks.py"
+        self.open()
+        task_dir = self.tasks_root / TASK
+        record = {"id": TASK, "state": "running", "owner": OWNER, "topic": "t", "cwd": "/tmp", "scope": "s",
+                  "acceptance": ["a"], "max_attempts": 3, "history": [], "attempts": [self.task["attempts"][-1]]}
+        record["attempts"][-1].update(kind="claude", model="m", pane="w2:p2", created_at="2026-12-12T00:00:00+00:00")
+        (task_dir / "task.json").write_text(json.dumps(record))
+        env = dict(os.environ)
+        done = subprocess.run([sys.executable, str(script), "update", TASK, "--state", "retry", "--note", "n",
+                               "--evidence", "e"], env=env, text=True, capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["task"]["attempts"][-1]["ledger"]["creds_removed"], True)
+        self.assertFalse((self.state / "creds" / f"{TASK}.1.json").exists())
+
+    def test_watch_renews_a_live_work_mode_attempt_when_it_is_due(self):
+        clock = [time.time()]
+        self.open(expires=clock[0] + 3600)
+        item = self.watch.live_item(self.task, TASK)
+        self.assertEqual(item["ledger_state"], str(self.state))
+        retry = {}
+        renew = lambda: self.watch.renew_ledger_credentials([item], retry, now=lambda: clock[0],
+                                                            issue=self.issuer(clock[0] + 3600))
+        self.assertEqual(renew(), {(TASK, 1): "fresh"})                      # 60 min left
+        clock[0] += 44 * 60
+        self.assertEqual(renew(), {(TASK, 1): "fresh"})                      # 16 min left
+        clock[0] += 2 * 60
+        outcome = renew()[(TASK, 1)]                                         # 14 min left: renewed
+        self.assertAlmostEqual(outcome, clock[0] + 3600, delta=1)
+        self.assertEqual(len(self.calls), 2)
+        reader = aws_creds.AttemptCredentials(self.state / "creds" / f"{TASK}.1.json", TASK, 1)
+        self.assertAlmostEqual(reader.expires(), clock[0] + 3600, delta=1)
+
+    def test_watch_reissues_a_dangling_credential_link(self):
+        self.open()
+        item = self.watch.live_item(self.task, TASK)
+        creds = self.state / "creds" / f"{TASK}.1.json"
+        creds.unlink()
+        creds.symlink_to(self.base / "gone.json")
+        outcome = self.watch.renew_ledger_credentials([item], {}, issue=self.issuer(time.time() + 3600))[(TASK, 1)]
+        self.assertIsInstance(outcome, float)
+        self.assertTrue(stat.S_ISREG(os.lstat(creds).st_mode))
+
+    def test_watch_reissues_an_unreadable_credential_file(self):
+        self.open()
+        item = self.watch.live_item(self.task, TASK)
+        (self.state / "creds" / f"{TASK}.1.json").write_text("not json")
+        with mock.patch.dict(os.environ, {client.STATE_ENV: str(self.base / "another-state")}):  # the record wins
+            outcome = self.watch.renew_ledger_credentials([item], {}, issue=self.issuer(time.time() + 3600))[(TASK, 1)]
+        self.assertIsInstance(outcome, float)
+        self.assertEqual(aws_creds.AttemptCredentials(self.state / "creds" / f"{TASK}.1.json", TASK, 1).expires(),
+                         outcome)
+
+    def test_the_watch_loop_renews_before_it_waits(self):
+        record = {"id": TASK, "state": "running", "owner": OWNER, "attempts": [
+            {"number": 1, "nonce": NONCE, "route": "agent"}]}
+        self.task = record
+        self.open(expires=time.time() + 60)
+        (self.tasks_root / TASK / "task.json").write_text(json.dumps(record))
+        args = self.argparse.Namespace(owner=OWNER, max_seconds=0.2, interval=0.1)
+        with mock.patch.object(aws_creds, "issue_attempt_credentials", self.issuer(time.time() + 3600)), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(self.watch.wait(args), 0)
+        self.assertIn("wake: heartbeat", out.getvalue())
+        self.assertEqual(len(self.calls), 2)                                   # worker-open, then the renewal
+        reader = aws_creds.AttemptCredentials(self.state / "creds" / f"{TASK}.1.json", TASK, 1)
+        self.assertGreater(reader.expires(), time.time() + 3000)
+
+    def test_watch_skips_files_mode_removed_and_failing_renewals(self):
+        files_task = {"id": OTHER_TASK, "state": "running", "attempts": [{"number": 1}]}
+        files_item = self.watch.live_item(files_task, OTHER_TASK)
+        self.assertIsNone(files_item["ledger_state"])
+        with mock.patch.object(self.watch, "ledger_cosl", side_effect=AssertionError("files mode loads no cosl")):
+            self.assertEqual(self.watch.renew_ledger_credentials([files_item], {}), {})
+        self.open(expires=time.time() + 60)
+        item = self.watch.live_item(self.task, TASK)
+        self.tasks.remove_ledger_credentials(self.task, self.task["attempts"][-1])
+        self.assertIsNone(self.watch.live_item(self.task, TASK)["ledger_state"])
+        relative = {"id": TASK, "state": "running", "attempts": [{"number": 1, "ledger": {"state": "rel"}}]}
+        self.assertIsNone(self.watch.live_item(relative, TASK)["ledger_state"])
+        self.assertEqual(self.watch.renew_ledger_credentials([item], {}, issue=self.issuer(time.time() + 3600)),
+                         {(TASK, 1): "absent"})                              # a removed file is not reissued
+        self.open(expires=time.time() + 60)
+        retry, clock = {}, [time.time()]
+
+        def broken(*_args, **_kwargs):
+            raise aws_creds.CredentialError("credentials_expired", "base profile expired")
+        with mock.patch("sys.stderr", io.StringIO()) as err:
+            first = self.watch.renew_ledger_credentials([item], retry, now=lambda: clock[0], issue=broken)
+            second = self.watch.renew_ledger_credentials([item], retry, now=lambda: clock[0], issue=broken)
+        self.assertEqual((first, second), ({(TASK, 1): "failed"}, {}))
+        self.assertIn("CredentialError", err.getvalue())
+        self.assertNotIn(SECRET_KEY, err.getvalue())
+        clock[0] += 61                                                         # RENEW_RETRY is 60 s
+        self.assertIsInstance(self.watch.renew_ledger_credentials([item], retry, now=lambda: clock[0],
+                                                                  issue=self.issuer(clock[0] + 3600))[(TASK, 1)],
+                              float)
 
 
 class AttemptCredentialTests(unittest.TestCase):

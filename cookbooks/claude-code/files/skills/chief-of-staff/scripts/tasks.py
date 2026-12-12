@@ -298,9 +298,84 @@ def load_ledger_client():
     return ledger_client
 
 
+LEDGER_CREDS_ENDED = {"reviewing", "accepted", "retry", "cancelled"}
+
+
+def ledger_cosl():
+    """scripts/cosl beside this file, loaded as a module (it has no .py suffix; it puts its own directory on
+    sys.path for its imports)."""
+    from importlib.machinery import SourceFileLoader
+    loader = SourceFileLoader("cos_cosl_for_tasks", str(Path(__file__).resolve().with_name("cosl")))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def issue_ledger_credentials(task, attempt, *, issue=None):
+    """worker-open --ledger-mode work (design 9.4 steps 2-4): assume cos-ledger-worker as w.<task>.<n> and write
+    the attempt's 0600 credential file; record on the attempt what placement puts into the worker's env_set
+    (COS_LEDGER_MODE=work, COS_LEDGER_CREDS, COS_LEDGER_STATE and, when the controller has one, COS_LEDGER_CONFIG).
+    Raises ValueError naming the refusal (a work boundary, no worker role, an AWS error); never a secret."""
+    client = load_ledger_client()
+    try:
+        cosl = ledger_cosl()
+        path, expires = cosl.issue_credentials(task["id"], attempt["number"], issue=issue)
+    except Exception as error:  # noqa: BLE001 - ImportError, Refused, ConfigError, Unavailable, CredentialError
+        raise ValueError("work-mode ledger credentials were not issued: %s: %s"
+                         % (type(error).__name__, " ".join(str(error).split()))) from None
+    record = {"mode": "work", "creds": str(path), "state": str(cosl.state_root()), "expires": expires}
+    if os.environ.get(client.CONFIG_ENV):
+        record["config"] = str(Path(os.environ[client.CONFIG_ENV]).absolute())
+    attempt["ledger"] = record
+    return record
+
+
+def remove_ledger_credentials(task, attempt):
+    """Delete an attempt's credential file (design 9.4 step 7) and record when; raises OSError or ValueError."""
+    ledger = attempt["ledger"]
+    ledger["creds_removed"] = ledger_cosl().remove_credentials(task["id"], attempt["number"], state=ledger["state"])
+    ledger["creds_removed_at"] = now()
+    ledger.pop("creds_error", None)
+
+
+def settle_ledger_credentials(task):
+    """save_task's step: remove the credential file of every work-mode attempt that has ended: receive
+    (reviewing), accepted, retry, cancelled, or an ended_at. A live attempt keeps it. A failed removal is recorded
+    on the attempt as creds_error and tried again at the next save."""
+    attempts = task.get("attempts") or []
+    for attempt in attempts:
+        ledger = attempt.get("ledger")
+        if not isinstance(ledger, dict) or ledger.get("creds_removed_at"):   # a malformed record never stops a save
+            continue
+        if attempt is attempts[-1] and not attempt.get("ended_at") and task.get("state") not in LEDGER_CREDS_ENDED:
+            continue
+        try:
+            remove_ledger_credentials(task, attempt)
+        except Exception as error:  # noqa: BLE001 - OSError, Refused, ImportError: never stops the save
+            ledger["creds_error"] = "%s: %s" % (type(error).__name__, " ".join(str(error).split()))
+
+
+def open_ledger_mode(task, attempt, args, *, issue=None):
+    """worker-open's --ledger-mode: work issues (or renews) the attempt's credentials; files, the default, keeps
+    the attempt as it is and refuses to drop a recorded work mode (the worker's env_set is fixed at the open)."""
+    mode = getattr(args, "ledger_mode", None) or "files"
+    if mode == "files":
+        if attempt.get("ledger"):
+            raise ValueError("this attempt was opened in ledger work mode; reopen it with --ledger-mode work")
+        return None
+    if getattr(args, "machine", None):
+        raise ValueError("ledger work mode is for a local worker: a saved-machine allocation drops every COS_ "
+                         "variable, and its host issues its own credentials with cosl creds")
+    if task["state"] in TERMINAL or attempt.get("ended_at"):
+        raise ValueError("ledger work mode needs a live attempt")
+    return issue_ledger_credentials(task, attempt, issue=issue)
+
+
 def save_task(root, task):
     """Write task.json through the ledger seam; in dual mode, then mirror the write to the service.
-    The files write is authoritative: the mirror never raises, prints or changes the result."""
+    The files write is authoritative: the mirror never raises, prints or changes the result.
+    First, an ended work-mode attempt loses its ledger credential file (settle_ledger_credentials)."""
+    settle_ledger_credentials(task)
     store = ledger_at(root)
     mirror = dual_mirror(root)
     if mirror is None:
@@ -485,6 +560,10 @@ def parser():
             cmd.add_argument("--launch-file", type=Path)
             cmd.add_argument('--remote-cwd',type=nonempty,
                              help='Explicit per-allocation cwd on the approved saved Herdr machine')
+            if name == "worker-open":
+                cmd.add_argument("--ledger-mode", choices=("files", "work"),
+                                 help="work: issue the attempt's ledger credentials and set COS_LEDGER_MODE=work "
+                                      "in the worker's environment (design 9.4); files (default) changes nothing")
             if name in {"helper-open","helper-delegate"}:
                 cmd.add_argument("--ordinal", type=positive)
                 cmd.add_argument("--kind", choices=("claude", "codex", "agy", "shell"), default="shell")
@@ -4047,6 +4126,10 @@ def run(args, root):
     elif args.command in {"helper-open", "worker-open"}:
         if not args.owner or task["state"] not in {"starting", "running"} or not task["attempts"]:
             raise ValueError("worker/helper-open requires an owned active attempt")
+        if args.command == "worker-open":
+            ledger = open_ledger_mode(task, task["attempts"][-1], args)
+            if ledger is not None:
+                result["ledger"] = {key: ledger[key] for key in ("mode", "creds", "expires")}
         result.update(placement.open_allocation(root, task, args, save_task))
         event(task, "Allocated " + result['placement']['role'] + " " + result['placement']['pane'])
     elif args.command == 'worker-start':
