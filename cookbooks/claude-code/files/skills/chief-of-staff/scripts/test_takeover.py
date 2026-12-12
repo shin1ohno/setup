@@ -874,14 +874,22 @@ class CredentialsExpiredTest(unittest.TestCase):
                     "COS_CALLER_CONTEXT": str(base / "caller.py"), "COS_STATE_DIR": str(base / "state"),
                     "COS_LEDGER_STATE": str(self.state), "PATH": f"{fakebin}:{os.environ['PATH']}"}
         self.connects = []
+        self.lookups = []
         real_connect = socket.socket.connect
 
         def no_network(sock, address):
             self.connects.append(address)
             raise OSError("network disabled in CredentialsExpiredTest")
-        patcher = patch.object(socket.socket, "connect", no_network)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+
+        def no_lookup(host, port, *args, **kwargs):
+            # A name lookup leaves the host too: resolve nothing and hand connect a documentation
+            # address (RFC 5737), so a run that gets this far still stops at no_network.
+            self.lookups.append((host, port))
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("192.0.2.1", port))]
+        for patcher in (patch.object(socket, "getaddrinfo", no_lookup),
+                        patch.object(socket.socket, "connect", no_network)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.real_connect = real_connect
 
     def run_takeover(self, *argv):
@@ -905,6 +913,7 @@ class CredentialsExpiredTest(unittest.TestCase):
         self.assertEqual(self.calls.read_text().split("\n")[0],
                          "configure export-credentials --profile default --format process")
         self.assertEqual(self.connects, [])
+        self.assertEqual(self.lookups, [])
         self.assertFalse(any((Path(self.env["COS_STATE_DIR"])).glob("takeover-*/receipts-*")))
 
     def test_negative_control_a_fresh_session_gets_past_the_credentials(self):
@@ -918,6 +927,9 @@ class CredentialsExpiredTest(unittest.TestCase):
         self.assertNotIn("credentials_expired", refused["error"])
         self.assertIn("network", refused["error"])
         self.assertFalse(self.calls.exists())
+        # It got as far as the (patched) resolver and connect, so nothing reached a real one.
+        self.assertTrue(self.lookups)
+        self.assertEqual(self.connects, [("192.0.2.1", port) for _, port in self.lookups])
 
 
 if __name__ == "__main__":

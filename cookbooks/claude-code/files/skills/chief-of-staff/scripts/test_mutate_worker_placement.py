@@ -209,9 +209,11 @@ gate('G18-native-size','native',"len(data) > LIMIT",'test_native_cli_response_is
 
 C='cookbooks/claude-code/files/skills/chief-of-staff/'
 P='test_worker_placement.PlacementTest.'
+# Since M8 (#1456) the envelope-present branch is a block that also queues the envelope to the
+# ledger; the doorbell goes at its head, so it fires in every mode, before the ledger call and return.
 text_gate('G19-hook','cookbooks/claude-code/files/hooks/cos-worker-stop-notify.rb',
-    '  return if envelope_ready?(File.join(task_dir, "envelope-#{attempt}.json"))',
-    '  if envelope_ready?(File.join(task_dir, "envelope-#{attempt}.json")); system("herdr", "--session", ENV["COS_CONTROLLER_SESSION"].to_s, "agent", "prompt", ENV["COS_CONTROLLER_PANE"].to_s, "doorbell"); return; end',
+    '  if envelope_ready?(envelope)\n',
+    '  if envelope_ready?(envelope)\n    system("herdr", "--session", ENV["COS_CONTROLLER_SESSION"].to_s, "agent", "prompt", ENV["COS_CONTROLLER_PANE"].to_s, "doorbell")\n',
     P+'test_actual_hook_and_brief_preserve_receiving_input')
 text_gate('G19-brief',C+'references/brief.md',
     '  --text "<one or two sentences; name the report or question file>" [--on <who>] [--step <i>/<n>]',
