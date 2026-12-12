@@ -29,35 +29,7 @@ Detail: see `~/.claude/docs/docker-compose-detail.md#container-state-path-audit`
 
 ## docker-compose Notify-Driven Restart Requires `--force-recreate`
 
-Cookbook `execute` resources that restart a docker-compose stack via `notifies :run` (action `:nothing`, fired when a `remote_file` content changes) MUST run `docker compose up -d --force-recreate`. Plain `up -d` is a **no-op** when the image digest and compose spec are unchanged — it does not detect bind-mount file content changes, so the cookbook's "config edited" notify silently leaves the running container serving the old config until a manual `docker restart`.
-
-```ruby
-# WRONG — config edits silently ignored on already-running containers
-execute "restart <service>" do
-  command "docker compose -f #{compose_path} up -d"
-  user user
-  action :nothing
-end
-
-# RIGHT — recreates the container so bind-mounted config edits take effect
-execute "restart <service>" do
-  command "docker compose -f #{compose_path} up -d --force-recreate"
-  user user
-  action :nothing
-end
-```
-
-**`ensure X running`** (initial-state) executes are intentionally NOT touched. Their `only_if` shell guards already short-circuit when the desired services are running, so re-creating them every mitamae run would regress idempotency. The notify-driven path is the correct boundary for `--force-recreate`: it fires exactly when a cookbook-managed config file changed.
-
-**Detection signal**: `mitamae apply` reports success after a `remote_file` config change, but `docker exec <container> cat /etc/<service>/config.yml` (or equivalent) still shows the old content. Or: the running daemon's `/api/v1/status/config` endpoint reports stale settings. Or: `docker ps --format '{{.Names}}: {{.RunningFor}}'` shows uptime older than the latest config edit.
-
-**Detection grep** when reviewing a docker-compose-deploying cookbook:
-
-```
-git grep -B3 'action :nothing' cookbooks/ | grep -A2 'execute "(docker compose )?restart' | grep 'docker compose .* up -d' | grep -v 'force-recreate'
-```
-
-Any hit is a candidate.
+`bin/lint-cookbooks` check 4 (FAIL tier; CI `syntax-check`) rejects a notify-driven (`action :nothing`) `docker compose up -d` without `--force-recreate`: a bare `up -d` is a no-op on a running container, so a bind-mounted config edit is silently ignored. The `compose_service` helper (`cookbooks/functions/default.rb`) emits the right form; `ensure X running` executes keep plain `up -d`.
 
 Origin: 2026-05-06 — `prometheus.yml: honor_labels: true` notify fired but bare `up -d` was a no-op; running prometheus kept pre-edit config. Swept 7 cookbooks to add `--force-recreate`: ai-memory, cognee, hydra, lxc-consent, lxc-monitoring, lxc-roon-mcp, lxc-weave.
 

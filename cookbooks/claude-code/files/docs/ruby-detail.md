@@ -197,53 +197,7 @@ Origin: 2026-05-05 — edge-agent `config_server_url` migration `192.168.1.20:31
 
 ## SSM-sourced `.env` generator: file-existence skip_if drops new KEY=VALUE lines silently
 
-When a cookbook uses `require_external_auth(skip_if: -> { File.exist?(env_output_path) })` (or `not_if "test -f #{env_path}"` on the `execute "generate ... .env"` resource) to avoid re-fetching from SSM on every apply, ADDING a new key to the underlying `generate_env.sh` script does NOT take effect on existing hosts. The skip_if returns true (`.env` already exists), the generate execute is skipped, no new content is produced, and the running container's `env_file` continues to load the OLD `.env` that lacks the new key. Cookbook apply reports success; the container's env is silently incomplete.
-
-The trap is invisible at code-review time (the generator change is correct) and at dry-run time (no resource fails). It surfaces only at functional verification — `docker exec <container> env | grep NEW_KEY` is empty even after a green apply.
-
-**Default for static credentials**: file-existence skip_if is fine when the generator's output shape is stable (e.g., `.env` holds only `LLM_API_KEY` + `DB_PASSWORD` and that set never grows). Saves redundant SSM round-trips on re-apply.
-
-**When generator content drifts** — adding a new SSM-sourced key, restructuring lines — use a content-aware guard that checks for the expected new key:
-
-```ruby
-require_external_auth(
-  tool_name: "AWS CLI for /<service>/* SSM params",
-  check_command: "aws ssm get-parameter --name /<service>/<probe-key> ...",
-  # Skip only when .env exists AND already contains every key generate_env.sh
-  # writes. Adding a new line to the generator → File.read mismatch →
-  # block fires → fresh fetch.
-  skip_if: -> {
-    File.exist?(env_output_path) &&
-      File.read(env_output_path).include?("OTEL_EXPORTER_OTLP_HEADERS=") &&
-      File.read(env_output_path).include?("APM_API_KEY=")
-  },
-) do
-  execute "generate <service> .env" do
-    command "AWS_PROFILE=... bash #{generate_env_script} #{env_temp_path}"
-  end
-end
-```
-
-For the simple case (one canonical key per generator change), single-key check is enough. For multi-key generators, list every key the generator writes — adding a key to the list when adding to the script is the discipline that keeps drift detection accurate.
-
-**Alternative — drop skip_if + let mitamae's `remote_file` diff handle no-ops**: regenerate `.env` to a temp path on every apply, then `remote_file env_output_path source env_temp_path`. mitamae's remote_file already content-diffs — same `.env` → no notify, no restart. Cost: every apply pays the SSM round-trip (1-5s per key); benefit: zero drift class.
-
-**Detection grep** for reviewing other cookbooks:
-
-```bash
-git grep -B2 -A1 'skip_if.*File.exist' cookbooks/ | grep -B2 'env_output_path\|\.env'
-```
-
-Any hit that doesn't check additional content beyond file existence is a candidate, especially if the cookbook's `generate_env.sh` fetches more than one SSM key.
-
-**Recovery procedure** on affected hosts (existing `.env` predates the new key):
-
-```bash
-# Per affected host (CT 105 / 107 in the originating incident).
-pct exec <ct> -- bash -c 'mv /root/deploy/<service>/.env /root/deploy/<service>/.env.bak-pre-<feature>-$(date +%F)'
-pct exec <ct> -- bash -lc 'cd /root/setup && ./bin/mitamae local pve/lxc-<service>.rb'
-# Verify: docker exec <container> env | grep <NEW_KEY> must show the value.
-```
+`bin/lint-cookbooks` check 13 (FAIL tier; CI `syntax-check`, `.github/workflows/test-setup.yml:660`) rejects an existence-only `skip_if:` on a `require_external_auth` gate: a key added to the generator would never re-fetch on a host that already converged. Use `deploy_with_ssm_env` with `:expected_keys` (`cookbooks/functions/default.rb`; that list is the drift detector), or a content-aware `skip_if` (`file_has_all?`, `File.read`, a `run_command` probe). The check does not see an `execute` guarded by `not_if "test -f <env>"`; give that guard a content check too.
 
 Origin: 2026-05-12 APM Phase 5 (cognee/ai-memory) — added `OTEL_EXPORTER_OTLP_HEADERS=` to `generate_env.sh`, but `skip_if: -> { File.exist?(env_output_path) }` made the generator a no-op on hosts whose `.env` predated it → OTLP exports unauthenticated → apm-server silently rejected → service.name absent from `traces-apm-default`.
 
@@ -368,59 +322,7 @@ Origin: 2026-05-09 ADR-0005 Phase 3b — 6 sequential fix PRs (~30-60 min waste)
 
 ## Mitamae evaluation model — top-level Ruby is compile-time
 
-The trap looks like this:
-
-```ruby
-# WRONG — `if` runs at compile time, before execute creates temp_path
-execute "generate config" do
-  command "bash gen.sh #{temp_path}"
-end
-
-if File.exist?(temp_path)            # always false on a clean run
-  remote_file output_path do
-    source temp_path                  # this resource never gets declared
-  end
-  file temp_path do
-    action :delete
-  end
-end
-```
-
-On a clean machine the `remote_file` and `file` resources are never added to the resource collection, so the deploy + cleanup never fires. On a second run, `temp_path` happens to exist from the first run's execute, the `if` evaluates true at compile time, and the deploy finally happens — leading to the false impression that the cookbook "needs 2-3 mitamae passes to converge".
-
-Same shape applies whenever the gate file is produced by an upstream cookbook in the same run: `if File.exist?("#{node[:setup][:home]}/.local/bin/claude")` evaluated at the top of `cookbooks/notion/default.rb` runs before `cookbooks/claude-code` has installed the binary.
-
-**Two correct patterns:**
-
-1. **Single-pipeline `execute`** (preferred when generate / install / cleanup are all shell-ish):
-
-   ```ruby
-   execute "generate and deploy config" do
-     command <<~CMD.strip
-       set -euo pipefail
-       bash gen.sh #{temp_path}
-       install -m 644 #{temp_path} #{output_path}
-       rm -f #{temp_path}
-     CMD
-   end
-   ```
-
-2. **String / Proc `only_if` at the resource level** (when you need separate resources, e.g. for `notifies`):
-
-   ```ruby
-   remote_file output_path do
-     source temp_path
-     notifies :run, "execute[restart svc]"
-     only_if "test -f #{temp_path}"          # shell command, evaluated at converge
-   end
-
-   local_ruby_block "merge config" do
-     block { ... }                            # Ruby code, evaluated at converge
-     only_if { File.exist?(temp_path) }       # Proc, evaluated at converge
-   end
-   ```
-
-`only_if` / `not_if` accept either a string (run as shell at converge time) or a Proc (run as Ruby at converge time). Both forms are lazy. Bare top-level Ruby is not.
+`bin/lint-cookbooks` check 1 (FAIL tier; CI `syntax-check`) rejects `File.exist?` in a top-level `if`/`unless` condition: it runs at compile time, before an earlier resource or an upstream cookbook creates the file, so the guarded resources are never declared on a clean run. Use a resource-level `only_if`/`not_if` (a shell string or a Proc, both evaluated at converge) or one single-pipeline `execute`.
 
 Origin: 2026-05 — `if File.exist?(temp_path)` compile-time bug across six cookbooks needing 2-3 converge passes.
 
@@ -490,27 +392,7 @@ Origin: 2026-06-15 mac-sudo (PR #428/#505) — `not_if "diff -q <staging> /etc/s
 
 ## mitamae directory/file `owner`/`group` MUST be String, not Integer
 
-**Wrong** (silently passes CI, fails on first apply):
-
-```ruby
-directory "/var/lib/myservice/state" do
-  owner 1000
-  group 1000
-  mode "755"
-end
-```
-
-**Right** (use string form even for numeric UIDs):
-
-```ruby
-directory "/var/lib/myservice/state" do
-  owner "1000"
-  group "1000"
-  mode "755"
-end
-```
-
-The String requirement is the same whether the value is a username (`"shin1ohno"`) or a numeric UID stringified (`"1000"`). The latter is the only safe form when the cookbook needs an explicit UID that does not match a `useradd`-created system user — typical for container-mounted state directories where the `owner` must match a docker compose `user: "${UID}:${GID}"` directive.
+`bin/lint-cookbooks` check 2 (FAIL tier; CI `syntax-check`) rejects an Integer `owner`/`group`. Write the String form, also for a numeric UID that must match a compose `user:` (`owner "1000"`).
 
 Origin: 2026-05-05 — `owner 1000` (Integer) for `/var/lib/roon-mcp/state/`; CI passed, mitamae apply on CT 108 failed with `InvalidTypeError`.
 
@@ -534,7 +416,7 @@ Origin: 2026-06-28 zp-issue-loops — `./bin/apply --overlay-only --dry-run` blo
 
 ## mruby API constraints — File.mtime / File.stat not available
 
-**Why CI cannot catch this**: the syntax-check job uses the system Ruby (CRuby). Only running `mitamae local <role>.rb` under the real mruby binary (or `mitamae --dry-run`) on a target host exposes the missing method. `mitamae --dry-run` on the dev box also uses mruby, so a dry-run on any LXC is a faster feedback loop than waiting for a production apply failure.
+**CI catches the known methods**: `bin/lint-cookbooks` check 8 (FAIL tier; CI `syntax-check`) rejects `File.mtime`/`stat`/`size`/`birthtime`/`ctime`/`atime`/`readlines`, `Integer#zero?`, `Regexp.last_match(n)`, `filter_map` and `each_with_object` in recipe Ruby. A CRuby-only method outside that list still surfaces only under mruby (`mitamae --dry-run` or an apply), and only on a line that run executes.
 
 Origin: 2026-06-10 KMS-reduction ES snapshot cookbook — `skip_if: -> { ... File.mtime(sentinel) ... }` passed CI (CRuby), every ES-node apply aborted `NoMethodError: undefined method 'mtime'` (mruby). The mruby runtime is the only gate that counts.
 
