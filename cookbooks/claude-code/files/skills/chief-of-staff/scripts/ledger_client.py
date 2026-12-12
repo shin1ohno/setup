@@ -1402,7 +1402,8 @@ def doctor(config_file=None, *, opener=urllib.request.urlopen, host=None, remote
         report.update({"reachable": True, "latency_ms": round((clock() - started) * 1000)})
         report["timing"] = timing_line(refresh_ms, report["latency_ms"])
     except model.Unavailable as error:
-        return {**report, "ok": False, "reachable": False, "error": f"unavailable:{error.kind}: {error}"}
+        # str(error) already starts with the kind (M10 review N11).
+        return {**report, "ok": False, "reachable": False, "error": f"unavailable:{error}"}
     except (model.LedgerError, Forbidden) as error:
         return {**report, "ok": False, "reachable": True, "error": f"{type(error).__name__}: {error}"}
     report["ok"] = report["parked"] == 0

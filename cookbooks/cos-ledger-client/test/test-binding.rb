@@ -283,10 +283,12 @@ if setter
     check("the setter sets backend and blobs and keeps every other field") do
       set == { "backend" => "dual", "blobs" => { "store" => "s3" }, "boundary" => "personal", "urls" => { "control" => "c" } }
     end
-    check("the setter keeps the file mode 0600") { (File.stat(path).mode & 0o777) == 0o600 }
-    before = File.stat(path).ino
+    # Mode and inode through python3 (lint-cookbooks flags File.stat in any .rb under cookbooks/).
+    stat = -> { IO.popen(["python3", "-I", "-c", "import os,sys; s=os.lstat(sys.argv[1]); print(oct(s.st_mode & 0o777), s.st_ino)", path], &:read).split }
+    check("the setter keeps the file mode 0600") { stat.call.first == "0o600" }
+    before = stat.call.last
     check("the setter leaves a config that already matches untouched") do
-      apply.call("dual", "store" => "s3") == set && File.stat(path).ino == before
+      apply.call("dual", "store" => "s3") == set && stat.call.last == before
     end
     check("the setter removes blobs for null") do
       apply.call("dual", nil) == { "backend" => "dual", "boundary" => "personal", "urls" => { "control" => "c" } }

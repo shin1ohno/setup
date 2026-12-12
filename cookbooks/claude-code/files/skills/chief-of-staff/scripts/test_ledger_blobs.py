@@ -286,6 +286,12 @@ class LocalStoreTest(StoreContract, unittest.TestCase):
         (self.base / "linked").symlink_to(foreign)
         self.assertEqual([(row["name"], row["kind"]) for row in
                           store.LocalBlobStore(self.base / "linked", self.LIMIT).entries()], [(".", "stray")])
+        # Every descriptor entries() opens is closed again.
+        fds = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+        before = len(os.listdir(fds))
+        for _ in range(20):
+            self.blobs.entries()
+        self.assertEqual(len(os.listdir(fds)), before)
         # An absent store lists nothing, also when the working directory holds a store layout of its own.
         with contextlib.chdir(foreign):
             self.assertEqual(store.LocalBlobStore(self.base / "absent", self.LIMIT).entries(), [])
@@ -384,7 +390,7 @@ class InprocStoreTest(StoreContract, unittest.TestCase):
                 self.assertIn("no https URL", str(caught.exception))
         self.assertEqual(sent, [])
         self.assertEqual(self.blobs.get(digest), b"served over https only")   # positive control
-        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent, [ticket["url"]])
 
     def test_an_unreachable_service_commits_nothing(self):
         with mock.patch.object(self.blobs.remote, "call", side_effect=model.Unavailable("network", "down")):

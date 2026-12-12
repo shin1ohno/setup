@@ -522,7 +522,8 @@ class DoctorTests(unittest.TestCase):
         report = client.doctor(self.config, host="pro-dev",
                                remote_factory=lambda: client.RemoteLedger(CONFIG, Expired(), opener=Service()))
         self.assertEqual((report["ok"], report["reachable"]), (False, False))
-        self.assertIn("credentials_expired", report["error"])
+        # M10 review N11: the kind is named once (it read "credentials_expired: credentials_expired: ...").
+        self.assertEqual(report["error"], "unavailable:credentials_expired: run aws login")
         self.assertIn("credential_refresh_ms", report)
 
     def test_an_unreachable_service_is_reported(self):
