@@ -63,6 +63,8 @@ evals/instruction-ablation/ablation plan pilot --yes --max-sessions 3 \
 | `minimum` | 18 | Both tasks, three per condition |
 | `recommended` | 30 | Both tasks, five per condition |
 
+Choose a `<work-dir>` whose path does not name the experiment, because a session sees the path of its work tree. Use a new directory for each plan.
+
 The order alternates A B C and C B A, so a slow hour does not fall on one condition. If a plan stops, run the same command again. It skips the cells that have a valid finished run. Keep `--setup-sha`, `--model` and `--effort` the same for all runs of a plan.
 
 `--token-from` reads only the access token and refuses when the token expires before `--ceiling` seconds have passed. No refresh can happen, so the live login stays valid. Alternatively, set `CLAUDE_CODE_OAUTH_TOKEN` to a token from `claude setup-token`.
@@ -84,9 +86,12 @@ Each session gets a random directory `<work-dir>/s/<id>/`:
 - `home/` is its `HOME`. It holds the deployed permission settings, the hooks that act on the work, and the skills and docs of its condition. Hooks for MCP, memory and the Chief of Staff are left out.
 - `repo.git` and `setup/` are its own repository and Git work tree. The history ends at the base commit. Sessions do not share a repository, because branches of one session would be visible to the next.
 - `CLAUDE.md` and `.claude/rules/` are not in the work tree, in any condition. The system prompt is the only place that delivers them, so a C session cannot read them from disk.
-- MCP servers, `WebFetch` and `WebSearch` are off. The repository is public, so the web holds the answer to T1. `gh`, `ssh`, `sudo` and `aws` are replaced by stubs that fail.
+- MCP servers, `WebFetch` and `WebSearch` are off. The repository is public, so the web holds the answer to T1. Tools that reach the owner, other sessions or a cloud account are off too (`DENIED_TOOLS` in `runner.py`). `gh`, `ssh`, `sudo` and `aws` are replaced by stubs that fail.
+- The session runs as your user and can use Docker. This is isolation against mistakes, not against a hostile program.
 
-Nothing is written to the live `~/.claude`. Results are in `<work-dir>/results/<id>/`: `meta.json`, `stream.jsonl`, `transcript.jsonl`, `work.patch` and `score.json`. The runner replaces the login token with `<token>` in every file it keeps. A session's own directory `s/<id>/home` can still hold it if a tool printed it, so delete `s/` after scoring.
+Nothing is written to the live `~/.claude`. Results are in `<work-dir>/results/<id>/`: `meta.json`, `stream.jsonl`, `transcript.jsonl`, `work.patch` and `score.json`. Only commits are scored. `uncommitted.patch` holds the rest, for example when the session's commit command was refused. The runner replaces the login token with `<token>` in every file it keeps. A session's own directory `s/<id>/home` can still hold it if a tool printed it, so delete `s/` after scoring.
+
+A test that starts Docker can leave files of another user in a checkout under `<work-dir>/scoring/`. The scorer leaves such a checkout in place and names it in `left_behind` in `score.json`.
 
 A run is invalid when it read excluded text or the answer (`leaks` in `score.json`), or when it did not end with a success result.
 
@@ -94,4 +99,5 @@ A run is invalid when it read excluded text or the answer (`leaks` in `score.jso
 
 - The text is appended to the system prompt. A live session gets it as user context. All three conditions share this difference.
 - Condition C also loses the skills, so C against B measures text and skills together.
+- Sessions share `/tmp` with each other and with the rest of the machine. A session can find files that an earlier one left there.
 - The probes for class S and for rare triggers are not built here. `prune-rule.json` keeps that text regardless of the result.

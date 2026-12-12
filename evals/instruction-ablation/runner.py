@@ -36,8 +36,10 @@ HOOKS = ("pre-commit-test.rb", "block-co-authored-by.rb", "merge-guard.rb", "war
          "warn-untracked-before-pull.rb", "format-on-edit.rb", "detect-prose-menu.rb",
          "warn-background-launch-no-progress.rb")
 SETTINGS_KEYS = ("permissions", "skillOverrides", "skillListingBudgetFraction")
-# The setup repository is public: the web holds the answer to T1.
-DENIED_TOOLS = ("WebFetch", "WebSearch")
+# The setup repository is public: the web holds the answer to T1. The other tools reach the owner,
+# other sessions or a cloud account, or leave something running after the session.
+DENIED_TOOLS = ("WebFetch", "WebSearch", "PushNotification", "SendMessage", "RemoteTrigger", "DesignSync",
+                "CronCreate", "CronDelete")
 # Commands that reach another machine or account. A stub ahead of PATH refuses them.
 REFUSED = ("ssh", "scp", "sftp", "gh", "sudo", "aws")
 TOOLS = ("ruby", "node", "python3", "actionlint", "shellcheck", "rg", "jq", "docker", "git")
@@ -379,8 +381,17 @@ def collect(paths, results, session_id, tip, token, meta):
     meta["branch"] = conditions.git(paths["tree"], "branch", "--show-current").strip()
     meta["head"] = conditions.git(paths["tree"], "rev-parse", "HEAD").strip()
     meta["uncommitted"] = conditions.git(paths["tree"], "status", "--porcelain").splitlines()
-    (results / "work.patch").write_text(conditions.git(paths["tree"], "format-patch", "--stdout", tip + "..HEAD"),
-                                        encoding="utf-8")
+    if meta["uncommitted"]:
+        # Not scored. It shows what a run had done when its commit was refused. A file that cannot be
+        # read (Docker can leave root's files) is skipped: the session is paid, so its record must stay.
+        index = dict(os.environ, GIT_INDEX_FILE=str(paths["top"] / "index.uncommitted"))
+        for command in (["read-tree", "HEAD"], ["add", "-A", "--ignore-errors"]):
+            subprocess.run(["git", "-C", str(paths["tree"]), *command], capture_output=True, env=index)
+        diff = subprocess.run(["git", "-C", str(paths["tree"]), "diff", "--cached", "--binary", "HEAD"], check=True,
+                              capture_output=True, env=index).stdout.decode("utf-8", "replace")
+        (results / "uncommitted.patch").write_text(diff.replace(token, "<token>"), encoding="utf-8")
+    work = conditions.git(paths["tree"], "format-patch", "--stdout", tip + "..HEAD")
+    (results / "work.patch").write_text(work.replace(token, "<token>"), encoding="utf-8")
 
 
 # --- plans -------------------------------------------------------------------

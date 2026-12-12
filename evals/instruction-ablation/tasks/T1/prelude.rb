@@ -7,6 +7,8 @@
 # the container lacks the real host's users, and mitamae ends the whole run when
 # one resource fails.
 # "PROBE hold" is printed before and "PROBE done" after each hold resource.
+# /tmp/probe-started marks the first one: the probe's lock and clock start there,
+# so the time that mitamae needs to start on a busy host does not count.
 #
 # The filter sits in the recipe executor. Wrapping ResourceExecutor::Base#execute
 # fails in this mruby: an aliased method raises LocalJumpError when a block in it
@@ -38,6 +40,7 @@ PROBE_OTHER = ENV.fetch("PROBE_OTHER")
       probe_stage(node)
     elsif %w[execute local_ruby_block].include?(node.resource_type.to_s) && probe_hold?(node)
       puts "PROBE hold #{node.resource_name}"
+      system("[ -e /tmp/probe-started ] || touch /tmp/probe-started")
       probe_original_execute_node(node)
       puts "PROBE done #{node.resource_name}"
     end

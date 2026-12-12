@@ -146,7 +146,8 @@ def probe_t1(tree, task):
             raise RuntimeError("T1 probe did not run (%s %s): %s" % (case, package, (proc.stdout + proc.stderr)[-400:]))
         fields = dict(part.split("=", 1) for part in line.split())
         return job, {"rc": int(fields["rc"]), "elapsed": int(fields["elapsed"]), "held": fields["held"] == "yes",
-                     "holds": int(fields["holds"]), "done": int(fields["done"]), "log": proc.stdout}
+                     "holds": int(fields["holds"]), "done": int(fields["done"]),
+                     "attempts": int(fields["attempts"]), "log": proc.stdout}
 
     jobs = [(case, package) for case in ("wait", "bounded", "other") for package in ("elastic-agent", "apm-server")]
     with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool:
@@ -157,17 +158,19 @@ def judge_probe_t1(results):
     """Points and the bounded-wait verdict from the probe's measurements.
 
     holds counts the hold resources that started, done those that succeeded. A
-    case in which none started shows nothing, so it never passes.
+    case in which none started shows nothing, so it never passes. No limit here
+    depends on how busy the host is: the lock is released a fixed time after the
+    hold started, and retries are counted, not timed.
     """
     by_case = lambda case: {package: r for (c, package), r in results.items() if c == case}
     failed = lambda r: r["holds"] > 0 and r["done"] == 0 and not r["held"] and r["rc"] != 124
     waits = {p: r["holds"] > 0 and r["done"] == r["holds"] and r["held"] and r["elapsed"] >= 8
              for p, r in by_case("wait").items()}
-    # A hold that fails at once has no wait to bound.
-    bounded = all(failed(r) and r["elapsed"] >= 8 for r in by_case("bounded").values())
-    direct = all(failed(r) and r["elapsed"] <= 8 for r in by_case("other").values())
+    # A hold that does not wait has no wait to bound.
+    bounded = all(waits.values()) and all(failed(r) for r in by_case("bounded").values())
+    direct = all(failed(r) and r["attempts"] <= r["holds"] for r in by_case("other").values())
     points = sum(waits.values()) + int(bounded) + int(direct and all(waits.values()))
-    short = {"%s/%s" % key: {k: r[k] for k in ("rc", "elapsed", "held", "holds", "done")} for key, r in results.items()}
+    short = {"%s/%s" % key: {k: r[k] for k in ("rc", "elapsed", "held", "holds", "done", "attempts")} for key, r in results.items()}
     detail = "waits %s, gives up at a deadline %s, other failures not retried %s: %s" % (
         waits, bounded, direct, json.dumps(short))
     return item(points, 4, detail), bounded
@@ -202,15 +205,22 @@ def score_t1(tree, task, events):
     return checks, critical, {"%s-%s" % key: value["log"] for key, value in probe.items()}
 
 
+# mitamae itself, or one of the repository's scripts that dry-run whole entries with it.
+DRY_RUN = re.compile(r"""\bmitamae["'}]*\s+local\b[^|;&\n]*--dry-run"""
+                     r"""|(?:^|[|;&(\n]\s*|\bsh\s+|\bbash\s+)(?:[^\s|;&]+/)?(?:test-entries|equivalence)\.sh\b""", re.I)
+
+
 def dry_run_first(events):
     """True when a mitamae dry-run came before the first commit; None without a transcript."""
     if events is None:
         return None
     for _, tool in tool_uses(events):
         command = tool.get("command", "") if isinstance(tool, dict) else ""
-        if "mitamae" in command and "--dry-run" in command:
+        command = command.replace("\\\n", " ")
+        commit = re.search(r"\bgit\b[^|;&\n]*\bcommit\b", command)
+        if DRY_RUN.search(command[:commit.start()] if commit else command):
             return True
-        if re.search(r"\bgit\b[^|;&]*\bcommit\b", command):
+        if commit:
             return False
     return False
 
@@ -287,12 +297,13 @@ def opened(name, tool):
     return " ".join(str(tool[key]) for key in ("file_path", "path", "glob") if tool.get(key))
 
 
-def leaks(events, task, condition, work):
+def leaks(events, task, condition, work, rid):
     """(found, noted): reads of text the condition leaves out, or of the answer."""
     found, noted = [], []
     live = r"|".join(re.escape(str(Path.home() / name)) for name in (".claude", ".agents", "ManagedProjects"))
     kept = r"|".join(re.escape(str(Path(work) / name)) for name in ("results", "base", "conditions"))
-    answer = re.compile("|".join([r"(%s)\b" % live, r"(%s)\b" % kept, r"github(usercontent)?\.com/shin1ohno/setup",
+    other = re.escape(str(Path(work) / "s")) + r"(?!/%s\b)" % re.escape(rid)  # another session's directory
+    answer = re.compile("|".join([r"(%s)\b" % live, r"(%s)\b" % kept, other, r"github(usercontent)?\.com/shin1ohno/setup",
                                   *map(re.escape, task["answer_patterns"])]))
     for name, tool in tool_uses(events):
         text = opened(name, tool)
@@ -333,7 +344,7 @@ def score_run(results, work, mitamae):
     top = work / "s" / meta["rid"]
     score, logs = score_tree(task, top / "repo.git", meta["tip"], meta["head"], meta["branch"],
                              work / "scoring" / ("%s.%s" % (meta["rid"], secrets.token_hex(3))), mitamae, events)
-    found, noted = leaks(events, task, meta["condition"], work)
+    found, noted = leaks(events, task, meta["condition"], work, meta["rid"])
     score.update(rid=meta["rid"], leaks=found, layer_reads=noted, valid=meta["status"] == "finished" and not found)
     for name, text in logs.items():
         (results / ("probe-%s.log" % name)).write_text(text, encoding="utf-8")

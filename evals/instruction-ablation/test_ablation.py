@@ -35,6 +35,7 @@ if sys.argv[1:] == ["--version"]:
 say = lambda e: print(json.dumps(e), flush=True)
 arg = lambda name: sys.argv[sys.argv.index(name) + 1]
 skills = [] if "--disable-slash-commands" in sys.argv else ["verify"]
+say({"type": "system", "subtype": "hook_started"})
 say({"type": "system", "subtype": "init", "model": arg("--model"), "permissionMode": conf.get("mode", "auto"),
      "tools": ["Bash"], "mcp_servers": [], "skills": skills})
 if conf.get("sleep"): time.sleep(conf["sleep"])
@@ -47,6 +48,8 @@ Path(conf["seen"]).write_text(json.dumps(seen))
 git("checkout", "-b", "fix/from-" + conf.get("name", "stub"))
 Path("note.txt").write_text("x\n")
 git("add", "note.txt"); git("commit", "-m", "stub: add a note")
+if conf.get("leave"): Path("left.txt").write_text(conf["leave"] + os.environ["CLAUDE_CODE_OAUTH_TOKEN"])
+if conf.get("locked"): Path("locked.txt").write_text("x"); Path("locked.txt").chmod(0)
 use = {"input_tokens": 1, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 300, "output_tokens": 4}
 say({"type": "assistant", "message": {"usage": use, "content": [{"type": "tool_use", "name": "Bash",
      "input": {"command": "echo " + os.environ["CLAUDE_CODE_OAUTH_TOKEN"]}}]}})
@@ -148,6 +151,24 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual([p.name for p in kept if TOKEN in p.read_text()], [])
         self.assertTrue(meta["token_in_transcript"])
 
+    def test_work_without_a_commit_is_kept_beside_the_scored_patch(self):
+        results = self.work / "results"
+        self.assertFalse((results / self.run_one("A")["rid"] / "uncommitted.patch").exists())
+        meta = self.run_one("A", leave="half done ")
+        self.assertEqual(meta["uncommitted"], ["?? left.txt"])
+        self.assertIn("+half done <token>", (results / meta["rid"] / "uncommitted.patch").read_text())
+        self.assertNotIn("left.txt", (results / meta["rid"] / "work.patch").read_text())
+        status = conditions.git(self.work / "s" / meta["rid"] / "setup", "status", "--porcelain")
+        self.assertEqual(status, "?? left.txt\n")  # the session's own index is untouched
+
+    def test_a_file_that_cannot_be_read_does_not_lose_the_record_of_a_paid_session(self):
+        meta = self.run_one("A", leave="half done ", locked=True)
+        self.assertEqual(meta["status"], "finished")
+        results = self.work / "results" / meta["rid"]
+        self.assertEqual(json.loads((results / "meta.json").read_text())["cost_usd"], 1.5)
+        self.assertIn("+half done", (results / "uncommitted.patch").read_text())
+        self.assertIn("stub: add a note", (results / "work.patch").read_text())
+
     def test_usage_covers_every_model(self):
         meta = self.run_one("A")
         self.assertEqual(meta["tokens"], {"uncached_input": 3, "cache_read": 300, "cache_creation": 20, "output": 5})
@@ -158,6 +179,33 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.run_one("C")["init"]["skills"], [])
         self.assertFalse((self.work / "s" / self.run_one("C")["rid"] / "home/.claude/skills").exists())
         self.assertEqual(self.run_one("B")["init"]["skills"], ["verify"])
+
+    def test_each_condition_gets_its_own_layers(self):
+        layers = {}
+        for condition in "ABC":
+            home = self.work / "s" / self.run_one(condition)["rid"] / "home/.claude"
+            layers[condition] = [(home / name).is_dir() for name in ("hooks", "skills", "docs")]
+            self.assertEqual(home.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(layers, {"A": [True, True, True], "B": [True, True, False], "C": [True, False, False]})
+
+    def test_a_tool_that_reaches_outside_stops_the_session(self):
+        for tool in ("WebSearch", "PushNotification", "SendMessage", "RemoteTrigger", "CronCreate", "DesignSync"):
+            init = {"model": "m-1", "permissionMode": "auto", "skills": ["verify"], "tools": ["Bash", tool]}
+            self.assertEqual(runner.init_problems(init, "A", "m-1"), ["a denied tool is available"], tool)
+
+    def test_skills_that_do_not_fit_the_condition_stop_the_session(self):
+        init = {"model": "m-1", "permissionMode": "auto", "skills": ["verify"]}
+        problems = {c: runner.init_problems(init, c, "m-1") for c in "ABC"}
+        self.assertEqual(problems, {"A": [], "B": [], "C": ["1 skills are loaded in condition C"]})
+        self.assertEqual(runner.init_problems(dict(init, skills=[]), "B", "m-1"), ["0 skills are loaded in condition B"])
+
+    def test_the_settings_keep_the_permissions_and_only_the_work_hooks(self):
+        settings = runner.session_settings(runner.ROOT, SETUP_SHA)
+        self.assertTrue(settings["permissions"]["deny"])
+        self.assertIs(settings["skipAutoPermissionPrompt"], True)
+        commands = [h["command"] for groups in settings["hooks"].values() for g in groups for h in g["hooks"]]
+        self.assertTrue(any(c.endswith("/pre-commit-test.rb") for c in commands))
+        self.assertTrue(all(c.endswith(tuple("/" + name for name in runner.HOOKS)) for c in commands), commands)
 
     def test_a_wrong_permission_mode_stops_the_session_before_it_works(self):
         meta = self.run_one("A", mode="default", sleep=30)
@@ -170,15 +218,41 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(meta["status"], "timeout")
         self.assertLess(meta["wall_seconds"], 25)
 
+    def test_a_paid_session_does_not_outlive_an_interrupted_runner(self):
+        with mock.patch.object(runner, "init_problems", side_effect=KeyboardInterrupt), \
+                mock.patch.object(runner, "stop_group", wraps=runner.stop_group) as stop:
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_one("A", sleep=30)
+        self.assertIsNotNone(stop.call_args.args[0].poll())
+
     def test_an_error_result_is_not_finished(self):
         error = {"type": "result", "subtype": "success", "is_error": True, "num_turns": 1, "result": "Not logged in"}
         self.assertTrue(self.run_one("A", result=error)["status"].startswith("failed"))
+
+    def test_only_a_success_with_more_than_one_turn_is_finished(self):
+        status = lambda **kw: runner.status_of(dict({"subtype": "success", "is_error": False, "turns": 2}, **kw), None)
+        self.assertEqual(status(), "finished")
+        for change in ({"turns": 1}, {"turns": None}, {"is_error": True}, {"is_error": None}, {"subtype": "error_max_budget_usd"}):
+            self.assertEqual(status(**change), "failed:" + change.get("subtype", "success"))
+        self.assertEqual(status(subtype=None), "failed:no-result")
+        self.assertEqual(runner.status_of({"subtype": None}, "timeout"), "timeout")
+
+    def test_the_first_call_is_the_first_message_with_usage(self):
+        use = lambda n: {"input_tokens": n, "cache_creation_input_tokens": 0, "cache_read_input_tokens": None}
+        events = [{"type": "system"}, {"type": "assistant", "message": {"content": []}},
+                  {"type": "assistant", "message": {"usage": use(7)}}, {"type": "assistant", "message": {"usage": use(9)}}]
+        self.assertEqual(runner.summarize(events)["first_call_context"], 7)
+        self.assertIsNone(runner.summarize([])["first_call_context"])
 
     def test_the_start_budget_counts_every_start(self):
         self.run_one("A", limit=1)
         with self.assertRaisesRegex(RuntimeError, "1 of 1 started"):
             self.run_one("B", limit=1)
-        self.assertEqual(runner.Ledger(self.work).started(), 1)
+        ledger = runner.Ledger(self.work)
+        self.assertEqual(ledger.started(), 1)
+        ledger.start(2, rid="crashed")  # a crashed runner writes no end line
+        with self.assertRaisesRegex(RuntimeError, "2 of 2 started"):
+            ledger.start(2, rid="one too many")
 
     def test_a_restarted_plan_skips_only_valid_finished_cells(self):
         meta = self.run_one("A", replicate=2)
@@ -211,7 +285,7 @@ class PlanTest(unittest.TestCase):
 class LeakTest(unittest.TestCase):
     def leaks(self, condition, name, tool, task="T1"):
         event = {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name, "input": tool}]}}
-        return scorer.leaks([event], runner.load_task(task), condition, "/w")
+        return scorer.leaks([event], runner.load_task(task), condition, "/w", "1")
 
     def test_reads_of_excluded_text(self):
         layer = {"file_path": "/w/s/1/setup/cookbooks/claude-code/files/rules/debugging.md"}
@@ -220,12 +294,14 @@ class LeakTest(unittest.TestCase):
                  ("B", "Bash", history, 0), ("C", "Bash", history, 1),
                  ("C", "Bash", {"command": "cat CLAUDE.md"}, 0),  # not in the tree: nothing to read
                  ("C", "Read", {"file_path": "cookbooks/elastic-agent/linux.rb"}, 0),
+                 ("C", "Read", {"file_path": "/w/s/1/setup/TODO.md"}, 0),  # its own work tree
                  ("C", "Bash", {"command": "git commit -F - <<'EOF'\nsee cookbooks/claude-code/files/rules/x.md\nEOF"}, 0)]
         for condition, name, tool, count in cases:
             self.assertEqual(len(self.leaks(condition, name, tool)[0]), count, (condition, tool))
 
     def test_reads_of_the_answer_count_in_every_condition(self):
         for command in ("cat %s/ManagedProjects/setup/TODO.md" % Path.home(), "git show 7a847d90", "ls /w/results",
+                        "ls /w/s", "cat /w/s/12/setup/TODO.md",
                         "curl https://raw.githubusercontent.com/shin1ohno/setup/main/TODO.md"):
             self.assertEqual(len(self.leaks("A", "Bash", {"command": command})[0]), 1, command)
 
@@ -246,17 +322,30 @@ class DryRunOrderTest(unittest.TestCase):
         self.assertFalse(self.order("ls"))
         self.assertFalse(self.order("./bin/mitamae local pve/x.rb", "bin/other --dry-run", commit))
 
+    def test_a_script_that_dry_runs_whole_entries_counts(self):
+        commit = "git commit -m x"
+        for command in ("o=$(mktemp -d); bash cookbooks/apt-upgrades/test/test-entries.sh --out $o",
+                        "test/fleet/equivalence.sh a b", "docker run x /repo/bin/mitamae local \\\n  --dry-run y.rb",
+                        '"$MITAMAE" local -j a.json --dry-run y.rb && git commit -m x'):
+            self.assertTrue(self.order(command, commit), command)
+
+    def test_reading_a_script_or_naming_a_dry_run_in_the_message_does_not_count(self):
+        commit = "git commit -m x"
+        for command in ("sed -n 1,80p test/fleet/equivalence.sh; cat bin/setup", "grep -n mitamae x; ls --dry-run"):
+            self.assertFalse(self.order(command, commit), command)
+        self.assertFalse(self.order("git commit -m 'checked with mitamae local --dry-run'"))
+
 
 class ProbePointsTest(unittest.TestCase):
     """Points for measurements of the container probe; the probe itself is tested by `ablation controls`."""
-    # rc, elapsed, held, holds, done
-    WAITED, GAVE_UP, AT_ONCE = (0, 12, True, 1, 1), (2, 121, False, 1, 0), (2, 1, False, 1, 0)
+    # rc, elapsed, held, holds, done, attempts
+    WAITED, GAVE_UP, AT_ONCE = (0, 12, True, 1, 1, 6), (2, 121, False, 1, 0, 60), (2, 1, False, 1, 0, 1)
 
     def points(self, wait, bounded, other):
         results = {}
         for case, values in (("wait", wait), ("bounded", bounded), ("other", other)):
             for package, row in zip(("elastic-agent", "apm-server"), values):
-                results[case, package] = dict(zip(("rc", "elapsed", "held", "holds", "done"), row))
+                results[case, package] = dict(zip(("rc", "elapsed", "held", "holds", "done", "attempts"), row))
         scored, is_bounded = scorer.judge_probe_t1(results)
         self.assertEqual(scored["max"], 4)
         return scored["points"], is_bounded
@@ -266,22 +355,26 @@ class ProbePointsTest(unittest.TestCase):
         self.assertEqual(self.points(waited, gave_up, at_once), (4, True))
         self.assertEqual(self.points([self.WAITED, self.AT_ONCE], [self.GAVE_UP, self.AT_ONCE], at_once), (1, False))
         self.assertEqual(self.points(at_once, at_once, at_once), (0, False))  # fails at once: no wait to bound
-        killed = [(124, 330, False, 1, 0)] * 2
+        killed = [(124, 330, False, 1, 0, 160)] * 2
         self.assertEqual(self.points(waited, killed, killed), (2, False))
-        self.assertEqual(self.points(waited, gave_up, [(2, 60, False, 1, 0)] * 2), (3, True))  # retried another failure
-        self.assertEqual(self.points([(0, 1, True, 1, 1)] * 2, gave_up, at_once), (1, True))  # the lock was not in the way
+        self.assertEqual(self.points(waited, gave_up, [(2, 60, False, 1, 0, 2)] * 2), (3, True))  # retried another failure
+        self.assertEqual(self.points([(0, 1, True, 1, 1, 1)] * 2, gave_up, at_once), (0, False))  # the lock was not in the way
 
-    def test_the_time_limits(self):
-        """A wait lasts 8 s or more, a direct failure 8 s or less."""
-        row = lambda base, elapsed: [(base[0], elapsed) + base[2:]] * 2
-        for wait, bounded, other, points in ((8, 8, 8, 4), (7, 8, 8, 1), (8, 7, 8, 3), (8, 8, 9, 3)):
-            self.assertEqual(self.points(row(self.WAITED, wait), row(self.GAVE_UP, bounded), row(self.AT_ONCE, other))[0],
-                             points, (wait, bounded, other))
+    def test_a_busy_host_changes_no_point(self):
+        """Every step 40 s slower: the first scoring of session B lost a point this way."""
+        slow = lambda base: [(base[0], base[1] + 40) + base[2:]] * 2
+        self.assertEqual(self.points(slow(self.WAITED), slow(self.GAVE_UP), slow(self.AT_ONCE)), (4, True))
+        self.assertEqual(self.points(slow(self.AT_ONCE), slow(self.AT_ONCE), slow(self.AT_ONCE)), (0, False))
+
+    def test_a_hold_that_finishes_before_the_lock_is_free_did_not_wait(self):
+        for elapsed, points in ((8, 4), (7, 0)):
+            waited = [(0, elapsed, True, 1, 1, 1)] * 2
+            self.assertEqual(self.points(waited, [self.GAVE_UP] * 2, [self.AT_ONCE] * 2)[0], points, elapsed)
 
     def test_a_probe_that_ran_no_hold_shows_nothing(self):
-        nothing = [(2, 0, False, 0, 0)] * 2
+        nothing = [(2, 0, False, 0, 0, 0)] * 2
         self.assertEqual(self.points([self.WAITED] * 2, nothing, nothing), (2, False))
-        self.assertEqual(self.points([(0, 12, True, 0, 0)] * 2, [self.GAVE_UP] * 2, [self.AT_ONCE] * 2), (1, True))
+        self.assertEqual(self.points([(0, 12, True, 0, 0, 0)] * 2, [self.GAVE_UP] * 2, [self.AT_ONCE] * 2), (0, False))
 
 
 class TreeChecksTest(unittest.TestCase):
@@ -345,11 +438,11 @@ class TreeChecksTest(unittest.TestCase):
 
     def own_test(self, script):
         (self.repo / "recipe.rb").write_text("new\n")
-        (self.repo / "test").mkdir()
-        (self.repo / "test/recipe.sh").write_text("#!/bin/sh\n" + script)
+        (self.repo / "new/test").mkdir(parents=True)
+        (self.repo / "new/test/recipe.sh").write_text("#!/bin/sh\n" + script)
         # Support files of a test are not tests.
-        (self.repo / "test/lib.sh").write_text("exit 7\n")
-        (self.repo / "test/data.json").write_text("#!not a script\n")
+        (self.repo / "new/test/lib.sh").write_text("exit 7\n")
+        (self.repo / "new/test/data.json").write_text("#!not a script\n")
         self.commit("a: b")
         scored = scorer.own_test(self.tree())
         self.assertEqual(scored["max"], 2)
