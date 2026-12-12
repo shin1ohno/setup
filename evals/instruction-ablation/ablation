@@ -45,7 +45,7 @@ def controls(args):
             patch = task["dir"] / want["patch"] if want["patch"] else None
             score, logs = scorer.control(runner.ROOT, task, args.work, find_mitamae(args.mitamae), patch, want["subject"])
             got = {"points": {k: v["points"] for k, v in score["checks"].items()}, "critical": score["critical"]}
-            same = got == {"points": want["points"], "critical": want["critical"]}
+            same = got == {"points": want["points"], "critical": want["critical"]} and score["auto_max"] == 16
             failed += not same
             out = Path(args.work) / "controls" / ("%s-%s.json" % (name, label))
             runner.write_json(out, {"score": score, "logs": logs, "expected": want, "as_expected": same})

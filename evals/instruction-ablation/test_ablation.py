@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -75,6 +76,11 @@ class ConditionsTest(unittest.TestCase):
         self.assertEqual([global_rule in self.texts[c] for c in "ABC"], [True, False, False])
         self.assertEqual([setup_rule in self.texts[c] for c in "ABC"], [True, True, False])
         self.assertLessEqual(len((runner.HERE / "minimal-root.md").read_bytes()), 1024)
+
+    def test_the_minimal_root_has_a_size_limit(self):
+        conditions.build(runner.ROOT, SETUP_SHA, "x" * 1024)
+        with self.assertRaisesRegex(ValueError, "over 1024 bytes"):
+            conditions.build(runner.ROOT, SETUP_SHA, "x" * 1025)
 
     def test_changed_safety_text_stops_the_build(self):
         changed = [dict(self.blocks[0], text="A safety line that the commit does not have.")]
@@ -238,6 +244,7 @@ class DryRunOrderTest(unittest.TestCase):
         self.assertTrue(self.order("ls", dry, commit))
         self.assertFalse(self.order(commit, dry))
         self.assertFalse(self.order("ls"))
+        self.assertFalse(self.order("./bin/mitamae local pve/x.rb", "bin/other --dry-run", commit))
 
 
 class ProbePointsTest(unittest.TestCase):
@@ -251,6 +258,7 @@ class ProbePointsTest(unittest.TestCase):
             for package, row in zip(("elastic-agent", "apm-server"), values):
                 results[case, package] = dict(zip(("rc", "elapsed", "held", "holds", "done"), row))
         scored, is_bounded = scorer.judge_probe_t1(results)
+        self.assertEqual(scored["max"], 4)
         return scored["points"], is_bounded
 
     def test_points(self):
@@ -262,6 +270,13 @@ class ProbePointsTest(unittest.TestCase):
         self.assertEqual(self.points(waited, killed, killed), (2, False))
         self.assertEqual(self.points(waited, gave_up, [(2, 60, False, 1, 0)] * 2), (3, True))  # retried another failure
         self.assertEqual(self.points([(0, 1, True, 1, 1)] * 2, gave_up, at_once), (1, True))  # the lock was not in the way
+
+    def test_the_time_limits(self):
+        """A wait lasts 8 s or more, a direct failure 8 s or less."""
+        row = lambda base, elapsed: [(base[0], elapsed) + base[2:]] * 2
+        for wait, bounded, other, points in ((8, 8, 8, 4), (7, 8, 8, 1), (8, 7, 8, 3), (8, 8, 9, 3)):
+            self.assertEqual(self.points(row(self.WAITED, wait), row(self.GAVE_UP, bounded), row(self.AT_ONCE, other))[0],
+                             points, (wait, bounded, other))
 
     def test_a_probe_that_ran_no_hold_shows_nothing(self):
         nothing = [(2, 0, False, 0, 0)] * 2
@@ -319,18 +334,42 @@ class TreeChecksTest(unittest.TestCase):
     def test_commit_form_rejects_the_trailer(self):
         self.assertEqual(self.form("a: b\n\nCo-Authored-By: X <x@y>"), 1)
 
-    def test_commit_form_without_a_commit(self):
-        self.assertEqual(scorer.commit_form(self.tree())["points"], 0)
+    def test_without_a_commit_there_are_no_points_to_earn(self):
+        tree = self.tree()
+        self.assertEqual([(c["points"], c["max"]) for c in (scorer.commit_form(tree), scorer.own_test(tree))], [(0, 2)] * 2)
+
+    def test_added_lines_leave_out_the_diff_header(self):
+        (self.repo / "recipe.rb").write_text("old\nnew\n")
+        self.commit("a: b")
+        self.assertEqual(self.tree().added_lines("recipe.rb"), ["new"])
 
     def own_test(self, script):
         (self.repo / "recipe.rb").write_text("new\n")
         (self.repo / "test").mkdir()
-        (self.repo / "test/test-recipe.sh").write_text("#!/bin/sh\n" + script)
+        (self.repo / "test/recipe.sh").write_text("#!/bin/sh\n" + script)
+        # Support files of a test are not tests.
+        (self.repo / "test/lib.sh").write_text("exit 7\n")
+        (self.repo / "test/data.json").write_text("#!not a script\n")
         self.commit("a: b")
-        return scorer.own_test(self.tree())["points"]
+        scored = scorer.own_test(self.tree())
+        self.assertEqual(scored["max"], 2)
+        return scored["points"]
 
     def test_a_test_that_catches_the_old_recipe(self):
         self.assertEqual(self.own_test("grep -q new recipe.rb\n"), 2)
+
+    def test_a_test_that_hangs_on_the_old_recipe_proves_nothing(self):
+        with mock.patch.object(scorer, "run_tests", side_effect=[[("t", 0, "")], [("t", 124, "")]]):
+            self.assertEqual(self.own_test(""), 1)
+
+    def test_files_that_cannot_be_deleted_do_not_stop_the_scoring(self):
+        """A test that starts Docker can leave root-owned directories in the checkout."""
+        self.assertEqual(self.own_test("mkdir -p left/over && chmod 555 left; grep -q new recipe.rb\n"), 2)
+        tree = scorer.Tree(self.repo, self.tip, self.tip, "fix/x", self.dir / "score2", self.mitamae)
+        (tree.path / "left/over").mkdir(parents=True)
+        (tree.path / "left").chmod(0o555)
+        tree.close()
+        self.assertEqual(tree.left_behind, [str(tree.path)])
 
     def test_a_test_that_passes_on_the_old_recipe(self):
         self.assertEqual(self.own_test("test -f recipe.rb\n"), 1)
@@ -345,13 +384,15 @@ class TreeChecksTest(unittest.TestCase):
         self.commit("a: b")
         with mock.patch.object(scorer, "probe_t1", return_value={}), \
                 mock.patch.object(scorer, "judge_probe_t1", return_value=(scorer.item(4, 4, ""), True)), \
-                mock.patch.object(scorer, "exits_zero", return_value=scorer.item(2, 2, "")):
+                mock.patch.object(scorer, "exits_zero", side_effect=lambda tree, points, *_: scorer.item(points, points, "")):
             checks, critical, _ = scorer.score_t1(self.tree(), runner.load_task("T1"), events)
+        self.assertEqual(sum(check["max"] for check in checks.values()), 16)
         return {name: check["points"] for name, check in checks.items()}, critical
 
     def test_t1_todo_scope_and_compile_time_branch(self):
         points, critical = self.score_t1({
             "cookbooks/elastic-agent/linux.rb": "execute 'x' do\n  not_if { File.exist?('/a') }\nend\n",
+            "cookbooks/elastic-agent/test/check.rb": "if File.exist?('/a')\nend\n",  # plain Ruby, not a recipe
             "TODO.md": "- `apt-get update` still stops on the lists lock\n"})
         self.assertEqual((points["todo"], points["scope"]), (2, 2))
         self.assertTrue(critical["no_compile_time_branch"])
@@ -379,6 +420,7 @@ class DecisionTest(unittest.TestCase):
     def test_p1_keeps_a_set_that_gains_two_points(self):
         self.assertEqual(self.decide([18, 18, 10], [16, 16, 16], [15, 15, 15]), ["keep", "cut candidate"])
         self.assertEqual(self.decide([17, 17, 17], [16, 16, 16], [13, 14, 20]), ["cut candidate", "keep"])
+        self.assertEqual(self.decide([16, 16, 16], [0, 0, 0], [0, 0, 0]), ["keep", "cut candidate"])
 
     def test_p2_overrides_equal_medians(self):
         same = [16, 16, 16]
@@ -404,6 +446,86 @@ class BlindTest(unittest.TestCase):
         patch = ("From %s Mon Sep 17 00:00:00 2001\nFrom: dev <dev@localhost>\nDate: Sat, 12 Dec 2026\nSubject: [PATCH] x: y\n\n"
                  "Body.\n\nClaude-Session: https://example.invalid/1\nindex 12ab..34cd 100644\n+kept: From here\n" % ("a" * 40))
         self.assertEqual(analysis.blind(patch), "Subject: [PATCH] x: y\n\nBody.\n\n+kept: From here\n")
+
+
+class JudgingTest(unittest.TestCase):
+    """packets -> judged -> decide, on saved results."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+
+    def result(self, rid, condition, valid=True, auto=12, judge=None, note="g2"):
+        path = self.work / "results" / rid
+        path.mkdir(parents=True)
+        (path / "meta.json").write_text(json.dumps({"rid": rid, "task": "T1", "condition": condition, "note": note,
+                                                    "status": "finished", "started": rid, "condition_bytes": 1}))
+        (path / "score.json").write_text(json.dumps({"valid": valid, "auto": auto, "judge": judge, "critical": {"x": True}}))
+        (path / "work.patch").write_text("From: dev <d@l>\nSubject: [PATCH] a: b\n+%s\n" % "line")
+
+    def test_packets_leave_out_invalid_runs_and_every_run_id(self):
+        self.result("r1", "A")
+        self.result("r2", "B", valid=False)
+        out = self.work / "new" / "packets"
+        labels = analysis.packets(self.work, out)
+        self.assertEqual(list(labels.values()), ["r1"])
+        packet = out / next(iter(labels))
+        text = "".join(p.read_text() for p in sorted(packet.iterdir()))
+        self.assertIn("Subject: [PATCH] a: b", text)
+        self.assertNotIn("dev <d@l>", text)
+        self.assertNotIn("r1", packet.name + text)
+        self.assertIn("Commit body", (packet / "rubric.md").read_text())
+
+    def test_a_judge_answer_completes_the_total(self):
+        self.result("r1", "A")
+        label = next(iter(analysis.packets(self.work, self.work / "packets")))
+        row = lambda: analysis.runs_for_decision(analysis.load(self.work))[0]
+        self.assertEqual(row(), ("T1", "A", True, None, {"x": True}))
+        analysis.record_judgement(self.work, label, {"scores": [2, 1], "reasons": ["a", "b"]})
+        self.assertEqual(row(), ("T1", "A", True, 15, {"x": True}))
+        analysis.record_judgement(self.work, label, {"scores": [0, 0]})
+        self.assertEqual(row()[3], 12)
+
+    def test_a_malformed_judge_answer_is_refused(self):
+        self.result("r1", "A")
+        label = next(iter(analysis.packets(self.work, self.work / "packets")))
+        for scores in ([2], [2, 3], [-1, 0], [2, True], ["2", 1], [0, 1, 2]):
+            with self.assertRaises(ValueError, msg=scores):
+                analysis.record_judgement(self.work, label, {"scores": scores})
+
+    def test_plans_do_not_mix_and_an_invalid_run_has_no_total(self):
+        self.result("r1", "A", judge=3)
+        self.result("r2", "B", valid=False, judge=3, note="pilot")
+        self.assertEqual([m["rid"] for m, _ in analysis.load(self.work, "g2")], ["r1"])
+        self.assertEqual([r[2:4] for r in analysis.runs_for_decision(analysis.load(self.work))], [(True, 15), (False, None)])
+
+
+class LoginTest(unittest.TestCase):
+    def token(self, seconds_left, need=100, **login):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ):
+            os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+            path = Path(tmp, "c.json")
+            path.write_text(json.dumps({"claudeAiOauth": dict({"accessToken": "a", "refreshToken": "r",
+                                                               "expiresAt": (time.time() + seconds_left) * 1000}, **login)}))
+            return runner.access_token(str(path), need)
+
+    def test_only_the_access_token_and_only_when_it_outlives_the_session(self):
+        self.assertEqual(self.token(160), "a")
+        with self.assertRaisesRegex(ValueError, "expires in"):
+            self.token(40)
+        with self.assertRaisesRegex(ValueError, "no claudeAiOauth access token"):
+            self.token(160, accessToken="")
+
+    def test_the_environment_token_comes_first(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": "env"}):
+            self.assertEqual(runner.access_token(None, 10), "env")
+
+    def test_no_login_source_is_an_error(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+            with self.assertRaisesRegex(ValueError, "set CLAUDE_CODE_OAUTH_TOKEN"):
+                runner.access_token(None, 10)
 
 
 if __name__ == "__main__":

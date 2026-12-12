@@ -33,6 +33,7 @@ class Tree:
         self.repo, self.tip, self.head, self.branch = Path(repo), tip, head, branch
         self.work = Path(work)
         self.mitamae = mitamae
+        self.left_behind = []
         self.path = self.checkout(head, "head")
         self.env = runner.session_env(self.work / "session")
         for name in ("home", "tmp", "bin"):
@@ -45,9 +46,14 @@ class Tree:
         return path
 
     def close(self):
+        """Remove the checkouts. One that holds another user's files stays, and is named in left_behind."""
         for line in conditions.git(self.repo, "worktree", "list", "--porcelain").splitlines():
             if line.startswith("worktree " + str(self.work)):
-                conditions.git(self.repo, "worktree", "remove", "--force", line.split(" ", 1)[1])
+                path = line.split(" ", 1)[1]
+                try:
+                    conditions.git(self.repo, "worktree", "remove", "--force", path)
+                except ValueError:
+                    self.left_behind.append(path)
 
     def git(self, *args):
         return conditions.git(self.repo, *args)
@@ -315,7 +321,7 @@ def score_tree(task, repo, tip, head, branch, work, mitamae, events=None):
         tree.close()
     return {"task": task["id"], "auto": sum(c["points"] for c in checks.values()),
             "auto_max": sum(c["max"] for c in checks.values()), "judge": None, "judge_max": 4,
-            "checks": checks, "critical": critical}, logs
+            "checks": checks, "critical": critical, "left_behind": tree.left_behind}, logs
 
 
 def score_run(results, work, mitamae):
