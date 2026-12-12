@@ -728,8 +728,29 @@ class StatsTest(Base):
         self.assertEqual(out["skills"]["technical-writing"]["unnamed-fired"], 2)
         self.assertEqual(out["events"]["docs-or-commit-text"], {"used": 2, "skipped": 0, "unnamed-fired": 2})
         self.assertEqual(sorted(m["situation"] for m in out["missing"]), ["situation s1", "situation s2"])
+        self.assertEqual(out["briefs_without_line"], 0)
         result = run("stats", "--state-dir", str(self.tmp / "state"), *self.args())
         self.assertEqual(json.loads(result.stdout)["reports"], 2)
+
+    def test_stats_counts_briefs_that_never_used_the_routing(self):
+        """2026-12-09 to 12-12: 75 briefs without the line read as `reports: 0, briefs_without_report: 0`"""
+        for name, text in (("old", "Pstack: before you start, read x/SKILL.md\n"),
+                           ("free", "Relevant skills (pstack, read these): x/SKILL.md\n")):
+            (self.task(name) / "brief-1.md").write_text(text, encoding="utf-8")
+        (self.task("broken") / "brief-1.md").write_bytes(b"Skills: \xff\xfe\n")
+        self.brief(self.task("good"), ["bug-fix"])
+        self.task("waived", kind="build")
+        (self.tmp / "state" / "waived" / "task.json").write_text(json.dumps({"attempts": [
+            {"number": 1}, {"number": 2, "skills_gate": {"state": "waived", "waivers": [
+                {"command": "bind", "reason": "no skill fits", "at": "x", "owner": "o", "refused": []}]}}]}),
+            encoding="utf-8")
+        result = run("stats", "--state-dir", str(self.tmp / "state"), *self.args())
+        out = json.loads(result.stdout)
+        self.assertEqual((out["briefs_without_line"], out["briefs_without_report"], out["reports"]), (2, 1, 0))
+        self.assertEqual(out["unreadable"], [str(self.tmp / "state" / "broken" / "brief-1.md")])
+        self.assertEqual(out["waivers"], [{"task": "waived", "attempt": 2, "command": "bind",
+                                           "reason": "no skill fits"}])
+        self.assertEqual(st.stats(self.tmp / "state", self.ov, since=2 ** 40)["briefs_without_line"], 0)
 
 
 # The Method experiment's names and the retired brief line forms; none may come back.

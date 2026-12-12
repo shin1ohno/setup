@@ -104,8 +104,11 @@ in `cos/WORKER.md` "Record") before its final report.
   ask the worker to correct its record.
 - `skill_triggers.py stats [--since <date>]` aggregates every task: per skill
   named, used, skipped by reason, unnamed-fired, stale; per event; `also=`
-  uses; `missing` situations; briefs without a record. Reclassify a skill
-  always skipped for one reason, declare an often unnamed-fired event
+  uses; `missing` situations; gate waivers; `briefs_without_line` (no
+  `Skills:` line: the routing was not used) and `briefs_without_report`. Read
+  those two first: zero reports with many briefs without a line means the
+  routing is off, not that nothing happened. Reclassify a skill always skipped
+  for one reason, declare an often unnamed-fired event
   earlier, and turn a recurring missing situation into an event or row, in an
   ordinary PR.
 - `skill_triggers.py list` prints every row with its path and a `stale`

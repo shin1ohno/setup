@@ -672,9 +672,10 @@ def gate_waivers(task_dir, since=None):
 
 
 def stats(state_dir, ov, since=None):
-    """Per skill and event: named, used, skipped by reason, unnamed-fired; missing situations; gate waivers."""
-    out = {"reports": 0, "briefs_without_report": 0, "skills": {}, "events": {}, "missing": [], "also": {},
-           "waivers": [], "unreadable": []}
+    """Per skill and event: named, used, skipped by reason, unnamed-fired; missing situations; and what
+    stayed outside the routing: briefs without a Skills: line or a report, and gate waivers."""
+    out = {"reports": 0, "briefs_without_line": 0, "briefs_without_report": 0, "skills": {}, "events": {},
+           "missing": [], "also": {}, "waivers": [], "unreadable": []}
     for task_dir in sorted(p for p in Path(state_dir).iterdir() if p.is_dir()):
         try:
             out["waivers"] += gate_waivers(task_dir, since)
@@ -690,9 +691,11 @@ def stats(state_dir, ov, since=None):
             try:
                 has_line = any(l.startswith("Skills:") for l in brief.read_text(encoding="utf-8").split("\n"))
             except (OSError, UnicodeDecodeError):
+                out["unreadable"].append(str(brief))
                 continue
             report = task_dir / ("skills-report-%d.json" % attempt)
             if not has_line:
+                out["briefs_without_line"] += 1
                 continue
             if not report.is_file():
                 out["briefs_without_report"] += 1
