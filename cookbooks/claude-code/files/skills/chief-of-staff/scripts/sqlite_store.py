@@ -256,10 +256,19 @@ class SqliteStore:
     # --- journal -------------------------------------------------------------------------
 
     def append_journal(self, day, entry):
-        """Append one "- HH:MM text\\n" entry to the day (`YYYY-MM-DD.md`); returns where it went."""
+        """Append one "- HH:MM text\\n" entry to the day (`YYYY-MM-DD.md`); returns where it went.
+
+        Lines read back in key order (N#<epoch ms>#<id>), so the key's millisecond is never below the day's
+        last line's + 1: two appends in one millisecond (or after a clock step back) keep insertion order,
+        which the kernel's own key (now ms, then a random id) does not."""
         stem = day[:-3] if day.endswith(".md") else day
+        now_ms = int(self.ledger.clock() * 1000)
+        last = self.items.query(model.journal_pk(stem), prefix="N#", limit=1, reverse=True)
+        if last:
+            now_ms = max(now_ms, int(last[0]["sk"][2:15]) + 1)
         with kernel_errors():
-            self.ledger.journal(stem, entry[:-1] if entry.endswith("\n") else entry)
+            self.ledger.journal(stem, entry[:-1] if entry.endswith("\n") else entry,
+                                key=f"{now_ms:013d}#{self.ledger.new_id()}")
         return f"{self.path}#journal/{stem}.md"
 
     # --- inbox ------------------------------------------------------------------------------

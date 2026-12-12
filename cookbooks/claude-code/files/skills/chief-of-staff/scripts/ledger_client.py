@@ -75,7 +75,9 @@ TIMEOUT = 2.0                 # design 12: 2 s connect timeout; here it bounds t
 BREAKER_SECONDS = 60          # design 12: 60 s circuit breaker
 BUSY_PARK = 5                 # an entry the kernel answers busy this many times is parked
 PROCESS_BUDGET = 2.0          # a command is never slowed by more than this, however many writes it makes
-DENIED_HOSTS = frozenset({"dgyk09tw31", "sh1-dev-instance-1"})   # design 4.4
+# design 4.4: the work hosts by short host name: work-pro (dgyk09tw31), sh1-cloud (sh1-dev-instance-1) and
+# work-claude (its host name is its label); cos-ledger-client binding.rb WORK_LABELS/WORK_HOSTNAMES name the same.
+DENIED_HOSTS = frozenset({"dgyk09tw31", "sh1-dev-instance-1", "work-claude"})
 REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]")
 FUNCTION_URL_HOST = r"[a-z0-9]{32}\.lambda-url\.{region}\.on\.aws"
 ROLE_ARN = r"arn:aws:iam::[0-9]{12}:role/cos-ledger-{name}"
@@ -107,10 +109,11 @@ def state_dir():
     return Path(os.environ.get(STATE_ENV) or DEFAULT_STATE).expanduser()
 
 
-def read_config(path=None):
+def read_config(path=None, *, host=None):
     """The client config; {"backend": "files"} when the file is absent. Raises ConfigError for a file that
     cannot be read or parsed, is not an object, or names a backend other than files and dual (a host that
-    a later step has moved elsewhere never silently falls back to files)."""
+    a later step has moved elsewhere never silently falls back to files), and for a boundary the config or
+    the host may not use (check_boundary). host defaults to this host's short name."""
     path = Path(path) if path is not None else config_path()
     try:
         raw = path.read_bytes()
@@ -129,6 +132,23 @@ def read_config(path=None):
         raise ConfigError(f"ledger backend {json.dumps(backend)} in {path} is not supported by this build; "
                           f"it runs {' and '.join(BACKENDS)}")
     reads_mode(config, path)
+    check_boundary(config, path, host)
+    return config
+
+
+def check_boundary(config, path, host=None):
+    """The work boundary guard, shared with ledger_store.open() (ledger_store.check_boundary: an unknown
+    boundary, boundary "work" with a non-local backend or any personal AWS field), then the host's own
+    boundary: a work host (DENIED_HOSTS) may only use boundary "work", whatever the file says (review M4w N3)."""
+    import ledger_store
+    try:
+        ledger_store.check_boundary(config, path)
+    except ledger_store.ConfigError as error:
+        raise ConfigError(str(error)) from None
+    host = host if host is not None else hostname()
+    if host in DENIED_HOSTS and config.get("boundary") != "work":
+        raise ConfigError(f"ledger client config {path}: {host} is a work host, so its boundary must be \"work\", "
+                          f"not {json.dumps(config.get('boundary'))}")
     return config
 
 

@@ -74,6 +74,11 @@ run work-pro-listed-tree "$work/listed" "{$mac, \"profile\": {\"label\": \"work-
   'work Mac: no node\[:cos_ledger_client\]\[:work_backend\] is set.* skipping' 'config\.json|work boundary|mac\.|cos-ledger-import|session_name|aws ssm'
 run work-pro-explicit-sqlite "$work/listed" "{$mac, \"profile\": {\"label\": \"work-pro\", \"hostname\": \"dgyk09tw31\"}, \"cos_ledger_client\": {\"work_backend\": \"sqlite\"}}" no \
   'is on the work boundary .* local sqlite ledger' 'mac\.|cos-ledger-import|session_name|aws ssm'
+# SH1-678 N1: a Linux work host without the attribute gets the work config on backend files (never sqlite).
+run sh1-cloud-linux-default-files "$work/real" '{"profile": {"label": "sh1-cloud", "hostname": "sh1-dev-instance-1"}}' no \
+  'is on the work boundary .* local files ledger' 'local sqlite|mac\.|cos-ledger-import|session_name|aws ssm'
+run work-pro-explicit-files "$work/listed" "{$mac, \"profile\": {\"label\": \"work-pro\", \"hostname\": \"dgyk09tw31\"}, \"cos_ledger_client\": {\"work_backend\": \"files\"}}" no \
+  'is on the work boundary .* local files ledger' 'local sqlite|mac\.|cos-ledger-import|session_name|aws ssm'
 run linux-pro-dev-real "$work/real" '{"profile": {"label": null, "hostname": "pro-dev"}, "_session": "pro-dev"}' yes \
   'cos-ledger-import\.timer' 'mac\.|no timer'
 run linux-neo-name-listed-tree "$work/listed" '{"profile": {"label": "neo", "hostname": "neo"}, "_session": "neo"}' yes \

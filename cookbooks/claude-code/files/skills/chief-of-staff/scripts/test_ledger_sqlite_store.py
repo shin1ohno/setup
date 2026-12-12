@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
@@ -29,11 +30,18 @@ import ledger_model as model  # noqa: E402
 import ledger_store  # noqa: E402
 import sqlite_store  # noqa: E402
 import test_ledger_store_contract as contract  # noqa: E402
+from item_store import SqliteItemStore  # noqa: E402
 from test_ledger_import import OWNER, T1, T2, build_ledger  # noqa: E402
 
 T3 = "3333333333333333"
 ARN = "arn:aws:iam::123456789012:role/cos-ledger-controller"
 FUNCTION_URL = "https://" + "a" * 32 + ".lambda-url.ap-northeast-1.on.aws/"
+
+
+def make_db(db):
+    """An empty SQLite ledger file, as `ledger_import.py --to sqlite:` leaves one: open() never creates it."""
+    SqliteItemStore(db).close()
+    return db
 
 
 def write_config(config_path, root, db, **fields):
@@ -86,7 +94,7 @@ class SqliteStoreContract(contract.LedgerStoreContract, unittest.TestCase):
     def make_store(self, root):
         outside = Path(self.tmp.name) / "client"
         outside.mkdir(mode=0o700)
-        config = write_config(outside / "config.json", root, outside / "state" / "ledger.sqlite3")
+        config = write_config(outside / "config.json", root, make_db(outside / "state" / "ledger.sqlite3"))
         with client_config(config):
             store = ledger_store.open(root)
         self.assertIsInstance(store, sqlite_store.SqliteStore)
@@ -131,7 +139,7 @@ class SqliteStoreBehaviourTest(unittest.TestCase):
         base = Path(tmp.name)
         self.root = base / "state"
         self.root.mkdir(mode=0o700)
-        self.config = write_config(base / "config.json", self.root, base / "db" / "ledger.sqlite3")
+        self.config = write_config(base / "config.json", self.root, make_db(base / "db" / "ledger.sqlite3"))
         self.store = ledger_store.open(self.root, client_config=self.config)
         self.addCleanup(self.store.close)
 
@@ -161,6 +169,28 @@ class SqliteStoreBehaviourTest(unittest.TestCase):
             self.store.save_task(task)
         self.assertEqual(self.store.read_task(T3)["scope"], "s")
 
+    def test_a_save_raced_by_another_writer_raises_and_keeps_the_other_write(self):
+        """Review M4w N5 (mutant "a kernel Conflict is swallowed"): another writer commits between save_task's
+        HEAD read and its submit; the late save must raise the kernel's conflict, never return as if saved."""
+        self.store.save_task(new_task(T3))
+        other = ledger_store.open(self.root, client_config=self.config)
+        self.addCleanup(other.close)
+        mine = self.store.read_task(T3)
+        mine["history"].append({"at": "2026-12-11T00:04:00+00:00", "state": "queued", "note": "from a", "evidence": []})
+        submit = self.store.ledger.submit
+
+        def racing_submit(command):
+            theirs = other.read_task(T3)
+            theirs["history"].append({"at": "2026-12-11T00:04:01+00:00", "state": "queued", "note": "from b",
+                                      "evidence": []})
+            other.save_task(theirs)
+            return submit(command)
+
+        self.store.ledger.submit = racing_submit
+        with self.assertRaisesRegex(ValueError, "conflict"):
+            self.store.save_task(mine)
+        self.assertEqual([entry["note"] for entry in other.read_task(T3)["history"]], ["Task created", "from b"])
+
     def test_file_path_calls_are_refused_and_write_nothing(self):
         for name in sqlite_store.FILE_PATH_METHODS:
             with self.subTest(name=name):
@@ -174,6 +204,21 @@ class SqliteStoreBehaviourTest(unittest.TestCase):
         self.store.append_journal("2026-12-11.md", "- 09:01 two\n")
         lines = [item["text"] for item in self.store.ledger.journal_lines("2026-12-11")]
         self.assertEqual(lines, ["- 09:00 one\n", "- 09:01 two\n"])
+
+    def test_journal_lines_keep_insertion_order_within_one_millisecond(self):
+        """CI flake on test_journal_lines_append_in_order: the kernel keys a line N#<now ms>#<random id>, so two
+        appends in one millisecond read back in id order. Forced here: a frozen clock and ids that sort
+        backwards (then a clock that steps back) must still read back in the order the lines were written."""
+        ids = iter(["f" * 32, "e" * 32, "0" * 32, "1" * 32])
+        self.store.ledger.new_id = lambda: next(ids)
+        now = [0.0]
+        self.store.ledger.clock = lambda: now[0]
+        for at, text in ((1765411200.0, "- 09:00 one\n"), (1765411200.0, "- 09:00 two\n"),
+                         (1765411199.0, "- 08:59 three\n")):
+            now[0] = at
+            self.store.append_journal("2026-12-11.md", text)
+        lines = [item["text"] for item in self.store.ledger.journal_lines("2026-12-11")]
+        self.assertEqual(lines, ["- 09:00 one\n", "- 09:00 two\n", "- 08:59 three\n"])
 
     def test_only_the_two_linear_records_are_kept(self):
         self.store.save_records("linear-parents.json", {"SH1-1": {"note": "é"}})
@@ -208,9 +253,11 @@ class WorkBoundaryConfigTest(unittest.TestCase):
             self.addCleanup(store.close)
         return store
 
-    def assert_refused(self, **fields):
-        with self.assertRaises(ledger_store.ConfigError):
+    def assert_refused(self, message=None, **fields):
+        with self.assertRaises(ledger_store.ConfigError) as refused:
             self.open_with(**fields)
+        if message is not None:
+            self.assertRegex(str(refused.exception), message)
         self.assertFalse(self.db.exists())
         self.assertEqual(list(self.root.iterdir()), [])
 
@@ -243,16 +290,50 @@ class WorkBoundaryConfigTest(unittest.TestCase):
     def test_files_is_the_work_rollback_and_sqlite_opens_the_store(self):
         self.assertIsInstance(self.open_with(backend="files"), ledger_store.FileStore)
         self.assertFalse(self.db.exists())
+        make_db(self.db)
         store = self.open_with()
         self.assertIsInstance(store, sqlite_store.SqliteStore)
         self.assertEqual(store.path, self.db)
-        self.assertTrue(self.db.exists())
+
+    def test_a_missing_database_is_refused_and_never_created(self):
+        """Review M4w N1 (SH1-678 N2): a config flipped to sqlite before ledger_import.py made the database
+        must fail closed, not open a new empty ledger beside the host's file tasks."""
+        self.assert_refused("does not exist; create it with ledger_import.py")
+        self.assertFalse(self.db.parent.exists())
+        self.db.parent.mkdir(mode=0o700)
+        self.db.mkdir(mode=0o700)   # a directory where the file should be is not a database either
+        with self.assertRaisesRegex(ledger_store.ConfigError, "does not exist"):
+            self.open_with()
 
     def test_sqlite_needs_the_work_boundary_and_an_absolute_path(self):
-        for fields in ({"boundary": "personal"}, {"boundary": None}, {"boundary": "Work"}, {"path": "ledger.sqlite3"},
-                       {"path": None}, {"path": 7}):
-            with self.subTest(fields=fields):
-                self.assert_refused(**fields)
+        make_db(self.db)   # each refusal below is the guard's, not the missing-database check's
+        cases = [({"boundary": "personal"}, "is for boundary \"work\""), ({"boundary": None}, "is for boundary \"work\""),
+                 ({"boundary": "Work"}, "neither"), ({"path": "ledger.sqlite3"}, "needs an absolute"),
+                 ({"path": None}, "needs an absolute"), ({"path": 7}, "needs an absolute")]
+        for fields, message in cases:
+            with self.subTest(fields=fields), self.assertRaisesRegex(ledger_store.ConfigError, message):
+                self.open_with(**fields)
+            self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_a_relative_path_is_refused_even_where_it_names_a_database(self):
+        """Review M4w N5 (mutant "relative sqlite path accepted"): from a 0700 cwd that holds ledger.sqlite3, a
+        relative path would open it; the guard must refuse it first."""
+        cwd = self.base / "cwd"
+        cwd.mkdir(mode=0o700)
+        make_db(cwd / "ledger.sqlite3")
+        previous = os.getcwd()
+        os.chdir(cwd)
+        self.addCleanup(os.chdir, previous)
+        with self.assertRaisesRegex(ledger_store.ConfigError, "needs an absolute"):
+            self.open_with(path="ledger.sqlite3")
+
+    def test_an_unknown_boundary_is_refused_whatever_the_backend(self):
+        """Review M4w N5 (mutant "unknown boundary accepted"): every earlier case also had backend sqlite,
+        which the next rule refuses; an unknown boundary on files must be refused by the boundary rule."""
+        for boundary in ("Work", "team", ""):
+            for backend in ("files", "dual"):
+                with self.subTest(boundary=boundary, backend=backend):
+                    self.assert_refused("neither \"personal\" nor \"work\"", boundary=boundary, backend=backend)
 
     def test_a_config_for_another_ledger_root_leaves_this_root_on_files(self):
         store = self.open_with(ledger_root=str(self.base / "elsewhere"))
@@ -260,11 +341,24 @@ class WorkBoundaryConfigTest(unittest.TestCase):
         self.assertFalse(self.db.exists())
 
     def test_root_config_that_disagrees_with_the_client_is_refused(self):
+        make_db(self.db)   # so the refusal is the disagreement's, not the missing database's (SH1-678 N2)
         (self.root / "config.json").write_text('{"backend": "files"}')
-        with self.assertRaises(ledger_store.ConfigError):
+        with self.assertRaisesRegex(ledger_store.ConfigError, "but the client config selects"):
             self.open_with()
 
+    def test_a_database_below_a_group_accessible_directory_is_refused(self):
+        """The store's directory mode check (design 4.3), on a database that exists: before SH1-678 N2 this was
+        only caught by accident, through open() creating the file."""
+        make_db(self.db)
+        self.db.parent.chmod(0o750)
+        self.addCleanup(self.db.parent.chmod, 0o700)
+        with self.assertRaisesRegex(ledger_store.ConfigError, "must not be group or world accessible"):
+            self.open_with()
+        self.db.parent.chmod(0o700)
+        self.assertIsInstance(self.open_with(), sqlite_store.SqliteStore)   # positive control
+
     def test_root_config_may_select_sqlite_under_the_same_guard(self):
+        make_db(self.db)
         (self.root / "config.json").write_text(json.dumps(
             {"boundary": "work", "backend": "sqlite", "path": str(self.db)}))
         store = ledger_store.open(self.root, client_config=self.base / "absent.json")
@@ -370,6 +464,39 @@ class WorkProMigrationTest(MigratedLedger, unittest.TestCase):
         status, report = self.doctor()
         self.assertEqual((status, report["ok"], report["aws_fields"]), (1, False, ["region"]))
         self.assertNotIn("store", report)
+
+    def test_c13_doctor_fails_when_the_integrity_check_does(self):
+        """Review M4w N5 (mutant "doctor ignores integrity"): a store whose PRAGMA integrity_check reports damage
+        is not ok, everything else being clean. In-process, with network_modules() pinned to [] (this test
+        process has socket loaded); the unpatched run is the positive control."""
+        state = self.base / "client-state"
+        state.mkdir(mode=0o700, exist_ok=True)
+        real_open = ledger_store.open
+
+        class Damaged:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def execute(self, sql, *args):
+                if sql.strip().upper() == "PRAGMA INTEGRITY_CHECK":
+                    return self.connection.execute("SELECT '*** in database main *** Page 3: btree damaged'")
+                return self.connection.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+        def damaged_open(*args, **kwargs):
+            store = real_open(*args, **kwargs)
+            store.items.connection = Damaged(store.items.connection)
+            return store
+
+        with mock.patch.object(sqlite_store, "network_modules", return_value=[]):
+            clean = sqlite_store.doctor(self.config, self.root, state)
+            with mock.patch.object(ledger_store, "open", damaged_open):
+                damaged = sqlite_store.doctor(self.config, self.root, state)
+        self.assertEqual((clean["ok"], clean["integrity"]), (True, "ok"))
+        self.assertFalse(damaged["ok"])
+        self.assertIn("btree damaged", damaged["integrity"])
 
     def test_c13_the_network_probe_sees_a_module_that_does_load_one(self):
         """Positive control for network_modules(): importing the personal client loads socket."""

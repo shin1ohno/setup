@@ -45,11 +45,13 @@ check("pro-dev resolves to backend dual") { backend.call("pro-dev") == "dual" }
 %w[pro neo pro-dev2 prodev dev].each do |other|
   check("#{other} resolves to backend files") { backend.call(other) == "files" }
 end
-# Work and excluded labels get no personal backend at all.
+# Work and excluded labels get no personal backend at all. Since SH1-678 N1 a work binding carries its own
+# local backend ("files" by default), so the check is: not personal, and never dual.
 %w[work-pro sh1-cloud work-claude air].each do |label|
   check("label #{label} gets no personal backend") do
-    CosLedgerClientBinding.decide(label: label, hostname: "pro-dev", darwin: false, boundary: nil,
-                                  dual_hosts: hosts || [], mac_hosts: [])[:backend].nil?
+    b = CosLedgerClientBinding.decide(label: label, hostname: "pro-dev", darwin: false, boundary: nil,
+                                      dual_hosts: hosts || [], mac_hosts: [])
+    b[:kind] != "personal" && b[:backend] != "dual" && (b[:kind] == "work" ? b[:backend] == "files" : b[:backend].nil?)
   end
 end
 
