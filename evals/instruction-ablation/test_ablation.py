@@ -260,6 +260,12 @@ class RunnerTest(unittest.TestCase):
         (self.work / "results" / meta["rid"] / "score.json").write_text('{"valid": false}')
         self.assertEqual(runner.finished_cells(self.work), set())
 
+    def test_a_new_work_directory_is_created_and_holds_both_tasks(self):
+        self.work = self.dir / "not" / "there yet"
+        self.assertEqual(self.run_one("A")["status"], "finished")
+        runner.base_repo(runner.ROOT, runner.load_task("T2"), self.work)
+        self.assertEqual(sorted(p.name for p in (self.work / "base").iterdir()), ["T1.git", "T2.git"])
+
     def test_the_base_holds_no_later_commit_and_is_reproducible(self):
         task = runner.load_task("T1")
         first = runner.base_repo(runner.ROOT, task, self.work)
