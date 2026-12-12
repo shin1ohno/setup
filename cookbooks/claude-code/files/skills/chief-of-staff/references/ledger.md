@@ -347,8 +347,9 @@ The guard records `tasks.py merged <task-id> --owner <verified-owner> --url <PR
 URL> --sha <merge commit>` (`--deleted-branch` when the branch is gone); record
 any other merge the same way within 10 minutes. For a branch deleted later, run
 the same command again with `--deleted-branch`, the only change it accepts. For an
-owner web-UI merge, confirm it in chat and add `--by owner`: such a record is not
-bound by the 10-minute window but names the same merge commit. A merged PR without a matching record counts as a worker merge.
+owner web-UI merge, confirm it in chat and add `--by owner`. An owner record
+(`--by owner`) is not bound by the 10-minute window but names the same merge
+commit. A merged PR without a matching record counts as a worker merge.
 
 ## A CI job that blocks several PRs
 
