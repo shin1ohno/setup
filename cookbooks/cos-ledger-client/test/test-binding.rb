@@ -24,6 +24,7 @@ MUTATIONS = [
   ["Mac binding not limited to darwin (label match on Linux)", "    if darwin\n", "    if darwin || mac_hosts.include?(label)\n"],
   ["Mac session name not host-qualified", "session_name: \"mac.\#{name}\"", "session_name: name"],
   ["Mac owner qualifier dropped", "owner_host: \"mac.\#{name}\"", "owner_host: nil"],
+  ["work Mac binds without an explicit work_backend", "if darwin && work_backend.nil?", "if false"],
 ].freeze
 
 if ARGV.first == "--mutations"
@@ -65,9 +66,9 @@ rescue StandardError => e
   puts "FAIL #{name}: #{e.class}: #{e.message}"
 end
 
-def decide(label:, hostname:, darwin:, mac_hosts:, dual_hosts: %w[pro-dev], boundary: nil)
+def decide(label:, hostname:, darwin:, mac_hosts:, dual_hosts: %w[pro-dev], boundary: nil, work_backend: nil)
   CosLedgerClientBinding.decide(label: label, hostname: hostname, darwin: darwin, boundary: boundary,
-                                dual_hosts: dual_hosts, mac_hosts: mac_hosts)
+                                dual_hosts: dual_hosts, mac_hosts: mac_hosts, work_backend: work_backend)
 end
 
 text = File.read(default_path, encoding: "UTF-8")
@@ -81,6 +82,9 @@ end
 check("default.rb decides through CosLedgerClientBinding.decide with mac_hosts and dual_hosts") do
   text.include?("ledger_binding = ::CosLedgerClientBinding.decide(") &&
     text.include?("dual_hosts: dual_hosts, mac_hosts: mac_hosts")
+end
+check("default.rb passes the work_backend attribute to the decision") do
+  text.include?("work_backend: node.dig(:cos_ledger_client, :work_backend),\n)")
 end
 check("default.rb returns before any resource for a skipped host") do
   text =~ /^if ledger_binding\[:kind\] == "skip"\n.*\n  return\nend$/
@@ -113,13 +117,25 @@ end
 # Negative controls: none of these may get the personal Mac binding.
 [["work-pro (label)", "work-pro", "dgyk09tw31"], ["work-pro (hostname only)", nil, "dgyk09tw31"],
  ["sh1-cloud", "sh1-cloud", "sh1-dev-instance-1"], ["work-claude", "work-claude", "work-claude"]].each do |name, l, h|
-  check("#{name} on darwin is the work boundary even when listed in mac_hosts") do
-    decide(label: l, hostname: h, darwin: true, mac_hosts: [*listed, "work-pro", "work-claude", "sh1-cloud",
-                                                            "dgyk09tw31"])[:kind] == "work"
+  all_listed = [*listed, "work-pro", "work-claude", "sh1-cloud", "dgyk09tw31"]
+  check("#{name} on darwin with work_backend set is the work boundary even when listed in mac_hosts") do
+    decide(label: l, hostname: h, darwin: true, mac_hosts: all_listed, work_backend: "sqlite")[:kind] == "work"
+  end
+  # darwin.rb includes the cookbook (M11): without the attribute a work Mac is skipped, never personal and
+  # never flipped to SQLite.
+  check("#{name} on darwin without work_backend is skipped (stays on files), even when listed in mac_hosts") do
+    decide(label: l, hostname: h, darwin: true, mac_hosts: all_listed)[:kind] == "skip"
+  end
+  check("#{name} on Linux is the work boundary without the attribute (the sqlite default stays)") do
+    decide(label: l, hostname: h, darwin: false, mac_hosts: all_listed)[:kind] == "work"
   end
 end
-check("the boundary attribute work wins over a listed Mac") do
-  decide(label: "neo", hostname: "x", darwin: true, mac_hosts: listed, boundary: "work")[:kind] == "work"
+check("the boundary attribute work wins over a listed Mac (with work_backend set)") do
+  decide(label: "neo", hostname: "x", darwin: true, mac_hosts: listed, boundary: "work",
+         work_backend: "files")[:kind] == "work"
+end
+check("the boundary attribute work on a listed Mac without work_backend is skipped, not personal") do
+  decide(label: "neo", hostname: "x", darwin: true, mac_hosts: listed, boundary: "work")[:kind] == "skip"
 end
 [["pro", "pro"], [nil, "studio"], [nil, "neo2"], ["air", "air"]].each do |l, h|
   check("unlisted Mac #{(l || h).inspect} is skipped (stays on files)") do

@@ -655,6 +655,11 @@ DEV = "hc:default#t4x"              # pro-dev's controller: unqualified, owned b
 NEO = "mac.neo#1"                   # a host-qualified controller id of the mac.neo session (bare form)
 NEO_LOCAL = "hc:default#t1"         # what the caller-context helper resolves on neo
 NEO_CALLER = "mac.neo/" + NEO_LOCAL  # the verified caller's ledger id on neo (placement.proof_owner)
+SIBLING = "hc:default#t9"           # another controller of pro-dev's session, beside DEV
+# This build runs no service-authoritative backend (ledger_client.BACKENDS is files and dual), and takeover.py
+# refuses a --via-service move on both (M11 review N1). The move tests simulate the post-M9 personal backend
+# (design 4.4: "dynamodb") by adding it to BACKENDS; the N1 tests run the real files and dual configs.
+SERVICE_BACKEND = "dynamodb"
 
 
 def arn(session):
@@ -666,6 +671,18 @@ class CrossHostServiceTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
+        for patcher in (patch.object(ledger_client, "BACKENDS", ledger_client.BACKENDS + (SERVICE_BACKEND,)),
+                        patch.dict(os.environ)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        os.environ.pop("HC_SOCKET", None)   # owner_terminal_state refuses the override
+        fakebin = self.base / "bin"
+        fakebin.mkdir()
+        (fakebin / "hc").write_text(OWNER_HC)
+        (fakebin / "hc").chmod(0o755)
+        self.hc_log = self.base / "hc.log"
+        self.hc_env = {"PATH": f"{fakebin}{os.pathsep}{os.environ.get('PATH', '')}", "HC_LOG": str(self.hc_log),
+                       "FAKE_OWNER_STATE": "live"}
         self.service = self.base / "service.sqlite3"
         self.hosts = {}
         for host, session, local, extra in (("dev", "pro-dev", DEV, {}),
@@ -673,7 +690,7 @@ class CrossHostServiceTest(unittest.TestCase):
                                             ("mini", "mac.mini", NEO_LOCAL, {"owner_host": "mac.mini"})):
             home = self.base / host
             (home / "state").mkdir(parents=True)
-            config = {"schema": 1, "boundary": "personal", "backend": "dual", "region": "ap-northeast-1",
+            config = {"schema": 1, "boundary": "personal", "backend": SERVICE_BACKEND, "region": "ap-northeast-1",
                       "urls": URLS, "roles": ROLES, "source_profile": "test", "session_name": session,
                       "transport": "inproc", "inproc_store": str(self.service), "cross_host": True, **extra}
             (home / "config.json").write_text(json.dumps(config))
@@ -698,7 +715,7 @@ class CrossHostServiceTest(unittest.TestCase):
             (h["home"] / "config.json").write_text(json.dumps({**h["config"], **config}))
         env = {"HOME": str(h["home"]), "COS_LEDGER_CONFIG": str(h["home"] / "config.json"),
                "COS_CALLER_CONTEXT": str(h["caller"]), "COS_STATE_DIR": str(h["home"] / "state"),
-               "COS_LEDGER_STATE": str(h["home"] / "ledger-state")}
+               "COS_LEDGER_STATE": str(h["home"] / "ledger-state"), **self.hc_env}
         # takeover.CALLER is read from COS_CALLER_CONTEXT at import time; in process it is patched directly.
         with patch.dict(os.environ, env), patch.object(ledger_client, "INPROC_CALLER", arn(h["session"])), \
                 patch.object(takeover, "CALLER", h["caller"]):
@@ -744,32 +761,33 @@ class CrossHostServiceTest(unittest.TestCase):
         return sorted(item["task"] for item in self.remote("dev").call("read", "live", owner=owner))
 
     def test_a_mac_task_is_listed_and_moved_to_pro_dev_and_back_with_no_ssh(self):
-        tasks_ = sorted([self.new_task("neo", NEO, "neo work 1"), self.new_task("neo", NEO, "neo work 2")])
+        tasks_ = sorted([self.new_task("neo", NEO_CALLER, "neo work 1"), self.new_task("neo", NEO_CALLER, "neo work 2")])
         code, lease = self.run_takeover("dev", "--via-service", "--claim-lease", "--to", DEV)
         self.assertEqual((code, lease["claimed"], lease["session"]), (0, DEV, "pro-dev"), lease)
         # pro-dev lists neo's tasks through the read function.
-        code, listed = self.run_takeover("dev", "--via-service", "--from", NEO, "--to", DEV, "--note", "n",
+        code, listed = self.run_takeover("dev", "--via-service", "--from", NEO_CALLER, "--to", DEV, "--note", "n",
                                          "--dry-run")
         self.assertEqual((code, listed["selected"]), (0, 2), listed)
         self.assertEqual(sorted(item["id"] for item in json.loads(Path(listed["moved_file"]).read_text())), tasks_)
         # neo pushes them to pro-dev's controller (a controller of the mac.neo session is the caller).
-        code, pushed = self.run_takeover("neo", "--via-service", "--from", NEO, "--to", DEV,
+        code, pushed = self.run_takeover("neo", "--via-service", "--from", NEO_CALLER, "--to", DEV,
                                          "--note", "M11 fixture: neo hands to pro-dev", "--pace", "0")
         self.assertEqual((code, pushed["moved"], pushed["session"]), (0, 2, "mac.neo"), pushed)
         self.assertEqual({t: self.owner_of(t) for t in tasks_}, {t: DEV for t in tasks_})
-        self.assertEqual((self.live(DEV), self.live(NEO)), (tasks_, []))
+        self.assertEqual((self.live(DEV), self.live(NEO_CALLER)), (tasks_, []))
         receipts = json.loads(Path(pushed["receipts_file"]).read_text())
         self.assertEqual((receipts["failure"], receipts["not_moved"], receipts["to"]), (None, [], DEV))
         # ... and pro-dev pushes them back to neo's controller.
-        code, back = self.run_takeover("dev", "--via-service", "--from", DEV, "--to", NEO,
+        code, back = self.run_takeover("dev", "--via-service", "--from", DEV, "--to", NEO_CALLER,
                                        "--note", "M11 fixture: back to neo", "--pace", "0")
         self.assertEqual((code, back["moved"]), (0, 2), back)
-        self.assertEqual((self.live(NEO), self.live(DEV)), (tasks_, []))
+        self.assertEqual((self.live(NEO_CALLER), self.live(DEV)), (tasks_, []))
         for task_id in tasks_:
             history = self.remote("neo").task(task_id)["history"]
             self.assertEqual([h["handoff"] for h in history if "handoff" in h],
-                             [{"from": NEO, "to": DEV}, {"from": DEV, "to": NEO}])
+                             [{"from": NEO_CALLER, "to": DEV}, {"from": DEV, "to": NEO_CALLER}])
         self.assertEqual(self.ssh, [])
+        self.assertFalse(self.hc_log.exists())   # caller == --from on both pushes: no liveness probe
 
     def test_pull_from_another_host_is_refused_by_takeover_and_by_the_service(self):
         task_id = self.new_task("neo", NEO, "neo work")
@@ -827,8 +845,8 @@ class CrossHostServiceTest(unittest.TestCase):
         self.assertEqual(self.owner_of(task_id), NEO)
 
     def test_a_target_without_a_service_lease_stops_the_run_with_receipts(self):
-        first, second = self.new_task("neo", NEO, "one"), self.new_task("neo", NEO, "two")
-        code, failed = self.run_takeover("neo", "--via-service", "--from", NEO, "--to", DEV, "--note", "n",
+        first, second = self.new_task("neo", NEO_CALLER, "one"), self.new_task("neo", NEO_CALLER, "two")
+        code, failed = self.run_takeover("neo", "--via-service", "--from", NEO_CALLER, "--to", DEV, "--note", "n",
                                          "--pace", "0")
         self.assertEqual(code, 1)
         report = json.loads(failed["error"])
@@ -836,7 +854,119 @@ class CrossHostServiceTest(unittest.TestCase):
         self.assertIn("holds no lease", report["failure"]["error"])
         receipts = json.loads(Path(report["receipts_file"]).read_text())
         self.assertEqual(sorted(receipts["not_moved"]), sorted([first, second]))
-        self.assertEqual((self.owner_of(first), self.owner_of(second)), (NEO, NEO))
+        self.assertEqual((self.owner_of(first), self.owner_of(second)), (NEO_CALLER, NEO_CALLER))
+
+    # --- M11 review N1: no service move while the files ledger is authoritative -------------------------
+
+    def test_n1_a_move_is_refused_on_a_files_or_dual_backend_and_nothing_moves(self):
+        task_id = self.new_task("neo", NEO_CALLER, "neo work")
+        code, lease = self.run_takeover("dev", "--via-service", "--claim-lease", "--to", DEV)
+        self.assertEqual(code, 0, lease)
+        for backend in ("files", "dual"):
+            with self.subTest(backend=backend):
+                out = self.base / f"out-{backend}"
+                code, refused = self.run_takeover("neo", "--via-service", "--from", NEO_CALLER, "--to", DEV,
+                                                  "--note", "n", "--pace", "0", "--out", str(out), backend=backend)
+                self.assertEqual(code, 1, refused)
+                self.assertIn(f'backend is "{backend}"', refused["error"])
+                self.assertIn("split ownership", refused["error"])
+                self.assertEqual(self.owner_of(task_id), NEO_CALLER)
+                self.assertEqual(self.live(DEV), [])
+                self.assertFalse(out.exists())   # refused before any file or request: no receipts to read
+        # The negative control: the same push on a service-authoritative backend moves the task.
+        code, pushed = self.run_takeover("neo", "--via-service", "--from", NEO_CALLER, "--to", DEV, "--note", "n",
+                                         "--pace", "0")
+        self.assertEqual((code, pushed["moved"]), (0, 1), pushed)
+        self.assertEqual(self.owner_of(task_id), DEV)
+
+    def test_n1_dry_run_and_claim_lease_stay_available_on_a_dual_backend(self):
+        task_id = self.new_task("neo", NEO_CALLER, "neo work")
+        code, listed = self.run_takeover("dev", "--via-service", "--from", NEO_CALLER, "--to", DEV, "--note", "n",
+                                         "--dry-run", backend="dual")
+        self.assertEqual((code, listed["selected"]), (0, 1), listed)
+        code, lease = self.run_takeover("dev", "--via-service", "--claim-lease", "--to", DEV, backend="dual")
+        self.assertEqual((code, lease["claimed"]), (0, DEV), lease)
+        self.assertEqual(self.owner_of(task_id), NEO_CALLER)
+
+    # --- M11 review N2: a caller pushes only its own tasks, or a sibling's whose terminal is not live -----
+
+    def test_n2_a_live_siblings_tasks_are_refused_for_a_caller_that_is_not_from(self):
+        task_id = self.new_task("dev", SIBLING, "sibling work")
+        self.run_takeover("neo", "--via-service", "--claim-lease", "--to", NEO_CALLER)
+        sibling_epoch = self.remote("dev").claim_lease(SIBLING, holder="sibling renews")
+        code, refused = self.run_takeover("dev", "--via-service", "--from", SIBLING, "--to", NEO_CALLER,
+                                          "--note", "n", "--pace", "0", "--out", str(self.base / "out"))
+        self.assertEqual(code, 1, refused)
+        self.assertIn(f"is not --from {SIBLING}", refused["error"])
+        self.assertIn("t9 is live", refused["error"])
+        self.assertEqual(self.owner_of(task_id), SIBLING)
+        self.assertFalse((self.base / "out").exists())
+        # The sibling's lease was not superseded: a renewal that expects its own epoch is accepted (it raises
+        # Conflict lease_superseded once anyone else has claimed the lease since).
+        self.assertEqual(self.remote("dev").claim_lease(SIBLING, holder="sibling", expected_epoch=sibling_epoch),
+                         sibling_epoch + 1)
+        self.assertEqual([json.loads(line) for line in self.hc_log.read_text().splitlines()],
+                         [["default", "get", "--json", "t9"]])
+
+    def test_n2_a_finished_or_absent_siblings_tasks_move_and_the_caller_as_from_needs_no_probe(self):
+        for state in ("finished", "absent"):
+            with self.subTest(state=state):
+                task_id = self.new_task("dev", SIBLING, f"sibling work {state}")
+                self.run_takeover("neo", "--via-service", "--claim-lease", "--to", NEO_CALLER)
+                self.hc_env["FAKE_OWNER_STATE"] = state
+                code, pushed = self.run_takeover("dev", "--via-service", "--from", SIBLING, "--to", NEO_CALLER,
+                                                 "--note", "n", "--pace", "0")
+                self.assertEqual((code, pushed["moved"]), (0, 1), pushed)
+                self.assertEqual(self.owner_of(task_id), NEO_CALLER)
+        self.hc_env["FAKE_OWNER_STATE"] = "live"
+        self.hc_log.unlink()
+        own = self.new_task("dev", DEV, "dev work")
+        code, pushed = self.run_takeover("dev", "--via-service", "--from", DEV, "--to", NEO_CALLER,
+                                         "--note", "n", "--pace", "0")
+        self.assertEqual((code, pushed["moved"]), (0, 1), pushed)
+        self.assertEqual(self.owner_of(own), NEO_CALLER)
+        self.assertFalse(self.hc_log.exists())
+
+    def test_n2_a_sibling_without_an_hc_terminal_or_an_unreachable_probe_is_refused(self):
+        herdr_owner = "/socket#w1:p1"
+        herdr_task = self.new_task("dev", herdr_owner, "herdr1 sibling work")
+        self.run_takeover("neo", "--via-service", "--claim-lease", "--to", NEO_CALLER)
+        code, refused = self.run_takeover("dev", "--via-service", "--from", herdr_owner, "--to", NEO_CALLER,
+                                          "--note", "n", "--pace", "0")
+        self.assertEqual(code, 1, refused)
+        self.assertIn("not an hc owner whose terminal can be checked", refused["error"])
+        self.assertEqual(self.owner_of(herdr_task), herdr_owner)
+        hc_task = self.new_task("dev", SIBLING, "sibling work")
+        self.hc_env["FAKE_OWNER_STATE"] = "error"
+        code, refused = self.run_takeover("dev", "--via-service", "--from", SIBLING, "--to", NEO_CALLER,
+                                          "--note", "n", "--pace", "0")
+        self.assertEqual(code, 1, refused)
+        self.assertIn("hc get t9 failed", refused["error"])
+        self.assertEqual(self.owner_of(hc_task), SIBLING)
+
+    # --- INPROC_CALLER: the inproc caller is the configured session, as RoleSession makes it ----------------
+
+    def test_inproc_caller_is_the_configured_session_without_a_patch(self):
+        for host in ("dev", "neo"):
+            config = self.hosts[host]["config"]
+            self.assertEqual(ledger_client.inproc_caller(config), arn(self.hosts[host]["session"]))
+        # No INPROC_CALLER patch: neo's config acts as mac.neo, so it holds its own controller's lease and the
+        # service refuses it pro-dev's unqualified ids; pro-dev's config acts as pro-dev and the other way round.
+        with patch.dict(os.environ, {"COS_LEDGER_CONFIG": str(self.hosts["neo"]["home"] / "config.json")}):
+            neo = ledger_client.open_inproc(self.hosts["neo"]["config"])
+            dev = ledger_client.open_inproc(self.hosts["dev"]["config"])
+        self.assertEqual(neo.claim_lease(NEO_CALLER, holder="neo itself"), 1)
+        self.assertEqual(dev.claim_lease(DEV, holder="pro-dev itself"), 1)
+        with self.assertRaises(ledger_client.Forbidden):
+            neo.claim_lease(DEV, holder="neo posing as pro-dev")
+        with self.assertRaises(ledger_client.Forbidden):
+            dev.claim_lease(NEO_CALLER, holder="pro-dev posing as neo")
+        # A pinned INPROC_CALLER still wins (the patch the other tests use), and a config without a session
+        # cannot call, as remote_config refuses it.
+        with patch.object(ledger_client, "INPROC_CALLER", arn("pro-dev")):
+            self.assertEqual(ledger_client.inproc_caller(self.hosts["neo"]["config"]), arn("pro-dev"))
+        with self.assertRaises(ledger_client.model.Unavailable):
+            ledger_client.inproc_caller({**self.hosts["neo"]["config"], "session_name": None})
 
 
 class CredentialsExpiredTest(unittest.TestCase):
@@ -853,7 +983,7 @@ class CredentialsExpiredTest(unittest.TestCase):
         (self.state / "creds" / "controller.json").write_text(json.dumps({
             "role": ROLES["controller"], "session": "mac.neo", "expires": time.time() - 3600,
             "access_key": "ASIA" + "EXAMPLE" * 2, "secret_key": "expired-fixture", "session_token": "expired"}))
-        config = {"schema": 1, "boundary": "personal", "backend": "dual", "region": "ap-northeast-1",
+        config = {"schema": 1, "boundary": "personal", "backend": SERVICE_BACKEND, "region": "ap-northeast-1",
                   "urls": URLS, "roles": ROLES, "source_profile": "default", "session_name": "mac.neo",
                   "owner_host": "mac.neo", "cross_host": True}
         (base / "config.json").write_text(json.dumps(config))
@@ -887,7 +1017,8 @@ class CredentialsExpiredTest(unittest.TestCase):
             self.lookups.append((host, port))
             return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("192.0.2.1", port))]
         for patcher in (patch.object(socket, "getaddrinfo", no_lookup),
-                        patch.object(socket.socket, "connect", no_network)):
+                        patch.object(socket.socket, "connect", no_network),
+                        patch.object(ledger_client, "BACKENDS", ledger_client.BACKENDS + (SERVICE_BACKEND,))):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.real_connect = real_connect
@@ -901,7 +1032,7 @@ class CredentialsExpiredTest(unittest.TestCase):
 
     def test_an_expired_session_is_credentials_expired_with_the_relogin_hint_and_nothing_leaves(self):
         for argv in (["--from", NEO, "--to", DEV, "--note", "n", "--dry-run"],
-                     ["--from", NEO, "--to", DEV, "--note", "n"],
+                     ["--from", NEO_CALLER, "--to", DEV, "--note", "n"],
                      ["--claim-lease", "--to", NEO_CALLER]):
             with self.subTest(argv=argv):
                 code, refused = self.run_takeover("--via-service", *argv)

@@ -30,9 +30,15 @@ mode, where the caller vouches for the move); --to may be a controller of any ho
 (a dead Mac's, for instance) is refused with the reason: it needs a kernel `takeover` command that is a
 separate, reviewed follow-up. The mode is off unless the ledger client config has "cross_host": true; set it
 only where the service is authoritative for --from's tasks (design 13 M9), because this mode changes the
-service only and leaves this host's files ledger as it was. Handoffs are paced (--pace, 2 per second by
-default; design 8.4, D9). An expired base session (`aws login` lasts 12 hours) stops the run before anything
-moves, with the re-login hint.
+service only and leaves this host's files ledger as it was. So a move (not --dry-run, not --claim-lease) is
+refused while the config backend is "files" or "dual": there the files ledger is authoritative, and a service
+handoff would leave it naming the old owner while the service names the new one, with the old owner's later
+writes parked by the mirror (M11 review N1). --claim-lease moves no task and stays allowed. A move is also
+refused when the verified caller is not --from and --from's hc terminal is live (or cannot be checked): only
+a live controller pushes its own tasks, and the move would supersede its service lease (M11 review N2); a
+sibling's tasks move only once its terminal has finished or is gone. Handoffs are paced (--pace, 2 per
+second by default; design 8.4, D9). An expired base session (`aws login` lasts 12 hours) stops the run before
+anything moves, with the re-login hint.
 """
 
 import argparse
@@ -73,6 +79,7 @@ CALLER = Path(os.environ.get(
 TERMINAL = {"accepted", "cancelled"}
 LEGACY_SESSION = "pro-dev"   # the session that owns unqualified ids (lambda_handler.LEGACY_CONTROLLER_SESSION)
 PACE = 0.5                   # seconds between two service handoffs: 2 per second (design 8.4, D9)
+FILES_AUTHORITATIVE = ("files", "dual")   # backends whose files ledger owns the tasks (M11 review N1)
 RELOGIN = "run `aws login` (or `aws login --remote` over ssh) on this host, then run takeover.py again"
 HC_OWNER = re.compile(r"hc:([A-Za-z0-9_.-]+)#(t[0-9a-z]+)")
 HANDOFF_FIELDS = ("quota_policy", "quota_selection", "quota_selection_history", "quota_rpc_history", "quota_episode",
@@ -332,8 +339,40 @@ def claim_service_lease(args):
     return {"via_service": True, "claimed": args.target, "epoch": epoch, "session": session}
 
 
+def files_authoritative(config):
+    """Refuse a service move while this host's files ledger is authoritative (M11 review N1)."""
+    backend = config.get("backend", "files")
+    if backend in FILES_AUTHORITATIVE:
+        raise Refused(f"a --via-service move is refused while the ledger client backend is {json.dumps(backend)}: "
+                      f"the files ledger is authoritative here, so the service handoff would leave it naming the "
+                      f"old owner (split ownership; the old owner's later writes are parked by the mirror). Move "
+                      f"tasks with --via-service only after this host's authority flip (design 13 M9); until then "
+                      f"use the files handoff (takeover.py without --via-service). --dry-run and --claim-lease "
+                      f"stay available.")
+
+
+def sibling_not_live(source, caller, host, timeout):
+    """A caller other than --from may push --from's tasks only when --from's hc terminal is not live: a live
+    controller pushes its own tasks, and the move would supersede its service lease (M11 review N2)."""
+    if caller == source:
+        return
+    try:
+        local = placement().local_owner(source, host)
+    except ValueError as error:
+        raise Refused(f"the verified caller {caller} is not --from {source}, and {error}") from None
+    if not HC_OWNER.fullmatch(local):
+        raise Refused(f"the verified caller {caller} is not --from {source}, and --from is not an hc owner whose "
+                      f"terminal can be checked; run takeover.py --via-service as {source} itself")
+    state = owner_terminal_state(local, timeout)
+    if state == "live":
+        raise Refused(f"the verified caller {caller} is not --from {source}, whose hc terminal "
+                      f"{HC_OWNER.fullmatch(local).group(2)} is live: a live controller pushes its own tasks "
+                      f"(run takeover.py --via-service as {source}); a sibling's tasks move only once its terminal "
+                      f"has finished or is gone")
+
+
 def service_takeover(args):
-    client, config, session, _host, caller = service_context(args.timeout)
+    client, config, session, host, caller = service_context(args.timeout)
     if session_of(caller) != session:
         raise Refused(f"the verified caller {caller} is not a controller of this host's session {session}")
     if args.source == args.target:
@@ -346,6 +385,9 @@ def service_takeover(args):
                       f"so a cross-host move is a push: a controller of {session_of(args.source)} runs takeover.py "
                       f"--via-service --from {args.source} --to <its new owner>. Taking over a dead host's tasks "
                       f"needs the kernel `takeover` command, a separate reviewed follow-up (decision B).")
+    if not args.dry_run:
+        files_authoritative(config)
+        sibling_not_live(args.source, caller, host, args.timeout)
     remote = open_service(client, config)
     try:
         listed = remote.call("read", "live", owner=args.source)
