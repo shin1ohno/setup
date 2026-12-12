@@ -39,6 +39,11 @@ include_cookbook "elastic-agent::darwin"
 include_cookbook "macos-hub"
 # File-memory mirror credentials + config; self-gates to mini / neo.
 include_cookbook "memory-mirror"
+# Chief of Staff ledger client config (M11); self-gates: only Macs listed in its
+# mac_hosts get the personal config, every other Mac is skipped and stays on
+# files, and a work Mac (work-pro) is skipped unless
+# node[:cos_ledger_client][:work_backend] is set explicitly (M4w gates first).
+include_cookbook "cos-ledger-client"
 
 # Gate visibility report — must stay the LAST include so its compile phase
 # runs after every require_external_auth gate has recorded its outcome.
