@@ -359,3 +359,11 @@ remote_file "#{node[:setup][:home]}/.claude/todo/sources.yaml" do
   mode "644"
   action :create
 end
+
+# `ccd`: Claude Code with permission prompts skipped, for sessions the owner
+# starts on purpose. An alias (not a function) so extra arguments pass through.
+add_profile "claude-ccd" do
+  bash_content <<~'SH'
+    alias ccd='claude --dangerously-skip-permissions'
+  SH
+end
