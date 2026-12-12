@@ -27,6 +27,7 @@ OTHER_SHA = "b" * 40
 MERGE_SHA = "c" * 40
 START = datetime(2026, 12, 8, 6, 0, 0, tzinfo=timezone.utc).timestamp()
 GREEN_AT = 420
+SLOW_GREEN_AT = 900  # syntax-check took about 9 minutes on the M7 pull requests (owner decision 2026-12-12)
 MUTATION_ROWS = []
 
 
@@ -53,6 +54,21 @@ def checks_green_at(green_at, extra=()):
         else:
             rows.append(check_run("syntax-check", "COMPLETED", "SUCCESS", pr["created"] + 30))
         return rows + [row(pr, now) for row in extra]
+    return rollup
+
+
+def no_checks(pr, now):
+    """No required check reported on the head: the 10-minute window holds."""
+    return []
+
+
+def checks_red_at(red_at):
+    """supply-chain green; syntax-check running until red_at, then FAILURE."""
+    def rollup(pr, now):
+        rows = [check_run("supply-chain", "COMPLETED", "SUCCESS", pr["created"] + 5)]
+        if now - pr["created"] < red_at:
+            return rows + [check_run("syntax-check", "IN_PROGRESS", "", pr["created"] + 30)]
+        return rows + [check_run("syntax-check", "COMPLETED", "FAILURE", pr["created"] + 30)]
     return rollup
 
 
@@ -91,7 +107,7 @@ class FakeEnv:
     def add_pr(self, number, created=None, head=SHA, branch="fix/x", checks=None, title="Gate fixture", **more):
         pr = {"number": number, "created": self.clock if created is None else created, "head": head,
               "branch": branch, "state": "OPEN", "isDraft": False, "mergeStateStatus": "CLEAN", "title": title,
-              "checks": checks or checks_green_at(None), "files": [], "events": [], "merge": None}
+              "checks": checks or no_checks, "files": [], "events": [], "merge": None}
         pr.update(more)
         self.prs[number] = pr
         return pr
@@ -248,7 +264,7 @@ class GateCase(unittest.TestCase):
 
     def scenario_deadline(self, gate):
         env = FakeEnv()
-        env.add_pr(7, checks=checks_green_at(None))
+        env.add_pr(7, checks=no_checks)
         self.arm(env, 7)
         code, _lines = self.run_guard(env, gate)
         self.assertEqual(code, 0)
@@ -283,6 +299,54 @@ class GateCase(unittest.TestCase):
         self.assertEqual(len(env.calls), before)
 
 
+    def scenario_extended_merge(self, gate):
+        """A required check still running at T+9:30 keeps the pull request open; it merges at green (T+15:00)."""
+        env = FakeEnv()
+        env.add_pr(7, checks=checks_green_at(SLOW_GREEN_AT))
+        self.arm(env, 7)
+        code, lines = self.run_guard(env, gate)
+        self.assertEqual(code, 0)
+        self.assertEqual(env.calls_of("gh", "pr", "close"), [])
+        (at, _argv), = env.calls_of("gh", "pr", "merge")
+        self.assertEqual(at - START, SLOW_GREEN_AT)
+        self.assertIn("checks, window extended", [line.get("why") for line in lines])
+        merge = self.entry(7)["merge"]
+        self.assertEqual((merge["sha"], merge["by"]), (MERGE_SHA, "controller"))
+        self.assertEqual(self.events()[-1]["action"], "merged")
+
+    def scenario_cap(self, gate):
+        """Checks that never finish: open past T+9:30, closed at the 25-minute cap (T+24:30), branch kept."""
+        env = FakeEnv()
+        env.add_pr(7, checks=checks_green_at(None))
+        self.arm(env, 7)
+        code, _lines = self.run_guard(env, gate)
+        self.assertEqual(code, 0)
+        (at, argv), = env.calls_of("gh", "pr", "close")
+        self.assertTrue(1470 <= at - START < 1485, at - START)
+        self.assertNotIn("--delete-branch", argv)
+        self.assertEqual(env.calls_of("gh", "pr", "merge"), [])
+        self.assertEqual(self.entry(7)["closed"]["reason"], "deadline")
+
+    def scenario_sweep_extended(self, gate):
+        """The sweep (run each controller wake) leaves an extended pull request open and closes it at the cap."""
+        env = FakeEnv(START + 720)
+        env.add_pr(7, created=START, checks=checks_green_at(None))
+        env.add_pr(8, created=START, branch="fix/quiet")
+        self.arm(env, 7)
+        self.arm(env, 8, branch="fix/quiet")
+        result = gate.sweep(env, OWNER)
+        self.assertEqual([(a["action"], a["url"].rsplit("/", 1)[1], a.get("reason")) for a in result["actions"]],
+                         [("closed", "8", "deadline")])
+        self.assertEqual(env.prs[7]["state"], "OPEN")
+        self.assertNotIn("closed", self.entry(7))
+        env.clock = START + 1469
+        self.assertEqual(gate.sweep(env, OWNER), {"actions": []})
+        env.clock = START + 1470
+        result = gate.sweep(env, OWNER)
+        self.assertEqual([(a["action"], a["url"].rsplit("/", 1)[1], a.get("reason")) for a in result["actions"]],
+                         [("closed", "7", "deadline")])
+        self.assertEqual(env.prs[7]["state"], "CLOSED")
+
     def scenario_authorization_removed(self, gate):
         """The owner withdraws the merge authorization after open: the guard never merges."""
         env = FakeEnv()
@@ -306,7 +370,7 @@ class GateCase(unittest.TestCase):
     def scenario_close_fails_once(self, gate):
         """A refused gh pr close records nothing; the guard retries and records only a CLOSED readback."""
         env = FakeEnv()
-        env.add_pr(7, checks=checks_green_at(None))
+        env.add_pr(7, checks=no_checks)
         env.close_failures = 1
         self.arm(env, 7)
         code, _lines = self.run_guard(env, gate)
@@ -460,6 +524,7 @@ class OpenTest(GateCase):
                          {"head": SHA, "branch": "fix/x", "deadline_at": "2026-12-08T06:10:00+00:00",
                           "merge_mode": "controller", "also_require": ["role-equivalence"]})
         self.assertEqual(result["close_by"], "2026-12-08T06:09:30+00:00")
+        self.assertEqual(result["cap_close_by"], "2026-12-08T06:24:30+00:00")
         (argv, log, cwd), = env.spawned
         self.assertEqual(argv[1:], [str(SCRIPTS / "pr_gate.py"), "guard", self.task, "--url",
                                     "https://github.com/o/r/pull/7"])
@@ -515,6 +580,74 @@ class GuardTest(GateCase):
         self.assertEqual(pr_gate.decide(view, entry, required, pr["created"] + 570, True), ("close", "deadline"))
         self.assertEqual(pr_gate.decide(view, dict(entry, merge_mode="owner"), required, pr["created"] + 570, True),
                          ("close", "owner-window"))
+
+    def test_pending_checks_past_ten_minutes_keep_the_pull_request_open_until_green(self):
+        self.scenario_extended_merge(pr_gate)
+
+    def test_a_required_check_failing_in_the_extended_window_closes_at_once(self):
+        env = FakeEnv()
+        env.add_pr(7, checks=checks_red_at(780))
+        self.arm(env, 7)
+        code, lines = self.run_guard(env)
+        self.assertEqual(code, 0)
+        (at, argv), = env.calls_of("gh", "pr", "close")
+        self.assertEqual(at - START, 780)
+        self.assertNotIn("--delete-branch", argv)
+        self.assertEqual(env.calls_of("gh", "pr", "merge"), [])
+        self.assertEqual(self.entry(7)["closed"]["reason"], "red")
+        self.assertEqual(self.events()[-1]["reason"], "red")
+        self.assertEqual(lines[-1]["why"], "red")
+
+    def test_checks_that_never_finish_close_at_the_twenty_five_minute_cap(self):
+        self.scenario_cap(pr_gate)
+        env = FakeEnv()
+        env.add_pr(8, checks=checks_green_at(None), branch="fix/y")
+        self.arm(env, 8, branch="fix/y")
+        view = json.loads(env.run(["gh", "pr", "view", "8", "--repo", REPO, "--json", pr_gate.VIEW_FIELDS])[1])
+        entry = self.entry(8)
+        required = {"syntax-check", "supply-chain"}
+        self.assertEqual(pr_gate.decide(view, entry, required, START + 1469, True),
+                         ("wait", "checks, window extended"))
+        self.assertEqual(pr_gate.decide(view, entry, required, START + 1470, True), ("close", "deadline"))
+        self.assertEqual(pr_gate.decide(view, dict(entry, merge_mode="owner"), required, START + 1470, True),
+                         ("close", "owner-window"))
+
+    def test_no_reported_required_check_keeps_the_ten_minute_window(self):
+        """No check reported, unreadable rules, or the only unfinished check never reported: close at T+9:30.
+        The contrast (the same pull request with syntax-check reported running) stays open past T+9:30."""
+        cases = (("nothing reported", no_checks, False),
+                 ("rules unreadable", checks_green_at(None), True),
+                 ("unfinished check never reported", lambda pr, now: checks_green_at(None)(pr, now)[:1], False))
+        for number, (label, checks, unreadable) in enumerate(cases, start=21):
+            with self.subTest(case=label):
+                env = FakeEnv()
+                if unreadable:
+                    env.rules = None
+                env.add_pr(number, checks=checks, branch="fix/%d" % number)
+                self.arm(env, number, branch="fix/%d" % number)
+                code, _lines = self.run_guard(env, number=number)
+                self.assertEqual(code, 0)
+                (at, _argv), = env.calls_of("gh", "pr", "close")
+                self.assertTrue(570 <= at - START < 585, at - START)
+                self.assertEqual(self.entry(number)["closed"]["reason"], "deadline")
+        env = FakeEnv()
+        env.add_pr(29, checks=checks_green_at(None), branch="fix/29")
+        self.arm(env, 29, branch="fix/29")
+        self.run_guard(env, number=29)
+        (at, _argv), = env.calls_of("gh", "pr", "close")
+        self.assertGreaterEqual(at - START, 1470)
+
+    def test_owner_mode_keeps_its_window_open_while_checks_run(self):
+        """Owner mode: checks green at T+11:00, the owner merges in the web UI at T+14:00; never closed."""
+        env = FakeEnv()
+        env.add_pr(7, checks=checks_green_at(660))
+        env.at(7, 840, state="MERGED", merge={"oid": MERGE_SHA})
+        self.arm(env, 7, merge_mode="owner")
+        code, _lines = self.run_guard(env)
+        self.assertEqual(code, 0)
+        self.assertEqual(env.calls_of("gh", "pr", "close"), [])
+        self.assertEqual(env.calls_of("gh", "pr", "merge"), [])
+        self.assertEqual(self.entry(7)["merge"]["by"], "owner")
 
     def test_guard_closes_on_a_failed_required_check(self):
         env = FakeEnv()
@@ -676,6 +809,9 @@ class SweepTest(GateCase):
         self.assertEqual([(a["action"], a["reason"]) for a in everyone["actions"]], [("closed", "owner-window")])
         self.assertEqual(pr_gate.sweep(env, None), {"actions": []})
 
+    def test_sweep_leaves_an_extended_pull_request_open_until_the_cap(self):
+        self.scenario_sweep_extended(pr_gate)
+
     def test_sweep_of_an_empty_ledger_makes_no_call(self):
         env = FakeEnv()
         with mock.patch("sys.stdout", io.StringIO()) as out:
@@ -700,6 +836,19 @@ class ReportTest(GateCase):
                          [(7, self.task, True), (3, None, False)])
         env.clock = START + 300
         self.assertEqual(pr_gate.report(env, pr_gate.parser().parse_args(["report", "--repo", REPO, "--no-ci"]))[0], 0)
+
+    def test_report_counts_an_extended_pull_request_overdue_only_past_the_cap(self):
+        env = FakeEnv(START + 700)
+        env.add_pr(7, created=START, checks=checks_green_at(None))
+        self.arm(env, 7)
+        env.open_for_branch = [{"number": 7, "url": "https://github.com/o/r/pull/7", "createdAt": stamp(START),
+                                "headRefName": "fix/x", "isDraft": False}]
+        args = pr_gate.parser().parse_args(["report", "--repo", REPO, "--no-ci"])
+        code, result = pr_gate.report(env, args)
+        self.assertEqual((code, result["open"][0]["overdue"]), (0, False))
+        env.clock = START + 1500
+        code, result = pr_gate.report(env, args)
+        self.assertEqual((code, result["open"][0]["overdue"]), (1, True))
 
 
 class RobustnessTest(GateCase):
@@ -737,7 +886,15 @@ class RobustnessTest(GateCase):
 # The mutations: each must make a scenario above fail (killed). A mutant that passes means the limit is no
 # longer enforced by any test.
 MUTATIONS = (
-    ("guard deadline check removed", "if now >= opened + DEADLINE - MARGIN:", "if False:", "scenario_deadline"),
+    ("guard deadline check removed", "late = now >= opened + DEADLINE - MARGIN", "late = False",
+     "scenario_deadline"),
+    ("guard cap check removed", "if now >= opened + CAP - MARGIN:", "if False:", "scenario_cap"),
+    ("cap raised to 30 minutes", "CAP = 1500\n", "CAP = 1800\n", "scenario_cap"),
+    ("running checks do not extend the window", 'return FAILED not in states and ("running" in states or',
+     'return FAILED not in states and (False or', "scenario_extended_merge"),
+    ("sweep closes past the deadline whatever the checks say",
+     'action, why = decide(pr, entry, required, now, authorized(entry))\n                if action != "close":',
+     'action, why = "close", "deadline"\n                if action != "close":', "scenario_sweep_extended"),
     ("deadline raised to 15 minutes", "DEADLINE = 600\n", "DEADLINE = 900\n", "scenario_deadline"),
     ("close margin dropped", "MARGIN = 30\n", "MARGIN = 0\n", "scenario_deadline"),
     ("sweep overdue check removed", "if now < deadline - MARGIN:", "if False:", "scenario_sweep"),
@@ -755,8 +912,8 @@ MUTATIONS = (
     ("unarmed pull request left open after a failed readback",
      'closed = abandon(env, repo, number, repo_dir, "it could not be read back', 'closed = False and (repo, "',
      "scenario_readback_fails_in_open"),
-    ("StatusContext PENDING read as green", 'states.append("green" if value == "SUCCESS" else "pending"',
-     'states.append("green" if value in ("SUCCESS", "PENDING") else "pending"', "scenario_status_contexts"),
+    ("StatusContext PENDING read as green", 'states[name] = ("green" if value == "SUCCESS" else "running"',
+     'states[name] = ("green" if value in ("SUCCESS", "PENDING") else "running"', "scenario_status_contexts"),
     ("owner mode merges", 'if entry["merge_mode"] != "controller":\n        return ("wait", "owner merges")',
      'if False:\n        return ("wait", "owner merges")', "scenario_owner_mode_with_authorization"),
     ("a pull request closed outside the gate stays armed", 'elif pr["state"] == "CLOSED":\n                done = ',
