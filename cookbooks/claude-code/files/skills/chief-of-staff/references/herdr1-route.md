@@ -325,12 +325,6 @@ the previous generation, or drops the empty record. A group that was created
 (receipt, live terminal or labelled space) is never discarded: recover it with
 the next allocation, or reconcile it as above.
 
-An `auto-v1` task runs without helpers in this build: `helper-delegate`,
-`helper-open`, `helper` and `helper-start` refuse with
-`auto_v1_helper_scope_unavailable` before any native change, because no
-helper-scoped quota decision or managed helper start exists yet. Legacy helpers
-keep the behavior below.
-
 The controller may issue `helper-delegate TASK --owner OWNER --attempt A --nonce N`
 with the task's route selector for a legacy worker or after handoff/process
 replacement. This only writes an immutable identity/authorization receipt; it
