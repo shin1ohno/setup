@@ -13,7 +13,8 @@ Pieces, each usable on its own:
   Unavailable("network"). HTTP answers map back to the seam's closed error set (Conflict, Rejected,
   SecretDetected, Unavailable) plus Forbidden.
 - Breaker: a 60 s circuit breaker shared by every process of the host (<state>/breaker.json). After a
-  failure no request leaves the host until it has elapsed.
+  failure no request leaves the host until it has elapsed. The remote reads honour it but trip one of their own
+  (<state>/read-breaker.json): a slow read never holds back the mirror's writes.
 - Outbox: <state>/outbox/<ns>-<pid>-<id>.json, one 0600 file per request, written atomically; drain()
   sends them in name order under flock(<state>/outbox/.lock). A request that the service refuses for good
   (409, 422, or a 403 from the handler) is parked under outbox/parked/ with the reason, so it never blocks the
@@ -40,7 +41,7 @@ Pieces, each usable on its own:
   then commits BLOB#<sha256> (blob_commit); get() asks for a presigned GET (blob_get) and refuses bytes that exceed
   the limit or do not hash to the key. blob_prepare and blob_get are not in lambda_handler.py yet (the change is
   outside this module); the inproc transport answers them with InprocS3, a test stand-in for them and the bucket.
-- CLI: drain, status, doctor and reads (snapshot, warm, parity).
+- CLI: drain, status, doctor, refresh (the controller's session) and reads (snapshot, warm, parity).
 
 The state directory is ~/.local/state/cos-ledger (COS_LEDGER_STATE). Standard library only.
 """
@@ -54,6 +55,7 @@ from pathlib import Path
 import re
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -315,16 +317,81 @@ class RemoteLedger:
         return self.call("read", "head", task_id=task_id, deadline=deadline)
 
 
-def open_remote(config, *, opener=urllib.request.urlopen, host=None):
-    """RemoteLedger for a checked config, with the controller role's session cached under the state dir."""
+def session_path():
+    return state_dir() / "creds" / "controller.json"
+
+
+def role_session(config, **options):
+    """The controller role's session, cached under the state dir; its credentials() refreshes a stale one."""
+    import aws_creds
+    return aws_creds.RoleSession(config["source_profile"], config["roles"]["controller"], config["session_name"],
+                                 region=config["region"], cache_path=session_path(), **options)
+
+
+def open_remote(config, *, opener=urllib.request.urlopen, host=None, session=role_session):
+    """RemoteLedger for a checked config; session(config) holds its credentials."""
     if config.get("transport") == "inproc":
         return open_inproc(config)
-    import aws_creds
     remote_config(config, host)
-    session = aws_creds.RoleSession(config["source_profile"], config["roles"]["controller"],
-                                    config["session_name"], region=config["region"],
-                                    cache_path=state_dir() / "creds" / "controller.json")
-    return RemoteLedger(config, session, opener=opener)
+    return RemoteLedger(config, session(config), opener=opener)
+
+
+# A refresh of the session (the AWS CLI, then AssumeRole) took 1.4-4.6 s on pro-dev, more than a whole read may
+# take. So a read only uses the cached session, and `ledger_client.py refresh` renews it in a process of its own,
+# which a read starts when the session has less than REFRESH_AHEAD left. <state>/refresh.json (a Breaker) keeps
+# the last start or failure and spaces the attempts BREAKER_SECONDS apart.
+
+REFRESH_AHEAD = 900.0         # RoleSession calls a session stale 300 s before its end: 600 s to renew it unnoticed
+REFRESH_SECONDS = 30.0        # the bound of the CLI call and of the STS request in a refresh outside the read path
+
+
+def refresh_due():
+    record = read_json(session_path())
+    expires = record.get("expires") if isinstance(record, dict) else None
+    return not isinstance(expires, (int, float)) or expires - time.time() < REFRESH_AHEAD
+
+
+def refresh_record():
+    return Breaker(state_dir() / "refresh.json")
+
+
+def refresh_session(config):
+    """Renew the cached session if it is due; a second caller waits for the first and finds it renewed. Returns
+    whether this call renewed it; raises Unavailable when it could not."""
+    import aws_creds
+    if config.get("transport") == "inproc":
+        return False
+    remote_config(config)
+    with directory_lock(session_path().parent, blocking=True):
+        if not refresh_due():
+            return False
+        try:
+            role_session(config).refresh(timeout=REFRESH_SECONDS)
+        except aws_creds.CredentialError as error:
+            refresh_record().trip(error.kind)
+            raise credential_unavailable(error) from None
+        refresh_record().reset()
+        return True
+
+
+class ReadSession:
+    """role_session for the read path: the cached session or, at once, ReadFallback("credentials")."""
+
+    def __init__(self, config):
+        self.session = role_session(config, base=self.refuse)
+
+    @staticmethod
+    def refuse(_profile, **_options):
+        raise ReadFallback("credentials", "no fresh controller session is cached; a refresh runs on its own")
+
+    def credentials(self, timeout=None):
+        if refresh_due() and refresh_record().allows():
+            refresh_record().trip("started")
+            # Its own session and no shared pipe: it outlives this process, and whoever captures this process's
+            # output does not wait for it.
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "refresh"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return self.session.credentials(timeout)
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -702,6 +769,23 @@ class Breaker:
             write_private(self.path, {"open_until": 0, "kind": None, "tripped_at": None})
 
 
+@contextlib.contextmanager
+def directory_lock(directory, blocking):
+    """flock on <directory>/.lock; yields False instead of waiting when another process holds it."""
+    import fcntl
+    private_dir(directory)
+    descriptor = os.open(Path(directory) / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(descriptor)
+
+
 class Outbox:
     """One 0600 JSON file per queued request, sent in name order (time of queueing, then pid)."""
 
@@ -744,21 +828,9 @@ class Outbox:
         write_private(self.parked_dir / name, {**entry, "parked": reason}, sort_keys=False)
         self.remove(name)
 
-    @contextlib.contextmanager
     def lock(self, blocking=False):
         """flock on <outbox>/.lock; yields False instead of waiting when another drain holds it."""
-        import fcntl
-        private_dir(self.dir)
-        descriptor = os.open(self.dir / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        try:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-            except BlockingIOError:
-                yield False
-                return
-            yield True
-        finally:
-            os.close(descriptor)
+        return directory_lock(self.dir, blocking)
 
 
 def controller_file_name(owner):
@@ -949,11 +1021,14 @@ class Mirror:
 # keeps current: each read first asks `changes` since its cursor and drops the cached tasks the feed names,
 # then fetches every requested task the cache lacks with `task`. The files answer instead (RemoteReads raises
 # ReadFallback) when:
-#   - the breaker is open (a recent failure of any request of this host);
+#   - the host's breaker is open (a recent failure of the mirror) or the reads' own (READ_BREAKER: a recent failure
+#     of a read);
 #   - the outbox holds a request or a parked one: the service is behind the files;
-#   - a request fails or does not answer within READ_CALL_TIMEOUT, or the whole read exceeds READ_BUDGET
-#     (a failure trips the breaker; running out of budget while filling the cache does not, and what was
-#     fetched stays cached for the next read);
+#   - a request fails or does not answer within READ_CALL_TIMEOUT: this trips the reads' breaker;
+#   - the whole read exceeds READ_BUDGET, also when that cuts a request short ("budget"): no breaker trips, and
+#     what was fetched stays cached for the next read;
+#   - no fresh controller session is cached ("credentials"): ReadSession starts its refresh and the read goes on
+#     without it;
 #   - the feed cursor is older than the feed keeps (2 days: `changes` answers refresh): the cache is dropped;
 #   - the service answers anything unexpected.
 # Every record is checked against its task.json before it is served (the files are authoritative, and the
@@ -966,6 +1041,12 @@ class Mirror:
 # out of the answer and listed in RemoteReads.missing (and .diverged); so is a task the service does not know
 # (never mirrored: the kernel refuses an ownerless task, for one). The callers read those tasks from their
 # files, so every answer equals the files' answer.
+# That the service does not know a task is cached too, or each read would ask for every such task again (285 of
+# them on pro-dev, SH1-712). The feed drops the entry when the mirror registers the task. ledger_import registers
+# tasks without a feed item, so an entry older than UNKNOWN_TTL is asked again: one per read, since entries written
+# together also expire together, and the file answers for the others meanwhile.
+# `reads warm` fills the cache in one go: it asks again for what a slow or failed request left out, until
+# everything is cached, its time is over or WARM_GIVE_UP requests in a row have failed.
 # The cache directories are plain 0700 directories checked with lstat: a link or other file there makes the
 # read fall back (reason "cache") and nothing is removed, created or chmodded through it; entries are opened
 # with O_NOFOLLOW, and only names of the cache's own shape are ever removed.
@@ -977,6 +1058,9 @@ READ_MODES = ("files", "remote")
 READ_CALL_TIMEOUT = 0.5       # one read request: answered within this or abandoned
 READ_BUDGET = 1.0             # one read, all of its requests: within this or the files answer it
 READ_CACHE = "read-cache"
+READ_BREAKER = "read-breaker.json"
+UNKNOWN_TTL = 86400           # how long the service's "unknown task" is good for
+WARM_GIVE_UP = 10             # failed requests in a row that end `reads warm`
 FEED_PAGES = 4                # `changes` calls per read before it gives up catching up
 READ_ENTRY_LIMIT = 4 * 1024 * 1024   # a cache entry or task.json larger than this is not read here
 CACHE_NAME = re.compile(r"\.?[0-9a-f]{16}\.json(\.[A-Za-z0-9_]+)?")   # an entry or its _write_cache temp file
@@ -1006,7 +1090,8 @@ def ledger_root(config):
 
 def task_ids(root):
     """The ids of the tasks the files hold, in the order FileStore.iter_tasks reads them."""
-    return [path.parent.name for path in sorted(Path(root).glob("*/task.json"))]
+    import ledger_store
+    return sorted(ledger_store.task_dir_names(root))
 
 
 def feed_file_name(owner):
@@ -1091,7 +1176,8 @@ class RemoteReads:
         self.cache = self.state / READ_CACHE
         self.outbox = Outbox(self.state / "outbox")
         self.breaker = Breaker(self.state / "breaker.json", now=now)
-        self.remote_factory = remote_factory or (lambda: open_remote(config))
+        self.read_breaker = Breaker(self.state / READ_BREAKER, now=now)
+        self.remote_factory = remote_factory or (lambda: open_remote(config, session=ReadSession))
         self.remote = None
         self.clock, self.now, self.budget, self.call_timeout = clock, now, budget, call_timeout
         self.root = ledger_root(config)
@@ -1112,6 +1198,10 @@ class RemoteReads:
         """{id: task} for every id the service knows (the others are in self.missing); raises ReadFallback."""
         return self._read(command, lambda deadline: self._tasks(list(ids), deadline))
 
+    def warm(self, ids, command=None):
+        """tasks() for filling the cache: slow and failed requests are asked again, and every old "unknown task"."""
+        return self._read(command, lambda deadline: self._fill(list(ids), deadline), filling=True)
+
     def record_feed(self, owner):
         """feed-<controller>.json in the client state: the source of the last read, for the hooks."""
         last = self.last or {}
@@ -1129,16 +1219,30 @@ class RemoteReads:
         if left <= 0:
             raise ReadFallback("budget", f"no time left before {op}")
         self.calls += 1
-        return self.remote.call("read", op, deadline=self.clock() + min(self.call_timeout, left), **arguments)
+        try:
+            answer = self.remote.call("read", op, deadline=self.clock() + min(self.call_timeout, left), **arguments)
+        except model.Unavailable:
+            if self.clock() >= deadline:   # cut short by this read's budget: no fault of the service
+                raise ReadFallback("budget", f"no answer to {op} in the {left:.1f} s left") from None
+            self.failures += 1
+            raise
+        except model.Rejected:
+            self.failures = 0
+            raise
+        self.failures = 0
+        return answer
 
-    def _read(self, command, work):
+    def _read(self, command, work, filling=False):
         started = self.clock()
         deadline = started + self.budget
         self.calls, self.missing, self.diverged = 0, [], []
+        self.failures = 0   # requests since the last answer
+        self.filling, self.rechecked = filling, False
         outcome = {"command": command, "source": "remote", "reason": None, "detail": None}
         try:
-            if not self.breaker.allows():
-                raise ReadFallback("breaker", f"open until {self.breaker.open_until():.0f}")
+            for breaker in (self.breaker,) if filling else (self.breaker, self.read_breaker):
+                if not breaker.allows():
+                    raise ReadFallback("breaker", f"{breaker.path.name} open until {breaker.open_until():.0f}")
             if self.outbox.names() or self.outbox.parked():
                 raise ReadFallback("outbox", "the service is behind the files")
             with self._locked(deadline):
@@ -1152,7 +1256,7 @@ class RemoteReads:
             outcome.update(source="files", reason=fallback.reason, detail=fallback.detail)
             raise
         except model.Unavailable as error:
-            self.breaker.trip(error.kind)
+            self.read_breaker.trip(error.kind)
             outcome.update(source="files", reason="unavailable", detail=f"{error.kind}: {error}"[:200])
             raise ReadFallback("unavailable", error.kind) from None
         except model.Rejected as error:
@@ -1251,42 +1355,76 @@ class RemoteReads:
         self._feed(deadline)
         found = {}
         for task_id in ids:
-            if not TASK_ID.fullmatch(task_id):   # a directory the files list but no task id names: its file
-                self.missing.append(task_id)
-                continue
-            path = self.root / task_id / "task.json"
-            entry = read_plain_json(self._entry(task_id))
-            task = entry.get("task") if isinstance(entry, dict) else None
-            if (isinstance(task, dict) and task.get("id") == task_id and entry.get("file") is not None
-                    and entry.get("file") == lstat_fingerprint(path)):
-                found[task_id] = task   # verified equal to this very file when cached
-                continue
-            try:
-                task = self._call("task", deadline, task_id=task_id)
-            except model.Rejected as error:
-                if "unknown task" not in str(error):
-                    raise
-                self.missing.append(task_id)
-                continue
-            if not isinstance(task, dict) or task.get("id") != task_id:
-                raise ReadFallback("error", "the service answered another task")
-            local = read_plain(path)
-            try:
-                parsed = json.loads(local[0].decode("utf-8")) if local is not None else None
-                # Equal content and key order: the readers print records as they parse them.
-                same = parsed == task and json.dumps(parsed, ensure_ascii=False) == json.dumps(task, ensure_ascii=False)
-            except ValueError:
-                same = False
-            if not same:
-                # The files and the service disagree (or the file is not a readable task): the file answers.
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(self._entry(task_id))
-                self.missing.append(task_id)
-                self.diverged.append(task_id)
-                continue
-            _write_cache(self._entry(task_id), {"task": task, "file": local[1]})
-            found[task_id] = task
+            task = self._record(task_id, deadline)
+            if task is not None:
+                found[task_id] = task
         return found
+
+    def _fill(self, ids, deadline):
+        """_tasks, going on past failed requests: such a task is asked again after all the others."""
+        while True:
+            try:
+                self._feed(deadline)
+                break
+            except model.Unavailable:
+                if self.failures >= WARM_GIVE_UP:
+                    raise
+        found, waiting = {}, list(ids)
+        for task_id in waiting:   # the loop also reaches what it appends
+            try:
+                task = self._record(task_id, deadline)
+            except model.Unavailable:
+                if self.failures >= WARM_GIVE_UP:
+                    raise
+                waiting.append(task_id)
+                continue
+            if task is not None:
+                found[task_id] = task
+        return found
+
+    def _record(self, task_id, deadline):
+        """The task as the cache or the service has it; None, with its id in missing, when its file answers."""
+        if not TASK_ID.fullmatch(task_id):   # a directory the files list but no task id names
+            self.missing.append(task_id)
+            return None
+        path = self.root / task_id / "task.json"
+        entry = read_plain_json(self._entry(task_id))
+        entry = entry if isinstance(entry, dict) else {}
+        task, unknown_at = entry.get("task"), entry.get("unknown_at")
+        if (isinstance(task, dict) and task.get("id") == task_id and entry.get("file") is not None
+                and entry.get("file") == lstat_fingerprint(path)):
+            return task   # verified equal to this very file when cached
+        if isinstance(unknown_at, (int, float)):
+            if 0 <= self.now() - unknown_at < UNKNOWN_TTL or self.rechecked:
+                self.missing.append(task_id)
+                return None
+            self.rechecked = not self.filling
+        try:
+            task = self._call("task", deadline, task_id=task_id)
+        except model.Rejected as error:
+            if "unknown task" not in str(error):
+                raise
+            _write_cache(self._entry(task_id), {"unknown_at": self.now()})
+            self.missing.append(task_id)
+            return None
+        if not isinstance(task, dict) or task.get("id") != task_id:
+            raise ReadFallback("error", "the service answered another task")
+        local = read_plain(path)
+        try:
+            parsed = json.loads(local[0].decode("utf-8")) if local is not None else None
+            # Equal content and key order: the readers print records as they parse them.
+            same = parsed == task and json.dumps(parsed, ensure_ascii=False) == json.dumps(task, ensure_ascii=False)
+        except ValueError:
+            same = False
+        if not same:
+            # The files and the service disagree (or the file is not a readable task): the file answers.
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self._entry(task_id))
+            self.missing.append(task_id)
+            self.diverged.append(task_id)
+            return None
+        _write_cache(self._entry(task_id), {"task": task, "file": local[1]})
+        return task
 
 
 TASK_ID = re.compile(r"[0-9a-f]{16}")
@@ -1314,8 +1452,13 @@ def reads_cli(args):
     if args.seconds is not None:
         reads.budget = args.seconds
     ids = task_ids(root)
+    read = reads.tasks
+    if args.action == "warm":
+        read = reads.warm
+        with contextlib.suppress(model.Unavailable):   # refresh.json has the reason; the cached session may still do
+            refresh_session(reads.config)
     try:
-        found = reads.tasks(ids, command="reads-" + args.action)
+        found = read(ids, command="reads-" + args.action)
     except ReadFallback as fallback:
         return {"source": "files", "reason": fallback.reason, "detail": fallback.detail}, \
             0 if args.action == "snapshot" else 2
@@ -1430,6 +1573,7 @@ def main(argv=None):
     drain_cli.add_argument("--seconds", type=float, default=60.0, help="stop starting requests after this long")
     sub.add_parser("status", help="print the outbox, breaker and status files")
     sub.add_parser("doctor", help="check the config, the boundary and the read function")
+    sub.add_parser("refresh", help="renew the controller's cached session when it is due (the reads start this)")
     reads_parser = sub.add_parser("reads", help="remote reads: snapshot (board.rb), warm (fill the cache), "
                                   "parity (remote records equal the files)")
     reads_parser.add_argument("action", choices=("snapshot", "warm", "parity"))
@@ -1447,11 +1591,16 @@ def main(argv=None):
             print(json.dumps(report, ensure_ascii=False, sort_keys=True))
             return 0 if report.get("ok") else 1
         config = read_config()
+        if args.command == "refresh":
+            print(json.dumps({"refreshed": refresh_session(config)}))
+            return 0
         outbox, breaker = Outbox(state_dir() / "outbox"), Breaker(state_dir() / "breaker.json")
         if args.command == "status":
             statuses = {path.name: read_json(path) for path in sorted(state_dir().glob("status-*.json"))}
             print(json.dumps({"backend": config.get("backend", "files"), "outbox": len(outbox.names()),
                               "parked": outbox.parked(), "breaker_open_until": breaker.open_until() or None,
+                              "read_breaker_open_until": Breaker(state_dir() / READ_BREAKER).open_until() or None,
+                              "refresh": refresh_record().state(),
                               "status": statuses}, ensure_ascii=False, sort_keys=True))
             return 0
         if config.get("backend", "files") == "files" and not outbox.names():

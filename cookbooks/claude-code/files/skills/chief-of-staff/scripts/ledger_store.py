@@ -371,6 +371,19 @@ class Inbox:
         return data, None
 
 
+def task_dir_names(root):
+    """The names of root's entries that hold a task.json, in directory order: what root.glob("*/task.json") finds,
+    from one listing of root and one lstat per entry. Python 3.12's glob lists every task directory as well, which
+    took 8-25 s against 0.6-1.3 s for 1,100 tasks on a loaded pro-dev (SH1-712)."""
+    try:
+        names = os.listdir(root)
+    except OSError:   # glob finds nothing there either
+        return
+    for name in names:
+        if os.path.lexists(os.path.join(root, name, "task.json")):
+            yield name
+
+
 class FileStore:
     """Today's file ledger under one root directory."""
 
@@ -443,8 +456,9 @@ class FileStore:
     def iter_tasks(self, encoding=None, skip_unreadable=False, ordered=True):
         """Every parsed <root>/*/task.json, in path order unless ordered is False (directory order, for a
         search that stops at its first match)."""
-        paths = self.root.glob("*/task.json")
-        for path in sorted(paths) if ordered else paths:
+        names = task_dir_names(self.root)
+        for name in sorted(names) if ordered else names:
+            path = self.root / name / "task.json"
             if not skip_unreadable:
                 yield json.loads(path.read_text(encoding=encoding))
                 continue
@@ -456,7 +470,7 @@ class FileStore:
 
     def task_dirs(self):
         """Every directory holding a task.json, in path order."""
-        return sorted(p.parent for p in self.root.glob("*/task.json"))
+        return [self.root / name for name in sorted(task_dir_names(self.root))]
 
     def task_names(self):
         """sorted(os.listdir(root)): every entry, task or not; raises OSError when root is unreadable."""
