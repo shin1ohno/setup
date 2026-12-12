@@ -1022,6 +1022,7 @@ class LocalBlobStore:
                 finally:
                     os.close(descriptor)
                 os.replace(temporary, sha256, src_dir_fd=shard, dst_dir_fd=shard)
+                os.fsync(shard)   # the rename itself is durable only once its directory is (M10 review N9)
             except BaseException:
                 with contextlib.suppress(OSError):
                     os.unlink(temporary, dir_fd=shard)
@@ -1046,24 +1047,44 @@ class LocalBlobStore:
         return True
 
     def entries(self):
-        """Every entry under <dir>/sha256 as {"name", "sha256" (None for a stray), "size", "mtime", "kind"},
-        read with lstat (a link is listed as a link, never followed)."""
+        """Every entry under <dir>/sha256 as {"name", "sha256" (None for a stray), "size", "mtime", "kind"}.
+        Listed by descriptor without following a link (M10 review N5): a linked or non-directory store dir,
+        sha256 level or shard is one stray row and is never entered, so nothing outside the store is listed."""
         rows = []
-        top = self.dir / "sha256"
+
+        def stray(name, info):
+            rows.append({"name": name, "sha256": None, "size": info.st_size, "mtime": info.st_mtime, "kind": "stray"})
+
         try:
-            shards = sorted(os.listdir(top))
-        except FileNotFoundError:
-            return rows
-        for shard in shards:
-            where = top / shard
-            info = os.lstat(where)
-            if not stat.S_ISDIR(info.st_mode):
-                rows.append({"name": shard, "sha256": None, "size": info.st_size, "mtime": info.st_mtime,
-                             "kind": "stray"})
-                continue
-            for name in sorted(os.listdir(where)):
-                info = os.lstat(where / name)
-                good = (BLOB_SHA.fullmatch(name) is not None and name[:2] == shard and stat.S_ISREG(info.st_mode))
-                rows.append({"name": shard + "/" + name, "sha256": name if good else None, "size": info.st_size,
-                             "mtime": info.st_mtime, "kind": "blob" if good else "stray"})
+            with directory_fd(self.dir) as base:
+                if base is None:
+                    return rows
+                try:
+                    top = os.open("sha256", BLOB_DIR_FLAGS, dir_fd=base)
+                except FileNotFoundError:
+                    return rows
+                except OSError:
+                    stray("sha256", os.stat("sha256", dir_fd=base, follow_symlinks=False))
+                    return rows
+                try:
+                    for shard in sorted(os.listdir(top)):
+                        try:
+                            where = os.open(shard, BLOB_DIR_FLAGS, dir_fd=top)
+                        except OSError:
+                            stray(shard, os.stat(shard, dir_fd=top, follow_symlinks=False))
+                            continue
+                        try:
+                            for name in sorted(os.listdir(where)):
+                                info = os.stat(name, dir_fd=where, follow_symlinks=False)
+                                good = (BLOB_SHA.fullmatch(name) is not None and name[:2] == shard
+                                        and stat.S_ISREG(info.st_mode))
+                                rows.append({"name": shard + "/" + name, "sha256": name if good else None,
+                                             "size": info.st_size, "mtime": info.st_mtime,
+                                             "kind": "blob" if good else "stray"})
+                        finally:
+                            os.close(where)
+                finally:
+                    os.close(top)
+        except ValueError:   # directory_fd: the store dir itself is a link or not a directory
+            stray(".", os.lstat(self.dir))
         return rows

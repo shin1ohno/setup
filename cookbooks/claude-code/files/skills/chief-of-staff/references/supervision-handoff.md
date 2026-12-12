@@ -174,8 +174,7 @@ mechanism.
 ### Linear while the stand-in runs
 
 `references/linear.md` applies unchanged to Linear-tracked tasks: every
-transition is synchronized, and `accepted` or `cancelled` needs the matching
-close recorded first. A stand-in with the connector does this itself. A
+transition is synchronized. A stand-in with the connector does this itself. A
 stand-in without it relays each operation:
 
 1. It writes `<task>-linear-<n>-request.json`: the task, the ledger transition it

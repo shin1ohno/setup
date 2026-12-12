@@ -258,6 +258,59 @@ class LocalStoreTest(StoreContract, unittest.TestCase):
         self.assertEqual(rows[linked[:2] + "/" + linked]["kind"], "stray")
         self.assertEqual(rows["zz"]["kind"], "stray")
 
+    def test_n5_a_linked_sha256_level_is_one_stray_and_is_never_entered(self):
+        # M10 review N5: entries() followed a linked <dir>/sha256 and listed what lies behind it as blobs.
+        foreign = self.base / "foreign"
+        digest = store.LocalBlobStore(foreign, self.LIMIT).put(b"outside the store")
+        self.blobs.put(b"seed")
+        top = self.blobs.dir / "sha256"
+        top.rename(self.base / "moved-aside")
+        top.symlink_to(foreign / "sha256")
+        guarded = [(row["name"], row["kind"]) for row in self.blobs.entries()]
+        with mock.patch.object(store, "BLOB_DIR_FLAGS", store.BLOB_DIR_FLAGS & ~os.O_NOFOLLOW):
+            removed = [(row["name"], row["kind"]) for row in self.blobs.entries()]
+        record_guard("local: entries() of a linked sha256 level",
+                     "refused" if guarded == [("sha256", "stray")] else "served",
+                     "served" if (digest[:2] + "/" + digest, "blob") in removed else "refused")
+        self.assertEqual(guarded, [("sha256", "stray")])
+        self.assertIn((digest[:2] + "/" + digest, "blob"), removed)
+
+    def test_n5_a_linked_shard_or_store_directory_is_one_stray(self):
+        foreign = self.base / "foreign"
+        digest = store.LocalBlobStore(foreign, self.LIMIT).put(b"outside the store")
+        self.blobs.put(b"seed")
+        (self.blobs.dir / "sha256" / digest[:2]).symlink_to(foreign / "sha256" / digest[:2])
+        rows = [(row["name"], row["kind"]) for row in self.blobs.entries()]
+        self.assertIn((digest[:2], "stray"), rows)
+        self.assertNotIn(digest, [row[0].rpartition("/")[2] for row in rows])
+        (self.base / "linked").symlink_to(foreign)
+        self.assertEqual([(row["name"], row["kind"]) for row in
+                          store.LocalBlobStore(self.base / "linked", self.LIMIT).entries()], [(".", "stray")])
+        # Every descriptor entries() opens is closed again.
+        fds = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+        before = len(os.listdir(fds))
+        for _ in range(20):
+            self.blobs.entries()
+        self.assertEqual(len(os.listdir(fds)), before)
+        # An absent store lists nothing, also when the working directory holds a store layout of its own.
+        with contextlib.chdir(foreign):
+            self.assertEqual(store.LocalBlobStore(self.base / "absent", self.LIMIT).entries(), [])
+
+    def test_n9_a_new_blob_is_durable_once_its_shard_directory_is_synced(self):
+        # M10 review N9: put() synced the object but not the directory that holds the renamed name.
+        events, real_fsync, real_replace = [], os.fsync, os.replace
+
+        def fsync(descriptor):
+            events.append(("fsync", "dir" if store.stat.S_ISDIR(os.fstat(descriptor).st_mode) else "file"))
+            return real_fsync(descriptor)
+
+        def replace(*args, **kwargs):
+            events.append(("replace",))
+            return real_replace(*args, **kwargs)
+        with mock.patch.object(store.os, "fsync", fsync), mock.patch.object(store.os, "replace", replace):
+            self.blobs.put(b"durable")
+        self.assertEqual(events, [("fsync", "file"), ("replace",), ("fsync", "dir")])
+
     def test_read_regular_refuses_special_and_oversize_files(self):
         os.mkfifo(self.base / "fifo")
         for path in (self.base / "fifo", self.base):
@@ -317,6 +370,27 @@ class InprocStoreTest(StoreContract, unittest.TestCase):
             self.blobs.put(data)
         self.assertFalse(self.object_path(sha(data)).exists())
         self.assertIsNone(self.blobs.remote.store.get(*model.blob_key(sha(data))))
+
+    def test_n6_a_presigned_get_that_is_not_https_is_never_sent(self):
+        # M10 review N6: put() required https from blob_prepare; get() sent whatever blob_get answered.
+        digest = self.blobs.put(b"served over https only")
+        sent = []
+        real = self.blobs.transfer
+
+        def transfer(request, timeout=None):
+            sent.append(request.full_url)
+            return real(request, timeout=timeout)
+        self.blobs.transfer = transfer
+        ticket = self.blobs.presigner.locate(digest)
+        for url in ("http" + ticket["url"][len("https"):], None, 7):
+            with self.subTest(url=url), mock.patch.object(self.blobs.presigner, "locate",
+                                                          return_value=dict(ticket, url=url)):
+                with self.assertRaises(model.Unavailable) as caught:
+                    self.blobs.get(digest)
+                self.assertIn("no https URL", str(caught.exception))
+        self.assertEqual(sent, [])
+        self.assertEqual(self.blobs.get(digest), b"served over https only")   # positive control
+        self.assertEqual(sent, [ticket["url"]])
 
     def test_an_unreachable_service_commits_nothing(self):
         with mock.patch.object(self.blobs.remote, "call", side_effect=model.Unavailable("network", "down")):
@@ -807,12 +881,27 @@ class PruneBlobTest(LedgerFlow, unittest.TestCase):
 
     def test_reference_guard_negative_control(self):
         import prune
+        ledger = store.open(self.root / "state")
+        # M10 review N10: the guarded row is observed (a dry run with the guard), not written as a literal.
+        kept = prune.sweep_blobs(ledger, self.blobs, apply=False, grace_days=7, now=time.time())
         with mock.patch.object(store, "task_blob_shas", lambda task: set()):
-            result = prune.sweep_blobs(store.open(self.root / "state"), self.blobs, apply=True, grace_days=7,
-                                       now=time.time())
-        record_guard("prune: a referenced blob kept by the sweep", "refused",
+            result = prune.sweep_blobs(ledger, self.blobs, apply=True, grace_days=7, now=time.time())
+        record_guard("prune: a referenced blob kept by the sweep",
+                     "served" if self.referenced in kept["would_remove"] else "refused",
                      "served" if self.referenced in result["removed"] else "refused")
+        self.assertNotIn(self.referenced, kept["would_remove"])
         self.assertIn(self.referenced, result["removed"])
+
+    def test_n5_apply_over_a_linked_sha256_level_removes_nothing_and_answers_json(self):
+        # M10 review N5: the dry run listed the files behind the link and --apply ended in a traceback.
+        top = self.blobs.dir / "sha256"
+        foreign = self.root / "foreign-sha256"
+        top.rename(foreign)
+        top.symlink_to(foreign)
+        code, result = self.prune("--apply")
+        self.assertEqual((code, result["status"], result["blobs"], result["removed"], result["strays"]),
+                         (0, "ok", 0, [], ["sha256"]))
+        self.assertTrue((foreign / self.orphan_old[:2] / self.orphan_old).exists())
 
     def test_an_unreadable_task_record_stops_the_sweep(self):
         (self.directory / "task.json").write_text("{not json")

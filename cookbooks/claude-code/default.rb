@@ -244,11 +244,11 @@ directory "#{node[:setup][:home]}/.claude/hooks" do
 end
 
 # git-command.rb is not a hook: it is the Bash-command parser that
-# pre-commit-test.rb and block-co-authored-by.rb load with require_relative, so
+# pre-commit-test.rb, block-co-authored-by.rb and merge-guard.rb load with require_relative, so
 # it ships next to them (listed first, ahead of its users) and is not wired in
 # settings.json. cos-watch-status.rb is likewise the watch.py status reader that
 # post-compact-remind.rb, warn-cos-unarmed-watch.rb and warn-cos-retirement-due.rb load.
-%w(git-command.rb pre-commit-test.rb format-on-edit.rb block-co-authored-by.rb cos-watch-status.rb post-compact-remind.rb mcp-health-check.rb detect-prose-menu.rb warn-loop-repo-shared-tree.rb warn-untracked-before-pull.rb warn-background-launch-no-progress.rb session-ingest.rb cos-worker-stop-notify.rb cos-worker-state.rb recall-at-start.rb warn-memory-index-line.rb warn-cos-unarmed-watch.rb warn-cos-retirement-due.rb agy-cos-hook.rb).each do |file_name|
+%w(git-command.rb pre-commit-test.rb format-on-edit.rb block-co-authored-by.rb merge-guard.rb cos-watch-status.rb post-compact-remind.rb mcp-health-check.rb detect-prose-menu.rb warn-loop-repo-shared-tree.rb warn-untracked-before-pull.rb warn-background-launch-no-progress.rb session-ingest.rb cos-worker-stop-notify.rb cos-worker-state.rb recall-at-start.rb warn-memory-index-line.rb warn-cos-unarmed-watch.rb warn-cos-retirement-due.rb agy-cos-hook.rb).each do |file_name|
   remote_file "#{node[:setup][:home]}/.claude/hooks/#{file_name}" do
     source "files/hooks/#{file_name}"
     owner node[:setup][:user]

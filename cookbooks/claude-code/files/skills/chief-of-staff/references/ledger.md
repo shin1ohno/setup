@@ -62,8 +62,7 @@ python3 <skill-dir>/scripts/tasks.py merged <task-id> --owner <verified-owner> \
 python3 <skill-dir>/scripts/tasks.py journal --owner <verified-owner> --text <one line>
 ```
 
-`attempt` prints the attempt's `nonce` (16 hex characters, also in `show`); the
-brief carries it with the task directory. `pr` checks only the URL's shape and
+`pr` checks only the URL's shape and
 calls no network. Record a PR when the worker's envelope, its inbox or a
 `state-<n>.json` milestone names it. The journal is
 `<state-dir>/journal/<YYYY-MM-DD>.md` (local date), one `- HH:MM <text>` line
