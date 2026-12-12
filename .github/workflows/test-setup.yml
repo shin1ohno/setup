@@ -1238,6 +1238,8 @@ jobs:
       run: |
         bash cookbooks/claude-code/files/hooks/test-commit-hooks.sh \
           cookbooks/claude-code/files/hooks
+        bash cookbooks/claude-code/files/hooks/test-merge-guard-hook.sh \
+          cookbooks/claude-code/files/hooks
 
     - name: Loop-repo shared-tree hook regression suite
       run: |
