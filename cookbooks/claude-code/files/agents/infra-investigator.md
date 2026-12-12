@@ -32,7 +32,7 @@ Secrets: fetch only the one credential the read needs, pipe it straight into the
 3. **Noisy non-failure check.** A warning or a red health line is a claim, not a diagnosis: test the function it is about end to end and classify it cosmetic / partial / load-bearing.
 4. **Before blaming a script or job, confirm it is deployed and running** on that host (`pgrep -af`, crontab, `list-timers`). Source code existing is not deployment.
 5. **Baselines.** Compare against the same clock window on a healthy sibling or the previous day; a number without its denominator is not a finding.
-6. A `0` / "not found" counts only after the same command returned a known hit (positive control). zsh traps: unquoted `$var` is not word-split, an unmatched glob aborts the script — write loops as `bash -s <<'EOF'` or `/bin/bash -c '…'`.
+6. A `0` / "not found" counts only after the same command returned a known hit (positive control). zsh traps: unquoted `$var` is not word-split, an unmatched glob aborts the script — write loops as a `bash -s <<'EOF'` heredoc.
 
 ## Report (return as text; keyed so a missing part is visible)
 

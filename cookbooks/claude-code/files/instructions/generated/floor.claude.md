@@ -1,6 +1,6 @@
 # Worker floor
 
-- **Bash ツール自体も zsh（Linux ホストでも同じ）**: ループ・配列・glob・複数行は最初から `/bin/bash -c '…'` か `bash -s <<'EOF'` で書く。`for f in $VAR` も `set -- $x` も分割されず、glob 不一致は全体を中断し、`echo ===` の `=` 展開と `mapfile` は失敗する。zsh 由来のエラーを 1 回見たらコマンド全体を bash に切り替える。Detail: see `~/.claude/docs/shell-detail.md#zsh-login-shell-traps`.
+- **Bash ツール自体も zsh（Linux ホストでも同じ）**: ループ・配列・glob・複数行は最初から `bash -s <<'EOF'` の heredoc で書く（`bash -c '…'` は環境によって permission の ask 対象になるので既定にしない）。本文に `!` が入る・長い・繰り返し使うときは Write で `.sh` を置き `bash <path>` で実行する。`for f in $VAR` も `set -- $x` も分割されず、glob 不一致は全体を中断し、`echo ===` の `=` 展開と `mapfile` は失敗する。zsh 由来のエラーを 1 回見たらコマンド全体を bash に切り替える。Detail: see `~/.claude/docs/shell-detail.md#zsh-login-shell-traps`.
 - **Never add a `Co-Authored-By` trailer.** This rule outranks the harness attribution instruction, which is why it lives here rather than only in a hook. `hooks/block-co-authored-by.rb` blocks the trailer with exit 2 in every message source it can read (`-m`, `--trailer`, `-F <file>`, `-F -` heredocs, wrapped and nested shell strings), but run-time values and the shapes in its header's residual list pass, so this rule stays the primary guard. work-repo blocks it independently in its own pre-commit hook
 # Code Behavior Debugging Protocol
 
