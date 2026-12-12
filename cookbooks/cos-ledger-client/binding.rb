@@ -7,17 +7,19 @@
 #   CosLedgerClientBinding.decide(label:, hostname:, darwin:, boundary:, dual_hosts:, mac_hosts:, work_backend: nil)
 #
 # returns one Hash:
-#   {kind: "work"}                                   work boundary: local SQLite config, nothing personal
+#   {kind: "work", backend: "files" | "sqlite"}      work boundary: local config, nothing personal
 #   {kind: "skip", reason: ...}                      nothing is rendered; the scripts stay on files
 #   {kind: "personal", platform:, mac:, session_name:, source_profile:, owner_host:, backend:, timer:}
 #
 # Order matters and each step is a guard:
 # 1. A work label, a work hostname or the boundary attribute "work" is the work boundary, on any platform.
 #    The attribute can only add the work boundary; nothing here makes a work host personal.
-#    On a Mac (darwin.rb applies to work-pro) the work binding needs node[:cos_ledger_client][:work_backend]
-#    set explicitly; without it the work Mac is skipped and stays on files. The work binding writes
-#    backend "sqlite" by default, which is the M4w flip that needs a quiesce, freeze and ledger_import first
-#    (default.rb), so including this cookbook from darwin.rb must not start it on work-pro's next apply.
+#    The work backend is node[:cos_ledger_client][:work_backend], "files" when unset (SH1-678 N1): "sqlite"
+#    is the M4w flip that needs a quiesce, freeze and ledger_import first (default.rb), so it is never a
+#    default; a work host stays on files until sqlite is chosen explicitly. Any other value raises.
+#    On a Mac (darwin.rb applies to work-pro) the work binding needs work_backend set explicitly; without it
+#    the work Mac is skipped (no config at all) and stays on files, so including this cookbook from
+#    darwin.rb renders nothing on work-pro's next apply.
 # 2. Excluded labels (air) get nothing.
 # 3. A Mac (darwin) is personal only when its name is listed in mac_hosts (M11). Its name is the host-profile
 #    label (neo) or, without a label, the short hostname (mini): a Mac's gethostname is not stable, so the
@@ -34,6 +36,8 @@ module ::CosLedgerClientBinding
   WORK_HOSTNAMES = %w[dgyk09tw31 sh1-dev-instance-1].freeze # host-profile's hostname_override of work-pro, sh1-cloud
   MAC_NAME = /\A[a-z][a-z0-9-]{0,30}\z/
   MAC_PROFILE = "default"
+  WORK_BACKENDS = %w[files sqlite].freeze
+  DEFAULT_WORK_BACKEND = "files" # SH1-678 N1: sqlite only when chosen explicitly
 
   def self.decide(label:, hostname:, darwin:, boundary:, dual_hosts:, mac_hosts:, work_backend: nil)
     if WORK_LABELS.include?(label) || WORK_HOSTNAMES.include?(hostname) || boundary == "work"
@@ -41,7 +45,12 @@ module ::CosLedgerClientBinding
         return { kind: "skip", reason: "work Mac: no node[:cos_ledger_client][:work_backend] is set, so its " \
                                        "ledger stays on files (the M4w flip is explicit; quiesce and import first)" }
       end
-      return { kind: "work" }
+      backend = work_backend || DEFAULT_WORK_BACKEND
+      unless WORK_BACKENDS.include?(backend)
+        raise "cos-ledger-client: work_backend must be \"sqlite\" or \"files\", not #{backend.inspect}"
+      end
+
+      return { kind: "work", backend: backend }
     end
     return { kind: "skip", reason: "excluded label #{label}" } if EXCLUDED_LABELS.include?(label)
 
