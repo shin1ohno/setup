@@ -252,8 +252,9 @@ end
 def ledger_envelope(task, attempt, path)
   return unless ENV["COS_LEDGER_MODE"].to_s == "work"
 
-  return unless ledger_library?
-
+  # A missing or broken cos-worker-state.rb raises a LoadError or SyntaxError here; the top-level rescue keeps the
+  # hook silent with exit 0 (this is the last step of the Stop).
+  require_relative "cos-worker-state"
   require "digest"
   body = File.open(path, File::RDONLY | File::NOFOLLOW) { |f| f.read(ENVELOPE_LEDGER_LIMIT + 1) }.to_s
   return if body.bytesize > ENVELOPE_LEDGER_LIMIT

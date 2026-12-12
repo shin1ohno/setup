@@ -776,11 +776,16 @@ class PathSafetyTests(WorkerLedgerCase):
     def test_an_entry_gone_since_the_listing_is_skipped_not_parked(self):
         box = self.outbox()
         box.put("he", "hook_event", {"key": "g1", "line": "{}"})
-        listed = box.names()
-        ghost = f"{1:020d}-0000001-he-0000000f.json"
-        box.names = lambda: sorted([*listed, ghost]) if os.path.exists(box.dir / listed[0]) else []
-        summary = self.drain()
+        ghost = f"{1:020d}-0000001-he-0000000f.json"      # listed, then gone before it is read
+        real = cosl.AttemptOutbox.names
+
+        def names(outbox):
+            listed = real(outbox)
+            return sorted([*listed, ghost]) if listed else []
+        with mock.patch.object(cosl.AttemptOutbox, "names", names):
+            summary = self.drain()
         self.assertEqual((summary["sent"], summary["parked"]), (1, 0), summary)
+        self.assertEqual(box.parked(), [])
 
     def test_an_entry_that_cannot_be_unlinked_does_not_stop_the_drain(self):
         box = self.outbox()
@@ -800,6 +805,20 @@ class PathSafetyTests(WorkerLedgerCase):
             summary = cosl.drain_attempt(TASK, 1, state=self.state, config=self.config)
         self.assertTrue(summary["stopped"].startswith("refused:"), summary)
         self.assertFalse((self.state / "worker" / f"{TASK}.1" / "status.json").exists())
+
+    def test_issuance_checks_the_work_config_before_any_credential(self):
+        issue = mock.Mock()
+        remote = {key: value for key, value in self.config.items() if not key.startswith("inproc")}
+        remote.pop("transport")
+        for config in ({**remote, "boundary": "work"},
+                       {**remote, "roles": {**ROLES, "worker": "arn:aws:iam::123456789012:role/other"}}):
+            with self.subTest(config=config.get("boundary")), self.assertRaises(Exception):
+                cosl.issue_credentials(TASK, 1, config=config, state=self.state, issue=issue)
+        with mock.patch.dict(os.environ):
+            os.environ.pop(client.CONFIG_ENV)
+            with self.assertRaises(model.Unavailable):
+                cosl.issue_credentials(TASK, 1, config=self.config, state=self.state, issue=issue)
+        issue.assert_not_called()
 
     def test_the_credential_helpers_refuse_a_relative_state_directory(self):
         with self.assertRaises(cosl.Refused):
@@ -1006,8 +1025,9 @@ class ControllerWiringTests(WorkerLedgerCase):
         self.tasks.settle_ledger_credentials(self.task)
         self.assertFalse(creds.exists())
         first = self.task["attempts"][-1]["ledger"]["creds_removed_at"]
-        with mock.patch.object(self.tasks, "remove_ledger_credentials", side_effect=AssertionError("again")):
+        with mock.patch.object(self.tasks, "remove_ledger_credentials") as again:
             self.tasks.settle_ledger_credentials(self.task)                     # removed once, not again
+        again.assert_not_called()
         self.assertEqual(self.task["attempts"][-1]["ledger"]["creds_removed_at"], first)
 
     def test_an_earlier_attempt_loses_its_file_while_the_latest_keeps_its_own(self):
@@ -1081,7 +1101,8 @@ class ControllerWiringTests(WorkerLedgerCase):
         self.open()
         item = self.watch.live_item(self.task, TASK)
         (self.state / "creds" / f"{TASK}.1.json").write_text("not json")
-        outcome = self.watch.renew_ledger_credentials([item], {}, issue=self.issuer(time.time() + 3600))[(TASK, 1)]
+        with mock.patch.dict(os.environ, {client.STATE_ENV: str(self.base / "another-state")}):  # the record wins
+            outcome = self.watch.renew_ledger_credentials([item], {}, issue=self.issuer(time.time() + 3600))[(TASK, 1)]
         self.assertIsInstance(outcome, float)
         self.assertEqual(aws_creds.AttemptCredentials(self.state / "creds" / f"{TASK}.1.json", TASK, 1).expires(),
                          outcome)
@@ -1103,7 +1124,10 @@ class ControllerWiringTests(WorkerLedgerCase):
 
     def test_watch_skips_files_mode_removed_and_failing_renewals(self):
         files_task = {"id": OTHER_TASK, "state": "running", "attempts": [{"number": 1}]}
-        self.assertIsNone(self.watch.live_item(files_task, OTHER_TASK)["ledger_state"])
+        files_item = self.watch.live_item(files_task, OTHER_TASK)
+        self.assertIsNone(files_item["ledger_state"])
+        with mock.patch.object(self.watch, "ledger_cosl", side_effect=AssertionError("files mode loads no cosl")):
+            self.assertEqual(self.watch.renew_ledger_credentials([files_item], {}), {})
         self.open(expires=time.time() + 60)
         item = self.watch.live_item(self.task, TASK)
         self.tasks.remove_ledger_credentials(self.task, self.task["attempts"][-1])
