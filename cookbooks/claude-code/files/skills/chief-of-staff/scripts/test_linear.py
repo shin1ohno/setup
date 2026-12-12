@@ -1,4 +1,4 @@
-from test_quota import fixture_caller, legacy_new_args
+from test_quota import fixture_caller, legacy_new_args, waive_skills_gate
 """Offline controller records, migration compatibility and independent close gates."""
 import json
 import os
@@ -37,7 +37,7 @@ class LinearTest(unittest.TestCase):
         if args[0] == 'attempt' and '--route' not in args and args[args.index('--kind') + 1] == 'codex':
             args += ('--route', 'herdr1')
         with tasks.locked(self.root):
-            return tasks.run(tasks.parser().parse_args(args), self.root)
+            return tasks.run(tasks.parser().parse_args(waive_skills_gate(args)), self.root)
 
     def new(self, *args):
         return self.run_cli('new', '--owner', self.owner, '--topic', 'test',

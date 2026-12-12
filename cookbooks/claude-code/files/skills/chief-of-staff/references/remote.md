@@ -70,6 +70,11 @@ an owner instruction; it is a cue to run the remote wait and checks below. In
 the Worker rules, a remote worker reads "inbox `question`" as that one-line
 `question:` report.
 
+A remote brief has no `Skills:` line: the index and the pstack files it would
+name are on the controller's host, and the finite manifest brings no skills
+record back. The `bind` below says so with a recorded `--skills-waiver`
+(skills.md, "The gate"), which also covers `receive`.
+
 Ledger work mode (step M8, opt-in, **not live-verified on a remote host**: the
 remote canary on mini with no ssh call is still open). A remote host that has
 its own personal ledger client config and a base credential the worker role
@@ -139,7 +144,7 @@ if jq -e '.already_open == true' "$local_dir/open-$attempt.json" >/dev/null; the
 pane=$(jq -er '.placement.native_pane | select(type == "string" and length > 0)' "$local_dir/open-$attempt.json")
 terminal=$(jq -er '.placement.terminal_id | select(type == "string" and length > 0)' "$local_dir/open-$attempt.json")
 qualified=$(jq -er '.placement.pane | select(type == "string" and length > 0)' "$local_dir/open-$attempt.json")
-python3 "$ledger" bind "$task" --owner "$owner" --pane "$qualified" --terminal-id "$terminal" > "$local_dir/bind-$attempt.json"
+python3 "$ledger" bind "$task" --owner "$owner" --pane "$qualified" --terminal-id "$terminal" --skills-waiver "remote worker: the Skills line names files on the controller host" > "$local_dir/bind-$attempt.json"
 herdr --machine "$machine" pane run "$pane" 'unset CLAUDE_CODE_EFFORT_LEVEL COS_WORKER_TASK_ID COS_WORKER_ATTEMPT COS_CONTROLLER_PANE COS_CONTROLLER_SESSION COS_STATE_DIR'
 herdr --machine "$machine" pane process-info --pane "$pane" > "$local_dir/shell-$attempt.json"
 ```

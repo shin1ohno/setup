@@ -62,6 +62,16 @@ except ModuleNotFoundError as error:
     sys.modules['ledger_store'] = ledger_store
     spec.loader.exec_module(ledger_store)
 
+try:
+    import skill_triggers
+except ModuleNotFoundError as error:
+    if error.name != 'skill_triggers':
+        raise
+    spec = importlib.util.spec_from_file_location('skill_triggers', Path(__file__).with_name('skill_triggers.py'))
+    skill_triggers = importlib.util.module_from_spec(spec)
+    sys.modules['skill_triggers'] = skill_triggers
+    spec.loader.exec_module(skill_triggers)
+
 
 TRANSITIONS = {
     "queued": {"needs-user", "cancelled"},
@@ -90,6 +100,9 @@ PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/"
 PR_CLOSE_REASONS = ("deadline", "red", "head-changed", "dirty", "draft", "owner-window", "external")
 INBOX_BATCH = 20
 JOURNAL_LIMIT = 300
+# Migration of the Skills gate (references/skills.md, "The gate"): a task whose created_at is earlier keeps
+# the old contract for good, so nothing that existed when the gate was written is blocked. 18:10 JST.
+SKILLS_GATE_SINCE = "2026-12-12T09:10:00+00:00"
 
 
 def now():
@@ -536,6 +549,9 @@ def parser():
             cmd.add_argument('--caller-proof',choices=('resolve','visual'),default='resolve')
         if name == 'helper-start':
             cmd.add_argument('--ordinal', type=positive, required=True)
+        if name in {"launch-command", "bind", "receive"}:
+            cmd.add_argument("--skills-waiver", type=nonempty, metavar="REASON",
+                             help="Go on although the Skills gate refuses this attempt; the reason is recorded")
         if name in {"helper-open", "helper-delegate", "worker-open"}:
             route = cmd.add_mutually_exclusive_group(required=True)
             route.add_argument("--herdr-session", type=nonempty)
@@ -1249,6 +1265,76 @@ def require_passing_check(attempt, check_id, receipt):
                          str(latest["exit_status"]) + "); fix and record a new check")
     if check_id != latest["id"]:
         raise ValueError("pass --check with the ID printed by the latest `check` call")
+
+
+def skills_gate_applies(task):
+    """Whether attempts of this task must carry a Skills: line and a skills record."""
+    created = task.get("created_at")
+    return bool(created) and datetime.fromisoformat(created) >= datetime.fromisoformat(SKILLS_GATE_SINCE)
+
+
+def waive_skills(task, attempt, args, refused):
+    """Record the controller's --skills-waiver on the attempt and in the history."""
+    waiver = {"at": now(), "owner": task["owner"], "command": args.command, "reason": args.skills_waiver,
+              "refused": refused}
+    attempt["skills_gate"].setdefault("waivers", []).append(waiver)
+    event(task, "Skills gate waived at " + args.command + ": " + args.skills_waiver)
+    task["history"][-1]["skills_waiver"] = waiver
+
+
+def require_skills_line(root, task, attempt, args):
+    """Refuse to launch or bind an attempt whose brief fails `skill_triggers.py check`.
+
+    `attempt` writes skills_gate on every attempt the gate covers. An attempt without it was reserved by
+    a tasks.py older than the gate, or belongs to a task older than SKILLS_GATE_SINCE, and passes."""
+    gate = attempt.get("skills_gate")
+    if gate is None:
+        return
+    brief = task_path(root, task["id"]).parent / ("brief-%d.md" % attempt["number"])
+    digest = hashlib.sha256(brief.read_bytes()).hexdigest() if brief.is_file() else None
+    if gate["state"] != "pending" and gate["brief_sha256"] == digest:
+        return  # an earlier command judged this exact brief
+    if digest is None:
+        refused = ["no brief at " + str(brief)]
+    else:
+        try:
+            refused = skill_triggers.check_brief(brief, skill_triggers.Overlay())
+        except (skill_triggers.Refusal, OSError, ValueError) as error:
+            refused = [str(error)]
+    if refused and not args.skills_waiver:
+        raise ValueError("Skills line refused: " + "; ".join(refused) + ". Write it with brief.py --task-dir "
+                         + str(brief.parent) + " --attempt " + str(attempt["number"])
+                         + " --events <e,...>, or record why not with --skills-waiver <reason>")
+    gate.update(state="waived" if refused else "passed", brief_sha256=digest)
+    if refused:
+        waive_skills(task, attempt, args, refused)
+
+
+def require_skills_record(root, task, attempt, args):
+    """Refuse an envelope whose attempt has no valid skills-report-<n>.json; return the record's counts."""
+    gate = attempt.get("skills_gate")
+    if gate is None:
+        return None
+    directory = task_path(root, task["id"]).parent
+    number = attempt["number"]
+    brief = directory / ("brief-%d.md" % number)
+    if gate["state"] == "waived" and not (brief.is_file() and re.search(rb"^Skills:", brief.read_bytes(), re.M)):
+        return None  # a brief without the line names nothing to record
+    counts = None
+    try:
+        overlay = skill_triggers.record_overlay(skill_triggers.brief_line(directory, number))
+        counts, refused = skill_triggers.validate_report(directory, number, overlay)
+    except (skill_triggers.Refusal, OSError, ValueError, TypeError) as error:
+        refused = [str(error)]
+    if refused and not args.skills_waiver:
+        raise ValueError("skills record refused: " + "; ".join(refused) + ". The worker writes "
+                         + str(directory / ("skills-report-%d.json" % number)) + ' (cos/WORKER.md "Record"); '
+                         "record why not with --skills-waiver <reason>")
+    if refused:
+        waive_skills(task, attempt, args, refused)
+        return None
+    gate["record"] = counts
+    return counts
 
 
 def clear_wait(task):
@@ -3197,6 +3283,7 @@ def run(args, root):
             verifier = getattr(placement, 'verify_continuation_launch', None)
             if verifier is None or verifier(root, task, attempt, args.prompt) is not True:
                 raise ValueError('continuation launch requires current exclusion and scope verification')
+        require_skills_line(root, task, attempt, args)
         if attempt.get('kind') == 'agy':
             plan = attempt.get('default_launch_plan')
             if not plan or plan.get('harness') != 'agy':
@@ -4208,6 +4295,8 @@ def run(args, root):
                                                      work_root],
                                   "read_scope_before": read_scope, "work_root": work_root},
         }
+        if skills_gate_applies(task):
+            attempt["skills_gate"] = {"state": "pending", "brief_sha256": None}
         if args.route == 'agent':
             attempt['route_decision'] = {**derived_route, 'agent_reason': args.reason}
         if agy_plan:
@@ -4286,6 +4375,7 @@ def run(args, root):
             raise ValueError("--rebind requires --pane, --owner and --evidence")
         if args.rebind and args.pane and (attempt.get("pane") is None or attempt["pane"] == args.pane):
             raise ValueError("--rebind requires a change from an already bound pane")
+        require_skills_line(root, task, attempt, args)
         if args.session:
             if attempt.get("session") not in (None, args.session):
                 raise ValueError("session already bound")
@@ -4476,6 +4566,7 @@ def run(args, root):
         try:
             envelope, digest = read_envelope(args.file, task, root,
                                              allow_deferred=bool(args.deferred_by_owner), stored=stored)
+            skills = require_skills_record(root, task, task["attempts"][-1], args)
         except (ValueError, OSError, KeyError, TypeError) as error:
             event(task, "Receive refused: " + str(error), [str(args.file)])
             task["history"][-1]["previous_envelope"] = task.pop("envelope", None)
@@ -4509,6 +4600,8 @@ def run(args, root):
             task["history"][-1]["blobs"] = stored
         save_task(root, task)
         result = {"task_id": task["id"], "state": task["state"], "envelope": envelope}
+        if skills is not None:
+            result["skills"] = skills
         if stored:
             result["blobs"] = stored
         return result

@@ -16,8 +16,17 @@ the checkout, so a changed description fails CI until its row is re-read.
    event and every start event that holds now, plus the step events the work
    will surely reach (`before-commit` for work that commits). There is no
    first fit and no `other`; a brief may declare no playbook. `before-done` is
-   implied. Task kind `plan` needs `plan`, `review` needs `review-diff`, and
-   `research` needs `investigation` or `web-research`.
+   implied. A task kind needs one of the events that can be its deliverable:
+
+   | Task kind | One of |
+   |---|---|
+   | `plan` | `plan`, `investigation`, `diagnosis-live`, `diagnosis-artifact` |
+   | `review` | `review-diff`, `review-no-diff` |
+   | `research` | `investigation`, `web-research`, `diagnosis-live`, `diagnosis-artifact`, `review-no-diff` |
+
+   Declare the one that is true: a review of a diff is `review-diff`; an audit
+   of code as it stands, of documents, or of a plan is `review-no-diff`. Add
+   the events that hold beside it, such as `spec-compare` or `trust-boundary`.
 2. **Scan the owner's words.** `skill_triggers.py scan-owner --task-dir <dir>`
    prints each skill the owner's request (`owner-request.json` and its
    `source_path`) names explicitly: `/name`, `$name`, `name skill`,
@@ -27,16 +36,22 @@ the checkout, so a changed description fails CI until its row is re-read.
    read before work whatever its class; owner-class skills run only this way.
    A never-class name makes `line` exit 2: tell the owner it cannot run in a
    worker, and run it in the controller session or not at all.
-3. **Write the line and the index.** `skill_triggers.py line --task-dir <dir>
-   --attempt <n> --events <e,...> [--owner <s,...>] [--declined <s:r,...>]
-   [--also <s:r,...>] [--carry <dir>/skills-report-<n-1>.json]` writes
-   `<dir>/skills-<n>.md` and prints the line; paste it unchanged. `also=`
-   names a playbook or situational skill whose trigger you judge true when no
-   declared event expresses it (`stats` counts these, which shows a missing
-   event). A reason is one token without spaces or commas. The line names
-   every skill mapped to a declared event, with no count cap; on a stderr
-   warning that the files read before work exceed 49152 bytes, keep only the
-   start events that hold now (the rest stay on the index). For a composed
+3. **Write the brief.** `brief.py --task-dir <dir> --events <e,...>
+   [--owner <s,...>] [--declined <s:r,...>] [--also <s:r,...>]
+   [--carry <dir>/skills-report-<n-1>.json]` puts the line in
+   `<dir>/brief-<n>.md`, writes `<dir>/skills-<n>.md` and runs the check of
+   step 4. Without `--fields` it edits your draft; with `--fields <json>` it
+   fills the worker template from the ledger (brief.md, "Generate the brief").
+   Never type the line, and never copy skill paths or a pstack version
+   (`...-r<n>`) into a script or a memory: `brief.py` reads `CURRENT` each
+   time. `skill_triggers.py line --attempt <n>` takes the same options; it
+   writes the index and only prints the line. `also=` names a playbook or
+   situational skill whose trigger you judge true when no declared event
+   expresses it (`stats` counts these, which shows a missing event). A reason
+   is one token without spaces or commas. The line names every skill mapped to
+   a declared event, with no count cap; on a stderr warning that the files read
+   before work exceed 49152 bytes, keep only the start events that hold now
+   (the rest stay on the index). For a composed
    launch plan (profiles.md, "Minimal-load floor and kits"), add `--kits
    <plan>` and prepare the plan from the same `--events`: the index then lists
    the kits, and the worker records one `kit:<name>` entry per kit.
@@ -44,12 +59,34 @@ the checkout, so a changed description fails CI until its row is re-read.
    must exit 0. Exit 1 names each failed gate (one-line, recompute,
    retired-forms, events, classes, owner-scan, task-kind, index); exit 2 means
    the brief, its task directory or an overlay is unreadable. Never launch on
-   either.
+   either; `tasks.py` refuses it too (next section).
 
 Reviewer briefs carry a `Skills:` line with at least `review-diff`, plus
-`wide-impact` when the diff reaches beyond its files. A retry passes
-`--carry`: it adds the events of entries that fired unnamed and were used,
-and prints the previous `missing` situations to map to an event or `also=`.
+`wide-impact` when the diff reaches beyond its files, or `review-no-diff` when
+there is no diff. A retry passes `--carry`: it adds the events of entries that
+fired unnamed and were used, and prints the previous `missing` situations to
+map to an event or `also=`.
+
+## The gate
+
+`tasks.py` enforces the line and the record, on every route:
+
+| Command | Refuses unless |
+|---|---|
+| `launch-command` | `<dir>/brief-<n>.md` passes the check of step 4 |
+| `bind` | the same, or `launch-command` already judged this exact brief. On the Agent route this is the first gate: a refused worker read a brief without the routing, so stop it, write the brief with `brief.py` and launch again |
+| `receive` | `<dir>/skills-report-<n>.json` passes `skill_triggers.py record` |
+
+- **Waiver.** `--skills-waiver <reason>` on the refused command lets the
+  attempt go on. The reason and the failed gates go to the attempt's
+  `skills_gate.waivers` and to the history, and `stats` lists them. It does
+  nothing when the gate passes. A waiver given at launch for a brief without
+  the line also covers `receive`, which then has nothing to record.
+- **Migration.** The gate covers tasks whose `created_at` is
+  2026-12-12T09:10:00+00:00 or later (`SKILLS_GATE_SINCE`), and only attempts
+  that a `tasks.py` with the gate reserved: `attempt` writes `skills_gate` on
+  them. Earlier tasks, and attempts that were running when the gate was
+  applied, keep the old contract.
 
 ## Reading the record
 
@@ -58,16 +95,20 @@ in `cos/WORKER.md` "Record") before its final report.
 
 - At every receive, run `skill_triggers.py record --task-dir <dir> --attempt
   <n>` and put its `skills: used ... violations [...]` line in the check
-  notes. It exits 1 on a violation: a named file without exactly one entry, a
-  skip reason outside the closed set, an owner-named skip without an inbox
-  question file, an unnamed entry on an event that does not fire its skill, a
-  used never-class skill, `missing` without `situation`, or a `line_sha`
-  that is not the brief's line. A violation fails the check like any
-  criterion.
+  notes. It reads the pstack version the line names, not `CURRENT`. It exits 1
+  on a violation: a named file without exactly one entry, a skip reason outside
+  the closed set, an owner-named skip without an inbox question file, an
+  unnamed entry on an event that does not fire its skill, a used never-class
+  skill, `missing` without `situation`, or a `line_sha` that is not the brief's
+  line. `receive` refuses the envelope on a violation;
+  ask the worker to correct its record.
 - `skill_triggers.py stats [--since <date>]` aggregates every task: per skill
   named, used, skipped by reason, unnamed-fired, stale; per event; `also=`
-  uses; `missing` situations; briefs without a record. Reclassify a skill
-  always skipped for one reason, declare an often unnamed-fired event
+  uses; `missing` situations; gate waivers; `briefs_without_line` (no
+  `Skills:` line: the routing was not used) and `briefs_without_report`. Read
+  those two first: zero reports with many briefs without a line means the
+  routing is off, not that nothing happened. Reclassify a skill always skipped
+  for one reason, declare an often unnamed-fired event
   earlier, and turn a recurring missing situation into an event or row, in an
   ordinary PR.
 - `skill_triggers.py list` prints every row with its path and a `stale`
@@ -130,7 +171,8 @@ in `cos/WORKER.md` "Record") before its final report.
 | bulk-edits | start | many similar edits, or a check a reviewer should rerun |
 | hard-to-trace | start | code that is hard to follow |
 | long-unattended | start | long-running or unattended work reviewed afterwards |
-| review-diff | start | reviewing a diff (every reviewer brief) |
+| review-diff | start | reviewing a diff |
+| review-no-diff | start | reviewing or auditing code as it stands, documents, a plan or a design, with no diff to review; fires no skill of its own |
 | wide-impact | start | the change reaches callers, hosts or repos beyond the diff |
 | spec-compare | start | comparing an implementation against a spec, ADR, plan or reference |
 | cheap-test-target | start | the owner asked for TDD, or a bug has an obvious cheap local test |

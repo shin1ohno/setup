@@ -31,6 +31,9 @@ spec.loader.exec_module(st)
 
 GATES = ("one-line", "recompute", "retired-forms", "events", "classes", "owner-scan", "task-kind", "index",
          "unreadable")
+# Declared only to say what the task is: no vendored or owner skill has a trigger for it. Any other event
+# that fires nothing is a mistake in the tables.
+NO_SKILL_EVENTS = {"review-no-diff"}
 # The owner's words this design answers (owner-request.md of 2026-12-08, lines 6 and 8).
 OWNER_REFRAME = "diffをみたのですが、ちょっと違和感がある。pstackのreframe使って"
 OWNER_SCOPE = "1が基本。対象をpstackだけじゃなくて、writing skillとか私のスキルも含めてほしい"
@@ -220,6 +223,33 @@ class LineTest(Base):
         self.assertEqual((result.returncode, result.stdout), (2, ""))
         self.assertIn("task_kind plan needs one of the events plan", result.stderr)
 
+    def test_each_task_kind_accepts_the_events_it_can_deliver(self):
+        """A kind accepts every event that can be its deliverable, so no brief declares a false one:
+        an audit has no diff, a plan task may end in a diagnosis. Work that changes code stays refused."""
+        cases = {"review": (["review-diff", "review-no-diff"], ["bug-fix", "investigation"]),
+                 "plan": (["plan", "investigation", "diagnosis-live", "diagnosis-artifact"], ["feature", "review-diff"]),
+                 "research": (["investigation", "web-research", "diagnosis-live", "diagnosis-artifact",
+                               "review-no-diff"], ["bug-fix", "review-diff"]),
+                 "build": (["bug-fix", "refactor"], [])}
+        for kind, (accepted, refused) in cases.items():
+            for event in accepted:
+                with self.subTest(kind=kind, event=event):
+                    task_dir = self.task("kind-%s-%s" % (kind, event), kind=kind)
+                    line = st.build_line(self.ov, task_dir, 1, [event])
+                    brief = task_dir / "brief-1.md"
+                    brief.write_text("x\n%s\n" % line, encoding="utf-8")
+                    self.assertEqual(st.check_brief(brief, self.ov), [])
+            for event in refused:
+                with self.subTest(kind=kind, event=event):
+                    with self.assertRaisesRegex(st.Refusal, "task_kind %s needs" % kind):
+                        st.build_line(self.ov, self.task("kind-%s-%s" % (kind, event), kind=kind), 1, [event])
+
+    def test_a_review_without_a_diff_names_no_diff_review_skill(self):
+        paths = {event: st.render(self.ov, self.task(event), 1, [event])[2] for event in ("review-diff", "review-no-diff")}
+        self.assertEqual([name for _, name, _ in paths["review-diff"]],
+                         ["blast-radius", "principle-minimize-reader-load"])
+        self.assertEqual(paths["review-no-diff"], [])
+
     def test_apply_window_fails_closed(self):
         """claude-code applied before pstack: an r5 CONTROLLER.md without ## Skills makes line exit 2"""
         controller = self.ov.version_dir / "cos" / "CONTROLLER.md"
@@ -285,7 +315,8 @@ class OverlayTest(Base):
                 elif row["cls"] == "playbook" and ov.events[event]["timing"] != "playbook":
                     errs.append("%s: playbook row on a %s event" % (name, ov.events[event]["timing"]))
         used = {e for r in ov.rows.values() for e in r["events"]}
-        errs += ["event %s fires no skill" % e for e in ov.events if e not in used]
+        errs += ["event %s fires no skill" % e for e in ov.events if e not in used | NO_SKILL_EVENTS]
+        errs += ["event %s fires a skill; take it off NO_SKILL_EVENTS" % e for e in sorted(used & NO_SKILL_EVENTS)]
         return errs
 
     def test_coverage(self):
@@ -294,7 +325,7 @@ class OverlayTest(Base):
         for row in self.ov.rows.values():
             counts[row["source"]] = counts.get(row["source"], 0) + 1
         self.assertEqual(counts, {"pstack": 76, "owner": 29, "synced": 14})
-        self.assertEqual(len(self.ov.events), 68)
+        self.assertEqual(len(self.ov.events), 69)
         self.assertEqual(self.coverage(self.ov), [])
         controller = self.ov.version_dir / "cos" / "CONTROLLER.md"
         text = controller.read_text(encoding="utf-8")
@@ -348,7 +379,7 @@ class OverlayTest(Base):
         result = run("list", *self.args())
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = result.stdout.strip().split("\n")[-1]
-        self.assertTrue(summary.startswith("summary: pstack 76 owner 29 synced 14 events 68 unclassified none stale none "
+        self.assertTrue(summary.startswith("summary: pstack 76 owner 29 synced 14 events 69 unclassified none stale none "
                                            "absent "), summary)
         absent = summary.split(" absent ")[1].split(",")
         generated = sorted(n for n, w in recipe_owner_skills().items() if w == "generated")
@@ -697,8 +728,29 @@ class StatsTest(Base):
         self.assertEqual(out["skills"]["technical-writing"]["unnamed-fired"], 2)
         self.assertEqual(out["events"]["docs-or-commit-text"], {"used": 2, "skipped": 0, "unnamed-fired": 2})
         self.assertEqual(sorted(m["situation"] for m in out["missing"]), ["situation s1", "situation s2"])
+        self.assertEqual(out["briefs_without_line"], 0)
         result = run("stats", "--state-dir", str(self.tmp / "state"), *self.args())
         self.assertEqual(json.loads(result.stdout)["reports"], 2)
+
+    def test_stats_counts_briefs_that_never_used_the_routing(self):
+        """2026-12-09 to 12-12: 75 briefs without the line read as `reports: 0, briefs_without_report: 0`"""
+        for name, text in (("old", "Pstack: before you start, read x/SKILL.md\n"),
+                           ("free", "Relevant skills (pstack, read these): x/SKILL.md\n")):
+            (self.task(name) / "brief-1.md").write_text(text, encoding="utf-8")
+        (self.task("broken") / "brief-1.md").write_bytes(b"Skills: \xff\xfe\n")
+        self.brief(self.task("good"), ["bug-fix"])
+        self.task("waived", kind="build")
+        (self.tmp / "state" / "waived" / "task.json").write_text(json.dumps({"attempts": [
+            {"number": 1}, {"number": 2, "skills_gate": {"state": "waived", "waivers": [
+                {"command": "bind", "reason": "no skill fits", "at": "x", "owner": "o", "refused": []}]}}]}),
+            encoding="utf-8")
+        result = run("stats", "--state-dir", str(self.tmp / "state"), *self.args())
+        out = json.loads(result.stdout)
+        self.assertEqual((out["briefs_without_line"], out["briefs_without_report"], out["reports"]), (2, 1, 0))
+        self.assertEqual(out["unreadable"], [str(self.tmp / "state" / "broken" / "brief-1.md")])
+        self.assertEqual(out["waivers"], [{"task": "waived", "attempt": 2, "command": "bind",
+                                           "reason": "no skill fits"}])
+        self.assertEqual(st.stats(self.tmp / "state", self.ov, since=2 ** 40)["briefs_without_line"], 0)
 
 
 # The Method experiment's names and the retired brief line forms; none may come back.
@@ -733,8 +785,8 @@ class ReferenceTest(unittest.TestCase):
             with self.subTest(block=name):
                 self.assertEqual(len(re.findall(r"^Skills: ", block, re.M)), 1)
         self.assertIn("Skills: <exact output of scripts/skill_triggers.py line; references/skills.md>", worker)
-        self.assertIn("Skills: <exact output of scripts/skill_triggers.py line with at least --events review-diff>, "
-                      "in place of the worker template's Skills line", reviewer)
+        self.assertIn("Skills: <exact output of scripts/skill_triggers.py line with at least --events review-diff, or "
+                      "review-no-diff when there is no diff>, in place of the worker template's Skills line", reviewer)
         flat = " ".join(worker.split())
         self.assertIn("task skills and the files the Skills line names;", flat)
         self.assertIn("Relevant primary sources: ", flat)
@@ -757,6 +809,22 @@ class ReferenceTest(unittest.TestCase):
         procedures = " ".join((REFERENCES / "procedures.md").read_text(encoding="utf-8").split())
         self.assertIn("skill_triggers.py check --brief` exits 0 before launch", procedures)
         self.assertIn("At every receive, run `skill_triggers.py record", procedures)
+        self.assertIn("write the brief with `scripts/brief.py`", procedures)
+        self.assertIn("written by `scripts/brief.py`", section)
+
+    def test_a_merged_skill_change_reaches_the_running_controller(self):
+        """The step between an applied change and the next dispatch: read again, then check and record once"""
+        text = (REFERENCES / "procedures.md").read_text(encoding="utf-8")
+        section = text.split("\n### After a change to this skill\n", 1)[1].split("\n### ", 1)[0]
+        steps = re.findall(r"^[0-9]\. (.*(?:\n   .*)*)", section, re.M)
+        flat = [" ".join(step.split()) for step in steps]
+        self.assertIn("before its next dispatch", " ".join(section.split()))
+        self.assertTrue(flat[0].startswith("Read again every changed file"), flat)
+        self.assertIn("scratch scripts, memory files and compaction summary", flat[1])
+        for command in ("check", "record"):
+            self.assertIn("`skill_triggers.py %s`" % command, flat[2])
+        self.assertIn("one real task", flat[2])
+        self.assertIn("No other dispatch starts until then", flat[2])
 
 
 if __name__ == "__main__":

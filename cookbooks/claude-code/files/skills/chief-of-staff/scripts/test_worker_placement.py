@@ -1,4 +1,4 @@
-from test_quota import legacy_new_args
+from test_quota import legacy_new_args, skills_gate_off
 """Observe allocation commands, native identities and the receiving topology."""
 import contextlib
 import copy
@@ -2465,6 +2465,7 @@ class PlacementTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        skills_gate_off(self)
         self.root = Path(self.tmp.name)
         self.home = self.root / 'home'
         self.home.mkdir(mode=0o700)

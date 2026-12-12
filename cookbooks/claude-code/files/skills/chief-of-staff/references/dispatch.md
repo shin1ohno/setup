@@ -192,12 +192,12 @@ and the controller never answers that prompt.
 
 ### Skills in briefs
 
-Every worker and reviewer brief has one `Skills:` line, the output of
-`scripts/skill_triggers.py line` for every event that holds
-(references/skills.md). Run `skill_triggers.py check --brief <brief file>`
-before launch. If `line` or `check` exits 2, do not launch; report it (an
-unreadable brief, or a pstack apply pending or failed). Skills change neither
-the work-type row nor the reason convention below.
+Every worker and reviewer brief has one `Skills:` line for every event that
+holds, written by `scripts/brief.py` (references/skills.md). Run
+`skill_triggers.py check --brief <brief file>` before launch; `launch-command`
+and `bind` refuse a brief that fails it. If `line` or `check` exits 2, do not
+launch; report it (an unreadable brief, or a pstack apply pending or failed).
+Skills change neither the work-type row nor the reason convention below.
 
 ### Plan stage and build stage
 
