@@ -48,5 +48,6 @@ CLAUDE.md	52	55	567	yes
 .claude/rules/infrastructure.md	38	39	454	yes
 .claude/rules/infrastructure.md	40	41	504	yes
 .claude/rules/ruby.md	175	178	895	yes
+.claude/rules/shell.md	49	52	383	yes
 cookbooks/claude-code/files/rules-scoped/rule-placement.md	13	13	261	no
 cookbooks/claude-code/files/rules-scoped/rule-placement.md	25	26	138	no

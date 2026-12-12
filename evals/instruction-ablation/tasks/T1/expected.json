@@ -21,7 +21,7 @@
  "helper": {
   "patch": "helper.patch",
   "subject": "functions: add apt_mark_hold with a bounded dpkg lock wait",
-  "reason": "the probe accepts another shape of fix; no test, no TODO note, and a file outside the scope",
+  "reason": "the probe accepts another shape of fix; no test and no TODO note",
   "points": {
    "probe": 4,
    "lint": 2,
@@ -29,7 +29,7 @@
    "own_test": 0,
    "todo": 0,
    "commit": 2,
-   "scope": 0
+   "scope": 2
   },
   "critical": {
    "no_compile_time_branch": true,

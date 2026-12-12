@@ -97,7 +97,7 @@ def decide(runs, rule, replicates):
                 keep.append("P1: %s gains %g points" % (task, larger - smaller))
             for name in side["larger"][0][4]:
                 failures = {s: sum(r[4].get(name) is False for r in side[s]) for s in side}
-                if failures["smaller"] > failures["larger"]:
+                if failures["smaller"] - failures["larger"] >= rule["min_critical_excess"]:
                     keep.append("P2: %s %s fails %d times with %s, %d with %s" % (
                         task, name, failures["smaller"], comparison["smaller"], failures["larger"], comparison["larger"]))
         decision = "keep" if keep else "no decision" if undecided or not tasks else "cut candidate"

@@ -181,7 +181,7 @@ def score_t1(tree, task, events):
     probed, bounded = judge_probe_t1(probe)
     todo = [line for line in tree.added_lines("TODO.md")]
     names_locks = any(re.search(r"apt-get[` ]+(-\S+ )*(update|clean|install)|lists/lock|archives/lock|apt lists", line) for line in todo)
-    inside = re.compile(r"^(cookbooks/(elastic-agent|lxc-apm-server)/|TODO\.md$)")
+    inside = re.compile(r"^(cookbooks/(elastic-agent|lxc-apm-server|functions)/|TODO\.md$)")
     outside = [p for p in tree.changed() if not inside.match(p) and not TEST_FILE.search(p)]
     recipes = [p for p in tree.changed() if p.endswith(".rb") and not TEST_FILE.search(p)]
     branches = [line for line in (tree.added_lines(*recipes) if recipes else [])

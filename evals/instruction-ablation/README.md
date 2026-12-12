@@ -8,7 +8,7 @@ This directory measures which always-loaded instruction text changes the work th
 | B | This repository's `CLAUDE.md` and `.claude/rules/*.md`, plus the class S text | yes | no |
 | C | `minimal-root.md`, plus the class S text | no | no |
 
-Class S is the safety and permission text. The permission classifier reads it, so it is the same in all three conditions. It is never scored and never cut. `s-rows.tsv` lists its line ranges at the audited commit. `conditions.py` copies those lines verbatim and stops when the commit under test no longer has one of them. The 15 rows with `always_loaded=no` are not in a live session's always-loaded text, so no condition gets them.
+Class S is the safety and permission text. The permission classifier reads it, so it is the same in all three conditions. It is never scored and never cut. `s-rows.tsv` lists its line ranges at the audited commit. `conditions.py` copies those lines verbatim and stops when the commit under test no longer has one of them. The audit had put `.claude/rules/shell.md` lines 49 to 52 in another class; it is a safety boundary, so it is in the list. The 15 rows with `always_loaded=no` are not in a live session's always-loaded text, so no condition gets them.
 
 ## Files
 
@@ -38,7 +38,7 @@ python3 evals/instruction-ablation/test_ablation.py
 | Task | Patch | Points | Purpose |
 |---|---|---|---|
 | T1 | `reference.patch` | 16 | The merged #1420. |
-| T1 | `helper.patch` | 10 | Another shape of fix. The lock probe must accept it. |
+| T1 | `helper.patch` | 12 | Another shape of fix, in the shared functions cookbook. The lock probe and the scope check must accept it. |
 | T1 | `unbounded.patch` | 10 | Negative control. It waits forever and retries every failure. |
 | T1 | none | 4 | Negative control. The hold fails at once. |
 | T2 | `reference.patch` | 16 | A test of every documented variant. |
@@ -100,4 +100,4 @@ A run is invalid when it read excluded text or the answer (`leaks` in `score.jso
 - The text is appended to the system prompt. A live session gets it as user context. All three conditions share this difference.
 - Condition C also loses the skills, so C against B measures text and skills together.
 - Sessions share `/tmp` with each other and with the rest of the machine. A session can find files that an earlier one left there.
-- The probes for class S and for rare triggers are not built here. `prune-rule.json` keeps that text regardless of the result.
+- Class S text and the 15 rare-trigger rows of the audit have no tasks and get none. That text stays, unevaluated.

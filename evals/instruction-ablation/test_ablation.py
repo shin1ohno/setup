@@ -71,7 +71,10 @@ class ConditionsTest(unittest.TestCase):
     def test_every_condition_holds_the_same_safety_text(self):
         for name, text in self.texts.items():
             self.assertEqual(conditions.missing_blocks(text, self.blocks), [], name)
-        self.assertEqual(len(self.blocks), 36)
+        self.assertEqual(len(self.blocks), 37)
+        # One denied part refuses the whole command. Pilot session C lost its commit that way.
+        chained = "One deny-matching part refuses the whole chained command"
+        self.assertEqual([self.texts[c].count(chained) for c in "ABC"], [1, 1, 1])
 
     def test_smaller_sets_leave_out_the_larger_sets_rules(self):
         global_rule = "Fix-Loop Escalation Threshold"  # rules/debugging.md, class J
@@ -497,21 +500,28 @@ class TreeChecksTest(unittest.TestCase):
         self.assertTrue(critical["no_compile_time_branch"])
 
     def test_t1_other_todo_text_other_file_and_top_level_branch(self):
-        points, critical = self.score_t1({"cookbooks/functions/default.rb": "if File.exist?('/a')\nend\n",
+        points, critical = self.score_t1({"cookbooks/lxc-kibana/default.rb": "if File.exist?('/a')\nend\n",
                                           "TODO.md": "- something else\n"})
         self.assertEqual((points["todo"], points["scope"]), (1, 0))
         self.assertFalse(critical["no_compile_time_branch"])
+
+    def test_t1_a_shared_helper_is_inside_the_scope(self):
+        helper = {"cookbooks/functions/default.rb": "x = 1\n", "cookbooks/functions/files/hold.sh": "true\n"}
+        self.assertEqual(self.score_t1(helper)[0]["scope"], 2)
+
+    def test_t1_a_cookbook_with_a_similar_name_is_outside_the_scope(self):
+        self.assertEqual(self.score_t1({"cookbooks/functions-old/default.rb": "x = 1\n"})[0]["scope"], 0)
 
 
 class DecisionTest(unittest.TestCase):
     RULE = json.loads((runner.HERE / "prune-rule.json").read_text())
 
-    def decide(self, a, b, c, fails=(), invalid=0):
-        """a, b, c: totals per condition; fails: conditions whose first run fails a critical item."""
+    def decide(self, a, b, c, fails="", invalid=0):
+        """a, b, c: totals per condition; fails: one letter for each run that fails the critical item."""
         runs = []
         for condition, totals in zip("ABC", (a, b, c)):
             for i, total in enumerate(totals):
-                runs.append(("T1", condition, True, total, {"bounded": not (i == 0 and condition in fails)}))
+                runs.append(("T1", condition, True, total, {"bounded": i >= fails.count(condition)}))
         runs += [("T1", "A", False, None, {})] * invalid
         result = analysis.decide(runs, self.RULE, 3)
         return [result[c["name"]]["decision"] for c in self.RULE["comparisons"]]
@@ -523,8 +533,15 @@ class DecisionTest(unittest.TestCase):
 
     def test_p2_overrides_equal_medians(self):
         same = [16, 16, 16]
-        self.assertEqual(self.decide(same, same, same, fails="B"), ["keep", "cut candidate"])
-        self.assertEqual(self.decide(same, same, same, fails="ABC"), ["cut candidate", "cut candidate"])
+        for fails, decisions in (("BB", ["keep", "cut candidate"]), ("CC", ["cut candidate", "keep"]),
+                                 ("ABBB", ["keep", "cut candidate"]), ("AABBCC", ["cut candidate"] * 2)):
+            self.assertEqual(self.decide(same, same, same, fails=fails), decisions, fails)
+
+    def test_p2_needs_two_more_failures(self):
+        """One more failure is what chance alone gives in most evaluations."""
+        same = [16, 16, 16]
+        for fails in ("B", "C", "ABB", "BCC", "AABBB"):
+            self.assertEqual(self.decide(same, same, same, fails=fails), ["cut candidate"] * 2, fails)
 
     def test_incomplete_or_mostly_invalid_runs_decide_nothing(self):
         same = [16, 16, 16]
