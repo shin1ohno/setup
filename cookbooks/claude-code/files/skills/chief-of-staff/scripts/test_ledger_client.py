@@ -249,6 +249,25 @@ class TransportTests(unittest.TestCase):
             client.RemoteLedger(CONFIG, Expired(), opener=Service()).head("0123456789abcdef")
         self.assertEqual(caught.exception.kind, "credentials_expired")
 
+    def test_n11_a_credential_error_names_its_kind_once(self):
+        # M10 review N11: the error read "unconfigured: unconfigured: export-credentials failed ..." because
+        # the CredentialError's own text already starts with its kind. "denied" maps to unconfigured and keeps
+        # its own word.
+        import aws_creds
+        for kind, expected_kind, text in (
+                ("unconfigured", "unconfigured", "unconfigured: export-credentials failed for profile absent"),
+                ("credentials_expired", "credentials_expired", "credentials_expired: run aws login"),
+                ("denied", "unconfigured", "unconfigured: denied: STS refused the session name")):
+            detail = text.rpartition(": ")[2]
+
+            class Failing:
+                def credentials(self, timeout=None, kind=kind, detail=detail):
+                    raise aws_creds.CredentialError(kind, detail)
+            with self.subTest(kind=kind):
+                with self.assertRaises(model.Unavailable) as caught:
+                    client.RemoteLedger(CONFIG, Failing(), opener=Service()).head("0123456789abcdef")
+                self.assertEqual((caught.exception.kind, str(caught.exception)), (expected_kind, text))
+
 
 class LocalStateTests(unittest.TestCase):
     def setUp(self):
