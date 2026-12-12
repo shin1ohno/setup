@@ -570,6 +570,8 @@ class LostWakeupTests(WorkerLedgerCase):
         for failure in (OSError(28, "No space left"), cosl.Refused("a symlinked attempt directory")):
             with self.subTest(failure=type(failure).__name__):
                 box.put("he", "hook_event", {"key": "304-" + type(failure).__name__, "line": "{}"})
+                key = "1-9-" + type(failure).__name__[:2].lower()
+                box.put("msg", "post", {"kind": "MSG", "key": key, "body": "{}", "nonce": NONCE})
                 with mock.patch.object(cosl.AttemptOutbox, "write_nonce", side_effect=failure):
                     summary = cosl.drain(box, self.remote(), client.Breaker(box.root / "breaker.json"))
                 self.assertEqual(summary["left"], 0, summary)
@@ -720,6 +722,16 @@ class PathSafetyTests(WorkerLedgerCase):
         for name in box.parked():
             self.assertEqual(json.loads((box.parked_dir / name).read_text()), {"parked": "unreadable outbox entry"})
 
+    def test_a_refused_entry_leaves_no_descriptor_open(self):
+        box = self.outbox()
+        names = [f"{n:020d}-0000001-he-0000000{n}.json" for n in (1, 2)]
+        (box.dir / names[0]).mkdir()
+        (box.dir / names[1]).write_bytes(b"x" * (256 * 1024 + 1))
+        before = len(os.listdir("/dev/fd"))
+        for _ in range(5):
+            self.assertEqual([box.read(name) for name in names], [None, None])
+        self.assertEqual(len(os.listdir("/dev/fd")), before)
+
     def test_a_symlinked_lock_file_is_not_followed(self):
         box = self.outbox()
         target = self.base / "lock-target"
@@ -745,7 +757,8 @@ class PathSafetyTests(WorkerLedgerCase):
                 self.assertEqual(os.listdir(target), [])
         state = self.base / "levels-fresh"
         cosl.queue_and_drain(TASK, 1, "he", "hook_event", {"key": "w", "line": "{}"}, state=state)
-        for path in (state, state / "worker", state / "worker" / f"{TASK}.1", state / "worker" / f"{TASK}.1" / "outbox"):
+        attempt = state / "worker" / f"{TASK}.1"
+        for path in (state, state / "worker", attempt, attempt / "outbox"):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700, path)
 
     def test_a_fifo_under_an_entry_name_neither_blocks_nor_stops_the_drain(self):

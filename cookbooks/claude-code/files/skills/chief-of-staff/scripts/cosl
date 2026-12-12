@@ -43,8 +43,9 @@ handler) is parked under outbox/parked/ with the reason. The hooks spawn `cosl d
 Commands (the remote-worker CLI, D0:468): creds, brief, post, tasks, publish, observe, drain.
 Controller wiring: tasks.py worker-open --ledger-mode work issues the attempt's credential file through
 issue_credentials(), tasks.py's save deletes it through remove_credentials() once the attempt has ended (receive,
-accept, retry, cancel), and watch.py renews it through renew_credentials() while the attempt is live. Needs Python 3.10 or later (sigv4's PEP 604 annotations); an older
-interpreter exits 3 with one line before anything is imported. Standard library only; never prints a credential.
+accept, retry, cancel), and watch.py renews it through renew_credentials() while the attempt is live.
+Needs Python 3.10 or later (sigv4's PEP 604 annotations); an older interpreter exits 3 with one line before
+anything is imported. Standard library only; never prints a credential.
 """
 
 import argparse
@@ -459,11 +460,12 @@ def _drain_pass(box, remote, breaker, summary, state, deadline, clock, task_root
         breaker.reset()
         summary["sent"] += 1
         summary["existing"] += bool(isinstance(result, dict) and result.get("existing"))
-        if carried is not None:
-            with contextlib.suppress(OSError, Refused):
-                box.write_nonce(carried)   # the service accepted it: hook facts may use it from now on
-            state["nonce"] = box.nonce(task_root)
-            state["confirmed"] = state["nonce"] is not None
+        # The service accepted the fact: a nonce it carried may serve hook facts from now on (write_nonce
+        # refuses None, so a hook fact records nothing). A nonce known now lets waiting entries go in a new pass.
+        with contextlib.suppress(OSError, Refused):
+            box.write_nonce(carried)
+        state["nonce"] = box.nonce(task_root)
+        state["confirmed"] = state["nonce"] is not None
 
 
 def write_status(box, breaker, summary, credentials=None, now=time.time):
