@@ -676,6 +676,19 @@ jobs:
         ruby test/fleet/sd_render_test.rb
         ruby test/fleet/render_under_mitamae_test.rb
 
+    - name: cos-ledger-client binding, dual_hosts pin and recipe dry-runs (M6, M11)
+      env:
+        RUBYOPT: -EUTF-8
+      run: |
+        # binding.rb decision table + --mutations (each guard removed must be
+        # caught), the dual_hosts pin, and the recipe dry-run for darwin and
+        # Linux identities with a temp HOME and a fake aws (no AWS call). The
+        # mitamae binary is the one ./bin/setup fetched in the step above.
+        ruby cookbooks/cos-ledger-client/test/test-binding.rb
+        ruby cookbooks/cos-ledger-client/test/test-binding.rb --mutations
+        ruby cookbooks/cos-ledger-client/test/test-dual-hosts.rb
+        bash cookbooks/cos-ledger-client/test/dry-run-binding.sh . ./bin/mitamae
+
     - name: Role catalogue, slice and audit roots (role split phase 4, T4-1 to T4-3, T4-5, T4-6, T4-11, T4-14)
       run: |
         # roles/*/role.json, the generated roles/catalog.json that home-monitor
