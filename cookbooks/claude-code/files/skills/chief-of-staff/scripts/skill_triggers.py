@@ -45,8 +45,14 @@ CLASSES = ("playbook", "situational", "owner", "never")
 TIMINGS = ("playbook", "start", "step", "auto")
 AUTO_EVENTS = ("before-done",)
 BUDGET_BYTES = 49152
-# tasks.py task kinds that require one of these events on the Skills: line.
-KIND_EVENTS = {"plan": ("plan",), "review": ("review-diff",), "research": ("investigation", "web-research")}
+# tasks.py task kinds that require one of these events on the Skills: line. Each kind lists every event that
+# can be what the task delivers, so a brief never declares one that does not hold: a plan task may end in a
+# diagnosis, and a review may have no diff (an audit, a plan or design review).
+KIND_EVENTS = {
+    "plan": ("plan", "investigation", "diagnosis-live", "diagnosis-artifact"),
+    "review": ("review-diff", "review-no-diff"),
+    "research": ("investigation", "web-research", "diagnosis-live", "diagnosis-artifact", "review-no-diff"),
+}
 RETIRED_LINES = ("Pstack:", "Method:", "Review method:")
 SKIP_REASONS = ("event-did-not-occur", "owner-only", "never-class", "absent-on-host")
 SKIP_PREFIXES = ("override:", "conflict:", "other:")

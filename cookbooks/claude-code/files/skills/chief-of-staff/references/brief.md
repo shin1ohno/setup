@@ -394,7 +394,7 @@ Default negative conditions: <the list in "Default negative conditions", applied
 Operation limits: avoid scripts containing `rm` and other commands that look
 destructive. Do any reproduction with read-only commands in a clone under your
 task directory (<absolute task directory>). Do not edit the worker's checkout.
-Skills: <exact output of scripts/skill_triggers.py line with at least --events review-diff>, in place of the worker template's Skills line
+Skills: <exact output of scripts/skill_triggers.py line with at least --events review-diff, or review-no-diff when there is no diff>, in place of the worker template's Skills line
 ```
 
 The operation limits exist because a reviewer stopped at a permission dialog for

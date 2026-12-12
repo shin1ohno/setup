@@ -181,6 +181,14 @@ class BriefTest(unittest.TestCase):
         with mock.patch.object(brief, "TEMPLATE", changed), self.assertRaisesRegex(st.Refusal, "'Deadline'"):
             brief.from_template(self.dir, task, task["attempts"][0], dict(FIELDS))
 
+    def test_review_without_a_diff_passes_for_a_review_task(self):
+        """An audit declares review-no-diff alone, so its brief names no diff-review skill."""
+        self.task(kind="review")
+        self.run_brief("--events", "review-no-diff", "--fields", self.fields())
+        self.assertEqual(self.check(), [])
+        line = next(line for line in self.lines() if line.startswith("Skills: "))
+        self.assertNotIn("blast-radius", line)
+
 
 if __name__ == "__main__":
     unittest.main()

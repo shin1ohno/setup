@@ -16,8 +16,17 @@ the checkout, so a changed description fails CI until its row is re-read.
    event and every start event that holds now, plus the step events the work
    will surely reach (`before-commit` for work that commits). There is no
    first fit and no `other`; a brief may declare no playbook. `before-done` is
-   implied. Task kind `plan` needs `plan`, `review` needs `review-diff`, and
-   `research` needs `investigation` or `web-research`.
+   implied. A task kind needs one of the events that can be its deliverable:
+
+   | Task kind | One of |
+   |---|---|
+   | `plan` | `plan`, `investigation`, `diagnosis-live`, `diagnosis-artifact` |
+   | `review` | `review-diff`, `review-no-diff` |
+   | `research` | `investigation`, `web-research`, `diagnosis-live`, `diagnosis-artifact`, `review-no-diff` |
+
+   Declare the one that is true: a review of a diff is `review-diff`; an audit
+   of code as it stands, of documents, or of a plan is `review-no-diff`. Add
+   the events that hold beside it, such as `spec-compare` or `trust-boundary`.
 2. **Scan the owner's words.** `skill_triggers.py scan-owner --task-dir <dir>`
    prints each skill the owner's request (`owner-request.json` and its
    `source_path`) names explicitly: `/name`, `$name`, `name skill`,
@@ -53,9 +62,10 @@ the checkout, so a changed description fails CI until its row is re-read.
    either.
 
 Reviewer briefs carry a `Skills:` line with at least `review-diff`, plus
-`wide-impact` when the diff reaches beyond its files. A retry passes
-`--carry`: it adds the events of entries that fired unnamed and were used,
-and prints the previous `missing` situations to map to an event or `also=`.
+`wide-impact` when the diff reaches beyond its files, or `review-no-diff` when
+there is no diff. A retry passes `--carry`: it adds the events of entries that
+fired unnamed and were used, and prints the previous `missing` situations to
+map to an event or `also=`.
 
 ## Reading the record
 
@@ -136,7 +146,8 @@ in `cos/WORKER.md` "Record") before its final report.
 | bulk-edits | start | many similar edits, or a check a reviewer should rerun |
 | hard-to-trace | start | code that is hard to follow |
 | long-unattended | start | long-running or unattended work reviewed afterwards |
-| review-diff | start | reviewing a diff (every reviewer brief) |
+| review-diff | start | reviewing a diff |
+| review-no-diff | start | reviewing or auditing code as it stands, documents, a plan or a design, with no diff to review; fires no skill of its own |
 | wide-impact | start | the change reaches callers, hosts or repos beyond the diff |
 | spec-compare | start | comparing an implementation against a spec, ADR, plan or reference |
 | cheap-test-target | start | the owner asked for TDD, or a bug has an obvious cheap local test |
