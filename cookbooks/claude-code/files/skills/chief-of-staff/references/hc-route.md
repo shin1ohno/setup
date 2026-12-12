@@ -67,9 +67,10 @@ pane only when the document's tree holds them. A terminal that has
   space is named `Workers · <controller title>`, where the title is the
   controller terminal's `title` from `hc get --json <controller>`. Leading
   status glyphs are dropped and whitespace is collapsed. The title part is cut
-  at a word boundary to at most 40 characters. When the title is empty, the name is `Workers · <controller address>`, for example
-  `Workers · t4x`. A group created before this rule keeps its
-  `cos-workers-<hash12>` name: nothing is renamed.
+  at a word boundary to at most 40 characters. When the title is empty, the
+  name is `Workers · <controller address>`, for example `Workers · t4x`. A
+  group created before this rule keeps its `cos-workers-<hash12>` name:
+  nothing is renamed.
 - **Tab.** Each worker, helper, reviewer or resumed allocation gets its own tab
   with one pane. The allocator never splits a pane, so a tab never holds a
   second pane. The tab name is `<Linear ID> <short title> · <role>`, for example
@@ -78,9 +79,9 @@ pane only when the document's tree holds them. A terminal that has
   The short title is the task topic without a leading kind word (`Build:`) or
   the Linear ID. It is cut at a word boundary to at most 30 characters. The role
   is `helper` for `helper-open`; the second and later helper tabs of one task,
-  counted over all its attempts, end in ` #<n>` (`... · helper #2`). Otherwise it is `review` or `plan` from the
-  task's `--task-kind`, and `build` for every other kind (build, ops, research
-  or none). The group's first tab is the anchor shell `Workers`. Existing tabs
+  counted over all its attempts, end in ` #<n>` (`... · helper #2`).
+  Otherwise it is `review` or `plan` from the task's `--task-kind`, and
+  `build` for every other kind (build, ops, research or none). The group's first tab is the anchor shell `Workers`. Existing tabs
   keep their names.
 - **Identity.** Names are for display only. The allocation is identified by the
   terminal labels: `herdr.space`, `herdr.tab`, `cos.owner`, `cos.allocation`
@@ -124,10 +125,9 @@ pane only when the document's tree holds them. A terminal that has
   and `reconcile-start` (`... lost creation response`) all refuse it. Run
   group-reconcile so Yebisu shows the worker, arm the watcher on the recorded
   address, and set the task `needs-user` for an owner decision
-  (`tasks.py update <task> --owner <owner> --state needs-user --note <why>`). Any other
-  displaced group still goes through the displaced-group reconciliation under
-  Cleanup. Yebisu removes
-  the pane of a terminal that has ended, then a tab or space left empty
+  (`tasks.py update <task> --owner <owner> --state needs-user --note <why>`).
+  Any other displaced group still goes through the displaced-group
+  reconciliation under Cleanup. Yebisu removes the pane of a terminal that has ended, then a tab or space left empty
   ("Ended terminals leave the document" in the Yebisu document), so a space
   whose terminals all ended does not come back. The next worker-open opens a
   new generation.
