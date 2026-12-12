@@ -101,6 +101,11 @@
           },
           {
             "type": "command",
+            "command": "~/.claude/hooks/ruby-shim ~/.claude/hooks/merge-guard.rb",
+            "timeout": 60
+          },
+          {
+            "type": "command",
             "command": "~/.claude/hooks/ruby-shim ~/.claude/hooks/warn-loop-repo-shared-tree.rb"
           },
           {

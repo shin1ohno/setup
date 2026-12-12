@@ -102,9 +102,10 @@ Dir.mktmpdir("distribution-graph-") do |home|
   old.evaluate(File.read(File.join(COOKBOOK, "testdata/default-before-distribution-split.rb")),
                File.join(COOKBOOK, "default.rb"))
   # The memory index warning hook and the CoS watcher, retirement and agy hooks
-  # (Stop hooks plus their shared status helper) are explicit post-split additions.
+  # (Stop hooks plus their shared status helper) and the merge-guard PreToolUse
+  # hook (SH1-710) are explicit post-split additions.
   %w[warn-memory-index-line.rb cos-watch-status.rb warn-cos-unarmed-watch.rb warn-cos-retirement-due.rb
-     agy-cos-hook.rb].each do |hook|
+     agy-cos-hook.rb merge-guard.rb].each do |hook|
     old.rows << ["remote_file", "#{home}/.claude/hooks/#{hook}", {
       "source" => ["files/hooks/#{hook}"], "owner" => ["fixture-user"],
       "group" => ["fixture-group"], "mode" => ["755"], "action" => [:create],
