@@ -195,7 +195,11 @@ wait "$conv"; rc=$?
 [ "$rc" = 0 ] && ok "fixture: the converge-like install finished" || ng "fixture: converge-like install exit $rc"
 
 # --- T14 / C2 / B9: a real unattended-upgrade with a real dpkg child alive.
-mkdeb a fx-slow 2 'sleep 30'; mkdeb a fx-other 1; index
+# fx-slow's postinst holds the run (and its dpkg locks) until this test touches
+# /tmp/b9-release, so nothing below depends on how fast the runner is. The
+# 600 s exit is only a hang guard; it leaves /tmp/b9-expired, which fails B9.
+mkdeb a fx-slow 2 'i=0; while [ ! -e /tmp/b9-release ]; do [ $i -ge 3000 ] && { touch /tmp/b9-expired; break; }; i=$((i + 1)); sleep 0.2; done'
+mkdeb a fx-other 1; index
 rm -f /var/lib/apt/periodic/*
 env PATH=$UNIT_PATH:/bin:/sbin unattended-upgrade >/tmp/uu-slow.log 2>&1 &
 uu=$!
@@ -216,14 +220,44 @@ env $GS apt-upgrades-gate; rc=$?
 reason=$(sed -n 's/^reason=//p' /run/apt-upgrades/gate-reason)
 [ "$rc" = 1 ] && case "$reason" in *unattended-upgrade:*dpkg:*) true ;; *) false ;; esac \
   && ok "T14 gate refuses while the real run is alive ($reason)" || ng "T14 gate exit $rc, reason '$reason'"
-# B9, the converge direction: apt-get waits for the run's dpkg lock (DPkg::Lock::Timeout).
-t0=$(date +%s)
-apt-get install -y fx-other >/tmp/other.log 2>&1; rc=$?
-t1=$(date +%s)
-if [ "$rc" = 0 ] && grep -q 'Waiting for cache lock' /tmp/other.log; then
-  ok "B9 a converge's apt-get waited $((t1 - t0)) s for the unattended run's lock and succeeded"
+# B9, the converge direction: apt-get waits for the run's dpkg lock
+# (DPkg::Lock::Timeout) and succeeds once the run lets go. No elapsed time is
+# measured: the run holds its locks until the release below; Debug::Locking's
+# "Lock: <file> wait <s>" line (stderr, printed on entry to apt's lock wait)
+# shows apt-get took the lock with the fleet's 120 s timeout; apt-get alive and
+# fx-other not installed at the release show it was held back; exit 0 and
+# fx-other installed afterwards show the wait ended in success. apt's own
+# "Waiting for cache lock" line is not required: in PR 1465 apt-get waited 28 s
+# and exited 0 without it (cause not established).
+# Test-only knobs: APT_UPGRADES_TEST_B9_DELAY=<s> starts the converge late (a
+# slowed converge); APT_UPGRADES_TEST_B9_RC=<n> makes it exit <n> after the real
+# apt-get (the negative control).
+b9_get=apt-get
+if [ -n "${APT_UPGRADES_TEST_B9_DELAY:-}${APT_UPGRADES_TEST_B9_RC:-}" ]; then
+  mkdir -p /b9
+  printf '#!/bin/sh\nsleep %s\n/usr/bin/apt-get "$@"; rc=$?\nexit %s\n' \
+    "${APT_UPGRADES_TEST_B9_DELAY:-0}" "${APT_UPGRADES_TEST_B9_RC:-\$rc}" > /b9/apt-get
+  chmod 755 /b9/apt-get; b9_get=/b9/apt-get
+fi
+$b9_get -o Debug::Locking=true install -y fx-other >/tmp/other.log 2>&1 &
+other=$!
+for _ in $(seq 1 2400); do   # a hang guard only; the loop ends on the line
+  grep -q '^Lock: /var/lib/dpkg/lock-frontend wait ' /tmp/other.log && break
+  kill -0 "$other" 2>/dev/null || break
+  sleep 0.25
+done
+blocked=no
+kill -0 "$other" 2>/dev/null && [ "$(dpkg-query -W -f='${Status}' fx-other 2>/dev/null)" != "install ok installed" ] \
+  && pgrep -f '^/usr/bin/python3 /usr/bin/unattended-upgrade' >/dev/null && blocked=yes
+touch /tmp/b9-release
+wait "$other"; rc=$?
+lockline=$(grep -m1 '^Lock: /var/lib/dpkg/lock-frontend wait ' /tmp/other.log)
+if [ "$blocked" = yes ] && [ "$lockline" = "Lock: /var/lib/dpkg/lock-frontend wait 120" ] && [ ! -e /tmp/b9-expired ] \
+  && [ "$rc" = 0 ] && [ "$(dpkg-query -W -f='${Version}' fx-other 2>/dev/null)" = 1 ]; then
+  ok "B9 a converge's apt-get waited for the unattended run's lock ($lockline) and succeeded once it was released"
 else
-  ng "B9 converge apt-get exit $rc after $((t1 - t0)) s"; tail -3 /tmp/other.log
+  ng "B9 converge apt-get exit $rc (blocked while the run held the lock: $blocked; lock line '$lockline'; hang guard expired: $([ -e /tmp/b9-expired ] && echo yes || echo no))"
+  tail -5 /tmp/other.log
 fi
 wait "$uu"
 r=$(result); [ "$r" = ok ] && ok "T7 the slow run ended ok" || ng "T7 the slow run classified '$r'"
@@ -244,7 +278,8 @@ echo "passed=$pass failed=$fail"
 [ "$fail" = 0 ]
 INNER
 
-docker run --rm -v "$W/inner.sh:/t/inner.sh:ro" -v "$W/conf:/c:ro" -v "$W/files:/f:ro" -v "$fixtures:/out" "$IMAGE" bash /t/inner.sh
+docker run --rm -e APT_UPGRADES_TEST_B9_DELAY -e APT_UPGRADES_TEST_B9_RC \
+  -v "$W/inner.sh:/t/inner.sh:ro" -v "$W/conf:/c:ro" -v "$W/files:/f:ro" -v "$fixtures:/out" "$IMAGE" bash /t/inner.sh
 rc=$?
 docker run --rm -v "$fixtures:/out" "$IMAGE" chown -R "$(id -u):$(id -g)" /out >/dev/null 2>&1
 echo "fixtures: $fixtures"
