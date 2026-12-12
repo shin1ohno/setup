@@ -2220,7 +2220,30 @@ def sanitized(recipe, task, attempt, root, hc=False, controller_path=None):
     work_root = (attempt.get('execution_context') or {}).get('work_root')
     if work_root:
         result['env_set']['COS_WORK_DIR'] = work_root
+    result['env_set'].update(ledger_env(attempt))
     return result
+
+
+LEDGER_ENV = {'creds': 'COS_LEDGER_CREDS', 'state': 'COS_LEDGER_STATE', 'config': 'COS_LEDGER_CONFIG'}
+
+
+def ledger_env(attempt):
+    """The worker's ledger variables (design 9.4 step 4). Only an attempt that worker-open --ledger-mode work
+    opted in gets COS_LEDGER_MODE=work with the absolute paths recorded at issuance; every other attempt gets
+    none, so its hooks and inbox.py stay in files mode. sanitized() has already dropped any COS_ variable a
+    recipe carried."""
+    ledger = attempt.get('ledger')   # written only by worker-open --ledger-mode work
+    if not ledger:
+        return {}
+    env = {'COS_LEDGER_MODE': 'work'}
+    for field, name in LEDGER_ENV.items():
+        value = ledger.get(field)
+        if value is None and field == 'config':
+            continue
+        if not isinstance(value, str) or not value.startswith('/') or '\0' in value:
+            raise ValueError('ledger work mode needs an absolute %s path on the attempt' % field)
+        env[name] = value
+    return env
 
 
 def prepared_worker_argv(plan, attempt):
