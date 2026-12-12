@@ -4,8 +4,8 @@
 # 11.1 and 13). Two bindings, chosen by the host's boundary.
 #
 # WORK BOUNDARY (step M4w; work-pro, and the work hosts sh1-cloud and work-claude): a local SQLite ledger.
-#   ~/.config/cos-ledger/config.json (0600):
-#       {"backend": "sqlite", "boundary": "work", "path": "~/.local/state/cos-ledger/ledger.sqlite3", "schema": 1}
+#   ~/.config/cos-ledger/config.json (0600), backend "files" until work_backend "sqlite" is set:
+#       {"backend": "files", "boundary": "work", "path": "~/.local/state/cos-ledger/ledger.sqlite3", "schema": 1}
 #   ~/.local/state/cos-ledger/ (0700): the SQLite file, its blobs and backups (sqlite_store.py). ~/.local and
 #       ~/.local/state become 0700 too: the store refuses a database under a directory others can read.
 #   Nothing else: no AWS call, no SSM read, no profile, region, role ARN or function URL, no systemd unit or
@@ -13,14 +13,16 @@
 #   that carries any personal AWS field or names a non-local backend (C13), so a hand edit fails closed too.
 #   A host is on the work boundary when its host-profile label is a work label, its short hostname is a
 #   work hostname, or node[:cos_ledger_client][:boundary] is "work". The attribute can only add the work
-#   boundary; a work host never becomes personal. node[:cos_ledger_client][:work_backend] is "sqlite"
-#   (default) or "files". The role binds work-pro through the fleet inventory (role platform macos); its
-#   converge is manual (home-monitor contracts/devices.json), so nothing flips until the owner runs it.
-#   darwin.rb includes this cookbook too (M11, for the personal Macs), so on a Mac the work binding is
-#   opt-in: work-pro is skipped, and keeps its files ledger, unless work_backend is set explicitly
-#   (binding.rb). Linux work hosts keep the "sqlite" default.
+#   boundary; a work host never becomes personal. node[:cos_ledger_client][:work_backend] is "files"
+#   (default, SH1-678 N1) or "sqlite": a work host stays on its file ledger until sqlite is chosen
+#   explicitly, after the import below, and ledger_store.open() refuses a sqlite path whose database does
+#   not exist yet (it never creates one). The role binds work-pro through the fleet inventory (role platform
+#   macos); its converge is manual (home-monitor contracts/devices.json), so nothing flips until the owner
+#   runs it. darwin.rb includes this cookbook too (M11, for the personal Macs), so on a Mac the work binding
+#   is opt-in: work-pro is skipped (no config), and keeps its files ledger, unless work_backend is set
+#   explicitly (binding.rb). Linux work hosts get the work config with backend "files" by default.
 #
-#   Before converging this on work-pro (design 4.5 steps 1-4, on work-pro itself): quiesce, freeze a copy
+#   Before converging with work_backend "sqlite" (design 4.5 steps 1-4, on the host itself): quiesce, freeze a copy
 #   of ~/.local/state/chief-of-staff, `ledger_import.py --from <frozen copy> --to sqlite:<path>`, and run
 #   C1-C10 (ledger_conservation.py) and `sqlite_store.py doctor` (C13) against it.
 #
@@ -113,10 +115,7 @@ ledger_binding = ::CosLedgerClientBinding.decide(
   work_backend: node.dig(:cos_ledger_client, :work_backend),
 )
 work = ledger_binding[:kind] == "work"
-work_backend = node.dig(:cos_ledger_client, :work_backend) || "sqlite"
-unless %w[sqlite files].include?(work_backend)
-  raise "cos-ledger-client: work_backend must be \"sqlite\" or \"files\", not #{work_backend.inspect}"
-end
+work_backend = ledger_binding[:backend] if work # binding.rb: "files" unless node sets "sqlite" (SH1-678 N1)
 
 if ledger_binding[:kind] == "skip"
   MItamae.logger.warn("cos-ledger-client: host '#{hostname}' (label=#{label.inspect}): #{ledger_binding[:reason]} — skipping.")

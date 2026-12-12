@@ -527,6 +527,20 @@ class RemoteConfigTests(unittest.TestCase):
                 load_remote_config(path, hostname=host)
             self.assertEqual(caught.exception.kind, "unconfigured")
 
+    def test_work_claude_is_a_work_host(self):
+        """SH1-678 N3 (review M4w N2): a personal config on work-claude never reaches the remote path."""
+        for host in ("work-claude", "WORK-CLAUDE"):
+            with self.subTest(host=host), self.assertRaisesRegex(model.Unavailable, "never reaches"):
+                load_remote_config(self.config(), hostname=host)
+
+    def test_the_shared_boundary_guard_refuses_what_ledger_store_refuses(self):
+        """SH1-678 N4 (review M4w N3): the importer runs ledger_store.check_boundary too, so a personal config
+        that names the work-only sqlite backend is refused before any credential is read."""
+        for change in ({"backend": "sqlite", "path": "/tmp/ledger.sqlite3"}, {"backend": "sqlite"}):
+            with self.subTest(change=change), self.assertRaisesRegex(model.Unavailable, "is for boundary"):
+                load_remote_config(self.config(**change), hostname="pro-dev")
+        self.assertEqual(load_remote_config(self.config(), hostname="pro-dev")["boundary"], "personal")
+
 
 if __name__ == "__main__":
     unittest.main()

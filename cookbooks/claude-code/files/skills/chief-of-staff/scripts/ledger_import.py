@@ -61,7 +61,9 @@ IMPORT_ACTOR = "import"
 CONTROLLER_ROLE = "cos-ledger-controller"
 CONTROLLER_CALLER = re.compile(r"arn:aws:sts::[0-9]{12}:assumed-role/" + CONTROLLER_ROLE + r"/[A-Za-z0-9+=,.@_-]{2,64}")
 REQUEST_BYTES = 3 * 1024 * 1024     # below the function URL's 6 MB request limit and the 4 MB transaction limit
-DENIED_HOSTS = frozenset({"dgyk09tw31", "sh1-dev-instance-1"})   # design 4.4: work hosts never reach AWS
+# design 4.4: work hosts never reach AWS: work-pro (dgyk09tw31), sh1-cloud (sh1-dev-instance-1), work-claude.
+# The same set as ledger_client.DENIED_HOSTS (this file is vendored into the Lambda bundle without it).
+DENIED_HOSTS = frozenset({"dgyk09tw31", "sh1-dev-instance-1", "work-claude"})
 RETRIES = 3
 REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]")
 FUNCTION_URL_HOST = r"[a-z0-9]{32}\.lambda-url\.{region}\.on\.aws"
@@ -859,9 +861,20 @@ def random_fraction():
     return int.from_bytes(os.urandom(2), "big") / 65535
 
 
+def _ledger_store():
+    """ledger_store.py beside this file, imported only on the client side: the Lambda bundle vendors this
+    file without it, and its server path never reads a client config."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import ledger_store
+    return ledger_store
+
+
 def load_remote_config(path, hostname=None):
     """The cos-ledger-client config (design 4.4), checked to fail closed: a work boundary or a work host
-    never reaches AWS."""
+    never reaches AWS, and the config passes the same boundary guard as ledger_store.open() and
+    ledger_client.read_config (ledger_store.check_boundary: e.g. backend "sqlite" is for boundary work only)."""
     try:
         config = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
@@ -871,6 +884,11 @@ def load_remote_config(path, hostname=None):
     host = (hostname if hostname is not None else socket.gethostname().split(".")[0]).lower()
     if host in DENIED_HOSTS:
         raise model.Unavailable("unconfigured", f"host {host} never reaches the personal ledger")
+    store = _ledger_store()
+    try:
+        store.check_boundary(config, path)
+    except store.ConfigError as error:
+        raise model.Unavailable("unconfigured", str(error)) from None
     for field in ("region", "source_profile", "session_name"):
         if not isinstance(config.get(field), str) or not config[field]:
             raise model.Unavailable("unconfigured", f"config has no {field}")

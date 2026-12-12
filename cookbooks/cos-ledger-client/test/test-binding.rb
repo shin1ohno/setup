@@ -18,13 +18,17 @@ MUTATIONS = [
   ["work label no longer selects the work boundary",
    "if WORK_LABELS.include?(label) || WORK_HOSTNAMES.include?(hostname) || boundary == \"work\"",
    "if WORK_HOSTNAMES.include?(hostname) || boundary == \"work\""],
-  ["work boundary check removed", "return { kind: \"work\" }\n", "nil\n"],
+  ["work boundary check removed", "return { kind: \"work\", backend: backend }\n", "nil\n"],
   ["unlisted Mac guard removed", "unless mac_hosts.include?(name)", "unless true"],
   ["Linux host treated as a Mac", "    if darwin\n", "    if true\n"],
   ["Mac binding not limited to darwin (label match on Linux)", "    if darwin\n", "    if darwin || mac_hosts.include?(label)\n"],
   ["Mac session name not host-qualified", "session_name: \"mac.\#{name}\"", "session_name: name"],
   ["Mac owner qualifier dropped", "owner_host: \"mac.\#{name}\"", "owner_host: nil"],
   ["work Mac binds without an explicit work_backend", "if darwin && work_backend.nil?", "if false"],
+  # SH1-678 N1: the work backend is files unless sqlite is chosen explicitly.
+  ["work backend defaults to sqlite", "DEFAULT_WORK_BACKEND = \"files\"", "DEFAULT_WORK_BACKEND = \"sqlite\""],
+  ["explicit work_backend ignored", "backend = work_backend || DEFAULT_WORK_BACKEND", "backend = DEFAULT_WORK_BACKEND"],
+  ["work_backend validation removed", "unless WORK_BACKENDS.include?(backend)", "unless true"],
 ].freeze
 
 if ARGV.first == "--mutations"
@@ -86,6 +90,10 @@ end
 check("default.rb passes the work_backend attribute to the decision") do
   text.include?("work_backend: node.dig(:cos_ledger_client, :work_backend),\n)")
 end
+# SH1-678 N1: the recipe takes the work backend from the binding; it has no sqlite default of its own.
+check("default.rb takes the work backend from the binding decision (no sqlite default in the recipe)") do
+  text.include?("work_backend = ledger_binding[:backend] if work") && !text.include?('|| "sqlite"')
+end
 check("default.rb returns before any resource for a skipped host") do
   text =~ /^if ledger_binding\[:kind\] == "skip"\n.*\n  return\nend$/
 end
@@ -126,8 +134,27 @@ end
   check("#{name} on darwin without work_backend is skipped (stays on files), even when listed in mac_hosts") do
     decide(label: l, hostname: h, darwin: true, mac_hosts: all_listed)[:kind] == "skip"
   end
-  check("#{name} on Linux is the work boundary without the attribute (the sqlite default stays)") do
-    decide(label: l, hostname: h, darwin: false, mac_hosts: all_listed)[:kind] == "work"
+  # SH1-678 N1 changed the default's meaning: without the attribute a Linux work host is the work boundary on
+  # backend "files" (it was "sqlite", the M4w flip); sqlite needs work_backend "sqlite" explicitly.
+  check("#{name} on Linux without the attribute is the work boundary on backend files (sqlite is never a default)") do
+    b = decide(label: l, hostname: h, darwin: false, mac_hosts: all_listed)
+    b[:kind] == "work" && b[:backend] == "files"
+  end
+  check("#{name} on Linux with work_backend sqlite is the work boundary on backend sqlite") do
+    b = decide(label: l, hostname: h, darwin: false, mac_hosts: all_listed, work_backend: "sqlite")
+    b[:kind] == "work" && b[:backend] == "sqlite"
+  end
+  check("#{name} on darwin with work_backend files is the work boundary on backend files") do
+    b = decide(label: l, hostname: h, darwin: true, mac_hosts: all_listed, work_backend: "files")
+    b[:kind] == "work" && b[:backend] == "files"
+  end
+end
+check("a work_backend other than files or sqlite is refused") do
+  %w[dual remote Files].all? do |value|
+    decide(label: "sh1-cloud", hostname: "sh1-dev-instance-1", darwin: false, mac_hosts: [], work_backend: value)
+    false
+  rescue RuntimeError
+    true
   end
 end
 check("the boundary attribute work wins over a listed Mac (with work_backend set)") do
