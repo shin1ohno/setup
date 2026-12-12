@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -96,6 +97,52 @@ class ConfigTests(unittest.TestCase):
             self.path.write_text(text)
             with self.assertRaises(client.ConfigError):
                 client.read_config(self.path)
+
+    def read_on(self, host, config):
+        """read_config of config as the host names itself (ledger_client.hostname)."""
+        self.path.write_text(json.dumps(config))
+        with mock.patch.object(client, "hostname", return_value=host):
+            return client.read_config(self.path)
+
+    def test_a_boundary_the_config_may_not_use_is_refused(self):
+        """SH1-678 N4 (review M4w N3): read_config runs ledger_store's work boundary guard, so a work config
+        never reads as one the dual mirror or the service path could take."""
+        work = {"schema": 1, "boundary": "work", "backend": "files"}
+        refused = {"work with backend dual": {**CONFIG, "boundary": "work"},
+                   "work with urls": {**work, "urls": URL},
+                   "work with a role ARN under any key": {**work, "notes": ROLES},
+                   "work with region": {**work, "region": REGION},
+                   "unknown boundary": {**work, "boundary": "Work"},
+                   "personal with backend sqlite": {**CONFIG, "backend": "sqlite", "path": "/tmp/x.sqlite3"}}
+        for name, config in refused.items():
+            with self.subTest(name), self.assertRaises(client.ConfigError):
+                self.read_on("pro-dev", config)
+        self.assertEqual(self.read_on("pro-dev", work), work)
+        self.assertEqual(self.read_on("pro-dev", CONFIG), CONFIG)
+
+    def test_a_boundary_the_host_may_not_use_is_refused(self):
+        """SH1-678 N4: on a work host (DENIED_HOSTS) a config is read only when it says boundary work."""
+        for host in ("dgyk09tw31", "sh1-dev-instance-1", "work-claude"):
+            for config in (CONFIG, {**CONFIG, "backend": "files"}, {"backend": "files"}):
+                with self.subTest(host=host, config=config), self.assertRaisesRegex(client.ConfigError, "work host"):
+                    self.read_on(host, config)
+            work = {"schema": 1, "boundary": "work", "backend": "files"}
+            self.assertEqual(self.read_on(host, work), work)
+        self.path.unlink()
+        with mock.patch.object(client, "hostname", return_value="work-claude"):
+            self.assertEqual(client.read_config(self.path), {"backend": "files"})   # absent: nothing to refuse
+
+    def test_work_claude_is_a_work_host_like_the_cookbook_says(self):
+        """SH1-678 N3 (review M4w N2): every work host of cos-ledger-client's binding is refused at run time
+        (work-claude's host name is its label), in this client and in the importer alike."""
+        import ledger_import
+        binding = (HERE.parents[4] / "cos-ledger-client" / "binding.rb").read_text(encoding="utf-8")
+        hostnames = set(re.search(r"WORK_HOSTNAMES = %w\[([^\]]*)\]", binding).group(1).split())
+        self.assertEqual(hostnames, {"dgyk09tw31", "sh1-dev-instance-1"})
+        self.assertEqual(client.DENIED_HOSTS, hostnames | {"work-claude"})
+        self.assertEqual(ledger_import.DENIED_HOSTS, client.DENIED_HOSTS)
+        with self.assertRaises(model.Unavailable):
+            client.remote_config(CONFIG, "work-claude")
 
     def test_the_environment_names_the_config_file(self):
         self.path.write_text(json.dumps({**CONFIG, "backend": "dual"}))
@@ -418,7 +465,8 @@ class DoctorTests(unittest.TestCase):
     def test_a_work_boundary_or_host_is_refused_before_any_request(self):
         self.config.write_text(json.dumps({**CONFIG, "boundary": "work"}))
         report = client.doctor(self.config, host="pro-dev", remote_factory=lambda: self.fail("no request"))
-        self.assertEqual((report["ok"], report["reachable"]), (False, False))
+        # Refused at read_config by the shared boundary guard (SH1-678 N4), so no probe ran at all.
+        self.assertEqual((report["ok"], report.get("reachable", False)), (False, False))
         self.config.write_text(json.dumps(CONFIG))
         report = client.doctor(self.config, host="dgyk09tw31", remote_factory=lambda: self.fail("no request"))
         self.assertIn("unconfigured", report["error"])

@@ -355,7 +355,7 @@ class CoslCommandTests(WorkerLedgerCase):
         env = dict(os.environ, PATH="/nonexistent")          # an aws CLI call would fail differently
         done = self.cosl("creds", "--task-id", TASK, "--attempt", "2", env=env)
         self.assertEqual(done.returncode, 1)
-        self.assertIn("boundary personal", done.stderr)
+        self.assertRegex(done.stderr, 'boundary personal|boundary "work" runs only a local backend')
         self.assertFalse((self.state / "creds" / f"{TASK}.2.json").exists())
 
     def test_brief_prints_only_a_local_brief(self):

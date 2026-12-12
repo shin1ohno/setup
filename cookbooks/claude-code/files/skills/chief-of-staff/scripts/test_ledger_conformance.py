@@ -696,6 +696,7 @@ class WorkConfigSqliteConformance(SqliteConformance):
         config = base / "config.json"
         config.write_text(json.dumps({"schema": 1, "boundary": "work", "backend": "sqlite",
                                       "path": str(base / "cos-ledger" / "ledger.sqlite3"), "ledger_root": str(root)}))
+        SqliteItemStore(base / "cos-ledger" / "ledger.sqlite3").close()   # open() never creates it (SH1-678 N2)
         store = ledger_store.open(root, client_config=config)
         self.assertIsInstance(store, sqlite_store.SqliteStore)
         self.addCleanup(store.close)

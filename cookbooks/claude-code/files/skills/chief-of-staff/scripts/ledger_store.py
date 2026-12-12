@@ -30,7 +30,8 @@ a root that is not the config's ledger root (a test ledger) always stays on its 
 config read here passes the work boundary guard, which fails closed (ConfigError): boundary "work" runs only
 a local backend ("files" or "sqlite") and carries no personal AWS field (function URLs, role ARNs, region,
 profile or session name, or any value that names an AWS ARN or endpoint); backend "sqlite" needs boundary
-"work" and an absolute path. Rollback (design 4.5): set the client config's backend to "files", or export
+"work", an absolute path and a database file that already exists (open() never creates one; ledger_import.py
+--to sqlite: does). Rollback (design 4.5): set the client config's backend to "files", or export
 the store with `ledger_export.py --from sqlite:<path> --to files:<dir>` and point COS_STATE_DIR at <dir>.
 
 Step M7 adds remote reads: when the client config (backend "dual") also sets "reads": "remote" for this
@@ -184,13 +185,23 @@ def open(root=None, *, client_config=None):  # noqa: A001 - the seam's documente
 
 def open_sqlite(root, config):
     """SqliteStore over config["path"]; its locks and watcher records stay under root. Imported on demand,
-    so a files host never loads sqlite3 or the kernel."""
+    so a files host never loads sqlite3 or the kernel. The database must already exist: only
+    `ledger_import.py --to sqlite:<path>` creates one (design 4.5 step 3), so a host whose config flips to
+    sqlite before its import fails closed instead of starting an empty ledger beside its file tasks."""
+    path = Path(config["path"]).expanduser()
+    try:
+        present = path.is_file()
+    except OSError as error:
+        raise ConfigError("ledger sqlite store %s cannot be opened: %s" % (path, error)) from None
+    if not present:
+        raise ConfigError("ledger sqlite store %s does not exist; create it with ledger_import.py --from <frozen "
+                          "copy of the ledger> --to sqlite:%s (design 4.5) or set the client config's backend "
+                          "to \"files\"" % (path, path))
     import sys
     here = str(Path(__file__).resolve().parent)
     if here not in sys.path:
         sys.path.insert(0, here)
     import sqlite_store
-    path = Path(config["path"]).expanduser()
     try:
         return sqlite_store.SqliteStore(path, FileStore(root))
     except OSError as error:

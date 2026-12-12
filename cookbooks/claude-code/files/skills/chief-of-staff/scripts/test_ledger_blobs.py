@@ -760,8 +760,17 @@ class UnavailableS3Test(LedgerFlow, unittest.TestCase):
         received = self.mutate("receive", "--file", str(self.envelope()))
         self.assertTrue(received["blobs"]["errors"])
 
-    def test_a_denied_host_degrades_the_same_way(self):
-        self.run_both(driver=HOST_DRIVER)
+    def test_a_denied_host_refuses_a_personal_config(self):
+        """SH1-678 N4: on a work host ledger_client.read_config refuses a personal config, so the command fails
+        closed with a JSON error before any blob or service call, and records no check."""
+        log = self.directory / "check-0.log"
+        log.write_text("check output")
+        checked = self.patched_call("check", self.task, "--owner", self.owner, "--file", str(log), "--exit-status",
+                                    "0", "--note", "x", driver=HOST_DRIVER)
+        self.assertEqual(checked.returncode, 1, checked.stderr)
+        self.assertNotIn("Traceback", checked.stderr)
+        self.assertIn("dgyk09tw31 is a work host, so its boundary must be \"work\"", json.loads(checked.stderr)["error"])
+        self.assertEqual(self.call("show", self.task)["task"]["attempts"][-1].get("checks") or [], [])
 
 
 class PruneBlobTest(LedgerFlow, unittest.TestCase):
