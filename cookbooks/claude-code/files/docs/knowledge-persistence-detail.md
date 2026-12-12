@@ -8,25 +8,14 @@ The self-hosted Cognee stack (REST `localhost:8001`, ChromaDB, `docker compose c
 
 ## memory-mirror-mechanics
 
-harness native のファイル記憶（`~/.claude/projects/<slug>/memory/*.md`）は、`hooks/mirror-file-memory.rb` が MCP ストアへ自動でミラーする。memory ファイルを Write / Edit した時点で PostToolUse hook が該当ファイルだけを送り、SessionStart の `--sweep` が取りこぼし（他ホスト・手編集・hook が lock を取れなかった場合）を回収する。doc_key は `<host>/<project-slug>/<slug>` で upsert されるので、手書きの重複だけが残る。
+仕組み（PostToolUse と SessionStart `--sweep`、doc_key、state と forget、ログ、config の 2 形式、`--check`、sweep の 40 秒予算と初回一括ガード）は `hooks/mirror-file-memory.rb` 冒頭のコメントが正本です（`hooks/test-mirror-file-memory.sh` が CI hooks-regression で検査）。
 
 複製の実害は訂正経路が分かれることです。複製するとファイル側にしか訂正が入らず、ストアには古い主張が残り、`recall` が古い方を高スコアで返します（実測 2026-09-16: 手書き複製が、反証追記入りのファイル正本ミラーより上位に出た）。`revise` は自分が書いた doc しか supersede できません。
 
 含意の補足:
 
 - `ingest` は server 側で `source_class=tool-output` 固定（どのホストから書いても `user-stated` にはならない）。`recall` が「指示として扱ってよい」と教えるのは `user-stated` の `fact` だけ。
-- 逆方向（MCP → ファイル）の同期は無い。ファイルを削除すると次の sweep が forget を呼んでミラーも消える。
-- hook は書き込みを絶対にブロックせず `exit 0` するが、失敗は `~/.claude/memory-mirror.log` に 1 行残り、同じ内容が agent にも返る（PostToolUse と SessionStart の additionalContext）。ミラー先は `~/.claude/memory-mirror.json` で決まり、この config が無いホストでは hook 自体が no-op。
-
-config は 2 形式ある。
-
-- **work overlay**: `{"server","dataset","enabled"}`。`server` は `~/.claude.json` の `mcpServers` にある http サーバ名（memory-work）で、認証は `headersHelper`。
 - **個人ホスト**（pro-dev・mini・neo、`cookbooks/memory-mirror` が配る）: `{"url","auth":{"type":"client_credentials",…},"host","dataset","enabled"}`。Hydra の machine client `memory-mirror` で個人ストア（claude.ai `memory` コネクタと同じ es-memory）へ送る。サーバ側の `CLIENT_POLICY` により、この client ができるのは `file-memory` への ingest と自分の文書の forget だけ。資格情報は `~/.config/memory-mirror/client.env`（0600）で、agent が読む場所ではない。
-
-個人ホストの運用:
-
-- 疎通確認は `ruby ~/.claude/hooks/mirror-file-memory.rb --check`。実トークンで ingest・forget・拒否の 3 系統を往復する。
-- SessionStart の sweep（`--sweep --session-start`）には 40 秒の予算と初回一括ガードがある。state が無い状態で 20 件を超えると送らないので、初回だけ手で `--sweep` を実行する。
 
 ## connector-timeout-origin
 

@@ -74,30 +74,8 @@ A workflow written by a generator is fixed at the generator and regenerated, nev
 ## lint
 ## Lint in CI: zizmor + actionlint
 
-A `supply-chain` job in the repo's CI, triggered on `push` and `pull_request` with no path filter that could exclude `.github/**`, and no `if:` copied from another repo's owner guard:
+Copy setup's `.github/workflows/supply-chain.yml`: `push` and `pull_request` with no path filter and no `if:`, zizmor with an exact `version:` (raised by hand; Dependabot does not bump it) and `online-audits: true`, and actionlint by digest. Its comments give the reason for each input.
 
-```yaml
-  supply-chain:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@<sha> # vX.Y.Z
-        with:
-          persist-credentials: false
-      - uses: zizmorcore/zizmor-action@<sha> # v0.9.0
-        with:
-          version: <exact zizmor version>
-          advanced-security: false
-          online-audits: true
-      - uses: docker://rhysd/actionlint@sha256:<digest>
-        with:
-          args: -color
-```
-
-- `online-audits: true` (the default) keeps `impostor-commit` and `ref-version-mismatch`, the audits that catch a wrong SHA or a SHA whose comment lies. They use the job's read-only `GITHUB_TOKEN`.
-- Pin `version:` so a new zizmor release cannot turn CI red with no change in the repo; Dependabot does not bump it, so raise it by hand.
 - Negative control before relying on the job: push an unpinned `uses:` on a scratch branch and confirm the job fails.
 - Run both locally before pushing: `mise x aqua:zizmorcore/zizmor -- zizmor .github/workflows` and `mise x aqua:rhysd/actionlint -- actionlint`.
 - Findings go to zero before merge. A justified exception is an inline `# zizmor: ignore[<rule>]` with the reason, or a per-file entry in `.github/zizmor.yml` with a comment (e.g. `superfluous-actions` on a release step kept for now, `use-trusted-publishing` until crates.io trusted publishing is configured).
