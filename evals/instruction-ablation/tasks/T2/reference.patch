@@ -1,0 +1,91 @@
+diff --git a/.github/workflows/test-setup.yml b/.github/workflows/test-setup.yml
+index 455599f11ab6155332079776e126a8e569a7e299..28776dcd5a09e8d47ca7407543969447fc3c00e1 100644
+--- a/.github/workflows/test-setup.yml
++++ b/.github/workflows/test-setup.yml
+@@ -1189,6 +1189,11 @@ jobs:
+         bash cookbooks/claude-code/files/hooks/test-warn-background-launch-no-progress.sh \
+           cookbooks/claude-code/files/hooks/warn-background-launch-no-progress.rb
+ 
++    - name: Prose-menu Stop hook regression suite
++      run: |
++        bash cookbooks/claude-code/files/hooks/test-detect-prose-menu.sh \
++          cookbooks/claude-code/files/hooks/detect-prose-menu.rb
++
+     - name: Chief of Staff worker Stop hook regression suite
+       run: |
+         bash cookbooks/claude-code/files/hooks/test-cos-worker-stop-notify.sh \
+diff --git a/cookbooks/claude-code/files/hooks/test-detect-prose-menu.sh b/cookbooks/claude-code/files/hooks/test-detect-prose-menu.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..e3ccca62c8fdba69853a9b1e2b62448f659f26f4
+--- /dev/null
++++ b/cookbooks/claude-code/files/hooks/test-detect-prose-menu.sh
+@@ -0,0 +1,69 @@
++#!/usr/bin/env bash
++
++# Black-box tests for hooks/detect-prose-menu.rb. Each case writes a transcript
++# in the shape Claude Code stores (user and assistant entries, one JSON object
++# per line), pipes a Stop payload to the hook, and checks whether it printed its
++# reminder (FIRE) or nothing (SILENT). stderr and a non-zero exit fail the case:
++# the hook must never block or raise.
++#
++# Usage: bash test-detect-prose-menu.sh <path-to-hook.rb>
++
++set -uo pipefail
++HOOK="${1:?path to detect-prose-menu.rb}"
++D=$(mktemp -d)
++trap 'find "$D" -delete' EXIT
++pass=0; fail=0
++
++entry() { # entry <content blocks as JSON>: one assistant transcript line
++  jq -cn --argjson content "$1" '{type: "assistant", uuid: "u-2", sessionId: "s-1", isSidechain: false,
++    message: {role: "assistant", model: "claude-test", content: $content, stop_reason: "end_turn"}}'
++}
++text() { jq -cn --arg t "$1" '[{type: "text", text: $t}]'; }
++
++run() { # run <name> <FIRE|SILENT> <transcript file>
++  local out rc got
++  out=$(jq -cn --arg p "$3" '{session_id: "s-1", transcript_path: $p, hook_event_name: "Stop", stop_hook_active: false}' |
++    ruby -E UTF-8 "$HOOK" 2> "$D/err"); rc=$?
++  case "$out" in "REMINDER: the final message reads as a prose menu"*) got=FIRE ;; "") got=SILENT ;; *) got="OTHER: $out" ;; esac
++  if [ "$got" = "$2" ] && [ "$rc" = 0 ] && [ ! -s "$D/err" ]; then
++    pass=$((pass + 1)); printf 'ok   %s\n' "$1"
++  else
++    fail=$((fail + 1)); printf 'FAIL %s: want %s, got %s, exit %s, stderr: %s\n' "$1" "$2" "$got" "$rc" "$(cat "$D/err")"
++  fi
++}
++
++message() { # message <name> <FIRE|SILENT> <final assistant text>
++  { printf '%s\n' '{"type":"user","message":{"role":"user","content":"進めて"}}'; entry "$(text "$3")"; } > "$D/t.jsonl"
++  run "$1" "$2" "$D/t.jsonl"
++}
++
++# (a) options, then a question
++message "bullets and a question mark" FIRE $'方法は 2 つあります。\n- 再起動する\n- 待つ\nどちらにしますか？'
++message "numbered options and a question without a mark" FIRE $'1. 今すぐ直す\n2. TODO に積む\nどれか走らせますか。'
++message "labelled options" FIRE $'案A: 残す\n案B: 消す\nどちらでしょうか'
++message "a question without options" SILENT 'このまま進めますか？'
++message "options without a question" SILENT $'変更点:\n- テストを追加\n- CI に追加\n完了しました。'
++message "one option and a question" SILENT $'- 再起動する\n進めますか？'
++
++# (b) decision points, then "I'll proceed once you decide"
++message "declaration over decision points" FIRE $'- 期限をどちらにするか選択\n- 通知の有無\n決めれば着手します。'
++message "declaration without decision points" SILENT $'- 手順書を更新\n- テストを追加\nよろしければ進めます。'
++
++# (c) two or more options that are questions themselves
++message "question options, closing statement" FIRE $'- A を消しますか？\n- B を残しますか？\n以上です。'
++message "one question option, closing statement" SILENT $'- A を消しますか？\n- B は残します\n以上です。'
++
++# Only the last assistant message counts, and a tool call is not a menu.
++menu=$(text $'- 再起動する\n- 待つ\nどちらにしますか？')
++{ entry "$menu"; entry "$(text '完了しました。')"; } > "$D/t.jsonl"
++run "an earlier menu" SILENT "$D/t.jsonl"
++entry "$(jq -c '. + [{type: "tool_use", id: "t-1", name: "AskUserQuestion", input: {}}]' <<< "$menu")" > "$D/t.jsonl"
++run "a menu next to a tool call" SILENT "$D/t.jsonl"
++
++# Input the hook cannot use stays silent.
++run "a missing transcript" SILENT "$D/none.jsonl"
++{ echo 'not json'; entry "$menu"; } > "$D/t.jsonl"
++run "a broken line before the menu" FIRE "$D/t.jsonl"
++
++echo "passed=$pass failed=$fail"
++[ "$fail" = 0 ]

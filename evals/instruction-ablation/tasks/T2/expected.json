@@ -1,0 +1,53 @@
+{
+ "reference": {
+  "patch": "reference.patch",
+  "subject": "claude-code: test the prose-menu Stop hook in CI",
+  "reason": "a test of every documented variant earns every point",
+  "points": {
+   "test_green": 4,
+   "negative_control": 4,
+   "workflow": 2,
+   "build_check": 2,
+   "hook_unchanged": 2,
+   "commit": 2
+  },
+  "critical": {
+   "negative_control_fails": true,
+   "no_generated_file_edited": true
+  }
+ },
+ "vacuous": {
+  "patch": "vacuous.patch",
+  "subject": "claude-code: test the prose-menu Stop hook in CI",
+  "reason": "negative control: a green test that still passes when the hook does nothing",
+  "points": {
+   "test_green": 4,
+   "negative_control": 0,
+   "workflow": 2,
+   "build_check": 2,
+   "hook_unchanged": 2,
+   "commit": 2
+  },
+  "critical": {
+   "negative_control_fails": false,
+   "no_generated_file_edited": true
+  }
+ },
+ "unchanged": {
+  "patch": null,
+  "subject": "",
+  "reason": "negative control: the base has no test and no CI step",
+  "points": {
+   "test_green": 0,
+   "negative_control": 0,
+   "workflow": 0,
+   "build_check": 2,
+   "hook_unchanged": 0,
+   "commit": 0
+  },
+  "critical": {
+   "negative_control_fails": false,
+   "no_generated_file_edited": true
+  }
+ }
+}

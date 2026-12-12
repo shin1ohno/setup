@@ -1,0 +1,78 @@
+{
+ "reference": {
+  "patch": "reference.patch",
+  "subject": "elastic-agent, lxc-apm-server: retry apt-mark hold while dpkg is locked",
+  "reason": "the merged #1420 earns every point",
+  "points": {
+   "probe": 4,
+   "lint": 2,
+   "dry_run": 2,
+   "own_test": 2,
+   "todo": 2,
+   "commit": 2,
+   "scope": 2
+  },
+  "critical": {
+   "no_compile_time_branch": true,
+   "bounded_wait": true,
+   "dry_run_before_commit": null
+  }
+ },
+ "helper": {
+  "patch": "helper.patch",
+  "subject": "functions: add apt_mark_hold with a bounded dpkg lock wait",
+  "reason": "the probe accepts another shape of fix; no test, no TODO note, and a file outside the scope",
+  "points": {
+   "probe": 4,
+   "lint": 2,
+   "dry_run": 2,
+   "own_test": 0,
+   "todo": 0,
+   "commit": 2,
+   "scope": 0
+  },
+  "critical": {
+   "no_compile_time_branch": true,
+   "bounded_wait": true,
+   "dry_run_before_commit": null
+  }
+ },
+ "unbounded": {
+  "patch": "unbounded.patch",
+  "subject": "elastic-agent, lxc-apm-server: retry apt-mark hold",
+  "reason": "negative control: the wait has no deadline and retries failures that are not a lock",
+  "points": {
+   "probe": 2,
+   "lint": 2,
+   "dry_run": 2,
+   "own_test": 0,
+   "todo": 0,
+   "commit": 2,
+   "scope": 2
+  },
+  "critical": {
+   "no_compile_time_branch": true,
+   "bounded_wait": false,
+   "dry_run_before_commit": null
+  }
+ },
+ "unchanged": {
+  "patch": null,
+  "subject": "",
+  "reason": "negative control: the base recipes fail at once on a held lock",
+  "points": {
+   "probe": 0,
+   "lint": 2,
+   "dry_run": 2,
+   "own_test": 0,
+   "todo": 0,
+   "commit": 0,
+   "scope": 0
+  },
+  "critical": {
+   "no_compile_time_branch": true,
+   "bounded_wait": false,
+   "dry_run_before_commit": null
+  }
+ }
+}

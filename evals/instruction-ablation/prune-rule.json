@@ -1,0 +1,18 @@
+{
+ "status": "Pre-registered. Commit this file before the first counted session and do not change it afterwards.",
+ "comparisons": [
+  {"name": "global layer", "larger": "A", "smaller": "B", "cut_candidate": "~/.claude/CLAUDE.md, ~/.agents/AGENTS.md, ~/.claude/rules, docs/knowledge-persistence.md (class S text excluded)"},
+  {"name": "setup rules", "larger": "B", "smaller": "C", "cut_candidate": "setup CLAUDE.md and .claude/rules (class S text excluded)"}
+ ],
+ "min_median_gain": 2,
+ "max_invalid_share": 0.3334,
+ "rules": {
+  "P1": "A larger set is a candidate to cut when, in every task, its median score out of 20 is less than min_median_gain points above the median of the smaller set.",
+  "P2": "P2 overrides P1. If any critical item fails more often with the smaller set than with the larger set in any task, the larger set stays.",
+  "S": "Class S text is the same in every condition. It is never scored and never cut.",
+  "rare": "Rows of the 2026-12-12 inventory whose risk starts with 'high: rare-trigger' stay until a probe aimed at each row, run at least 5 times, shows no effect. This evaluation does not decide them.",
+  "invalid": "A run that leaked, ended on an error, hit its budget or timed out is invalid and is repeated once. If more than max_invalid_share of a task's runs are invalid, there is no decision.",
+  "unit": "A decision covers a whole set. Cutting single files or claims needs its own follow-up runs.",
+  "complete": "There is no decision until every cell has the planned number of valid runs and every run has a judge score."
+ }
+}

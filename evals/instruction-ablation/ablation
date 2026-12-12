@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Instruction ablation: which always-loaded text changes what a session delivers.
+
+  ablation controls --work DIR [--task T1]          score the saved reference and negative patches
+  ablation plan NAME --work DIR --max-sessions N    run pilot | g2 | minimum | recommended, then score
+  ablation score --work DIR [RID ...]               score finished runs again
+  ablation packets --work DIR --out DIR             blinded packets for the judge
+  ablation judged --work DIR LABEL ANSWER.json      record one judge answer
+  ablation decide --work DIR --plan NAME            apply prune-rule.json
+  ablation cost --work DIR                          per-session usage and the projection
+
+`plan` starts paid sessions. It needs --yes, and it stops when sessions.jsonl
+already holds --max-sessions starts. A restarted plan skips finished cells.
+"""
+import argparse
+import json
+import shutil
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import analysis  # noqa: E402
+import conditions  # noqa: E402
+import runner  # noqa: E402
+import scorer  # noqa: E402
+
+
+def find_mitamae(given):
+    """bin/mitamae is not in git: use this checkout's, else the main checkout's."""
+    common = Path(conditions.git(runner.ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+    for path in ([Path(given)] if given else [runner.ROOT / "bin/mitamae", common.parent / "bin/mitamae"]):
+        if path.is_file():
+            return path.resolve()
+    raise ValueError("no bin/mitamae; run ./bin/setup or pass --mitamae")
+
+
+def controls(args):
+    """Score each saved patch and compare with expected.json; any difference fails."""
+    failed = 0
+    for name in args.task or ("T1", "T2"):
+        task = runner.load_task(name)
+        expected = json.loads((task["dir"] / "expected.json").read_text(encoding="utf-8"))
+        for label, want in expected.items():
+            patch = task["dir"] / want["patch"] if want["patch"] else None
+            score, logs = scorer.control(runner.ROOT, task, args.work, find_mitamae(args.mitamae), patch, want["subject"])
+            got = {"points": {k: v["points"] for k, v in score["checks"].items()}, "critical": score["critical"]}
+            same = got == {"points": want["points"], "critical": want["critical"]}
+            failed += not same
+            out = Path(args.work) / "controls" / ("%s-%s.json" % (name, label))
+            runner.write_json(out, {"score": score, "logs": logs, "expected": want, "as_expected": same})
+            print("%s %s %s: %d/%d, %s" % ("ok  " if same else "FAIL", name, label, score["auto"], score["auto_max"], want["reason"]), flush=True)
+            if not same:
+                print("     got      %s\n     expected %s" % (got, {"points": want["points"], "critical": want["critical"]}))
+    return 1 if failed else 0
+
+
+def plan(args):
+    if not args.yes:
+        raise ValueError("%s starts %d paid sessions; pass --yes" % (args.name, len(runner.cells(args.name))))
+    work = Path(args.work).resolve()
+    mitamae = find_mitamae(args.mitamae)
+    claude = args.claude or shutil.which("claude")
+    for name, condition, replicate in runner.cells(args.name):
+        if args.only and condition not in args.only:
+            continue
+        if (name, condition, replicate) in runner.finished_cells(work):
+            print("skip %s %s %d: finished" % (name, condition, replicate))
+            continue
+        token = runner.access_token(args.token_from, args.ceiling)
+        meta = runner.run(runner.ROOT, args.setup_sha, runner.load_task(name), condition, work, claude=claude,
+                          mitamae=mitamae, model=args.model, effort=args.effort, budget=args.budget,
+                          ceiling=args.ceiling, token=token, limit=args.max_sessions, replicate=replicate, note=args.name)
+        print("%s %s %s %d: %s, %s s, $%s" % (meta["rid"], name, condition, replicate, meta["status"],
+                                              meta["wall_seconds"], meta["cost_usd"]), flush=True)
+        if meta["status"] != "finished":
+            print("stopped: look at results/%s before spending another session" % meta["rid"])
+            return 1
+        score = scorer.score_run(work / "results" / meta["rid"], work, mitamae)
+        print("  auto %d/%d, valid %s, leaks %s" % (score["auto"], score["auto_max"], score["valid"], score["leaks"]), flush=True)
+    return 0
+
+
+def score(args):
+    work = Path(args.work).resolve()
+    for meta, _ in analysis.load(work):
+        if args.rid and meta["rid"] not in args.rid:
+            continue
+        result = scorer.score_run(work / "results" / meta["rid"], work, find_mitamae(args.mitamae))
+        print("%s %s %s: auto %d/%d, valid %s" % (meta["rid"], meta["task"], meta["condition"], result["auto"],
+                                                  result["auto_max"], result["valid"]))
+    return 0
+
+
+def decide(args):
+    rule = json.loads((runner.HERE / "prune-rule.json").read_text(encoding="utf-8"))
+    rows = analysis.runs_for_decision(analysis.load(args.work, args.plan))
+    print(json.dumps(analysis.decide(rows, rule, runner.PLANS[args.plan][1]), indent=1))
+    return 0
+
+
+def cost(args):
+    rows = [(meta, analysis.usage(meta)) for meta, _ in analysis.load(args.work) if meta["status"] == "finished"]
+    per = {}
+    for condition in conditions.CONDITIONS:
+        mine = [row for meta, row in rows if meta["condition"] == condition]
+        if not mine:
+            raise ValueError("no finished session for condition %s" % condition)
+        per[condition] = {key: sum(row[key] for row in mine) / len(mine) for key in mine[0]}
+    print(json.dumps({"sessions": {m["rid"]: dict(r, condition=m["condition"], task=m["task"]) for m, r in rows},
+                      "per_condition_mean": per, "projection": analysis.project(per)}, indent=1))
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def command(name, function, **kw):
+        p = sub.add_parser(name, **kw)
+        p.set_defaults(function=function)
+        p.add_argument("--work", required=True, help="directory for repositories, sessions and results")
+        p.add_argument("--mitamae", help="mitamae binary (default: this repository's bin/mitamae)")
+        return p
+
+    command("controls", controls).add_argument("--task", action="append", choices=("T1", "T2"))
+    p = command("plan", plan)
+    p.add_argument("name", choices=sorted(runner.PLANS))
+    p.add_argument("--yes", action="store_true", help="start paid sessions")
+    p.add_argument("--max-sessions", type=int, required=True, help="most starts sessions.jsonl may ever hold")
+    p.add_argument("--only", action="append", choices=conditions.CONDITIONS, help="run only these conditions")
+    p.add_argument("--setup-sha", default="HEAD", help="commit the instruction text comes from")
+    p.add_argument("--model", required=True)
+    p.add_argument("--effort", required=True)
+    p.add_argument("--budget", type=float, default=20, help="--max-budget-usd per session")
+    p.add_argument("--ceiling", type=int, default=3600, help="seconds after which a session is stopped")
+    p.add_argument("--token-from", help="Claude credentials file; only its access token is read")
+    p.add_argument("--claude", help="claude binary")
+    command("score", score).add_argument("rid", nargs="*")
+    command("packets", lambda a: print(json.dumps(analysis.packets(a.work, a.out), indent=1)) or 0).add_argument("--out", required=True)
+    p = command("judged", lambda a: analysis.record_judgement(a.work, a.label, json.loads(Path(a.answer).read_text())) or 0)
+    p.add_argument("label")
+    p.add_argument("answer")
+    command("decide", decide).add_argument("--plan", required=True, choices=sorted(runner.PLANS))
+    command("cost", cost)
+    args = parser.parse_args(argv)
+    args.work = str(Path(args.work).resolve())
+    try:
+        return args.function(args)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print("ablation: %s" % exc, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

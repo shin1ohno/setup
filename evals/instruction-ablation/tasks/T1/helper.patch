@@ -1,0 +1,59 @@
+diff --git a/cookbooks/elastic-agent/linux.rb b/cookbooks/elastic-agent/linux.rb
+index a14e2dab1698d7d80d86cdc7508261b1d0de0f00..2e1edd3789fb8953c5c33418f21c929d9ed76a36 100644
+--- a/cookbooks/elastic-agent/linux.rb
++++ b/cookbooks/elastic-agent/linux.rb
+@@ -117,10 +117,7 @@ execute "install elastic-agent 9.4.2" do
+   not_if "dpkg-query -W -f='${Version}' elastic-agent 2>/dev/null | grep -q '^9.4.2$'"
+ end
+ 
+-execute "apt-mark hold elastic-agent" do
+-  command "apt-mark hold elastic-agent"
+-  not_if "apt-mark showhold | grep -q '^elastic-agent$'"
+-end
++apt_mark_hold "elastic-agent"
+ 
+ # === Stage cookbook files (config template + env generator + systemd override) ===
+ 
+diff --git a/cookbooks/functions/default.rb b/cookbooks/functions/default.rb
+index 93677297490d39608209c67b223ad8b77cecfdeb..22f2c169bf7708596f9799d1be2f77ec4e7b5997 100644
+--- a/cookbooks/functions/default.rb
++++ b/cookbooks/functions/default.rb
+@@ -1148,3 +1148,22 @@ define :agents_skill_link, gate: nil do
+     only_if gate
+   end
+ end
++
++# Put a package on hold, waiting up to 120 s while another process holds the
++# dpkg lock. apt-mark does not read DPkg::Lock::Timeout.
++define :apt_mark_hold do
++  package_name = params[:name]
++  execute "hold package #{package_name}" do
++    command <<~SH
++      tries=0
++      until out=$(apt-mark hold #{package_name} 2>&1); do
++        echo "$out" >&2
++        echo "$out" | grep -q lock || exit 1
++        tries=$((tries + 1))
++        [ "$tries" -lt 40 ] || exit 1
++        sleep 3
++      done
++    SH
++    not_if "apt-mark showhold | grep -q '^#{package_name}$'"
++  end
++end
+diff --git a/cookbooks/lxc-apm-server/default.rb b/cookbooks/lxc-apm-server/default.rb
+index 8e3c814641731e640aefc903c164643a25c4f2f9..5323688a63af82248bb8e7951ed842fd6db7c538 100644
+--- a/cookbooks/lxc-apm-server/default.rb
++++ b/cookbooks/lxc-apm-server/default.rb
+@@ -109,10 +109,7 @@ execute "install apm-server 9.4.2" do
+   not_if "dpkg-query -W -f='${Version}' apm-server 2>/dev/null | grep -q '^9.4.2$'"
+ end
+ 
+-execute "apt-mark hold apm-server" do
+-  command "apt-mark hold apm-server"
+-  not_if "apt-mark showhold | grep -q '^apm-server$'"
+-end
++apt_mark_hold "apm-server"
+ 
+ # === Cert directory ===
+ 
