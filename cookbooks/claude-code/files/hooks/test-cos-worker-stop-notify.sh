@@ -429,10 +429,32 @@ wrapped=$(find "$D" -name '*.wrapper' | wc -l)
 [ "$wrapped" = 0 ]; check "the herdr wrapper on PATH never ran" $? "wrapper logs=$wrapped"
 
 # --- ledger step M8: envelope and digest to the outbox (COS_LEDGER_MODE=work) ---
+# SH1-680 N5: a broken deploy without cos-worker-state.rb beside the hook loses
+# only the ledger copy: exit 0, silent, and the digest outcome is still recorded.
+outbox_of() { printf '%s/worker/%s.%s/outbox' "$1" "$TASK" "$ATTEMPT"; }
+STDIN_PAYLOAD=$(payload)
+new_case; L="$D/ledger$CASE"; echo '{"status": "done"}' > "$ENVELOPE"
+fire "COS_LEDGER_STATE=$L" "COS_LEDGER_MODE=work"
+expect_silent "work mode, envelope, no cos-worker-state.rb beside the hook: exit 0 and silent"
+STDIN_PAYLOAD=$(payload Stop "ran the suite")
+mv "$ACCT/.local/bin/claude.off" "$ACCT/.local/bin/claude"
+new_case; L="$D/ledger$CASE"; DMARK="$STATE/$TASK/digest-started-$ATTEMPT"
+fire "COS_LEDGER_STATE=$L" "COS_LEDGER_MODE=work"
+wait_for "$DMARK" written; rc=$?
+[ "$rc" = 0 ] && [ "$HOOK_RC" = 0 ] && [ -f "$STATE/$TASK/digest-$ATTEMPT.json" ] && [ -z "$(ls "$(outbox_of "$L")" 2>/dev/null)" ]
+check "work mode, digest, no cos-worker-state.rb: digest written, outcome recorded, nothing queued" $? \
+  "rc=$HOOK_RC marker=$(cat "$DMARK" 2>&1)"
+mv "$ACCT/.local/bin/claude" "$ACCT/.local/bin/claude.off"
+STDIN_PAYLOAD=$(payload)
+# A library that does not even parse (a ScriptError other than LoadError) is silent too.
+printf 'def (\n' > "$D/cos-worker-state.rb"
+new_case; L="$D/ledger$CASE"; echo '{"status": "done"}' > "$ENVELOPE"
+fire "COS_LEDGER_STATE=$L" "COS_LEDGER_MODE=work"
+expect_silent "work mode, envelope, a cos-worker-state.rb that does not parse: exit 0 and silent"
+
 # The copy requires cos-worker-state.rb beside it for queue_fact, only in work mode:
 # every case above ran without that file, so files mode never loads it.
 cp "$(dirname "$HOOK_SRC")/cos-worker-state.rb" "$D/cos-worker-state.rb"
-outbox_of() { printf '%s/worker/%s.%s/outbox' "$1" "$TASK" "$ATTEMPT"; }
 entries() { find "$1" -maxdepth 1 -type f -name "*-${2:-*}-*.json" 2>/dev/null | wc -l | tr -d ' '; }
 STDIN_PAYLOAD=$(payload)
 

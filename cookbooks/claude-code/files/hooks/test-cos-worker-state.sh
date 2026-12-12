@@ -542,6 +542,32 @@ fire "$PR_BASH" "COS_LEDGER_STATE=relative" "COS_LEDGER_MODE=work"
 [ ! -e relative ] && [ "$(jget "$SF" 'd["status"]')" = blocked ] && quiet
 check "relative COS_LEDGER_STATE: nothing queued" $?
 
+# SH1-680 N6: cosl needs Python 3.10+, and a Mac's /usr/bin/python3 is the 3.9
+# Command Line Tools stub, so Homebrew's interpreters come first. spawn_drain is
+# run as a library with stand-ins for which interpreters exist and for spawn.
+pick_python() { # pick_python <existing interpreter paths...> ; prints the one spawn_drain runs
+  "$RUBY" --disable-gems -e '
+    require File.expand_path(ARGV.shift)
+    present = ARGV
+    File.singleton_class.prepend(Module.new do
+      define_method(:executable?) { |p| p.start_with?("/usr/bin/python3", "/opt/homebrew/", "/usr/local/bin/python3") ? present.include?(p) : super(p) }
+      define_method(:file?) { |p| p.end_with?("/skills/chief-of-staff/scripts/cosl") || super(p) }
+    end)
+    argv = nil
+    Process.singleton_class.prepend(Module.new do
+      define_method(:spawn) { |*a, **_k| argv = a; 4242 }
+      define_method(:detach) { |_pid| nil }
+    end)
+    CosWorkerState.spawn_drain("0123456789abcdef", 2)
+    print argv ? argv.first : "none"' "$HOOK" "$@"
+}
+[ "$(pick_python /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3)" = /opt/homebrew/bin/python3 ]
+check "spawn_drain prefers Homebrew python3 over /usr/bin/python3 (Apple Silicon)" $?
+[ "$(pick_python /usr/bin/python3 /usr/local/bin/python3)" = /usr/local/bin/python3 ]
+check "spawn_drain prefers /usr/local/bin/python3 over /usr/bin/python3 (Intel Homebrew)" $?
+[ "$(pick_python /usr/bin/python3)" = /usr/bin/python3 ] && [ "$(pick_python)" = none ]
+check "spawn_drain falls back to /usr/bin/python3 (Linux) and spawns nothing without python3" $?
+
 # End to end: the spawned cosl drain sends the queued facts to the work function
 # through the in-process handler (remote-inproc), and the read function shows them.
 new_case; L="$D/e2e$CASE"; mkdir -m 700 "$L"

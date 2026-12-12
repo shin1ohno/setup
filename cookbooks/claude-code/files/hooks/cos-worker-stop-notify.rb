@@ -224,14 +224,22 @@ def digest_main(task_dir, attempt)
   File.utime(started, started, marker)
 end
 
+# Work mode only: cos-worker-state.rb beside this file provides queue_fact. A
+# broken deploy without it leaves the ledger copy out, never fails the hook.
+def ledger_library?
+  require_relative "cos-worker-state"
+  true
+rescue LoadError
+  false
+end
+
 # Work mode only: queue the digest file's content as put_state DIG.
 def ledger_digest(task_dir, attempt)
   return unless ENV["COS_LEDGER_MODE"].to_s == "work"
 
   task = File.basename(task_dir)
-  return unless TASK_ID_RE.match?(task)
+  return unless TASK_ID_RE.match?(task) && ledger_library?
 
-  require_relative "cos-worker-state"
   body = File.read(File.join(task_dir, "digest-#{attempt}.json")).strip
   seq = Process.clock_gettime(Process::CLOCK_REALTIME, :nanosecond)
   return unless CosWorkerState.queue_fact(ENV, task, attempt, "dig", "put_state",
@@ -244,8 +252,9 @@ end
 def ledger_envelope(task, attempt, path)
   return unless ENV["COS_LEDGER_MODE"].to_s == "work"
 
+  return unless ledger_library?
+
   require "digest"
-  require_relative "cos-worker-state"
   body = File.open(path, File::RDONLY | File::NOFOLLOW) { |f| f.read(ENVELOPE_LEDGER_LIMIT + 1) }.to_s
   return if body.bytesize > ENVELOPE_LEDGER_LIMIT
 
@@ -286,7 +295,7 @@ end
 
 begin
   ARGV[0] == "--digest" ? digest_main(ARGV[1], ARGV[2]) : main
-rescue StandardError
+rescue StandardError, ScriptError
   # A hook must never fail the worker's turn, and its silence is tested: no output, exit 0.
   nil
 end
