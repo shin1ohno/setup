@@ -757,6 +757,7 @@ class ReferenceTest(unittest.TestCase):
         procedures = " ".join((REFERENCES / "procedures.md").read_text(encoding="utf-8").split())
         self.assertIn("skill_triggers.py check --brief` exits 0 before launch", procedures)
         self.assertIn("At every receive, run `skill_triggers.py record", procedures)
+        self.assertIn("write the brief with `scripts/brief.py`", procedures)
 
 
 if __name__ == "__main__":

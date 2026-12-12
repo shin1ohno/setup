@@ -27,16 +27,22 @@ the checkout, so a changed description fails CI until its row is re-read.
    read before work whatever its class; owner-class skills run only this way.
    A never-class name makes `line` exit 2: tell the owner it cannot run in a
    worker, and run it in the controller session or not at all.
-3. **Write the line and the index.** `skill_triggers.py line --task-dir <dir>
-   --attempt <n> --events <e,...> [--owner <s,...>] [--declined <s:r,...>]
-   [--also <s:r,...>] [--carry <dir>/skills-report-<n-1>.json]` writes
-   `<dir>/skills-<n>.md` and prints the line; paste it unchanged. `also=`
-   names a playbook or situational skill whose trigger you judge true when no
-   declared event expresses it (`stats` counts these, which shows a missing
-   event). A reason is one token without spaces or commas. The line names
-   every skill mapped to a declared event, with no count cap; on a stderr
-   warning that the files read before work exceed 49152 bytes, keep only the
-   start events that hold now (the rest stay on the index). For a composed
+3. **Write the brief.** `brief.py --task-dir <dir> --events <e,...>
+   [--owner <s,...>] [--declined <s:r,...>] [--also <s:r,...>]
+   [--carry <dir>/skills-report-<n-1>.json]` puts the line in
+   `<dir>/brief-<n>.md`, writes `<dir>/skills-<n>.md` and runs the check of
+   step 4. Without `--fields` it edits your draft; with `--fields <json>` it
+   fills the worker template from the ledger (brief.md, "Generate the brief").
+   Never type the line, and never copy skill paths or a pstack version
+   (`...-r<n>`) into a script or a memory: `brief.py` reads `CURRENT` each
+   time. `skill_triggers.py line --attempt <n>` takes the same options; it
+   writes the index and only prints the line. `also=` names a playbook or
+   situational skill whose trigger you judge true when no declared event
+   expresses it (`stats` counts these, which shows a missing event). A reason
+   is one token without spaces or commas. The line names every skill mapped to
+   a declared event, with no count cap; on a stderr warning that the files read
+   before work exceed 49152 bytes, keep only the start events that hold now
+   (the rest stay on the index). For a composed
    launch plan (profiles.md, "Minimal-load floor and kits"), add `--kits
    <plan>` and prepare the plan from the same `--events`: the index then lists
    the kits, and the worker records one `kit:<name>` entry per kit.

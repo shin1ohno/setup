@@ -767,7 +767,7 @@ class DeploymentContractTest(unittest.TestCase):
         self.assertEqual(len(lists), 1, 'exactly one deployed remote_file allow-list')
         deployed = lists[0]
         self.assertEqual(len(deployed), len(set(deployed)))
-        self.assertEqual(set(deployed), UPSTREAM_DEPLOY | {'scripts/quota.py', 'scripts/agy.py', 'scripts/watch.py', 'scripts/retire-worker.sh', 'scripts/reconcile-scan.py', 'scripts/pr_gate.py', 'scripts/skill_triggers.py', 'scripts/item_store.py', 'scripts/lambda_handler.py', 'scripts/ledger_client.py', 'scripts/ledger_conservation.py', 'scripts/ledger_core.py', 'scripts/ledger_export.py', 'scripts/ledger_import.py', 'scripts/ledger_model.py', 'scripts/ledger_store.py', 'scripts/ledger_store.rb', 'scripts/sigv4.py', 'scripts/aws_creds.py', 'scripts/cosl', 'scripts/sqlite_store.py'})
+        self.assertEqual(set(deployed), UPSTREAM_DEPLOY | {'scripts/brief.py', 'scripts/quota.py', 'scripts/agy.py', 'scripts/watch.py', 'scripts/retire-worker.sh', 'scripts/reconcile-scan.py', 'scripts/pr_gate.py', 'scripts/skill_triggers.py', 'scripts/item_store.py', 'scripts/lambda_handler.py', 'scripts/ledger_client.py', 'scripts/ledger_conservation.py', 'scripts/ledger_core.py', 'scripts/ledger_export.py', 'scripts/ledger_import.py', 'scripts/ledger_model.py', 'scripts/ledger_store.py', 'scripts/ledger_store.rb', 'scripts/sigv4.py', 'scripts/aws_creds.py', 'scripts/cosl', 'scripts/sqlite_store.py'})
         self.assertFalse([name for name in deployed if name.startswith(('evals/', 'scripts/test_'))])
         self.assertEqual(recipe.count('remote_file '), 1)
         self.assertIn('mode "644"', recipe.split('remote_file ', 1)[1].split('end', 1)[0])

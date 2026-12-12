@@ -148,6 +148,25 @@ omitted, falling back to `task`). Fresh attempts are named
 `cos-<slug>-<id8>-<attempt>` (`id8` is `task["id"][:8]`, total ≤ 32 chars);
 `--reuse-agent` keeps the previous worker name.
 
+### Generate the brief
+
+`scripts/brief.py` fills the template below, so a controller keeps no script of
+its own. Reserve the attempt first (it makes the nonce), write the fields, then:
+
+```text
+python3 <skill-dir>/scripts/brief.py --task-dir <task directory> --events <e,...> --fields <fields.json>
+```
+
+The fields file is a JSON object of strings. Required: `user_request`,
+`outcome`, `sources`, `authorized`, `ownership`, `test_budget`, and from
+attempt 2 on `existing`. Optional: `workdir` (default: the task's cwd),
+`grants`, `extensions` and `already_given` (default `none`), and
+`controller_pane` (default: the owner key). The id, criteria, nonce, work root
+and inbox helper come from `task.json`. Without `--fields` the command only
+puts the `Skills:` line into the `brief-<n>.md` you wrote, such as a reviewer
+brief. Exit 1 names the gates the brief fails; exit 2 writes no brief. The
+events and the other options are in references/skills.md.
+
 ```text
 You are the execution worker for task <id>, attempt <n>.
 The Chief of Staff controller handles the user and final acceptance. Do not

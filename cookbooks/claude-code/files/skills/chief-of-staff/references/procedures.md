@@ -46,9 +46,9 @@ Every attempt's reason quotes its row in that table and says why
 whenever the row's default harness or profile is not used (dispatch.md, "Model
 and effort per attempt").
 
-Before `tasks.py new`, declare the events that hold and write the brief's
-`Skills:` line (references/skills.md); `skill_triggers.py check --brief` exits
-0 before launch (dispatch.md, "Skills in briefs").
+Before `tasks.py new`, declare the events that hold; after `attempt`, write the
+brief with `scripts/brief.py` (references/skills.md); `skill_triggers.py check
+--brief` exits 0 before launch (dispatch.md, "Skills in briefs").
 
 Tune effort before switching model; escalate by failure type
 (wrong with full context: stronger model; skipped files or tests: more effort),
