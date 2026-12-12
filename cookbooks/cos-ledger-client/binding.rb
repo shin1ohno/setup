@@ -4,7 +4,7 @@
 # Pure: no resource, no command, no node access, so cookbooks/cos-ledger-client/test/test-binding.rb runs the
 # same code the recipe runs (default.rb loads this file with eval, as converge.rb loads lib/fleet).
 #
-#   CosLedgerClientBinding.decide(label:, hostname:, darwin:, boundary:, dual_hosts:, mac_hosts:)
+#   CosLedgerClientBinding.decide(label:, hostname:, darwin:, boundary:, dual_hosts:, mac_hosts:, work_backend: nil)
 #
 # returns one Hash:
 #   {kind: "work"}                                   work boundary: local SQLite config, nothing personal
@@ -14,6 +14,10 @@
 # Order matters and each step is a guard:
 # 1. A work label, a work hostname or the boundary attribute "work" is the work boundary, on any platform.
 #    The attribute can only add the work boundary; nothing here makes a work host personal.
+#    On a Mac (darwin.rb applies to work-pro) the work binding needs node[:cos_ledger_client][:work_backend]
+#    set explicitly; without it the work Mac is skipped and stays on files. The work binding writes
+#    backend "sqlite" by default, which is the M4w flip that needs a quiesce, freeze and ledger_import first
+#    (default.rb), so including this cookbook from darwin.rb must not start it on work-pro's next apply.
 # 2. Excluded labels (air) get nothing.
 # 3. A Mac (darwin) is personal only when its name is listed in mac_hosts (M11). Its name is the host-profile
 #    label (neo) or, without a label, the short hostname (mini): a Mac's gethostname is not stable, so the
@@ -31,8 +35,12 @@ module ::CosLedgerClientBinding
   MAC_NAME = /\A[a-z][a-z0-9-]{0,30}\z/
   MAC_PROFILE = "default"
 
-  def self.decide(label:, hostname:, darwin:, boundary:, dual_hosts:, mac_hosts:)
+  def self.decide(label:, hostname:, darwin:, boundary:, dual_hosts:, mac_hosts:, work_backend: nil)
     if WORK_LABELS.include?(label) || WORK_HOSTNAMES.include?(hostname) || boundary == "work"
+      if darwin && work_backend.nil?
+        return { kind: "skip", reason: "work Mac: no node[:cos_ledger_client][:work_backend] is set, so its " \
+                                       "ledger stays on files (the M4w flip is explicit; quiesce and import first)" }
+      end
       return { kind: "work" }
     end
     return { kind: "skip", reason: "excluded label #{label}" } if EXCLUDED_LABELS.include?(label)

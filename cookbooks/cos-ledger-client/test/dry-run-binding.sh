@@ -68,8 +68,12 @@ run listed-mini "$work/listed" "{$mac, \"profile\": {\"label\": null, \"hostname
   "personal Mac 'mini' .* config only \(backend files\), no timer" 'cos-ledger-import|systemd/user'
 run unlisted-mac-listed-tree "$work/listed" "{$mac, \"profile\": {\"label\": \"pro\", \"hostname\": \"pro\"}}" no \
   'personal Mac "pro" is not listed in mac_hosts .* skipping' 'config\.json|cos-ledger-import'
+# darwin.rb includes the cookbook (M11), so work-pro reaches it on every apply: without an explicit
+# work_backend it is skipped and keeps its files ledger (no config.json, no SQLite flip).
 run work-pro-listed-tree "$work/listed" "{$mac, \"profile\": {\"label\": \"work-pro\", \"hostname\": \"dgyk09tw31\"}}" no \
-  'is on the work boundary' 'mac\.|cos-ledger-import|session_name|aws ssm'
+  'work Mac: no node\[:cos_ledger_client\]\[:work_backend\] is set.* skipping' 'config\.json|work boundary|mac\.|cos-ledger-import|session_name|aws ssm'
+run work-pro-explicit-sqlite "$work/listed" "{$mac, \"profile\": {\"label\": \"work-pro\", \"hostname\": \"dgyk09tw31\"}, \"cos_ledger_client\": {\"work_backend\": \"sqlite\"}}" no \
+  'is on the work boundary .* local sqlite ledger' 'mac\.|cos-ledger-import|session_name|aws ssm'
 run linux-pro-dev-real "$work/real" '{"profile": {"label": null, "hostname": "pro-dev"}, "_session": "pro-dev"}' yes \
   'cos-ledger-import\.timer' 'mac\.|no timer'
 run linux-neo-name-listed-tree "$work/listed" '{"profile": {"label": "neo", "hostname": "neo"}, "_session": "neo"}' yes \

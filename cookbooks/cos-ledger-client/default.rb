@@ -16,6 +16,9 @@
 #   boundary; a work host never becomes personal. node[:cos_ledger_client][:work_backend] is "sqlite"
 #   (default) or "files". The role binds work-pro through the fleet inventory (role platform macos); its
 #   converge is manual (home-monitor contracts/devices.json), so nothing flips until the owner runs it.
+#   darwin.rb includes this cookbook too (M11, for the personal Macs), so on a Mac the work binding is
+#   opt-in: work-pro is skipped, and keeps its files ledger, unless work_backend is set explicitly
+#   (binding.rb). Linux work hosts keep the "sqlite" default.
 #
 #   Before converging this on work-pro (design 4.5 steps 1-4, on work-pro itself): quiesce, freeze a copy
 #   of ~/.local/state/chief-of-staff, `ledger_import.py --from <frozen copy> --to sqlite:<path>`, and run
@@ -107,6 +110,7 @@ hostname = node[:profile][:hostname]
 ledger_binding = ::CosLedgerClientBinding.decide(
   label: label, hostname: hostname, darwin: platform_value(darwin: true, linux: false),
   boundary: node.dig(:cos_ledger_client, :boundary), dual_hosts: dual_hosts, mac_hosts: mac_hosts,
+  work_backend: node.dig(:cos_ledger_client, :work_backend),
 )
 work = ledger_binding[:kind] == "work"
 work_backend = node.dig(:cos_ledger_client, :work_backend) || "sqlite"
