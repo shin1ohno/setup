@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Chief of Staff PR window gate: a pull request is open for at most 10 minutes.
+"""Chief of Staff PR window gate: a pull request is open 10 minutes, at most 25 while required checks run.
 
 The pull request is the last step of a task. Review and the full tests run on the
 pushed branch head first; the controller then opens the pull request through
@@ -14,7 +14,8 @@ merges cleanly with origin/<base>, no open Chief of Staff pull request (a ledger
 request is already open for the branch, and controller mode names an existing
 authorization file. It then runs `gh pr create` (never a draft), records the
 pull request with its deadline (createdAt + 10 minutes) through `tasks.py pr`,
-and starts a detached guard whose pid and log sit in the task directory.
+and starts a detached guard whose pid and log sit in the task directory. Its
+output names close_by (createdAt + 9:30) and cap_close_by (createdAt + 24:30).
 
 `pr_gate.py guard <task> --url U` polls every 15 s. It merges with
 `gh pr merge --squash --subject "<title> (#<n>)" --match-head-commit <head>
@@ -22,19 +23,26 @@ and starts a detached guard whose pid and log sit in the task directory.
 --also-require) is COMPLETED with conclusion SUCCESS, the head is unchanged and
 mergeStateStatus is CLEAN, UNSTABLE or HAS_HOOKS, and it records `tasks.py
 merged` only after the pull request reads MERGED. It closes the pull request
-with `gh pr close` (never --delete-branch) and records `tasks.py pr-closed` on a
-failed required check, a head change, a conflict (DIRTY), a draft, or at
-createdAt + 9:30. Owner mode never merges. Each outcome also appends one journal
-line and one event that wakes the owner's `watch.py run`.
+with `gh pr close` (never --delete-branch) and records `tasks.py pr-closed` at
+once on a failed required check, a head change, a conflict (DIRTY) or a draft,
+and otherwise at the end of the window (owner decision 2026-12-12). The window
+ends at createdAt + 9:30, unless a required check is reported: while one is
+queued or running and none has failed, or once all are green (the merge guards,
+the owner's merge in owner mode, can still settle), the pull request stays open
+up to the cap, createdAt + 24:30. With no required check reported, or required
+checks that cannot be read, the 10-minute window holds. Owner mode never merges.
+Each outcome also appends one journal line and one event that wakes the owner's
+`watch.py run`.
 
 `pr_gate.py sweep [--owner O | --all]` is one idempotent pass over the ledger:
-every armed (opened through `open`), open and overdue pull request is closed and
-recorded; one already MERGED is recorded as merged. It is the backstop for a
-guard that died, run once per controller wake by `watch.py run`; there is no
-timer.
+every armed (opened through `open`), open pull request past its deadline whose
+window the guard's rule does not extend is closed and recorded; one already
+MERGED is recorded as merged. It is the backstop for a guard that died, run once
+per controller wake by `watch.py run`; there is no timer.
 
 `pr_gate.py report --repo R [--no-ci]` lists open pull requests with age and
-ledger tie. It exits 1 when an armed pull request is past its deadline, else 2
+ledger tie. It exits 1 when an armed pull request is past its window (its
+deadline, or its cap while the required checks extend it), else 2
 when the p90 wall time of the required checks over the last 20 pull-request
 runs exceeds 8.5 minutes.
 """
@@ -63,6 +71,7 @@ except ModuleNotFoundError as error:  # run with -I, or loaded by path: the modu
     spec.loader.exec_module(ledger_store)
 
 DEADLINE = 600
+CAP = 1500
 MARGIN = 30
 POLL = 15
 GIVE_UP = 1800
@@ -264,12 +273,11 @@ def required_checks(env, repo, base, cwd=None):
     return names
 
 
-def check_state(rollup, names):
-    """'green' when every named check is COMPLETED with SUCCESS on the head, 'red' when one finished otherwise,
-    else 'pending'. A queued or running check is pending whatever its conclusion field says: gh reports a
-    queued check's conclusion as an empty string, not null."""
-    if not names:
-        return "pending"
+def check_states(rollup, names):
+    """Each named check's state on the head: 'green' (COMPLETED with SUCCESS), 'red' (finished otherwise),
+    'running' (reported and not finished) or 'absent' (not reported; a commit-status context that GitHub only
+    EXPECTS counts as not reported). A queued or running check is running whatever its conclusion field says:
+    gh reports a queued check's conclusion as an empty string, not null."""
     latest = {}
     for item in rollup or []:
         if not isinstance(item, dict):
@@ -280,25 +288,44 @@ def check_state(rollup, names):
         key = item.get("startedAt") or item.get("createdAt") or ""
         if name not in latest or key >= latest[name][0]:
             latest[name] = (key, item)
-    states = []
+    states = {}
     for name in sorted(names):
         if name not in latest:
-            states.append("pending")
+            states[name] = "absent"
             continue
         item = latest[name][1]
         if item.get("__typename") == "CheckRun":
             conclusion = item.get("conclusion") or ""
             if item.get("status") != "COMPLETED" or not conclusion:
-                states.append("pending")
+                states[name] = "running"
             else:
-                states.append("green" if conclusion == "SUCCESS" else FAILED)
+                states[name] = "green" if conclusion == "SUCCESS" else FAILED
         else:
             value = item.get("state")
-            states.append("green" if value == "SUCCESS" else "pending" if value in ("PENDING", "EXPECTED")
-                          else FAILED)
+            states[name] = ("green" if value == "SUCCESS" else "running" if value == "PENDING"
+                            else "absent" if value == "EXPECTED" else FAILED)
+    return states
+
+
+def check_state(rollup, names):
+    """'green' when every named check is COMPLETED with SUCCESS on the head, 'red' when one finished otherwise,
+    else 'pending' (one is queued, running or not reported yet)."""
+    if not names:
+        return "pending"
+    states = set(check_states(rollup, names).values())
     if FAILED in states:
         return FAILED
-    return "pending" if "pending" in states else "green"
+    return "green" if states == {"green"} else "pending"
+
+
+def extends(rollup, names):
+    """True when the required checks keep the window open past createdAt + 9:30, up to the cap: none has failed
+    and one is queued or running, or all are green. False when none is known or reported (the 10-minute
+    window), when one failed, or when the only unfinished ones were never reported."""
+    if not names:
+        return False
+    states = set(check_states(rollup, names).values())
+    return FAILED not in states and ("running" in states or states == {"green"})
 
 
 def decide(pr, entry, required, now, authorized):
@@ -308,8 +335,10 @@ def decide(pr, entry, required, now, authorized):
     if pr["state"] != "OPEN":
         return ("gone", None)
     opened = epoch(pr["createdAt"])
-    if now >= opened + DEADLINE - MARGIN:
-        return ("close", "owner-window" if entry["merge_mode"] == "owner" else "deadline")
+    window = "owner-window" if entry["merge_mode"] == "owner" else "deadline"
+    if now >= opened + CAP - MARGIN:
+        return ("close", window)
+    late = now >= opened + DEADLINE - MARGIN
     if pr["headRefOid"] != entry["head"]:
         return ("close", "head-changed")
     if pr.get("isDraft"):
@@ -317,12 +346,16 @@ def decide(pr, entry, required, now, authorized):
     if pr.get("mergeStateStatus") == "DIRTY":
         return ("close", "dirty")
     if required is None:
-        return ("wait", "required checks unread")
-    checks = check_state(pr.get("statusCheckRollup"), set(required) | set(entry.get("also_require") or []))
+        return ("close", window) if late else ("wait", "required checks unread")
+    names = set(required) | set(entry.get("also_require") or [])
+    rollup = pr.get("statusCheckRollup")
+    checks = check_state(rollup, names)
     if checks == FAILED:
         return ("close", "red")
+    if late and not extends(rollup, names):
+        return ("close", window)
     if checks != "green":
-        return ("wait", "checks")
+        return ("wait", "checks, window extended" if late else "checks")
     if entry["merge_mode"] != "controller":
         return ("wait", "owner merges")
     if pr.get("mergeStateStatus") not in MERGEABLE:
@@ -475,12 +508,21 @@ def act(env, task, entry, pr, action, why, cwd, store):
     return False
 
 
+def cached_required(env, cache, repo, base, cwd=None):
+    """required_checks once per (repo, base) in one pass; an unreadable answer is not cached."""
+    key = (repo, base)
+    if cache.get(key) is None:
+        cache[key] = required_checks(env, repo, base, cwd)
+    return cache[key]
+
+
 def sweep(env, owner=None):
     """One pass: close every armed, open, overdue pull request; record a merge a dead guard missed."""
     store = state_store()
     now = env.now()
     activated = activation_time(store)
     actions = []
+    rules = {}
     for task, entry in armed_entries(store, remote=True):
         if owner is not None and task.get("owner") != owner:
             continue
@@ -501,8 +543,11 @@ def sweep(env, owner=None):
                 done = record_merged(env, task, entry, pr, cwd, store,
                                      "owner" if entry["merge_mode"] == "owner" else "controller", False)
             elif pr["state"] == "OPEN":
-                done = close(env, task, entry, "owner-window" if entry["merge_mode"] == "owner" else "deadline",
-                             cwd, store, False)
+                required = cached_required(env, rules, entry["repo"], pr.get("baseRefName") or "main", cwd)
+                action, why = decide(pr, entry, required, now, authorized(entry))
+                if action != "close":
+                    continue  # in its window (extended, or the guard merges); a later pass closes it at the cap
+                done = close(env, task, entry, why, cwd, store, False)
             elif pr["state"] == "CLOSED":
                 done = record_external(env, task, entry, pr, store, False)
             else:
@@ -613,15 +658,16 @@ def open_pr(env, args):
         closed = abandon(env, repo, number, repo_dir, "the ledger record failed")
         raise ValueError("ledger record failed, pull request %s: %s" % ("closed" if closed else
                                                                         "NOT closed, close it by hand", error)) from error
-    journal(args.owner, "PR window: opened %s at %s, deadline %s; task %s" % (url, args.sha[:12], deadline,
-                                                                            task["id"]))
+    journal(args.owner, "PR window: opened %s at %s, deadline %s (cap %s while required checks run); task %s"
+            % (url, args.sha[:12], deadline, iso(epoch(pr["createdAt"]) + CAP), task["id"]))
     task_dir = store.entry_dir(task["id"])
     log = task_dir / ("pr-gate-%d.log" % number)
     pid = env.spawn([sys.executable, str(Path(__file__).resolve()), "guard", task["id"], "--url", url], str(log),
                     str(task_dir))
     store.write_artifact_text(task["id"], "pr-gate-%d.pid" % number, "%d\n" % pid)
     return {"url": url, "number": number, "created_at": pr["createdAt"], "deadline_at": deadline,
-            "close_by": iso(epoch(pr["createdAt"]) + DEADLINE - MARGIN), "guard_pid": pid, "log": str(log)}
+            "close_by": iso(epoch(pr["createdAt"]) + DEADLINE - MARGIN),
+            "cap_close_by": iso(epoch(pr["createdAt"]) + CAP - MARGIN), "guard_pid": pid, "log": str(log)}
 
 
 def p90(values):
@@ -656,10 +702,17 @@ def report(env, args):
         ledger_ties[entry.get("url")] = (task, entry)
     rows = []
     overdue = False
+    rules = {}
     for pr in listed:
         task, entry = ledger_ties.get(pr.get("url"), (None, None))
         armed = bool(entry and entry.get("deadline_at"))
         late = armed and now >= epoch(entry["deadline_at"])
+        if late and now < epoch(pr["createdAt"]) + CAP:
+            live = view(env, args.repo, pr.get("number"))
+            names = cached_required(env, rules, args.repo, (live or {}).get("baseRefName") or "main")
+            if live is not None and names is not None and extends(
+                    live.get("statusCheckRollup"), set(names) | set(entry.get("also_require") or [])):
+                late = False
         overdue = overdue or late
         rows.append({"number": pr.get("number"), "url": pr.get("url"), "branch": pr.get("headRefName"),
                      "draft": pr.get("isDraft"), "age_min": round((now - epoch(pr["createdAt"])) / 60, 1),

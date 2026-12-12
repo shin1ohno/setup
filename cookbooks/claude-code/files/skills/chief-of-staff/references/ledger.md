@@ -310,7 +310,7 @@ session.
 ## Merging
 
 Merge only with the authorization `SKILL.md` requires; this section grants none.
-A PR is a task's last step, open at most 10 minutes (owner, 2026-12-08).
+A PR is a task's last step, open at most 25 minutes (owner, 2026-12-12).
 Workers push a branch and report its head SHA, never open a PR; review and the
 full tests (with the required CI jobs' commands) run on that SHA first. Open a
 merge-ready, authorized head with:
@@ -326,16 +326,16 @@ python3 <skill-dir>/scripts/pr_gate.py open <task-id> --owner <verified-owner> \
 re-test), a file overlap with an open CoS PR (wait until it closes) and a second
 PR for the branch; it never opens a draft. Its guard merges with `--squash
 --subject "<title> (#<n>)" --match-head-commit <sha> --delete-branch` once every
-required check is COMPLETED and SUCCESS, and closes the PR, keeping the branch,
-on a red required check, a head change, DIRTY, a draft or at T+9:30; it records
-`merged` or `pr-closed` and wakes the watcher. `watch.py run` sweeps overdue PRs
-each wake. After `red`, `head-changed` or `dirty`, repair on the branch; after
-`deadline`, open one new PR for the same SHA, then report `needs-user`. Never
-reopen a closed PR.
+required check is COMPLETED and SUCCESS, and closes it, branch kept, on a red
+required check, a head change, DIRTY, a draft or at T+9:30 (T+24:30 while
+required checks run or pass); it records `merged` or `pr-closed` and wakes the
+watcher. `watch.py run` sweeps overdue PRs each wake. After `red`,
+`head-changed` or `dirty`, repair on the branch; after `deadline`, open one new
+PR for the same SHA, then report `needs-user`. Never reopen a closed PR.
 
 A PR touching `.github/workflows/` uses the owner merge window: ask the owner
-whether to open it now and merge in the web UI within 10 minutes; on yes, open
-it with `--merge-mode owner` and send the URL (the guard closes it at T+9:30).
+whether to open it now and merge in the web UI within the window; on yes, open
+it with `--merge-mode owner` and send the URL.
 Owner-gated work stays a branch until its gate says go.
 
 A merge command that fails or times out merged nothing. Cleanup, apply and every

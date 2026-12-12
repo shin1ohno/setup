@@ -178,11 +178,11 @@ ambiguous/unrecorded pane. On accept/cancel/settle/wake, run
 (Stop hook enforced; Herdr 1: procedures.md). Run
 `scripts/prune.py <task-id> --apply` after terminal closure. Never merge,
 deploy, post messages, or spend money beyond the original task's authorization
-(prior authorization remains valid). A PR is a task's last step and is open
-at most 10 minutes: open one only for a reviewed, tested, pushed head that is
-ready to merge, and only with `scripts/pr_gate.py open`, which merges it at
-green or closes it at T+9:30 with the branch kept. Never open a draft or a
-stacked PR; workers never open one. Merges, `.github/workflows/` PRs and the
+(prior authorization remains valid). A PR is a task's last step, open at most
+10 minutes (25 while required checks run): open one only for a reviewed,
+tested, pushed, merge-ready head, only with `scripts/pr_gate.py open`, which
+merges it at green or closes it, branch kept. Never open a draft or a stacked
+PR; workers never open one. Merges, `.github/workflows/` PRs and the
 merge record follow [references/ledger.md](references/ledger.md) ("Merging").
 
 ## Communication contract
