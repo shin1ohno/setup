@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 import placement
-from test_quota import legacy_new_args
+from test_quota import legacy_new_args, waive_skills_gate
 
 SCRIPT = Path(__file__).with_name("tasks.py")
 
@@ -48,7 +48,7 @@ class ConditionalReviewCheckTest(unittest.TestCase):
                 del extra[idx:idx + 2]
             args += extra
         result = subprocess.run(
-            [sys.executable, str(SCRIPT), *args],
+            [sys.executable, str(SCRIPT), *waive_skills_gate(args)],
             env=self.env,
             text=True,
             capture_output=True,

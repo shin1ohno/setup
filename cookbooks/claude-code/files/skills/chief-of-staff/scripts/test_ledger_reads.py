@@ -579,8 +579,8 @@ SCENARIOS = {
                     "            found = reads.tasks(ids, command=command)\n        except reads.Fallback:",
                     "            found = reads.tasks(ids, command=command)\n        except ZeroDivisionError:"),
     "breaker": (scenario_breaker, "ledger_client.py",
-                "if not self.breaker.allows():\n                raise ReadFallback(\"breaker\"",
-                "if False:\n                raise ReadFallback(\"breaker\""),
+                "if not breaker.allows():\n                    raise ReadFallback(\"breaker\"",
+                "if False:\n                    raise ReadFallback(\"breaker\""),
     "stale-feed": (scenario_stale_feed, "ledger_client.py", 'if cursor.get("refresh"):', "if False:"),
     "outbox": (scenario_outbox, "ledger_client.py", "if self.outbox.names() or self.outbox.parked():", "if False:"),
     # B1: the record check against task.json (a cached record served only while the file keeps its fingerprint;
@@ -676,6 +676,8 @@ class FallbackTest(unittest.TestCase):
         self.assertEqual((got["code"], got["stdout"]), (0, want["stdout"]))
         self.assertEqual((copy.read()["source"], copy.read()["missing"]), ("remote", 1), copy.read())
         self.assertIn("f" * 16, got["stdout"])
+        again = copy.run(LIST)   # the service's "unknown task" is cached: only the feed is asked
+        self.assertEqual((again["stdout"], copy.read()["missing"], copy.read()["calls"]), (want["stdout"], 1, 1))
 
 
 def watch_with_config_turning_invalid(ledger, scripts, seconds=6, broken_after=2.0):
