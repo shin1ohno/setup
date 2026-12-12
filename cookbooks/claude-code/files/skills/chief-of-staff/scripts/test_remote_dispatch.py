@@ -243,6 +243,8 @@ finally:path.write_bytes(pickle.dumps(world))
             self.workspace();self.run_block('workspace')
             world=pickle.loads(world_file.read_bytes())
             self.assertTrue(json.loads((self.local/'open-1.json').read_text())['already_open'])
+            waivers=tasks.read_task(state,identity)['attempts'][-1]['skills_gate']['waivers']
+            self.assertEqual([(w['command'],w['reason'][:14]) for w in waivers],[('bind','remote worker:')])
         creates=[c for c in world.calls if 'create' in c]
         self.assertEqual(sum(c[3:5]==['workspace','create'] for c in creates),1)
         self.assertEqual(sum(c[3:5]==['tab','create'] for c in creates),2)

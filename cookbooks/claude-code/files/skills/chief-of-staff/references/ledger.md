@@ -33,6 +33,8 @@ python3 <skill-dir>/scripts/tasks.py bind <task-id> --owner <verified-owner> --p
 python3 <skill-dir>/scripts/tasks.py worker-start <task-id> --owner <verified-owner>
 python3 <skill-dir>/scripts/tasks.py update <task-id> --owner <verified-owner> --state running \
   --note <observed-start> --evidence <observed-working-transition>
+# launch-command, bind and receive also check the brief's Skills: line and its
+# record; --skills-waiver <reason> goes on without (skills.md, "The gate").
 # After the worker's first turn, record its effective model/effort from its own log.
 python3 <skill-dir>/scripts/tasks.py observe <task-id> --owner <verified-owner> \
   --transcript <absolute-session-log> --launch-prompt <exact-launch-prompt>

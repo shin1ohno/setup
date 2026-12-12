@@ -342,8 +342,8 @@ Its brief also carries the default negative conditions and the operation limits
 in brief.md ("Reviewer brief").
 
 At every receive, run `skill_triggers.py record --task-dir <dir> --attempt
-<n>` and put its `skills:` line in the check notes; a violation fails the
-check like any criterion (references/skills.md, "Reading the record").
+<n>` and put its `skills:` line in the check notes; `receive` refuses an
+envelope without a valid record (references/skills.md, "The gate").
 
 If a criterion fails, record the specific failure and evidence, then choose an
 appropriate next attempt: actionable correction for a local defect, a different

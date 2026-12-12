@@ -789,6 +789,7 @@ class ReferenceTest(unittest.TestCase):
         self.assertIn("skill_triggers.py check --brief` exits 0 before launch", procedures)
         self.assertIn("At every receive, run `skill_triggers.py record", procedures)
         self.assertIn("write the brief with `scripts/brief.py`", procedures)
+        self.assertIn("written by `scripts/brief.py`", section)
 
 
 if __name__ == "__main__":

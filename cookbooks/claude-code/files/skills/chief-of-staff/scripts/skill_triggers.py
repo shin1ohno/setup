@@ -61,6 +61,7 @@ FIRED = ("start", "mid", "end")
 KIT_FIELDS = ("kits", "kit_reasons", "kits_sha", "kit_delivery", "kit_file", "at_trigger", "on_demand")
 STATUSES = ("used", "skipped", "missing")
 NAME_RE = r"[a-z0-9][a-z0-9/-]*"
+VERSION_RE = r"[0-9a-f]{12}-r[0-9]+"
 PAIR_RE = re.compile(r"\A(%s):([A-Za-z0-9._-]+)\Z" % NAME_RE)
 LINE_RE = re.compile(r"\ASkills: events=(\S+) owner=(\S+) declined=(\S+) also=(\S+) index=(\S+?)\. ")
 
@@ -131,17 +132,19 @@ def table(text, heading, where):
 
 
 class Overlay:
-    """The events and every classified row, with paths resolved on this host."""
+    """The events and every classified row, with paths resolved on this host.
+    `version` names a deployed pstack version; by default CURRENT does."""
 
-    def __init__(self, pstack_root=DEFAULT_PSTACK_ROOT, home="~", reference=DEFAULT_REFERENCE):
+    def __init__(self, pstack_root=DEFAULT_PSTACK_ROOT, home="~", reference=DEFAULT_REFERENCE, version=None):
         self.home = Path(os.path.abspath(os.path.expanduser(home)))
         root = Path(os.path.abspath(os.path.expanduser(pstack_root)))
-        current = root / "CURRENT"
-        if not current.is_file():
-            raise Refusal("%s is missing: the pstack cookbook is not applied" % current)
-        version = current.read_text(encoding="utf-8").strip()
-        if not re.fullmatch(r"[0-9a-f]{12}-r[0-9]+", version):
-            raise Refusal("%s does not hold a version directory name" % current)
+        if version is None:
+            current = root / "CURRENT"
+            if not current.is_file():
+                raise Refusal("%s is missing: the pstack cookbook is not applied" % current)
+            version = current.read_text(encoding="utf-8").strip()
+            if not re.fullmatch(VERSION_RE, version):
+                raise Refusal("%s does not hold a version directory name" % current)
         self.version_dir = root / version
         self.worker = self.version_dir / "cos" / "WORKER.md"
         reference = Path(reference)
@@ -648,11 +651,35 @@ def validate_report(task_dir, attempt, ov):
     return counts, v
 
 
+def record_overlay(line, pstack_root=DEFAULT_PSTACK_ROOT, home="~", reference=DEFAULT_REFERENCE):
+    """The overlay of the pstack version the brief's line names, else CURRENT's. A version applied while
+    the worker ran must not turn its record into violations."""
+    root = os.path.abspath(os.path.expanduser(pstack_root))
+    found = re.search(r"Before you start, read: %s/(%s)/cos/WORKER\.md" % (re.escape(root), VERSION_RE), line)
+    if found and Path(root, found.group(1), "cos", "CONTROLLER.md").is_file():
+        return Overlay(pstack_root, home, reference, version=found.group(1))
+    return Overlay(pstack_root, home, reference)
+
+
+def gate_waivers(task_dir, since=None):
+    """The --skills-waiver records tasks.py wrote on this task's attempts."""
+    path = task_dir / "task.json"
+    if not path.is_file() or (since and path.stat().st_mtime < since):
+        return []
+    return [{"task": task_dir.name, "attempt": attempt.get("number"), "command": w["command"], "reason": w["reason"]}
+            for attempt in json.loads(path.read_text(encoding="utf-8")).get("attempts") or []
+            for w in (attempt.get("skills_gate") or {}).get("waivers") or []]
+
+
 def stats(state_dir, ov, since=None):
-    """Per skill and event: named, used, skipped by reason, unnamed-fired; missing situations."""
+    """Per skill and event: named, used, skipped by reason, unnamed-fired; missing situations; gate waivers."""
     out = {"reports": 0, "briefs_without_report": 0, "skills": {}, "events": {}, "missing": [], "also": {},
-           "unreadable": []}
+           "waivers": [], "unreadable": []}
     for task_dir in sorted(p for p in Path(state_dir).iterdir() if p.is_dir()):
+        try:
+            out["waivers"] += gate_waivers(task_dir, since)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            out["unreadable"].append(str(task_dir / "task.json"))
         for brief in sorted(task_dir.glob("brief-*.md")):
             found = re.fullmatch(r"brief-([0-9]+)\.md", brief.name)
             if not found:
@@ -786,6 +813,7 @@ def main(argv=None):
                 print("ok: %s" % os.path.abspath(args.brief))
             return 1 if failures else 0
         if args.command == "record":
+            ov = record_overlay(brief_line(args.task_dir, args.attempt), args.pstack_root, args.home, args.reference)
             counts, violations = validate_report(args.task_dir, args.attempt, ov)
             print("skills: used %d skipped %d missing %d unnamed-fired %d stale %d violations %s" % (
                 counts.get("used", 0), counts.get("skipped", 0), counts.get("missing", 0),

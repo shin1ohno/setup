@@ -59,13 +59,34 @@ the checkout, so a changed description fails CI until its row is re-read.
    must exit 0. Exit 1 names each failed gate (one-line, recompute,
    retired-forms, events, classes, owner-scan, task-kind, index); exit 2 means
    the brief, its task directory or an overlay is unreadable. Never launch on
-   either.
+   either; `tasks.py` refuses it too (next section).
 
 Reviewer briefs carry a `Skills:` line with at least `review-diff`, plus
 `wide-impact` when the diff reaches beyond its files, or `review-no-diff` when
 there is no diff. A retry passes `--carry`: it adds the events of entries that
 fired unnamed and were used, and prints the previous `missing` situations to
 map to an event or `also=`.
+
+## The gate
+
+`tasks.py` enforces the line and the record, on every route:
+
+| Command | Refuses unless |
+|---|---|
+| `launch-command` | `<dir>/brief-<n>.md` passes the check of step 4 |
+| `bind` | the same, or `launch-command` already judged this exact brief. On the Agent route this is the first gate: a refused worker read a brief without the routing, so stop it, write the brief with `brief.py` and launch again |
+| `receive` | `<dir>/skills-report-<n>.json` passes `skill_triggers.py record` |
+
+- **Waiver.** `--skills-waiver <reason>` on the refused command lets the
+  attempt go on. The reason and the failed gates go to the attempt's
+  `skills_gate.waivers` and to the history, and `stats` lists them. It does
+  nothing when the gate passes. A waiver given at launch for a brief without
+  the line also covers `receive`, which then has nothing to record.
+- **Migration.** The gate covers tasks whose `created_at` is
+  2026-12-12T09:10:00+00:00 or later (`SKILLS_GATE_SINCE`), and only attempts
+  that a `tasks.py` with the gate reserved: `attempt` writes `skills_gate` on
+  them. Earlier tasks, and attempts that were running when the gate was
+  applied, keep the old contract.
 
 ## Reading the record
 
@@ -74,12 +95,13 @@ in `cos/WORKER.md` "Record") before its final report.
 
 - At every receive, run `skill_triggers.py record --task-dir <dir> --attempt
   <n>` and put its `skills: used ... violations [...]` line in the check
-  notes. It exits 1 on a violation: a named file without exactly one entry, a
-  skip reason outside the closed set, an owner-named skip without an inbox
-  question file, an unnamed entry on an event that does not fire its skill, a
-  used never-class skill, `missing` without `situation`, or a `line_sha`
-  that is not the brief's line. A violation fails the check like any
-  criterion.
+  notes. It reads the pstack version the line names, not `CURRENT`. It exits 1
+  on a violation: a named file without exactly one entry, a skip reason outside
+  the closed set, an owner-named skip without an inbox question file, an
+  unnamed entry on an event that does not fire its skill, a used never-class
+  skill, `missing` without `situation`, or a `line_sha` that is not the brief's
+  line. `receive` refuses the envelope on a violation;
+  ask the worker to correct its record.
 - `skill_triggers.py stats [--since <date>]` aggregates every task: per skill
   named, used, skipped by reason, unnamed-fired, stale; per event; `also=`
   uses; `missing` situations; briefs without a record. Reclassify a skill

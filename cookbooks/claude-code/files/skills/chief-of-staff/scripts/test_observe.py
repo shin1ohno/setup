@@ -1,4 +1,4 @@
-from test_quota import fixture_agent_plan, fixture_caller, legacy_new_args
+from test_quota import fixture_agent_plan, fixture_caller, legacy_new_args, waive_skills_gate
 """No worker launch: observe model/effort from synthetic Agent-tool transcripts."""
 import json
 import os
@@ -32,7 +32,7 @@ class ObserveTest(unittest.TestCase):
         if args[0] == "new":
             args += ("--linear-waiver", "Owner waived Linear for synthetic fixture")
             args += tuple(legacy_new_args(self.env['COS_STATE_DIR'], args[args.index('--owner') + 1]))
-        result = subprocess.run([sys.executable, str(SCRIPT), *args], env=self.env,
+        result = subprocess.run([sys.executable, str(SCRIPT), *waive_skills_gate(args)], env=self.env,
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
         return json.loads(result.stdout if ok else result.stderr)
