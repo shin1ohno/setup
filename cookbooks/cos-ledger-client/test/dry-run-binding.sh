@@ -8,7 +8,7 @@
 #   cookbooks/cos-ledger-client/test/dry-run-binding.sh <repo root> <mitamae binary>
 # Prints one block per scenario and a final "scenarios: N, failed: M"; exits non-zero on any failure.
 set -u
-repo=$(cd "$1" && pwd) mitamae=$2
+repo=$(cd "$1" && pwd) mitamae=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")   # absolute: scenarios run from temp dirs
 work=$(mktemp -d "${TMPDIR:-/tmp}/cos-ledger-dry.XXXXXX")
 mkdir -p "$work/fakebin"
 printf '#!/bin/sh\necho "fake aws $*" >> "%s/aws-calls.log"\nexit 1\n' "$work" > "$work/fakebin/aws"
