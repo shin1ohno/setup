@@ -728,7 +728,8 @@ puts JSON.generate(capture.configs)
             with self.assertRaisesRegex(ValueError, 'lease expired'):
                 tasks.verify_current_selection(state, expired, allow_reserved=True)
             launch = tasks.run(tasks.parser().parse_args(['launch-command', task['id'], '--owner', owner,
-                                                         '--prompt', 'fixture task']), state)
+                                                         '--prompt', 'fixture task',
+                                                         '--skills-waiver', 'synthetic fixture: no brief']), state)
             launch_file = task_dir / 'launch.json'
             launch_file.write_text(json.dumps(launch))
             shell = subprocess.Popen(['/bin/sh', '-c', 'read value'], stdin=subprocess.PIPE,

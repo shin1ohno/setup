@@ -1,4 +1,4 @@
-from test_quota import legacy_new_args
+from test_quota import legacy_new_args, skills_gate_off
 """Lifecycle selectors fail closed against a fake Herdr process and ledger."""
 import contextlib
 import io
@@ -21,6 +21,7 @@ class LifecycleTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        skills_gate_off(self)
         self.root = Path(self.temp.name)
         self.owner = '/fixture/socket#w1:p1'
         self.record = dict(id='a'*16, owner=self.owner, state='reviewing',

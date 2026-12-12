@@ -1,4 +1,4 @@
-from test_quota import fixture_caller, legacy_new_args
+from test_quota import fixture_caller, legacy_new_args, waive_skills_gate
 import tasks as task_api
 import hashlib
 """Exercise ledger guarantees through the same CLI used by both harnesses."""
@@ -46,7 +46,7 @@ class TasksTest(unittest.TestCase):
             args += ("--contract", "legacy")
         if args[0] == 'attempt' and '--route' not in args and args[args.index('--kind') + 1] == 'codex':
             args += ('--route', 'herdr1')
-        result = subprocess.run([sys.executable, str(SCRIPT), *args], env=self.env,
+        result = subprocess.run([sys.executable, str(SCRIPT), *waive_skills_gate(args)], env=self.env,
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
         return json.loads(result.stdout if ok else result.stderr)

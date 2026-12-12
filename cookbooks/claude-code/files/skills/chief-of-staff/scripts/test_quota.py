@@ -174,6 +174,19 @@ def legacy_new_args(root, owner):
             '--owner-request-ref', str(receipt), '--action-id', ident, '--workspace-mode', 'no_repository']
 
 
+def waive_skills_gate(args):
+    """Fixtures that test other rules write no brief: waive the Skills gate (test_skills_gate.py tests it)."""
+    gated = args[0] in {'launch-command', 'bind', 'receive'}
+    return (*args, '--skills-waiver', 'synthetic fixture: no brief') if gated else tuple(args)
+
+
+def skills_gate_off(case):
+    """The same for a suite that calls tasks.run in process: for this test its tasks predate the gate.
+    Not a mock patch, because test_worker_placement calls patch.stopall in the middle of a test."""
+    case.addCleanup(setattr, tasks, 'SKILLS_GATE_SINCE', tasks.SKILLS_GATE_SINCE)
+    tasks.SKILLS_GATE_SINCE = '9999-12-31T00:00:00+00:00'
+
+
 def fixture_caller(directory, owner, route=None, **changes):
     """Write a caller-context stand-in proving `owner`; return its path for COS_CALLER_CONTEXT."""
     route = route or ('hc' if owner.startswith('hc:') else 'herdr1')
