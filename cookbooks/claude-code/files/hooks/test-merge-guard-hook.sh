@@ -18,9 +18,26 @@
 # aliases, REST and GraphQL merges are found; data mentions and other gh
 # calls are not. Every case asserts stdout is empty (the hook never prints a
 # permission decision) and that the hook never ran a merge itself.
+#
+# The "review fixes" section pins the SH1-710 review findings (task
+# e685d344655a4402): K1 text that only mentions gh pr merge in an argument
+# (inbox.py --text, claude -p, codex exec, hc send, pr_gate.py --title) is
+# not a merge; S1 `--help=false` / `--disable-auto=false` are merges; S2 gh's
+# quoted YAML shell aliases and the command's GH_CONFIG_DIR; S3 xargs / find
+# -exec appending arguments; S4 the PR read is the PR merged (directory,
+# selector, set-default, clone, branch change); S5 SIGTERM exits 2 and kills
+# the gh child, a TERM-ignoring gh gets KILL inside the budget, and the
+# registration carries no onFailure: block; S6 empty rollup, queued re-run,
+# ruleset workflows rule; S7 --auto checks only (b) and (d); nits N1, N2,
+# N5, N6.
 
 set -u
 umask 022
+
+# The whole suite is one { ...; } block, so bash has read all of it before
+# the first case runs: an edit to this file during a run cannot shift bash
+# onto a case list and execute its commands with the real PATH.
+{
 
 HOOKS=${1:?usage: test-merge-guard-hook.sh <hooks dir>}
 HOOK="$(cd "$HOOKS" && pwd)/merge-guard.rb"
@@ -35,19 +52,28 @@ fail=0
 cat > "$FAKEBIN/gh" <<'FAKE'
 #!/bin/bash
 # Fake gh: answers from $FAKE_GH_DIR/<key>[.<n>].out, exit code <key>.rc,
-# stderr <key>.err, delay <key>.sleep; logs every argv to calls.log.
+# stderr <key>.err, delay <key>.sleep (TERM ignored with <key>.ignoreterm,
+# pid in <key>.pid); logs every argv to calls.log and its cwd to cwd.log; an
+# alias list under GH_CONFIG_DIR answers from $GH_CONFIG_DIR/alias.out.
 d="${FAKE_GH_DIR:?}"
 printf '%s%s\n' "${GH_HOST:+[GH_HOST=$GH_HOST] }" "$*" >> "$d/calls.log"
+printf '%s | %s\n' "$PWD" "$*" >> "$d/cwd.log"
 case "$1 $2" in
   "pr view")
     key=view
     for a in "$@"; do [ "$a" = mergeStateStatus ] && key=view-mss; done ;;
   "pr list") key=list ;;
   "api graphql") key=graphql ;;
-  "alias list") key=alias ;;
+  "alias list")
+    key=alias
+    if [ -n "${GH_CONFIG_DIR:-}" ] && [ -f "$GH_CONFIG_DIR/alias.out" ]; then
+      printf '%s' "$(<"$GH_CONFIG_DIR/alias.out")"
+      exit 0
+    fi ;;
   api*)
     case "$*" in
       *rules/branches/*) key=rules ;;
+      *contents/.github/workflows*) key=contents ;;
       */branches/*) key=branch ;;
       *) key=other ;;
     esac ;;
@@ -59,7 +85,11 @@ c=$((c + 1))
 printf '%s\n' "$c" > "$d/$key.count"
 f="$d/$key.$c.out"
 [ -f "$f" ] || f="$d/$key.out"
-[ -f "$d/$key.sleep" ] && /bin/sleep "$(<"$d/$key.sleep")"
+if [ -f "$d/$key.sleep" ]; then
+  [ -f "$d/$key.ignoreterm" ] && trap '' TERM
+  printf '%s\n' "$$" > "$d/$key.pid"
+  /bin/sleep "$(<"$d/$key.sleep")"
+fi
 [ -f "$d/$key.err" ] && printf '%s\n' "$(<"$d/$key.err")" >&2
 [ -f "$f" ] && printf '%s' "$(<"$f")"
 rc=0
@@ -92,7 +122,8 @@ scenario() {
   printf '[]' > "$S/list.out"
   threads_json '{"isResolved":true,"path":"a.rb"}' > "$S/graphql.out"
   # shellcheck disable=SC2016 # gh's own $1 placeholder, kept literal
-  printf 'co: pr checkout\nm: pr merge --squash\nsm: !gh pr merge "$1" --admin\n' > "$S/alias.out"
+  # The YAML gh 2.46 `gh alias list` prints: a shell alias is single-quoted.
+  printf 'co: pr checkout\nm: pr merge --squash\nsm: '"'"'!gh pr merge "$1" --admin'"'"'\n' > "$S/alias.out"
   : > "$S/calls.log"
 }
 
@@ -126,9 +157,21 @@ check() {
   shift
   if "$@"; then ok "$name"; else RC=-; ERR=$(<"$S/calls.log"); ng "$name"; fi
 }
+# shellcheck disable=SC2329 # called through check "$@"
 logged() { grep -q "$1" "$S/calls.log"; }
+# shellcheck disable=SC2329 # called through check "$@"
 not_logged() { ! grep -q "$1" "$S/calls.log"; }
+# shellcheck disable=SC2329 # called through check "$@"
 count_is() { [ "$(grep -c "$1" "$S/calls.log")" -eq "$2" ]; }
+# The registration this suite pins: merge-guard.rb in settings.json without
+# onFailure (the settings file is found from the hooks dir).
+# shellcheck disable=SC2329 # called through check "$@"
+not_grep_settings() {
+  local settings
+  settings="$(cd "$HOOKS/.." && pwd)/settings.json"
+  [ -f "$settings" ] || return 0
+  "$RUBY" -rjson -e 'h = JSON.parse(File.read(ARGV[0]))["hooks"]["PreToolUse"].flat_map { |m| m["hooks"] }.find { |x| x["command"].to_s.include?("merge-guard.rb") }; exit(h && !h.key?("onFailure") ? 0 : 1)' "$settings"
+}
 
 # Invariants of every run: nothing on stdout (no permission decision), and
 # the hook itself never ran a merge or a write.
@@ -339,7 +382,7 @@ echo '== refused outright or for an unknowable target'
 scenario outright
 expect_refuse 'GraphQL mergePullRequest refused' "gh api graphql -f query='mutation{mergePullRequest(input:{pullRequestId:\"x\"}){clientMutationId}}'" 'GraphQL mergePullRequest'
 expect_refuse 'shell gh alias that merges refused' 'gh sm 42' "gh alias 'sm'"
-expect_refuse 'xargs supplying the PR refused' 'echo 42 | xargs gh pr merge -R o/r' 'surrounding command may supply one'
+expect_refuse 'xargs supplying the PR refused' 'echo 42 | xargs gh pr merge -R o/r' 'can append'
 # shellcheck disable=SC2016 # the hook must see the unexpanded variable
 expect_refuse 'unknown directory and no -R refused' 'cd "$UNSET_DIR_X" && gh pr merge 42' 'cannot tell which repository'
 expect_refuse 'nested string with no -R refused' "flock /tmp/l -c 'gh pr merge 42'" 'cannot tell which repository'
@@ -380,6 +423,15 @@ grep -rn "gh pr merge" docs/
 git commit -m "docs: explain gh pr merge 42"
 gh pr create --title t --body "then run gh pr merge 42 --squash"
 gh issue comment 5 --body "merge with: gh pr merge 42"
+python3 /x/pr_gate.py open 53fa --owner o --branch feat/merge-guard-hook --title 'claude-code: add merge-guard PreToolUse hook for gh pr merge guards' --body-file /tmp/b.md
+python3 /x/inbox.py post --task-dir /x --task-id t --attempt 1 --nonce n --kind done --text 'hook refuses gh pr merge 42 when guard (d) fails'
+python3 /x/inbox.py post --text 'gh pr merge 42 は guard (d) で拒否されました'
+python3 /x/tasks.py note t --text 'next: gh pr merge 42 --squash after review'
+claude -p 'Review whether gh pr merge 42 would pass the guards'
+codex exec 'check: gh pr merge 42 needs green checks'
+hc send t4x 'please run gh pr merge 42 -R o/r'
+ruby -e 'puts ARGV' 'gh pr merge 42'
+mkdir -p '/tmp/gh pr merge notes'
 echo "unterminated
 CASES
 if grep -q . "$S/calls.log" && grep -vq '^alias list' "$S/calls.log"; then
@@ -388,5 +440,135 @@ else
   ok 'non-merge commands make no guard gh call'
 fi
 
+echo '== review fixes (SH1-710 review e685d344655a4402)'
+echo '-- S1: a boolean flag with a false value is still a merge'
+scenario s1
+threads_json '{"isResolved":false,"path":"x.rb"}' > "$S/graphql.out"
+expect_refuse 'S1: --help=false is a merge' 'gh pr merge 42 -R o/r --squash --help=false' 'guard (d)'
+expect_refuse 'S1: --disable-auto=false is a merge' 'gh pr merge 42 -R o/r --disable-auto=false' 'guard (d)'
+expect_refuse 'S1: --disable-auto=0 is a merge' 'gh pr merge 42 -R o/r --disable-auto=0' 'guard (d)'
+expect_allow 'S1: --disable-auto=true is not a merge' 'gh pr merge 42 -R o/r --disable-auto=true'
+scenario s1b
+printf '[{"number":43}]' > "$S/list.out"
+expect_refuse 'S1: --delete-branch=true runs guard (b)' "$M --delete-branch=true" 'guard (b)'
+expect_allow 'S1: -d=false skips guard (b)' "$M -d=false"
+
+echo '-- S2: gh aliases as real gh resolves them'
+scenario s2
+threads_json '{"isResolved":false,"path":"x.rb"}' > "$S/graphql.out"
+expect_refuse "S2: shell alias in gh's quoted YAML form refused" 'gh sm 42' "gh alias 'sm'"
+mkdir -p "$T/altcfg"
+printf 'zz: pr merge --squash\n' > "$T/altcfg/alias.out"
+expect_refuse "S2: alias from the command's GH_CONFIG_DIR" "GH_CONFIG_DIR=$T/altcfg gh zz 42 -R o/r" 'guard (d)'
+expect_refuse 'S2: GH_CONFIG_DIR that is not a static absolute path refused' 'GH_CONFIG_DIR=cfg gh zz 42 -R o/r' 'not a static absolute path'
+expect_allow 'S2: GH_CONFIG_DIR with a builtin command needs no alias lookup' "GH_CONFIG_DIR=$T/altcfg gh pr view 42"
+scenario s2-yaml
+printf 'a: [unclosed\n' > "$S/alias.out"
+expect_refuse 'S2: alias list that is not YAML refused' 'gh zz 42' 'not YAML'
+
+echo '-- S3: a command that can append arguments'
+scenario s3
+expect_refuse 'S3: xargs appending --delete-branch' 'echo --delete-branch | xargs gh pr merge 42 -R o/r --squash' 'can append'
+expect_refuse 'S3: xargs appending -R' 'echo -R evil/r | xargs gh pr merge 42 -R o/r' 'can append'
+expect_refuse 'S3: xargs supplying the whole subcommand' 'echo pr merge 42 -R o/r | xargs gh' 'run gh directly'
+expect_refuse 'S3: find -exec' 'find . -name x -exec gh pr merge 42 -R o/r \;' 'can append'
+expect_allow 'S3: xargs with a non-merge gh command' 'echo 42 | xargs gh pr view'
+
+echo '-- S4: the PR checked is the PR merged'
+scenario s4
+mkdir -p "$T/repo"
+expect_refuse 'S4: gh repo set-default before a merge without -R' 'gh repo set-default evil/r && gh pr merge 42 --squash' 're-points the repository'
+expect_refuse 'S4: git clone into a new directory' "git clone https://github.com/evil/r $T/new && cd $T/new && gh pr merge 42" 're-points the repository'
+expect_refuse 'S4: directory that does not exist yet' "cd $T/not-yet && gh pr merge 42" 'does not exist'
+expect_refuse 'S4: branch change before a merge with no PR named' "cd $T/repo && git checkout other && gh pr merge --squash" 'changes branch'
+expect_allow 'S4: set-default with -R on the merge' 'gh repo set-default o/r && gh pr merge 42 -R o/r'
+for sel in 42 feat/x ''; do
+  scenario "s4-sel-${sel//\//-}"
+  expect_allow "S4: selector '${sel:-none}' read in the merge's directory" "cd $T/repo && gh pr merge $sel --squash"
+  if grep -q "^$T/repo | pr view ${sel:+$sel }--json" "$S/cwd.log"; then ok "S4: pr view ran in $T/repo with selector '${sel:-none}'"; else RC=-; ERR=$(<"$S/cwd.log"); ng "S4: pr view ran in $T/repo with selector '${sel:-none}'"; fi
+done
+scenario s4-url
+expect_allow 'S4: URL selector needs no directory' "flock /tmp/l -c 'gh pr merge https://github.com/o/r/pull/42'"
+check 'S4: URL selector passed to pr view' logged '^pr view https://github.com/o/r/pull/42 --json'
+scenario s4-repo
+expect_allow 'S4: -R passed to pr view' 'gh pr merge 42 -R o/r'
+check 'S4: -R passed to pr view' logged '^pr view 42 -R o/r --json'
+
+echo '-- S5: a signal or a hung gh never fails open'
+scenario s5-term
+echo 30 > "$S/graphql.sleep"
+payload "$M" > "$T/payload.json"
+env -i HOME="$T/home" PATH="$FAKEBIN" FAKE_GH_DIR="$S" MERGE_GUARD_UNKNOWN_TRIES=1 MERGE_GUARD_BUDGET=50 TMPDIR="$T" \
+  "$RUBY" -E UTF-8 "$HOOK" < "$T/payload.json" > "$T/out" 2> "$T/err" &
+hp=$!
+for _ in $(seq 50); do [ -f "$S/graphql.pid" ] && break; /bin/sleep 0.1; done
+kill -TERM "$hp"
+wait "$hp"
+RC=$?
+OUT=$(<"$T/out"); ERR=$(<"$T/err")
+if [ "$RC" -eq 2 ] && printf '%s' "$ERR" | grep -q 'stopped by SIGTERM' && [ -z "$OUT" ]; then ok 'S5: SIGTERM during a gh call exits 2'; else ng 'S5: SIGTERM during a gh call exits 2'; fi
+/bin/sleep 0.3
+if [ -f "$S/graphql.pid" ] && ! kill -0 "$(<"$S/graphql.pid")" 2> /dev/null; then ok 'S5: the gh child is killed with the hook'; else RC=-; ng 'S5: the gh child is killed with the hook'; kill -KILL "$(<"$S/graphql.pid")" 2> /dev/null; fi
+scenario s5-ignore
+echo 60 > "$S/graphql.sleep"; : > "$S/graphql.ignoreterm"
+start=$(date +%s)
+BUDGET=3 expect_refuse 'S5: a gh that ignores TERM is killed at the timeout' "$M" 'guard (d) could not be verified' 'timed out'
+took=$(( $(date +%s) - start ))
+if [ "$took" -le 10 ]; then ok "S5: refused within the budget (${took}s, not the 60 s gh sleep)"; else RC=-; ng "S5: refused within the budget (${took}s)"; fi
+if [ -f "$S/graphql.pid" ] && ! kill -0 "$(<"$S/graphql.pid")" 2> /dev/null; then ok 'S5: the TERM-ignoring gh got KILL'; else RC=-; ng 'S5: the TERM-ignoring gh got KILL'; kill -KILL "$(<"$S/graphql.pid")" 2> /dev/null; fi
+check 'S5: hook registered without onFailure: block (a broken ruby must not stop every Bash call)' \
+  not_grep_settings
+
+echo '-- S6: guard (a) holes'
+scenario s6-empty
+: > "$S/rules.out"; printf '{"name":"main","protected":false}' > "$S/branch.out"; view_json CLEAN '' > "$S/view.out"
+expect_refuse 'S6: empty rollup, no required check, CI present' "$M" 'guard (a)' 'no check has reported yet'
+scenario s6-noci
+: > "$S/rules.out"; printf '{"name":"main","protected":false}' > "$S/branch.out"; view_json CLEAN '' > "$S/view.out"
+echo 1 > "$S/contents.rc"; echo 'gh: Not Found (HTTP 404)' > "$S/contents.err"
+expect_allow 'S6: empty rollup in a repository without .github/workflows' "$M"
+scenario s6-cierr
+: > "$S/rules.out"; printf '{"name":"main","protected":false}' > "$S/branch.out"; view_json CLEAN '' > "$S/view.out"
+echo 1 > "$S/contents.rc"; echo 'HTTP 502' > "$S/contents.err"
+expect_refuse 'S6: CI presence that cannot be read refuses' "$M" 'guard (a) could not be verified'
+scenario s6-queued
+view_json CLEAN "$CHECK_OK"',{"__typename":"CheckRun","name":"lint","status":"QUEUED","conclusion":"","startedAt":null,"completedAt":null},'"$STATUS_OK" > "$S/view.out"
+expect_refuse 'S6: a queued re-run (no timestamps) is the newest run' "$M" 'guard (a)' "'lint' is QUEUED"
+scenario s6-workflows
+printf '%s\n%s\n' '{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"lint"}]}}' '{"type":"workflows","parameters":{"workflows":[{"path":".github/workflows/req.yml","repository_id":1}]}}' > "$S/rules.out"
+expect_refuse 'S6: a ruleset workflows rule makes every check required' "$M --admin" 'guard (a)' 'a ruleset requires workflows' "'extra' is FAILURE"
+scenario s6-unnamed
+: > "$S/rules.out"; printf '{"name":"main","protected":false}' > "$S/branch.out"
+printf '{"number":42,"url":"https://github.com/o/r/pull/42","state":"OPEN","headRefName":"feat/x","baseRefName":"main","mergeStateStatus":"CLEAN","statusCheckRollup":[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"FAILURE"}]}' > "$S/view.out"
+expect_refuse 'N6: a failing check with no name' "$M" 'guard (a)' 'unnamed check'
+scenario s6-rulestr
+printf '%s\n' '"Not Found"' > "$S/rules.out"
+expect_refuse 'N6: a rules line that is not an object' "$M" 'guard (a) could not be verified'
+
+echo '-- S7: --auto checks only (b) and (d)'
+scenario s7
+view_json BLOCKED '{"__typename":"CheckRun","name":"lint","status":"IN_PROGRESS","conclusion":""}' > "$S/view.out"
+expect_allow 'S7: --auto while required checks run' 'gh pr merge 42 -R o/r --auto --squash'
+check 'S7: --auto reads no required checks (guard (a) is GitHub'"'"'s)' not_logged 'rules/branches'
+scenario s7-d
+threads_json '{"isResolved":false,"path":"x.rb"}' > "$S/graphql.out"
+expect_refuse 'S7: --auto with an unresolved thread' 'gh pr merge 42 -R o/r --auto' 'guard (d)'
+scenario s7-b
+printf '[{"number":43}]' > "$S/list.out"
+expect_refuse 'S7: --auto with a stacked PR and --delete-branch' 'gh pr merge 42 -R o/r --auto -d' 'guard (b)'
+
+echo '-- nits: N2 (auto-merge mutation, heredoc query), N1 (git -c alias), N5 (alias lookup in the budget)'
+scenario nits
+expect_refuse 'N2: GraphQL enablePullRequestAutoMerge refused' "gh api graphql -f query='mutation{enablePullRequestAutoMerge(input:{pullRequestId:\"x\"}){clientMutationId}}'" 'enablePullRequestAutoMerge'
+expect_refuse 'N1: GraphQL mutation in a heredoc read with query=@-' "gh api graphql -F query=@- <<'EOF'
+mutation{mergePullRequest(input:{pullRequestId:\"x\"}){clientMutationId}}
+EOF" 'GraphQL mergePullRequest'
+expect_refuse 'N1: git -c alias running gh pr merge' "git -c alias.m='!gh pr merge 42 -R o/r' m" 'git alias'
+scenario n5
+echo 5 > "$S/alias.sleep"
+BUDGET=2 expect_refuse 'N5: alias lookup counts against the time budget' 'gh zz 42 -R o/r' 'timed out'
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
+exit
+}

@@ -1,5 +1,24 @@
 # TODO
 
+## pr_gate.py merges without guards (b) and (d), outside the merge-guard hook (Medium)
+
+- **Failure class**: a merge path that the receiving guard cannot see.
+  `pr_gate.py guard` (cookbooks/claude-code/files/skills/chief-of-staff/scripts/pr_gate.py,
+  the `gh pr merge ... --delete-branch` subprocess near line 500) runs gh from
+  Python, so the PreToolUse(Bash) hook merge-guard.rb never fires for the
+  controller's own merges. Its `decide` checks required checks and a
+  MERGEABLE state (guards a and c) but not stacked PRs on the head branch
+  (guard b, which `--delete-branch` makes destructive) nor unresolved review
+  threads (guard d). Found by the SH1-710 adversarial review (task
+  e685d344655a4402, finding S8).
+- **Why**: owner decision SH1-707 mechanises guards (a)-(d); the controller's
+  merges, the most frequent ones, still rely on prose for (b) and (d).
+- **First step**: make `pr_gate.py decide` run the same (b) and (d) logic as
+  merge-guard.rb (`gh pr list --base <head> --state open` and the
+  reviewThreads GraphQL query of docs/git-commit-detail.md#pr-review-comment-fetch),
+  with a fake-gh test for each, or have it call `MergeGuard.check` through a
+  small Ruby entry point.
+
 ## es env regeneration stops on the missing elastalert-password (Medium)
 
 - **Failure class**: a role or script lists a secret that was never created in
