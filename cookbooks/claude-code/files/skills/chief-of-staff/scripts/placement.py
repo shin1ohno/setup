@@ -1605,6 +1605,12 @@ def document_shape(value):
     return copy.deepcopy(value)
 
 
+def empty_tab(tab):
+    """A tab whose row lost its only leaf: the tab stayed in the document, the pane did not (review N2)."""
+    root = tab.get('root')
+    return isinstance(root, dict) and root.get('type') == 'row' and root.get('children') == []
+
+
 def owned_tab(tab):
     root = tab.get('root', {})
     children = root.get('children', [])
@@ -1944,7 +1950,10 @@ class Hc:
             value['spaces'].append(space)
         else:
             space = spaces[0]
+        receipted_tabs = {m.get('tab_id') for m in known.values()}
         for tab in space['tabs']:
+            if empty_tab(tab) and tab['id'] in receipted_tabs:
+                continue  # an own tab that lost its pane; its own publication refills it
             pid, address = owned_tab(tab)
             existing = known.get(address)
             if not existing or existing['tab_id'] != tab['id']:
@@ -1961,11 +1970,16 @@ class Hc:
             tab['name'] = member['label']
             member['doc_pane'] = pid
         else:
-            if any(t['id'] == member['tab_id'] for s in value['spaces'] for t in s['tabs']):
+            leaf = dict(id=member['doc_pane'], type='block', content=dict(terminal=member['pane']))
+            emptied = [t for t in space['tabs'] if t['id'] == member['tab_id'] and empty_tab(t)]
+            if emptied:
+                emptied[0]['root']['children'] = [leaf]
+                emptied[0]['name'] = member['label']
+            elif any(t['id'] == member['tab_id'] for s in value['spaces'] for t in s['tabs']):
                 raise ValueError('tab ID holds a different terminal')
-            tab = dict(id=member['tab_id'], name=member['label'], root=dict(id=member['tab_id'], type='row',
-                children=[dict(id=member['doc_pane'], type='block', content=dict(terminal=member['pane']))]))
-            space['tabs'].append(tab)
+            else:
+                space['tabs'].append(dict(id=member['tab_id'], name=member['label'],
+                                          root=dict(id=member['tab_id'], type='row', children=[leaf])))
         space['name'] = space_name(group)
         if len(compact(value).encode()) > DOC_LIMIT:
             raise ValueError('document exceeds 1 MiB')
@@ -2071,6 +2085,9 @@ class Hc:
 
 
 SHORT_TITLE_LIMIT = 30
+# The controller-title part of a space name (review N4): the title is whatever the controller
+# terminal's program set, so it is cut like a tab title, only longer.
+SPACE_TITLE_LIMIT = 40
 TASK_KIND_WORDS = ('build', 'plan', 'ops', 'research', 'review', 'helper')
 
 
@@ -2088,8 +2105,11 @@ def display_text(value):
 
 
 def worker_space_name(title, controller):
-    """`Workers · <controller title>`, or `Workers · <controller address>` when the title is empty."""
-    return 'Workers · ' + (display_text(title) or controller)
+    """`Workers · <controller title>`, or `Workers · <controller address>` when the title is empty.
+
+    The title part keeps at most SPACE_TITLE_LIMIT characters, cut at a word (short_title).
+    """
+    return 'Workers · ' + (short_title(display_text(title), SPACE_TITLE_LIMIT) or controller)
 
 
 def space_name(group):
@@ -2116,8 +2136,26 @@ def worker_role(task, helper):
     return task.get('task_kind') if task.get('task_kind') in {'review', 'plan'} else 'build'
 
 
+def helper_number(task, helper):
+    """The 1-based position of a helper record among every helper of the task, attempts in order.
+
+    Helper ordinals restart with each attempt, so the position, not the ordinal, tells the tabs of
+    one task apart (review N5). A record not found in the task counts by its ordinal.
+    """
+    found = [h for attempt in task.get('attempts', []) for h in attempt.get('helpers', [])]
+    for index, record in enumerate(found):
+        if record is helper:
+            return index + 1
+    return helper.get('ordinal') or 1
+
+
 def worker_tab_name(task, helper):
-    """`<Linear ID> <short title> · <role>`: the hc tab name of a new worker or helper allocation."""
+    """`<Linear ID> <short title> · <role>`: the hc tab name of a new worker or helper allocation.
+
+    helper is the helper's ledger record, or None for a worker.
+
+    The second and later helper tabs of one task end in ` #<n>` (helper_number).
+    """
     linear = display_text((task.get('linear') or {}).get('child')) or str(task['id'])[:8]
     topic = display_text(task.get('topic'))
     prefix = re.match(r'(\w+)\s*:\s*', topic)
@@ -2125,7 +2163,9 @@ def worker_tab_name(task, helper):
         topic = topic[prefix.end():]
     topic = re.sub(r'\(\s*' + re.escape(linear) + r'\s*\)|\b' + re.escape(linear) + r'\b', ' ', topic)
     title = short_title(' '.join(topic.replace('()', ' ').split()))
-    return ' '.join(part for part in (linear, title) if part) + ' · ' + worker_role(task, helper)
+    name = ' '.join(part for part in (linear, title) if part) + ' · ' + worker_role(task, helper)
+    number = helper_number(task, helper) if helper else 1
+    return name + (' #%d' % number if number > 1 else '')
 
 
 def document_visibility(document, group, member):
@@ -2496,6 +2536,20 @@ def relocated(backend, member, item):
     return item.get('workspace_id') != member['workspace_id'] or item.get('tab_id') != member['tab_id']
 
 
+def layout_drift(group):
+    """The drift a ready hc group records when only its space left the herdr-app document (review N1).
+
+    group-reconcile republishes such a group instead of asking for the displaced-generation
+    reconciliation, which needs every member's attempt to be settled first.
+    """
+    return dict(reason='layout-absent', workspace_id=group['workspace_id'])
+
+
+def republish_command(group):
+    return ('tasks.py group-reconcile --owner %s --hc-session %s --group-key %s --generation %s --evidence <file>'
+            % (group['creator_owner'], group['target']['session'], group['key'], group['generation']))
+
+
 def reconcile_group(root, registry, group, backend, inventory):
     if (group.get('key') != group_key(group['creator_owner'], group['target'])
             or group['target'] != backend.target):
@@ -2516,9 +2570,19 @@ def reconcile_group(root, registry, group, backend, inventory):
         raise
     if group['workspace_id'] not in inventory['spaces']:
         live = [backend.locate(m, inventory) for m in [group['anchor'], *group['members']] if m.get('pane')]
+        was_ready = group['state'] == 'ready'
         group['state'] = 'displaced' if any(live) else 'missing'
+        if group['state'] == 'displaced' and was_ready and isinstance(backend, Hc):
+            # Only the layout is gone: the live terminals never moved, so group-reconcile may
+            # put the space back (layout_drift). Any other displacement keeps its own record.
+            group['drift'] = layout_drift(group)
+        elif group['state'] == 'missing' and group.get('drift') == layout_drift(group):
+            group.pop('drift')
         save_registry(root, registry)
         if group['state'] == 'displaced':
+            if group.get('drift') == layout_drift(group) and not group.get('reconciliation'):
+                raise ValueError('group layout is absent but native members are live; republish it: '
+                                 + republish_command(group))
             raise ValueError('group layout is absent but native members are live')
         return 'missing'
     if anchor is None:
@@ -2527,7 +2591,15 @@ def reconcile_group(root, registry, group, backend, inventory):
         raise ValueError('anchor is missing or replaced')
     if isinstance(backend, Hc):
         known = {m.get('pane'): m for m in [group['anchor'], *group['members']] if m.get('pane')}
+        own_tabs = {m.get('tab_id'): m for m in known.values()}
         for tab in inventory['spaces'][group['workspace_id']]['tabs']:
+            if empty_tab(tab) and tab['id'] in own_tabs:
+                owner = own_tabs[tab['id']]
+                if (inventory['terminals'].get(owner['pane']) or {}).get('state') == 'live':
+                    raise ValueError('own tab %s lost the pane of its live terminal %s; republish it: %s'
+                                     % (tab['id'], owner['pane'], republish_command(group)))
+                raise ValueError('own tab %s lost its pane and terminal %s is not live; remove the empty '
+                                 'tab in the app, then run worker-open again' % (tab['id'], owner['pane']))
             _, address = owned_tab(tab)
             if address not in known or known[address]['tab_id'] != tab['id']:
                 raise ValueError('foreign/unreceipted tab in owned space')
@@ -2558,6 +2630,8 @@ def reconcile_group(root, registry, group, backend, inventory):
             save_registry(root, registry)
             raise ValueError('live member was moved; preserve original binding')
     if group['state'] == 'displaced':
+        if layout_displaced(group):
+            raise ValueError('group was displaced only by its absent layout; republish it: ' + republish_command(group))
         raise ValueError('displaced group needs explicit reconciliation')
     return 'ready'
 
@@ -3712,7 +3786,7 @@ def open_allocation(root, task, args, save_task):
             agent_name=(record.get('agent') or ('cos-h-'+secrets.token_hex(8))) if helper else attempt['agent'],
             kind=record['kind'])
         if isinstance(backend, Hc):
-            member['label'] = worker_tab_name(task, helper)
+            member['label'] = worker_tab_name(task, record if helper else None)
         if launch_binding:
             member['launch_binding'] = launch_binding
         record['placement'] = member
@@ -5292,11 +5366,17 @@ def visibility_report(root, args):
                      workspace_id=group.get('workspace_id'), space_name=space_name(group),
                      space_present=bool(spaces), document_space_name=spaces[0].get('name') if spaces else None,
                      members=members)
-        if group['state'] == 'ready' and any(item['group_key'] == key for item in missing):
+        if (group['state'] == 'ready' or layout_displaced(group)) and any(item['group_key'] == key for item in missing):
             entry['next'] = ('tasks.py group-reconcile --owner %s --hc-session %s --group-key %s --generation %s '
                              '--evidence <file>' % (args.owner, backend.target['session'], key, group['generation']))
         groups.append(entry)
     return dict(read_only=True, owner=args.owner, target=backend.target, groups=groups, missing=missing)
+
+
+def layout_displaced(group):
+    """Whether the group's only displacement is its absent layout (layout_drift), never reconciled."""
+    return (group.get('state') == 'displaced' and not group.get('reconciliation')
+            and group.get('drift') == layout_drift(group))
 
 
 def republish_group(root, registry, group, backend, args):
@@ -5304,9 +5384,17 @@ def republish_group(root, registry, group, backend, args):
 
     The writes are worker-open's: Hc.publish (version-checked doc.set, three conflict rereads, readback),
     then a fresh inventory must show every republished allocation. Nothing is run, killed or moved.
+
+    A group displaced only because its space left the document (layout_displaced, review N1) is
+    republished the same way. It returns to ready only when every reconcile_group check passes on
+    the fresh inventory; until then the registry keeps it displaced with its layout drift, or with
+    the displacement reconcile_group found.
     """
     if group['target'] != backend.target or group['generation'] != args.generation:
         raise ValueError('republication requires this exact ready target/generation')
+    displaced = layout_displaced(group)
+    if group['state'] != 'ready' and not displaced:
+        raise ValueError('republication requires a ready group or one displaced only by its absent layout')
     evidence = Path(args.evidence)
     if not evidence.is_absolute() or not evidence.is_relative_to(Path(root)):
         raise ValueError('reconciliation evidence must be a contained absolute regular artifact')
@@ -5340,9 +5428,13 @@ def republish_group(root, registry, group, backend, args):
         seen = document_visibility(inventory['document'], group, member)
         if not all(seen.values()):
             absent.append((member, seen))
-    if not absent:
+    if not absent and not displaced:
         return dict(reconciled=True, republished=[], skipped=skipped, group_key=group['key'],
                     generation=group['generation'])
+    if not absent:
+        restored = restore_layout_displaced(root, registry, group, backend, args, inventory, None)
+        return dict(reconciled=True, republished=[], skipped=skipped, group_key=group['key'],
+                    generation=group['generation'], restored=restored)
     publications = []
     for member, seen in absent:
         publications.append(dict(allocation_id=member['allocation_id'], before=seen,
@@ -5360,8 +5452,36 @@ def republish_group(root, registry, group, backend, args):
     record = dict(id=identity, path=str(path), sha256=hashlib.sha256(read_bytes(path)).hexdigest())
     group.setdefault('republications', []).append(record)
     save_registry(root, registry)
-    return dict(reconciled=True, republished=[item['allocation_id'] for item in publications], skipped=skipped,
-                group_key=group['key'], generation=group['generation'], receipt=record)
+    result = dict(reconciled=True, republished=[item['allocation_id'] for item in publications], skipped=skipped,
+                  group_key=group['key'], generation=group['generation'], receipt=record)
+    if displaced:
+        result['restored'] = restore_layout_displaced(root, registry, group, backend, args, backend.inventory(), record)
+    return result
+
+
+def restore_layout_displaced(root, registry, group, backend, args, inventory, record):
+    """Return a layout-displaced group to ready once its space is back (republish_group).
+
+    Every reconcile_group check runs on the given inventory. A refusal that records no displacement
+    of its own leaves the group displaced with its layout drift, so group-reconcile can run again.
+    """
+    drift = group.pop('drift')
+    group['state'] = 'ready'
+    try:
+        state = reconcile_group(root, registry, group, backend, inventory)
+    except ValueError:
+        if group['state'] == 'ready':
+            group['state'], group['drift'] = 'displaced', drift
+            save_registry(root, registry)
+        raise
+    if state != 'ready':
+        raise ValueError('group layout is gone; the next allocation opens a new generation')
+    restoration = dict(at=datetime.now(timezone.utc).isoformat(), owner=args.owner, drift=drift)
+    if record:
+        restoration['republication'] = record['id']
+    group.setdefault('restorations', []).append(restoration)
+    save_registry(root, registry)
+    return restoration
 
 
 def reconcile_container(root,args):
@@ -5376,7 +5496,7 @@ def reconcile_container(root,args):
     group=registry['groups'].get(args.group_key)
     if not group or group['creator_owner']!=args.owner or args.group_key!=group['key'] or group['key']!=group_key(args.owner,backend.target):
         raise ValueError('only the verified creator/controller can reconcile this group')
-    if group['state']=='ready' and isinstance(backend,Hc):
+    if (group['state']=='ready' or layout_displaced(group)) and isinstance(backend,Hc):
         return republish_group(root,registry,group,backend,args)
     if group['target']!=backend.target or group['generation']!=args.generation or group['state']!='displaced':
         raise ValueError('reconciliation requires this exact displaced target/generation')

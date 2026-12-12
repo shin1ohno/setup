@@ -308,5 +308,192 @@ class PlaceNamesTest(unittest.TestCase):
         self.assertEqual(world.doc, document)
 
 
+    # (4) Review notes of PR 1450 (SH1-667) -----------------------------------------------------
+
+    def test_group_displaced_only_by_its_absent_layout_is_republished_by_group_reconcile(self):
+        """N1: a worker-open before group-reconcile displaces the group; group-reconcile still recovers it."""
+        import placement
+        world = self.world('hc')
+        world.terminals['t1']['title'] = 'CoS improvement'
+        first = self.open(self.described('first', 'build', 'SH1-740'), 'hc')['placement']
+        second_task = self.described('second', 'build', 'SH1-741')
+        world.doc['spaces'] = [s for s in world.doc['spaces'] if s['id'] != first['workspace_id']]
+        world.version += 1
+        with self.assertRaises(ValueError) as refused:
+            self.open(second_task, 'hc')
+        print('\nworker-open refused:', refused.exception)
+        self.assertIn('group layout is absent but native members are live', str(refused.exception))
+        group = placement.read_registry(self.root)['groups'][first['group_key']]
+        self.assertEqual(group['state'], 'displaced')
+        drift = group.get('drift')
+        report = self.report()
+        try:
+            result = self.reconcile(first)
+        except ValueError as error:
+            self.fail('group-reconcile refused a group displaced only by its absent layout: %s' % error)
+        print('group-reconcile:', json.dumps(result, sort_keys=True))
+        self.assertEqual(result['republished'], ['anchor', first['allocation_id']])
+        self.assertEqual(result['restored']['drift'], dict(reason='layout-absent', workspace_id=first['workspace_id']))
+        self.assertEqual(result['restored']['republication'], result['receipt']['id'])
+        group = placement.read_registry(self.root)['groups'][first['group_key']]
+        self.assertEqual(group['state'], 'ready')
+        self.assertNotIn('drift', group)
+        self.assertEqual(self.owned_space(world, first['workspace_id'])['name'], 'Workers · CoS improvement')
+        self.assertEqual(self.report()['missing'], [])
+        self.assertFalse(any(c[:2] in (['hc', 'kill'], ['hc', 'rm']) for c in world.calls))
+        # The group serves the next worker in the same generation.
+        second = self.open(second_task, 'hc')['placement']
+        self.assertEqual((second['group_key'], second['generation']), (first['group_key'], 1))
+        # The displacement recorded only the absent layout, and the refusal and the report named the
+        # command that recovered the group.
+        self.assertEqual(drift, dict(reason='layout-absent', workspace_id=first['workspace_id']))
+        self.assertIn('republish it: tasks.py group-reconcile --owner %s' % self.owner, str(refused.exception))
+        self.assertIn('group-reconcile', report['groups'][0].get('next', ''))
+
+    def test_layout_displaced_group_whose_space_came_back_is_restored_without_a_write(self):
+        """N1: the app put the space back after the displacement; group-reconcile only restores the group."""
+        import placement
+        world = self.world('hc')
+        first = self.open(self.described('first', 'build', 'SH1-743'), 'hc')['placement']
+        space = self.owned_space(world, first['workspace_id'])
+        world.doc['spaces'] = [s for s in world.doc['spaces'] if s['id'] != first['workspace_id']]
+        world.version += 1
+        with self.assertRaises(ValueError):
+            self.open(self.described('second', 'build', 'SH1-744'), 'hc')
+        world.doc['spaces'].append(space)
+        world.version += 1
+        with self.assertRaises(ValueError) as refused:
+            self.open(self.described('third', 'build', 'SH1-745'), 'hc')
+        sets = len(self.doc_sets(world))
+        try:
+            result = self.reconcile(first)
+        except ValueError as error:
+            self.fail('group-reconcile refused a layout-displaced group whose space is back: %s' % error)
+        self.assertEqual(result['republished'], [])
+        self.assertEqual(len(self.doc_sets(world)), sets)
+        self.assertEqual(result['restored']['drift']['reason'], 'layout-absent')
+        self.assertNotIn('republication', result['restored'])
+        self.assertEqual(placement.read_registry(self.root)['groups'][first['group_key']]['state'], 'ready')
+        self.assertEqual(self.open(self.described('fourth', 'build', 'SH1-746'), 'hc')['placement']['generation'], 1)
+        self.assertIn('displaced only by its absent layout; republish it: tasks.py group-reconcile',
+                      str(refused.exception))
+
+    def test_group_reconcile_still_refuses_a_group_displaced_for_another_reason(self):
+        """N1 negative control: only the layout drift is republished; a moved member keeps the old path."""
+        import placement
+        world = self.world('hc')
+        first = self.open(self.described('first', 'build', 'SH1-742'), 'hc')['placement']
+        world.doc['spaces'] = [s for s in world.doc['spaces'] if s['id'] != first['workspace_id']]
+        world.version += 1
+        registry = placement.read_registry(self.root)
+        group = registry['groups'][first['group_key']]
+        group.update(state='displaced', drift=dict(allocation_id=first['allocation_id'], pane=first['pane'],
+                                                   workspace_id='elsewhere', tab_id='elsewhere'))
+        placement.save_registry(self.root, registry)
+        document = copy.deepcopy(world.doc)
+        with self.assertRaisesRegex(ValueError, 'displaced active attempt'):
+            self.reconcile(first)
+        self.assertEqual(world.doc, document)
+        self.assertEqual(placement.read_registry(self.root)['groups'][first['group_key']]['state'], 'displaced')
+
+    def drop_leaf_after_publication(self, world, task):
+        """The document keeps the new tab but loses its pane right after worker-open's write."""
+        import placement
+        original = placement.Hc.publish
+
+        def publish(backend, group, member):
+            result = original(backend, group, member)
+            if member.get('task_id') == task and member['role'] != 'anchor':
+                for space in world.doc['spaces']:
+                    for tab in space['tabs']:
+                        if tab['id'] == member['tab_id']:
+                            tab['root']['children'] = []
+                world.version += 1
+            return result
+        return patch.object(placement.Hc, 'publish', publish)
+
+    def test_group_reconcile_refills_an_own_tab_that_lost_its_pane(self):
+        """N2: a missing pane alone is recovered by the group-reconcile the hint names."""
+        import placement
+        world = self.world('hc')
+        task = self.described('pane gone', 'build', 'SH1-750')
+        with self.drop_leaf_after_publication(world, task):
+            with self.assertRaises(ValueError) as refused:
+                self.open(task, 'hc')
+        self.assertIn('readback lacks the pane', str(refused.exception))
+        self.assertIn('group-reconcile', str(refused.exception))
+        member = tasks.read_task(self.root, task)['attempts'][-1]['placement']
+        self.assertEqual([(m['allocation_id'], m['absent']) for m in self.report()['missing']],
+                         [(member['allocation_id'], ['pane'])])
+        # Another worker-open in the group is refused while the tab is empty (its message is checked last).
+        with self.assertRaises(ValueError) as other:
+            self.open(self.described('other', 'build', 'SH1-751'), 'hc')
+        try:
+            result = self.reconcile(member)
+        except ValueError as error:
+            self.fail('group-reconcile refused an own tab that lost its pane: %s' % error)
+        print('\ngroup-reconcile:', json.dumps(result, sort_keys=True))
+        self.assertEqual(result['republished'], [member['allocation_id']])
+        tab = next(t for t in self.owned_space(world, member['workspace_id'])['tabs'] if t['id'] == member['tab_id'])
+        self.assertEqual(placement.leaves(tab['root']), [(member['doc_pane'], member['pane'])])
+        self.assertEqual(tab['name'], 'SH1-750 pane gone · build')
+        self.assertEqual(self.report()['missing'], [])
+        self.assertEqual(world.invalid_versions, [])
+        self.assertFalse(any(c[:2] in (['hc', 'kill'], ['hc', 'rm']) for c in world.calls))
+        runs = len([c for c in self.creates(world) if c[0] == 'hc'])
+        self.assertTrue(self.open(task, 'hc')['already_open'])
+        self.assertEqual(len([c for c in self.creates(world) if c[0] == 'hc']), runs)
+        # The refusal of the other worker-open named the command that recovered the tab.
+        self.assertRegex(str(other.exception), 'lost the pane of its live terminal .*group-reconcile')
+
+    def test_empty_own_tab_of_a_finished_terminal_names_the_manual_step(self):
+        """N2: when the terminal behind the empty tab has ended, republish cannot help; say what to do."""
+        world = self.world('hc')
+        task = self.described('pane gone', 'build', 'SH1-752')
+        with self.drop_leaf_after_publication(world, task):
+            with self.assertRaises(ValueError):
+                self.open(task, 'hc')
+        member = tasks.read_task(self.root, task)['attempts'][-1]['placement']
+        world.terminals[member['pane']]['state'] = 'finished'
+        with self.assertRaisesRegex(ValueError, 'is not live; remove the empty tab in the app'):
+            self.open(self.described('other', 'build', 'SH1-753'), 'hc')
+
+    def test_space_name_caps_the_controller_title_at_40_characters(self):
+        """N4: the controller-title part of a new space name keeps at most 40 characters."""
+        import placement
+        world = self.world('hc')
+        world.terminals['t1']['title'] = 'Chief of Staff improvements ' + 'long words ' * 900
+        member = self.open(self.described('fixture', 'build', 'SH1-760'), 'hc')['placement']
+        name = self.owned_space(world, member['workspace_id'])['name']
+        print('\nspace name:', name)
+        self.assertEqual(name, 'Workers · Chief of Staff improvements long words')
+        self.assertLessEqual(len(name) - len('Workers · '), 40)
+        self.assertEqual(placement.worker_space_name('x' * 100, 't1'), 'Workers · ' + 'x' * 40)
+        self.assertEqual(placement.worker_space_name('CoS improvement', 't1'), 'Workers · CoS improvement')
+
+    def test_second_and_later_helper_tabs_of_one_task_carry_their_number(self):
+        """N5: `#<n>` from the second helper tab of a task on; the first keeps the plain name."""
+        import placement
+        world = self.world('hc')
+        task = self.described('Plan: worker placement rule', 'plan', 'SH1-770')
+        worker = self.open(task, 'hc')['placement']
+        placed = []
+        for ordinal in (1, 2, 3):
+            result = self.helper_call(task, 'hc', credentials=False, ordinal=ordinal)
+            self.assertIn('helper', result, result)
+            placed.append(result['helper']['placement'])
+        names = self.tab_names(world, worker['workspace_id'])
+        print('\nhelper tabs:', [names[m['tab_id']] for m in placed])
+        self.assertEqual([names[m['tab_id']] for m in placed],
+                         ['SH1-770 worker placement rule · helper', 'SH1-770 worker placement rule · helper #2',
+                          'SH1-770 worker placement rule · helper #3'])
+        self.assertEqual(names[worker['tab_id']], 'SH1-770 worker placement rule · plan')
+        # Helper ordinals restart with each attempt; the number counts every helper of the task.
+        first, second = dict(ordinal=1), dict(ordinal=1)
+        record = dict(id='f' * 32, topic='fixture', attempts=[dict(helpers=[first]), dict(helpers=[second])])
+        self.assertEqual(placement.worker_tab_name(record, first), 'ffffffff fixture · helper')
+        self.assertEqual(placement.worker_tab_name(record, second), 'ffffffff fixture · helper #2')
+
+
 if __name__ == '__main__':
     unittest.main()

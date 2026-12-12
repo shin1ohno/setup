@@ -66,8 +66,8 @@ pane only when the document's tree holds them. A terminal that has
   A new generation gets a new id only when the old space is gone. A new group's
   space is named `Workers · <controller title>`, where the title is the
   controller terminal's `title` from `hc get --json <controller>`. Leading
-  status glyphs are dropped and whitespace is collapsed. When the title is
-  empty, the name is `Workers · <controller address>`, for example
+  status glyphs are dropped and whitespace is collapsed. The title part is cut
+  at a word boundary to at most 40 characters. When the title is empty, the name is `Workers · <controller address>`, for example
   `Workers · t4x`. A group created before this rule keeps its
   `cos-workers-<hash12>` name: nothing is renamed.
 - **Tab.** Each worker, helper, reviewer or resumed allocation gets its own tab
@@ -77,7 +77,8 @@ pane only when the document's tree holds them. A terminal that has
   Linear child, or the first 8 characters of the task id when the task has none.
   The short title is the task topic without a leading kind word (`Build:`) or
   the Linear ID. It is cut at a word boundary to at most 30 characters. The role
-  is `helper` for `helper-open`. Otherwise it is `review` or `plan` from the
+  is `helper` for `helper-open`; the second and later helper tabs of one task,
+  counted over all its attempts, end in ` #<n>` (`... · helper #2`). Otherwise it is `review` or `plan` from the
   task's `--task-kind`, and `build` for every other kind (build, ops, research
   or none). The group's first tab is the anchor shell `Workers`. Existing tabs
   keep their names.
@@ -96,8 +97,8 @@ pane only when the document's tree holds them. A terminal that has
   the document and, for each member, its terminal state and whether its tab
   and pane are present. Live members that cannot be seen are listed under
   `missing`. It writes nothing and lists no other controller's group.
-- **Recovery.** For a `ready` group whose space, or a live member's tab, is
-  missing from the document, run
+- **Recovery.** For a `ready` group whose space, a live member's tab or only
+  that tab's pane is missing from the document, run
   `tasks.py group-reconcile --owner <owner> --hc-session <s> --group-key <key> --generation <n> --evidence <file>`.
   It republishes the missing space and tabs through the same write gates as
   worker-open: a version-checked `doc.set` that rereads up to three times on a
@@ -107,9 +108,25 @@ pane only when the document's tree holds them. A terminal that has
   terminals that are finished or removed and allocations whose publication is
   unresolved (finish those with worker-open or `recover-start`). It refuses a
   terminal that was moved to another space or tab. It saves
-  `worker-spaces/<key>/g<n>/republished-<id>.json`. After a failed worker-open,
-  run worker-open again: it returns `already_open`. A displaced group still
-  goes through the displaced-group reconciliation under Cleanup. Yebisu removes
+  `worker-spaces/<key>/g<n>/republished-<id>.json`. A tab that kept its id but
+  lost its pane gets the pane back in the same tab; while it is empty, every
+  worker-open in the group refuses and names this command (or, when that
+  terminal has ended, says to remove the empty tab in the app).
+  A worker-open that finds the space gone while members are live marks the
+  group `displaced` with `drift` `{reason: layout-absent}` and names this
+  command. group-reconcile republishes such a group like a ready one and
+  returns it to `ready` only after every worker-open group check passes again.
+  After a failed worker-open of a legacy-policy task, run worker-open again:
+  it returns `already_open`. An `auto-v1` task is different: the failure
+  records an unknown start (`start_unknown`, `ambiguous_start`), and
+  worker-open (`registered selection source is missing or foreign`),
+  `recover-start` (`recovery allocation differs from its registry receipt`)
+  and `reconcile-start` (`... lost creation response`) all refuse it. Run
+  group-reconcile so Yebisu shows the worker, arm the watcher on the recorded
+  address, and set the task `needs-user` for an owner decision
+  (`tasks.py update <task> --owner <owner> --state needs-user --note <why>`). Any other
+  displaced group still goes through the displaced-group reconciliation under
+  Cleanup. Yebisu removes
   the pane of a terminal that has ended, then a tab or space left empty
   ("Ended terminals leave the document" in the Yebisu document), so a space
   whose terminals all ended does not come back. The next worker-open opens a
