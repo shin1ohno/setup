@@ -4,7 +4,7 @@ Read this when a controller must stop supervising while workers keep running: a
 usage limit is near or reached, the owner will be away, the session must rotate,
 or the controller died or stalled. It covers handing work to a stand-in,
 relaying the owner's decisions while the stand-in runs, taking the work back,
-and adopting work after a failure.
+adopting work after a failure, and handing tasks to another host's controller.
 
 ## Roles
 
@@ -281,3 +281,31 @@ or authentication failure. Probe each signal; never adopt on a guess.
 If the front controller fails instead, the stand-in keeps working only on items
 that need no decision, writes requests, and treats nothing a worker says as an
 owner answer.
+
+## E. Handing to another host (`--via-service`, M11)
+
+`takeover.py --via-service` moves tasks through the ledger service instead of
+this host's files, so a controller on another host (pro-dev, a listed Mac) can
+receive them without ssh. It is off unless the ledger client config has
+`"cross_host": true`, and it follows these rules:
+
+1. Push only. Run it as a controller of the host that owns `--from`; the
+   service lets a session move only its own controllers' tasks. Pulling a dead
+   host's tasks needs the kernel `takeover` command, which does not exist yet.
+2. The receiver first claims its lease on its own host:
+   `takeover.py --via-service --claim-lease --to <its own owner>`. This moves
+   nothing and is allowed on every backend.
+3. No move while the files ledger is authoritative. A move (not `--dry-run`)
+   is refused while the config backend is `files` or `dual`: the service
+   handoff would leave the files naming the old owner while the service names
+   the new one, and the old owner's later writes would be parked by the
+   mirror. Until this host's authority flip (design M9), hand work over with
+   the files handoff in A to D. `--dry-run` still lists any host's tasks.
+4. Push your own tasks. When the verified caller is not `--from`, the move
+   runs only if `--from` is an hc owner whose terminal is finished or gone
+   (the same `hc get` check as `--include-retirement-due`). A live sibling is
+   refused, because the move would also supersede its service lease; ask it
+   to push its own tasks. A Herdr 1 owner cannot be checked and is refused.
+5. The service is the record of the move: the receipts file names the moved
+   tasks and the failure, and the service's task record decides any handoff
+   whose answer was lost.

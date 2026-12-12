@@ -317,7 +317,19 @@ def open_remote(config, *, opener=urllib.request.urlopen, host=None):
 #                  503 (the default), 500, 429, refused (no connection) or hang (no answer).
 
 INPROC_ACCOUNT = "123456789012"
-INPROC_CALLER = f"arn:aws:sts::{INPROC_ACCOUNT}:assumed-role/cos-ledger-controller/pro-dev"
+INPROC_CALLER = None   # a test may pin the caller ARN here; None: the ARN of the config's session (inproc_caller)
+
+
+def inproc_caller(config):
+    """The caller ARN the function URL's IAM layer would pass for this config: aws_creds.RoleSession assumes the
+    controller role with RoleSessionName = session_name, so pro-dev calls as .../pro-dev and a Mac as
+    .../mac.<name> (M11). Read per request, so a test that patches INPROC_CALLER still pins it."""
+    if INPROC_CALLER is not None:
+        return INPROC_CALLER
+    session = config.get("session_name")
+    if not isinstance(session, str) or not session:
+        raise model.Unavailable("unconfigured", "config has no session_name")
+    return f"arn:aws:sts::{INPROC_ACCOUNT}:assumed-role/cos-ledger-controller/{session}"
 
 
 class _Static:
@@ -347,6 +359,7 @@ def open_inproc(config):
     import sigv4
     if not os.environ.get(CONFIG_ENV):
         raise model.Unavailable("unconfigured", "the inproc transport is for tests (COS_LEDGER_CONFIG) only")
+    inproc_caller(config)   # a config without a session cannot call, as remote_config refuses it
     import lambda_handler
     from item_store import SqliteItemStore
     store = SqliteItemStore(config["inproc_store"])
@@ -372,7 +385,8 @@ def open_inproc(config):
             raise urllib.error.HTTPError(request.full_url, 403, "signature", {}, io.BytesIO(b'{"Message": "Forbidden"}'))
         event = {"version": "2.0", "rawPath": "/", "body": request.data.decode("utf-8"), "isBase64Encoded": False,
                  "requestContext": {"http": {"method": request.get_method()},
-                                    "authorizer": {"iam": {"userArn": INPROC_CALLER, "accountId": INPROC_ACCOUNT}}}}
+                                    "authorizer": {"iam": {"userArn": inproc_caller(config),
+                                                           "accountId": INPROC_ACCOUNT}}}}
         answer = lambda_handler.handle(event, role=functions[request.full_url], store=store, log=lambda _line: None,
                                        account=INPROC_ACCOUNT)
         if answer["statusCode"] != 200:
