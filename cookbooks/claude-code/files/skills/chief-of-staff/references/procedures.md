@@ -61,6 +61,26 @@ Use xhigh/max only where the table names them (the
 plan stage, exacting work) or for work over 30 minutes or with evaluation
 evidence, and group parallel workers by (model, effort).
 
+### After a change to this skill
+
+A running controller keeps following what it read at its start. PR #1426
+introduced the `Skills:` line and was applied on 2026-12-09; for the next three
+and a half days two running controllers wrote 75 briefs without it, one with a
+script made before the merge, the other probably from a saved memory. So when a
+change to this skill or to the pstack cookbook has been merged and applied,
+every running controller does this before its next dispatch:
+
+1. Read again every changed file that it uses. `git -C <setup checkout> diff
+   --name-only <old>..<new> -- cookbooks/claude-code/files/skills/chief-of-staff
+   cookbooks/pstack` lists them; read the deployed copies.
+2. Look for what the change retired in its scratch scripts, memory files and
+   compaction summary, and correct them.
+3. Take one real task through the changed path: `skill_triggers.py check` on
+   its brief before launch and `skill_triggers.py record` at its receive, both
+   exit 0. No other dispatch starts until then.
+4. Keep both outputs in that task's directory and name them in the next owner
+   report.
+
 ### Linear intake choreography
 
 For new work, follow [references/linear.md](linear.md): resolve the

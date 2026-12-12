@@ -812,6 +812,20 @@ class ReferenceTest(unittest.TestCase):
         self.assertIn("write the brief with `scripts/brief.py`", procedures)
         self.assertIn("written by `scripts/brief.py`", section)
 
+    def test_a_merged_skill_change_reaches_the_running_controller(self):
+        """The step between an applied change and the next dispatch: read again, then check and record once"""
+        text = (REFERENCES / "procedures.md").read_text(encoding="utf-8")
+        section = text.split("\n### After a change to this skill\n", 1)[1].split("\n### ", 1)[0]
+        steps = re.findall(r"^[0-9]\. (.*(?:\n   .*)*)", section, re.M)
+        flat = [" ".join(step.split()) for step in steps]
+        self.assertIn("before its next dispatch", " ".join(section.split()))
+        self.assertTrue(flat[0].startswith("Read again every changed file"), flat)
+        self.assertIn("scratch scripts, memory files and compaction summary", flat[1])
+        for command in ("check", "record"):
+            self.assertIn("`skill_triggers.py %s`" % command, flat[2])
+        self.assertIn("one real task", flat[2])
+        self.assertIn("No other dispatch starts until then", flat[2])
+
 
 if __name__ == "__main__":
     unittest.main()
