@@ -13,9 +13,9 @@
 # with a node that has no :profile.
 include_platform_cookbook "mcp" unless node.dig(:profile, :label) == "work-claude"
 
-# work-claude's image pins Claude Code at /usr/local/bin/claude (auto-updater
-# off), so the native installer below finds it and skips.
-claude_path = node.dig(:profile, :label) == "work-claude" ? "/usr/local/bin/claude" : "#{node[:setup][:home]}/.local/bin/claude"
+# Every host, work-claude included, runs the native build from the home, where
+# its own updater can replace it.
+claude_path = "#{node[:setup][:home]}/.local/bin/claude"
 profile_dir = "#{node[:setup][:root]}/profile.d"
 
 # Remove legacy profile that aliases claude to mise shim
