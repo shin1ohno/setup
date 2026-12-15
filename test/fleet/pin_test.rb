@@ -1409,7 +1409,7 @@ FleetTest.positive_controls(__FILE__, [
   ["the label accepts no other holder change", "let the option accept every holder change", TOOL, "    problems += Fleet::Pin.holder_problems(previous[\"body\"], decoded[\"body\"], roles)\n", "    problems += Fleet::Pin.holder_problems(previous[\"body\"], decoded[\"body\"], roles) unless opts[:allow_seat_change]\n"],
   ["a label event starts the online job again", "leave the label events out", ONLINE, ", labeled, unlabeled ]", " ]"],
   ["a label event starts the online job again", "run only for one label", ONLINE, "    if: github.event.pull_request.user.login != 'dependabot[bot]'\n", "    if: github.event.label.name == 'fleet-seat-change'\n"],
-  ["a label event starts the online job again", "start every job on a label", WORKFLOW, "    branches: [ main, 'feat/role-split-*' ]\n", "    branches: [ main, 'feat/role-split-*' ]\n    types: [ opened, synchronize, reopened, labeled ]\n"],
+  ["a label event starts the online job again", "start every job on a label", WORKFLOW, "  pull_request:\n    branches: [ main ]\n", "  pull_request:\n    branches: [ main ]\n    types: [ opened, synchronize, reopened, labeled ]\n"],
   # One per rule of plan section 1.1 that lib/fleet/pin.rb adds to the resolver's.
   ["a planned machine with a role", "skip planned machines", LIB, "            Resolver.slice(inventory: active, roles: uncounted, machine: key)\n", ""],
   ["does not count against cardinality", "count planned holders", LIB, "{ |r| r.merge(\"cardinality\" => \"n\", \"movable\" => true) }", "{ |r| r }"],
