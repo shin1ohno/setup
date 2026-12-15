@@ -761,8 +761,8 @@
   `/home/shin1ohno/.ssh/authorized_keys`. Still open: the own-CT seed lines
   (each service CT's own key in its root `authorized_keys`, on CT 116, 119
   and 120); every service CT can still read the pro operator-seat private key
-  through `pve-bootstrap-ssm` until the role split's phase 1 (per-machine
-  principals); the GitHub registrations.
+  through `pve-bootstrap-ssm` only until PR G (2026-12-15), which set both shared keys
+  Inactive after every machine moved to its own `fleet/<key>` principal; the GitHub registrations.
 
 ## CT 104 root holds the admin (`sh1admn`) static key (Medium)
 
@@ -1937,26 +1937,16 @@ sh1-cloud.
   written into the shim) and fall back to the PATH lookup only when that path is missing; re-measure with
   `test-session-ingest.sh` timing on an rbenv host.
 
-## bootstrap-lxc-creds re-seed erases CT 119's session-archive profile (Medium)
+## lxc-es-memory comment says the server answers `archive:"skipped"` (Low)
 
-- **Failure class**: the default (fleet) mode of `bin/bootstrap-lxc-creds` rewrites the whole
-  `/root/.aws/credentials` and `/root/.aws/config` with `cat >` (`bin/bootstrap-lxc-creds`, the flock block after
-  "Write the profile inside the target LXC"). The orchestrator runs it whenever the `pve-bootstrap-ssm` sts check
-  fails on a CT, e.g. after a key rotation. On CT 119 that also deletes the `es-memory-ct119-bootstrap` profile
-  placed with `--profile … --stdin 119`; the next `generate_env_v2.sh` drops `SESSION_ARCHIVE_*` with a WARN and
-  every main-segment ingest answers 503 `archive_unavailable` (`sessions_app.py`, the `kind == "main"` branch)
-  until the operator re-places the profile by hand.
-- **Why now**: found by the adversarial review of the home-monitor S6 change (session search personal AWS side,
-  2026-10-12); out of that PR's scope. The `generate_env_v2.sh` header comment also says the server answers
-  `archive:"skipped"` in this case, which contradicts the code (503).
-- **First step**: make the default mode reuse the section-preserving `drop_section` path that `--profile` mode
-  already has (drop only `[pve-bootstrap-ssm]` / `[profile pve-bootstrap-ssm]`, append the new sections), and
-  correct the `generate_env_v2.sh` comment to "ingest answers 503".
-
-Status 2026-12-06: the script half is resolved — 1c9b0e42 (#1338) makes a bare `<CT>`
-call die (`bin/bootstrap-lxc-creds:203`). Still open: the comment at
-`cookbooks/lxc-es-memory/default.rb:345` still says the server answers
-`archive:"skipped"`.
+- **What**: `cookbooks/lxc-es-memory/default.rb:345` says that without the `es-memory-ct119-bootstrap` profile the
+  server answers `archive:"skipped"`. The code answers 503 `archive_unavailable` on every main-segment ingest
+  (`sessions_app.py`, the `kind == "main"` branch).
+- **Why deferred**: the script half of the old "re-seed erases CT 119's session-archive profile" entry was fixed by
+  1c9b0e42 (#1338), which makes a bare `<CT>` call of `bin/bootstrap-lxc-creds` die (`bin/bootstrap-lxc-creds:203`);
+  phase 1 (SH1-500) is closed, so the comment is all that is left. A cookbook edit needs its own dry run.
+- **First step**: change the comment to "ingest answers 503" and run
+  `COOKBOOK=lxc-es-memory ./bin/mitamae local test-cookbook.rb --dry-run`.
 
 ## Chief-of-staff polling reduction after PR #1165 is unmeasured (Low)
 
