@@ -5,6 +5,10 @@
 - A read that runs out of its own budget falls back with reason "budget" and opens no breaker. A read that the
   service fails opens the reads' own breaker, never the mirror's.
 - `reads warm` goes on past slow calls and stops when the service stops answering.
+- A task that the service needs longer for than one read request may take is answered by its file. It opens no
+  breaker, later reads do not wait for it, and `reads warm` gives it the time it needs. The first request of a read
+  may take twice as long, for a function that was idle. (59b3e67d3de94395 on pro-dev, 125 events and 80 KB,
+  took 485-616 ms: it stopped the remote reads of 2026-12-15.)
 - Finding the tasks lists the ledger root once, not every task directory.
 - A read never refreshes the controller's session: a process of its own does, ahead of the expiry.
 
@@ -49,11 +53,14 @@ class ReadFunction:
     """The function URLs as RemoteLedger's opener sees them: `changes`, `task` and `submit` over dicts.
 
     slow(op, task) -> True leaves that request unanswered for longer than it may take; refuse(op, task) -> True
-    fails it at once. asked lists the requests in order: the task id of a `task`, else the operation."""
+    fails it at once; late(op, task) is how many seconds the answer takes: it arrives, or the socket times out
+    first, as http.client raises it. asked lists the requests in order: the task id of a `task`, else the operation."""
 
     def __init__(self, known):
         self.known, self.named, self.asked, self.timeouts = dict(known), [], [], []
         self.slow = self.refuse = lambda op, task: False
+        self.late = lambda op, task: 0.0
+        self.more = 0   # how many `changes` answers say that the feed has another page
 
     def __call__(self, request, timeout=None):
         body = json.loads(request.data)
@@ -65,9 +72,16 @@ class ReadFunction:
         if self.slow(op, task):
             time.sleep(timeout + 0.2)
             raise urllib.error.URLError("timed out")
+        wait = self.late(op, task)
+        time.sleep(min(wait, timeout))
+        if wait > timeout:
+            raise TimeoutError("The read operation timed out")
         if op == "changes":
             named, self.named = self.named, []
             result = {"changes": [{"task": name} for name in named], "cursor": {"ms": 1, "seen": []}}
+            if self.more:
+                self.more -= 1
+                result["cursor"]["more"] = True
         elif op == "task":
             if task not in self.known:
                 raise http_error(request.full_url, 422, {"error": "rejected", "detail": "unknown task"})
@@ -303,7 +317,7 @@ class BreakerTests(Case):
     def test_a_slow_read_call_stops_the_reads_for_a_minute_but_never_the_mirror(self):
         self.service.slow = lambda op, task: op == "changes"
         self.assertEqual(self.fallback(call_timeout=0.1), ("unavailable", ["changes"]))
-        self.assertLessEqual(self.service.timeouts[-1], 0.1)
+        self.assertLessEqual(self.service.timeouts[-1], 0.2)   # the first request of a read: twice call_timeout
         self.service.slow = lambda op, task: False
         self.assertEqual(self.mirror()["sent"], 1)
         self.service.take()
@@ -396,6 +410,118 @@ class WarmTests(Case):
         ledger_client.Breaker(self.state / "breaker.json").trip("network")
         code, report, asked = self.warm()
         self.assertEqual((code, report["reason"], asked), (2, "breaker", []))
+
+
+class SlowTaskTests(Case):
+    """Reads with the limits they have in production, and a service that takes its time over some requests."""
+
+    SLOW = 0.7   # seconds: longer than a request of a read may take, shorter than the whole read
+
+    def setUp(self):
+        super().setUp()
+        self.service.known.update(self.tasks)
+        self.slow_task = self.ids[1]
+        self.service.late = lambda op, task: self.SLOW if task == self.slow_task else 0.0
+        self.others = [name for name in self.ids if name != self.slow_task]
+
+    def reads(self, **options):
+        return ledger_client.RemoteReads(self.config, remote_factory=self.remote, now=lambda: self.time, **options)
+
+    def breaker_opened(self):
+        return bool(ledger_client.Breaker(self.state / "read-breaker.json").open_until())
+
+    def test_a_task_slower_than_a_request_may_take_is_answered_by_its_file(self):
+        with mock.patch.object(ledger_client, "open_remote", lambda config, **_options: self.remote()):
+            found = ledger_store.read_tasks(ledger_store.open(self.root), command="list")
+        self.assertEqual(found, [self.tasks[name] for name in self.ids])
+        self.assertFalse(self.breaker_opened())
+        last = ledger_client.read_json(self.state / "reads.json")["commands"]["list"]
+        self.assertEqual((last["source"], last["count"], last["slow_ids"]), ("remote", 4, [self.slow_task]))
+
+    def test_the_next_reads_do_not_wait_for_it_again(self):
+        self.assertEqual(self.read(), (self.others, [self.slow_task], ["changes", *self.ids]))
+        self.assertEqual(self.read(), (self.others, [self.slow_task], ["changes"]))
+
+    def test_it_is_asked_again_when_the_feed_names_it(self):
+        self.read()
+        self.service.late = lambda op, task: 0.0
+        self.service.named = [self.slow_task]
+        self.assertEqual(self.read(), (self.ids, [], ["changes", self.slow_task]))
+
+    def test_it_is_asked_again_after_an_hour(self):
+        self.read()
+        self.time += 3599
+        self.assertEqual(self.read()[2], ["changes"])
+        self.time += 1
+        self.assertEqual(self.read()[2], ["changes", self.slow_task])
+        self.service.late = lambda op, task: 0.0
+        self.assertEqual(self.read()[2], ["changes"])
+        self.time += 3600
+        self.assertEqual(self.read(), (self.ids, [], ["changes", self.slow_task]))
+
+    def test_a_read_with_too_little_time_left_does_not_ask_again(self):
+        """Asking could only run the read out of its budget, and the file has the answer."""
+        self.read()
+        self.time += 3600
+        self.assertEqual(self.read(budget=0.4), (self.others, [self.slow_task], ["changes"]))
+
+    def test_warm_gives_it_the_time_it_needs(self):
+        self.read()
+        code, report, _asked = self.warm()
+        self.assertEqual((code, report["source"], report.get("tasks")), (0, "remote", 5), report)
+        self.assertFalse(self.breaker_opened())
+        self.assertEqual(self.read(), (self.ids, [], ["changes"]))
+
+    def test_warm_ends_without_a_task_slower_than_even_it_waits(self):
+        self.service.late = lambda op, task: 30.0 if task == self.slow_task else 0.0
+        code, report, asked = self.warm()
+        self.assertEqual((code, report["source"], report.get("tasks")), (0, "remote", 4), report)
+        self.assertEqual(asked, ["changes", *self.ids, self.slow_task])
+        self.assertFalse(self.breaker_opened())
+        self.time = time.time()   # warm ran on the real clock
+        self.assertEqual(self.read()[2], ["changes"])
+
+    def test_warm_still_stops_when_the_service_falls_silent(self):
+        self.service.late = lambda op, task: 30.0 if op == "task" else 0.0
+        with mock.patch.object(ledger_client, "WARM_GIVE_UP", 3):
+            code, report, asked = self.warm()
+        self.assertEqual((code, report["reason"], len(asked)), (2, "unavailable", 4))
+        self.assertTrue(self.breaker_opened())
+
+    def test_the_first_request_may_find_the_function_idle(self):
+        self.service.late = lambda op, task: self.SLOW if op == "changes" else 0.0
+        self.assertEqual(self.read(), (self.ids, [], ["changes", *self.ids]))
+        self.assertFalse(self.breaker_opened())
+
+    def test_a_service_that_never_answers_opens_the_breaker(self):
+        self.service.late = lambda op, task: 30.0
+        began = time.monotonic()
+        self.assertEqual(self.fallback(), ("unavailable", ["changes"]))
+        self.assertLess(time.monotonic() - began, 2.0)
+        self.assertEqual(self.fallback(), ("breaker", []))
+
+    def test_a_service_that_falls_silent_stops_the_next_read(self):
+        """The first read has an answer, so it only runs out of time; the next one has none."""
+        self.service.late = lambda op, task: 30.0 if op == "task" else 0.0
+        self.assertEqual(self.fallback()[0], "budget")
+        self.assertFalse(self.breaker_opened())
+        self.service.late = lambda op, task: 30.0
+        self.service.take()
+        self.assertEqual(self.fallback(), ("unavailable", ["changes"]))
+        self.assertTrue(self.breaker_opened())
+
+    def test_a_slow_second_page_of_the_feed_leaves_one_read_to_the_files(self):
+        self.read()
+        self.service.more, waits = 1, iter([0.0, self.SLOW])
+        self.service.late = lambda op, task: next(waits)
+        self.assertEqual(self.fallback(), ("slow", ["changes", "changes"]))
+        self.assertFalse(self.breaker_opened())
+
+    def test_a_task_request_the_service_fails_opens_the_breaker(self):
+        self.service.refuse = lambda op, task: task == self.slow_task
+        self.assertEqual(self.fallback(), ("unavailable", ["changes", *self.ids[:2]]))
+        self.assertTrue(self.breaker_opened())
+        self.assertIn(f"task {self.slow_task}", ledger_client.read_json(self.state / "reads.json")["last"]["detail"])
 
 
 LISTINGS = """
