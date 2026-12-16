@@ -574,7 +574,7 @@ RECORD_CHECK = ('and entry.get("file") == lstat_fingerprint(path)):', 'and True)
 SCENARIOS = {
     # name: (scenario, file, the fallback's code, its removal)
     "timeout": (scenario_timeout, "ledger_client.py",
-                "deadline=self.clock() + min(self.call_timeout, left)", "deadline=self.clock() + left + 30.0"),
+                "given = min(self.patience * (2 if first else 1), left)", "given = left + 30.0"),
     "unreachable": (scenario_unreachable, "ledger_store.py",
                     "            found = reads.tasks(ids, command=command)\n        except reads.Fallback:",
                     "            found = reads.tasks(ids, command=command)\n        except ZeroDivisionError:"),

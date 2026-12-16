@@ -1024,7 +1024,8 @@ class Mirror:
 #   - the host's breaker is open (a recent failure of the mirror) or the reads' own (READ_BREAKER: a recent failure
 #     of a read);
 #   - the outbox holds a request or a parked one: the service is behind the files;
-#   - a request fails or does not answer within READ_CALL_TIMEOUT: this trips the reads' breaker;
+#   - a request fails, or the read's first request is not answered: this trips the reads' breaker. That request may
+#     take twice READ_CALL_TIMEOUT: a function that was idle took 570 ms and more, the others 120;
 #   - the whole read exceeds READ_BUDGET, also when that cuts a request short ("budget"): no breaker trips, and
 #     what was fetched stays cached for the next read;
 #   - no fresh controller session is cached ("credentials"): ReadSession starts its refresh and the read goes on
@@ -1041,10 +1042,16 @@ class Mirror:
 # out of the answer and listed in RemoteReads.missing (and .diverged); so is a task the service does not know
 # (never mirrored: the kernel refuses an ownerless task, for one). The callers read those tasks from their
 # files, so every answer equals the files' answer.
+# A task that is not answered within READ_CALL_TIMEOUT, by a service that did answer this read before, is slow,
+# and no sign of an outage: the service projects a task from all its events, so a task with a long history always
+# takes longer (125 events: 520 ms; it stopped every remote read of 2026-12-15 on pro-dev, 60 s at a time). Its
+# file answers, no breaker trips, and the cache keeps that for SLOW_TTL, so the next reads do not wait for it.
+# `reads warm` gives such a task WARM_CALL_TIMEOUT; once cached it is served like any other until it changes.
 # That the service does not know a task is cached too, or each read would ask for every such task again (285 of
 # them on pro-dev, SH1-712). The feed drops the entry when the mirror registers the task. ledger_import registers
 # tasks without a feed item, so an entry older than UNKNOWN_TTL is asked again: one per read, since entries written
-# together also expire together, and the file answers for the others meanwhile.
+# together also expire together, and the file answers for the others meanwhile. The same goes for a slow task, and
+# neither is asked again by a read that has less than READ_CALL_TIMEOUT left.
 # `reads warm` fills the cache in one go: it asks again for what a slow or failed request left out, until
 # everything is cached, its time is over or WARM_GIVE_UP requests in a row have failed.
 # The cache directories are plain 0700 directories checked with lstat: a link or other file there makes the
@@ -1056,10 +1063,12 @@ class Mirror:
 
 READ_MODES = ("files", "remote")
 READ_CALL_TIMEOUT = 0.5       # one read request: answered within this or abandoned
+WARM_CALL_TIMEOUT = 2.0       # the same for `reads warm`, which nobody waits for
 READ_BUDGET = 1.0             # one read, all of its requests: within this or the files answer it
 READ_CACHE = "read-cache"
 READ_BREAKER = "read-breaker.json"
 UNKNOWN_TTL = 86400           # how long the service's "unknown task" is good for
+SLOW_TTL = 3600               # how long a task stays with its file after a read waited for it in vain
 WARM_GIVE_UP = 10             # failed requests in a row that end `reads warm`
 FEED_PAGES = 4                # `changes` calls per read before it gives up catching up
 READ_ENTRY_LIMIT = 4 * 1024 * 1024   # a cache entry or task.json larger than this is not read here
@@ -1072,6 +1081,10 @@ class ReadFallback(Exception):
     def __init__(self, reason, detail=""):
         super().__init__(f"{reason}: {detail}" if detail else reason)
         self.reason, self.detail = reason, detail
+
+
+class SlowAnswer(model.Unavailable):
+    """No answer in time to one request, from a service that has answered this read before."""
 
 
 def reads_mode(config, path="the client config"):
@@ -1182,7 +1195,7 @@ class RemoteReads:
         self.clock, self.now, self.budget, self.call_timeout = clock, now, budget, call_timeout
         self.root = ledger_root(config)
         self.calls = 0
-        self.missing, self.diverged = [], []
+        self.missing, self.diverged, self.slow = [], [], []
         self.last = None
 
     def identity(self):
@@ -1219,24 +1232,33 @@ class RemoteReads:
         if left <= 0:
             raise ReadFallback("budget", f"no time left before {op}")
         self.calls += 1
+        self.asking = f"{op} {arguments.get('task_id', '')}".strip()
+        first = not self.answered and not self.filling   # it may have to start an idle function
+        given = min(self.patience * (2 if first else 1), left)
+        ends = self.clock() + given
         try:
-            answer = self.remote.call("read", op, deadline=self.clock() + min(self.call_timeout, left), **arguments)
-        except model.Unavailable:
-            if self.clock() >= deadline:   # cut short by this read's budget: no fault of the service
+            answer = self.remote.call("read", op, deadline=ends, **arguments)
+        except model.Unavailable as error:
+            late = self.clock() >= ends
+            if late and given < self.patience:   # cut short by this read's budget: no fault of the service
                 raise ReadFallback("budget", f"no answer to {op} in the {left:.1f} s left") from None
             self.failures += 1
+            if late and self.answered:
+                raise SlowAnswer(error.kind, f"no answer within {given:.1f} s") from None
             raise
         except model.Rejected:
             self.failures = 0
             raise
-        self.failures = 0
+        self.failures, self.answered = 0, True
         return answer
 
     def _read(self, command, work, filling=False):
         started = self.clock()
         deadline = started + self.budget
-        self.calls, self.missing, self.diverged = 0, [], []
-        self.failures = 0   # requests since the last answer
+        self.calls, self.missing, self.diverged, self.slow = 0, [], [], []
+        self.failures, self.answered = 0, False   # requests since the last answer; whether there was any
+        self.asking = None
+        self.patience = WARM_CALL_TIMEOUT if filling else self.call_timeout
         self.filling, self.rechecked = filling, False
         outcome = {"command": command, "source": "remote", "reason": None, "detail": None}
         try:
@@ -1250,15 +1272,18 @@ class RemoteReads:
                     self.remote = self.remote_factory()
                 result = work(deadline)
             outcome.update(count=len(result), missing=len(self.missing), missing_ids=self.missing[:20],
-                           diverged=len(self.diverged), diverged_ids=self.diverged[:20])
+                           diverged=len(self.diverged), diverged_ids=self.diverged[:20], slow_ids=self.slow[:20])
             return result
         except ReadFallback as fallback:
             outcome.update(source="files", reason=fallback.reason, detail=fallback.detail)
             raise
         except model.Unavailable as error:
-            self.read_breaker.trip(error.kind)
-            outcome.update(source="files", reason="unavailable", detail=f"{error.kind}: {error}"[:200])
-            raise ReadFallback("unavailable", error.kind) from None
+            # A slow answer stops `reads warm` only after WARM_GIVE_UP in a row: then the service is silent.
+            reason = "slow" if isinstance(error, SlowAnswer) and not filling else "unavailable"
+            if reason == "unavailable":
+                self.read_breaker.trip(error.kind)
+            outcome.update(source="files", reason=reason, detail=f"{error} ({self.asking})"[:200])
+            raise ReadFallback(reason, error.kind) from None
         except model.Rejected as error:
             reason = "missing" if "unknown task" in str(error) else "refused"
             outcome.update(source="files", reason=reason, detail=str(error)[:200])
@@ -1390,21 +1415,33 @@ class RemoteReads:
         path = self.root / task_id / "task.json"
         entry = read_plain_json(self._entry(task_id))
         entry = entry if isinstance(entry, dict) else {}
-        task, unknown_at = entry.get("task"), entry.get("unknown_at")
+        task = entry.get("task")
         if (isinstance(task, dict) and task.get("id") == task_id and entry.get("file") is not None
                 and entry.get("file") == lstat_fingerprint(path)):
             return task   # verified equal to this very file when cached
-        if isinstance(unknown_at, (int, float)):
-            if 0 <= self.now() - unknown_at < UNKNOWN_TTL or self.rechecked:
-                self.missing.append(task_id)
-                return None
-            self.rechecked = not self.filling
+        for field, ttl in (("unknown_at", UNKNOWN_TTL), ("slow_at", 0 if self.filling else SLOW_TTL)):
+            at = entry.get(field)
+            if isinstance(at, (int, float)):
+                if (0 <= self.now() - at < ttl or self.rechecked
+                        or not self.filling and deadline - self.clock() < self.patience):
+                    self.missing.append(task_id)
+                    return None
+                self.rechecked = not self.filling
         try:
             task = self._call("task", deadline, task_id=task_id)
         except model.Rejected as error:
             if "unknown task" not in str(error):
                 raise
             _write_cache(self._entry(task_id), {"unknown_at": self.now()})
+            self.missing.append(task_id)
+            return None
+        except SlowAnswer:
+            first = task_id not in self.slow
+            if first:
+                self.slow.append(task_id)
+            if self.filling and (first or self.failures >= WARM_GIVE_UP):
+                raise   # _fill asks for it once more, after all the others, or gives up
+            _write_cache(self._entry(task_id), {"slow_at": self.now()})
             self.missing.append(task_id)
             return None
         if not isinstance(task, dict) or task.get("id") != task_id:

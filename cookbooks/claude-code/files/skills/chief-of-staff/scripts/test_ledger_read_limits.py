@@ -60,6 +60,7 @@ class ReadFunction:
         self.known, self.named, self.asked, self.timeouts = dict(known), [], [], []
         self.slow = self.refuse = lambda op, task: False
         self.late = lambda op, task: 0.0
+        self.more = 0   # how many `changes` answers say that the feed has another page
 
     def __call__(self, request, timeout=None):
         body = json.loads(request.data)
@@ -78,6 +79,9 @@ class ReadFunction:
         if op == "changes":
             named, self.named = self.named, []
             result = {"changes": [{"task": name} for name in named], "cursor": {"ms": 1, "seen": []}}
+            if self.more:
+                self.more -= 1
+                result["cursor"]["more"] = True
         elif op == "task":
             if task not in self.known:
                 raise http_error(request.full_url, 422, {"error": "rejected", "detail": "unknown task"})
@@ -313,7 +317,7 @@ class BreakerTests(Case):
     def test_a_slow_read_call_stops_the_reads_for_a_minute_but_never_the_mirror(self):
         self.service.slow = lambda op, task: op == "changes"
         self.assertEqual(self.fallback(call_timeout=0.1), ("unavailable", ["changes"]))
-        self.assertLessEqual(self.service.timeouts[-1], 0.1)
+        self.assertLessEqual(self.service.timeouts[-1], 0.2)   # the first request of a read: twice call_timeout
         self.service.slow = lambda op, task: False
         self.assertEqual(self.mirror()["sent"], 1)
         self.service.take()
@@ -505,6 +509,13 @@ class SlowTaskTests(Case):
         self.service.take()
         self.assertEqual(self.fallback(), ("unavailable", ["changes"]))
         self.assertTrue(self.breaker_opened())
+
+    def test_a_slow_second_page_of_the_feed_leaves_one_read_to_the_files(self):
+        self.read()
+        self.service.more, waits = 1, iter([0.0, self.SLOW])
+        self.service.late = lambda op, task: next(waits)
+        self.assertEqual(self.fallback(), ("slow", ["changes", "changes"]))
+        self.assertFalse(self.breaker_opened())
 
     def test_a_task_request_the_service_fails_opens_the_breaker(self):
         self.service.refuse = lambda op, task: task == self.slow_task
