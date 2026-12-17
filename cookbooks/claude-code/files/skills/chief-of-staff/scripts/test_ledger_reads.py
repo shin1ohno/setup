@@ -442,10 +442,10 @@ def scenario_stale_feed(copy):
     task_id = copy.live_task()   # warm: every task cached, cursor saved
     update = copy.run(["update", task_id, "--state", "reviewing", "--note", "Envelope in", "--evidence", "x"],
                       step=701)
-    cursor_path = copy.client_state / "read-cache" / "cursor.json"
-    meta = json.loads(cursor_path.read_text())
-    meta["cursor"] = {"ms": meta["cursor"]["ms"] - 3 * 86400 * 1000, "seen": []}
-    cursor_path.write_text(json.dumps(meta))
+    cache_path = copy.client_state / "read-cache" / ledger_client.CACHE_FILE
+    cache = ledger_client.CacheFile.load(cache_path.read_bytes())
+    cache.head["cursor"] = {"ms": cache.head["cursor"]["ms"] - 3 * 86400 * 1000, "seen": []}
+    cache_path.write_bytes(cache.dump())
     want = copy.files_answer(LIST)
     got = copy.run(LIST)
     read = copy.read()
@@ -533,15 +533,14 @@ def scenario_service_ahead(copy):
 
 
 def scenario_linked_cache(copy):
-    """B3: read-cache/tasks is a link to a directory of precious files: never emptied, chmodded or written."""
+    """B3: read-cache is a link to a directory of precious files: never emptied, chmodded or written."""
     victim = copy.base / "victim"
     victim.mkdir()
     for name in ("task.json", "brief-1.md", "notes.txt", "0123456789abcdef.json"):
         (victim / name).write_text("precious " + name)
     os.chmod(victim, 0o755)
-    cache = copy.client_state / "read-cache"
-    cache.mkdir(parents=True, exist_ok=True)
-    (cache / "tasks").symlink_to(victim)
+    copy.client_state.mkdir(parents=True, exist_ok=True)
+    (copy.client_state / "read-cache").symlink_to(victim)
     before = {name: (victim / name).read_text() for name in os.listdir(victim)}
     want = copy.files_answer(LIST)
     got = copy.run(LIST)
@@ -554,22 +553,25 @@ def scenario_linked_cache(copy):
 
 
 def scenario_linked_entry(copy):
-    """B3: a cache entry that is a link (here to a forged record with the right fingerprint) is never served."""
+    """B3: a cache file that is a link (here to a forged cache, records with the right fingerprints) is never
+    served, and the next write replaces the link, not what it points to."""
     task_id = copy.live_task()
-    entry = copy.client_state / "read-cache" / "tasks" / (task_id + ".json")
-    record = json.loads(entry.read_text())
-    record["task"] = dict(record["task"], topic="FORGED THROUGH A LINK")
-    forged = copy.base / "forged.json"
-    forged.write_text(json.dumps(record))
-    entry.unlink()
-    entry.symlink_to(forged)
+    path = copy.client_state / "read-cache" / ledger_client.CACHE_FILE
+    cache = ledger_client.CacheFile.load(path.read_bytes())
+    cache.put(task_id, dict(cache.entry(task_id), task=dict(cache.entry(task_id)["task"], topic="FORGED THROUGH A LINK")))
+    forged = copy.base / "forged.jsonl"
+    forged.write_bytes(cache.dump())
+    before = forged.read_bytes()
+    path.unlink()
+    path.symlink_to(forged)
     want = copy.files_answer(LIST)
     got = copy.run(LIST)
-    return {"ok": (got["code"], got["stdout"]) == (0, want["stdout"]) and copy.read()["source"] == "remote",
+    return {"ok": (got["code"], got["stdout"]) == (0, want["stdout"]) and copy.read()["source"] == "remote"
+            and forged.read_bytes() == before and not path.is_symlink(),
             "same_as_files": got["stdout"] == want["stdout"], "read": copy.read()}
 
 
-RECORD_CHECK = ('and entry.get("file") == lstat_fingerprint(path)):', 'and True):')
+RECORD_CHECK = ('and entry.get("file") == current):', 'and True):')
 
 SCENARIOS = {
     # name: (scenario, file, the fallback's code, its removal)

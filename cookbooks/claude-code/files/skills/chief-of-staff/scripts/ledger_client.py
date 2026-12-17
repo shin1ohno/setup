@@ -1017,10 +1017,12 @@ class Mirror:
 #   "files"  (default, also when absent): the files, as before M7;
 #   "remote": the read function, for the ledger root the config names; allowed only with backend "dual", so
 #             the files stay authoritative and every read can fall back to them. Rollback: drop "reads".
-# A remote read answers from a read cache under <state>/read-cache/ (one file per task) that the change feed
-# keeps current: each read first asks `changes` since its cursor and drops the cached tasks the feed names,
-# then fetches every requested task the cache lacks with `task`. The files answer instead (RemoteReads raises
-# ReadFallback) when:
+# A remote read answers from a read cache, one file <state>/read-cache/cache.jsonl (CacheFile below), that the
+# change feed keeps current: each read first asks `changes` since its cursor and drops the cached tasks the feed
+# names, then fetches every requested task the cache lacks with `task`. The `changes` request is sent first and
+# answered while the cache file is parsed and the task files are lstat-ed, so a read costs the longer of the two,
+# not their sum. (Until SH1-724 the cache was one file per task: parsing 1,102 of them took 366 ms at p50, one
+# file of the same records 128 ms.) The files answer instead (RemoteReads raises ReadFallback) when:
 #   - the host's breaker is open (a recent failure of the mirror) or the reads' own (READ_BREAKER: a recent failure
 #     of a read);
 #   - the outbox holds a request or a parked one: the service is behind the files;
@@ -1031,6 +1033,7 @@ class Mirror:
 #   - no fresh controller session is cached ("credentials"): ReadSession starts its refresh and the read goes on
 #     without it;
 #   - the feed cursor is older than the feed keeps (2 days: `changes` answers refresh): the cache is dropped;
+#   - the cache file is torn or corrupt ("corrupt"): it is replaced by an empty cache, which the next read fills;
 #   - the service answers anything unexpected.
 # Every record is checked against its task.json before it is served (the files are authoritative, and the
 # service can be behind them with an empty outbox: a process killed between the files write and Outbox.put, a
@@ -1054,9 +1057,14 @@ class Mirror:
 # neither is asked again by a read that has less than READ_CALL_TIMEOUT left.
 # `reads warm` fills the cache in one go: it asks again for what a slow or failed request left out, until
 # everything is cached, its time is over or WARM_GIVE_UP requests in a row have failed.
-# The cache directories are plain 0700 directories checked with lstat: a link or other file there makes the
-# read fall back (reason "cache") and nothing is removed, created or chmodded through it; entries are opened
-# with O_NOFOLLOW, and only names of the cache's own shape are ever removed.
+# The cache directory is a plain 0700 directory checked with lstat: a link or other file there makes the
+# read fall back (reason "cache") and nothing is removed, created or chmodded through it. The cache file is
+# opened with O_NOFOLLOW (a link there counts as no cache, and the next write replaces the link itself), and
+# written whole, 0600, to a temporary file renamed over it, under the cache's flock: a reader sees the old file
+# or the new one, and two reads never write at once. A read that changed nothing writes nothing.
+# The cache of one file per task (read-cache/tasks/ and read-cache/cursor.json) is migrated by the first read
+# that finds no cache file: its entries and cursor move into the file, and only then are the old names of the
+# cache's own shape removed. An old tasks/ that is not a plain directory is left alone, never followed.
 # Each read records its source in <state>/reads.json ({"last": ..., "commands": {<command>: ...}}). watch.py
 # run also writes feed-<controller>.json, which the hooks read (hooks/cos-watch-status.rb) without starting a
 # process or touching the network.
@@ -1066,13 +1074,17 @@ READ_CALL_TIMEOUT = 0.5       # one read request: answered within this or abando
 WARM_CALL_TIMEOUT = 2.0       # the same for `reads warm`, which nobody waits for
 READ_BUDGET = 1.0             # one read, all of its requests: within this or the files answer it
 READ_CACHE = "read-cache"
+CACHE_FILE = "cache.jsonl"
+CACHE_VERSION = 1
+CACHE_FILE_LIMIT = 256 * 1024 * 1024   # a cache file larger than this counts as no cache (1,111 tasks: 10.4 MB)
+WARM_SAVE_SECONDS = 10.0      # `reads warm` saves what it fetched this often, so a killed warm keeps most of it
 READ_BREAKER = "read-breaker.json"
 UNKNOWN_TTL = 86400           # how long the service's "unknown task" is good for
 SLOW_TTL = 3600               # how long a task stays with its file after a read waited for it in vain
 WARM_GIVE_UP = 10             # failed requests in a row that end `reads warm`
 FEED_PAGES = 4                # `changes` calls per read before it gives up catching up
 READ_ENTRY_LIMIT = 4 * 1024 * 1024   # a cache entry or task.json larger than this is not read here
-CACHE_NAME = re.compile(r"\.?[0-9a-f]{16}\.json(\.[A-Za-z0-9_]+)?")   # an entry or its _write_cache temp file
+CACHE_NAME = re.compile(r"\.?[0-9a-f]{16}\.json(\.[A-Za-z0-9_]+)?")   # an old entry or its _write_cache temp file
 
 
 class ReadFallback(Exception):
@@ -1177,6 +1189,97 @@ def _write_cache(path, data):
             os.unlink(temporary)
 
 
+def _write_bytes(path, data):
+    """Atomic 0600 write of data without fsync (_write_cache for bytes)."""
+    path = Path(path)
+    fd, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+class CacheCorrupt(ValueError):
+    """The cache file is not one CacheFile.dump wrote whole."""
+
+
+class CacheFile:
+    """The read cache in one file of lines, each `<key>\\t<JSON>\\n`:
+
+        head\\t{"version": 1, "identity": ..., "cursor": ...}
+        <task id>\\t{"task": {...}, "file": [fingerprint]} | {"unknown_at": t} | {"slow_at": t}   (any number)
+        end\\t<the number of task lines>
+
+    A file without its end line, with another count, a line that is not of this shape or a task id twice is
+    torn or corrupt (load raises CacheCorrupt). The task lines are kept as the bytes read and parsed only when
+    asked for (entry), so a write reuses the bytes of every entry it did not change."""
+
+    def __init__(self, head=None, raw=None):
+        self.head = head or {}
+        self.raw = raw if raw is not None else {}   # task id -> the entry's JSON bytes
+        self.parsed = {}                            # task id -> the entry, once parsed
+
+    @classmethod
+    def load(cls, data):
+        lines = data.split(b"\n")
+        if len(lines) < 3 or lines.pop() != b"":
+            raise CacheCorrupt("no end line")
+        key, tab, value = lines[0].partition(b"\t")
+        try:
+            head = json.loads(value) if key == b"head" and tab else None
+            key, tab, value = lines[-1].partition(b"\t")
+            count = json.loads(value) if key == b"end" and tab else None
+        except ValueError:
+            raise CacheCorrupt("the head or end line is not JSON") from None
+        if not isinstance(head, dict) or head.get("version") != CACHE_VERSION:
+            raise CacheCorrupt("no head line of this version")
+        if count != len(lines) - 2:
+            raise CacheCorrupt(f"the end line counts {count!r} entries, the file holds {len(lines) - 2}")
+        raw = {}
+        for line in lines[1:-1]:
+            key, tab, value = line.partition(b"\t")
+            name = key.decode("ascii", "replace")
+            if not tab or not TASK_ID.fullmatch(name) or name in raw:
+                raise CacheCorrupt("a line that is no entry")
+            raw[name] = value
+        return cls(head, raw)
+
+    def dump(self):
+        parts = [b"head\t", json.dumps(self.head, ensure_ascii=False).encode("utf-8"), b"\n"]
+        for name, value in self.raw.items():
+            parts += (name.encode("ascii"), b"\t", value, b"\n")
+        parts += (b"end\t", str(len(self.raw)).encode("ascii"), b"\n")
+        return b"".join(parts)
+
+    def entry(self, task_id):
+        """The entry of task_id as a dict; {} when absent or not a JSON object."""
+        if task_id in self.parsed:
+            return self.parsed[task_id]
+        value = self.raw.get(task_id)
+        if value is None:
+            return {}
+        try:
+            entry = json.loads(value)
+        except ValueError:
+            entry = None
+        if not isinstance(entry, dict):   # the read fetches it again and replaces the line
+            return {}
+        self.parsed[task_id] = entry
+        return entry
+
+    def put(self, task_id, entry):
+        self.raw[task_id] = json.dumps(entry, ensure_ascii=False).encode("utf-8")
+        self.parsed[task_id] = entry
+
+    def drop(self, task_id):
+        found = self.raw.pop(task_id, None) is not None
+        self.parsed.pop(task_id, None)
+        return found
+
+
 class RemoteReads:
     """Task records from the read function, through the feed-kept read cache (see above)."""
 
@@ -1187,6 +1290,8 @@ class RemoteReads:
         self.config = config
         self.state = Path(state) if state is not None else state_dir()
         self.cache = self.state / READ_CACHE
+        self.file = self.cache / CACHE_FILE
+        self.fresh = False   # `reads warm --fresh`: start from an empty cache
         self.outbox = Outbox(self.state / "outbox")
         self.breaker = Breaker(self.state / "breaker.json", now=now)
         self.read_breaker = Breaker(self.state / READ_BREAKER, now=now)
@@ -1268,9 +1373,13 @@ class RemoteReads:
             if self.outbox.names() or self.outbox.parked():
                 raise ReadFallback("outbox", "the service is behind the files")
             with self._locked(deadline):
-                if self.remote is None:
-                    self.remote = self.remote_factory()
-                result = work(deadline)
+                try:
+                    if self.remote is None:
+                        self.remote = self.remote_factory()
+                    result = work(deadline)
+                finally:
+                    with contextlib.suppress(OSError):   # the answer stands; the next read fetches again
+                        self._save()   # also what a read that falls back fetched, for the next read
             outcome.update(count=len(result), missing=len(self.missing), missing_ids=self.missing[:20],
                            diverged=len(self.diverged), diverged_ids=self.diverged[:20], slow_ids=self.slow[:20])
             return result
@@ -1303,12 +1412,13 @@ class RemoteReads:
 
     @contextlib.contextmanager
     def _locked(self, deadline):
-        """flock on the cache; ReadFallback("busy") when another read holds it past the deadline."""
+        """flock on the cache; ReadFallback("busy") when another read holds it past the deadline. The cache file
+        is loaded under it (_load) and written under it (_save)."""
         import fcntl
         self._state_dir()
         plain_private_dir(self.cache)
-        plain_private_dir(self.cache / "tasks")
         descriptor = os.open(self.cache / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        self.store, self.cursor, self.changed, self.migrated, self.seen = None, None, False, None, {}
         try:
             while True:
                 try:
@@ -1331,62 +1441,152 @@ class RemoteReads:
             raise ReadFallback("cache", f"{self.state} is not a plain directory")
         return self.state
 
-    def _entry(self, task_id):
-        return self.cache / "tasks" / (task_id + ".json")
+    def _load(self):
+        """The cache file into self.store; the cursor is None when the cache is empty or another service's.
+        A missing file is migrated from the old one-file-per-task cache when there is one. A torn or corrupt file
+        is replaced by an empty cache and this read falls back (reason "corrupt")."""
+        found = read_plain(self.file, CACHE_FILE_LIMIT)
+        if found is None:   # absent, a link or not a regular file: no cache
+            self.store = self._migrate() or CacheFile()
+        else:
+            try:
+                self.store = CacheFile.load(found[0])
+            except CacheCorrupt as error:
+                self.store, self.changed = CacheFile(), True
+                raise ReadFallback("corrupt", f"{CACHE_FILE}: {error}") from None
+        head = self.store.head
+        self.cursor = head.get("cursor") if head.get("identity") == self.identity() and not self.fresh else None
 
-    def _drop_all(self):
-        """Empty the cache: only names of its own shape (entries and their temporary files), never following a
-        link (unlink removes the link itself)."""
-        folder = plain_private_dir(self.cache / "tasks")
-        for name in os.listdir(folder):
+    def _migrate(self):
+        """The old cache (read-cache/tasks/<id>.json and read-cache/cursor.json) as a CacheFile, None when there
+        is none. Its names are removed by _save once the file holds them."""
+        old = self.cache / "tasks"
+        try:
+            info = os.lstat(old)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(info.st_mode):   # a link or anything else: never followed, left as it is
+            return None
+        store = CacheFile(read_plain_json(self.cache / "cursor.json", {}) or {})
+        store.head = {"version": CACHE_VERSION, "identity": store.head.get("identity"),
+                      "cursor": store.head.get("cursor")}
+        for name in sorted(os.listdir(old)):
+            if name.endswith(".json") and TASK_ID.fullmatch(name[:-5]):
+                entry = read_plain_json(old / name)
+                if isinstance(entry, dict):
+                    store.put(name[:-5], entry)
+        self.changed, self.migrated = True, old
+        return store
+
+    def _save(self):
+        """Write the cache file when this read changed it: whole, 0600, renamed over the old one."""
+        if self.store is None or not self.changed:
+            return
+        self.store.head = {"version": CACHE_VERSION, "identity": self.identity(), "cursor": self.cursor}
+        _write_bytes(self.file, self.store.dump())
+        self.changed = False
+        if self.migrated is not None:
+            self._remove_old(self.migrated)
+            self.migrated = None
+
+    def _remove_old(self, old):
+        """The old cache's names: only those of its own shape, never through a link (unlink removes the link)."""
+        for name in os.listdir(old):
             if CACHE_NAME.fullmatch(name):
                 with contextlib.suppress(FileNotFoundError):
-                    os.unlink(folder / name)
+                    os.unlink(old / name)
+        with contextlib.suppress(OSError):
+            os.rmdir(old)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.cache / "cursor.json")
+
+    def _put(self, task_id, entry):
+        self.store.put(task_id, entry)
+        self.changed = True
+
+    def _drop(self, task_id):
+        if self.store.drop(task_id):
+            self.changed = True
+
+    def _drop_all(self):
+        """Empty the cache."""
+        if self.store.raw:
+            self.store, self.changed = CacheFile(), True
+
+    def _set_cursor(self, cursor):
+        if cursor != self.cursor:
+            self.cursor, self.changed = cursor, True
+
+    def _ask_feed(self, cursor, deadline):
+        """The `changes` requests from cursor: (the new cursor, the task ids named, more pages, refresh)."""
+        if cursor is None:
+            return self._call("changes", deadline)["cursor"], set(), False, False
+        dirty, more = set(), True
+        for _ in range(FEED_PAGES):
+            answer = self._call("changes", deadline, cursor=cursor)
+            found, cursor = answer["changes"], answer["cursor"]
+            if cursor.get("refresh"):
+                return cursor, dirty, False, True
+            dirty.update(item["task"] for item in found if isinstance(item.get("task"), str))
+            more = bool(cursor.get("more"))
+            if not more:
+                break
+        return cursor, dirty, more, False
+
+    def _apply_feed(self, asked):
+        """Bring the cache up to the feed: drop the tasks it names, then keep the cursor."""
+        cursor, dirty, more, refresh = asked
+        if self.cursor is None:
+            # An empty cache: the cursor was started before any task is fetched, so a change made meanwhile is seen.
+            self._drop_all()
+        elif refresh:
+            # The feed no longer reaches back to the cursor: nothing cached can be trusted.
+            self._drop_all()
+            self._set_cursor({key: value for key, value in cursor.items() if key != "refresh"})
+            raise ReadFallback("stale-feed", "the cursor is older than the feed keeps")
+        for task_id in dirty:
+            if TASK_ID.fullmatch(task_id):
+                self._drop(task_id)
+        self._set_cursor(cursor)
+        if more:
+            raise ReadFallback("feed-behind", f"more than {FEED_PAGES} feed pages to catch up")
 
     def _feed(self, deadline):
-        """Bring the cache up to the feed: drop the tasks it names, then save the cursor."""
-        meta = read_plain_json(self.cache / "cursor.json", {}) or {}
-        identity = self.identity()
-        cursor = meta.get("cursor") if meta.get("identity") == identity else None
-        if cursor is None:
-            # An empty cache: start the cursor before any task is fetched, so a change made meanwhile is seen.
-            self._drop_all()
-            cursor = self._call("changes", deadline)["cursor"]
-        else:
-            dirty, more = set(), True
-            for _ in range(FEED_PAGES):
-                answer = self._call("changes", deadline, cursor=cursor)
-                found, cursor = answer["changes"], answer["cursor"]
-                if cursor.get("refresh"):
-                    # The feed no longer reaches back to the cursor: nothing cached can be trusted.
-                    self._drop_all()
-                    cursor = {key: value for key, value in cursor.items() if key != "refresh"}
-                    _write_cache(self.cache / "cursor.json", {"identity": identity, "cursor": cursor})
-                    raise ReadFallback("stale-feed", "the cursor is older than the feed keeps")
-                dirty.update(item["task"] for item in found if isinstance(item.get("task"), str))
-                more = bool(cursor.get("more"))
-                if not more:
-                    break
-            for task_id in dirty:
-                if TASK_ID.fullmatch(task_id):
-                    with contextlib.suppress(FileNotFoundError):
-                        self._entry(task_id).unlink()
-            if more:
-                _write_cache(self.cache / "cursor.json", {"identity": identity, "cursor": cursor})
-                raise ReadFallback("feed-behind", f"more than {FEED_PAGES} feed pages to catch up")
-        _write_cache(self.cache / "cursor.json", {"identity": identity, "cursor": cursor})
+        self._apply_feed(self._ask_feed(self.cursor, deadline))
 
     def _tasks(self, ids, deadline):
-        self._feed(deadline)
+        """The feed's request goes out first; the cache is parsed and the files lstat-ed while it is answered."""
+        self._load()
+        asked, box = self.cursor, {}
+
+        def ask():
+            try:
+                box["answer"] = self._ask_feed(asked, deadline)
+            except BaseException as error:   # noqa: BLE001 - re-raised in the read's thread
+                box["error"] = error
+
+        thread = threading.Thread(target=ask, name="cos-ledger-feed", daemon=True)
+        thread.start()
+        try:
+            self.seen = {task_id: (self.store.entry(task_id), lstat_fingerprint(self.root / task_id / "task.json"))
+                         for task_id in ids if TASK_ID.fullmatch(task_id)}
+        finally:
+            thread.join()   # every request is bounded by its own deadline (RemoteLedger.call)
+        if "error" in box:
+            raise box["error"]
+        self._apply_feed(box["answer"])
         found = {}
         for task_id in ids:
             task = self._record(task_id, deadline)
             if task is not None:
                 found[task_id] = task
+        self._forget_gone(ids)
         return found
 
     def _fill(self, ids, deadline):
         """_tasks, going on past failed requests: such a task is asked again after all the others."""
+        self._load()
+        self.seen = {}
         while True:
             try:
                 self._feed(deadline)
@@ -1395,7 +1595,11 @@ class RemoteReads:
                 if self.failures >= WARM_GIVE_UP:
                     raise
         found, waiting = {}, list(ids)
+        saved = self.clock()
         for task_id in waiting:   # the loop also reaches what it appends
+            if self.clock() - saved >= WARM_SAVE_SECONDS:
+                self._save()
+                saved = self.clock()
             try:
                 task = self._record(task_id, deadline)
             except model.Unavailable:
@@ -1405,7 +1609,16 @@ class RemoteReads:
                 continue
             if task is not None:
                 found[task_id] = task
+        self._forget_gone(ids)
         return found
+
+    def _forget_gone(self, ids):
+        """Drop the entries of tasks that were not asked for and whose task.json is gone (pruned tasks), so the
+        file does not keep every task the ledger ever had."""
+        asked = set(ids)
+        for task_id in [name for name in self.store.raw if name not in asked]:
+            if not os.path.lexists(self.root / task_id / "task.json"):
+                self._drop(task_id)
 
     def _record(self, task_id, deadline):
         """The task as the cache or the service has it; None, with its id in missing, when its file answers."""
@@ -1413,11 +1626,14 @@ class RemoteReads:
             self.missing.append(task_id)
             return None
         path = self.root / task_id / "task.json"
-        entry = read_plain_json(self._entry(task_id))
-        entry = entry if isinstance(entry, dict) else {}
+        if task_id in self.seen and task_id in self.store.raw:   # parsed and lstat-ed while the feed answered
+            entry, current = self.seen.pop(task_id)
+        else:
+            self.seen.pop(task_id, None)
+            entry, current = self.store.entry(task_id), lstat_fingerprint(path)
         task = entry.get("task")
         if (isinstance(task, dict) and task.get("id") == task_id and entry.get("file") is not None
-                and entry.get("file") == lstat_fingerprint(path)):
+                and entry.get("file") == current):
             return task   # verified equal to this very file when cached
         for field, ttl in (("unknown_at", UNKNOWN_TTL), ("slow_at", 0 if self.filling else SLOW_TTL)):
             at = entry.get(field)
@@ -1432,7 +1648,7 @@ class RemoteReads:
         except model.Rejected as error:
             if "unknown task" not in str(error):
                 raise
-            _write_cache(self._entry(task_id), {"unknown_at": self.now()})
+            self._put(task_id, {"unknown_at": self.now()})
             self.missing.append(task_id)
             return None
         except SlowAnswer:
@@ -1441,7 +1657,7 @@ class RemoteReads:
                 self.slow.append(task_id)
             if self.filling and (first or self.failures >= WARM_GIVE_UP):
                 raise   # _fill asks for it once more, after all the others, or gives up
-            _write_cache(self._entry(task_id), {"slow_at": self.now()})
+            self._put(task_id, {"slow_at": self.now()})
             self.missing.append(task_id)
             return None
         if not isinstance(task, dict) or task.get("id") != task_id:
@@ -1455,14 +1671,12 @@ class RemoteReads:
             same = False
         if not same:
             # The files and the service disagree (or the file is not a readable task): the file answers.
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(self._entry(task_id))
+            self._drop(task_id)
             self.missing.append(task_id)
             self.diverged.append(task_id)
             return None
-        _write_cache(self._entry(task_id), {"task": task, "file": local[1]})
+        self._put(task_id, {"task": task, "file": local[1]})
         return task
-
 
 TASK_ID = re.compile(r"[0-9a-f]{16}")
 
@@ -1483,9 +1697,7 @@ def reads_cli(args):
     reads = open_reads(root=root)
     if reads is None:
         return {"source": "files", "reason": "not-configured"}, 0 if args.action == "snapshot" else 2
-    if args.fresh:
-        with contextlib.suppress(FileNotFoundError):
-            (reads.cache / "cursor.json").unlink()
+    reads.fresh = args.fresh
     if args.seconds is not None:
         reads.budget = args.seconds
     ids = task_ids(root)
