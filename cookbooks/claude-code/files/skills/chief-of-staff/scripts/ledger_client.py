@@ -48,6 +48,7 @@ The state directory is ~/.local/state/cos-ledger (COS_LEDGER_STATE). Standard li
 
 import argparse
 import contextlib
+import gc
 import hashlib
 import json
 import os
@@ -1077,6 +1078,7 @@ READ_CACHE = "read-cache"
 CACHE_FILE = "cache.jsonl"
 CACHE_VERSION = 1
 CACHE_FILE_LIMIT = 256 * 1024 * 1024   # a cache file larger than this counts as no cache (1,111 tasks: 10.4 MB)
+FEED_SWITCH = 0.0005          # the switch interval while the feed's request and the cache parse share the GIL
 WARM_SAVE_SECONDS = 10.0      # `reads warm` saves what it fetched this often, so a killed warm keeps most of it
 READ_BREAKER = "read-breaker.json"
 UNKNOWN_TTL = 86400           # how long the service's "unknown task" is good for
@@ -1247,6 +1249,16 @@ class CacheFile:
             raw[name] = value
         return cls(head, raw)
 
+    @staticmethod
+    def peek(data):
+        """The head of a cache file from its first line alone; None when that is no head of this version."""
+        key, tab, value = data[:data.find(b"\n")].partition(b"\t")
+        try:
+            head = json.loads(value) if key == b"head" and tab else None
+        except ValueError:
+            return None
+        return head if isinstance(head, dict) and head.get("version") == CACHE_VERSION else None
+
     def dump(self):
         parts = [b"head\t", json.dumps(self.head, ensure_ascii=False).encode("utf-8"), b"\n"]
         for name, value in self.raw.items():
@@ -1301,6 +1313,8 @@ class RemoteReads:
         self.root = ledger_root(config)
         self.calls = 0
         self.missing, self.diverged, self.slow = [], [], []
+        self.local = {}   # task id -> its task.json's record, for missing tasks whose file the cache holds parsed
+        self.stats = {}   # task id -> the lstat of its task.json that found it (ledger_store.task_dir_stats)
         self.last = None
 
     def identity(self):
@@ -1312,9 +1326,17 @@ class RemoteReads:
 
     # --- the reads --------------------------------------------------------------------------------------
 
-    def tasks(self, ids, command=None):
-        """{id: task} for every id the service knows (the others are in self.missing); raises ReadFallback."""
-        return self._read(command, lambda deadline: self._tasks(list(ids), deadline))
+    def tasks(self, ids, command=None, stats=None, scan=None):
+        """{id: task} for every id the service knows (the others are in self.missing, and in self.local when the
+        cache holds their file's record); raises ReadFallback. stats: {id: os.lstat of its task.json} from the
+        scan that found the ids, so they are not lstat-ed twice. scan: instead of ids and stats, a function that
+        returns such stats (ledger_store.task_dir_stats), called while the feed's request is answered; the ids
+        are then its keys in order."""
+        self.stats = stats or {}
+        try:
+            return self._read(command, lambda deadline: self._tasks(None if scan else list(ids), deadline, scan))
+        finally:
+            self.stats = {}
 
     def warm(self, ids, command=None):
         """tasks() for filling the cache: slow and failed requests are asked again, and every old "unknown task"."""
@@ -1333,6 +1355,8 @@ class RemoteReads:
     # --- machinery --------------------------------------------------------------------------------------
 
     def _call(self, op, deadline, **arguments):
+        if self.remote is None:   # made on the first request (_tasks makes it before its thread starts)
+            self.remote = self.remote_factory()
         left = deadline - self.clock()
         if left <= 0:
             raise ReadFallback("budget", f"no time left before {op}")
@@ -1360,7 +1384,7 @@ class RemoteReads:
     def _read(self, command, work, filling=False):
         started = self.clock()
         deadline = started + self.budget
-        self.calls, self.missing, self.diverged, self.slow = 0, [], [], []
+        self.calls, self.missing, self.diverged, self.slow, self.local = 0, [], [], [], {}
         self.failures, self.answered = 0, False   # requests since the last answer; whether there was any
         self.asking = None
         self.patience = WARM_CALL_TIMEOUT if filling else self.call_timeout
@@ -1374,12 +1398,13 @@ class RemoteReads:
                 raise ReadFallback("outbox", "the service is behind the files")
             with self._locked(deadline):
                 try:
-                    if self.remote is None:
-                        self.remote = self.remote_factory()
                     result = work(deadline)
                 finally:
                     with contextlib.suppress(OSError):   # the answer stands; the next read fetches again
                         self._save()   # also what a read that falls back fetched, for the next read
+                    # The next read loads the file again. Holding the parsed cache past the read only made the
+                    # interpreter's exit slower: it tore the 1,111 parsed records down at shutdown (100 ms).
+                    self.store, self.seen = None, {}
             outcome.update(count=len(result), missing=len(self.missing), missing_ids=self.missing[:20],
                            diverged=len(self.diverged), diverged_ids=self.diverged[:20], slow_ids=self.slow[:20])
             return result
@@ -1441,11 +1466,13 @@ class RemoteReads:
             raise ReadFallback("cache", f"{self.state} is not a plain directory")
         return self.state
 
-    def _load(self):
-        """The cache file into self.store; the cursor is None when the cache is empty or another service's.
-        A missing file is migrated from the old one-file-per-task cache when there is one. A torn or corrupt file
-        is replaced by an empty cache and this read falls back (reason "corrupt")."""
-        found = read_plain(self.file, CACHE_FILE_LIMIT)
+    def _load(self, found=False):
+        """The cache file (found: its read_plain result, when already read) into self.store; the cursor is None
+        when the cache is empty or another service's. A missing file is migrated from the old one-file-per-task
+        cache when there is one. A torn or corrupt file is replaced by an empty cache and this read falls back
+        (reason "corrupt")."""
+        if found is False:
+            found = read_plain(self.file, CACHE_FILE_LIMIT)
         if found is None:   # absent, a link or not a regular file: no cache
             self.store = self._migrate() or CacheFile()
         else:
@@ -1454,8 +1481,10 @@ class RemoteReads:
             except CacheCorrupt as error:
                 self.store, self.changed = CacheFile(), True
                 raise ReadFallback("corrupt", f"{CACHE_FILE}: {error}") from None
-        head = self.store.head
-        self.cursor = head.get("cursor") if head.get("identity") == self.identity() and not self.fresh else None
+        self.cursor = self._cursor_of(self.store.head)
+
+    def _cursor_of(self, head):
+        return head.get("cursor") if head.get("identity") == self.identity() and not self.fresh else None
 
     def _migrate(self):
         """The old cache (read-cache/tasks/<id>.json and read-cache/cursor.json) as a CacheFile, None when there
@@ -1554,10 +1583,14 @@ class RemoteReads:
     def _feed(self, deadline):
         self._apply_feed(self._ask_feed(self.cursor, deadline))
 
-    def _tasks(self, ids, deadline):
-        """The feed's request goes out first; the cache is parsed and the files lstat-ed while it is answered."""
-        self._load()
-        asked, box = self.cursor, {}
+    def _tasks(self, ids, deadline, scan=None):
+        """The feed's request goes out first, on the cursor of the cache file's head line; the rest of the file is
+        parsed, and the tasks are found (scan) and their files lstat-ed, while it is answered."""
+        found = read_plain(self.file, CACHE_FILE_LIMIT)
+        head = CacheFile.peek(found[0]) if found is not None else None
+        if head is None:   # no file (perhaps the old cache to migrate) or a damaged one: load it before asking
+            self._load(found)
+        asked, box = self._cursor_of(head) if head is not None else self.cursor, {}
 
         def ask():
             try:
@@ -1565,13 +1598,31 @@ class RemoteReads:
             except BaseException as error:   # noqa: BLE001 - re-raised in the read's thread
                 box["error"] = error
 
+        # Only the request's waits overlap the parse: its Python work shares the GIL. So the remote (imports, the
+        # session) is made here first (in the thread it took 127 ms against 19), and the thread, which needs the
+        # GIL for each step of its connection, gets it sooner than the default 5 ms switch interval lets it (at
+        # that interval the request took 302 ms instead of 130).
+        if self.remote is None:
+            self.remote = self.remote_factory()
+        switch = sys.getswitchinterval()
+        sys.setswitchinterval(FEED_SWITCH)
         thread = threading.Thread(target=ask, name="cos-ledger-feed", daemon=True)
         thread.start()
+        collecting = gc.isenabled()
+        gc.disable()   # the parse makes some 100,000 objects and frees none: collecting meanwhile only costs (40 ms)
         try:
-            self.seen = {task_id: (self.store.entry(task_id), lstat_fingerprint(self.root / task_id / "task.json"))
+            if head is not None:
+                self._load(found)   # a torn body behind a whole head line still falls back here
+            if scan is not None:
+                self.stats = scan()
+                ids = sorted(self.stats)
+            self.seen = {task_id: (self.store.entry(task_id), self._fingerprint(task_id))
                          for task_id in ids if TASK_ID.fullmatch(task_id)}
         finally:
+            if collecting:
+                gc.enable()
             thread.join()   # every request is bounded by its own deadline (RemoteLedger.call)
+            sys.setswitchinterval(switch)
         if "error" in box:
             raise box["error"]
         self._apply_feed(box["answer"])
@@ -1620,6 +1671,36 @@ class RemoteReads:
             if not os.path.lexists(self.root / task_id / "task.json"):
                 self._drop(task_id)
 
+    def _fingerprint(self, task_id):
+        """The fingerprint of task_id's task.json: from the scan's lstat when there is one, else lstat now."""
+        info = self.stats.get(task_id)
+        if info is not None:
+            return fingerprint(info) if stat.S_ISREG(info.st_mode) else None
+        return lstat_fingerprint(self.root / task_id / "task.json")
+
+    def _file_answers(self, task_id, entry, current):
+        """task_id is answered by its file: keep entry (an "unknown task" or slow answer), and with it the file's
+        parsed record and fingerprint, so the next reads parse it from the cache file instead of opening the task
+        file (285 such tasks on pro-dev took 122 ms). The record is served (self.local) only while the file keeps
+        that fingerprint, as a cached service record is; a file that cannot be read here is left to the caller."""
+        self.missing.append(task_id)
+        local = entry.get("local")
+        if (isinstance(local, dict) and isinstance(local.get("task"), dict) and local.get("file") is not None
+                and local.get("file") == current):
+            self.local[task_id] = local["task"]
+            return
+        found = read_plain(self.root / task_id / "task.json")
+        try:
+            task = json.loads(found[0].decode("utf-8")) if found is not None else None
+        except ValueError:
+            task = None
+        kept = {key: value for key, value in entry.items() if key != "local"}
+        if isinstance(task, dict):
+            self.local[task_id] = task
+            kept["local"] = {"task": task, "file": found[1]}
+        if kept != self.store.entry(task_id):   # a new answer, or the file's record changed
+            self._put(task_id, kept)
+
     def _record(self, task_id, deadline):
         """The task as the cache or the service has it; None, with its id in missing, when its file answers."""
         if not TASK_ID.fullmatch(task_id):   # a directory the files list but no task id names
@@ -1630,7 +1711,7 @@ class RemoteReads:
             entry, current = self.seen.pop(task_id)
         else:
             self.seen.pop(task_id, None)
-            entry, current = self.store.entry(task_id), lstat_fingerprint(path)
+            entry, current = self.store.entry(task_id), self._fingerprint(task_id)
         task = entry.get("task")
         if (isinstance(task, dict) and task.get("id") == task_id and entry.get("file") is not None
                 and entry.get("file") == current):
@@ -1640,7 +1721,7 @@ class RemoteReads:
             if isinstance(at, (int, float)):
                 if (0 <= self.now() - at < ttl or self.rechecked
                         or not self.filling and deadline - self.clock() < self.patience):
-                    self.missing.append(task_id)
+                    self._file_answers(task_id, entry, current)
                     return None
                 self.rechecked = not self.filling
         try:
@@ -1648,8 +1729,7 @@ class RemoteReads:
         except model.Rejected as error:
             if "unknown task" not in str(error):
                 raise
-            self._put(task_id, {"unknown_at": self.now()})
-            self.missing.append(task_id)
+            self._file_answers(task_id, {"unknown_at": self.now()}, current)
             return None
         except SlowAnswer:
             first = task_id not in self.slow
@@ -1657,8 +1737,7 @@ class RemoteReads:
                 self.slow.append(task_id)
             if self.filling and (first or self.failures >= WARM_GIVE_UP):
                 raise   # _fill asks for it once more, after all the others, or gives up
-            self._put(task_id, {"slow_at": self.now()})
-            self.missing.append(task_id)
+            self._file_answers(task_id, {"slow_at": self.now()}, current)
             return None
         if not isinstance(task, dict) or task.get("id") != task_id:
             raise ReadFallback("error", "the service answered another task")

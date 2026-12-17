@@ -51,6 +51,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 
 DEFAULT_ROOT = "~/.local/state/chief-of-staff"
 CONFIG_NAME = "config.json"
@@ -249,15 +250,31 @@ def read_tasks(store, command=None, **options):
     when remote reads are selected for the store's root and it answers, else from the store's files."""
     reads = remote_reads(store.root) if type(store) is FileStore else None
     if reads is not None:
-        ids = [path.name for path in store.task_dirs()]
+        stats = {}
+
+        def scan():   # run by the read while the service answers its first request
+            stats.update(task_dir_stats(store.root))
+            return stats
         try:
-            found = reads.tasks(ids, command=command)
+            found = reads.tasks(None, command=command, scan=scan)
         except reads.Fallback:
             pass
         else:
-            return [task for task in (found[task_id] if task_id in found else task_file(store, task_id, **options)
-                                      for task_id in ids) if task is not None]
+            ids = sorted(stats)
+            # The records the read parsed from their task.json (fingerprint-checked) equal what task_file parses,
+            # as long as the files are read as UTF-8.
+            local, reads.local = reads.local, {}   # the records go to the caller; the reader keeps none
+            local = local if options.get("encoding") is None and _reads_utf8() else {}
+            return [task for task in (found[task_id] if task_id in found else local[task_id] if task_id in local
+                                      else task_file(store, task_id, **options) for task_id in ids)
+                    if task is not None]
     return list(store.iter_tasks(**options))
+
+
+def _reads_utf8():
+    """Whether open() without an encoding reads UTF-8 here, as RemoteReads decodes task.json."""
+    import locale
+    return sys.flags.utf8_mode or locale.getpreferredencoding(False).lower().replace("-", "") == "utf8"
 
 
 def task_file(store, task_id, encoding=None, skip_unreadable=False, ordered=True):
@@ -382,6 +399,22 @@ def task_dir_names(root):
     for name in names:
         if os.path.lexists(os.path.join(root, name, "task.json")):
             yield name
+
+
+def task_dir_stats(root):
+    """{name: os.lstat of <root>/<name>/task.json} for task_dir_names(root): the same entries, with the lstat
+    that found each, which a remote read checks its cached records against instead of lstat-ing again."""
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return {}
+    found = {}
+    for name in names:
+        try:
+            found[name] = os.lstat(os.path.join(root, name, "task.json"))
+        except OSError:   # what lexists calls absent
+            pass
+    return found
 
 
 class FileStore:
