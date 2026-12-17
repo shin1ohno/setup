@@ -12,6 +12,9 @@
   its records and "unknown task" answers are served without asking again, and only then are the old names of
   the cache's own shape removed. An old tasks/ that is a link is never followed.
 - The entries of tasks whose task.json is gone are dropped, so the file does not grow with every pruned task.
+- A task the files answer (one the service does not know, or a slow one) is parsed from its task.json once; the
+  cache keeps that record with the file's fingerprint, and later reads take it from the cache file while the file
+  keeps that fingerprint, so `ledger_store.read_tasks` opens no task file. Each task.json is lstat-ed once a read.
 
 The service is test_ledger_read_limits.ReadFunction behind a real RemoteLedger; nothing leaves the host.
 """
@@ -31,6 +34,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import ledger_client  # noqa: E402
+import ledger_store  # noqa: E402
 from test_ledger_read_limits import Case  # noqa: E402
 
 FILE_NAME = "cache.jsonl"
@@ -136,10 +140,12 @@ class SingleFileTests(FileCase):
 
 class DamageTests(FileCase):
     def damaged(self, damage):
-        """(reason, what was asked) of the read after damage(bytes) -> bytes; then the read after it."""
+        """(reason, the tasks asked for) of the read after damage(bytes) -> bytes; then the read after it. A whole
+        head line lets the read send `changes` before the body is found torn; no task is ever asked for."""
         self.read()
         self.cache_path().write_bytes(damage(self.cache_path().read_bytes()))
-        return self.fallback(), self.read()
+        reason, asked = self.fallback()
+        return (reason, [name for name in asked if name != "changes"]), self.read()
 
     def test_a_torn_file_is_never_served_and_the_next_read_fills_it_again(self):
         for cut in (0.5, 0.99):
@@ -287,6 +293,92 @@ class GoneTaskTests(FileCase):
         reads = self.reads()
         reads.tasks(self.known)
         self.assertEqual(sorted(self.cached()), self.ids)
+
+
+
+class FileRecordTests(FileCase):
+    """The records of the tasks the files answer, kept in the cache file beside the "unknown task" answers."""
+
+    def opened(self, read):
+        """(what read() returned, the task.json files it opened through read_plain)."""
+        names = []
+        original = ledger_client.read_plain
+
+        def counting(path, *args, **kwargs):
+            if Path(path).name == "task.json":
+                names.append(Path(path).parent.name)
+            return original(path, *args, **kwargs)
+        with mock.patch.object(ledger_client, "read_plain", counting):
+            return read(), sorted(names)
+
+    def store_read(self, **options):
+        """ledger_store.read_tasks over the files ledger, through a new reader: (tasks, task_file's ids)."""
+        files = []
+        original = ledger_store.task_file
+
+        def counting(store, task_id, **kwargs):
+            files.append(task_id)
+            return original(store, task_id, **kwargs)
+        with mock.patch.object(ledger_store, "remote_reads", lambda root, client_config=None: self.reads()), \
+                mock.patch.object(ledger_store, "task_file", counting):
+            tasks = ledger_store.read_tasks(ledger_store.FileStore(self.root), **options)
+        return tasks, sorted(files)
+
+    def files_answer(self):
+        return list(ledger_store.FileStore(self.root).iter_tasks())
+
+    def test_a_task_the_files_answer_is_parsed_once_then_taken_from_the_cache_file(self):
+        reads = self.reads()
+        _, opened = self.opened(lambda: reads.tasks(self.ids))
+        self.assertEqual(opened, self.ids)   # the known ones to compare, the others to keep
+        self.assertEqual(reads.local, {name: self.tasks[name] for name in self.unknown})
+        reads = self.reads()
+        _, opened = self.opened(lambda: reads.tasks(self.ids))
+        self.assertEqual((opened, reads.local), ([], {name: self.tasks[name] for name in self.unknown}))
+
+    def test_an_edited_file_is_parsed_again(self):
+        self.read()
+        name = self.unknown[0]
+        edited = {**self.tasks[name], "topic": "Edited"}
+        (self.root / name / "task.json").write_text(json.dumps(edited))
+        reads = self.reads()
+        _, opened = self.opened(lambda: reads.tasks(self.ids))
+        self.assertEqual((opened, reads.local[name]), ([name], edited))
+        self.assertEqual(self.cached()[name]["local"]["task"], edited)
+
+    def test_read_tasks_opens_no_task_file_once_the_cache_holds_them(self):
+        want = self.files_answer()
+        self.assertEqual(self.store_read(), (want, []))
+        self.assertEqual(self.store_read(), (want, []))
+
+    def test_a_task_json_that_is_a_link_is_left_to_the_files(self):
+        name = self.unknown[0]
+        target = self.base / "elsewhere.json"
+        target.write_text(json.dumps(self.tasks[name]))
+        (self.root / name / "task.json").unlink()
+        (self.root / name / "task.json").symlink_to(target)
+        want = self.files_answer()
+        self.assertEqual(self.store_read(), (want, [name]))
+        self.assertNotIn("local", self.cached()[name])
+
+    def test_a_file_that_is_no_task_is_left_to_the_files(self):
+        name = self.unknown[0]
+        (self.root / name / "task.json").write_text("[]")
+        self.assertEqual(self.store_read(), (self.files_answer(), [name]))
+
+    def test_each_task_json_is_lstat_once_a_read(self):
+        self.store_read()
+        seen = []
+        original = os.lstat
+
+        def counting(path, *args, **kwargs):
+            if str(path).endswith("task.json"):
+                seen.append(Path(path).parent.name)
+            return original(path, *args, **kwargs)
+        with mock.patch.object(os, "lstat", counting):
+            tasks, files = self.store_read()
+        self.assertEqual((tasks, files), (self.files_answer(), []))
+        self.assertEqual(sorted(seen), self.ids)
 
 
 if __name__ == "__main__":
