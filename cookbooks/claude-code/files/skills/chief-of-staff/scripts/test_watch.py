@@ -259,13 +259,19 @@ class RunWakeTest(WatchCase):
         self.assertFalse(self.record_file().exists())
 
 
-# Stands in for pr_gate.py: logs each call and prints FAKE_SWEEP (a sweep result) or exits 1.
-FAKE_SWEEP = """import os, sys
-with open(os.environ["FAKE_SWEEP_LOG"], "a") as log:
-    log.write(" ".join(sys.argv[1:]) + "\\n")
-if not os.environ.get("FAKE_SWEEP"):
-    sys.exit(1)
-print(os.environ["FAKE_SWEEP"])
+# Stands in for pr_gate.py (its sweep, and its command line as watch.py ran it before SH1-729): logs each sweep and
+# answers FAKE_SWEEP (a sweep result), or fails when that is empty.
+FAKE_SWEEP = """import json, os, sys
+class Env:
+    pass
+def sweep(env, owner):
+    with open(os.environ["FAKE_SWEEP_LOG"], "a") as log:
+        log.write("sweep --owner " + owner + "\\n")
+    if not os.environ.get("FAKE_SWEEP"):
+        raise ValueError("fake sweep failed")
+    return json.loads(os.environ["FAKE_SWEEP"])
+if __name__ == "__main__":
+    print(json.dumps(sweep(Env(), sys.argv[3])))
 """
 
 

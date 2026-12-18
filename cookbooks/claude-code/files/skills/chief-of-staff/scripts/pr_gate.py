@@ -173,18 +173,68 @@ def read_task(store, task_id):
     return store.read_task(task_id)
 
 
-def armed_entries(store, remote=False):
+def owner_text(owner):
+    """The bytes a cached record of one of owner's tasks always holds (CacheFile lines are json.dumps output)."""
+    return b'"owner": ' + json.dumps(owner, ensure_ascii=False).encode("utf-8")
+
+
+def matching_tasks(store, reads, command, *needles):
+    """[(directory name, record)] in name order from reads (ledger_client.RemoteReads), leaving out tasks whose
+    record cannot hold every needle (bytes of its JSON); raises reads.Fallback. The caller still tests the
+    records: a needle may match text of another field.
+
+    Parsing the whole cache is most of a read's time, and a caller wants a few tasks of some 1,100. A task is left
+    out unparsed only when its cached line lacks a needle and ends with the fingerprint task.json has now: that
+    line was checked equal to this very file when it was cached. This holds for a task the feed names as well,
+    because the file is the answer whenever the service differs from it. Any other line takes the normal path."""
+    fingerprint = sys.modules[type(reads).__module__].fingerprint
+    stats = {}
+
+    def scan():   # called by the read once it has loaded the cache file, while the service answers
+        stats.update(ledger_store.task_dir_stats(store.root))
+        cached = reads.store.raw if reads.cursor is not None else {}   # no cursor: another service's cache
+        for task_id, line in cached.items():
+            info = stats.get(task_id)
+            if info is None or not stat.S_ISREG(info.st_mode) or all(needle in line for needle in needles):
+                continue
+            tail = b'"file": ' + json.dumps(fingerprint(info)).encode("ascii") + b"}"
+            if line.endswith((tail, tail + b"}")):   # a service record, or a file's own under "local"
+                del stats[task_id]
+        return stats
+
+    found = reads.tasks(None, command=command, scan=scan)
+    local, reads.local = reads.local, {}   # the records go to the caller; the reader keeps none
+    rows = []
+    for name in sorted(stats):
+        task = found.get(name, local.get(name))
+        if task is None:
+            try:
+                task = json.loads(store.read_task_bytes(name))
+            except (OSError, ValueError):
+                continue
+        rows.append((name, task))
+    return rows
+
+
+def armed_entries(store, remote=False, owner=None):
     """(task, entry) for every ledger pull request opened through `open`; task files without one are skipped
     from their bytes, so a sweep over a large ledger parses only the few files that can match.
 
     remote (the sweep): when the client config selects remote reads (design 13, M7), the task records come from
-    the read function through ledger_client.RemoteReads (ledger_store.read_tasks; the files answer whenever the
-    service cannot, and a task it does not know is read from its file). Every task is read, not only those of
-    the PR#OPEN index, so a task the service lacks can never hide an overdue pull request from the sweep."""
-    if remote and ledger_store.remote_reads(store.root) is not None:
-        return [(task, entry) for task in ledger_store.read_tasks(store, command="pr-gate-sweep", skip_unreadable=True)
-                if isinstance(task, dict) for entry in task.get("pr") or []
-                if isinstance(entry, dict) and entry.get("deadline_at") and entry.get("head")]
+    the read function through ledger_client.RemoteReads (matching_tasks; the files answer whenever the service
+    cannot, and a task it does not know is read from its file). Every task is considered, not only those of
+    the PR#OPEN index, so a task the service lacks can never hide an overdue pull request from the sweep.
+    owner only spares that read the parsing of other controllers' tasks; some of theirs may still be returned."""
+    reads = ledger_store.remote_reads(store.root) if remote and type(store) is ledger_store.FileStore else None
+    if reads is not None:
+        needles = [b'"deadline_at"'] + ([owner_text(owner)] if owner is not None else [])
+        try:
+            rows = matching_tasks(store, reads, "pr-gate-sweep", *needles)
+        except reads.Fallback:
+            pass
+        else:
+            return [(task, entry) for _name, task in rows if isinstance(task, dict) for entry in task.get("pr") or []
+                    if isinstance(entry, dict) and entry.get("deadline_at") and entry.get("head")]
     found = []
     try:
         names = store.task_names()
@@ -523,7 +573,7 @@ def sweep(env, owner=None):
     activated = activation_time(store)
     actions = []
     rules = {}
-    for task, entry in armed_entries(store, remote=True):
+    for task, entry in armed_entries(store, remote=True, owner=owner):
         if owner is not None and task.get("owner") != owner:
             continue
         if "merge" in entry or "closed" in entry:
