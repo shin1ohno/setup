@@ -231,7 +231,8 @@ class RecordTests(Case):
     """Which record a read serves: the rules around the cache, which the "unknown task" entries must not bend."""
 
     def entries(self):
-        return sorted(path.stem for path in (self.state / "read-cache" / "tasks").iterdir())
+        path = self.state / "read-cache" / ledger_client.CACHE_FILE
+        return sorted(ledger_client.CacheFile.load(path.read_bytes()).raw) if path.exists() else []
 
     def test_a_reader_that_stays_counts_each_read_anew(self):
         reads = self.reads()
