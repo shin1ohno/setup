@@ -527,6 +527,8 @@ def parser(only=None):
     ls = sub.add_parser("list", help="List only this controller's tasks")
     ls.add_argument("--owner", required=True, type=nonempty)
     ls.add_argument("--all", action="store_true", help="Include terminal tasks")
+    ls.add_argument("--brief", action="store_true",
+                    help="Print nine fields of each task, without its attempts and history")
     sweep = sub.add_parser("closable", help="Read-only list of settled owned/orphan worker panes")
     sweep.add_argument("--owner", required=True, type=nonempty)
     sweep_route = sweep.add_mutually_exclusive_group(required=True)
@@ -2121,10 +2123,32 @@ def ledger_tasks_naming(root, *texts):
     return tasks
 
 
-def read_ledger_tasks(root):
+def read_ledger_tasks(root, owner=None):
     """ledger_tasks for the read commands (list, prs, linear-audit): from the read function when the client
-    config selects remote reads for this root (design 13, M7), else, and whenever it cannot answer, the files."""
-    return [normalize_linear(task) for task in ledger_store.read_tasks(ledger_at(root), command=COMMAND["name"])]
+    config selects remote reads for this root (design 13, M7), else, and whenever it cannot answer, the files.
+    With owner, tasks of other owners may be left out (RemoteReads.only)."""
+    store = ledger_at(root)
+    reads = remote_reads(store) if owner is not None else None
+    with contextlib.nullcontext() if reads is None else reads.only(owner):
+        return [normalize_linear(task) for task in ledger_store.read_tasks(store, command=COMMAND["name"])]
+
+
+def remote_reads(store):
+    return ledger_store.remote_reads(store.root) if type(store) is ledger_store.FileStore else None
+
+
+def feed_later(store):
+    """After `list` has printed its answer: the feed request the read left for now (RemoteReads.feed_later)."""
+    with contextlib.suppress(OSError, ValueError):   # the answer stands; a failed flush shows again at the exit
+        sys.stdout.flush()
+        reads = remote_reads(store)
+        if reads is not None:
+            reads.feed_later()
+
+
+# What `list --brief` prints of each task.
+BRIEF_FIELDS = ("id", "topic", "state", "owner", "linear", "updated_at", "report_pending", "waiting_on",
+                "max_attempts")
 
 
 def parent_records(root):
@@ -3257,10 +3281,12 @@ def run(args, root):
         save_task(root, task)
         return {"task": task, "directory": str(directory)}
     if args.command == "list":
-        tasks = read_ledger_tasks(root)
-        return {"waivers": waiver_records(tasks, args.owner), "tasks": [task for task in tasks if task["owner"] == args.owner
-                          and (args.all or task["state"] not in TERMINAL
-                               or task.get("report_pending", True))]}
+        tasks = read_ledger_tasks(root, args.owner)
+        listed = [task for task in tasks if task["owner"] == args.owner
+                  and (args.all or task["state"] not in TERMINAL or task.get("report_pending", True))]
+        if args.brief:
+            listed = [{field: task.get(field) for field in BRIEF_FIELDS} for task in listed]
+        return {"waivers": waiver_records(tasks, args.owner), "tasks": listed}
 
     task = read_task(root, args.task_id)
     result = {}
@@ -4930,6 +4956,8 @@ def main(argv=None):
             with store.lock():
                 result = run(args, root)
         print(json.dumps(result, ensure_ascii=False))
+        if args.command == "list":
+            feed_later(store)
         return 0
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=False), file=sys.stderr)
