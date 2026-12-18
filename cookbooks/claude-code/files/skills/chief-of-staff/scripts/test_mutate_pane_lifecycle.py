@@ -113,10 +113,10 @@ def main():
     cli.add_argument('--jobs', type=int, choices=range(1,4), default=1)
     args=cli.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
-    source=Path(__file__).with_name('tasks.py').read_text()
+    source=Path(__file__).with_name('tasks_impl.py').read_text()
     skill=Path(__file__).resolve().parents[1]
     repo=skill.parents[4]
-    def execute(name, code, test=None, module='tasks.py'):
+    def execute(name, code, test=None, module='tasks_impl.py'):
         directory=args.output/name
         copied=directory/'repo'
         shutil.copytree(repo,copied,ignore=shutil.ignore_patterns('.git','__pycache__'))
@@ -145,7 +145,7 @@ def main():
     progress=Lock()
     def check(gate):
         with progress: print(gate[0], 'START',flush=True)
-        module='placement.py' if gate[1].startswith('placement:') else 'tasks.py'
+        module='placement.py' if gate[1].startswith('placement:') else 'tasks_impl.py'
         original=Path(__file__).with_name(module).read_text()
         code, output=execute(gate[0],mutated(original,gate),gate[3],module)
         assertions=re.findall(r'^FAIL: (\w+)',output,re.M)

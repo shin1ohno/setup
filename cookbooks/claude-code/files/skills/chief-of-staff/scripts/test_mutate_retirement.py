@@ -40,7 +40,7 @@ TAKEOVER = 'test_takeover.RetirementDueTakeoverTest.'
 GATES = []
 
 
-def gate(identifier, function, expression, test, replacement='False', module='tasks.py'):
+def gate(identifier, function, expression, test, replacement='False', module='tasks_impl.py'):
     GATES.append(dict(id=identifier, function=function, expression=expression, replacement=replacement,
                       module=module, test=test))
 
@@ -141,7 +141,7 @@ gate('N23-prune-tab', 'prune_check', 'backend.prune_tab(document, member)',
      PRUNE + 'test_t44_each_prune_refusal_makes_the_row_gate_blocked_prune', 'None')
 gate('N24-prune-terminal-identity', 'prune_check', 'backend.prune_check(member, finished=False)',
      PRUNE + 'test_t44_each_prune_refusal_makes_the_row_gate_blocked_prune', 'None')
-gate('N25-snapshot-read-only', 'SnapshotHc.call', 'tuple(args[:2]) not in self.READS',
+gate('N25-snapshot-read-only', 'snapshot_hc.SnapshotHc.call', 'tuple(args[:2]) not in self.READS',
      PRUNE + 'test_t44_the_prune_check_backend_refuses_every_write')
 gate('N26a-shared-anchor', 'prune_preconditions', "backend.anchor_ok(group['anchor'],anchor)",
      PRUNE + 'test_t44_each_prune_refusal_makes_the_row_gate_blocked_prune', 'None', module='placement.py')
@@ -157,14 +157,14 @@ text_gate('N27a-quick-scan-reads-nothing', 'placement.py', "records = _task_reco
 gate('N27b-quick-scan-refusals', '_task_records', 'first or not plain or not regular or len(data) != info.st_size',
      PRUNE + 'test_t44_quick_controller_scan_matches_the_full_scan', 'first', module='placement.py')
 # Review N1, N2, N4.
-text_gate('N28-inspect-not-cancel', 'tasks.py', '    return "inspect"\n', '    return "cancel"\n',
+text_gate('N28-inspect-not-cancel', 'tasks_impl.py', '    return "inspect"\n', '    return "cancel"\n',
           RETIRABLE + 'test_t12_queued_running_or_retry_worker_is_inspect_never_a_cancellation')
 text_gate('N29a-prefilter-removed', RUBY_HELPER, '    return nil unless own_workers?(env, deadline)\n', '', HOOK)
 text_gate('N29b-prefilter-unlisted-skips', RUBY_HELPER,
           '    return true unless data["hidden_finished"] == 0',
           '    return false unless data["hidden_finished"] == 0', HOOK)
 text_gate('N29c-prefilter-any-parent', RUBY_HELPER, 't["parent"] == me && ', '', HOOK)
-text_gate('N30-address-substituted-proof', 'tasks.py', 'proof = placement.resolve_helper_caller("resolve")',
+text_gate('N30-address-substituted-proof', 'tasks_impl.py', 'proof = placement.resolve_helper_caller("resolve")',
           'proof = placement.caller_proof(owner)', CLI + 'test_t17_address_mode_refuses_a_substituted_proof_provider')
 
 
