@@ -2,8 +2,12 @@
 """Standard Chief of Staff watcher: wake the controller when a live worker needs it.
 
 `watch.py run --owner OWNER` watches every task of OWNER in state starting or
-running whose latest attempt has no ended_at, all routes included. It polls and
-exits 0 with one line naming the cause when one of these appears:
+running whose latest attempt has no ended_at, all routes included. It reads the
+ledger and asks hc about the terminals every 30 s; in between it looks for new
+worker messages, envelopes and pull request events every second. A file found
+then is judged against its task.json read at that moment, and a task that was
+retried, ended or handed over since the last ledger read causes the next one at
+once. It exits 0 with one line naming the cause when one of these appears:
 
 - envelope-<attempt>.json in the task directory;
 - an unread inbox message of kind question, done, failed, blocked or wait that
@@ -17,11 +21,13 @@ exits 0 with one line naming the cause when one of these appears:
   Each event wakes once; <key>.pr-seen.json counts the events already reported;
 - the time limit (heartbeat).
 
-After each wake (not after a signal) it runs `pr_gate.py sweep --owner OWNER`
-once, the backstop that closes this owner's armed, open, overdue pull requests
-when their guard died; there is no timer. Each sweep action adds one line
-"sweep: <action> <url> (<reason>)" after the wake line; a sweep that does
-nothing prints nothing, and one that fails prints "sweep: failed (...)".
+After each wake (not after a signal) it runs the sweep of `pr_gate.py sweep
+--owner OWNER` once, the backstop that closes this owner's armed, open, overdue
+pull requests when their guard died; there is no timer. Each sweep action adds
+one line "sweep: <action> <url> (<reason>)" after the wake line; a sweep that
+does nothing prints nothing, and one that fails, or has not returned after
+SWEEP_TIMEOUT, prints "sweep: failed (...)". It runs in this process, which
+already holds the read connection, on a thread that the watcher can leave behind.
 
 Agent-route attempts have no terminal: only their files are watched. An `hc get`
 that fails any other way (an unreachable machine, a timeout) does not wake. A
@@ -93,6 +99,7 @@ LAYOUT = b'{\n  "'
 STATE_LINE = b'\n  "state": "'
 LIVE_VALUES = tuple(state.encode() for state in LIVE_STATES)
 SWEEP_TIMEOUT = 120
+FILE_CHECK = 1   # seconds between two looks at the workers' files; --interval is the time between ledger reads
 
 
 def state_root():
@@ -129,6 +136,23 @@ def pr_seen_name(owner):
 def pr_gate_path():
     from pathlib import Path
     return Path(os.environ.get("COS_PR_GATE") or Path(__file__).resolve().with_name("pr_gate.py"))
+
+
+def pr_gate_module(path=None):
+    """pr_gate.py beside this file, loaded once; or the stand-in at path."""
+    import importlib.util
+    from pathlib import Path
+    own = Path(__file__).resolve().with_name("pr_gate.py")
+    path = path or own
+    loaded = sys.modules.get("pr_gate")
+    if loaded is not None and Path(getattr(loaded, "__file__", "")).resolve() == path:
+        return loaded
+    spec = importlib.util.spec_from_file_location("pr_gate" if path == own else "cos_pr_gate_stand_in", path)
+    module = importlib.util.module_from_spec(spec)
+    if path == own:
+        sys.modules["pr_gate"] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def iso(moment):
@@ -211,7 +235,7 @@ def ledger_state(attempt):
 
 
 def file_item(store, name):
-    """live_item of one task.json, read as scan() reads it (a task the service does not know)."""
+    """live_item of one task.json, read as scan() reads it."""
     try:
         task = json.loads(store.read_task_bytes(name))
     except (OSError, ValueError):
@@ -227,22 +251,22 @@ def live_attempts(store, owner):
 def watched_attempts(store, owner):
     """live_attempts for `run`. When the client config selects remote reads for this root (design 13 M7 and
     7.2), the task records come from the read function through the read cache that the change feed keeps
-    current (one `changes` request per poll when nothing changed), and feed-<controller>.json in the client
-    state records the source, with stale: true when the files had to answer. Otherwise, and whenever the
-    service cannot answer, the files are scanned as before. `status` never calls this: the hooks run it and
-    must not wait on the network. A client config that turns unreadable or invalid while the watcher runs
-    leaves it on the files, as before M7 (the other commands report the bad config)."""
+    current (one `changes` request per poll when nothing changed), only owner's are parsed
+    (pr_gate.matching_tasks), and feed-<controller>.json in the client state records the source, with stale: true
+    when the files had to answer. Otherwise, and whenever the service cannot answer, the files are scanned as
+    before. `status` never calls this: the hooks run it and must not wait on the network. A client config that
+    turns unreadable or invalid while the watcher runs leaves it on the files, as before M7 (the other commands
+    report the bad config)."""
     try:
         reads = ledger_store.remote_reads(store.root) if type(store) is ledger_store.FileStore else None
     except (ledger_store.ConfigError, OSError):
         reads = None
     if reads is None:
         return live_attempts(store, owner)
-    ids = [path.name for path in store.task_dirs()]
+    gate = pr_gate_module()
     try:
-        found = reads.tasks(ids, command="watch")
-        items = [item for item in (live_item(found[task_id], task_id) if task_id in found
-                                   else file_item(store, task_id) for task_id in ids)
+        rows = gate.matching_tasks(store, reads, "watch", gate.owner_text(owner))
+        items = [item for item in (live_item(task, name) for name, task in rows)
                  if item is not None and item["owner"] == owner]
     except reads.Fallback:
         items = live_attempts(store, owner)
@@ -346,6 +370,45 @@ def inbox_wake(store, item, seen, box):
     return None
 
 
+def file_wake(store, item, seen, box):
+    """The wake text for item's envelope, else for its first unseen waking message, else None."""
+    label = "%s attempt %s" % (item["task"], item["attempt"])
+    if store.has_artifact(item["task"], "envelope-%s.json" % item["attempt"]):
+        return "envelope " + label
+    kind = inbox_wake(store, item, seen, box)
+    return "%s from %s" % (kind, label) if kind else None
+
+
+def has_new_file(store, item, seen):
+    """Whether file_wake has anything to judge: an envelope, or an inbox entry not yet in seen."""
+    if store.has_artifact(item["task"], "envelope-%s.json" % item["attempt"]):
+        return True
+    try:
+        return any(name not in seen for name in store.inbox_names(item["task"]))
+    except OSError:
+        return False
+
+
+def check_files(store, owner, items, seen_inbox, box):
+    """The look between two ledger reads: (wake text or None, whether the ledger must be read now).
+
+    items may be up to one interval old, and a message judged against an older attempt would be marked seen and
+    lost. So a new file is judged only once its task.json, read now, still gives the same item."""
+    event = pr_event(store, owner)
+    if event:
+        return event, False
+    for item in items:
+        seen = seen_inbox.setdefault(item["task"], set())
+        if not has_new_file(store, item, seen):
+            continue
+        if file_item(store, item["task"]) != item:
+            return None, True
+        wake = file_wake(store, item, seen, box)
+        if wake:
+            return wake, False
+    return None, False
+
+
 def terminal_condition(terminal):
     """'blocked', 'gone', 'ok', or None when hc cannot tell (no wake)."""
     import subprocess
@@ -401,27 +464,50 @@ def pr_event(store, owner):
 
 
 def sweep_once(owner):
-    """Run the PR window sweep once for this wake; the lines to print (none when it did nothing)."""
-    import subprocess
-    try:
-        result = subprocess.run([sys.executable, str(pr_gate_path()), "sweep", "--owner", owner],
-                                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=SWEEP_TIMEOUT)
-    except (OSError, subprocess.SubprocessError) as error:
-        return ["sweep: failed (%s)" % type(error).__name__]
-    try:
-        actions = json.loads(result.stdout)["actions"]
-        lines = ["sweep: %s %s (%s)" % (action["action"], action["url"], action.get("reason") or
-                                         str(action.get("sha") or "")[:12] or action.get("task"))
-                 for action in actions]
-    except (ValueError, KeyError, TypeError):
-        return ["sweep: failed (exit %d)" % result.returncode]
-    return lines
+    """Run the PR window sweep once for this wake: (the lines to print, whether it is still running).
+
+    A daemon thread, not an alarm signal: the wait for it ends on time whatever the sweep is blocked in, and
+    no `except` inside the sweep can swallow the timeout. Nothing it raises or prints reaches the wake lines;
+    the texts are those of the separate process the sweep used to be."""
+    import contextlib
+    import io
+    import threading
+    lines = ["sweep: failed (exit 1)"]
+
+    def work():
+        nonlocal lines
+        try:
+            gate = pr_gate_module(pr_gate_path())
+            lines = ["sweep: %s %s (%s)" % (action["action"], action["url"], action.get("reason") or
+                                             str(action.get("sha") or "")[:12] or action.get("task"))
+                     for action in gate.sweep(gate.Env(), owner)["actions"]]
+        except BaseException:  # noqa: BLE001 - SystemExit included: the line above reports it
+            pass
+
+    thread = threading.Thread(target=work, name="cos-pr-sweep", daemon=True)
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            thread.start()
+        except RuntimeError as error:   # no thread to be had
+            return ["sweep: failed (%s)" % type(error).__name__], False
+        thread.join(SWEEP_TIMEOUT)
+        if thread.is_alive():
+            return ["sweep: failed (TimeoutExpired)"], True
+    return lines, False
 
 
 def run(args):
+    import contextlib
     code = wait(args)
-    for line in sweep_once(args.owner):
+    with contextlib.suppress(OSError):   # the wake line is out before anything the sweep may do to this process
+        sys.stdout.flush()
+    lines, running = sweep_once(args.owner)
+    for line in lines:
         print(line)
+    if running:   # leave as the timeout left the former process: without waiting for what the sweep waits for
+        with contextlib.suppress(OSError):
+            sys.stdout.flush()
+        os._exit(code)
     return code
 
 
@@ -453,9 +539,20 @@ def wait(args):
     written = None
     seen_inbox = {}
     renew_retry = {}
+    next_read = None   # None: items were read just now
     try:
         while True:
-            items = watched_attempts(store, owner)
+            if next_read is not None:
+                now = time.monotonic()
+                if now < next_read and now < deadline:
+                    wake, read_now = check_files(store, owner, items, seen_inbox, box)
+                    if wake:
+                        print("wake: " + wake)
+                        return 0
+                    if not read_now:
+                        time.sleep(max(0, min(FILE_CHECK, next_read - now, deadline - now)))
+                        continue
+                items = watched_attempts(store, owner)
             if not items:
                 print("wake: no live attempts for " + owner)
                 return 0
@@ -473,13 +570,9 @@ def wait(args):
             reported = store.read_watcher(seen_name(owner), [])
             reported = [r for r in reported if isinstance(r, dict)] if isinstance(reported, list) else []
             for item in items:
-                label = "%s attempt %s" % (item["task"], item["attempt"])
-                if store.has_artifact(item["task"], "envelope-%s.json" % item["attempt"]):
-                    print("wake: envelope " + label)
-                    return 0
-                kind = inbox_wake(store, item, seen_inbox.setdefault(item["task"], set()), box)
-                if kind:
-                    print("wake: %s from %s" % (kind, label))
+                wake = file_wake(store, item, seen_inbox.setdefault(item["task"], set()), box)
+                if wake:
+                    print("wake: " + wake)
                     return 0
                 if item["route"] != "hc" or not item["terminal"]:
                     continue
@@ -494,13 +587,15 @@ def wait(args):
                     entry = dict(key, condition=condition)
                     if entry not in reported:
                         store.write_watcher(seen_name(owner), reported + [entry])
-                        print("wake: terminal %s is %s (%s)" % (item["terminal"], condition, label))
+                        print("wake: terminal %s is %s (%s attempt %s)" % (item["terminal"], condition,
+                                                                           item["task"], item["attempt"]))
                         return 0
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            now = time.monotonic()
+            if now >= deadline:
                 print("wake: heartbeat after %d s" % args.max_seconds)
                 return 0
-            time.sleep(min(args.interval, remaining))
+            next_read = now + args.interval
+            time.sleep(min(FILE_CHECK, args.interval, deadline - now))
     finally:
         remove_record()
 
