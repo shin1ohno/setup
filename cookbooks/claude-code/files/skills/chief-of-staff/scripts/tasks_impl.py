@@ -527,6 +527,8 @@ def parser(only=None):
     ls = sub.add_parser("list", help="List only this controller's tasks")
     ls.add_argument("--owner", required=True, type=nonempty)
     ls.add_argument("--all", action="store_true", help="Include terminal tasks")
+    ls.add_argument("--brief", action="store_true",
+                    help="Print nine fields of each task, without its attempts and history")
     sweep = sub.add_parser("closable", help="Read-only list of settled owned/orphan worker panes")
     sweep.add_argument("--owner", required=True, type=nonempty)
     sweep_route = sweep.add_mutually_exclusive_group(required=True)
@@ -2093,10 +2095,60 @@ def ledger_tasks(root):
     return [normalize_linear(task) for task in ledger_at(root).iter_tasks()]
 
 
-def read_ledger_tasks(root):
+# Printable ASCII without the quote and the backslash. A JSON string can spell such a text only as it is or with
+# \u00XX escapes; a slash also as \/.
+PLAIN_TEXT = re.compile(r"[ !#-\[\]-~]+")
+
+
+def ledger_tasks_naming(root, *texts):
+    """ledger_tasks without the tasks whose file holds none of texts, in any letter case: those files are not
+    parsed, which is most of the time a command takes over the whole ledger. The caller still tests the records.
+
+    A file that could hide a text behind an escape, or that does not start and end as an object does (a torn
+    one), is parsed like a match. So are all files when a text is not plain, or the ledger is not in files."""
+    store = ledger_at(root)
+    if type(store) is not ledger_store.FileStore or not all(
+            isinstance(text, str) and PLAIN_TEXT.fullmatch(text) for text in texts):
+        return ledger_tasks(root)
+    needles = [text.upper().encode("ascii") for text in texts]
+    escapes = [b"\\u00"] + [b"\\/"] * any("/" in text for text in texts)
+    tasks = []
+    for name in sorted(ledger_store.task_dir_names(store.root)):
+        with open(os.path.join(store.root, name, "task.json"), "rb") as stream:
+            raw = stream.read()
+        folded = raw.upper()
+        if (any(needle in folded for needle in needles) or any(escape in raw for escape in escapes)
+                or not raw.startswith(b"{") or not raw.endswith((b"}\n", b"}"))):
+            tasks.append(normalize_linear(json.loads(raw.decode("utf-8"))))
+    return tasks
+
+
+def read_ledger_tasks(root, owner=None):
     """ledger_tasks for the read commands (list, prs, linear-audit): from the read function when the client
-    config selects remote reads for this root (design 13, M7), else, and whenever it cannot answer, the files."""
-    return [normalize_linear(task) for task in ledger_store.read_tasks(ledger_at(root), command=COMMAND["name"])]
+    config selects remote reads for this root (design 13, M7), else, and whenever it cannot answer, the files.
+    With owner, tasks of other owners may be left out (RemoteReads.only)."""
+    store = ledger_at(root)
+    reads = remote_reads(store) if owner is not None else None
+    with contextlib.nullcontext() if reads is None else reads.only(owner):
+        return [normalize_linear(task) for task in ledger_store.read_tasks(store, command=COMMAND["name"])]
+
+
+def remote_reads(store):
+    return ledger_store.remote_reads(store.root) if type(store) is ledger_store.FileStore else None
+
+
+def feed_later(store):
+    """After `list` has printed its answer: the feed request the read left for now (RemoteReads.feed_later)."""
+    with contextlib.suppress(OSError, ValueError):   # the answer stands; a failed flush shows again at the exit
+        sys.stdout.flush()
+        reads = remote_reads(store)
+        if reads is not None:
+            reads.feed_later()
+
+
+# What `list --brief` prints of each task.
+BRIEF_FIELDS = ("id", "topic", "state", "owner", "linear", "updated_at", "report_pending", "waiting_on",
+                "max_attempts")
 
 
 def parent_records(root):
@@ -2200,7 +2252,7 @@ def lineage_snapshot(root, task):
         members = [task]
     else:
         recorded = set(task.get('lineage', {}).get('members', []))
-        members = [item for item in ledger_tasks(root)
+        members = [item for item in ledger_tasks_naming(root, origin.get('request_key'), *recorded)
                    if ((item.get('origin') or {}).get('request_key') == origin.get('request_key')
                        and (item.get('origin') or {}).get('action_id') == origin.get('action_id'))
                    or item.get('id') in recorded]
@@ -3229,10 +3281,12 @@ def run(args, root):
         save_task(root, task)
         return {"task": task, "directory": str(directory)}
     if args.command == "list":
-        tasks = read_ledger_tasks(root)
-        return {"waivers": waiver_records(tasks, args.owner), "tasks": [task for task in tasks if task["owner"] == args.owner
-                          and (args.all or task["state"] not in TERMINAL
-                               or task.get("report_pending", True))]}
+        tasks = read_ledger_tasks(root, args.owner)
+        listed = [task for task in tasks if task["owner"] == args.owner
+                  and (args.all or task["state"] not in TERMINAL or task.get("report_pending", True))]
+        if args.brief:
+            listed = [{field: task.get(field) for field in BRIEF_FIELDS} for task in listed]
+        return {"waivers": waiver_records(tasks, args.owner), "tasks": listed}
 
     task = read_task(root, args.task_id)
     result = {}
@@ -3339,7 +3393,7 @@ def run(args, root):
             raise ValueError("task has no Linear identifiers")
         record = {"state": args.state, "at": now(), "owner": args.owner, "note": args.note}
         if args.parent:
-            children = [t for t in ledger_tasks(root)
+            children = [t for t in ledger_tasks_naming(root, task["linear"]["parent"])
                         if t.get("linear", {}).get("parent") == task["linear"]["parent"]]
             if args.state in {"Done", "Canceled"} and not all(linear_closed(t) for t in children):
                 raise ValueError("Linear parent cannot close while a known child is open")
@@ -4902,6 +4956,8 @@ def main(argv=None):
             with store.lock():
                 result = run(args, root)
         print(json.dumps(result, ensure_ascii=False))
+        if args.command == "list":
+            feed_later(store)
         return 0
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=False), file=sys.stderr)

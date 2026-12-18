@@ -41,7 +41,7 @@ Pieces, each usable on its own:
   then commits BLOB#<sha256> (blob_commit); get() asks for a presigned GET (blob_get) and refuses bytes that exceed
   the limit or do not hash to the key. blob_prepare and blob_get are not in lambda_handler.py yet (the change is
   outside this module); the inproc transport answers them with InprocS3, a test stand-in for them and the bucket.
-- CLI: drain, status, doctor, refresh (the controller's session) and reads (snapshot, warm, parity).
+- CLI: drain, status, doctor, refresh (the controller's session) and reads (snapshot, warm, parity, feed).
 
 The state directory is ~/.local/state/cos-ledger (COS_LEDGER_STATE). Standard library only.
 """
@@ -375,6 +375,13 @@ def refresh_session(config):
         return True
 
 
+def detached(*argv):
+    """Run this program with argv on its own: its own session and no shared pipe, so it outlives this process,
+    and whoever captures this process's output does not wait for it."""
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), *argv], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
 class ReadSession:
     """role_session for the read path: the cached session or, at once, ReadFallback("credentials")."""
 
@@ -388,10 +395,7 @@ class ReadSession:
     def credentials(self, timeout=None):
         if refresh_due() and refresh_record().allows():
             refresh_record().trip("started")
-            # Its own session and no shared pipe: it outlives this process, and whoever captures this process's
-            # output does not wait for it.
-            subprocess.Popen([sys.executable, os.path.abspath(__file__), "refresh"], stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            detached("refresh")
         return self.session.credentials(timeout)
 
 
@@ -1023,7 +1027,13 @@ class Mirror:
 # names, then fetches every requested task the cache lacks with `task`. The `changes` request is sent first and
 # answered while the cache file is parsed and the task files are lstat-ed, so a read costs the longer of the two,
 # not their sum. (Until SH1-724 the cache was one file per task: parsing 1,102 of them took 366 ms at p50, one
-# file of the same records 128 ms.) The files answer instead (RemoteReads raises ReadFallback) when:
+# file of the same records 128 ms.)
+# A read for one owner (RemoteReads.only; tasks.py list) parses only that owner's records, and while every cached
+# record still has its file's fingerprint it sends no request at all before it answers: the files have decided
+# the answer, whatever the feed would say. Its `changes` request follows in a process of its own (feed_later,
+# `reads feed`) once the caller has printed the answer, and brings the cache up to the feed for the next read. If
+# any record has to be fetched, the request goes out before the answer, as for every other read.
+# The files answer instead (RemoteReads raises ReadFallback) when:
 #   - the host's breaker is open (a recent failure of the mirror) or the reads' own (READ_BREAKER: a recent failure
 #     of a read);
 #   - the outbox holds a request or a parked one: the service is behind the files;
@@ -1086,6 +1096,13 @@ SLOW_TTL = 3600               # how long a task stays with its file after a read
 WARM_GIVE_UP = 10             # failed requests in a row that end `reads warm`
 FEED_PAGES = 4                # `changes` calls per read before it gives up catching up
 READ_ENTRY_LIMIT = 4 * 1024 * 1024   # a cache entry or task.json larger than this is not read here
+# A cached line's kind (a service record, or the file's own under "local"), id and top-level owner. The lines are
+# json.dumps output of records that start with id, perhaps slug, and owner; any other line is parsed instead.
+CACHED_OWNER = re.compile(rb'\{("(?:unknown_at|slow_at)": [0-9.]+, "local": \{)?"task": \{"id": "([0-9a-f]{16})", '
+                          rb'(?:"slug": "[^"\\]*", )?"owner": ("(?:[^"\\]|\\.)*")')
+LINEAR_KEY = b'"linear": '
+LINEAR_PAIR = re.compile(rb'"linear": (?:null|\{"child": "[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*", '
+                         rb'"parent": "[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*")')
 CACHE_NAME = re.compile(r"\.?[0-9a-f]{16}\.json(\.[A-Za-z0-9_]+)?")   # an old entry or its _write_cache temp file
 
 
@@ -1158,6 +1175,17 @@ def read_plain(path, limit=READ_ENTRY_LIMIT):
 
 def fingerprint(info):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def linear_is_plain(line):
+    """Whether every "linear" object in a cached line has two well-formed identifiers. tasks.py refuses a ledger
+    in which one has not, also another owner's, so such a record is never left out unparsed."""
+    at = line.find(LINEAR_KEY)
+    while at >= 0:
+        if not LINEAR_PAIR.match(line, at):
+            return False
+        at = line.find(LINEAR_KEY, at + 1)
+    return True
 
 
 def lstat_fingerprint(path):
@@ -1316,6 +1344,8 @@ class RemoteReads:
         self.local = {}   # task id -> its task.json's record, for missing tasks whose file the cache holds parsed
         self.stats = {}   # task id -> the lstat of its task.json that found it (ledger_store.task_dir_stats)
         self.last = None
+        self.owner = None    # see only()
+        self.later = False   # whether the last read left its feed request to feed_later()
 
     def identity(self):
         """What the cache was filled from: another service or ledger root starts an empty cache."""
@@ -1331,12 +1361,33 @@ class RemoteReads:
         cache holds their file's record); raises ReadFallback. stats: {id: os.lstat of its task.json} from the
         scan that found the ids, so they are not lstat-ed twice. scan: instead of ids and stats, a function that
         returns such stats (ledger_store.task_dir_stats), called while the feed's request is answered; the ids
-        are then its keys in order."""
+        are then its keys in order. Within only(owner), the tasks left out are also removed from that mapping."""
         self.stats = stats or {}
         try:
             return self._read(command, lambda deadline: self._tasks(None if scan else list(ids), deadline, scan))
         finally:
             self.stats = {}
+
+    @contextlib.contextmanager
+    def only(self, owner):
+        """tasks(scan=...) in here may leave out tasks whose top-level owner is another; some may still come back."""
+        self.owner = json.dumps(owner, ensure_ascii=False).encode("utf-8", "surrogatepass")
+        try:
+            yield self
+        finally:
+            self.owner = None
+
+    def feed_later(self):
+        """Send the feed request that the last read left out, in a process of its own. Call it once the answer is
+        out and the ledger lock is released."""
+        if self.later:
+            self.later = False
+            with contextlib.suppress(OSError):   # the next read that needs the feed asks for it itself
+                detached("reads", "feed", "--root", str(self.root))
+
+    def feed(self, command=None):
+        """What feed_later runs: bring the cache up to the feed and to the files. Returns the tasks fetched."""
+        return self._read(command, self._catch_up)
 
     def warm(self, ids, command=None):
         """tasks() for filling the cache: slow and failed requests are asked again, and every old "unknown task"."""
@@ -1388,7 +1439,7 @@ class RemoteReads:
         self.failures, self.answered = 0, False   # requests since the last answer; whether there was any
         self.asking = None
         self.patience = WARM_CALL_TIMEOUT if filling else self.call_timeout
-        self.filling, self.rechecked = filling, False
+        self.filling, self.rechecked, self.later = filling, False, False
         outcome = {"command": command, "source": "remote", "reason": None, "detail": None}
         try:
             for breaker in (self.breaker,) if filling else (self.breaker, self.read_breaker):
@@ -1407,6 +1458,8 @@ class RemoteReads:
                     self.store, self.seen = None, {}
             outcome.update(count=len(result), missing=len(self.missing), missing_ids=self.missing[:20],
                            diverged=len(self.diverged), diverged_ids=self.diverged[:20], slow_ids=self.slow[:20])
+            if self.later:
+                outcome["feed"] = "later"
             return result
         except ReadFallback as fallback:
             outcome.update(source="files", reason=fallback.reason, detail=fallback.detail)
@@ -1585,10 +1638,20 @@ class RemoteReads:
 
     def _tasks(self, ids, deadline, scan=None):
         """The feed's request goes out first, on the cursor of the cache file's head line; the rest of the file is
-        parsed, and the tasks are found (scan) and their files lstat-ed, while it is answered."""
+        parsed, and the tasks are found (scan) and their files lstat-ed, while it is answered. Within only(), the
+        file is loaded and checked first, and there may be no request (_owned)."""
         found = read_plain(self.file, CACHE_FILE_LIMIT)
         head = CacheFile.peek(found[0]) if found is not None else None
-        if head is None:   # no file (perhaps the old cache to migrate) or a damaged one: load it before asking
+        everyone = None
+        if self.owner is not None and scan is not None and head is not None and self._cursor_of(head) is not None:
+            self._load(found)
+            self.stats = scan()
+            everyone = list(self.stats)
+            answer = self._owned()
+            if answer is not None:
+                self.later = True
+                return answer
+        elif head is None:   # no file (perhaps the old cache to migrate) or a damaged one: load it before asking
             self._load(found)
         asked, box = self._cursor_of(head) if head is not None else self.cursor, {}
 
@@ -1611,10 +1674,11 @@ class RemoteReads:
         collecting = gc.isenabled()
         gc.disable()   # the parse makes some 100,000 objects and frees none: collecting meanwhile only costs (40 ms)
         try:
-            if head is not None:
+            if head is not None and everyone is None:
                 self._load(found)   # a torn body behind a whole head line still falls back here
             if scan is not None:
-                self.stats = scan()
+                if everyone is None:
+                    self.stats = scan()
                 ids = sorted(self.stats)
             self.seen = {task_id: (self.store.entry(task_id), self._fingerprint(task_id))
                          for task_id in ids if TASK_ID.fullmatch(task_id)}
@@ -1631,7 +1695,61 @@ class RemoteReads:
             task = self._record(task_id, deadline)
             if task is not None:
                 found[task_id] = task
-        self._forget_gone(ids)
+        self._forget_gone(ids if everyone is None else everyone)
+        return found
+
+    def _settled(self, task_id):
+        """CACHED_OWNER's match of task_id's cached line when that line ends with the fingerprint its file has now:
+        its record was checked equal to this very file when it was cached. Else None. Nothing is parsed."""
+        info, line = self.stats[task_id], self.store.raw.get(task_id)
+        found = CACHED_OWNER.match(line) if line is not None and stat.S_ISREG(info.st_mode) else None
+        if found is None or found[2] != task_id.encode("ascii"):
+            return None
+        tail = b'"file": [%d, %d, %d, %d, %d]}' % tuple(fingerprint(info))
+        return found if line.endswith(tail + b"}" if found[1] else tail) else None
+
+    def _owned(self):
+        """The owner's tasks when the cached lines of all tasks are settled, else None. Either way self.stats
+        loses the settled tasks of other owners: the file decides what a task is and whose, so neither the
+        service nor the parser is needed to leave those out."""
+        settled, mine = True, []
+        for task_id in sorted(self.stats):
+            line = self._settled(task_id)
+            if line is None:
+                settled = False
+            elif line[3] == self.owner or not linear_is_plain(line.string):
+                mine.append((task_id, line[1]))
+            else:
+                del self.stats[task_id]
+        if not settled:
+            return None
+        answer, missing, local = {}, [], {}
+        for task_id, own in mine:
+            entry = self.store.entry(task_id)
+            if not entry:   # no JSON behind a whole start and end
+                return None
+            if own:   # the file's own record, for a task the service does not know or is slow with
+                missing.append(task_id)
+                local[task_id] = entry["local"]["task"]
+            else:
+                answer[task_id] = entry["task"]
+        self.missing, self.local = missing, local
+        return answer
+
+    def _catch_up(self, deadline):
+        """Apply the feed, then ask for each task whose cached record is gone or not its file's, as _tasks does."""
+        import ledger_store
+        self._load()
+        self._feed(deadline)
+        self.stats = ledger_store.task_dir_stats(self.root)
+        found = {}
+        for task_id in sorted(self.stats):
+            line = self._settled(task_id)
+            if line is None or line[1]:   # _record also asks again for an old "unknown task" or slow answer
+                task = self._record(task_id, deadline)
+                if task is not None:
+                    found[task_id] = task
+        self._forget_gone(self.stats)
         return found
 
     def _fill(self, ids, deadline):
@@ -1771,7 +1889,8 @@ def open_reads(path=None, root=None):
 
 
 def reads_cli(args):
-    """`reads snapshot|warm|parity --root R`: board.rb's records, a cache fill, and the parity check."""
+    """`reads snapshot|warm|parity|feed --root R`: board.rb's records, a cache fill, the parity check, and the
+    feed request that `tasks.py list` left until after its answer."""
     root = Path(args.root).expanduser().resolve()
     reads = open_reads(root=root)
     if reads is None:
@@ -1779,6 +1898,12 @@ def reads_cli(args):
     reads.fresh = args.fresh
     if args.seconds is not None:
         reads.budget = args.seconds
+    if args.action == "feed":
+        try:
+            found = reads.feed(command="reads-feed")
+        except ReadFallback as fallback:
+            return {"source": "files", "reason": fallback.reason, "detail": fallback.detail}, 2
+        return {"source": "remote", "tasks": len(found), "calls": reads.calls}, 0
     ids = task_ids(root)
     read = reads.tasks
     if args.action == "warm":
@@ -1903,8 +2028,9 @@ def main(argv=None):
     sub.add_parser("doctor", help="check the config, the boundary and the read function")
     sub.add_parser("refresh", help="renew the controller's cached session when it is due (the reads start this)")
     reads_parser = sub.add_parser("reads", help="remote reads: snapshot (board.rb), warm (fill the cache), "
-                                  "parity (remote records equal the files)")
-    reads_parser.add_argument("action", choices=("snapshot", "warm", "parity"))
+                                  "parity (remote records equal the files), feed (bring the cache up to the feed; "
+                                  "tasks.py list starts this)")
+    reads_parser.add_argument("action", choices=("snapshot", "warm", "parity", "feed"))
     reads_parser.add_argument("--root", required=True, help="the ledger root (the config's ledger_root)")
     reads_parser.add_argument("--seconds", type=float, help="the read budget (default READ_BUDGET)")
     reads_parser.add_argument("--fresh", action="store_true", help="drop the read cache first")

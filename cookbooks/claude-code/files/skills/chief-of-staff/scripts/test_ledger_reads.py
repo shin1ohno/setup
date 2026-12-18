@@ -202,6 +202,23 @@ def reads_record(ledger, command):
         return None
 
 
+def settle(client_state, seconds=20):
+    """Wait for the feed request that `list` sends after its answer (`ledger_client.py reads feed`, a process of
+    its own), so that the next command starts from what it left and no directory is removed under it."""
+    ends = time.monotonic() + seconds
+    while True:
+        try:
+            commands = json.loads((Path(client_state) / "reads.json").read_text())["commands"]
+        except (OSError, ValueError):
+            return
+        listed, feed = commands.get("list") or {}, commands.get("reads-feed") or {}
+        if listed.get("feed") != "later" or feed.get("at", 0) > listed["at"]:
+            return
+        if time.monotonic() > ends:
+            raise AssertionError("no feed request followed the list: %s" % json.dumps(commands))
+        time.sleep(0.02)
+
+
 READ_COMMANDS = (["list", "--owner", OWNER], ["list", "--owner", OWNER, "--all"], ["prs", "--owner", OWNER],
                  ["linear-audit", "--owner", OWNER])
 
@@ -227,6 +244,7 @@ class ParityTest(unittest.TestCase):
             set_reads(self.ledger, "remote")
             remote = self.ledger.run(600, argv)
             source = reads_record(self.ledger, argv[0])
+            settle(self.ledger.client_state)
             rows.append({"argv": argv[:1] + argv[3:], "code": [files["code"], remote["code"]],
                          "identical": (files["code"], files["stdout"], files["stderr"]) ==
                          (remote["code"], remote["stdout"], remote["stderr"]),
@@ -361,6 +379,7 @@ class SweepParityTest(unittest.TestCase):
 # Fallback scenarios, each with a negative control on a mutated copy of the scripts
 
 LIST = ["list", "--owner", OWNER]
+PRS = ["prs", "--owner", OWNER]   # a read that always waits for the feed; list does only to fetch a record
 
 
 class Copy:
@@ -384,8 +403,9 @@ class Copy:
         started = time.monotonic()
         done = subprocess.run([sys.executable, "-c", dual.DRIVER, str(self.scripts), str(step), *argv], env=self.env,
                               capture_output=True, text=True, timeout=timeout, preexec_fn=lambda: os.umask(0o077))
-        return {"code": done.returncode, "stdout": done.stdout, "stderr": done.stderr,
-                "seconds": round(time.monotonic() - started, 3)}
+        seconds = round(time.monotonic() - started, 3)
+        settle(self.client_state)
+        return {"code": done.returncode, "stdout": done.stdout, "stderr": done.stderr, "seconds": seconds}
 
     def files_answer(self, argv):
         config = json.loads(self.config.read_text())
@@ -406,22 +426,22 @@ class Copy:
 
 
 def scenario_timeout(copy):
-    copy.run(LIST)   # warm
+    copy.run(PRS)   # warm
     copy.fail_flag.write_text("hang")
-    want = copy.files_answer(LIST)
-    got = copy.run(LIST, timeout=8)
-    read = copy.read()
+    want = copy.files_answer(PRS)
+    got = copy.run(PRS, timeout=8)
+    read = copy.read("prs")
     return {"ok": got["stdout"] == want["stdout"] and got["code"] == 0 and got["seconds"] < 2.0
             and read["source"] == "files" and read["reason"] == "unavailable",
             "seconds": got["seconds"], "read": read}
 
 
 def scenario_unreachable(copy):
-    copy.run(LIST)
+    copy.run(PRS)
     copy.fail_flag.write_text("refused")
-    want = copy.files_answer(LIST)
-    got = copy.run(LIST)
-    read = copy.read()
+    want = copy.files_answer(PRS)
+    got = copy.run(PRS)
+    read = copy.read("prs")
     return {"ok": (got["code"], got["stdout"]) == (0, want["stdout"]) and read["source"] == "files"
             and read["reason"] == "unavailable" and read["calls"] == 1, "code": got["code"], "read": read}
 
@@ -527,8 +547,10 @@ def scenario_service_ahead(copy):
         finally:
             remote.store.close()
     want = copy.files_answer(LIST)
+    first = copy.run(LIST)   # its file is unchanged, so the feed names the task only after this answer
     result = diverged_answer(copy, task_id, want)
-    result["ok"] = result["ok"] and "NEWER IN SERVICE" not in want["stdout"]
+    result["ok"] = (result["ok"] and "NEWER IN SERVICE" not in want["stdout"] and first["stdout"] == want["stdout"]
+                    and task_id in copy.read("reads-feed")["diverged_ids"])
     return result
 
 
@@ -678,8 +700,8 @@ class FallbackTest(unittest.TestCase):
         self.assertEqual((got["code"], got["stdout"]), (0, want["stdout"]))
         self.assertEqual((copy.read()["source"], copy.read()["missing"]), ("remote", 1), copy.read())
         self.assertIn("f" * 16, got["stdout"])
-        again = copy.run(LIST)   # the service's "unknown task" is cached: only the feed is asked
-        self.assertEqual((again["stdout"], copy.read()["missing"], copy.read()["calls"]), (want["stdout"], 1, 1))
+        again = copy.run(LIST)   # the service's "unknown task" is cached with the file's record: nothing is asked
+        self.assertEqual((again["stdout"], copy.read()["missing"], copy.read()["calls"]), (want["stdout"], 1, 0))
 
 
 def watch_with_config_turning_invalid(ledger, scripts, seconds=6, broken_after=2.0):
@@ -847,6 +869,7 @@ class LatencyTest(unittest.TestCase):
                                       text=True, timeout=120)
                 self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
             subprocess.run(command, env=env, capture_output=True, timeout=60)   # warm the OS caches
+            settle(service.client_state)
             walls, reads = [], []
             for _ in range(self.RUNS):
                 started = time.monotonic()
@@ -858,6 +881,7 @@ class LatencyTest(unittest.TestCase):
                     record = json.loads((service.client_state / "reads.json").read_text())["commands"]["list"]
                     self.assertEqual(record["source"], "remote", record)
                     reads.append(record["ms"] / 1000)
+                    settle(service.client_state)
             timings[mode] = {"p50_s": statistics.median(walls), "p95_s": percentile(walls, 0.95), "max_s": max(walls),
                              "remote_read_p95_s": percentile(reads, 0.95) if reads else None}
         # The same read in one process, warm (connection, modules and cache), as a long-lived reader sees it.
