@@ -141,7 +141,7 @@ gate('N23-prune-tab', 'prune_check', 'backend.prune_tab(document, member)',
      PRUNE + 'test_t44_each_prune_refusal_makes_the_row_gate_blocked_prune', 'None')
 gate('N24-prune-terminal-identity', 'prune_check', 'backend.prune_check(member, finished=False)',
      PRUNE + 'test_t44_each_prune_refusal_makes_the_row_gate_blocked_prune', 'None')
-gate('N25-snapshot-read-only', 'SnapshotHc.call', 'tuple(args[:2]) not in self.READS',
+gate('N25-snapshot-read-only', 'snapshot_hc.SnapshotHc.call', 'tuple(args[:2]) not in self.READS',
      PRUNE + 'test_t44_the_prune_check_backend_refuses_every_write')
 gate('N26a-shared-anchor', 'prune_preconditions', "backend.anchor_ok(group['anchor'],anchor)",
      PRUNE + 'test_t44_each_prune_refusal_makes_the_row_gate_blocked_prune', 'None', module='placement.py')

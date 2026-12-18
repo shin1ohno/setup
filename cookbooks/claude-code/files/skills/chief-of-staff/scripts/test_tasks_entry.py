@@ -2,6 +2,7 @@
 """Start-up of tasks.py: the thin entry over tasks_impl.py, for every way the scripts load it.
 
 Each case runs in a fresh interpreter on a private copy of the scripts without __pycache__, as after a deploy."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -131,6 +132,168 @@ print(json.dumps({"patched": a["updated_at"], "other": b["updated_at"] == "patch
         self.assertEqual((done.returncode, json.loads(done.stdout)), (0, {"prs": []}), done.stderr)
         self.assertEqual(done.stderr, "")
         self.assertTrue((self.scripts / "tasks_impl.py").is_file())
+
+
+
+def tree(root):
+    """Every entry below root with its content and its whole stat but the access time: any write shows."""
+    found = {}
+    for path in sorted([root, *root.rglob("*")]):
+        info = path.lstat()
+        found[str(path)] = (info.st_mode, info.st_ino, info.st_nlink, info.st_uid, info.st_gid, info.st_size,
+                            info.st_mtime_ns, info.st_ctime_ns, path.read_bytes() if path.is_file() else None)
+    return found
+
+
+class Ledger(Scripts):
+    def setUp(self):
+        super().setUp()
+        self.task = {"id": TASK, "slug": "fixture", "owner": OWNER, "topic": "t", "state": "queued", "attempts": [],
+                     "history": [], "contract": "envelope-v1", "note": "\u2028 non-ASCII \u00e9"}
+        (self.root / TASK).mkdir(mode=0o700)
+        (self.root / TASK / "task.json").write_text(json.dumps(self.task, ensure_ascii=False, indent=2) + "\n")
+        (self.root / ".lock").touch(0o600)
+
+    def client_config(self, config):
+        path = self.base / "client.json"
+        path.write_text(config if isinstance(config, str) else json.dumps(config))
+        self.env["COS_LEDGER_CONFIG"] = str(path)
+
+    def show(self, **options):
+        return self.python("tasks.py", "show", TASK, **options)
+
+
+class ShowTest(Ledger):
+    """show takes the shared lock and writes nothing."""
+
+    def assert_shown(self, done):
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(json.loads(done.stdout), {"task": self.task})
+
+    def test_show_leaves_the_ledger_and_the_client_state_untouched(self):
+        for config in (None, {"backend": "files", "boundary": "personal"},
+                       {"backend": "dual", "boundary": "personal", "ledger_root": str(self.root)}):
+            with self.subTest(config=config):
+                if config:
+                    self.client_config(config)
+                before = tree(self.root)
+                self.assert_shown(self.show())
+                self.assertEqual(tree(self.root), before)
+                self.assertFalse((self.base / "client-state").exists())
+
+    def test_show_creates_no_lock_file_and_no_ledger(self):
+        (self.root / ".lock").unlink()
+        before = tree(self.root)
+        self.assert_shown(self.show())
+        self.assertEqual(tree(self.root), before)
+        self.env["COS_STATE_DIR"] = str(self.base / "absent")
+        done = self.show()
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("No such file or directory", json.loads(done.stderr)["error"])
+        self.assertFalse((self.base / "absent").exists())
+
+    def test_show_runs_beside_another_reader(self):
+        with (self.root / ".lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            self.assert_shown(self.show())
+
+    def test_a_writer_finishes_while_shows_run(self):
+        self.task["note"] = "x" * (1 << 20)   # more than a pipe holds: show blocks until its output is read
+        (self.root / TASK / "task.json").write_text(json.dumps(self.task, indent=2) + "\n")
+        stalled = [subprocess.Popen([sys.executable, "tasks.py", "show", TASK], cwd=self.scripts, env=self.env,
+                                    stdout=subprocess.PIPE) for _ in range(3)]
+        try:
+            for process in stalled:
+                self.assertEqual(process.stdout.read(1), b"{")   # it has read the task and is printing
+            with (self.root / ".lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)   # no show holds the lock while it prints
+            done = self.python("tasks.py", "journal", "--owner", OWNER, "--text", "written beside show")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertTrue(all(process.poll() is None for process in stalled))
+        finally:
+            for process in stalled:
+                process.communicate()
+
+    def test_show_still_waits_for_a_writer(self):
+        with (self.root / ".lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            waiting = subprocess.Popen([sys.executable, "tasks.py", "show", TASK], cwd=self.scripts, env=self.env,
+                                       stdout=subprocess.PIPE, text=True)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                waiting.wait(timeout=1.5)
+            self.task["topic"] = "changed under the lock"
+            (self.root / TASK / "task.json").write_text(json.dumps(self.task))
+        self.assertEqual(json.loads(waiting.communicate(timeout=60)[0]), {"task": self.task})
+
+    def test_a_client_config_this_build_cannot_run_refuses_show_as_it_refuses_a_writer(self):
+        personal = {"boundary": "personal"}
+        for config in ({**personal, "backend": "dynamodb"}, {**personal, "backend": "dual", "reads": "cache"},
+                       {**personal, "backend": "files", "reads": "remote"}, {**personal, "backend": ["dual"]},
+                       {**personal, "reads": None}, {"backend": "dual", "boundary": "other"}, "{", "[]"):
+            with self.subTest(config=config):
+                self.client_config(config)
+                shown = self.show()
+                writer = self.python("tasks.py", "journal", "--owner", OWNER, "--text", "x")
+                self.assertEqual(shown.returncode, 1, shown.stdout)
+                self.assertEqual((shown.returncode, shown.stdout, shown.stderr),
+                                 (writer.returncode, writer.stdout, writer.stderr))
+
+
+class LazyModuleTest(Ledger):
+    RARE = ["agy", "placement", "quota", "skill_triggers", "subprocess", "uuid"]
+
+    def test_everyday_readers_load_none_of_the_rare_modules(self):
+        for argv in (["show", TASK], ["inbox", TASK, "--owner", OWNER], ["prs", "--owner", OWNER]):
+            with self.subTest(command=argv[0]):
+                loaded = self.snippet("""
+import contextlib, io, json, sys
+import tasks
+with contextlib.redirect_stdout(io.StringIO()): code = tasks.main(%r)
+print(json.dumps([code, [name for name in %r if name in sys.modules]]))
+""" % (argv, self.RARE))
+                self.assertEqual(loaded, [0, []])
+
+    def test_a_lazy_module_is_the_real_one_for_reads_patches_and_threads(self):
+        answer = self.snippet("""
+import json, sys
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
+import tasks
+with mock.patch.object(tasks.placement, "LIMIT", 7):
+    import placement
+    patched = [placement.LIMIT, tasks.placement.LIMIT]
+before = tasks.quota
+with ThreadPoolExecutor(16) as pool: seen = set(pool.map(lambda _: tasks.quota.owner_request, range(64)))
+import quota
+print(json.dumps({"patched": patched, "restored": placement.LIMIT, "same": tasks.placement is placement,
+                  "seen": seen == {quota.owner_request}, "old": before.owner_request is quota.owner_request,
+                  "base": issubclass(tasks.SnapshotHc, placement.Hc), "absent": hasattr(tasks, "no_such_name")}))
+""")
+        self.assertEqual(answer, {"patched": [7, 7], "restored": 2 * 1024 * 1024, "same": True, "seen": True,
+                                  "old": True, "base": True, "absent": False})
+
+    def test_siblings_load_by_file_when_their_directory_is_not_on_the_path(self):
+        for first in ("placement", "quota", "skill_triggers", "agy"):
+            with self.subTest(first=first):
+                done = subprocess.run([sys.executable, "-c", """
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("elsewhere", sys.argv[1] + "/tasks.py")
+module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+assert sys.argv[1] not in sys.path
+print(getattr(module, sys.argv[2]).__file__)
+""", str(self.scripts), first], cwd=self.base, env=self.env, capture_output=True, text=True, timeout=60)
+                self.assertEqual((done.returncode, done.stdout.strip()), (0, str(self.scripts / (first + ".py"))),
+                                 done.stderr)
+
+    def test_settle_help_carries_placements_evidence_class(self):
+        answer = self.snippet("""
+import contextlib, io, json
+import tasks
+out = io.StringIO()
+with contextlib.redirect_stdout(out), contextlib.suppress(SystemExit): tasks.parser().parse_args(["settle", "--help"])
+print(json.dumps([" ".join(out.getvalue().split()), tasks.placement.SETTLEMENT_EVIDENCE_CLASS]))
+""")
+        self.assertIn(answer[1], answer[0])
 
 
 if __name__ == "__main__":

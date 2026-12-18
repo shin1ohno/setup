@@ -5,72 +5,82 @@ import argparse
 import contextlib
 from datetime import datetime, timezone
 import fcntl  # noqa: F401 - tests patch tasks.fcntl.flock; the ledger lock lives in ledger_store
-import hashlib
+import functools
 import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import secrets
-import shlex
-import shutil
-import socket as socket_module
 import stat
-import subprocess
 import sys
 import time
-import uuid
 from urllib.parse import urlsplit
 
-try:
-    import agy
-except ModuleNotFoundError as error:
-    if error.name != 'agy':
-        raise
-    spec = importlib.util.spec_from_file_location('agy', Path(__file__).with_name('agy.py'))
-    agy = importlib.util.module_from_spec(spec)
-    sys.modules['agy'] = agy
-    spec.loader.exec_module(agy)
 
-try:
-    import quota
-except ModuleNotFoundError as error:
-    if error.name != 'quota':
-        raise
-    spec = importlib.util.spec_from_file_location('quota', Path(__file__).with_name('quota.py'))
-    quota = importlib.util.module_from_spec(spec)
-    sys.modules['quota'] = quota
-    spec.loader.exec_module(quota)
+SIBLINGS = ("agy", "quota", "placement", "skill_triggers")
 
-try:
-    import placement
-except ModuleNotFoundError as error:
-    if error.name != 'placement':
-        raise
-    spec=importlib.util.spec_from_file_location('placement',Path(__file__).with_name('placement.py'))
-    placement=importlib.util.module_from_spec(spec)
-    sys.modules['placement']=placement
-    spec.loader.exec_module(placement)
 
-try:
-    import ledger_store
-except ModuleNotFoundError as error:
-    if error.name != 'ledger_store':
-        raise
-    spec = importlib.util.spec_from_file_location('ledger_store', Path(__file__).with_name('ledger_store.py'))
-    ledger_store = importlib.util.module_from_spec(spec)
-    sys.modules['ledger_store'] = ledger_store
-    spec.loader.exec_module(ledger_store)
+def load_module(name):
+    """The module name as `import` finds it, else the file of that name beside this one (tasks.py loaded by path
+    while its directory is not on sys.path). A sibling may import the ones before it, so those load first."""
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as error:
+        path = Path(__file__).with_name(name + ".py")
+        if error.name not in (name, *SIBLINGS) or not path.is_file():
+            raise
+    for earlier in SIBLINGS[:SIBLINGS.index(name)] if name in SIBLINGS else ():
+        load_module(earlier)
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
 
-try:
-    import skill_triggers
-except ModuleNotFoundError as error:
-    if error.name != 'skill_triggers':
-        raise
-    spec = importlib.util.spec_from_file_location('skill_triggers', Path(__file__).with_name('skill_triggers.py'))
-    skill_triggers = importlib.util.module_from_spec(spec)
-    sys.modules['skill_triggers'] = skill_triggers
-    spec.loader.exec_module(skill_triggers)
+
+class LazyModule:
+    """Stands for a module in these globals until the first use of one of its attributes, which imports the
+    module and puts it in this object's place. Most commands use few of the modules below, and importing all of
+    them took about 40 ms of every command.
+
+    Nothing enters sys.modules before that use (importlib.util.LazyLoader would put a half-loaded module there,
+    which Python 3.12.2 does not guard against a second thread); the import itself holds the import lock."""
+
+    def __init__(self, alias, name=None):
+        object.__setattr__(self, "_lazy", (alias, name or alias))
+
+    def _module(self):
+        alias, name = object.__getattribute__(self, "_lazy")
+        module = load_module(name)
+        if globals().get(alias) is self:   # not when a test has put something else there
+            globals()[alias] = module
+        return module
+
+    def __getattribute__(self, name):
+        return getattr(object.__getattribute__(self, "_module")(), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_module")(), name, value)
+
+    def __delattr__(self, name):
+        delattr(object.__getattribute__(self, "_module")(), name)
+
+    def __dir__(self):
+        return dir(object.__getattribute__(self, "_module")())
+
+
+hashlib = LazyModule("hashlib")
+secrets = LazyModule("secrets")
+shlex = LazyModule("shlex")
+shutil = LazyModule("shutil")
+socket_module = LazyModule("socket_module", "socket")
+subprocess = LazyModule("subprocess")
+uuid = LazyModule("uuid")
+agy = LazyModule("agy")
+quota = LazyModule("quota")
+placement = LazyModule("placement")
+skill_triggers = LazyModule("skill_triggers")
+ledger_store = load_module("ledger_store")   # every command opens the store
 
 
 TRANSITIONS = {
@@ -204,6 +214,16 @@ def dual_mirror(root):
                 mirror = client.Mirror(config)
         _MIRRORS[key] = mirror
     return _MIRRORS[key]
+
+
+def runnable_client_config():
+    """Whether the client config is absent or one this build runs, without loading ledger_client. False sends
+    show to dual_mirror, whose full check names what is wrong."""
+    config = ledger_store.read_client_config()
+    if config is None:
+        return True
+    backend, reads = config.get("backend", "files"), config.get("reads", "files")
+    return backend == "dual" and reads in ("files", "remote") or backend == reads == "files"
 
 
 _BLOBS = {}
@@ -414,6 +434,12 @@ def nonempty(value):
     return value
 
 
+def settle_help(cmd):
+    """settle's help text; only it needs placement's evidence class, the description."""
+    cmd.description = placement.SETTLEMENT_EVIDENCE_CLASS
+    return argparse.ArgumentParser.format_help(cmd)
+
+
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="command", required=True)
@@ -572,7 +598,7 @@ def parser():
             cmd.add_argument('--hc-session',required=True,type=nonempty)
             cmd.add_argument('--ordinal',type=positive)
         elif name == "settle":
-            cmd.description = placement.SETTLEMENT_EVIDENCE_CLASS
+            cmd.format_help = functools.partial(settle_help, cmd)
             cmd.add_argument("--attempt", dest="attempt_number", type=positive,
                              help="Settle an ended earlier attempt; the latest attempt omits this")
             cmd.add_argument("--session-id", type=nonempty)
@@ -1831,30 +1857,40 @@ def hc_inventory(session, address=None, seen=None):
     return dict(core=core, states=states, details=details)
 
 
-class SnapshotHc(placement.Hc):
-    """placement.Hc for retirable's prune check: reads only, each answered once per run.
+def snapshot_hc():
+    """The SnapshotHc class. Its base class needs placement, so it is made when retirable asks for it."""
+    class SnapshotHc(placement.Hc):
+        """placement.Hc for retirable's prune check: reads only, each answered once per run.
 
-    Every hc call is `server status`, `ls --all` or `get --json`; any other verb raises before hc
-    runs, and retirable never calls prune_finished or publish, the only document writers. Answers
-    retirable already read are reused (one snapshot, as the classes are). The owner key names the
-    controller whose groups are checked; reads need no caller proof (retire-worker.sh verifies the
-    caller with --address before it kills anything).
-    """
-    READS = (("server", "status"), ("ls", "--all"), ("get", "--json"))
+        Every hc call is `server status`, `ls --all` or `get --json`; any other verb raises before hc
+        runs, and retirable never calls prune_finished or publish, the only document writers. Answers
+        retirable already read are reused (one snapshot, as the classes are). The owner key names the
+        controller whose groups are checked; reads need no caller proof (retire-worker.sh verifies the
+        caller with --address before it kills anything).
+        """
+        READS = (("server", "status"), ("ls", "--all"), ("get", "--json"))
 
-    def __init__(self, owner, session, seen):
-        mine = hc_owner(owner)
-        if not mine or mine[0] != session:
-            raise ValueError("the prune check needs an hc owner in this namespace")
-        self.seen = seen
-        super().__init__(owner, session, None, dict(server=session, terminal_id=mine[1]))
+        def __init__(self, owner, session, seen):
+            mine = hc_owner(owner)
+            if not mine or mine[0] != session:
+                raise ValueError("the prune check needs an hc owner in this namespace")
+            self.seen = seen
+            super().__init__(owner, session, None, dict(server=session, terminal_id=mine[1]))
 
-    def call(self, *args):
-        if tuple(args[:2]) not in self.READS:
-            raise ValueError("retirable's prune check is read-only: refused hc %s" % args[0])
-        if args not in self.seen:
-            self.seen[args] = json.dumps(placement.native(["hc", *args], env=self.env))
-        return json.loads(self.seen[args])
+        def call(self, *args):
+            if tuple(args[:2]) not in self.READS:
+                raise ValueError("retirable's prune check is read-only: refused hc %s" % args[0])
+            if args not in self.seen:
+                self.seen[args] = json.dumps(placement.native(["hc", *args], env=self.env))
+            return json.loads(self.seen[args])
+    return SnapshotHc
+
+
+def __getattr__(name):
+    """tasks.SnapshotHc for code outside this module (PEP 562)."""
+    if name == "SnapshotHc":
+        return globals().setdefault(name, snapshot_hc())
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def prune_blocked(row, error, member=None):
@@ -1878,7 +1914,7 @@ def prune_check(candidates, owner, session, seen):
     The inventory and document are read once, and the ledger scan and registry once per root.
     """
     try:
-        backend = SnapshotHc(owner, session, seen)
+        backend = snapshot_hc()(owner, session, seen)
         inventory = backend.inventory()
         document = placement.document_shape(inventory["document"])
     except Exception as error:  # noqa: BLE001 - any failure leaves no row retirable (fails closed)
@@ -4804,7 +4840,9 @@ def main(argv=None):
         root = root_dir()
         store = ledger_at(root)
         # Readers never create or chmod the lock file and never write the ledger.
-        readers = {"linear-audit", "project-get", "inbox", "prs"}
+        readers = {"linear-audit", "project-get", "inbox", "prs", "show"}
+        if args.command == "show" and not runnable_client_config():
+            dual_mirror(root)   # show never falls back to the files of a host that has moved to another backend
         if args.command == "group-reconcile" and args.report:
             # The document visibility report reads hc and the registry only (hc-route.md).
             readers = readers | {"group-reconcile"}
