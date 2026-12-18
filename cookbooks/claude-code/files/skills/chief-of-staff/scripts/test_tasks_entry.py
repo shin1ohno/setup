@@ -242,6 +242,23 @@ class ShowTest(Ledger):
                 self.assertEqual((shown.returncode, shown.stdout, shown.stderr),
                                  (writer.returncode, writer.stdout, writer.stderr))
 
+    def test_a_work_host_refuses_show_under_a_personal_config(self):
+        self.client_config({"backend": "dual", "boundary": "personal"})
+        answer = self.snippet("""
+import contextlib, io, json, os, socket, types
+import ledger_client, tasks
+def show(host):
+    os.uname, socket.gethostname = lambda: types.SimpleNamespace(nodename=host), lambda: host
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err): code = tasks.main(["show", %r])
+    return [code, bool(out.getvalue()), "is a work host" in err.getvalue()]
+hosts = sorted(ledger_client.DENIED_HOSTS)
+print(json.dumps([show("home"), [show(host) for host in hosts], show(hosts[0].upper() + ".local"),
+                  sorted(tasks.WORK_HOSTS) == hosts]))
+""" % TASK)
+        refused = [1, False, True]
+        self.assertEqual(answer, [[0, True, False], [refused] * 3, refused, True])
+
 
 class LazyModuleTest(Ledger):
     RARE = ["agy", "placement", "quota", "skill_triggers", "subprocess", "uuid"]

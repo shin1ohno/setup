@@ -216,12 +216,18 @@ def dual_mirror(root):
     return _MIRRORS[key]
 
 
+# The same set as ledger_client.DENIED_HOSTS; test_tasks_entry.py keeps the two equal.
+WORK_HOSTS = frozenset({"dgyk09tw31", "sh1-dev-instance-1", "work-claude"})
+
+
 def runnable_client_config():
-    """Whether the client config is absent or one this build runs, without loading ledger_client. False sends
-    show to dual_mirror, whose full check names what is wrong."""
+    """Whether the client config is absent or one this build runs on this host, without loading ledger_client.
+    False sends show to dual_mirror, whose full check names what is wrong."""
     config = ledger_store.read_client_config()
     if config is None:
         return True
+    if config.get("boundary") != "work" and os.uname().nodename.split(".")[0].lower() in WORK_HOSTS:
+        return False
     backend, reads = config.get("backend", "files"), config.get("reads", "files")
     return backend == "dual" and reads in ("files", "remote") or backend == reads == "files"
 
