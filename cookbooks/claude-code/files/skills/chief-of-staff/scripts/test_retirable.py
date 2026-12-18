@@ -821,7 +821,7 @@ class RetirablePruneTest(unittest.TestCase):
 
     def test_t44_retirable_names_no_refusal_of_its_own(self):
         """The refusals come from placement.py, which placement-prune runs too: tasks.py copies none of them."""
-        source = (SCRIPTS / 'tasks.py').read_text()
+        source = (SCRIPTS / 'tasks_impl.py').read_text()
         for refusal in ('retained anchor is absent', 'controller group cannot be pruned', 'missing creation receipt',
                         'moved allocations are excluded', 'prune target differs'):
             self.assertNotIn(refusal, source)
