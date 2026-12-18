@@ -2093,6 +2093,34 @@ def ledger_tasks(root):
     return [normalize_linear(task) for task in ledger_at(root).iter_tasks()]
 
 
+# Printable ASCII without the quote and the backslash. A JSON string can spell such a text only as it is or with
+# \u00XX escapes; a slash also as \/.
+PLAIN_TEXT = re.compile(r"[ !#-\[\]-~]+")
+
+
+def ledger_tasks_naming(root, *texts):
+    """ledger_tasks without the tasks whose file holds none of texts, in any letter case: those files are not
+    parsed, which is most of the time a command takes over the whole ledger. The caller still tests the records.
+
+    A file that could hide a text behind an escape, or that does not start and end as an object does (a torn
+    one), is parsed like a match. So are all files when a text is not plain, or the ledger is not in files."""
+    store = ledger_at(root)
+    if type(store) is not ledger_store.FileStore or not all(
+            isinstance(text, str) and PLAIN_TEXT.fullmatch(text) for text in texts):
+        return ledger_tasks(root)
+    needles = [text.upper().encode("ascii") for text in texts]
+    escapes = [b"\\u00"] + [b"\\/"] * any("/" in text for text in texts)
+    tasks = []
+    for name in sorted(ledger_store.task_dir_names(store.root)):
+        with open(os.path.join(store.root, name, "task.json"), "rb") as stream:
+            raw = stream.read()
+        folded = raw.upper()
+        if (any(needle in folded for needle in needles) or any(escape in raw for escape in escapes)
+                or not raw.startswith(b"{") or not raw.endswith((b"}\n", b"}"))):
+            tasks.append(normalize_linear(json.loads(raw.decode("utf-8"))))
+    return tasks
+
+
 def read_ledger_tasks(root):
     """ledger_tasks for the read commands (list, prs, linear-audit): from the read function when the client
     config selects remote reads for this root (design 13, M7), else, and whenever it cannot answer, the files."""
@@ -2200,7 +2228,7 @@ def lineage_snapshot(root, task):
         members = [task]
     else:
         recorded = set(task.get('lineage', {}).get('members', []))
-        members = [item for item in ledger_tasks(root)
+        members = [item for item in ledger_tasks_naming(root, origin.get('request_key'), *recorded)
                    if ((item.get('origin') or {}).get('request_key') == origin.get('request_key')
                        and (item.get('origin') or {}).get('action_id') == origin.get('action_id'))
                    or item.get('id') in recorded]
@@ -3339,7 +3367,7 @@ def run(args, root):
             raise ValueError("task has no Linear identifiers")
         record = {"state": args.state, "at": now(), "owner": args.owner, "note": args.note}
         if args.parent:
-            children = [t for t in ledger_tasks(root)
+            children = [t for t in ledger_tasks_naming(root, task["linear"]["parent"])
                         if t.get("linear", {}).get("parent") == task["linear"]["parent"]]
             if args.state in {"Done", "Canceled"} and not all(linear_closed(t) for t in children):
                 raise ValueError("Linear parent cannot close while a known child is open")
