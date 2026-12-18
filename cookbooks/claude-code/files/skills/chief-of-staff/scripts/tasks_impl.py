@@ -440,9 +440,43 @@ def settle_help(cmd):
     return argparse.ArgumentParser.format_help(cmd)
 
 
-def parser():
-    cli = argparse.ArgumentParser(description=__doc__)
+class NeedsFullParser(Exception):
+    """The one-command parser met something only the full parser can answer."""
+
+
+class OneCommandParser(argparse.ArgumentParser):
+    """Parses a valid command line. Help and errors name every command, so they are left to the full parser."""
+
+    def error(self, message):
+        raise NeedsFullParser
+
+    def print_help(self, file=None):
+        raise NeedsFullParser
+
+
+class SkippedParser:
+    """Takes the definitions of the commands that were not called, and keeps none."""
+
+    def __getattr__(self, _name):
+        return lambda *_args, **_options: self
+
+
+def parse_arguments(argv=None):
+    """parser().parse_args(argv), building only the called command's arguments when argv is valid."""
+    argv = sys.argv[1:] if argv is None else list(argv)
+    try:
+        return parser(only=argv[0] if argv else "").parse_args(argv)
+    except NeedsFullParser:
+        return parser().parse_args(argv)
+
+
+def parser(only=None):
+    """The command line of every command, or of the command named only (see parse_arguments)."""
+    cli = (argparse.ArgumentParser if only is None else OneCommandParser)(description=__doc__)
     sub = cli.add_subparsers(dest="command", required=True)
+    if only is not None:
+        add_parser, skipped = sub.add_parser, SkippedParser()
+        sub.add_parser = lambda name, **options: add_parser(name, **options) if name == only else skipped
     new = sub.add_parser("new", help="Record the original brief and criteria")
     for field in ("owner", "topic", "cwd", "scope"):
         new.add_argument("--" + field, required=True, type=nonempty)
@@ -566,6 +600,8 @@ def parser():
     journal.add_argument("--text", required=True, type=nonempty)
     for name in ("show", "attempt", "bind", "update", "reported", "extend", "workspace", "quota", "interruption-inspect", "reconcile-start", "recover-start", "quota-interrupt", "quota-clear", "quota-resolve", "continuation-plan", "policy-question", "policy-release", "policy-scan", "policy-dialog", "receive", "observe",
                  "check", "handoff", "criteria", "helper", "helper-open", "helper-delegate", "worker-open", "worker-start", "helper-start", "placement-prune", "settle", "launch-command", "wait-on"):
+        if only not in (None, name):
+            continue
         cmd = sub.add_parser(name)
         cmd.add_argument("task_id")
         cmd.add_argument("--owner", type=nonempty)
@@ -4834,7 +4870,7 @@ def run(args, root):
 
 
 def main(argv=None):
-    args = parser().parse_args(argv)
+    args = parse_arguments(argv)
     COMMAND["name"] = args.command
     try:
         root = root_dir()

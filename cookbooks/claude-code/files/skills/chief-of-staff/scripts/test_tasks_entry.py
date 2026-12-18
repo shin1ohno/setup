@@ -2,7 +2,10 @@
 """Start-up of tasks.py: the thin entry over tasks_impl.py, for every way the scripts load it.
 
 Each case runs in a fresh interpreter on a private copy of the scripts without __pycache__, as after a deploy."""
+import contextlib
 import fcntl
+import functools
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent
 OWNER = "fixture#controller"
@@ -294,6 +298,96 @@ with contextlib.redirect_stdout(out), contextlib.suppress(SystemExit): tasks.par
 print(json.dumps([" ".join(out.getvalue().split()), tasks.placement.SETTLEMENT_EVIDENCE_CLASS]))
 """)
         self.assertIn(answer[1], answer[0])
+
+
+
+def sample_value(action):
+    if action.choices:
+        return list(action.choices)[0]
+    return "7" if getattr(action.type, "__name__", "") in ("positive", "int") else "value"
+
+
+def spelled(action):
+    """The arguments that give action once."""
+    if not action.option_strings:
+        return [sample_value(action)]
+    return [action.option_strings[0]] + ([] if action.nargs == 0 else [sample_value(action)])
+
+
+def command_lines(full):
+    """Valid and invalid argument lists for every command, derived from the full parser's own definitions."""
+    commands = next(action for action in full._actions if action.dest == "command").choices
+    yield from ([], ["--help"], ["-h"], ["no-such-command"], ["--owner", "x"], ["--", "show", "x"], ["sho", "x"], [""])
+    for name, cmd in commands.items():
+        actions = [action for action in cmd._actions if action.dest != "help"]
+        groups = [group._group_actions for group in cmd._mutually_exclusive_groups]
+        grouped = [action for group in groups for action in group]
+        required = [action for action in actions if action.required and action not in grouped]
+        required += [group[0] for group, owner in zip(groups, cmd._mutually_exclusive_groups) if owner.required]
+        valid = [name] + [word for action in required for word in spelled(action)]
+        yield valid
+        yield from ([name], [name, "--help"], valid + ["-h"], ["--help", name], valid + ["extra"], valid + ["--no-such"],
+                    ["--no-such"] + valid, valid + ["--"])
+        for action in required:   # each required argument left out
+            yield [name] + [word for other in required if other is not action for word in spelled(other)]
+        for action in actions:
+            given = [] if action in required else spelled(action)
+            yield valid + given
+            if action.option_strings:
+                option = action.option_strings[0]
+                yield valid + given + spelled(action)       # given twice
+                yield valid + [option]                      # no value
+                yield valid + [option, ""]                  # refused by nonempty
+                yield valid + [option + "=not-a-choice"]
+                yield valid + [option[:-1]] + spelled(action)[1:]   # abbreviated
+
+
+class OneCommandParserTest(unittest.TestCase):
+    """parse_arguments answers every command line as the full parser does, to the byte."""
+
+    @staticmethod
+    def outcome(parse, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                result = list(vars(parse(argv)).items())
+            except SystemExit as stop:
+                result = ["exit", stop.code]
+        return result, out.getvalue(), err.getvalue()
+
+    def test_every_command_line_parses_fails_and_helps_as_with_the_full_parser(self):
+        import tasks
+        seen, parsed, refused, helped = set(), set(), 0, 0
+        once = functools.cache(tasks.parser)   # parsing leaves a parser as it was; building one takes 30 ms
+        with mock.patch.object(sys, "argv", ["tasks.py"]), \
+                mock.patch.object(tasks, "parser", lambda only=None: once(only)):
+            for argv in command_lines(tasks.parser()):
+                if tuple(argv) in seen:
+                    continue
+                seen.add(tuple(argv))
+                expected = self.outcome(tasks.parser().parse_args, argv)
+                self.assertEqual(self.outcome(tasks.parse_arguments, argv), expected, argv)
+                if expected[0][0] != "exit":
+                    parsed.add(argv[0])
+                refused += expected[0] == ["exit", 2]
+                helped += expected[0] == ["exit", 0]
+        commands = next(action for action in tasks.parser()._actions if action.dest == "command").choices
+        self.assertEqual(parsed, set(commands), "a command has no valid sample")
+        self.assertGreater(refused, len(commands))
+        self.assertGreater(helped, len(commands))
+
+    def test_a_valid_command_line_builds_one_command(self):
+        import tasks
+        built = []
+        real = tasks.parser
+        with mock.patch.object(tasks, "parser", side_effect=lambda only=None: built.append(only) or real(only)):
+            tasks.parse_arguments(["show", TASK])
+            self.assertEqual(built, ["show"])
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                tasks.parse_arguments(["show"])
+        self.assertEqual(built, ["show", "show", None])
+        narrow = next(action for action in real("show")._actions if action.dest == "command")
+        self.assertEqual(list(narrow.choices), ["show"])
 
 
 if __name__ == "__main__":
