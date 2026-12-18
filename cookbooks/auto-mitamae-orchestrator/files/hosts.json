@@ -5,6 +5,5 @@
   {"host": "192.168.1.77", "user": "root", "role": "pve/lxc-es-0.rb",         "label": "es-0",         "ct_id": 112},
   {"host": "192.168.1.78", "user": "root", "role": "pve/lxc-es-1.rb",         "label": "es-1",         "ct_id": 113},
   {"host": "192.168.1.79", "user": "root", "role": "pve/lxc-es-2.rb",         "label": "es-2",         "ct_id": 114},
-  {"host": "192.168.1.83", "user": "root", "role": "pve/lxc-es-memory.rb",    "label": "es-memory",    "ct_id": 119},
   {"host": "192.168.1.10", "user": "root", "role": "pve/pve-host.rb",         "label": "pve-host",     "ct_id": null}
 ]
