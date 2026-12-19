@@ -85,19 +85,34 @@ ledger_store = load_module("ledger_store")   # every command opens the store
 # What a command loads before it takes the exclusive ledger lock, which every other command waits for: at least the
 # modules it uses under the lock. Loading them there held the lock some 40 ms longer, and let a deploy swap a file
 # between the start of a command and its first use of it. Listed are the commands that need less than all SIBLINGS
-# (which bring the standard modules above with them); one that uses more on a rare path loads it late, as before.
+# (which bring the standard modules above with them) and tasks, the copy of this program that placement imports when
+# tasks.py is __main__; one that uses more on a rare path loads it late, as before.
 PRELOADED = {
     "list": (), "journal": ("secrets", "unicodedata"), "handoff": ("placement",),
-    "project-get": ("subprocess",), "project-set": ("subprocess", "tempfile"),
+    "project-set": ("subprocess", "tempfile"), "update retry": ("hashlib", "tempfile"),
     **dict.fromkeys(("criteria", "inbox-ack", "linear-attach", "linear-state", "merged", "pr", "pr-closed", "reported",
                      "update cancelled", "update needs-user", "wait-on"), ("tempfile",)),   # every save needs it
 }
 
 
-def load_before_lock(args):
+# Loaded before the lock as well, but a command can do without them, so a broken one does not stop it here: what a
+# retry needs only for a task with an origin, and what the dual write needs to send (it queues what it cannot send).
+OPTIONAL = {"update retry": ("quota",)}
+MIRROR_MODULES = ("aws_creds", "encodings.idna")   # sigv4 comes with aws_creds; a host name lookup loads idna
+NOT_MIRRORED = {"list", "journal", "project-set"}   # the commands of PRELOADED that save no task
+
+
+def load_before_lock(args, root):
+    """Raises ValueError for a client config this build cannot run, when the command would mirror its write."""
     command = "update " + args.state if args.command == "update" else args.command
-    for name in PRELOADED.get(command, SIBLINGS):
+    for name in PRELOADED.get(command, (*SIBLINGS, "tasks")):
         load_module(name)
+    optional = OPTIONAL.get(command, ())
+    if command not in NOT_MIRRORED and dual_mirror(root) is not None:
+        optional += MIRROR_MODULES
+    for name in optional:
+        with contextlib.suppress(Exception):   # its use under the lock meets the error again
+            load_module(name)
 
 
 TRANSITIONS = {
@@ -4986,7 +5001,7 @@ def main(argv=None):
                 result = run(args, root)
         else:
             dual_mirror(root)   # a bad client config fails the command before it writes anything
-            load_before_lock(args)
+            load_before_lock(args, root)
             with store.lock():
                 result = run(args, root)
         print(json.dumps(result, ensure_ascii=False))

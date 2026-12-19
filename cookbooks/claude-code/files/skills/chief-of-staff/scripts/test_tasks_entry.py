@@ -346,6 +346,148 @@ print(json.dumps(held))
                 self.assertEqual(found, [[]])
 
 
+# Runs one command as the script does (tasks.py is __main__, so placement's `import tasks` is a second copy) and
+# prints [exit code, what was loaded under the exclusive lock, requests sent]. "Loaded" is every module body that
+# ran, also one kept out of sys.modules, and every name new in sys.modules. The answer to a request is made up;
+# all before it is the code of a real host: the cached session, the signature, the name lookup.
+DUAL_PROBE = r"""
+import contextlib, io, json, runpy, socket, sys, urllib.request
+import ledger_store
+argv, loaded, sent, holding = json.loads(sys.argv[1]), [], [], []
+def urlopen(request, timeout=None):
+    socket.getaddrinfo("localhost", 443)
+    sent.append(request.full_url)
+    return contextlib.nullcontext(io.BytesIO(b'{"result": {}}'))
+urllib.request.urlopen = urlopen   # before ledger_client is loaded, which binds it
+def audit(name, args):
+    if name == "exec" and holding and getattr(args[0], "co_name", "") == "<module>" and args[0].co_filename != "<string>":
+        loaded.append(args[0].co_filename.rsplit("/", 1)[-1])
+sys.addaudithook(audit)
+real = ledger_store.FileStore.lock
+@contextlib.contextmanager
+def lock(store):
+    with real(store):
+        before = set(sys.modules)
+        holding.append(True)
+        try: yield
+        finally:
+            holding.clear()
+            loaded.extend(sorted(set(sys.modules) - before))
+ledger_store.FileStore.lock = lock
+code = 0
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    if argv[0] == "pr_gate.ledger":
+        import pr_gate
+        pr_gate.ledger(argv[1:])
+    else:
+        sys.argv = ["tasks.py", *argv]
+        try: runpy.run_path("tasks.py", run_name="__main__")
+        except SystemExit as stop: code = stop.code
+print(json.dumps([code, loaded, len(sent), sorted(sys.modules)]))
+"""
+
+
+class DualWriterTest(Ledger):
+    """WriterTest for a host whose client config mirrors every write to the service (backend dual, reads remote)."""
+
+    MINE = [TASK, "--owner", OWNER]
+    ATTEMPT = {"number": 1, "kind": "claude", "route": "hc", "pane": "t5", "terminal_id": "t5", "nonce": "0" * 16,
+               "model": "opus", "effort": "high"}
+
+    def setUp(self):
+        super().setUp()
+        controller = "arn:aws:iam::123456789012:role/cos-ledger-controller"
+        self.client_config({"schema": 1, "boundary": "personal", "backend": "dual", "reads": "remote",
+                            "region": "ap-northeast-1", "source_profile": "test", "session_name": "test",
+                            "ledger_root": str(self.root), "roles": {"controller": controller},
+                            "urls": {name: "https://" + name[0] * 32 + ".lambda-url.ap-northeast-1.on.aws/"
+                                     for name in ("control", "read", "work")}})
+        creds = self.base / "client-state" / "creds"
+        creds.mkdir(mode=0o700, parents=True)
+        (creds / "controller.json").write_text(json.dumps(
+            {"role": controller, "session": "test", "expires": time.time() + 3600, "access_key": "AKIDTEST",
+             "secret_key": "test", "session_token": "test"}))
+        self.task.update(cwd=str(self.base), acceptance=["a"], max_attempts=3)
+
+    def probe(self, *argv, **task):
+        (self.root / TASK / "task.json").write_text(json.dumps({**self.task, **task}, indent=2) + "\n")
+        done = self.python("-c", DUAL_PROBE, json.dumps(argv))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_a_mirrored_write_loads_no_module_under_the_exclusive_lock(self):
+        pr = ["pr", *self.MINE, "--url", "https://github.com/o/r/pull/1"]
+        running = {"state": "running", "attempts": [self.ATTEMPT]}
+        for argv, task in ((pr, {}), (["pr_gate.ledger", *pr], {}), (["reported", *self.MINE, "--note", "n"], {}),
+                           (["criteria", *self.MINE, "--acceptance", "b", "--note", "n"], {}),
+                           (["handoff", *self.MINE, "--to", OWNER, "--note", "n"], {}),
+                           (["update", *self.MINE, "--state", "needs-user", "--note", "n"], {}),
+                           (["update", *self.MINE, "--state", "cancelled", "--note", "n"], {}),
+                           (["update", *self.MINE, "--state", "retry", "--note", "n", "--evidence", "e"], running),
+                           (["update", *self.MINE, "--state", "reviewing", "--note", "n", "--evidence", "e"], running)):
+            with self.subTest(command=argv[0], state=argv[-5:]):
+                code, loaded, sent, _ = self.probe(*argv, **task)
+                self.assertEqual((code, loaded), (0, []))
+                self.assertGreater(sent, 0, "the write was not mirrored")
+
+    def test_a_refused_update_loads_no_module_under_the_exclusive_lock(self):
+        """Both reach the modules in question, then refuse this fixture: no hc shows its worker, no file its lineage."""
+        mine = ["update", *self.MINE, "--note", "n", "--evidence", "e", "--state"]
+        origin = {"request_key": "k", "action_id": "a", "source_sha256": "0" * 64}
+        for state, task in (("running", {"state": "starting", "quota_policy": "auto-v1"}),
+                            ("retry", {"state": "running", "origin": origin})):
+            with self.subTest(state=state):
+                code, loaded, _, modules = self.probe(*mine, state, attempts=[self.ATTEMPT], **task)
+                self.assertEqual((code, loaded), (1, []))
+                self.assertIn("quota", modules)
+
+    def test_commands_that_mirror_nothing_do_not_load_the_mirrors_modules(self):
+        for argv in (["journal", "--owner", OWNER, "--text", "x"], ["show", TASK]):
+            with self.subTest(command=argv[0]):
+                code, _, sent, modules = self.probe(*argv)
+                self.assertEqual((code, sent), (0, 0))
+                self.assertEqual({"sigv4", "xml.etree.ElementTree", "placement", "quota"} & set(modules), set())
+
+    def test_a_mirror_that_cannot_be_loaded_never_stops_a_write(self):
+        (self.scripts / "aws_creds.py").write_text("raise RuntimeError('broken deploy')\n")
+        done = self.python("tasks.py", "reported", *self.MINE, "--note", "n")
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(len(list((self.base / "client-state" / "outbox").glob("*.json"))), 1)
+
+
+class PreloadTableTest(Ledger):
+    def test_retry_does_not_need_the_sibling_modules(self):
+        self.task.update(state="running", attempts=[DualWriterTest.ATTEMPT], max_attempts=3)
+        for name in ("agy", "placement", "quota", "skill_triggers"):
+            with self.subTest(broken=name):
+                (self.root / TASK / "task.json").write_text(json.dumps(self.task))
+                module = self.scripts / (name + ".py")
+                whole = module.read_text()
+                module.write_text("raise RuntimeError('broken deploy')\n")
+                done = self.python("tasks.py", "update", TASK, "--owner", OWNER, "--state", "retry", "--note", "n",
+                                   "--evidence", "e")
+                module.write_text(whole)
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+                self.assertEqual(json.loads(done.stdout)["task"]["state"], "retry")
+
+    def test_every_row_belongs_to_a_command_that_takes_the_exclusive_lock(self):
+        import tasks
+
+        class Reached(Exception):
+            pass
+        valid = {line[0]: line for line in reversed(list(command_lines(tasks.parser()))) if line and line[0]}
+        valid.update({"update " + state: ["update", TASK, "--state", state, "--note", "n"]
+                      for state in tasks.TRANSITIONS if state != "queued"})
+        (self.root / ".lock").unlink()
+        for row in tasks.PRELOADED:
+            with self.subTest(row=row), mock.patch.dict(os.environ, self.env), \
+                    mock.patch.object(tasks, "run", side_effect=ValueError), \
+                    mock.patch.object(tasks.ledger_store.FileStore, "lock", side_effect=Reached), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(Reached):
+                    tasks.main(valid[row])
+
+
 class LazyModuleTest(Ledger):
     RARE = ["agy", "placement", "quota", "skill_triggers", "subprocess", "uuid"]
 
