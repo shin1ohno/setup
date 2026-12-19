@@ -5,7 +5,8 @@ answered in this process by lambda_handler over a SQLite store. No case reaches 
 its own ledger root and client state, over a service that several hosts may share.
 
 The cases check the selection (a live config is refused), the order of a save (commit, then export), what each stop
-in between leaves behind, the compare-and-swap, the lease, and which FileStore methods stay with the files.
+in between leaves behind, the compare-and-swap, a service that fell back, the time limits, the lease, and which
+FileStore methods stay with the files.
 test_ledger_freshness.py checks the lists; RemoteStoreContract in test_ledger_store_contract.py the shared contract.
 """
 
@@ -14,6 +15,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -132,6 +134,22 @@ class RemoteCase(unittest.TestCase):
             store.save_task(task)
         return store
 
+    def backup(self, store):
+        """The service's table as it is now; calling the result restores it."""
+        table, copy = store.remote.store.connection, sqlite3.connect(":memory:")
+        self.addCleanup(copy.close)
+        table.backup(copy)
+        return lambda: copy.backup(table)
+
+    @contextlib.contextmanager
+    def refused_as_regressed(self):
+        """The block fails with seq_regressed and leaves one's export of A as it was."""
+        export = self.one.root / A / "task.json"
+        before = export.read_bytes()
+        with self.assertRaisesRegex(ValueError, "seq_regressed"):
+            yield
+        self.assertEqual(export.read_bytes(), before)
+
 
 class SelectionTest(RemoteCase):
     def test_a_live_config_with_backend_remote_is_refused(self):
@@ -140,7 +158,9 @@ class SelectionTest(RemoteCase):
             self.assertEqual(ledger_store.open(self.one.root).backend, "remote")
             inproc = json.loads(self.one.config.read_text())
             for name, config in {"no transport": LIVE, "another transport": {**inproc, "transport": "https"},
-                                 "boundary work": {**inproc, "boundary": "work"}}.items():
+                                 "boundary work": {**inproc, "boundary": "work"},
+                                 "no boundary": {name: value for name, value in inproc.items() if name != "boundary"},
+                                 }.items():
                 self.one.config.write_text(json.dumps({**config, "ledger_root": str(self.one.root)}))
                 with self.subTest(name), self.assertRaises(ledger_store.ConfigError):
                     ledger_store.open(self.one.root)
@@ -156,6 +176,22 @@ class SelectionTest(RemoteCase):
             with self.subTest(named), mock.patch.dict(os.environ, {"HOME": str(home), "COS_LEDGER_CONFIG": named}):
                 with self.assertRaises(ledger_store.ConfigError):
                     ledger_store.open(self.one.root)
+
+    def test_the_default_ledger_root_is_refused(self):
+        """Where every host's real ledger is: a test config that names no ledger_root means that one."""
+        home = self.base / "home"
+        root = home / ".local" / "state" / "chief-of-staff"
+        root.mkdir(parents=True)
+        inproc = json.loads(self.one.config.read_text())
+        del inproc["ledger_root"]
+        with self.one.env(), mock.patch.dict(os.environ, {"HOME": str(home)}):
+            os.environ.pop("COS_STATE_DIR", None)
+            for name, config in {"no ledger_root": inproc, "an empty one": {**inproc, "ledger_root": ""},
+                                 "named": {**inproc, "ledger_root": str(root)}}.items():
+                self.one.config.write_text(json.dumps(config))
+                with self.subTest(name), self.assertRaises(ledger_store.ConfigError):
+                    ledger_store.open()
+        self.assertEqual(list(root.iterdir()), [])
 
     def test_another_root_stays_on_its_files(self):
         other = self.base / "other"
@@ -239,6 +275,63 @@ class SaveTest(RemoteCase):
                 store.save_task(noted(record, "mine"))
         self.assertEqual(notes(self.one.open().read_task(A)), ["Task created", "theirs"])
 
+    def test_a_plain_dict_is_saved_on_the_first_read_not_the_last(self):
+        """The field changed in between has no history line, so only the seq can tell."""
+        self.saved(new_task(A))
+        store = self.one.open()
+        mine = json.loads(json.dumps(store.read_task(A)))
+        other = self.one.open()
+        theirs = other.read_task(A)
+        theirs["topic"] = "theirs"
+        other.save_task(theirs)
+        store.read_task(A)
+        mine["report_pending"] = True
+        with self.assertRaises(ValueError) as caught:
+            store.save_task(mine)
+        self.assertEqual(getattr(caught.exception, "reason", None), "conflict")
+        self.assertEqual(self.one.open().read_task(A)["topic"], "theirs")
+
+    def test_an_unchanged_save_conflicts_with_a_write_in_between(self):
+        self.saved(new_task(A))
+        mine, other = self.one.open(), self.one.open()
+        task = mine.read_task(A)
+        other.save_task(noted(other.read_task(A), "theirs"))
+        with mine.lock(), self.assertRaises(ValueError) as caught:
+            mine.save_task(task)
+        self.assertEqual((caught.exception.reason, caught.exception.current_seq),
+                         ("conflict", other.remote.record(A)["seq"]))
+        self.assertEqual(notes(self.one.exported(A)), ["Task created", "theirs"])
+
+    def test_an_unchanged_save_fails_when_the_service_is_down(self):
+        self.saved(new_task(A))
+        store = self.one.open()
+        task = store.read_task(A)
+        export = self.one.root / A / "task.json"
+        export.write_text("{}")   # what a save would replace
+        self.one.down.write_text("503")
+        with store.lock(), self.assertRaises(OSError):
+            store.save_task(task)
+        self.assertEqual(export.read_text(), "{}")
+
+    def test_an_unchanged_save_commits_nothing_and_exports_what_the_service_confirmed(self):
+        store = self.saved(new_task(A))
+        Wire(store, after={"save": lose(99)})
+        with self.assertRaises(OSError):
+            store.save_task(noted(store.read_task(A), "committed"))
+        later = self.one.open()
+        task = later.read_task(A)
+        wire = Wire(later)
+        later.save_task(task)
+        self.assertNotIn("save", wire.ops())
+        self.assertEqual(notes(self.one.exported(A)), ["Task created", "committed"])
+
+    def test_a_slower_save_does_not_put_an_older_export_back(self):
+        self.saved(new_task(A))
+        slow, fast = self.one.open(), self.one.open()
+        Wire(slow, after={"save": lambda: fast.save_task(noted(fast.read_task(A), "second"))})
+        slow.save_task(noted(slow.read_task(A), "first"))
+        self.assertEqual(notes(self.one.exported(A)), ["Task created", "first", "second"])
+
     def test_a_task_that_exists_is_not_created_again(self):
         self.saved(new_task(A))
         with self.assertRaises(ValueError):
@@ -305,6 +398,130 @@ class SaveTest(RemoteCase):
         self.assertLess(seconds, 5.0)
 
 
+class FellBackTest(RemoteCase):
+    """The service lost writes that it had served: its table was restored, or another one is behind the same name.
+    The lists are in test_ledger_freshness.py."""
+
+    def setUp(self):
+        super().setUp()
+        self.writer = self.saved(new_task(A))
+        self.restore = self.backup(self.writer)
+        for note in ("second", "third"):
+            self.writer.save_task(noted(self.writer.read_task(A), note))
+
+    def test_a_read_stops_at_a_service_behind_what_a_list_has_shown(self):
+        self.one.open().live_tasks(OWNER)
+        self.restore()
+        for attempt in range(2):   # and it stays an error
+            store = self.one.open()
+            with self.subTest(attempt), self.refused_as_regressed(), store.lock():
+                store.read_task(A)
+
+    def test_a_read_stops_at_a_service_behind_this_hosts_own_save(self):
+        self.restore()
+        store = self.one.open()
+        with self.refused_as_regressed(), store.lock():
+            store.read_task(A)
+
+    def test_a_read_stops_at_a_service_behind_a_read_of_another_process(self):
+        two = self.second_host()
+        two.open().read_task(A)
+        self.restore()
+        with self.refused_as_regressed():
+            two.open().read_task(A)
+
+    def test_a_read_stops_at_a_service_behind_the_last_read_of_this_process(self):
+        """Ahead of the first read, but behind the last one."""
+        reader = self.second_host().open()
+        self.restore()
+        self.assertEqual(notes(reader.read_task(A)), ["Task created"])
+        writer = self.second_host_writer()
+        writer.save_task(noted(writer.read_task(A), "again"))
+        at_two = self.backup(writer)
+        writer.save_task(noted(writer.read_task(A), "and again"))
+        self.assertEqual(notes(reader.read_task(A)), ["Task created", "again", "and again"])
+        at_two()
+        with self.refused_as_regressed():
+            reader.read_task(A)
+
+    def second_host_writer(self):
+        """A host that has seen nothing of the lost writes and takes the lease."""
+        store = Host(self.base, "three", service=self.one.service).open()
+        store.claim_lease(OWNER, 1)
+        return store
+
+    def test_a_task_that_vanished_is_not_reported_as_unknown(self):
+        gone = self.backup(self.writer)
+        self.writer.save_task(new_task(B))
+        gone()
+        with self.assertRaisesRegex(ValueError, "seq_regressed"):
+            self.one.open().read_task(B)
+        with self.assertRaises(FileNotFoundError):   # one that nobody has seen still is
+            self.one.open().read_task(C)
+
+    def test_an_unchanged_save_stops_at_a_service_that_fell_back(self):
+        store = self.one.open()
+        task = store.read_task(A)
+        self.restore()
+        with self.refused_as_regressed(), store.lock():
+            store.save_task(task)
+
+    def test_an_export_with_lines_the_service_lacks_is_not_replaced(self):
+        """Also by a process that knows no seq, because the client state is new."""
+        self.restore()
+        self.one.state = self.base / "new-client-state"
+        store = self.one.open()
+        with self.refused_as_regressed(), store.lock():
+            store.read_task(A)
+        task = store.read_task(A)   # without the lock nothing is exported
+        with self.refused_as_regressed():
+            store.save_task(task)
+        with self.refused_as_regressed():
+            store.save_task(noted(task, "on the old state"))
+        self.assertEqual(notes(self.one.open().read_task(A)), ["Task created"])
+
+    def test_a_write_during_a_read_is_no_regression(self):
+        """Another process commits after the service has answered and before the answer is used."""
+        reader, other = self.one.open(), self.one.open()
+        once = [lambda: other.save_task(noted(other.read_task(A), "meanwhile"))]
+        Wire(reader, after={"record": lambda: once and once.pop()()})
+        self.assertEqual(notes(reader.read_task(A)), ["Task created", "second", "third"])
+        self.assertEqual(notes(reader.read_task(A)), ["Task created", "second", "third", "meanwhile"])
+
+
+class TimeLimitTest(RemoteCase):
+    def test_the_read_before_a_write_gives_up_after_5_seconds(self):
+        """Plan T3. The clock is the store's; a request that gets no answer takes all the time it is given."""
+        store, now = self.saved(new_task(A)), [0.0]
+
+        def silent(_task_id, deadline):
+            now[0] = deadline
+            raise model.Unavailable("network", "no answer")
+        store.clock, store.sleep = lambda: now[0], lambda seconds: now.__setitem__(0, now[0] + seconds)
+        store.remote.record = silent
+        with self.assertRaises(OSError):
+            store.read_task(A)
+        self.assertLessEqual(now[0], 5.0)
+
+    def test_one_request_without_an_answer_does_not_use_up_a_save(self):
+        for op in ("lease", "submit"):
+            store, ahead, silent = Host(self.base, op).open(), [0.0], [op]
+            store.clock = lambda: time.monotonic() + ahead[0]
+            answer = store.remote.call
+
+            def call(function, name, *, deadline=None, **arguments):
+                if name in silent:
+                    silent.remove(name)
+                    ahead[0] += deadline - store.clock()
+                    raise model.Unavailable("network", "no answer")
+                return answer(function, name, **arguments)
+            store.remote.call = call
+            with self.subTest(op):
+                store.save_task(new_task(A))
+                self.assertEqual(silent, [])
+                self.assertEqual(store.read_task(A)["id"], A)
+
+
 class LeaseTest(RemoteCase):
     def test_the_first_save_claims_a_lease_that_nobody_held(self):
         store = self.one.open()
@@ -347,6 +564,46 @@ class LeaseTest(RemoteCase):
         other.save_task(noted(other.read_task(A), "by the new holder"))
         self.assertEqual(store.claim_lease(OWNER, 2), 3)   # only an explicit claim takes it
         store.save_task(noted(store.read_task(A), "back"))
+
+    def leases_on_file(self):
+        return {path.name: path.read_bytes() for path in (self.one.state / "leases").glob("*.json")}
+
+    def test_a_refused_claim_leaves_the_lease_on_file(self):
+        store = self.saved(new_task(A))
+        before = self.leases_on_file()
+        self.assertEqual(len(before), 1)
+        for expected in (0, 2):
+            with self.subTest(expected), self.assertRaises(ValueError) as caught:
+                store.claim_lease(OWNER, expected)
+            self.assertEqual((caught.exception.reason, caught.exception.current_seq), ("lease_superseded", 1))
+            self.assertEqual(self.leases_on_file(), before)
+        store.save_task(noted(store.read_task(A), "still the holder"))
+        other = self.second_host().open()
+        self.assertEqual(other.claim_lease(OWNER, 1), 2)
+        late = self.one.open()
+        wire = Wire(late)
+        with self.assertRaises(ValueError):   # the epoch 2 it asked for in vain is not claimed now
+            late.save_task(noted(late.read_task(A), "late"))
+        self.assertEqual(wire.arguments("lease"), [])
+        other.save_task(noted(other.read_task(A), "by the new holder"))
+
+    def test_a_refused_claim_of_a_lease_never_held_leaves_nothing_on_file(self):
+        self.second_host().open().save_task(new_task(A))
+        with self.assertRaises(ValueError):
+            self.one.open().claim_lease(OWNER, 0)
+        self.assertEqual(self.leases_on_file(), {})
+
+    def test_a_claim_lost_on_the_way_and_then_refused_gives_the_held_lease_back(self):
+        """The process that sent it is gone; the next one learns that the service refuses it."""
+        store = self.saved(new_task(A))
+        before = self.leases_on_file()
+        Wire(store, before={"lease": lose(99)})
+        with self.assertRaises(OSError):
+            store.claim_lease(OWNER, 2)
+        self.assertNotEqual(self.leases_on_file(), before)
+        again = self.one.open()
+        again.save_task(noted(again.read_task(A), "still the holder"))
+        self.assertEqual(self.leases_on_file(), before)
 
     def test_a_host_without_a_record_of_the_lease_does_not_take_a_held_one(self):
         self.saved(new_task(A))

@@ -9,6 +9,7 @@ Three rules here have a negative control (plan T3), run by hand on a copy of rem
 the comparison of the seqs, the application of the feed, and the cursor before the ids.
 """
 
+import json
 import sqlite3
 import time
 import unittest
@@ -16,7 +17,8 @@ from unittest import mock
 
 import lambda_handler
 import ledger_core
-from test_remote_store import A, B, C, OTHER, OWNER, RemoteCase, Wire, lose, new_task, noted, notes
+import ledger_model as model
+from test_remote_store import A, B, C, Host, OTHER, OWNER, RemoteCase, Wire, lose, new_task, noted, notes
 
 D = "d" * 16
 
@@ -66,6 +68,16 @@ class OwnerListTest(FreshnessCase):
         self.assertEqual(ids(self.two.open().live_tasks(OWNER)), [B])
         self.assertEqual(ids(self.two.open().owner_tasks(OWNER)), [A, B])   # as FileStore: finished ones too
 
+    def test_an_owner_list_leaves_out_a_task_handed_over_after_its_rows_were_read(self):
+        def hand_over():
+            task = self.writer.read_task(A)
+            if task["owner"] == OWNER:
+                self.writer.save_task(noted(task, "handed over", owner=OTHER))
+        reader = self.two.open()
+        Wire(reader, after={"live": hand_over})
+        self.assertEqual(ids(reader.live_tasks(OWNER)), [B])
+        self.assertEqual(ids(self.two.open().live_tasks(OTHER)), [A, C])
+
     def test_an_owner_list_fails_when_the_service_is_down(self):
         reader = self.two.open()
         reader.live_tasks(OWNER)
@@ -90,6 +102,38 @@ class FullReadTest(FreshnessCase):
         wire = Wire(reader)
         self.assertEqual(ids(reader.iter_tasks()), [A, B, C])
         self.assertEqual(wire.ops(), ["changes"])
+
+    def test_a_first_read_takes_every_page_of_the_ids(self):
+        reader = self.two.open()
+        self.offset = 600   # the feed's overlap names none of them
+        page, pages = reader.remote.task_list, []
+        reader.remote.task_list = lambda after=None, deadline=None: pages.append(after) or page(after, 1, deadline)
+        self.assertEqual(ids(reader.iter_tasks()), [A, B, C])
+        self.assertEqual(pages, [None, A, B])
+
+    def test_a_full_read_follows_the_feed_to_its_end(self):
+        """One answer covers a few hours of the feed and says that there is more."""
+        list(self.two.open().iter_tasks())
+        self.offset = 30 * 3600
+        self.write(A, "a day later")
+        reader = self.two.open()
+        wire = Wire(reader)
+        self.assertEqual(notes(list(reader.iter_tasks())[0])[-1], "a day later")
+        self.assertGreater(wire.ops().count("changes"), 1)
+
+    def test_what_another_service_said_is_not_used(self):
+        """The same client state, and then a config that names another service."""
+        self.write(A, "service one")
+        list(self.two.open().iter_tasks())
+        self.two.open().live_tasks(OWNER)
+        other = Host(self.base, "other")
+        other.open().save_task(new_task(A, topic="service two"))
+        config = json.loads(self.two.config.read_text())
+        self.two.config.write_text(json.dumps({**config, "inproc_store": str(other.service)}))
+        store = self.two.open()
+        self.assertEqual([task["topic"] for task in store.live_tasks(OWNER)], ["service two"])
+        self.assertEqual([task["topic"] for task in store.iter_tasks()], ["service two"])
+        self.assertEqual(store.read_task(A)["topic"], "service two")   # at a lower seq than the first service had
 
     def test_a_task_created_between_cursor_and_task_list_is_not_lost(self):
         """Whatever the first read asks for first, a task is created after that answer and a quiet ten minutes
@@ -168,6 +212,42 @@ class RegressionTest(FreshnessCase):
         self.offset = 3 * 86400   # the feed starts over, the seqs stay known
         with self.assertRaisesRegex(ValueError, "seq_regressed"):
             list(self.two.open().iter_tasks())
+
+    def test_a_list_stops_at_a_service_behind_a_single_read(self):
+        """The lists never saw the lost write; a read of the one task did."""
+        list(self.two.open().iter_tasks())
+        restore = self.backup(self.writer)
+        self.write(A, "lost by the restore")
+        self.two.open().read_task(A)
+        restore()
+        for name, read in {"the owner's": lambda store: store.live_tasks(OWNER),
+                           "every task": lambda store: list(store.iter_tasks())}.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "seq_regressed"):
+                read(self.two.open())
+
+    def test_a_task_that_vanished_does_not_drop_out_when_the_feed_starts_over(self):
+        restore = self.backup(self.writer)
+        self.writer.save_task(new_task(D))
+        self.assertEqual(ids(self.two.open().iter_tasks()), [A, B, C, D])
+        restore()
+        self.offset = 3 * 86400
+        for attempt in range(2):   # the ids stay known
+            with self.subTest(attempt), self.assertRaisesRegex(ValueError, "seq_regressed"):
+                list(self.two.open().iter_tasks())
+
+    def test_a_row_of_a_task_that_the_service_lacks_is_an_error(self):
+        reader = self.two.open()
+        record = reader.remote.record
+
+        def lacking(task_id, deadline=None):
+            if task_id == A:
+                raise model.Rejected("HTTP 422: unknown task")
+            return record(task_id, deadline=deadline)
+        reader.remote.record = lacking
+        for name, read in {"the owner's": lambda: reader.live_tasks(OWNER),
+                           "every task": lambda: list(reader.iter_tasks(skip_unreadable=True))}.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "seq_regressed"):
+                read()
 
 
 class ViewTest(FreshnessCase):
