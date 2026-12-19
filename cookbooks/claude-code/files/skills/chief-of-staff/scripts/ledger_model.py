@@ -458,20 +458,28 @@ def transition_violation(event_type, before, after):
 
 
 def save_violation(before, after):
-    """None, or why one save may not take the task from before to after (the per-task state machine).
+    """None, or why one save may not take the task from before to after (the per-task rules of the commands).
 
-    A save carries any tasks.py command, so the rule is the union of STATE_RULES: a step of TRANSITIONS, or a
-    reservation, which moves a task from RESERVE_FROM to starting and adds exactly one attempt. A new task
-    (before is {}) starts queued, as tasks.py `new` writes it."""
+    A save carries any tasks.py command, so the state rule is the union of STATE_RULES: a step of TRANSITIONS,
+    or a reservation, which moves a task from RESERVE_FROM to starting and adds exactly one attempt within the
+    task's budget. attempts_violation binds every save, and a step to accepted passes save_acceptance_violation.
+    A new task (before is {}) starts queued without attempts, as tasks.py `new` writes it."""
     old, new = before.get("state"), after.get("state")
+    held, kept = before.get("attempts") or [], after.get("attempts") or []
+    reserving = new == "starting" and old in RESERVE_FROM and len(kept) > len(held)
     if not before:
-        return None if new == "queued" else f"a new task starts queued, not {new}"
-    if old == new or new in TRANSITIONS.get(old, set()):
-        return None
-    reserved = len(after.get("attempts") or []) == len(before.get("attempts") or []) + 1
-    if new == "starting" and old in RESERVE_FROM and reserved:
-        return None
-    return f"invalid transition: {old} -> {new}"
+        if new != "queued":
+            return f"a new task starts queued, not {new}"
+    elif not (old == new or reserving or new in TRANSITIONS.get(old, set())):
+        return f"invalid transition: {old} -> {new}"
+    problem = attempts_violation("attempt" if reserving else "save", {"attempts": held}, {"attempts": kept})
+    if problem:
+        return problem
+    if reserving and len(kept) > before["max_attempts"]:
+        return "attempt budget exhausted over request lineage; explicit user extension required"
+    if new == "accepted" and old != new:
+        return save_acceptance_violation(before, after)
+    return None
 
 
 def attempts_violation(event_type, before, after):
@@ -526,6 +534,72 @@ def require_passing_check(attempt, check_id, receipt):
     if check_id != latest.get("id"):
         return "pass --check with the ID printed by the latest `check` call"
     return None
+
+
+def acceptance_violation(task, check_id, *, waived=False, verified=(), unchecked=False):
+    """None, or why an envelope-v1 task may not be accepted. The accepted command and a save share this rule.
+
+    verified names unverified criteria that count as passed, and unchecked lifts the need for a check: the
+    exemptions of save_acceptance_violation. An owner waiver still needs a received envelope."""
+    envelope = task.get("envelope") or {}
+    if not envelope:
+        return "acceptance requires a received envelope"
+    if waived:
+        return None
+    if envelope.get("status") != "done" or not all(
+            c.get("status") == "pass" or (c.get("status") == "unverified" and c.get("criterion") in verified)
+            for c in envelope.get("criteria", [])):
+        return "acceptance requires a complete passing envelope and independent review"
+    if unchecked:
+        return None
+    return require_passing_check(task["attempts"][-1], check_id, task.get("envelope_receipt"))
+
+
+# tasks_impl.py is_read_only_review_task and its two patterns: the Lambda bundle holds no tasks_impl.
+# test_ledger_model compares the two functions.
+READ_ONLY_REVIEW_TOPIC = re.compile(
+    r"^(?:adversarial\s+review|re-?review|rereview|merge[- ]gate|code\s+review|pr\s+review|plan\s+review|"
+    r"design\s+review|review\b|sh1-\d+\s+(?:(?:codex|claude|sonnet|opus|agy)\s+)?"
+    r"(?:re-?|adversarial\s+|design\s+|plan\s+|code\s+)?review\b)", re.IGNORECASE)
+READ_ONLY_REVIEW_REASON = re.compile(
+    r'^(?:row:\s*)?(?:review\b|routing\s+row\s+"independent\s+review")', re.IGNORECASE)
+
+
+def is_read_only_review_task(task):
+    """True only for read-only review tasks, never for build, ops, or plan tasks."""
+    if task.get("workspace_mode") != "repository_read":
+        return False
+    if task.get("task_kind") is not None:
+        return task["task_kind"] == "review"
+    attempts = task.get("attempts") or []
+    reason = (attempts[-1].get("reason") or "").strip() if attempts else ""
+    return bool(READ_ONLY_REVIEW_TOPIC.match((task.get("topic") or "").strip())
+                or READ_ONLY_REVIEW_REASON.match(reason))
+
+
+def save_acceptance_violation(before, after):
+    """acceptance_violation for a save, which carries no arguments of the command: what tasks.py records stands in.
+
+    The check is the attempt's latest one, the owner waiver is the owner_waiver of the history entry that this
+    save adds. tasks.py accepts two more cases, so a save does too: criteria the owner deferred, when that entry
+    records them as controller_verified by the latest check, which covers them; and a read-only review for
+    which no check was recorded. The contract and the kind of task are also judged as they were before the save,
+    so the accepting write cannot change them to get through."""
+    if "envelope-v1" not in (before.get("contract"), after.get("contract")):
+        return None
+    noted = {}
+    for entry in after["history"][len(before["history"]):]:
+        if entry.get("state") == "accepted":
+            noted.update(entry)
+    checks = after["attempts"][-1].get("checks") or []
+    latest = checks[-1] if checks else {}
+    deferred, record, verified = after.get("envelope_deferred") or {}, noted.get("controller_verified") or {}, ()
+    if (deferred and deferred["receipt"] == after.get("envelope_receipt") and record.get("check") == latest.get("id")
+            and record.get("criteria") == deferred["criteria"]
+            and set(deferred["criteria"]) <= set(latest.get("covers") or [])):
+        verified = deferred["criteria"]
+    return acceptance_violation(after, latest.get("id"), waived=bool(noted.get("owner_waiver")), verified=verified,
+                                unchecked=not checks and is_read_only_review_task(before))
 
 
 def task_violations(event_type, before, after):

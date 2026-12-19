@@ -241,16 +241,9 @@ def build_accepted(cmd, before, snap, ctx):
     if not p.get("evidence"):
         raise Rejected("this transition requires observed evidence")
     if task.get("contract") == "envelope-v1":
-        envelope = task.get("envelope") or {}
-        if not envelope:
-            raise Rejected("acceptance requires a received envelope")
-        if not p.get("waived_by_owner"):
-            if envelope.get("status") != "done" or not all(
-                    c.get("status") == "pass" for c in envelope.get("criteria", [])):
-                raise Rejected("acceptance requires a complete passing envelope and independent review")
-            message = model.require_passing_check(task["attempts"][-1], p.get("check"), task.get("envelope_receipt"))
-            if message:
-                raise Rejected(message)
+        message = model.acceptance_violation(task, p.get("check"), waived=p.get("waived_by_owner"))
+        if message:
+            raise Rejected(message)
     task["state"] = "accepted"
     task["report_pending"] = True
     _event(task, ctx, p.get("note", ""), p.get("evidence"))
@@ -418,9 +411,7 @@ def build_handoff(cmd, before, snap, ctx):
     target = p.get("to")
     if not isinstance(target, str) or not target or target == task["owner"]:
         raise Rejected("handoff needs a different target controller")
-    lease, = snap.need([model.lease_key(target)])
-    if lease is None:
-        raise Rejected("the target controller holds no lease")
+    _target_lease_check(snap, target)
     _event(task, ctx, p.get("note", "Handoff to " + target), p.get("evidence"),
            handoff={"from": task["owner"], "to": target})
     task["owner"] = target
@@ -485,6 +476,15 @@ def _lease_check(snap, controller, epoch):
     if lease is None or epoch is None or lease.get("epoch") != epoch:
         raise Conflict(lease.get("epoch") if lease else None, "lease_superseded")
     return Check(key, Eq("epoch", epoch))
+
+
+def _target_lease_check(snap, target):
+    """The condition (design 6.2, handoff row) that the new owner of a task holds the lease the plan saw."""
+    key = model.lease_key(target)
+    lease, = snap.need([key])
+    if lease is None:
+        raise Rejected("the target controller holds no lease")
+    return Check(key, Eq("epoch", lease["epoch"]))
 
 
 def _head_condition(cmd, head, event_type, before, after):
@@ -668,10 +668,7 @@ def plan(cmd, snap, ctx):
     _pane_ops(cmd, snap, before, after, add)
     _linear_ops(cmd, snap, before, after, add)
     if event_type == "handoff":
-        # Section 6.2 handoff row: the target's lease must still be the one the plan saw at commit.
-        target_key = model.lease_key(after["owner"])
-        target_lease, = snap.need([target_key])
-        add("lease", Check(target_key, Eq("epoch", target_lease["epoch"])))
+        add("lease", _target_lease_check(snap, after["owner"]))
     if event_type == "receive":
         key = (model.worker_pk(cmd.task_id, after["attempts"][-1]["number"]), "ENV")
         add("sentinel", Check(key, Eq("sha256", after["envelope_sha256"])))
@@ -750,8 +747,8 @@ def plan_save(cmd, snap, ctx):
       (Conflict "save_diverged"): the change was computed from it;
     - ownership: the actor is the task's owner (of a new task: becomes it) and holds the lease at
       cmd.lease_epoch; else Rejected, or Conflict "lease_superseded". The owner after the change stays in the
-      actor's session, as for a mirror;
-    - the state machine: model.save_violation.
+      actor's session, as for a mirror, and a new owner holds a lease, as for a handoff;
+    - the rules of the commands for state, attempts and acceptance: model.save_violation.
     Like a mirror, a save writes the task record only: the lineage chain stays with the files.
     A save that would change nothing commits nothing ("applied": false). A resend with the same request_id
     gets the stored response from REQ# (plan), also after the lease or the seq moved on."""
@@ -854,11 +851,15 @@ def _plan_save(cmd, snap, ctx):
     problem = model.save_violation(current, after)
     if problem:
         raise Rejected(problem)
+    leases = [lease]
+    if after["owner"] != cmd.actor:
+        leases.append(_target_lease_check(snap, after["owner"]))
     new_seq = events[-1]["seq"]
     response = {**response, "seq": new_seq, "applied": True}
     writeset = _mirror_writes(cmd, snap, ctx, head, current, after, events, seq, new_seq, response)
-    writeset.roles[len(writeset.ops)] = "lease"
-    writeset.ops.append(lease)
+    for check in leases:
+        writeset.roles[len(writeset.ops)] = "lease"
+        writeset.ops.append(check)
     return writeset
 
 
@@ -1263,6 +1264,8 @@ class LocalLedger:
     def task_list(self, after=None, limit=500):
         """One page of the ids of every task the store holds (IDX#TASK), ascending. next is the last id of the page
         when more follow, else None; pass it as after."""
+        if after is not None and after > "\U0010ffff":
+            return {"tasks": [], "next": None}   # past every id; DynamoDB refuses such a range, SQLite finds nothing
         partition = model.index_key("TASK", "")[0]
         ids = [item["sk"] for item in self.store.query(partition, start=after, limit=limit + 1)]
         page = ids[:limit]
