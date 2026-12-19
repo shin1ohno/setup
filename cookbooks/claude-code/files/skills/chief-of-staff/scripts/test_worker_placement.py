@@ -6216,6 +6216,337 @@ for line in sys.stdin:
         mismatch_pgid = dict(multi, foreground_process_group_id=999)
         self.assertIsNone(placement.primary_foreground_process(mismatch_pgid))
 
+    def reserved_hc_in_ambiguous_group(self):
+        """2026-12-19 ee04ef27: anchor publication stayed ambiguous (members=[]), attempt placement stayed reserved."""
+        import placement
+        world = self.world('hc')
+        task = self.auto_claude_task(route='hc')
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+        launch_file = self.root / task / 'launch.json'
+        launch_file.write_text(json.dumps(launch))
+        args = tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
+                                          '--hc-session', 'fixture', '--launch-file', str(launch_file)])
+        original_rpc = world.rpc
+        def fail_publish(method, params):
+            if method == 'doc.set':
+                raise TimeoutError('fixture anchor publication timed out')
+            return original_rpc(method, params)
+        with patch.object(world, 'rpc', fail_publish):
+            with self.assertRaisesRegex(ValueError, 'publication timeout; intent is ambiguous'):
+                tasks.run(args, self.root)
+        saved = tasks.read_task(self.root, task)
+        member = saved['attempts'][-1]['placement']
+        registry = placement.read_registry(self.root)
+        group = registry['groups'][member['group_key']]
+        self.assertEqual((member['state'], member['generation']), ('reserved', None))
+        self.assertNotIn('creation_receipt', member)
+        self.assertEqual(group['state'], 'ambiguous')
+        self.assertEqual(group['members'], [])
+        self.assertEqual(group['anchor']['publication_state'], 'started')
+        return dict(world=world, task=task, args=args, saved=saved, member=member, group=group)
+
+    def handoff(self, task, successor='hc:fixture#t7x', owner=None, note='Owner decision'):
+        return tasks.run(tasks.parser().parse_args([
+            'handoff', task, '--owner', owner or self.owner, '--to', successor, '--note', note,
+        ]), self.root)
+
+    def test_handoff_succeeds_for_reserved_unstarted_hc_placement_in_ambiguous_group(self):
+        context = self.reserved_hc_in_ambiguous_group()
+        task, member = context['task'], context['member']
+        old_owner = self.owner
+        successor, third = 'hc:fixture#t7x', 'hc:fixture#t9z'
+        registry_before = (self.root / 'worker-spaces.json').read_bytes()
+
+        try:
+            moved = self.handoff(task, successor=successor)['task']
+        except ValueError as error:
+            self.fail('reserved unstarted hc placement handoff was refused: ' + str(error))
+        self.assertEqual(moved['owner'], successor)
+        self.assertEqual(moved['history'][-1]['handoff'], {'from': old_owner, 'to': successor})
+        self.assertNotIn('quota_selection', moved)
+        self.assertEqual(moved['attempts'][-1]['placement'], member)
+        self.assertEqual((self.root / 'worker-spaces.json').read_bytes(), registry_before)
+
+        # A second handoff of the same reserved, never-started task still succeeds.
+        try:
+            moved_again = self.handoff(task, successor=third, owner=successor)['task']
+        except ValueError as error:
+            self.fail('second handoff of reserved unstarted hc placement was refused: ' + str(error))
+        self.assertEqual(moved_again['owner'], third)
+        self.assertEqual(moved_again['history'][-1]['handoff'], {'from': successor, 'to': third})
+        self.assertEqual((self.root / 'worker-spaces.json').read_bytes(), registry_before)
+
+        # Also succeeds for a legacy hc task whose worker-open stopped on an ambiguous group.
+        patch.stopall()
+        self.root = Path(self.tmp.name) / 'legacy-ambiguous'
+        self.root.mkdir(mode=0o700)
+        world = self.world('hc')
+        legacy_task = self.task('hc')
+        original_rpc = world.rpc
+        def fail_publish(method, params):
+            if method == 'doc.set':
+                raise TimeoutError('fixture legacy anchor publication timed out')
+            return original_rpc(method, params)
+        with patch.object(world, 'rpc', fail_publish):
+            with self.assertRaisesRegex(ValueError, 'publication timeout; intent is ambiguous'):
+                self.open(legacy_task, 'hc')
+        legacy_reg_before = (self.root / 'worker-spaces.json').read_bytes()
+        try:
+            moved_legacy = self.handoff(legacy_task, successor=successor)['task']
+        except ValueError as error:
+            self.fail('legacy reserved unstarted hc placement handoff was refused: ' + str(error))
+        self.assertEqual(moved_legacy['owner'], successor)
+        self.assertEqual((self.root / 'worker-spaces.json').read_bytes(), legacy_reg_before)
+
+    def test_handoff_succeeds_for_reserved_unstarted_hc_placement_without_group(self):
+        no_group = self.reserved_hc_allocation()
+        successor = 'hc:fixture#t7x'
+        try:
+            moved = self.handoff(no_group['task'], successor=successor)['task']
+        except ValueError as error:
+            self.fail('reserved unstarted hc placement without group was refused: ' + str(error))
+        self.assertEqual(moved['owner'], successor)
+        self.assertFalse((self.root / 'worker-spaces.json').exists())
+
+    def test_handoff_refuses_foreign_altered_or_mismatched_creation_receipt(self):
+        import placement
+        self.world('hc')
+        task = self.task('hc')
+        self.open(task, 'hc')
+        old_owner = self.owner
+        pristine_task = (self.root / task / 'task.json').read_bytes()
+        pristine_registry = (self.root / 'worker-spaces.json').read_bytes()
+        saved = tasks.read_task(self.root, task)
+        member = saved['attempts'][-1]['placement']
+        receipt_path = Path(member['creation_receipt'])
+        pristine_receipt = receipt_path.read_bytes()
+
+        outside = Path(self.tmp.name) / 'foreign-receipt.json'
+        outside.write_bytes(pristine_receipt)
+        sibling = receipt_path.parent / ('f' * 32 + '.json')
+        sibling.write_bytes(pristine_receipt)
+
+        def restore():
+            (self.root / task / 'task.json').write_bytes(pristine_task)
+            (self.root / 'worker-spaces.json').write_bytes(pristine_registry)
+            receipt_path.write_bytes(pristine_receipt)
+
+        def mutate_task(fn):
+            doc = json.loads(pristine_task)
+            fn(doc)
+            tasks.save_task(self.root, doc)
+
+        def mutate_registry(fn):
+            reg = json.loads(pristine_registry)
+            fn(reg)
+            placement.save_registry(self.root, reg)
+
+        cases = [
+            ('foreign receipt path outside root', lambda: mutate_task(
+                lambda d: d['attempts'][-1]['placement'].update(creation_receipt=str(outside)))),
+            ('receipt path of another allocation', lambda: mutate_task(
+                lambda d: d['attempts'][-1]['placement'].update(creation_receipt=str(sibling)))),
+            ('altered receipt bytes (hash mismatch)', lambda: receipt_path.write_text('{"altered": true}')),
+            ('altered receipt identity with updated hash', lambda: (
+                receipt_path.write_text(json.dumps({**json.loads(pristine_receipt), 'address': 't999'})),
+                mutate_task(lambda d: d['attempts'][-1]['placement'].update(
+                    creation_sha256=hashlib.sha256(receipt_path.read_bytes()).hexdigest())),
+                mutate_registry(lambda r: r['groups'][member['group_key']]['members'][0].update(
+                    creation_sha256=hashlib.sha256(receipt_path.read_bytes()).hexdigest())),
+            )),
+            ('missing member in group', lambda: mutate_registry(
+                lambda r: r['groups'][member['group_key']]['members'].clear())),
+            ('duplicate member in group', lambda: mutate_registry(
+                lambda r: r['groups'][member['group_key']]['members'].append(
+                    copy.deepcopy(r['groups'][member['group_key']]['members'][0])))),
+            ('group key mismatch', lambda: mutate_registry(
+                lambda r: r['groups'][member['group_key']].update(key='0' * 64))),
+            ('group target mismatch', lambda: mutate_registry(
+                lambda r: r['groups'][member['group_key']]['target'].update(session='other'))),
+        ]
+        for field, value in [
+            ('creator_owner', 'hc:fixture#t9'),
+            ('target', dict(member['target'], session='other')),
+            ('pane', 't999'),
+            ('terminal_id', 't999'),
+            ('creation_receipt', str(sibling)),
+            ('creation_sha256', '0' * 64),
+            ('native_receipt', str(sibling)),
+            ('native_sha256', '0' * 64),
+        ]:
+            cases.append((f'group member field mismatch: {field}', lambda f=field, v=value: mutate_registry(
+                lambda r: r['groups'][member['group_key']]['members'][0].update({f: v}))))
+
+        for name, apply_mutation in cases:
+            restore()
+            apply_mutation()
+            with self.subTest(case=name):
+                with self.assertRaises(ValueError):
+                    self.handoff(task)
+                self.assertEqual(tasks.read_task(self.root, task)['owner'], old_owner)
+
+        # Positive control: pristine created placement still hands off cleanly.
+        restore()
+        self.assertEqual(self.handoff(task)['task']['owner'], 'hc:fixture#t7x')
+
+    def test_handoff_refuses_lost_hc_run_unknown_start_without_receipt(self):
+        import placement
+        world = self.world('hc')
+        lost_task = self.auto_claude_task(route='hc')
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', lost_task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+        launch_file = self.root / lost_task / 'launch.json'
+        launch_file.write_text(json.dumps(launch))
+        open_args = tasks.parser().parse_args(['worker-open', lost_task, '--owner', self.owner,
+                                               '--hc-session', 'fixture', '--launch-file', str(launch_file)])
+        original_native = world.native
+        def lost_run(argv, **kwargs):
+            if argv[:2] == ['hc', 'run'] and '--' in argv:
+                raise TimeoutError('fixture hc run response lost')
+            return original_native(argv, **kwargs)
+        with patch.object(placement, 'native', lost_run):
+            with self.assertRaisesRegex(TimeoutError, 'hc run response lost'):
+                tasks.run(open_args, self.root)
+        lost_saved = tasks.read_task(self.root, lost_task)
+        self.assertNotIn('creation_receipt', lost_saved['attempts'][-1]['placement'])
+        self.assertTrue(lost_saved['attempts'][-1]['start_unknown'])
+        self.assertEqual(lost_saved['attempts'][-1]['native_start']['state'], 'unknown')
+        with self.assertRaises(ValueError):
+            self.handoff(lost_task)
+        self.assertEqual(tasks.read_task(self.root, lost_task)['owner'], self.owner)
+
+    def test_handoff_refuses_placement_whose_creation_may_have_happened(self):
+        import placement
+        context = self.reserved_hc_in_ambiguous_group()
+        task, member = context['task'], context['member']
+        old_owner = self.owner
+        pristine_task = (self.root / task / 'task.json').read_bytes()
+        pristine_registry = (self.root / 'worker-spaces.json').read_bytes()
+        lineage_path = tasks.lineage_index_path(self.root, context['saved']['origin'])
+        pristine_lineage = lineage_path.read_bytes()
+        pdir = self.root / task / 'placement-1'
+
+        def restore():
+            (self.root / task / 'task.json').write_bytes(pristine_task)
+            (self.root / 'worker-spaces.json').write_bytes(pristine_registry)
+            lineage_path.write_bytes(pristine_lineage)
+            for suffix in ('.json', '.intent.json', '.native.json', '.start.json', '.process.json'):
+                candidate = pdir / (member['allocation_id'] + suffix)
+                if candidate.exists() or candidate.is_symlink():
+                    candidate.unlink()
+
+        def mutate_task(fn):
+            doc = json.loads(pristine_task)
+            fn(doc)
+            tasks.save_task(self.root, doc)
+
+        def mutate_registry(fn):
+            reg = json.loads(pristine_registry)
+            fn(reg)
+            placement.save_registry(self.root, reg)
+
+        def append_lineage(event_item):
+            doc = json.loads(pristine_task)
+            doc['lineage']['index_head'] = tasks.append_lineage_index(
+                self.root, doc['origin'], event_item, expected_head=doc['lineage']['index_head'])
+            tasks.save_task(self.root, doc)
+
+        intent_event = {
+            'kind': 'start_intent', 'task_id': task, 'attempt': 1,
+            'nonce': context['saved']['attempts'][-1]['nonce'],
+            'allocation_id': member['allocation_id'],
+            'intent_token_sha256': 'a' * 64, 'intent_boot_ticks': 1,
+            'intent_at': '2026-12-19T05:00:00+00:00',
+            'intent_receipt_sha256': 'b' * 64,
+            'selection_source_sha256': 'c' * 64,
+            'recipe_sha256': 'd' * 64,
+            'allocation_sha256': 'e' * 64,
+        }
+        ambiguous_event = {
+            'kind': 'ambiguous_start', 'task_id': task, 'attempt': 1,
+            'nonce': context['saved']['attempts'][-1]['nonce'],
+            'allocation_id': member['allocation_id'],
+        }
+
+        cases = [
+            ('attempt native_start intent', lambda: mutate_task(
+                lambda d: d['attempts'][-1].update(native_start={'state': 'intent', 'intent_token_sha256': 'a' * 64}))),
+            ('attempt native_start unknown', lambda: mutate_task(
+                lambda d: d['attempts'][-1].update(native_start={'state': 'unknown'}))),
+            ('attempt start_unknown flag', lambda: mutate_task(
+                lambda d: d['attempts'][-1].update(start_unknown=True))),
+            ('attempt native_started flag', lambda: mutate_task(
+                lambda d: d['attempts'][-1].update(native_started=True))),
+            ('attempt binding_state set', lambda: mutate_task(
+                lambda d: d['attempts'][-1].update(binding_state='allocated_not_started'))),
+            ('attempt pane set', lambda: mutate_task(
+                lambda d: d['attempts'][-1].update(pane='t55'))),
+            ('placement hc_start_intent set', lambda: mutate_task(
+                lambda d: d['attempts'][-1]['placement'].update(
+                    hc_start_intent={'path': str(pdir / (member['allocation_id'] + '.intent.json')), 'sha256': 'a' * 64}))),
+            ('placement state creating', lambda: mutate_task(
+                lambda d: d['attempts'][-1]['placement'].update(state='creating'))),
+            ('placement generation assigned', lambda: mutate_task(
+                lambda d: d['attempts'][-1]['placement'].update(generation=1))),
+            ('placement workspace_id assigned', lambda: mutate_task(
+                lambda d: d['attempts'][-1]['placement'].update(workspace_id='cos-workers-x'))),
+            ('placement publication_state assigned', lambda: mutate_task(
+                lambda d: d['attempts'][-1]['placement'].update(publication_state='not-started'))),
+            ('placement creation_sha256 assigned', lambda: mutate_task(
+                lambda d: d['attempts'][-1]['placement'].update(creation_sha256='a' * 64))),
+            ('placement group_key mismatch', lambda: mutate_task(
+                lambda d: d['attempts'][-1]['placement'].update(group_key='0' * 64))),
+            ('placement task_id mismatch', lambda: mutate_task(
+                lambda d: d['attempts'][-1]['placement'].update(task_id='0' * 16))),
+            ('placement attempt mismatch', lambda: mutate_task(
+                lambda d: d['attempts'][-1]['placement'].update(attempt=2))),
+            ('placement role mismatch', lambda: mutate_task(
+                lambda d: d['attempts'][-1]['placement'].update(role='helper'))),
+            ('placement target route mismatch', lambda: mutate_task(
+                lambda d: d['attempts'][-1]['placement']['target'].update(route='herdr1'))),
+            ('registry group key mismatch', lambda: mutate_registry(
+                lambda r: r['groups'][member['group_key']].update(key='0' * 64))),
+            ('registry group creator mismatch', lambda: mutate_registry(
+                lambda r: r['groups'][member['group_key']].update(creator_owner='hc:fixture#t9'))),
+            ('registry group target mismatch', lambda: mutate_registry(
+                lambda r: r['groups'][member['group_key']]['target'].update(session='other'))),
+            ('allocation listed in group members', lambda: mutate_registry(
+                lambda r: r['groups'][member['group_key']]['members'].append(copy.deepcopy(member)))),
+            ('allocation listed in historical generation members', lambda: mutate_registry(
+                lambda r: r['groups'][member['group_key']]['history'].append(
+                    {'generation': 0, 'members': [copy.deepcopy(member)]}))),
+            ('lineage has start_intent', lambda: append_lineage(intent_event)),
+            ('lineage has ambiguous_start', lambda: append_lineage(ambiguous_event)),
+            ('lineage has start_intent under another allocation_id', lambda: append_lineage(
+                dict(intent_event, allocation_id='1' * 32))),
+            ('attempt nonce mismatches lineage allocation_intent', lambda: mutate_task(
+                lambda d: d['attempts'][-1].update(nonce='f' * 16))),
+            ('auto-v1 missing origin', lambda: mutate_task(lambda d: d.pop('origin'))),
+            ('helper carrying reserved placement', lambda: mutate_task(
+                lambda d: d['attempts'][-1].update(helpers=[{'ordinal': 1, 'placement': copy.deepcopy(member)}]))),
+        ]
+        for suffix in ('.json', '.intent.json', '.native.json', '.start.json', '.process.json'):
+            cases.append((f'stray artifact {suffix} on disk', lambda s=suffix: (
+                pdir / (member['allocation_id'] + s)).write_text('{}')))
+        cases.append(('stray symlink .intent.json on disk', lambda: (
+            pdir / (member['allocation_id'] + '.intent.json')).symlink_to(pdir / 'dangling')))
+
+        for name, apply_mutation in cases:
+            restore()
+            apply_mutation()
+            with self.subTest(case=name):
+                with self.assertRaises(ValueError):
+                    self.handoff(task)
+                self.assertEqual(tasks.read_task(self.root, task)['owner'], old_owner)
+
+        # Positive control: untouched reserved state succeeds.
+        restore()
+        try:
+            self.assertEqual(self.handoff(task)['task']['owner'], 'hc:fixture#t7x')
+        except ValueError as error:
+            self.fail('pristine reserved unstarted hc placement handoff was refused: ' + str(error))
+
 
 placement = tasks.placement
 

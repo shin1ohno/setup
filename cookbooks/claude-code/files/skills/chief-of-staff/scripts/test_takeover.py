@@ -476,6 +476,47 @@ class HandedOffAgyObserveTest(unittest.TestCase):
             with self.subTest(route=route), self.assertRaisesRegex(ValueError, reason):
                 self.observe(fixture, task, fixture.owner, transcript)
 
+    def test_takeover_moves_reserved_unstarted_hc_task_in_ambiguous_group(self):
+        fixture = test_worker_placement.PlacementTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        context = fixture.reserved_hc_in_ambiguous_group()
+        task, member = context['task'], context['member']
+        old_owner, new_owner = fixture.owner, 'hc:fixture#t7x'
+        registry_before = (fixture.root / 'worker-spaces.json').read_bytes()
+
+        dry_args = takeover.parse(['--from', old_owner, '--to', new_owner, '--note', 'Owner decision',
+                                   '--out', str(fixture.root / 'takeover-dry'), '--dry-run'])
+        with patch.object(takeover, 'caller_owner', return_value=new_owner), \
+             patch.object(takeover, 'state_root', return_value=fixture.root), \
+             patch.object(takeover, 'ledger', lambda timeout, *argv: self.run_tasks(fixture, *argv)):
+            dry_report = takeover.takeover(dry_args)
+        self.assertEqual(dry_report['selected'], 1)
+        self.assertEqual(dry_report['watches_to_arm'], [])
+        self.assertEqual(tasks.read_task(fixture.root, task)['owner'], old_owner)
+
+        run_args = takeover.parse(['--from', old_owner, '--to', new_owner, '--note', 'Owner decision',
+                                   '--out', str(fixture.root / 'takeover-run')])
+        with patch.object(takeover, 'caller_owner', return_value=new_owner), \
+             patch.object(takeover, 'state_root', return_value=fixture.root), \
+             patch.object(takeover, 'ledger', lambda timeout, *argv: self.run_tasks(fixture, *argv)):
+            try:
+                report = takeover.takeover(run_args)
+            except (takeover.Refused, ValueError) as error:
+                self.fail('takeover of reserved unstarted hc task was refused: ' + str(error))
+        self.assertEqual(report['moved'], 1)
+        self.assertIsNone(report['failure'])
+        self.assertEqual(report['watches_to_arm'], [])
+        moved = tasks.read_task(fixture.root, task)
+        self.assertEqual(moved['owner'], new_owner)
+        self.assertEqual(moved['attempts'][-1]['placement'], member)
+        self.assertEqual((fixture.root / 'worker-spaces.json').read_bytes(), registry_before)
+        receipts = json.loads(Path(report['receipts_file']).read_text())
+        self.assertEqual(len(receipts['moved']), 1)
+        self.assertEqual(receipts['moved'][0]['id'], task)
+        self.assertEqual(receipts['moved'][0]['watches'], [])
+        self.assertEqual(receipts['not_moved'], [])
+
 
 OLD_HC, NEW_HC = "hc:default#t45", "hc:default#t3j"
 RETIRABLE_WRAPPER = """import json, os, sys
