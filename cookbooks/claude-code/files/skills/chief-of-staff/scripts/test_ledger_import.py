@@ -229,7 +229,7 @@ class FreezeTests(unittest.TestCase):
         self.assertEqual(len(conservation.tree(target)), whole)
 
     def test_a_task_that_the_remote_import_withholds_is_frozen(self):
-        path = self.source / T2 / "task.json"
+        path = self.source / T1 / "task.json"   # the task with worker files
         task = json.loads(path.read_bytes())
         task["scope"] = "AKIA" + "ABCDEFGHIJKLMNOP"   # shaped like a secret: RemoteSink would not send it
         write(path, model.render_task(task))

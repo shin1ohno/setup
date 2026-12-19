@@ -163,6 +163,12 @@ class ExportTest(ServiceCase):
         self.assertEqual((code, printed), (2, None))
         self.assertEqual(conservation.tree(target), {})
 
+    def test_an_id_that_is_no_task_id_is_never_a_path(self):
+        self.answers["task_list", 1] = lambda: lambda_handler.response(
+            200, {"result": {"tasks": [T1, "../outside"], "next": None}})
+        code, printed, _err, _target = self.export()
+        self.assertEqual((code, printed, self.asked), (2, None, ["task_list"]))
+
     def test_a_directory_with_files_is_refused_before_the_service_is_asked(self):
         write(self.base / "exported" / "mine.txt", "kept")
         with self.assertRaisesRegex(SystemExit, "not empty"):
