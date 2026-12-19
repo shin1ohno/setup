@@ -1427,9 +1427,35 @@ def guarded(task_dir, *rest):
 BLOB_GRACE_DAYS = 7  # D0 7.5: an unreferenced blob is collected after seven days
 
 
+def service_records(store):
+    """{task ID: record} as the ledger service has them when it is authoritative, so that task.json is only its export
+    (remote_store.py); None on a ledger whose files are. Raises OSError or ValueError when the service cannot say."""
+    if getattr(store, "backend", None) != "remote":
+        return None
+    return {task["id"]: task for task in store.iter_tasks()}
+
+
+def export_outdated(store, work):
+    """Bring the task.json of every task in work up to its record: workers and hooks read it, and after the trees are
+    gone it must not still say that the task runs. RemoteStore repairs an export it reads under the ledger lock."""
+    for task_dir, task in work:
+        try:
+            current = json.loads(store.read_task_text(task_dir.name))
+        except (OSError, ValueError):
+            current = None
+        if current != task:
+            with store.lock():
+                store.read_task(task_dir.name)
+
+
 def sweep_blobs(ledger, blobs, *, apply, grace_days, now):
     """Remove (with apply) or list the local blobs no task record names and older than grace_days."""
     referenced, unreadable, tasks = set(), [], 0
+    try:
+        for task in (service_records(ledger) or {}).values():   # beside the exports, which may be behind
+            referenced |= ledger_store.task_blob_shas(task)
+    except (OSError, ValueError) as error:
+        return {"status": "error", "detail": f"the ledger service cannot be read; no blob was removed: {error}"}
     for name in ledger.task_names():
         if not ledger_store.TASK_ID.fullmatch(name) or not ledger.has_task(name):
             continue
@@ -1562,11 +1588,17 @@ def main():
     if disk.frozen:
         borrowed = {(root / b.relative_to(disk.source)) if inside(b, disk.source) else b: v
                     for b, v in borrowed.items()}
+    try:
+        records = service_records(store)
+    except (OSError, ValueError) as error:
+        detail = f"the ledger service cannot be read; nothing was removed: {error}"
+        print(json.dumps({"status": "error", "detail": detail}))
+        return 1
     if args.terminal:
         dirs = store.task_dirs()
     else:
         dirs = [store.entry_dir(task_id) for task_id in args.task_ids]
-    skipped = {"missing": [], "unreadable": [], "not-terminal": [], "busy": [], "symlink": []}
+    skipped = {"missing": [], "unreadable": [], "not-terminal": [], "busy": [], "symlink": [], "not-in-service": []}
     work = []
     for task_dir in dirs:
         if task_dir.is_symlink() or (task_dir.exists() and task_dir.resolve() != task_dir):
@@ -1581,6 +1613,12 @@ def main():
         except (OSError, ValueError, AttributeError):
             skipped["unreadable"].append(task_dir.name)
             continue
+        if records is not None:
+            task = records.get(task_dir.name)
+            if task is None:   # the only record of the task is the one here
+                skipped["not-in-service"].append(task_dir.name)
+                continue
+            state = task.get("state")
         areas = [disk.live(task_dir)] if disk.frozen else task_areas(task_dir, task, root)
         if state not in TERMINAL:
             skipped["not-terminal"].append(task_dir.name)
@@ -1588,6 +1626,12 @@ def main():
             skipped["busy"].append(task_dir.name)
         else:
             work.append((task_dir, task))
+    if args.apply and records is not None:
+        try:
+            export_outdated(store, work)
+        except (OSError, ValueError) as error:
+            print(json.dumps({"status": "error", "detail": f"a task cannot be exported; nothing was removed: {error}"}))
+            return 1
     now = datetime.now(timezone.utc)
     workers = 1 if disk.frozen else 8  # the inventory reads one task's listing at a time
     external = CrossCitations(root, disk)

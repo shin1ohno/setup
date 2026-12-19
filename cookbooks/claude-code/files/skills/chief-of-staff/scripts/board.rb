@@ -35,6 +35,11 @@
 # read from its file. Worker files (inbox, state, checklist)
 # stay files until M8.
 #
+# Authoritative service (M9): with backend "remote" the records come from the
+# service through RemoteStore.view (remote_store.py), and task.json is only its
+# export. When the service does not answer in time, the exports are shown, the
+# JSON has "stale" with the reason, and the page says so above the rows.
+#
 # Every string in the ledger, the inbox, the worker state files and the
 # checklist is worker- or controller-derived data. The page builds its DOM with
 # textContent only; the snapshot embeds the JSON with <, > and & escaped.
@@ -61,6 +66,8 @@ module Board
   TIMELINE_LIMIT = 200
   INBOX_LIMIT = 400
   READ_TIMEOUT = 3.0
+  VIEW_SECONDS = 2.0 # what the authoritative service gets; VIEW_TIMEOUT adds Python's start and reading the exports
+  VIEW_TIMEOUT = 8.0
   READ_OUTPUT_CAP = 256 * 1024 * 1024
   CLIENT_CONFIG = "~/.config/cos-ledger/config.json"
 
@@ -775,16 +782,49 @@ module Board
     end
   end
 
-  # {id => task record} from the read function when the client config selects
-  # remote reads for this root; nil (read the task.json files) otherwise.
-  def remote_tasks(root, env = ENV)
+  # The client config when it names root as its ledger, else nil.
+  def client_config(root, env = ENV)
     path = File.expand_path(env["COS_LEDGER_CONFIG"].to_s.empty? ? CLIENT_CONFIG : env["COS_LEDGER_CONFIG"])
     config = JSON.parse(File.read(path, 1 << 20))
-    return nil unless config.is_a?(Hash) && config["reads"] == "remote" && config["backend"] == "dual"
+    return nil unless config.is_a?(Hash)
 
     named = File.realpath(File.expand_path(config["ledger_root"] || LedgerStore::DEFAULT_ROOT))
-    return nil unless named == File.realpath(root)
+    named == File.realpath(root) ? config : nil
+  rescue StandardError
+    nil
+  end
 
+  # [{id => task record} or nil, why the records are stale or nil]. nil records: read the task.json files.
+  def ledger_records(root)
+    config = client_config(root)
+    return [nil, nil] unless config
+    return service_tasks(root) if config["backend"] == "remote"
+
+    [config["reads"] == "remote" && config["backend"] == "dual" ? remote_tasks(root) : nil, nil]
+  end
+
+  SERVICE_VIEW = <<~PYTHON
+    import json, sys
+    sys.path.insert(0, sys.argv[1])
+    import ledger_store
+    view = ledger_store.open(sys.argv[2]).view(seconds=float(sys.argv[3]))
+    print(json.dumps({"tasks": {task["id"]: task for task in view.tasks if task.get("id")}, "stale": view.reason}))
+  PYTHON
+
+  # The records of a ledger whose service is authoritative. Whatever goes wrong here leaves the exports, which are
+  # then stale: nothing shows how far behind they are.
+  def service_tasks(root)
+    output = capture(["python3", "-B", "-E", "-s", "-c", SERVICE_VIEW, __dir__, File.realpath(root), VIEW_SECONDS.to_s],
+                     VIEW_TIMEOUT, READ_OUTPUT_CAP)
+    data = JSON.parse(output.force_encoding("UTF-8"))
+    data["stale"] ? [nil, str(data["stale"], 300)] : [data.fetch("tasks"), nil]
+  rescue StandardError
+    [nil, "ledger service unavailable: no readable answer from remote_store.py"]
+  end
+
+  # {id => task record} from the read function; nil (read the task.json files) when it has no answer.
+  def remote_tasks(root)
+    named = File.realpath(root)
     script = File.join(__dir__, "ledger_client.py")
     output = capture(["python3", "-B", "-E", "-s", script, "reads", "snapshot", "--root", named],
                      READ_TIMEOUT, READ_OUTPUT_CAP)
@@ -800,7 +840,7 @@ module Board
     rows = []
     errors = []
     registry = {}
-    remote = remote_tasks(store.root)
+    remote, stale = ledger_records(store.root)
     begin
       saved = read_json(store.root_file("worker-spaces.json"), LIMITS[:placement])
       if saved
@@ -862,7 +902,7 @@ module Board
     groups = groups.sort_by { |g| [g[:rows].any? { |r| r[:section] != "idle" } ? 0 : 1, g[:owner] ? 0 : 1, g[:label]] }
     { generated_at: iso(now), poll_seconds: POLL_SECONDS, state_dir: File.basename(store.root),
       gh: prs.enabled?, needs_you: needs.sort_by { |r| -recency.call(r) }, groups: groups,
-      errors: errors }
+      errors: errors, **(stale ? { stale: stale } : {}) }
   end
 
   # The short controller name for a Needs you row: what follows the first "#"
@@ -1238,7 +1278,7 @@ module Board
 
     .foot{margin-top:var(--s-5)}
     #errors{color:var(--text);font-size:var(--fs-2);padding-bottom:var(--s-5)}
-    #errors div{border-left:var(--edge) solid var(--st-failed);padding-left:var(--s-3);margin:var(--s-1) 0}
+    #errors div,.stale{border-left:var(--edge) solid var(--st-failed);padding-left:var(--s-3);margin:var(--s-1) 0}
 
     @media (min-width:900px){
       .detail{grid-template-columns:minmax(0,3fr) minmax(0,2fr)}
@@ -1643,6 +1683,7 @@ module Board
           if (!rows.length) return;
           bands.push(groupNode(group, rows));
         });
+        if (data.stale) nodes.unshift(el("div", "stale", "These are the last exports, not the ledger: " + data.stale));
         if (bands.length) nodes.push(columns());
         nodes = nodes.concat(bands);
         if (hidden || showAllIdle) {
