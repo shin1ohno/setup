@@ -466,6 +466,29 @@ class FellBackTest(RemoteCase):
         with self.refused_as_regressed(), store.lock():
             store.save_task(task)
 
+    def test_a_save_on_a_read_from_before_the_loss_is_refused(self):
+        """The service is back at the seq of that read, and the lost change left no history line in the export."""
+        early = self.one.open()
+        task = early.read_task(A)
+        restore = self.backup(self.writer)
+        lost = self.writer.read_task(A)
+        lost["topic"] = "lost by the restore"
+        self.writer.save_task(lost)
+        restore()
+        with self.refused_as_regressed():
+            early.save_task(noted(task, "on the old state"))
+        self.assertEqual(notes(self.second_host().open().read_task(A)), ["Task created", "second", "third"])
+
+    def test_a_task_that_vanished_is_not_created_again(self):
+        gone = self.backup(self.writer)
+        self.writer.save_task(new_task(B))
+        gone()
+        (self.one.root / B / "task.json").unlink()
+        with self.assertRaisesRegex(ValueError, "seq_regressed"):
+            self.one.open().save_task(new_task(B))
+        with self.assertRaises(FileNotFoundError):
+            self.second_host().open().read_task(B)
+
     def test_an_export_with_lines_the_service_lacks_is_not_replaced(self):
         """Also by a process that knows no seq, because the client state is new."""
         self.restore()

@@ -225,6 +225,21 @@ class RegressionTest(FreshnessCase):
             with self.subTest(name), self.assertRaisesRegex(ValueError, "seq_regressed"):
                 read(self.two.open())
 
+    def test_what_a_list_has_seen_outlasts_its_cache(self):
+        """The config names another service for a while, whose records replace the cached ones."""
+        restore = self.backup(self.writer)
+        self.write(A, "lost by the restore")
+        self.two.open().live_tasks(OWNER)
+        first = self.two.config.read_text()
+        self.two.config.write_text(json.dumps({**json.loads(first), "inproc_store": str(self.base / "other.sqlite3")}))
+        self.assertEqual(ids(self.two.open().iter_tasks()), [])
+        self.two.config.write_text(first)
+        restore()
+        for name, read in {"one task": lambda store: store.read_task(A),
+                           "the owner's": lambda store: store.live_tasks(OWNER)}.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "seq_regressed"):
+                read(self.two.open())
+
     def test_a_task_that_vanished_does_not_drop_out_when_the_feed_starts_over(self):
         restore = self.backup(self.writer)
         self.writer.save_task(new_task(D))
