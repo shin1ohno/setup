@@ -231,9 +231,9 @@ puts JSON.generate(capture.configs)
         executable.chmod(0o700)
         variants = [('gemini-4-hydrogen-low', 'low', 'Gemini 4 Hydrogen (Low)'),
                     ('gemini-4-hydrogen-medium', 'medium', 'Gemini 4 Hydrogen (Medium)'),
-                    ('gemini-4-hydrogen-high', 'high', 'Gemini 4 Hydrogen (High)'),
-                    ('gemini-4-neon-high', 'high', 'Gemini 4 Neon (High)'),
-                    ('gemini-4-neon-xhigh', 'xhigh', 'Gemini 4 Neon (XHigh)')]
+                    ('gemini-4-hydrogen-high', 'high', 'Gemini Hydrogen (High)'),
+                    ('gemini-4-neon-high', 'high', 'Gemini Neon (High)'),
+                    ('gemini-4-neon-xhigh', 'xhigh', 'Gemini Neon (XHigh)')]
         exe_stat = executable.stat()
         doc = {'schema': 'agy-catalog-v1', 'executable': str(executable),
                'executable_stat': {'device': exe_stat.st_dev, 'inode': exe_stat.st_ino,
