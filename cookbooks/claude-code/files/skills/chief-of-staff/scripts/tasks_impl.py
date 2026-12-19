@@ -82,6 +82,23 @@ placement = LazyModule("placement")
 skill_triggers = LazyModule("skill_triggers")
 ledger_store = load_module("ledger_store")   # every command opens the store
 
+# What a command loads before it takes the exclusive ledger lock, which every other command waits for: at least the
+# modules it uses under the lock. Loading them there held the lock some 40 ms longer, and let a deploy swap a file
+# between the start of a command and its first use of it. Listed are the commands that need less than all SIBLINGS
+# (which bring the standard modules above with them); one that uses more on a rare path loads it late, as before.
+PRELOADED = {
+    "list": (), "journal": ("secrets", "unicodedata"), "handoff": ("placement",),
+    "project-get": ("subprocess",), "project-set": ("subprocess", "tempfile"),
+    **dict.fromkeys(("criteria", "inbox-ack", "linear-attach", "linear-state", "merged", "pr", "pr-closed", "reported",
+                     "update cancelled", "update needs-user", "wait-on"), ("tempfile",)),   # every save needs it
+}
+
+
+def load_before_lock(args):
+    command = "update " + args.state if args.command == "update" else args.command
+    for name in PRELOADED.get(command, SIBLINGS):
+        load_module(name)
+
 
 TRANSITIONS = {
     "queued": {"needs-user", "cancelled"},
@@ -139,6 +156,14 @@ def work_base():
 def locked(root):
     with ledger_at(root).lock():
         yield
+
+
+def refuse_irregular_lock(store):
+    """Refuse a .lock that is a link, a FIFO or anything else a writer refuses, before the shared lock opens it:
+    that open follows links, and waits for ever on a FIFO. An absent .lock is fine."""
+    with contextlib.suppress(FileNotFoundError):
+        if not stat.S_ISREG(os.lstat(store.root / ".lock").st_mode):
+            raise ValueError("ledger lock must be a regular file")
 
 
 def task_path(root, task_id):
@@ -1958,7 +1983,8 @@ def prune_check(candidates, owner, session, seen):
     The inventory and document are read once, and the ledger scan and registry once per root.
     """
     try:
-        backend = snapshot_hc()(owner, session, seen)
+        kind = globals().get("SnapshotHc") or snapshot_hc()   # a class put on this module wins, as for any global
+        backend = kind(owner, session, seen)
         inventory = backend.inventory()
         document = placement.document_shape(inventory["document"])
     except Exception as error:  # noqa: BLE001 - any failure leaves no row retirable (fails closed)
@@ -4939,6 +4965,8 @@ def main(argv=None):
         readers = {"linear-audit", "project-get", "inbox", "prs", "show"}
         if args.command == "show" and not runnable_client_config():
             dual_mirror(root)   # show never falls back to the files of a host that has moved to another backend
+        if args.command == "show":
+            refuse_irregular_lock(store)
         if args.command == "group-reconcile" and args.report:
             # The document visibility report reads hc and the registry only (hc-route.md).
             readers = readers | {"group-reconcile"}
@@ -4953,6 +4981,7 @@ def main(argv=None):
                 result = run(args, root)
         else:
             dual_mirror(root)   # a bad client config fails the command before it writes anything
+            load_before_lock(args)
             with store.lock():
                 result = run(args, root)
         print(json.dumps(result, ensure_ascii=False))

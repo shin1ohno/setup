@@ -807,6 +807,15 @@ class RetirablePruneTest(unittest.TestCase):
                 for address in ('t60', 't61'):
                     self.assertEqual(world.row(T4T, address)['class'], 'gate-blocked:prune')
 
+    def test_t44_a_class_put_in_the_place_of_snapshot_hc_is_the_one_the_prune_check_uses(self):
+        def stand_in(*_args):
+            raise ValueError('the stand-in was asked')
+        world = self.fresh()
+        world.worker('t60', 'accepted', T4T)
+        with patch.object(tasks, 'SnapshotHc', stand_in):
+            self.assert_prune_blocked(world, 't60', 'the stand-in was asked')
+        self.assertEqual(world.row(T4T, 't60')['class'], 'retire-now')
+
     def test_t44_the_prune_check_backend_refuses_every_write(self):
         world = self.fresh()
         world.worker('t60', 'accepted', T4T)
