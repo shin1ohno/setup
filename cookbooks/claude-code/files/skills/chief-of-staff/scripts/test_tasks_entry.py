@@ -614,7 +614,7 @@ class OneCommandParserTest(unittest.TestCase):
                 expected = self.outcome(tasks.parser().parse_args, argv)
                 self.assertEqual(self.outcome(tasks.parse_arguments, argv), expected, argv)
                 if expected[0][0] != "exit":
-                    parsed.add(argv[0])
+                    parsed.add(dict(expected[0])["command"])
                 refused += expected[0] == ["exit", 2]
                 helped += expected[0] == ["exit", 0]
         commands = next(action for action in tasks.parser()._actions if action.dest == "command").choices
