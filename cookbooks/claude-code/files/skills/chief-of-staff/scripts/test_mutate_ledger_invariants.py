@@ -164,6 +164,23 @@ MUTATIONS = [
     ("mirror: the result must be the files' task", [
         ("ledger_core.py", "if model.task_digest(after) != after_sha:", "if False:")],
      ["test_ledger_mirror.MirrorKernelTests.test_a_change_that_does_not_reproduce_the_files_is_refused"]),
+    ("lease claim: a resend of the current claim is a replay", [
+        ("ledger_core.py", "if claim is not None and claim == held:", "if False:")],
+     [CONF + "a_lost_lease_answer_is_replayed",
+      "test_lambda_handler.SqliteHandler.test_a_lost_lease_answer_is_replayed"]),
+    # The planner's check and the condition at commit are one rule: with either left, the other still refuses.
+    ("save: the actor's lease epoch", [
+        ("ledger_core.py", "    lease = _lease_check(snap, cmd.actor, cmd.lease_epoch)\n    current = ",
+         f"    lease = Check(model.lease_key(cmd.actor), {OPEN})\n    current = ")],
+     [CONF + "save_on_a_superseded_lease_is_refused",
+      CONF + "a_save_whose_lease_is_superseded_between_plan_and_commit_is_refused"]),
+    ("save: the expected seq", [("ledger_core.py", "    if cmd.expected_seq != seq:", "    if False:")],
+     [CONF + "a_save_on_an_old_seq_is_refused_even_when_the_task_looks_the_same",
+      CONF + "two_savers_exactly_one_wins"]),
+    ("Query goes on past a page that filtered rows left short", [
+        ("item_store.py", 'if "LastEvaluatedKey" not in response:', "if True:")],
+     ["test_item_store.DynamoQueryTests.test_query_sends_limit_and_pages_past_filtered_rows",
+      "test_ledger_conformance.DynamoLocalConformance.test_a_limited_query_counts_only_the_rows_it_returns"]),
     ("SigV4 canonical request", [("sigv4.py", 'canonical_headers = "".join(f"{name.lower()}:', 'canonical_headers = "".join(f"{name}:')],
      ["test_item_store.SigV4Tests.test_aws_published_example"]),
 ]
