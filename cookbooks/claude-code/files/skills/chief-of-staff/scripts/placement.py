@@ -3404,6 +3404,90 @@ def unstarted_hc_reservation(root, task, attempt):
             and relevant[0].get('nonce') == attempt.get('nonce'))
 
 
+_RESERVED_ABSENT_MEMBER_FIELDS = (
+    'pane', 'terminal_id', 'workspace_id', 'tab_id', 'doc_pane', 'labels',
+    'creation_receipt', 'creation_sha256', 'native_receipt', 'native_sha256',
+    'hc_start_intent', 'hc_process_proof', 'publication_state', 'publication_receipt',
+    'created_ms', 'core_id', 'parent', 'pid', 'unused_shell', 'native_pane',
+)
+_RESERVED_ABSENT_RECORD_FIELDS = (
+    'pane', 'terminal_id', 'creation_receipt', 'watch_required',
+    'binding_state', 'placement_retired', 'placement_drift',
+)
+_RESERVED_ABSENT_SUFFIXES = ('.json', '.intent.json', '.native.json', '.start.json', '.process.json')
+_LINEAGE_STARTED_KINDS = frozenset({'start_intent', 'ambiguous_start', 'start', 'allocated_shell'})
+
+
+def unstarted_reserved_placement(root, task, attempt, *, registry=None):
+    """True only when an attempt's reserved hc placement proves no group entry, start intent or creation happened.
+
+    open_allocation saves a reserved worker placement before checking or publishing its group.
+    If that group check refuses, nothing native was created and no group member exists, so
+    supervision handoff may transfer task ownership without modifying worker-spaces.json.
+    """
+    import tasks
+    member = attempt.get('placement')
+    if not isinstance(member, dict):
+        return False
+    target = member.get('target')
+    if (not isinstance(target, dict) or target.get('route') != 'hc' or target.get('machine_id')
+            or member.get('role') != 'worker'
+            or member.get('task_id') != task['id']
+            or type(attempt.get('number')) is not int or attempt['number'] < 1
+            or member.get('attempt') != attempt['number']
+            or member.get('state') != 'reserved' or member.get('generation') is not None
+            or not re.fullmatch(r'[a-f0-9]{32}', str(member.get('allocation_id') or ''))
+            or not isinstance(member.get('creator_owner'), str) or not member.get('creator_owner')
+            or member.get('group_key') != group_key(member['creator_owner'], target)):
+        return False
+    if any(member.get(field) is not None for field in _RESERVED_ABSENT_MEMBER_FIELDS):
+        return False
+    if (attempt.get('native_start') is not None or attempt.get('native_started')
+            or attempt.get('start_unknown')
+            or any(attempt.get(field) for field in _RESERVED_ABSENT_RECORD_FIELDS)):
+        return False
+    directory_path = Path(root) / task['id'] / ('placement-' + str(attempt['number']))
+    for suffix in _RESERVED_ABSENT_SUFFIXES:
+        candidate = directory_path / (member['allocation_id'] + suffix)
+        if candidate.exists() or candidate.is_symlink():
+            return False
+    registry = read_registry(root) if registry is None else registry
+    group = registry['groups'].get(member['group_key'])
+    if group is not None and (group.get('key') != member['group_key']
+            or group.get('creator_owner') != member['creator_owner'] or group.get('target') != target):
+        return False
+    for existing in registry['groups'].values():
+        for generation in [existing, *existing.get('history', [])]:
+            if any(item.get('allocation_id') == member['allocation_id'] for item in generation.get('members', [])):
+                return False
+    if task.get('quota_policy') == 'auto-v1':
+        origin = task.get('origin')
+        if not isinstance(origin, dict):
+            return False
+        try:
+            entries = tasks.read_lineage_index(root, origin)['entries']
+        except FileNotFoundError:
+            return False
+        if any(entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
+               and entry.get('kind') in _LINEAGE_STARTED_KINDS for entry in entries):
+            return False
+        relevant = [entry for entry in entries if entry.get('allocation_id') == member['allocation_id']]
+        return (len(relevant) == 1 and relevant[0].get('kind') == 'allocation_intent'
+                and relevant[0].get('task_id') == task['id'] and relevant[0].get('attempt') == attempt['number']
+                and relevant[0].get('nonce') == attempt.get('nonce'))
+    if isinstance(task.get('origin'), dict):
+        try:
+            entries = tasks.read_lineage_index(root, task['origin'])['entries']
+        except FileNotFoundError:
+            return False
+        if any(entry.get('kind') in _LINEAGE_STARTED_KINDS
+               and (entry.get('allocation_id') == member['allocation_id']
+                    or (entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']))
+               for entry in entries):
+            return False
+    return True
+
+
 RECOVERABLE_HC_STATUS = frozenset({'idle', 'done'})
 
 
@@ -5602,6 +5686,8 @@ def transfer_supervision(root, task, successor):
         for record in [attempt, *attempt.get('helpers', [])]:
             member = record.get('placement')
             if not member:
+                continue
+            if record is attempt and unstarted_reserved_placement(root, task, attempt, registry=registry):
                 continue
             validate_record(root,receipt_adapter(member['target']),member)
             group = history_group(registry, member['group_key'], member['generation'])

@@ -86,6 +86,10 @@ One wait per worker stays the rule on both routes.
    without moving, rebinding or granting container-close rights. New allocations
    belong to the new verified controller's own group. Existing helper delegation
    ends on this ownership epoch; a new explicit controller attestation is needed.
+   When an attempt has only a reserved hc placement that never joined a group or
+   recorded a start intent, `tasks.py handoff` moves task ownership without
+   modifying `worker-spaces.json`. Any placement with a start intent, an unknown
+   start, or a foreign, altered, or mismatched creation receipt is still refused.
 
 ## B. Relaying decisions
 

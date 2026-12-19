@@ -460,6 +460,32 @@ for identifier,function,expression,test,replacement in [
 text_gate('N4-cap','placement.py',"short_title(display_text(title), SPACE_TITLE_LIMIT)","display_text(title)",
           NAMES+'test_space_name_caps_the_controller_title_at_40_characters')
 
+# Reserved hc placement handoff (2026-12-19 ee04ef27): allow unstarted reserved hc placements,
+# keep receipt/group-member checks and start-intent/unknown-start refusals enforced.
+HANDOFF_RESERVED='test_handoff_succeeds_for_reserved_unstarted_hc_placement_in_ambiguous_group'
+HANDOFF_RECEIPT='test_handoff_refuses_foreign_altered_or_mismatched_creation_receipt'
+HANDOFF_MAYBE='test_handoff_refuses_placement_whose_creation_may_have_happened'
+gate('H01-reserved-allowed','transfer_supervision',"unstarted_reserved_placement(root, task, attempt, registry=registry)",HANDOFF_RESERVED,'False')
+gate('H02-receipt-validate','transfer_supervision',"validate_record(root, receipt_adapter(member['target']), member)",HANDOFF_RECEIPT,'None')
+gate('H02-group-target','transfer_supervision',"group['key'] != group_key(group['creator_owner'], group['target']) or member['target'] != group['target']",HANDOFF_RECEIPT,'False')
+gate('H02-member-unique','transfer_supervision',"len(found) != 1",HANDOFF_RECEIPT,'not found')
+gate('H02-member-fields','transfer_supervision',"any(found[0].get(k) != member.get(k) for k in ('creator_owner', 'target', 'pane', 'terminal_id', 'creation_receipt', 'creation_sha256', 'native_receipt', 'native_sha256'))",HANDOFF_RECEIPT,'False')
+text_gate('H02-member-missing',C+'scripts/placement.py',"            if len(found) != 1 or any(found[0].get(k) != member.get(k) for k in","            if not found: continue\n            if len(found) != 1 or any(found[0].get(k) != member.get(k) for k in",P+HANDOFF_RECEIPT)
+gate('H03-worker-only','transfer_supervision',"record is attempt",HANDOFF_MAYBE,'True')
+gate('H03-bypass-unstarted','transfer_supervision',"unstarted_reserved_placement(root, task, attempt, registry=registry)",HANDOFF_MAYBE,'True')
+gate('H03-state-reserved','unstarted_reserved_placement',"member.get('state') != 'reserved'",HANDOFF_MAYBE,'False')
+gate('H03-generation-none','unstarted_reserved_placement',"member.get('generation') is not None",HANDOFF_MAYBE,'False')
+gate('H03-member-fields','unstarted_reserved_placement',"any(member.get(field) is not None for field in _RESERVED_ABSENT_MEMBER_FIELDS)",HANDOFF_MAYBE,'False')
+gate('H03-native-start','unstarted_reserved_placement',"attempt.get('native_start') is not None",HANDOFF_MAYBE,'False')
+gate('H03-native-started','unstarted_reserved_placement',"attempt.get('native_started')",HANDOFF_MAYBE,'False')
+gate('H03-start-unknown','unstarted_reserved_placement',"attempt.get('start_unknown')",HANDOFF_MAYBE,'False')
+gate('H03-record-fields','unstarted_reserved_placement',"any(attempt.get(field) for field in _RESERVED_ABSENT_RECORD_FIELDS)",HANDOFF_MAYBE,'False')
+gate('H03-disk-artifacts','unstarted_reserved_placement',"candidate.exists() or candidate.is_symlink()",HANDOFF_MAYBE,'False')
+gate('H03-group-consistency','unstarted_reserved_placement',"group is not None and (group.get('key') != member['group_key'] or group.get('creator_owner') != member['creator_owner'] or group.get('target') != target)",HANDOFF_MAYBE,'False')
+gate('H03-registry-member','unstarted_reserved_placement',"any(item.get('allocation_id') == member['allocation_id'] for item in generation.get('members', []))",HANDOFF_MAYBE,'False')
+gate('H03-lineage-started','unstarted_reserved_placement',"any(entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number'] and entry.get('kind') in _LINEAGE_STARTED_KINDS for entry in entries)",HANDOFF_MAYBE,'False')
+gate('H03-lineage-allocation','unstarted_reserved_placement',"len(relevant) == 1 and relevant[0].get('kind') == 'allocation_intent' and relevant[0].get('task_id') == task['id'] and relevant[0].get('attempt') == attempt['number'] and relevant[0].get('nonce') == attempt.get('nonce')",HANDOFF_MAYBE,'True')
+
 
 def mutate(source,row):
     if row['function']=='text':
