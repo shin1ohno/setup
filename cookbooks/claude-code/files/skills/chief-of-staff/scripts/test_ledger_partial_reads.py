@@ -122,6 +122,23 @@ class ParentTests(FilesCase):
         with self.assertRaises(ValueError):
             self.state(task, "In Progress", parent=True)
 
+    def test_a_child_torn_after_any_nested_brace_keeps_the_parent_open(self):
+        """The cut that looks most like a whole file: it ends in a brace, and the parent stood after it."""
+        task = self.tracked(child="SH1-801", parent="SH1-800")
+        self.mutate(task, "linear-state", "--state", "Canceled", "--note", "x")
+        self.update(task, "cancelled")
+        record = self.write(1, origin={"a": {"b": 1}}, attempts=[{"number": 1}],
+                            linear={"child": "SH1-1001", "parent": "SH1-800", "state": "In Progress", "history": []})
+        text = json.dumps(record, indent=2) + "\n"
+        cuts = [place + 1 for place, character in enumerate(text) if character == "}" and place < text.index("SH1-800")]
+        self.assertEqual(len(cuts), 3)
+        for cut in cuts:
+            for end in ("", "\n"):
+                with self.subTest(cut=cut, end=end):
+                    self.write(1, text=text[:cut] + end)
+                    with self.assertRaises(ValueError):
+                        self.close(task)
+
     def test_files_that_do_not_name_the_parent_are_not_parsed(self):
         task = self.tracked(child="SH1-801", parent="SH1-800")
         for number in range(1, 30):
@@ -175,6 +192,17 @@ class LineageTests(FilesCase):
                 record = self.member(1, task)
                 self.write(1, text=json.dumps(record).replace("a/b", "a\\/b"))   # ASCII: 依頼 as \u escapes
                 self.assertEqual(self.members(task), (sorted([task["id"], task_id(1)]), 1))
+
+    def test_a_member_cut_anywhere_is_an_error_and_never_left_out(self):
+        task = self.new("--linear-waiver", "fixture")
+        record = self.member(1, task, pr=[{"url": "u"}])
+        text = json.dumps(record, ensure_ascii=False, indent=2) + "\n"
+        for size in range(len(text) - 1):   # the last cut loses only the newline: the record is whole
+            self.write(1, text=text[:size])
+            with self.assertRaises(ValueError, msg="cut at %d: %r" % (size, text[:size][-20:])):
+                self.members(task)
+        self.write(1, text=text[:-1])
+        self.assertEqual(self.members(task)[1], 1)
 
     def test_files_outside_the_lineage_are_not_parsed(self):
         task = self.new("--linear-waiver", "fixture")
@@ -272,6 +300,13 @@ class ListTests(unittest.TestCase):
         self.copy.run(["list", "--owner", OWNER])
         read = self.copy.read()
         self.assertEqual((read["source"], read["calls"], read.get("feed")), ("remote", 1, None))
+
+    def test_the_ledger_reference_names_brief_and_every_field_it_prints(self):
+        reference = (HERE.parent / "references" / "ledger.md").read_text(encoding="utf-8")
+        calls = [line for line in reference.splitlines() if "scripts/tasks.py list " in line and "--brief" in line]
+        self.assertEqual(len(calls), 1)
+        paragraph = next(part for part in reference.split("\n\n") if part.startswith("`list --brief`"))
+        self.assertEqual([field for field in tasks.BRIEF_FIELDS if "`%s`" % field not in paragraph], [])
 
     def test_brief_prints_nine_fields_and_the_plain_list_whole_records(self):
         whole = json.loads(self.copy.run(["list", "--owner", OWNER])["stdout"])

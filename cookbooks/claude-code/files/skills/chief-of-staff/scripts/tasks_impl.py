@@ -2130,8 +2130,13 @@ def ledger_tasks_naming(root, *texts):
     """ledger_tasks without the tasks whose file holds none of texts, in any letter case: those files are not
     parsed, which is most of the time a command takes over the whole ledger. The caller still tests the records.
 
-    A file that could hide a text behind an escape, or that does not start and end as an object does (a torn
-    one), is parsed like a match. So are all files when a text is not plain, or the ledger is not in files."""
+    A file that could hide a text behind an escape, or that does not start and end as save_task's output does, is
+    parsed like a match. So are all files when a text is not plain, or the ledger is not in files.
+
+    That layout indents every line but the first and the last, so a brace at the start of a line closes the whole
+    record, and a file torn anywhere else, after a nested closing brace too, is parsed and is an error. Two kinds of
+    damage are left out without an error when the file holds no text: broken content between intact ends, and a tear
+    after a nested brace that itself starts a line, which save_task never writes."""
     store = ledger_at(root)
     if type(store) is not ledger_store.FileStore or not all(
             isinstance(text, str) and PLAIN_TEXT.fullmatch(text) for text in texts):
@@ -2144,7 +2149,7 @@ def ledger_tasks_naming(root, *texts):
             raw = stream.read()
         folded = raw.upper()
         if (any(needle in folded for needle in needles) or any(escape in raw for escape in escapes)
-                or not raw.startswith(b"{") or not raw.endswith((b"}\n", b"}"))):
+                or not raw.startswith(b"{\n ") or not raw.endswith((b"\n}\n", b"\n}"))):
             tasks.append(normalize_linear(json.loads(raw.decode("utf-8"))))
     return tasks
 
