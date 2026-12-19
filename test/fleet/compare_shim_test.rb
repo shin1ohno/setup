@@ -139,9 +139,14 @@ end
 
 # The repository's own Elasticsearch shims (acceptance note B14): they hold no
 # address, so a reader of literals alone would compare nothing. The inventory
-# takes the address from the hosts.json row and the rest from the shim.
-REAL_ROWS = JSON.parse(File.read("#{FleetTest::ROOT}/cookbooks/auto-mitamae-orchestrator/files/hosts.json")).to_h { |r| [r["label"], r] }
-ES = REAL_ROWS.select { |_, r| FleetTest.shim_args("#{FleetTest::ROOT}/#{r["role"]}")[:roles].include?("elasticsearch-node") }.freeze
+# takes the address from the row and the rest from the shim. The rows are fixed
+# here, not read from hosts.json: each phase 5 cutover deletes one of them from
+# hosts.json, and the case must keep comparing all three shims after that.
+ES = {
+  "es-0" => { "host" => "192.168.1.77", "user" => "root", "role" => "pve/lxc-es-0.rb", "label" => "es-0", "ct_id" => 112 },
+  "es-1" => { "host" => "192.168.1.78", "user" => "root", "role" => "pve/lxc-es-1.rb", "label" => "es-1", "ct_id" => 113 },
+  "es-2" => { "host" => "192.168.1.79", "user" => "root", "role" => "pve/lxc-es-2.rb", "label" => "es-2", "ct_id" => 114 },
+}.each_value(&:freeze).freeze
 
 def real_es
   Dir.mktmpdir("fleet-compare-es") do |dir|
@@ -155,8 +160,9 @@ def real_es
     FileUtils.mkdir_p("#{dir}/cookbooks")
     FileUtils.cp_r("#{FleetTest::ROOT}/cookbooks/host-profile", "#{dir}/cookbooks/host-profile")
     yield(machines, "#{dir}/cookbooks/host-profile/default.rb") if block_given?
+    File.write("#{dir}/es-rows.json", JSON.generate(ES.values))
     run_compare(dir, { "schema" => 3, "machines" => machines }, *ES.keys, entries: "#{FleetTest::ROOT}/pve",
-                push_set: "#{FleetTest::ROOT}/cookbooks/auto-mitamae-orchestrator/files/hosts.json")
+                push_set: "#{dir}/es-rows.json")
   end
 end
 
