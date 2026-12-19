@@ -163,6 +163,7 @@ def ledger(argv):
         args = parser.parse_args(argv)
     except (argparse.ArgumentError, SystemExit) as error:
         raise ValueError("ledger arguments refused: " + " ".join(argv[:2])) from error
+    import secrets, tempfile, unicodedata  # noqa: E401,F401 - used under the lock, so loaded before it is taken
     with tasks.locked(root):
         return tasks.run(args, root)
 

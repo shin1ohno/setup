@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -133,6 +134,25 @@ class NoticeTest(TimingCase):
         self.assertEqual(line, "wake: done from %s attempt 2" % MINE)
         self.assertWithinASecond(moment, 12.1)
 
+    def test_a_message_of_an_attempt_started_during_a_full_look_is_not_lost(self):
+        """The retry and its report land while the 30 s look waits for another task's terminal."""
+        self.task(MINE, route="hc", terminal="t5")
+        folder = self.task(SECOND, route="agent")
+        landed = []
+
+        def condition(_terminal):
+            if self.clock.now >= 30 and not landed:
+                landed.append(self.clock.now)
+                self.task(SECOND, attempts=[
+                    {"number": 1, "route": "agent", "nonce": "0" * 16, "ended_at": "2026-12-01T00:00:00+00:00"},
+                    {"number": 2, "route": "agent", "nonce": "2" * 16}])
+                self.message(folder, "2-1-00000001.json", "done", attempt=2, nonce="2" * 16)
+            return "ok"
+        with mock.patch.object(watch, "terminal_condition", condition):
+            line, moment = self.wait(max_seconds=300)
+        self.assertEqual(line, "wake: done from %s attempt 2" % SECOND)
+        self.assertWithinASecond(moment, landed[0])
+
     def test_the_watch_expires_on_time_and_does_not_hold_a_late_report_until_then(self):
         self.task(MINE, route="agent")
         self.assertEqual(self.wait(max_seconds=45.9), ("wake: heartbeat after 45 s", 45.9))
@@ -231,6 +251,37 @@ class SweepIsolationTest(WatchCase):
         lines, _err, _inside = self.run_driver(PATCH="def broken(env, owner):\n    raise OSError('x')\n"
                                                      "pr_gate.sweep = broken")
         self.assertEqual(lines, ["wake: envelope %s attempt 1" % MINE, "sweep: failed (exit 1)"])
+
+
+class UnusableGateTest(WatchCase):
+    """A pr_gate.py that cannot be loaded, or has no matching_tasks, costs the sweep and never the wake line."""
+
+    def test_the_wake_line_comes_out_whatever_state_pr_gate_is_in(self):
+        folder = self.base / "service"
+        folder.mkdir(mode=0o700)
+        (self.task(MINE, route="agent") / "envelope-1.json").write_text("{}")
+        source = (SCRIPTS / "pr_gate.py").read_text()
+        self.assertIn("def matching_tasks(", source)
+        gates = {"syntax error": "def broken(:\n", "raises": "raise RuntimeError('x')\n", "absent": None,
+                 "older": source.replace("def matching_tasks(", "def renamed(")}
+        for reads in ("files", "remote"):
+            service = test_ledger_reads.Service(folder, self.state, reads=reads)
+            service.sync()
+            for name, text in gates.items():
+                with self.subTest(reads=reads, gate=name):
+                    scripts = self.base / ("%s %s" % (reads, name))
+                    shutil.copytree(SCRIPTS, scripts,
+                                    ignore=shutil.ignore_patterns("test_*", "__pycache__", "pr_gate.py"))
+                    if text is not None:
+                        (scripts / "pr_gate.py").write_text(text)
+                    done = subprocess.run([sys.executable, str(scripts / "watch.py"), "run", "--owner", OWNER,
+                                           "--max-seconds", "5"], env=dict(self.env, **service.env()),
+                                          capture_output=True, text=True, timeout=60)
+                    lines = done.stdout.splitlines()
+                    self.assertEqual((done.returncode, lines[:1]), (0, ["wake: envelope %s attempt 1" % MINE]),
+                                     done.stderr)
+                    if name != "older":
+                        self.assertEqual(lines[1:], ["sweep: failed (exit 1)"])
 
 
 class OwnTasksOnlyTest(WatchCase):

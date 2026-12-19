@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -196,6 +197,29 @@ class ShowTest(Ledger):
         self.assertIn("No such file or directory", json.loads(done.stderr)["error"])
         self.assertFalse((self.base / "absent").exists())
 
+    def test_show_refuses_a_lock_that_is_no_regular_file_as_a_writer_does(self):
+        lock, journal = self.root / ".lock", ("journal", "--owner", OWNER, "--text", "x")
+        real = self.base / "real-lock"
+        real.touch(0o600)
+        kinds = {"link": lambda: lock.symlink_to(real), "dangling link": lambda: lock.symlink_to(self.base / "none"),
+                 "directory": lock.mkdir, "fifo": lambda: os.mkfifo(lock, 0o600)}
+        for kind, make in kinds.items():
+            with self.subTest(lock=kind):
+                lock.rename(self.base / ("before " + kind))
+                make()
+                before = lock.lstat()
+                for argv in (("show", TASK), journal):
+                    process = subprocess.Popen([sys.executable, "tasks.py", *argv], cwd=self.scripts, env=self.env,
+                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    try:
+                        out, err = process.communicate(timeout=20)
+                    finally:
+                        process.kill()
+                        process.communicate()
+                    self.assertEqual((process.returncode, out), (1, ""), argv[0])
+                    self.assertEqual(list(json.loads(err)), ["error"])
+                self.assertEqual(lock.lstat(), before)
+
     def test_show_runs_beside_another_reader(self):
         with (self.root / ".lock").open() as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
@@ -260,11 +284,74 @@ print(json.dumps([show("home"), [show(host) for host in hosts], show(hosts[0].up
         self.assertEqual(answer, [[0, True, False], [refused] * 3, refused, True])
 
 
+class WriterTest(Ledger):
+    """A writer loads the modules it needs before it takes the exclusive lock, which every other command waits for."""
+
+    MODULES = ["agy", "hashlib", "placement", "quota", "secrets", "skill_triggers", "subprocess", "tempfile", "uuid"]
+
+    def test_a_writer_waiting_for_the_ledger_has_loaded_its_modules_already(self):
+        loaded, module = self.base / "loaded", self.scripts / "placement.py"
+        with module.open("a") as stream:
+            stream.write("\nopen(%r, 'w').close()\n" % str(loaded))
+        with (self.root / ".lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            writer = subprocess.Popen([sys.executable, "tasks.py", "handoff", TASK, "--owner", OWNER, "--to",
+                                       "fixture#next", "--note", "n"], cwd=self.scripts, env=self.env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(writer.communicate)
+            self.addCleanup(writer.kill)
+            deadline = time.monotonic() + 20
+            while not loaded.exists() and writer.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(loaded.exists(), "placement.py is not loaded while the writer waits for the lock")
+            module.write_text("raise RuntimeError('deployed while an older command waited')\n")
+        out, err = writer.communicate(timeout=60)
+        self.assertEqual(writer.returncode, 0, err)
+        self.assertEqual(json.loads(out)["task"]["owner"], "fixture#next")
+
+    def test_no_module_is_loaded_under_the_exclusive_lock(self):
+        self.task.update(cwd=str(self.base), acceptance=["a"], max_attempts=3)
+        (self.root / TASK / "task.json").write_text(json.dumps(self.task))
+        mine = [TASK, "--owner", OWNER]
+        journal = ["journal", "--owner", OWNER, "--text", "x"]
+        pr = ["pr", *mine, "--url", "https://github.com/o/r/pull/1"]
+        for argv in (["placement-prune", *mine, "--hc-session", "default"], ["list", "--owner", OWNER], journal, pr,
+                     ["pr_gate.ledger", *journal], ["pr_gate.ledger", *pr], ["reported", *mine, "--note", "n"],
+                     ["criteria", *mine, "--acceptance", "b", "--note", "n"],
+                     ["handoff", *mine, "--to", OWNER, "--note", "n"],
+                     ["update", *mine, "--state", "needs-user", "--note", "n"],
+                     ["update", *mine, "--state", "retry", "--note", "n"]):
+            with self.subTest(command=argv[0], state=argv[-3]):
+                found = self.snippet("""
+import contextlib, io, json, sys
+import ledger_store
+argv = %r
+if argv[0] == "pr_gate.ledger":
+    import pr_gate
+    command = lambda: pr_gate.ledger(argv[1:])
+else:
+    import tasks
+    command = lambda: tasks.main(argv)
+real, held = ledger_store.FileStore.lock, []
+@contextlib.contextmanager
+def lock(store):
+    with real(store):
+        before = set(sys.modules)
+        try: yield
+        finally: held.append(sorted((set(sys.modules) - before) & set(%r)))
+ledger_store.FileStore.lock = lock
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()): command()
+print(json.dumps(held))
+""" % (argv, self.MODULES))
+                self.assertEqual(found, [[]])
+
+
 class LazyModuleTest(Ledger):
     RARE = ["agy", "placement", "quota", "skill_triggers", "subprocess", "uuid"]
 
     def test_everyday_readers_load_none_of_the_rare_modules(self):
-        for argv in (["show", TASK], ["inbox", TASK, "--owner", OWNER], ["prs", "--owner", OWNER]):
+        for argv in (["show", TASK], ["inbox", TASK, "--owner", OWNER], ["prs", "--owner", OWNER],
+                     ["list", "--owner", OWNER]):
             with self.subTest(command=argv[0]):
                 loaded = self.snippet("""
 import contextlib, io, json, sys

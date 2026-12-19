@@ -46,7 +46,7 @@ python3 <skill-dir>/scripts/tasks.py check <task-id> --owner <verified-owner> \
 python3 <skill-dir>/scripts/tasks.py update <task-id> --owner <verified-owner> --state accepted \
   --check <id-printed-by-check> --note <criterion-by-criterion-verdict> --evidence <independent-check>
 python3 <skill-dir>/scripts/tasks.py reported <task-id> --owner <verified-owner> --note <message-sent>
-python3 <skill-dir>/scripts/tasks.py list --owner <socket#controller-pane>
+python3 <skill-dir>/scripts/tasks.py list --owner <socket#controller-pane> [--brief]
 python3 <skill-dir>/scripts/tasks.py show <task-id>
 # Worker inbox (read-only), then one ack per entry once relayed or acted on.
 python3 <skill-dir>/scripts/tasks.py inbox <task-id> --owner <verified-owner>
@@ -168,6 +168,11 @@ a new unique directory after reconciling the task.
 The default `list` includes unreported terminal results; call `reported` (it
 clears `report_pending`) only after delivering the update. Earlier status
 updates do not hide a later accepted result.
+
+`list --brief` prints only `id`, `topic`, `state`, `owner`, `linear`,
+`updated_at`, `report_pending`, `waiting_on` and `max_attempts` of each task, in
+place of the whole records; `waivers` is the same. Use `show <task-id>` for the
+rest of a record.
 
 For a verified pane move, use `bind <task-id> --owner <owner> --pane <new-pane>
 --rebind --evidence <observed-move>`; without `--rebind` a changed pane is refused.
