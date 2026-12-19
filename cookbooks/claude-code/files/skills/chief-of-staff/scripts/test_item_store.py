@@ -13,7 +13,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import sigv4  # noqa: E402
-from item_store import Absent, Cancelled, Eq, Lt, Put, SqliteItemStore, Update, All, In, Present, evaluate  # noqa: E402
+from item_store import (Absent, All, Cancelled, DynamoItemStore, Eq, In, Lt, Present, Put,  # noqa: E402
+                        SqliteItemStore, Update, evaluate)
 from ledger_model import Unavailable  # noqa: E402
 
 
@@ -94,6 +95,46 @@ class SqliteWriterTests(unittest.TestCase):
         self.assertEqual(store.get("K", "h"), {"pk": "K", "sk": "h", "seq": 2})
         with self.assertRaises(Cancelled):
             store.transact([Update(("K", "h"), {"seq": 3}, (), Eq("seq", 1))])
+
+
+class PagedTable(DynamoItemStore):
+    """DynamoItemStore over canned rows of one partition: answers Query as DynamoDB does, at most Limit rows
+    evaluated per page with LastEvaluatedKey when more follow, and keeps every request it receives."""
+
+    def __init__(self, rows, now=1000):
+        super().__init__("t", endpoint="http://127.0.0.1:1", clock=lambda: now)
+        self.rows, self.requests = rows, []
+
+    def call(self, target, request):
+        assert target == "Query", target
+        self.requests.append(dict(request))
+        after = (request.get("ExclusiveStartKey") or {"sk": {"S": ""}})["sk"]["S"]
+        rest = [row for row in self.rows if row["sk"]["S"] > after]
+        page = rest[:request.get("Limit", len(rest))]
+        answer = {"Items": page}
+        if len(page) < len(rest):
+            answer["LastEvaluatedKey"] = {"pk": page[-1]["pk"], "sk": page[-1]["sk"]}
+        return answer
+
+
+def rows(count, expired=()):
+    return [{"pk": {"S": "P"}, "sk": {"S": f"{n:02d}"}, **({"ttl": {"N": "1"}} if n in expired else {})}
+            for n in range(1, count + 1)]
+
+
+class DynamoQueryTests(unittest.TestCase):
+    def test_query_sends_limit_and_pages_past_filtered_rows(self):
+        table = PagedTable(rows(40))
+        self.assertEqual([item["sk"] for item in table.query("P", limit=2)], ["01", "02"])
+        self.assertEqual([request.get("Limit") for request in table.requests], [3])   # one page, n + 1 rows
+        table = PagedTable(rows(40, expired=range(2, 9)))
+        self.assertEqual([item["sk"] for item in table.query("P", limit=2)], ["01", "09"])
+        self.assertEqual([request.get("Limit") for request in table.requests], [3, 3, 3])
+
+    def test_a_query_without_a_limit_reads_every_row_and_sends_none(self):
+        table = PagedTable(rows(40))
+        self.assertEqual(len(table.query("P")), 40)
+        self.assertEqual([("Limit" in request) for request in table.requests], [False])
 
 
 class ConditionTests(unittest.TestCase):

@@ -20,6 +20,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import ledger_client  # noqa: E402
 import ledger_model as model  # noqa: E402
 import ledger_store  # noqa: E402
 import sqlite_store  # noqa: E402
@@ -77,6 +78,24 @@ def base_task(task_id, state="queued", *, owner=OWNER, attempts=0, pane="w5:p5",
     return task
 
 
+def next_state(task, state=None, **fields):
+    """task.json after one more tasks.py write: a history entry, a new updated_at and the given fields."""
+    after = json.loads(json.dumps(task))
+    after.update(fields)
+    after["state"] = state or after["state"]
+    at = f"2026-12-20T00:00:{len(after['history']) % 60:02d}+00:00"
+    after["updated_at"] = at
+    after["history"].append({"at": at, "state": after["state"], "note": "n", "evidence": ["e"]})
+    return after
+
+
+def save_payload(before, after, source="update"):
+    """The payload the client sends for one files write: the shape `save` shares with `mirror`."""
+    entry = ledger_client.mirror_request(model.render_task(before) if before else None,
+                                         model.render_task(after), source)
+    return entry["arguments"]["command"]["payload"]
+
+
 class ConformanceCases:
     """Mixed into one TestCase per backend; make_store() is the only difference."""
 
@@ -124,6 +143,21 @@ class ConformanceCases:
 
     def seq(self, task_id):
         return self.ledger.head(task_id)["seq"]
+
+    def save_command(self, before, after, expected, *, actor=OWNER, epoch=None, request=None):
+        return Command("save", after["id"], request or f"req-{uuid.uuid4().hex[:12]}", actor,
+                       self.epoch if epoch is None else epoch, expected, save_payload(before, after))
+
+    def save(self, before, after, expected, **kwargs):
+        return self.ledger.submit(self.save_command(before, after, expected, **kwargs))
+
+    def saved(self, task_id, **fields):
+        """A task created by save -> (task, its seq)."""
+        task = base_task(task_id, **fields)
+        return task, self.save(None, task, 0).seq
+
+    def held(self, task_id):
+        return self.ledger.task(task_id), self.seq(task_id)
 
     # ---------------------------------------------------------------------------------------------------
     # State machine and per-task CAS
@@ -625,6 +659,246 @@ class ConformanceCases:
         remote_epoch = self.store.get(*model.lease_key(REMOTE))["epoch"]
         self.assertTrue(self.ledger.inbox_ack(REMOTE, remote_epoch, task_id, 1, "1-3-h.json").applied)
         self.assertEqual(self.ledger.inbox(task_id, 1), [])
+
+    # ---------------------------------------------------------------------------------------------------
+    # save: the write of a service-authoritative store (M9 plan 4.1)
+
+    def test_save_creates_and_changes_a_task_byte_for_byte(self):
+        first = base_task(tid(70))
+        created = self.save(None, first, 0)
+        self.assertEqual((created.task_id, created.seq, created.replayed), (tid(70), self.seq(tid(70)), False))
+        self.assertEqual(model.render_task(self.ledger.task(tid(70))), model.render_task(first))
+        second = next_state(first, "needs-user", topic="renamed", waiting_on={"task": tid(1)})
+        topic = second.pop("topic")
+        second["topic"] = topic   # tasks.py pop-and-set moves the key: the order is part of the bytes
+        changed = self.save(first, second, created.seq)
+        self.assertEqual(changed.seq, created.seq + 1)
+        self.assertEqual(model.render_task(self.ledger.task(tid(70))), model.render_task(second))
+        self.assertEqual([(row["task"], row["state"], row["seq"]) for row in self.ledger.live(OWNER)],
+                         [(tid(70), "needs-user", changed.seq)])
+        self.assertIn(("save", tid(70), changed.seq),
+                      [(c["kind"], c["task"], c["seq"]) for c in self.ledger.changes()[0]])
+
+    def test_save_on_a_superseded_lease_is_refused(self):
+        first, seq = self.saved(tid(71))
+        old, self.epoch = self.epoch, self.ledger.claim_lease(OWNER, expected_epoch=self.epoch)
+        second = next_state(first, "cancelled")
+        for after, before, expected in ((second, first, seq), (base_task(tid(72)), None, 0)):
+            with self.subTest(task=after["id"]), self.assertRaises(Conflict) as caught:
+                self.save(before, after, expected, epoch=old)
+            self.assertEqual((caught.exception.reason, caught.exception.current_seq), ("lease_superseded", self.epoch))
+        self.assertEqual(self.held(tid(71)), (first, seq))
+        self.assertIsNone(self.ledger.head(tid(72)))
+        self.assertEqual(self.save(first, second, seq).seq, seq + 1)   # the new holder's epoch commits
+
+    def test_a_save_whose_lease_is_superseded_between_plan_and_commit_is_refused(self):
+        first, seq = self.saved(tid(73))
+        racer = self.make_ledger(RaceStore(self.store, lambda: self.ledger.claim_lease(OWNER)))
+        with self.assertRaises(Conflict) as caught:
+            racer.submit(self.save_command(first, next_state(first, "cancelled"), seq))
+        self.assertEqual(caught.exception.reason, "lease_superseded")
+        self.assertEqual(self.held(tid(73)), (first, seq))
+
+    def test_save_without_seq_or_epoch_is_refused(self):
+        first, seq = self.saved(tid(74))
+        second = next_state(first, "cancelled")
+        payload = save_payload(first, second)
+        for epoch, expected in ((None, seq), (self.epoch, None), (None, None)):
+            with self.subTest(epoch=epoch, expected=expected), self.assertRaises(Rejected):
+                self.ledger.submit(Command("save", tid(74), "req-missing-1", OWNER, epoch, expected, payload))
+        self.assertEqual(self.held(tid(74)), (first, seq))
+        self.assertEqual(self.save(first, second, seq).seq, seq + 1)
+
+    def test_two_savers_exactly_one_wins(self):
+        first, seq = self.saved(tid(75))
+        winner, loser = next_state(first, "needs-user"), next_state(first, "cancelled")
+        rival = self.make_ledger(self.store)
+        racer = self.make_ledger(RaceStore(
+            self.store, lambda: rival.submit(self.save_command(first, winner, seq))))
+        with self.assertRaises(Conflict) as caught:
+            racer.submit(self.save_command(first, loser, seq))
+        self.assertEqual((caught.exception.reason, caught.exception.current_seq), ("conflict", seq + 1))
+        self.assertEqual(self.held(tid(75)), (winner, seq + 1))
+        self.assertEqual(len(self.store.query("T#" + tid(75), prefix="EV#")), seq + 1)
+
+    def test_two_savers_creating_one_task_create_it_once(self):
+        mine, theirs = base_task(tid(76), topic="mine"), base_task(tid(76), topic="theirs")
+        rival = self.make_ledger(self.store)
+        racer = self.make_ledger(RaceStore(
+            self.store, lambda: rival.submit(self.save_command(None, theirs, 0))))
+        with self.assertRaises(Conflict) as caught:
+            racer.submit(self.save_command(None, mine, 0))
+        self.assertEqual(caught.exception.current_seq, self.seq(tid(76)))
+        self.assertEqual(self.ledger.task(tid(76)), theirs)
+
+    def test_a_save_on_an_old_seq_is_refused_even_when_the_task_looks_the_same(self):
+        # A -> B -> A without a history entry: the digest matches again, only the seq tells the writes apart.
+        first, seq = self.saved(tid(77))
+        other = {**first, "topic": "other"}
+        self.save(first, other, seq)
+        self.save(other, first, seq + 1)
+        with self.assertRaises(Conflict) as caught:
+            self.save(first, next_state(first, "cancelled"), seq)
+        self.assertEqual((caught.exception.reason, caught.exception.current_seq), ("conflict", seq + 2))
+        self.assertEqual(self.held(tid(77)), (first, seq + 2))
+
+    def test_a_save_computed_from_another_task_state_is_refused(self):
+        first, seq = self.saved(tid(78))
+        imagined = {**first, "topic": "never saved"}
+        with self.assertRaises(Conflict) as caught:
+            self.save(imagined, next_state(imagined, "cancelled"), seq)
+        self.assertEqual(caught.exception.current_seq, seq)
+        with self.assertRaises(Conflict) as caught:
+            self.save(base_task(tid(79)), next_state(base_task(tid(79)), "cancelled"), 2)
+        self.assertEqual(caught.exception.current_seq, 0)   # the service holds no such task
+        self.assertEqual(self.held(tid(78)), (first, seq))
+
+    def test_only_the_owner_saves(self):
+        first, seq = self.saved(tid(80))
+        epoch = self.ledger.claim_lease(OTHER)   # same session, another controller
+        with self.assertRaises(Rejected) as caught:
+            self.save(first, next_state(first, "cancelled"), seq, actor=OTHER, epoch=epoch)
+        self.assertEqual(caught.exception.reason, "mutation requires this task's verified controller owner")
+        with self.assertRaises(Rejected):
+            self.save(None, base_task(tid(81)), 0, actor=OTHER, epoch=epoch)   # a new task is its actor's
+        with self.assertRaises(Rejected):
+            self.save(first, next_state(first, owner="mac.mini#w9:p9"), seq)   # nor may it leave the session
+        self.assertEqual(self.held(tid(80)), (first, seq))
+        self.assertIsNone(self.ledger.head(tid(81)))
+
+    def test_save_checks_every_transition(self):
+        number = 0x200
+        for old in model.TRANSITIONS:
+            for new in model.TRANSITIONS:
+                number += 1
+                before = base_task(tid(number), old, attempts=1)
+                self.seed(before)
+                after = next_state(before, new)
+                with self.subTest(old=old, new=new):
+                    if old == new or new in model.TRANSITIONS[old]:
+                        self.save(before, after, 2)
+                        self.assertEqual(self.held(tid(number)), (after, 3))
+                    else:
+                        with self.assertRaises(Rejected) as caught:
+                            self.save(before, after, 2)
+                        self.assertEqual(caught.exception.reason, f"invalid transition: {old} -> {new}")
+                        self.assertEqual(self.held(tid(number)), (before, 2))
+
+    def test_a_save_may_reserve_an_attempt_only_from_the_reserve_states(self):
+        number = 0x300
+        for old in model.TRANSITIONS:
+            number += 1
+            before = base_task(tid(number), old, attempts=1)
+            self.seed(before)
+            attempts = before["attempts"] + [{"number": 2, "nonce": "2" * 16, "pane": None,
+                                              "created_at": "2026-12-20T00:00:00+00:00"}]
+            after = next_state(before, "starting", attempts=attempts)
+            with self.subTest(old=old):
+                if old in model.RESERVE_FROM | {"starting"}:
+                    self.save(before, after, 2)
+                    self.assertEqual(self.ledger.head(tid(number))["attempts_n"], 2)
+                else:
+                    with self.assertRaises(Rejected):
+                        self.save(before, after, 2)
+
+    def test_a_saved_task_starts_queued(self):
+        with self.assertRaises(Rejected):
+            self.save(None, base_task(tid(82), "accepted"), 0)
+        self.assertIsNone(self.ledger.head(tid(82)))
+        self.assertGreater(self.saved(tid(82))[1], 0)
+
+    def test_a_lost_save_answer_is_replayed(self):
+        first, seq = self.saved(tid(83))
+        second = next_state(first, "needs-user")
+        command = self.save_command(first, second, seq)
+        # Every in-process retry fails too: the caller gets no answer although the first try committed.
+        lost = FaultyItemStore(self.store, [("after", Unavailable("region"))])
+        with self.assertRaises(Unavailable):
+            self.make_ledger(lost).submit(command)
+        again = self.ledger.submit(command)
+        self.assertEqual((again.seq, again.replayed), (seq + 1, True))
+        self.assertEqual(self.held(tid(83)), (second, seq + 1))
+
+    # ---------------------------------------------------------------------------------------------------
+    # lease claims and reads (M9 plan 4.1)
+
+    def test_a_lost_lease_answer_is_replayed(self):
+        lost = self.make_ledger(FaultyItemStore(self.store, [("after", Unavailable("network"))]))
+        taken = lost.lease(OWNER, "h", self.epoch, "claim-0001")
+        self.assertEqual((taken.epoch, taken.replayed), (self.epoch + 1, True))
+        resent = self.ledger.lease(OWNER, "h", self.epoch, "claim-0001")
+        self.assertEqual((resent.epoch, resent.replayed), (self.epoch + 1, True))
+        self.assertEqual(self.store.get(*model.lease_key(OWNER))["epoch"], self.epoch + 1)
+        following = self.ledger.lease(OWNER, "h", self.epoch + 1, "claim-0002")
+        self.assertEqual((following.epoch, following.replayed), (self.epoch + 2, False))
+
+    def test_a_replaced_claim_never_takes_the_lease_back(self):
+        takeovers = {"claim": lambda: self.ledger.lease(REMOTE, request_id="rival-" + uuid.uuid4().hex[:12]),
+                     "plain": lambda: self.ledger.claim_lease(REMOTE)}
+        for name, takeover in takeovers.items():
+            for expected in (None, "held"):
+                with self.subTest(takeover=name, expected=expected):
+                    lease = self.store.get(*model.lease_key(REMOTE))
+                    known = (lease["epoch"] if lease else 0) if expected else None
+                    request = "claim-" + uuid.uuid4().hex[:12]
+                    mine = self.ledger.lease(REMOTE, expected_epoch=known, request_id=request)
+                    takeover()
+                    with self.assertRaises(Conflict) as caught:
+                        self.ledger.lease(REMOTE, expected_epoch=known, request_id=request)
+                    self.assertEqual((caught.exception.reason, caught.exception.current_seq),
+                                     ("lease_superseded", mine.epoch + 1))
+                    self.assertEqual(self.store.get(*model.lease_key(REMOTE))["epoch"], mine.epoch + 1)
+
+    def test_racing_resends_of_one_claim_take_the_lease_once(self):
+        rival = self.make_ledger(self.store)
+        racer = self.make_ledger(RaceStore(
+            self.store, lambda: rival.lease(OWNER, "h", self.epoch, "claim-0003")))
+        taken = racer.lease(OWNER, "h", self.epoch, "claim-0003")
+        self.assertEqual((taken.epoch, taken.replayed), (self.epoch + 1, True))
+        self.assertEqual(self.store.get(*model.lease_key(OWNER))["epoch"], self.epoch + 1)
+
+    def test_two_racing_claims_exactly_one_wins(self):
+        rival = self.make_ledger(self.store)   # the same holder in the same second: only the claims differ
+        racer = self.make_ledger(RaceStore(
+            self.store, lambda: rival.lease(OWNER, "h", self.epoch, "claim-0004")))
+        with self.assertRaises(Conflict) as caught:
+            racer.lease(OWNER, "h", self.epoch, "claim-0005")
+        self.assertEqual((caught.exception.reason, caught.exception.current_seq), ("lease_superseded", self.epoch + 1))
+
+    def test_record_carries_the_seq_and_digest_of_the_task(self):
+        first, seq = self.saved(tid(84))
+        self.assertEqual(self.ledger.record(tid(84)),
+                         {"task_id": tid(84), "seq": seq, "sha256": model.task_digest(first), "task": first})
+        second = next_state(first, "needs-user")
+        self.save(first, second, seq)
+        record = self.ledger.record(tid(84))
+        self.assertEqual((record["seq"], record["sha256"]), (self.seq(tid(84)), model.task_digest(second)))
+        with self.assertRaises(Rejected):
+            self.ledger.record(tid(85))
+
+    def test_task_list_pages_through_every_task_in_id_order(self):
+        ids = [tid(number) for number in (0x405, 0x401, 0x403, 0x402, 0x404)]
+        for task_id in ids:
+            self.new(task_id)
+        self.assertEqual(self.ledger.task_list(), {"tasks": sorted(ids), "next": None})
+        self.assertEqual(self.ledger.task_list(limit=5), {"tasks": sorted(ids), "next": None})
+        pages, after = [], None
+        while not pages or after is not None:
+            page = self.ledger.task_list(after, 2)
+            pages.append(page["tasks"])
+            after = page["next"]
+        self.assertEqual(pages, [[tid(0x401), tid(0x402)], [tid(0x403), tid(0x404)], [tid(0x405)]])
+
+    def test_a_limited_query_counts_only_the_rows_it_returns(self):
+        past = int(self.clock.now) - 5
+        rows = [Put({"pk": "Q", "sk": f"{n:02d}", **({"ttl": past} if n in range(2, 8) else {})}, Absent())
+                for n in range(1, 12)]
+        self.store.transact(rows)
+        self.assertEqual([i["sk"] for i in self.store.query("Q", limit=3)], ["01", "08", "09"])
+        self.assertEqual([i["sk"] for i in self.store.query("Q", start="01", limit=2)], ["08", "09"])
+        backwards = self.store.query("Q", start="00", end="11", limit=2, reverse=True)
+        self.assertEqual([i["sk"] for i in backwards], ["10", "09"])
+        self.assertEqual([i["sk"] for i in self.store.query("Q", start="08", limit=9)], ["09", "10", "11"])
 
     # ---------------------------------------------------------------------------------------------------
     # Faults

@@ -16,7 +16,18 @@ Function  Callers (client role)        Operations
 control   cos-ledger-controller        submit, lease, inbox_ack, journal, blob_commit, and the import route
 work      cos-ledger-worker w.<t>.<n>  post, put_state, publish_envelope, hook_event, blob_commit; only for
                                        the attempt <t>/<n> its session name carries (design 9.4)
-read      controller or reader         task, head, live, done, open_prs, facts, inbox, journal_lines, changes
+read      controller or reader         task, record, task_list, head, live, done, open_prs, facts, inbox,
+                                       journal_lines, changes
+
+The operations of the M9 contract (a service that is authoritative for the task record):
+- lease with a request_id ([A-Za-z0-9_-]{8,64}) answers {"epoch", "replayed"}; a resend of the claim that holds
+  the lease answers the same epoch, a resend of a replaced one is 409 lease_superseded. Without a request_id
+  it answers {"epoch"}, as before.
+- submit of a `save` command needs lease_epoch and expected_seq (0 for a new task): 422 without either
+  (ledger_core.plan_save).
+- record answers {"task_id", "seq", "sha256", "task"}; sha256 is ledger_model.task_digest of the task.
+- task_list answers {"tasks": [id, ...], "next": id or null}: the ids after `after` in ascending order, at most
+  `limit` of them (1 to TASK_LIST_MAX, default TASK_LIST_DEFAULT); next is the `after` of the next page.
 
 The caller must be a role session of this function's own AWS account (taken from the invoked function ARN in
 the Lambda context, or requestContext.accountId). A controller session acts only as the controllers its
@@ -75,11 +86,15 @@ MAX_DEPTH = 32
 CALL_TIMEOUT = 3.0                         # seconds per DynamoDB call; the functions time out at 10 s
 DEADLINE_RESERVE = 1.5                     # seconds kept to answer 503 and log before the invocation ends
 CHANGES_MAX_HOURS = 6
+TASK_LIST_DEFAULT = 500
+TASK_LIST_MAX = 1000
+TASK_LIST_AFTER_LIMIT = 128                # bytes; a task id is 16
 WORKER_SESSION = re.compile(r"w\.([a-f0-9]{16})\.([1-9][0-9]{0,3})")   # design 9.4: w.<task16>.<n>
 RETRY_AFTER = {"busy": "1", "throttled": "2", "network": "1"}
 CONTROL_OPS = frozenset({"submit", "lease", "inbox_ack", "journal", "blob_commit", "import"})
 WORK_OPS = frozenset({"post", "put_state", "publish_envelope", "hook_event", "blob_commit"})
-READ_OPS = frozenset({"task", "head", "live", "done", "open_prs", "facts", "inbox", "journal_lines", "changes"})
+READ_OPS = frozenset({"task", "record", "task_list", "head", "live", "done", "open_prs", "facts", "inbox",
+                      "journal_lines", "changes"})
 AUTHZ = {
     "control": ({"controller"}, CONTROL_OPS),
     "work": ({"worker"}, WORK_OPS),
@@ -186,10 +201,13 @@ def op_submit(ledger, request, caller):
 
 
 def op_lease(ledger, request, caller):
-    epoch = ledger.claim_lease(_own(caller, _text(request, "controller")),
-                               _text(request, "holder", required=False, default=""),
-                               _int(request, "expected_epoch", required=False))
-    return {"epoch": epoch}
+    request_id = _text(request, "request_id", required=False)
+    taken = ledger.lease(_own(caller, _text(request, "controller")),
+                         _text(request, "holder", required=False, default=""),
+                         _int(request, "expected_epoch", required=False), request_id)
+    if request_id is None:
+        return {"epoch": taken.epoch}   # the answer clients without a claim already parse
+    return {"epoch": taken.epoch, "replayed": taken.replayed}
 
 
 def op_inbox_ack(ledger, request, caller):
@@ -249,6 +267,20 @@ def op_hook_event(ledger, request, caller):
 
 def op_task(ledger, request, _caller):
     return ledger.task(_task_id(request))
+
+
+def op_record(ledger, request, _caller):
+    return ledger.record(_task_id(request))
+
+
+def op_task_list(ledger, request, _caller):
+    after = _text(request, "after", required=False)
+    if after is not None and not 0 < len(after.encode("utf-8")) <= TASK_LIST_AFTER_LIMIT:
+        raise Malformed(f"after is 1 to {TASK_LIST_AFTER_LIMIT} bytes")
+    limit = _int(request, "limit", required=False, default=TASK_LIST_DEFAULT)
+    if not 1 <= limit <= TASK_LIST_MAX:
+        raise Malformed(f"limit is 1 to {TASK_LIST_MAX}")
+    return ledger.task_list(after, limit)
 
 
 def op_head(ledger, request, _caller):

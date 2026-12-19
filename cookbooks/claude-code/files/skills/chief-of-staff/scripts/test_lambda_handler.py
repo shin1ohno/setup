@@ -24,6 +24,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import lambda_handler  # noqa: E402
+import ledger_client  # noqa: E402
 import ledger_model as model  # noqa: E402
 from item_store import DynamoItemStore, FaultyItemStore, SqliteItemStore  # noqa: E402
 from ledger_import import Forbidden, Importer, Manifest, RemoteSink, remote_import  # noqa: E402
@@ -207,6 +208,151 @@ class HandlerCases:
     def test_done_and_open_prs_reads(self):
         self.assertEqual(self.ok("read", READER_ARN, {"op": "done", "month": "2026-12"}), [])
         self.assertEqual(self.ok("read", READER_ARN, {"op": "open_prs", "repo": "shin1ohno/setup"}), [])
+
+    # ---------------------------------------------------------------------------------------------------
+    # The contract of M9 plan section 4.1: lease claims, save, record and task_list
+
+    def task_json(self, state="queued", **fields):
+        return {"id": TASK, "owner": OWNER, "topic": "t", "cwd": "/tmp", "scope": "s", "acceptance": ["a"],
+                "state": state, "max_attempts": 3, "attempts": [],
+                "history": [{"at": "2026-12-20T00:00:00+00:00", "state": "queued", "note": "Task created",
+                             "evidence": []}],
+                "fresh_worker": False, "contract": "legacy", "created_at": "2026-12-20T00:00:00+00:00",
+                "last_report": None, "report_pending": False, "updated_at": "2026-12-20T00:00:00+00:00", **fields}
+
+    def save(self, before, after, *, expected, epoch=1, request="save-0001", actor=OWNER):
+        """The submit body of one save; None leaves a field out of the request."""
+        entry = ledger_client.mirror_request(model.render_task(before) if before else None,
+                                             model.render_task(after), "update")
+        command = {"type": "save", "task_id": after["id"], "request_id": request, "actor": actor,
+                   "lease_epoch": epoch, "expected_seq": expected,
+                   "payload": entry["arguments"]["command"]["payload"]}
+        return {"op": "submit", "command": {key: value for key, value in command.items() if value is not None}}
+
+    def test_a_lost_lease_answer_is_replayed(self):
+        self.lease()
+        body = {"op": "lease", "controller": OWNER, "expected_epoch": 1, "request_id": "claim-0001"}
+        lost = FaultyItemStore(self.store, [("after", model.Unavailable("network"))])
+        status, payload, _ = self.call("control", CONTROLLER_ARN, body, store=lost)
+        self.assertEqual((status, payload), (200, {"result": {"epoch": 2, "replayed": True}}))
+        self.assertEqual(self.ok("control", CONTROLLER_ARN, body), {"epoch": 2, "replayed": True})
+        self.assertEqual(self.store.get(*model.lease_key(OWNER))["epoch"], 2)
+        self.assertEqual(self.ok("control", CONTROLLER_ARN, {**body, "expected_epoch": 2, "request_id": "claim-0002"}),
+                         {"epoch": 3, "replayed": False})
+        status, payload, _ = self.call("control", CONTROLLER_ARN, body)   # claim-0001 was replaced
+        self.assertEqual((status, payload), (409, {"error": "conflict", "reason": "lease_superseded",
+                                                   "current_seq": 3}))
+
+    def test_a_lease_without_a_request_id_answers_as_before(self):
+        self.assertEqual(self.ok("control", CONTROLLER_ARN, {"op": "lease", "controller": OWNER}), {"epoch": 1})
+        self.assertEqual(set(self.store.get(*model.lease_key(OWNER))), {"pk", "sk", "epoch", "holder", "since"})
+
+    def test_a_malformed_lease_request_id_is_422_and_takes_nothing(self):
+        for bad in ("short", "x" * 65, "has space", "claim/0001", "claim-0001\n", "", 12345678):
+            with self.subTest(request_id=bad):
+                status, _payload, _ = self.call("control", CONTROLLER_ARN, {
+                    "op": "lease", "controller": OWNER, "request_id": bad})
+                self.assertEqual(status, 422)
+        self.assertIsNone(self.store.get(*model.lease_key(OWNER)))
+        for good in ("x" * 8, "A_b-" * 16):
+            self.ok("control", CONTROLLER_ARN, {"op": "lease", "controller": OWNER, "request_id": good})
+
+    def test_save_answers_and_refusals(self):
+        self.lease()
+        first = self.task_json()
+        created = self.ok("control", CONTROLLER_ARN, self.save(None, first, expected=0))
+        self.assertEqual(set(created), {"task_id", "seq", "response", "replayed"})
+        self.assertEqual((created["task_id"], created["replayed"]), (TASK, False))
+        seq = created["seq"]
+        second = self.task_json("cancelled", report_pending=True)
+        good = self.save(first, second, expected=seq, request="save-0002")
+        for name, body, want in (
+                ("stale seq", self.save(first, second, expected=0, request="save-0003"),
+                 (409, {"error": "conflict", "reason": "conflict", "current_seq": seq})),
+                ("superseded lease", self.save(first, second, expected=seq, epoch=7, request="save-0004"),
+                 (409, {"error": "conflict", "reason": "lease_superseded", "current_seq": 1}))):
+            with self.subTest(name):
+                self.assertEqual(self.call("control", CONTROLLER_ARN, body)[:2], want)
+        for name, body in (("no seq", self.save(first, second, expected=None, request="save-0005")),
+                           ("no epoch", self.save(first, second, expected=seq, epoch=None, request="save-0006"))):
+            with self.subTest(name):
+                status, payload, _ = self.call("control", CONTROLLER_ARN, body)
+                self.assertEqual((status, payload["error"]), (422, "rejected"))
+        self.assertEqual(self.head()["seq"], seq)
+        saved = self.ok("control", CONTROLLER_ARN, good)
+        self.assertEqual((saved["seq"], saved["replayed"]), (seq + 1, False))
+        again = self.ok("control", CONTROLLER_ARN, good)
+        self.assertEqual((again["seq"], again["replayed"], again["response"]), (seq + 1, True, saved["response"]))
+        self.assertEqual(self.ok("read", READER_ARN, {"op": "task", "task_id": TASK}), second)
+
+    def test_save_runs_only_for_the_owning_controller_session(self):
+        self.lease()
+        body = self.save(None, self.task_json(), expected=0)
+        for role, caller in (("control", MAC_ARN), ("control", READER_ARN), ("control", worker_arn()),
+                             ("work", worker_arn()), ("read", CONTROLLER_ARN)):
+            with self.subTest(role=role, caller=caller):
+                self.assertEqual(self.call(role, caller, body)[0], 403)
+        self.assertIsNone(self.head())
+
+    def test_a_save_of_a_malformed_task_is_422_never_an_internal_error(self):
+        self.lease()
+        for fields in ({"attempts": [{"number": "one"}]}, {"pr": [{}]}, {"linear": {"child": 1}}, {"history": None},
+                       {"origin": {"x": 1}}, {"state": ["queued"]}):
+            with self.subTest(fields=fields):
+                after = self.task_json(**fields)
+                body = {"op": "submit", "command": {
+                    "type": "save", "task_id": TASK, "request_id": "save-0001", "actor": OWNER, "lease_epoch": 1,
+                    "expected_seq": 0, "payload": {"source": "new", "before_sha256": None,
+                                                   "after_sha256": model.task_digest(after), "snapshot": after}}}
+                self.assertEqual(self.call("control", CONTROLLER_ARN, body)[0], 422)
+        self.assertIsNone(self.head())
+
+    def test_record_carries_seq_and_digest(self):
+        self.lease()
+        task = self.task_json()
+        seq = self.ok("control", CONTROLLER_ARN, self.save(None, task, expected=0))["seq"]
+        for caller in (CONTROLLER_ARN, READER_ARN):
+            self.assertEqual(self.ok("read", caller, {"op": "record", "task_id": TASK}),
+                             {"task_id": TASK, "seq": seq, "sha256": model.task_digest(task), "task": task})
+        self.assertEqual((self.logs[-1]["task_id"], self.logs[-1]["seq"]), (TASK, seq))
+        self.assertEqual(self.call("read", READER_ARN, {"op": "record", "task_id": OTHER_TASK})[:2],
+                         (422, {"error": "rejected", "detail": "unknown task"}))
+        self.assertEqual(self.call("read", READER_ARN, {"op": "record", "task_id": "../etc"})[0], 422)
+        self.assertEqual(self.call("control", CONTROLLER_ARN, {"op": "record", "task_id": TASK})[0], 403)
+
+    def test_live_rows_carry_the_contract_fields_of_the_last_save(self):
+        self.lease()
+        first = self.task_json()
+        seq = self.ok("control", CONTROLLER_ARN, self.save(None, first, expected=0))["seq"]
+        second = self.task_json("needs-user", report_pending=True)
+        seq = self.ok("control", CONTROLLER_ARN, self.save(first, second, expected=seq, request="save-0002"))["seq"]
+        row, = self.ok("read", READER_ARN, {"op": "live", "owner": OWNER})
+        self.assertEqual({key: row[key] for key in ("task", "state", "topic", "attempt", "report_pending", "seq")},
+                         {"task": TASK, "state": "needs-user", "topic": "t", "attempt": 0, "report_pending": True,
+                          "seq": seq})
+
+    def test_task_list_pages(self):
+        self.assertEqual(self.ok("read", READER_ARN, {"op": "task_list"}), {"tasks": [], "next": None})
+        self.lease()
+        ids = sorted([TASK, OTHER_TASK, "0" * 15 + "1"])
+        for task_id in ids:
+            self.new(task_id)
+        self.assertEqual(self.ok("read", CONTROLLER_ARN, {"op": "task_list"}), {"tasks": ids, "next": None})
+        first = self.ok("read", READER_ARN, {"op": "task_list", "limit": 2})
+        self.assertEqual(first, {"tasks": ids[:2], "next": ids[1]})
+        self.assertEqual(self.ok("read", READER_ARN, {"op": "task_list", "limit": 2, "after": first["next"]}),
+                         {"tasks": ids[2:], "next": None})
+        self.assertEqual(self.ok("read", READER_ARN, {"op": "task_list", "after": "x" * 128, "limit": 1000}),
+                         {"tasks": [], "next": None})
+
+    def test_task_list_refuses_arguments_outside_the_contract(self):
+        for bad in ({"limit": 0}, {"limit": 1001}, {"limit": -1}, {"limit": "5"}, {"limit": True}, {"limit": 1.0},
+                    {"after": ""}, {"after": "x" * 129}, {"after": "\u3042" * 43}, {"after": 7}):
+            with self.subTest(bad):
+                self.assertEqual(self.call("read", READER_ARN, {"op": "task_list", **bad})[0], 422)
+        for role, caller in (("control", CONTROLLER_ARN), ("work", worker_arn()), ("read", worker_arn())):
+            with self.subTest(role=role, caller=caller):
+                self.assertEqual(self.call(role, caller, {"op": "task_list"})[0], 403)
 
     # ---------------------------------------------------------------------------------------------------
     # work
