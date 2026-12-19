@@ -98,6 +98,21 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(client.ConfigError):
                 client.read_config(self.path)
 
+    def test_a_live_config_with_backend_remote_is_refused(self):
+        """No host runs with the service as the authority yet; only the test transport may select it."""
+        inproc = {**CONFIG, "backend": "remote", "transport": "inproc", "inproc_store": "/tmp/x"}
+        with mock.patch.dict(os.environ, {client.CONFIG_ENV: str(self.path)}):
+            self.path.write_text(json.dumps(inproc))
+            self.assertEqual(client.read_config()["backend"], "remote")
+            for config in ({**CONFIG, "backend": "remote"}, {**inproc, "transport": "https"},
+                           {**inproc, "reads": "remote"}):
+                self.path.write_text(json.dumps(config))
+                with self.subTest(config=config), self.assertRaises(client.ConfigError):
+                    client.read_config()
+        self.path.write_text(json.dumps(inproc))
+        with mock.patch.dict(os.environ, {client.CONFIG_ENV: ""}), self.assertRaises(client.ConfigError):
+            client.read_config(self.path)   # not the config that the environment names for a test
+
     def read_on(self, host, config):
         """read_config of config as the host names itself (ledger_client.hostname)."""
         self.path.write_text(json.dumps(config))
@@ -175,17 +190,53 @@ class ConfigTests(unittest.TestCase):
 
 class TransportTests(unittest.TestCase):
     def test_a_call_is_a_signed_post_of_the_handler_wire_format(self):
-        service = Service(result={"epoch": 3})
-        self.assertEqual(remote(service).claim_lease("hc:default#t1", "pro-dev"), 3)
+        service = Service(result={"epoch": 3, "replayed": False})
+        self.assertEqual(remote(service).claim_lease("hc:default#t1", "pro-dev", 2, request_id="claim-0001"), 3)
         request, timeout = service.requests[0]
         self.assertEqual((request.full_url, request.get_method()), (URL["control"], "POST"))
         self.assertEqual(json.loads(request.data), {"op": "lease", "v": 1, "controller": "hc:default#t1",
-                                                    "holder": "pro-dev"})
+                                                    "holder": "pro-dev", "expected_epoch": 2,
+                                                    "request_id": "claim-0001"})
         headers = {name.lower(): value for name, value in request.header_items()}
         self.assertIn("Credential=AKIDEXAMPLEKEY01/", headers["authorization"])
         self.assertIn(f"/{REGION}/lambda/aws4_request", headers["authorization"])
         self.assertEqual(headers["x-amz-security-token"], "token-for-tests")
         self.assertLessEqual(timeout, client.TIMEOUT)
+
+    def test_every_claim_names_its_request_and_the_epoch_it_replaces(self):
+        """Review N3 of the M9 service contract: a claim without expected_epoch could take back, when it is resent
+        late, a lease that has moved on. A caller that names no epoch takes the lease at the one the service names."""
+        taken = (409, {"error": "conflict", "reason": "lease_superseded", "current_seq": 4})
+        service = Service([taken, (200, {"result": {"epoch": 5, "replayed": False}})])
+        self.assertEqual(remote(service).claim_lease("hc:default#t1", "pro-dev"), 5)
+        sent = [json.loads(request.data) for request, _timeout in service.requests]
+        self.assertEqual([body["expected_epoch"] for body in sent], [0, 4])
+        for body in sent:
+            self.assertRegex(body["request_id"], r"^[A-Za-z0-9_-]{8,64}$")
+        with self.assertRaises(model.Conflict):   # a caller that names the epoch gets the refusal
+            remote(Service([taken])).claim_lease("hc:default#t1", "pro-dev", 3, request_id="claim-0001")
+        with self.assertRaises(ValueError):   # an id to resend is worth nothing without the epoch
+            remote(Service()).claim_lease("hc:default#t1", "pro-dev", request_id="claim-0001")
+
+    def test_the_operations_of_an_authoritative_service(self):
+        """Plan section 4.1: the requests of record, task_list, live and save, and their functions."""
+        task = "0123456789abcdef"
+        command = {"task_id": task, "request_id": "save-0001", "actor": "hc:default#t1", "lease_epoch": 2,
+                   "expected_seq": 7, "payload": {"source": "update"}}
+        cases = [
+            ("read", {"op": "record", "task_id": task}, lambda ledger: ledger.record(task)),
+            ("read", {"op": "task_list"}, lambda ledger: ledger.task_list()),
+            ("read", {"op": "task_list", "after": task, "limit": 2}, lambda ledger: ledger.task_list(task, 2)),
+            ("read", {"op": "live", "owner": "hc:default#t1"}, lambda ledger: ledger.live("hc:default#t1")),
+            ("control", {"op": "submit", "command": {"type": "save", **command}},
+             lambda ledger: ledger.save(**command)),
+        ]
+        for function, body, call in cases:
+            with self.subTest(body["op"]):
+                service = Service(result={"answer": 1})
+                self.assertEqual(call(remote(service)), {"answer": 1})
+                request, _timeout = service.requests[0]
+                self.assertEqual((request.full_url, json.loads(request.data)), (URL[function], {"v": 1, **body}))
 
     def test_reads_go_to_the_read_function(self):
         service = Service(result={"seq": 4})
