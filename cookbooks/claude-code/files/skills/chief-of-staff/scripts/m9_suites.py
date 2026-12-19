@@ -37,6 +37,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -92,6 +93,8 @@ class Service:
         self.reasons = {}    # why the service refused a fixture -> how often
         self.sessions = {}   # resolved root -> the session_name in its config
         self.prepared = set()
+        self.lock = threading.RLock()   # tests use threads, and the environment belongs to the whole process
+        self.hosts, self.rules = 0, None
 
     # --- which ledgers are converted ---
 
@@ -170,18 +173,25 @@ class Service:
 
     @contextlib.contextmanager
     def one_host(self):
-        """Every controller id but a Mac's belongs to this host while a converted ledger's request is answered."""
+        """Every controller id but a Mac's belongs to this host while a converted ledger's request is answered: from
+        the first of the requests that run at the same time until the last."""
         model, handler = self.core.model, self.handler
-        saved = model.QUALIFIED_ENDPOINT, handler.QUALIFIED_ENDPOINT, handler.Caller.owns
+        with self.lock:
+            self.hosts += 1
+            if self.hosts == 1:
+                rules = self.rules = model.QUALIFIED_ENDPOINT, handler.QUALIFIED_ENDPOINT, handler.Caller.owns
 
-        def owns(caller, controller):
-            return saved[2](caller, controller) if HOST.match(controller) else True
-        model.QUALIFIED_ENDPOINT = handler.QUALIFIED_ENDPOINT = HOST
-        handler.Caller.owns = owns
+                def owns(caller, controller):
+                    return rules[2](caller, controller) if HOST.match(controller) else True
+                model.QUALIFIED_ENDPOINT = handler.QUALIFIED_ENDPOINT = HOST
+                handler.Caller.owns = owns
         try:
             yield
         finally:
-            model.QUALIFIED_ENDPOINT, handler.QUALIFIED_ENDPOINT, handler.Caller.owns = saved
+            with self.lock:
+                self.hosts -= 1
+                if not self.hosts:
+                    model.QUALIFIED_ENDPOINT, handler.QUALIFIED_ENDPOINT, handler.Caller.owns = self.rules
 
     # --- what the tests wrote ---
 
@@ -283,26 +293,34 @@ class Service:
         service, popen = self, subprocess.Popen
 
         def open_store(root=None, *, client_config=None):
-            named = service.ledger_store.default_root() if root is None else root
-            found = service.root_of(named, os.environ) if client_config is None else None
-            if found is None:
-                return service.files_open(root, client_config=client_config)
-            store = service.store(found)
-            service.register(store)
-            return store
+            with service.lock:
+                named = service.ledger_store.default_root() if root is None else root
+                found = service.root_of(named, os.environ) if client_config is None else None
+                if found is None:
+                    return service.files_open(root, client_config=client_config)
+                store = service.store(found)
+                service.register(store)
+                return store
 
         class Popen(popen):
             def __init__(self, args, *rest, env=None, **options):
-                environ = os.environ if env is None else env
+                with service.lock:
+                    env = self.converted(args, env)
+                super().__init__(args, *rest, env=env, **options)
+
+            @staticmethod
+            def converted(args, env):
+                """The environment for a process: with the service of its ledger root, when that is converted."""
+                environ = dict(os.environ) if env is None else env
                 root = None
                 with contextlib.suppress(TypeError, ValueError, OSError):   # not a plain environment: leave it
                     argv = [os.fspath(word) for word in args] if isinstance(args, (list, tuple)) else []
                     named = argv[argv.index("--state-dir") + 1] if "--state-dir" in argv[:-1] else environ.get(ROOT_ENV)
                     root = service.root_of(named, environ) if named and os.path.isdir(named) else None
-                if root is not None:
-                    service.register(service.store(root, argv))
-                    env = {**environ, **service.environment(root)}
-                super().__init__(args, *rest, env=env, **options)
+                if root is None:
+                    return environ
+                service.register(service.store(root, argv))
+                return {**environ, **service.environment(root)}
 
         self.ledger_store.open, subprocess.Popen = open_store, Popen
         import tasks

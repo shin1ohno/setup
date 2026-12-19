@@ -723,6 +723,29 @@ class Fixture(unittest.TestCase):
 """
 
 
+# A suite whose test opens its ledger and starts processes from many threads, as test_inbox does.
+THREADS = """
+import os, subprocess, sys, tempfile, unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import ledger_store
+
+ASK = [sys.executable, "-c", "import os; print(os.environ.get('COS_LEDGER_CONFIG') is not None)"]
+
+class Fixture(unittest.TestCase):
+    def test_threads(self):
+        with tempfile.TemporaryDirectory() as root:
+            def one(index):
+                if index % 4:
+                    return ledger_store.open(Path(root)).backend
+                return subprocess.run(ASK, env={**os.environ, "COS_STATE_DIR": root}, capture_output=True,
+                                      text=True).stdout.strip()
+            with ThreadPoolExecutor(12) as pool:
+                self.assertEqual(set(pool.map(one, range(400))), {"remote", "True"})
+        self.assertIsNone(os.environ.get("COS_LEDGER_CONFIG"))
+"""
+
+
 class SuitesTest(unittest.TestCase):
     """m9_suites.py over a directory with one suite, whose test_backend passes on files only."""
 
@@ -772,6 +795,13 @@ class SuitesTest(unittest.TestCase):
                                               "exempt": []}), (out / "test_fixture.txt").read_text())
         counted = json.loads((out / "test_fixture.json").read_text())["service"]
         self.assertEqual((counted["roots"], counted["registered"]), (0, 0), counted)
+
+    def test_threads_of_a_test_open_one_ledger_and_leave_the_environment_alone(self):
+        (self.suites / "test_fixture.py").write_text(THREADS)
+        for _ in range(2):
+            code, answer, out = self.run_suites("remote-inproc")
+            self.assertEqual((code, answer["passed"], answer["failed"]), (0, 1, []),
+                             (out / "test_fixture.txt").read_text())
 
     def test_an_exemption_needs_a_reason_and_still_runs_on_files(self):
         name = "test_fixture.Fixture.test_backend"
