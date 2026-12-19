@@ -253,19 +253,24 @@ def watched_attempts(store, owner):
     7.2), the task records come from the read function through the read cache that the change feed keeps
     current (one `changes` request per poll when nothing changed), only owner's are parsed
     (pr_gate.matching_tasks), and feed-<controller>.json in the client state records the source, with stale: true
-    when the files had to answer. Otherwise, and whenever the service cannot answer, the files are scanned as
-    before. `status` never calls this: the hooks run it and must not wait on the network. A client config that
-    turns unreadable or invalid while the watcher runs leaves it on the files, as before M7 (the other commands
-    report the bad config)."""
+    when the files had to answer. Otherwise, and whenever the service cannot answer or pr_gate.py cannot be used
+    (the sweep reports that after the wake line), the files are scanned as before. `status` never calls this: the
+    hooks run it and must not wait on the network. A client config that turns unreadable or invalid while the
+    watcher runs leaves it on the files, as before M7 (the other commands report the bad config)."""
     try:
         reads = ledger_store.remote_reads(store.root) if type(store) is ledger_store.FileStore else None
     except (ledger_store.ConfigError, OSError):
         reads = None
     if reads is None:
         return live_attempts(store, owner)
-    gate = pr_gate_module()
     try:
-        rows = gate.matching_tasks(store, reads, "watch", gate.owner_text(owner))
+        gate = pr_gate_module()
+        matching_tasks, needle = gate.matching_tasks, gate.owner_text(owner)
+    except Exception:  # noqa: BLE001 - a broken or older pr_gate.py must not cost the wake line
+        reads.record_feed(owner)
+        return live_attempts(store, owner)
+    try:
+        rows = matching_tasks(store, reads, "watch", needle)
         items = [item for item in (live_item(task, name) for name, task in rows)
                  if item is not None and item["owner"] == owner]
     except reads.Fallback:
@@ -570,7 +575,10 @@ def wait(args):
             reported = store.read_watcher(seen_name(owner), [])
             reported = [r for r in reported if isinstance(r, dict)] if isinstance(reported, list) else []
             for item in items:
-                wake = file_wake(store, item, seen_inbox.setdefault(item["task"], set()), box)
+                seen = seen_inbox.setdefault(item["task"], set())
+                if has_new_file(store, item, seen) and file_item(store, item["task"]) != item:
+                    continue   # retried since items were read: check_files has the ledger read again within a second
+                wake = file_wake(store, item, seen, box)
                 if wake:
                     print("wake: " + wake)
                     return 0
