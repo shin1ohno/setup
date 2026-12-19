@@ -602,7 +602,8 @@ def parser(only=None):
     restore.add_argument('--hc-session',required=True,type=nonempty)
     restore.add_argument('--group-key',required=True,type=nonempty)
     restore.add_argument('--generation',required=True,type=positive)
-    settle_group=sub.add_parser('group-settle',help='Settle an ambiguous owned generation that native readback shows was never created')
+    settle_group=sub.add_parser('group-settle',help='Settle an ambiguous owned generation, or (--allocation-id) a '
+                                'creating member, that native readback shows was never created')
     settle_group.add_argument('--owner',required=True,type=nonempty)
     settle_route=settle_group.add_mutually_exclusive_group(required=True)
     settle_route.add_argument('--herdr-session',type=nonempty)
@@ -611,6 +612,8 @@ def parser(only=None):
     settle_group.add_argument('--group-key',required=True,type=nonempty)
     settle_group.add_argument('--generation',required=True,type=positive)
     settle_group.add_argument('--evidence',required=True,type=Path)
+    settle_group.add_argument('--allocation-id',type=nonempty,
+                              help='settle this creating auto-v1 hc worker member of a ready generation')
     inbox = sub.add_parser("inbox", help="Read-only: unread worker inbox messages of the current attempt")
     ack = sub.add_parser("inbox-ack", help="Move one inbox message to inbox/read/ after acting on it")
     pr = sub.add_parser("pr", help="Record a GitHub pull request URL on the task (no network)")
@@ -3202,6 +3205,8 @@ def run(args, root):
     if args.command == 'group-restore':
         return placement.restore_group(root, args)
     if args.command == 'group-settle':
+        if args.allocation_id:
+            return placement.settle_creating_member(root, args)
         return placement.settle_ambiguous_group(root,args)
     if args.command == "prs":
         return list_prs(root, args.owner)
