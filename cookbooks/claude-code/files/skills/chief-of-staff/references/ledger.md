@@ -169,6 +169,8 @@ The default `list` includes unreported terminal results; call `reported` (it
 clears `report_pending`) only after delivering the update. Earlier status
 updates do not hide a later accepted result.
 
+`list --owner` opens only that owner's task files while `<state-dir>/.owner-index` (a disposable index that `list` makes and every task save extends) matches an `lstat` of every `task.json`; otherwise it reads the whole ledger.
+
 `list --brief` prints only `id`, `topic`, `state`, `owner`, `linear`,
 `updated_at`, `report_pending`, `waiting_on` and `max_attempts` of each task, in
 place of the whole records; `waivers` is the same. Use `show <task-id>` for the

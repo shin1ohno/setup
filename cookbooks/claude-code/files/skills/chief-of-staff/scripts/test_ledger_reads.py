@@ -219,6 +219,15 @@ def settle(client_state, seconds=20):
         time.sleep(0.02)
 
 
+def without_index(root):
+    """Keep `list` from making an owner index under root, so that it is a remote read: these cases are about what
+    that does when the index does not decide the answer (test_owner_index.py has the index)."""
+    index = Path(root) / ".owner-index"
+    if not index.is_dir():
+        index.unlink(missing_ok=True)
+        index.mkdir()
+
+
 READ_COMMANDS = (["list", "--owner", OWNER], ["list", "--owner", OWNER, "--all"], ["prs", "--owner", OWNER],
                  ["linear-audit", "--owner", OWNER])
 
@@ -228,6 +237,7 @@ class ParityTest(unittest.TestCase):
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory()
         cls.ledger = build_ledger(Path(cls.directory.name) / "ledger")
+        without_index(cls.ledger.root)
 
     @classmethod
     def tearDownClass(cls):
@@ -389,6 +399,7 @@ class Copy:
         shutil.copytree(source.base, base, symlinks=True)
         self.base, self.scripts = Path(base), Path(scripts)
         self.root, self.client_state = self.base / "state", self.base / "client-state"
+        without_index(self.root)
         self.config = self.base / "client-config.json"
         self.fail_flag = self.base / "fail"
         config = json.loads(self.config.read_text())
@@ -841,6 +852,7 @@ class LatencyTest(unittest.TestCase):
     def test_list_p95_warm_under_300_ms(self):
         base = private_tmp(self)
         ledger = build_ledger(base / "ledger")
+        without_index(ledger.root)
         template = json.loads(sorted(ledger.root.glob("*/task.json"))[-1].read_text())
         service = Service(ledger.base, ledger.root)
         service.store = ledger.service
