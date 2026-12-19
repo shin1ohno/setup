@@ -1291,7 +1291,7 @@ class HelperAuthorization:
         self.delegated, self.native_calls = delegated, 0
 
     def recheck(self):
-        task = json.loads(read_bytes(Path(self.root)/self.task_id/'task.json'))
+        task = ledger_task(self.root, self.task_id)
         attempt = task['attempts'][-1]
         if (task['owner'] != self.owner or owner_epoch(task) != self.epoch
                 or attempt['number'] != self.attempt or attempt['nonce'] != self.nonce):
@@ -2479,6 +2479,16 @@ def validate_record(root, backend, record):
     return response
 
 
+def ledger_task(root, task_id):
+    """The task as the ledger has it now, for a check just before a step that cannot be undone: from the service where
+    that is authoritative (task.json is its export and may be behind), else from task.json."""
+    import tasks
+    store = tasks.ledger_at(root)
+    if tasks.service_authoritative(store):
+        return store.read_task(task_id)
+    return json.loads(read_bytes(Path(root) / task_id / 'task.json'))
+
+
 def _task_records(root):
     """The bytes of each file Path(root).glob('*/task.json') yields, read with fewer system calls.
 
@@ -2524,13 +2534,14 @@ def controller_spaces(root, backend, inventory, quick=False):
 
     quick (tasks.py retirable's prune check, run on every status) reads the same files through
     _task_records instead of read_bytes, and parses every one the same way, so the answer is the
-    same; only a record replaced while it is read is not refused.
+    same; only a record replaced while it is read is not refused. An authoritative service is asked instead.
     """
+    import tasks
     controllers = {backend.controller} if backend.controller else set()
     records = _task_records(root) if quick else (read_bytes(path) for path in Path(root).glob('*/task.json'))
+    store = tasks.ledger_at(root)
     host = owner_host()
-    for data in records:
-        task = json.loads(data)
+    for task in store.iter_tasks() if tasks.service_authoritative(store) else map(json.loads, records):
         owner = task.get('owner', '')
         if host is not None:   # M11: only this host's own controllers are local; another host's id is skipped
             try:
@@ -3711,7 +3722,7 @@ def recover_hc_start(root, task):
     else:
         raise ValueError('recovery terminal is neither live nor an unpublished finished terminal')
     def recheck_ledger():
-        current = json.loads(read_bytes(Path(root) / task['id'] / 'task.json'))
+        current = ledger_task(root, task['id'])
         latest = (current.get('attempts') or [{}])[-1]
         if (current.get('owner') != task['owner'] or owner_epoch(current) != owner_epoch(task)
                 or latest.get('number') != attempt['number'] or latest.get('nonce') != attempt['nonce']
@@ -3797,7 +3808,7 @@ def recover_hc_start(root, task):
 def recheck_dispatch(root, original, attempt, args):
     """Re-read current ledger authority immediately before a native mutation."""
     import quota
-    current = json.loads(read_bytes(Path(root) / original['id'] / 'task.json'))
+    current = ledger_task(root, original['id'])
     if current.get('owner') != original.get('owner') or owner_epoch(current) != owner_epoch(original):
         raise ValueError('dispatch owner or epoch changed')
     attempts = current.get('attempts') or []
@@ -5443,7 +5454,7 @@ def record_helper_observation(root,helper):
 
 
 def ledger_reconciled(root,member):
-    task=json.loads(read_bytes(Path(root)/member['task_id']/'task.json'))
+    task=ledger_task(root,member['task_id'])
     matches=[a for a in task['attempts'] if a['number']==member['attempt']]
     if len(matches)!=1: raise ValueError('displaced member has no unique ledger attempt')
     attempt=matches[0]

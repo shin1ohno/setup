@@ -94,9 +94,10 @@ if ask.get("world"):
     placement.native = native
 sys.exit(tasks.main(sys.argv[2:]))
 '''
-# Another host hands the task to B, straight through the store: argv is the scripts directory, the root and the task.
+# Another host hands the task to a new owner, straight through the store. argv: the scripts directory, its ledger root,
+# the task, the new owner, and the task.json of the first host, which must not change by this.
 HAND_OVER = r'''
-import sys
+import json, sys
 sys.path.insert(0, sys.argv[1])
 import ledger_store
 store = ledger_store.open(sys.argv[2])
@@ -111,6 +112,7 @@ task["owner"] = other
 task["history"].append({"at": task["updated_at"], "state": task["state"], "note": "Owner handoff: other host",
                         "evidence": [], "handoff": {"from": owner, "to": other}})
 store.save_task(task)
+assert json.load(open(sys.argv[5]))["owner"] == owner
 '''
 
 
@@ -310,10 +312,10 @@ class TwoControllerTest(AuthorityCase):
     def handoff(self):
         return "handoff", self.task, "--owner", A, "--to", B, "--note", "B takes it"
 
-    def assert_one_won(self, answers, won, lost):
+    def assert_one_won(self, answers, won, lost, reason="conflict"):
         (code, body, after_first), (lost_code, lost_body, after_second) = answers
         self.assertEqual(code, 0, body)
-        self.refused((lost_code, lost_body), "conflict")
+        self.refused((lost_code, lost_body), reason)
         self.assertEqual(after_first, after_second, "the loser left task.json alone")
         self.assert_exported(self.one, self.task)
         self.assertIn(won, notes(self.one.exported(self.task)))
@@ -326,7 +328,8 @@ class TwoControllerTest(AuthorityCase):
         self.assertEqual(notes(self.one.exported(self.task))[-2:], ["first", "Reported to user: again"])
 
     def test_an_update_after_a_handoff_loses(self):
-        self.assert_one_won(self.race(self.handoff(), self.update("late")), "Owner handoff: B takes it", "late")
+        self.assert_one_won(self.race(self.handoff(), self.update("late")), "Owner handoff: B takes it", "late",
+                            "this task's verified controller owner")
         self.assertEqual(self.one.exported(self.task)["owner"], B)
 
     def test_a_handoff_after_an_update_loses(self):
@@ -509,6 +512,21 @@ class LeaseTest(AuthorityCase):
         self.assertEqual(self.note(self.one, "late")[0], 1)
         self.assertEqual(self.one.epoch(B), 1)
 
+    def test_a_push_through_the_service_is_exported_here_too(self):
+        """takeover.py --via-service, which a cross-host move will use, on a host whose ledger is the service's."""
+        self.one.settings["cross_host"] = True
+        self.one.remote()
+        code, claimed = self.one.as_(B).takeover("--via-service", "--claim-lease", "--to", B)
+        self.assertEqual((code, claimed.get("epoch")), (0, 1), claimed)
+        code, moved = self.one.as_(A).takeover("--via-service", "--from", A, "--to", B, "--note", "B stands in")
+        self.assertEqual((code, moved.get("moved")), (0, 1), moved)
+        self.assertEqual(self.one.exported(self.task)["owner"], B)
+        self.assert_exported(self.one, self.task)
+        self.assertEqual(self.note(self.one, "mine now", B)[0], 0)
+        # The pusher's own lease is the one it holds here, so it goes on with its other tasks.
+        other = self.one.new()
+        self.assertEqual(self.one.served(other)[0]["owner"], A)
+
     def test_a_takeover_of_nothing_takes_no_lease(self):
         self.one.ok("update", self.task, "--owner", A, "--state", "cancelled", "--note", "Owner withdrew")
         self.assertEqual(self.note(self.one, "cancelled")[0], 0)
@@ -542,10 +560,9 @@ class DispatchTest(AuthorityCase):
         task = self.reserved()
         two = self.other_host()
         intrude = ["/usr/bin/env", "-i", *(f"{name}={value}" for name, value in two.env.items()), sys.executable,
-                   "-c", HAND_OVER, str(HERE), str(two.root), task, B]
+                   "-c", HAND_OVER, str(HERE), str(two.root), task, B, str(self.one.export(task))]
         code, answer, created = self.open(task, intrude=intrude)
         self.assertEqual(self.one.served(task)[0]["owner"], B)      # it was handed over while the command ran
-        self.assertEqual(self.one.exported(task)["owner"], A)       # and task.json here still names A
         self.assertEqual(created, [], "nothing is created for a task that is no longer this controller's")
         self.refused((code, answer), "dispatch owner or epoch changed")
 

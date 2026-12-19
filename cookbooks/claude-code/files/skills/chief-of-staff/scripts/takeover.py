@@ -39,9 +39,16 @@ a live controller pushes its own tasks, and the move would supersede its service
 sibling's tasks move only once its terminal has finished or is gone. Handoffs are paced (--pace, 2 per
 second by default; design 8.4, D9). An expired base session (`aws login` lasts 12 hours) stops the run before
 anything moves, with the re-login hint.
+
+Authoritative service (M9, client config backend "remote"): a controller writes only while it holds its lease in the
+service. A takeover claims --from's lease for --to, so a late command of --from is refused ("lease_superseded")
+instead of undoing the move, and renews --to's own. It moves nothing when the service does not answer. A controller
+that was taken over never gets its lease back by itself: it takes its work back with takeover.py, or, for tasks it
+still owns, runs `takeover.py --via-service --claim-lease --to <itself>`, which needs no "cross_host" there.
 """
 
 import argparse
+import contextlib
 from datetime import datetime, timezone
 import json
 import os
@@ -90,12 +97,45 @@ HANDOFF_FIELDS = ("quota_policy", "quota_selection", "quota_selection_history", 
                   "hc_start_reconciliations", "interruption_inspections")
 
 
+CLAIMS = 5                   # tries to claim a lease that others claim at the same time
+
+
 class Refused(Exception):
     """The takeover cannot start or cannot continue; the message says why."""
 
 
 def state_root():
     return ledger_store.default_root()
+
+
+def open_store():
+    """This host's ledger store, or Refused for a client config that this build does not run."""
+    try:
+        return ledger_store.open(state_root())
+    except ledger_store.ConfigError as error:
+        raise Refused(str(error)) from None
+
+
+def service_authoritative(store):
+    """Whether the ledger service holds the task records and task.json is their export (remote_store.py)."""
+    return getattr(store, "backend", None) == "remote"
+
+
+def take_lease(store, controller, holder):
+    """Claim controller's lease for holder, at whatever epoch it is now, and return the new epoch. The caller has
+    verified that holder may: this locks out whoever held the lease before."""
+    epoch = 0
+    try:
+        for _ in range(CLAIMS):
+            try:
+                return store.claim_lease(controller, epoch, holder=holder)
+            except ValueError as error:
+                if getattr(error, "reason", None) != "lease_superseded":
+                    raise
+                epoch = error.current_seq
+    except (OSError, ValueError) as error:
+        raise _service_error(error, f"claiming the service lease of {controller}") from None
+    raise Refused(f"the service lease of {controller} was claimed by others {CLAIMS} times; run takeover.py again")
 
 
 def run_json(argv, timeout):
@@ -283,14 +323,15 @@ def _service_error(error, what):
     return Refused(f"{what}: {type(error).__name__}: {error}")
 
 
-def service_context(timeout):
-    """(client, config, session, host qualifier, verified caller) for --via-service, or Refused."""
+def service_context(timeout, local=False):
+    """(client, config, session, host qualifier, verified caller) for --via-service, or Refused. local: the run stays
+    on this host, so it does not need "cross_host"."""
     client = _sibling("ledger_client")
     try:
         config = client.read_config()
     except client.ConfigError as error:
         raise Refused(str(error)) from None
-    if config.get("cross_host") is not True:
+    if config.get("cross_host") is not True and not local:
         raise Refused("cross-host handoff is off on this host: the ledger client config has no "
                       "\"cross_host\": true (M11; set it only where the service is authoritative for the "
                       "tasks that move, design 13 M9)")
@@ -326,11 +367,16 @@ def open_service(client, config):
 
 
 def claim_service_lease(args):
-    client, config, session, _host, caller = service_context(args.timeout)
+    store = open_store()
+    here = service_authoritative(store)
+    client, config, session, _host, caller = service_context(args.timeout, local=here)
     if caller != args.target:
         raise Refused(f"caller {caller} is not --to {args.target}")
     if session_of(args.target) != session:
         raise Refused(f"--to {args.target} belongs to session {session_of(args.target)}, not this host ({session})")
+    if here:   # through the store, which keeps the epoch for this host's later commands
+        epoch = take_lease(store, args.target, args.target)
+        return {"via_service": True, "claimed": args.target, "epoch": epoch, "session": session}
     remote = open_service(client, config)
     try:
         epoch = remote.claim_lease(args.target, holder="takeover.py --claim-lease")
@@ -398,7 +444,8 @@ def service_takeover(args):
               for item in listed
               if item.get("state") not in TERMINAL or (args.include_report_pending and item.get("report_pending"))]
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    store = ledger_store.open(state_root())
+    store = open_store()
+    here = service_authoritative(store)
     out = Path(args.out).expanduser() if args.out else store.root_path(f"takeover-{stamp}")
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     kind = "dry-run" if args.dry_run else "run"
@@ -409,8 +456,12 @@ def service_takeover(args):
     if not args.dry_run:
         try:
             try:
-                if moving:   # the kernel checks the actor's lease; claiming it renews this controller's own
+                if moving and here:   # through the store, which keeps the epoch for this host's later commands
+                    epoch = take_lease(store, args.source, caller)
+                elif moving:   # the kernel checks the actor's lease; claiming it renews this controller's own
                     epoch = remote.claim_lease(args.source, holder="takeover.py --via-service")
+            except Refused:
+                raise
             except Exception as error:
                 raise _service_error(error, f"claiming the service lease of {args.source}") from None
             for index, item in enumerate(moving):
@@ -428,6 +479,11 @@ def service_takeover(args):
                     break
                 receipts.append({"id": item["id"], "owner": args.target, "seq": result.get("seq"),
                                  "request_id": command["request_id"], "replayed": result.get("replayed")})
+                if here:
+                    # The read under the lock writes task.json again. The move stands also when that fails: the next
+                    # command that reads the task does the same.
+                    with contextlib.suppress(OSError, ValueError), store.lock():
+                        store.read_task(item["id"])
         except Refused as error:
             failure = {"id": None, "error": str(error)}
         finally:
@@ -435,7 +491,8 @@ def service_takeover(args):
             write_json(receipts_file, {
                 "via_service": True, "from": args.source, "to": args.target, "note": args.note,
                 "session": session, "lease_epoch": epoch, "moved": receipts, "failure": failure,
-                "files_ledger": "unchanged (the service carries the move; design 13 M9)",
+                "files_ledger": ("the moved tasks were exported" if here
+                                 else "unchanged (the service carries the move; design 13 M9)"),
                 "not_moved": [item["id"] for item in moving if item["id"] not in done]})
     states = {}
     for item in moving:
@@ -457,11 +514,15 @@ def takeover(args):
         raise Refused(f"caller {caller} is not --to {args.target}")
     if args.source == args.target and not args.dry_run:
         raise Refused("--from and --to are the same owner")
-    store = ledger_store.open(state_root())
+    store = open_store()
     root = store.root
     due = retirement_due(args.source, args.target, root, args.timeout) if args.include_retirement_due else []
     listing = ("list", "--owner", args.source) + (("--all",) if due else ())
-    listed = ledger(args.timeout, *listing)["tasks"]
+    answer = ledger(args.timeout, *listing)
+    if answer.get("stale"):
+        raise Refused(f"the list of {args.source}'s tasks is stale, and only the ledger service can say what moves: "
+                      f"{answer.get('stale_reason')}")
+    listed = answer["tasks"]
     moving = [summary(root, task) for task in selected(listed, args.include_report_pending, due)]
     # Each run writes its own files, so a rerun after a failure keeps the earlier record.
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -471,13 +532,20 @@ def takeover(args):
     moved_file = out / f"moved-{kind}-{stamp}.json"
     receipts_file = None if args.dry_run else out / f"receipts-{stamp}.json"
     write_json(moved_file, moving)
-    receipts, failure = [], None
+    receipts, failure, holder = [], None, ()
     if not args.dry_run:
         try:
-            for item in moving:
+            if moving and service_authoritative(store):
+                try:
+                    take_lease(store, args.source, args.target)
+                    take_lease(store, args.target, args.target)
+                    holder = ("--lease-holder", args.target)
+                except Refused as error:
+                    failure = {"id": None, "error": str(error)}
+            for item in () if failure else moving:
                 try:
                     result = ledger(args.timeout, "handoff", item["id"], "--owner", args.source,
-                                    "--to", args.target, "--note", args.note)
+                                    "--to", args.target, "--note", args.note, *holder)
                     inherited = summary(root, result['task'])
                     receipt = {"id": item["id"], "owner": result["task"]["owner"],
                                      "at": result["task"]["history"][-1]["at"],
