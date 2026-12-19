@@ -152,6 +152,15 @@ class AnswerTests(IndexCase):
         self.assertEqual((self.root / INDEX).stat().st_mode & 0o777, 0o600)
         self.assert_lists()
 
+    def test_a_left_temporary_file_does_not_give_the_index_its_mode(self):
+        left = self.root / (INDEX + ".tmp")
+        left.write_bytes(b"left by a killed list")
+        left.chmod(0o666)
+        self.settle()
+        self.assertEqual((self.root / INDEX).stat().st_mode & 0o777, 0o600)
+        self.assertFalse(left.exists())
+        self.assert_lists()
+
     def test_a_task_given_to_an_owner_by_another_process(self):
         for in_place in (False, True):
             owners = iter(OWNERS * 4)   # another owner each time, the asking one among them

@@ -631,6 +631,7 @@ class FileStore:
                                  os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
             try:
                 with os.fdopen(descriptor, "wb") as stream:
+                    os.fchmod(descriptor, 0o600)   # O_CREAT leaves the mode of a file that was there
                     stream.write(b"\n".join(lines) + b"\n")
                 os.replace(temporary, self.root / OWNER_INDEX)
             finally:
