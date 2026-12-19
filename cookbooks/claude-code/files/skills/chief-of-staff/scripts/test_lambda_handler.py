@@ -285,6 +285,21 @@ class HandlerCases:
         self.assertEqual((again["seq"], again["replayed"], again["response"]), (seq + 1, True, saved["response"]))
         self.assertEqual(self.ok("read", READER_ARN, {"op": "task", "task_id": TASK}), second)
 
+    def test_a_save_that_breaks_a_rule_of_the_commands_is_422_and_changes_nothing(self):
+        self.lease()
+        first = self.task_json()
+        seq = self.ok("control", CONTROLLER_ARN, self.save(None, first, expected=0))["seq"]
+        attempts = [{"number": n, "nonce": "1" * 16, "pane": None} for n in (1, 2)]
+        for number, (name, after) in enumerate({
+                "two attempts at once": {**first, "state": "starting", "attempts": attempts},
+                "a new owner without a lease": {**first, "owner": OWNER + "9"}}.items()):
+            with self.subTest(name):
+                status, payload, _ = self.call("control", CONTROLLER_ARN, self.save(
+                    first, after, expected=seq, request=f"save-100{number}"))
+                self.assertEqual((status, payload["error"]), (422, "rejected"))
+        self.assertEqual(self.ok("read", READER_ARN, {"op": "record", "task_id": TASK})["seq"], seq)
+        self.assertEqual(self.ok("read", READER_ARN, {"op": "task", "task_id": TASK}), first)
+
     def test_save_runs_only_for_the_owning_controller_session(self):
         self.lease()
         body = self.save(None, self.task_json(), expected=0)
@@ -342,8 +357,10 @@ class HandlerCases:
         self.assertEqual(first, {"tasks": ids[:2], "next": ids[1]})
         self.assertEqual(self.ok("read", READER_ARN, {"op": "task_list", "limit": 2, "after": first["next"]}),
                          {"tasks": ids[2:], "next": None})
-        self.assertEqual(self.ok("read", READER_ARN, {"op": "task_list", "after": "x" * 128, "limit": 1000}),
-                         {"tasks": [], "next": None})
+        for after in ("x" * 128, "\U0010ffff\U0010ffff", "\U0010ffff" * 32):
+            with self.subTest(after=ascii(after)):
+                self.assertEqual(self.ok("read", READER_ARN, {"op": "task_list", "after": after, "limit": 1000}),
+                                 {"tasks": [], "next": None})
 
     def test_task_list_refuses_arguments_outside_the_contract(self):
         for bad in ({"limit": 0}, {"limit": 1001}, {"limit": -1}, {"limit": "5"}, {"limit": True}, {"limit": 1.0},

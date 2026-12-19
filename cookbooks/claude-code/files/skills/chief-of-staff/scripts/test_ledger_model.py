@@ -126,7 +126,8 @@ class InvariantTests(unittest.TestCase):
         self.assertIsNotNone(model.transition_violation("observe", {"state": "running"}, {"state": "retry"}))
 
     def test_save_transition_predicate(self):
-        one, two = {"attempts": [{"number": 1}]}, {"attempts": [{"number": 1}, {"number": 2}]}
+        one = {"attempts": [{"number": 1}], "max_attempts": 3}
+        two = {"attempts": [{"number": 1}, {"number": 2}], "max_attempts": 3}
         for old, targets in model.TRANSITIONS.items():
             for new in model.TRANSITIONS:
                 message = model.save_violation({"state": old, **one}, {"state": new, **one})
@@ -137,6 +138,40 @@ class InvariantTests(unittest.TestCase):
         self.assertIsNotNone(model.save_violation({"state": "lost", **one}, {"state": "running", **one}))
         self.assertIsNone(model.save_violation({}, {"state": "queued"}))
         self.assertIsNotNone(model.save_violation({}, {"state": "running"}))
+
+    def test_save_attempts_and_acceptance_predicates(self):
+        def task(state, numbers, **fields):
+            return {"state": state, "max_attempts": 3, "attempts": [{"number": n} for n in numbers], "history": [], **fields}
+
+        for old, new in ((task("retry", [1, 2]), task("retry", [1])), (task("retry", [1, 2]), task("retry", [1, 3])),
+                         (task("needs-user", [1]), task("starting", [1, 2, 3])),
+                         (task("starting", [1]), task("starting", [1, 2])),
+                         (task("retry", [1, 2, 3]), task("starting", [1, 2, 3, 4])),
+                         ({}, task("queued", [1]))):
+            with self.subTest(old=old, new=new):
+                self.assertIsNotNone(model.save_violation(old, new))
+        self.assertIsNone(model.save_violation(task("needs-user", [1]), task("starting", [1, 2])))
+        self.assertIsNone(model.save_violation(task("needs-user", [1]), task("starting", [1])))
+        strict = {"contract": "envelope-v1"}
+        self.assertIsNotNone(model.save_violation(task("reviewing", [1], **strict), task("accepted", [1], **strict)))
+        self.assertIsNone(model.save_violation(task("reviewing", [1], contract="legacy"),
+                                               task("accepted", [1], contract="legacy")))
+
+    def test_read_only_review_is_judged_as_tasks_py_does(self):
+        import tasks_impl
+        topics = ("Code review of X", "re-review", "SH1-12 codex review", "Build the review tool", "", "merge gate 3")
+        reasons = ("review again", 'Row: routing row "independent review"', "fix", None)
+        judged = set()
+        for mode in ("repository_read", "repository_write", None):
+            for kind in (None, "review", "build"):
+                for topic in topics:
+                    for reason in reasons:
+                        task = {"workspace_mode": mode, "task_kind": kind, "topic": topic, "attempts": [{"reason": reason}]}
+                        with self.subTest(task):
+                            expected = tasks_impl.is_read_only_review_task(task)
+                            self.assertEqual(model.is_read_only_review_task(task), expected)
+                            judged.add(expected)
+        self.assertEqual(judged, {True, False})
 
     def test_attempts_predicate(self):
         one = {"attempts": [{"number": 1}]}

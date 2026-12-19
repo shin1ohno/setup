@@ -62,6 +62,23 @@ class RaceStore:
         return self.inner.transact(ops, token)
 
 
+class ReadRaceStore:
+    """Runs a competing writer just after the first query has read its rows."""
+
+    def __init__(self, inner, competitor):
+        self.inner, self.competitor, self.fired = inner, competitor, False
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def query(self, *args, **kwargs):
+        rows = self.inner.query(*args, **kwargs)
+        if not self.fired:
+            self.fired = True
+            self.competitor()
+        return rows
+
+
 def tid(number):
     return f"{number:016x}"
 
@@ -794,12 +811,207 @@ class ConformanceCases:
                                               "created_at": "2026-12-20T00:00:00+00:00"}]
             after = next_state(before, "starting", attempts=attempts)
             with self.subTest(old=old):
-                if old in model.RESERVE_FROM | {"starting"}:
+                if old in model.RESERVE_FROM:
                     self.save(before, after, 2)
                     self.assertEqual(self.ledger.head(tid(number))["attempts_n"], 2)
                 else:
                     with self.assertRaises(Rejected):
                         self.save(before, after, 2)
+
+    def test_a_save_neither_drops_renumbers_duplicates_nor_over_adds_attempts(self):
+        def row(number):
+            return {"number": number, "nonce": f"{number:016x}", "pane": None, "created_at": "2026-12-20T00:00:00+00:00"}
+
+        number = 0x320
+        one, two = [row(1)], [row(1), row(2)]
+        refused = [   # (name, state, attempts held, state after, attempts after, max_attempts)
+            ("drop the last", "retry", two, "retry", one, 3),
+            ("drop the first", "retry", two, "retry", [row(2)], 3),
+            ("drop one while reserving", "retry", two, "starting", one, 3),
+            ("renumber", "retry", two, "retry", [row(1), row(3)], 3),
+            ("reorder", "retry", two, "retry", [row(2), row(1)], 3),
+            ("reserve a number twice", "retry", two, "starting", [*two, row(2)], 3),
+            ("skip a number", "retry", two, "starting", [*two, row(4)], 4),
+            ("two in one reservation", "needs-user", one, "starting", [*one, row(2), row(3)], 3),
+            ("three over a budget of two", "needs-user", one, "starting", [*one, row(2), row(3), row(4)], 2),
+            ("one over the budget", "retry", two, "starting", [*two, row(3)], 2),
+            ("add without a reservation", "running", one, "running", two, 3),
+            ("add while starting", "starting", one, "starting", two, 3),
+            ("add beside another step", "running", one, "retry", two, 3)]
+        for name, old, held, new, kept, budget in refused:
+            number += 1
+            before = base_task(tid(number), old, max_attempts=budget)
+            before["attempts"] = held
+            self.seed(before)
+            with self.subTest(name), self.assertRaises(Rejected):
+                self.save(before, next_state(before, new, attempts=kept), 2)
+            self.assertEqual(self.held(tid(number)), (before, 2))
+        with self.assertRaises(Rejected):
+            self.save(None, {**base_task(tid(0x340)), "attempts": one}, 0)   # `new` reserves nothing
+        self.assertIsNone(self.ledger.head(tid(0x340)))
+        # An attempt's own fields stay writable, and the reservation that fills the budget commits.
+        before = base_task(tid(0x341), "retry", max_attempts=2)
+        before["attempts"] = one
+        self.seed(before)
+        noted = next_state(before, attempts=[{**row(1), "observed_model": "m"}])
+        self.save(before, noted, 2)
+        reserved = next_state(noted, "starting", attempts=[*noted["attempts"], row(2)])
+        self.save(noted, reserved, 3)
+        self.assertEqual(self.held(tid(0x341)), (reserved, 4))
+
+    def reviewed(self, number, **fields):
+        """A stored envelope-v1 task in review whose envelope passes and whose last check covers it."""
+        task = base_task(tid(number), "reviewing", attempts=1, contract="envelope-v1")
+        task["envelope"] = {"status": "done", "criteria": [{"criterion": "a", "status": "pass"}]}
+        task["envelope_receipt"] = "r" * 32
+        task["attempts"][0]["checks"] = [
+            {"id": "c1", "exit_status": 1, "passed": False, "envelope_receipt": "r" * 32},
+            {"id": "c2", "exit_status": 0, "passed": True, "envelope_receipt": "r" * 32}]
+        task.update(fields)
+        task = {key: value for key, value in task.items() if value is not None}
+        self.seed(task)
+        return task
+
+    def test_a_save_accepts_an_envelope_v1_task_only_as_the_accepted_command_does(self):
+        def checks(*rows):
+            return [{"number": 1, "nonce": "1" * 16, "pane": "w5:p5", "created_at": "2026-12-01T00:00:00+00:00",
+                     "checks": [{"id": f"c{n}", "exit_status": code, "passed": code == 0, "envelope_receipt": receipt}
+                                for n, (code, receipt) in enumerate(rows)]}]
+
+        receipt = "r" * 32
+        refused = {
+            "no envelope": {"envelope": None},
+            "empty envelope": {"envelope": {}},
+            "envelope not done": {"envelope": {"status": "failed", "criteria": [{"criterion": "a", "status": "pass"}]}},
+            "criterion not passed": {"envelope": {"status": "done", "criteria": [{"criterion": "a", "status": "fail"}]}},
+            "no check": {"attempts": checks()},
+            "last check failed": {"attempts": checks((0, receipt), (1, receipt))},
+            "check of an earlier envelope": {"attempts": checks((0, "q" * 32))},
+            "no receipt": {"envelope_receipt": None}}
+        for number, (name, fields) in enumerate(refused.items(), 0x350):
+            before = self.reviewed(number, **fields)
+            with self.subTest(name), self.assertRaises(Rejected):
+                self.save(before, next_state(before, "accepted"), 2)
+            self.assertEqual(self.held(tid(number)), (before, 2))
+        before = self.reviewed(0x360, envelope=None)
+        with self.assertRaises(Rejected):   # nor by leaving the contract in the same write
+            self.save(before, next_state(before, "accepted", contract="legacy"), 2)
+        before = self.reviewed(0x361)
+        after = next_state(before, "accepted")
+        self.save(before, after, 2)
+        self.assertEqual(self.held(tid(0x361)), (after, 3))
+
+    def test_a_save_accepts_a_failed_envelope_only_with_the_owner_waiver_it_records(self):
+        failed = {"status": "failed", "criteria": [{"criterion": "a", "status": "fail"}]}
+        waiver = {"owner": OWNER, "reason": "good enough", "acceptance": ["a"], "envelope": failed}
+        for number, envelope, waived in ((0x370, failed, True), (0x371, None, False)):
+            before = self.reviewed(number, envelope=envelope)
+            after = next_state(before, "accepted")
+            after["history"][-1]["owner_waiver"] = waiver
+            with self.subTest(envelope=envelope):
+                if waived:
+                    self.save(before, after, 2)
+                    self.assertEqual(self.held(tid(number)), (after, 3))
+                else:   # the accepted command needs a received envelope even with a waiver
+                    with self.assertRaises(Rejected):
+                        self.save(before, after, 2)
+        # A waiver recorded by an earlier entry does not cover this acceptance.
+        stored = base_task(tid(0x372), "reviewing", attempts=1, contract="envelope-v1", envelope=failed)
+        stored["history"][-1]["owner_waiver"] = waiver
+        self.seed(stored)
+        with self.assertRaises(Rejected):
+            self.save(stored, next_state(stored, "accepted"), 2)
+
+    def test_a_save_accepts_a_read_only_review_without_a_check(self):
+        attempt = {"number": 1, "nonce": "1" * 16, "pane": "w5:p5", "created_at": "2026-12-01T00:00:00+00:00"}
+        failed = {**attempt, "checks": [{"id": "c1", "exit_status": 1, "passed": False, "envelope_receipt": "r" * 32}]}
+        review = {"workspace_mode": "repository_read", "task_kind": "review", "attempts": [attempt]}
+        for number, (name, fields, accepted) in enumerate((
+                ("review", review, True),
+                ("review by topic", {**review, "task_kind": None, "topic": "Code review of PR 7"}, True),
+                ("read-only, not a review", {**review, "task_kind": "investigation"}, False),
+                ("review that may write", {**review, "workspace_mode": "repository_write"}, False),
+                ("review with a failed check", {**review, "attempts": [failed]}, False),
+                ("review without an envelope", {**review, "envelope": None}, False)), 0x380):
+            before = self.reviewed(number, **fields)
+            after = next_state(before, "accepted")
+            with self.subTest(name):
+                if accepted:
+                    self.save(before, after, 2)
+                    self.assertEqual(self.held(tid(number)), (after, 3))
+                else:
+                    with self.assertRaises(Rejected):
+                        self.save(before, after, 2)
+        before = self.reviewed(0x38f, task_kind="build", workspace_mode="repository_read", attempts=[attempt])
+        with self.assertRaises(Rejected):   # nor by becoming a review in the same write
+            self.save(before, next_state(before, "accepted", task_kind="review"), 2)
+
+    def test_a_save_accepts_owner_deferred_criteria_only_as_the_controller_verified_them(self):
+        receipt = "r" * 32
+        envelope = {"status": "done", "criteria": [{"criterion": "a", "status": "pass"},
+                                                   {"criterion": "b", "status": "unverified"}]}
+        deferred = {"owner": OWNER, "reason": "later", "criteria": ["b"], "receipt": receipt}
+        good = {"envelope": envelope, "deferred": deferred, "covers": ["b"], "exit": 0, "noted": True, "check": "c1"}
+        for number, (name, change) in enumerate({
+                "verified": {}, "not recorded as verified": {"noted": False}, "not covered by the check": {"covers": []},
+                "failed check": {"exit": 1}, "another check cited": {"check": "c9"},
+                "deferral of an earlier envelope": {"deferred": {**deferred, "receipt": "q" * 32}},
+                "no deferral": {"deferred": None},
+                "a failed criterion": {"envelope": {"status": "done", "criteria": [{"criterion": "b", "status": "fail"}]}},
+                "another unverified criterion": {"envelope": {"status": "done", "criteria": [
+                    *envelope["criteria"], {"criterion": "c", "status": "unverified"}]}}}.items(), 0x390):
+            case = {**good, **change}
+            before = self.reviewed(number, envelope=case["envelope"], envelope_deferred=case["deferred"], attempts=[
+                {"number": 1, "nonce": "1" * 16, "pane": "w5:p5", "created_at": "2026-12-01T00:00:00+00:00",
+                 "checks": [{"id": "c1", "exit_status": case["exit"], "passed": case["exit"] == 0,
+                             "envelope_receipt": receipt, "covers": case["covers"]}]}])
+            after = next_state(before, "accepted")
+            if case["noted"]:
+                after["history"][-1]["controller_verified"] = {
+                    "criteria": ["b"], "check": case["check"], "deferral": case["deferred"] or deferred}
+            with self.subTest(name):
+                if name == "verified":
+                    self.save(before, after, 2)
+                    self.assertEqual(self.held(tid(number)), (after, 3))
+                else:
+                    with self.assertRaises(Rejected):
+                        self.save(before, after, 2)
+
+    def test_a_save_hands_a_task_only_to_a_controller_that_holds_a_lease(self):
+        first, seq = self.saved(tid(86))
+        handed = next_state(first, owner=OTHER)
+        with self.assertRaises(Rejected) as caught:
+            self.save(first, handed, seq)
+        self.assertEqual(caught.exception.reason, "the target controller holds no lease")
+        self.assertEqual(self.held(tid(86)), (first, seq))
+        epoch = self.ledger.claim_lease(OTHER)
+        self.save(first, handed, seq)
+        self.assertEqual(self.held(tid(86)), (handed, seq + 1))
+        done = next_state(handed, "cancelled")
+        self.save(handed, done, seq + 1, actor=OTHER, epoch=epoch)   # the new owner goes on
+        self.assertEqual(self.held(tid(86)), (done, seq + 2))
+
+    def test_a_save_whose_new_owner_loses_the_lease_between_plan_and_commit_is_planned_again(self):
+        first, seq = self.saved(tid(87))
+        self.ledger.claim_lease(OTHER)
+        key = model.lease_key(OTHER)
+        racer = self.make_ledger(RaceStore(self.store, lambda: self.store.transact([Delete(key, Present())])))
+        with self.assertRaises(Rejected) as caught:
+            racer.submit(self.save_command(first, next_state(first, owner=OTHER), seq))
+        self.assertEqual(caught.exception.reason, "the target controller holds no lease")
+        self.assertEqual(self.held(tid(87)), (first, seq))
+
+    def test_a_save_on_a_seq_the_task_has_not_reached_is_refused(self):
+        first, seq = self.saved(tid(88))
+        for ahead in (seq + 1, seq + 100, 2 ** 63):
+            with self.subTest(ahead=ahead), self.assertRaises(Conflict) as caught:
+                self.save(first, next_state(first, "cancelled"), ahead)
+            self.assertEqual((caught.exception.reason, caught.exception.current_seq), ("conflict", seq))
+        with self.assertRaises(Conflict) as caught:
+            self.save(None, base_task(tid(89)), 1)   # the service holds no such task: only 0 creates it
+        self.assertEqual((caught.exception.reason, caught.exception.current_seq), ("conflict", 0))
+        self.assertEqual(self.held(tid(88)), (first, seq))
+        self.assertIsNone(self.ledger.head(tid(89)))
 
     def test_a_saved_task_starts_queued(self):
         with self.assertRaises(Rejected):
@@ -849,6 +1061,17 @@ class ConformanceCases:
                                      ("lease_superseded", mine.epoch + 1))
                     self.assertEqual(self.store.get(*model.lease_key(REMOTE))["epoch"], mine.epoch + 1)
 
+    def test_a_claim_replaced_many_takeovers_ago_is_still_refused(self):
+        first = self.ledger.lease(REMOTE, request_id="claim-first")
+        for count in range(1, 33):   # 32 replaced claims are remembered
+            taken = self.ledger.lease(REMOTE, request_id=f"claim-{count:04d}")
+            if count in (2, 3, 32):
+                with self.subTest(takeovers=count), self.assertRaises(Conflict) as caught:
+                    self.ledger.lease(REMOTE, request_id="claim-first")
+                self.assertEqual((caught.exception.reason, caught.exception.current_seq),
+                                 ("lease_superseded", taken.epoch))
+        self.assertEqual(self.store.get(*model.lease_key(REMOTE))["epoch"], first.epoch + 32)
+
     def test_racing_resends_of_one_claim_take_the_lease_once(self):
         rival = self.make_ledger(self.store)
         racer = self.make_ledger(RaceStore(
@@ -875,6 +1098,22 @@ class ConformanceCases:
         self.assertEqual((record["seq"], record["sha256"]), (self.seq(tid(84)), model.task_digest(second)))
         with self.assertRaises(Rejected):
             self.ledger.record(tid(85))
+
+    def test_a_record_read_while_the_task_changes_names_the_seq_of_the_task_it_carries(self):
+        first, seq = self.saved(tid(90))
+        second = next_state(first, "needs-user")
+        rival = self.make_ledger(self.store)
+        reader = self.make_ledger(ReadRaceStore(self.store, lambda: rival.submit(self.save_command(first, second, seq))))
+        self.assertEqual(reader.record(tid(90)),
+                         {"task_id": tid(90), "seq": seq, "sha256": model.task_digest(first), "task": first})
+        self.assertEqual(self.held(tid(90)), (second, seq + 1))   # the rival did commit in between
+
+    def test_task_list_after_the_last_possible_id_is_an_empty_page(self):
+        self.new(tid(0x411))
+        for after in ("\U0010ffff", "\U0010ffffa", "\U0010ffff\U0010ffff", "\U0010ffff" * 32):
+            with self.subTest(after=ascii(after)):
+                self.assertEqual(self.ledger.task_list(after), {"tasks": [], "next": None})
+        self.assertEqual(self.ledger.task_list("0"), {"tasks": [tid(0x411)], "next": None})
 
     def test_task_list_pages_through_every_task_in_id_order(self):
         ids = [tid(number) for number in (0x405, 0x401, 0x403, 0x402, 0x404)]
