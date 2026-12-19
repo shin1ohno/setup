@@ -435,8 +435,9 @@ def task_dir_stats(root):
 # refuse) leaves the answer to the full read. save_task appends the line of the task it wrote; `list` writes the file,
 # and repairs it after a full read, under the ledger lock it holds anyway. Both are best effort: a line that was lost
 # costs a full read, never a wrong answer. The read-only commands leave it alone, as they leave every ledger file.
-# Like every fingerprint here, it cannot see a file rewritten in place with the same size within one clock tick (some
-# 4 ms) of the read that made the line; nothing in this directory writes a task.json in place.
+# Like every fingerprint here, it cannot see two kinds of write that keep the size of a task.json: one made in place
+# within one clock tick (1 ms on pro-dev) of the read that made the line, and one made through an mmap that stayed
+# open, which may leave the times as they were. Nothing in this code does either.
 
 INDEX_HEAD = b"cos-owner-index 1"
 INDEX_SPARE = 1000   # superseded lines the index may hold before a list writes it anew
