@@ -392,6 +392,28 @@ class AgyDispatchTest(unittest.TestCase):
                                                 '--kind', 'agy', *suffix])
             self.assertEqual(helper.kind, 'agy')
 
+    def test_catalog_accepts_old_and_current_labels_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            executable = root / 'native-agy'
+            executable.write_bytes(b'inert native fixture')
+            executable.chmod(0o700)
+            stat = agy.executable_stat(executable)
+            def check(model, effort, label):
+                path = root / 'catalog.json'
+                path.write_text(json.dumps({'schema': 'agy-catalog-v1', 'executable': str(executable),
+                                            'executable_stat': stat, 'models': [{'id': model, 'label': label}]}))
+                return agy.catalog(path, model, effort)
+            for model, effort, name in (('gemini-4-neon-xhigh', 'xhigh', 'Neon (XHigh)'),
+                                        ('gemini-4-hydrogen-high', 'high', 'Hydrogen (High)')):
+                for prefix in ('Gemini 4 ', 'Gemini '):
+                    with self.subTest(model=model, prefix=prefix):
+                        self.assertEqual(check(model, effort, prefix + name)['native_executable'], str(executable))
+            for label in ('Gemini Carbon (XHigh)', 'Gemini 5 Neon (XHigh)', 'Gemini Neon (High)', 'Gemini Hydrogen (XHigh)'):
+                with self.subTest(label=label):
+                    with self.assertRaises(ValueError):
+                        check('gemini-4-neon-xhigh', 'xhigh', label)
+
     def test_launch_freezes_original_and_turn_prompt(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -65,10 +65,12 @@ def catalog(path, model, effort):
             or not Path(doc['executable']).is_absolute() or not is_stat_identity(doc['executable_stat'])
             or not isinstance(doc['models'], list)):
         raise ValueError('agy catalog metadata is invalid')
-    expected_label = 'Gemini 4 ' + ('Hydrogen' if 'hydrogen' in model else 'Neon') + ' (' + (
-        'XHigh' if effort == 'xhigh' else effort.capitalize()) + ')'
+    family = 'Hydrogen' if 'hydrogen' in model else 'Neon'
+    level = 'XHigh' if effort == 'xhigh' else effort.capitalize()
+    # agy 1.5.28 prints "Gemini <family> (<Effort>)"; catalogs saved earlier carry "Gemini 4 ...".
+    expected_labels = {'Gemini ' + family + ' (' + level + ')', 'Gemini 4 ' + family + ' (' + level + ')'}
     matches = [row for row in doc['models'] if isinstance(row, dict) and row.get('id') == model]
-    if len(matches) != 1 or matches[0].get('label') != expected_label:
+    if len(matches) != 1 or matches[0].get('label') not in expected_labels:
         raise ValueError('agy model or label is not in the saved native catalog')
     binary_stat = executable_stat(doc['executable'])
     if binary_stat != doc['executable_stat']:
