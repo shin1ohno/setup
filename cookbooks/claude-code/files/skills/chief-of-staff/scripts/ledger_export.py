@@ -7,7 +7,13 @@ state-, digest-, events- and envelope- files, check evidence from local blobs, .
 linear-*.json and journal/*.md. Files are written 0600 in 0700 directories through a temporary file and
 a rename. The destination must be empty or absent: export never merges into a live ledger.
 
+With --from service the source is the ledger service that the client config names, and only the task records are
+exported (M9 plan d6f96c738c684dad T5): the other files of a ledger stay on the host. The export calls two read
+operations, task_list and record, and writes nothing to the service.
+
 Usage: ledger_export.py --from sqlite:<path> --to files:<dir> [--blobs <dir>]
+       ledger_export.py --from service --tasks-only --to files:<dir> [--pace <seconds>]
+Exit 2: the service gave no complete answer. What was exported until then stays in <dir>.
 """
 
 import argparse
@@ -16,6 +22,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 
 import ledger_model as model
 from ledger_import import RECORDS, body_bytes
@@ -23,6 +30,11 @@ from item_store import SqliteItemStore
 
 WORKER_NAMES = {"CHK": "checklist-{n}.json", "HOOK": "state-{n}.json", "DIG": "digest-{n}.json",
                 "ENV": "envelope-{n}.json", "HEF": "events-{n}.jsonl"}
+# The table gives 25 RCU/s to all its readers; an export may take 12 of them on average. On 2026-12-20 the records of
+# the 1,145 live tasks took 5,978 RCU, 5.2 each, so one request per 0.5 s takes at most 10.4 RCU/s.
+PACE_SECONDS = 0.5
+REQUEST_SECONDS = 10.0   # one request, with the refresh of the session (up to 4.6 s) that the first one may need
+TRIES = 3                # requests per question while the service cannot be reached
 
 
 def write_file(path, data):
@@ -75,11 +87,17 @@ def export_task(store, task_id, dest, blob_dir):
     return written
 
 
+def empty_directory(path):
+    """path as an empty directory, created if absent."""
+    path = Path(path)
+    if path.exists() and any(path.iterdir()):
+        raise SystemExit(f"export destination {path} is not empty")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
 def export_ledger(store, dest, blob_dir=None):
-    dest = Path(dest)
-    if dest.exists() and any(dest.iterdir()):
-        raise SystemExit(f"export destination {dest} is not empty")
-    dest.mkdir(mode=0o700, parents=True, exist_ok=True)
+    dest = empty_directory(dest)
     files = tasks = 0
     for task_id in task_ids(store):
         files += export_task(store, task_id, dest, blob_dir)
@@ -104,14 +122,91 @@ def export_ledger(store, dest, blob_dir=None):
     return {"tasks": tasks, "files": files}
 
 
+class ServiceTasks:
+    """The task records of the ledger service, read at most once per `pace` seconds.
+
+    A request that did not reach the service is sent again. A throttled one is not: the run then takes more of the
+    table than it may, so it ends (model.Unavailable)."""
+
+    def __init__(self, remote, pace=PACE_SECONDS):
+        self.remote, self.pace, self.requests = remote, pace, 0
+
+    def _ask(self, request):
+        for left in reversed(range(TRIES)):
+            if self.requests:
+                time.sleep(self.pace)
+            self.requests += 1
+            try:
+                return request(time.monotonic() + REQUEST_SECONDS)
+            except model.Unavailable as error:
+                if not left or error.kind not in {"network", "busy"}:
+                    raise
+
+    def ids(self):
+        found, after = [], None
+        while True:
+            page = self._ask(lambda deadline: self.remote.task_list(after, deadline=deadline))
+            if not all(map(model.TASK_ID.fullmatch, page["tasks"])):   # each one becomes a directory name
+                raise model.Rejected("the service lists an id that is no task id")
+            found += page["tasks"]
+            after = page["next"]
+            if after is None:
+                return found
+
+    def task(self, task_id):
+        """The task as the service holds it; None when it has no such task."""
+        try:
+            answer = self._ask(lambda deadline: self.remote.record(task_id, deadline=deadline))
+        except model.Rejected as error:
+            if "unknown task" in str(error):
+                return None
+            raise
+        task = answer["task"]
+        if task.get("id") != task_id or model.task_digest(task) != answer["sha256"]:
+            raise model.Unavailable("network", f"the record of {task_id} does not match its digest")
+        return task
+
+
+def with_service(work, pace):
+    """work(ServiceTasks) for the service of the client config, as an exit code: 2 when the service gave no complete
+    answer."""
+    import ledger_client as client   # here: an export from SQLite needs no client
+    try:
+        return work(ServiceTasks(client.open_remote(client.read_config()), pace))
+    except (model.LedgerError, client.ConfigError, client.Forbidden) as error:
+        print(json.dumps({"error": type(error).__name__, "detail": str(error)}), file=sys.stderr)
+        return 2
+
+
+def export_service(service, dest):
+    tasks = 0
+    for task_id in service.ids():
+        task = service.task(task_id)
+        if task is None:
+            raise model.Rejected(f"the service lists task {task_id} and has no record of it")
+        write_file(dest / task_id / "task.json", model.render_task(task))
+        tasks += 1
+    print(json.dumps({"tasks": tasks, "files": tasks}))
+    return 0
+
+
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     cli.add_argument("--from", dest="source", required=True)
     cli.add_argument("--to", required=True)
     cli.add_argument("--blobs")
+    cli.add_argument("--tasks-only", action="store_true", help="the task records alone: what --from service exports")
+    cli.add_argument("--pace", type=float, default=PACE_SECONDS,
+                     help="--from service: seconds between requests (default %(default)s)")
     args = cli.parse_args(argv)
-    if not args.source.startswith("sqlite:") or not args.to.startswith("files:"):
-        raise SystemExit("usage: --from sqlite:<path> --to files:<dir>")
+    service = args.source == "service"
+    if not (service or args.source.startswith("sqlite:")) or service != args.tasks_only \
+            or not args.to.startswith("files:"):
+        raise SystemExit("usage: --from sqlite:<path> --to files:<dir>, "
+                         "or --from service --tasks-only --to files:<dir>")
+    if service:
+        dest = empty_directory(args.to[len("files:"):])
+        return with_service(lambda tasks: export_service(tasks, dest), args.pace)
     path = args.source[len("sqlite:"):]
     store = SqliteItemStore(path)
     blob_dir = args.blobs or str(Path(path).expanduser().parent / "blobs")

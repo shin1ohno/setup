@@ -8,6 +8,17 @@ one loss per check into a copy of the store (or the export) and requires that ch
 Usage:
   ledger_conservation.py --frozen <dir> --store sqlite:<path> --blobs <dir> --work <dir>
                          [--parity-endpoint http://127.0.0.1:8000] [--negative-controls] [--out <json>]
+  ledger_conservation.py --freeze <dir> --to files:<dir> [--out <json>]
+  ledger_conservation.py --frozen <dir> --service --tasks-only [--pace <seconds>] [--out <json>]
+
+--freeze makes the frozen copy: the files that the importer reads, and no others. C10 compares every file, so it fails
+on a copy that holds more, such as an envelope-1.fixed.json. It counts the files left out of the directories that the
+importer reads from; --out names them. The work trees below a task directory are not searched.
+
+--service compares the frozen task.json files, byte for byte, with the records of the ledger service that the client
+config names (M9 plan d6f96c738c684dad T5, gate G3b). It only reads. Exit 1: a task is diverged or missing. Exit 2:
+the service gave no complete answer, so there is no verdict. A task that changes after the freeze is diverged.
+
 C11 (restore drill) and C13 (work boundary) run at M4w/M12 and are not part of this module.
 """
 
@@ -24,7 +35,7 @@ import sqlite3
 import sys
 
 import ledger_model as model
-from ledger_export import export_ledger
+from ledger_export import PACE_SECONDS, empty_directory, export_ledger, with_service, write_file
 from ledger_import import Importer, TASK_DIR, WORKER_FILES, INBOX_ATTEMPT, RECORDS, body_bytes, evidence_paths
 from item_store import SqliteItemStore
 from ledger_store import OWNER_INDEX
@@ -50,6 +61,54 @@ def frozen_tasks(root):
             raw = (path / "task.json").read_bytes()
             result[path.name] = (json.loads(raw), raw)
     return result
+
+
+def freeze(source, dest):
+    """Copy the files of the ledger at source that the importer reads to dest: {"files", "kept", "left_out_files"}.
+
+    The importer itself runs over source, with every item it makes thrown away, and each file it reads is written to
+    dest as it was read. So the copy follows the importer's rules without stating them here."""
+    source, dest = Path(source), empty_directory(dest)
+    kept = set()
+
+    class Copied(type(source)):
+        """A path whose read_bytes also writes the copy. The paths derived from it are of this class too."""
+
+        def read_bytes(self):
+            data = super().read_bytes()
+            name = self.relative_to(source)
+            if name not in kept:
+                write_file(dest / name, data)
+                kept.add(name)
+            return data
+
+    # store: anything but None, which means the remote mode. That mode withholds a task with a secret-shaped value.
+    importer = Importer(store=(), sink=lambda items, guard=None: [{"status": "added"}] * len(items))
+    root = Copied(source)
+    folders = [path for path in sorted(root.iterdir()) if TASK_DIR.fullmatch(path.name)
+               and (path / "task.json").is_file()]
+    tasks = [task for task in [importer.task(root, folder) for folder in folders] if task]
+    importer.lineage(root, tasks)
+    importer.records(root)
+    importer.journal(root)
+    # A file that the importer reads but cannot parse is in the copy too, and the import of the copy reports it.
+    beside = {path.relative_to(source) for folder in {Path(), *(name.parent for name in kept)}
+              for path in (source / folder).iterdir() if path.is_file()}
+    return {"files": len(kept | beside), "kept": len(kept), "left_out_files": sorted(map(str, beside - kept))}
+
+
+def compare_service(frozen, service):
+    """The frozen tasks against the records of a ledger_export.ServiceTasks: tasks = equal + diverged + missing."""
+    listed = set(service.ids())
+    diverged, missing = [], []
+    for task_id, (_task, raw) in sorted(frozen.items()):
+        task = service.task(task_id) if task_id in listed else None
+        if task is None:
+            missing.append(task_id)
+        elif model.render_task(task) != raw:
+            diverged.append(task_id)
+    return {"tasks": len(frozen), "equal": len(frozen) - len(diverged) - len(missing), "diverged": diverged,
+            "missing": missing, "service_only": sorted(listed - set(frozen))}
 
 
 def store_projection(store, task_id):
@@ -474,17 +533,58 @@ def negative_controls(frozen_root, store_path, blob_dir, work):
     return outcomes
 
 
+def write_report(out, report):
+    if out:
+        Path(out).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def freeze_main(args):
+    report = freeze(args.freeze, args.to[len("files:"):])
+    write_report(args.out, report)
+    print(json.dumps({"files": report["files"], "kept": report["kept"], "left_out": len(report["left_out_files"])}))
+    return 0
+
+
+def service_main(args):
+    frozen = frozen_tasks(args.frozen)
+    if not frozen:
+        raise SystemExit(f"no task in {args.frozen}")
+
+    def compare(service):
+        report = compare_service(frozen, service)
+        write_report(args.out, report)
+        print(json.dumps(report))
+        return 1 if report["diverged"] or report["missing"] else 0
+    return with_service(compare, args.pace)
+
+
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    cli.add_argument("--frozen", required=True)
-    cli.add_argument("--store", required=True)
-    cli.add_argument("--blobs", required=True)
-    cli.add_argument("--work", required=True)
+    cli.add_argument("--freeze", metavar="DIR", help="copy the files of this ledger that the importer reads")
+    cli.add_argument("--to", metavar="files:DIR", help="--freeze: an empty or absent directory")
+    cli.add_argument("--frozen")
+    cli.add_argument("--service", action="store_true", help="compare with the ledger service, not with a store")
+    cli.add_argument("--tasks-only", action="store_true", help="the task records alone: what --service compares")
+    cli.add_argument("--pace", type=float, default=PACE_SECONDS,
+                     help="--service: seconds between requests (default %(default)s)")
+    cli.add_argument("--store")
+    cli.add_argument("--blobs")
+    cli.add_argument("--work")
     cli.add_argument("--parity-endpoint")
     cli.add_argument("--parity-table", default="cos-ledger-c12")
     cli.add_argument("--negative-controls", action="store_true")
     cli.add_argument("--out")
     args = cli.parse_args(argv)
+    if args.freeze is not None:
+        if args.frozen or args.service or args.store or not (args.to or "").startswith("files:"):
+            cli.error("--freeze <dir> goes with --to files:<dir>")
+        return freeze_main(args)
+    if args.service or args.tasks_only:
+        if not (args.frozen and args.service and args.tasks_only) or args.store or args.negative_controls:
+            cli.error("--service compares tasks only: --frozen <dir> --service --tasks-only")
+        return service_main(args)
+    if not (args.frozen and args.store and args.blobs and args.work):
+        cli.error("the checks need --frozen, --store, --blobs and --work")
     path = args.store[len("sqlite:"):]
     store = SqliteItemStore(path, check_modes=False)
     report = run_all(Path(args.frozen), store, args.blobs, args.work)
@@ -511,9 +611,7 @@ def main(argv=None):
         dynamo.delete_table()
     if args.negative_controls:
         report.setdefault("negative_controls", []).extend(negative_controls(Path(args.frozen), path, args.blobs, args.work))
-    text = json.dumps(report, indent=2, ensure_ascii=False)
-    if args.out:
-        Path(args.out).write_text(text + "\n", encoding="utf-8")
+    write_report(args.out, report)
     summary = {check["check"]: check["pass"] for check in report["checks"]}
     controls = {c["control"]: c["failed_as_required"] for c in report.get("negative_controls", [])}
     print(json.dumps({"checks": summary, "negative_controls": controls}, indent=1))
