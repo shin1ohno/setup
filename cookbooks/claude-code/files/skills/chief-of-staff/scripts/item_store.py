@@ -542,6 +542,10 @@ class DynamoItemStore:
             condition += f" AND begins_with({expression.name('sk')}, {expression.value(prefix)})"
         request = expression.attach({"TableName": self.table, "ConsistentRead": True,
                                      "ScanIndexForward": not reverse}, condition, "KeyConditionExpression")
+        if limit is not None:
+            # DynamoDB counts the rows it evaluates, before the filters below. One more than limit covers the
+            # start row, which BETWEEN includes; a page that expired rows left short is continued.
+            request["Limit"] = limit + 1
         items = []
         while True:
             response = self.call("Query", request)

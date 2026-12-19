@@ -50,7 +50,7 @@ EVENT_TYPES = frozenset({
     "quota", "quota-interrupt", "quota-clear", "quota-resolve",
     "policy-question", "policy-release", "policy-scan", "policy-dialog",
     "placement-prune",
-    "mirror",
+    "mirror", "save",
 })
 
 ALWAYS_FIELDS = frozenset({"updated_at"})
@@ -105,7 +105,11 @@ COMMAND_FIELDS = {
     # M6 dual write: the change a files write made, computed by the client from the task.json bytes it wrote.
     # Files are authoritative in dual mode, so the event may touch any field; history stays append-only.
     "mirror": ANY_FIELD,
+    # M9: the same change, committed before the files are written. ledger_core.plan_save checks the lease, the
+    # owner, the seq and the transition (save_violation); the field set stays tasks.py's.
+    "save": ANY_FIELD,
 }
+FILES_WRITE_EVENTS = frozenset({"mirror", "save"})   # events that carry one whole tasks.py write
 # Event types allowed to change `state`, and how (design 6.2, per-task state machine).
 STATE_RULES = {
     "update": {state: targets - {"accepted"} for state, targets in TRANSITIONS.items()},
@@ -234,8 +238,8 @@ def validate_event(event):
     allowed = COMMAND_FIELDS[event["type"]]
     allowed = None if allowed is ANY_FIELD else allowed | ALWAYS_FIELDS
     for op in event.get("changes", []):
-        if event["type"] == "mirror" and isinstance(op, dict) and op.get("op") == "order":
-            # M6: files key order is part of the task.json bytes; only a mirror event may restate it.
+        if event["type"] in FILES_WRITE_EVENTS and isinstance(op, dict) and op.get("op") == "order":
+            # M6: files key order is part of the task.json bytes; only a whole files write may restate it.
             if op.get("path") != [] or not isinstance(op.get("value"), list) or not all(
                     isinstance(key, str) for key in op["value"]):
                 raise Rejected("an order change names every top-level key")
@@ -368,7 +372,7 @@ def mirror_changes(before, after):
     changed order. tasks.py can also move a key (pop, then set) or insert one between others, and key order
     is part of the task.json bytes. So the result is replayed here: a top-level field that does not come out
     with the same bytes is set whole (a set keeps an existing key's place), and a top-level order that still
-    differs gets one closing `order` change, which only mirror events may carry (validate_event)."""
+    differs gets one closing `order` change, which only FILES_WRITE_EVENTS may carry (validate_event)."""
     changes = []
     shared = [key for key in after if key in before]
     if [key for key in before if key in after] != shared:
@@ -451,6 +455,23 @@ def transition_violation(event_type, before, after):
             return "reconcile the existing attempt before reserving another"
         return f"invalid transition: {old} -> {new}"
     return None
+
+
+def save_violation(before, after):
+    """None, or why one save may not take the task from before to after (the per-task state machine).
+
+    A save carries any tasks.py command, so the rule is the union of STATE_RULES: a step of TRANSITIONS, or a
+    reservation, which moves a task from RESERVE_FROM to starting and adds exactly one attempt. A new task
+    (before is {}) starts queued, as tasks.py `new` writes it."""
+    old, new = before.get("state"), after.get("state")
+    if not before:
+        return None if new == "queued" else f"a new task starts queued, not {new}"
+    if old == new or new in TRANSITIONS.get(old, set()):
+        return None
+    reserved = len(after.get("attempts") or []) == len(before.get("attempts") or []) + 1
+    if new == "starting" and old in RESERVE_FROM and reserved:
+        return None
+    return f"invalid transition: {old} -> {new}"
 
 
 def attempts_violation(event_type, before, after):

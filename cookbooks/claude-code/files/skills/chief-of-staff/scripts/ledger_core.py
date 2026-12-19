@@ -19,6 +19,10 @@ time ordered), and then only a snapshot could land out of order. So the kernel r
 Conflict("mirror_stale"), a snapshot whose before or after state the task's event log already passed
 through at an earlier seq: an older snapshot never rolls the service back. A mirror's malformed task is
 Rejected (422), never an internal error.
+
+save (plan_save, M9) commits the same files write where the service, not the files, is authoritative. It carries
+the mirror's payload but always needs the lease, the owner as its actor, the seq it was computed from and an
+allowed state transition. mirror stays as it is for dual mode.
 """
 
 from dataclasses import dataclass, field
@@ -48,6 +52,8 @@ FEED_MS = re.compile(r"[0-9]{13}")   # ASCII digits only: str.isdigit() also acc
 JOURNAL_KEY = re.compile(r"([0-9]{13})#([A-Za-z0-9_-]{8,64})")   # writer-chosen line key: <epoch ms>#<id>
 CONTROLLER_COMMANDS = frozenset(model.EVENT_TYPES - {"created", "imported", "imported-entry"} | {"new"})
 WORKER_STATE_KINDS = {"CHK": model.CHECKLIST_LIMIT, "HOOK": model.HOOK_STATE_LIMIT, "DIG": model.HOOK_STATE_LIMIT}
+CLAIM_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")   # a lease request_id
+CLAIMS_KEPT = 32                                # replaced claims a lease remembers, to refuse their resends
 FACT_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 ISSUE = re.compile(r"[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*")
 PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/"
@@ -104,6 +110,12 @@ class Posted:
     key: tuple
     existing: bool = False
     applied: bool = True
+
+
+@dataclass(frozen=True)
+class Leased:
+    epoch: int
+    replayed: bool = False
 
 
 @dataclass(frozen=True)
@@ -586,6 +598,8 @@ def plan(cmd, snap, ctx):
     if not cmd.request_id:
         raise Rejected("a command needs a request_id")
     model.scan_secrets(cmd.payload)
+    if cmd.type == "save" and (cmd.lease_epoch is None or cmd.expected_seq is None):
+        raise Rejected("a save needs lease_epoch and expected_seq")
     request = snap.get(model.request_key(cmd.task_id, cmd.request_id))
     if request is not None:
         if request["digest"] != cmd.digest():
@@ -593,6 +607,8 @@ def plan(cmd, snap, ctx):
         return WriteSet([], json.loads(request["doc"]), noop=True)
     if cmd.type == "mirror":
         return plan_mirror(cmd, snap, ctx)
+    if cmd.type == "save":
+        return plan_save(cmd, snap, ctx)
     head = snap.head(cmd.task_id)
     event_type = "created" if cmd.type == "new" else cmd.type
     if cmd.type == "new":
@@ -673,9 +689,9 @@ MIRROR_SOURCE = re.compile(r"[a-z][a-z0-9-]{0,63}")   # the tasks.py command nam
 def _mirror_events(cmd, task, at, source):
     """The events that create, from the files' snapshot, a task the service does not hold: seq 1 `imported`
     with every field (history emptied, as ledger_import.task_events), then the history in `imported-entry`
-    chunks that each stay under the event payload cap."""
+    chunks that each stay under the event payload cap. refs name the command (mirror or save)."""
     changes = [{"op": "set", "path": [key], "value": [] if key == "history" else value} for key, value in task.items()]
-    refs = [{"mirror": "snapshot", "source": source}]
+    refs = [{cmd.type: "snapshot", "source": source}]
     events = [model.make_event("imported", cmd.task_id, 1, request_id=cmd.request_id, actor=cmd.actor, at=at,
                                changes=changes, refs=refs)]
     chunk = []
@@ -721,23 +737,134 @@ def plan_mirror(cmd, snap, ctx):
     the exact state named by before_sha256.
     Shapes: the result must keep the task's id and have the field shapes the indices are derived from
     (model.mirror_task_violation); anything else is Rejected (422), never an internal error."""
+    return _fitting(_plan_mirror, cmd, snap, ctx)
+
+
+def plan_save(cmd, snap, ctx):
+    """One files write committed by a service that is authoritative for the task record (M9 plan 4.1).
+
+    The payload is the mirror's, and so are its caps, shapes, key order and "the result is the files' task"
+    check. Unlike a mirror, a save always checks, in the planner and again as conditions of the transaction:
+    - concurrency: cmd.expected_seq is the task's seq, 0 for a task the service lacks; else Conflict with
+      the current seq (0 when the service lacks the task). before_sha256 must name the state at that seq
+      (Conflict "save_diverged"): the change was computed from it;
+    - ownership: the actor is the task's owner (of a new task: becomes it) and holds the lease at
+      cmd.lease_epoch; else Rejected, or Conflict "lease_superseded". The owner after the change stays in the
+      actor's session, as for a mirror;
+    - the state machine: model.save_violation.
+    Like a mirror, a save writes the task record only: the lineage chain stays with the files.
+    A save that would change nothing commits nothing ("applied": false). A resend with the same request_id
+    gets the stored response from REQ# (plan), also after the lease or the seq moved on."""
+    return _fitting(_plan_save, cmd, snap, ctx)
+
+
+def _fitting(planner, cmd, snap, ctx):
     try:
-        return _plan_mirror(cmd, snap, ctx)
+        return planner(cmd, snap, ctx)
     except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
         # mirror_task_violation covers the shapes tasks.py writes; a payload it does not foresee still ends as
         # a refusal of this one request, not as an internal error that the client would resend for ever.
         raise Rejected(f"the mirrored task does not fit the service ({type(error).__name__})") from None
 
 
-def _plan_mirror(cmd, snap, ctx):
+def _files_write(cmd):
+    """(after_sha256, before_sha256, source) of a mirror or save payload."""
     p = cmd.payload
     after_sha, before_sha, source = p.get("after_sha256"), p.get("before_sha256"), p.get("source")
     if not isinstance(after_sha, str) or not model.SHA256.fullmatch(after_sha):
-        raise Rejected("a mirror needs after_sha256")
+        raise Rejected(f"a {cmd.type} needs after_sha256")
     if before_sha is not None and not (isinstance(before_sha, str) and model.SHA256.fullmatch(before_sha)):
         raise Rejected("before_sha256 is a sha256 or null")
     if not isinstance(source, str) or not MIRROR_SOURCE.fullmatch(source):
-        raise Rejected("a mirror names its tasks.py command in source")
+        raise Rejected(f"a {cmd.type} names its tasks.py command in source")
+    return after_sha, before_sha, source
+
+
+def _check_snapshot(cmd, snapshot, after_sha):
+    if len(canonical(snapshot).encode("utf-8")) > MIRROR_SNAPSHOT_LIMIT:
+        raise Rejected(f"a {cmd.type} snapshot exceeds {MIRROR_SNAPSHOT_LIMIT} bytes")
+    if snapshot.get("id") != cmd.task_id or model.task_digest(snapshot) != after_sha:
+        raise Rejected(f"the {cmd.type} snapshot is not the task named by after_sha256")
+
+
+def _event_write(cmd, ctx, event, seq, source):
+    """The event of a files write that carries its change."""
+    changes, history = event.get("changes", []), event.get("history", [])
+    if not isinstance(changes, list) or not isinstance(history, list):
+        raise Rejected(f"a {cmd.type} event carries changes and history lists")
+    return [model.make_event(cmd.type, cmd.task_id, seq + 1, request_id=cmd.request_id, actor=cmd.actor,
+                             at=ctx.at, changes=changes, history=history, refs=[{"source": source}])]
+
+
+def _snapshot_write(cmd, ctx, snapshot, current, seq, source):
+    """The events of a files write that carries the whole task: a new one, or the change from current."""
+    if not current:
+        return _mirror_events(cmd, snapshot, snapshot.get("created_at") or ctx.at, source)
+    changes, history = model.mirror_changes(current, snapshot)
+    return [model.make_event(cmd.type, cmd.task_id, seq + 1, request_id=cmd.request_id, actor=cmd.actor,
+                             at=ctx.at, changes=changes, history=history,
+                             refs=[{cmd.type: "resync", "source": source}])]
+
+
+def _written_task(cmd, current, events, after_sha):
+    """The task after events, checked: it is the files' task, keeps its id, has the shapes the indices need and
+    stays with the actor's session."""
+    session, after = model.controller_session(cmd.actor), current
+    for item in events:
+        after = model.apply(after, item)
+    if model.task_digest(after) != after_sha:
+        raise Rejected(f"the {cmd.type} does not reproduce the files")
+    if after.get("id") != cmd.task_id:
+        raise Rejected(f"a {cmd.type} may not change the task's id")
+    problem = model.mirror_task_violation(after)
+    if problem:
+        raise Rejected(problem)
+    if model.controller_session(after.get("owner") or "") != session:
+        raise Rejected(f"a {cmd.type} may not hand a task to another session's controller")
+    return after
+
+
+def _plan_save(cmd, snap, ctx):
+    after_sha, before_sha, source = _files_write(cmd)
+    head = snap.head(cmd.task_id)
+    if head is not None and head["owner"] != cmd.actor:
+        raise Rejected("mutation requires this task's verified controller owner")
+    seq = head["seq"] if head is not None else 0
+    if cmd.expected_seq != seq:
+        raise Conflict(seq)
+    lease = _lease_check(snap, cmd.actor, cmd.lease_epoch)
+    current = snap.projection(cmd.task_id) if head is not None else {}
+    current_sha = model.task_digest(current) if current else None
+    response = {"task_id": cmd.task_id, "seq": seq, "type": "save", "applied": False}
+    if current_sha == after_sha:
+        return WriteSet([], response, noop=True)
+    if before_sha != current_sha:
+        raise Conflict(seq, "save_diverged")
+    snapshot, event = cmd.payload.get("snapshot"), cmd.payload.get("event")
+    if isinstance(snapshot, dict):
+        _check_snapshot(cmd, snapshot, after_sha)
+        events = _snapshot_write(cmd, ctx, snapshot, current, seq, source)
+    elif isinstance(event, dict) and current:
+        events = _event_write(cmd, ctx, event, seq, source)
+    else:
+        raise Rejected("a save carries the event of a stored task's change, or a snapshot")
+    after = _written_task(cmd, current, events, after_sha)
+    if head is None and after["owner"] != cmd.actor:
+        raise Rejected("mutation requires this task's verified controller owner")
+    problem = model.save_violation(current, after)
+    if problem:
+        raise Rejected(problem)
+    new_seq = events[-1]["seq"]
+    response = {**response, "seq": new_seq, "applied": True}
+    writeset = _mirror_writes(cmd, snap, ctx, head, current, after, events, seq, new_seq, response)
+    writeset.roles[len(writeset.ops)] = "lease"
+    writeset.ops.append(lease)
+    return writeset
+
+
+def _plan_mirror(cmd, snap, ctx):
+    p = cmd.payload
+    after_sha, before_sha, source = _files_write(cmd)
     session = model.controller_session(cmd.actor)
     head = snap.head(cmd.task_id)
     if head is not None:
@@ -752,46 +879,22 @@ def _plan_mirror(cmd, snap, ctx):
         return WriteSet([], response, noop=True)   # the service already holds this files state
     snapshot, event = p.get("snapshot"), p.get("event")
     if isinstance(snapshot, dict):
-        if len(canonical(snapshot).encode("utf-8")) > MIRROR_SNAPSHOT_LIMIT:
-            raise Rejected(f"a mirror snapshot exceeds {MIRROR_SNAPSHOT_LIMIT} bytes")
-        if snapshot.get("id") != cmd.task_id or model.task_digest(snapshot) != after_sha:
-            raise Rejected("the mirror snapshot is not the task named by after_sha256")
+        _check_snapshot(cmd, snapshot, after_sha)
         if head is not None:
             held, now_sha = _states_held(snap.events(cmd.task_id)), model.task_digest(current)
             for digest in (after_sha, before_sha):
                 if digest is not None and digest != now_sha and digest in held:
                     raise Conflict(seq, "mirror_stale")
-        if head is None:
-            events = _mirror_events(cmd, snapshot, snapshot.get("created_at") or ctx.at, source)
-        else:
-            changes, history = model.mirror_changes(current, snapshot)
-            events = [model.make_event("mirror", cmd.task_id, seq + 1, request_id=cmd.request_id, actor=cmd.actor,
-                                       at=ctx.at, changes=changes, history=history,
-                                       refs=[{"mirror": "resync", "source": source}])]
+        events = _snapshot_write(cmd, ctx, snapshot, current, seq, source)
     elif isinstance(event, dict):
         if head is None:
             raise Rejected("unknown task")
         if model.task_digest(current) != before_sha:
             raise Conflict(seq, "mirror_diverged")
-        changes, history = event.get("changes", []), event.get("history", [])
-        if not isinstance(changes, list) or not isinstance(history, list):
-            raise Rejected("a mirror event carries changes and history lists")
-        events = [model.make_event("mirror", cmd.task_id, seq + 1, request_id=cmd.request_id, actor=cmd.actor,
-                                   at=ctx.at, changes=changes, history=history, refs=[{"source": source}])]
+        events = _event_write(cmd, ctx, event, seq, source)
     else:
         raise Rejected("a mirror carries an event or a snapshot")
-    after = current
-    for item in events:
-        after = model.apply(after, item)
-    if model.task_digest(after) != after_sha:
-        raise Rejected("the mirror does not reproduce the files")
-    if after.get("id") != cmd.task_id:
-        raise Rejected("a mirror may not change the task's id")
-    problem = model.mirror_task_violation(after)
-    if problem:
-        raise Rejected(problem)
-    if model.controller_session(after.get("owner") or "") != session:
-        raise Rejected("a mirror may not hand a task to another session's controller")
+    after = _written_task(cmd, current, events, after_sha)
     new_seq = events[-1]["seq"]
     response = {**response, "seq": new_seq, "applied": True}
     return _mirror_writes(cmd, snap, ctx, head, current, after, events, seq, new_seq, response)
@@ -807,7 +910,7 @@ def _states_held(events):
 
 
 def _mirror_writes(cmd, snap, ctx, head, current, after, events, seq, new_seq, response):
-    """The WriteSet of a checked mirror: HEAD, its events, REQ#, the owned indices, sentinels and the feed."""
+    """The WriteSet of a checked mirror or save: HEAD, its events, REQ#, the owned indices, sentinels and the feed."""
     ops, roles = [], {}
 
     def add(role, op):
@@ -833,23 +936,35 @@ def _mirror_writes(cmd, snap, ctx, head, current, after, events, seq, new_seq, r
     _pane_ops(cmd, snap, current or {"owner": after.get("owner")}, after, add)
     _linear_ops(cmd, snap, current, after, add)
     feed = model.feed_key(ctx.now_ms, ctx.new_id())
-    add("feed", Put({"pk": feed[0], "sk": feed[1], "kind": "mirror", "task": cmd.task_id,
+    add("feed", Put({"pk": feed[0], "sk": feed[1], "kind": cmd.type, "task": cmd.task_id,
                      "attempt": len(after.get("attempts") or []), "owner": after.get("owner"), "seq": new_seq,
                      "ttl": ctx.now + FEED_TTL}, Absent()))
     return WriteSet(ops, response, roles=roles)
 
 
-def plan_lease(controller, holder, snap, ctx, expected_epoch=None):
+def plan_lease(controller, holder, snap, ctx, expected_epoch=None, claim=None):
+    """Take the lease at the next epoch. claim names this request, so that a resend after a lost answer finds it:
+    while it holds the lease the resend is a replay at the same epoch. Once another holder replaced it, with a
+    claim or without one, the resend is Conflict("lease_superseded"), also when it names no expected_epoch:
+    it must not take the lease back. The item keeps the last CLAIMS_KEPT replaced claims for that."""
     key = model.lease_key(controller)
     lease, = snap.need([key])
     epoch = lease["epoch"] if lease else 0
-    if expected_epoch is not None and expected_epoch != epoch:
+    held, replaced = (lease or {}).get("claim"), (lease or {}).get("replaced_claims") or []
+    if claim is not None and claim == held:
+        return WriteSet([], {"controller": controller, "epoch": epoch}, noop=True)
+    if (expected_epoch is not None and expected_epoch != epoch) or claim in replaced:
         raise Conflict(epoch, "lease_superseded")
     attrs = {"epoch": epoch + 1, "holder": holder, "since": ctx.at}
+    if claim is not None:
+        attrs["claim"] = claim
+    if held is not None:
+        attrs["replaced_claims"] = [*replaced, held][-CLAIMS_KEPT:]
     if lease is None:
         op = Put({"pk": key[0], "sk": key[1], **attrs}, Absent())
     else:
-        op = Update(key, attrs, (), Eq("epoch", epoch))
+        dropped = ("claim",) if held is not None and claim is None else ()
+        op = Update(key, attrs, dropped, Eq("epoch", epoch))
     return WriteSet([op], {"controller": controller, "epoch": epoch + 1}, roles={0: "head"})
 
 
@@ -962,15 +1077,24 @@ class LocalLedger:
             snap.extra.update({key: self.store.get(*key) for key in extra})
 
     # Controller commands (K1)
-    def claim_lease(self, controller, holder="", expected_epoch=None):
+    def lease(self, controller, holder="", expected_epoch=None, request_id=None):
+        """Take the controller's lease -> Leased(epoch, replayed). With a request_id a resend is safe (plan_lease)."""
+        if request_id is not None and not CLAIM_ID.fullmatch(request_id):
+            raise Rejected("a lease request_id is 8-64 letters, digits, _ or -")
         if len(holder.encode()) > LEASE_HOLDER_LIMIT:
             raise Rejected(f"holder exceeds {LEASE_HOLDER_LIMIT} bytes")
         model.scan_secrets(holder, "holder")
         key = model.lease_key(controller)
-        writeset, _ = self._run(lambda: Snapshot([], {key: self.store.get(*key)}),
-                                lambda snap: plan_lease(controller, holder, snap, self._ctx(), expected_epoch),
-                                "lease:" + controller + ":" + str(expected_epoch))
-        return writeset.response["epoch"]
+        # A claim is its own replay record in the item. DynamoDB's request token would answer a racing resend as
+        # a first success, so a claim sends none.
+        token = "lease:" + controller + ":" + str(expected_epoch) if request_id is None else ""
+        writeset, replayed = self._run(
+            lambda: Snapshot([], {key: self.store.get(*key)}),
+            lambda snap: plan_lease(controller, holder, snap, self._ctx(), expected_epoch, request_id), token)
+        return Leased(writeset.response["epoch"], replayed)
+
+    def claim_lease(self, controller, holder="", expected_epoch=None):
+        return self.lease(controller, holder, expected_epoch).epoch
 
     def submit(self, cmd):
         ctx = self._ctx()
@@ -1120,11 +1244,29 @@ class LocalLedger:
         return Posted((item["pk"], item["sk"]))
 
     # Reads: strongly consistent, base table only
-    def task(self, task_id):
+    def _events(self, task_id):
         events = [json.loads(item["doc"]) for item in self.store.query("T#" + task_id, prefix="EV#")]
         if not events:
             raise Rejected("unknown task")
-        return model.project(events)
+        return events
+
+    def task(self, task_id):
+        return model.project(self._events(task_id))
+
+    def record(self, task_id):
+        """The task with the seq it is at and its digest (model.task_digest). The seq is the last replayed event's,
+        so the two always belong together; as a save's expected_seq it makes the read a compare-and-swap."""
+        events = self._events(task_id)
+        task = model.project(events)
+        return {"task_id": task_id, "seq": events[-1]["seq"], "sha256": model.task_digest(task), "task": task}
+
+    def task_list(self, after=None, limit=500):
+        """One page of the ids of every task the store holds (IDX#TASK), ascending. next is the last id of the page
+        when more follow, else None; pass it as after."""
+        partition = model.index_key("TASK", "")[0]
+        ids = [item["sk"] for item in self.store.query(partition, start=after, limit=limit + 1)]
+        page = ids[:limit]
+        return {"tasks": page, "next": page[-1] if len(ids) > limit else None}
 
     def head(self, task_id):
         return self.store.get(*model.head_key(task_id))

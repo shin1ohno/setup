@@ -91,7 +91,8 @@ def next_state(task, state=None, **fields):
 
 def save_payload(before, after, source="update"):
     """The payload the client sends for one files write: the shape `save` shares with `mirror`."""
-    entry = ledger_client.mirror_request(model.render_task(before) if before else None, model.render_task(after), source)
+    entry = ledger_client.mirror_request(model.render_task(before) if before else None,
+                                         model.render_task(after), source)
     return entry["arguments"]["command"]["payload"]
 
 
@@ -832,8 +833,9 @@ class ConformanceCases:
         self.assertEqual((following.epoch, following.replayed), (self.epoch + 2, False))
 
     def test_a_replaced_claim_never_takes_the_lease_back(self):
-        for name, takeover in (("claim", lambda: self.ledger.lease(REMOTE, request_id="claim-rival")),
-                               ("plain", lambda: self.ledger.claim_lease(REMOTE))):
+        takeovers = {"claim": lambda: self.ledger.lease(REMOTE, request_id="rival-" + uuid.uuid4().hex[:12]),
+                     "plain": lambda: self.ledger.claim_lease(REMOTE)}
+        for name, takeover in takeovers.items():
             for expected in (None, "held"):
                 with self.subTest(takeover=name, expected=expected):
                     lease = self.store.get(*model.lease_key(REMOTE))
@@ -854,6 +856,14 @@ class ConformanceCases:
         taken = racer.lease(OWNER, "h", self.epoch, "claim-0003")
         self.assertEqual((taken.epoch, taken.replayed), (self.epoch + 1, True))
         self.assertEqual(self.store.get(*model.lease_key(OWNER))["epoch"], self.epoch + 1)
+
+    def test_two_racing_claims_exactly_one_wins(self):
+        rival = self.make_ledger(self.store)   # the same holder in the same second: only the claims differ
+        racer = self.make_ledger(RaceStore(
+            self.store, lambda: rival.lease(OWNER, "h", self.epoch, "claim-0004")))
+        with self.assertRaises(Conflict) as caught:
+            racer.lease(OWNER, "h", self.epoch, "claim-0005")
+        self.assertEqual((caught.exception.reason, caught.exception.current_seq), ("lease_superseded", self.epoch + 1))
 
     def test_record_carries_the_seq_and_digest_of_the_task(self):
         first, seq = self.saved(tid(84))
@@ -886,7 +896,8 @@ class ConformanceCases:
         self.store.transact(rows)
         self.assertEqual([i["sk"] for i in self.store.query("Q", limit=3)], ["01", "08", "09"])
         self.assertEqual([i["sk"] for i in self.store.query("Q", start="01", limit=2)], ["08", "09"])
-        self.assertEqual([i["sk"] for i in self.store.query("Q", start="00", end="11", limit=2, reverse=True)], ["10", "09"])
+        backwards = self.store.query("Q", start="00", end="11", limit=2, reverse=True)
+        self.assertEqual([i["sk"] for i in backwards], ["10", "09"])
         self.assertEqual([i["sk"] for i in self.store.query("Q", start="08", limit=9)], ["09", "10", "11"])
 
     # ---------------------------------------------------------------------------------------------------

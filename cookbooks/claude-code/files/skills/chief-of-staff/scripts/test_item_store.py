@@ -13,8 +13,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import sigv4  # noqa: E402
-from item_store import (Absent, All, Cancelled, DynamoItemStore, Eq, In, Lt, Present, Put, SqliteItemStore, Update,  # noqa: E402
-                        evaluate)
+from item_store import (Absent, All, Cancelled, DynamoItemStore, Eq, In, Lt, Present, Put,  # noqa: E402
+                        SqliteItemStore, Update, evaluate)
 from ledger_model import Unavailable  # noqa: E402
 
 
