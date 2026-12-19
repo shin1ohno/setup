@@ -9,7 +9,7 @@ Three rules here have a negative control (plan T3), run by hand on a copy of rem
 the comparison of the seqs, the application of the feed, and the cursor before the ids.
 """
 
-import shutil
+import sqlite3
 import time
 import unittest
 from unittest import mock
@@ -152,14 +152,14 @@ class FullReadTest(FreshnessCase):
 class RegressionTest(FreshnessCase):
     def test_seq_regression_is_an_error(self):
         """The service lost writes that a cache has seen: a restored table, or another one behind the same name."""
-        old = self.base / "backup.sqlite3"
-        self.writer.remote.store.connection.execute("VACUUM INTO ?", (str(old),))
+        table = self.writer.remote.store.connection
+        backup = sqlite3.connect(":memory:")
+        self.addCleanup(backup.close)
+        table.backup(backup)
         self.write(A, "lost by the restore")
         self.two.open().live_tasks(OWNER)
         list(self.two.open().iter_tasks())
-        for path in self.one.service.parent.glob(self.one.service.name + "-*"):
-            path.unlink()
-        shutil.copyfile(old, self.one.service)
+        backup.backup(table)
         for attempt in range(2):   # and it stays one: the cache is not overwritten with the older record
             with self.subTest(attempt), self.assertRaisesRegex(ValueError, "seq_regressed"):
                 self.two.open().live_tasks(OWNER)

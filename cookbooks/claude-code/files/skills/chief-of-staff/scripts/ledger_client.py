@@ -4,7 +4,8 @@
 Pieces, each usable on its own:
 
 - read_config(): ~/.config/cos-ledger/config.json (COS_LEDGER_CONFIG in tests), rendered by the
-  cos-ledger-client cookbook. "backend" is "files" (default; also when the file is absent) or "dual".
+  cos-ledger-client cookbook. "backend" is "files" (default; also when the file is absent) or "dual"; "remote",
+  a service that is authoritative for the task record (remote_store.py), opens only over the inproc test transport.
   remote_config() fails closed (Unavailable "unconfigured") unless the boundary is personal, the host is
   not a work host and the URLs, roles and region have the deployed shapes.
 - RemoteLedger: the function URLs, SigV4-signed as the cos-ledger-controller role (aws_creds.RoleSession).
@@ -73,7 +74,7 @@ CONFIG_ENV = "COS_LEDGER_CONFIG"
 DEFAULT_CONFIG = "~/.config/cos-ledger/config.json"
 STATE_ENV = "COS_LEDGER_STATE"
 DEFAULT_STATE = "~/.local/state/cos-ledger"
-BACKENDS = ("files", "dual")
+BACKENDS = ("files", "dual", "remote")   # remote: ledger_store.check_boundary refuses it outside the tests
 PROTOCOL = 1
 TIMEOUT = 2.0                 # design 12: 2 s connect timeout; here it bounds the whole call
 BREAKER_SECONDS = 60          # design 12: 60 s circuit breaker
@@ -86,6 +87,7 @@ REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]")
 FUNCTION_URL_HOST = r"[a-z0-9]{32}\.lambda-url\.{region}\.on\.aws"
 ROLE_ARN = r"arn:aws:iam::[0-9]{12}:role/cos-ledger-{name}"
 FUNCTIONS = {"control": "controller", "read": "controller"}       # function -> client role (design 9.2)
+CLAIM_TRIES = 4               # claims of a lease at the epoch just learnt, while others keep claiming it
 RETRYABLE = {"busy", "throttled", "network", "region", "credentials_expired", "unconfigured"}
 
 
@@ -115,9 +117,10 @@ def state_dir():
 
 def read_config(path=None, *, host=None):
     """The client config; {"backend": "files"} when the file is absent. Raises ConfigError for a file that
-    cannot be read or parsed, is not an object, or names a backend other than files and dual (a host that
+    cannot be read or parsed, is not an object, or names a backend this build does not run (a host that
     a later step has moved elsewhere never silently falls back to files), and for a boundary the config or
-    the host may not use (check_boundary). host defaults to this host's short name."""
+    the host may not use (check_boundary, which also refuses backend remote outside the tests). host defaults to
+    this host's short name."""
     path = Path(path) if path is not None else config_path()
     try:
         raw = path.read_bytes()
@@ -134,7 +137,7 @@ def read_config(path=None, *, host=None):
     backend = config.get("backend", "files")
     if backend not in BACKENDS:
         raise ConfigError(f"ledger backend {json.dumps(backend)} in {path} is not supported by this build; "
-                          f"it runs {' and '.join(BACKENDS)}")
+                          f"it runs {', '.join(BACKENDS)}")
     reads_mode(config, path)
     check_boundary(config, path, host)
     return config
@@ -243,6 +246,11 @@ def _error_for(status, body):
     return model.Unavailable("network", f"HTTP {status}")
 
 
+def new_request_id(prefix):
+    import uuid
+    return f"{prefix}-{uuid.uuid4().hex}"
+
+
 class RemoteLedger:
     """Operations on the function URLs (lambda_handler.py's wire format).
 
@@ -304,15 +312,59 @@ class RemoteLedger:
             raise model.Unavailable("network", "no time left for the call")
         return _bounded(work, left())
 
-    # The seam's operations used by M6; M7 adds the reads it needs.
+    # The seam's operations, as their callers need them.
     def submit(self, command, deadline=None):
         return self.call("control", "submit", command=command, deadline=deadline)
 
-    def claim_lease(self, controller, holder="", expected_epoch=None, deadline=None):
-        arguments = {"controller": controller, "holder": holder}
+    def save(self, task_id, *, request_id, actor, lease_epoch, expected_seq, payload, deadline=None):
+        """Commit one files write (files_write's payload) to a service that is authoritative for the task:
+        {"task_id", "seq", "response", "replayed"}. Conflict when the seq or the lease has moved on. A resend with
+        the same request_id gets the first answer."""
+        return self.submit({"type": "save", "task_id": task_id, "request_id": request_id, "actor": actor,
+                            "lease_epoch": lease_epoch, "expected_seq": expected_seq, "payload": payload}, deadline)
+
+    def claim_lease(self, controller, holder="", expected_epoch=None, deadline=None, request_id=None):
+        """Take the controller's lease from expected_epoch; returns the new epoch. A resend with the same request_id
+        and expected_epoch gets the same epoch while that claim holds the lease, and Conflict ever after.
+
+        Every request names both. Without expected_epoch a claim that is resent late could take back a lease that
+        others have held since. A caller that names no epoch wants the lease whoever holds it: a claim from 0,
+        which succeeds only for a lease never held, tells the epoch, and a new claim is made from there."""
         if expected_epoch is not None:
-            arguments["expected_epoch"] = expected_epoch
-        return self.call("control", "lease", deadline=deadline, **arguments)["epoch"]
+            return self._claim(controller, holder, expected_epoch, deadline, request_id)
+        if request_id is not None:
+            raise ValueError("a request_id to resend needs the expected_epoch it was sent with")
+        expected = 0
+        for _ in range(CLAIM_TRIES):
+            try:
+                return self._claim(controller, holder, expected, deadline, None)
+            except model.Conflict as error:
+                if error.reason != "lease_superseded" or type(error.current_seq) is not int:
+                    raise
+                refused, expected = error, error.current_seq
+        raise refused
+
+    def _claim(self, controller, holder, expected_epoch, deadline, request_id):
+        return self.call("control", "lease", deadline=deadline, controller=controller, holder=holder,
+                         expected_epoch=expected_epoch, request_id=request_id or new_request_id("lease"))["epoch"]
+
+    def record(self, task_id, deadline=None):
+        """{"task_id", "seq", "sha256", "task"}: the task with the seq it is at, the expected_seq of a save."""
+        return self.call("read", "record", task_id=task_id, deadline=deadline)
+
+    def task_list(self, after=None, limit=None, deadline=None):
+        """One page of every task id, ascending: {"tasks", "next"}; next is the `after` of the next page."""
+        wanted = {"after": after, "limit": limit}
+        return self.call("read", "task_list", deadline=deadline,
+                         **{name: value for name, value in wanted.items() if value is not None})
+
+    def live(self, owner, deadline=None):
+        """The index rows of owner's unfinished or unreported tasks, each with its task, state and seq."""
+        return self.call("read", "live", owner=owner, deadline=deadline)
+
+    def changes(self, cursor=None, deadline=None):
+        """One page of the change feed from cursor: {"changes", "cursor"}."""
+        return self.call("read", "changes", deadline=deadline, **({} if cursor is None else {"cursor": cursor}))
 
     def task(self, task_id, deadline=None):
         return self.call("read", "task", task_id=task_id, deadline=deadline)
@@ -922,6 +974,22 @@ def write_status(state, owner, backend, outbox, breaker, summary, now=time.time)
 _SPENT = {"seconds": 0.0}   # network time this process has spent on the mirror
 
 
+def files_write(before, after, source):
+    """(payload, snapshot payload) of one files write of a task, for the kernel's mirror and save commands
+    (ledger_core._files_write): the tasks.py command's name in source, the digests of the task before ({} for a new
+    one) and after, and the change model.mirror_changes finds. The second payload carries the whole task instead."""
+    common = {"source": source, "before_sha256": model.task_digest(before) if before else None,
+              "after_sha256": model.task_digest(after)}
+    whole = {**common, "snapshot": after}
+    if not before:
+        return whole, whole
+    try:
+        changes, history = model.mirror_changes(before, after)
+    except model.Rejected:   # e.g. history rewritten: let the kernel judge the whole task
+        return whole, whole
+    return {**common, "event": {"at": after.get("updated_at") or "", "changes": changes, "history": history}}, whole
+
+
 def mirror_request(before_raw, after_raw, command):
     """The outbox entry that mirrors one files write of a task (design 13 M6), or None when the bytes did not
     change. The request is the kernel's `mirror` command (ledger_core.plan_mirror) over the control
@@ -933,23 +1001,11 @@ def mirror_request(before_raw, after_raw, command):
     the service lacks the task or holds it in another state."""
     if before_raw == after_raw:
         return None
-    import uuid
     after = json.loads(after_raw)
     before = json.loads(before_raw) if before_raw else {}
     task_id, owner = after["id"], (before or after).get("owner") or ""
-    before_sha = model.task_digest(before) if before else None
-    after_sha = model.task_digest(after)
-    request_id = "m6-" + uuid.uuid4().hex
-    common = {"source": command or "unknown", "before_sha256": before_sha, "after_sha256": after_sha}
-    if before:
-        try:
-            changes, history = model.mirror_changes(before, after)
-            payload = {**common, "event": {"at": after.get("updated_at") or "", "changes": changes,
-                                           "history": history}}
-        except model.Rejected:   # e.g. history rewritten: let the kernel judge the whole task
-            payload = {**common, "snapshot": after}
-    else:
-        payload = {**common, "snapshot": after}
+    request_id = new_request_id("m6")
+    payload, whole = files_write(before, after, command or "unknown")
 
     def command_for(body, rid):
         return {"command": {"type": "mirror", "task_id": task_id, "request_id": rid, "actor": owner,
@@ -959,7 +1015,7 @@ def mirror_request(before_raw, after_raw, command):
     if before:
         # Its own request id: a replay of the event after a committed snapshot must not meet the snapshot's
         # REQ# digest (it finds the service already at after_sha256 and is a no-op instead).
-        entry["fallback"] = command_for({**common, "snapshot": after}, request_id + "-s")
+        entry["fallback"] = command_for(whole, request_id + "-s")
     return entry
 
 
@@ -1134,6 +1190,13 @@ def reads_mode(config, path="the client config"):
     if mode == "remote" and config.get("backend", "files") != "dual":
         raise ConfigError(f"ledger reads \"remote\" in {path} needs backend \"dual\" (the files stay authoritative)")
     return mode
+
+
+def service_identity(config):
+    """Names the service and the ledger root of a config: what one service said is never used for another."""
+    basis = {"urls": config.get("urls"), "region": config.get("region"), "transport": config.get("transport"),
+             "inproc_store": config.get("inproc_store"), "ledger_root": str(ledger_root(config))}
+    return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def ledger_root(config):
@@ -1357,10 +1420,7 @@ class RemoteReads:
 
     def identity(self):
         """What the cache was filled from: another service or ledger root starts an empty cache."""
-        basis = {"urls": self.config.get("urls"), "region": self.config.get("region"),
-                 "transport": self.config.get("transport"), "inproc_store": self.config.get("inproc_store"),
-                 "ledger_root": str(ledger_root(self.config))}
-        return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()[:16]
+        return service_identity(self.config)
 
     # --- the reads --------------------------------------------------------------------------------------
 
