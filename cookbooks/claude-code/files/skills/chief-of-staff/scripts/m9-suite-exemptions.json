@@ -1,5 +1,13 @@
 [
   {
+    "test": "test_board.EscapingTest.test_rendered_dom_keeps_markup_as_text",
+    "reason": "The fixture has a task without an owner and expects the board to group it as such. The service refuses a task without an owner, so the runner registers it under a made-up one and the groups differ."
+  },
+  {
+    "test": "test_board.SectionTest.test_grouped_by_controller",
+    "reason": "The fixture has a task without an owner and expects the board to group it as such. The service refuses a task without an owner, so the runner registers it under a made-up one and the groups differ."
+  },
+  {
     "test": "test_envelopes.EnvelopeTest.test_handoff_changes_owner_and_preserves_transfer",
     "reason": "The test hands a task from a controller of the host pro-dev to the id \"new-owner\", which reads as a controller of another host. The service refuses that in a save; a move to another host goes through takeover.py --via-service."
   },
@@ -48,16 +56,20 @@
     "reason": "The test expects the last flock of the process to be the shared one on the ledger lock. On this backend the client also locks its own cache file, exclusively. The ledger lock itself is still taken shared."
   },
   {
-    "test": "test_pane_lifecycle.LifecycleTest.test_same_live_pane_reuse_chain_is_not_ambiguous",
-    "reason": "The fixture is a whole record with two attempts on one pane. The kernel cannot register such a record at once (a transaction names each item at most once, ledger_core._pane_ops); tasks.py adds one attempt per save, which it accepts."
-  },
-  {
     "test": "test_quota.NewTaskOriginTest.test_new_action_refuses_a_journal_with_missing_task_history",
     "reason": "The test deletes task.json and expects the history to be missing. On this backend the service still has the record, so the command exports it again and goes on."
   },
   {
     "test": "test_retirable.RetirablePruneTest.test_t44_quick_controller_scan_matches_the_full_scan",
     "reason": "The test puts records in directories whose names are no task IDs, and links, and compares two ways to read those files. The service holds only tasks with a task ID, and both ways ask it on this backend."
+  },
+  {
+    "test": "test_tasks.RemoteHcObserveTest.test_hc_remote_branch_and_exact_start_cwd",
+    "reason": "The fixture saves one recorded task under several new IDs, so two tasks carry the same Linear child. The service keeps a child unique across tasks and refuses the second one."
+  },
+  {
+    "test": "test_tasks.RemoteHcObserveTest.test_remote_hc_binding_is_explicit_and_herdr1_is_preserved",
+    "reason": "The fixture saves one recorded task under several new IDs, so two tasks carry the same Linear child. The service keeps a child unique across tasks and refuses the second one."
   },
   {
     "test": "test_tasks.TasksTest.test_new_slug_validation_and_worker_name_grammar",
@@ -74,5 +86,9 @@
   {
     "test": "test_tasks_entry.ShowTest.test_show_still_waits_for_a_writer",
     "reason": "The test stands in for a writer by editing task.json under the lock and expects show to print the edit. On this backend a writer commits to the service first, and an edited task.json is not a change of the task."
+  },
+  {
+    "test": "test_worker_placement.PlacementTest.test_preview_foreign_controller_foreground_and_incomplete_inventory",
+    "reason": "Its last step claims a pane with a task.json in a directory named \"controller-claim\". The service holds only tasks with a task ID, so on this backend nobody claims the pane."
   }
 ]

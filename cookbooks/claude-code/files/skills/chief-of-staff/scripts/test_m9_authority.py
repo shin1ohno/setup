@@ -704,6 +704,25 @@ class Fixture(unittest.TestCase):
 '''
 
 
+# A suite whose tests name another home, as test_linear does, and start a process.
+HOMELESS = """
+import os, subprocess, sys, tempfile, unittest
+from unittest import mock
+
+ASK = [sys.executable, "-c", "import os; print(os.environ.get('COS_LEDGER_CONFIG'))"]
+
+class Fixture(unittest.TestCase):
+    def test_inherited(self):
+        self.assertIsNone(os.environ.get("COS_STATE_DIR"))
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, HOME=home):
+            self.assertEqual(subprocess.run(ASK, capture_output=True, text=True).stdout, "None\\n")
+
+    def test_named(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, HOME=home, COS_STATE_DIR=%(live)r):
+            self.assertEqual(subprocess.run(ASK, capture_output=True, text=True).stdout, "None\\n")
+"""
+
+
 class SuitesTest(unittest.TestCase):
     """m9_suites.py over a directory with one suite, whose test_backend passes on files only."""
 
@@ -718,11 +737,11 @@ class SuitesTest(unittest.TestCase):
         self.exempt = self.base / "exempt.json"
         self.exempt.write_text("[]")
 
-    def run_suites(self, backend):
+    def run_suites(self, backend, **env):
         out = self.base / ("out-" + backend)
         done = subprocess.run([sys.executable, str(HERE / "m9_suites.py"), "--backend", backend, "--out", str(out),
                                "--suites", str(self.suites), "--exemptions", str(self.exempt)],
-                              capture_output=True, text=True, timeout=120)
+                              capture_output=True, text=True, timeout=120, env={**os.environ, **env})
         try:
             return done.returncode, json.loads(done.stdout), out
         except ValueError:
@@ -738,6 +757,21 @@ class SuitesTest(unittest.TestCase):
         # The control that the suite really ran over the service: its requests were counted.
         counted = json.loads((out / "test_fixture.json").read_text())["service"]
         self.assertGreater(counted["saves"], 0, counted)
+
+    def test_the_runner_s_own_ledger_is_never_converted(self):
+        """A terminal of this skill exports COS_STATE_DIR, the live ledger. A test that names another home and starts
+        a process must not have that ledger read into a service."""
+        home = self.base / "home"
+        live = home / ".local" / "state" / "chief-of-staff"
+        (live / ("a" * 16)).mkdir(parents=True, mode=0o700)
+        (live / ("a" * 16) / "task.json").write_text(json.dumps(
+            {"id": "a" * 16, "owner": A, "topic": "live", "state": "queued", "attempts": [], "history": []}))
+        (self.suites / "test_fixture.py").write_text(HOMELESS % {"live": str(live)})
+        code, answer, out = self.run_suites("remote-inproc", HOME=str(home), COS_STATE_DIR=str(live))
+        self.assertEqual((code, answer), (0, {"backend": "remote-inproc", "modules": 1, "passed": 2, "failed": [],
+                                              "exempt": []}), (out / "test_fixture.txt").read_text())
+        counted = json.loads((out / "test_fixture.json").read_text())["service"]
+        self.assertEqual((counted["roots"], counted["registered"]), (0, 0), counted)
 
     def test_an_exemption_needs_a_reason_and_still_runs_on_files(self):
         name = "test_fixture.Fixture.test_backend"

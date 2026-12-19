@@ -33,6 +33,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,14 @@ def read_exemptions(path):
     if len(names) != len(set(names)):
         raise ValueError(f"{path}: a test is exempted twice")
     return entries
+
+
+def regular(path):
+    """Whether path is a file itself: no link, and no FIFO of a test, which an open would wait on for ever."""
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
 
 
 # --- the process of one module ----------------------------------------------------------------------------
@@ -95,8 +104,8 @@ class Service:
         if not named and home != HOME and (home / ".config/cos-ledger/config.json").exists():
             return None   # a home that the test made, with a client config of its own
         root = Path(root).expanduser().resolve()
-        default = Path(environ.get("HOME") or Path.home()) / ".local/state/chief-of-staff"
-        if root == default.resolve() or root == Path(self.ledger_store.DEFAULT_ROOT).expanduser().resolve():
+        # Also the runner's own: a test that names another home may still pass on the runner's COS_STATE_DIR.
+        if root in {(place / ".local/state/chief-of-staff").resolve() for place in (home, HOME, Path.home())}:
             self.counts["default_root"] += 1
             return None
         return None if (root / self.ledger_store.CONFIG_NAME).exists() else root
@@ -105,7 +114,7 @@ class Service:
         """The role session of the controller that a process is for: one real host has one. This process needs none
         (one_host), so the session may change with the next process."""
         owners = [argv[index + 1] for index, word in enumerate(argv[:-1]) if word == "--owner"]
-        for path in [] if owners else sorted(root.glob("*/task.json")):
+        for path in [] if owners else sorted(filter(regular, root.glob("*/task.json"))):
             with contextlib.suppress(OSError, ValueError, AttributeError):
                 owners.append(json.loads(path.read_bytes()).get("owner"))
         return next((found for found in map(self.core.model.controller_session, filter(None, owners))
@@ -183,7 +192,7 @@ class Service:
             for entry in listing:
                 path = os.path.join(entry.path, "task.json")
                 try:
-                    if not self.ledger_store.TASK_ID.fullmatch(entry.name) or os.path.islink(path):
+                    if not self.ledger_store.TASK_ID.fullmatch(entry.name) or not regular(path):
                         continue
                     info = os.stat(path)
                 except OSError:
@@ -218,6 +227,7 @@ class Service:
                         break
                     forgotten = True
                     self.forget(store, task_id)
+                    self.first_of_each_pane(store, task)
                 except self.core.model.Unavailable as busy:
                     error = busy
                     time.sleep(0.2)
@@ -228,6 +238,20 @@ class Service:
         reason = f"{type(error).__name__}: {str(error)[:160]}"
         self.reasons[reason] = self.reasons.get(reason, 0) + 1
         return False
+
+    def first_of_each_pane(self, store, task):
+        """Register a task whose attempts share a pane without the repeats first: the kernel takes a pane once per
+        command, and tasks.py adds one attempt per save."""
+        seen, attempts = set(), []
+        for attempt in task.get("attempts") or []:
+            pane = attempt.get("pane")
+            attempts.append({**attempt, "pane": None} if pane and pane in seen else attempt)
+            seen.add(pane)
+        if attempts != (task.get("attempts") or []):
+            body = json.dumps({**task, "attempts": attempts}, ensure_ascii=False).encode()
+            request = self.client.mirror_request(None, body, "fixture")
+            with contextlib.suppress(self.core.model.LedgerError):
+                store.remote.call(request["function"], request["op"], **request["arguments"])
 
     @staticmethod
     def forget(store, task_id):
@@ -392,6 +416,9 @@ def run(args, exemptions):
     args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
     exempt = json.dumps([entry["test"] for entry in exemptions] if args.backend != "files" else [])
     path = os.pathsep.join(filter(None, [str(args.suites), str(HERE), os.environ.get("PYTHONPATH")]))
+    # As in CI: a terminal of this skill names the live ledger, its task and its work directory in COS_* variables.
+    environ = {name: value for name, value in os.environ.items()
+               if not name.startswith("COS_") or name == "COS_LEDGER_DYNAMODB_ENDPOINT"}
 
     def one(name):
         report, output = args.out / (name + ".json"), args.out / (name + ".txt")
@@ -400,7 +427,7 @@ def run(args, exemptions):
                 "--suites", str(args.suites), "--run-module", name, "--exempt", exempt]
         with open(output, "w", encoding="utf-8") as stream:
             try:
-                code = subprocess.run(argv, env={**os.environ, "PYTHONPATH": path}, stdin=subprocess.DEVNULL,
+                code = subprocess.run(argv, env={**environ, "PYTHONPATH": path}, stdin=subprocess.DEVNULL,
                                       stdout=stream, stderr=subprocess.STDOUT, timeout=args.timeout).returncode
             except subprocess.TimeoutExpired:
                 code = f"timeout after {args.timeout} s"
