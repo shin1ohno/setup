@@ -50,7 +50,7 @@ MUTATIONS = [
         ("ledger_core.py", 'if lease is None or epoch is None or lease.get("epoch") != epoch:', "if False:")],
      [CONF + "superseded_lease_is_rejected"]),
     ("handoff target lease at commit", [
-        ("ledger_core.py", 'add("lease", Check(target_key, Eq("epoch", target_lease["epoch"])))', f'add("lease", Check(target_key, {OPEN}))')],
+        ("ledger_core.py", 'return Check(key, Eq("epoch", lease["epoch"]))', f"return Check(key, {OPEN})")],
      [CONF + "handoff_target_lease_released_between_plan_and_commit_is_rejected"]),
     ("owner check", [("ledger_core.py", 'if head["owner"] != cmd.actor:', "if False:")],
      [CONF + "only_the_owner_mutates"]),
@@ -177,6 +177,49 @@ MUTATIONS = [
     ("save: the expected seq", [("ledger_core.py", "    if cmd.expected_seq != seq:", "    if False:")],
      [CONF + "a_save_on_an_old_seq_is_refused_even_when_the_task_looks_the_same",
       CONF + "two_savers_exactly_one_wins"]),
+    # A save may break none of the rules the commands keep (review of #1528, N1, N2 and N4).
+    ("save: attempts are kept, numbered and reserved one at a time", [
+        ("ledger_model.py", '    if problem:\n        return problem\n    if reserving and', "    if reserving and")],
+     [CONF + "a_save_neither_drops_renumbers_duplicates_nor_over_adds_attempts"]),
+    ("save: a reservation may add any number of attempts", [
+        ("ledger_model.py", "    if len(added) > 1:", '    if len(added) > 1 and event_type != "attempt":')],
+     [CONF + "a_save_neither_drops_renumbers_duplicates_nor_over_adds_attempts"]),
+    ("save: the attempt budget", [("ledger_model.py", 'if reserving and len(kept) > before["max_attempts"]:', "if False:")],
+     [CONF + "a_save_neither_drops_renumbers_duplicates_nor_over_adds_attempts"]),
+    ("save: the acceptance rule", [("ledger_model.py", '    if new == "accepted" and old != new:', "    if False:")],
+     [CONF + "a_save_accepts_an_envelope_v1_task_only_as_the_accepted_command_does"]),
+    ("acceptance: a received envelope, also with a waiver", [("ledger_model.py", "    if not envelope:\n", "    if False:\n")],
+     [CONF + "a_save_accepts_a_failed_envelope_only_with_the_owner_waiver_it_records"]),
+    ("save: only the accepting entry waives", [
+        ("ledger_model.py", 'for entry in after["history"][len(before["history"]):]:\n        if entry.get("state") == "accepted":',
+         'for entry in after["history"]:\n        if True:')],
+     [CONF + "a_save_accepts_a_failed_envelope_only_with_the_owner_waiver_it_records"]),
+    ("save: a check may be missing only on a read-only review", [
+        ("ledger_model.py", "unchecked=not checks and is_read_only_review_task(before))", "unchecked=not checks)")],
+     [CONF + "a_save_accepts_a_read_only_review_without_a_check"]),
+    ("save: deferred criteria need the covering check", [
+        ("ledger_model.py", '            and set(deferred["criteria"]) <= set(latest.get("covers") or [])):', "            ):")],
+     [CONF + "a_save_accepts_owner_deferred_criteria_only_as_the_controller_verified_them"]),
+    ("save: the new owner's lease in the planner", [
+        ("ledger_core.py", '    if after["owner"] != cmd.actor:\n', "    if False:\n")],
+     [CONF + "a_save_hands_a_task_only_to_a_controller_that_holds_a_lease"]),
+    ("save: the new owner's lease at commit", [
+        ("ledger_core.py", "    for check in leases:\n", "    for check in leases[:1]:\n")],
+     [CONF + "a_save_whose_new_owner_loses_the_lease_between_plan_and_commit_is_planned_again"]),
+    ("task_list: a page after the last possible id", [
+        ("ledger_core.py", 'if after is not None and after > "\\U0010ffff":', "if False:")],
+     ["test_ledger_conformance.DynamoLocalConformance.test_task_list_after_the_last_possible_id_is_an_empty_page",
+      "test_lambda_handler.DynamoHandler.test_task_list_pages"]),
+    # Compare-and-swap mutations that survived the first suite (review of #1528, N5).
+    ("save: an expected seq ahead of the task", [
+        ("ledger_core.py", "    if cmd.expected_seq != seq:", "    if cmd.expected_seq < seq:")],
+     [CONF + "a_save_on_a_seq_the_task_has_not_reached_is_refused"]),
+    ("lease claim: only the last replaced claim is remembered", [
+        ("ledger_core.py", "[*replaced, held][-CLAIMS_KEPT:]", "[held]")],
+     [CONF + "a_claim_replaced_many_takeovers_ago_is_still_refused"]),
+    ("record: the seq is read from HEAD after the events", [
+        ("ledger_core.py", '"seq": events[-1]["seq"], "sha256"', '"seq": self.head(task_id)["seq"], "sha256"')],
+     [CONF + "a_record_read_while_the_task_changes_names_the_seq_of_the_task_it_carries"]),
     ("Query goes on past a page that filtered rows left short", [
         ("item_store.py", 'if "LastEvaluatedKey" not in response:', "if True:")],
      ["test_item_store.DynamoQueryTests.test_query_sends_limit_and_pages_past_filtered_rows",
