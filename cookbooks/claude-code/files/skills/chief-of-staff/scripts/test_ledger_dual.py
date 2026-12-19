@@ -283,7 +283,8 @@ class OutputIdentityTests(unittest.TestCase):
                 ledger = Ledger(base, mode)
                 runs[mode] = run_script(ledger)
                 trees[mode] = {str(p.relative_to(ledger.root)): p.read_bytes()
-                               for p in sorted(ledger.root.rglob("*")) if p.is_file() and ".lock" not in p.name}
+                               for p in sorted(ledger.root.rglob("*")) if p.is_file() and ".lock" not in p.name
+                               and p.name != ".owner-index"}   # fingerprints: no two ledgers have the same
                 if mode == "dual":
                     self.assertTrue(ledger.parity()["pass"])
             lines = []

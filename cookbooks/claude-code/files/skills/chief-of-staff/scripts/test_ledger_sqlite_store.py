@@ -499,8 +499,8 @@ class WorkProMigrationTest(MigratedLedger, unittest.TestCase):
         self.assertIn("btree damaged", damaged["integrity"])
 
     def test_c13_the_network_probe_sees_a_module_that_does_load_one(self):
-        """Positive control for network_modules(): importing the personal client loads socket."""
-        program = ("import sys; sys.path.insert(0, sys.argv[1]); import sqlite_store, ledger_client; "
+        """Positive control for network_modules(): the personal client's credentials module loads socket."""
+        program = ("import sys; sys.path.insert(0, sys.argv[1]); import sqlite_store, aws_creds; "
                    "print(sqlite_store.network_modules())")
         result = subprocess.run([sys.executable, "-c", program, str(SCRIPTS)], capture_output=True, text=True,
                                 timeout=60)

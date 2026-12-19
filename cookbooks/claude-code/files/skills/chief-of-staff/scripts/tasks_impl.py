@@ -98,7 +98,8 @@ PRELOADED = {
 # Loaded before the lock as well, but a command can do without them, so a broken one does not stop it here: what a
 # retry needs only for a task with an origin, and what the dual write needs to send (it queues what it cannot send).
 OPTIONAL = {"update retry": ("quota",)}
-MIRROR_MODULES = ("aws_creds", "encodings.idna")   # sigv4 comes with aws_creds; a host name lookup loads idna
+# sigv4 and urllib.request come with aws_creds; a host name lookup loads idna
+MIRROR_MODULES = ("aws_creds", "encodings.idna", "uuid")
 NOT_MIRRORED = {"list", "journal", "project-set"}   # the commands of PRELOADED that save no task
 
 
@@ -2120,7 +2121,7 @@ def save_records(root, name, records):
 
 
 def issue_identifier(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*", value):
+    if not isinstance(value, str) or not ledger_store.LINEAR_ID.fullmatch(value):
         raise ValueError("Linear identifier must be a team key and positive issue number (SH1-173)")
     return value.upper()
 
@@ -2172,11 +2173,21 @@ def ledger_tasks_naming(root, *texts):
 def read_ledger_tasks(root, owner=None):
     """ledger_tasks for the read commands (list, prs, linear-audit): from the read function when the client
     config selects remote reads for this root (design 13, M7), else, and whenever it cannot answer, the files.
-    With owner, tasks of other owners may be left out (RemoteReads.only)."""
+    With owner, tasks of other owners may be left out: the files answer when the owner index decides whose each
+    task is (FileStore.owner_tasks), else RemoteReads.only, and the index is repaired for the next read."""
     store = ledger_at(root)
     reads = remote_reads(store) if owner is not None else None
+    indexed = owner is not None and type(store) is ledger_store.FileStore
+    tasks = store.owner_tasks(owner) if indexed else None
+    if tasks is not None:
+        if reads is not None:
+            reads.answered_by_index(COMMAND["name"], len(tasks))
+        return [normalize_linear(task) for task in tasks]
     with contextlib.nullcontext() if reads is None else reads.only(owner):
-        return [normalize_linear(task) for task in ledger_store.read_tasks(store, command=COMMAND["name"])]
+        tasks = [normalize_linear(task) for task in ledger_store.read_tasks(store, command=COMMAND["name"])]
+    if indexed:
+        store.repair_index()
+    return tasks
 
 
 def remote_reads(store):

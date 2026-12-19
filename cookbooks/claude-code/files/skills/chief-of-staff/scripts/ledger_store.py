@@ -14,6 +14,7 @@ Every script reaches the ledger through the store that `open(root)` returns. M2 
     <root>/<name>.json                 named records (linear-parents.json, linear-projects.json)
     <root>/watchers/<key>.*            watcher records and PR window events (watch.py, pr_gate.py)
     <root>/.quota-lineage/<sha>.jsonl  lineage execution index (tasks.py keeps its hash chain logic)
+    <root>/.owner-index                whose each task is, by the fingerprint of its task.json (section "owner index")
 
 `open()` reads <root>/config.json. An absent file means `files`; any other backend, an unreadable
 file or one that is not a JSON object is refused with ConfigError (a ValueError), so a host never
@@ -46,16 +47,19 @@ Standard library only; module-level imports stay cheap because watch.py's status
 """
 
 import contextlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import stat
 import sys
+import zlib
 
 DEFAULT_ROOT = "~/.local/state/chief-of-staff"
 CONFIG_NAME = "config.json"
 BACKENDS = ("files", "sqlite")
+OWNER_INDEX = ".owner-index"
 TASK_ID = re.compile(r"[a-f0-9]{16}")
 CLIENT_CONFIG_ENV = "COS_LEDGER_CONFIG"
 DEFAULT_CLIENT_CONFIG = "~/.config/cos-ledger/config.json"
@@ -417,6 +421,85 @@ def task_dir_stats(root):
     return found
 
 
+# --- owner index ---------------------------------------------------------------------------------------------
+#
+# <root>/.owner-index lets `tasks.py list --owner` open only that owner's task files. It is a head line and one line
+# per task, "<crc32 of the rest> <task id> <fingerprint> <owner as JSON>"; the last line of a task counts. The task
+# files stay the source of truth: a line speaks for a task only while an lstat of its task.json gives the fingerprint
+# that the file had when its owner was read from it. No cheaper check would do. A process that writes another owner
+# into a task.json changes nothing but that file (no mtime or entry count of the root, no counter kept by save_task),
+# so every task is lstat-ed, which takes some 15 ms for 1,130 tasks; opening and parsing them takes 350.
+#
+# The index decides only when it accounts for every task the root holds. Anything else (a file or line that is absent,
+# torn, damaged or of another version, a changed or new task.json, one that is no regular file or that tasks.py would
+# refuse) leaves the answer to the full read. save_task appends the line of the task it wrote; `list` writes the file,
+# and repairs it after a full read, under the ledger lock it holds anyway. Both are best effort: a line that was lost
+# costs a full read, never a wrong answer. The read-only commands leave it alone, as they leave every ledger file.
+# Like every fingerprint here, it cannot see a file rewritten in place with the same size within one clock tick (some
+# 4 ms) of the read that made the line; nothing in this directory writes a task.json in place.
+
+INDEX_HEAD = b"cos-owner-index 1"
+INDEX_SPARE = 1000   # superseded lines the index may hold before a list writes it anew
+LINEAR_ID = re.compile(r"[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*")
+
+
+def index_fingerprint(info):
+    return b"%d %d %d %d %d" % (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def index_owner(owner):
+    return json.dumps(owner).encode("ascii")
+
+
+def listable(task):
+    """Whether `list` for another owner passes over this record: a str owner, and Linear ids tasks.py accepts."""
+    if not isinstance(task, dict) or not isinstance(task.get("owner"), str):
+        return False
+    link = task.get("linear")
+    return not link or isinstance(link, dict) and all(
+        isinstance(link.get(key), str) and LINEAR_ID.fullmatch(link[key]) for key in ("child", "parent"))
+
+
+def index_line(root, task_id):
+    """The index line of a task, its owner and fingerprint taken through one descriptor; None when its task.json
+    cannot have one."""
+    try:
+        descriptor = os.open(os.path.join(root, task_id, "task.json"),
+                             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(descriptor, "rb") as stream:
+            before = os.fstat(descriptor)
+            if not stat.S_ISREG(before.st_mode):
+                return None
+            task = json.loads(stream.read().decode("utf-8"))
+            found = index_fingerprint(os.fstat(descriptor))
+    except (OSError, ValueError):
+        return None
+    if found != index_fingerprint(before) or not listable(task):
+        return None
+    body = b" ".join((task_id.encode("ascii"), found, index_owner(task["owner"])))
+    return b"%08x " % zlib.crc32(body) + body
+
+
+def read_index(root):
+    """({task id: its last good line}, the number of lines) of the owner index; ({}, 0) when there is none."""
+    try:
+        descriptor = os.open(os.path.join(root, OWNER_INDEX),
+                             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(descriptor, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                return {}, 0
+            head, *lines = stream.read().split(b"\n")
+    except OSError:
+        return {}, 0
+    if head != INDEX_HEAD:
+        return {}, 0
+    found = {}
+    for line in lines:
+        if line[:9] == b"%08x " % zlib.crc32(line[9:]):
+            found[line[9:25].decode("ascii", "replace")] = line
+    return found, len(lines)
+
+
 class FileStore:
     """Today's file ledger under one root directory."""
 
@@ -485,6 +568,73 @@ class FileStore:
         path = self.task_path(task["id"])
         path.parent.mkdir(mode=0o700, exist_ok=True)
         atomic_json(path, task, ".task-", indent=2, encoding="utf-8", fsync=True)
+        self._index_saved(task["id"])
+
+    def _index_saved(self, task_id):
+        """Append the saved task's line to the owner index, if there is one: only `list` creates it, whole."""
+        with contextlib.suppress(OSError):
+            descriptor = os.open(self.root / OWNER_INDEX, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW |
+                                 os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                line = index_line(self.root, task_id)
+                if line is not None and stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    os.write(descriptor, b"\n" + line + b"\n")   # on a line of its own even after a torn one
+            finally:
+                os.close(descriptor)
+
+    def owner_tasks(self, owner):
+        """The owner's tasks, parsed, in path order, opening no other task's file; None when the owner index does
+        not account for every task: then the caller reads them all and calls repair_index."""
+        if not _reads_utf8():   # the index read the files as UTF-8; iter_tasks would not
+            return None
+        found, lines = read_index(self.root)
+        stats = task_dir_stats(self.root) if found else {}
+        if lines > 2 * len(stats) + INDEX_SPARE or not stats:
+            return None
+        wanted, mine = index_owner(owner), []
+        for name, info in stats.items():
+            start = b"%b %b " % (name.encode("utf-8", "surrogateescape"), index_fingerprint(info))
+            line = found.get(name, b"")
+            if not line.startswith(start, 9):
+                return None
+            if line[9 + len(start):] == wanted:
+                mine.append(name)
+        import gc
+        collecting, tasks = gc.isenabled(), []
+        gc.disable()   # parsing makes many objects and frees none
+        try:
+            for name in sorted(mine):
+                with io.open(os.path.join(self.root, name, "task.json"), "rb") as stream:
+                    tasks.append(json.loads(stream.read().decode("utf-8")))
+        except (OSError, ValueError):
+            return None   # it changed since its lstat: the full read answers, or fails, as ever
+        finally:
+            if collecting:
+                gc.enable()
+        return tasks
+
+    def repair_index(self):
+        """Write the owner index anew, reading only the task files it does not account for. Best effort."""
+        found, _ = read_index(self.root)
+        lines = [INDEX_HEAD]
+        for name, info in task_dir_stats(self.root).items():
+            line = found.get(name, b"")
+            if TASK_ID.fullmatch(name) and not line.startswith(
+                    b"%b %b " % (name.encode("ascii"), index_fingerprint(info)), 9):
+                line = index_line(self.root, name)
+            if line:
+                lines.append(line)
+        temporary = self.root / (OWNER_INDEX + ".tmp")   # one name: the ledger lock allows one writer, and a killed
+        with contextlib.suppress(OSError):               # one leaves nothing that the next does not overwrite
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW |
+                                 os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+            try:
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write(b"\n".join(lines) + b"\n")
+                os.replace(temporary, self.root / OWNER_INDEX)
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(temporary)
 
     def iter_tasks(self, encoding=None, skip_unreadable=False, ordered=True):
         """Every parsed <root>/*/task.json, in path order unless ordered is False (directory order, for a

@@ -54,7 +54,6 @@ import json
 import os
 from pathlib import Path
 import re
-import socket
 import stat
 import subprocess
 import sys
@@ -63,10 +62,12 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
-import uuid
 
 import ledger_model as model
+
+# urllib.request (with http.client, ssl and email) and uuid are loaded by what uses them: they took 30 ms of every
+# command, also of a list that sends nothing. A command that mirrors its write has them before it takes the ledger
+# lock (tasks_impl.MIRROR_MODULES; urllib.request comes with aws_creds).
 
 CONFIG_ENV = "COS_LEDGER_CONFIG"
 DEFAULT_CONFIG = "~/.config/cos-ledger/config.json"
@@ -156,7 +157,7 @@ def check_boundary(config, path, host=None):
 
 
 def hostname():
-    return socket.gethostname().split(".")[0].lower()
+    return os.uname().nodename.split(".")[0].lower()
 
 
 def remote_config(config, host=None):
@@ -246,9 +247,11 @@ class RemoteLedger:
     """Operations on the function URLs (lambda_handler.py's wire format).
 
     credentials: an object with .credentials(timeout=None) -> sigv4.Credentials (aws_creds.RoleSession).
-    opener: urllib.request.urlopen or a fake with the same (request, timeout) signature."""
+    opener: urllib.request.urlopen (the default) or a fake with the same (request, timeout) signature."""
 
-    def __init__(self, config, credentials, *, opener=urllib.request.urlopen, timeout=TIMEOUT, clock=time.monotonic):
+    def __init__(self, config, credentials, *, opener=None, timeout=TIMEOUT, clock=time.monotonic):
+        import urllib.request   # here, not in call(): that runs in a thread of its own, against a deadline
+        opener = opener or urllib.request.urlopen
         self.urls, self.region = config["urls"], config["region"]
         self.credentials, self.opener, self.timeout, self.clock = credentials, opener, timeout, clock
 
@@ -329,7 +332,7 @@ def role_session(config, **options):
                                  region=config["region"], cache_path=session_path(), **options)
 
 
-def open_remote(config, *, opener=urllib.request.urlopen, host=None, session=role_session):
+def open_remote(config, *, opener=None, host=None, session=role_session):
     """RemoteLedger for a checked config; session(config) holds its credentials."""
     if config.get("transport") == "inproc":
         return open_inproc(config)
@@ -537,10 +540,11 @@ class RemoteBlobStore:
 
     kind = "s3"
 
-    def __init__(self, remote, presigner, *, transfer=urllib.request.urlopen, write_function="control",
+    def __init__(self, remote, presigner, *, transfer=None, write_function="control",
                  limit=None, timeout=BLOB_TIMEOUT):
+        import urllib.request
         import ledger_store
-        self.remote, self.presigner, self.transfer = remote, presigner, transfer
+        self.remote, self.presigner, self.transfer = remote, presigner, transfer or urllib.request.urlopen
         self.write_function, self.timeout = write_function, timeout
         self.limit = ledger_store.BLOB_LIMIT if limit is None else limit
 
@@ -929,6 +933,7 @@ def mirror_request(before_raw, after_raw, command):
     the service lacks the task or holds it in another state."""
     if before_raw == after_raw:
         return None
+    import uuid
     after = json.loads(after_raw)
     before = json.loads(before_raw) if before_raw else {}
     task_id, owner = after["id"], (before or after).get("owner") or ""
@@ -1033,6 +1038,9 @@ class Mirror:
 # the answer, whatever the feed would say. Its `changes` request follows in a process of its own (feed_later,
 # `reads feed`) once the caller has printed the answer, and brings the cache up to the feed for the next read. If
 # any record has to be fetched, the request goes out before the answer, as for every other read.
+# Such a read does not even open the cache while ledger_store's owner index decides whose each task is: the owner's
+# files answer (reads.json: source "files", reason "index"), also with a breaker open or the outbox filled, and the
+# `changes` request follows as above unless one of those would stop it (answered_by_index).
 # The files answer instead (RemoteReads raises ReadFallback) when:
 #   - the host's breaker is open (a recent failure of the mirror) or the reads' own (READ_BREAKER: a recent failure
 #     of a read);
@@ -1385,6 +1393,17 @@ class RemoteReads:
             with contextlib.suppress(OSError):   # the next read that needs the feed asks for it itself
                 detached("reads", "feed", "--root", str(self.root))
 
+    def answered_by_index(self, command, count):
+        """Record a read that the owner's task files answered without this reader, and leave its feed request to
+        feed_later(), which is the only one to bring the cache up to the feed then."""
+        self.later = (self.breaker.allows() and self.read_breaker.allows()
+                      and not self.outbox.names() and not self.outbox.parked())
+        outcome = {"command": command, "source": "files", "reason": "index", "detail": None, "count": count,
+                   "calls": 0}
+        if self.later:
+            outcome["feed"] = "later"
+        self._note(command, outcome)
+
     def feed(self, command=None):
         """What feed_later runs: bring the cache up to the feed and to the files. Returns the tasks fetched."""
         return self._read(command, self._catch_up)
@@ -1479,14 +1498,19 @@ class RemoteReads:
             outcome.update(source="files", reason="error", detail=type(error).__name__)
             raise ReadFallback("error", type(error).__name__) from None
         finally:
-            outcome.update(at=self.now(), ms=round((self.clock() - started) * 1000, 1), calls=self.calls)
-            self.last = outcome
-            with contextlib.suppress(Exception):
-                self._state_dir()
-                record = read_plain_json(self.state / "reads.json", {}) or {}
-                commands = record.get("commands") if isinstance(record.get("commands"), dict) else {}
-                commands[str(command)] = outcome
-                _write_cache(self.state / "reads.json", {"last": outcome, "commands": commands})
+            outcome.update(ms=round((self.clock() - started) * 1000, 1), calls=self.calls)
+            self._note(command, outcome)
+
+    def _note(self, command, outcome):
+        """Keep outcome as the last read, here and in reads.json."""
+        outcome["at"] = self.now()
+        self.last = outcome
+        with contextlib.suppress(Exception):
+            self._state_dir()
+            record = read_plain_json(self.state / "reads.json", {}) or {}
+            commands = record.get("commands") if isinstance(record.get("commands"), dict) else {}
+            commands[str(command)] = outcome
+            _write_cache(self.state / "reads.json", {"last": outcome, "commands": commands})
 
     @contextlib.contextmanager
     def _locked(self, deadline):
@@ -1957,7 +1981,7 @@ def parity(root, found, diverged=()):
 # ---------------------------------------------------------------------------------------------------------
 # CLI
 
-def doctor(config_file=None, *, opener=urllib.request.urlopen, host=None, remote_factory=None, now=time.time,
+def doctor(config_file=None, *, opener=None, host=None, remote_factory=None, now=time.time,
            clock=time.monotonic):
     """A report of the client's state; probes the read function when the backend is dual.
 
