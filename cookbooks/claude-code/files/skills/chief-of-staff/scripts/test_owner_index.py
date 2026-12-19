@@ -9,6 +9,8 @@
 - save_task keeps the index whole: no list after a save, a handoff or a new owner needs a full read.
 - What tasks.py refuses in another owner's record it still refuses.
 - With remote reads the `changes` request still follows the answer, and not while a breaker or the outbox stops it.
+- The conservation check C10, whose lists leave an index in the frozen copy, passes on that copy again and still
+  fails for a file that is lost.
 
 Every case runs over the files and over remote reads (the in-process service of test_ledger_reads).
 """
@@ -26,8 +28,13 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from item_store import SqliteItemStore  # noqa: E402
 import ledger_client  # noqa: E402
+import ledger_conservation as conservation  # noqa: E402
+from ledger_export import export_ledger  # noqa: E402
+from ledger_import import import_ledger  # noqa: E402
 import tasks  # noqa: E402
+import test_ledger_import  # noqa: E402
 from test_ledger_reads import Service, private_tmp  # noqa: E402
 
 OWNERS = ["hc:default#t1", "hc:default#t2", "hc:default#t10", "担当 \"3\" \\ x"]
@@ -353,6 +360,47 @@ class FeedTests(IndexCase):
         code, out, err, _ = self.command("list", "--owner", OWNERS[0])
         self.assertEqual((code, out), (1, ""))
         self.assertIn("needs backend", json.loads(err)["error"])
+
+
+class ConservationTests(unittest.TestCase):
+    """ledger_conservation.py's C10: its lists write the index into the frozen copy, unless that is read-only."""
+
+    def setUp(self):
+        self.base = private_tmp(self)
+        patch = mock.patch.dict(os.environ, {"COS_LEDGER_CONFIG": str(self.base / "no-config.json")})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.frozen = self.base / "frozen"
+        self.frozen.mkdir(mode=0o700)
+        test_ledger_import.build_ledger(self.frozen)
+        self.store = SqliteItemStore(self.base / "ledger.sqlite3")
+        self.addCleanup(self.store.close)
+        self.blobs = self.base / "blobs"
+        import_ledger(self.frozen, self.store, self.blobs)
+
+    def failures(self, name, change=lambda exported: None):
+        exported = self.base / name
+        export_ledger(self.store, exported, self.blobs)
+        change(exported)
+        return conservation.c10_round_trip(self.frozen, exported, conservation.frozen_tasks(self.frozen))["failures"]
+
+    def test_c10_passes_again_on_a_copy_that_holds_the_index(self):
+        self.assertEqual(self.failures("first"), [])
+        self.assertTrue((self.frozen / INDEX).is_file())
+        self.assertEqual(self.failures("second"), [])
+        (self.frozen / (INDEX + ".tmp")).write_bytes(b"left by a killed list")
+        self.assertEqual(self.failures("third"), [])
+
+    def test_c10_still_fails_for_the_one_file_that_is_lost(self):
+        self.failures("first")
+        lost = f"{test_ledger_import.T1}/inbox/1-100-aa.json"
+        self.assertEqual(self.failures("second", lambda exported: (exported / lost).unlink()),
+                         [{"file": lost, "frozen": True, "exported": False}])
+
+    def test_only_the_index_of_the_root_is_passed_over(self):
+        stray = f"{test_ledger_import.T1}/{INDEX}"
+        (self.frozen / stray).write_bytes(b"x")
+        self.assertIn({"file": stray, "frozen": True, "exported": False}, self.failures("first"))
 
 
 if __name__ == "__main__":

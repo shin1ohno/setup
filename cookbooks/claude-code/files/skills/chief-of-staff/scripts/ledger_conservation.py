@@ -27,6 +27,7 @@ import ledger_model as model
 from ledger_export import export_ledger
 from ledger_import import Importer, TASK_DIR, WORKER_FILES, INBOX_ATTEMPT, RECORDS, body_bytes, evidence_paths
 from item_store import SqliteItemStore
+from ledger_store import OWNER_INDEX
 
 HERE = Path(__file__).resolve().parent
 
@@ -298,8 +299,12 @@ def c9_idempotency(frozen_root, store, blob_dir):
 
 
 def tree(root):
+    """{path: bytes} of every file under root but the owner index, which `list` (tasks_outputs runs it) writes there
+    and no store holds."""
     root = Path(root)
-    return {str(path.relative_to(root)): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    index = {root / OWNER_INDEX, root / (OWNER_INDEX + ".tmp")}
+    return {str(path.relative_to(root)): path.read_bytes() for path in root.rglob("*")
+            if path not in index and path.is_file()}
 
 
 def tasks_outputs(root, frozen):
