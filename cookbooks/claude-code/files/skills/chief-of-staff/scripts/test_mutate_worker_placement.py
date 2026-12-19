@@ -465,6 +465,22 @@ text_gate('N4-cap','placement.py',"short_title(display_text(title), SPACE_TITLE_
 HANDOFF_RESERVED='test_handoff_succeeds_for_reserved_unstarted_hc_placement_in_ambiguous_group'
 HANDOFF_RECEIPT='test_handoff_refuses_foreign_altered_or_mismatched_creation_receipt'
 HANDOFF_MAYBE='test_handoff_refuses_placement_whose_creation_may_have_happened'
+# A member left 'creating' before its start intent (2026-12-19): released at the source, or settled
+# only when nothing shows that a creation may have happened.
+STUCK_REFUSES='test_stuck_member_settle_refuses_any_possible_creation'
+gate('U01-release','open_allocation',"'hc_start_intent' not in member",'test_hc_lease_expiry_before_start_intent_leaves_no_blocking_member')
+gate('U01-keep-intent','open_allocation',"'hc_start_intent' not in member",'test_hc_lease_expiry_before_native_run_still_refuses_creation','True')
+for label,expression in [('generation',"group['generation'] != args.generation"),
+                         ('files',"any(item.exists() or item.is_symlink() for item in files)"),
+                         ('publication',"any(record.get('publication_state') not in (None, 'not-started') for record in (member, saved))"),
+                         ('native-start',"attempt.get('native_start') is not None"),
+                         ('start-unknown',"attempt.get('start_unknown')"),
+                         ('lineage',"any(e.get('kind') in _LINEAGE_STARTED_KINDS and (e.get('allocation_id') == member['allocation_id'] or (e.get('task_id') == task['id'] and e.get('attempt') == attempt['number'])) for e in entries)"),
+                         ('evidence',"not evidence.is_absolute() or not evidence.is_relative_to(Path(root))")]:
+    gate('U02-'+label,'settle_creating_member',expression,STUCK_REFUSES)
+READBACK="    if found:\n        raise ValueError('native readback shows this allocation"
+text_gate('U02-readback',C+'scripts/placement.py',READBACK,READBACK.replace('if found:','if False:'),P+STUCK_REFUSES)
+
 gate('H01-reserved-allowed','transfer_supervision',"unstarted_reserved_placement(root, task, attempt, registry=registry)",HANDOFF_RESERVED,'False')
 gate('H02-receipt-validate','transfer_supervision',"validate_record(root, receipt_adapter(member['target']), member)",HANDOFF_RECEIPT,'None')
 gate('H02-group-target','transfer_supervision',"group['key'] != group_key(group['creator_owner'], group['target']) or member['target'] != group['target']",HANDOFF_RECEIPT,'False')

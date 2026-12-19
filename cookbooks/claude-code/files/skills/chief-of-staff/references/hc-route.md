@@ -426,6 +426,20 @@ This repeats every group check on a fresh inventory, changes no terminal or
 layout, and keeps the old record under `restorations`. It refuses any other
 displacement; use group-reconcile for those.
 
+An auto-v1 worker-open that stops before its start intent is journaled returns
+the member to `reserved`. A member already left `creating` that way (every
+later worker-open in the group refuses with `ambiguous member creation intent`)
+is settled by the group's verified creator:
+
+```text
+python3 <skill>/scripts/tasks.py group-settle --owner <verified-owner> --hc-session <s> \
+  --group-key <full-key> --generation <n> --allocation-id <id> --evidence <absolute-file-under-ledger-root>
+```
+
+It refuses when a start intent, start record, receipt, native file, terminal or
+tab of that allocation exists, and for any member that is not an auto-v1 hc
+worker, whose creation cannot be ruled out this way.
+
 A `worker-open` that the displaced group refused has created nothing. Register
 its same selection file again with `quota`, then repeat `worker-open`.
 

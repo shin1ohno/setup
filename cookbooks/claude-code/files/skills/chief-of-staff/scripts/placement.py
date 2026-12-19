@@ -2849,6 +2849,85 @@ def settle_ambiguous_group(root, args, clock=time.time):
                 restored_generation=restored['generation'] if restored else None)
 
 
+def release_unstarted_member(member):
+    """Return a member that never reached a native call to its pre-group 'reserved' form."""
+    for field in ('workspace_id', 'tab_id', 'doc_pane', 'labels', 'expected_parent', 'expected_argv',
+                  'publication_state'):
+        member.pop(field, None)
+    member.update(state='reserved', generation=None)
+
+
+def settle_creating_member(root, args):
+    """Controller-confirmed exit for an auto-v1 hc worker left 'creating' before its start intent.
+
+    On that route `hc run` follows the journaled start intent, so a member with a lineage
+    allocation intent and no start intent, receipt or native object was never created. Any
+    other member, and any sign of a creation, is refused and left unchanged.
+    """
+    import tasks
+    backend = adapter(args.owner, args)
+    registry = read_registry(root)
+    group = registry['groups'].get(args.group_key)
+    if not group or group['creator_owner'] != args.owner or args.group_key != group['key'] \
+            or group['key'] != group_key(args.owner, backend.target):
+        raise ValueError('only the verified creator/controller can settle this group')
+    if group['target'] != backend.target or group['generation'] != args.generation or group['state'] != 'ready':
+        raise ValueError('member settlement requires this exact ready target/generation')
+    matches = [m for m in group['members'] if m['allocation_id'] == args.allocation_id]
+    if len(matches) != 1 or matches[0].get('state') != 'creating':
+        raise ValueError('settlement requires one creating member with this allocation')
+    member = matches[0]
+    task = tasks.read_task(root, member['task_id'])
+    attempts = [a for a in task.get('attempts', []) if a.get('number') == member['attempt']]
+    saved = attempts[0].get('placement') or {} if len(attempts) == 1 else {}
+    if (not isinstance(backend, Hc) or member.get('role') != 'worker' or not member.get('launch_binding')
+            or saved.get('allocation_id') != member['allocation_id']):
+        raise ValueError('only an auto-v1 hc worker allocation can be settled')
+    attempt = attempts[0]
+    entries = tasks.read_lineage_index(root, task['origin'])['entries']
+    if len([e for e in entries if e.get('kind') == 'allocation_intent'
+            and e.get('allocation_id') == member['allocation_id'] and e.get('task_id') == task['id']]) != 1:
+        raise ValueError('only an auto-v1 hc worker allocation can be settled')
+    directory_path = Path(root) / task['id'] / ('placement-' + str(attempt['number']))
+    files = [directory_path / (member['allocation_id'] + suffix) for suffix in _RESERVED_ABSENT_SUFFIXES]
+    # The fields written before `hc run`; every other one is evidence that the creation went further.
+    planned = {'workspace_id', 'tab_id', 'doc_pane', 'labels', 'publication_state'}
+    if (any(item.exists() or item.is_symlink() for item in files)
+            or any(record.get(field) is not None for record in (member, saved)
+                   for field in _RESERVED_ABSENT_MEMBER_FIELDS if field not in planned)
+            or any(record.get('publication_state') not in (None, 'not-started') for record in (member, saved))
+            or attempt.get('native_start') is not None or attempt.get('native_started') or attempt.get('start_unknown')
+            or any(attempt.get(field) for field in _RESERVED_ABSENT_RECORD_FIELDS)
+            or any(e.get('kind') in _LINEAGE_STARTED_KINDS and (e.get('allocation_id') == member['allocation_id']
+                   or (e.get('task_id') == task['id'] and e.get('attempt') == attempt['number'])) for e in entries)):
+        raise ValueError('a native creation may have happened; never discard it')
+    evidence = Path(args.evidence)
+    if not evidence.is_absolute() or not evidence.is_relative_to(Path(root)):
+        raise ValueError('settlement evidence must be a contained absolute regular artifact')
+    digest = hashlib.sha256(read_bytes(evidence)).hexdigest()
+    inventory = backend.inventory()
+    labels = {'herdr.tab': member['tab_id'], 'herdr.pane': member['doc_pane'],
+              'cos.allocation': member['allocation_id']}
+    found = sorted(str(address) for address, item in [*inventory['terminals'].items(), *inventory['panes'].items()]
+                   if item.get('name') == member['agent_name']
+                   or any((item.get('labels') or {}).get(key) == value for key, value in labels.items()))
+    found += [tab['id'] for space in inventory['document']['spaces'] for tab in space['tabs']
+              if tab['id'] == member['tab_id']]
+    if found:
+        raise ValueError('native readback shows this allocation; never discard it: ' + ', '.join(found))
+    record = directory_path / ('rejected-' + secrets.token_hex(16) + '.json')
+    write_json(record, dict(member=member, settlement=dict(
+        purpose='creating-member-settlement', owner=args.owner, target=backend.target,
+        settled_at=datetime.now(timezone.utc).isoformat(), evidence=dict(path=str(evidence), sha256=digest),
+        native_readback='no allocation terminal or tab')), exclusive=True)
+    group['members'].remove(member)
+    release_unstarted_member(saved)
+    tasks.save_task(root, task)
+    save_registry(root, registry)
+    return dict(settled=True, group_key=args.group_key, allocation_id=args.allocation_id, task_id=task['id'],
+                rejected=dict(path=str(record), sha256=hashlib.sha256(read_bytes(record)).hexdigest()))
+
+
 def new_group(root, registry, key, task, backend, previous=None):
     generation = previous['generation']+1 if previous else 1
     group = dict(key=key, creator_owner=task['owner'], supervisor_owner=task['owner'],
@@ -3948,19 +4027,31 @@ def open_allocation(root, task, args, save_task):
     if task.get('quota_policy') == 'auto-v1' and not helper:
         tasks.advance_selection(root, task, pending_allocation=member['allocation_id'])
         args._pending_allocation = member['allocation_id']
-    save_task(root, task)
-    save_registry(root, registry)
     path = Path(root) / task['id'] / ('placement-'+str(attempt['number'])) / (member['allocation_id']+'.json')
     hc_token = None
-    if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Hc) and not helper:
-        recheck_dispatch(root, task, attempt, args)
-        hc_token = secrets.token_hex(32)
-        ticks = int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf('SC_CLK_TCK'))
-        hc_intent_record(root, task, attempt, member, hc_token, ticks, datetime.now(timezone.utc).isoformat())
-        tasks.advance_selection(root, task, pending_allocation=member['allocation_id'], pending_start=hc_token)
-        args._pending_start = hc_token
+    try:
         save_task(root, task)
         save_registry(root, registry)
+        if task.get('quota_policy') == 'auto-v1' and isinstance(backend, Hc) and not helper:
+            recheck_dispatch(root, task, attempt, args)
+            hc_token = secrets.token_hex(32)
+            ticks = int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf('SC_CLK_TCK'))
+            hc_intent_record(root, task, attempt, member, hc_token, ticks, datetime.now(timezone.utc).isoformat())
+            tasks.advance_selection(root, task, pending_allocation=member['allocation_id'], pending_start=hc_token)
+            args._pending_start = hc_token
+            save_task(root, task)
+            save_registry(root, registry)
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        # No native call has been made yet. Without a start intent the member must not stay 'creating',
+        # or it blocks every later allocation in this group. With one, keep it as it is.
+        if 'hc_start_intent' not in member:
+            group['members'].remove(member)
+            release_unstarted_member(member)
+            if hasattr(args, '_pending_allocation'):
+                args._pending_allocation = None
+            save_task(root, task)
+            save_registry(root, registry)
+        raise
     try:
         response = backend.create_member(group, member, allocation_cwd, recipe)
         creation = ({'schema': 'hc-creation-v1', 'intent_sha256': member['hc_start_intent']['sha256'],
