@@ -69,6 +69,7 @@ class IndexCase(unittest.TestCase):
         self.service.sync()
         self.later = []
         for patch in (mock.patch.dict(os.environ, {**self.service.env(), "COS_STATE_DIR": str(self.root)}),
+                      mock.patch.dict(ledger_client._SPENT, {"seconds": 0.0}),   # a budget of its own, then the old one
                       mock.patch.object(ledger_client, "detached", lambda *argv: self.later.append(argv))):
             patch.start()
             self.addCleanup(patch.stop)
@@ -360,6 +361,16 @@ class FeedTests(IndexCase):
         code, out, err, _ = self.command("list", "--owner", OWNERS[0])
         self.assertEqual((code, out), (1, ""))
         self.assertIn("needs backend", json.loads(err)["error"])
+
+
+class ProcessTests(unittest.TestCase):
+    def test_a_case_leaves_the_mirror_its_network_time(self):
+        """The mirror sends for PROCESS_BUDGET seconds per process: saves here must not use up another module's."""
+        result = unittest.TestResult()
+        with mock.patch.dict(ledger_client._SPENT, {"seconds": 0.0}):   # none left would hide a save that spends some
+            SaveTests("test_a_save_keeps_the_index_whole").run(result)
+            self.assertEqual(ledger_client._SPENT, {"seconds": 0.0})
+        self.assertTrue(result.testsRun == 1 and result.wasSuccessful(), result.failures + result.errors)
 
 
 class ConservationTests(unittest.TestCase):
