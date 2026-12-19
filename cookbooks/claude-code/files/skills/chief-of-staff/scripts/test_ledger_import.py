@@ -1,6 +1,8 @@
 """Importer, exporter and conservation checks on a small file ledger built like tasks.py writes it."""
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -162,6 +164,90 @@ class ImportExportTests(unittest.TestCase):
         import_ledger(self.frozen, self.store, self.blobs)
         after = {str(p): (p.stat().st_mtime_ns, p.stat().st_size) for p in self.frozen.rglob("*")}
         self.assertEqual(before, after)
+
+
+class FreezeTests(unittest.TestCase):
+    """ledger_conservation.py --freeze (M9 plan d6f96c738c684dad T5): a copy of the files that the importer reads."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+        self.source = self.base / "source"
+        self.source.mkdir(mode=0o700)
+        build_ledger(self.source)
+
+    def freeze(self, name="frozen", *options):
+        """(exit code, the printed object, the copy)."""
+        target, out = self.base / name, io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = conservation.main(["--freeze", str(self.source), "--to", "files:" + str(target), *options])
+        return code, json.loads(out.getvalue()), target
+
+    def failures(self, root, name):
+        """{check: failures} of C1-C10 on root, imported into a store of its own."""
+        work = self.base / name
+        work.mkdir(mode=0o700)
+        store = SqliteItemStore(work / "ledger.sqlite3")
+        self.addCleanup(store.close)
+        import_ledger(root, store, work / "blobs")
+        report = conservation.run_all(root, store, work / "blobs", work / "runs")
+        return {check["check"]: check["failures"] for check in report["checks"] if not check["pass"]}
+
+    def test_a_file_the_importer_does_not_read_fails_c10_until_the_ledger_is_frozen(self):
+        extra = f"{T1}/envelope-1.fixed.json"
+        write(self.source / extra, '{"status":"done"}\n')
+        self.assertEqual(self.failures(self.source, "before"),
+                         {"C10 round trip": [{"file": extra, "frozen": True, "exported": False}]})
+        (self.source / conservation.OWNER_INDEX).unlink(missing_ok=True)   # written by the lists that C10 runs
+        kept = set(conservation.tree(self.source)) - {extra}
+        code, printed, frozen = self.freeze()
+        self.assertEqual((code, printed), (0, {"files": len(kept) + 1, "kept": len(kept), "left_out": 1}))
+        self.assertEqual(self.failures(frozen, "after"), {})
+
+    def test_a_freeze_copies_every_kind_of_file_the_importer_reads(self):
+        code, printed, frozen = self.freeze()
+        whole = conservation.tree(self.source)
+        self.assertEqual((code, printed), (0, {"files": len(whole), "kept": len(whole), "left_out": 0}))
+        self.assertEqual(conservation.tree(frozen), whole)
+        self.assertEqual({path.stat().st_mode & 0o077 for path in [frozen, *frozen.rglob("*")]}, {0})
+
+    def test_the_files_left_out_are_named_in_the_report(self):
+        write(self.source / T1 / "brief-1.md", "brief")
+        write(self.source / "notes.txt", "notes")
+        report = self.base / "report.json"
+        _code, printed, _frozen = self.freeze("frozen", "--out", str(report))
+        self.assertEqual(printed["left_out"], 2)
+        self.assertEqual(json.loads(report.read_text())["left_out_files"], [f"{T1}/brief-1.md", "notes.txt"])
+
+    def test_a_worker_tree_is_not_searched_and_may_hold_the_copy(self):
+        write(self.source / T1 / "work" / "repo" / "file.txt", "a worker's checkout")
+        whole = len(conservation.tree(self.source)) - 1
+        target = self.source / T1 / "work" / "frozen"
+        code, printed, _frozen = self.freeze(target)
+        self.assertEqual((code, printed), (0, {"files": whole, "kept": whole, "left_out": 0}))
+        self.assertEqual(len(conservation.tree(target)), whole)
+
+    def test_a_task_that_the_remote_import_withholds_is_frozen(self):
+        path = self.source / T2 / "task.json"
+        task = json.loads(path.read_bytes())
+        task["scope"] = "AKIA" + "ABCDEFGHIJKLMNOP"   # shaped like a secret: RemoteSink would not send it
+        write(path, model.render_task(task))
+        with self.assertRaises(model.SecretDetected):
+            model.scan_secrets(task, "task")
+        _code, _printed, frozen = self.freeze()
+        self.assertEqual(conservation.tree(frozen), conservation.tree(self.source))
+
+    def test_a_freeze_writes_only_into_an_empty_directory_and_never_into_the_source(self):
+        before = {str(path): (path.stat().st_mtime_ns, path.stat().st_size) for path in self.source.rglob("*")}
+        _code, _printed, frozen = self.freeze()
+        write(frozen / "mine.txt", "kept")
+        first = conservation.tree(frozen)
+        with self.assertRaisesRegex(SystemExit, "not empty"):
+            self.freeze()
+        self.assertEqual(conservation.tree(frozen), first)
+        self.assertEqual({str(path): (path.stat().st_mtime_ns, path.stat().st_size)
+                          for path in self.source.rglob("*")}, before)
 
 
 if __name__ == "__main__":
