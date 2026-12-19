@@ -496,7 +496,8 @@ class DynamoItemStore:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.loads(response.read() or b"{}")
         except urllib.error.HTTPError as error:
-            payload = json.loads(error.read() or b"{}")
+            with error:
+                payload = json.loads(error.read() or b"{}")
             kind = (payload.get("__type") or "").rpartition("#")[2]
             if kind == "TransactionCanceledException":
                 reasons = [None if r.get("Code") in (None, "None") else r["Code"]

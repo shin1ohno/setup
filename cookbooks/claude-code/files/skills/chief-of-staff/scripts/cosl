@@ -60,6 +60,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import weakref
 
 MIN_PYTHON = (3, 10)
 if sys.version_info < MIN_PYTHON:   # sigv4.Credentials has `str | None` fields: older Pythons fail at import
@@ -370,6 +371,7 @@ def open_inproc_work(config, credentials):
 
     remote = client.RemoteLedger(config, credentials, opener=opener)
     remote.store = store
+    weakref.finalize(remote, store.close)   # as in ledger_client.open_inproc
     return remote
 
 
