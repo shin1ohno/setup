@@ -3,7 +3,8 @@
 LedgerStoreContract states what every backend behind ledger_store.open() must do, through the store's
 public methods only. FileStoreContract binds it to FileStore on a temporary root; a later backend adds
 its own binding (make_store and post_inbox) and runs the same cases. FileLayoutTest pins the bytes of
-today's file layout, which only FileStore promises. OpenTest covers backend selection by config.json,
+today's file layout, which only FileStore promises. RemoteStoreContract runs the cases over the in-process ledger
+service, whose rules the shared fixture meets: a new task starts queued and changes state by a step tasks.py takes. OpenTest covers backend selection by config.json,
 and the CLI cases check that a refused config stops every caller before it touches the ledger. The Ruby
 twin (ledger_store.rb, used by board.rb) is checked against the Python store on the same layout.
 """
@@ -19,7 +20,9 @@ import sys
 import tempfile
 import unittest
 
+import ledger_model as model
 import ledger_store
+import test_remote_store
 
 SCRIPTS = Path(__file__).resolve().parent
 RUBY = shutil.which("ruby")
@@ -27,7 +30,7 @@ A, B, C = "a" * 16, "b" * 16, "c" * 16
 
 
 def task(task_id, **fields):
-    return {"id": task_id, "owner": "/socket#w1:p1", "state": "running", "topic": "Topic é", "attempts": [],
+    return {"id": task_id, "owner": "/socket#w1:p1", "state": "queued", "topic": "Topic é", "attempts": [],
             "history": [], **fields}
 
 
@@ -50,9 +53,9 @@ class LedgerStoreContract:
         record = task(A, history=[{"at": "2026-01-01T00:00:00+00:00", "note": "made"}], checks=[{"id": 1}])
         self.store.save_task(record)
         self.assertEqual(self.store.read_task(A), record)
-        record["state"] = "reviewing"
+        record["state"] = "needs-user"
         self.store.save_task(record)
-        self.assertEqual(self.store.read_task(A)["state"], "reviewing")
+        self.assertEqual(self.store.read_task(A)["state"], "needs-user")
 
     def test_missing_task_raises_file_not_found(self):
         self.store.save_task(task(A))
@@ -202,6 +205,27 @@ class FileStoreContract(LedgerStoreContract, unittest.TestCase):
         self.post_inbox(self.store, task_id, name, b"{}")
         with self.assertRaisesRegex(ValueError, "^inbox/read already holds an entry with this name$"):
             self.store.ack_inbox(task_id, name)
+
+
+class RemoteStoreContract(FileStoreContract):
+    """The contract on a ledger whose service is authoritative; FileStoreContract's lock and inbox hooks apply, since
+    both stay with the files."""
+
+    def make_store(self, root):
+        host = test_remote_store.Host(self.tmp.name, "host")
+        config = json.loads(host.config.read_text())
+        host.config.write_text(json.dumps({**config, "ledger_root": str(root)}))
+        host.root = root
+        store = host.open()
+        self.assertEqual(store.backend, "remote")
+        return store
+
+    def corrupt_task(self, task_id):
+        """Events the service cannot replay."""
+        items = self.store.remote.store
+        for (pk, sk), body in ((model.index_key("TASK", task_id), {"task": task_id}),
+                               (model.event_key(task_id, 1), {"doc": '{"id": "%s", ' % task_id})):
+            self.assertTrue(items.put_if_absent({"pk": pk, "sk": sk, **body}))
 
 
 class FileLayoutTest(unittest.TestCase):

@@ -40,6 +40,11 @@ root, read_tasks() takes task records from the read function through
 ledger_client.RemoteReads, and the files answer whenever it cannot (ledger_client's "Remote reads" section).
 The files stay authoritative and every write still goes to them; rollback is to drop "reads".
 
+Step M9 prepares `RemoteStore` (remote_store.py): the service is authoritative for the task record and task.json is
+its export. The client config's backend "remote" selects it for the root it names, and only over the in-process test
+transport: check_boundary refuses it in every config a host runs with. The authority flip lifts that in a change of
+its own.
+
 Step M10 adds content-addressed blobs behind the client config's "blobs" option (section "blobs" at the end):
 LocalBlobStore here, the s3 store in ledger_client.py. Without the option nothing changes.
 
@@ -122,8 +127,19 @@ def check_boundary(config, path):
         location = config.get("path")
         if not isinstance(location, str) or not Path(location).expanduser().is_absolute():
             raise ConfigError("ledger config %s: backend \"sqlite\" needs an absolute \"path\" (~ allowed)" % path)
+    if backend == "remote" and not _test_service(config, path):
+        raise ConfigError("ledger config %s: backend \"remote\" opens only with boundary \"personal\" and transport "
+                          "\"inproc\", in the test config that $%s names; no host's ledger service is "
+                          "authoritative yet" % (path, CLIENT_CONFIG_ENV))
     blob_settings(config, path)   # M10: a malformed "blobs" option, or s3 blobs outside boundary personal
     return config
+
+
+def _test_service(config, path):
+    """Whether config runs against the in-process service of the tests: never the file every host's config is in."""
+    return (config.get("boundary") == "personal" and config.get("transport") == "inproc"
+            and bool(os.environ.get(CLIENT_CONFIG_ENV))
+            and Path(path).resolve() != Path(DEFAULT_CLIENT_CONFIG).expanduser().resolve())
 
 
 def _read_object(path, what):
@@ -173,19 +189,37 @@ def ledger_root_of(config):
 
 
 def open(root=None, *, client_config=None):  # noqa: A001 - the seam's documented entry point (design 4.4)
-    """The store for root (default_root() when None): SqliteStore when the client config selects sqlite for
-    this root, else what <root>/config.json selects. The two must agree when both name the backend."""
+    """The store for root (default_root() when None): SqliteStore or RemoteStore when the client config selects its
+    backend for this root, else what <root>/config.json selects. The two must agree when both name the backend."""
     root = default_root() if root is None else Path(root)
     config = read_config(root)
-    client = read_client_config(client_config)
-    if client is not None and client.get("backend") == "sqlite" and ledger_root_of(client) == root.resolve():
-        if (root / CONFIG_NAME).exists() and config.get("backend") != "sqlite":
-            raise ConfigError("ledger config %s selects %s but the client config selects \"sqlite\" for this root"
-                              % (root / CONFIG_NAME, json.dumps(config.get("backend"), ensure_ascii=False)))
+    path = Path(client_config) if client_config is not None else client_config_path()
+    client = read_client_config(path)
+    selected = client.get("backend") if client is not None else None
+    if selected in ("sqlite", "remote") and ledger_root_of(client) == root.resolve():
+        if (root / CONFIG_NAME).exists() and config.get("backend") != selected:
+            raise ConfigError("ledger config %s selects %s but the client config selects %s for this root"
+                              % (root / CONFIG_NAME, json.dumps(config.get("backend"), ensure_ascii=False),
+                                 json.dumps(selected)))
         config = client
     if config.get("backend") == "sqlite":
         return open_sqlite(root, config)
+    if config.get("backend") == "remote":
+        return open_remote(root, config, path)
     return FileStore(root)
+
+
+_REMOTE = {}
+
+
+def open_remote(root, config, path):
+    """RemoteStore over the service that config names. One store per version of the config file and root: it keeps the
+    seq each record was read at, which the save that follows in this process needs."""
+    info = path.stat()
+    key = (str(path), info.st_mtime_ns, info.st_size, str(root.resolve()))
+    if key not in _REMOTE:
+        _REMOTE[key] = _sibling("remote_store").RemoteStore(root, config)
+    return _REMOTE[key]
 
 
 def open_sqlite(root, config):
