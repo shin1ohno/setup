@@ -125,6 +125,19 @@ class InvariantTests(unittest.TestCase):
         self.assertIsNotNone(model.transition_violation("attempt", {"state": "running"}, {"state": "starting"}))
         self.assertIsNotNone(model.transition_violation("observe", {"state": "running"}, {"state": "retry"}))
 
+    def test_save_transition_predicate(self):
+        one, two = {"attempts": [{"number": 1}]}, {"attempts": [{"number": 1}, {"number": 2}]}
+        for old, targets in model.TRANSITIONS.items():
+            for new in model.TRANSITIONS:
+                message = model.save_violation({"state": old, **one}, {"state": new, **one})
+                expected = None if old == new or new in targets else f"invalid transition: {old} -> {new}"
+                self.assertEqual(message, expected)
+        self.assertIsNone(model.save_violation({"state": "retry", **one}, {"state": "starting", **two}))
+        self.assertIsNotNone(model.save_violation({"state": "running", **one}, {"state": "starting", **two}))
+        self.assertIsNotNone(model.save_violation({"state": "lost", **one}, {"state": "running", **one}))
+        self.assertIsNone(model.save_violation({}, {"state": "queued"}))
+        self.assertIsNotNone(model.save_violation({}, {"state": "running"}))
+
     def test_attempts_predicate(self):
         one = {"attempts": [{"number": 1}]}
         self.assertIsNone(model.attempts_violation("attempt", one, {"attempts": [{"number": 1}, {"number": 2}]}))
