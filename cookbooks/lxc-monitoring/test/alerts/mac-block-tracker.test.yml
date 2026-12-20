@@ -1,0 +1,51 @@
+# promtool test rules for alerts/mac-block-tracker.yml. The expected samples are
+# the ALERTS series of the firing alerts, so each case pins every label,
+# notify="email" above all. The metric's value is the time of the last success;
+# the test clock starts at 0. Synthetic addresses only.
+rule_files:
+- ../../files/alerts/mac-block-tracker.yml
+evaluation_interval: 1m
+tests:
+# a success every 5 minutes for 3 hours: quiet
+- interval: 5m
+  input_series:
+  - series: mac_block_tracker_last_success_timestamp_seconds{job="node-housekeeping",instance="198.51.100.11:9100",host="housekeeping"}
+    values: 0+300x36
+  promql_expr_test:
+  - eval_time: 3h
+    expr: ALERTS
+    exp_samples: []
+# the last success is at 60 minutes: older than 30 minutes from minute 91, and
+# it must stay so for 5 minutes; a success at 120 minutes ends it
+- interval: 1m
+  input_series:
+  - series: mac_block_tracker_last_success_timestamp_seconds{job="node-housekeeping",instance="198.51.100.11:9100",host="housekeeping"}
+    values: 0+60x60 3600x59 7200x10
+  promql_expr_test:
+  - eval_time: 95m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples: []
+  - eval_time: 96m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples:
+    - labels: ALERTS{alertname="MacBlockTrackerStopped",alertstate="firing",component="mac-block-tracker",severity="warning",notify="email",check="stale",host="housekeeping"}
+      value: 1
+  - eval_time: 121m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples: []
+# no metric on housekeeping, while another machine has one: after 30 minutes
+- interval: 1m
+  input_series:
+  - series: mac_block_tracker_last_success_timestamp_seconds{job="node-host-b",instance="198.51.100.12:9100",host="host-b"}
+    values: 0+60x60
+  - series: up{job="node-housekeeping",instance="198.51.100.11:9100",host="housekeeping"}
+    values: 1x60
+  promql_expr_test:
+  - eval_time: 29m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples: []
+  - eval_time: 30m
+    expr: ALERTS{alertstate="firing"}
+    exp_samples:
+    - labels: ALERTS{alertname="MacBlockTrackerStopped",alertstate="firing",component="mac-block-tracker",severity="warning",notify="email",check="absent",host="housekeeping"}
+      value: 1

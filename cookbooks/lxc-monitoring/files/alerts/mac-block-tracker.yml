@@ -1,0 +1,53 @@
+# mac-block-tracker has stopped (cookbooks/mac-block-tracker). Input: the time
+# of its last successful run, which success-metric.sh writes for node_exporter
+# after each 5-minute run on housekeeping, the role's only holder.
+#
+# The tracker mails its own failures with its own AWS key. It cannot mail when
+# that key is invalid, aws.env is missing, the script does not start or the
+# timer is off. These rules need none of that.
+#
+# Merge this file with the pull request that pins the role to housekeeping, not
+# earlier. Until that machine runs the tracker, the metric is missing there and
+# the second rule mails.
+#
+# Delivery: notify: email and the alertname allowlist of
+# alertmanager/alertmanager.yml.tmpl. Tests: test/alerts/mac-block-tracker.test.yml
+# and test/test-render-alertmanager.sh.
+groups:
+  - name: mac-block-tracker
+    rules:
+      # 30 minutes is six runs. A failure that clears by itself does not last
+      # that long: the tracker itself mails after three failed runs in a row.
+      - alert: MacBlockTrackerStopped
+        expr: time() - max by (host) (mac_block_tracker_last_success_timestamp_seconds{host="housekeeping"}) > 30 * 60
+        for: 5m
+        labels:
+          severity: warning
+          notify: email
+          component: mac-block-tracker
+          check: stale
+        annotations:
+          summary: "{{ $labels.host }}: mac-block-tracker has not succeeded for 30 minutes"
+          description: >
+            The router still blocks the last known MAC, but a new one would not
+            be followed. On the machine, as root:
+            `systemctl list-timers mac-block-tracker.timer` and
+            `journalctl -u mac-block-tracker.service -n 50`.
+
+      # No metric at all: the tracker never succeeded there, its file is gone,
+      # or the machine or its node_exporter is down.
+      - alert: MacBlockTrackerStopped
+        expr: absent(mac_block_tracker_last_success_timestamp_seconds{host="housekeeping"})
+        for: 30m
+        labels:
+          severity: warning
+          notify: email
+          component: mac-block-tracker
+          check: absent
+        annotations:
+          summary: "{{ $labels.host }}: no sign of a successful mac-block-tracker run"
+          description: >
+            /var/lib/node_exporter/textfile/mac-block-tracker.prom is missing or
+            not scraped. Check that the machine is up and converges the role,
+            then, as root: `systemctl status mac-block-tracker.service
+            mac-block-tracker.timer node-exporter`.

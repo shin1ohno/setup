@@ -113,7 +113,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     FleetPinUnusable FleetInventoryUnavailable FleetInventoryDigestMismatch FleetInventorySchemaUnsupported FleetIdentityMismatch \
     AptUnattendedUpgradeFailed AptUnattendedUpgradeStuck AptUnattendedUpgradeNotRun AptDpkgBroken \
     AptSecurityUpdatesPendingOld AptListsStale AptUpgradeMetricsStale AptUpgradesKillSwitchOn \
-    AptPveSecurityPendingOld AptManualUpdatesPendingOld; do
+    AptPveSecurityPendingOld AptManualUpdatesPendingOld MacBlockTrackerStopped; do
     route "$chk" email alertname=$a notify=email severity=critical && ok "route $a -> email" || { ng "route $a -> email"; cat "$T/route"; }
     route "$chk" null alertname=$a severity=critical && ok "route $a without notify -> null" || { ng "route $a without notify -> null"; cat "$T/route"; }
   done
