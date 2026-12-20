@@ -4,7 +4,7 @@
     "lxc"
   ],
   "cardinality": "1",
-  "movable": false,
+  "movable": true,
   "order": 130,
   "params": {},
   "consumes": [

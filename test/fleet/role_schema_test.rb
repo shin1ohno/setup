@@ -26,8 +26,14 @@ end
 FleetTest.check("T4-2 the role bundles (roles/<x> without role.json) are not roles") do
   %w[core extras foundation llm lxc-core manage network programming server].none? { |b| roles.key?(b) }
 end
-FleetTest.check("T4-2 every explicit role is movable: false and every baseline movable: true (until phase 7)") do
-  roles.values.all? { |r| r.key?("baseline") ? r["movable"] == true : r["movable"] == false }
+# mac-block-tracker alone moves before phase 7 (owner decision 2026-12-20). The
+# name is written out here: a second one has to change this test too.
+FleetTest.check("T4-2 every explicit role but mac-block-tracker is movable: false and every baseline movable: true (until phase 7)") do
+  movable = roles.select { |_, r| r["movable"] == true }.keys.sort
+  baselines = roles.select { |_, r| r.key?("baseline") }.keys
+  expected = (baselines + ["mac-block-tracker"]).sort
+  puts "     movable: #{movable.inspect}, expected #{expected.inspect}" unless movable == expected
+  movable == expected
 end
 
 # One negative case: a deep copy of role `name`, edited by the block, must be
@@ -189,6 +195,9 @@ FleetTest.positive_controls(__FILE__, [
                                                    "\"baseline\": {\"kind\": [\"lxc\"]},\n  \"cardinality\": \"n\","],
                                                   ["roles/catalog.json", "\"elasticsearch-node\": {\n",
                                                    "\"elasticsearch-node\": {\n      \"baseline\": {\n        \"kind\": [\n          \"lxc\"\n        ]\n      },\n"]]],
+  ["make another explicit role movable", [["roles/roon-server/role.json", "\"movable\": false", "\"movable\": true"],
+                                          ["roles/catalog.json", "\"roon-server\": {\n      \"cardinality\": \"1\",\n      \"movable\": false",
+                                           "\"roon-server\": {\n      \"cardinality\": \"1\",\n      \"movable\": true"]]],
   ["drop the baseline-needs-movable rule", fc, "        errs << \"\#{where}: a baseline role must be movable: true\" unless r[\"movable\"] == true\n", ""],
   ["accept any baseline key", fc, "if !b.is_a?(Hash) || b.keys != [\"kind\"]", "if !b.is_a?(Hash)"],
   ["accept an integer cardinality", fc, "unless %w[1 n].include?(r[\"cardinality\"])", "unless [1, \"1\", \"n\"].include?(r[\"cardinality\"])"],

@@ -242,7 +242,7 @@
     },
     "mac-block-tracker": {
       "cardinality": "1",
-      "movable": false,
+      "movable": true,
       "params": {},
       "platforms": [
         "lxc"
