@@ -3,6 +3,7 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "service",
   "cardinality": "1",
   "movable": false,
   "order": 100,
@@ -15,5 +16,13 @@
         "homebridge"
       ]
     }
+  },
+  "state": {
+    "location": [
+      "/var/lib/homebridge"
+    ],
+    "backup": "s3",
+    "restore": "Converge, stop homebridge, copy the directory back from S3 with its owner and modes, then start homebridge.",
+    "restore_tested": null
   }
 }

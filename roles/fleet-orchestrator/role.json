@@ -3,10 +3,12 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "control",
   "cardinality": "1",
   "movable": false,
   "order": 400,
   "params": {},
+  "state": "none",
   "secrets": {
     "fleet": [
       "/ssh-keys/orchestrator/private"

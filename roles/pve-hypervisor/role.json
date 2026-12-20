@@ -8,6 +8,7 @@
       "pve-host"
     ]
   },
+  "trust": "control",
   "cardinality": "n",
   "movable": true,
   "order": 100,
@@ -64,6 +65,16 @@
       ]
     }
   ],
+  "state": {
+    "location": [
+      "/etc/pve/lxc",
+      "/etc/pve/storage.cfg",
+      "/etc/pve/user.cfg"
+    ],
+    "backup": "s3",
+    "restore": "Install Proxmox VE, put storage.cfg and user.cfg (users, roles, permissions) back, let home-monitor Terraform create the container frames, compare them with the saved container files for settings made by hand, issue each API token again and store its secret in SSM, then converge with bin/fleet-apply. The copy holds no token secrets.",
+    "restore_tested": null
+  },
   "secrets": {
     "fleet": [
       "<own ssm_prefix>/private",

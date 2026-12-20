@@ -989,6 +989,56 @@ end
 # Note B5: the holders of an immovable role change by its role file too.
 offline_refuses("a pinned movable: false role made movable", "role dev-workstation is pinned as movable: false and becomes movable") { |s| s.role("dev-workstation") { |r| r["movable"] = true } }
 offline_refuses("a pinned movable: false role given a baseline", "role dev-workstation is pinned as movable: false and gains a baseline") { |s| s.role("dev-workstation") { |r| r["baseline"] = { "kind" => ["lxc"] } } }
+FleetTest.check("T4-9 refused: every other pinned movable: false role made movable, each by name") do
+  fixed = nil
+  result = pull_request do |s|
+    fixed = s.summary["roles"].keys.select { |n| JSON.parse(File.read("#{s.setup}/roles/#{n}/role.json"))["movable"] == false }
+    fixed.each { |n| s.role(n) { |r| r["movable"] = true } }
+  end
+  fixed.size > 5 && fixed.all? { |n| refused(result, "role #{n} is pinned as movable: false and becomes movable") }
+end
+
+# mac-block-tracker moves before phase 7 (MOVABLE_EARLY). main pins it on host-g
+# as movable: false, whatever the role file of this tree says by now.
+def tracker_pinned
+  seat("pinned") do |s|
+    machines = Seat.machines
+    machines["host-g"]["roles"] << { "role" => "mac-block-tracker" }
+    s.role("mac-block-tracker") { |r| r["movable"] = false }
+    s.bind(machines)
+    s.publish(8, machines)
+    s.hand_write(8)
+    s.merge("pin the tracker on host-g")
+    yield s, machines
+  end
+end
+def tracker_movable(s)
+  s.role("mac-block-tracker") { |r| yield(r.merge!("movable" => true)) if block_given?; r["movable"] = true }
+  s.commit(s.setup, "tracker movable")
+  s.run("verify", "--offline", "--base", "HEAD^1")
+end
+FleetTest.check("T4-9 passes: a pinned mac-block-tracker made movable, and then pinned on another machine") do
+  tracker_pinned do |s, machines|
+    next false unless passed(tracker_movable(s), "follows the pin rules")
+    machines["host-g"]["roles"].pop
+    machines["host-k"]["roles"] << { "role" => "mac-block-tracker" }
+    s.bind(machines)
+    s.publish(9, machines)
+    s.hand_write(9)
+    s.commit(s.setup, "move the tracker")
+    result = s.run("verify", "--online", "--oidc", "--base", "HEAD^1")
+    passed(result, "OK: every managed machine resolves") && result[1].include?("  host-g\troles\n") && result[1].include?("  host-k\troles\n")
+  end
+end
+FleetTest.check("T4-9 refused: a pinned mac-block-tracker given a baseline, and one on two machines") do
+  tracker_pinned { |s, _| refused(tracker_movable(s) { |r| r["baseline"] = { "kind" => ["lxc"] } }, "role mac-block-tracker is pinned as movable: false and gains a baseline") } &&
+    tracker_pinned do |s, machines|
+      machines["host-k"]["roles"] << { "role" => "mac-block-tracker" }
+      s.publish(9, machines)
+      s.hand_write(9)
+      refused(tracker_movable(s), "role mac-block-tracker has cardinality 1 but 2 active")
+    end
+end
 FleetTest.check("T4-9 passes: a movable role made movable: false, and an unpinned role made movable") do
   passed(pull_request { |s| s.role("lxc-base") { |r| r["movable"] = false } }, "follows the pin rules") && seat("pinned") do |s|
     unpinned = Dir.glob("#{s.setup}/roles/*/role.json").map { |f| JSON.parse(File.read(f)) }.find { |r| r["movable"] == false && !s.summary["roles"].key?(r["name"]) }
@@ -1352,7 +1402,10 @@ FleetTest.positive_controls(__FILE__, [
   ["the digest changed for the same version", "let every value change without the version", LIB, "        out.concat(changed.map { |f| \"\#{f} changes but inventory.version does not\" })\n", ""],
   *versioned.map { |f| ["#{f} changed alone", "let #{f} change alone", LIB, "(%w[#{versioned.join(" ")}] +", "(%w[#{(versioned - [f]).join(" ")}] +"] },
   *%w[devices_json_sha256 role_catalog_sha256 renderer_sha256].map { |k| ["inputs.#{k} changed alone", "let inputs.#{k} change alone", LIB, "INPUT_KEYS.map { |k| \"inputs.\#{k}\" }", "(INPUT_KEYS - [\"#{k}\"]).map { |k| \"inputs.\#{k}\" }"] },
-  ["role made movable", "let a pinned role become movable", LIB, "fixed.reject { |n| now[n][\"movable\"] == false }", "[]"],
+  ["role made movable", "let a pinned role become movable", LIB, "(fixed - MOVABLE_EARLY).reject { |n| now[n][\"movable\"] == false }", "[]"],
+  ["every other pinned movable: false role", "let a second role become movable early", LIB, "MOVABLE_EARLY = %w[mac-block-tracker]", "MOVABLE_EARLY = %w[mac-block-tracker roon-server]"],
+  ["a pinned mac-block-tracker made movable", "hold mac-block-tracker until phase 7 too", LIB, "MOVABLE_EARLY = %w[mac-block-tracker]", "MOVABLE_EARLY = %w[]"],
+  ["a pinned mac-block-tracker given a baseline", "exempt mac-block-tracker from the baseline rule", LIB, "fixed.select { |n| now[n][\"baseline\"]", "(fixed - MOVABLE_EARLY).select { |n| now[n][\"baseline\"]"],
   ["role given a baseline", "let a pinned role gain a baseline", LIB, "fixed.select { |n| now[n][\"baseline\"] && now[n][\"baseline\"] != was[n][\"baseline\"] }", "[]"],
   ["an unpinned role made movable", "hold every role of the base", TOOL, "was[\"summary\"][\"roles\"].keys.filter_map", "Dir.children(\"\#{REPO}/roles\").filter_map"],
   ["T4-9 passes: an unchanged pin", "hold the movable roles too", LIB, "select { |n| now[n] && was[n][\"movable\"] == false }", "select { |n| now[n] }"],

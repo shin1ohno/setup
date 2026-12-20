@@ -3,8 +3,9 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "sensitive",
   "cardinality": "1",
-  "movable": false,
+  "movable": true,
   "order": 130,
   "params": {},
   "consumes": [
@@ -15,6 +16,7 @@
       ]
     }
   ],
+  "state": "none",
   "secrets": {
     "operator_profile": [
       "/mac-block-tracker/access-key-id",

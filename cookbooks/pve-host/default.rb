@@ -32,9 +32,9 @@ include_cookbook "arp-flux"
 # ------------------------------------------------------------------------
 # vmbr0 is created by the PVE installer (auto-bridge over the management
 # NIC chosen at install). We add vmbr1 as a sibling bridge over enp12s0
-# so foundation LXCs (pro-router / roon / samba / pro-dev) get an
-# independent broadcast domain. bridge-stp off keeps performance up; the
-# arp-flux cookbook handles the multi-NIC same-subnet hazard.
+# so foundation LXCs (pro-router / roon / samba / pro-dev) get their own NIC.
+# Both bridges are on one L2: this is no isolation (docs/pve-role-placement.md P5).
+# bridge-stp off; arp-flux handles the multi-NIC same-subnet hazard.
 #
 # We use ifupdown (PVE's native /etc/network/interfaces) instead of
 # systemd-networkd. Drop-in style: a separate file under

@@ -3,6 +3,7 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "sensitive",
   "cardinality": "1",
   "movable": false,
   "order": 100,
@@ -43,6 +44,14 @@
       ]
     }
   ],
+  "state": {
+    "location": [
+      "rds:hydra"
+    ],
+    "backup": "rds-snapshot",
+    "restore": "Restore the database from an RDS snapshot in home-monitor, then converge so that the DSN is written again.",
+    "restore_tested": null
+  },
   "secrets": {
     "fleet": [
       "/hydra/aurora-password",

@@ -3,8 +3,10 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "batch",
   "cardinality": "1",
   "movable": false,
   "order": 100,
-  "params": {}
+  "params": {},
+  "state": "none"
 }

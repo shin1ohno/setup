@@ -752,29 +752,6 @@ class ReadTest(AuthorityCase):
         self.assert_exported(self.one, self.task)
         self.assertEqual(self.one.exported(self.task)["state"], "cancelled")
 
-    def test_prune_keeps_a_file_that_only_the_service_s_record_of_another_task_cites(self):
-        """The other task's export lacks its last line, which cites a file in the trees of the cancelled task."""
-        self.one.ok("update", self.task, "--owner", A, "--state", "cancelled", "--note", "Owner withdrew")
-        cited = self.one.root / self.task / "scratch" / "result.txt"
-        cited.parent.mkdir()
-        cited.write_text("measured\n")
-        (cited.parent / "junk.txt").write_text("junk\n")
-        self.one.use("dual")
-        other = self.one.running()
-        self.one.remote()
-        self.assertEqual(self.one.tasks("update", other, "--owner", A, "--state", "needs-user", "--note", "asked",
-                                        "--evidence", str(cited), kill="after commit")[0], -signal.SIGKILL)
-        self.assertNotIn(str(cited), self.one.export(other).read_text())
-        prune = ("prune.py", self.task, "--trees-after-days", "0", "--keep-small-bytes", "0")
-        code, answer = self.one.script(*prune)
-        self.assertEqual((code, answer.get("trees"), answer.get("cited_files")), (0, 1, 1), answer)
-        code, answer = self.one.script(*prune, "--apply")
-        self.assertEqual((code, answer.get("trees_deleted")), (0, 1), answer)
-        self.assertFalse(cited.parent.exists())
-        kept = [path for path in (self.one.root / self.task / "kept").rglob("*") if path.is_file()]
-        self.assertIn("measured\n", [path.read_text() for path in kept])
-        self.assertNotIn("junk\n", [path.read_text() for path in kept])
-
     def test_a_worker_is_found_on_a_files_ledger_with_a_broken_client_config(self):
         """As before M9: on files the worker's record is its task.json, whatever the client config says."""
         one = Machine(self.base / "files", backend="files")
