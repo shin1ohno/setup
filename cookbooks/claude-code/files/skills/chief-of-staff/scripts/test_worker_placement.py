@@ -4226,6 +4226,8 @@ class PlacementTest(unittest.TestCase):
         with self.assertRaises(ValueError):self.preview()
         world.tabs=tabs
         self.assertEqual(len(self.preview()['candidates']),1)
+        self.handoff(self.task(),'/fixture/socket#'+anchor['pane_id'])   # the pane is now a controller's
+        self.assertEqual(self.preview()['candidates'],[])
         self.assertFalse(any('close' in c or 'kill' in c or 'stop' in c for c in world.calls))
 
     def test_preview_refuses_a_space_whose_pane_a_ledger_record_claims(self):
