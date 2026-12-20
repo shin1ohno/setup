@@ -311,6 +311,7 @@ SUBJ_UNREADABLE="has no readable psi"
 SUBJ_SILENT="on the LAN but cannot be identified"
 SUBJ_ABSENT="not seen, following has stopped"
 SUBJ_REFUSED="answers, but not from a private MAC"
+PSI_WARNING="cannot read /mac-block-tracker/psi from SSM"
 
 dhcp() { printf '  %d:      %s:  %s%s\n' "$RANDOM" "$1" "$2" "${3:+, $3}" >>"$FIX/dhcp-summary"; }
 
@@ -760,6 +761,7 @@ assert_contains "new file: owned by root, readable by the tracker's group" \
   "sudo install -m 0640 -o root -g mac-block-tracker " "$T/sudo.log"
 apply_recipe
 assert_contains "same value: nothing to do" "gate satisfied" "$T/out"
+assert_absent "same value: no warning" "$PSI_WARNING" "$T/out"
 printf '%s' "$PSI_OTHER" >"$PSI_FIXTURE"
 apply_recipe
 assert_eq "changed in SSM: updated" "TRACKER_PSI=$PSI_OTHER" "$(cat "$T/etc/psi.env")"
@@ -768,6 +770,7 @@ apply_recipe
 assert_eq "no grant: exit 0" 0 "$rc"
 assert_contains "no grant, file in place: gate satisfied" "gate satisfied" "$T/out"
 assert_eq "no grant: file unchanged" "TRACKER_PSI=$PSI_OTHER" "$(cat "$T/etc/psi.env")"
+assert_contains "no grant: warns that the file was not updated" "$PSI_WARNING" "$T/out"
 printf 'not-a-uuid-s3cr3t' >"$PSI_FIXTURE"
 apply_recipe
 assert_eq "malformed in SSM: the apply fails" 1 "$rc"
