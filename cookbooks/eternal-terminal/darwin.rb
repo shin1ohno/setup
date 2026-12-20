@@ -55,7 +55,8 @@ execute "upgrade et to #{et_min_version} or later from homebrew/core" do
     fi
   BASH
   only_if et_below_min
-  notifies :run, "execute[reload etserver daemon]", :delayed
+  # Immediately, not delayed: see the restart in linux.rb.
+  notifies :run, "execute[reload etserver daemon]", :immediately
 end
 
 # Nothing else comes from the MisterTea/et tap. Untap it once et comes from

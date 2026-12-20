@@ -187,7 +187,7 @@ would_not_run() {
 # the reload runs at all.)
 notifies() {
   if grep -A1 -F "$2 executed will change from 'false' to 'true'" "$work/out/$1.log" |
-    grep -qF "Notifying run to execute resource '$3' (delayed)"; then
+    grep -qF "Notifying run to execute resource '$3' (immediately)"; then
     pass "$1: $2 notifies $3"
   else
     fail "$1: $2 should notify $3 (log: $work/out/$1.log)"

@@ -114,7 +114,9 @@ end
 # The guards carry no `user`, so they run as the invoking user (dpkg-query,
 # apt-cache and pacman's queries need no root); the commands elevate with
 # sudo, as the et-watchdog resources below do. The restart is notified only by
-# an upgrade that ran, so an et that is already new enough is never restarted.
+# an upgrade that ran, so an et that is already new enough is never restarted,
+# and right away: a run that fails later, before delayed notifications, would
+# leave the old etserver running and the next run would see nothing to do.
 # (The deb's own maintainer scripts also stop et.service before the upgrade
 # and start it after; the restart makes sure the new etserver runs either
 # way.) Restarting etserver drops every live et connection on the host; a
@@ -142,7 +144,7 @@ if %w[ubuntu debian].include?(et_distro)
     command "sudo env DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y " \
             "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold et"
     only_if "#{et_apt_below_min} && #{et_apt_candidate_ok}"
-    notifies :run, "execute[restart etserver after the et upgrade]", :delayed
+    notifies :run, "execute[restart etserver after the et upgrade]", :immediately
   end
 
   local_ruby_block "warn: et stays below #{et_min_version}" do
@@ -173,7 +175,7 @@ if %w[arch manjaro endeavouros].include?(et_distro)
   execute "upgrade eternal-terminal to #{et_min_version} or later" do
     command "#{et_pacman_pkg} && sudo pacman -S --noconfirm \"$p\""
     only_if "#{et_pacman_below_min} && #{et_pacman_sync_ok}"
-    notifies :run, "execute[restart etserver after the et upgrade]", :delayed
+    notifies :run, "execute[restart etserver after the et upgrade]", :immediately
   end
 
   local_ruby_block "warn: eternal-terminal stays below #{et_min_version}" do
