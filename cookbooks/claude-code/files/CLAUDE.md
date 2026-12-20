@@ -35,6 +35,7 @@ Permission-boundary text stays in CLAUDE.md / `rules/` (classifier input), never
 
 - **Act / try / propose は harness 既定**（宣言でなく実行、代替比較は結果のみ、明確な問題には具体プラン）
 - **No-regret execution**: reversible / clearly-scoped / in-plan items execute, don't list. Blocked items → `! <cmd>` for the user
+- **Try before asking the owner to run**: a command that is read-only or already authorized, run it yourself (over `ssh` for another host); ask only for what you observed you cannot do (TTY, passphrase, deny, an owner-reserved action) and name that reason. A deny is not something to route around.
 - **User-reported completion signal requires probe**: "merged" / "マージした" / "実行した", or a `!` command returned with no execution output, is not evidence. Probe before advancing or writing "done" (`gh pr view <n> --json state --jq .state`; else the resource the command creates). PR still `OPEN` → complete per `git-commit.md` **Merge Execution Default** (self-execute `gh pr merge` when plan-scoped or explicitly authorized + CI green; `!` form only when `gh pr merge` is denied). Detail: see `~/.claude/docs/claude-md-detail.md#user-reported-completion-probe`.
 - **Scope-before-done**: verify every plan deliverable attempted. Failed first try → alternative or AskUserQuestion. Never unilaterally shrink scope
 - **Blocked on manual → immediate background**: on "読んでいる" / "確認する" / "試してみる" / "待って", presenting `! sudo`, asking restart, delivering spec → fire a background Agent in the same response (retro / memory save / TODO cleanup)
