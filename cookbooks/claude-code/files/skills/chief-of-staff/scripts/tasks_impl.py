@@ -3487,8 +3487,9 @@ def run(args, root):
             agy.verify_frozen_plan(root, task, attempt, placement.owner_epoch(task))
             freeze_launch_request(task, attempt, args.prompt)
             log = task_path(root, task['id']).parent / ('agy-cli-%s.log' % attempt['number'])
+            trusted = placement.verified_cos_worktree(attempt['execution_context']['execution_cwd'])
             argv = agy.launch_argv(plan['argv'][0], attempt['model'], attempt['effort'], log,
-                                   args.prompt, attempt.get('resume_session'))
+                                   args.prompt, attempt.get('resume_session'), trusted_worktree=trusted)
             # Distinct spelling from the profile branch below, whose expression the placement runner mutates.
             env_unset = list(dict.fromkeys(list(plan['env_unset']) + sorted(placement.CONTROLLER_ENV)))
             env_set = {k: v for k, v in plan['env_set'].items() if k not in placement.CONTROLLER_ENV}

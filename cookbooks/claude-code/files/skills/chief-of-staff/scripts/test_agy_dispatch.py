@@ -1460,6 +1460,106 @@ class DocumentedWatchTest(unittest.TestCase):
                 self.assertEqual(seen, calls)
 
 
+class AgyWorktreeTrustTest(unittest.TestCase):
+    def test_launch_argv_trusted_worktree_flag(self):
+        wt = '/home/owner/.local/share/cos-work/0123456789abcdef/worktree'
+        with_trust = agy.launch_argv('agy', 'gemini-4-hydrogen-medium', 'medium', '/safe/log', 'turn',
+                                     trusted_worktree=wt)
+        self.assertIn('--settings', with_trust)
+        idx = with_trust.index('--settings')
+        self.assertEqual(with_trust[idx + 1], json.dumps({'trustedWorkspaces': [wt]}, separators=(',', ':')))
+        without_trust = agy.launch_argv('agy', 'gemini-4-hydrogen-medium', 'medium', '/safe/log', 'turn',
+                                        trusted_worktree=None)
+        self.assertNotIn('--settings', without_trust)
+        with self.assertRaises(ValueError):
+            agy.launch_argv('agy', 'gemini-4-hydrogen-medium', 'medium', '/safe/log', 'turn',
+                            trusted_worktree='relative/worktree')
+
+    def test_launch_command_and_recipe_trust_only_verified_cos_worktree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home = base / 'home'
+            managed = home / 'ManagedProjects'
+            cos_work = base / 'cos-work'
+            managed.mkdir(parents=True)
+            cos_work.mkdir(parents=True)
+
+            def init_repo(repo_dir):
+                repo_dir.mkdir(parents=True)
+                subprocess.run(['git', 'init', '-q'], cwd=repo_dir, check=True)
+                subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=repo_dir, check=True)
+                subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=repo_dir, check=True)
+                (repo_dir / 'README.md').write_text('hi\n')
+                subprocess.run(['git', 'add', 'README.md'], cwd=repo_dir, check=True)
+                subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=repo_dir, check=True)
+
+            main_repo = managed / 'sample'
+            init_repo(main_repo)
+            foreign_repo = home / 'foreign'
+            init_repo(foreign_repo)
+
+            task_id = '0123456789abcdef'
+            verified_wt = cos_work / task_id / 'worktree'
+            verified_wt.parent.mkdir(parents=True)
+            subprocess.run(['git', '-C', str(main_repo), 'worktree', 'add', '-q', '-b', 'feat/test', str(verified_wt)],
+                           check=True)
+
+            stray_wt = home / 'stray-worktree'
+            subprocess.run(['git', '-C', str(main_repo), 'worktree', 'add', '-q', '-b', 'feat/stray', str(stray_wt)],
+                           check=True)
+
+            foreign_wt = cos_work / 'fedcba9876543210' / 'worktree'
+            foreign_wt.parent.mkdir(parents=True)
+            subprocess.run(['git', '-C', str(foreign_repo), 'worktree', 'add', '-q', '-b', 'feat/foreign',
+                            str(foreign_wt)], check=True)
+
+            plain_dir = cos_work / '1111111111111111' / 'worktree'
+            plain_dir.mkdir(parents=True)
+
+            def run_launch(cwd_path):
+                sub_root = base / ('ledger-' + cwd_path.name + '-' + cwd_path.parent.name)
+                sub_root.mkdir(parents=True, exist_ok=True)
+                root, task, plan, plan_file = AgyDispatchTest().frozen_agy(str(sub_root))
+                task['cwd'] = str(cwd_path)
+                plan['cwd'] = str(cwd_path)
+                plan_file.write_text(json.dumps(plan))
+                task['attempts'] = [{
+                    'number': 1, 'nonce': '1234567890abcdef', 'agent': 'worker', 'kind': 'agy',
+                    'route': 'herdr1', 'model': plan['model'], 'effort': plan['effort'], 'profile': 'dev',
+                    'execution_context': {'execution_cwd': str(cwd_path)},
+                    'default_launch_plan': plan,
+                }]
+                tasks.save_task(root, task)
+                with patch.dict(os.environ, {'HOME': str(home), 'COS_WORK_ROOT': str(cos_work)}), \
+                     patch.object(placement, 'verify_auto_dispatch', return_value=True, create=True):
+                    launch = tasks.run(tasks.parser().parse_args(
+                        ['launch-command', task['id'], '--owner', 'controller', '--prompt', 'hello']), root)
+                    launch_file = Path(root) / task['id'] / 'launch.json'
+                    launch_file.write_text(json.dumps(launch))
+                    current = tasks.read_task(root, task['id'])
+                    recipe = placement.launch_recipe(
+                        root, current, current['attempts'][0],
+                        SimpleNamespace(hc_session=None, launch_file=str(launch_file)))
+                    return launch, recipe
+
+            pos_launch, pos_recipe = run_launch(verified_wt)
+            self.assertIn('--settings', pos_launch['argv'])
+            idx = pos_launch['argv'].index('--settings')
+            self.assertEqual(pos_launch['argv'][idx + 1],
+                             json.dumps({'trustedWorkspaces': [str(verified_wt)]}, separators=(',', ':')))
+            self.assertEqual(pos_recipe['argv'], pos_launch['argv'])
+
+            for label, bad_cwd in (('main_checkout', main_repo),
+                                   ('plain_dir', plain_dir),
+                                   ('foreign_repo_worktree', foreign_wt),
+                                   ('outside_cos_work', stray_wt)):
+                with self.subTest(case=label):
+                    neg_launch, neg_recipe = run_launch(bad_cwd)
+                    self.assertNotIn('--settings', neg_launch['argv'])
+                    self.assertNotIn('--add-dir', neg_launch['argv'])
+                    self.assertEqual(neg_recipe['argv'], neg_launch['argv'])
+
+
 if __name__ == '__main__':
     if '--validate-build-evidence' in sys.argv:
         import argparse
