@@ -196,12 +196,21 @@ runner_state_file=$(grep -c '^STATE_FILE="\${STATE_DIR}/apply-state"$' "$REPO/co
 assert_eq "mitamae-runner keeps its state at STATE_DIR/apply-state" 1 "$runner_state_file"
 assert_eq "apply-pve-lxcs default apply-state = mitamae-runner's" "$runner_state_dir/apply-state" "$tool_state"
 
-echo "== the committed hosts.json parses (positive control on the real push set)"
-unset APPLY_PVE_LXCS_HOSTS_JSON APPLY_PVE_LXCS_SOURCE_REPO
-PATH="$T/bin:$PATH" bash "$TOOL" --list > "$T/list" 2>"$T/err"; echo $? > "$T/rc"
-assert_eq "--list on the committed hosts.json exits 0" 0 "$(rc)"
-assert_eq "--list prints one row per hosts.json entry" "$(jq length "$REPO/cookbooks/auto-mitamae-orchestrator/files/hosts.json")" "$(wc -l < "$T/list" | tr -d ' ')"
+echo "== the real push-set row shape parses (positive control, a fixed row)"
+# The row is fixed here, not read from the committed hosts.json: each phase 5 cutover
+# deletes one row from it, and the last switch leaves it an empty array.
+unset APPLY_PVE_LXCS_SOURCE_REPO
+printf '[\n  {"host": "192.168.1.10", "user": "root", "role": "pve/pve-host.rb", "label": "pve-host", "ct_id": null}\n]\n' > "$T/real-shape.json"
+APPLY_PVE_LXCS_HOSTS_JSON="$T/real-shape.json" PATH="$T/bin:$PATH" bash "$TOOL" --list > "$T/list" 2>"$T/err"; echo $? > "$T/rc"
+assert_eq "--list on the real row shape exits 0" 0 "$(rc)"
+assert_eq "--list prints one row per hosts.json entry" 1 "$(wc -l < "$T/list" | tr -d ' ')"
 assert_has "--list shows the PVE host as local" "$(printf 'pve-host\tlocal\tpve/pve-host.rb')" "$T/list"
+
+echo "== an empty hosts.json is refused (the state after the last phase 5 switch)"
+printf '[]\n' > "$T/empty.json"
+APPLY_PVE_LXCS_HOSTS_JSON="$T/empty.json" PATH="$T/bin:$PATH" bash "$TOOL" --list > "$T/list" 2>"$T/err"; echo $? > "$T/rc"
+assert_eq "--list on an empty array exits 2" 2 "$(rc)"
+assert_has "--list on an empty array names the refusal" "not a non-empty JSON array" "$T/err"
 
 echo
 echo "apply-pve-lxcs scenarios: $pass passed, $fail failed"
