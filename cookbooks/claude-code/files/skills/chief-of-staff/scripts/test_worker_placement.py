@@ -4226,10 +4226,20 @@ class PlacementTest(unittest.TestCase):
         with self.assertRaises(ValueError):self.preview()
         world.tabs=tabs
         self.assertEqual(len(self.preview()['candidates']),1)
+        self.assertFalse(any('close' in c or 'kill' in c or 'stop' in c for c in world.calls))
+
+    def test_preview_refuses_a_space_whose_pane_a_ledger_record_claims(self):
+        world=self.world();first=self.open(self.task())['placement'];wid=first['workspace_id']
+        self.settled_fixture(first)
+        world.panes=[p for p in world.panes if p['pane_id']!=first['pane']]
+        world.tabs[wid]=[t for t in world.tabs[wid] if t['tab_id']!=first['tab_id']]
+        anchor=next(p for p in world.panes if p['workspace_id']==wid)
+        self.assertEqual(len(self.preview()['candidates']),1)
         controller_record=self.root/'controller-claim'/'task.json';controller_record.parent.mkdir()
         controller_record.write_text(json.dumps(dict(owner='/fixture/socket#'+anchor['pane_id'])))
         self.assertEqual(self.preview()['candidates'],[])
         controller_record.unlink()
+        self.assertEqual(len(self.preview()['candidates']),1)
         self.assertFalse(any('close' in c or 'kill' in c or 'stop' in c for c in world.calls))
 
     def test_helper_stale_attempt_nonce_and_no_legacy_downgrade(self):

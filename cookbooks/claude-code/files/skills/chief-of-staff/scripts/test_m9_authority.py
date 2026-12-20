@@ -7,6 +7,7 @@ are written in dual mode and its config is then switched, as a real switch would
 
 - TwoControllerTest: of two processes that save the same task, one succeeds, with no help from the ledger lock.
 - CrashTest: a process is killed at each of the five points of section 3, and the next command recovers.
+- UnsavedTest: a `new` or `attempt` whose save the service refused or never answered succeeds when it is run again.
 - LeaseTest: a controller whose lease was taken is refused, and takes it back only when asked to.
 - DispatchTest: the last check before a worker is started asks the service, not the export.
 - ReadTest: what lists, the board and prune.py do with an export that is behind and with a service that is down.
@@ -36,7 +37,7 @@ A, B = "/fixture/socket#w1:p1", "/fixture/socket#w2:p1"
 # Runs tasks.py with what COS_M9_TEST asks for: {"log": file of the service requests, "no_lock": true,
 # "hold": {"ready": path, "go": path} before the save request, "kill": a point of section 3, "world": a file for the
 # calls to the fake terminal server, "intrude": a command to run at its first call after a save, "lose": true for a
-# first save whose answer is lost}.
+# first save whose answer is lost, "down": the service request that no service answers}.
 DRIVER = r'''
 import json, os, signal, subprocess, sys, time
 sys.path.insert(0, sys.argv[1])
@@ -57,6 +58,8 @@ def recorded(self, function, op, **arguments):
     if ask.get("log"):
         with open(ask["log"], "a") as stream:
             stream.write(op + "\n")
+    if op == ask.get("down"):
+        raise ledger_client.model.Unavailable("network", "down in the test")
     if op == "submit":
         hold = ask.get("hold")
         if hold:
@@ -201,6 +204,26 @@ class Machine(Ledger):
 
     def requests(self):
         return self.log.read_text().split() if self.log.exists() else []
+
+    def python(self, code, *argv):
+        """What code prints as JSON, in a process of this host that has imported tasks."""
+        done = subprocess.run([sys.executable, "-c", "import json, sys; sys.path.insert(0, sys.argv[1])\n"
+                               "from pathlib import Path\nimport tasks\n" + code, str(HERE), *argv],
+                              env=self.env, capture_output=True, text=True, timeout=120)
+        if done.returncode:
+            raise AssertionError(done.stderr)
+        return json.loads(done.stdout)
+
+    def lineage(self, task):
+        """The lines of the task's lineage index as (kind, task, nonce), whether the record's head is the line of its
+        last event, and whether a quota decision finds the history incomplete."""
+        return self.python(
+            "root = Path(sys.argv[2]); task = tasks.read_task(root, sys.argv[3])\n"
+            "index = tasks.read_lineage_index(root, task['origin'])\n"
+            "mine = [head for entry, head in zip(index['entries'], index['heads']) if entry['task_id'] == task['id']]\n"
+            "print(json.dumps([[[entry['kind'], entry['task_id'], entry.get('nonce')] for entry in index['entries']],\n"
+            "                  mine[-1] == task['lineage']['index_head'],\n"
+            "                  tasks.lineage_zero_execution(root, task)['history_incomplete']]))", str(self.root), task)
 
     # --- the service, read past the client ---
 
@@ -397,19 +420,18 @@ class CrashTest(AuthorityCase):
         self.recovered(["Worker started", "asked"])
         self.assertEqual(self.one.sources(self.task)[-1], "update")
 
-    def test_5_after_the_lineage_line_the_record_is_as_on_files(self):
-        """`new` writes its lineage line, then the task. The same command run again ends as it does on files."""
-        answers = {}
+    def test_5_after_the_lineage_line_the_same_command_goes_on_from_it(self):
+        """`new` writes its lineage line, then the task. On files the same command is then refused, as it always was: a
+        line without a task is a lost history. The service can say that there never was one."""
         for backend, machine in (("files", Machine(self.base / "files", backend="files")), ("remote", self.one)):
             argv = machine.new_arguments()
             self.assertEqual(machine.tasks(*argv, kill="before save"), (-signal.SIGKILL, None))
-            self.assertEqual(len(list(machine.root.glob("*/task.json"))), 0 if backend == "files" else 1)
-            code, answer = machine.tasks(*argv)
-            answers[backend] = (code, sorted(answer), (answer.get("error") or "")[:40])
-        self.assertEqual(answers["remote"], answers["files"])
-        task = self.one.new()   # the lineage of another request is untouched
+            if backend == "files":
+                self.refused(machine.tasks(*argv), "lineage index exists but task history is missing")
+        task = self.one.ok(*argv)["task"]["id"]
         self.assertEqual(self.one.served(task)[0], self.one.exported(task))
         self.assertEqual(set(self.one.sources(task)), {"new"})
+        self.assertEqual(self.one.lineage(task), [[["member", task, None]], True, False])
 
     def test_a_lost_answer_is_asked_for_again_within_the_command(self):
         """Point 2 without the kill: the request is sent again and the history has one line."""
@@ -446,6 +468,79 @@ class CrashTest(AuthorityCase):
         self.assertFalse(path.exists())
         self.assertTrue(self.one.served(self.task)[0]["attempts"][-1]["ledger"]["creds_removed"])
         self.assert_exported(self.one, self.task)
+
+
+class UnsavedTest(AuthorityCase):
+    """`new` and `attempt` write a line to the lineage index on this host, then save the task. When the save fails, the
+    line stays; the same command, run again once the cause is gone, takes it over and adds none."""
+
+    SECRET = "AKIA" + "Z" * 16   # only shaped like a key
+
+    def setUp(self):
+        super().setUp()
+        self.one.remote()
+        self.one.new()   # A holds its lease
+
+    def saved(self, argv, predecessors=()):
+        task = self.one.ok(*argv)["task"]["id"]
+        self.assert_exported(self.one, task)
+        members = [["member", name, None] for name in (*predecessors, task)]
+        self.assertEqual(self.one.lineage(task), [members, True, False])
+        return task
+
+    def test_new_succeeds_after_an_outage(self):
+        argv = self.one.new_arguments()
+        self.one.down.write_text("503")
+        self.refused(self.one.tasks(*argv), "unavailable")   # the first read already fails: nothing was written
+        self.one.down.unlink()
+        for _ in range(2):
+            self.refused(self.one.tasks(*argv, down="submit"), "unavailable")
+        self.saved(argv)
+
+    def test_new_succeeds_with_a_corrected_scope_after_a_refused_record(self):
+        argv = self.one.new_arguments()
+        scope = argv.index("--scope") + 1
+        code, answer = self.one.tasks(*argv[:scope], "Use " + self.SECRET, *argv[scope + 1:])
+        self.refused((code, answer), "secret")
+        self.assertNotIn(self.SECRET, json.dumps(answer))
+        task = self.saved([*argv[:scope], "Use the key of the host", *argv[scope + 1:]])
+        self.assertEqual(self.one.served(task)[0]["scope"], "Use the key of the host")
+
+    def test_new_succeeds_after_the_lease_was_taken_back(self):
+        argv, two = self.one.new_arguments(), self.other_host()
+        self.assertEqual(two.takeover("--via-service", "--claim-lease", "--to", A)[0], 0)
+        self.refused(self.one.tasks(*argv), "lease_superseded")
+        self.assertEqual(self.one.takeover("--via-service", "--claim-lease", "--to", A)[0], 0)
+        self.saved(argv)
+
+    def test_a_second_task_of_the_request_succeeds_too(self):
+        argv = self.one.new_arguments()
+        first = self.saved(argv)
+        self.refused(self.one.tasks(*argv, down="submit"), "unavailable")
+        self.saved(argv, [first])
+
+    def test_a_line_that_shows_work_of_a_missing_task_still_refuses(self):
+        """Only a creation can be taken over. A reservation says that the task was saved once."""
+        argv = self.one.new_arguments()
+        self.refused(self.one.tasks(*argv, down="submit"), "unavailable")
+        self.one.python(
+            "path = max((Path(sys.argv[2]) / '.quota-lineage').glob('*.jsonl'),\n"
+            "           key=lambda item: item.stat().st_mtime_ns)\n"
+            "member = json.loads(path.read_text())['event']\n"
+            "tasks.append_lineage_index(Path(sys.argv[2]), member, {'kind': 'reserve', 'task_id': member['task_id'],\n"
+            "                                                      'attempt': 1})\nprint('null')", str(self.one.root))
+        self.refused(self.one.tasks(*argv), "lineage index exists but task history is missing")
+
+    def test_an_attempt_succeeds_after_an_outage(self):
+        task = self.one.new()
+        argv = ("attempt", task, "--owner", A, "--profile", "dev", "--kind", "codex", "--model", "default", "--reason",
+                "Task fit", "--route", "herdr1")
+        self.refused(self.one.tasks(*argv, down="submit"), "unavailable")
+        self.one.ok(*argv)
+        self.assert_exported(self.one, task)
+        [attempt] = self.one.served(task)[0]["attempts"]
+        lines, head, _incomplete = self.one.lineage(task)   # a legacy attempt never counts as complete
+        self.assertEqual((lines, head), ([["member", task, None], ["reserve", task, attempt["nonce"]]], True))
 
 
 class LeaseTest(AuthorityCase):
@@ -656,6 +751,45 @@ class ReadTest(AuthorityCase):
         self.assertFalse(clone.exists())
         self.assert_exported(self.one, self.task)
         self.assertEqual(self.one.exported(self.task)["state"], "cancelled")
+
+    def test_prune_keeps_a_file_that_only_the_service_s_record_of_another_task_cites(self):
+        """The other task's export lacks its last line, which cites a file in the trees of the cancelled task."""
+        self.one.ok("update", self.task, "--owner", A, "--state", "cancelled", "--note", "Owner withdrew")
+        cited = self.one.root / self.task / "scratch" / "result.txt"
+        cited.parent.mkdir()
+        cited.write_text("measured\n")
+        (cited.parent / "junk.txt").write_text("junk\n")
+        self.one.use("dual")
+        other = self.one.running()
+        self.one.remote()
+        self.assertEqual(self.one.tasks("update", other, "--owner", A, "--state", "needs-user", "--note", "asked",
+                                        "--evidence", str(cited), kill="after commit")[0], -signal.SIGKILL)
+        self.assertNotIn(str(cited), self.one.export(other).read_text())
+        prune = ("prune.py", self.task, "--trees-after-days", "0", "--keep-small-bytes", "0")
+        code, answer = self.one.script(*prune)
+        self.assertEqual((code, answer.get("trees"), answer.get("cited_files")), (0, 1, 1), answer)
+        code, answer = self.one.script(*prune, "--apply")
+        self.assertEqual((code, answer.get("trees_deleted")), (0, 1), answer)
+        self.assertFalse(cited.parent.exists())
+        kept = [path for path in (self.one.root / self.task / "kept").rglob("*") if path.is_file()]
+        self.assertIn("measured\n", [path.read_text() for path in kept])
+        self.assertNotIn("junk\n", [path.read_text() for path in kept])
+
+    def test_a_worker_is_found_on_a_files_ledger_with_a_broken_client_config(self):
+        """As before M9: on files the worker's record is its task.json, whatever the client config says."""
+        one = Machine(self.base / "files", backend="files")
+        task = one.new()
+        root = one.home / ".local" / "state" / "ledger"
+        root.parent.mkdir(parents=True)
+        shutil.copytree(one.root, root)
+        code = ("found = tasks.worker_ledger_record({'argv': ['env', 'COS_WORKER_TASK_ID=' + sys.argv[3],\n"
+                "                                             'COS_STATE_DIR=' + sys.argv[2], 'claude']})\n"
+                "print(json.dumps(found and found['task']['id']))")
+        self.assertEqual(one.python(code, str(root), task), task)
+        for broken in ("{", "[]", json.dumps({**one.settings, "boundary": "nobody"})):
+            one.config.write_text(broken)
+            with self.subTest(broken[:20]):
+                self.assertEqual(one.python(code, str(root), task), task)
 
     def test_prune_leaves_a_task_that_the_service_does_not_have(self):
         lost = self.one.root / ("f" * 16)

@@ -88,7 +88,7 @@
     "reason": "The test stands in for a writer by editing task.json under the lock and expects show to print the edit. On this backend a writer commits to the service first, and an edited task.json is not a change of the task."
   },
   {
-    "test": "test_worker_placement.PlacementTest.test_preview_foreign_controller_foreground_and_incomplete_inventory",
-    "reason": "Its last step claims a pane with a task.json in a directory named \"controller-claim\". The service holds only tasks with a task ID, so on this backend nobody claims the pane."
+    "test": "test_worker_placement.PlacementTest.test_preview_refuses_a_space_whose_pane_a_ledger_record_claims",
+    "reason": "The test claims a pane with a task.json in a directory named \"controller-claim\". The service holds only tasks with a task ID, so on this backend nobody claims the pane."
   }
 ]
