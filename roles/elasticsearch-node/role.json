@@ -3,6 +3,7 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "service",
   "cardinality": "n",
   "movable": false,
   "order": 100,
@@ -55,6 +56,14 @@
     "agent_inputs": [
       "es_node_monitoring"
     ]
+  },
+  "state": {
+    "location": [
+      "/data/elasticsearch/data"
+    ],
+    "backup": "es-snapshot",
+    "restore": "Converge all nodes, register the snapshot repository with cookbooks/lxc-elasticsearch/files/snapshot-bootstrap.sh, then restore the newest snapshot through the _snapshot API.",
+    "restore_tested": null
   },
   "secrets": {
     "fleet": [

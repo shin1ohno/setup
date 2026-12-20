@@ -3,6 +3,7 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "service",
   "cardinality": "1",
   "movable": false,
   "order": 100,
@@ -36,6 +37,7 @@
   "needs": {
     "nesting": true
   },
+  "state": "none",
   "secrets": {
     "fleet": [
       "/monitoring/apm/api-keys/roon-mcp",

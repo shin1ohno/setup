@@ -788,22 +788,6 @@
   `/etc/pve/firewall/*.fw` sets `ipfilter`; if not, enable per-CT `ipfilter`
   for the fleet CTs before relying on `from=`.
 
-## Every LXC can read the orchestrator private key and the monitoring secrets (Medium)
-
-- **Failure class**: home-monitor's `monitoring_lxc_ssm_read` policy, meant for
-  CT 111 (monitoring), is attached to the shared `pve-bootstrap-ssm` user
-  (`pve-monitoring-lxc.tf:185-195,271-273`), so every LXC can read
-  `/ssh-keys/orchestrator/private` and the CT 111-only secrets (Grafana admin
-  password, the PVE API token). One LXC compromise yields the key that pushes
-  mitamae runs to every host.
-- **Why**: DEPLOYKEY-8 from the F1 review (review-f1.md §5); kept out of F2 so
-  the key fix stays small.
-- **First step**: give CT 111 its own IAM principal (seeded like
-  `bin/bootstrap-lxc-creds` does, but not copied to other CTs), move the
-  CT 111-only entries of `monitoring_lxc_ssm_arns` onto it, and leave only
-  `/ssh-keys/orchestrator/public` and `/ssh-keys/break-glass/public` on the
-  shared user (every LXC's auto-mitamae-target reads those two).
-
 ## mac-block-tracker holds the router's shared admin password and trusts a spoofable psi (Medium)
 
 - **Failure class**: `cookbooks/mac-block-tracker` runs unattended on pro-dev

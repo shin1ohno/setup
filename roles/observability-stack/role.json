@@ -3,6 +3,7 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "sensitive",
   "cardinality": "1",
   "movable": false,
   "order": 100,
@@ -82,6 +83,15 @@
       "stack_monitoring",
       "aws_billing"
     ]
+  },
+  "state": {
+    "location": [
+      "/data/monitoring/prometheus",
+      "/data/monitoring/grafana"
+    ],
+    "backup": "s3",
+    "restore": "Converge, stop the compose project, copy the directories back from S3 with their owners, then start it. Provisioned dashboards return with the converge. Alertmanager silences are not copied; set them again.",
+    "restore_tested": null
   },
   "secrets": {
     "fleet": [

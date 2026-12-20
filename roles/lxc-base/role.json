@@ -8,6 +8,7 @@
       "lxc"
     ]
   },
+  "trust": "baseline",
   "cardinality": "n",
   "movable": true,
   "order": 200,
@@ -70,6 +71,7 @@
       ]
     }
   ],
+  "state": "none",
   "secrets": {
     "fleet": [
       "/ssh-keys/orchestrator/public",

@@ -3,6 +3,7 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "workspace",
   "cardinality": "1",
   "movable": false,
   "order": 110,
@@ -21,6 +22,7 @@
       ]
     }
   ],
+  "state": "none",
   "secrets": {
     "fleet": [
       "/monitoring/elastic/elastic-password"

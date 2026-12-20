@@ -3,6 +3,7 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "service",
   "cardinality": "1",
   "movable": false,
   "order": 100,
@@ -16,6 +17,7 @@
       "tailscale"
     ]
   },
+  "state": "none",
   "secrets": {
     "fleet": [
       "/host-registry/outputs/tailscale-tags",
