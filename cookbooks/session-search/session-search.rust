@@ -1,7 +1,7 @@
 pin 2b84f2aeee9a54e3dbbcc88c53e06d838e11612c
 host pro-dev
 host mini
-host sh1-cloud
+host work-pro
 sha256 9f66f6df63d4dd3c48c6b9557540174817c2acf76e6f55a6806a976707ad6b02 aarch64-apple-darwin
 sha256 5f1a01743428339a5655039cfa95950c2c888585cc1befaaf6ee1941959a4d30 x86_64-unknown-linux-gnu
 sha256 8bf935fdbb6c7d77611dd010e551e3cf5fd6e96e4e6fcaaca619111e03e598a8 aarch64-unknown-linux-gnu
