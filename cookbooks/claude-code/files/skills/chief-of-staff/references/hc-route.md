@@ -442,10 +442,15 @@ python3 <skill>/scripts/tasks.py group-settle --owner <verified-owner> --hc-sess
 `hc run` is reachable only after both the task and the registry record the start
 intent. So a journaled intent that neither record names, with a task lineage
 checkpoint older than it, proves no native call, and group-settle releases it.
-It refuses when a saved record names a start intent, when the journal holds a
-start or unknown start, when the intent file differs from its journal entry,
-when a receipt, native file, terminal or tab of that allocation exists, and for
-any member that is not an auto-v1 hc worker.
+A `start_intent_released` entry is written only before `hc run`, so group-settle
+also finishes an interrupted release or settlement: a record or leftover intent
+file that matches the released receipt hash is void.
+It refuses when a saved record names a start intent that no release covers, when
+the journal holds a start or unknown start, when the intent file differs from its
+journal entry, when a receipt, native file, terminal or tab of that allocation
+exists, and for any member that is not an auto-v1 hc worker. It also refuses a
+member whose worker-open was killed between writing the intent file and
+journaling it: the file then has no journal entry to check it against.
 
 A `worker-open` that the displaced group refused has created nothing. Register
 its same selection file again with `quota`, then repeat `worker-open`.

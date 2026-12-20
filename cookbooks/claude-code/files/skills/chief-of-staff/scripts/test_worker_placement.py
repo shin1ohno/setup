@@ -1732,6 +1732,134 @@ class PlacementTest(unittest.TestCase):
         # Positive control: the untouched record settles.
         self.assertTrue(tasks.run(args, self.root)['settled'])
 
+    def interrupted_release(self, point):
+        """A pre-`hc run` release that dies after its lineage release entry.
+
+        The lease expires at the last check inside Hc.run, so both records already name the intent.
+        """
+        import placement
+        from datetime import datetime as real_datetime, timedelta
+
+        class Killed(BaseException):
+            pass
+        world, task, argv = self.hc_open_setup()
+        original_recheck, original_save = placement.recheck_dispatch, placement.save_registry
+        original_rename = Path.rename
+
+        class Clock(real_datetime):
+            skew = 0
+
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime.now(tz) + timedelta(seconds=cls.skew)
+
+        def recheck(*args):
+            if tasks.read_task(self.root, task)['attempts'][-1].get('native_start'):
+                Clock.skew = 61
+            return original_recheck(*args)
+
+        def released():
+            origin = tasks.read_task(self.root, task)['origin']
+            return any(e['kind'] == 'start_intent_released'
+                       for e in tasks.read_lineage_index(self.root, origin)['entries'])
+
+        def rename(path, target):
+            if point == 'rename' and '.released-' in str(target):
+                raise Killed()
+            return original_rename(path, target)
+
+        def save_registry(root, value):
+            if point == 'save_registry' and released():
+                raise Killed()
+            return original_save(root, value)
+
+        def release_member(member):
+            raise Killed()
+
+        with patch.object(tasks, 'datetime', Clock), patch.object(placement, 'recheck_dispatch', recheck), \
+                patch.object(Path, 'rename', rename), patch.object(placement, 'save_registry', save_registry):
+            with patch.object(placement, 'release_unstarted_member',
+                              release_member if point == 'save_task' else placement.release_unstarted_member):
+                with self.assertRaises(Killed):
+                    tasks.run(tasks.parser().parse_args(argv), self.root)
+        self.assertTrue(released())
+        evidence = self.root / task / 'settle-evidence.txt'
+        evidence.write_text('checked')
+        return world, task, argv, evidence
+
+    def assert_settles_and_reopens(self, world, task, argv, evidence):
+        self.assertTrue(tasks.run(self.member_settle_args(task, evidence), self.root)['settled'])
+        self.assert_released_start(world, task)
+        entries = tasks.read_lineage_index(self.root, tasks.read_task(self.root, task)['origin'])['entries']
+        self.assertEqual(len([e for e in entries if e['kind'] == 'start_intent_released']), 1)
+        self.assert_reopens(world, task, argv)
+
+    def test_release_interrupted_before_the_intent_file_is_renamed_is_settled(self):
+        self.assert_settles_and_reopens(*self.interrupted_release('rename'))
+
+    def test_release_interrupted_before_the_task_save_is_settled(self):
+        self.assert_settles_and_reopens(*self.interrupted_release('save_task'))
+
+    def test_release_interrupted_between_task_and_registry_saves_is_settled(self):
+        self.assert_settles_and_reopens(*self.interrupted_release('save_registry'))
+
+    def test_settlement_interrupted_before_the_rename_can_be_repeated(self):
+        world, task, argv, evidence = self.stuck_after_intent()
+        args = self.member_settle_args(task, evidence)
+        with patch.object(Path, 'rename', side_effect=OSError('rename failed')):
+            with self.assertRaisesRegex(OSError, 'rename failed'):
+                tasks.run(args, self.root)
+        self.assert_settles_and_reopens(world, task, argv, evidence)
+
+    def test_interrupted_release_settlement_refuses_an_intent_the_release_does_not_cover(self):
+        import placement
+        world, task, _, evidence = self.interrupted_release('rename')
+        args = self.member_settle_args(task, evidence)
+        pristine_task = copy.deepcopy(tasks.read_task(self.root, task))
+        pristine = placement.read_registry(self.root)
+        member = pristine_task['attempts'][-1]['placement']
+        intent = self.root / task / 'placement-1' / (member['allocation_id'] + '.intent.json')
+        journal = tasks.lineage_index_path(self.root, pristine_task['origin'])
+        files = {path: path.read_bytes() for path in (intent, journal)}
+
+        def refused():
+            try:
+                with self.assertRaisesRegex(ValueError, 'may have happened'):
+                    tasks.run(args, self.root)
+            finally:
+                for path, data in files.items():
+                    path.write_bytes(data)
+                intent.chmod(0o600)
+                placement.save_registry(self.root, pristine)
+                tasks.save_task(self.root, pristine_task)
+
+        for name, change in (
+                ('unknown native start', lambda a: a['native_start'].update(state='unknown')),
+                ('other native start receipt', lambda a: a['native_start'].update(intent_receipt_sha256='a' * 64)),
+                ('other saved intent', lambda a: a['placement']['hc_start_intent'].update(sha256='a' * 64))):
+            with self.subTest(record=name):
+                changed = copy.deepcopy(pristine_task)
+                change(changed['attempts'][-1])
+                tasks.save_task(self.root, changed)
+                refused()
+        with self.subTest(record='other registry intent'):
+            changed = copy.deepcopy(pristine)
+            next(iter(changed['groups'].values()))['members'][0]['hc_start_intent']['sha256'] = 'a' * 64
+            placement.save_registry(self.root, changed)
+            refused()
+        with self.subTest(file='intent file that was not released'):
+            intent.write_bytes(files[intent] + b' ')
+            refused()
+        index = tasks.read_lineage_index(self.root, pristine_task['origin'])
+        for kind in ('start_intent', 'ambiguous_start', 'start'):
+            with self.subTest(journal=kind):
+                extra = dict(index['entries'][-1], kind=kind, intent_receipt_sha256='b' * 64)
+                forged = dict(index, entries=index['entries'] + [extra], heads=index['heads'] + ['f' * 64])
+                with patch.object(tasks, 'read_lineage_index', lambda *a: forged):
+                    refused()
+        # Positive control: the untouched record settles.
+        self.assertTrue(tasks.run(args, self.root)['settled'])
+
     def test_hc_run_rejection_after_dispatch_stays_an_unknown_start(self):
         import placement
         world, task, argv = self.hc_open_setup()

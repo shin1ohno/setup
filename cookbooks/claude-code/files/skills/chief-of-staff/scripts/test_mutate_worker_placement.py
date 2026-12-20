@@ -479,10 +479,15 @@ DOUBT='test_stuck_member_with_an_unsaved_start_intent_refuses_any_doubt'
 gate('U04-checkpoint','unsaved_start_intent_only',"index['heads'].index(head) >= entries.index(intent)",DOUBT)
 gate('U04-intent-hash','unsaved_start_intent_only',"hashlib.sha256(read_bytes(path)).hexdigest() == intent.get('intent_receipt_sha256')",DOUBT,'True')
 gate('U04-single-intent','unsaved_start_intent_only',"len(started) != 1",DOUBT)
+UNCOVERED='test_interrupted_release_settlement_refuses_an_intent_the_release_does_not_cover'
+gate('U05-released-file','unsaved_start_intent_only',"hashlib.sha256(read_bytes(path)).hexdigest() in released",UNCOVERED,'True')
+gate('U05-released-record','settle_creating_member',"all(sha in released for sha in recorded)",UNCOVERED,'True')
+gate('U05-native-state','settle_creating_member',"native_start.get('state') != 'intent'",UNCOVERED)
+gate('U05-native-receipt','settle_creating_member',"native_start.get('intent_receipt_sha256') not in released",UNCOVERED)
 for label,expression in [('generation',"group['generation'] != args.generation"),
                          ('files',"any(item.exists() or item.is_symlink() for item in files)"),
                          ('publication',"any(record.get('publication_state') not in (None, 'not-started') for record in (member, saved))"),
-                         ('native-start',"attempt.get('native_start') is not None"),
+                         ('native-start',"native_start is not None and (native_start.get('state') != 'intent' or native_start.get('intent_receipt_sha256') not in released)"),
                          ('start-unknown',"attempt.get('start_unknown')"),
                          ('lineage',"not unsaved_start_intent_only(root, task, attempt, member, index)"),
                          ('evidence',"not evidence.is_absolute() or not evidence.is_relative_to(Path(root))")]:

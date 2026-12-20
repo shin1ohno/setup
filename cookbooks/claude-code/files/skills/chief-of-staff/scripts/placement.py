@@ -2861,7 +2861,8 @@ def settle_creating_member(root, args):
 
     On that route `hc run` follows the saved start intent, so a member with a lineage
     allocation intent, no saved start intent, receipt or native object was never created, even
-    when the intent file and journal entry were written (unsaved_start_intent_only). Any other
+    when the intent file and journal entry were written (unsaved_start_intent_only), or when a
+    release already voided the intent the records name (released_intent_receipts). Any other
     member, and any sign of a creation, is refused and left unchanged.
     """
     import tasks
@@ -2893,11 +2894,19 @@ def settle_creating_member(root, args):
     files = [directory_path / (member['allocation_id'] + suffix) for suffix in _RESERVED_ABSENT_SUFFIXES if suffix != '.intent.json']
     # The fields written before `hc run`; every other one is evidence that the creation went further.
     planned = {'workspace_id', 'tab_id', 'doc_pane', 'labels', 'publication_state'}
+    released = released_intent_receipts(entries, task, attempt, member['allocation_id'])
+    native_start = attempt.get('native_start')
+    recorded = [record['hc_start_intent'].get('sha256') for record in (member, saved)
+                if record.get('hc_start_intent') is not None]
+    if all(sha in released for sha in recorded):
+        planned.add('hc_start_intent')
     if (any(item.exists() or item.is_symlink() for item in files)
             or any(record.get(field) is not None for record in (member, saved)
                    for field in _RESERVED_ABSENT_MEMBER_FIELDS if field not in planned)
             or any(record.get('publication_state') not in (None, 'not-started') for record in (member, saved))
-            or attempt.get('native_start') is not None or attempt.get('native_started') or attempt.get('start_unknown')
+            or (native_start is not None and (native_start.get('state') != 'intent'
+                or native_start.get('intent_receipt_sha256') not in released))
+            or attempt.get('native_started') or attempt.get('start_unknown')
             or any(attempt.get(field) for field in _RESERVED_ABSENT_RECORD_FIELDS)
             or not unsaved_start_intent_only(root, task, attempt, member, index)):
         raise ValueError('a native creation may have happened; never discard it')
@@ -2920,7 +2929,8 @@ def settle_creating_member(root, args):
         purpose='creating-member-settlement', owner=args.owner, target=backend.target,
         settled_at=datetime.now(timezone.utc).isoformat(), evidence=dict(path=str(evidence), sha256=digest),
         native_readback='no allocation terminal or tab')), exclusive=True)
-    void_start_intent(root, task, attempt, member, 'unsaved_start_intent')
+    # `saved` is the record that persists; the registry member is removed below.
+    void_start_intent(root, task, attempt, saved, 'unsaved_start_intent')
     group['members'].remove(member)
     release_unstarted_member(saved)
     tasks.save_task(root, task)
@@ -3285,11 +3295,24 @@ def void_start_intent(root, task, attempt, member, proof):
     attempt.pop('native_start', None)
 
 
+def released_intent_receipts(entries, task, attempt, allocation_id):
+    """Intent receipt hashes that a lineage release proves never reached `hc run`.
+
+    A release is written only before the native call, so it also voids a record still naming the
+    intent after an interrupted release or settlement.
+    """
+    return {entry.get('intent_receipt_sha256') for entry in entries
+            if entry.get('kind') == 'start_intent_released' and entry.get('allocation_id') == allocation_id
+            and entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
+            and entry.get('nonce') == attempt.get('nonce')}
+
+
 def unsaved_start_intent_only(root, task, attempt, member, index):
-    """True when the journal and files hold at most a start intent that no saved record ever named.
+    """True when the journal and files hold at most a released intent or one no saved record ever named.
 
     worker-open saves the task and registry with the intent before it can reach `hc run`. So a task
     checkpoint older than the journaled intent, with neither record naming it, proves no native call.
+    A leftover intent file without a live journal entry must be the one a release names.
     """
     import quota
     entries = index['entries']
@@ -3298,7 +3321,10 @@ def unsaved_start_intent_only(root, task, attempt, member, index):
                     or (entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']))]
     path = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / (member['allocation_id'] + '.intent.json')
     if not started:
-        return not (path.exists() or path.is_symlink())
+        if not (path.exists() or path.is_symlink()):
+            return True
+        released = released_intent_receipts(entries, task, attempt, member['allocation_id'])
+        return hashlib.sha256(read_bytes(path)).hexdigest() in released
     intent, head = started[0], (task.get('lineage') or {}).get('index_head')
     if (len(started) != 1 or intent.get('kind') != 'start_intent' or intent.get('task_id') != task['id']
             or intent.get('attempt') != attempt['number'] or intent.get('nonce') != attempt.get('nonce')
