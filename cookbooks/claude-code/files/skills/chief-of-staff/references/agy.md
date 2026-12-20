@@ -78,7 +78,8 @@ When the attempt's `execution_cwd` passes `placement.verified_cos_worktree`
 (a dedicated worktree under `COS_WORK_ROOT` backed by a `~/ManagedProjects/<repo>`
 repository), `launch-command` and `launch_recipe` pass `--settings
 '{"trustedWorkspaces":["<worktree>"]}'` for that session only (never saved to
-disk); unverified directories receive no trust flag.
+disk), because `agy` does not inherit `trustedWorkspaces` from parent
+directories; unverified directories receive no trust flag.
 On `hc`, `agy` reports OSC 7501 `idle`, `working`, `done`, and `blocked`, exits
 cleanly on `hc kill` with an empty process group, and resumes via
 `--conversation`.
