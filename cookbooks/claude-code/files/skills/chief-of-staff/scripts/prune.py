@@ -882,11 +882,14 @@ class CrossCitations:
     name inside any task's trees or work area, read with the same rules as
     references() (relative to the citing file and its task, bare names next to an
     in-tree citer, variables and definitions).
+
+    ledger: the run's store. Where the service is authoritative, the records it holds cite as well, beside their
+    exports, which may be behind.
     """
 
-    def __init__(self, root, disk):
+    def __init__(self, root, disk, ledger=None):
         self.root, self.disk, self.lock, self.index, self.error = root, disk, threading.Lock(), None, None
-        self.store = ledger_store.FileStore(root)
+        self.store, self.ledger = ledger_store.FileStore(root), ledger
 
     def trees(self, task):
         """Names of a task directory's subdirectories that are not records."""
@@ -896,6 +899,7 @@ class CrossCitations:
     def build(self):
         names = Names(self.root, self.disk)
         index, sources, work_dirs = {}, [], {}
+        served = {self.root / name / "task.json": task for name, task in (service_records(self.ledger) or {}).items()}
         for child in sorted(self.root.iterdir()):
             if child.is_symlink():
                 continue
@@ -910,13 +914,19 @@ class CrossCitations:
                 sources += [(child.name, r, "record") for r in record_files(child)]
             elif child.is_dir():
                 sources += [(None, f, "root") for f in walk_files(child)]
+        for path, task in served.items():
+            if path.parent.name not in work_dirs:   # no export here
+                sources.append((path.parent.name, path, "record"))
+            work_dirs.setdefault(path.parent.name, []).extend(attempt_work_dirs(task))
         seen, resolved = {path for _owner, path, _kind in sources}, {}
         while sources:  # breadth first; each level resolved in task order (Inventory caches one)
             named = {}
             for owner, path, kind in sources:
-                if self.disk.file(path) is None:
+                if self.disk.file(path) is None and path not in served:
                     continue
                 text = self.disk.text(path, TEXT_LIMIT if kind == "tree" else RECORD_LIMIT)
+                if path in served:
+                    text = (text or "") + "\n" + json.dumps(served[path], ensure_ascii=False, indent=2)
                 trees = self.trees(owner) if owner and kind == "record" else set()
                 if not text or (kind != "tree" and not mentions(
                         text, names.markers + tuple(t + "/" for t in trees))):
@@ -1634,7 +1644,7 @@ def main():
             return 1
     now = datetime.now(timezone.utc)
     workers = 1 if disk.frozen else 8  # the inventory reads one task's listing at a time
-    external = CrossCitations(root, disk)
+    external = CrossCitations(root, disk, store)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(lambda item: guarded(*item, args, root, now, borrowed, disk, external),
                                 work))

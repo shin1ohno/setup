@@ -1801,6 +1801,9 @@ def worker_ledger_record(terminal):
     path = root / task_id / "task.json"
     try:
         store = ledger_at(root)
+    except ledger_store.ConfigError:
+        store = None   # a config that cannot be read hides no worker: the record is the file, as on files
+    try:
         if service_authoritative(store):
             task = store.read_task(task_id)
         else:
@@ -2526,6 +2529,41 @@ def append_lineage_index(root, origin, event_item, *, create=False, expected_hea
     finally:
         os.close(directory_fd)
     return digest
+
+
+def unsaved_lines(root, origin):
+    """The (entry, head) pairs of origin's lineage index where one may belong to a save that never happened.
+
+    `new` and `attempt` write their line, then save the task. An authoritative service can refuse that save or not
+    answer it, and the line stays. The same command run again takes the line over: a second one would read as a lost
+    history (quota.lineage_execution) and stop every later quota decision of the request. Only the service can say
+    that something was never saved, so on files there are none."""
+    if not service_authoritative(ledger_at(root)) or not lineage_index_path(root, origin).exists():
+        return []
+    index = read_lineage_index(root, origin)
+    return list(zip(index['entries'], index['heads']))
+
+
+def unsaved_member(root, origin, saved):
+    """(entry, head) of the line of a `new` whose task was never saved, else None. saved: the ids of every task that
+    the service holds. A second line about the task, or a task.json, says that it was saved once and is lost; so does
+    a line about any other task that the service lacks."""
+    lines = unsaved_lines(root, origin)
+    missing = [(entry, head) for entry, head in lines if entry['task_id'] not in saved]
+    if len(missing) != 1 or missing[0][0]['kind'] != 'member' or ledger_at(root).has_task(missing[0][0]['task_id']):
+        return None
+    return missing[0]
+
+
+def unsaved_reserve(root, task, number):
+    """(entry, head) of the line of an `attempt` number that task, the service's record, does not have, else None. A
+    second line about the attempt says that it got further."""
+    lines = [(entry, head) for entry, head in unsaved_lines(root, task['origin'])
+             if entry['task_id'] == task['id'] and entry.get('attempt') == number]
+    if (len(lines) != 1 or lines[0][0]['kind'] != 'reserve'
+            or not re.fullmatch(r'[a-f0-9]{16}', str(lines[0][0].get('nonce') or ''))):
+        return None
+    return lines[0]
 
 
 def lineage_zero_execution(root, task, *, pending_allocation=None, pending_start=None, allow_started_attempt=None):
@@ -3297,7 +3335,8 @@ def run(args, root):
                 and (item.get('origin') or {}).get('action_id') == args.action_id]
         if any(item.get('origin', {}).get('source_sha256') != receipt['source_sha256'] for item in same):
             raise ValueError('lineage request source changed')
-        if same:
+        unsaved = unsaved_member(root, receipt, {item['id'] for item in candidates})
+        if same or unsaved:
             index = read_lineage_index(root, receipt)
             if any((item.get('lineage') or {}).get('index_head') not in index['heads'] for item in same):
                 raise ValueError('lineage execution index lost a predecessor checkpoint')
@@ -3354,6 +3393,14 @@ def run(args, root):
             inherited_spent = prior_snapshot['spent'] + sum(len(item.get('attempts', [])) for item in predecessors
                                                              if item['id'] not in known_ids)
         task_id = uuid.uuid4().hex[:16]
+        if unsaved:
+            # The creation goes on where it stopped: with its ID, its line and the receipt it froze then.
+            task_id = unsaved[0]['task_id']
+            origin_path = task_path(root, task_id).parent / 'owner-request.json'
+            origin = quota.owner_request(origin_path, args.owner, args.action_id)
+            if (origin['receipt_sha256'] != unsaved[0]['origin_receipt_sha256']
+                    or origin['receipt']['source_sha256'] != receipt['source_sha256']):
+                raise ValueError('lineage request source changed')
         task = {
             "id": task_id, "slug": slug, "owner": args.owner, "topic": args.topic,
             "cwd": str(cwd.resolve()), "scope": args.scope,
@@ -3393,14 +3440,17 @@ def run(args, root):
         frozen = agy.read_regular(origin_path, limit=1024 * 1024)
         if hashlib.sha256(frozen).hexdigest() != origin['receipt_sha256']:
             raise ValueError('owner-request receipt changed during creation')
-        fd = os.open(directory / 'owner-request.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'wb') as stream:
-            stream.write(frozen)
-            stream.flush()
-            os.fsync(stream.fileno())
-        task['lineage']['index_head'] = append_lineage_index(root, task['origin'],
-            {'kind': 'member', 'task_id': task_id, 'origin_receipt_sha256': origin['receipt_sha256']},
-            create=not same)
+        if unsaved:
+            task['lineage']['index_head'] = unsaved[1]
+        else:
+            fd = os.open(directory / 'owner-request.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(frozen)
+                stream.flush()
+                os.fsync(stream.fileno())
+            task['lineage']['index_head'] = append_lineage_index(root, task['origin'],
+                {'kind': 'member', 'task_id': task_id, 'origin_receipt_sha256': origin['receipt_sha256']},
+                create=not same)
         save_task(root, task)
         return {"task": task, "directory": str(directory)}
     if args.command == "list":
@@ -4581,9 +4631,13 @@ def run(args, root):
         if task.get('origin'):
             if not re.fullmatch(r'[a-f0-9]{64}', str(task.get('lineage', {}).get('index_head') or '')):
                 raise ValueError('lineage execution checkpoint is missing')
-            task['lineage']['index_head'] = append_lineage_index(root, task['origin'],
-                {'kind': 'reserve', 'task_id': task['id'], 'attempt': attempt['number'], 'nonce': attempt['nonce']},
-                expected_head=task.get('lineage', {}).get('index_head'))
+            unsaved = unsaved_reserve(root, task, attempt['number'])
+            if unsaved:   # its nonce was never given out: the command that made it failed
+                attempt['nonce'], task['lineage']['index_head'] = unsaved[0]['nonce'], unsaved[1]
+            else:
+                task['lineage']['index_head'] = append_lineage_index(root, task['origin'],
+                    {'kind': 'reserve', 'task_id': task['id'], 'attempt': attempt['number'], 'nonce': attempt['nonce']},
+                    expected_head=task.get('lineage', {}).get('index_head'))
         if derived_slug is not None:
             task["slug"] = derived_slug
         task["attempts"].append(attempt)
