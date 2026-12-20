@@ -194,6 +194,9 @@ A background wait loop waits on a PID (`wait $pid`, `kill -0 $pid`) or on a done
 
 Detail: see `~/.claude/docs/debugging-detail.md#background-wait-pid-not-pgrep`.
 
+<!-- section id=debugging-expected-count file=rules/debugging.md order=0175 harness=neutral lazy=n kit=debug -->
+An "all N succeeded" wait condition also checks that the observed count equals the expected N, taken from the inventory rather than from the output being checked; a missing row is not a success.
+
 <!-- section id=debugging-comparison-harness file=rules/debugging.md order=0180 harness=neutral lazy=n kit=debug -->
 ## Comparison harnesses — prove a difference belongs to the implementation
 
