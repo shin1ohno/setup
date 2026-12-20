@@ -3,16 +3,16 @@
   "pin_schema": 1,
   "inventory": {
     "parameter": "/host-registry/inventory",
-    "version": 4,
+    "version": 5,
     "schema": 3,
-    "sha256": "4d08442fee81fc2f88a793494f3abc673e385799172deac6e00880b92b74df18",
-    "bytes": 8177
+    "sha256": "a2dd9c9e16222de8a18c26573238c0c0127828e3c61bcc53e5e0671183f89533",
+    "bytes": 7948
   },
-  "home_monitor_commit": "54d2a5fd6a5157b9a356617eb5b1d17f25a029d1",
+  "home_monitor_commit": "1a5c996c1d0555f4fee3d7c1eefd2697646f7267",
   "inputs": {
-    "devices_json_sha256": "d4f4e794ce971f43f016a52eef67e08734c23bb38e5e0f3ccccfb5aa997f0c31",
+    "devices_json_sha256": "87af2ab72f013c598b13d8363243eddc778c30c3f9e369a3c672099754cbb9dd",
     "role_catalog_sha256": "8512010ae987bdd6c3c06fcceb342072c34470a1f5482681c81030d0ed26af73",
     "renderer_sha256": "8e063ef3b474786055f043f5872b960866b385f2c0a8f0196670b7634a5a7c2a"
   },
-  "pinned_roles_sha256": "831c934babea75f0e8393448794267df224b5ca88ac76c49ebf2fb364903aeab"
+  "pinned_roles_sha256": "b497b36d4b61e58c44dff65ab59cd3eff20f36d7d72c766c0202b21ba971e87b"
 }
