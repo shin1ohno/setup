@@ -288,7 +288,8 @@ A change since inspection, a refused `git worktree remove`, a mount below, a
 symlink, an outside worktree or a checkout git cannot read keeps the path
 (`kept`, `trees_kept`); trees go via `.pruning-*`. `pruned-<UTC>.json` is
 written before and after; a busy task is skipped (a held `.prune.lock` reports
-`busy`). A second run changes nothing.
+`busy`). A second run changes nothing, and the next run finishes a killed one:
+it removes partial copies and gives a tree left at `.pruning-*` its name back.
 
 ## Writing an independent check
 
