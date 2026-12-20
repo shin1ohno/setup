@@ -282,12 +282,23 @@ end
 #
 # etserver runs as root on every address, and it accepts a reconnect without
 # proof of the passkey from anyone who knows the client id (EternalTerminal
-# src/base/ServerConnection.cpp, legacyPeer). files/et-port-guard.nft is a
+# src/base/ServerConnection.cpp, legacyPeer). /etc/et-port-guard.nft is a
 # dedicated nftables table that drops TCP 2022 from every source except
-# loopback, the tailnet and the home LAN; the file lists the prefixes and
-# where each comes from. Its chain has policy accept and matches nothing but
+# loopback, the tailnet and the sites in
+# node[:eternal_terminal][:port_guard][:allowed_sources]; lib/port_guard.rb
+# renders it and holds the defaults (home LAN, ITM site, office) with where
+# each prefix comes from. Its chain has policy accept and matches nothing but
 # TCP 2022, and it replaces only its own table, never the whole ruleset
 # (test/test-port-guard.sh checks both in a throwaway network namespace).
+#
+# To change the sources for one host, set the attribute before this recipe
+# compiles, e.g. in its pve/*.rb entry before fleet_legacy_entry:
+#   node.reverse_merge!(eternal_terminal: { port_guard: { allowed_sources: {
+#     "office" => ["10.20.0.0/16"] } } })
+# Sites merge one by one with the defaults; a site set to [] is dropped.
+# loopback and the tailnet are always allowed. The render runs at compile
+# time, so a malformed or too broad prefix stops the converge before any
+# resource runs: nothing is installed and the loaded table stays as it was.
 #
 # A dedicated oneshot unit loads it, ordered after nftables.service and
 # PartOf it, so the `flush ruleset` at the top of a Debian or Ubuntu
@@ -300,6 +311,9 @@ end
 # Off switch for one host, kept across converges until the unit or the rules
 # file changes:
 #   sudo systemctl disable --now et-port-guard.service   (ExecStop deletes the table)
+eval(File.read(File.join(File.dirname(__FILE__), "lib", "port_guard.rb")))
+node.reverse_merge!(eternal_terminal: { port_guard: { allowed_sources: EtPortGuard.defaults } })
+guard_rules_text = EtPortGuard.render(EtPortGuard.config(node[:eternal_terminal][:port_guard][:allowed_sources]))
 guard_unit = "et-port-guard.service"
 guard_unit_staging = "#{wd_files_dir}/#{guard_unit}"
 guard_rules = "/etc/et-port-guard.nft"
@@ -311,8 +325,8 @@ package "nftables" do
   not_if "test -x /usr/sbin/nft"
 end
 
-remote_file guard_rules_staging do
-  source "files/et-port-guard.nft"
+file guard_rules_staging do
+  content guard_rules_text
   owner node[:setup][:user]
   group node[:setup][:group]
   mode "0644"

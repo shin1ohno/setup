@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Version guards of cookbooks/eternal-terminal (linux.rb, darwin.rb), and that
 # linux.rb, not darwin.rb, installs the TCP 2022 port guard on every distro
-# (the guard's behaviour is test-port-guard.sh's job).
+# (the guard's behaviour is test-port-guard.sh's job). For the guard's setting,
+# node[:eternal_terminal][:port_guard][:allowed_sources]: the default stages the
+# default sets, a node JSON that sets one site changes the staged file and keeps
+# the other sites, and a bad prefix stops the converge before any resource runs.
 #
 # Runs the real mitamae binary in --dry-run against the real recipes, once per
 # scenario, and checks which upgrade resources would run. Each run happens in a
@@ -144,12 +147,13 @@ fails=0
 pass() { printf 'ok   %s\n' "$1"; }
 fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
 
-# run NAME DISTRO COOKBOOK [VAR=VALUE ...]: dry-run one scenario into
-# $work/out/NAME.log. DISTRO picks the fixture os-release.
-run() {
+# converge NAME DISTRO COOKBOOK [VAR=VALUE ...]: dry-run one scenario into
+# $work/out/NAME.log and return mitamae's exit status. DISTRO picks the
+# fixture os-release; $work/node.NAME.json, if present, is the node JSON.
+converge() {
   local name=$1 distro=$2 cookbook=$3
   shift 3
-  local home=$work/home.$name log=$work/out/$name.log
+  local home=$work/home.$name
   mkdir -p "$home"
   local node_json=()
   if [ -f "$work/node.$name.json" ]; then node_json=(-j "$work/node.$name.json"); fi
@@ -157,12 +161,43 @@ run() {
     HOME="$home" USER="$(id -un)" LANG=C.UTF-8 COOKBOOK="$cookbook" "$@" \
     unshare -r -m /bin/sh -c 'mount --bind "$1" /etc/os-release && cd "$2" && shift 2 && exec "$@"' \
     sh "$work/os-release.$distro" "$repo" "$MITAMAE" local test-cookbook.rb --dry-run "${node_json[@]}" \
-    > "$log" 2>&1
-  local rc=$?
+    > "$work/out/$name.log" 2>&1
+}
+
+# run NAME DISTRO COOKBOOK [VAR=VALUE ...]: a scenario whose converge succeeds.
+run() {
+  local rc=0
+  converge "$@" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    fail "$name: mitamae exited $rc (log: $log)"
-    sed 's/^/     /' "$log" | tail -20
+    fail "$1: mitamae exited $rc (log: $work/out/$1.log)"
+    sed 's/^/     /' "$work/out/$1.log" | tail -20
     return 1
+  fi
+}
+
+# run_fails NAME DISTRO COOKBOOK [VAR=VALUE ...]: a scenario whose converge
+# must fail.
+run_fails() {
+  if converge "$@"; then
+    fail "$1: mitamae should fail (log: $work/out/$1.log)"
+    return 1
+  fi
+}
+
+# stages NAME TEXT / does_not_stage NAME TEXT: whether the dry-run diff of the
+# staged et-port-guard.nft adds the line TEXT.
+stages() {
+  if grep -F -- "+$2" "$work/out/$1.log" | grep -qv -- '+++'; then
+    pass "$1: the staged rules add: $2"
+  else
+    fail "$1: the staged rules should add: $2 (log: $work/out/$1.log)"
+  fi
+}
+does_not_stage() {
+  if grep -F -- "+$2" "$work/out/$1.log" | grep -qv -- '+++'; then
+    fail "$1: the staged rules should not add: $2 (log: $work/out/$1.log)"
+  else
+    pass "$1: the staged rules do not add: $2"
   fi
 }
 
@@ -206,6 +241,9 @@ MAC_UP='execute[upgrade et to 7.1.1 or later from homebrew/core]'
 MAC_UNTAP='execute[untap MisterTea/et]'
 GUARD_UNIT='execute[install et-port-guard.service]'
 GUARD_RULES='execute[install /etc/et-port-guard.nft]'
+TAB=$(printf '\t')
+V4_DEFAULT="${TAB}${TAB}elements = { 127.0.0.0/8, 100.64.0.0/10, 192.168.1.0/24 }"
+V6_DEFAULT="${TAB}${TAB}elements = { ::1, fd7a:115c:a1e0::/48, fd97:b085:767d::/64 }"
 
 # --- apt (debian-et and the Launchpad PPA) ------------------------------------
 L=eternal-terminal::linux
@@ -219,6 +257,9 @@ run apt-7.0.0-candidate-7.1.1 debian $L FAKE_DEB_INSTALLED=7.0.0-trixie1 FAKE_DE
 run apt-7.1.1 debian $L FAKE_DEB_INSTALLED=7.1.1-trixie1 FAKE_DEB_CANDIDATE=7.1.1-trixie1 && {
   would_run apt-7.1.1 "$GUARD_UNIT"
   would_run apt-7.1.1 "$GUARD_RULES"
+  stages apt-7.1.1 "$V4_DEFAULT"
+  stages apt-7.1.1 "$V6_DEFAULT"
+  stages apt-7.1.1 "#   office             (none)"
   would_not_run apt-7.1.1 "$APT_UP"
   would_not_run apt-7.1.1 "$APT_REFRESH"
   would_not_run apt-7.1.1 "$APT_WARN"
@@ -254,6 +295,41 @@ run ppa-questing-7.0.0 ubuntu $L FAKE_DEB_INSTALLED=7.0.0-questing1 FAKE_DEB_CAN
 run ppa-no-candidate ubuntu $L FAKE_DEB_INSTALLED=7.0.0-noble1 'FAKE_DEB_CANDIDATE=(none)' && {
   would_run ppa-no-candidate "$APT_WARN"
   would_not_run ppa-no-candidate "$APT_UP"
+}
+
+# --- the port guard's setting ----------------------------------------------------
+# One site set in the node JSON: the office prefixes join the sets, and
+# home_lan and itm_site keep their defaults (node.reverse_merge! is per site).
+printf '%s\n' '{"eternal_terminal": {"port_guard": {"allowed_sources": {"office": ["10.20.0.0/16", "2001:db8:20::/48"]}}}}' \
+  > "$work/node.guard-office.json"
+run guard-office debian $L FAKE_DEB_INSTALLED=7.1.1-trixie1 FAKE_DEB_CANDIDATE=7.1.1-trixie1 && {
+  stages guard-office "${TAB}${TAB}elements = { 127.0.0.0/8, 100.64.0.0/10, 192.168.1.0/24, 10.20.0.0/16 }"
+  stages guard-office "${TAB}${TAB}elements = { ::1, fd7a:115c:a1e0::/48, fd97:b085:767d::/64, 2001:db8:20::/48 }"
+  stages guard-office "#   home_lan           192.168.1.0/24 fd97:b085:767d::/64"
+  stages guard-office "#   itm_site           192.168.1.0/24"
+  does_not_stage guard-office "$V4_DEFAULT"
+  would_run guard-office "$GUARD_RULES"
+}
+# A site set to [] is dropped; here both LAN sites, so 192.168.1.0/24 goes.
+printf '%s\n' '{"eternal_terminal": {"port_guard": {"allowed_sources": {"home_lan": [], "itm_site": []}}}}' \
+  > "$work/node.guard-no-lan.json"
+run guard-no-lan debian $L FAKE_DEB_INSTALLED=7.1.1-trixie1 FAKE_DEB_CANDIDATE=7.1.1-trixie1 &&
+  stages guard-no-lan "${TAB}${TAB}elements = { 127.0.0.0/8, 100.64.0.0/10 }"
+# A bad prefix: the render raises while linux.rb compiles, so mitamae stops
+# before running any resource; nothing is staged, installed or loaded.
+printf '%s\n' '{"eternal_terminal": {"port_guard": {"allowed_sources": {"office": ["10.20.0.0/16", "10.20.0.0/33"]}}}}' \
+  > "$work/node.guard-bad-prefix.json"
+run_fails guard-bad-prefix debian $L FAKE_DEB_INSTALLED=7.1.1-trixie1 FAKE_DEB_CANDIDATE=7.1.1-trixie1 && {
+  if grep -qF 'et-port-guard: office: "10.20.0.0/33": length must be 8 to 32' "$work/out/guard-bad-prefix.log"; then
+    pass "guard-bad-prefix: the error names the site, the prefix and the reason"
+  else
+    fail "guard-bad-prefix: no error naming the prefix (log: $work/out/guard-bad-prefix.log)"
+  fi
+  if grep -qE 'will change|diff:' "$work/out/guard-bad-prefix.log"; then
+    fail "guard-bad-prefix: a resource ran before the converge stopped (log: $work/out/guard-bad-prefix.log)"
+  else
+    pass "guard-bad-prefix: no resource runs"
+  fi
 }
 
 # --- pacman --------------------------------------------------------------------
