@@ -62,6 +62,9 @@ STATE_DIR="${STATE_DIR:-/var/lib/mac-block-tracker}"
 MAX_MOVES_PER_DAY="${MAX_MOVES_PER_DAY:-3}"
 VERIFY_INTERVAL="${VERIFY_INTERVAL:-3600}"
 UNSEEN_ALERT_SECS="${UNSEEN_ALERT_SECS:-86400}"
+UNSEEN_REPEAT_SECS="${UNSEEN_REPEAT_SECS:-604800}"
+IDENTITY_ALERT_RUNS="${IDENTITY_ALERT_RUNS:-2}"
+IDENTITY_REPEAT_SECS="${IDENTITY_REPEAT_SECS:-86400}"
 NOTIFY_REPEAT_SECS="${NOTIFY_REPEAT_SECS:-21600}"
 TRANSIENT_ALERT_RUNS="${TRANSIENT_ALERT_RUNS:-3}"
 RESCAN_DELAY="${RESCAN_DELAY:-30}"
@@ -163,6 +166,24 @@ notify_once() { # key subject body
   fi
   notify "$2" "$3" || return 1
   printf '%s %s\n' "$sig" "$(now)" >"$f"
+}
+
+# Mail at most once per key per $2 seconds, whatever the text says. For the
+# states of a Mac that cannot be followed: they alternate as it naps and wakes,
+# and notify_once would mail at every change of text.
+notify_every() { # key seconds subject body
+  local f="$STATE_DIR/notified-$1"
+  [[ "$DRY_RUN" != 1 ]] || return 0
+  (( $(now) - $(read_num "$f") >= $2 )) || return 0
+  if notify "$3" "$4"; then now >"$f"; else log "notify failed"; fi
+}
+
+# The number a state file holds; 0 when it is missing or not a number.
+read_num() {
+  local n
+  n=$(cat "$1" 2>/dev/null) || true
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  printf '%s' "$n"
 }
 
 HANDLED=0
@@ -443,17 +464,99 @@ for ip in "${hits[@]}"; do
   candidates+=("$ip $mac")
 done
 
+# Is the slot MAC on the LAN, going by the neighbour table? Only addresses of
+# this scan count: the scan has just made the kernel check them again, while an
+# entry nobody talks to can stay STALE long after its host has left.
+slot_on_lan() {
+  ip -4 neigh show 2>/dev/null | awk -v mac="$slot" '
+    NR == FNR { scanned[$1] = 1; next }
+    ($1 in scanned) && !/ (FAILED|INCOMPLETE)( |$)/ {
+      for (i = 2; i < NF; i++) if ($i == "lladdr" && tolower($(i + 1)) == mac) found = 1
+    }
+    END { exit !found }' <(scan_targets) -
+}
+
+# What the device that holds the slot MAC does while the tracked psi is missing:
+#   changed     it answers AirPlay with another psi
+#   unreadable  it answers AirPlay, but its psi is missing or not a UUID
+#   silent      it is on the LAN and does not answer AirPlay
+#   absent      it is not on the LAN; the Mac is off, away, or here under a new
+#               MAC that nothing blocks
+slot_state=absent slot_ip="" slot_model="" slot_psi=""
+observe_slot() {
+  local row ip psi rest
+  while IFS= read -r row; do
+    ip=${row%%$'\t'*}
+    [[ "$(mac_of "$ip")" == "$slot" ]] || continue
+    psi=${row##*$'\t'}
+    rest=${row%$'\t'*}
+    slot_ip=$ip
+    slot_model=${rest##*$'\t'}
+    # LAN input that goes into a mail: show it only in the expected form
+    [[ "$slot_model" =~ ^[A-Za-z]+[0-9]+,[0-9]+$ ]] || slot_model="不明"
+    if [[ "$psi" =~ $UUID_RE ]]; then
+      slot_state=changed slot_psi=$psi
+      return 0
+    fi
+    slot_state=unreadable
+  done <<<"$scan"
+  if [[ "$slot_state" == absent ]] && slot_on_lan; then slot_state=silent; fi
+}
+
 if ((${#candidates[@]} == 0)); then
   last_seen=$(cat "$STATE_DIR/last-seen" 2>/dev/null || now)
   [[ -f "$STATE_DIR/last-seen" ]] || now >"$STATE_DIR/last-seen"
-  # The body names when the Mac was last seen, not how long ago: notify_once
-  # dedups on the text, and an hour count changed it every hour, so the mail
-  # went out every hour instead of every NOTIFY_REPEAT_SECS (observed for the
-  # month-long absence that reached 778 hours on 2026-11-28).
-  if (( $(now) - last_seen > UNSEEN_ALERT_SECS )) && [[ "$DRY_RUN" != 1 ]]; then
-    notify_once unseen "mac-block-tracker: ann's Mac not seen" "ann の Mac（AirPlay の psi で識別）を $(date -d "@$last_seen" '+%Y-%m-%d %H:%M %Z') から見ていません。電源が切れているだけなら問題ありません。AirPlay 受信を切った場合、MAC が変わっても追従できません。" \
-      || log "notify failed"
-  fi
+  # A psi that answered, but from a MAC that is never written (a sleep proxy),
+  # is still readable: nothing to report about the slot MAC.
+  ((${#hits[@]} > 0)) || observe_slot
+
+  # Each state counts only while it lasts: leaving it clears its record.
+  [[ "$slot_state" == silent ]] || rm -f "$STATE_DIR/silent-since"
+  [[ "$slot_state" == changed || "$slot_state" == unreadable ]] || rm -f "$STATE_DIR/identity-streak"
+
+  case "$slot_state" in
+    changed | unreadable)
+      streak=$(( $(read_num "$STATE_DIR/identity-streak") + 1 ))
+      printf '%s\n' "$streak" >"$STATE_DIR/identity-streak"
+      if ((streak < IDENTITY_ALERT_RUNS)); then
+        : # one odd answer is not a change
+      elif [[ "$slot_state" == changed ]]; then
+        notify_every changed "$IDENTITY_REPEAT_SECS" "mac-block-tracker: ann's Mac answers with another psi" "遮断中の MAC（$slot）の端末が、登録と違う識別子（AirPlay の psi）を返しています。この MAC の遮断は続いていますが、MAC が次に変わると追従できません。
+
+端末: $slot_ip、機種 $slot_model
+返ってきた psi: $slot_psi
+
+MAC は他の端末も名乗れるので、登録を変える前に確かめてください。
+1. ann の Mac 本体の Wi-Fi 設定に出るアドレスが $slot と同じことを確かめてから、2 に進む。違う場合は別の端末なので、登録は変えない
+2. aws ssm put-parameter --name $PSI_PARAM --value $slot_psi --overwrite --profile sh1admn --region $AWS_REGION
+3. pro-dev の setup で COOKBOOK=mac-block-tracker ./bin/mitamae local test-cookbook.rb を実行する（psi.env が新しい値になる）"
+      else
+        notify_every unreadable "$IDENTITY_REPEAT_SECS" "mac-block-tracker: ann's Mac has no readable psi" "遮断中の MAC（$slot）の端末が、識別子（AirPlay の psi）を読めない形で返しています（項目が無いか、UUID の形ではありません。値はここに載せません）。この MAC の遮断は続いていますが、MAC が次に変わると追従できません。
+
+端末: $slot_ip、機種 $slot_model
+
+macOS の更新で形式が変わった可能性があります。pro-dev で次を実行し、4 列目を確認してください:
+/usr/local/libexec/mac-block-tracker/mac-block-tracker.sh --probe $slot_ip"
+      fi ;;
+    silent)
+      [[ -f "$STATE_DIR/silent-since" ]] || now >"$STATE_DIR/silent-since"
+      silent_since=$(read_num "$STATE_DIR/silent-since")
+      # a sleeping Mac may not answer AirPlay either, so wait
+      if (( $(now) - silent_since > UNSEEN_ALERT_SECS )); then
+        notify_every silent "$UNSEEN_REPEAT_SECS" "mac-block-tracker: ann's Mac is on the LAN but cannot be identified" "遮断中の MAC（$slot）は LAN にいますが、$(date -d "@$silent_since" '+%Y-%m-%d %H:%M %Z') から識別子（AirPlay の psi）を読めません。AirPlay 受信が切られた可能性があります。
+
+この MAC の遮断は続いていますが、MAC が次に変わると追従できません。ann の Mac の AirPlay 受信の設定を確認してください。"
+      fi ;;
+    absent)
+      if (( $(now) - last_seen > UNSEEN_ALERT_SECS )); then
+        notify_every unseen "$UNSEEN_REPEAT_SECS" "mac-block-tracker: ann's Mac not seen, following has stopped" "ann の Mac を $((UNSEEN_ALERT_SECS / 3600)) 時間以上確認できず、追従は止まっています（最後の確認は $(date -d "@$last_seen" '+%Y-%m-%d %H:%M %Z')）。
+
+Mac を使っているなら、新しい MAC で遮断の外にいる可能性があります。Mac の Wi-Fi 設定に出るアドレスを確認してください。$slot と違えば、スロットの更新が必要です:
+aws ssm put-parameter --name $SLOT_PARAM --value <Mac の今のアドレス> --overwrite --profile sh1admn --region $AWS_REGION
+の後に home-monitor で block_mac を targeted apply します。"
+      fi ;;
+  esac
+
   # The psi did not answer. A host with the same model and a private MAC is
   # reported, never written: a guest's MacBook Air would look the same.
   mapfile -t model_hits < <(awk -F'\t' -v m="$TRACKER_MODEL" '$3 == m { print $1 }' <<<"$scan")
@@ -465,12 +568,17 @@ if ((${#candidates[@]} == 0)); then
 aws ssm put-parameter --name $SLOT_PARAM --value $mac --overwrite --profile sh1admn --region $AWS_REGION
 の後に home-monitor で block_mac を targeted apply します。" || log "notify failed"
   done
-  log "ann's Mac is not on the network (no psi match among $hosts AirPlay hosts)"
+  case "$slot_state" in
+    changed) log "no psi match; $slot at $slot_ip answers with another psi ($streak in a row; the value is only in the mail)" ;;
+    unreadable) log "no psi match; $slot at $slot_ip answers without a readable psi ($streak in a row)" ;;
+    silent) log "no psi match; $slot is on the LAN but does not answer AirPlay" ;;
+    absent) log "ann's Mac is not on the network (no psi match among $hosts AirPlay hosts)" ;;
+  esac
   exit 0
 fi
 
 now >"$STATE_DIR/last-seen"
-rm -f "$STATE_DIR/notified-unseen"
+rm -f "$STATE_DIR/notified-unseen" "$STATE_DIR/notified-silent" "$STATE_DIR/silent-since" "$STATE_DIR/identity-streak"
 
 # More than one private MAC for the psi is someone else claiming it: refuse,
 # even when one of them already holds the slot.
