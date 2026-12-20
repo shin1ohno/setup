@@ -104,9 +104,16 @@ EOF
 
 cat >"$BIN/ip" <<'EOF'
 #!/bin/bash
-# ip neigh show IP
-f="$FIX/neigh/$3"
-[[ -f "$f" ]] && printf '%s dev eth0 lladdr %s REACHABLE\n' "$3" "$(cat "$f")"
+# ip neigh show IP | ip -4 neigh show
+# The state comes from $FIX/neigh-state/IP. The kernel usually prints no lladdr
+# for FAILED; this keeps it, so that the state alone decides.
+[[ "$1" == -4 ]] && shift
+entry() {
+  [[ -f "$FIX/neigh/$1" ]] || return 0
+  printf '%s dev eth0 lladdr %s %s \n' "$1" "$(cat "$FIX/neigh/$1")" \
+    "$(cat "$FIX/neigh-state/$1" 2>/dev/null || echo REACHABLE)"
+}
+if [[ -n "${3:-}" ]]; then entry "$3"; else for f in "$FIX/neigh/"*; do entry "$(basename "$f")"; done; fi
 exit 0
 EOF
 
@@ -272,7 +279,7 @@ router_config() { # mac-for-17/18 [action, default reject-log] -> both running a
 reset_fixture() {
   rm -rf "$T/fix" "$T"/*.log "$T/state" "$T/run" "$T/tmp" "$T/etc" "$T"/router-*
   FIX=$T/fix
-  mkdir -p "$FIX/mdns" "$FIX/neigh" "$FIX/ssm" "$T/state" "$T/run" "$T/tmp" "$T/etc"
+  mkdir -p "$FIX/mdns" "$FIX/neigh" "$FIX/neigh-state" "$FIX/ssm" "$T/state" "$T/run" "$T/tmp" "$T/etc"
   printf '%s' "$OLD" >"$FIX/ssm/_home-monitor_mac-blocks_ann_slot"
   printf '%s' "$PW" >"$FIX/ssm/_rtx-routers_hnd_admin_password"
   printf '%s' "shin1ohno" >"$FIX/ssm/_rtx-routers_hnd_sftp_username"
@@ -292,6 +299,19 @@ host() { # ip psi model [mac] [pi]
   [[ -n "${4:-}" ]] && printf '%s' "$4" >"$FIX/neigh/$1"
   return 0
 }
+
+neigh() { # ip mac state: in the neighbour table without answering AirPlay
+  printf '%s' "$2" >"$FIX/neigh/$1"
+  printf '%s' "$3" >"$FIX/neigh-state/$1"
+}
+
+mails() { cat "$T/sns.log" 2>/dev/null | grep -cF -- "$1" || true; } # subject -> count
+SUBJ_CHANGED="answers with another psi"
+SUBJ_UNREADABLE="has no readable psi"
+SUBJ_SILENT="on the LAN but cannot be identified"
+SUBJ_ABSENT="not seen, following has stopped"
+SUBJ_REFUSED="answers, but not from a private MAC"
+PSI_WARNING="cannot read /mac-block-tracker/psi from SSM"
 
 dhcp() { printf '  %d:      %s:  %s%s\n' "$RANDOM" "$1" "$2" "${3:+, $3}" >>"$FIX/dhcp-summary"; }
 
@@ -654,11 +674,13 @@ run
 assert_eq "exit 0" 0 "$rc"
 assert_eq "first unseen mail" 1 "$(grep -c "not seen" "$T/sns.log")"
 assert_absent "no hour count in the text" "時間見ていません" "$T/sns-body.log"
-assert_contains "names when it was last seen" "から見ていません" "$T/sns-body.log"
+assert_contains "names when it was last seen" "最後の確認は $(date -d "@$(cat "$T/state/last-seen")" '+%Y-%m-%d %H:%M')" "$T/sns-body.log"
 run FAKE_NOW_OFFSET=3600
 assert_eq "an hour later: not mailed again" 1 "$(grep -c "not seen" "$T/sns.log")"
-run FAKE_NOW_OFFSET=21700
-assert_eq "after NOTIFY_REPEAT_SECS: mailed again" 2 "$(grep -c "not seen" "$T/sns.log")"
+run FAKE_NOW_OFFSET=518400
+assert_eq "six days later: still one mail" 1 "$(grep -c "not seen" "$T/sns.log")"
+run FAKE_NOW_OFFSET=604900
+assert_eq "after UNSEEN_REPEAT_SECS: mailed again" 2 "$(grep -c "not seen" "$T/sns.log")"
 
 echo "== 29. Same psi, new pi and new MAC: followed on the second run"
 reset_fixture
@@ -739,6 +761,7 @@ assert_contains "new file: owned by root, readable by the tracker's group" \
   "sudo install -m 0640 -o root -g mac-block-tracker " "$T/sudo.log"
 apply_recipe
 assert_contains "same value: nothing to do" "gate satisfied" "$T/out"
+assert_absent "same value: no warning" "$PSI_WARNING" "$T/out"
 printf '%s' "$PSI_OTHER" >"$PSI_FIXTURE"
 apply_recipe
 assert_eq "changed in SSM: updated" "TRACKER_PSI=$PSI_OTHER" "$(cat "$T/etc/psi.env")"
@@ -747,6 +770,7 @@ apply_recipe
 assert_eq "no grant: exit 0" 0 "$rc"
 assert_contains "no grant, file in place: gate satisfied" "gate satisfied" "$T/out"
 assert_eq "no grant: file unchanged" "TRACKER_PSI=$PSI_OTHER" "$(cat "$T/etc/psi.env")"
+assert_contains "no grant: warns that the file was not updated" "$PSI_WARNING" "$T/out"
 printf 'not-a-uuid-s3cr3t' >"$PSI_FIXTURE"
 apply_recipe
 assert_eq "malformed in SSM: the apply fails" 1 "$rc"
@@ -756,6 +780,228 @@ reset_fixture
 apply_recipe
 assert_eq "no grant, no file: exit 0" 0 "$rc"
 assert_eq "no grant, no file: nothing written" "" "$(ls -A "$T/etc")"
+
+echo "== 35. The blocked MAC answers with another psi: one mail, on the second run"
+reset_fixture
+host 192.168.1.68 "$PSI_OTHER" Mac15,12 "$OLD"
+run
+assert_eq "1st run: exit 0" 0 "$rc"
+assert_no_file "1st run: no mail" "$T/sns.log"
+run
+assert_eq "2nd run: one mail" 1 "$(mails "$SUBJ_CHANGED")"
+assert_contains "mail has the new psi" "$PSI_OTHER" "$T/sns-body.log"
+assert_contains "mail has the address and the model" "192.168.1.68、機種 Mac15,12" "$T/sns-body.log"
+assert_eq "the check of the Mac comes before the command" "確かめてから|put-parameter --name /mac-block-tracker/psi" \
+  "$(grep -oF -e "確かめてから" -e "put-parameter --name /mac-block-tracker/psi" "$T/sns-body.log" | paste -sd'|')"
+assert_absent "the new psi is not in the log" "$PSI_OTHER" "$T/out"
+run
+assert_eq "3rd run: not mailed again" 1 "$(mails "$SUBJ_CHANGED")"
+host 192.168.1.68 "EEEEEEEE-0000-4000-8000-000000000000" Mac15,12 "$OLD"
+run
+assert_eq "yet another psi within a day: not mailed again" 1 "$(mails "$SUBJ_CHANGED")"
+assert_eq "no other mail" 1 "$(wc -l <"$T/sns.log")"
+assert_no_file "no ssh" "$T/ssh-calls.log"
+assert_eq "slot unchanged" "$OLD" "$(slot)"
+run FAKE_NOW_OFFSET=90000
+assert_eq "a day later: mailed again" 2 "$(mails "$SUBJ_CHANGED")"
+
+echo "== 36. Another psi, ann's psi, another psi: no mail"
+reset_fixture
+host 192.168.1.68 "$PSI_OTHER" Mac15,12 "$OLD"
+run
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$OLD"
+run
+host 192.168.1.68 "$PSI_OTHER" Mac15,12 "$OLD"
+run
+assert_no_file "no mail" "$T/sns.log"
+
+echo "== 37. Another psi, off the LAN, another psi: no mail"
+reset_fixture
+host 192.168.1.68 "$PSI_OTHER" Mac15,12 "$OLD"
+run
+mv "$FIX/mdns/192.168.1.68.psi" "$T/psi.bak"
+neigh 192.168.1.68 "$OLD" FAILED
+run
+mv "$T/psi.bak" "$FIX/mdns/192.168.1.68.psi"
+neigh 192.168.1.68 "$OLD" REACHABLE
+run
+assert_no_file "no mail" "$T/sns.log"
+
+echo "== 38. An unrelated host with another psi is not ann's Mac"
+reset_fixture
+host 192.168.1.69 "$PSI_OTHER" Mac17,5 "2a:77:77:77:77:77"
+run; run
+assert_contains "ann's Mac counts as absent" "not on the network" "$T/out"
+assert_no_file "no mail" "$T/sns.log"
+
+for state in STALE DELAY; do
+  echo "== 39. The blocked MAC is $state in the neighbour table and silent for a day: 'on the LAN' mail"
+  reset_fixture
+  echo $(( $(date +%s) - 90000 )) >"$T/state/last-seen"
+  neigh 192.168.1.68 "$OLD" "$state"
+  run
+  assert_eq "exit 0" 0 "$rc"
+  assert_no_file "just appeared: no mail yet" "$T/sns.log"
+  run FAKE_NOW_OFFSET=90000
+  assert_eq "a day later: one mail" 1 "$(mails "$SUBJ_SILENT")"
+  assert_contains "says it is on the LAN" "LAN にいます" "$T/sns-body.log"
+  assert_eq "no absence mail" 0 "$(mails "$SUBJ_ABSENT")"
+done
+
+for state in FAILED INCOMPLETE; do
+  echo "== 40. The blocked MAC is $state in the neighbour table: absence mail"
+  reset_fixture
+  echo $(( $(date +%s) - 90000 )) >"$T/state/last-seen"
+  neigh 192.168.1.68 "$OLD" "$state"
+  run
+  assert_eq "one absence mail" 1 "$(mails "$SUBJ_ABSENT")"
+  assert_absent "does not say it is on the LAN" "LAN にいます" "$T/sns-body.log"
+done
+
+echo "== 41. A leftover neighbour entry outside the scanned pools does not count as on the LAN"
+reset_fixture
+echo $(( $(date +%s) - 90000 )) >"$T/state/last-seen"
+neigh 192.168.1.200 "$OLD" STALE
+run
+assert_eq "one absence mail" 1 "$(mails "$SUBJ_ABSENT")"
+
+echo "== 42. The Mac is here under a new MAC and does not answer AirPlay: the mail does not reassure"
+reset_fixture
+echo $(( $(date +%s) - 90000 )) >"$T/state/last-seen"
+neigh 192.168.1.68 "$NEW" REACHABLE
+run
+assert_eq "one absence mail" 1 "$(mails "$SUBJ_ABSENT")"
+assert_contains "says following has stopped" "追従は止まっています" "$T/sns-body.log"
+assert_contains "says the Mac may be outside the block" "遮断の外にいる可能性" "$T/sns-body.log"
+assert_contains "names the address to compare" "$OLD と違えば" "$T/sns-body.log"
+assert_absent "never says it is fine" "問題ありません" "$T/sns-body.log"
+
+for bad in "odd-psi-x9" ""; do
+  echo "== 43. The blocked MAC answers with the psi '$bad': one mail without the value"
+  reset_fixture
+  host 192.168.1.68 "$bad" "Mac<odd-model>" "$OLD"
+  run
+  assert_no_file "1st run: no mail" "$T/sns.log"
+  run
+  assert_eq "2nd run: one mail" 1 "$(mails "$SUBJ_UNREADABLE")"
+  assert_eq "no 'another psi' mail" 0 "$(mails "$SUBJ_CHANGED")"
+  # the script upper-cases what it reads, so look for both forms
+  for v in odd-psi-x9 ODD-PSI-X9 odd-model; do
+    assert_absent "$v not in the mail" "$v" "$T/sns-body.log"
+    assert_absent "$v not in the log" "$v" "$T/out"
+  done
+done
+
+echo "== 44. On and off the LAN in turn, 12 times: at most one mail per state"
+reset_fixture
+echo $(( $(date +%s) - 90000 )) >"$T/state/last-seen"
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  if ((i % 2)); then neigh 192.168.1.68 "$OLD" STALE; else neigh 192.168.1.68 "$OLD" FAILED; fi
+  run FAKE_NOW_OFFSET=$((i * 300))
+done
+assert_eq "one absence mail" 1 "$(mails "$SUBJ_ABSENT")"
+assert_eq "no 'on the LAN' mail" 0 "$(mails "$SUBJ_SILENT")"
+
+echo "== 45. Leaving the LAN, or ann's psi, restarts the silent day"
+for between in left answered; do
+  reset_fixture
+  neigh 192.168.1.68 "$OLD" STALE
+  run
+  if [[ "$between" == left ]]; then neigh 192.168.1.68 "$OLD" FAILED; else host 192.168.1.68 "$PSI_ANN" Mac15,12 "$OLD"; fi
+  run FAKE_NOW_OFFSET=43200
+  mv "$FIX/mdns/192.168.1.68.psi" "$T/psi.bak" 2>/dev/null
+  neigh 192.168.1.68 "$OLD" STALE
+  run FAKE_NOW_OFFSET=90000
+  assert_eq "$between at noon: no 'on the LAN' mail yet" 0 "$(mails "$SUBJ_SILENT")"
+done
+
+echo "== 46. A second absence is mailed although the week is not over"
+reset_fixture
+echo $(( $(date +%s) - 90000 )) >"$T/state/last-seen"
+run
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$OLD"
+run
+mv "$FIX/mdns/192.168.1.68.psi" "$T/psi.bak"
+neigh 192.168.1.68 "$OLD" FAILED
+run FAKE_NOW_OFFSET=90000
+assert_eq "two absence mails" 2 "$(mails "$SUBJ_ABSENT")"
+
+echo "== 47. The slot holds a hardware MAC that answers with ann's psi: nothing has changed"
+reset_fixture
+printf '%s' "58:d3:49:35:21:7e" >"$FIX/ssm/_home-monitor_mac-blocks_ann_slot"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "58:d3:49:35:21:7e"
+run; run
+assert_contains "logs the hardware MAC" "hardware MAC" "$T/out"
+assert_no_file "no mail" "$T/sns.log"
+
+echo "== 48. Absence mail: none in DRY_RUN, and one that SNS refused goes out on the next run"
+reset_fixture
+echo $(( $(date +%s) - 90000 )) >"$T/state/last-seen"
+run DRY_RUN=1
+assert_no_file "DRY_RUN: no mail" "$T/sns.log"
+run SNS_DOWN=1
+assert_eq "SNS down: exit 0" 0 "$rc"
+run
+assert_eq "SNS back: one mail" 1 "$(mails "$SUBJ_ABSENT")"
+
+echo "== 49. Another psi and silence in turn: mailed at the second odd answer, then once a day"
+reset_fixture
+for i in 0 1 2 3 4; do
+  if ((i % 2)); then
+    mv "$FIX/mdns/192.168.1.68.psi" "$T/psi.bak"
+    neigh 192.168.1.68 "$OLD" STALE
+  else
+    host 192.168.1.68 "$PSI_OTHER" Mac15,12 "$OLD"
+  fi
+  run FAKE_NOW_OFFSET=$((i * 7200))
+  ((i == 1)) && assert_no_file "one odd answer and silence: no mail" "$T/sns.log"
+  ((i == 2)) && assert_eq "second odd answer: one mail" 1 "$(mails "$SUBJ_CHANGED")"
+done
+assert_eq "third odd answer on the same day: still one mail" 1 "$(wc -l <"$T/sns.log")"
+
+echo "== 50. Only a hardware MAC answers with ann's psi for a day: the mail says so"
+reset_fixture
+HW=58:d3:49:35:21:7e
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$HW"
+run
+assert_no_file "just started: no mail" "$T/sns.log"
+assert_absent "the log does not call the Mac absent" "not on the network" "$T/out"
+run FAKE_NOW_OFFSET=90000
+assert_eq "a day later: one mail" 1 "$(mails "$SUBJ_REFUSED")"
+assert_eq "no other mail" 1 "$(wc -l <"$T/sns.log")"
+assert_contains "names the address and the MAC" "192.168.1.68 から返っていますが、その端末の MAC（$HW）" "$T/sns-body.log"
+assert_absent "does not offer a slot update" "put-parameter" "$T/sns-body.log"
+assert_absent "the psi is not in the mail" "$PSI_ANN" "$T/sns-body.log"
+assert_no_file "no ssh" "$T/ssh-calls.log"
+assert_eq "slot unchanged" "$OLD" "$(slot)"
+run FAKE_NOW_OFFSET=518400
+assert_eq "within the week: not mailed again" 1 "$(mails "$SUBJ_REFUSED")"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$OLD"
+run FAKE_NOW_OFFSET=518700
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$HW"
+run FAKE_NOW_OFFSET=608400
+assert_eq "a day after the Mac was seen again: a second mail" 2 "$(mails "$SUBJ_REFUSED")"
+
+echo "== 51. ann's psi answers but the MAC cannot be read for a day: the mail does not blame a hardware MAC"
+reset_fixture
+echo $(( $(date +%s) - 90000 )) >"$T/state/last-seen"
+host 192.168.1.68 "$PSI_ANN" Mac15,12
+run
+assert_eq "one mail" 1 "$(mails "$SUBJ_REFUSED")"
+assert_eq "no other mail" 1 "$(wc -l <"$T/sns.log")"
+assert_contains "says how to look it up" "ip neigh show 192.168.1.68" "$T/sns-body.log"
+assert_absent "no hardware MAC claim" "ハードウェア MAC" "$T/sns-body.log"
+assert_absent "the log does not call the Mac absent" "not on the network" "$T/out"
+
+echo "== 52. Another psi, ann's psi from a sleep proxy, another psi: no mail"
+reset_fixture
+host 192.168.1.68 "$PSI_OTHER" Mac15,12 "$OLD"
+run
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$HW"
+run
+host 192.168.1.68 "$PSI_OTHER" Mac15,12 "$OLD"
+run
+assert_no_file "no mail" "$T/sns.log"
 
 echo
 echo "passed=$pass failed=$fail"
