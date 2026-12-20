@@ -52,8 +52,9 @@ GIT_ENV = {k: v for k, v in os.environ.items() if k not in {
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES"}}
 GIT_ENV["GIT_OPTIONAL_LOCKS"] = "0"
 # Subdirectories of a task directory that hold its records, never worker trees.
-RECORD_DIR = re.compile(r"inbox|pruned|kept|transcripts|placement-.*|plan.*|controller.*"
-                        r"|(.*-)?evidence(-.*)?")
+# Nothing inside these is looked at: not even a checkout or a cache goes.
+STAYS = re.compile(r"pruned|kept|(.*-)?evidence(-.*)?")
+RECORD_DIR = re.compile(STAYS.pattern + r"|inbox|transcripts|placement-.*|plan.*|controller.*")
 # A tree renamed for removal; one that a killed run left is renamed again by the next.
 ASIDE = re.compile(r"(?:\.pruning-\d{8}T\d{6}Z-)+(.+)", re.DOTALL)
 TREES_AFTER_DAYS = 7  # owner decision Q7: worker trees go seven days after the task ends
@@ -221,9 +222,14 @@ def quiet_since(task):
     return max(entered, last)
 
 
+def stays(path, task_dir):
+    return path != task_dir and inside(path, task_dir) and bool(
+        STAYS.fullmatch(path.relative_to(task_dir).parts[0]))
+
+
 def protected(path, task_dir):
     """Paths that hold the task's own records and are never removed whole."""
-    return (path == task_dir or inside(path, task_dir / "pruned") or inside(path, task_dir / "kept")
+    return (path == task_dir or stays(path, task_dir)
             or (path.parent == task_dir and path.name.startswith("attempt-")))
 
 
@@ -280,8 +286,7 @@ def scan(area, task_dir):
     caches = [c for c in caches if not any(o != c and inside(c, o) for o in caches)]
     # A tagged directory declares everything below it regenerable, including the
     # git checkouts Cargo keeps under its git cache.
-    repos = [r for r in repos if not inside(r, task_dir / "pruned") and not inside(r, task_dir / "kept")
-             and not any(inside(r, c) for c in caches)]
+    repos = [r for r in repos if not stays(r, task_dir) and not any(inside(r, c) for c in caches)]
     return repos, caches
 
 
@@ -307,13 +312,17 @@ def fingerprint(repo):
 
 def inspect(repo, task_dir, borrowed, areas):
     info = {"linked": False, "common": None, "head": None, "blocker": None, "unsaved": [],
-            "fingerprint": None}
+            "bare": False, "fingerprint": None}
     dirs = git(repo, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
     if dirs is not None and len(dirs.splitlines()) == 2:
         git_dir, common = (str(Path(p).resolve()) for p in dirs.splitlines())
         info["common"] = common
         # A linked worktree has its own git dir under the common one; a submodule does not.
         info["linked"] = git_dir != common
+        # A bare repository of this or another task is no checkout, so nothing saves what only
+        # it holds before its tree goes: its worktrees do.
+        info["bare"] = info["linked"] and Path(common).name != ".git" and any(
+            inside(common, base) for base in (task_dir.parent, work_base(), *areas))
     if protected(repo, task_dir) or repo in areas:
         info["blocker"] = "task-or-attempt-root"
         return info
@@ -347,13 +356,14 @@ def inspect(repo, task_dir, borrowed, areas):
             return info
         info["unsaved"].append("unborn-head")
     tip = ["HEAD"] if info["head"] else []
-    if info["linked"]:
+    if info["linked"] and not info["bare"]:
         # Branches and the stash live in the common repository, which this removal keeps.
         unpushed = git(repo, "rev-list", "-n1", *tip, "--not", "--remotes", "--branches")
     else:
         stash = git(repo, "for-each-ref", "--count=1", "refs/stash")
         worktrees = git(repo, "worktree", "list", "--porcelain")
-        unpushed = git(repo, "rev-list", "-n1", "--branches", *tip, "--not", "--remotes")
+        unpushed = git(repo, "rev-list", "-n1", "--branches", *(["--tags"] if info["bare"] else []), *tip,
+                       "--not", "--remotes")
         if stash is None or worktrees is None:
             info["blocker"] = "git-error"
             return info
@@ -362,7 +372,8 @@ def inspect(repo, task_dir, borrowed, areas):
         for line in worktrees.splitlines():
             if line.startswith("worktree "):
                 other = Path(line[len("worktree "):])
-                if other != repo and other.exists() and not any(inside(other, a) for a in areas):
+                if (other not in (repo, Path(info["common"])) and other.exists()
+                        and not any(inside(other, a) for a in areas)):
                     info["blocker"] = "external-worktree"
                     return info
     if unpushed is None:
@@ -442,7 +453,7 @@ def save(repo, info, task_dir, now, area=None):
             files.append("untracked.txt")
         if {"unpushed", "stash"} & set(info["unsaved"]):
             tip = ["HEAD"] if info["head"] else []
-            refs = tip if info["linked"] else ["--branches", "--tags", *tip] + (
+            refs = tip if info["linked"] and not info["bare"] else ["--branches", "--tags", *tip] + (
                 ["refs/stash"] if "stash" in info["unsaved"] else [])
             bundle = dest / "unpushed.bundle"
             if git(repo, "bundle", "create", str(bundle), *refs, "--not", "--remotes") is None:
@@ -630,6 +641,9 @@ def tree_survey(disk, tree):
             # Directory mtimes move when this run removes a nested checkout; files do not.
             "newest": max((r[4] for r in rows if r[1] != "d"), default=0),
             "git": sorted(os.path.dirname(r[0]) or "." for r in rows if os.path.basename(r[0]) == ".git"),
+            # One per worktree of a repository in the tree: names the worktree's .git file.
+            "gitdirs": [tree / r[0] for r in rows if r[0].endswith("/gitdir")
+                        and r[0].split("/")[-3:-2] == ["worktrees"]],
             # rmtree would cross into anything mounted below the tree.
             "one_device": disk.frozen or {r[5] for r in rows if r[1] == "d"} <= {os.lstat(tree).st_dev},
             "fingerprint": digest.hexdigest()}
@@ -646,6 +660,15 @@ def lent_aside(areas, disk, borrowed):
                 was = area / name[1]
                 lent.update({tree / b.relative_to(was): why for b, why in borrowed.items() if inside(b, was)})
     return lent
+
+
+def has_worktrees(survey, gone):
+    """True while a worktree of a repository in the tree exists and is not about to go."""
+    for gitdir in survey["gitdirs"]:
+        worktree = Path(os.path.normpath(gitdir.parent / gitdir.read_text().strip()))
+        if worktree.exists() and not any(inside(worktree, g) for g in gone):
+            return True
+    return False
 
 
 def plan_trees(task_dir, areas, disk, borrowed, now, args, gone):
@@ -674,6 +697,8 @@ def plan_trees(task_dir, areas, disk, borrowed, now, args, gone):
             elif survey["git"] and (disk.frozen or not all(
                     any(inside(tree / rel, g) for g in gone) for rel in survey["git"])):
                 survey["decision"] = "holds-checkout"
+            elif not disk.frozen and has_worktrees(survey, gone):
+                survey["decision"] = "has-worktrees"
             elif now.timestamp() * 1e9 - survey["newest"] < window:
                 survey["decision"] = "recent-change"
             else:

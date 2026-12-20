@@ -655,6 +655,141 @@ class WorkerTreeTest(PruneTest):
         self.assertIn("+changed", (saved / "tracked.diff").read_text())
         self.assertEqual((saved / "untracked.txt").read_text(), "new.txt\n")
 
+    def bare_with_worktree(self, bare, worktree):
+        """A bare clone that knows what was pushed, and a worktree of it on branch fix/x."""
+        git(self.tmp, "clone", "-q", "--bare", str(self.origin), str(bare))
+        git(bare, "fetch", "-q", str(self.origin), "+refs/heads/*:refs/remotes/origin/*")
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        git(bare, "worktree", "add", "-q", "-b", "fix/x", str(worktree))
+
+    def age_all(self, bare, worktree):
+        for tree in (bare.parent, worktree):
+            age(tree, 9)
+        git(worktree, "status")  # writes the index, kept in the bare repository, for the new file times
+        age(bare / "worktrees", 8)
+
+    def commit(self, repo, name):
+        (repo / name).write_text("only here\n")
+        git(repo, "add", name)
+        git(repo, "commit", "-qm", name)
+
+    def restored(self, bundle, ref, name):
+        """Content of name at ref, read from a fresh clone that fetched it from the bundle."""
+        with tempfile.TemporaryDirectory(dir=self.tmp) as fresh:
+            git(self.tmp, "clone", "-q", str(self.origin), fresh + "/c")
+            git(fresh + "/c", "fetch", "-q", str(bundle), ref)
+            return git(fresh + "/c", "show", "FETCH_HEAD:" + name)
+
+    def test_work_only_a_bare_repository_holds_is_saved_with_its_worktree(self):
+        # The bare repository is no checkout: it goes with its tree, so its worktree saves for it.
+        def on_the_branch(worktree):
+            self.commit(worktree, "new.txt")
+
+        def on_another_branch(worktree):
+            git(worktree, "switch", "-q", "-c", "other")
+            self.commit(worktree, "new.txt")
+            git(worktree, "switch", "-q", "fix/x")
+
+        def stashed(worktree):
+            (worktree / "a.txt").write_text("only here\n")
+            git(worktree, "stash")
+
+        def tagged(worktree):
+            git(worktree, "switch", "-q", "--detach")
+            self.commit(worktree, "new.txt")
+            git(worktree, "tag", "keep-me")
+            git(worktree, "switch", "-q", "fix/x")
+        branch = (on_the_branch, "refs/heads/fix/x", "new.txt")
+        for n, ((make, ref, name), where) in enumerate((
+                (branch, "task"), ((on_another_branch, "refs/heads/other", "new.txt"), "task"),
+                ((stashed, "refs/stash", "a.txt"), "task"), ((tagged, "refs/tags/keep-me", "new.txt"), "task"),
+                (branch, "work area under an earlier base"), (branch, "other task"),
+                (branch, "other task's work area"))):
+            with self.subTest(make.__name__, bare_repository_in=where):
+                task_dir, elsewhere = self.aged_task(f"{n:016x}"), where.startswith("other")
+                holder = self.aged_task(f"f{n:015x}") if elsewhere else task_dir
+                tree = holder / "scratch"
+                if "work area" in where:
+                    base = self.work if elsewhere else self.tmp / "earlier"
+                    tree = base / holder.name / "1"
+                    record = json.loads((holder / "task.json").read_text())
+                    record["attempts"] = [{"number": 1, "execution_context": {"work_root": str(tree)}}]
+                    (holder / "task.json").write_text(json.dumps(record))
+                bare, worktree = tree / "repo.git", task_dir / "out" / "wt"
+                bare.parent.mkdir(parents=True)
+                self.bare_with_worktree(bare, worktree)
+                make(worktree)
+                self.age_all(bare, worktree)
+                runs = [self.run_prune("--terminal", "--apply") for _ in range(1 + elsewhere)]
+                # Another task may come first; its bare repository then waits for the worktree to go.
+                self.assertEqual([sum(r[k] for r in runs) for k in ("deleted", "trees_deleted", "errors")],
+                                 [1, 2, 0], runs)
+                self.assertFalse(bare.exists() or worktree.exists())
+                bundle = task_dir / "pruned" / "out" / "wt" / "unpushed.bundle"
+                self.assertTrue(bundle.exists(), "unpushed work went without being saved")
+                self.assertEqual(self.restored(bundle, ref, name), "only here\n")
+
+    def test_worktree_of_a_bare_repository_with_nothing_unsaved_goes_unsaved(self):
+        task_dir = self.aged_task()
+        (task_dir / "scratch").mkdir()
+        self.bare_with_worktree(task_dir / "scratch" / "repo.git", task_dir / "out" / "wt")
+        self.age_all(task_dir / "scratch" / "repo.git", task_dir / "out" / "wt")
+        dry = self.run_prune(self.id)
+        self.assertEqual((dry["repos"], dry["save"], dry["trees"]), (1, 0, 2), dry)
+        out = self.run_prune(self.id, "--apply")
+        self.assertEqual((out["deleted"], out["trees_deleted"], out["errors"]), (1, 2, 0), out)
+        self.assertFalse((task_dir / "pruned").exists())
+
+    def test_bare_repository_whose_worktree_is_already_gone_goes(self):
+        task_dir = self.aged_task()
+        (task_dir / "scratch").mkdir()
+        bare, worktree = task_dir / "scratch" / "repo.git", self.tmp / "elsewhere"
+        self.bare_with_worktree(bare, worktree)
+        self.age_all(bare, worktree)
+        worktree.rename(self.tmp / "renamed")  # git still lists it until `git worktree prune`
+        out = self.run_prune(self.id, "--apply")
+        self.assertEqual((out["trees_deleted"], out["trees_kept"], out["errors"]), (1, {}, 0), out)
+
+    def test_worktree_of_a_checkout_leaves_its_branches_to_the_checkout(self):
+        task_dir = self.task(self.id)
+        main = self.clone(task_dir)
+        git(main, "worktree", "add", "-q", "--detach", str(task_dir / "attempt-1" / "wt"))
+        self.commit(main, "new.txt")
+        out = self.run_prune(self.id, "--apply")
+        self.assertEqual(out["kept"], {"unsaved-recent": 1, "shares-kept-repo": 1}, out)
+
+    def test_bare_repository_stays_while_a_worktree_of_it_does(self):
+        for n, outside in enumerate((False, True)):
+            with self.subTest(outside=outside):
+                task_dir = self.aged_task(f"{n:016x}")
+                bare = task_dir / "scratch" / "repo.git"
+                worktree = self.tmp / "elsewhere" if outside else task_dir / "out" / "wt"
+                bare.parent.mkdir()
+                self.bare_with_worktree(bare, worktree)
+                self.commit(worktree, "new.txt")
+                git(bare, "worktree", "lock", str(worktree))  # git refuses to remove it
+                self.age_all(bare, worktree)
+                for option in ((), ("--apply",)):
+                    out = self.run_prune(task_dir.name, *option, ok=outside or not option)
+                    self.assertEqual(out["trees_kept"].get("has-worktrees"), 1 if outside or option else None, out)
+                self.assertEqual(git(worktree, "show", "HEAD:new.txt"), "only here\n")
+
+    def test_checkouts_and_caches_in_an_evidence_directory_stay(self):
+        task_dir = self.aged_task()
+        kept = []
+        for name in ("evidence", "macos-evidence-1"):
+            repo = task_dir / name / "repro"
+            git(self.tmp, "clone", "-q", str(self.origin), str(repo))
+            kept += [self.write(repo / "result.txt", "untracked evidence\n"),
+                     self.write(task_dir / name / "node_modules" / "x.js", "x\n")]
+            cache = self.write(task_dir / name / "cache" / "CACHEDIR.TAG", "")
+            cache.write_bytes(self.module().CACHEDIR_SIGNATURE)
+            kept.append(cache)
+            age(task_dir / name, 9)
+        out = self.run_prune(self.id, "--apply")
+        self.assertEqual((out["deleted"], out["trees_deleted"], out["kept"], out["errors"]), (0, 0, {}, 0), out)
+        self.assertEqual([p for p in kept if not p.exists()], [])
+
     def test_frozen_inventory_dry_run(self):
         self.aged_task()
         inventory = self.tmp / "inventory"
