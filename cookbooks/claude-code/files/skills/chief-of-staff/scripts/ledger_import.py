@@ -803,6 +803,8 @@ class RemoteSink:
                     body = json.loads(error.read() or b"{}")
                 except ValueError:
                     body = {}
+                finally:
+                    error.close()
                 if error.code == 403:
                     raise Forbidden(body.get("detail") or body.get("Message") or "forbidden") from None
                 if error.code == 503 and body.get("error") == "not_deployed":
