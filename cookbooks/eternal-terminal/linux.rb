@@ -13,6 +13,14 @@
 # that decision now belongs to the include layer.
 et_distro = `. /etc/os-release && echo $ID`.strip
 
+# Oldest et release this cookbook leaves in place. 7.1.0 fixed etserver's
+# pre-authentication and privilege-escalation flaws (#784) and 7.1.1 fixed its
+# crashes (#903, #908); etserver runs as root and listens on 2022 on every
+# host. The install resources below only act when et is missing, so the
+# upgrade blocks after the case raise an older installed et to this release.
+# Keep in sync with darwin.rb.
+et_min_version = "7.1.1"
+
 case et_distro
 when "ubuntu"
   # Install via PPA on Ubuntu. add-apt-repository on Ubuntu 24.04+ writes
@@ -92,6 +100,97 @@ when "arch", "manjaro", "endeavouros"
     user node[:setup][:system_user]
     not_if { run_command("systemctl is-active et.service", error: false).exit_status == 0 }
   end
+end
+
+# ---------------------------------------------------------------------------
+# Upgrade an installed et older than et_min_version.
+#
+# Each source decides on its own whether it has the release: on 2026-12-20 the
+# PPA published 7.1.1 for jammy, noble and resolute but only 7.0.0 for
+# questing, and debian-et published 7.1.1 for trixie. A host whose source has
+# no release at or above the minimum keeps its et and the run logs a WARN
+# instead of failing.
+#
+# The guards carry no `user`, so they run as the invoking user (dpkg-query,
+# apt-cache and pacman's queries need no root); the commands elevate with
+# sudo, as the et-watchdog resources below do. The restart is notified only by
+# an upgrade that ran, so an et that is already new enough is never restarted.
+# (The deb's own maintainer scripts also stop et.service before the upgrade
+# and start it after; the restart makes sure the new etserver runs either
+# way.) Restarting etserver drops every live et connection on the host; a
+# 7.1.1 etterminal keeps a pty session waiting for it and ends a pipe session
+# (EternalTerminal src/terminal/UserTerminalHandlerUnix.cpp, reconnectRouter).
+if %w[ubuntu debian].include?(et_distro)
+  # LC_ALL=C keeps apt-cache's "Candidate:" label unlocalized. The candidate
+  # must start with a digit: apt prints "(none)" when no source has et, and
+  # dpkg --compare-versions ranks "(none)" above 7.1.1.
+  et_apt_installed = "dpkg-query -W -f='${Status}' et 2>/dev/null | grep -q 'install ok installed'"
+  et_apt_below_min = "#{et_apt_installed} && " \
+                     "dpkg --compare-versions \"$(dpkg-query -W -f='${Version}' et)\" lt #{et_min_version}"
+  et_apt_candidate_ok = "c=$(LC_ALL=C apt-cache policy et | sed -n 's/^ *Candidate: *//p') && " \
+                        "case \"$c\" in [0-9]*) dpkg --compare-versions \"$c\" ge #{et_min_version} ;; " \
+                        "*) false ;; esac"
+
+  # Refresh the lists only when the cached ones do not offer the release yet.
+  execute "apt-get update for the et #{et_min_version} upgrade" do
+    command "sudo apt-get update"
+    only_if "#{et_apt_below_min} && ! { #{et_apt_candidate_ok}; }"
+  end
+
+  # confold keeps a locally edited /etc/et.cfg.
+  execute "upgrade et to #{et_min_version} or later" do
+    command "sudo env DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y " \
+            "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold et"
+    only_if "#{et_apt_below_min} && #{et_apt_candidate_ok}"
+    notifies :run, "execute[restart etserver after the et upgrade]", :delayed
+  end
+
+  local_ruby_block "warn: et stays below #{et_min_version}" do
+    block do
+      MItamae.logger.warn(
+        "[eternal-terminal] et #{`dpkg-query -W -f='${Version}' et 2>/dev/null`.strip} is older than " \
+        "#{et_min_version}, and this host's apt source offers " \
+        "#{`LC_ALL=C apt-cache policy et | sed -n 's/^ *Candidate: *//p'`.strip}; leaving it installed as is.",
+      )
+    end
+    only_if "#{et_apt_below_min} && ! { #{et_apt_candidate_ok}; }"
+  end
+end
+
+if %w[arch manjaro endeavouros].include?(et_distro)
+  # The package that owns etserver, whatever its name: the official repos have
+  # no eternal-terminal package, and the AUR one is called eternalterminal.
+  # The sync database is not refreshed here (`pacman -Sy` alone is a partial
+  # upgrade), so an upgrade happens only when it already holds the release;
+  # a host that installed et from the AUR gets the WARN and rebuilds it there.
+  et_pacman_pkg = "p=$(pacman -Qqo /usr/bin/etserver 2>/dev/null)"
+  et_pacman_below_min = "#{et_pacman_pkg} && " \
+                        "[ \"$(vercmp \"$(pacman -Q \"$p\" | cut -d' ' -f2)\" #{et_min_version})\" -lt 0 ]"
+  et_pacman_sync_ok = "#{et_pacman_pkg} && " \
+                      "s=$(LC_ALL=C pacman -Si \"$p\" 2>/dev/null | sed -n 's/^Version *: *//p' | head -n 1) && " \
+                      "[ -n \"$s\" ] && [ \"$(vercmp \"$s\" #{et_min_version})\" -ge 0 ]"
+
+  execute "upgrade eternal-terminal to #{et_min_version} or later" do
+    command "#{et_pacman_pkg} && sudo pacman -S --noconfirm \"$p\""
+    only_if "#{et_pacman_below_min} && #{et_pacman_sync_ok}"
+    notifies :run, "execute[restart etserver after the et upgrade]", :delayed
+  end
+
+  local_ruby_block "warn: eternal-terminal stays below #{et_min_version}" do
+    block do
+      MItamae.logger.warn(
+        "[eternal-terminal] #{`pacman -Qo /usr/bin/etserver 2>/dev/null`.strip} is older than " \
+        "#{et_min_version}, and the pacman sync database has no newer build of it; " \
+        "leaving it installed as is (rebuild it from the AUR if it came from there).",
+      )
+    end
+    only_if "#{et_pacman_below_min} && ! { #{et_pacman_sync_ok}; }"
+  end
+end
+
+execute "restart etserver after the et upgrade" do
+  command "sudo systemctl restart et.service"
+  action :nothing
 end
 
 # ---------------------------------------------------------------------------
