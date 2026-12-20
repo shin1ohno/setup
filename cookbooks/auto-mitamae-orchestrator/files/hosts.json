@@ -1,3 +1,2 @@
 [
-  {"host": "192.168.1.62", "user": "root", "role": "pve/lxc-samba.rb",        "label": "samba",        "ct_id": 101}
 ]
