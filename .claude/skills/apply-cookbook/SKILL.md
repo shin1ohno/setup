@@ -8,7 +8,7 @@ description: >-
   "cookbook 適用", "cookbook を選んで適用", "cookbook を適用したい",
   "pick a cookbook to apply", or names a cookbook to converge locally
   (e.g. "apply the mise cookbook"). Localhost only — remote/fleet apply
-  (bin/apply-pve-lxcs) is out of scope.
+  (bin/fleet-apply) is out of scope.
 user-invocable: true
 allowed-tools: ["Bash", "AskUserQuestion"]
 ---
@@ -24,7 +24,7 @@ OS-mismatches, previews the dependency closure + external prerequisites, and
 always runs a dry-run for confirmation before the real apply.
 
 This is a runtime convenience for the machine you are on. It is NOT for
-remote/fleet apply (`bin/apply-pve-lxcs`), role-level apply, or multi-cookbook
+remote/fleet apply (`bin/fleet-apply`), role-level apply, or multi-cookbook
 apply — those are out of scope.
 
 ## Preconditions

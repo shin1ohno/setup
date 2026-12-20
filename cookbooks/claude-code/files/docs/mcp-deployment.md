@@ -88,7 +88,7 @@ the docker-hydra era `cookbooks/hydra/files/generate_env.sh` is gone; the
 the next apply):
 
 ```
-ssh root@pve 'pct exec 110 -- bash -c "rm /root/deploy/consent/.env && cd /root/setup && ./bin/mitamae local pve/lxc-consent.rb"'
+ssh root@pve 'pct exec 110 -- rm /root/deploy/consent/.env && cd /root/ManagedProjects/setup && bin/fleet-apply consent'
 ```
 
 (Or just `rm` the file and let the auto-mitamae orchestrator's next cycle
@@ -139,7 +139,7 @@ reads the list at start-up, so a changed file restarts it; an unchanged list doe
   converge CT 119 by hand:
 
   ```
-  ssh root@pve 'pct exec 119 -- bash -c "cd /root/setup && ./bin/mitamae local pve/lxc-es-memory.rb"'
+  ssh root@pve 'cd /root/ManagedProjects/setup && bin/fleet-apply es-memory'
   ```
 
 - **Stale list:** if SSM or the profile's credentials break, the previous list stays in
