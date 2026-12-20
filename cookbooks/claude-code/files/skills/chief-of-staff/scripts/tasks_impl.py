@@ -2405,19 +2405,21 @@ def read_lineage_index(root, origin):
 def append_lineage_index(root, origin, event_item, *, create=False, expected_head=None):
     if (not isinstance(event_item, dict) or not TASK_ID.fullmatch(str(event_item.get('task_id') or ''))
             or event_item.get('kind') not in {'member', 'reserve', 'allocation_intent', 'start_intent', 'start', 'helper_start',
-                                               'ambiguous_start', 'allocated_shell', 'pruned_task'}):
+                                               'ambiguous_start', 'allocated_shell', 'pruned_task',
+                                               'start_intent_released'}):
         raise ValueError('invalid lineage execution event')
     if event_item['kind'] == 'member' and not re.fullmatch(r'[a-f0-9]{64}', str(event_item.get('origin_receipt_sha256') or '')):
         raise ValueError('lineage member requires its origin receipt digest')
-    if event_item['kind'] in {'reserve', 'allocation_intent', 'start_intent', 'start', 'helper_start', 'ambiguous_start', 'allocated_shell'} and (
+    if event_item['kind'] in {'reserve', 'allocation_intent', 'start_intent', 'start', 'helper_start', 'ambiguous_start', 'allocated_shell',
+                              'start_intent_released'} and (
             type(event_item.get('attempt')) is not int or event_item['attempt'] < 1):
         raise ValueError('lineage execution event requires an attempt number')
-    if event_item['kind'] in {'allocation_intent', 'allocated_shell', 'start_intent'} and (
+    if event_item['kind'] in {'allocation_intent', 'allocated_shell', 'start_intent', 'start_intent_released'} and (
             not re.fullmatch(r'[a-f0-9]{16}', str(event_item.get('nonce') or ''))
             or not re.fullmatch(r'[a-f0-9]{32}', str(event_item.get('allocation_id') or ''))
             or (event_item['kind'] == 'allocated_shell'
                 and not re.fullmatch(r'[a-f0-9]{64}', str(event_item.get('proof_sha256') or '')))
-            or (event_item['kind'] == 'start_intent'
+            or (event_item['kind'] in {'start_intent', 'start_intent_released'}
                 and not re.fullmatch(r'[a-f0-9]{64}', str(event_item.get('intent_token_sha256') or '')))):
         raise ValueError('lineage allocation event identity is invalid')
     lineage_dir = ledger_at(root).lineage_dir()

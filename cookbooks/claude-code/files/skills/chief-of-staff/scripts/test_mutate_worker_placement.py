@@ -241,7 +241,7 @@ GATES[-1]['test']='test_tasks.RemoteHcObserveTest.test_hc_remote_branch_and_exac
 # 2026-12-08 t52: a lease expiring during `hc run` finishes only that start; an unpublished
 # start never displaces its group; recover-start acts only on receipt-bound identity.
 gate('L01-expired-lease-after-start','start_consumed_lease',"started and start.get('state') == 'started' and attempt.get('native_started') is True",'test_hc_lease_expiry_during_native_run_finishes_the_same_start','True','tasks_impl.py')
-gate('L02-expired-lease-before-run','start_consumed_lease',"member.get('state') != 'started' or not member.get('creation_receipt')",'test_hc_lease_expiry_before_native_run_still_refuses_creation','False','tasks_impl.py')
+gate('L02-expired-lease-before-run','start_consumed_lease',"member.get('state') != 'started' or not member.get('creation_receipt')",'test_hc_lease_expiry_before_native_run_releases_the_member','False','tasks_impl.py')
 gate('G09-unpublished','relocated',"isinstance(backend, Hc) and item.get('workspace_id') is None and item.get('tab_id') is None",'test_unpublished_hc_start_does_not_displace_its_group')
 gate('R02-recovery-intent-hash','recover_hc_start',"hashlib.sha256(raw).hexdigest() != reference.get('sha256')",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
 gate('R02-recovery-registry','recover_hc_start',"{k: v for k, v in matches[0].items() if k not in progress} != {k: v for k, v in member.items() if k not in progress}",'test_hc_start_recovery_publishes_idle_worker_with_receipts')
@@ -468,14 +468,23 @@ HANDOFF_MAYBE='test_handoff_refuses_placement_whose_creation_may_have_happened'
 # A member left 'creating' before its start intent (2026-12-19): released at the source, or settled
 # only when nothing shows that a creation may have happened.
 STUCK_REFUSES='test_stuck_member_settle_refuses_any_possible_creation'
-gate('U01-release','open_allocation',"'hc_start_intent' not in member",'test_hc_lease_expiry_before_start_intent_leaves_no_blocking_member')
-gate('U01-keep-intent','open_allocation',"'hc_start_intent' not in member",'test_hc_lease_expiry_before_native_run_still_refuses_creation','True')
+BEFORE_RUN='test_hc_lease_expiry_before_native_run_releases_the_member'
+text_gate('U01-release','placement.py',"        release()\n        raise\n    try:","        raise\n    try:",
+          'test_worker_placement.PlacementTest.test_hc_lease_expiry_before_start_intent_leaves_no_blocking_member')
+gate('U01-void-intent','open_allocation.release',"hc_token",BEFORE_RUN)
+gate('U03-pre-dispatch-release','open_allocation',"hc_token and isinstance(error, NativeRejected) and error.pre_dispatch and 'creation_receipt' not in member",
+     'test_hc_lease_expiry_at_the_last_check_before_hc_run_releases_the_member')
+gate('U03-acknowledged-rejection','open_allocation',"error.pre_dispatch",'test_hc_run_rejection_after_dispatch_stays_an_unknown_start','True')
+DOUBT='test_stuck_member_with_an_unsaved_start_intent_refuses_any_doubt'
+gate('U04-checkpoint','unsaved_start_intent_only',"index['heads'].index(head) >= entries.index(intent)",DOUBT)
+gate('U04-intent-hash','unsaved_start_intent_only',"hashlib.sha256(read_bytes(path)).hexdigest() == intent.get('intent_receipt_sha256')",DOUBT,'True')
+gate('U04-single-intent','unsaved_start_intent_only',"len(started) != 1",DOUBT)
 for label,expression in [('generation',"group['generation'] != args.generation"),
                          ('files',"any(item.exists() or item.is_symlink() for item in files)"),
                          ('publication',"any(record.get('publication_state') not in (None, 'not-started') for record in (member, saved))"),
                          ('native-start',"attempt.get('native_start') is not None"),
                          ('start-unknown',"attempt.get('start_unknown')"),
-                         ('lineage',"any(e.get('kind') in _LINEAGE_STARTED_KINDS and (e.get('allocation_id') == member['allocation_id'] or (e.get('task_id') == task['id'] and e.get('attempt') == attempt['number'])) for e in entries)"),
+                         ('lineage',"not unsaved_start_intent_only(root, task, attempt, member, index)"),
                          ('evidence',"not evidence.is_absolute() or not evidence.is_relative_to(Path(root))")]:
     gate('U02-'+label,'settle_creating_member',expression,STUCK_REFUSES)
 READBACK="    if found:\n        raise ValueError('native readback shows this allocation"

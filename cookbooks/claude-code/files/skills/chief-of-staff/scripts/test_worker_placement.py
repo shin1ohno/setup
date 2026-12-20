@@ -1544,7 +1544,7 @@ class PlacementTest(unittest.TestCase):
             '--pane', opened['pane'], '--terminal-id', opened['terminal_id']]), self.root)['task']
         self.assertEqual(bound['attempts'][-1]['pane'], opened['pane'])
 
-    def test_hc_lease_expiry_before_native_run_still_refuses_creation(self):
+    def test_hc_lease_expiry_before_native_run_releases_the_member(self):
         import placement
         world = self.world('hc')
         task = self.auto_claude_task(route='hc')
@@ -1563,17 +1563,204 @@ class PlacementTest(unittest.TestCase):
             # The intent is journaled after the lease ended: no start was authorized.
             Clock.skew = 61
             return original_intent(*args, **kwargs)
+        argv = ['worker-open', task, '--owner', self.owner, '--hc-session', 'fixture',
+                '--launch-file', str(launch_file)]
         with patch.object(tasks, 'datetime', Clock), patch.object(placement, 'hc_intent_record', intent):
             with self.assertRaisesRegex(ValueError, 'lease expired'):
-                tasks.run(tasks.parser().parse_args(['worker-open', task, '--owner', self.owner,
-                    '--hc-session', 'fixture', '--launch-file', str(launch_file)]), self.root)
-        self.assertEqual([call for call in world.calls if call[:2] == ['hc', 'run'] and '--' in call], [])
-        # The intent was journaled, so the member is kept: only an intent-less one is released.
+                tasks.run(tasks.parser().parse_args(argv), self.root)
+        self.assert_released_start(world, task)
+        self.assert_reopens(world, task, argv)
+
+    def assert_released_start(self, world, task):
+        """The journaled intent is voided in the lineage and the member is back to 'reserved'."""
+        import placement
+        self.assertEqual(self.worker_runs(world, task), [])
+        group = next(iter(placement.read_registry(self.root)['groups'].values()))
+        self.assertEqual(group['members'], [])
+        saved = tasks.read_task(self.root, task)
+        attempt = saved['attempts'][-1]
+        self.assertEqual((attempt['placement']['state'], attempt['placement']['generation']), ('reserved', None))
+        self.assertNotIn('hc_start_intent', attempt['placement'])
+        self.assertNotIn('native_start', attempt)
+        self.assertNotIn('start_unknown', attempt)
+        entries = tasks.read_lineage_index(self.root, saved['origin'])['entries']
+        intents = [e for e in entries if e['kind'] == 'start_intent']
+        released = [e for e in entries if e['kind'] == 'start_intent_released']
+        self.assertEqual([e['intent_receipt_sha256'] for e in released],
+                         [e['intent_receipt_sha256'] for e in intents])
+        self.assertTrue(released)
+        self.assertTrue(placement.unstarted_reserved_placement(self.root, saved, attempt))
+        self.assertTrue(placement.unstarted_hc_reservation(self.root, saved, attempt))
+
+    def assert_reopens(self, world, task, argv):
+        import placement
+        self.renew_selection(task)
+        attempt = tasks.read_task(self.root, task)['attempts'][-1]
+        expected = ['claude', '--name', attempt['agent'], '--model', 'opus', '--effort', 'high',
+                    '--append-system-prompt-file', str(self.home / '.agents/profiles/dev.claude.md'),
+                    '--session-id', attempt['launch_plan']['native_session_id'], 'fixture prompt',
+                    *attempt['launch_options']]
+        patch.object(placement, 'native', self.hc_worker_native(world, dict(expected=expected, skew=[0]))).start()
+        self.assertEqual(tasks.run(tasks.parser().parse_args(argv), self.root)['placement']['state'], 'ready')
+        self.assertEqual(len(self.worker_runs(world, task)), 1)
+
+    def hc_open_setup(self):
+        world = self.world('hc')
+        task = self.auto_claude_task(route='hc')
+        launch = tasks.run(tasks.parser().parse_args(['launch-command', task, '--owner', self.owner,
+                                                     '--prompt', 'fixture prompt']), self.root)
+        launch_file = self.root / task / 'launch.json'
+        launch_file.write_text(json.dumps(launch))
+        return world, task, ['worker-open', task, '--owner', self.owner, '--hc-session', 'fixture',
+                             '--launch-file', str(launch_file)]
+
+    def test_hc_lease_expiry_at_the_last_check_before_hc_run_releases_the_member(self):
+        import placement
+        from datetime import datetime as real_datetime, timedelta
+        world, task, argv = self.hc_open_setup()
+        original = placement.recheck_dispatch
+
+        class Clock(real_datetime):
+            skew = 0
+
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime.now(tz) + timedelta(seconds=cls.skew)
+
+        def recheck(*args):
+            # Only the check inside Hc.run sees a saved start intent.
+            if tasks.read_task(self.root, task)['attempts'][-1].get('native_start'):
+                Clock.skew = 61
+            return original(*args)
+
+        with patch.object(tasks, 'datetime', Clock), patch.object(placement, 'recheck_dispatch', recheck):
+            with self.assertRaisesRegex(ValueError, 'lease expired'):
+                tasks.run(tasks.parser().parse_args(argv), self.root)
+        self.assert_released_start(world, task)
+        self.assert_reopens(world, task, argv)
+
+    def stuck_after_intent(self):
+        """The 2026-12-20 record: intent file and journal written, neither saved record names them."""
+        class Killed(BaseException):
+            pass
+        world, task, argv = self.hc_open_setup()
+        original = tasks.advance_selection
+
+        def advance(*args, **kwargs):
+            if kwargs.get('pending_start'):
+                raise Killed()
+            return original(*args, **kwargs)
+
+        with patch.object(tasks, 'advance_selection', advance):
+            with self.assertRaises(Killed):
+                tasks.run(tasks.parser().parse_args(argv), self.root)
+        evidence = self.root / task / 'settle-evidence.txt'
+        evidence.write_text('checked')
+        return world, task, argv, evidence
+
+    def test_stuck_member_with_an_unsaved_start_intent_is_settled(self):
+        world, task, argv, evidence = self.stuck_after_intent()
+        saved = tasks.read_task(self.root, task)
+        self.assertNotIn('native_start', saved['attempts'][-1])
+        member = saved['attempts'][-1]['placement']
+        intent = self.root / task / 'placement-1' / (member['allocation_id'] + '.intent.json')
+        self.assertTrue(intent.exists())
+        other = self.task('hc')
+        with self.assertRaisesRegex(ValueError, 'ambiguous member creation intent'):
+            self.open(other, 'hc')
+        self.assertTrue(tasks.run(self.member_settle_args(task, evidence), self.root)['settled'])
+        self.assertFalse(intent.exists())
+        self.assert_released_start(world, task)
+        self.assertEqual(self.open(other, 'hc')['placement']['state'], 'ready')
+        self.assert_reopens(world, task, argv)
+
+    def test_stuck_member_with_an_unsaved_start_intent_refuses_any_doubt(self):
+        import placement
+        world, task, _, evidence = self.stuck_after_intent()
+        args = self.member_settle_args(task, evidence)
+        pristine_task = copy.deepcopy(tasks.read_task(self.root, task))
+        pristine = placement.read_registry(self.root)
+        member = pristine_task['attempts'][-1]['placement']
+        intent = self.root / task / 'placement-1' / (member['allocation_id'] + '.intent.json')
+        index = tasks.read_lineage_index(self.root, pristine_task['origin'])
+
+        journal = tasks.lineage_index_path(self.root, pristine_task['origin'])
+        files = {path: path.read_bytes() for path in (intent, journal)}
+
+        def restore():
+            # A guard that lets one case through must not turn the later cases into errors.
+            for path, data in files.items():
+                path.write_bytes(data)
+            intent.chmod(0o600)
+            placement.save_registry(self.root, pristine)
+            tasks.save_task(self.root, pristine_task)
+
+        def refused(reason):
+            try:
+                with self.assertRaisesRegex(ValueError, reason):
+                    tasks.run(args, self.root)
+                self.assertEqual(placement.read_registry(self.root), pristine)
+                self.assertEqual(journal.read_bytes(), files[journal])
+            finally:
+                restore()
+
+        with self.subTest(case='task saved after the intent'):
+            changed = copy.deepcopy(pristine_task)
+            changed['lineage']['index_head'] = index['heads'][-1]
+            tasks.save_task(self.root, changed)
+            refused('may have happened')
+        with self.subTest(case='changed intent file'):
+            intent.write_bytes(files[intent] + b' ')
+            refused('may have happened')
+        with self.subTest(case='missing intent file'):
+            intent.rename(intent.with_suffix('.aside'))
+            refused('may have happened')
+        for kind in ('ambiguous_start', 'start', 'start_intent'):
+            with self.subTest(case='journal ' + kind):
+                extra = dict(index['entries'][-1], kind=kind)
+                forged = dict(index, entries=index['entries'] + [extra], heads=index['heads'] + ['f' * 64])
+                with patch.object(tasks, 'read_lineage_index', lambda *a: forged):
+                    refused('may have happened')
+        for name, terminal in (('allocation label', dict(labels={'cos.allocation': member['allocation_id']})),
+                               ('agent name', dict(labels={}, name=member['agent_name']))):
+            with self.subTest(native=name):
+                world.terminals['t99'] = world.terminal('t99', terminal.pop('labels'), state='finished', **terminal)
+                try:
+                    refused('native readback')
+                finally:
+                    del world.terminals['t99']
+        # Positive control: the untouched record settles.
+        self.assertTrue(tasks.run(args, self.root)['settled'])
+
+    def test_hc_run_rejection_after_dispatch_stays_an_unknown_start(self):
+        import placement
+        world, task, argv = self.hc_open_setup()
+        rejected = placement.NativeRejected('native command failed: spawn_failed')
+        with patch.object(placement.Hc, 'create_member', side_effect=rejected):
+            with self.assertRaisesRegex(ValueError, 'spawn_failed'):
+                tasks.run(tasks.parser().parse_args(argv), self.root)
+        attempt = tasks.read_task(self.root, task)['attempts'][-1]
+        self.assertTrue(attempt.get('start_unknown'), 'a dispatched rejection was released')
+        self.assertEqual(attempt['native_start']['state'], 'unknown')
         members = next(iter(placement.read_registry(self.root)['groups'].values()))['members']
         self.assertEqual([m['state'] for m in members], ['creating'])
-        member = members[0]
-        directory = self.root / task / 'placement-1'
-        self.assertTrue((directory / (member['allocation_id'] + '.intent.json')).exists())
+
+    def test_hc_run_that_may_have_started_is_never_released_or_settled(self):
+        import placement
+
+        class Killed(BaseException):
+            pass
+        world, task, argv = self.hc_open_setup()
+        with patch.object(placement.Hc, 'create_member', side_effect=Killed()):
+            with self.assertRaises(Killed):
+                tasks.run(tasks.parser().parse_args(argv), self.root)
+        evidence = self.root / task / 'settle-evidence.txt'
+        evidence.write_text('checked')
+        before = placement.read_registry(self.root), tasks.read_task(self.root, task)
+        self.assertEqual(before[1]['attempts'][-1]['native_start']['state'], 'intent')
+        with self.assertRaisesRegex(ValueError, 'may have happened'):
+            tasks.run(self.member_settle_args(task, evidence), self.root)
+        self.assertEqual((placement.read_registry(self.root), tasks.read_task(self.root, task)), before)
 
     def hc_open_interrupted_before_intent(self, failure=None):
         """auto-v1 hc worker-open that stops after the 'creating' member is saved and before its start intent.
@@ -1703,7 +1890,7 @@ class PlacementTest(unittest.TestCase):
                 try:
                     refused('may have happened')
                 finally:
-                    path.unlink()
+                    path.unlink(missing_ok=True)
         for name, change in (
                 ('intent', lambda a: a['placement'].update(hc_start_intent={'sha256': 'a' * 64})),
                 ('receipt', lambda a: a['placement'].update(creation_receipt='/x')),
