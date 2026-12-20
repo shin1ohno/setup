@@ -30,16 +30,14 @@ Run from `~/ManagedProjects/home-monitor` with `AWS_PROFILE=sh1admn` (admin perm
 
 ### Step 1 — Pre-flight: confirm consumer health
 
-Before rotating, verify all consuming hosts are currently healthy. The rotation script's grace period (1 hour by default) assumes the orchestrator's 5-minute cycle re-seeds any host that loses creds — if the orchestrator is broken, hosts that lose creds during rotation will stay broken until manual intervention.
+Before rotating, verify all consuming hosts are healthy. Nothing re-seeds a host that loses its credentials: an operator re-seeds it with `bin/bootstrap-lxc-creds` (see the verification step below), so a host that is already broken stays broken.
 
 ```bash
-# Confirm orchestrator is running and re-seed metric is fresh
-ssh root@pve.home.local "systemctl status auto-mitamae-orchestrator.service"
-curl -s http://monitoring.home.local:9100/metrics | grep bootstrap_lxc_creds_last_attempt_timestamp_seconds
-# Each host's timestamp should be within the last 10 minutes.
+# Every pushed machine's last apply should be success or up_to_date
+curl -s http://monitoring.home.local:9100/metrics | grep auto_mitamae_last_apply_status
 ```
 
-If any LXC's last-attempt timestamp is stale (>15 min), fix orchestrator FIRST. Do not proceed to rotation.
+If a machine is failing, fix it first. Do not proceed to rotation.
 
 ### Step 2 — Run the rotation script
 
@@ -53,7 +51,7 @@ The script performs four phases automatically:
 1. **Pre-flight checks** — verifies `AWS_PROFILE=sh1admn` access, confirms exactly 2 access keys exist on the IAM user (aborts on `<2` or `>2`), reads current legacy alias key id and secondary key id (aborts if they match — inconsistent state).
 2. **Swap the legacy alias** — overwrites `/home-monitor/iam/pve-bootstrap-ssm/{access-key-id,secret-access-key}` with the secondary key's values via `aws ssm put-parameter --overwrite`. The Terraform `lifecycle { ignore_changes = [value] }` on the alias resource preserves this overwrite across future `terraform apply` runs.
 3. **Disable the old primary in IAM** — `aws iam update-access-key --status Inactive` on the previously-active key. Any consumer still cached on the old credentials will start failing within minutes (the AWS SDK does not blacklist Inactive keys instantly, but session caching typically expires within 5 min).
-4. **Grace period (default 3600s)** — sleeps 1 hour to let `auto-mitamae-orchestrator` `ensure_creds()` re-seed any failing host. Override with `GRACE_SECONDS=<n>` if needed.
+4. **Grace period (default 3600s)** — sleeps 1 hour so that failures on the disabled key show up before it is destroyed. Override with `GRACE_SECONDS=<n>` if needed.
 
 After step 3 the script `terraform taint`s the old primary so the next `terraform apply` will destroy and recreate it as a fresh secondary.
 
@@ -106,7 +104,7 @@ Record rotation completion in the operator log. Suggested format:
   Old primary AKID: AKIA... (now destroyed)
   New active AKID:  AKIA... (was secondary, now primary slot in TF state)
   New secondary AKID: AKIA... (freshly created)
-  Affected consumers: <count> LXCs re-seeded automatically, <count> manually
+  Affected consumers: <count> re-seeded by hand
   Issues: <none / list>
 ```
 
@@ -134,6 +132,6 @@ Five concerns surfaced during the Phase B-1 design adversarial review; all are m
 
 While Phase B-1 is in soak (one full rotation cycle = 30 days):
 
-- After rotation, check the bootstrap-creds Prometheus metric daily for 3 days. Any host with `bootstrap_lxc_creds_last_result{result="failed"}` indicates the orchestrator's re-seed didn't pick it up cleanly. Investigate that host before trusting the next cycle.
+- After rotation, check `auto_mitamae_last_apply_status` daily for 3 days. A host that fails on a credential error needs a re-seed; investigate it before trusting the next cycle.
 - 30 days from rotation, schedule the next rotation (the previously-secondary slot is now the rotation candidate). Two consecutive successful 30-day cycles graduate B-1 from soak to "stable".
 - If any rotation step requires manual intervention beyond what step 4 (verify) covers, write a TODO note on what the runbook didn't anticipate and update this document before the next cycle.

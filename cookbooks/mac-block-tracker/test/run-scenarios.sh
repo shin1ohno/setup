@@ -13,13 +13,15 @@
 #
 # MBT_SCRIPT points the harness at another copy of the script (made
 # executable) — the positive control: against a copy whose hardware-MAC
-# refusal is removed, the sleep-proxy scenario MUST fail.
+# refusal is removed, the sleep-proxy scenario MUST fail. MBT_RECIPE does the
+# same for default.rb, whose psi.env gate and generator run in scenario 34.
 #
 # Exit 0 when every assertion passes. One PASS/FAIL line per assertion.
 set -uo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SCRIPT="${MBT_SCRIPT:-$HERE/../files/mac-block-tracker.sh}"
+RECIPE="${MBT_RECIPE:-$HERE/../default.rb}"
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/mac-block-tracker-test.XXXXXX")
 trap 'rm -rf "$T"' EXIT
@@ -33,7 +35,12 @@ assert_absent()   { if grep -qF -- "$2" "$3" 2>/dev/null; then bad "$1 ('$2' fou
 assert_no_file()  { if [[ -s "$2" ]]; then bad "$1 ($(basename "$2") is not empty)"; else ok "$1"; fi; }
 assert_no_key()   { if find "$T/run" "$T/tmp" -name 'rtx-key*' 2>/dev/null | grep -q .; then bad "$1 (router key left behind)"; else ok "$1"; fi; }
 
-PI_ANN=422abf2b-9844-4e5a-a113-18c5a484d5e7
+# Invented identifiers. The real psi is private (SSM /mac-block-tracker/psi) and
+# must never be copied into this public repository.
+PSI_ANN=0A1B2C3D-1111-4222-8333-ABCDEF012345
+PSI_OTHER=FFFFFFFF-0000-4000-8000-000000000000
+# pi is not per-device: several Macs of one household return the same value
+PI_SHARED=422abf2b-9844-4e5a-a113-18c5a484d5e7
 OLD=46:6c:01:c1:7a:81
 NEW=2a:11:22:33:44:55
 PW='s3cret?admin-pw'
@@ -66,6 +73,7 @@ EOF
 cat >"$BIN/dig" <<'EOF'
 #!/bin/bash
 # dig +... -p 5353 @IP -q NAME -t TYPE
+echo "dig $*" >>"$T/dig.log"
 ip=""; type=""
 while (($#)); do
   case "$1" in
@@ -76,12 +84,22 @@ while (($#)); do
   shift
 done
 f="$FIX/mdns/$ip"
-[[ -f "$f.pi" ]] || { echo ";; communications error to $ip#5353: timed out"; exit 9; }
+[[ -f "$f.psi" ]] || { echo ";; communications error to $ip#5353: timed out"; exit 9; }
 if [[ "$type" == PTR ]]; then
   if [[ -f "$f.ptr" ]]; then cat "$f.ptr"; else echo "Test\\032Mac._airplay._tcp.local."; fi
 else
-  printf '"deviceid=AA:BB:CC:DD:EE:FF" "model=%s" "pi=%s"\n' "$(cat "$f.model")" "$(cat "$f.pi")"
+  # an empty .psi fixture is a host whose record has no psi key
+  psi=$(cat "$f.psi")
+  printf '"deviceid=AA:BB:CC:DD:EE:FF" "model=%s" "pi=%s"%s "gid=%s"\n' \
+    "$(cat "$f.model")" "$(cat "$f.pi")" "${psi:+ \"psi=$psi\"}" "$(cat "$f.pi")"
 fi
+EOF
+
+# argv is world-readable in /proc, so record what the script passes to awk
+cat >"$BIN/awk" <<'EOF'
+#!/bin/bash
+printf 'awk %s\n' "$*" >>"$T/awk.log"
+exec /usr/bin/awk "$@"
 EOF
 
 cat >"$BIN/ip" <<'EOF'
@@ -186,7 +204,57 @@ read -r _ src dst <"$batch"
 [[ "$src" == /system/config0 ]] || exit 1
 cp "$T/router-saved" "$dst"
 EOF
+# Only the recipe uses the two below: sudo runs the command as the caller with
+# /etc/mac-block-tracker moved into the tmpdir and without changing the owner.
+cat >"$BIN/hostname" <<'EOF'
+#!/bin/bash
+echo pro-dev
+EOF
+
+cat >"$BIN/sudo" <<'EOF'
+#!/bin/bash
+echo "sudo $*" >>"$T/sudo.log"
+[[ "$1" == -n ]] && shift
+cmd=$1; shift
+args=()
+while (($#)); do
+  if [[ "$cmd" == install && "$1" =~ ^-[og]$ ]]; then shift 2; continue; fi
+  args+=("${1/#\/etc\/mac-block-tracker/$T/etc}"); shift
+done
+exec "$cmd" "${args[@]}"
+EOF
 chmod +x "$BIN"/*
+
+# default.rb with mitamae's methods replaced: it runs the psi gate the way
+# require_external_auth does without a TTY, and then the psi.env generator.
+# Every other resource is ignored.
+cat >"$T/recipe.rb" <<'EOF'
+require "logger"
+module MItamae; def self.logger; @logger ||= Logger.new($stdout); end; end
+Result = Struct.new(:stdout, :exit_status)
+def run_command(cmd, error: true)
+  out = IO.popen(["/bin/sh", "-c", cmd], err: [:child, :out], &:read)
+  raise "failed: #{cmd}" if error && !$?.success?
+  Result.new(out, $?.exitstatus)
+end
+def node; { setup: { root: "/nonexistent", user: "u", group: "g" } }; end
+%i[install_package directory remote_file systemd_unit].each { |m| define_method(m) { |*, &_b| nil } }
+def command(cmd); $command = cmd; end
+def not_if(*); end
+def execute(name)
+  return unless name.include?("psi.env")
+  yield
+  print run_command($command).stdout
+  puts "generated"
+end
+def require_external_auth(tool_name:, check_command:, instructions:, skip_if: nil)
+  return unless tool_name.include?("/mac-block-tracker/psi")
+  return puts("gate satisfied") if skip_if&.call
+  return puts("gate skipped") unless run_command(check_command, error: false).exit_status.zero?
+  yield
+end
+load ARGV.fetch(0)
+EOF
 
 # --- scenario plumbing --------------------------------------------------------
 router_config() { # mac-for-17/18 [action, default reject-log] -> both running and saved
@@ -202,9 +270,9 @@ router_config() { # mac-for-17/18 [action, default reject-log] -> both running a
 }
 
 reset_fixture() {
-  rm -rf "$T/fix" "$T"/*.log "$T/state" "$T/run" "$T/tmp" "$T"/router-*
+  rm -rf "$T/fix" "$T"/*.log "$T/state" "$T/run" "$T/tmp" "$T/etc" "$T"/router-*
   FIX=$T/fix
-  mkdir -p "$FIX/mdns" "$FIX/neigh" "$FIX/ssm" "$T/state" "$T/run" "$T/tmp"
+  mkdir -p "$FIX/mdns" "$FIX/neigh" "$FIX/ssm" "$T/state" "$T/run" "$T/tmp" "$T/etc"
   printf '%s' "$OLD" >"$FIX/ssm/_home-monitor_mac-blocks_ann_slot"
   printf '%s' "$PW" >"$FIX/ssm/_rtx-routers_hnd_admin_password"
   printf '%s' "shin1ohno" >"$FIX/ssm/_rtx-routers_hnd_sftp_username"
@@ -217,8 +285,9 @@ reset_fixture() {
   export FIX
 }
 
-host() { # ip pi model [mac]
-  printf '%s' "$2" >"$FIX/mdns/$1.pi"
+host() { # ip psi model [mac] [pi]
+  printf '%s' "$2" >"$FIX/mdns/$1.psi"
+  printf '%s' "${5:-$PI_SHARED}" >"$FIX/mdns/$1.pi"
   printf '%s' "$3" >"$FIX/mdns/$1.model"
   [[ -n "${4:-}" ]] && printf '%s' "$4" >"$FIX/neigh/$1"
   return 0
@@ -227,11 +296,16 @@ host() { # ip pi model [mac]
 dhcp() { printf '  %d:      %s:  %s%s\n' "$RANDOM" "$1" "$2" "${3:+, $3}" >>"$FIX/dhcp-summary"; }
 
 run() { # env assignments...
-  env PATH="$BIN:$PATH" T="$T" FIX="$FIX" TRACKER_PI="$PI_ANN" ROUTER_PW="$PW" \
+  env PATH="$BIN:$PATH" T="$T" FIX="$FIX" TRACKER_PSI="$PSI_ANN" ROUTER_PW="$PW" \
     SCAN_PREFIX=192.168.1 SCAN_RANGES="60-70" SCAN_PARALLEL=4 \
     STATE_DIR="$T/state" RUNTIME_DIRECTORY="$T/run" TMPDIR="$T/tmp" KNOWN_HOSTS="$T/known_hosts" \
     RTX_STEP_TIMEOUT=5 RTX_SAVE_TIMEOUT=5 \
     "$@" bash "$SCRIPT" >"$T/out" 2>&1
+  rc=$?
+}
+
+apply_recipe() {
+  env PATH="$BIN:$PATH" T="$T" FIX="$FIX" TMPDIR="$T/tmp" ruby "$T/recipe.rb" "$RECIPE" >"$T/out" 2>&1
   rc=$?
 }
 
@@ -242,7 +316,7 @@ saved_17() { grep '^ethernet filter 17 ' "$T/router-saved" | sed -e 's/[[:space:
 
 echo "== 1. MAC unchanged, verification not due: no router contact"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$OLD"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$OLD"
 run
 assert_eq "exit 0" 0 "$rc"
 assert_contains "logs unchanged" "unchanged" "$T/out"
@@ -252,7 +326,7 @@ assert_no_file "no mail" "$T/sns.log"
 
 echo "== 2. MAC unchanged, hourly verification: router agrees over SFTP"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$OLD"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$OLD"
 echo 0 >"$T/state/last-verify"
 run
 assert_eq "exit 0" 0 "$rc"
@@ -263,7 +337,7 @@ assert_no_key "key removed"
 
 echo "== 3. Drift: the router holds another MAC on 17/18, the slot wins"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$OLD"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$OLD"
 router_config "2a:00:00:00:00:01"
 echo 0 >"$T/state/last-verify"
 run
@@ -274,7 +348,7 @@ assert_no_key "key removed"
 
 echo "== 4. Rotation: first sighting only records it"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
 dhcp 192.168.1.68 "$NEW"
 run
 assert_eq "exit 0" 0 "$rc"
@@ -299,7 +373,7 @@ assert_no_key "key removed"
 
 echo "== 6. Router never asks for the password: it is not sent"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
 dhcp 192.168.1.68 "$NEW"
 printf '%s' "$NEW" >"$T/state/pending"
 run ROUTER_NO_PW_PROMPT=1
@@ -313,7 +387,7 @@ assert_eq "the same failure is not mailed again" 1 "$(grep -c failed "$T/sns.log
 
 echo "== 7. Router ignores the filter lines: read-back fails, nothing saved"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
 dhcp 192.168.1.68 "$NEW"
 printf '%s' "$NEW" >"$T/state/pending"
 run ROUTER_MODE=ignore
@@ -324,7 +398,7 @@ assert_no_key "key removed"
 
 echo "== 8. save does not persist: caught by the SFTP check"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
 dhcp 192.168.1.68 "$NEW"
 printf '%s' "$NEW" >"$T/state/pending"
 run ROUTER_SAVE_BROKEN=1
@@ -334,7 +408,7 @@ assert_eq "slot unchanged" "$OLD" "$(slot)"
 
 echo "== 9. DHCP table does not show the ip/MAC pair: no write"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
 dhcp 192.168.1.68 "2a:99:99:99:99:99"
 printf '%s' "$NEW" >"$T/state/pending"
 run
@@ -344,7 +418,7 @@ assert_eq "router untouched" "ethernet filter 17 reject-log $OLD *" "$(saved_17)
 
 echo "== 10. 17/18 are not a reject pair (numbers reused): no overwrite"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
 dhcp 192.168.1.68 "$NEW"
 printf '%s' "$NEW" >"$T/state/pending"
 sed -i 's/^ethernet filter 17 .*/ethernet filter 17 pass-log *:*:*:*:*:* *:*:*:*:*:* /' "$T/router-running" "$T/router-saved"
@@ -354,7 +428,7 @@ assert_absent "no filter line typed" "ethernet filter 17 reject-log $NEW" "$T/ss
 
 echo "== 11. Sleep proxy answers with a hardware MAC: refused"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "58:d3:49:35:21:7d"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "58:d3:49:35:21:7d"
 # already seen once and present in the DHCP table, so only the refusal
 # itself stands between this MAC and the router
 dhcp 192.168.1.68 "58:d3:49:35:21:7d"
@@ -365,19 +439,19 @@ assert_contains "logs the refusal" "hardware MAC" "$T/out"
 assert_no_file "no ssh" "$T/ssh-calls.log"
 assert_eq "slot unchanged" "$OLD" "$(slot)"
 
-echo "== 12. A decoy claims the pi while the real Mac moved: refused, mailed"
+echo "== 12. A decoy claims the psi while the real Mac moved: refused, mailed"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
-host 192.168.1.69 "$PI_ANN" Mac15,12 "$OLD"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
+host 192.168.1.69 "$PSI_ANN" Mac15,12 "$OLD"
 run
 assert_eq "exit 1" 1 "$rc"
 assert_contains "names the impersonation" "なりすまし" "$T/out"
 assert_no_file "no ssh" "$T/ssh-calls.log"
 assert_contains "mailed" "failed" "$T/sns.log"
 
-echo "== 13. Same model, other pi: reported, never written (no router contact)"
+echo "== 13. Same model, other psi: reported, never written (no router contact)"
 reset_fixture
-host 192.168.1.68 "ffffffff-0000-0000-0000-000000000000" Mac15,12 "$NEW"
+host 192.168.1.68 "$PSI_OTHER" Mac15,12 "$NEW"
 TMP_RUN=1
 run RUNTIME_DIRECTORY=
 assert_eq "exit 0" 0 "$rc"
@@ -405,7 +479,7 @@ assert_eq "4th run: the same failure is not mailed again" 1 "$(grep -c failed "$
 
 echo "== 15. Daily move limit"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
 dhcp 192.168.1.68 "$NEW"
 printf '%s' "$NEW" >"$T/state/pending"
 for _ in 1 2 3; do date +%s >>"$T/state/moves"; done
@@ -415,7 +489,7 @@ assert_no_file "no ssh" "$T/ssh-calls.log"
 
 echo "== 16. A PTR answer shaped like a dig option is not followed"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
 echo "-f/etc/passwd._airplay._tcp.local." >"$FIX/mdns/192.168.1.68.ptr"
 run
 assert_eq "exit 0" 0 "$rc"
@@ -424,7 +498,7 @@ assert_contains "treated as absent" "not on the network" "$T/out"
 echo "== 17. A malformed slot value fails loudly"
 reset_fixture
 printf 'FF:FF:FF:FF:FF:FF' >"$FIX/ssm/_home-monitor_mac-blocks_ann_slot"
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$OLD"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$OLD"
 run
 assert_eq "exit 1" 1 "$rc"
 assert_contains "names the slot" "MAC ではありません" "$T/out"
@@ -439,7 +513,7 @@ assert_eq "mailed after recovery" 1 "$(grep -c failed "$T/sns.log")"
 
 echo "== 19. DRY_RUN: no router, no SSM write, no mail"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
 dhcp 192.168.1.68 "$NEW"
 printf '%s' "$NEW" >"$T/state/pending"
 run DRY_RUN=1
@@ -451,7 +525,7 @@ assert_eq "slot unchanged" "$OLD" "$(slot)"
 
 echo "== 20. A reject (no log) pair is followed and rewritten as reject"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
 dhcp 192.168.1.68 "$NEW"
 printf '%s' "$NEW" >"$T/state/pending"
 router_config "$OLD" reject
@@ -464,7 +538,7 @@ assert_eq "slot holds the new MAC" "$NEW" "$(slot)"
 
 echo "== 20b. A reject-nolog pair is followed and rewritten as reject-nolog"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
 dhcp 192.168.1.68 "$NEW"
 printf '%s' "$NEW" >"$T/state/pending"
 router_config "$OLD" reject-nolog
@@ -477,7 +551,7 @@ assert_eq "slot holds the new MAC" "$NEW" "$(slot)"
 
 echo "== 20c. Hourly check accepts a reject-nolog pair on the slot"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$OLD"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$OLD"
 router_config "$OLD" reject-nolog
 echo 0 >"$T/state/last-verify"
 run
@@ -487,7 +561,7 @@ assert_absent "no filter line typed" "ethernet filter 17" "$T/ssh-input.log"
 
 echo "== 21. A reject-log pair keeps reject-log on rotation"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
 dhcp 192.168.1.68 "$NEW"
 printf '%s' "$NEW" >"$T/state/pending"
 run
@@ -496,7 +570,7 @@ assert_eq "saved config keeps reject-log" "ethernet filter 17 reject-log $NEW *"
 
 echo "== 22. Hourly restore of a drifted reject pair writes reject"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$OLD"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$OLD"
 router_config "2a:00:00:00:00:01" reject
 echo 0 >"$T/state/last-verify"
 run
@@ -506,7 +580,7 @@ assert_absent "reject-log never typed" "reject-log" "$T/ssh-input.log"
 
 echo "== 23. Mixed actions on 17/18: refused, nothing typed"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
 dhcp 192.168.1.68 "$NEW"
 printf '%s' "$NEW" >"$T/state/pending"
 sed -i 's/^ethernet filter 18 reject-log /ethernet filter 18 reject /' "$T/router-running" "$T/router-saved"
@@ -517,7 +591,7 @@ assert_eq "router untouched" "ethernet filter 17 reject-log $OLD *" "$(saved_17)
 
 echo "== 24. Mixed actions found by the hourly check: refused, nothing typed"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$OLD"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$OLD"
 sed -i 's/^ethernet filter 17 reject-log /ethernet filter 17 reject /' "$T/router-running" "$T/router-saved"
 echo 0 >"$T/state/last-verify"
 run
@@ -526,7 +600,7 @@ assert_no_file "no ssh" "$T/ssh-calls.log"
 
 echo "== 25. Two different MACs on 17/18 (same action): refused"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$NEW"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
 dhcp 192.168.1.68 "$NEW"
 printf '%s' "$NEW" >"$T/state/pending"
 sed -i 's/^ethernet filter 18 reject-log \*:\*:\*:\*:\*:\*  *[0-9a-f:]* /ethernet filter 18 reject-log *:*:*:*:*:* 2a:00:00:00:00:09 /' "$T/router-running" "$T/router-saved"
@@ -536,7 +610,7 @@ assert_absent "no filter line typed" "ethernet filter 17" "$T/ssh-input.log"
 
 echo "== 26. Slot read fails: mailed only on the 3rd run in a row; a good run resets the count"
 reset_fixture
-host 192.168.1.68 "$PI_ANN" Mac15,12 "$OLD"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$OLD"
 mv "$FIX/ssm/_home-monitor_mac-blocks_ann_slot" "$T/slot.bak"
 run
 assert_eq "1st run: exit 1" 1 "$rc"
@@ -560,9 +634,11 @@ echo "== 27. Nobody answers, then the rescan does: a normal pass"
 reset_fixture
 rm -f "$FIX/mdns/"*
 mkdir -p "$FIX/mdns-after-sleep"
-printf '%s' "d1e4d961-adad-4961-a725-d4aaa3b2b68f" >"$FIX/mdns-after-sleep/192.168.1.61.pi"
+printf '%s' "d1e4d961-adad-4961-a725-d4aaa3b2b68f" >"$FIX/mdns-after-sleep/192.168.1.61.psi"
+printf '%s' "$PI_SHARED" >"$FIX/mdns-after-sleep/192.168.1.61.pi"
 printf '%s' AudioAccessory5,1 >"$FIX/mdns-after-sleep/192.168.1.61.model"
-printf '%s' "$PI_ANN" >"$FIX/mdns-after-sleep/192.168.1.68.pi"
+printf '%s' "$PSI_ANN" >"$FIX/mdns-after-sleep/192.168.1.68.psi"
+printf '%s' "$PI_SHARED" >"$FIX/mdns-after-sleep/192.168.1.68.pi"
 printf '%s' Mac15,12 >"$FIX/mdns-after-sleep/192.168.1.68.model"
 printf '%s' "$OLD" >"$FIX/neigh/192.168.1.68"
 run
@@ -583,6 +659,103 @@ run FAKE_NOW_OFFSET=3600
 assert_eq "an hour later: not mailed again" 1 "$(grep -c "not seen" "$T/sns.log")"
 run FAKE_NOW_OFFSET=21700
 assert_eq "after NOTIFY_REPEAT_SECS: mailed again" 2 "$(grep -c "not seen" "$T/sns.log")"
+
+echo "== 29. Same psi, new pi and new MAC: followed on the second run"
+reset_fixture
+# the host answers in lower case, the configured value is upper case
+host 192.168.1.68 "${PSI_ANN,,}" Mac15,12 "$NEW" 11111111-2222-4333-8444-555555555555
+dhcp 192.168.1.68 "$NEW"
+run
+assert_eq "1st run: slot unchanged" "$OLD" "$(slot)"
+run
+assert_eq "exit 0" 0 "$rc"
+assert_eq "filter 17 has the new MAC" "ethernet filter 17 reject-log $NEW *" "$(saved_17)"
+assert_eq "slot holds the new MAC" "$NEW" "$(slot)"
+assert_contains "mail says the old MAC left the filters" "旧 MAC: $OLD（フィルタ 17/18 から外れました）" "$T/sns-body.log"
+
+echo "== 30. A lower-case configured psi matches an upper-case answer"
+reset_fixture
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$OLD"
+run TRACKER_PSI="${PSI_ANN,,}"
+assert_eq "exit 0" 0 "$rc"
+assert_contains "found the Mac" "unchanged: 192.168.1.68 has $OLD" "$T/out"
+
+echo "== 31. A host with ann's former pi and another psi is not the Mac"
+reset_fixture
+host 192.168.1.68 "$PSI_OTHER" Mac17,5 "$NEW" "$PI_SHARED"
+# already seen once and present in the DHCP table, so only the psi itself
+# stands between this MAC and the router
+dhcp 192.168.1.68 "$NEW"
+printf '%s' "$NEW" >"$T/state/pending"
+run
+assert_eq "exit 0" 0 "$rc"
+assert_no_file "no ssh" "$T/ssh-calls.log"
+assert_eq "slot unchanged" "$OLD" "$(slot)"
+assert_eq "router untouched" "ethernet filter 17 reject-log $OLD *" "$(saved_17)"
+
+for bad_psi in "" "not-a-uuid-s3cr3t" "${PSI_ANN}0"; do
+  echo "== 32. TRACKER_PSI '$bad_psi' is not a UUID: one mail, nothing else is contacted"
+  reset_fixture
+  host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
+  dhcp 192.168.1.68 "$NEW"
+  printf '%s' "$NEW" >"$T/state/pending"
+  run TRACKER_PSI="$bad_psi"
+  assert_eq "exit 1" 1 "$rc"
+  assert_eq "one failure mail" 1 "$(grep -c failed "$T/sns.log" 2>/dev/null)"
+  assert_contains "mail names the setting" "TRACKER_PSI" "$T/sns-body.log"
+  assert_no_file "no mDNS query" "$T/dig.log"
+  assert_no_file "no ssh" "$T/ssh-calls.log"
+  assert_absent "no SSM call" "aws ssm" "$T/aws.log"
+  if [[ -n "$bad_psi" ]]; then
+    assert_absent "value not in the log" "$bad_psi" "$T/out"
+    assert_absent "value not in the mail" "$bad_psi" "$T/sns-body.log"
+  fi
+  run TRACKER_PSI="$bad_psi"
+  assert_eq "the same failure is not mailed again" 1 "$(grep -c failed "$T/sns.log" 2>/dev/null)"
+done
+
+echo "== 33. The configured psi stays out of the log, the mails and argv"
+reset_fixture
+echo $(( $(date +%s) - 90000 )) >"$T/state/last-seen"
+run
+assert_eq "absence mail went out" 1 "$(grep -c "not seen" "$T/sns.log")"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$NEW"
+host 192.168.1.69 "$PSI_ANN" Mac15,12 "$OLD"
+run
+assert_eq "impersonation mail went out" 1 "$(grep -c failed "$T/sns.log")"
+assert_absent "not in the log" "$PSI_ANN" "$T/out"
+assert_absent "not in a mail" "$PSI_ANN" "$T/sns-body.log"
+assert_absent "not in awk's arguments" "$PSI_ANN" "$T/awk.log"
+
+echo "== 34. The recipe delivers psi.env and never damages the one in place"
+reset_fixture
+PSI_FIXTURE=$FIX/ssm/_mac-block-tracker_psi
+printf '%s' "$PSI_ANN" >"$PSI_FIXTURE"
+apply_recipe
+assert_eq "new file: exit 0" 0 "$rc"
+assert_eq "new file: holds the psi" "TRACKER_PSI=$PSI_ANN" "$(cat "$T/etc/psi.env" 2>/dev/null)"
+assert_eq "new file: mode 0640" 640 "$(stat -c %a "$T/etc/psi.env" 2>/dev/null)"
+assert_contains "new file: owned by root, readable by the tracker's group" \
+  "sudo install -m 0640 -o root -g mac-block-tracker " "$T/sudo.log"
+apply_recipe
+assert_contains "same value: nothing to do" "gate satisfied" "$T/out"
+printf '%s' "$PSI_OTHER" >"$PSI_FIXTURE"
+apply_recipe
+assert_eq "changed in SSM: updated" "TRACKER_PSI=$PSI_OTHER" "$(cat "$T/etc/psi.env")"
+mv "$PSI_FIXTURE" "$T/psi.bak"
+apply_recipe
+assert_eq "no grant: exit 0" 0 "$rc"
+assert_contains "no grant, file in place: gate satisfied" "gate satisfied" "$T/out"
+assert_eq "no grant: file unchanged" "TRACKER_PSI=$PSI_OTHER" "$(cat "$T/etc/psi.env")"
+printf 'not-a-uuid-s3cr3t' >"$PSI_FIXTURE"
+apply_recipe
+assert_eq "malformed in SSM: the apply fails" 1 "$rc"
+assert_eq "malformed in SSM: file unchanged" "TRACKER_PSI=$PSI_OTHER" "$(cat "$T/etc/psi.env")"
+assert_absent "value not in sudo's arguments" "$PSI_ANN" "$T/sudo.log"
+reset_fixture
+apply_recipe
+assert_eq "no grant, no file: exit 0" 0 "$rc"
+assert_eq "no grant, no file: nothing written" "" "$(ls -A "$T/etc")"
 
 echo
 echo "passed=$pass failed=$fail"

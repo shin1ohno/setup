@@ -11,8 +11,12 @@ Group=mac-block-tracker
 # (home-monitor mac-block-tracker.tf). No leading '-': without the credential
 # the unit fails visibly instead of passing every run as a no-op.
 EnvironmentFile=/etc/mac-block-tracker/aws.env
-# AirPlay `pi` and model of ann's Mac, read over unicast mDNS on 2026-10-02.
-Environment=TRACKER_PI=422abf2b-9844-4e5a-a113-18c5a484d5e7
+# TRACKER_PSI, the AirPlay psi of ann's Mac (SSM /mac-block-tracker/psi). The
+# value is private and this repository is public, so it is never written here.
+# The leading '-' lets the script start without the file: it then fails and
+# mails, while a unit that cannot load its environment fails without a mail.
+EnvironmentFile=-/etc/mac-block-tracker/psi.env
+# AirPlay model of ann's Mac, read over unicast mDNS on 2026-12-20.
 Environment=TRACKER_MODEL=Mac15,12
 Environment=HOME=/var/lib/mac-block-tracker
 StateDirectory=mac-block-tracker

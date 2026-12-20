@@ -2,6 +2,8 @@
 
 **Status**: Accepted (2026-05-07、Phase A 実装完了)
 
+**Amendment (2026-12-20, role split phase 5)**: machine-to-role binding now lives in the fleet inventory (SSM `/host-registry/inventory`, activated by `fleet/pin.json`), not in setup's entry recipes or `hosts.json`.
+
 ## Context
 
 ADR 0001 / 0002 で「2 リポ分割を維持、コード含む第 3 リポも却下」と決定したが、両リポにまたがる暗黙契約 (host registry: hostname → SSH key SSM path / IAM principal / LXC spec) が事故源として残る。Phase A round-table 2026-05-07 で配送方式を再検討。

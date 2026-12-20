@@ -12,7 +12,8 @@ class LauncherRecipe
 
   def initialize(home, root, env)
     @home, @root, @env = home, root, env
-    @node = { profile: { label: "work-pro", hostname: "fixture" }, hw: { machine: "x86_64" },
+    # A work host that stays on Python: this harness reads the Python launcher.
+    @node = { profile: { label: "work-claude", hostname: "fixture" }, hw: { machine: "x86_64" },
               setup: { user: "shin1ohno", home: home, group: "fixture" } }
     @node.define_singleton_method(:reverse_merge!) { |values| merge!(values) }
     @files = {}

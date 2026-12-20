@@ -15,18 +15,18 @@ The cookbook being changed dictates where dry-run runs. Detect autonomously — 
 1. List the changed cookbook(s): `git diff --name-only HEAD | grep -oE '^cookbooks/[^/]+/' | sort -u`
 2. For each changed cookbook `<name>`, search for include sites in entry recipes:
    ```
-   git grep -l "include_cookbook[ \"']<name>[\"']" linux.rb darwin.rb pve/lxc-*.rb
+   git grep -l "include_cookbook[ \"']<name>[\"']" linux.rb darwin.rb roles/
    ```
-3. Map each entry recipe to a dry-run target:
+3. Map each include site to a dry-run target:
    - `linux.rb` / `darwin.rb` → run **locally**: `./bin/mitamae local linux.rb --dry-run` (or `darwin.rb` on macOS)
-   - `pve/lxc-<ct-name>.rb` → run **on the LXC** via PVE host (root login is available; no operator intervention needed):
+   - a role under `roles/<role>/` → pick a machine that holds it (`bin/fleet-plan table`) and run **on that machine** via the PVE host (root login is available; no operator intervention needed). `bin/fleet-apply` applies only commits on `origin/main`, so for an unmerged change use the single-cookbook dry run in the CT:
      ```
-     vmid=$(ssh root@192.168.1.10 "pct list | awk '\$3==\"<ct-name>\" {print \$1}'")
-     ssh root@192.168.1.10 "pct exec $vmid -- bash -lc 'cd /root/setup && ./bin/mitamae local pve/lxc-<ct-name>.rb --dry-run 2>&1'"
+     ssh root@192.168.1.10 "pct exec <vmid> -- bash -lc 'cd /root/setup && COOKBOOK=<name> ./bin/mitamae local test-cookbook.rb --dry-run 2>&1'"
      ```
+     The CT's checkout must hold the change under test. For a merged commit: `ssh root@192.168.1.10 'cd /root/ManagedProjects/setup && bin/fleet-apply --dry-run <key>'`.
 4. If a cookbook is included by both system-role and LXC entry recipes, prefer the LXC dry-run — the LXC environment is closer to production for service cookbooks. If multiple LXCs include the same cookbook, run on the first one alphabetically (one representative is enough; the cookbook code path is identical).
 
-PVE host is `192.168.1.10` (constant — `home-monitor` repo's CLAUDE.md references this). All `pve/lxc-*.rb` recipes are checked out at `/root/setup` inside their target LXC by the auto-mitamae provisioning chain.
+PVE host is `192.168.1.10` (constant — `home-monitor` repo's CLAUDE.md references this). The repository is checked out at `/root/setup` inside each pushed LXC by the auto-mitamae provisioning chain.
 
 **Do NOT ask the operator to run mitamae for you.** SSH access to root@192.168.1.10 is the assumed environment for this agent. If SSH fails, report the failure and stop — do not fall back to asking.
 
@@ -65,7 +65,7 @@ If errors exist in the cookbook being modified, suggest fixes. Ignore errors unr
 ## Report format
 
 - Status: pass / fail
-- Target: `linux.rb` (local) | `pve/lxc-<name>.rb` (CT <vmid> on 192.168.1.10) | both
+- Target: `linux.rb` (local) | `<key>` (CT <vmid> on 192.168.1.10) | both
 - Blast radius: N added / N changed / N removed (flag destructive ops)
 - Idempotency: pass / fail (list non-idempotent resources if any)
 - Ordering issues: (list or "none")

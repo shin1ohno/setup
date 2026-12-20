@@ -106,7 +106,8 @@ def assume_role(base, role_arn, session_name, *, region, duration=SESSION_SECOND
         with opener(request, timeout=timeout) as response:
             raw = response.read()
     except urllib.error.HTTPError as error:
-        code = _sts_error_code(error.read() or b"")
+        with error:
+            code = _sts_error_code(error.read() or b"")
         if code in {"ExpiredToken", "InvalidClientTokenId", "SignatureDoesNotMatch"}:
             raise CredentialError("credentials_expired", f"{code} assuming {role_arn}") from None
         raise CredentialError("denied", f"{code or error.code} assuming {role_arn} as {session_name}") from None

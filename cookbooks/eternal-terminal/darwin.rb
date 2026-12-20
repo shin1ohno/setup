@@ -7,42 +7,98 @@
 # MisterTea/EternalTerminal does not publish prebuilt binaries on its
 # GitHub releases (assets is empty on every recent tag). mise's github
 # backend (and the deprecated ubi backend) both fail with
-# "No matching asset found for platform macos-arm64". The brew formula
-# via the official MisterTea/et tap is the only stable darwin install
-# path — keep it.
+# "No matching asset found for platform macos-arm64". Homebrew is the darwin
+# install path, from homebrew/core's `et` formula: it carries 7.1.1 with
+# bottles for Apple Silicon (sequoia and later), while the MisterTea/et tap this
+# cookbook used before stopped at 7.0.0 (both checked 2026-12-20). The full
+# name pins homebrew/core while the old tap, which also has an `et`, is still
+# tapped.
 execute "brew install eternal-terminal" do
   user node[:setup][:user]
-  command "brew install MisterTea/et/et"
+  command "brew install --formula homebrew/core/et"
   not_if { brew_formula?("et") }
+end
+
+# Oldest et release this cookbook leaves in place. 7.1.0 fixed etserver's
+# pre-authentication and privilege-escalation flaws (#784) and 7.1.1 fixed its
+# crashes (#903, #908); etserver runs as root and listens on 2022. Keep in sync
+# with linux.rb.
+et_min_version = "7.1.1"
+et_opt = "#{node[:homebrew][:prefix]}/opt/et"
+# The keg's install receipt names the tap it came from.
+et_from_core = "grep -Eq '\"tap\": *\"homebrew/core\"' #{et_opt}/INSTALL_RECEIPT.json"
+# The opt link points at Cellar/et/<version>[_<revision>]; `sort -V` picks the
+# lower of it and the minimum (macOS's BSD sort 2.3-Apple has -V, and ranks
+# 7.1.1 below 7.1.1_1 as GNU sort does).
+et_below_min = "test -f #{et_opt}/INSTALL_RECEIPT.json && v=$(basename \"$(readlink #{et_opt})\") && " \
+               "[ \"$(printf '%s\\n%s\\n' \"$v\" #{et_min_version} | sort -V | head -n 1)\" != #{et_min_version} ]"
+
+# Upgrade an installed et older than et_min_version; leave 7.1.1 or later alone,
+# whichever tap it came from. A homebrew/core keg upgrades in place. A keg from
+# another tap has to go first, because brew installs one keg per formula name;
+# the fetch first keeps the window without an etserver binary to the
+# uninstall and the install of downloaded bottles. `brew uninstall --force et`
+# removes every keg in Cellar/et and finds them by the rack's directory name,
+# without loading the old tap's formula (Library/Homebrew/formulary/paths.rb
+# to_rack, cli/named_args.rb resolve_kegs), so the untrusted tap cannot block
+# it. The reload restarts etserver, which drops every live et connection on
+# this Mac (see linux.rb for what happens to the sessions behind them).
+execute "upgrade et to #{et_min_version} or later from homebrew/core" do
+  user node[:setup][:user]
+  command <<~BASH
+    if #{et_from_core}; then
+      brew upgrade --formula homebrew/core/et
+    else
+      brew fetch --formula --deps homebrew/core/et &&
+        brew uninstall --formula --force et &&
+        brew install --formula homebrew/core/et
+    fi
+  BASH
+  only_if et_below_min
+  # Immediately, not delayed: see the restart in linux.rb.
+  notifies :run, "execute[reload etserver daemon]", :immediately
+end
+
+# Nothing else comes from the MisterTea/et tap. Untap it once et comes from
+# homebrew/core, so `brew update` stops fetching it and `brew doctor` stops
+# flagging it as untrusted.
+execute "untap MisterTea/et" do
+  user node[:setup][:user]
+  command "brew untap mistertea/et"
+  only_if "#{et_from_core} && brew tap | grep -qx mistertea/et"
 end
 
 # --- et runtime dependencies (issue #1178) ---------------------------------
 #
 # etserver/etterminal link against #{prefix}/opt/<dep>/lib/*.dylib for every
-# runtime `depends_on` of the MisterTea/et formula. The guard above only checks
+# runtime `depends_on` of the et formula. The install guard above only checks
 # the et formula itself, so a host where a dependency disappeared out from
 # under et stays dead: etserver aborts in dyld (`launchctl print` shows
 # OS_REASON_DYLD) and et-watchdog's kickstart just repeats the same abort.
 # dyld reports only the FIRST missing library, so on mini libsodium surfaced at
 # the 2026-11-09 reboot and libcurl only after libsodium came back (11-23).
 #
-# The removal path is `brew autoremove` while the MisterTea/et tap is
-# untrusted: brew refuses to load et's formula (`brew deps MisterTea/et/et`
-# fails with "untrusted tap"), cannot see its dependencies, and treats every
-# one that is installed only as a dependency as an orphan. So each dependency
-# is (1) installed when missing and (2) marked installed-on-request with
-# `brew tab`, which takes it out of autoremove's reach. Transitive deps (curl's
-# own libraries) stay protected through their homebrew/core parents.
+# The removal path was `brew autoremove` while et came from the untrusted
+# MisterTea/et tap: brew refused to load its formula (`brew deps
+# MisterTea/et/et` failed with "untrusted tap"), could not see its
+# dependencies, and treated every one installed only as a dependency as an
+# orphan. homebrew/core's formula loads, so autoremove sees these dependencies
+# again; the two resources stay because the dyld abort is silent, and they
+# cost nothing once the dependencies are in place. Each dependency is (1)
+# installed when missing and (2) marked installed-on-request with `brew tab`,
+# which takes it out of autoremove's reach. Transitive deps stay protected
+# through their homebrew/core parents.
 #
 # Keep this list in sync with the non-:build `depends_on` lines of
-# #{prefix}/Library/Taps/mistertea/homebrew-et/et.rb (et 7.0.0_2 at tap 5401b93;
-# the same five are what `otool -L etserver` references in et 6.2.11_2).
+# homebrew/core's Formula/e/et.rb outside its on_linux block (et 7.1.1_1).
+# Against the old tap formula it drops curl and moves openssl@3 to openssl@4.
+# Dependencies the old tap keg needed (curl, openssl@3) are left installed.
 #
 # Guards read the opt link and its INSTALL_RECEIPT.json rather than the
 # brew-cache predicate, which is a snapshot from the start of the run. If an
 # installed dependency ever ships a different soname, et itself needs a rebuild
-# (`brew reinstall MisterTea/et/et`) — that is a separate failure, not this one.
-%w[abseil curl libsodium openssl@3 protobuf].each do |dep|
+# (`brew reinstall et`) — that is a separate failure, not this one.
+%w[abseil libsodium openssl@4 protobuf].each do |dep|
   dep_opt = "#{node[:homebrew][:prefix]}/opt/#{dep}"
 
   execute "brew install #{dep} (et runtime dependency)" do

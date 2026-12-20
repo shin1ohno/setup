@@ -157,7 +157,7 @@ Origin: 2026-05-09 `OnUnitActiveSec=60s` on `Type=oneshot` shipped `active` but 
 Pause → validate → resume:
 
 1. **Pause** the orchestrator on the host that runs it (the monitoring LXC; reach via the PVE host): move its cron file aside — `pct exec <monitoring-ct> -- mv /etc/cron.d/auto-mitamae-orchestrator /root/PAUSED.cron`. Confirm no `mitamae-runner` is mid-run first.
-2. **Apply to the canary only**: get the change onto the canary's `/root/setup` (scp + `pct push`, or checkout the branch) and run `./bin/mitamae local pve/lxc-<name>.rb` inside the CT. The canary host is flagged `canary: true` in the orchestrator's `hosts.json`.
+2. **Apply to the canary only**: get the change onto the canary's `/root/setup` (scp + `pct push`, or checkout the branch) and run `COOKBOOK=<name> ./bin/mitamae local test-cookbook.rb` inside the CT (`bin/fleet-apply <key>` applies only commits on `origin/main`). The canary is the machine with `ring: canary` in the fleet inventory.
 3. **Verify FUNCTIONALLY** (not `systemctl is-active`): e.g. `elastic-agent status` HEALTHY + ES doc-count advancing.
 4. **Merge the cookbook PR to `main` FIRST, then resume** (restore the cron file). The orchestrator pulls from `origin/main`, so resuming before merge reverts the canary too. After resume, trigger one immediate cycle (run `drift-checker.sh` then `orchestrator.sh`) for fast rollout instead of waiting for the 5-min cron — the canary gate (canary applies first, fleet only if it succeeds) protects the rest of the fleet.
 

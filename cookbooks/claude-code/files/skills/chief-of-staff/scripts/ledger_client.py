@@ -63,6 +63,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+import weakref
 
 import ledger_model as model
 
@@ -297,6 +298,8 @@ class RemoteLedger:
                     body = json.loads(error.read() or b"{}")
                 except ValueError:
                     body = {}
+                finally:
+                    error.close()
                 raise _error_for(error.code, body if isinstance(body, dict) else {}) from None
             except (urllib.error.URLError, OSError, ValueError) as error:
                 raise model.Unavailable("network", type(error).__name__) from None
@@ -543,6 +546,7 @@ def open_inproc(config):
 
     remote = RemoteLedger(config, _Static(credentials), opener=opener)
     remote.store = store
+    weakref.finalize(remote, store.close)   # no caller closes a client; the real one holds nothing open
     return remote
 
 
@@ -606,6 +610,7 @@ class RemoteBlobStore:
             with self.transfer(request, timeout=self.timeout) as response:
                 return _read_limited(response, self.limit + 1)
         except urllib.error.HTTPError as error:
+            error.close()
             if request.get_method() == "GET" and error.code == 404:
                 raise ledger_store.BlobMissing("no blob object " + request.full_url.split("?")[0]) from None
             if error.code == 400:

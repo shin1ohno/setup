@@ -18,6 +18,7 @@
   "secrets": {
     "operator_profile": [
       "/mac-block-tracker/access-key-id",
+      "/mac-block-tracker/psi",
       "/mac-block-tracker/secret-access-key"
     ],
     "own_user": [

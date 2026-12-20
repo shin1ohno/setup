@@ -27,7 +27,7 @@
 #     fails loudly — you must either delete-and-reregister via Hydra admin
 #     API or manually copy the secret into SSM.
 #
-# After running this, `mitamae local pve/lxc-monitoring.rb` on CT 111 will
+# After running this, the next converge of `monitoring` (CT 111) will
 # pick up the credentials from SSM and start the mcp-probe.timer.
 
 set -euo pipefail
@@ -106,5 +106,5 @@ aws ssm put-parameter --name "$SSM_SECRET_PARAM" --type SecureString \
   --value "$SECRET" --overwrite \
   --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null
 
-log "done. Next step: run mitamae on CT 111 to pick up the new credentials:"
-log "  ssh root@$PVE_HOST 'pct exec 111 -- bash -lc \"cd /root/setup && ./bin/mitamae local pve/lxc-monitoring.rb\"'"
+log "done. Next step: converge CT 111 from the PVE host to pick up the new credentials:"
+log "  ssh root@$PVE_HOST 'cd /root/ManagedProjects/setup && bin/fleet-apply monitoring'"
