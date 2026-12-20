@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Version guards of cookbooks/eternal-terminal (linux.rb, darwin.rb).
+# Version guards of cookbooks/eternal-terminal (linux.rb, darwin.rb), and that
+# linux.rb, not darwin.rb, installs the TCP 2022 port guard on every distro
+# (the guard's behaviour is test-port-guard.sh's job).
 #
 # Runs the real mitamae binary in --dry-run against the real recipes, once per
 # scenario, and checks which upgrade resources would run. Each run happens in a
@@ -202,6 +204,8 @@ PAC_WARN='local_ruby_block[warn: eternal-terminal stays below 7.1.1]'
 RESTART='execute[restart etserver after the et upgrade]'
 MAC_UP='execute[upgrade et to 7.1.1 or later from homebrew/core]'
 MAC_UNTAP='execute[untap MisterTea/et]'
+GUARD_UNIT='execute[install et-port-guard.service]'
+GUARD_RULES='execute[install /etc/et-port-guard.nft]'
 
 # --- apt (debian-et and the Launchpad PPA) ------------------------------------
 L=eternal-terminal::linux
@@ -213,6 +217,8 @@ run apt-7.0.0-candidate-7.1.1 debian $L FAKE_DEB_INSTALLED=7.0.0-trixie1 FAKE_DE
   would_not_run apt-7.0.0-candidate-7.1.1 "$APT_WARN"
 }
 run apt-7.1.1 debian $L FAKE_DEB_INSTALLED=7.1.1-trixie1 FAKE_DEB_CANDIDATE=7.1.1-trixie1 && {
+  would_run apt-7.1.1 "$GUARD_UNIT"
+  would_run apt-7.1.1 "$GUARD_RULES"
   would_not_run apt-7.1.1 "$APT_UP"
   would_not_run apt-7.1.1 "$APT_REFRESH"
   would_not_run apt-7.1.1 "$APT_WARN"
@@ -233,6 +239,8 @@ run apt-absent debian $L FAKE_DEB_INSTALLED= FAKE_DEB_CANDIDATE=7.1.1-trixie1 &&
   would_not_run apt-absent "$APT_WARN"
 }
 run ppa-noble-7.0.0 ubuntu $L FAKE_DEB_INSTALLED=7.0.0-noble1 FAKE_DEB_CANDIDATE=7.1.1-noble1 && {
+  would_run ppa-noble-7.0.0 "$GUARD_UNIT"
+  would_run ppa-noble-7.0.0 "$GUARD_RULES"
   would_run ppa-noble-7.0.0 "$APT_UP"
   would_run ppa-noble-7.0.0 "$RESTART"
 }
@@ -261,6 +269,8 @@ run pac-aur-7.0.0 arch $L FAKE_PAC_OWNER=eternalterminal FAKE_PAC_INSTALLED=7.0.
   would_not_run pac-aur-7.0.0 "$RESTART"
 }
 run pac-7.1.1 arch $L FAKE_PAC_OWNER=eternalterminal FAKE_PAC_INSTALLED=7.1.1-1 FAKE_PAC_SYNC= && {
+  would_run pac-7.1.1 "$GUARD_UNIT"
+  would_run pac-7.1.1 "$GUARD_RULES"
   would_not_run pac-7.1.1 "$PAC_UP"
   would_not_run pac-7.1.1 "$PAC_WARN"
   would_not_run pac-7.1.1 "$RESTART"
@@ -304,6 +314,8 @@ run mac-core-7.1.1 debian $D FAKE_BREW_TAPS=mistertea/et && {
 }
 mac mac-core-7.1.1-untapped homebrew/core 7.1.1_1
 run mac-core-7.1.1-untapped debian $D FAKE_BREW_TAPS= && {
+  would_not_run mac-core-7.1.1-untapped "$GUARD_UNIT"
+  would_not_run mac-core-7.1.1-untapped "$GUARD_RULES"
   would_not_run mac-core-7.1.1-untapped "$MAC_UP"
   would_not_run mac-core-7.1.1-untapped "$MAC_UNTAP"
 }
