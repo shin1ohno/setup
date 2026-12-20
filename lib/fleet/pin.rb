@@ -26,6 +26,11 @@ module ::Fleet
     # Boundary 9 of the self-heal-resolve skill: paths an autonomous pull
     # request may not change (bin/fleet-pin guard-branch).
     GUARDED = [PIN_FILE, ROLES_FILE, "roles/*/role.json", "roles/catalog.json"].freeze
+    # Roles that may become movable before phase 7 of the role split (owner
+    # decision 2026-12-20). No other role reaches mac-block-tracker by address
+    # or name, which is why the others wait. Remove the name once the role is
+    # movable on main and its move is done: the exception has no use after that.
+    MOVABLE_EARLY = %w[mac-block-tracker].freeze
 
     PIN_KEYS = %w[format pin_schema inventory home_monitor_commit inputs pinned_roles_sha256].freeze
     INVENTORY_KEYS = %w[parameter version schema sha256 bytes].freeze
@@ -272,12 +277,12 @@ module ::Fleet
     # one stays immovable and gets no baseline (note B5): either change would let
     # its holders change past holder_problems, which asks the role files of the
     # new tree. Phase 7 of the role split, which makes these roles movable, has to
-    # lift this rule.
+    # lift this rule; MOVABLE_EARLY lifts its first half for the roles it names.
     def self.role_change_problems(old_roles, new_roles)
       was = Resolver.role_index(old_roles)
       now = Resolver.role_index(new_roles)
       fixed = was.keys.sort.select { |n| now[n] && was[n]["movable"] == false }
-      fixed.reject { |n| now[n]["movable"] == false }.map { |n| "role #{n} is pinned as movable: false and becomes movable" } +
+      (fixed - MOVABLE_EARLY).reject { |n| now[n]["movable"] == false }.map { |n| "role #{n} is pinned as movable: false and becomes movable" } +
         fixed.select { |n| now[n]["baseline"] && now[n]["baseline"] != was[n]["baseline"] }.map { |n| "role #{n} is pinned as movable: false and gains a baseline" }
     end
 
