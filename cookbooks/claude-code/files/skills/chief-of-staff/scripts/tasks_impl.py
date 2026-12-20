@@ -3488,6 +3488,7 @@ def run(args, root):
             freeze_launch_request(task, attempt, args.prompt)
             log = task_path(root, task['id']).parent / ('agy-cli-%s.log' % attempt['number'])
             trusted = placement.verified_cos_worktree(attempt['execution_context']['execution_cwd'])
+            attempt['trusted_worktree'] = trusted
             argv = agy.launch_argv(plan['argv'][0], attempt['model'], attempt['effort'], log,
                                    args.prompt, attempt.get('resume_session'), trusted_worktree=trusted)
             # Distinct spelling from the profile branch below, whose expression the placement runner mutates.

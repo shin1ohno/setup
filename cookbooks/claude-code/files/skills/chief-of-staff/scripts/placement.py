@@ -2392,7 +2392,10 @@ def launch_recipe(root, task, attempt, args, helper=False, authorization=None, s
             plan = attempt['default_launch_plan']
             turn = attempt.get('turn_launch_request') or {}
             log = task_dir / ('agy-cli-%s.log' % attempt['number'])
-            trusted = verified_cos_worktree((attempt.get('execution_context') or {}).get('execution_cwd') or task.get('cwd'))
+            if started:
+                trusted = attempt.get('trusted_worktree')
+            else:
+                trusted = verified_cos_worktree((attempt.get('execution_context') or {}).get('execution_cwd') or task.get('cwd'))
             expected_argv = agy.launch_argv(plan['argv'][0], attempt['model'], attempt['effort'], log,
                                             turn.get('prompt'), attempt.get('resume_session'),
                                             trusted_worktree=trusted)
