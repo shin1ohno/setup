@@ -454,10 +454,16 @@ mapfile -t hits < <(awk -F'\t' '$4 == ENVIRON["TRACKER_PSI"] { print $1 }' <<<"$
 # sleeping Mac (or private addressing turned off — ann's hardware MAC is
 # blocked statically in home-monitor). Neither is written.
 candidates=()
+refused_ip="" refused_mac=""
 for ip in "${hits[@]}"; do
   mac=$(mac_of "$ip")
-  valid_mac "$mac" || { log "psi matched at $ip but its MAC is unknown"; continue; }
+  if ! valid_mac "$mac"; then
+    log "psi matched at $ip but its MAC is unknown"
+    refused_ip=${refused_ip:-$ip}
+    continue
+  fi
   if ! locally_administered "$mac"; then
+    refused_ip=$ip refused_mac=$mac
     log "psi matched at $ip but $mac is a hardware MAC (sleep proxy or private address off); ignoring"
     continue
   fi
@@ -476,7 +482,9 @@ slot_on_lan() {
     END { exit !found }' <(scan_targets) -
 }
 
-# What the device that holds the slot MAC does while the tracked psi is missing:
+# Why there is no candidate. The tracked psi answered:
+#   refused     but only from a hardware MAC or a MAC that cannot be read
+# It did not answer, and the device that holds the slot MAC:
 #   changed     it answers AirPlay with another psi
 #   unreadable  it answers AirPlay, but its psi is missing or not a UUID
 #   silent      it is on the LAN and does not answer AirPlay
@@ -506,9 +514,7 @@ observe_slot() {
 if ((${#candidates[@]} == 0)); then
   last_seen=$(cat "$STATE_DIR/last-seen" 2>/dev/null || now)
   [[ -f "$STATE_DIR/last-seen" ]] || now >"$STATE_DIR/last-seen"
-  # A psi that answered, but from a MAC that is never written (a sleep proxy),
-  # is still readable: nothing to report about the slot MAC.
-  ((${#hits[@]} > 0)) || observe_slot
+  if ((${#hits[@]} > 0)); then slot_state=refused; else observe_slot; fi
 
   # Each state counts only while it lasts: leaving it clears its record. The
   # exception is silence between two odd answers. It is no sign that the old
@@ -520,6 +526,24 @@ if ((${#candidates[@]} == 0)); then
   esac
 
   case "$slot_state" in
+    refused)
+      if (( $(now) - last_seen > UNSEEN_ALERT_SECS )); then
+        if [[ -n "$refused_mac" ]]; then
+          refused_why="その端末の MAC（$refused_mac）はハードウェア MAC です。トラッカーはハードウェア MAC を遮断対象に入れないので、追従は止まっています。
+
+次のどちらかです。
+- Mac が眠っていて、HomePod などが代わりに答えている。Mac が起きると追従は再開します
+- Mac の Wi-Fi 設定でプライベートアドレスが切られている。オンに戻すと追従は再開します
+
+ann の Mac のハードウェア MAC は、home-monitor の固定のフィルタで遮断しています。スロットにハードウェア MAC を入れる必要はありません。"
+        else
+          refused_why="その端末の MAC を近隣テーブルから読めないので、追従は止まっています。pro-dev で次を実行し、MAC が出るか確認してください:
+ip neigh show $refused_ip"
+        fi
+        notify_every refused "$UNSEEN_REPEAT_SECS" "mac-block-tracker: ann's Mac answers, but not from a private MAC" "ann の Mac の識別子（AirPlay の psi）は $refused_ip から返っていますが、$refused_why
+
+プライベート MAC での最後の確認: $(date -d "@$last_seen" '+%Y-%m-%d %H:%M %Z')"
+      fi ;;
     changed | unreadable)
       streak=$(( $(read_num "$STATE_DIR/identity-streak") + 1 ))
       printf '%s\n' "$streak" >"$STATE_DIR/identity-streak"
@@ -562,18 +586,20 @@ aws ssm put-parameter --name $SLOT_PARAM --value <Mac の今のアドレス> --o
       fi ;;
   esac
 
-  # The psi did not answer. A host with the same model and a private MAC is
-  # reported, never written: a guest's MacBook Air would look the same.
+  # No private MAC answered with the psi. A host with the same model and a
+  # private MAC is reported, never written: a guest's MacBook Air would look
+  # the same.
   mapfile -t model_hits < <(awk -F'\t' -v m="$TRACKER_MODEL" '$3 == m { print $1 }' <<<"$scan")
   for ip in "${model_hits[@]}"; do
     mac=$(mac_of "$ip")
     valid_mac "$mac" && locally_administered "$mac" && [[ "$mac" != "$slot" ]] || continue
-    log "psi not seen, but $ip ($mac) is a $TRACKER_MODEL with a private MAC; reporting only"
-    [[ "$DRY_RUN" == 1 ]] || notify_once "model-$mac" "mac-block-tracker: unknown $TRACKER_MODEL at $ip" "ann の Mac の psi は見えませんでしたが、同じ機種（$TRACKER_MODEL）の端末が $ip（$mac）にいます。ann の Mac なら手で遮断してください:
+    log "psi not seen at a private MAC, but $ip ($mac) is a $TRACKER_MODEL with a private MAC; reporting only"
+    [[ "$DRY_RUN" == 1 ]] || notify_once "model-$mac" "mac-block-tracker: unknown $TRACKER_MODEL at $ip" "ann の Mac の psi はプライベート MAC の端末からは見えませんでしたが、同じ機種（$TRACKER_MODEL）の端末が $ip（$mac）にいます。ann の Mac なら手で遮断してください:
 aws ssm put-parameter --name $SLOT_PARAM --value $mac --overwrite --profile sh1admn --region $AWS_REGION
 の後に home-monitor で block_mac を targeted apply します。" || log "notify failed"
   done
   case "$slot_state" in
+    refused) log "ann's psi answered, but from no private MAC; the slot stays at $slot" ;;
     changed) log "no psi match; $slot at $slot_ip answers with another psi (seen $streak times; the value is only in the mail)" ;;
     unreadable) log "no psi match; $slot at $slot_ip answers without a readable psi (seen $streak times)" ;;
     silent) log "no psi match; $slot is on the LAN but does not answer AirPlay" ;;
@@ -583,7 +609,7 @@ aws ssm put-parameter --name $SLOT_PARAM --value $mac --overwrite --profile sh1a
 fi
 
 now >"$STATE_DIR/last-seen"
-rm -f "$STATE_DIR/notified-unseen" "$STATE_DIR/notified-silent" "$STATE_DIR/silent-since" "$STATE_DIR/identity-streak"
+rm -f "$STATE_DIR/notified-unseen" "$STATE_DIR/notified-silent" "$STATE_DIR/notified-refused" "$STATE_DIR/silent-since" "$STATE_DIR/identity-streak"
 
 # More than one private MAC for the psi is someone else claiming it: refuse,
 # even when one of them already holds the slot.

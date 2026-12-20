@@ -310,6 +310,7 @@ SUBJ_CHANGED="answers with another psi"
 SUBJ_UNREADABLE="has no readable psi"
 SUBJ_SILENT="on the LAN but cannot be identified"
 SUBJ_ABSENT="not seen, following has stopped"
+SUBJ_REFUSED="answers, but not from a private MAC"
 
 dhcp() { printf '  %d:      %s:  %s%s\n' "$RANDOM" "$1" "$2" "${3:+, $3}" >>"$FIX/dhcp-summary"; }
 
@@ -954,6 +955,50 @@ for i in 0 1 2 3 4; do
   ((i == 2)) && assert_eq "second odd answer: one mail" 1 "$(mails "$SUBJ_CHANGED")"
 done
 assert_eq "third odd answer on the same day: still one mail" 1 "$(wc -l <"$T/sns.log")"
+
+echo "== 50. Only a hardware MAC answers with ann's psi for a day: the mail says so"
+reset_fixture
+HW=58:d3:49:35:21:7e
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$HW"
+run
+assert_no_file "just started: no mail" "$T/sns.log"
+assert_absent "the log does not call the Mac absent" "not on the network" "$T/out"
+run FAKE_NOW_OFFSET=90000
+assert_eq "a day later: one mail" 1 "$(mails "$SUBJ_REFUSED")"
+assert_eq "no other mail" 1 "$(wc -l <"$T/sns.log")"
+assert_contains "names the address and the MAC" "192.168.1.68 から返っていますが、その端末の MAC（$HW）" "$T/sns-body.log"
+assert_absent "does not offer a slot update" "put-parameter" "$T/sns-body.log"
+assert_absent "the psi is not in the mail" "$PSI_ANN" "$T/sns-body.log"
+assert_no_file "no ssh" "$T/ssh-calls.log"
+assert_eq "slot unchanged" "$OLD" "$(slot)"
+run FAKE_NOW_OFFSET=518400
+assert_eq "within the week: not mailed again" 1 "$(mails "$SUBJ_REFUSED")"
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$OLD"
+run FAKE_NOW_OFFSET=518700
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$HW"
+run FAKE_NOW_OFFSET=608400
+assert_eq "a day after the Mac was seen again: a second mail" 2 "$(mails "$SUBJ_REFUSED")"
+
+echo "== 51. ann's psi answers but the MAC cannot be read for a day: the mail does not blame a hardware MAC"
+reset_fixture
+echo $(( $(date +%s) - 90000 )) >"$T/state/last-seen"
+host 192.168.1.68 "$PSI_ANN" Mac15,12
+run
+assert_eq "one mail" 1 "$(mails "$SUBJ_REFUSED")"
+assert_eq "no other mail" 1 "$(wc -l <"$T/sns.log")"
+assert_contains "says how to look it up" "ip neigh show 192.168.1.68" "$T/sns-body.log"
+assert_absent "no hardware MAC claim" "ハードウェア MAC" "$T/sns-body.log"
+assert_absent "the log does not call the Mac absent" "not on the network" "$T/out"
+
+echo "== 52. Another psi, ann's psi from a sleep proxy, another psi: no mail"
+reset_fixture
+host 192.168.1.68 "$PSI_OTHER" Mac15,12 "$OLD"
+run
+host 192.168.1.68 "$PSI_ANN" Mac15,12 "$HW"
+run
+host 192.168.1.68 "$PSI_OTHER" Mac15,12 "$OLD"
+run
+assert_no_file "no mail" "$T/sns.log"
 
 echo
 echo "passed=$pass failed=$fail"
