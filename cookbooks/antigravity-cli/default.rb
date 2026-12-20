@@ -34,7 +34,7 @@ add_profile "antigravity-cli" do
 end
 
 # Owner-only: agy stores MCP OAuth tokens and server credentials under ~/.gemini.
-[gemini_dir, "#{gemini_dir}/config"].each do |dir|
+[gemini_dir, "#{gemini_dir}/config", "#{gemini_dir}/antigravity-cli"].each do |dir|
   directory dir do
     owner node[:setup][:user]
     group node[:setup][:group]
@@ -124,4 +124,26 @@ execute "generate and deploy antigravity mcp_config.json" do
   # work-claude: the overlay is the only writer of this file there (an empty
   # server list), so servers.yml's personal servers never reach it.
   not_if { node.dig(:profile, :label) == "work-claude" }
+end
+
+# Non-destructively merge ~/ManagedProjects/* into trustedWorkspaces while
+# preserving all existing keys and entries, mode 0600, and warning/skipping if
+# the live settings.json is broken JSON. Does not add $HOME.
+settings_script = File.join(File.dirname(__FILE__), "files", "merge_settings.sh")
+settings_path = "#{gemini_dir}/antigravity-cli/settings.json"
+managed_projects_dir = "#{home}/ManagedProjects"
+
+execute "merge and deploy antigravity settings.json" do
+  command <<~CMD.strip
+    bash -c '
+      set -euo pipefail
+      umask 077
+      export PATH="#{home}/.local/share/mise/shims:$PATH"
+      bash #{settings_script} #{settings_path} #{managed_projects_dir} #{settings_path}
+      if [ -f #{settings_path} ]; then
+        chmod 600 #{settings_path}
+      fi
+    '
+  CMD
+  user node[:setup][:user]
 end

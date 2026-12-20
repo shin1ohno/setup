@@ -74,6 +74,11 @@ On `herdr1`, start it through the ledger in this order:
 On `hc`, `launch-command` includes the controller `PATH`, `worker-open
 --hc-session <s> --launch-file <task-dir>/<launch>.json` starts `agy` directly
 via `/usr/bin/env`, then `bind` and `observe` run in order (no `worker-start`).
+When the attempt's `execution_cwd` passes `placement.verified_cos_worktree`
+(a dedicated worktree under `COS_WORK_ROOT` backed by a `~/ManagedProjects/<repo>`
+repository), `launch-command` and `launch_recipe` pass `--settings
+'{"trustedWorkspaces":["<worktree>"]}'` for that session only (never saved to
+disk); unverified directories receive no trust flag.
 On `hc`, `agy` reports OSC 7501 `idle`, `working`, `done`, and `blocked`, exits
 cleanly on `hc kill` with an empty process group, and resumes via
 `--conversation`.

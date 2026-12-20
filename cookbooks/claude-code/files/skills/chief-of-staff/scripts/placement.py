@@ -120,6 +120,27 @@ def codex_repository(cwd, owner_home, *, deadline=None):
             'common_dir': str(common), 'main_root': str(main), 'managed_root': str(managed)}
 
 
+def verified_cos_worktree(cwd, owner_home=None, work_root=None):
+    """Return cwd when it is a verified CoS worktree of a ManagedProjects repo, else None."""
+    if not isinstance(cwd, (str, Path)) or not str(cwd):
+        return None
+    try:
+        cwd_path = Path(cwd)
+        home = Path(owner_home) if owner_home is not None else Path(os.path.expanduser('~'))
+        base = (Path(work_root) if work_root is not None
+                else Path(os.environ.get('COS_WORK_ROOT', '~/.local/share/cos-work')).expanduser()).resolve(strict=True)
+        if not cwd_path.is_absolute() or cwd_path.resolve(strict=True) != cwd_path:
+            return None
+        if not cwd_path.is_relative_to(base) or cwd_path == base:
+            return None
+        facts = codex_repository(cwd_path, home)
+        if facts['root'] == facts['main_root'] or str(cwd_path) != facts['root']:
+            return None
+        return facts['root']
+    except (OSError, ValueError):
+        return None
+
+
 def codex_trust_evidence(cwd, owner_home, profile_config, *, deadline=None):
     """Compare source-owned main/profile trust without adding runtime grants."""
     facts = codex_repository(cwd, owner_home, deadline=deadline)
@@ -2371,8 +2392,13 @@ def launch_recipe(root, task, attempt, args, helper=False, authorization=None, s
             plan = attempt['default_launch_plan']
             turn = attempt.get('turn_launch_request') or {}
             log = task_dir / ('agy-cli-%s.log' % attempt['number'])
+            if started:
+                trusted = attempt.get('trusted_worktree')
+            else:
+                trusted = verified_cos_worktree((attempt.get('execution_context') or {}).get('execution_cwd') or task.get('cwd'))
             expected_argv = agy.launch_argv(plan['argv'][0], attempt['model'], attempt['effort'], log,
-                                            turn.get('prompt'), attempt.get('resume_session'))
+                                            turn.get('prompt'), attempt.get('resume_session'),
+                                            trusted_worktree=trusted)
             expected_env = {key: value for key, value in plan['env_set'].items() if key not in CONTROLLER_ENV}
             if hc:
                 expected_env['PATH'] = os.environ['PATH']
