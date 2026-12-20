@@ -8,7 +8,7 @@
 # mac-block-tracker.timer:
 #
 #   1. ask every address in the DHCP pools for its AirPlay record over unicast
-#      mDNS (dig -p 5353 @<ip>) and pick the host whose `pi` is ann's
+#      mDNS (dig -p 5353 @<ip>) and pick the host whose `psi` is ann's
 #   2. read that host's MAC from the neighbour table; only a locally
 #      administered (private) MAC is ever acted on
 #   3. compare it with the SSM slot that home-monitor builds filters 17/18 from
@@ -21,7 +21,7 @@
 #   5. when it is unchanged, once an hour read the saved config over SFTP and
 #      put 17/18 back on the slot MAC if something else moved them
 #
-# Guard rails: at most MAX_MOVES_PER_DAY rewrites a day; when the pi does not
+# Guard rails: at most MAX_MOVES_PER_DAY rewrites a day; when the psi does not
 # answer, a host with the same model is only reported, never written; a pass
 # that sees no AirPlay host at all fails instead of looking like "Mac away".
 #
@@ -39,7 +39,7 @@
 #
 # Usage: mac-block-tracker.sh            one pass
 #        DRY_RUN=1 mac-block-tracker.sh  find and compare; no router, no SSM write, no mail
-#        mac-block-tracker.sh --probe IP (internal) print "ip<TAB>pi<TAB>model"
+#        mac-block-tracker.sh --probe IP (internal) print "ip<TAB>pi<TAB>model<TAB>psi"
 set -euo pipefail
 
 TRACKER_MODEL="${TRACKER_MODEL:-Mac15,12}"
@@ -70,8 +70,15 @@ export AWS_REGION="${AWS_REGION:-ap-northeast-1}"
 export AWS_PAGER=""
 export AWS_RETRY_MODE="${AWS_RETRY_MODE:-standard}"
 export AWS_MAX_ATTEMPTS="${AWS_MAX_ATTEMPTS:-5}"
+# The tracked Mac's AirPlay psi. It comes from /etc/mac-block-tracker/psi.env
+# and is private: never log it, mail it or pass it as an argument (argv is
+# world-readable in /proc). Exported so awk can read it from the environment.
+export TRACKER_PSI="${TRACKER_PSI:-}"
+TRACKER_PSI=${TRACKER_PSI^^}
+PSI_PARAM="${PSI_PARAM:-/mac-block-tracker/psi}"
 
 MAC_RE='^([0-9a-f]{2}:){5}[0-9a-f]{2}$'
+UUID_RE='^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$'
 USER_PROMPT='> ?$'
 ADMIN_PROMPT='# ?$'
 PASSWORD_PROMPT='[Pp]assword: ?$'
@@ -80,19 +87,22 @@ log() { printf 'mac-block-tracker: %s\n' "$*"; }
 
 # --- mDNS ---------------------------------------------------------------------
 
-# Print "ip<TAB>pi<TAB>model" for a host that answers _airplay._tcp, nothing
-# otherwise. The PTR answer comes from the LAN, so it must look like an
-# instance name before it is passed on, and goes to dig as -q, never as a
-# bare argument dig could read as an option.
+# Print "ip<TAB>pi<TAB>model<TAB>psi" for a host that answers _airplay._tcp,
+# nothing otherwise. Only the psi identifies a device: several Macs of one
+# household return the same pi, and it changes (2026-10 to 2026-12).
+# The PTR answer comes from the LAN, so it must look like an instance name
+# before it is passed on, and goes to dig as -q, never as a bare argument dig
+# could read as an option.
 probe_one() {
-  local ip=$1 inst txt pi model
+  local ip=$1 inst txt pi model psi
   inst=$(dig +time=1 +tries=1 +short -p 5353 "@$ip" -q _airplay._tcp.local -t PTR 2>/dev/null \
     | grep -v '^;' | head -n 1) || true
   [[ "$inst" =~ ^[^-+@[:space:]][^[:space:]]*\._airplay\._tcp\.local\.$ ]] || return 0
   txt=$(dig +time=1 +tries=1 +short -p 5353 "@$ip" -q "$inst" -t TXT 2>/dev/null | grep -v '^;') || true
   pi=$(grep -o '"pi=[^"]*"' <<<"$txt" | head -n 1 | sed -e 's/^"pi=//' -e 's/"$//') || true
   model=$(grep -o '"model=[^"]*"' <<<"$txt" | head -n 1 | sed -e 's/^"model=//' -e 's/"$//') || true
-  printf '%s\t%s\t%s\n' "$ip" "$pi" "$model"
+  psi=$(grep -o '"psi=[^"]*"' <<<"$txt" | head -n 1 | sed -e 's/^"psi=//' -e 's/"$//') || true
+  printf '%s\t%s\t%s\t%s\n' "$ip" "$pi" "$model" "${psi^^}"
 }
 
 if [[ "${1:-}" == "--probe" ]]; then
@@ -100,7 +110,6 @@ if [[ "${1:-}" == "--probe" ]]; then
   exit 0
 fi
 
-: "${TRACKER_PI:?TRACKER_PI is required: the AirPlay pi of the tracked Mac}"
 [[ "$FILTER_SRC" =~ ^[0-9]+$ && "$FILTER_DST" =~ ^[0-9]+$ ]] || { log "FILTER_SRC/FILTER_DST must be numbers"; exit 2; }
 
 scan_targets() {
@@ -395,6 +404,11 @@ else
   OWN_WORK=1
 fi
 
+# Checked here, not at the top, because fail can only mail once the EXIT trap
+# and the state directory exist. Nothing has been contacted yet.
+[[ "$TRACKER_PSI" =~ $UUID_RE ]] \
+  || fail "TRACKER_PSI が未設定か、UUID の形ではありません。pro-dev の /etc/mac-block-tracker/psi.env（元は SSM $PSI_PARAM）を確認してください。"
+
 slot=$(ssm_get "$SLOT_PARAM") || fail_transient "SSM $SLOT_PARAM を読めませんでした"
 valid_mac "$slot" || fail "SSM $SLOT_PARAM の値が MAC ではありません: '$slot'（home-monitor の plan も precondition で止まります）"
 
@@ -413,17 +427,17 @@ fi
 ((hosts > 0)) || fail_transient "mDNS に応答した AirPlay 端末が 0 台でした（${RESCAN_DELAY} 秒後の再スキャンでも 0 台。LAN か dig の不具合。ann の Mac が不在なだけなら HomePod などは応答します）"
 rm -f "$STATE_DIR/transient-streak"
 
-mapfile -t hits < <(awk -F'\t' -v pi="$TRACKER_PI" '$2 == pi { print $1 }' <<<"$scan")
+mapfile -t hits < <(awk -F'\t' '$4 == ENVIRON["TRACKER_PSI"] { print $1 }' <<<"$scan")
 
-# A hardware MAC under the pi is a Bonjour Sleep Proxy answering for the
+# A hardware MAC under the psi is a Bonjour Sleep Proxy answering for the
 # sleeping Mac (or private addressing turned off — ann's hardware MAC is
 # blocked statically in home-monitor). Neither is written.
 candidates=()
 for ip in "${hits[@]}"; do
   mac=$(mac_of "$ip")
-  valid_mac "$mac" || { log "pi matched at $ip but its MAC is unknown"; continue; }
+  valid_mac "$mac" || { log "psi matched at $ip but its MAC is unknown"; continue; }
   if ! locally_administered "$mac"; then
-    log "pi matched at $ip but $mac is a hardware MAC (sleep proxy or private address off); ignoring"
+    log "psi matched at $ip but $mac is a hardware MAC (sleep proxy or private address off); ignoring"
     continue
   fi
   candidates+=("$ip $mac")
@@ -437,31 +451,31 @@ if ((${#candidates[@]} == 0)); then
   # went out every hour instead of every NOTIFY_REPEAT_SECS (observed for the
   # month-long absence that reached 778 hours on 2026-11-28).
   if (( $(now) - last_seen > UNSEEN_ALERT_SECS )) && [[ "$DRY_RUN" != 1 ]]; then
-    notify_once unseen "mac-block-tracker: ann's Mac not seen" "ann の Mac（pi $TRACKER_PI）を $(date -d "@$last_seen" '+%Y-%m-%d %H:%M %Z') から見ていません。電源が切れているだけなら問題ありません。AirPlay 受信を切った場合、MAC が変わっても追従できません。" \
+    notify_once unseen "mac-block-tracker: ann's Mac not seen" "ann の Mac（AirPlay の psi で識別）を $(date -d "@$last_seen" '+%Y-%m-%d %H:%M %Z') から見ていません。電源が切れているだけなら問題ありません。AirPlay 受信を切った場合、MAC が変わっても追従できません。" \
       || log "notify failed"
   fi
-  # The pi did not answer. A host with the same model and a private MAC is
+  # The psi did not answer. A host with the same model and a private MAC is
   # reported, never written: a guest's MacBook Air would look the same.
   mapfile -t model_hits < <(awk -F'\t' -v m="$TRACKER_MODEL" '$3 == m { print $1 }' <<<"$scan")
   for ip in "${model_hits[@]}"; do
     mac=$(mac_of "$ip")
     valid_mac "$mac" && locally_administered "$mac" && [[ "$mac" != "$slot" ]] || continue
-    log "pi not seen, but $ip ($mac) is a $TRACKER_MODEL with a private MAC; reporting only"
-    [[ "$DRY_RUN" == 1 ]] || notify_once "model-$mac" "mac-block-tracker: unknown $TRACKER_MODEL at $ip" "ann の Mac の pi は見えませんでしたが、同じ機種（$TRACKER_MODEL）の端末が $ip（$mac）にいます。ann の Mac なら手で遮断してください:
+    log "psi not seen, but $ip ($mac) is a $TRACKER_MODEL with a private MAC; reporting only"
+    [[ "$DRY_RUN" == 1 ]] || notify_once "model-$mac" "mac-block-tracker: unknown $TRACKER_MODEL at $ip" "ann の Mac の psi は見えませんでしたが、同じ機種（$TRACKER_MODEL）の端末が $ip（$mac）にいます。ann の Mac なら手で遮断してください:
 aws ssm put-parameter --name $SLOT_PARAM --value $mac --overwrite --profile sh1admn --region $AWS_REGION
 の後に home-monitor で block_mac を targeted apply します。" || log "notify failed"
   done
-  log "ann's Mac is not on the network (no pi match among $hosts AirPlay hosts)"
+  log "ann's Mac is not on the network (no psi match among $hosts AirPlay hosts)"
   exit 0
 fi
 
 now >"$STATE_DIR/last-seen"
 rm -f "$STATE_DIR/notified-unseen"
 
-# More than one private MAC for the pi is someone else claiming it: refuse,
+# More than one private MAC for the psi is someone else claiming it: refuse,
 # even when one of them already holds the slot.
 ((${#candidates[@]} == 1)) \
-  || fail "ann の pi が複数の端末から返っています（なりすましの可能性）: ${candidates[*]}"
+  || fail "ann の psi が複数の端末から返っています（なりすましの可能性）: ${candidates[*]}"
 
 ip=${candidates[0]% *}
 mac=${candidates[0]#* }
@@ -520,7 +534,7 @@ now >"$STATE_DIR/last-verify"
 
 notify "mac-block-tracker: ann's Mac moved to $mac" "ann の Mac の MAC が変わったため、遮断対象を更新しました。
 
-旧 MAC: $slot
+旧 MAC: $slot（フィルタ $FILTER_SRC/$FILTER_DST から外れました）
 新 MAC: $mac（$ip、5 分おき 2 回の観測で一致）
 RTX: ethernet filter $FILTER_SRC / $FILTER_DST を書き換えて save 済み（稼働中と保存済みの両方を読み戻して一致を確認）
 SSM: $SLOT_PARAM を更新済み

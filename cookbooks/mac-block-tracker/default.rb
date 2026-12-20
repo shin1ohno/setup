@@ -5,7 +5,7 @@
 # silently stopped matching for two nights).
 #
 # A systemd timer runs files/mac-block-tracker.sh every 5 minutes. It finds the
-# Mac by its AirPlay `pi` over unicast mDNS, and when the Mac's MAC differs
+# Mac by its AirPlay `psi` over unicast mDNS, and when the Mac's MAC differs
 # from the SSM slot /home-monitor/mac-blocks/ann/slot it rewrites rtx-hnd
 # filters 17/18, reads them back, updates the slot and mails
 # home-monitoring-alerts. home-monitor (mac-block-tracker.tf) declares the
@@ -19,6 +19,11 @@
 # way /linear-probe/* is, into /etc/mac-block-tracker/aws.env (root:group
 # 0640). On the unattended auto-mitamae path sh1admn is absent, the gate skips
 # with a warning, and the file already in place is left alone.
+#
+# The psi is delivered the same way, into /etc/mac-block-tracker/psi.env. It is
+# a lasting identifier of a family member's device and this repository is
+# public, so its value must stay out of code, tests and commit messages. After
+# the value in SSM changes, one operator apply of this cookbook picks it up.
 
 detected_hostname = run_command("hostname -s", error: false).stdout.strip
 unless detected_hostname == "pro-dev"
@@ -34,6 +39,10 @@ aws_region   = "ap-northeast-1"
 libexec_dir  = "/usr/local/libexec/mac-block-tracker"
 etc_dir      = "/etc/mac-block-tracker"
 env_path     = "#{etc_dir}/aws.env"
+psi_path     = "#{etc_dir}/psi.env"
+uuid_re      = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+psi_read     = "aws ssm get-parameter --name /mac-block-tracker/psi --with-decryption " \
+               "--query Parameter.Value --output text --profile #{aws_profile} --region #{aws_region}"
 staging_dir  = "#{node[:setup][:root]}/mac-block-tracker"
 
 install_package "dnsutils" do
@@ -57,8 +66,8 @@ end
 
 # #{etc_dir} is 0751: other users may traverse it but not list it, so the
 # operator-user apply can `diff` the 0644 known_hosts inside (the install
-# guard below) while aws.env stays 0640 root:#{tracker_user}. 0750 made that
-# guard fail as non-root and re-install on every operator apply.
+# guard below) while aws.env and psi.env stay 0640 root:#{tracker_user}. 0750
+# made that guard fail as non-root and re-install on every operator apply.
 execute "create #{libexec_dir} and #{etc_dir}" do
   command "sudo install -d -m 0755 -o root -g root #{libexec_dir} && " \
           "sudo install -d -m 0751 -o root -g #{tracker_user} #{etc_dir}"
@@ -68,6 +77,47 @@ end
 execute "set #{etc_dir} mode 0751" do
   command "sudo chmod 0751 #{etc_dir}"
   not_if "test \"$(stat -c %a #{etc_dir})\" = 751"
+end
+
+# --- tracked identifier ---------------------------------------------------------
+
+# psi.env is written before the script is installed, so a script that needs
+# TRACKER_PSI never runs on an operator apply without it.
+#
+# Skip when the file is complete and SSM does not hold another value. A failed
+# SSM read also skips: the unattended path has no grant on this parameter, and
+# it must leave the file as it is. printf is a shell builtin, so the value
+# never appears in a process argument.
+psi_env_current = lambda do
+  run_command(
+    "sudo -n grep -Eqix 'TRACKER_PSI=#{uuid_re}' #{psi_path} || exit 1; " \
+    "PSI=$(#{psi_read} 2>/dev/null) || exit 0; " \
+    "printf 'TRACKER_PSI=%s\\n' \"$PSI\" | sudo -n cmp -s - #{psi_path}",
+    error: false,
+  ).exit_status == 0
+end
+
+require_external_auth(
+  tool_name: "AWS SSM access for /mac-block-tracker/psi (profile=#{aws_profile}, region=#{aws_region})",
+  check_command: "aws ssm get-parameter --name /mac-block-tracker/psi --with-decryption " \
+                 "--query Parameter.Name --output text --profile #{aws_profile} --region #{aws_region} >/dev/null 2>&1",
+  instructions: "The #{aws_profile} profile must be able to read /mac-block-tracker/psi " \
+                "(SecureString, the AirPlay psi of the tracked Mac). Then press Enter to retry.",
+  skip_if: psi_env_current,
+) do
+  # No `user`, for the same reason as aws.env below.
+  execute "generate #{psi_path}" do
+    command <<~SH
+      set -e
+      umask 077
+      tmp=$(mktemp)
+      trap 'rm -f "$tmp"' EXIT
+      PSI=$(#{psi_read})
+      printf 'TRACKER_PSI=%s\\n' "$PSI" >"$tmp"
+      grep -Eqix 'TRACKER_PSI=#{uuid_re}' "$tmp" && test "$(wc -l <"$tmp")" = 1 || { echo "/mac-block-tracker/psi is not a UUID" >&2; exit 1; }
+      sudo install -m 0640 -o root -g #{tracker_user} "$tmp" #{psi_path}
+    SH
+  end
 end
 
 # --- script ---------------------------------------------------------------------

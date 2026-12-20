@@ -804,18 +804,18 @@
   `/ssh-keys/orchestrator/public` and `/ssh-keys/break-glass/public` on the
   shared user (every LXC's auto-mitamae-target reads those two).
 
-## mac-block-tracker holds the router's shared admin password and trusts a spoofable pi (Medium)
+## mac-block-tracker holds the router's shared admin password and trusts a spoofable psi (Medium)
 
 - **Failure class**: `cookbooks/mac-block-tracker` runs unattended on pro-dev
   with an IAM key that reads `/rtx-routers/hnd/admin_password`, i.e. full
-  control of rtx-hnd, and it decides what to write from an AirPlay `pi` that
+  control of rtx-hnd, and it decides what to write from an AirPlay `psi` that
   any LAN device can claim. The 2026-10-02 adversarial review's three blockers
   (router key left behind on the fallback path, password sent without waiting
   for `Password:`, TOFU host key) are fixed, and the write path now needs the
   ip/MAC pair in the router's DHCP table, two consecutive sightings, a reject
   pair on 17/18 and at most 3 moves a day. What remains: (1) a device that
   changes its own MAC to a family member's private MAC and answers with ann's
-  pi can still get that MAC blocked at night (mail on every move is the only
+  psi can still get that MAC blocked at night (mail on every move is the only
   signal); (2) the admin password is the router's single shared one, so the
   key is as strong as full router control; (3) a unit-level failure before
   the script runs (missing `aws.env`, ExecStart error) is not mailed, only
