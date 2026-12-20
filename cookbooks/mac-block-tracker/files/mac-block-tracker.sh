@@ -510,9 +510,14 @@ if ((${#candidates[@]} == 0)); then
   # is still readable: nothing to report about the slot MAC.
   ((${#hits[@]} > 0)) || observe_slot
 
-  # Each state counts only while it lasts: leaving it clears its record.
+  # Each state counts only while it lasts: leaving it clears its record. The
+  # exception is silence between two odd answers. It is no sign that the old
+  # psi is back, and a Mac that naps would otherwise never be reported.
   [[ "$slot_state" == silent ]] || rm -f "$STATE_DIR/silent-since"
-  [[ "$slot_state" == changed || "$slot_state" == unreadable ]] || rm -f "$STATE_DIR/identity-streak"
+  case "$slot_state" in
+    changed | unreadable | silent) ;;
+    *) rm -f "$STATE_DIR/identity-streak" ;;
+  esac
 
   case "$slot_state" in
     changed | unreadable)
@@ -569,8 +574,8 @@ aws ssm put-parameter --name $SLOT_PARAM --value $mac --overwrite --profile sh1a
 の後に home-monitor で block_mac を targeted apply します。" || log "notify failed"
   done
   case "$slot_state" in
-    changed) log "no psi match; $slot at $slot_ip answers with another psi ($streak in a row; the value is only in the mail)" ;;
-    unreadable) log "no psi match; $slot at $slot_ip answers without a readable psi ($streak in a row)" ;;
+    changed) log "no psi match; $slot at $slot_ip answers with another psi (seen $streak times; the value is only in the mail)" ;;
+    unreadable) log "no psi match; $slot at $slot_ip answers without a readable psi (seen $streak times)" ;;
     silent) log "no psi match; $slot is on the LAN but does not answer AirPlay" ;;
     absent) log "ann's Mac is not on the network (no psi match among $hosts AirPlay hosts)" ;;
   esac

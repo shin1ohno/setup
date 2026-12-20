@@ -940,6 +940,21 @@ assert_eq "SNS down: exit 0" 0 "$rc"
 run
 assert_eq "SNS back: one mail" 1 "$(mails "$SUBJ_ABSENT")"
 
+echo "== 49. Another psi and silence in turn: mailed at the second odd answer, then once a day"
+reset_fixture
+for i in 0 1 2 3 4; do
+  if ((i % 2)); then
+    mv "$FIX/mdns/192.168.1.68.psi" "$T/psi.bak"
+    neigh 192.168.1.68 "$OLD" STALE
+  else
+    host 192.168.1.68 "$PSI_OTHER" Mac15,12 "$OLD"
+  fi
+  run FAKE_NOW_OFFSET=$((i * 7200))
+  ((i == 1)) && assert_no_file "one odd answer and silence: no mail" "$T/sns.log"
+  ((i == 2)) && assert_eq "second odd answer: one mail" 1 "$(mails "$SUBJ_CHANGED")"
+done
+assert_eq "third odd answer on the same day: still one mail" 1 "$(wc -l <"$T/sns.log")"
+
 echo
 echo "passed=$pass failed=$fail"
 ((fail == 0))
