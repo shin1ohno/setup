@@ -56,6 +56,14 @@
     "reason": "The test expects the last flock of the process to be the shared one on the ledger lock. On this backend the client also locks its own cache file, exclusively. The ledger lock itself is still taken shared."
   },
   {
+    "test": "test_prune.TreeRemovalTest.test_a_killed_removal_is_finished_by_the_next_run",
+    "reason": "The fixture's task has no owner and the test compares the bytes of task.json before and after. The service refuses a task without an owner, so the runner registers it under a made-up one, and prune.py brings the export up to that record before it removes a tree."
+  },
+  {
+    "test": "test_prune.WorkerTreeTest.test_aged_trees_go_though_records_cite_them_and_nothing_is_copied",
+    "reason": "The fixture's task has no owner and the test compares the bytes of task.json before and after. The service refuses a task without an owner, so the runner registers it under a made-up one, and prune.py brings the export up to that record before it removes a tree."
+  },
+  {
     "test": "test_quota.NewTaskOriginTest.test_new_action_refuses_a_journal_with_missing_task_history",
     "reason": "The test deletes task.json and expects the history to be missing. On this backend the service still has the record, so the command exports it again and goes on."
   },
