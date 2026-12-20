@@ -3,6 +3,7 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "workspace",
   "cardinality": "n",
   "movable": false,
   "order": 100,
@@ -47,6 +48,15 @@
     "agent_tags": [
       "dev-workstation"
     ]
+  },
+  "state": {
+    "location": [
+      "/home",
+      "/mnt/data/workspace"
+    ],
+    "backup": "s3",
+    "restore": "Converge the rebuilt machine, then copy the directories back from S3 before anyone signs in. The copy leaves out private keys and credential files (.ssh, .aws, .gnupg, .config); the operator places those again.",
+    "restore_tested": null
   },
   "secrets": {
     "fleet": [

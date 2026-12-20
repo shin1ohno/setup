@@ -13,7 +13,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "service"
     },
     "consent-app": {
       "cardinality": "1",
@@ -24,7 +25,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "sensitive"
     },
     "cos-ledger-client": {
       "cardinality": "n",
@@ -32,7 +34,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "workspace"
     },
     "dev-workstation": {
       "cardinality": "n",
@@ -63,7 +66,8 @@
       },
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "workspace"
     },
     "dns-resolver": {
       "cardinality": "1",
@@ -77,7 +81,8 @@
           "port": 53,
           "service": "dns"
         }
-      ]
+      ],
+      "trust": "service"
     },
     "dns-watchdog": {
       "cardinality": "1",
@@ -85,7 +90,8 @@
       "params": {},
       "platforms": [
         "pve-host"
-      ]
+      ],
+      "trust": "control"
     },
     "elastic-agent": {
       "baseline": {
@@ -105,7 +111,8 @@
       "platforms": [
         "lxc",
         "pve-host"
-      ]
+      ],
+      "trust": "baseline"
     },
     "elasticsearch-node": {
       "cardinality": "n",
@@ -144,7 +151,8 @@
           "port": 9300,
           "service": "es-transport"
         }
-      ]
+      ],
+      "trust": "service"
     },
     "fleet-orchestrator": {
       "cardinality": "1",
@@ -152,7 +160,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "control"
     },
     "homebridge": {
       "cardinality": "1",
@@ -168,7 +177,8 @@
       },
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "service"
     },
     "hydra-server": {
       "cardinality": "1",
@@ -182,7 +192,8 @@
       },
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "sensitive"
     },
     "kibana": {
       "cardinality": "1",
@@ -193,7 +204,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "service"
     },
     "lxc-base": {
       "baseline": {
@@ -238,7 +250,8 @@
           "probe": "http",
           "service": "node-metrics"
         }
-      ]
+      ],
+      "trust": "baseline"
     },
     "mac-block-tracker": {
       "cardinality": "1",
@@ -246,7 +259,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "sensitive"
     },
     "memory-mirror-client": {
       "cardinality": "n",
@@ -254,7 +268,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "workspace"
     },
     "memory-store": {
       "cardinality": "1",
@@ -262,7 +277,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "service"
     },
     "observability-stack": {
       "cardinality": "1",
@@ -276,7 +292,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "sensitive"
     },
     "obsidian-sync": {
       "cardinality": "1",
@@ -289,7 +306,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "batch"
     },
     "pve-hypervisor": {
       "baseline": {
@@ -340,7 +358,8 @@
           "probe": "http",
           "service": "node-metrics"
         }
-      ]
+      ],
+      "trust": "control"
     },
     "roon-mcp": {
       "cardinality": "1",
@@ -351,7 +370,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "service"
     },
     "roon-server": {
       "cardinality": "1",
@@ -366,7 +386,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "service"
     },
     "s3-backup": {
       "cardinality": "1",
@@ -374,7 +395,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "batch"
     },
     "samba-server": {
       "cardinality": "1",
@@ -387,7 +409,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "service"
     },
     "self-heal-loops": {
       "cardinality": "1",
@@ -395,7 +418,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "workspace"
     },
     "self-heal-observer": {
       "cardinality": "1",
@@ -403,7 +427,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "batch"
     },
     "subnet-router": {
       "cardinality": "1",
@@ -415,7 +440,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "service"
     },
     "weave": {
       "cardinality": "1",
@@ -429,7 +455,8 @@
       "params": {},
       "platforms": [
         "lxc"
-      ]
+      ],
+      "trust": "service"
     }
   }
 }

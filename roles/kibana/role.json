@@ -3,6 +3,7 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "service",
   "cardinality": "1",
   "movable": false,
   "order": 100,
@@ -14,6 +15,14 @@
   ],
   "needs": {
     "nesting": true
+  },
+  "state": {
+    "location": [
+      "es:.kibana*"
+    ],
+    "backup": "es-snapshot",
+    "restore": "Restore the kibana feature state from the newest Elasticsearch snapshot, then converge, which imports the dashboards of the repository again.",
+    "restore_tested": null
   },
   "secrets": {
     "fleet": [

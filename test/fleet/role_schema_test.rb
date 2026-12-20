@@ -36,6 +36,37 @@ FleetTest.check("T4-2 every explicit role but mac-block-tracker is movable: fals
   movable == expected
 end
 
+# Rule H1 of docs/pve-role-placement.md. The list is written out here: a role that
+# should run on the PVE host has to change this test and rule H1 too.
+PVE_HOST_ROLES = %w[dns-watchdog elastic-agent pve-hypervisor].freeze
+def pve_host_roles(roles)
+  roles.select { |_, r| r["platforms"].include?("pve-host") }.keys.sort
+end
+FleetTest.check("H1 only pve-hypervisor, elastic-agent and dns-watchdog may run on the PVE host") do
+  got = pve_host_roles(roles)
+  puts "     H1: roles with platform pve-host: #{got.inspect}, allowed #{PVE_HOST_ROLES.inspect}" unless got == PVE_HOST_ROLES
+  got == PVE_HOST_ROLES
+end
+# The trust class decides which roles may share a machine (rule P1), so the
+# document's table must name each role in its class.
+FleetTest.check("P1 the table of docs/pve-role-placement.md lists every role in the class of its role.json") do
+  rows = File.read("#{ROOT}/docs/pve-role-placement.md").scan(/^\| (#{C::TRUST.join("|")}) \|[^|]*\| ([^|]*) \|$/)
+  doc = rows.map { |t, list| [t, list.split("、").sort] }
+  want = C::TRUST.map { |t| [t, roles.select { |_, r| r["trust"] == t }.keys.sort] }
+  (doc - want).each { |t, l| puts "     P1: the document has #{t}: #{l.inspect}" }
+  (want - doc).each { |t, l| puts "     P1: the role files have #{t}: #{l.inspect}" }
+  doc == want
+end
+
+# Rule O4. Written out here: a role that declares "none" has to change this test too.
+STATELESS = %w[apm-server consent-app cos-ledger-client dns-resolver dns-watchdog elastic-agent fleet-orchestrator lxc-base
+               mac-block-tracker memory-mirror-client roon-mcp s3-backup samba-server self-heal-loops self-heal-observer subnet-router].freeze
+FleetTest.check("O4 only the roles listed here declare state none") do
+  got = roles.select { |_, r| r["state"] == "none" }.keys.sort
+  puts "     O4: added #{(got - STATELESS).inspect}, removed #{(STATELESS - got).inspect}" unless got == STATELESS
+  got == STATELESS
+end
+
 # One negative case: a deep copy of role `name`, edited by the block, must be
 # refused with an error that contains `expect`.
 def refused(roles, names, name, expect)
@@ -75,6 +106,44 @@ FleetTest.check("T4-2 a non-integer order is refused") do
 end
 FleetTest.check("T4-2 a missing order is refused") do
   refused(roles, names, "homebridge", "missing key order") { |r| r.delete("order") }
+end
+FleetTest.check("P1 a role without trust is refused") do
+  refused(roles, names, "homebridge", "missing key trust") { |r| r.delete("trust") }
+end
+FleetTest.check("P1 an unknown trust class is refused") do
+  refused(roles, names, "homebridge", "trust must be one of") { |r| r["trust"] = "trusted" }
+end
+FleetTest.check("P1 trust baseline on a role without a baseline is refused") do
+  refused(roles, names, "homebridge", "trust baseline needs a baseline key") { |r| r["trust"] = "baseline" }
+end
+FleetTest.check("O4 a role without state is refused") do
+  refused(roles, names, "homebridge", "missing key state") { |r| r.delete("state") }
+end
+FleetTest.check("O4 a state that lacks a key, has an extra one or is another word is refused") do
+  want = "state must be \"none\" or exactly"
+  refused(roles, names, "homebridge", want) { |r| r["state"].delete("restore_tested") } &&
+    refused(roles, names, "homebridge", want) { |r| r["state"]["owner"] = "x" } &&
+    refused(roles, names, "homebridge", want) { |r| r["state"] = "unknown" } &&
+    refused(roles, names, "homebridge", want) { |r| r["state"] = nil }
+end
+FleetTest.check("O4 a state with no location, an unknown backup or empty restore steps is refused") do
+  refused(roles, names, "homebridge", "state.location must be") { |r| r["state"]["location"] = [] } &&
+    refused(roles, names, "homebridge", "state.location must be") { |r| r["state"]["location"] = ["var/lib/x"] } &&
+    refused(roles, names, "homebridge", "state.backup must be one of") { |r| r["state"]["backup"] = "none" } &&
+    refused(roles, names, "homebridge", "state.restore must be") { |r| r["state"]["restore"] = " " }
+end
+FleetTest.check("O4 a backup method that cannot hold a location of the role is refused") do
+  refused(roles, names, "hydra-server", "state.backup s3 does not cover rds:hydra") { |r| r["state"]["backup"] = "s3" } &&
+    refused(roles, names, "homebridge", "state.backup rds-snapshot does not cover /var/lib/homebridge") { |r| r["state"]["backup"] = "rds-snapshot" } &&
+    refused(roles, names, "kibana", "state.backup s3 does not cover es:.kibana*") { |r| r["state"]["backup"] = "s3" }
+end
+FleetTest.check("O4 a restore_tested in the future is refused") do
+  refused(roles, names, "homebridge", "state.restore_tested is in the future") { |r| r["state"]["restore_tested"] = "2099-12-31" }
+end
+FleetTest.check("O4 restore_tested takes a real date or null, nothing else") do
+  with = ->(v) { JSON.parse(JSON.generate(roles["homebridge"])).tap { |r| r["state"]["restore_tested"] = v } }
+  C.validate_role("homebridge", with.call("2026-12-20"), names).empty? && C.validate_role("homebridge", with.call(nil), names).empty? &&
+    ["2026-02-30", "2026-12", "yes", "", true].all? { |v| refused(roles, names, "homebridge", "state.restore_tested must be") { |r| r["state"]["restore_tested"] = v } }
 end
 FleetTest.check("T4-2 an unknown param type is refused") do
   refused(roles, names, "lxc-base", "type must be one of") { |r| r["params"]["journald_enabled"]["type"] = "boolean" }
@@ -137,7 +206,7 @@ def shared_path(*platforms)
       name = "role-#{("a".ord + i).chr}"
       FileUtils.mkdir_p("#{dir}/#{name}")
       File.write("#{dir}/#{name}/role.json", JSON.generate(
-        "name" => name, "platforms" => kinds, "cardinality" => "n", "movable" => false, "order" => 100,
+        "name" => name, "platforms" => kinds, "trust" => "service", "state" => "none", "cardinality" => "n", "movable" => false, "order" => 100,
         "params" => { "p" => { "type" => "bool", "node" => "x.y", "required" => false } }
       ))
     end
@@ -172,11 +241,12 @@ FleetTest.check("T4-1 a role.json edited without regenerating fails --check") do
     !st.success? && err.include?("differs from the generated bytes")
   end
 end
-FleetTest.check("T4-1 the catalogue exports inventory_schemas = ACCEPTED_SCHEMAS and no node paths, secrets or order") do
+FleetTest.check("T4-1 the catalogue exports inventory_schemas = ACCEPTED_SCHEMAS and trust, and no node paths, secrets, order or state") do
   cat = JSON.parse(File.read("#{ROOT}/roles/catalog.json"))
   text = File.read("#{ROOT}/roles/catalog.json")
   cat["catalog_schema"] == 1 && cat["inventory_schemas"] == Fleet::Inventory::ACCEPTED_SCHEMAS &&
     !text.include?("\"node\"") && !text.include?("\"secrets\"") && !text.include?("\"order\"") &&
+    !text.include?("\"state\"") && cat["roles"].all? { |n, r| r["trust"] == roles[n]["trust"] } &&
     !cat["roles"]["dev-workstation"]["params"].key?("hostname") && cat["roles"]["elastic-agent"]["params"].key?("tags")
 end
 FleetTest.check("T4-1 the catalogue is key-sorted with one trailing newline") do
@@ -198,6 +268,20 @@ FleetTest.positive_controls(__FILE__, [
   ["make another explicit role movable", [["roles/roon-server/role.json", "\"movable\": false", "\"movable\": true"],
                                           ["roles/catalog.json", "\"roon-server\": {\n      \"cardinality\": \"1\",\n      \"movable\": false",
                                            "\"roon-server\": {\n      \"cardinality\": \"1\",\n      \"movable\": true"]]],
+  ["let samba-server run on the PVE host (H1)", [["roles/samba-server/role.json", "\"platforms\": [\n    \"lxc\"\n  ]", "\"platforms\": [\n    \"lxc\",\n    \"pve-host\"\n  ]"],
+                                                 ["roles/catalog.json", "\"mounts\": [\n          \"/mnt/Media\"\n        ]\n      },\n      \"params\": {},\n      \"platforms\": [\n        \"lxc\"\n      ]",
+                                                  "\"mounts\": [\n          \"/mnt/Media\"\n        ]\n      },\n      \"params\": {},\n      \"platforms\": [\n        \"lxc\",\n        \"pve-host\"\n      ]"]]],
+  ["a role without trust", "roles/samba-server/role.json", "  \"trust\": \"service\",\n", ""],
+  ["move a role to another class without the document", "roles/homebridge/role.json", "\"trust\": \"service\"", "\"trust\": \"batch\""],
+  ["stop requiring trust", fc, "REQUIRED = %w[name platforms trust ", "REQUIRED = %w[name platforms "],
+  ["stop requiring state", fc, "order params state].freeze", "order params].freeze"],
+  ["accept trust baseline anywhere", fc, " if r[\"trust\"] == \"baseline\" && !r.key?(\"baseline\")\n", " if false\n"],
+  ["accept any restore_tested", fc, "unless s[\"restore_tested\"].nil? || date?(s[\"restore_tested\"])", "if false"],
+  ["a stateful role that declares none", "roles/weave/role.json", /"state": \{.*?\n  \}/m, "\"state\": \"none\""],
+  ["accept a backup that does not fit the location", fc, "unless bad.empty?", "if false"],
+  ["accept a restore_tested in the future", fc, "if date?(s[\"restore_tested\"]) && Date.parse(s[\"restore_tested\"]) > Date.today + 1", "if false"],
+  ["accept any backup", fc, "unless BACKUPS.include?(s[\"backup\"])", "if false"],
+  ["export state", fc, "%w[platforms baseline trust cardinality movable provides needs].each", "%w[platforms baseline trust cardinality movable provides needs state].each"],
   ["drop the baseline-needs-movable rule", fc, "        errs << \"\#{where}: a baseline role must be movable: true\" unless r[\"movable\"] == true\n", ""],
   ["accept any baseline key", fc, "if !b.is_a?(Hash) || b.keys != [\"kind\"]", "if !b.is_a?(Hash)"],
   ["accept an integer cardinality", fc, "unless %w[1 n].include?(r[\"cardinality\"])", "unless [1, \"1\", \"n\"].include?(r[\"cardinality\"])"],

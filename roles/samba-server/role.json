@@ -3,6 +3,7 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "service",
   "cardinality": "1",
   "movable": false,
   "order": 100,
@@ -11,5 +12,6 @@
     "mounts": [
       "/mnt/Media"
     ]
-  }
+  },
+  "state": "none"
 }

@@ -3,6 +3,7 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "service",
   "cardinality": "1",
   "movable": false,
   "order": 100,
@@ -26,6 +27,14 @@
     "mounts": [
       "/data/weave"
     ]
+  },
+  "state": {
+    "location": [
+      "/data/weave"
+    ],
+    "backup": "s3",
+    "restore": "Converge, stop the compose project, copy the directory back from S3 with its owners, then start it.",
+    "restore_tested": null
   },
   "secrets": {
     "fleet": [
