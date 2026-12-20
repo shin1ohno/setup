@@ -426,19 +426,31 @@ This repeats every group check on a fresh inventory, changes no terminal or
 layout, and keeps the old record under `restorations`. It refuses any other
 displacement; use group-reconcile for those.
 
-An auto-v1 worker-open that stops before its start intent is journaled returns
-the member to `reserved`. A member already left `creating` that way (every
-later worker-open in the group refuses with `ambiguous member creation intent`)
-is settled by the group's verified creator:
+An auto-v1 worker-open that stops before it calls `hc run` returns the member
+to `reserved`. A start intent it had already journaled is voided by a
+`start_intent_released` lineage entry, and its receipt is renamed to
+`<allocation>.released-<random>.json`. Register the selection again with
+`quota`, then repeat `worker-open`. A member left `creating` without that
+release (every later worker-open in the group refuses with
+`ambiguous member creation intent`) is settled by the group's verified creator:
 
 ```text
 python3 <skill>/scripts/tasks.py group-settle --owner <verified-owner> --hc-session <s> \
   --group-key <full-key> --generation <n> --allocation-id <id> --evidence <absolute-file-under-ledger-root>
 ```
 
-It refuses when a start intent, start record, receipt, native file, terminal or
-tab of that allocation exists, and for any member that is not an auto-v1 hc
-worker, whose creation cannot be ruled out this way.
+`hc run` is reachable only after both the task and the registry record the start
+intent. So a journaled intent that neither record names, with a task lineage
+checkpoint older than it, proves no native call, and group-settle releases it.
+A `start_intent_released` entry is written only before `hc run`, so group-settle
+also finishes an interrupted release or settlement: a record or leftover intent
+file that matches the released receipt hash is void.
+It refuses when a saved record names a start intent that no release covers, when
+the journal holds a start or unknown start, when the intent file differs from its
+journal entry, when a receipt, native file, terminal or tab of that allocation
+exists, and for any member that is not an auto-v1 hc worker. It also refuses a
+member whose worker-open was killed between writing the intent file and
+journaling it: the file then has no journal entry to check it against.
 
 A `worker-open` that the displaced group refused has created nothing. Register
 its same selection file again with `quota`, then repeat `worker-open`.

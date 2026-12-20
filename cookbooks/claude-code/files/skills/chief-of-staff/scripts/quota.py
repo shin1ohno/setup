@@ -820,6 +820,26 @@ def owner_request(receipt_path, controller_owner, action_id):
             'source_sha256': source_digest}
 
 
+_START_IDENTITY = ('task_id', 'attempt', 'nonce', 'allocation_id', 'intent_token_sha256', 'intent_receipt_sha256')
+
+
+def live_lineage_entries(entries):
+    """Drop every start intent that a later release proves never reached `hc run`, with its release.
+
+    A release without a matching earlier intent is kept, so lineage_execution reports it.
+    """
+    live = []
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get('kind') == 'start_intent_released':
+            matched = [item for item in live if isinstance(item, dict) and item.get('kind') == 'start_intent'
+                       and all(item.get(key) == entry.get(key) for key in _START_IDENTITY)]
+            if len(matched) == 1:
+                live.remove(matched[0])
+                continue
+        live.append(entry)
+    return live
+
+
 def lineage_execution(tasks, request_key, action_id, index, *, child=None, parent=None, predecessor=None,
                       verified_unstarted=None):
     """Summarize durable lineage execution; unknown history never proves no prior work."""
@@ -847,6 +867,7 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
     allocation_intents, allocated_shells, reserve_nonces, started_entries = {}, {}, {}, {}
     verified_unstarted = verified_unstarted or {}
     missing = False
+    entries = live_lineage_entries(entries)
     for task in pre_cutover:
         for attempt in task.get('attempts', []):
             number = attempt.get('number')
@@ -914,7 +935,7 @@ def lineage_execution(tasks, request_key, action_id, index, *, child=None, paren
                     or entry.get('nonce') != intent.get('nonce')):
                 missing = True
             allocated_shells[key] = entry
-        elif kind == 'pruned_task':
+        elif kind in {'pruned_task', 'start_intent_released'}:
             missing = True
         else:
             raise ValueError('unknown lineage execution event')
