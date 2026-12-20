@@ -26,6 +26,8 @@ q() { jq -c "$1" "$OUT" 2>/dev/null; }
 
 PROJECTS="$T/home/ManagedProjects"
 mkdir -p "$PROJECTS/alpha" "$PROJECTS/beta" "$PROJECTS/.hidden"
+mkdir -p "$T/symlink-target"
+ln -s "$T/symlink-target" "$PROJECTS/symrepo"
 touch "$PROJECTS/not-a-dir.txt"
 
 EXISTING="$T/existing.json"
@@ -70,7 +72,7 @@ assert_eq "S3 allowNonWorkspaceAccess kept" 'true' "$(q '.allowNonWorkspaceAcces
 assert_eq "S3 trustedWorkspaces merged in order without duplicates" "[\"/manual/approved\",\"$PROJECTS/alpha\",\"$PROJECTS/beta\"]" "$(q '.trustedWorkspaces')"
 assert_eq "S3 HOME not added" 'false' "$(jq -c --arg h "$HOME" '.trustedWorkspaces | index($h) != null' "$OUT" 2>/dev/null)"
 
-echo "== S4 broken JSON or invalid root/trustedWorkspaces does not write output"
+echo "== S4 broken JSON or invalid root/trustedWorkspaces warns and skips (exit 0, no output)"
 for label_and_payload in \
   "syntax:{not valid json" \
   "array:[]" \
@@ -80,11 +82,24 @@ for label_and_payload in \
   printf '%s\n' "$payload" > "$EXISTING"
   cp "$EXISTING" "$T/before.json"
   rc=$(run "$EXISTING" "$PROJECTS")
-  if [[ "$rc" -ne 0 ]]; then ok "S4-$label non-zero exit ($rc)"; else bad "S4-$label exited 0"; fi
+  assert_eq "S4-$label exit 0 (skip without failing apply)" 0 "$rc"
   if [[ ! -e "$OUT" ]]; then ok "S4-$label no output written"; else bad "S4-$label wrote output"; fi
   if cmp -s "$T/before.json" "$EXISTING"; then ok "S4-$label existing untouched"; else bad "S4-$label modified existing"; fi
-  if [[ -s "$T/stderr" ]]; then ok "S4-$label error on stderr"; else bad "S4-$label empty stderr"; fi
+  if [[ -s "$T/stderr" ]]; then ok "S4-$label warning on stderr"; else bad "S4-$label empty stderr"; fi
 done
+
+echo "== S4b empty settings.json is treated as {}"
+: > "$EXISTING"
+rc=$(run "$EXISTING" "$PROJECTS")
+assert_eq "S4b exit 0" 0 "$rc"
+assert_eq "S4b trustedWorkspaces has alpha and beta (no symrepo)" "[\"$PROJECTS/alpha\",\"$PROJECTS/beta\"]" "$(q '.trustedWorkspaces')"
+
+echo "== S4c large settings.json (>256 KiB) does not hit ARG_MAX"
+python3 -c 'import json; print(json.dumps({"big": "x" * 300000, "trustedWorkspaces": []}))' > "$EXISTING"
+rc=$(run "$EXISTING" "$PROJECTS")
+assert_eq "S4c exit 0" 0 "$rc"
+assert_eq "S4c big key preserved" '300000' "$(q '.big | length')"
+assert_eq "S4c trustedWorkspaces merged" "[\"$PROJECTS/alpha\",\"$PROJECTS/beta\"]" "$(q '.trustedWorkspaces')"
 
 echo "== S5 absent ManagedProjects dir keeps existing settings and adds nothing"
 cat > "$EXISTING" <<'EOF'

@@ -127,11 +127,10 @@ execute "generate and deploy antigravity mcp_config.json" do
 end
 
 # Non-destructively merge ~/ManagedProjects/* into trustedWorkspaces while
-# preserving all existing keys and entries, mode 0600, and refusing to write if
+# preserving all existing keys and entries, mode 0600, and warning/skipping if
 # the live settings.json is broken JSON. Does not add $HOME.
 settings_script = File.join(File.dirname(__FILE__), "files", "merge_settings.sh")
 settings_path = "#{gemini_dir}/antigravity-cli/settings.json"
-settings_temp_path = "#{node[:setup][:root]}/generated/antigravity_settings.json"
 managed_projects_dir = "#{home}/ManagedProjects"
 
 execute "merge and deploy antigravity settings.json" do
@@ -140,12 +139,10 @@ execute "merge and deploy antigravity settings.json" do
       set -euo pipefail
       umask 077
       export PATH="#{home}/.local/share/mise/shims:$PATH"
-      bash #{settings_script} #{settings_path} #{managed_projects_dir} #{settings_temp_path}
-      if ! cmp -s #{settings_temp_path} #{settings_path}; then
-        install -m 600 #{settings_temp_path} #{settings_path}
+      bash #{settings_script} #{settings_path} #{managed_projects_dir} #{settings_path}
+      if [ -f #{settings_path} ]; then
+        chmod 600 #{settings_path}
       fi
-      chmod 600 #{settings_path}
-      rm -f #{settings_temp_path}
     '
   CMD
   user node[:setup][:user]
