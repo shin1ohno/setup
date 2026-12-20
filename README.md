@@ -8,7 +8,7 @@ Pick the column that matches the target. Each step assumes you start in the repo
 |---|---|---|---|
 | 0. Prereq | `softwareupdate --install-rosetta` (Apple Silicon)<br>install git via xcode-select | — | fresh PVE 9.x install |
 | 1. Fetch mitamae | `./bin/setup` | `./bin/setup` | `./bin/setup` |
-| 2. Apply | `./bin/mitamae local darwin.rb` | `./bin/mitamae local linux.rb` | `./bin/mitamae local pve/pve-host.rb` |
+| 2. Apply | `./bin/mitamae local darwin.rb` | `./bin/mitamae local linux.rb` | `bin/fleet-apply pve-host` (needs the `pve-bootstrap-ssm` profile) |
 | 3. First-run pauses | AWS CLI auth + sudo password (see [Interactive bootstrap](#interactive-bootstrap-first-time-machine)) | same | AWS CLI auth |
 | 4. Manual extras | install AppStore apps (Twingate etc.) | — | — |
 
@@ -24,16 +24,16 @@ Run `./bin/doctor` before step 2. It is read-only — it changes nothing, locall
 
 ## Entry recipe by host type
 
-Pick the entry recipe that matches the target host. Running the wrong
+Pick the entry recipe or role set that matches the target host. Running the wrong
 one is now a hard failure for `linux.rb` — it refuses to apply inside
 any container — so the right one matters.
 
 | Host type | Example | Entry recipe | What it installs |
 |---|---|---|---|
 | Physical Linux workstation | `pro` (Mac Pro 5,1) | `linux.rb` | Standard roles + physical-hardware cookbooks (arp-flux, bluez, zeroconf, broadcom-wifi, edge-agent) + elastic-agent. MCP servers and Roon are NOT here — they live in their own LXCs |
-| Proxmox VE host | the PVE host that hosts the LXCs | `pve/pve-host.rb` | Minimal hypervisor stack: `pve-host` (bridges + arp-flux), `ssh-keys`, `lxc-core` (node-exporter + auto-mitamae-target), elastic-agent |
-| Developer workstation LXC | `pro-dev` (CT 104), future `*-dev` | `pve/lxc-pro-dev.rb` (delegates to `lxc-dev-workstation` cookbook) | Standard roles minus hardware cookbooks. New dev LXCs follow the same shape — set `node[:lxc_dev][:hostname]` / `:tailscale_ssm_key` and include the cookbook |
-| Service LXC | `lxc-hydra`, `lxc-memory`, `lxc-monitoring`, `lxc-roon`, `lxc-roon-mcp`, `lxc-weave`, `lxc-samba`, `lxc-housekeeping`, `lxc-consent`, `lxc-pro-router`, `lxc-es-0`/`lxc-es-1`/`lxc-es-2` (Elasticsearch cluster), `lxc-kibana`, `lxc-apm-server` | matching `pve/lxc-<service>.rb` | Service-specific (existing). Converged by auto-mitamae; `bin/apply-pve-lxcs <label>` is the recovery path |
+| Proxmox VE host | the PVE host that hosts the LXCs | roles in the fleet inventory (`converge.rb`) | `pve-hypervisor`, `dns-watchdog` and the baselines |
+| Developer workstation LXC | `pro-dev` (CT 104), future `*-dev` | roles in the fleet inventory (`converge.rb`) | `dev-workstation` (the `lxc-dev-workstation` cookbook) and the client roles it holds |
+| Service LXC | `hydra`, `monitoring`, `roon`, `samba`, `kibana`, `es-0`/`es-1`/`es-2`, … (`bin/fleet-plan table`) | roles in the fleet inventory (`converge.rb`) | The roles the machine holds. Converged by auto-mitamae; `bin/fleet-apply <key>` on the PVE host is the recovery path |
 | macOS | `work-pro`, `ohnos-macbook` | `darwin.rb` | macOS dev environment + mac-settings, mac-apps, macism, herdr-app, altserver, gpg-backup, edge-agent, elastic-agent, macos-hub |
 
 Override the `linux.rb` container guard with `MITAMAE_FORCE_BARE_METAL=1`

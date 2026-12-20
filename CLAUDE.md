@@ -8,10 +8,10 @@ This repository configures:
 
 - Bare-metal Linux workstation (`pro`): `linux.rb`, which refuses to run inside a container.
 - Proxmox VE host: `pve/pve-host.rb`.
-- Each LXC, developer workstation or service: its own `pve/lxc-<name>.rb`. The list of LXCs is `ls pve/lxc-*.rb`; auto-mitamae converges them and `bin/apply-pve-lxcs <label>` is the pct-exec recovery path.
+- Each LXC, developer workstation or service: a machine entry in the fleet inventory with the roles it holds (`bin/fleet-plan table`). auto-mitamae converges it with `converge.rb`; `bin/fleet-apply <key>` on the PVE host is the pct-exec recovery path.
 - macOS (`work-pro`, `ohnos-macbook`): `darwin.rb`.
 
-Which machine holds which role is decided in home-monitor `contracts/devices.json`; setup defines the roles (`roles/<name>/role.json`) and how each is converged. Until the role split's phase 5 switches a machine to the pinned inventory, its `pve/` entry recipe still carries the binding.
+Which machine holds which role is decided in home-monitor `contracts/devices.json`; setup defines the roles (`roles/<name>/role.json`) and how each is converged, and `fleet/pin.json` picks the inventory version in force. The `pve/` entry recipes remain as shims for `bin/fleet-apply --legacy` until the role split's phase 6 deletes them.
 
 `linux.rb` is bare-metal-only: MCP servers (ai-memory, hydra, hydra-consent), Roon Server / MCP and the Elastic stack (`docs/adr/0005-rtx-logs-loki-to-elasticsearch.md`) run in dedicated LXCs, NOT on bare-metal pro.
 
@@ -29,7 +29,7 @@ Not configured here: AWS-managed EC2 (Amazon Linux 2023, `nrt-subnet-router`) �
 ./bin/setup                               # download mitamae (macOS and Linux)
 ./bin/mitamae local darwin.rb             # full macOS setup (linux.rb on bare-metal Linux)
 ./bin/mitamae local darwin.rb --dry-run   # dry run
-./bin/apply-pve-lxcs <label>              # recovery: converge a push-set host via pct exec, from the PVE host
+./bin/fleet-apply <key>                   # recovery: converge a machine via pct exec, from the PVE host
 ./bin/bootstrap-lxc-creds ...             # seed a machine's own fleet/<key> principal; usage in the script header
 ```
 
@@ -48,7 +48,7 @@ Auto-mitamae: `cookbooks/auto-mitamae-target` installs the forced-command `mitam
 - Test cookbook changes with `--dry-run` first. `.claude/hooks/guard-mitamae-dry-run.rb` blocks **`sudo mitamae`** without `--dry-run`; bare `./bin/mitamae local <recipe>.rb` is allowed (cookbooks elevate per resource via `execute "sudo ..."`, prompting each time) — add `--dry-run` whenever the apply must NOT actually run. `remind-cookbook-dry-run.rb` reminds after cookbook edits.
 - **sudo context by host type**: resources use `execute "sudo install …"` and mitamae runs without sudo (`.claude/rules/ruby.md`); for the OUTER invocation, infer from the recipe path and never prepend `sudo` "to be safe":
   - Bare-metal Linux + macOS (`pro`, `work-pro`, `ohnos-macbook`): `./bin/mitamae local <platform>.rb` as the regular user — `sudo` sets `$HOME` to `/root` and breaks rbenv/mise/pyenv path resolution.
-  - Service LXCs (`pve/lxc-*.rb`): run inside the CT, already root — no `sudo`. `pve/pve-host.rb` runs as root on the PVE host anyway.
+  - Service LXCs: run inside the CT, already root — no `sudo`. The PVE host runs as root anyway.
   - Origin 2026-05-09: `sudo ./bin/mitamae local pve/lxc-pro-dev.rb` broke rbenv path resolution.
 - `run_command("command", error: false)` for status-code checks; profile scripts load from `~/.setup_shin1ohno/profile.d/` by priority.
 

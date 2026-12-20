@@ -2,6 +2,8 @@
 
 **Status**: Proposed (2026-09-07)
 
+**Amendment (2026-12-20, role split phase 5)**: the push set now comes from the pinned fleet inventory. `hosts.json` is an empty array and is deleted in phase 6.
+
 ## Context
 
 `docs/refactoring/2026-08-hurdle-removal.md` Stream C は「home-monitor の SSM 台帳（`/host-registry/devices`）

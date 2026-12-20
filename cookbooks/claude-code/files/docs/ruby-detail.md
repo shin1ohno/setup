@@ -402,7 +402,7 @@ Origin: 2026-05-05 — `owner 1000` (Integer) for `/var/lib/roon-mcp/state/`; CI
 
 This catches the **CT-ID-shaped IP confusion**: hardcoded `192.168.1.{112,113,114}` matches CT IDs visually but the real LXC IPs are `.77/.78/.79`. The two are visually similar but only the real values route — ARP `ip neigh show` reports `INCOMPLETE` for the wrong ones, ES discovery throws `connect_exception: No route to host` from Java/Netty, and `pct exec` ICMP ping confusingly succeeds (kernel kept the L2 path) so the bug looks like an ES configuration issue.
 
-Origin: 2026-05-09 ADR-0005 Phase 3b — ~3 hrs debugging ES discovery failures from two cookbook files (`elasticsearch.yml.tmpl` seed_hosts + `pve/lxc-es-{0,1,2}.rb` `transport_host`) hardcoding CT-ID-shaped IPs; `contracts/devices.json` had the correct `.77/.78/.79` all along.
+Origin: 2026-05-09 ADR-0005 Phase 3b — ~3 hrs debugging ES discovery failures from two cookbook files (`elasticsearch.yml.tmpl` seed_hosts + the ES entry recipes' `transport_host`) hardcoding CT-ID-shaped IPs; `contracts/devices.json` had the correct `.77/.78/.79` all along.
 
 ## dry-run-sandbox
 
