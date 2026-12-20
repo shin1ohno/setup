@@ -277,6 +277,106 @@ execute "reload + enable et-watchdog.timer" do
   action :nothing
 end
 
+# ---------------------------------------------------------------------------
+# et-port-guard — who may reach etserver on TCP 2022
+#
+# etserver runs as root on every address, and it accepts a reconnect without
+# proof of the passkey from anyone who knows the client id (EternalTerminal
+# src/base/ServerConnection.cpp, legacyPeer). /etc/et-port-guard.nft is a
+# dedicated nftables table that drops TCP 2022 from every source except
+# loopback, the tailnet and the sites in
+# node[:eternal_terminal][:port_guard][:allowed_sources]; lib/port_guard.rb
+# renders it and holds the defaults (home LAN, ITM site, office) with where
+# each prefix comes from. Its chain has policy accept and matches nothing but
+# TCP 2022, and it replaces only its own table, never the whole ruleset
+# (test/test-port-guard.sh checks both in a throwaway network namespace).
+#
+# To change the sources for one host, set the attribute before this recipe
+# compiles, e.g. in its pve/*.rb entry before fleet_legacy_entry:
+#   node.reverse_merge!(eternal_terminal: { port_guard: { allowed_sources: {
+#     "office" => ["10.20.0.0/16"] } } })
+# Sites merge one by one with the defaults; a site set to [] is dropped.
+# loopback and the tailnet are always allowed. The render runs at compile
+# time, so a malformed or too broad prefix stops the converge before any
+# resource runs: nothing is installed and the loaded table stays as it was.
+#
+# A dedicated oneshot unit loads it, ordered after nftables.service and
+# PartOf it, so the `flush ruleset` at the top of a Debian or Ubuntu
+# /etc/nftables.conf cannot remove the table at boot or on a restart. The
+# cookbook does not enable nftables.service itself: on a running host that
+# flush would also wipe Docker's and Tailscale's rules. Installing the
+# nftables package neither enables nor starts it (its postinst re-enables
+# only a unit that was enabled before).
+#
+# Off switch for one host, kept across converges until the unit or the rules
+# file changes:
+#   sudo systemctl disable --now et-port-guard.service   (ExecStop deletes the table)
+eval(File.read(File.join(File.dirname(__FILE__), "lib", "port_guard.rb")))
+node.reverse_merge!(eternal_terminal: { port_guard: { allowed_sources: EtPortGuard.defaults } })
+guard_rules_text = EtPortGuard.render(EtPortGuard.config(node[:eternal_terminal][:port_guard][:allowed_sources]))
+guard_unit = "et-port-guard.service"
+guard_unit_staging = "#{wd_files_dir}/#{guard_unit}"
+guard_rules = "/etc/et-port-guard.nft"
+guard_rules_staging = "#{wd_files_dir}/et-port-guard.nft"
+
+package "nftables" do
+  user node[:setup][:system_user]
+  action :install
+  not_if "test -x /usr/sbin/nft"
+end
+
+file guard_rules_staging do
+  content guard_rules_text
+  owner node[:setup][:user]
+  group node[:setup][:group]
+  mode "0644"
+end
+
+# `nft -c` checks the staged file against the running kernel, so a file that
+# would not load is never installed.
+execute "install #{guard_rules}" do
+  command "sudo nft -c -f #{guard_rules_staging} && " \
+          "sudo install -m 0644 -o root -g root #{guard_rules_staging} #{guard_rules}"
+  not_if "diff -q #{guard_rules_staging} #{guard_rules} >/dev/null 2>&1"
+  notifies :run, "execute[reload #{guard_unit}]"
+end
+
+remote_file guard_unit_staging do
+  source "files/#{guard_unit}"
+  owner node[:setup][:user]
+  group node[:setup][:group]
+  mode "0644"
+end
+
+# Installs the unit and, when it changed, reloads systemd, enables it and
+# restarts it. Keep it after the rules file: the definition's restart runs
+# when the definition ends, not at the end of the recipe, so on a first
+# converge a unit installed earlier would start before /etc/et-port-guard.nft
+# exists.
+systemd_unit guard_unit do
+  staging_path guard_unit_staging
+end
+
+# nft -f applies the file as one transaction: the table is replaced with no
+# moment in which TCP 2022 is open to everyone.
+execute "reload #{guard_unit}" do
+  command "sudo systemctl reload-or-restart #{guard_unit}"
+  action :nothing
+end
+
+# Puts the table back when the unit is enabled but the table is not loaded:
+# the unit was stopped (`systemctl stop nftables.service` stops it too), or
+# the table went with a `nft flush ruleset` while the unit still reads active.
+# Only root can list the table, which is how auto-mitamae runs; a run as
+# another user trusts the unit's state. A unit disabled by hand is left alone
+# (see the off switch above).
+execute "restore #{guard_unit}" do
+  command "sudo systemctl reload-or-restart #{guard_unit}"
+  only_if "systemctl is-enabled --quiet #{guard_unit}"
+  not_if "systemctl is-active --quiet #{guard_unit} && " \
+         "{ [ \"$(id -u)\" -ne 0 ] || /usr/sbin/nft list table inet et_port_guard >/dev/null 2>&1; }"
+end
+
 # Delete the prior documentation-only profile entry. Pure comments still
 # take ~1-3ms to parse on every shell start; `man et` and the cookbook
 # itself are the documentation channels. (Twin of the same resource at the
