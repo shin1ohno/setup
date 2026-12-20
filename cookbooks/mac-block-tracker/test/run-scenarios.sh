@@ -14,7 +14,9 @@
 # MBT_SCRIPT points the harness at another copy of the script (made
 # executable) — the positive control: against a copy whose hardware-MAC
 # refusal is removed, the sleep-proxy scenario MUST fail. MBT_RECIPE does the
-# same for default.rb, whose psi.env gate and generator run in scenario 34.
+# same for default.rb (its directory must also hold uninstall.rb and files/).
+# Scenarios 34 and 53 to 60 run the recipes with every path moved into the
+# tmpdir.
 #
 # Exit 0 when every assertion passes. One PASS/FAIL line per assertion.
 set -uo pipefail
@@ -119,6 +121,7 @@ EOF
 
 cat >"$BIN/aws" <<'EOF'
 #!/bin/bash
+[[ -n "${AWSCLI_ON_PATH:-}" ]] || { echo "aws: not found" >&2; exit 127; }
 echo "aws $*" >>"$T/aws.log"
 case "$1 $2" in
   "ssm get-parameter")
@@ -211,11 +214,11 @@ read -r _ src dst <"$batch"
 [[ "$src" == /system/config0 ]] || exit 1
 cp "$T/router-saved" "$dst"
 EOF
-# Only the recipe uses the two below: sudo runs the command as the caller with
-# /etc/mac-block-tracker moved into the tmpdir and without changing the owner.
+# Only the recipes use the ones below. sudo runs the command as the caller,
+# without changing the owner, and refuses a path outside the tmpdir.
 cat >"$BIN/hostname" <<'EOF'
 #!/bin/bash
-echo pro-dev
+printf '%s\n' "$FAKE_HOSTNAME"
 EOF
 
 cat >"$BIN/sudo" <<'EOF'
@@ -226,41 +229,93 @@ cmd=$1; shift
 args=()
 while (($#)); do
   if [[ "$cmd" == install && "$1" =~ ^-[og]$ ]]; then shift 2; continue; fi
-  args+=("${1/#\/etc\/mac-block-tracker/$T/etc}"); shift
+  if [[ "$cmd" != useradd && "$1" == /* && "$1" != "$T"/* ]]; then echo "sudo stand-in: $1 is outside the tmpdir" >&2; exit 99; fi
+  args+=("$1"); shift
 done
 exec "$cmd" "${args[@]}"
 EOF
+
+# The service's ActiveState is the next line of $FIX/active-state (the last one
+# repeats); without the file it is inactive, with an empty one it is unreadable.
+cat >"$BIN/systemctl" <<'EOF'
+#!/bin/bash
+echo "systemctl $*" >>"$T/systemctl.log"
+[[ "$1" == show ]] || exit 0
+f=$FIX/active-state
+[[ -f "$f" ]] || { echo inactive; exit 0; }
+[[ -s "$f" ]] || { echo "Failed to connect to bus" >&2; exit 1; }
+head -n 1 "$f"
+(($(wc -l <"$f") > 1)) && sed -i 1d "$f"
+exit 0
+EOF
+
+for c in id useradd userdel; do
+  cat >"$BIN/$c" <<'EOF'
+#!/bin/bash
+case "$(basename "$0")" in
+  id) [[ -f "$T/tracker-user" ]] ;;
+  useradd) touch "$T/tracker-user" ;;
+  userdel) rm "$T/tracker-user" ;;
+esac
+EOF
+done
 chmod +x "$BIN"/*
 
-# default.rb with mitamae's methods replaced: it runs the psi gate the way
-# require_external_auth does without a TTY, and then the psi.env generator.
-# Every other resource is ignored.
+# The recipes with mitamae's methods replaced. Every path a recipe names is
+# moved into $T/root, guards and commands run at once and in order, and the auth
+# gate is the real one, taken from cookbooks/functions. The last lines name the
+# outcome each gate recorded.
 cat >"$T/recipe.rb" <<'EOF'
+require "fileutils"
+require "json"
 require "logger"
 module MItamae; def self.logger; @logger ||= Logger.new($stdout); end; end
+RECIPE = File.expand_path(ARGV.fetch(0))
+ROOT = "#{ENV.fetch("T")}/root"
+def moved(text) = text.gsub(%r{(?<![\w/.*])/(?=(etc|home|usr/local/libexec|var/lib)/)}) { "#{ROOT}/" }
+class << Dir
+  alias_method :real_glob, :glob
+  def glob(pattern) = real_glob(moved(pattern)).map { |f| f.delete_prefix(ROOT) }
+end
+
 Result = Struct.new(:stdout, :exit_status)
 def run_command(cmd, error: true)
-  out = IO.popen(["/bin/sh", "-c", cmd], err: [:child, :out], &:read)
-  raise "failed: #{cmd}" if error && !$?.success?
+  out = IO.popen(["/bin/sh", "-c", moved(cmd)], err: [:child, :out], &:read)
+  raise "failed: #{out}" if error && !$?.success?
   Result.new(out, $?.exitstatus)
 end
-def node; { setup: { root: "/nonexistent", user: "u", group: "g" } }; end
-%i[install_package directory remote_file systemd_unit].each { |m| define_method(m) { |*, &_b| nil } }
-def command(cmd); $command = cmd; end
-def not_if(*); end
-def execute(name)
-  return unless name.include?("psi.env")
-  yield
-  print run_command($command).stdout
-  puts "generated"
+def node = { setup: { root: "/home/op/.setup_test", user: "u", group: "g" } }
+
+class Resource < BasicObject
+  def initialize(&block) = (@attrs = {}; instance_eval(&block) if block)
+  def method_missing(name, *args) = args.empty? ? @attrs[name] : @attrs[name] = args.first
+  def respond_to_missing?(*) = true
+  def node = ::Object.new.send(:node)
 end
-def require_external_auth(tool_name:, check_command:, instructions:, skip_if: nil)
-  return unless tool_name.include?("/mac-block-tracker/psi")
-  return puts("gate satisfied") if skip_if&.call
-  return puts("gate skipped") unless run_command(check_command, error: false).exit_status.zero?
-  yield
+def install_package(*, &_b) = nil
+def directory(path, &_b) = FileUtils.mkdir_p(moved(path))
+def remote_file(path, &block)
+  r = Resource.new(&block)
+  FileUtils.install("#{File.dirname(RECIPE)}/#{r.source}", moved(path), mode: r.mode.to_i(8))
 end
-load ARGV.fetch(0)
+def execute(name, &block)
+  r = Resource.new(&block)
+  return if r.only_if && run_command(r.only_if, error: false).exit_status != 0
+  return if r.not_if && run_command(r.not_if, error: false).exit_status == 0
+  puts "execute #{name}"
+  print run_command(r.command).stdout
+end
+def systemd_unit(name, &block)
+  FileUtils.mkdir_p("#{ROOT}/etc/systemd/system")
+  FileUtils.cp(moved(Resource.new(&block).staging_path), "#{ROOT}/etc/systemd/system/#{name}")
+end
+def include_cookbook(name) = name == "awscli::linux" ? ENV["AWSCLI_ON_PATH"] = "1" : raise("unexpected cookbook #{name}")
+def include_recipe(name) = load("#{File.dirname(RECIPE)}/#{name}.rb")
+
+functions = File.read(ENV.fetch("FUNCTIONS"), encoding: "UTF-8")
+%w[record_gate_event require_external_auth].each { |m| eval(functions[/^  def #{m}\(.*?^  end$/m]) }
+at_exit { ($gate_events || []).each { |e| puts "gate #{e[:reason]}: #{e[:tool]}" } }
+load RECIPE
 EOF
 
 # --- scenario plumbing --------------------------------------------------------
@@ -277,9 +332,9 @@ router_config() { # mac-for-17/18 [action, default reject-log] -> both running a
 }
 
 reset_fixture() {
-  rm -rf "$T/fix" "$T"/*.log "$T/state" "$T/run" "$T/tmp" "$T/etc" "$T"/router-*
+  rm -rf "$T/fix" "$T"/*.log "$T/state" "$T/run" "$T/tmp" "$T/root" "$T/tracker-user" "$T"/router-*
   FIX=$T/fix
-  mkdir -p "$FIX/mdns" "$FIX/neigh" "$FIX/neigh-state" "$FIX/ssm" "$T/state" "$T/run" "$T/tmp" "$T/etc"
+  mkdir -p "$FIX/mdns" "$FIX/neigh" "$FIX/neigh-state" "$FIX/ssm" "$T/state" "$T/run" "$T/tmp" "$T/root"
   printf '%s' "$OLD" >"$FIX/ssm/_home-monitor_mac-blocks_ann_slot"
   printf '%s' "$PW" >"$FIX/ssm/_rtx-routers_hnd_admin_password"
   printf '%s' "shin1ohno" >"$FIX/ssm/_rtx-routers_hnd_sftp_username"
@@ -311,12 +366,11 @@ SUBJ_UNREADABLE="has no readable psi"
 SUBJ_SILENT="on the LAN but cannot be identified"
 SUBJ_ABSENT="not seen, following has stopped"
 SUBJ_REFUSED="answers, but not from a private MAC"
-PSI_WARNING="cannot read /mac-block-tracker/psi from SSM"
 
 dhcp() { printf '  %d:      %s:  %s%s\n' "$RANDOM" "$1" "$2" "${3:+, $3}" >>"$FIX/dhcp-summary"; }
 
 run() { # env assignments...
-  env PATH="$BIN:$PATH" T="$T" FIX="$FIX" TRACKER_PSI="$PSI_ANN" ROUTER_PW="$PW" \
+  env PATH="$BIN:$PATH" T="$T" FIX="$FIX" AWSCLI_ON_PATH=1 TRACKER_PSI="$PSI_ANN" ROUTER_PW="$PW" \
     SCAN_PREFIX=192.168.1 SCAN_RANGES="60-70" SCAN_PARALLEL=4 \
     STATE_DIR="$T/state" RUNTIME_DIRECTORY="$T/run" TMPDIR="$T/tmp" KNOWN_HOSTS="$T/known_hosts" \
     RTX_STEP_TIMEOUT=5 RTX_SAVE_TIMEOUT=5 \
@@ -324,10 +378,24 @@ run() { # env assignments...
   rc=$?
 }
 
-apply_recipe() {
-  env PATH="$BIN:$PATH" T="$T" FIX="$FIX" TMPDIR="$T/tmp" ruby "$T/recipe.rb" "$RECIPE" >"$T/out" 2>&1
+ETC=$T/root/etc/mac-block-tracker
+FUNCTIONS=$HERE/../../functions/default.rb
+PSI_GATE="/mac-block-tracker/psi "
+KEY_GATE="/mac-block-tracker/access-key-id and "
+apply_recipe() { # [hostname]: what one converge of that machine does
+  env PATH="$BIN:$PATH" T="$T" FIX="$FIX" TMPDIR="$T/tmp" FUNCTIONS="$FUNCTIONS" FAKE_HOSTNAME="${1-housekeeping}" \
+    ruby -W0 "$T/recipe.rb" "$RECIPE" >"$T/out" 2>&1 </dev/null
   rc=$?
 }
+ssm() { # parameter below /mac-block-tracker/ [value]; without a value it becomes unreadable
+  local f="$FIX/ssm/_mac-block-tracker_$1"
+  if (($# == 2)); then printf '%s' "$2" >"$f"; else mv "$f" "$T/tmp/"; fi
+}
+KEY_ID=AKIAEXAMPLE00000001 KEY_SECRET='abc/DEF+example1='
+all_secrets() { ssm psi "$PSI_ANN"; ssm access-key-id "$KEY_ID"; ssm secret-access-key "$KEY_SECRET"; }
+gate() { grep -F "AWS SSM access for $1" "$T/out" | sed -n 's/^gate \([a-z_]*\): .*/\1/p'; } # its recorded outcome
+# what the tracker has on the machine; relative paths, as $T has its name too
+left_over() { (cd "$T/root" && find . -path '*mac-block-tracker*' -prune -print) | sort; [[ ! -f "$T/tracker-user" ]] || echo user; }
 
 slot() { cat "$FIX/ssm/_home-monitor_mac-blocks_ann_slot"; }
 saved_17() { grep '^ethernet filter 17 ' "$T/router-saved" | sed -e 's/[[:space:]]*$//' -e 's/\*:\*:\*:\*:\*:\*/*/g'; }
@@ -751,35 +819,39 @@ assert_absent "not in awk's arguments" "$PSI_ANN" "$T/awk.log"
 
 echo "== 34. The recipe delivers psi.env and never damages the one in place"
 reset_fixture
-PSI_FIXTURE=$FIX/ssm/_mac-block-tracker_psi
-printf '%s' "$PSI_ANN" >"$PSI_FIXTURE"
+all_secrets
 apply_recipe
 assert_eq "new file: exit 0" 0 "$rc"
-assert_eq "new file: holds the psi" "TRACKER_PSI=$PSI_ANN" "$(cat "$T/etc/psi.env" 2>/dev/null)"
-assert_eq "new file: mode 0640" 640 "$(stat -c %a "$T/etc/psi.env" 2>/dev/null)"
-assert_contains "new file: owned by root, readable by the tracker's group" \
-  "sudo install -m 0640 -o root -g mac-block-tracker " "$T/sudo.log"
+assert_eq "new file: holds the psi" "TRACKER_PSI=$PSI_ANN" "$(cat "$ETC/psi.env" 2>/dev/null)"
+assert_eq "new file: mode 0640" 640 "$(stat -c %a "$ETC/psi.env" 2>/dev/null)"
+assert_eq "new file: owned by root, readable by the tracker's group" 1 \
+  "$(grep -c "^sudo install -m 0640 -o root -g mac-block-tracker .*/psi.env$" "$T/sudo.log")"
 apply_recipe
-assert_contains "same value: nothing to do" "gate satisfied" "$T/out"
-assert_absent "same value: no warning" "$PSI_WARNING" "$T/out"
-printf '%s' "$PSI_OTHER" >"$PSI_FIXTURE"
+assert_eq "same value: satisfied" satisfied "$(gate "$PSI_GATE")"
+assert_absent "same value: not written again" "execute generate" "$T/out"
+ssm psi "$PSI_OTHER"
 apply_recipe
-assert_eq "changed in SSM: updated" "TRACKER_PSI=$PSI_OTHER" "$(cat "$T/etc/psi.env")"
-mv "$PSI_FIXTURE" "$T/psi.bak"
+assert_eq "changed in SSM: updated" "TRACKER_PSI=$PSI_OTHER" "$(cat "$ETC/psi.env")"
+ssm psi
 apply_recipe
-assert_eq "no grant: exit 0" 0 "$rc"
-assert_contains "no grant, file in place: gate satisfied" "gate satisfied" "$T/out"
-assert_eq "no grant: file unchanged" "TRACKER_PSI=$PSI_OTHER" "$(cat "$T/etc/psi.env")"
-assert_contains "no grant: warns that the file was not updated" "$PSI_WARNING" "$T/out"
-printf 'not-a-uuid-s3cr3t' >"$PSI_FIXTURE"
-apply_recipe
-assert_eq "malformed in SSM: the apply fails" 1 "$rc"
-assert_eq "malformed in SSM: file unchanged" "TRACKER_PSI=$PSI_OTHER" "$(cat "$T/etc/psi.env")"
-assert_absent "value not in sudo's arguments" "$PSI_ANN" "$T/sudo.log"
+assert_eq "SSM unreadable: exit 0" 0 "$rc"
+assert_eq "SSM unreadable: file unchanged" "TRACKER_PSI=$PSI_OTHER" "$(cat "$ETC/psi.env")"
+assert_eq "SSM unreadable: recorded as auth_unavailable" auth_unavailable "$(gate "$PSI_GATE")"
+assert_eq "SSM unreadable: the key's gate is not affected" satisfied "$(gate "$KEY_GATE")"
+for v in "not-a-uuid-s3cr3t" "$PSI_ANN"$'\n'"EXTRA=1"; do
+  ssm psi "$v"
+  apply_recipe
+  assert_eq "malformed in SSM: the apply fails" 1 "$rc"
+  assert_eq "malformed in SSM: file unchanged" "TRACKER_PSI=$PSI_OTHER" "$(cat "$ETC/psi.env")"
+done
+for f in sudo.log out; do
+  for v in "$PSI_ANN" "$PSI_OTHER" s3cr3t "$KEY_ID" "$KEY_SECRET"; do assert_absent "$v not in $f" "$v" "$T/$f"; done
+done
 reset_fixture
 apply_recipe
-assert_eq "no grant, no file: exit 0" 0 "$rc"
-assert_eq "no grant, no file: nothing written" "" "$(ls -A "$T/etc")"
+assert_eq "SSM unreadable, no file: exit 0" 0 "$rc"
+assert_eq "SSM unreadable, no file: both gates say so" "auth_unavailable auth_unavailable" "$(gate "$PSI_GATE") $(gate "$KEY_GATE")"
+assert_eq "SSM unreadable, no file: no file written" "" "$(find "$ETC" -name '*.env')"
 
 echo "== 35. The blocked MAC answers with another psi: one mail, on the second run"
 reset_fixture
@@ -1002,6 +1074,137 @@ run
 host 192.168.1.68 "$PSI_OTHER" Mac15,12 "$OLD"
 run
 assert_no_file "no mail" "$T/sns.log"
+
+echo "== 53. The recipe delivers aws.env and replaces a key that was created again"
+reset_fixture
+all_secrets
+key_file() { printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s' "$1" "$2"; }
+apply_recipe
+assert_eq "new file: holds the key" "$(key_file "$KEY_ID" "$KEY_SECRET")" "$(cat "$ETC/aws.env" 2>/dev/null)"
+assert_eq "new file: mode 0640" 640 "$(stat -c %a "$ETC/aws.env" 2>/dev/null)"
+assert_contains "read with the fleet profile" "--profile pve-bootstrap-ssm" "$T/aws.log"
+assert_eq "read with no other profile" 0 "$(grep -cv -- "--profile pve-bootstrap-ssm" "$T/aws.log")"
+apply_recipe
+assert_eq "same key: satisfied" satisfied "$(gate "$KEY_GATE")"
+NEW_ID=AKIAEXAMPLE00000002 NEW_SECRET='xyz/DEF+example2='
+ssm access-key-id "$NEW_ID"
+ssm secret-access-key "$NEW_SECRET"
+apply_recipe
+assert_eq "new key: written" "$(key_file "$NEW_ID" "$NEW_SECRET")" "$(cat "$ETC/aws.env")"
+ssm secret-access-key 'xyz/DEF+example3='
+apply_recipe
+assert_eq "only the secret differs: written" "$(key_file "$NEW_ID" 'xyz/DEF+example3=')" "$(cat "$ETC/aws.env")"
+ssm access-key-id "$KEY_ID"
+ssm secret-access-key
+apply_recipe
+assert_eq "half of the key unreadable: exit 0" 0 "$rc"
+assert_eq "half of the key unreadable: file unchanged" "$(key_file "$NEW_ID" 'xyz/DEF+example3=')" "$(cat "$ETC/aws.env")"
+assert_eq "half of the key unreadable: recorded as auth_unavailable" auth_unavailable "$(gate "$KEY_GATE")"
+ssm secret-access-key "$KEY_SECRET"
+ssm access-key-id 'AKIA"; EXTRA=1'
+apply_recipe
+assert_eq "malformed in SSM: the apply fails" 1 "$rc"
+assert_eq "malformed in SSM: file unchanged" "$(key_file "$NEW_ID" 'xyz/DEF+example3=')" "$(cat "$ETC/aws.env")"
+ssm access-key-id
+: >"$ETC/aws.env"
+apply_recipe
+assert_eq "an empty file and no SSM: not taken as current" auth_unavailable "$(gate "$KEY_GATE")"
+
+echo "== 54. On any other machine the recipe installs nothing and removes what was there"
+reset_fixture
+all_secrets
+apply_recipe pro-dev
+assert_eq "nothing there: exit 0" 0 "$rc"
+assert_eq "nothing there: nothing installed" "" "$(left_over)"
+assert_no_file "nothing there: SSM not read" "$T/aws.log"
+assert_no_file "nothing there: nothing run as root" "$T/sudo.log"
+apply_recipe
+mkdir -p "$T/root/var/lib/mac-block-tracker" "$T/root/home/other/.setup_test/mac-block-tracker" "$T/root/var/lib/node_exporter/textfile"
+touch "$T/root/var/lib/mac-block-tracker/lock" "$T/root/var/lib/node_exporter/textfile/"{mac-block-tracker,other}.prom "$T/root/etc/systemd/system/other.timer"
+assert_eq "installed before: every place is in use" 9 "$(left_over | wc -l)"
+rm -f "$T/sudo.log" "$T/systemctl.log"
+apply_recipe pro-dev
+assert_eq "installed before: exit 0" 0 "$rc"
+assert_eq "installed before: nothing left" "" "$(left_over)"
+assert_eq "other software's files stay" 2 "$(find "$T/root" -name 'other.*' | wc -l)"
+assert_eq "the timer stops first, then the run is awaited, then the credentials go" "disable|show|credentials" \
+  "$(grep -oE 'execute (stop|wait)|execute remove /etc/mac-block-tracker$' "$T/out" | sed -e 's/execute stop/disable/' -e 's/execute wait/show/' -e 's/execute remove.*/credentials/' | paste -sd'|')"
+assert_contains "the timer is stopped and disabled" "systemctl disable --now mac-block-tracker.timer" "$T/systemctl.log"
+apply_recipe pro-dev
+assert_eq "again: exit 0" 0 "$rc"
+assert_absent "again: nothing to do" "execute" "$T/out"
+
+echo "== 55. Uninstall waits for a run in progress and never stops it"
+reset_fixture
+all_secrets
+apply_recipe
+printf '%s\n' activating activating deactivating inactive >"$FIX/active-state"
+rm -f "$T/systemctl.log"
+apply_recipe pro-dev
+assert_eq "exit 0" 0 "$rc"
+assert_eq "asked until the run was over" 4 "$(grep -c '^systemctl show' "$T/systemctl.log")"
+assert_eq "nothing left" "" "$(left_over)"
+assert_eq "no command stops the service" 0 "$(grep -cE 'systemctl (stop|kill|.*--now .*service)' "$T/systemctl.log")"
+
+for state in activating ""; do
+  echo "== 56. Uninstall with the run's state '${state:-unreadable}': the converge fails and removes nothing"
+  reset_fixture
+  all_secrets
+  apply_recipe
+  before=$(left_over)
+  printf '%s' "$state" >"$FIX/active-state"
+  apply_recipe pro-dev
+  assert_eq "the converge fails" 1 "$rc"
+  assert_eq "nothing removed" "$before" "$(left_over)"
+  assert_eq "the credentials are in place for the run" 2 "$(find "$ETC" -name '*.env' | wc -l)"
+  assert_contains "no new run starts" "systemctl disable --now mac-block-tracker.timer" "$T/systemctl.log"
+  rm -f "$FIX/active-state"
+  apply_recipe pro-dev
+  assert_eq "the next converge finishes: exit 0" 0 "$rc"
+  assert_eq "the next converge finishes: nothing left" "" "$(left_over)"
+done
+
+echo "== 57. A converge that stopped between two steps is finished by the next one"
+for gone in "$ETC" "$T/root/etc/systemd/system/mac-block-tracker.timer" "$T/root/usr/local/libexec/mac-block-tracker" "$T/tracker-user"; do
+  reset_fixture
+  all_secrets
+  apply_recipe
+  rm -rf "$gone"
+  apply_recipe pro-dev
+  assert_eq "without $(basename "$gone"): nothing left" "0 " "$rc $(left_over)"
+done
+
+echo "== 58. No hostname: the recipe fails before it installs or removes anything"
+reset_fixture
+all_secrets
+apply_recipe
+before=$(left_over)
+apply_recipe ""
+assert_eq "the converge fails" 1 "$rc"
+assert_eq "nothing removed" "$before" "$(left_over)"
+
+echo "== 59. The holder gets an executable for each Exec line of the unit"
+for key in ExecStart ExecStartPost; do
+  exe=$(sed -n "s/^$key=+\{0,1\}//p" "$T/root/etc/systemd/system/mac-block-tracker.service")
+  assert_eq "$key is installed and executable" yes "$([[ -n "$exe" && -x "$T/root$exe" ]] && echo yes)"
+done
+assert_eq "the textfile directory exists before the first run" yes "$([[ -d "$T/root/var/lib/node_exporter/textfile" ]] && echo yes)"
+
+echo "== 60. success-metric.sh writes the time of the run for node_exporter"
+reset_fixture
+metric() { env PATH="$BIN:$PATH" TEXTFILE_DIR="$T/tmp" "$@" "$HERE/../files/success-metric.sh"; }
+prom=$T/tmp/mac-block-tracker.prom
+metric; rc=$?
+assert_eq "exit 0" 0 "$rc"
+assert_eq "readable by node_exporter" 644 "$(stat -c %a "$prom")"
+first=$(sed -n 's/^mac_block_tracker_last_success_timestamp_seconds //p' "$prom")
+assert_eq "holds the current time" yes "$([[ $(( $(date +%s) - first )) -le 60 ]] && echo yes)"
+metric FAKE_NOW_OFFSET=300
+second=$(sed -n 's/^mac_block_tracker_last_success_timestamp_seconds //p' "$prom")
+assert_eq "a later run moves it" yes "$((( second - first >= 300 )) && echo yes)"
+assert_eq "no temporary file left" 1 "$(find "$T/tmp" -type f | wc -l)"
+metric TEXTFILE_DIR="$T/none" 2>/dev/null; rc=$?
+assert_eq "no directory: fails, so the unit does" 1 "$rc"
 
 echo
 echo "passed=$pass failed=$fail"

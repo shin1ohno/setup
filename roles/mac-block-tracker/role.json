@@ -16,7 +16,7 @@
     }
   ],
   "secrets": {
-    "operator_profile": [
+    "fleet": [
       "/mac-block-tracker/access-key-id",
       "/mac-block-tracker/psi",
       "/mac-block-tracker/secret-access-key"

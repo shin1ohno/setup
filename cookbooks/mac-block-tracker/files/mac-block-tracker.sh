@@ -195,7 +195,7 @@ fail() {
 
 $1
 
-ログ: pro-dev で journalctl -u mac-block-tracker.service" || log "notify failed"
+ログ: housekeeping で journalctl -u mac-block-tracker.service" || log "notify failed"
   fi
   exit 1
 }
@@ -226,7 +226,7 @@ on_exit() {
   [[ -n "$WORK" && -f "$WORK/rtx-key" ]] && rm -f "$WORK/rtx-key"
   ((OWN_WORK == 1)) && rm -rf "$WORK"
   if ((rc != 0 && HANDLED == 0)) && [[ "$DRY_RUN" != 1 ]]; then
-    notify_once failure "mac-block-tracker: failed" "mac-block-tracker が想定外の終了をしました（exit $rc）。ログ: pro-dev で journalctl -u mac-block-tracker.service" || true
+    notify_once failure "mac-block-tracker: failed" "mac-block-tracker が想定外の終了をしました（exit $rc）。ログ: housekeeping で journalctl -u mac-block-tracker.service" || true
   fi
   return "$rc"
 }
@@ -428,7 +428,7 @@ fi
 # Checked here, not at the top, because fail can only mail once the EXIT trap
 # and the state directory exist. Nothing has been contacted yet.
 [[ "$TRACKER_PSI" =~ $UUID_RE ]] \
-  || fail "TRACKER_PSI が未設定か、UUID の形ではありません。pro-dev の /etc/mac-block-tracker/psi.env（元は SSM $PSI_PARAM）を確認してください。"
+  || fail "TRACKER_PSI が未設定か、UUID の形ではありません。housekeeping の /etc/mac-block-tracker/psi.env（元は SSM $PSI_PARAM）を確認してください。"
 
 slot=$(ssm_get "$SLOT_PARAM") || fail_transient "SSM $SLOT_PARAM を読めませんでした"
 valid_mac "$slot" || fail "SSM $SLOT_PARAM の値が MAC ではありません: '$slot'（home-monitor の plan も precondition で止まります）"
@@ -537,7 +537,7 @@ if ((${#candidates[@]} == 0)); then
 
 ann の Mac のハードウェア MAC は、home-monitor の固定のフィルタで遮断しています。スロットにハードウェア MAC を入れる必要はありません。"
         else
-          refused_why="その端末の MAC を近隣テーブルから読めないので、追従は止まっています。pro-dev で次を実行し、MAC が出るか確認してください:
+          refused_why="その端末の MAC を近隣テーブルから読めないので、追従は止まっています。housekeeping で次を実行し、MAC が出るか確認してください:
 ip neigh show $refused_ip"
         fi
         notify_every refused "$UNSEEN_REPEAT_SECS" "mac-block-tracker: ann's Mac answers, but not from a private MAC" "ann の Mac の識別子（AirPlay の psi）は $refused_ip から返っていますが、$refused_why
@@ -558,13 +558,13 @@ ip neigh show $refused_ip"
 MAC は他の端末も名乗れるので、登録を変える前に確かめてください。
 1. ann の Mac 本体の Wi-Fi 設定に出るアドレスが $slot と同じことを確かめてから、2 に進む。違う場合は別の端末なので、登録は変えない
 2. aws ssm put-parameter --name $PSI_PARAM --value $slot_psi --overwrite --profile sh1admn --region $AWS_REGION
-3. pro-dev の setup で COOKBOOK=mac-block-tracker ./bin/mitamae local test-cookbook.rb を実行する（psi.env が新しい値になる）"
+3. housekeeping の次の converge で psi.env が新しい値になる（1〜2 時間以内）"
       else
         notify_every unreadable "$IDENTITY_REPEAT_SECS" "mac-block-tracker: ann's Mac has no readable psi" "遮断中の MAC（$slot）の端末が、識別子（AirPlay の psi）を読めない形で返しています（項目が無いか、UUID の形ではありません。値はここに載せません）。この MAC の遮断は続いていますが、MAC が次に変わると追従できません。
 
 端末: $slot_ip、機種 $slot_model
 
-macOS の更新で形式が変わった可能性があります。pro-dev で次を実行し、4 列目を確認してください:
+macOS の更新で形式が変わった可能性があります。housekeeping で次を実行し、4 列目を確認してください:
 /usr/local/libexec/mac-block-tracker/mac-block-tracker.sh --probe $slot_ip"
       fi ;;
     silent)
@@ -679,7 +679,7 @@ RTX: ethernet filter $FILTER_SRC / $FILTER_DST を書き換えて save 済み（
 SSM: $SLOT_PARAM を更新済み
 
 別の端末だった場合の戻し方:
-1. pro-dev で止める: sudo systemctl disable --now mac-block-tracker.timer
+1. housekeeping の root で止める: systemctl disable --now mac-block-tracker.timer
 2. スロットを戻す: aws ssm put-parameter --name $SLOT_PARAM --value $slot --overwrite --profile sh1admn --region $AWS_REGION
 3. home-monitor で block_mac を targeted apply してフィルタ $FILTER_SRC/$FILTER_DST を戻す" \
   || { HANDLED=1; log "notify failed (the block itself is in place)"; exit 1; }
