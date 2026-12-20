@@ -86,15 +86,24 @@ end
 #
 # Skip when the file is complete and SSM does not hold another value. A failed
 # SSM read also skips: the unattended path has no grant on this parameter, and
-# it must leave the file as it is. printf is a shell builtin, so the value
-# never appears in a process argument.
+# it must leave the file as it is. It warns, because an operator whose
+# credentials have expired would otherwise take the old value for the new one.
+# printf is a shell builtin, so the value never appears in a process argument.
 psi_env_current = lambda do
-  run_command(
+  ssm_unreadable = 3
+  status = run_command(
     "sudo -n grep -Eqix 'TRACKER_PSI=#{uuid_re}' #{psi_path} || exit 1; " \
-    "PSI=$(#{psi_read} 2>/dev/null) || exit 0; " \
+    "PSI=$(#{psi_read} 2>/dev/null) || exit #{ssm_unreadable}; " \
     "printf 'TRACKER_PSI=%s\\n' \"$PSI\" | sudo -n cmp -s - #{psi_path}",
     error: false,
-  ).exit_status == 0
+  ).exit_status
+  if status == ssm_unreadable
+    MItamae.logger.warn(
+      "mac-block-tracker: cannot read /mac-block-tracker/psi from SSM; #{psi_path} is left unchanged. " \
+      "If the value in SSM has changed, sign in to #{aws_profile} and apply again.",
+    )
+  end
+  [0, ssm_unreadable].include?(status)
 end
 
 require_external_auth(

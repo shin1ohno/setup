@@ -134,6 +134,8 @@ A background wait loop waits on a PID (`wait $pid`, `kill -0 $pid`) or on a done
 
 Detail: see `~/.claude/docs/debugging-detail.md#background-wait-pid-not-pgrep`.
 
+An "all N succeeded" wait condition also checks that the observed count equals the expected N, taken from the inventory rather than from the output being checked; a missing row is not a success.
+
 ## Comparison harnesses — prove a difference belongs to the implementation
 
 Before calling a mismatch between two implementations real (shadow run, differential oracle), follow three steps:

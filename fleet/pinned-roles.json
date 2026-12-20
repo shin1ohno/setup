@@ -1,6 +1,6 @@
 {
  "format": "fleet-pinned-roles",
- "inventory_sha256": "da23f4561b3712a9ae3482565296467005a604af7fb68274f728c22a3ea88454",
+ "inventory_sha256": "a2dd9c9e16222de8a18c26573238c0c0127828e3c61bcc53e5e0671183f89533",
  "machines_by_kind": {
   "lxc": {
    "active": 18,
