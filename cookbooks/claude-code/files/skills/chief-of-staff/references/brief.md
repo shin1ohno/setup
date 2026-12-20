@@ -319,8 +319,8 @@ the acceptance criteria. Do not send messages to third parties without explicit
 authorization. Write full results and actual check output to artifact files inside the supplied
 task directory, work root or checkout. Put clones, builds, scratch and probes in the work root
 (create it with `mkdir -p`), never in the task directory. Seven days after the task ends the
-work root is removed; only files that the envelope, a check, a history entry or a report
-names are kept, so name every file a reader needs. Write the envelope below to
+work root is removed with everything in it, named in a record or not: put every file a
+reader needs directly in the task directory. Write the envelope below to
 `<task directory>/envelope-<n>.json` (at most 16 KiB) and return only that.
 Copy every criterion byte for byte; expand paths only inside artifacts and
 evidence fields.
