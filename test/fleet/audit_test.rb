@@ -80,11 +80,11 @@ FleetTest.check("T4-11 the repository passes the audit with pve/*.rb and role ro
 end
 # The audit does not follow a shim's call, so a role whose entry is converted is
 # what keeps its cookbooks reachable: the ones only those entries included, and
-# the ones only such a cookbook uses (mcp-probe, consent-app, lxc-shared-user).
+# the ones only such a cookbook uses (mcp-probe, consent-app, lxc-shared-user, amdgpu-dpm).
 # Each conversion adds its own. With the PVE host, the last entry that called
 # lxc_entry, came the cookbooks of roles/lxc-core (node-exporter, timezone, ...).
 ROLE_ONLY = %w[
-  apt-upgrades auto-mitamae-orchestrator auto-mitamae-target consent-app lan-vpc-route lxc-apm-server lxc-consent
+  amdgpu-dpm apt-upgrades auto-mitamae-orchestrator auto-mitamae-target consent-app lan-vpc-route lxc-apm-server lxc-consent
   lxc-dev-workstation lxc-elasticsearch lxc-es-memory lxc-homebridge lxc-hydra lxc-kibana lxc-mask-unsupported-units
   lxc-monitoring lxc-pro-router lxc-roon lxc-roon-mcp lxc-samba lxc-shared-user lxc-systemd-hardening-fix lxc-weave
   mac-block-tracker mcp-probe node-exporter pve-host self-heal-loops self-heal-observer timezone unbound
