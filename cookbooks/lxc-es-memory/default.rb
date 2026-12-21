@@ -686,6 +686,13 @@ end
 # Units that run a compiled binary from bin/current. systemd_unit restarts a unit
 # only when its file changes; a new binary under an unchanged unit is picked up by
 # the execute after it, which compares the running executable with current.
+if ai_memory_bins.key?("ai-memory-noop")
+  execute "create ai-memory-noop system user" do
+    command "useradd --system --no-create-home --shell /usr/sbin/nologin ai-memory-noop"
+    not_if "id -u ai-memory-noop >/dev/null 2>&1"
+  end
+end
+
 ai_memory_bins.each_key do |name|
   unit = ai_memory_bin_units[name]
   systemd_unit unit do
