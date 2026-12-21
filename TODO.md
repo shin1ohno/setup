@@ -3,7 +3,7 @@
 ## pr_gate.py merges without guards (b) and (d), outside the merge-guard hook (Medium)
 
 - **Failure class**: a merge path that the receiving guard cannot see.
-  `pr_gate.py guard` (cookbooks/claude-code/files/skills/chief-of-staff/scripts/pr_gate.py,
+  `pr_gate.py guard` (<deskstack>/skills/chief-of-staff/scripts/pr_gate.py,
   the `gh pr merge ... --delete-branch` subprocess near line 500) runs gh from
   Python, so the PreToolUse(Bash) hook merge-guard.rb never fires for the
   controller's own merges. Its `decide` checks required checks and a
@@ -61,7 +61,7 @@
   only the last component. When an ancestor of `<root>/journal` is missing it
   yields None, and `FileStore.append_journal` then calls
   `os.open(day, ..., dir_fd=None)`, which resolves the day file against the
-  process working directory (cookbooks/claude-code/files/skills/chief-of-staff/scripts/ledger_store.py,
+  process working directory (<deskstack>/skills/chief-of-staff/scripts/ledger_store.py,
   `directory_fd` and `append_journal`). The code moved unchanged from
   tasks.py in M2 (pure refactor), so the behaviour predates the seam. Seen once
   while writing test_ledger_store_contract.py: a journal line landed in the
