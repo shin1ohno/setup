@@ -928,7 +928,8 @@ end
 SKIPIF_PENDING = %w[
 ].to_set
 
-CONTENT_AWARE = /file_has_all\?|File\.read|run_command|\bsystem\(/
+CONTENT_READ_OR_SHELL_PROBE_FOR_ROOT_ONLY_FILES = /file_has_all\?|File\.read|run_command|\bsystem\(/
+NEGATED_EXISTENCE_IS_A_PRECONDITION_NOT_A_DONE_CLAIM = /!\s*File\.exist\?/
 
 def existence_only_skip_if_lines(lines)
   line_numbers = []
@@ -947,8 +948,8 @@ def existence_only_skip_if_lines(lines)
     si = region.index { |l| l =~ /\A\s*skip_if:/ }
     if si
       lambda_text = region[si..matching_close_index(region, si, "{", "}")].join("\n")
-      without_negated_existence = lambda_text.gsub(/!\s*File\.exist\?/, "")
-      if without_negated_existence =~ /File\.exist\?/ && lambda_text !~ CONTENT_AWARE
+      without_preconditions = lambda_text.gsub(NEGATED_EXISTENCE_IS_A_PRECONDITION_NOT_A_DONE_CLAIM, "")
+      if without_preconditions =~ /File\.exist\?/ && lambda_text !~ CONTENT_READ_OR_SHELL_PROBE_FOR_ROOT_ONLY_FILES
         line_numbers << region_start + si + 1
       end
     end

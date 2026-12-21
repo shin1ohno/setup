@@ -3,6 +3,19 @@
 require "json"
 REPO = File.expand_path("..", __dir__)
 Dir.chdir(REPO)
+USAGE = <<~TEXT
+  usage: bin/check-host-configs
+
+  Checks that hosts.json (the fleet-apply targets) and the host-profile FLEET
+  table agree on each host's IP, modulo config/host-policy.json, and that the
+  policy names only hosts.json labels. Rules 1-3 (each host has a node-* scrape
+  job) are retired: bin/fleet-plan check-scrape --pinned replaces them and
+  reports push-set hosts that no scrape job covers. Exit 1 on any failure.
+TEXT
+if ARGV == ["-h"] || ARGV == ["--help"]
+  puts USAGE
+  exit 0
+end
 
 FLEET_APPLY_TARGETS = "cookbooks/auto-mitamae-orchestrator/files/hosts.json"
 OFFLINE_IDENTITY_TABLE = "cookbooks/host-profile/default.rb"
