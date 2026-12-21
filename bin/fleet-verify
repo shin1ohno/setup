@@ -1,36 +1,4 @@
 #!/bin/bash
-# bin/fleet-verify — may this inventory body converge this machine? (role split
-# phase 5). converge.rb does not check its input (mitamae cannot hash), so every
-# caller runs this tool first: mitamae-runner on each converge, and
-# bin/fleet-apply.
-#
-#   bin/fleet-verify --inventory <file> --machine <key> [--sha <40-hex>] [--cache-dir <dir>]
-#   bin/fleet-verify --inventory <file> --no-identity   [--sha <40-hex>] [--cache-dir <dir>]
-#
-# The checks, in order, with the status a refusal prints:
-#   pin_missing            fleet/pin.json is absent or malformed
-#   inventory_mismatch     the body's SHA-256 or byte length differs from the pin
-#   inventory_missing      <file> is empty, and --cache-dir holds no body of the
-#                          pinned version (inventory-<version>.json) with the
-#                          pinned digest and length
-#   inventory_unsupported  the body's schema is not the pin's, or not in
-#                          inventory_schemas of roles/catalog.json
-#   identity_mismatch      bin/fleet-self answers another key than <key>, or none
-#
-# fleet/pin.json and roles/catalog.json come from this checkout, or with --sha
-# from that commit of it (`git show <sha>:`), so a caller can verify a body for
-# a commit it has fetched but not checked out. The tools do not: this file and
-# bin/fleet-self are always the checkout's. --no-identity skips the last check:
-# for a caller that looks up another machine in the body.
-#
-# stdout, one line:
-#   status=ok inventory=<sha256> version=<n> source=stdin|cache [machine=<key>]
-#   status=<refusal> [self=<key>|none]
-# source=stdin: <file> itself was accepted; source=cache: the cached body was,
-# and the caller must use that file. The reason of a refusal goes to stderr.
-# Exit status: 0 accepted, 1 refused, 2 usage error.
-#
-# bash, jq and coreutils only: no container has CRuby.
 set -uo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -65,7 +33,7 @@ It needs bash, git, jq and coreutils only: no container has CRuby.
 EOF
     exit 2
 }
-refuse() { # status, reason, extra tokens
+refuse() {
     local status=$1 reason=$2 extra=${3:-}
     echo "status=$status${extra:+ $extra}"
     echo "fleet-verify: $status: $reason" >&2
@@ -95,7 +63,6 @@ else
 fi
 [[ -z "$sha" || "$sha" =~ ^[a-f0-9]{40}$ ]] || usage "--sha needs a full commit SHA"
 
-# A tracked file of the commit being applied.
 applied_commit_file() {
     local path=$1
     if [[ -n "$sha" ]]; then git -C "$repo" show "$sha:$path" 2>/dev/null; else cat "$repo/$path" 2>/dev/null; fi

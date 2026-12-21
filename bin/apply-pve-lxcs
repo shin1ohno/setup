@@ -94,8 +94,6 @@ if [[ "$all" -eq 1 ]]; then
 fi
 [[ ${#labels[@]} -gt 0 ]] || usage
 
-# Only on the PVE host: elsewhere the null-ct_id row (pve-host) would converge
-# the hypervisor role locally on whatever machine this runs on.
 require_pve_host() {
   command -v pct >/dev/null 2>&1 && [[ -d "$PVE_DIR" ]] || die "run this on the PVE host (no pct or no $PVE_DIR here)"
 }
@@ -106,9 +104,7 @@ if [[ -z "$sha" ]]; then
 fi
 [[ "$sha" =~ ^[a-f0-9]{40}$ ]] || die "not a 40-hex SHA: [$sha]"
 
-# The command run inside the target. Every interpolated value is validated
-# above or below against a strict pattern, so no quoting can be broken.
-remote_script() { # role
+remote_script() {
   local role=$1
   printf '%s=%q\n' lock_file "$LOCK_FILE" lock_wait_sec "$LOCK_WAIT_SEC" state_file "$STATE_FILE" \
     repo_path "$REPO_PATH" sha "$sha" role "$role"

@@ -23,8 +23,6 @@
 #   entry.rb   darwin.rb | linux.rb | pve/lxc-<name>.rb
 #   --dry-run  passed to both mitamae runs; doctor still runs (read-only)
 #   --skip-doctor  for hosts where doctor has no profile yet (CI)
-#
-# Never wraps mitamae in sudo (CLAUDE.md: cookbooks elevate per resource).
 set -uo pipefail
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$REPO"

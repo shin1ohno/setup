@@ -1,18 +1,4 @@
 #!/usr/bin/env bash
-#
-# bin/doctor — read-only preflight for a mitamae apply.
-#
-# Answers one question: which EXTERNAL prerequisites (the things mitamae cannot
-# supply for itself) are missing on THIS machine, and what is the exact command
-# that fixes each one. Every probe is a read — this script changes no state,
-# locally or remotely, so it is always safe to run.
-#
-#   FAIL — the apply cannot converge until this is fixed. Sets exit 1.
-#   WARN — the apply converges; something adjacent is degraded or skipped.
-#
-# Deliberately NOT `set -e`: every check must run to completion so the first
-# failure cannot hide the remaining ones. A truncated report is exactly the
-# failure mode this script exists to prevent.
 set +e -uo pipefail
 
 REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -62,9 +48,6 @@ EOF
 EOF
 }
 
-# `systemd-detect-virt -c` exits 1 (printing "none") on bare metal, hence the
-# `|| true`; the command-existence guard keeps a host without systemd from
-# being misread as a container by an empty substitution.
 systemd_reports_container() {
   command -v systemd-detect-virt >/dev/null 2>&1 &&
     [ "$(systemd-detect-virt -c 2>/dev/null)" != none ]
@@ -84,7 +67,6 @@ detect_host_type() {
 
 has_type() { case " $* " in *" $HOST_TYPE "*) return 0 ;; *) return 1 ;; esac; }
 
-# 1. aws chain: binary -> credentials -> one representative read per grant.
 fleet_profile_configured() { aws configure list-profiles 2>/dev/null | grep -qxF -- "$1"; }
 
 check_aws() {
@@ -113,15 +95,6 @@ installed it, so a fresh machine always needs TWO applies of the same recipe."
     return
   fi
 
-  # The bootstrap pair names the home-lab FLEET profile. A host whose AWS
-  # access arrives some other way has no such profile on purpose — sh1-cloud
-  # gets a short-lived federated role through a credential_process that the
-  # work-overlay overlay (gcp-aws-federation) writes into ~/.aws/config — and
-  # its public cookbooks read the ambient credential chain, not the fleet
-  # profile. Failing on the absent profile would make bin/converge unusable on
-  # exactly those hosts, so probe the chain the cookbooks will use instead:
-  # AWS_PROFILE when set, else `default`. A profile that IS configured but
-  # cannot authenticate still fails below.
   if ! fleet_profile_configured "$profile"; then
     local ambient_profile="${AWS_PROFILE:-default}"
     pass "aws fleet profile '$profile' is not configured here; probing the ambient profile '$ambient_profile' the cookbooks read"
@@ -138,13 +111,6 @@ installed it, so a fresh machine always needs TWO applies of the same recipe."
   fi
   pass "aws identity ($profile) = $arn"
 
-  # Parameters every fleet principal reads (fleet-common-read in home-monitor's
-  # fleet-principals.tf). /hydra and /memory are granted per machine and by
-  # exact name since role split phase 1 (B2), so no one name is readable
-  # everywhere: a denial there is the boundary working, not a missing grant,
-  # and they are not probed here. --query keeps the value out of stdout; a
-  # SecureString still needs kms:Decrypt, so probing with --with-decryption is
-  # what the cookbooks themselves do.
   for param in "${FLEET_COMMON_READ_PARAMS[@]}"; do
     if aws ssm get-parameter --name "$param" --with-decryption \
       --profile "$profile" --region "$region" \
@@ -158,8 +124,6 @@ behind profile '$profile' in home-monitor's terraform, then terraform apply"
   done
 }
 
-# 2. Sentinel written by the gate-report cookbook when an apply skipped gates
-#    only because a tool was still missing — i.e. the two-apply case above.
 check_rerun_sentinel() {
   local sentinel="${HOME}/.setup_shin1ohno/.gate-rerun-required"
   if [ -f "$sentinel" ]; then
@@ -170,9 +134,6 @@ check_rerun_sentinel() {
   fi
 }
 
-# 3. Host identity: cookbooks/host-profile resolves node[:profile] by matching
-#    `hostname -s` against the in-repo FLEET table (key, hostname_override or
-#    alias). An unregistered host silently gets a nil label.
 fleet_table_names() {
   sed -n '/^fleet = {/,/^}/p' "$1" | grep -oE '"[^"]+"' | tr -d '"' |
     tr '[:upper:]' '[:lower:]' | grep -vxE 'hostname_override|aliases|ip'
@@ -196,8 +157,6 @@ home-monitor's contracts/devices.json, then terraform apply"
   fi
 }
 
-# 4. gh: `gh auth status` exits 1 when logged out — read its rc directly, since
-#    piping it through anything returns the pipe's rc and masks the failure.
 check_gh_auth() {
   if ! command -v gh >/dev/null 2>&1; then
     warn "gh CLI absent" "the apply installs it; re-run bin/doctor afterwards"
@@ -213,9 +172,6 @@ check_gh_auth() {
   fi
 }
 
-# 5. gpg: probe SIGNING CAPABILITY in git's own invocation shape, not key
-#    presence — `gpg --list-secret-keys` succeeds for a key gpg cannot use.
-#    Mirrors the guard in cookbooks/git/default.rb.
 gpg_can_sign() { printf x | gpg --batch --yes -bsau "$1" -o /dev/null >/dev/null 2>&1; }
 
 check_gpg_signing() {
@@ -232,8 +188,6 @@ check_gpg_signing() {
   fi
 }
 
-# 6. tailscale: absent binary is not a defect on hosts that never join the
-#    tailnet, so say nothing at all in that case.
 check_tailscale() {
   command -v tailscale >/dev/null 2>&1 || return 0
   if tailscale status >/dev/null 2>&1; then
@@ -244,9 +198,6 @@ check_tailscale() {
   fi
 }
 
-# 7. Headless claude credentials, checked only where a loop actually consumes
-#    them. `claude auth status` is NOT usable here: setup-token mints a
-#    long-lived token read from an env file, so auth status still says false.
 check_claude_token() {
   local sh_token="${HOME}/.claude/self-heal-token.env"
   if [ -d /opt/es-memory ]; then
@@ -271,7 +222,6 @@ check_claude_token() {
   fi
 }
 
-# 8. Egress + LAN name resolution.
 check_network() {
   if curl -fsI --max-time 5 https://github.com >/dev/null 2>&1; then
     pass "https://github.com reachable"

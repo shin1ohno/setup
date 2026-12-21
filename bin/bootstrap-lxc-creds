@@ -59,19 +59,6 @@ set -euo pipefail
 usage() { sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 64; }
 die() { echo "bootstrap-lxc-creds: $*" >&2; exit 64; }
 
-# Target-side writer. PROFILE, REGION, LOGIN, ROOT, ACTION and RUN (a random
-# id of this run) are prepended by the caller after validation. The new pair is
-# first written to this run's own staging profile "<PROFILE>-seed-<RUN>"
-# (ACTION=stage, the pair on stdin); the caller then checks identity and reads
-# against it, and only on success replaces <PROFILE> with it (ACTION=promote).
-# On any failure it removes its staging profile (ACTION=discard), so the
-# machine keeps its previous <PROFILE> section untouched.
-#
-# One run at a time per home and profile: stage takes a lease
-# (/var/lock/aws-creds-bootstrap.<login>.<profile>.lease, holding RUN) and
-# refuses (exit 75) while another run's lease is younger than 15 minutes;
-# promote and discard act only for the lease holder, and promote refuses
-# (exit 70, <PROFILE> untouched) if its staging section is gone.
 read -r -d '' TARGET_WRITE_SCRIPT <<'TEOF' || true
 set -euo pipefail
 : "${PROFILE:?}" "${REGION:?}" "${LOGIN:?}" "${ROOT?}" "${ACTION:?}" "${RUN:?}"
@@ -165,9 +152,6 @@ mv "$conf.new" "$conf"
 if [[ "$ACTION" == promote ]]; then rm -f "$lease"; fi
 TEOF
 
-# Target-side identity and read checks. PROFILE, LOGIN, ROOT, NAMES (one per
-# line) are prepended by the caller. Prints "ARN <arn>" or "STS_FAIL", then
-# "<OK|DENIED|MISSING|ERROR> <name>" per name — never a value.
 read -r -d '' TARGET_CHECK_SCRIPT <<'TEOF' || true
 set -uo pipefail
 : "${PROFILE:?}" "${LOGIN:?}" "${ROOT?}" "${NAMES?}"
@@ -229,7 +213,6 @@ else
   [[ "$target" =~ ^[0-9]{1,6}$ ]] || die "give a CT id or --pve-host"
 fi
 
-# Expected read results, validated before anything is written.
 names="" expect=()
 if [[ -n "$check_file" ]]; then
   [[ -r "$check_file" ]] || die "cannot read $check_file"
@@ -244,9 +227,8 @@ if [[ -n "$check_file" ]]; then
 fi
 
 where() { if (( pve_host_mode )); then echo "the PVE host"; else echo "CT $target"; fi; }
-# Run a base64-encoded script on the target; this process's stdin is passed on.
 # shellcheck disable=SC2029  # the base64 script and the CT id expand here on purpose
-run_on_target() { # b64
+run_on_target() {
   local script_b64=$1
   [[ "$script_b64" =~ ^[A-Za-z0-9+/=]+$ ]] || die "run_on_target takes a base64 script"
   if (( pve_host_mode )); then
@@ -278,10 +260,8 @@ if [[ -z "$akid" || -z "$sak" ]]; then
   exit 1
 fi
 
-# The scripts travel as base64 in argv (no secret; the alphabet is inert at
-# every shell layer); the key pair travels on stdin.
 q() { printf '%q' "$1"; }
-writer_b64() { # action -> base64 of the writer script
+writer_b64() {
   local action=$1
   printf 'PROFILE=%s\nREGION=%s\nLOGIN=%s\nROOT=%s\nACTION=%s\nRUN=%s\n%s\n' \
     "$(q "$profile")" "$(q "$region")" "$(q "$login")" "$(q "$root_prefix")" "$action" "$run" "$TARGET_WRITE_SCRIPT" | base64 | tr -d '\n'
@@ -289,9 +269,6 @@ writer_b64() { # action -> base64 of the writer script
 run=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 [[ "$run" =~ ^[0-9a-f]{8}$ ]] || die "could not make a run id"
 stage="${profile}-seed-${run}"
-# From here on, any exit before a successful promote removes this run's
-# staging section and releases its lease (discard), so an interrupted run
-# neither blocks the next seed for 15 minutes nor leaves a stray section.
 staging_resolved=0
 discard_staging_unless_resolved() {
   local rc=$?
@@ -316,7 +293,6 @@ check_b64=$(printf 'PROFILE=%s\nLOGIN=%s\nROOT=%s\nNAMES=%s\n%s\n' \
         "$(q "$stage")" "$(q "$login")" "$(q "$root_prefix")" "$(q "$names")" "$TARGET_CHECK_SCRIPT" | base64 | tr -d '\n')
 result=$(run_on_target "$check_b64" < /dev/null) || true
 
-# fail <code> <message>: remove the staging profile, keep [profile] as it was
 fail_and_discard() {
   local code=$1 message=$2
   echo "$message" >&2
