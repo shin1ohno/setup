@@ -291,12 +291,19 @@ versions stay. `--keep-small-bytes` is accepted and has no effect.
 
 A change since inspection, a refused `git worktree remove`, a mount below, a
 symlink, an outside worktree or a checkout git cannot read keeps the path
-(`kept`, `trees_kept`); trees go via `.pruning-*`. `pruned-<UTC>.json` is
+(`kept`, `trees_kept`). A checkout git cannot read (`git-error`, with the
+first line git wrote in `error`) keeps itself and every checkout of the
+repository its `.git` names, not the task's other checkouts. A `.git` that
+holds no git data (a `gitdir:` file whose target is gone, a dangling symlink,
+a directory with no objects and no refs) is no checkout: its directory goes
+with its tree. Trees go via `.pruning-<UTC>-<name>`, four of a task at once
+(`TREE_WORKERS`, measured on ZFS 2026-12-21); a directory below one that lacks
+u+w gets it for one more try. `pruned-<UTC>.json` is
 written before and after; a busy task is skipped (a held `.prune.lock` reports
-`busy`). A second run changes nothing. A tree that a killed run left at
-`.pruning-*` is treated like any other tree, and stays while a repository
-borrows from the path it had. A checkout that a killed run half removed is not
-repaired.
+`busy`). A second run changes nothing. A tree that a killed or failed run left
+at `.pruning-*` is treated like any other tree, renamed again under its first
+name, and stays while a repository borrows from the path it had. A checkout
+that a killed run half removed is not repaired.
 
 ## Writing an independent check
 
