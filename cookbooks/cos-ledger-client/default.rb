@@ -84,6 +84,11 @@
 # the paths, which the attempt's blob-refs-<n>.jsonl names; nothing reads, copies or sweeps the blob store, and
 # the converge deletes no blob. Setting the option again resumes copies and the sweep on the same directory.
 #
+# UNIFIED LEDGER (plan-v2 step S4). Two more parts, each described where it is declared: ITEM MIRROR (a personal
+# dual host listed in item_mirror_hosts whose work-host overlay does not list it gets "items": "metadata") and
+# SECRETARY STATE (deskstack's secretary ledger.jsonl is imported into the unified ledger once, checked, and then
+# named in DESKSTACK_HOME/config.json; both boundaries). test/test-unified-ledger.rb runs both on synthetic hosts.
+#
 # Session name: the deployed controller trust allows user/fleet/<key> only with
 # RoleSessionName = ${aws:username} (home-monitor cos-ledger.tf), and a fleet
 # user is named after its machine, so the session name is the host name
@@ -117,6 +122,11 @@ dual_hosts = %w[pro-dev]
 # trust for mac.<name> is applied; cookbooks/cos-ledger-client/test/
 # test-binding.rb pins this list.
 mac_hosts = %w[]
+# Hosts (short host names, as in dual_hosts; a Mac by its mac_hosts name) whose config gets "items": "metadata"
+# (ITEM MIRROR below). A host also needs the personal binding, backend dual and a work-host overlay that does not
+# list it (binding.rb items_option). Rollback: remove the host and converge; the setter removes "items".
+# cookbooks/cos-ledger-client/test/test-binding.rb pins this list.
+item_mirror_hosts = %w[pro-dev]
 
 unless Object.const_defined?(:CosLedgerClientBinding)
   binding_path = File.join(File.dirname(__FILE__), "binding.rb")
@@ -174,6 +184,24 @@ file "#{site_dir}/work-hosts.json" do
   group target_group
   mode "644"
 end
+
+# ITEM MIRROR (plan-v2 4.6, decision 18, M1; step S4). "items": "metadata" makes the chief-of-staff scripts mirror
+# an item's metadata (state, dates, counts, never its title, people, options or links) to the ledger service; without
+# it nothing of an item leaves the host. binding.rb items_option decides: a personal dual host listed in
+# item_mirror_hosts whose work-host overlay does not list it. The overlay is read here, before this converge writes
+# the file above, so a host whose overlay is missing or broken now gets no "items" on this converge and is decided
+# again on the next one: the direction that keeps data on the host. The scripts read the same file again at run
+# time (ledger_client), so a host they count as work sends nothing even with the key. The personal setter below
+# writes the value and removes the key when it is nil; a work config is rewritten whole and never has one.
+overlay_text = begin
+  File.read("#{site_dir}/work-hosts.json")
+rescue StandardError
+  nil
+end
+items = ::CosLedgerClientBinding.items_option(
+  binding: ledger_binding, names: [label, hostname],
+  enabled: item_mirror_hosts.include?(ledger_binding[:mac] || hostname), overlay: overlay_text
+)
 
 if ledger_binding[:kind] == "skip"
   MItamae.logger.warn("cos-ledger-client: host '#{hostname}' (label=#{label.inspect}): #{ledger_binding[:reason]} — skipping.")
@@ -242,6 +270,94 @@ if ledger_plan[:action] == "link"
   end
 end
 
+# SECRETARY STATE (plan-v2 4.5 step 4, step S4; both boundaries). deskstack's secretary keeps its items in
+# DESKSTACK_HOME/ledger.jsonl (DESKSTACK_HOME = ~/.local/state/deskstack, the ledger's parent) until its config.json
+# names a unified ledger root, {"ledger": {"root": <path>}} (deskstack lib/deskstack/ledger.py). This step moves the
+# secretary onto the unified ledger once, under the secretary's own lock (DESKSTACK_HOME/ledger.lock):
+#   1. the rows of ledger.jsonl become item events through the kernel (ledger_import.secretary_item_events, which
+#      refuses a row it cannot read; nothing is written then);
+#   2. the item_id count of ledger.jsonl must equal the number of items those events project (a row of an item that
+#      was never opened makes them differ);
+#   3. into a unified ledger that holds no item, ledger_import.import_secretary appends them from a copy of the bytes
+#      read in 1, so a row appended meanwhile is neither half read nor counted;
+#   4. the count check: the item_id count of ledger.jsonl equals the item count of the unified ledger as the
+#      secretary will read it (ledger_store.open_items on the resolved root, SQLite on a work host that runs it),
+#      and every item projects the same;
+#   5. only then config.json gets "ledger": {"root": <the new place>}, written atomically (0600), other keys kept.
+# A failed step stops the converge with its reason before 5: ledger.jsonl is only read (never moved, rewritten or
+# chmodded: deskstack's outbound.py still appends to it), the secretary keeps working on it, and the next converge
+# tries again. A unified ledger that already holds items (a run that stopped after 3) gets no second import; 4 and 5
+# decide. Once config.json names a root, by this step or by hand, not_if skips the step: a second converge changes
+# nothing. The root is passed resolved: the kernel's files store refuses a path through a link (the S6 alias).
+secretary_home = File.dirname(ledger_place)
+cos_scripts = "#{target_home}/.agents/skills/chief-of-staff/scripts"
+import_secretary = <<~PY.strip
+  import fcntl, json, os, sys, tempfile
+  home, place, client, scripts, target = sys.argv[1:6]
+  settings, source = os.path.join(home, "config.json"), os.path.join(home, "ledger.jsonl")
+  def stop(reason):
+      sys.exit("cos-ledger-client: secretary ledger not imported, config.json ledger.root not written: " + reason)
+  def read_settings():
+      if not os.path.exists(settings):
+          return {}
+      with open(settings, encoding="utf-8") as stream:
+          config = json.load(stream)
+      if not isinstance(config, dict):
+          stop(settings + " is not a JSON object")
+      return config
+  os.environ["COS_LEDGER_CONFIG"] = client
+  sys.path.insert(0, scripts)
+  import ledger_import, ledger_model, ledger_store
+  lock = os.open(os.path.join(home, "ledger.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+  fcntl.flock(lock, fcntl.LOCK_EX)
+  if "ledger" in read_settings():
+      sys.exit(0)
+  data = b""
+  if os.path.exists(source):
+      with open(source, "rb") as stream:
+          data = stream.read()
+  lines = data.decode("utf-8").splitlines(keepends=True)
+  try:
+      events, _skipped = ledger_import.secretary_item_events(lines)
+  except ledger_model.Rejected as error:
+      stop("ledger_import cannot read %s: %s" % (source, error))
+  ids = {json.loads(line).get("item_id") for line in lines}
+  want = ledger_model.project_items(events)
+  if len(want) != len(ids):
+      stop("%s names %d item ids but opens %d items" % (source, len(ids), len(want)))
+  root = os.path.realpath(place)
+  def unified():
+      return ledger_store.open_items(root).items()
+  if want and not unified():
+      with tempfile.NamedTemporaryFile(dir=home, prefix=".ledger-import-", suffix=".jsonl") as copy:
+          copy.write(data)
+          copy.flush()
+          spec = target if target.startswith("sqlite:") else "files:" + root
+          ledger_import.import_secretary(copy.name, ledger_import.open_item_target(spec))
+  have = unified()
+  if len(have) != len(ids):
+      stop("count check: %s has %d item ids, the unified ledger %s has %d items" % (source, len(ids), root, len(have)))
+  if have != want:
+      stop("the items of the unified ledger %s differ from those of %s" % (root, source))
+  config = read_settings()
+  config["ledger"] = {"root": place}
+  fd, tmp = tempfile.mkstemp(prefix=".config-", dir=home)
+  with os.fdopen(fd, "w", encoding="utf-8") as out:
+      os.fchmod(out.fileno(), 0o600)
+      json.dump(config, out, indent=2, ensure_ascii=False)
+      print(file=out)
+  os.replace(tmp, settings)
+PY
+declare_secretary_import = lambda do |target|
+  execute "import the secretary ledger into the unified ledger" do
+    command "python3 -I -B -c '#{import_secretary}' #{secretary_home} #{ledger_place} #{config_path} #{cos_scripts} #{target}"
+    user target_user if converge_as_root
+    only_if "test -d #{ledger_place} && test -f #{cos_scripts}/ledger_import.py"
+    not_if "python3 -I -c 'import json,os,sys; p=sys.argv[1]; " \
+           "sys.exit(0 if os.path.exists(p) and \"ledger\" in json.load(open(p)) else 1)' #{secretary_home}/config.json"
+  end
+end
+
 if work
   directory "#{target_home}/.config" do
     owner target_user
@@ -270,6 +386,11 @@ if work
     owner target_user
     group target_group
     mode "600"
+  end
+
+  # After the config: on backend sqlite the secretary's items go to the work host's SQLite store.
+  if ledger_plan[:ledger_root]
+    declare_secretary_import.call(work_backend == "sqlite" ? "sqlite:#{state_dir}/ledger.sqlite3" : "files")
   end
 
   MItamae.logger.info("cos-ledger-client: host '#{hostname}' (label=#{label.inspect}) is on the work boundary — " \
@@ -363,18 +484,22 @@ end
 
 # The generator above is skipped once a config exists, so the backend of an
 # existing config is set here, locally and atomically (0600 kept), whenever it
-# differs from the host's entry in dual_hosts, and so is "blobs" (BLOBS OPTION;
-# argv[3] is its JSON, null for none).
+# differs from the host's entry in dual_hosts, and so are "blobs" (BLOBS OPTION;
+# argv[3] is its JSON, null for none) and "items" (ITEM MIRROR; argv[4], the
+# same). One write sets all three, so the backend and "items" never disagree
+# (ledger_store refuses "items" without backend "dual").
 set_backend = <<~PY.strip
   import json, os, sys, tempfile
-  path, backend, blobs = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+  path, backend = sys.argv[1], sys.argv[2]
+  options = {"blobs": json.loads(sys.argv[3]), "items": json.loads(sys.argv[4])}
   config = json.load(open(path))
-  if (config.get("backend"), config.get("blobs")) == (backend, blobs):
+  if config.get("backend") == backend and all(config.get(key) == value for key, value in options.items()):
       sys.exit(0)
   config["backend"] = backend
-  config.pop("blobs", None)
-  if blobs is not None:
-      config["blobs"] = blobs
+  for key, value in options.items():
+      config.pop(key, None)
+      if value is not None:
+          config[key] = value
   fd, tmp = tempfile.mkstemp(prefix=".config-", dir=os.path.dirname(path))
   with os.fdopen(fd, "w") as out:
       os.fchmod(out.fileno(), 0o600)
@@ -384,13 +509,15 @@ set_backend = <<~PY.strip
 PY
 
 blobs_json = "'#{JSON.generate(blobs).gsub("'") { "'\\''" }}'" # one shell word (no Shellwords in mruby)
+items_json = items ? "'\"#{items}\"'" : "null" # items is nil or ITEM_MIRROR, a word without quotes
 execute "set cos-ledger client backend #{backend}" do
-  command "python3 -I -c '#{set_backend}' #{config_path} #{backend} #{blobs_json}"
+  command "python3 -I -c '#{set_backend}' #{config_path} #{backend} #{blobs_json} #{items_json}"
   user target_user unless ledger_binding[:mac] # a Mac applies as the workstation user itself
   only_if "test -f #{config_path}"
   not_if "python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); " \
-         "sys.exit((c.get(\"backend\"), c.get(\"blobs\")) != (sys.argv[2], json.loads(sys.argv[3])))' " \
-         "#{config_path} #{backend} #{blobs_json}"
+         "sys.exit((c.get(\"backend\"), c.get(\"blobs\"), c.get(\"items\")) != " \
+         "(sys.argv[2], json.loads(sys.argv[3]), json.loads(sys.argv[4])))' " \
+         "#{config_path} #{backend} #{blobs_json} #{items_json}"
 end
 
 # LEDGER ROOT: the config names the new place, in place and atomically (0600 kept), when the plan says it is the
@@ -420,6 +547,9 @@ if ledger_plan[:ledger_root]
            "#{config_path} #{ledger_place}"
   end
 end
+
+# After the config names the ledger root (so no store starts a missing root) and before a Mac returns below.
+declare_secretary_import.call("files") if ledger_plan[:ledger_root]
 
 # The import timer is systemd and runs only on personal Linux hosts; a Mac stops here.
 unless ledger_binding[:timer]
