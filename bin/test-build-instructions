@@ -1,19 +1,5 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
-#
-# Tests for bin/build-instructions, mostly negative ones. Each case copies
-# bin/build-instructions and cookbooks/claude-code/files into a fresh temp dir,
-# breaks one thing there, runs the generator on the copy and asserts its exit
-# code and message. The repo itself is never written.
-#
-# Case 1 runs --check on an unmodified copy, so it fails when the repo's
-# generated files are stale. The other cases start from a copy rebuilt with
-# --force, so they test the generator, not the state of the working tree.
-#
-# Usage:
-#   bin/test-build-instructions   # one line per case; exit 1 if any case fails
-#
-# CRuby stdlib only (no gems); runs on the Ruby that runs this script.
 
 require "digest"
 require "fileutils"
@@ -41,7 +27,6 @@ def layer_rel(layer)
   "#{LAYER_DIR}/#{layer}.md"
 end
 
-# A scratch copy of the generator and its inputs.
 class Sandbox
   attr_reader :root
 
@@ -76,14 +61,12 @@ class Sandbox
     %w[cos dev common writing].flat_map { |layer| markers(layer) }
   end
 
-  # Yields the lines of a layer file as a mutable array and writes them back.
   def edit_layer(layer)
     content_lines = read(layer_rel(layer)).lines
     yield content_lines
     write(layer_rel(layer), content_lines.map(&:b).join)
   end
 
-  # Replaces the line of `marker` with the block's result.
   def edit_marker(marker)
     edit_layer(marker.layer) { |lines| lines[marker.index] = yield(lines[marker.index]) }
   end
@@ -100,7 +83,6 @@ class Sandbox
   end
 end
 
-# Collects assertion failures for one case.
 class Expect
   attr_reader :failures
 
@@ -142,8 +124,6 @@ class Expect
   end
 end
 
-# Runs the default mode and --check on a broken copy: both must exit 1, name
-# `rel:line_no:` and every needle, and leave every file as it was.
 def expect_rejected(box, expect, rel, line_no, needles = [])
   before = box.snapshot
   [[], ["--check"]].each do |args|
@@ -165,8 +145,7 @@ def unused_order(box, file)
   (1..9999).map { |number| format("%04d", number) }.reverse.find { |order| !used.include?(order) }
 end
 
-# Index of the first body line of `marker` that holds an ASCII letter.
-def body_line_with_letter(box, marker)
+def first_body_line_index_with_letter(box, marker)
   lines = box.read(layer_rel(marker.layer)).lines
   next_marker = box.markers(marker.layer).find { |other| other.index > marker.index }
   stop = next_marker ? next_marker.index : lines.size
@@ -184,32 +163,25 @@ def hand_edit_message(rel, layer)
     "(#{LAYER_DIR}/#{layer}.md), or rerun with --force to discard the hand edit."
 end
 
-# Each case: [name, lambda(box, expect)]. The box is a fresh copy of the
-# rebuilt template.
 CASES = []
 
 def test_case(name, &block)
   CASES << [name, block]
 end
 
-# Replaces `from` (a String, or a Regexp with `to` able to use \1) in the
-# second marker of dev.md with `to` and expects both modes to reject that line
-# (with every needle in stderr).
-def damaged_marker_case(name, from, to, needles = [])
+def damaged_marker_case(name, pattern, replacement, needles = [])
   test_case(name) do |box, expect|
     marker = box.markers("dev")[1]
     original = box.read(layer_rel("dev"))
-    box.edit_marker(marker) { |line| line.sub(from, to.b) }
+    box.edit_marker(marker) { |line| line.sub(pattern, replacement.b) }
     expect.truth(box.read(layer_rel("dev")) != original, "mutation did not apply")
     expect_rejected(box, expect, layer_rel("dev"), marker.index + 1, needles)
   end
 end
 
 DAMAGED = "damaged section or layer marker"
-# String#inspect escapes a non-ASCII character only when the locale is not
-# UTF-8, so the error shows either form.
-FULL_WIDTH_BANG = /\\uFF01|\u{FF01}/.freeze
-FULL_WIDTH_LT = /\\uFF1C|\u{FF1C}/.freeze
+FULL_WIDTH_BANG_ANY_LOCALE = /\\uFF01|\u{FF01}/.freeze
+FULL_WIDTH_LT_ANY_LOCALE = /\\uFF1C|\u{FF1C}/.freeze
 
 test_case("clean copy: default run writes nothing") do |box, expect|
   before = box.snapshot
@@ -221,7 +193,7 @@ end
 
 test_case("one-byte layer edit: --check fails, names the outputs, writes nothing") do |box, expect|
   marker = box.markers("dev")[0]
-  index = body_line_with_letter(box, marker)
+  index = first_body_line_index_with_letter(box, marker)
   box.edit_layer("dev") { |lines| lines[index] = flip_one_byte(lines[index]) }
   before = box.snapshot
   result = box.run("--check")
@@ -234,7 +206,7 @@ end
 
 test_case("one-byte layer edit: default run regenerates (no hand-edit refusal), then --check passes") do |box, expect|
   marker = box.markers("dev")[0]
-  index = body_line_with_letter(box, marker)
+  index = first_body_line_index_with_letter(box, marker)
   edited = nil
   box.edit_layer("dev") { |lines| edited = lines[index] = flip_one_byte(lines[index]) }
   result = box.run
@@ -285,7 +257,6 @@ test_case("unknown harness value: rejected with file:line") do |box, expect|
   expect_rejected(box, expect, layer_rel("dev"), marker.index + 1, ['unknown harness "codex"'])
 end
 
-# Kit membership (SH1-608): every section belongs to exactly one kit of kits.json.
 test_case("section in no kit (kit= missing): rejected with file:line") do |box, expect|
   marker = box.markers("dev")[1]
   box.edit_marker(marker) { |line| line.sub(" kit=#{marker.kit} -->", " -->") }
@@ -310,8 +281,6 @@ test_case("section in a kit kits.json does not define: rejected with file:line")
   expect_rejected(box, expect, layer_rel("writing"), marker.index + 1, ['kit "no-such-kit" is not one kit'])
 end
 
-# The safety floor (design G1/G2): each sentinel heading must reach the neutral
-# floor, so Codex and agy workers get it as well as Claude ones.
 [["permissions", "kit=floor", "kit=review"], ["git", "kit=floor", "kit=git-pr"],
  ["secrets", "harness=neutral", "harness=claude"]].each do |topic, from, to|
   test_case("safety sentinel #{topic} missing from the floor (#{to}): rejected, nothing written") do |box, expect|
@@ -357,16 +326,14 @@ damaged_marker_case("damaged opener and keyword `<! sectoin`: rejected with file
 damaged_marker_case("indented marker outside a fence: rejected with file:line", "<!-- section ", "  <!-- section ")
 damaged_marker_case("marker in the middle of a line: rejected with file:line", "<!-- section ",
                     "see <!-- section ")
-# Openers without an ASCII `<` or `!`: each would merge the section into the
-# previous one (another legacy file and harness) if it were accepted.
 damaged_marker_case("damaged opener `<-- section` (! deleted): rejected with file:line", "<!-- section ",
                     "<-- section ", [DAMAGED])
 damaged_marker_case("damaged opener `!-- section` (< deleted): rejected with file:line", "<!-- section ",
                     "!-- section ", [DAMAGED])
 damaged_marker_case("damaged opener `<！-- section` (full-width !): rejected with file:line", "<!-- section ",
-                    "<！-- section ", [DAMAGED, FULL_WIDTH_BANG])
+                    "<！-- section ", [DAMAGED, FULL_WIDTH_BANG_ANY_LOCALE])
 damaged_marker_case("damaged opener `＜!-- section` (full-width <): rejected with file:line", "<!-- section ",
-                    "＜!-- section ", [DAMAGED, FULL_WIDTH_LT])
+                    "＜!-- section ", [DAMAGED, FULL_WIDTH_LT_ANY_LOCALE])
 damaged_marker_case("damaged opener `<1-- section` (missed Shift): rejected with file:line", "<!-- section ",
                     "<1-- section ", [DAMAGED])
 damaged_marker_case("damaged opener `&lt;!-- section` (HTML entity): rejected with file:line", "<!-- section ",
@@ -375,8 +342,6 @@ damaged_marker_case("opener deleted (`section id=...`): rejected with file:line"
                     [DAMAGED])
 damaged_marker_case("opener and keyword deleted (`id=... file=...`): rejected with file:line", "<!-- section ", "",
                     [DAMAGED])
-# The tail of a marker whose head was deleted (vim d0, insert-mode Ctrl-U, a
-# mouse selection that ends mid-marker): at most two keys and no `<!--` left.
 damaged_marker_case("marker head deleted (`harness=... lazy=... -->`): rejected with file:line",
                     /\A.* (?=harness=)/, "", [DAMAGED, "ending in `-->`"])
 damaged_marker_case("marker head deleted but `<!` (`<!lazy=... -->`): rejected with file:line",
@@ -606,6 +571,55 @@ test_case("AGENTS.md at or above the Codex limit: default run warns, --check fai
   expect.stderr(checked, "too large: #{FILES_DIR}/AGENTS.md is ", "--check")
 end
 
+test_case("inline code ```foo``` text outside a fence: ordinary content, opens no fence") do |box, expect|
+  marker = box.markers("dev")[1]
+  inline = "```foo``` is inline code at the start of a line, not a fence.\n"
+  box.edit_layer("dev") { |lines| lines.insert(marker.index + 1, inline) }
+  result = box.run
+  expect.exit_code(result, 0, "default run")
+  expect.truth(box.read("#{FILES_DIR}/#{marker.file}").include?(inline.b), "the line is not in #{marker.file}")
+end
+
+test_case("shorter, other-character and non-bare fence lines inside a fence: ordinary content") do |box, expect|
+  marker = box.markers("dev")[1]
+  fenced = ["````text\n", "```\n", "~~~~\n", "<!-- note -->\n", "```` not a closer\n", "````\n"]
+  box.edit_layer("dev") { |lines| lines.insert(marker.index + 1, *fenced) }
+  result = box.run
+  expect.exit_code(result, 0, "default run")
+  expect.truth(box.read("#{FILES_DIR}/#{marker.file}").include?(fenced.join.b), "the fenced block is not in #{marker.file}")
+end
+
+test_case("hand edit of an output the manifest does not list: default run refuses") do |box, expect|
+  rel = "#{FILES_DIR}/CLAUDE.md"
+  box.write(MANIFEST, box.read(MANIFEST).lines.reject { |line| line.end_with?("  #{rel}\n") }.join)
+  box.write(rel, box.read(rel) + "HAND EDIT\n".b)
+  before = box.snapshot
+  result = box.run
+  expect.exit_code(result, 1, "default run")
+  expect.stderr(result, "#{rel} was edited by hand since the last build", "default run")
+  expect.truth(box.snapshot == before, "a refused run changed files on disk")
+end
+
+test_case("section out of canonical order (legacy file, then order): default run warns, exit 0") do |box, expect|
+  probe = "<!-- section id=order-probe file=CLAUDE.md order=#{unused_order(box, 'CLAUDE.md')} " \
+          "harness=neutral lazy=n kit=floor -->\nORDER-PROBE line\n"
+  box.write(layer_rel("dev"), box.read(layer_rel("dev")) + probe.b)
+  result = box.run
+  expect.exit_code(result, 0, "default run")
+  expect.stderr(result, "section \"order-probe\" is out of canonical order", "default run")
+end
+
+test_case("section without a final newline that is not the last of its legacy file: rejected") do |box, expect|
+  used = box.all_markers.select { |marker| marker.file == "CLAUDE.md" }.map(&:order)
+  order = (1..9999).map { |number| format("%04d", number) }.find { |candidate| !used.include?(candidate) }
+  expect.truth(order < used.max, "no unused CLAUDE.md order below the last one")
+  probe = "<!-- section id=fuse-probe file=CLAUDE.md order=#{order} harness=neutral lazy=n kit=floor -->\nno final newline"
+  lines = box.read(layer_rel("writing")).lines
+  box.write(layer_rel("writing"), lines.join + probe.b)
+  expect_rejected(box, expect, layer_rel("writing"), lines.size + 1,
+                  ["section \"fuse-probe\" does not end with a newline but is not the last section of CLAUDE.md"])
+end
+
 def copy_inputs(destination)
   FileUtils.mkdir_p(File.join(destination, "bin"))
   FileUtils.cp(File.join(REPO_ROOT, SCRIPT), File.join(destination, SCRIPT))
@@ -623,7 +637,6 @@ def report(number, name, failures)
   failures.empty?
 end
 
-# Check the shipped tree, independently of the generator's own freshness check.
 def shipped_tree_failures(root)
   files = File.join(root, FILES_DIR)
   script = File.read(File.join(root, SCRIPT), encoding: "UTF-8")
@@ -655,6 +668,13 @@ def shipped_tree_failures(root)
       failures << "missing rule #{name}" unless %w[rules rules-scoped].any? { |d| File.file?(File.join(files, d, name)) }
     end
   end
+  worker_profiles = File.read(File.join(root, "cookbooks/claude-code/worker-profiles.rb"), encoding: "UTF-8")
+  floor_kit_dirs = File.read(File.join(generated, "floor.claude.md"), encoding: "UTF-8").lines
+                       .filter_map { |line| line[%r{\(~/(\S+)/[a-z0-9-]+\.claude\.md\)$}, 1] }.uniq
+  unless floor_kit_dirs.size == 1 && worker_profiles.include?("\#{node[:setup][:home]}/#{floor_kit_dirs[0]}/")
+    failures << "the floor's kit index names #{floor_kit_dirs.map { |dir| "~/#{dir}" }.inspect}, not the one " \
+                "directory cookbooks/claude-code/worker-profiles.rb deploys the kit files to"
+  end
   kits = JSON.parse(File.read(File.join(files, "instructions", "kits.json"), encoding: "UTF-8"))["kits"].keys
   %w[claude codex].each do |harness|
     floor = File.read(File.join(generated, "floor.#{harness}.md"), encoding: "UTF-8").lines.map(&:chomp)
@@ -671,17 +691,18 @@ end
 def main
   shipped_failures = shipped_tree_failures(REPO_ROOT)
   return 1 unless report(0, "shipped tree gates", shipped_failures)
+  repo_before = Sandbox.new(REPO_ROOT).snapshot
   results = []
   Dir.mktmpdir("test-build-instructions-") do |tmp|
     template = File.join(tmp, "template")
     copy_inputs(template)
 
-    raw = Sandbox.new(File.join(tmp, "raw"))
-    FileUtils.cp_r(template, raw.root)
+    unmodified_copy = Sandbox.new(File.join(tmp, "raw"))
+    FileUtils.cp_r(template, unmodified_copy.root)
     expect = Expect.new
-    before = raw.snapshot
-    expect.exit_code(raw.run("--check"), 0, "--check")
-    expect.truth(raw.snapshot == before, "--check changed files on disk")
+    before = unmodified_copy.snapshot
+    expect.exit_code(unmodified_copy.run("--check"), 0, "--check")
+    expect.truth(unmodified_copy.snapshot == before, "--check changed files on disk")
     results << report(1, "unmodified copy of the repo: --check passes", expect.failures)
 
     rebuild = Sandbox.new(template).run("--force")
@@ -702,6 +723,11 @@ def main
       results << report(offset + 2, name, expect.failures)
       FileUtils.rm_rf(box.root)
     end
+  end
+
+  unless Sandbox.new(REPO_ROOT).snapshot == repo_before
+    puts "FAIL    the cases changed files under #{FILES_DIR} in the repo; every case must write only its scratch copy"
+    return 1
   end
 
   failed = results.count(false)
