@@ -292,27 +292,21 @@ versions stay. `--keep-small-bytes` is accepted and has no effect.
 A change since inspection, a refused `git worktree remove`, a mount below, a
 symlink, an outside worktree or a checkout git cannot read keeps the path
 (`kept`, `trees_kept`). A checkout git cannot read (`git-error`, with the
-first line git wrote in `error`) keeps itself, the checkouts nested in it or
-around it, and every checkout of the repository its `.git` names
-(`shares-kept-repo`); other checkouts of the task go. When its `.git` names
-no repository that can be told (the file cannot be read, is no `gitdir:`
-file, or is neither file nor directory), every checkout of the task stays,
-since any of them may hold commits only it points at. A `.git` that holds no
-git data (a `gitdir:` file whose target is gone, a dangling symlink, a
-directory with no objects, refs, `packed-refs` or `commondir`) is no
-checkout: its directory goes with its tree, uncommitted edits included
-(owner decision, 2026-12-20; git cannot tell whether there were any). Trees
-go via `.pruning-<UTC>-<name>`, four of a task at once (`TREE_WORKERS`,
-measured on ZFS 2026-12-21) and at most eight in the whole run; a directory
-below one that lacks u+w gets it, on the directory opened without following
-a link, for one more try. `pruned-<UTC>.json` is
+first line git wrote in `error`) keeps itself, checkouts nested in it or
+around it, and those of the repository its `.git` names; if that `.git`
+names no repository (unreadable, no `gitdir:` file), the task's checkouts
+all stay. A `.git` with no git data (a `gitdir:` file whose target is gone,
+a dangling symlink, a directory with no objects, refs, `packed-refs` or
+`commondir`) is no checkout: it goes with its tree, edits included (owner
+decision, 2026-12-20). Trees go via `.pruning-<UTC>-<name>`, four of a task
+at once (`TREE_WORKERS`, measured on ZFS 2026-12-21), eight at once per run; a
+directory below one that lacks u+w gets it (no link followed) for one more
+try. `pruned-<UTC>.json` is
 written before and after; a busy task is skipped (a held `.prune.lock` reports
 `busy`). A second run changes nothing. A tree that a killed or failed run left
-at `.pruning-*` is treated like any other tree and renamed again under its
-first name, so names do not nest; when the tree it came from is removed in
-the same run, that tree takes the name and the leftover keeps its full name.
-An error that leaves a tree renamed says where. A leftover stays while a
-repository borrows from the path it had. A checkout
+at `.pruning-*` is treated like any other tree, renamed again under its first
+name (its source tree, if also going, takes that name first; errors say where
+a tree was left), and stays while a repository borrows from the path it had. A checkout
 that a killed run half removed is not repaired.
 
 ## Writing an independent check
