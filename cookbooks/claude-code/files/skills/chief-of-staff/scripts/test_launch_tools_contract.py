@@ -19,6 +19,10 @@ LEGACY = BASE + ',Agent,AskUserQuestion'
 TOOLS_RE = re.compile(r'--tools ([A-Za-z]+(?:,[A-Za-z]+)*)`(?:,? \(?plus `,([A-Za-z]+)`)?')
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 def documented_tools(text):
     """Every --tools value documented for implementation workers, extras expanded."""
     values = set()

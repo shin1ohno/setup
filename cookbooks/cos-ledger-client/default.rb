@@ -132,10 +132,6 @@ ledger_binding = ::CosLedgerClientBinding.decide(
 work = ledger_binding[:kind] == "work"
 work_backend = ledger_binding[:backend] if work # binding.rb: "files" unless node sets "sqlite" (SH1-678 N1)
 
-if ledger_binding[:kind] == "skip"
-  MItamae.logger.warn("cos-ledger-client: host '#{hostname}' (label=#{label.inspect}): #{ledger_binding[:reason]} — skipping.")
-  return
-end
 backend = ledger_binding[:backend]
 session_name = ledger_binding[:session_name]
 
@@ -154,6 +150,32 @@ else
   target_user = node[:setup][:user]
   target_home = node[:setup][:home]
   target_group = node[:setup][:group]
+end
+
+# WORK-HOST OVERLAY (plan-v2 3.2, decision 22): every host, skipped ones included, gets the list of work hosts
+# by short host name in ~/.config/deskstack/work-hosts.json (0644). The chief-of-staff scripts read it
+# through cos_site.py: a host the file does not list counts as personal, and a missing or broken file makes the
+# host a work host (no remote reads, no dual mirror, no s3 blobs). The scripts carry no host names of their own.
+site_dir = "#{target_home}/.config/deskstack"
+directory "#{target_home}/.config" do
+  owner target_user
+  group target_group
+end
+directory site_dir do
+  owner target_user
+  group target_group
+  mode "755"
+end
+file "#{site_dir}/work-hosts.json" do
+  content JSON.pretty_generate({ "schema" => 1, "work_hosts" => ::CosLedgerClientBinding.work_hosts }) + "\n"
+  owner target_user
+  group target_group
+  mode "644"
+end
+
+if ledger_binding[:kind] == "skip"
+  MItamae.logger.warn("cos-ledger-client: host '#{hostname}' (label=#{label.inspect}): #{ledger_binding[:reason]} — skipping.")
+  return
 end
 
 config_dir = "#{target_home}/.config/cos-ledger"

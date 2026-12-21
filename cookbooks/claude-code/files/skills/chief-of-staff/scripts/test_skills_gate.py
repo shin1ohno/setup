@@ -23,6 +23,10 @@ SINCE = datetime.fromisoformat("2026-12-12T09:10:00+00:00")
 DRAFT = "You are the execution worker.\nAcceptance criteria:\n- fixture check\n"
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 class SkillsGateTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="cos-skills-gate-"))

@@ -3,8 +3,10 @@
 
 Two overlays classify every skill a worker might read. cos/CONTROLLER.md in
 the deployed pstack version (cookbooks/pstack) holds the vendored pstack rows;
-references/skills.md next to this script holds the events and the owner's and
-the synced rows. Each row has a class (playbook, situational, owner, never),
+references/skills.md next to this script holds the events; the site reference
+(--site-reference, default ~/.config/deskstack/skills-site.md, written by the
+host's setup) holds the owner's and the synced rows. Without a site reference
+there are no owner or synced rows. Each row has a class (playbook, situational, owner, never),
 the events that fire it, and desc-sha, the first 12 hex digits of SHA-256 over
 the skill's whitespace-collapsed description.
 
@@ -24,7 +26,8 @@ the skill's whitespace-collapsed description.
   stats [--since YYYY-MM-DD] Aggregate every skills report under the state dir.
 
 Every command takes --pstack-root (default ~/.agents/pstack), --home (default
-~) and --reference (default references/skills.md beside this script).
+~), --reference (default references/skills.md beside this script) and
+--site-reference (default ~/.config/deskstack/skills-site.md; absent = none).
 Standard library only. Each check gate is one `if` line marked `# gate: <name>`;
 test_skill_triggers.py disables each in turn and expects its bad fixture to pass.
 """
@@ -40,6 +43,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DEFAULT_REFERENCE = HERE.parent / "references" / "skills.md"
 DEFAULT_PSTACK_ROOT = "~/.agents/pstack"
+DEFAULT_SITE_REFERENCE = "~/.config/deskstack/skills-site.md"
 DEFAULT_STATE = "~/.local/state/chief-of-staff"
 CLASSES = ("playbook", "situational", "owner", "never")
 TIMINGS = ("playbook", "start", "step", "auto")
@@ -135,7 +139,8 @@ class Overlay:
     """The events and every classified row, with paths resolved on this host.
     `version` names a deployed pstack version; by default CURRENT does."""
 
-    def __init__(self, pstack_root=DEFAULT_PSTACK_ROOT, home="~", reference=DEFAULT_REFERENCE, version=None):
+    def __init__(self, pstack_root=DEFAULT_PSTACK_ROOT, home="~", reference=DEFAULT_REFERENCE, version=None,
+                 site_reference=DEFAULT_SITE_REFERENCE):
         self.home = Path(os.path.abspath(os.path.expanduser(home)))
         root = Path(os.path.abspath(os.path.expanduser(pstack_root)))
         if version is None:
@@ -154,6 +159,13 @@ class Overlay:
             ctl_text = controller.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             raise Refusal("overlay unreadable: %s" % exc)
+        site_path = Path(os.path.expanduser(str(site_reference)))
+        try:
+            site_text = site_path.read_text(encoding="utf-8")
+        except (FileNotFoundError, NotADirectoryError):
+            site_text = None   # no site reference: no owner or synced rows
+        except (OSError, UnicodeDecodeError) as exc:
+            raise Refusal("site reference unreadable: %s" % exc)
         self.events = {}
         for cells in table(ref_text, "Events", "references/skills.md"):
             if len(cells) != 3 or not re.fullmatch(NAME_RE, cells[0]) or cells[1] not in TIMINGS \
@@ -161,10 +173,11 @@ class Overlay:
                 raise Refusal("references/skills.md event row is malformed: %s" % " | ".join(cells))
             self.events[cells[0]] = {"timing": cells[1], "cond": cells[2]}
         self.rows = {}
-        for source, text, heading, where in (
-                ("pstack", ctl_text, "Skills", "%s/cos/CONTROLLER.md" % version),
-                ("owner", ref_text, "Owner skills", "references/skills.md"),
-                ("synced", ref_text, "Synced skills", "references/skills.md")):
+        tables = [("pstack", ctl_text, "Skills", "%s/cos/CONTROLLER.md" % version)]
+        if site_text is not None:
+            tables += [("owner", site_text, "Owner skills", str(site_path)),
+                       ("synced", site_text, "Synced skills", str(site_path))]
+        for source, text, heading, where in tables:
             for cells in table(text, heading, where):
                 if len(cells) != 5 or not re.fullmatch(NAME_RE, cells[0]) or cells[1] not in CLASSES \
                         or cells[0] in self.rows or not re.fullmatch(r"[0-9a-f]{12}|-", cells[3]):
@@ -651,14 +664,15 @@ def validate_report(task_dir, attempt, ov):
     return counts, v
 
 
-def record_overlay(line, pstack_root=DEFAULT_PSTACK_ROOT, home="~", reference=DEFAULT_REFERENCE):
+def record_overlay(line, pstack_root=DEFAULT_PSTACK_ROOT, home="~", reference=DEFAULT_REFERENCE,
+                   site_reference=DEFAULT_SITE_REFERENCE):
     """The overlay of the pstack version the brief's line names, else CURRENT's. A version applied while
     the worker ran must not turn its record into violations."""
     root = os.path.abspath(os.path.expanduser(pstack_root))
     found = re.search(r"Before you start, read: %s/(%s)/cos/WORKER\.md" % (re.escape(root), VERSION_RE), line)
     if found and Path(root, found.group(1), "cos", "CONTROLLER.md").is_file():
-        return Overlay(pstack_root, home, reference, version=found.group(1))
-    return Overlay(pstack_root, home, reference)
+        return Overlay(pstack_root, home, reference, version=found.group(1), site_reference=site_reference)
+    return Overlay(pstack_root, home, reference, site_reference=site_reference)
 
 
 def gate_waivers(task_dir, since=None):
@@ -776,13 +790,14 @@ def main(argv=None):
         each.add_argument("--pstack-root", default=DEFAULT_PSTACK_ROOT)
         each.add_argument("--home", default="~")
         each.add_argument("--reference", default=str(DEFAULT_REFERENCE))
+        each.add_argument("--site-reference", default=DEFAULT_SITE_REFERENCE)
     args = parser.parse_args(argv)
 
     def warn(message):
         print("skill_triggers: warning: %s" % message, file=sys.stderr)
 
     try:
-        ov = Overlay(args.pstack_root, args.home, args.reference)
+        ov = Overlay(args.pstack_root, args.home, args.reference, site_reference=args.site_reference)
         if args.command == "list":
             counts = {}
             marks = {"stale": [], "absent": []}
@@ -816,7 +831,8 @@ def main(argv=None):
                 print("ok: %s" % os.path.abspath(args.brief))
             return 1 if failures else 0
         if args.command == "record":
-            ov = record_overlay(brief_line(args.task_dir, args.attempt), args.pstack_root, args.home, args.reference)
+            ov = record_overlay(brief_line(args.task_dir, args.attempt), args.pstack_root, args.home, args.reference,
+                                args.site_reference)
             counts, violations = validate_report(args.task_dir, args.attempt, ov)
             print("skills: used %d skipped %d missing %d unnamed-fired %d stale %d violations %s" % (
                 counts.get("used", 0), counts.get("skipped", 0), counts.get("missing", 0),

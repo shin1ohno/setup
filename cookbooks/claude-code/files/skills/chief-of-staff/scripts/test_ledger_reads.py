@@ -38,6 +38,10 @@ HOOK = HERE.parents[2] / "hooks" / "cos-watch-status.rb"
 UNSHARE = shutil.which("unshare")
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 def real_ruby():
     """The interpreter behind the ruby on PATH: version-manager shims need the real HOME, the cases change it."""
     found = shutil.which("ruby")
@@ -794,7 +798,7 @@ class HookNetworkOffTest(unittest.TestCase):
         # Real-shaped function URLs, no inproc transport: any request would need the (absent) network.
         self.service.write_config(transport=None, inproc_store=None, inproc_fail=None)
         python = Path(sys.executable).parent
-        self.env = {"PATH": os.pathsep.join([str(python), "/usr/bin", "/bin"]), "HC_TERMINAL_ID": "t1",
+        self.env = {"DESKSTACK_SITE_DIR": os.environ["DESKSTACK_SITE_DIR"], "PATH": os.pathsep.join([str(python), "/usr/bin", "/bin"]), "HC_TERMINAL_ID": "t1",
                     "COS_STATE_DIR": str(self.state), "COS_CALLER_CONTEXT": str(caller), "RUBYOPT": "-EUTF-8",
                     **self.service.env()}
         self.client_state = self.service.client_state

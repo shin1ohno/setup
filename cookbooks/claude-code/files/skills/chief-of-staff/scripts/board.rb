@@ -139,7 +139,7 @@ module Board
     false
   end
 
-  # Host header: localhost, 127.0.0.0/8 or [::1], with an optional port.
+  # Host header: localhost, any 127.x.x.x address or [::1], with an optional port.
   def loopback_host?(value)
     return false unless value.is_a?(String)
 
@@ -1844,7 +1844,7 @@ module Board
     parser = OptionParser.new do |o|
       o.banner = "Usage: board.rb [--port N] [--bind ADDR] [--no-gh] [--state-dir DIR] [--snapshot OUT.html | --dump-json]"
       o.on("--port N", Integer, "TCP port (default #{DEFAULT_PORT}; 0 picks a free one)") { |v| options[:port] = v }
-      o.on("--bind ADDR", "Loopback address to listen on (default 127.0.0.1; also 127.0.0.0/8 or ::1)") { |v| options[:bind] = v }
+      o.on("--bind ADDR", "Loopback address to listen on (default 127.0.0.1; also any 127.x.x.x or ::1)") { |v| options[:bind] = v }
       o.on("--[no-]gh", "Look up pull request state with gh (default on)") { |v| options[:gh] = v }
       o.on("--state-dir DIR", "Ledger root (default $COS_STATE_DIR, then ~/.local/state/chief-of-staff)") { |v| options[:state_dir] = v }
       o.on("--snapshot OUT", "Write one self-contained HTML page to OUT and exit") { |v| options[:snapshot] = v }
@@ -1858,7 +1858,7 @@ module Board
       exit 2
     end
     unless loopback_address?(options[:bind])
-      warn "board.rb: --bind must be a loopback address (127.0.0.0/8 or ::1), not #{options[:bind].inspect}"
+      warn "board.rb: --bind must be a loopback address (127.x.x.x or ::1), not #{options[:bind].inspect}"
       exit 2
     end
     unless options[:port].between?(0, 65_535)

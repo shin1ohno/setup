@@ -242,7 +242,10 @@ Dir.mktmpdir("distribution-graph-") do |home|
   cloud.rows.each do |kind, name, _attributes|
     raise "non-distribution resource: #{kind} #{name}" unless
       kind == "agents-skill-link" ||
-      (%w[directory remote_file file].include?(kind) && name.start_with?("#{home}/.claude", "#{home}/.agents"))
+      (%w[directory remote_file file].include?(kind) && name.start_with?("#{home}/.claude", "#{home}/.agents")) ||
+      # The skill's site files (chief-of-staff-skill.rb): ~/.config/deskstack and its parent, nothing else there.
+      (kind == "directory" && ["#{home}/.config", "#{home}/.config/deskstack"].include?(name)) ||
+      (kind == "file" && File.dirname(name) == "#{home}/.config/deskstack")
     raise "hooks/settings leaked into cloud" if name.include?("/hooks") || name.end_with?("settings.json", "sources.yaml")
   end
   raise "cloud missed agent definitions" unless cloud.rows.any? { |_, name, _| name.include?("/.claude/agents/") }
@@ -255,7 +258,7 @@ Dir.mktmpdir("distribution-graph-") do |home|
       scripts/prune.py scripts/quota.py scripts/reconcile-scan.py scripts/retire-worker.sh scripts/skill_triggers.py scripts/takeover.py scripts/tasks_impl.py scripts/tasks.py
       scripts/watch.py scripts/item_store.py scripts/lambda_handler.py scripts/ledger_client.py scripts/ledger_conservation.py scripts/ledger_core.py scripts/ledger_export.py
       scripts/ledger_import.py scripts/ledger_import_unknown.py scripts/ledger_model.py scripts/ledger_store.py scripts/ledger_store.rb scripts/sigv4.py scripts/aws_creds.py scripts/cosl
-      scripts/sqlite_store.py scripts/remote_store.py scripts/m9_suites.py scripts/m9-suite-exemptions.json]
+      scripts/sqlite_store.py scripts/remote_store.py scripts/m9_suites.py scripts/m9-suite-exemptions.json scripts/cos_site.py]
     cos_files = graph.rows.select { |kind, name, _|
       kind == "remote_file" && name.start_with?("#{home}/.agents/skills/chief-of-staff/")
     }

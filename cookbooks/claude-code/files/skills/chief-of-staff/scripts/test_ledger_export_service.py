@@ -31,6 +31,10 @@ from test_remote_store import Host
 LIVE_TASKS, LIVE_RCU, RCU_PER_SECOND = 1145, 5978, 12
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 def throttled():
     return lambda_handler.response(503, {"error": "unavailable", "kind": "throttled"})
 

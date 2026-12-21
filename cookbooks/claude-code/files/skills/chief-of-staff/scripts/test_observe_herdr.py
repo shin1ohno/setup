@@ -20,6 +20,10 @@ AFTER = "2100-01-01T00:00:00.000Z"
 PROMPT = "Read /fixture/brief.md and do the task it describes."
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 class HerdrObserveTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

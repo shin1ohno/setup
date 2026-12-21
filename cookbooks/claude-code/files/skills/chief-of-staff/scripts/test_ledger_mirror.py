@@ -26,6 +26,7 @@ from ledger_core import Command, LocalLedger  # noqa: E402
 ACCOUNT = "123456789012"
 TASK = "0123456789abcdef"
 OWNER = "/socket#w1:p1"                 # unqualified: the legacy controller host's (pro-dev) id
+LEGACY = "pro-dev"                       # the deployment's CONTROLLER_LEGACY_SESSION
 OTHER_OWNER = "hc:default#t9"           # another pro-dev controller: same session
 MAC_OWNER = "mac.mini#w9:p9"            # a host-qualified id of the mac.mini session
 CONTROLLER_ARN = f"arn:aws:sts::{ACCOUNT}:assumed-role/cos-ledger-controller/pro-dev"
@@ -33,6 +34,10 @@ MAC_ARN = f"arn:aws:sts::{ACCOUNT}:assumed-role/cos-ledger-controller/mac.mini"
 READER_ARN = f"arn:aws:sts::{ACCOUNT}:assumed-role/cos-ledger-reader/pro-dev"
 WORKER_ARN = f"arn:aws:sts::{ACCOUNT}:assumed-role/cos-ledger-worker/w.{TASK}.1"
 SECRET = "ghp_" + "A1b2C3d4" * 4 + "Zz9Y"
+
+
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
 
 
 def render(task):
@@ -263,7 +268,8 @@ def call(store, role, caller, entry, fallback=False):
     event = {"version": "2.0", "rawPath": "/", "body": json.dumps(body), "isBase64Encoded": False,
              "requestContext": {"accountId": ACCOUNT, "http": {"method": "POST"},
                                 "authorizer": {"iam": {"userArn": caller, "accountId": ACCOUNT}}}}
-    answer = lambda_handler.handle(event, role=role, store=store, log=lambda _line: None, account=ACCOUNT)
+    answer = lambda_handler.handle(event, role=role, store=store, log=lambda _line: None, account=ACCOUNT,
+                                   legacy_session=LEGACY)
     return answer["statusCode"], json.loads(answer["body"])
 
 
@@ -324,7 +330,7 @@ class MirrorThroughHandlerTests(unittest.TestCase):
         ids = [OWNER, OTHER_OWNER, MAC_OWNER, "mac.mini/run/x.sock#p1", "pro-dev#p2", "mac.air#p3", "x#p4",
                "/tmp/sock#w1", "hc:mac.mini#t1", "mac.mini"]
         for session in ("pro-dev", "mac.mini", "mac.air"):
-            caller = lambda_handler.Caller("controller", session)
+            caller = lambda_handler.Caller("controller", session, legacy_session=LEGACY)
             for owner in ids:
                 with self.subTest(session=session, owner=owner):
                     expected = model.controller_session(owner) in ({session} if session != "pro-dev"

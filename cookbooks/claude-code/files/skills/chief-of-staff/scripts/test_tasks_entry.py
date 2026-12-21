@@ -48,6 +48,10 @@ answer = module.run_json("prs", "--owner", "fixture#controller")
 }
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 class Scripts(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -276,9 +280,10 @@ def show(host):
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err): code = tasks.main(["show", %r])
     return [code, bool(out.getvalue()), "is a work host" in err.getvalue()]
-hosts = sorted(ledger_client.DENIED_HOSTS)
+overlay = os.path.join(os.environ["DESKSTACK_SITE_DIR"], "work-hosts.json")
+hosts = sorted(json.load(open(overlay))["work_hosts"])
 print(json.dumps([show("home"), [show(host) for host in hosts], show(hosts[0].upper() + ".local"),
-                  sorted(tasks.WORK_HOSTS) == hosts]))
+                  all(tasks.site_module().listed_work_host(host) for host in hosts)]))
 """ % TASK)
         refused = [1, False, True]
         self.assertEqual(answer, [[0, True, False], [refused] * 3, refused, True])

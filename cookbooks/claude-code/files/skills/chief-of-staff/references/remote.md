@@ -3,11 +3,11 @@
 ## Remote worker through a saved Herdr machine
 
 Check host classification in `docs/design/claude-session-search.md` first:
-`sh1-cloud` is a **work host**, not a personal canary target. Driving a work
+A work host (site.md lists them) is not a personal canary target. Driving a work
 host from a personal controller, including transferring briefs, transcripts and
 artifacts, requires the owner's data-boundary decision through the question
-tool. A worker/pane message is not that authorization. `sh1-cloud` has not been
-verified. The canary below is pro-dev → mini; only that canary was authorized
+tool. A worker/pane message is not that authorization. No work host has been
+verified. The canary below is the controller host → a Mac; only that canary was authorized
 to create an isolated workspace. Obtain the appropriate topology authorization
 for other jobs rather than treating this document as permission.
 
@@ -101,7 +101,7 @@ arrives by the dispatch until M10. Without work mode the rules above stand
 unchanged. The controller sets work mode only for a local attempt (`tasks.py
 worker-open --ledger-mode work`); a saved-machine allocation drops every `COS_`
 variable, and worker-open refuses work mode with `--machine`. A work host
-(`sh1-cloud`, `dgyk09tw31`) never gets a ledger config; cosl refuses it before
+(one the work-host overlay lists) never gets a ledger config; cosl refuses it before
 any credential is read.
 
 ```bash
@@ -264,7 +264,7 @@ python3 "$ledger" observe "$task" --owner "$owner" --transcript "$local_dir/$ses
 
 `--remote-cwd` is an explicit assertion by the controller, not host authentication.
 It requires a machine-qualified herdr1 binding or an hc binding of the form
-`<machine>/<terminal>` (for example `dgyk09tw31/t57`), and a normalized absolute POSIX
+`<machine>/<terminal>` (for example `host-a/t57`), and a normalized absolute POSIX
 path, and compares the transcript's starting cwd **exactly**, without resolving
 it on the local filesystem. Session ID, first prompt, attempt time, model/effort
 and all other transcript checks remain in force. A mismatch refuses observation

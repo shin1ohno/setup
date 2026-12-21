@@ -83,7 +83,7 @@ FAILED = "red"
 VIEW_FIELDS = ("state,number,url,title,createdAt,headRefOid,headRefName,baseRefName,isDraft,"
                "mergeStateStatus,mergeCommit,statusCheckRollup")
 SHA = re.compile(r"[0-9a-f]{40}")
-PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/"
+PR_URL = re.compile(re.escape("https://github.com/") + r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/"
                     r"([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,9})")
 SCRIPTS = Path(__file__).resolve().parent
 
@@ -204,7 +204,7 @@ def matching_tasks(store, reads, command, *needles):
         return stats
 
     found = reads.tasks(None, command=command, scan=scan)
-    local, reads.local = reads.local, {}   # the records go to the caller; the reader keeps none
+    local, reads.local_records = reads.local_records, {}   # the records go to the caller; the reader keeps none
     rows = []
     for name in sorted(stats):
         task = found.get(name, local.get(name))

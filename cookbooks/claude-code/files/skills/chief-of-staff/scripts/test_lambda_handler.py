@@ -40,6 +40,8 @@ OTHER_TASK = "0f0e0d0c0b0a0908"
 CONTROLLER_ARN = f"arn:aws:sts::{ACCOUNT}:assumed-role/cos-ledger-controller/pro-dev"
 READER_ARN = f"arn:aws:sts::{ACCOUNT}:assumed-role/cos-ledger-reader/pro-dev"
 MAC_ARN = f"arn:aws:sts::{ACCOUNT}:assumed-role/cos-ledger-controller/mac.mini"
+# The deployment names the legacy controller host's session (home-monitor cos-ledger.tf); the code has no default.
+DEPLOYED = {"CONTROLLER_LEGACY_SESSION": "pro-dev"}
 MAC_OWNER = "mac.mini#w9:p9"          # a host-qualified controller id of the mac.mini session
 OTHER_ACCOUNT = "210987654321"
 SENTINEL = "body-sentinel-7f3a"
@@ -103,7 +105,7 @@ class HandlerCases:
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             answer = lambda_handler.lambda_handler(sent, None,
-                                                   environ={"ROLE": role} if environ is None else environ,
+                                                   environ={"ROLE": role, **DEPLOYED} if environ is None else environ,
                                                    store=self.store if store is None else store)
         lines = out.getvalue().splitlines()
         self.assertEqual(len(lines), 1, "one log line per request")
@@ -550,6 +552,16 @@ class HandlerCases:
     # ---------------------------------------------------------------------------------------------------
     # Hardening after review 3dcca185406a4f9b (N1-N8); each case failed on the handler of 9d12354c
 
+    def test_without_a_deployed_legacy_session_an_unqualified_id_belongs_to_no_session(self):
+        bare = {"ROLE": "control"}
+        status, payload, _ = self.call("control", CONTROLLER_ARN, {"op": "lease", "controller": OWNER}, environ=bare)
+        self.assertEqual((status, payload.get("error")), (403, "forbidden"))
+        self.assertIsNone(self.store.get(*model.lease_key(OWNER)))
+        item = {"pk": "T#" + OTHER_TASK, "sk": "MSG#y", "body": "imported"}
+        status, _payload, _ = self.call("control", CONTROLLER_ARN, {"type": "import", "items": [item]}, environ=bare)
+        self.assertEqual(status, 403)
+        self.assertEqual(self.ok("control", MAC_ARN, {"op": "lease", "controller": MAC_OWNER})["epoch"], 1)
+
     def test_n1_a_controller_session_acts_only_as_its_own_controllers(self):
         self.assertEqual(self.lease(), 1)   # pro-dev owns today's unqualified ids
         status, payload, _ = self.call("control", MAC_ARN, {"op": "lease", "controller": OWNER})
@@ -755,7 +767,7 @@ class RuntimeWiring(unittest.TestCase):
         self.assertNotIn("test-secret", out.getvalue() + answer["body"])
 
 
-RUNTIME_ENVIRON = {"TABLE": "cos-ledger", "AWS_REGION": "ap-northeast-1", "AWS_ACCESS_KEY_ID": "ASIA-TEST-KEY",
+RUNTIME_ENVIRON = {**DEPLOYED, "TABLE": "cos-ledger", "AWS_REGION": "ap-northeast-1", "AWS_ACCESS_KEY_ID": "ASIA-TEST-KEY",
                    "AWS_SECRET_ACCESS_KEY": "test-secret", "AWS_SESSION_TOKEN": "test-session-token"}
 LAMBDA_TIMEOUT = 10.0   # home-monitor cos-ledger.tf: timeout = 10 on all three functions
 
@@ -923,7 +935,7 @@ class HandlerUrl(FunctionUrl):
                 {"version": "2.0", "rawPath": "/", "body": request.data.decode("utf-8"), "isBase64Encoded": False,
                  "requestContext": {"accountId": ACCOUNT, "http": {"method": request.get_method()},
                                     "authorizer": {"iam": {"userArn": caller, "accountId": ACCOUNT}}}},
-                None, environ={"ROLE": self.role}, store=self.store)
+                None, environ={"ROLE": self.role, **DEPLOYED}, store=self.store)
         self.logs.extend(json.loads(line) for line in out.getvalue().splitlines())
         if answer["statusCode"] != 200:
             raise http_error(answer["statusCode"], json.loads(answer["body"]))

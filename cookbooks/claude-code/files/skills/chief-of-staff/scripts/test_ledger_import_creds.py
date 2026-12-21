@@ -27,6 +27,10 @@ DENIED = """<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Er
 EXPIRES = 1796871600.0  # 2026-12-10T03:00:00Z
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 class Reply(io.BytesIO):
     def __enter__(self):
         return self

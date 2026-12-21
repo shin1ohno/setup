@@ -301,7 +301,7 @@ def read_tasks(store, command=None, **options):
             ids = sorted(stats)
             # The records the read parsed from their task.json (fingerprint-checked) equal what task_file parses,
             # as long as the files are read as UTF-8.
-            local, reads.local = reads.local, {}   # the records go to the caller; the reader keeps none
+            local, reads.local_records = reads.local_records, {}   # the records go to the caller; the reader keeps none
             local = local if options.get("encoding") is None and _reads_utf8() else {}
             return [task for task in (found[task_id] if task_id in found else local[task_id] if task_id in local
                                       else task_file(store, task_id, **options) for task_id in ids)
@@ -429,7 +429,7 @@ class Inbox:
 def task_dir_names(root):
     """The names of root's entries that hold a task.json, in directory order: what root.glob("*/task.json") finds,
     from one listing of root and one lstat per entry. Python 3.12's glob lists every task directory as well, which
-    took 8-25 s against 0.6-1.3 s for 1,100 tasks on a loaded pro-dev (SH1-712)."""
+    took 8-25 s against 0.6-1.3 s for 1,100 tasks on a loaded controller host (SH1-712)."""
     try:
         names = os.listdir(root)
     except OSError:   # glob finds nothing there either
@@ -470,8 +470,8 @@ def task_dir_stats(root):
 # and repairs it after a full read, under the ledger lock it holds anyway. Both are best effort: a line that was lost
 # costs a full read, never a wrong answer. The read-only commands leave it alone, as they leave every ledger file.
 # Like every fingerprint here, it cannot see two kinds of write that keep the size of a task.json: one made in place
-# within one clock tick (1 ms on pro-dev) of the read that made the line, and one made through an mmap that stayed
-# open, which may leave the times as they were. Nothing in this code does either.
+# within one clock tick (1 ms on the controller host) of the read that made the line, and one made through an
+# mmap that stayed open, which may leave the times as they were. Nothing in this code does either.
 
 INDEX_HEAD = b"cos-owner-index 1"
 INDEX_SPARE = 1000   # superseded lines the index may hold before a list writes it anew
@@ -853,7 +853,7 @@ class FileStore:
 # Inert unless the client config (the cos-ledger-client cookbook's file, $COS_LEDGER_CONFIG in tests) carries the
 # "blobs" option; without it no blob is written or read and every command behaves as before M10. The option:
 #
-#     "blobs": {"store": "local", "dir": "~/.local/state/cos-ledger/blobs", "limit": <bytes>}   any host, work-pro
+#     "blobs": {"store": "local", "dir": "~/.local/state/cos-ledger/blobs", "limit": <bytes>}   any host, work hosts
 #     "blobs": {"store": "s3", "limit": <bytes>}                       personal hosts, through the ledger service
 #
 # "dir" defaults to ~/.local/state/cos-ledger/blobs and "limit" to BLOB_LIMIT (64 MiB, D0:383), which it may only
@@ -1087,7 +1087,7 @@ def task_blob_shas(task):
 
 
 def item_store_blob_shas(ledger):
-    """On an item-store ledger (SqliteStore: work-pro after M4w), every sha256 a FILE# item (imported evidence,
+    """On an item-store ledger (SqliteStore: a work host after M4w), every sha256 a FILE# item (imported evidence,
     ledger_import.py) or a BLOB# item (BLOB#<sha256>/META) names; the C10 export (ledger_export.py) restores FILE#
     files from the same blob directory, so the sweep must keep them. None for a files ledger. Raises when the
     store cannot be read, so the sweep stops instead of deleting what it could not check."""
@@ -1146,7 +1146,7 @@ def c5_blobs(task, blobs):
 
 
 class LocalBlobStore:
-    """Content-addressed blobs in one local directory (work-pro, and any host whose config selects it)."""
+    """Content-addressed blobs in one local directory (a work-boundary host, and any host whose config selects it)."""
 
     kind = "local"
 

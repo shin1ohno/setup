@@ -95,7 +95,8 @@ def _sts_error_code(raw):
 def assume_role(base, role_arn, session_name, *, region, duration=SESSION_SECONDS,
                 opener=urllib.request.urlopen, now=time.time, timeout=15):
     """STS AssumeRole signed with the base credentials. Returns a Session; raises CredentialError."""
-    url = f"https://sts.{region}.amazonaws.com/"
+    host = f"sts.{region}.amazonaws.com"
+    url = f"https://{host}/"
     body = urllib.parse.urlencode({"Action": "AssumeRole", "Version": STS_VERSION, "RoleArn": role_arn,
                                    "RoleSessionName": session_name,
                                    "DurationSeconds": str(duration)}).encode("ascii")

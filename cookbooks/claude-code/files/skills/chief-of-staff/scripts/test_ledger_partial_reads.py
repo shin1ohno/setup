@@ -34,6 +34,10 @@ FOREIGN = "hc:default#t2"
 TERMINAL = {"accepted", "cancelled"}
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 def every_task(root):
     """Every task of a files ledger, parsed in full, in path order."""
     return [json.loads(path.read_text(encoding="utf-8")) for path in sorted(Path(root).glob("*/task.json"))]
@@ -344,7 +348,7 @@ class OwnerReadTests(Case):
             return stats
         with reads.only(owner):
             found = reads.tasks(None, scan=scan)
-        self.assertEqual({**found, **reads.local}, {name: self.tasks[name] for name in stats})
+        self.assertEqual({**found, **reads.local_records}, {name: self.tasks[name] for name in stats})
         return sorted(stats), self.service.take(), reads.later
 
     def feed(self):

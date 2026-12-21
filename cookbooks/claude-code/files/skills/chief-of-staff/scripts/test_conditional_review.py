@@ -14,6 +14,10 @@ from test_quota import legacy_new_args, waive_skills_gate
 SCRIPT = Path(__file__).with_name("tasks.py")
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 class ConditionalReviewCheckTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

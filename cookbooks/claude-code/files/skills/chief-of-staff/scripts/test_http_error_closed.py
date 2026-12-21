@@ -47,6 +47,10 @@ CONFIG = {"schema": 1, "boundary": "personal", "backend": "dual", "region": "ap-
 TASK = "0123456789abcdef"
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 class FixedCredentials:
     def credentials(self, timeout=None):
         return KEYS
