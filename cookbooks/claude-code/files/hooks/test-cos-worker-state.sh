@@ -493,7 +493,8 @@ after=$(wc -c < "$EF" | tr -d ' ')
 check "agy event log stops at 256 KiB while state still updates" $? "before=$before after=$after"
 
 # --- ledger step M8: the outbox (COS_LEDGER_MODE=work only) -----------------
-SCRIPTS="$HERE/../skills/chief-of-staff/scripts"
+# The chief-of-staff skill comes from deskstack (setup plan-v2 S3); COS_SKILL_DIR names its tree.
+SCRIPTS="${COS_SKILL_DIR:?set COS_SKILL_DIR to <deskstack>/skills/chief-of-staff}/scripts"
 outbox_of() { printf '%s/worker/%s.%s/outbox' "$1" "$TASK" "${2:-$ATTEMPT}"; }
 entries() { # entries <outbox> [label] ; queued entry files
   find "$1" -maxdepth 1 -type f -name "*-${2:-*}-*.json" 2>/dev/null | wc -l | tr -d ' '

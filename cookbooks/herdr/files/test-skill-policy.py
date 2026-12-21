@@ -2,10 +2,13 @@
 from pathlib import Path
 import importlib.util
 import hashlib
+import os
 import shutil
 import subprocess
 import unittest
 root = Path(__file__).resolve().parents[3]
+# The chief-of-staff skill comes from deskstack (setup plan-v2 S3): COS_SKILL_DIR names its tree, else the deployed skill.
+cos_skill = Path(os.environ.get('COS_SKILL_DIR') or Path.home() / '.agents/skills/chief-of-staff')
 spec = importlib.util.spec_from_file_location('compose', Path(__file__).with_name('compose-skill.py'))
 compose = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(compose)
@@ -43,7 +46,7 @@ class PolicyTest(unittest.TestCase):
         for pin in GENERATED_HERDR_PINS:
             self.assertIn(pin, recipe, 'remeasure generated Herdr body after a pin change')
         bodies = {
-            'chief-of-staff': len(injected_body((root / 'cookbooks/claude-code/files/skills/chief-of-staff/SKILL.md').read_text())),
+            'chief-of-staff': len(injected_body((cos_skill / 'SKILL.md').read_text())),
             'herdr': GENERATED_HERDR_BODY_CHARS + len(Path(__file__).with_name('skill-local.md').read_text()),
             'self-heal-resolve': len(injected_body((root / 'cookbooks/claude-code/files/skills/self-heal-resolve/SKILL.md').read_text())),
         }
@@ -54,10 +57,10 @@ class PolicyTest(unittest.TestCase):
                 self.assertLessEqual(size, 20000, f'{name} injected body is {size} characters (cap 20000)')
 
     def test_delegation_precedes_investigation_and_fresh_agent(self):
-        skill = (root / 'cookbooks/claude-code/files/skills/chief-of-staff/SKILL.md').read_text()
+        skill = (cos_skill / 'SKILL.md').read_text()
         for text in ('Do not investigate the task repository,', 'or implement the task before a worker receives the brief.', 'start\na fresh agent', 'never reuse a previous worker', 'Controller review after delivery remains allowed'):
             self.assertIn(text, skill)
-        ledger = (root / 'cookbooks/claude-code/files/skills/chief-of-staff/references/ledger.md').read_text()
+        ledger = (cos_skill / 'references/ledger.md').read_text()
         self.assertIn('Unless the user requests a new agent or separate pane', ledger)
     def test_local_reference_is_deployed(self):
         recipe = (root / 'cookbooks/herdr/agent-skill.rb').read_text()

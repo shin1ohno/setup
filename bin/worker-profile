@@ -26,6 +26,11 @@ import sys
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def skill_scripts():
+    """The chief-of-staff scripts: COS_SKILL_DIR, else the deployed skill (deskstack's release since S3)."""
+    return Path(os.environ.get("COS_SKILL_DIR") or Path.home() / ".agents/skills/chief-of-staff") / "scripts"
 SOURCES = ROOT / "cookbooks/claude-code/files/instructions/generated"
 KITS_JSON = ROOT / "cookbooks/claude-code/files/instructions/kits.json"
 FLOOR_SOURCES = ROOT / "cookbooks/claude-code/files/worker-floor"
@@ -81,7 +86,7 @@ def render(sources, harness, profile):
 
 
 def catalog_supports(path, model, effort):
-    evidence_path = ROOT / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/agy.py'
+    evidence_path = skill_scripts() / 'agy.py'
     spec = importlib.util.spec_from_file_location('cos_catalog_evidence', evidence_path)
     evidence = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(evidence)
@@ -243,7 +248,7 @@ def prepare_agy(args):
         raise ValueError('agy requires a new private directory and canonical existing cwd')
     if not args.reason.strip():
         raise ValueError('agy native-default reason must not be blank')
-    path = ROOT / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/agy.py'
+    path = skill_scripts() / 'agy.py'
     spec = importlib.util.spec_from_file_location('cos_agy_evidence', path)
     agy = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(agy)
@@ -318,7 +323,7 @@ def prepare(args):
             deployed(profile, checked_bytes(args.sources / "floor.codex.md", "codex"), "Codex worker floor")
         else:
             deployed(profile, data, "Codex profile")
-        placement_path = ROOT / "cookbooks/claude-code/files/skills/chief-of-staff/scripts/placement.py"
+        placement_path = skill_scripts() / "placement.py"
         spec = importlib.util.spec_from_file_location("cos_worker_placement", placement_path)
         placement = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(placement)
