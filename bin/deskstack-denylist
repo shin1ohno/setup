@@ -21,6 +21,9 @@
 # The recipe is evaluated with stand-in resources, as bin/test-claude-distribution does, so the list
 # holds what a converge writes. Nothing is converged and no command runs.
 #
+# A value of SHORT_TERM_MAX characters or fewer is not written as is, because a substring that short
+# matches inside unrelated words (a three-letter team key inside "hash12"). See boundary_forms.
+#
 # The list must never enter deskstack or a log. It goes to --output, created with mode 0600, or to
 # stdout. stderr gets one count per source and never a value. An error names the source, not its
 # content. A source that yields no literal is an error and exits 1. Such a source has moved, and an
@@ -46,12 +49,21 @@ module DeskstackDenylist
   SITE_DIR = "#{STAND_IN_HOME}/.config/deskstack"
 
   # Skill names that deskstack's own text uses. A literal for one of them would fail every scan and says
-  # nothing about the owner. They are the skills plan-v2 moves into deskstack (chief-of-staff, retro) and
-  # names that are ordinary words or names of public skills.
+  # nothing about the owner. The first row holds the skills plan-v2 moves into deskstack. The second holds
+  # the terminal program the Chief of Staff skill drives and the skills its references and tests name.
+  # The third holds names that are ordinary words or names of public skills.
   PUBLIC_SKILLS = %w[
     chief-of-staff retro
+    herdr herdr-core linear-resolve security-review session-search
     docs docx morning notion pdf pptx research verify writing xlsx
   ].freeze
+
+  # check_privacy.py matches a literal anywhere in a line, so a value this short is written only next to
+  # a mark (boundary_forms).
+  SHORT_TERM_MAX = 3
+  # Characters that end a word: ASCII punctuation except "_", which regular expressions count as a word
+  # character, and the CJK and typographic marks of deskstack's Japanese text. None is whitespace.
+  BOUNDARY_MARKS = (%q(!"#$%&'()*+,-./:;<=>?@[\]^`{|}~) + "、。，．・：；？！「」『』（）［］【】〈〉《》〔〕｛｝“”‘’—…").chars.freeze
 
   # deskstack is published under the owner's account, so its LICENSE, README and plugin manifests carry
   # the bare login. The list holds the login as the start of a github.com URL path instead.
@@ -191,16 +203,28 @@ module DeskstackDenylist
     end
   end
 
+  # The literals that stand for a value. A value longer than SHORT_TERM_MAX is its own literal. A shorter
+  # one is written once before and once after each BOUNDARY_MARK ("X-", "-X", "X)", ...), so a scan finds
+  # it where a mark touches it on either side, as in the issue key X-12, the regex alternative |X- or the
+  # quoted "X", and not inside a word. check_privacy.py strips each literal and skips one that starts with
+  # "#", so no literal can carry a space or a line edge, and "#X" is left out. A short value with only
+  # spaces or line edges around it, as in "team X", is therefore not found.
+  def boundary_forms(term)
+    return [term] if term.length > SHORT_TERM_MAX
+
+    BOUNDARY_MARKS.flat_map { |mark| ["#{term}#{mark}", "#{mark}#{term}"] }.reject { |form| form.start_with?("#") }
+  end
+
   # One line per literal, in KINDS order. A literal that two sources share, in any letter case, is
   # written once.
   def render(terms, kinds:)
     seen = {}
     KINDS.flat_map do |kind|
-      terms.fetch(kind).filter_map do |term|
-        next if seen[term.downcase]
+      terms.fetch(kind).flat_map { |term| boundary_forms(term) }.filter_map do |literal|
+        next if seen[literal.downcase]
 
-        seen[term.downcase] = true
-        kinds ? "#{kind}\t#{term}\n" : "#{term}\n"
+        seen[literal.downcase] = true
+        kinds ? "#{kind}\t#{literal}\n" : "#{literal}\n"
       end
     end.join
   end
