@@ -85,6 +85,20 @@ def render(sources, harness, profile):
     return data
 
 
+def skill_placement():
+    """placement.py of the chief-of-staff skill, loaded by path. It imports procid at its top and the scripts directory
+    is not on sys.path, so procid.py is loaded first, under the name that import looks up."""
+    scripts = skill_scripts()
+    if "procid" not in sys.modules:
+        spec = importlib.util.spec_from_file_location("procid", scripts / "procid.py")
+        sys.modules["procid"] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sys.modules["procid"])
+    spec = importlib.util.spec_from_file_location("cos_worker_placement", scripts / "placement.py")
+    placement = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(placement)
+    return placement
+
+
 def catalog_supports(path, model, effort):
     evidence_path = skill_scripts() / 'agy.py'
     spec = importlib.util.spec_from_file_location('cos_catalog_evidence', evidence_path)
@@ -323,10 +337,7 @@ def prepare(args):
             deployed(profile, checked_bytes(args.sources / "floor.codex.md", "codex"), "Codex worker floor")
         else:
             deployed(profile, data, "Codex profile")
-        placement_path = skill_scripts() / "placement.py"
-        spec = importlib.util.spec_from_file_location("cos_worker_placement", placement_path)
-        placement = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(placement)
+        placement = skill_placement()
         trust = placement.codex_trust_evidence(args.cwd, Path.home(), worker_home / "config.toml")
         installed = placement.inspect_installed_codex(Path.home())
         if args.native_executable is not None and str(args.native_executable) != installed['native_executable']:

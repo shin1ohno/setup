@@ -18,8 +18,8 @@ BASELINE = "config/host-leak-baseline.json"
 # Cookbook directories that the include exemption looks up.
 COOKBOOKS = %w[pve-host lxc-pro-router].to_h { |c| ["cookbooks/#{c}/default.rb", "# #{c}\n"] }.freeze
 
-def leaks(files)
-  LintTree.synthetic(17, COOKBOOKS.merge(files))
+def leaks(files, env = {})
+  LintTree.synthetic(17, COOKBOOKS.merge(files), env)
 end
 
 # The linter reports exactly these lines of a role body (nil: none).
@@ -158,6 +158,18 @@ FleetTest.check("shim: the same rule reports pve/lxc-es-0.rb") do
   text = File.read("#{FleetTest::ROOT}/pve/lxc-es-0.rb")
   want = text.lines.each_index.select { |i| text.lines[i] =~ /es-0/ && text.lines[i] !~ /\A\s*#/ }.map { |i| "#{BODY}:#{i + 1}" }
   !want.empty? && (want - leaks(BODY => text)).empty?
+end
+
+FleetTest.check("encoding: UTF-8 recipes are read as UTF-8 under LC_ALL=C") do
+  leaks({ "cookbooks/pve-host/default.rb" => "# 日本語\nx = 1\n", BODY => "# 日本語\n#{LEAK}" },
+        { "LC_ALL" => "C", "LANG" => "C" }) == ["#{BODY}:2"]
+end
+FleetTest.check("output: the scan summary comes before the findings when stdout and stderr share a pipe") do
+  Dir.mktmpdir("fleet-lint") do |dir|
+    FleetTest.write_files(dir, COOKBOOKS.merge(BODY => LEAK, BASELINE => "{\"leaks\": []}\n"))
+    out, ok = LintTree.run(dir)
+    !ok && out.start_with?("cookbook lint (") && out.include?("\n  #{BODY}:1: host literal")
+  end
 end
 
 # --- structural exemptions --------------------------------------------------
@@ -447,5 +459,8 @@ FleetTest.positive_controls(__FILE__, KEY_MUTANTS + [
   ["baseline: a group without", "accept a zero count", LINT, "n.is_a?(Integer) && n.positive?", "n.is_a?(Integer)"],
   ["baseline: a generated", "accept a generated file", LINT, " if GENERATED.include?(g[\"file\"])", " if false"],
   ["baseline: a missing", "take a missing baseline for an empty one", LINT, "? File.read(LEAK_BASELINE) : \"\"", "? File.read(LEAK_BASELINE) : \"{\\\"leaks\\\": []}\""],
+  ["encoding: UTF-8 recipes", "read recipes in the locale's encoding", LINT, "Encoding.default_external = Encoding::UTF_8",
+   "Encoding.default_external = Encoding.default_external"],
+  ["output: the scan summary comes before", "leave stdout buffered behind stderr", LINT, "$stdout.flush", "nil"],
 ], focus: true)
 FleetTest.finish

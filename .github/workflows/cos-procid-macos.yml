@@ -1,0 +1,55 @@
+name: Chief of Staff procid on macOS
+
+# procid, the macOS arm64 process identity reader of the hc route, on a real macOS kernel: its tests
+# and the two start-order clock mutants. The other Chief of Staff suites stay on Linux (deskstack's cos
+# workflow), because the herdr1 route and managed codex are refused on macOS. The skill comes from
+# deskstack since plan-v2 step S3, so the job runs deskstack main's copy.
+# A file of its own: a change to test-setup.yml makes role-equivalence compare its reference entries,
+# which deploy this skill, so a pull request that changed this job and a skill file would have to
+# declare every changed skill file in test/fleet/expected-content-changes.json.
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  cos-procid-macos:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+    - name: Check out deskstack main (the chief-of-staff skill, plan-v2 S3)
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ${{ github.repository_owner }}/deskstack
+        ref: main
+        path: deskstack-main
+        persist-credentials: false
+
+    # TMPDIR is resolved because the fixtures walk real paths and /var is a symlink to /private/var.
+    # The summary must be exactly "OK (skipped=1)": the one skip is the Linux kernel check, so a darwin
+    # class that skipped instead of running fails the step.
+    - name: Chief of Staff procid on macOS arm64
+      run: |
+        set -o pipefail
+        test "$(uname -m)" = arm64
+        python3 --version
+        TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)
+        export TMPDIR
+        scripts=deskstack-main/skills/chief-of-staff/scripts
+        log="$TMPDIR/procid.log"
+        env PYTHONPATH="$scripts" python3 -m unittest -v test_procid 2>&1 | tee "$log"
+        if ! grep -qE '^Ran [1-9][0-9]* tests? in ' "$log" || ! grep -qx 'OK (skipped=1)' "$log"; then
+          echo "test_procid did not run every macOS case" >&2
+          exit 1
+        fi
+        python3 "$scripts/test_mutate_quota_agy.py" --output "$TMPDIR/procid-mutations" \
+          --only darwin_intent_clock_unit --only darwin_start_identity_unit
