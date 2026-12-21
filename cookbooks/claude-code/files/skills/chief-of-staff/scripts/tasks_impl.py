@@ -17,7 +17,7 @@ import time
 from urllib.parse import urlsplit
 
 
-SIBLINGS = ("agy", "quota", "placement", "skill_triggers")
+SIBLINGS = ("procid", "agy", "quota", "placement", "skill_triggers")
 
 
 def load_module(name):
