@@ -13,7 +13,7 @@
 #    serves must equal the DEPLOY list, byte for byte with `git show` of that commit. The real smoke test and
 #    the real post-switch conservation check run. The setup copy set aside by the first converge comes back
 #    with the revert branch's restore command. Until deskstack main carries skills/chief-of-staff/DEPLOY, the
-#    proposal (proposed_deploy) is committed on top of the checkout in a temporary repository (never pushed).
+#    proposal (PROPOSED_DEPLOY) is committed on top of the checkout in a temporary repository (never pushed).
 #
 # Run: DESKSTACK_CHECKOUT=<deskstack clone> bin/test-cos-distribution
 require "digest"
@@ -29,6 +29,23 @@ SKILL_RECIPE = File.join(COOKBOOK, "chief-of-staff-skill.rb")
 RELEASE_RECIPE = File.join(COOKBOOK, "deskstack-release.rb")
 COS = "skills/chief-of-staff"
 REQUIRED = %w[check cos-ledger-tests cos-ledger-conformance cos-placement-mutations].freeze
+
+# The proposed skills/chief-of-staff/DEPLOY, used while deskstack main has none: the 49 runtime files setup
+# deployed before S3 (the %w list of chief-of-staff-skill.rb at origin/main e3ef8330, controller decision on
+# question Q2). evals/ and scripts/test_* stay in the repository.
+PROPOSED_DEPLOY = %w[
+  SKILL.md agents/openai.yaml references/agy.md references/brief.md references/dispatch.md references/hc-route.md
+  references/herdr1-route.md references/ledger.md references/linear.md references/procedures.md
+  references/profiles.md references/remote.md references/report.md references/skills.md
+  references/supervision-handoff.md scripts/agy.py scripts/aws_creds.py scripts/cosl scripts/board.rb
+  scripts/brief.py scripts/inbox.py scripts/item_store.py scripts/lambda_handler.py scripts/ledger_client.py
+  scripts/ledger_conservation.py scripts/ledger_core.py scripts/ledger_export.py scripts/ledger_import.py
+  scripts/ledger_import_unknown.py scripts/ledger_model.py scripts/ledger_store.py scripts/ledger_store.rb
+  scripts/placement.py scripts/pr_gate.py scripts/prune.py scripts/quota.py scripts/reconcile-scan.py
+  scripts/remote_store.py scripts/m9_suites.py scripts/m9-suite-exemptions.json scripts/retire-worker.sh
+  scripts/sigv4.py scripts/cos_site.py scripts/skill_triggers.py scripts/sqlite_store.py scripts/takeover.py
+  scripts/tasks_impl.py scripts/tasks.py scripts/watch.py
+].map { |path| "#{COS}/#{path}" }.freeze
 
 
 $failures = []
@@ -235,11 +252,6 @@ def tree_files(dir)
   Dir.glob("**/*", File::FNM_DOTMATCH, base: dir).select { |path| File.file?(File.join(dir, path)) }.sort
 end
 
-# The proposed skills/chief-of-staff/DEPLOY, used while deskstack main has none: every tracked path of the
-# skill tree (the S3 brief), the list itself included.
-def proposed_deploy(repo)
-  (git(repo, "ls-files", "-z", "--", COS).split("\0") + ["#{COS}/DEPLOY"]).uniq.sort
-end
 
 checkout = ENV["DESKSTACK_CHECKOUT"] || (ENV["COS_SKILL_DIR"] && File.expand_path("../..", ENV["COS_SKILL_DIR"]))
 check("the deployed set equals the DEPLOY list of a real deskstack tree, byte for byte") do
@@ -251,7 +263,7 @@ check("the deployed set equals the DEPLOY list of a real deskstack tree, byte fo
     deploy_file = File.join(work, COS, "DEPLOY")
     proposal = !File.exist?(deploy_file)
     if proposal
-      File.write(deploy_file, "#{proposed_deploy(work).join("\n")}\n")
+      File.write(deploy_file, "#{PROPOSED_DEPLOY.join("\n")}\n")
       git(work, "add", "#{COS}/DEPLOY")
       git(work, "commit", "--quiet", "-m", "proposed DEPLOY (test only, never pushed)")
     end
@@ -320,6 +332,30 @@ check("the deployed set equals the DEPLOY list of a real deskstack tree, byte fo
            "the setup copy was not set aside: #{aside}")
     puts "     #{listed.size} files of #{sha[0, 12]}#{proposal ? ' (proposed DEPLOY)' : ''}; post-switch check passed"
 
+    # Rollback on one host (plan-v2 S3 live check, rehearsed here): a newer main deploys, the hold file
+    # brings the previous release back, and removing the hold file returns to main.
+    deploy = -> { JSON.parse(run!("python3", program, *argv, env: { "HOME" => fixture_home }).lines.last) }
+    reference = File.join(work, COS, "references/brief.md")
+    File.write(reference, "#{File.read(reference)}\n")
+    git(work, "commit", "--quiet", "-am", "a newer main (test only)")
+    newer = git(work, "rev-parse", "HEAD")
+    git(work, "push", "--quiet", origin, "HEAD:refs/heads/main")
+    File.write(File.join(checks, "#{newer}.json"), JSON.generate("total_count" => runs.size, "check_runs" => runs))
+    current_sha = -> { File.basename(File.readlink(File.join(state, "current"))) }
+    expect(deploy.call["outcome"] == "deployed" && current_sha.call == newer, "the newer main did not deploy")
+    hold = File.join(fixture_home, ".config/deskstack/hold")
+    FileUtils.mkdir_p(File.dirname(hold))
+    File.write(hold, "#{sha}\n")
+    held = deploy.call
+    expect(held["outcome"] == "held" && current_sha.call == sha, "the hold file did not bring #{sha[0, 12]} back: #{held}")
+    expect(File.read(File.join(setup_copy, "references/brief.md")) == File.read(File.join(work, COS, "references/brief.md")).chomp("\n"),
+           "the link does not serve the held release")
+    File.delete(hold)
+    expect(deploy.call["outcome"] == "deployed" && current_sha.call == newer, "removing the hold did not return to main")
+    events = File.read(File.join(state, "deployed.jsonl")).lines.map { |line| JSON.parse(line)["event"] }
+    expect(events == %w[deploy deploy hold deploy], "deployed.jsonl events #{events}")
+    puts "     rollback: hold #{sha[0, 12]} brought it back, removing the hold returned to #{newer[0, 12]}"
+
     restore = graph(fixture_home, deskstack: { release: false })
     _, restore_argv = program_argv(restore.find("execute", "deskstack release: restore the setup copies (revert branch)")[0][2]["command"][0])
     run!("python3", program, *restore_argv, env: { "HOME" => fixture_home })
@@ -337,7 +373,7 @@ check("every reference the deployed documents link to is deployed") do
   listed = if File.exist?(deploy_file)
     File.read(deploy_file).lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
   else
-    proposed_deploy(checkout)
+    PROPOSED_DEPLOY
   end
   relative = listed.map { |path| path.delete_prefix("#{COS}/") }
   docs = relative.select { |path| path == "SKILL.md" || path.start_with?("references/") }
