@@ -30,8 +30,8 @@ RELEASE_RECIPE = File.join(COOKBOOK, "deskstack-release.rb")
 COS = "skills/chief-of-staff"
 REQUIRED = %w[check cos-ledger-tests cos-ledger-conformance cos-placement-mutations].freeze
 
-# The proposed skills/chief-of-staff/DEPLOY, used while deskstack main has none: the 49 runtime files setup
-# deployed before S3 (the %w list of chief-of-staff-skill.rb at origin/main e3ef8330, controller decision on
+# The proposed skills/chief-of-staff/DEPLOY, used while deskstack main has none: the 50 runtime files setup
+# deployed before S3 (the %w list of chief-of-staff-skill.rb at origin/main 3c98e2cd, controller decision on
 # question Q2). evals/ and scripts/test_* stay in the repository.
 PROPOSED_DEPLOY = %w[
   SKILL.md agents/openai.yaml references/agy.md references/brief.md references/dispatch.md references/hc-route.md
@@ -44,7 +44,7 @@ PROPOSED_DEPLOY = %w[
   scripts/placement.py scripts/pr_gate.py scripts/prune.py scripts/quota.py scripts/reconcile-scan.py
   scripts/remote_store.py scripts/m9_suites.py scripts/m9-suite-exemptions.json scripts/retire-worker.sh
   scripts/sigv4.py scripts/cos_site.py scripts/skill_triggers.py scripts/sqlite_store.py scripts/takeover.py
-  scripts/tasks_impl.py scripts/tasks.py scripts/watch.py
+  scripts/tasks_impl.py scripts/tasks.py scripts/watch.py scripts/procid.py
 ].map { |path| "#{COS}/#{path}" }.freeze
 
 
@@ -385,6 +385,32 @@ check("every reference the deployed documents link to is deployed") do
   on_disk = Dir.glob("references/*.md", base: skill).sort
   expect(relative.select { |path| path.start_with?("references/") }.sort == on_disk,
          "deployed references differ from references/*.md")
+end
+
+# A deployed script that imports a sibling module the list leaves out fails on every host
+# (procid.py, imported by placement.py and quota.py, is one).
+check("every sibling module a deployed script imports is deployed") do
+  expect(checkout && File.directory?(File.join(checkout.to_s, COS)), "set DESKSTACK_CHECKOUT to a deskstack clone")
+  skill = File.join(checkout, COS)
+  deploy_file = File.join(skill, "DEPLOY")
+  listed = if File.exist?(deploy_file)
+    File.read(deploy_file).lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
+  else
+    PROPOSED_DEPLOY
+  end
+  relative = listed.map { |path| path.delete_prefix("#{COS}/") }
+  siblings = Dir.glob("scripts/*.py", base: skill).map { |path| File.basename(path, ".py") }
+  relative.select { |path| path.start_with?("scripts/") && path.end_with?(".py") }.each do |script|
+    next unless File.file?(File.join(skill, script)) # a listed file the tree lacks fails the deploy check above
+
+    File.read(File.join(skill, script)).scan(/^\s*(?:from\s+(\w+)\s+import|import\s+([\w, ]+))/).each do |from, names|
+      (from ? [from] : names.split(",").map { |name| name.strip.split.first }).each do |name|
+        next unless siblings.include?(name)
+
+        expect(relative.include?("scripts/#{name}.py"), "#{script} imports #{name}, which DEPLOY does not list")
+      end
+    end
+  end
 end
 
 if $failures.empty?
