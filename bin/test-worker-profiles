@@ -41,6 +41,12 @@ def _owned_native():
 
 NATIVE = _owned_native()
 
+# A converged host has the skill's site files (chief-of-staff-skill.rb); placement reads the repository root
+# and the setup checkout from them. Point this process and its commands at the fixture site.
+sys.path.insert(0, str(BIN.parent / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts'))
+from test_site import use_fixture_site  # noqa: E402
+use_fixture_site()
+
 
 class ProfileTest(unittest.TestCase):
     def setUp(self):
