@@ -23,6 +23,8 @@ RECIPE = REPO / "cookbooks/claude-code/worker-profiles.rb"
 GENERATED = REPO / "cookbooks/claude-code/files/instructions/generated"
 PROFILES = ["common", "dev", "cos", "writing"]
 CAP = 32768
+RECIPE_JOINS_COMMON_AND_PROFILE_WITH = b"\n"
+PROFILE_HOMES_AND_WORKER_HOME = len(PROFILES) + 1
 
 
 def mitamae():
@@ -34,6 +36,14 @@ def mitamae():
     if not binary.exists():
         subprocess.run([str(REPO / "bin/setup")], check=True, timeout=300)
     return str(binary)
+
+
+def planned_content_diff(dry_run_output, own_line, next_resource_line):
+    return dry_run_output.split(own_line, 1)[1].split(next_resource_line, 1)[0]
+
+
+def seed_wrong_symlink_so_the_dry_run_reports_the_planned_target(link, wrong_target):
+    link.symlink_to(wrong_target)
 
 
 class WorkerProfilesRecipeTest(unittest.TestCase):
@@ -59,8 +69,7 @@ class WorkerProfilesRecipeTest(unittest.TestCase):
         before = self.snapshot()
         result = subprocess.run([self.mitamae, "local", str(entry), "--dry-run"],
                                 env=env, cwd=self.root, capture_output=True, text=True, timeout=120)
-        # A dry-run must leave the private HOME exactly as it found it.
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.snapshot(), before, "a dry-run must leave the private HOME exactly as it found it")
         return result.returncode, result.stdout + result.stderr
 
     def snapshot(self):
@@ -77,8 +86,7 @@ class WorkerProfilesRecipeTest(unittest.TestCase):
         generator.parent.mkdir(parents=True)
         shutil.copy(REPO / "cookbooks/codex-cli/files/generate_config.sh", generator)
         common = (GENERATED / "common.codex.md").read_bytes()
-        # The recipe joins common and dev with one newline.
-        filler = dev_codex_bytes - len(common) - 1
+        filler = dev_codex_bytes - len(common) - len(RECIPE_JOINS_COMMON_AND_PROFILE_WITH)
         self.assertGreater(filler, 0)
         (cookbook / "files/instructions/generated/dev.codex.md").write_bytes(b"a" * filler)
         return cookbook / "worker-profiles.rb"
@@ -87,8 +95,7 @@ class WorkerProfilesRecipeTest(unittest.TestCase):
         code, output = self.dry_run(self.fixture_recipe(CAP + 1))
         self.assertNotEqual(code, 0, output)
         self.assertIn("Codex dev profile exceeds 32768 bytes", output)
-        # The check runs before any resource is declared.
-        self.assertNotIn("codex-homes", output)
+        self.assertNotIn("codex-homes", output, "the cap check must run before any resource is declared")
 
     def test_profile_at_the_cap_passes(self):
         code, output = self.dry_run(self.fixture_recipe(CAP))
@@ -103,9 +110,7 @@ class WorkerProfilesRecipeTest(unittest.TestCase):
             for resource in ["directory[%s]" % home, "file[%s/AGENTS.md]" % home,
                              "file[%s/config.toml]" % home, "link[%s/auth.json]" % home]:
                 self.assertIn(resource, output)
-            # The planned AGENTS.md content diff sits between its own line and config.toml's.
-            agents = output.split("file[%s/AGENTS.md] exist" % home, 1)[1]
-            agents = agents.split("file[%s/config.toml]" % home, 1)[0]
+            agents = planned_content_diff(output, "file[%s/AGENTS.md] exist" % home, "file[%s/config.toml]" % home)
             self.assertIn("Shared Agent Instructions", agents)
 
     def test_floor_agent_and_codex_worker_home_carry_the_floor(self):
@@ -124,13 +129,11 @@ class WorkerProfilesRecipeTest(unittest.TestCase):
             self.assertIn("file[%s]" % (self.home / ".agents/kits" / (kit + ".claude.md")), output)
 
     def test_auth_json_links_to_the_shared_file_store(self):
-        # A dry-run reports a link's target only when it differs from the
-        # current one, so seed a wrong symlink and read the planned change.
         wrong = self.root / "not-the-store"
         for profile in PROFILES:
             home = self.home / ".agents/codex-homes" / profile
             home.mkdir(parents=True)
-            (home / "auth.json").symlink_to(wrong)
+            seed_wrong_symlink_so_the_dry_run_reports_the_planned_target(home / "auth.json", wrong)
         code, output = self.dry_run(RECIPE)
         self.assertEqual(code, 0, output)
         for profile in PROFILES:
@@ -154,10 +157,9 @@ graph = Graph.new(home)
 graph.evaluate(File.read(path), path)
 puts JSON.generate(graph.rows.select { |kind, name, _| kind == "file" && name.end_with?("/config.toml") })
 ''')
-        # The graph helper derives ROOT from its own path; place an equivalent
-        # fixed path in this private copy without executing arbitrary commands.
-        graph.write_text(graph.read_text().replace('ROOT = File.expand_path("..", __dir__)',
-                                                   'ROOT = ' + json.dumps(str(REPO))))
+        graph_root_from_own_path = 'ROOT = File.expand_path("..", __dir__)'
+        graph_root_fixed_to_this_checkout = 'ROOT = ' + json.dumps(str(REPO))
+        graph.write_text(graph.read_text().replace(graph_root_from_own_path, graph_root_fixed_to_this_checkout))
         env = dict(os.environ, HOME=str(self.home))
         env.pop('CODEX_CONFIG_PREAMBLE', None)
 
@@ -171,7 +173,7 @@ puts JSON.generate(graph.rows.select { |kind, name, _| kind == "file" && name.en
             self.assertEqual(set(tomllib.loads(main.read_text()).get('projects', {})), expected_set)
             rows = json.loads(subprocess.check_output([os.environ.get('RUBY', 'ruby'), str(graph), str(self.home)],
                                                       env=env, text=True))
-            self.assertEqual(len(rows), 5)  # four profile homes and the worker home
+            self.assertEqual(len(rows), PROFILE_HOMES_AND_WORKER_HOME)
             for _, _, attributes in rows:
                 config = tomllib.loads(attributes['content'][0])
                 self.assertEqual(set(config.get('projects', {})), expected_set)

@@ -82,6 +82,10 @@ class BySourceTest(unittest.TestCase):
     """--by-source reproduces the design's per-source table (SH1-608 section 2.1)."""
 
     HOME = "/home/u"
+    DESIGN_BASE_RATIO = 0.306
+    DESIGN_PROFILE_RATIO = 0.416
+    CONTEXT_READING_USER_CLAUDE_MD_RATIO = 4193 / 10048
+    FIRST_CALL_TOTAL = 5 + 1000 + 2000
 
     def rows(self, lines):
         result = USAGE["by_source"](lines, self.HOME)
@@ -101,20 +105,18 @@ class BySourceTest(unittest.TestCase):
                       dict(role="user", content="Read your brief at /x/brief-1.md")],
             usage=dict(input_tokens=5, cache_creation_input_tokens=1000, cache_read_input_tokens=2000))
         rows, result = self.rows(lines)
-        # Expected values follow the design's ratios, not the code: base 0.306,
-        # profiles 0.416, the user CLAUDE.md /context reading 4193/10048.
-        self.assertEqual(rows["Base system prompt (Claude Code)"], round(1000 * 0.306))
-        self.assertEqual(rows["Agent definition body / appended profile"], round(1000 * 0.416))
-        self.assertEqual(rows["~/.claude/CLAUDE.md"], round(len("Contents of /home/u/.claude/CLAUDE.md (user):\n" + "c" * 1999 + "\n") * 4193 / 10048))
+        self.assertEqual(rows["Base system prompt (Claude Code)"], round(1000 * self.DESIGN_BASE_RATIO))
+        self.assertEqual(rows["Agent definition body / appended profile"], round(1000 * self.DESIGN_PROFILE_RATIO))
+        self.assertEqual(rows["~/.claude/CLAUDE.md"], round(len("Contents of /home/u/.claude/CLAUDE.md (user):\n" + "c" * 1999 + "\n") * self.CONTEXT_READING_USER_CLAUDE_MD_RATIO))
         self.assertGreater(rows["Project CLAUDE.md + project .claude/rules"], 0)
         self.assertEqual(rows["Skill listing"], round(len("The following skills are available for use with the Skill tool\n" + "k" * 1000) * 0.401))
         self.assertEqual(rows["Built-in tool schemas (inline)"], round(len(json.dumps(dict(name="Bash", d="x" * 100))) * 0.342))
         self.assertGreater(rows["MCP tool schemas (inline)"], 0)
         self.assertEqual(rows["Prompt / brief pointer"], round(len("Read your brief at /x/brief-1.md") * 0.416))
         self.assertEqual(rows["Agent listing"], 0)
-        # The exact total is the first call only (the second usage is ignored).
-        self.assertEqual(result["exact_first_call_total"], 3005)
-        self.assertEqual(result["residual"], 3005 - sum(rows.values()))
+        self.assertEqual(result["exact_first_call_total"], self.FIRST_CALL_TOTAL,
+                         "the second assistant usage in the transcript must be ignored")
+        self.assertEqual(result["residual"], self.FIRST_CALL_TOTAL - sum(rows.values()))
 
     def test_every_character_of_the_request_is_counted_once(self):
         system = [dict(type="text", text="abc" * 100)]

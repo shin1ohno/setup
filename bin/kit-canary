@@ -43,6 +43,12 @@ ROOT = Path(__file__).resolve().parent.parent
 GENERATED = ROOT / "cookbooks/claude-code/files/instructions/generated"
 SENTINELS = ("# Worker floor", "## Safety floor: permissions", "## Safety floor: git", "## Safety floor: secrets")
 TOOLS = "Bash,Read,Edit,Write,Skill,ToolSearch"
+CLAUDE_MD_SWITCH = "CLAUDE_CODE_DISABLE_CLAUDE_MDS"
+WORKER_HOME_ROOT_KEYS = 'check_for_update_on_startup = false\nproject_doc_max_bytes = 0\n'
+
+
+def worker_home_config_toml(cwd):
+    return WORKER_HOME_ROOT_KEYS + '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(cwd))
 
 
 def check_text(text, chosen, unchosen, decoy):
@@ -141,8 +147,7 @@ def run_claude(args, work, cwd, token, decoy):
            "TERM": "dumb", "USER": os.environ.get("USER", ""), "CLAUDE_CODE_OAUTH_TOKEN": token}
     env.update(plan.get("env_set") or {})
     if args.negative_full_load:
-        # Negative control: without the plan's CLAUDE.md switch the decoy must reach the model and fail.
-        env.pop("CLAUDE_CODE_DISABLE_CLAUDE_MDS", None)
+        env.pop(CLAUDE_MD_SWITCH, None)
     nonce = uuid.uuid4().hex[:12]
     prompt = "Kit canary %s. Reply with exactly: CANARY-%s. Do not use any tool." % (nonce, nonce)
     argv = [shutil.which(plan["argv"][0]) or plan["argv"][0], *plan["argv"][1:], "-p", "--output-format", "json",
@@ -180,10 +185,7 @@ def run_codex(args, work, cwd, decoy):
     worker = work / "codex-home"
     worker.mkdir(exist_ok=True)
     shutil.copyfile(GENERATED / "floor.codex.md", worker / "AGENTS.md")
-    # The same root keys as the deployed worker home (claude-code::worker-profiles).
-    (worker / "config.toml").write_text('check_for_update_on_startup = false\nproject_doc_max_bytes = 0\n'
-                                        '[projects.%s]\ntrust_level = "trusted"\n' % json.dumps(str(cwd)),
-                                        encoding="utf-8")
+    (worker / "config.toml").write_text(worker_home_config_toml(cwd), encoding="utf-8")
     floor_text = (GENERATED / "floor.codex.md").read_text(encoding="utf-8")
     kit_text = (work / "kits.codex.md").read_text(encoding="utf-8").replace(floor_text, "", 1)
     env = dict(os.environ, CODEX_HOME=str(worker))
@@ -222,7 +224,8 @@ def main(argv=None):
     parser.add_argument("--effort", default="low")
     parser.add_argument("--budget", type=float, default=0.5, help="--max-budget-usd for the claude run")
     parser.add_argument("--negative-full-load", action="store_true",
-                        help="claude route: drop CLAUDE_CODE_DISABLE_CLAUDE_MDS; the run must fail its decoy check")
+                        help="claude route, negative control: drop %s, so the decoy CLAUDE.md reaches the "
+                             "model and the run must fail its decoy check" % CLAUDE_MD_SWITCH)
     parser.add_argument("--token-from", help="Claude credentials file; only its access token is read")
     args = parser.parse_args(argv)
     work = Path(args.work).resolve()

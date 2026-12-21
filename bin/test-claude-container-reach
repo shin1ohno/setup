@@ -34,7 +34,7 @@ includes are), and are judged where they are called.
                                                   with exactly its FAIL lines
 """
 import argparse
-from collections import Counter
+from collections import Counter, namedtuple
 import os
 from pathlib import Path
 import re
@@ -46,9 +46,6 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 ENTRY = "claude-container.rb"
 
-# The apt packages of the work-claude image (the work overlay's Containerfile,
-# which this public repo cannot read in CI). Keep in sync with that file;
-# `--containerfile` checks a copy of it.
 IMAGE_PACKAGES = frozenset("""
     ca-certificates curl git gh openssh-client python3 jq ripgrep xz-utils less procps
     git-lfs gnupg ruby ruby-webrick iproute2 socat tmux unzip ncurses-term
@@ -61,14 +58,14 @@ REMOTE_RETURN = 'return unless node.dig(:codex_cli, :remote_control)'
 INCLUDE = re.compile(r'^\s*(include_recipe|include_cookbook|include_platform_cookbook)\s+["\']([^"\']+)["\'](.*)$')
 BLOCK = re.compile(r'^(\s*)(execute|package|file|remote_file|template|directory|link|git|define)\b.*\bdo\s*(\|.*\|)?\s*$')
 
-# (file, fragment of the line, guard expected within the 6 lines above it):
-# these sudo only when the apply runs as root, which work-claude's never does.
+RootOnlySudo = namedtuple("RootOnlySudo", "file line_fragment root_guard")
+ROOT_GUARD_LINES_ABOVE = 6
 ALLOW_R2 = [
-    ("cookbooks/session-search/common.rb",
+    RootOnlySudo("cookbooks/session-search/common.rb",
      'deployment_ok = %(if [ "$(id -u)" = 0 ]; then sudo -H -u #{target_user} --', 'if [ "$(id -u)" = 0 ]'),
-    ("cookbooks/session-search/common.rb",
+    RootOnlySudo("cookbooks/session-search/common.rb",
      'binary_ok = %(if [ "$(id -u)" = 0 ]; then sudo -H -u #{target_user} --', 'if [ "$(id -u)" = 0 ]'),
-    ("cookbooks/session-search/common.rb",
+    RootOnlySudo("cookbooks/session-search/common.rb",
      "sudo -H -u #{target_user} -- /bin/sh -c '", 'if run_command("id -u", error: false).stdout.strip == "0"'),
 ]
 RENDERS = {
@@ -197,7 +194,7 @@ def check(root, image_packages):
             if path != ENTRY and re.search(r"\bsudo\b|\bsystemctl\b|\blaunchctl\b", text):
                 allowed = any(
                     file == path and fragment in text
-                    and any(guard in lines[k] for k in range(max(0, i - 6), i + 1))
+                    and any(guard in lines[k] for k in range(max(0, i - ROOT_GUARD_LINES_ABOVE), i + 1))
                     for file, fragment, guard in ALLOW_R2)
                 if not allowed:
                     out.append(("R2", path, i + 1, text[:80]))
@@ -234,22 +231,22 @@ def run(root, containerfile):
     return 0
 
 
-# plan TC11 mutations: (id, file, old, new, the FAIL lines it must produce)
+Mutation = namedtuple("Mutation", "ident file old new expected_fail_lines")
 MUTATIONS = [
-    ("m1-image-git-lfs", "bin/test-claude-container-reach", "\n    git-lfs gnupg", "\n    gnupg",
+    Mutation("m1-image-git-lfs", "bin/test-claude-container-reach", "\n    git-lfs gnupg", "\n    gnupg",
      {"R1": 1}),
-    ("m2-mcp-gate", "cookbooks/claude-code/default.rb",
+    Mutation("m2-mcp-gate", "cookbooks/claude-code/default.rb",
      'include_platform_cookbook "mcp" unless node.dig(:profile, :label) == "work-claude"\n',
      'include_platform_cookbook "mcp"\n', {"R5": 1, "R4": 1, "R2": 1}),
-    ("m3-unguarded-systemctl", "cookbooks/claude-code/agents.rb", "# frozen_string_literal: true\n",
+    Mutation("m3-unguarded-systemctl", "cookbooks/claude-code/agents.rb", "# frozen_string_literal: true\n",
      '# frozen_string_literal: true\nexecute "systemctl --user daemon-reload"\n', {"R2": 1}),
-    ("m4-session-search-return", "cookbooks/session-search/linux.rb",
+    Mutation("m4-session-search-return", "cookbooks/session-search/linux.rb",
      'return if node.dig(:profile, :label) == "work-claude"\n', "", {"R2": 4}),
-    ("m5-codex-not-if", "cookbooks/codex-cli/default.rb",
+    Mutation("m5-codex-not-if", "cookbooks/codex-cli/default.rb",
      '  not_if { node.dig(:profile, :label) == "work-claude" }\n', "", {"R5": 1}),
-    ("m6-entry-remote-control", ENTRY, 'include_cookbook "codex-cli"\n',
+    Mutation("m6-entry-remote-control", ENTRY, 'include_cookbook "codex-cli"\n',
      'node.reverse_merge!(codex_cli: { remote_control: true })\ninclude_cookbook "codex-cli"\n', {"R2": 1}),
-    ("m7-gpgsign-not-if", "cookbooks/git/common.rb",
+    Mutation("m7-gpgsign-not-if", "cookbooks/git/common.rb",
      "  not_if 'k=$(git config --global --get user.signingkey) && [ -n \"$k\" ] && ' \\\n"
      "         'printf x | gpg --batch --yes -bsau \"$k\" -o /dev/null >/dev/null 2>&1 || ' \\\n"
      "         'git config --global --get commit.gpgsign | grep -qx false'\n", "", {"R6": 1}),
@@ -288,8 +285,12 @@ def mutations(root):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    cli.add_argument("--containerfile", help="also check IMAGE_PACKAGES against this Containerfile's apt-get install")
-    cli.add_argument("--mutations", action="store_true", help="run each plan mutation on a private copy")
+    cli.add_argument("--containerfile",
+                     help="also check IMAGE_PACKAGES against this Containerfile's apt-get install. IMAGE_PACKAGES "
+                          "mirrors the work overlay's Containerfile, which this public repo cannot read in CI; "
+                          "keep the two in sync and check a copy here")
+    cli.add_argument("--mutations", action="store_true",
+                     help="run each plan TC11 mutation on a private copy; each must fail with exactly its FAIL lines")
     args = cli.parse_args()
     if args.mutations:
         baseline = run(ROOT, args.containerfile)

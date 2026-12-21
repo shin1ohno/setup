@@ -20,6 +20,10 @@ COMMAND_NAME = re.compile(r"<command-name>/?([^<\s]+)</command-name>")
 PATH_TOOLS = {"Read", "Bash"}
 
 
+def continues_previous_value(line):
+    return line.startswith((" ", "\t"))
+
+
 def frontmatter(path):
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -27,20 +31,19 @@ def frontmatter(path):
         return {}
     if not text.startswith("---"):
         return {}
-    fields, block = {}, None
+    fields, continued_key = {}, None
     for line in text.split("\n")[1:]:
         if line.strip() == "---":
             break
-        if line.startswith((" ", "\t")):
-            # Continuation of a block scalar (description: >) or a wrapped plain value.
-            if block:
-                fields[block] = (fields[block] + " " + line.strip()).strip()
+        if continues_previous_value(line):
+            if continued_key:
+                fields[continued_key] = (fields[continued_key] + " " + line.strip()).strip()
             continue
         key, sep, value = line.partition(":")
         if not sep:
             continue
         key, value = key.strip(), value.strip()
-        block = key if value in ("", "|", ">", "|-", ">-", "|+", ">+") or not value.startswith(("\"", "'")) else None
+        continued_key = key if value in ("", "|", ">", "|-", ">-", "|+", ">+") or not value.startswith(("\"", "'")) else None
         fields[key] = "" if value in ("|", ">", "|-", ">-", "|+", ">+") else value.strip("\"'")
     return fields
 
@@ -63,21 +66,19 @@ def skill_dirs(root):
 
 def collect_inventory(home, projects):
     inventory = {}
-    seen_real = {}
+    first_name_by_real_skill_md = {}
     for label, root in (("claude", home / ".claude/skills"), ("shared", home / ".agents/skills"),
                         ("codex", home / ".codex/skills"), ("codex-system", home / ".codex/skills/.system")):
         for entry, skill_md in skill_dirs(root):
             real = skill_md.resolve()
             fields = frontmatter(skill_md)
-            # Claude lists and invokes a skill by its directory name, not its frontmatter name.
-            name = entry.name
-            if real in seen_real:
-                # ~/.claude/skills/<n> -> ~/.agents/skills/<n>: one shared skill.
-                inventory[seen_real[real]]["source"] = "shared"
+            invocation_name = entry.name
+            if real in first_name_by_real_skill_md:
+                inventory[first_name_by_real_skill_md[real]]["source"] = "shared"
                 continue
             source = "shared" if label == "claude" and str(real).startswith(str(home / ".agents/skills")) else label
-            seen_real[real] = name
-            add(inventory, name, source, skill_md, desc=fields.get("description", ""))
+            first_name_by_real_skill_md[real] = invocation_name
+            add(inventory, invocation_name, source, skill_md, desc=fields.get("description", ""))
 
     for project in projects:
         for entry, skill_md in skill_dirs(project / ".claude/skills"):
@@ -245,7 +246,10 @@ COLUMNS = ("last_used", "s30", "s90", "sessions", "skill", "source", "enabled", 
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="A skill row is keyed by its directory name, which Claude lists and invokes, not by its\n"
+               "frontmatter name. ~/.claude/skills/<n> linked to ~/.agents/skills/<n> is one shared skill.")
     parser.add_argument("--home", type=Path, default=Path.home())
     parser.add_argument("--project", type=Path, action="append", default=[],
                         help="repo whose .claude/skills to include (default: every ~/ManagedProjects/*)")

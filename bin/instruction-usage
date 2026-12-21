@@ -55,7 +55,6 @@ def first_usage(lines, harness):
     raise ValueError("no first-call usage found; byte counts are not token measurements")
 
 
-# --- per-source split of the first Claude request ----------------------------
 
 CONTENTS = re.compile(r"^Contents of (\S+) \(([^)]*)\):", re.M)
 CTX_HEADERS = [
@@ -67,11 +66,9 @@ CTX_HEADERS = [
     ("ctx:mcp_instructions", re.compile(r"^# MCP Server Instructions", re.M)),
     ("ctx:skill_listing", re.compile(r"^The following skills are available for use with the Skill tool", re.M)),
 ]
-# A worker profile, floor or kit file starts with one of these lines; text before
-# it in its system block (and every other system block) is the Claude Code base.
-PROFILE_MARKS = ("## Shared instructions (Claude Code + Codex + Antigravity CLI)", "# Worker floor")
-# Per-file token/char readings from /context (2026-12-03); other instruction files use MD.
-FILE_RATIO = {"instr:user_CLAUDE.md": 4193 / 10048, "instr:AGENTS.md": 6964 / 14635,
+PROFILE_FIRST_LINES = ("## Shared instructions (Claude Code + Codex + Antigravity CLI)", "# Worker floor")
+CONTEXT_READING_DATE = "2026-12-03"
+PER_FILE_CONTEXT_RATIO = {"instr:user_CLAUDE.md": 4193 / 10048, "instr:AGENTS.md": 6964 / 14635,
               "instr:docs/knowledge-persistence.md": 1864 / 4541, "instr:rules/sub-agents.md": 3833 / 10491,
               "instr:rules/planning.md": 2392 / 6280, "instr:rules/adversarial-review.md": 820 / 2212,
               "instr:rules/git-commit.md": 7482 / 18471, "instr:rules/ask-user-question.md": 2207 / 4878,
@@ -100,6 +97,18 @@ ROWS = [
      lambda k: k in ("ctx:environment", "ctx:hook", "ctx:other", "msg:git_context", "msg:attribution",
                      "msg:other_reminder", "instr_wrapper", "instr_unsplit"), LISTING),
 ]
+
+
+def instruction_ratio(key):
+    return PER_FILE_CONTEXT_RATIO.get(key, MD)
+
+
+def base_and_profile_chars(system_block_text):
+    starts = [i for i in (system_block_text.find(line) for line in PROFILE_FIRST_LINES) if i >= 0]
+    if not starts:
+        return len(system_block_text), 0
+    profile_start = min(starts)
+    return profile_start, len(system_block_text) - profile_start
 
 
 def label_for_path(path, home):
@@ -202,12 +211,10 @@ def source_chars(lines, home):
     chars = {}
     for block in shape.get("system") or []:
         text = block.get("text", "") if isinstance(block, dict) else str(block)
-        cut = min((i for i in (text.find(mark) for mark in PROFILE_MARKS) if i >= 0), default=-1)
-        if cut < 0:
-            add(chars, "sys:cc_base", len(text))
-        else:
-            add(chars, "sys:cc_base", cut)
-            add(chars, "sys:profile", len(text) - cut)
+        base, profile = base_and_profile_chars(text)
+        add(chars, "sys:cc_base", base)
+        if profile:
+            add(chars, "sys:profile", profile)
     for tool in shape.get("tools") or []:
         name = tool.get("name") or tool.get("type") or "?"
         add(chars, "tools:mcp" if name.startswith("mcp__") else "tools:builtin", len(json.dumps(tool, ensure_ascii=False)))
@@ -224,7 +231,7 @@ def by_source(lines, home=None):
     chars, total = source_chars(lines, home or str(Path.home()))
     rows = []
     for name, matches, ratio in ROWS:
-        tokens = sum(count * (ratio if ratio is not None else FILE_RATIO.get(key, MD))
+        tokens = sum(count * (ratio if ratio is not None else instruction_ratio(key))
                      for key, count in chars.items() if matches(key))
         rows.append(dict(source=name, tokens=round(tokens),
                          chars=sum(count for key, count in chars.items() if matches(key))))
@@ -248,7 +255,11 @@ def main():
                         help="Codex accepts only codex exec --json stdout, not rollout JSONL")
     parser.add_argument("--file", type=Path, required=True)
     parser.add_argument("--by-source", choices=("json", "table"),
-                        help="Claude only: estimate the first request's tokens per source")
+                        help="Claude only: estimate the first request's tokens per source. A system block "
+                             "is Claude Code base text up to the first line of a worker profile, floor or kit (%s); "
+                             "per-file instruction ratios are /context readings of %s, and other instruction "
+                             "files use %s" % (" or ".join(repr(line) for line in PROFILE_FIRST_LINES),
+                                               CONTEXT_READING_DATE, MD))
     args = parser.parse_args()
     try:
         with args.file.open(encoding="utf-8") as stream:

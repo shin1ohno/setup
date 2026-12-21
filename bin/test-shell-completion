@@ -22,9 +22,8 @@ import time
 REPO = Path(__file__).resolve().parent.parent
 
 
-def recipe_profiles(root):
-    # Evaluate the real cookbook, recording only file/profile resources.
-    script = r'''
+def evaluate_cookbook_recording_files_and_profiles(root):
+    capture_only_dsl = r'''
 require 'json'
 class Resource
   attr_reader :operation
@@ -51,12 +50,23 @@ load ARGV[0]
 puts JSON.generate({files: @files, profiles: @profiles})
 '''
     result = subprocess.check_output(
-        ['ruby', '-e', script, str(root / 'cookbooks/fzf-tab/default.rb')], text=True)
+        ['ruby', '-e', capture_only_dsl, str(root / 'cookbooks/fzf-tab/default.rb')], text=True)
     return json.loads(result)
 
 
+def age_before_the_cache(*paths):
+    before_cache = time.time() - 10
+    for path in paths:
+        os.utime(path, (before_cache, before_cache))
+
+
+def change_directory_entry_after_unchanged_bundle(directory):
+    after_bundle = time.time() + 2
+    os.utime(directory, (after_bundle, after_bundle))
+
+
 def migration_test(root):
-    result = recipe_profiles(REPO)
+    result = evaluate_cookbook_recording_files_and_profiles(REPO)
     assert result['files'].get('/fixture/profile.d/50-fzf-tab.sh') == 'delete', result
     assert '15-fzf-tab.sh' in result['profiles'], result
     template = (REPO / 'roles/foundation/templates/profile').read_text()
@@ -75,17 +85,24 @@ def migration_test(root):
                '. "$1"; printf "%s:%s" "$CURRENT" "${STALE:-absent}"',
                '_', str(profile)]
     assert subprocess.check_output(command, env=env, text=True) == '1:1'
-    # Make both files older than the cache, then remove only the stale entry.
-    old = time.time() - 10
-    os.utime(current, (old, old))
-    os.utime(stale, (old, old))
+    age_before_the_cache(current, stale)
     stale.unlink()
-    # Model a directory-entry change after an otherwise unchanged bundle.
-    future = time.time() + 2
-    os.utime(profile_dir, (future, future))
+    change_directory_entry_after_unchanged_bundle(profile_dir)
     assert subprocess.check_output(command, env=env, text=True) == '1:absent'
     assert 'STALE=1' not in bundle.read_text()
     print('PASS: cookbook removes the old profile; zsh bundle drops deleted entries')
+
+
+def close_master_so_a_macos_pty_child_can_exit(fd):
+    os.close(fd)
+
+
+def reap_within(pid, seconds):
+    deadline = time.monotonic() + seconds
+    while os.waitpid(pid, os.WNOHANG)[0] == 0:
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'fixture child {pid} did not exit')
+        time.sleep(0.05)
 
 
 def plugin_case(root, legacy, width, term, token, prompt, rprompt):
@@ -153,14 +170,8 @@ bindkey '^Xr' redisplay
         print(f'PASS: {root.name}: {rows[1]}')
     finally:
         os.kill(pid, signal.SIGKILL)
-        os.close(fd)
-        # Close the master before reaping: a macOS PTY child may otherwise
-        # remain in exit while its terminal output cannot drain.
-        deadline = time.monotonic() + 3
-        while os.waitpid(pid, os.WNOHANG)[0] == 0:
-            if time.monotonic() >= deadline:
-                raise RuntimeError(f'fixture child {pid} did not exit')
-            time.sleep(0.05)
+        close_master_so_a_macos_pty_child_can_exit(fd)
+        reap_within(pid, 3)
 
 
 def main():

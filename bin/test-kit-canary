@@ -60,6 +60,16 @@ class TranscriptTest(unittest.TestCase):
         self.assertEqual(list(canary.strings(value)), ["a", "b\n## Kit: x\n", "c"])
 
 
+class CodexWorkerHomeTest(unittest.TestCase):
+    def test_codex_route_writes_the_root_keys_of_the_deployed_worker_home(self):
+        recipe = (BIN.parent / "cookbooks/claude-code/worker-profiles.rb").read_text(encoding="utf-8")
+        worker_home_block = recipe.split('file "#{worker_home}/config.toml" do', 1)[1].split("\nend\n", 1)[0]
+        self.assertIn('content "' + canary.WORKER_HOME_ROOT_KEYS.replace("\n", "\\n"), worker_home_block)
+        config = canary.worker_home_config_toml(Path("/work/cwd"))
+        self.assertTrue(config.startswith(canary.WORKER_HOME_ROOT_KEYS))
+        self.assertIn('[projects."/work/cwd"]\ntrust_level = "trusted"\n', config)
+
+
 class StaticRouteTest(unittest.TestCase):
     def test_static_pull_routes_pass_and_fail_on_the_generated_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -70,11 +80,12 @@ class StaticRouteTest(unittest.TestCase):
                                           "--unchosen", "review"], text=True, capture_output=True, timeout=60)
                     self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                     self.assertTrue(json.loads(run.stdout)["passed"])
-                    # Negative control: a chosen kit named as unchosen must fail the same run.
-                    bad = subprocess.run([sys.executable, str(BIN / "kit-canary"), "--route", route, "--work",
-                                          str(Path(tmp) / (route + "-bad")), "--kits", "git-pr:t",
-                                          "--unchosen", "git-pr"], text=True, capture_output=True, timeout=60)
-                    self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+                    chosen_kit_named_unchosen = subprocess.run(
+                        [sys.executable, str(BIN / "kit-canary"), "--route", route, "--work",
+                         str(Path(tmp) / (route + "-bad")), "--kits", "git-pr:t",
+                         "--unchosen", "git-pr"], text=True, capture_output=True, timeout=60)
+                    self.assertEqual(chosen_kit_named_unchosen.returncode, 1,
+                                     chosen_kit_named_unchosen.stdout + chosen_kit_named_unchosen.stderr)
 
     def test_claude_route_needs_a_token(self):
         with tempfile.TemporaryDirectory() as tmp:
