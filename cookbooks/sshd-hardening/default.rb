@@ -4,17 +4,23 @@
 # one drop-in, /etc/ssh/sshd_config.d/10-setup-hardening.conf. lib/dropin.rb
 # renders it and gives each setting's reason; files/install-dropin.sh puts it
 # in place only once `sshd -t` accepts it alone and with the rest of the
-# configuration and `sshd -T` reports its values, and reloads sshd (open
-# sessions stay). When a check or the reload fails it puts the old file back,
-# so the guard below lets the next converge try again.
+# configuration and `sshd -T` reports its values. Then it restarts ssh.service
+# where ssh.socket is active (pro-dev; a reload stops a socket-activated sshd)
+# and reloads sshd elsewhere; open sessions stay either way. When a check
+# fails it puts the old file back and leaves sshd alone; when the restart or
+# the reload fails it also restarts sshd on the old file. Only a run that got
+# sshd to take the file records it as applied, so the guard below lets the
+# next converge try again after a failure or an interrupted run, and skips
+# once it has worked.
 #
 # Linux only (the platform marker). It changes nothing for Tailscale SSH, which
 # tailscaled serves itself to tailnet peers on a host with `tailscale set
 # --ssh`; it governs what reaches sshd (the LAN, loopback, a forwarded port).
 #
-# Off switch for one host: delete the drop-in and reload sshd (it comes back
-# on the next converge unless the cookbook is no longer included):
-#   sudo rm /etc/ssh/sshd_config.d/10-setup-hardening.conf && sudo systemctl reload ssh
+# Off switch for one host: delete the drop-in and restart sshd (it comes back
+# on the next converge unless the cookbook is no longer included). Restart,
+# not reload: a reload stops pro-dev's socket-activated sshd.
+#   sudo rm /etc/ssh/sshd_config.d/10-setup-hardening.conf && sudo systemctl restart ssh
 
 # mitamae has no require; the file is this cookbook's own code, loaded the way
 # eternal-terminal loads lib/port_guard.rb.
@@ -46,9 +52,11 @@ file staged do
   mode "0644"
 end
 
-# The drop-in is 0644 in a 0755 directory, so the guard reads it without root.
-execute "install #{dropin} and reload sshd" do
+# --check compares the staged file with the drop-in and with the installer's
+# record of the last time sshd took it; all three are 0644, so the guard reads
+# them without root.
+execute "install #{dropin} and have sshd use it" do
   command "sudo sh #{installer} #{staged} #{dropin} #{expected}"
   only_if "test -x /usr/sbin/sshd"
-  not_if "diff -q #{staged} #{dropin} >/dev/null 2>&1"
+  not_if "sh #{installer} --check #{staged} #{dropin}"
 end
