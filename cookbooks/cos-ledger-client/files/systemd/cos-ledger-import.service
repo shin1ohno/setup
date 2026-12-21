@@ -15,7 +15,10 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin
 # The user manager exports the forwarded agent sockets; the importer and its `aws` child must not inherit
 # them (same as codex-remote-control-watch.service).
 UnsetEnvironment=SSH_AUTH_SOCK GPG_AGENT_INFO
-ExecStart=/usr/bin/python3 -B %h/.agents/skills/chief-of-staff/scripts/ledger_import.py --from %h/.local/state/chief-of-staff --to remote:%h/.config/cos-ledger/config.json --loop --max-requests 60 --deadline 150 --receipt %h/.local/state/cos-ledger/import-receipt.json
+# The ledger root's new place (plan-v2 step S6): a link to ~/.local/state/chief-of-staff until ledger_move.py
+# --apply renames the directory, the directory after it. The importer only reads it: a missing root fails the
+# run (FileNotFoundError) and is never created. Stop this timer before --apply (docs/runbook/ledger-move.md).
+ExecStart=/usr/bin/python3 -B %h/.agents/skills/chief-of-staff/scripts/ledger_import.py --from %h/.local/state/deskstack/ledger --to remote:%h/.config/cos-ledger/config.json --loop --max-requests 60 --deadline 150 --receipt %h/.local/state/cos-ledger/import-receipt.json
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=290

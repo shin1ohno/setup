@@ -1,4 +1,29 @@
 {
   "comment": "Differences a pull request makes on purpose to what an entry recipe converges, so that role-equivalence (test/fleet/equivalence.sh compare, checks (a), (d), (e)) accepts them and nothing else. Owner decisions 2026-12-10, S5 role-equivalence: declare them in this file. Every declaration has entry (the pve recipe, or * for every compared entry), kind, resource (the type[name] of the dump), base, head and reason (one line with the pointer: owner decision YYYY-MM-DD and where it was decided). kind resource (a): also action (as the dump prints it, e.g. create), base and head are the copy counts of `type[name] action` (integers). kind content (d): base and head are the 12-hex digest prefixes of the failing run's `(d) content` lines, null when the resource has no content on that side. kind meta (e): base and head are the guards, notifications and permissions of the resource as a JSON object, exactly as dump-node.rb wrote them (`jq -c '.resources[] | select(.type == \"T\" and .name == \"N\") | .meta'` of the dump; key order counts), null when the resource is absent on that side. base is the tip of the base branch, head the pull request. A declaration is accepted only when both values are exactly the dump's; another digest, guard or count of the same resource is a difference. A declaration whose values are not the actual ones, one that matches no difference of an entry it applies to (the change landed in the base: delete the entry), a duplicate, an unknown key and a file of any other shape each fail the job. A * declaration is stale in every compared entry that does not show the difference. Node attributes and the order of other resources cannot be declared. Rules and tests: test/fleet/expected_changes.rb, test/fleet/expected_changes_test.rb.",
-  "declarations": []
+  "declarations": [
+    {
+      "entry": "pve/lxc-pro-dev.rb",
+      "kind": "content",
+      "resource": "remote_file[/root/.claude/hooks/cos-watch-status.rb]",
+      "base": "9da10cca7ac7",
+      "head": "3dac6da3c2ec",
+      "reason": "The hook takes ~/.local/state/deskstack/ledger as the default ledger root and still accepts the old place and COS_STATE_DIR: owner decision 2026-12-21 (decision 17, plan-v2 step S6, plan 4.4 L1)"
+    },
+    {
+      "entry": "pve/lxc-pro-dev.rb",
+      "kind": "content",
+      "resource": "remote_file[/root/.claude/hooks/cos-worker-state.rb]",
+      "base": "ff642c3f8b1d",
+      "head": "9ac15224dad6",
+      "reason": "The hook takes ~/.local/state/deskstack/ledger as the default ledger root and still accepts the old place and COS_STATE_DIR: owner decision 2026-12-21 (decision 17, plan-v2 step S6, plan 4.4 L1)"
+    },
+    {
+      "entry": "pve/lxc-pro-dev.rb",
+      "kind": "content",
+      "resource": "remote_file[/root/.claude/hooks/cos-worker-stop-notify.rb]",
+      "base": "086fbcaaf1cc",
+      "head": "d6b6cd649535",
+      "reason": "The hook takes ~/.local/state/deskstack/ledger as the default ledger root and still accepts the old place and COS_STATE_DIR: owner decision 2026-12-21 (decision 17, plan-v2 step S6, plan 4.4 L1)"
+    }
+  ]
 }

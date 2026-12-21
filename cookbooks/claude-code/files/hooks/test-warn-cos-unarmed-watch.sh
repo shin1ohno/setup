@@ -162,6 +162,50 @@ new_case "$ALWAYS_WATCH"; rm -rf "$STATE"
 run_hook "$STOP_HOOK" "$(payload)" HC_TERMINAL_ID=t1
 expect_silent "silent: no state directory"
 
+# Ledger root without COS_STATE_DIR (plan-v2 4.4, step S6; cos-watch-status.rb
+# state_dir): the HOME layouts of the ledger move. The real watch.py finds the
+# task through deskstack's ledger_store; the hook's own state-directory check
+# must find the same ledger, or it stays silent. A hook pinned to
+# ~/.local/state/chief-of-staff fails "new only" and "named"; one that skips
+# the two-place check blocks on the always-unguarded fake in "two ledgers",
+# "dangling" or "bad config".
+layout_case() { # layout_case <name> [watch.py source] -> fresh HOME in that layout; STATE is its real ledger
+  new_case "${2:-}"
+  local st="$HOME_DIR/.local/state"
+  rmdir "$st/chief-of-staff"
+  case "$1" in
+    legacy)   mkdir -p "$st/chief-of-staff"; STATE="$st/chief-of-staff" ;;
+    aliased)  mkdir -p "$st/chief-of-staff" "$st/deskstack"; ln -s ../chief-of-staff "$st/deskstack/ledger"
+              STATE="$st/chief-of-staff" ;;
+    moved)    mkdir -p "$st/deskstack/ledger"; ln -s deskstack/ledger "$st/chief-of-staff"; STATE="$st/deskstack/ledger" ;;
+    new-only) mkdir -p "$st/deskstack/ledger"; STATE="$st/deskstack/ledger" ;;
+    named)    mkdir -p "$HOME_DIR/elsewhere" "$HOME_DIR/.config/cos-ledger"
+              printf '{"schema": 1, "ledger_root": "%s"}\n' "$HOME_DIR/elsewhere" > "$HOME_DIR/.config/cos-ledger/config.json"
+              STATE="$HOME_DIR/elsewhere" ;;
+    two)      mkdir -p "$st/chief-of-staff" "$st/deskstack/ledger"; STATE="$st/chief-of-staff" ;;
+    dangling) mkdir -p "$st/chief-of-staff" "$st/deskstack"; ln -s ../nowhere "$st/deskstack/ledger"; STATE="$st/chief-of-staff" ;;
+    bad-conf) mkdir -p "$st/chief-of-staff" "$HOME_DIR/.config/cos-ledger"
+              printf '{"ledger_root": ' > "$HOME_DIR/.config/cos-ledger/config.json"; STATE="$st/chief-of-staff" ;;
+  esac
+}
+for name in legacy aliased moved new-only named; do
+  layout_case "$name"; task $T running hc
+  run_hook "$STOP_HOOK" "$(payload)" HC_TERMINAL_ID=t1
+  expect_block "layout $name: blocks on the ledger watch.py finds" $T
+  layout_case "$name"; task $T running hc
+  run_hook "$COMPACT_HOOK" "" HC_TERMINAL_ID=t1
+  printf '%s' "$OUT" | grep -q "^CoS: live worker attempts owned by $OWNER: $T attempt 1 (hc)"
+  check "post-compact, layout $name: CoS section" $? "$OUT"
+done
+for name in two dangling bad-conf; do
+  layout_case "$name" "$ALWAYS_WATCH"; task $T running hc
+  run_hook "$STOP_HOOK" "$(payload)" HC_TERMINAL_ID=t1
+  expect_silent "layout $name: no ledger root, silent even when status would block"
+done
+layout_case new-only; STATE="$HOME_DIR/given"; task $T running hc
+run_hook "$STOP_HOOK" "$(payload)" HC_TERMINAL_ID=t1 COS_STATE_DIR="$HOME_DIR/given"
+expect_block "COS_STATE_DIR is still the ledger the hook checks and watch.py reads" $T
+
 new_case "$FAIL_WATCH"; task $T running hc
 run_hook "$STOP_HOOK" "$(payload)" HC_TERMINAL_ID=t1
 expect_silent "fails open: status exits non-zero"
