@@ -359,7 +359,7 @@ settings=(
   "$CFG|logdirectory = /var/log/et"
   "$DROPIN|Environment=ET_NO_TELEMETRY=1"
   "$DROPIN|TasksMax=64"
-  "$DROPIN|MemoryMax=1G"
+  "$DROPIN|MemoryMax=4G"
   "$DROPIN|LimitNOFILE=1024"
   "$DROPIN|ExecStartPre=-/bin/sh -c 'install -d -m 0700 -o root -g root /var/log/et && find /tmp -maxdepth 1 -type f -user root -name \"etserver-*.log\" -exec mv -t /var/log/et {} + && find /var/log/et -maxdepth 1 -type f -name \"etserver-*.log\" -mmin +20160 -delete'"
 )

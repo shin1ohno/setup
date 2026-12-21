@@ -78,11 +78,11 @@ else
   out=$(verify "$work/unit")
   check "1: systemd-analyze verify reports nothing about et.service or the drop-in" "" "$out"
   cp "$unit" "$work/unit-bad/et.service"
-  sed -e 's/^TasksMax=/TasksMaks=/' -e 's/^MemoryMax=1G$/MemoryMax=1GiBB/' "$dropin" \
+  sed -e 's/^TasksMax=/TasksMaks=/' -e 's/^MemoryMax=4G$/MemoryMax=4GiBB/' "$dropin" \
     > "$work/unit-bad/et.service.d/50-setup.conf"
   out=$(verify "$work/unit-bad")
   if printf '%s\n' "$out" | grep -q "Unknown key 'TasksMaks'" &&
-    printf '%s\n' "$out" | grep -q "Invalid memory limit '1GiBB'"; then
+    printf '%s\n' "$out" | grep -q "Invalid memory limit '4GiBB'"; then
     pass "1: negative control: a misspelt key and a bad memory size are reported"
   else
     fail "1: negative control: systemd-analyze did not report the broken copy: $out"
@@ -165,6 +165,10 @@ check "3: /tmp keeps another user's file, other.log, the symlink and the directo
   "etserver-dir.log etserver-foreign.log etserver-link.log link-target other.log" \
   "$(ls "$T" | tr '\n' ' ' | sed 's/ $//')"
 check "3: the symlink still points at its target" "link-target" "$(readlink "$T/etserver-link.log")"
+# The foreign file is a bind mount, so a move cannot take it out of /tmp; a
+# copy in /var/log/et is what shows that one was attempted.
+check "3: nothing of another user's file reaches /var/log/et" "no" \
+  "$([ -e "$L/et/etserver-foreign.log" ] && echo yes || echo no)"
 
 mk "$L/et/etserver-2025-12-01_00-00-00.000000_9.log" 0600 $((20 * day))
 mk "$L/et/notes.txt" 0600 $((20 * day))
