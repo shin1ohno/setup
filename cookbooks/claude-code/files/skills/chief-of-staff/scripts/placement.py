@@ -890,8 +890,8 @@ def native(argv, env=None, raw=False, timeout=10):
 # `<socket>#<pane>`), so two hosts never share an owner id, a fresh-worker pane sentinel (U#PANE#<endpoint>)
 # or a lease key. `mac.<name>#<pane>` (no local endpoint) is accepted as a qualified id too; it is what the
 # control function's QUALIFIED_ENDPOINT also accepts. Without owner_host (the legacy controller host) ids stay
-# unqualified and nothing below changes them. Unqualified ids belong to the legacy controller host (site.json legacy_session),
-# as lambda_handler.Caller.owns rules.
+# unqualified and nothing below changes them. Unqualified ids belong to the legacy controller host (site.json
+# legacy_session), as lambda_handler.Caller.owns rules.
 OWNER_HOST = re.compile(r'mac\.[a-z][a-z0-9-]{0,30}')
 LEDGER_CONFIG_ENV = 'COS_LEDGER_CONFIG'
 LEDGER_CONFIG = '~/.config/cos-ledger/config.json'

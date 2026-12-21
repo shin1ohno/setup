@@ -404,10 +404,10 @@ def open_remote(config, *, opener=None, host=None, session=role_session):
     return RemoteLedger(config, session(config), opener=opener)
 
 
-# A refresh of the session (the AWS CLI, then AssumeRole) took 1.4-4.6 s on the controller host, more than a whole
-# read may take. So a read only uses the cached session, and `ledger_client.py refresh` renews it in a process of its own,
-# which a read starts when the session has less than REFRESH_AHEAD left. <state>/refresh.json (a Breaker) keeps
-# the last start or failure and spaces the attempts BREAKER_SECONDS apart.
+# A refresh of the session (the AWS CLI, then AssumeRole) took 1.4-4.6 s on the controller host, more than a
+# whole read may take. So a read only uses the cached session, and `ledger_client.py refresh` renews it in a
+# process of its own, which a read starts when the session has less than REFRESH_AHEAD left.
+# <state>/refresh.json (a Breaker) keeps the last start or failure and spaces the attempts BREAKER_SECONDS apart.
 
 REFRESH_AHEAD = 900.0         # RoleSession calls a session stale 300 s before its end: 600 s to renew it unnoticed
 REFRESH_SECONDS = 30.0        # the bound of the CLI call and of the STS request in a refresh outside the read path
@@ -1137,14 +1137,15 @@ class Mirror:
 # files, so every answer equals the files' answer.
 # A task that is not answered within READ_CALL_TIMEOUT, by a service that did answer this read before, is slow,
 # and no sign of an outage: the service projects a task from all its events, so a task with a long history always
-# takes longer (125 events: 520 ms; it stopped every remote read of 2026-12-15 on the controller host, 60 s at a time). Its
-# file answers, no breaker trips, and the cache keeps that for SLOW_TTL, so the next reads do not wait for it.
+# takes longer (125 events: 520 ms; it stopped every remote read of 2026-12-15 on the controller host, 60 s at a
+# time). Its file answers, no breaker trips, and the cache keeps that for SLOW_TTL, so the next reads do not wait
+# for it.
 # `reads warm` gives such a task WARM_CALL_TIMEOUT; once cached it is served like any other until it changes.
 # That the service does not know a task is cached too, or each read would ask for every such task again (285 of
-# them on the controller host, SH1-712). The feed drops the entry when the mirror registers the task. ledger_import registers
-# tasks without a feed item, so an entry older than UNKNOWN_TTL is asked again: one per read, since entries written
-# together also expire together, and the file answers for the others meanwhile. The same goes for a slow task, and
-# neither is asked again by a read that has less than READ_CALL_TIMEOUT left.
+# them on the controller host, SH1-712). The feed drops the entry when the mirror registers the task.
+# ledger_import registers tasks without a feed item, so an entry older than UNKNOWN_TTL is asked again: one per
+# read, since entries written together also expire together, and the file answers for the others meanwhile.
+# The same goes for a slow task, and neither is asked again by a read that has less than READ_CALL_TIMEOUT left.
 # `reads warm` fills the cache in one go: it asks again for what a slow or failed request left out, until
 # everything is cached, its time is over or WARM_GIVE_UP requests in a row have failed.
 # The cache directory is a plain 0700 directory checked with lstat: a link or other file there makes the
@@ -1427,7 +1428,8 @@ class RemoteReads:
         self.root = ledger_root(config)
         self.calls = 0
         self.missing, self.diverged, self.slow = [], [], []
-        self.local_records = {}   # task id -> its task.json's record, for missing tasks whose file the cache holds parsed
+        # task id -> its task.json's record, for missing tasks whose file the cache holds parsed
+        self.local_records = {}
         self.stats = {}   # task id -> the lstat of its task.json that found it (ledger_store.task_dir_stats)
         self.last = None
         self.owner = None    # see only()
@@ -1898,8 +1900,9 @@ class RemoteReads:
     def _file_answers(self, task_id, entry, current):
         """task_id is answered by its file: keep entry (an "unknown task" or slow answer), and with it the file's
         parsed record and fingerprint, so the next reads parse it from the cache file instead of opening the task
-        file (285 such tasks on the controller host took 122 ms). The record is served (self.local_records) only while the file keeps
-        that fingerprint, as a cached service record is; a file that cannot be read here is left to the caller."""
+        file (285 such tasks on the controller host took 122 ms). The record is served (self.local_records)
+        only while the file keeps that fingerprint, as a cached service record is; a file that cannot be read here is
+        left to the caller."""
         self.missing.append(task_id)
         local = entry.get("local")
         if (isinstance(local, dict) and isinstance(local.get("task"), dict) and local.get("file") is not None

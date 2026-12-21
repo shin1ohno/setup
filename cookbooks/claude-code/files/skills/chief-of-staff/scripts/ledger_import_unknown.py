@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Import the tasks the remote ledger does not know (SH1-726), through the importer's existing write path.
 
-Why such tasks exist (the controller host, 2026-12-18): the dual write (ledger_client.Mirror) sends a task only when tasks.py
-writes it, and it went live on 2026-12-11 (#1454); the shadow import loop (ledger_import.py --loop) sends only
-settled tasks: terminal with report_pending false (ledger_import.settled). A task last written before the dual
-write and not settled (terminal with report_pending true, or still in a live or needs-user state) is taken by
+Why such tasks exist (the controller host, 2026-12-18): the dual write (ledger_client.Mirror) sends a task only
+when tasks.py writes it, and it went live on 2026-12-11 (#1454); the shadow import loop (ledger_import.py --loop)
+sends only settled tasks: terminal with report_pending false (ledger_import.settled). A task last written before the
+dual write and not settled (terminal with report_pending true, or still in a live or needs-user state) is taken by
 neither path, so the read function answers "unknown task" for it and the reads cache that answer
 (read-cache/tasks/<id>.json holding only unknown_at).
 
