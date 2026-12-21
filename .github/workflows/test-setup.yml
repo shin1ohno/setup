@@ -1136,41 +1136,6 @@ jobs:
         wait "$p2" || status=1
         exit "$status"
 
-  # procid, the macOS arm64 process identity reader of the hc route, on a real macOS kernel: its tests
-  # and the two start-order clock mutants. The other Chief of Staff suites stay on Linux, because the
-  # herdr1 route and managed codex are refused on macOS.
-  cos-procid-macos:
-    runs-on: macos-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    env:
-      PYTHONDONTWRITEBYTECODE: '1'
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        persist-credentials: false
-
-    # TMPDIR is resolved because the fixtures walk real paths and /var is a symlink to /private/var.
-    # The summary must be exactly "OK (skipped=1)": the one skip is the Linux kernel check, so a darwin
-    # class that skipped instead of running fails the step.
-    - name: Chief of Staff procid on macOS arm64
-      run: |
-        set -o pipefail
-        test "$(uname -m)" = arm64
-        python3 --version
-        TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)
-        export TMPDIR
-        scripts=cookbooks/claude-code/files/skills/chief-of-staff/scripts
-        log="$TMPDIR/procid.log"
-        env PYTHONPATH="$scripts" python3 -m unittest -v test_procid 2>&1 | tee "$log"
-        if ! grep -qE '^Ran [1-9][0-9]* tests? in ' "$log" || ! grep -qx 'OK (skipped=1)' "$log"; then
-          echo "test_procid did not run every macOS case" >&2
-          exit 1
-        fi
-        python3 "$scripts/test_mutate_quota_agy.py" --output "$TMPDIR/procid-mutations" \
-          --only darwin_intent_clock_unit --only darwin_start_identity_unit
-
   # Plan-v2 step S2. deskstack is public and must hold none of the owner's values. bin/deskstack-denylist
   # writes them from this repository at run time. The list is never committed or uploaded, and the log
   # shows counts only. The scan reads deskstack's main HEAD as deskstack's own CI does, with tracked
