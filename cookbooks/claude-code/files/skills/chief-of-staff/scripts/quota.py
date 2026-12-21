@@ -18,6 +18,7 @@ import time
 import uuid
 
 import agy
+import procid
 
 
 def unknown(reason):
@@ -2211,13 +2212,45 @@ def executable_stat(path, *, deadline=None):
 
 
 def verify_codex_rpc_process(pid, executable, expected_stat, *, deadline=None):
-    """Bind a live Linux status process to the actual native inode, stat and start identity."""
+    """The codex status RPC's process proof; refused on macOS until codex is live-verified there."""
+    procid.require_linux('the codex status RPC process proof')
+    return verify_native_process(pid, executable, expected_stat, deadline=deadline)
+
+
+def verify_darwin_process(pid, executable, expected_stat, deadline):
+    """macOS: bind a live process's running image (path, vnode, Mach-O UUID) and its start."""
+    image = procid.running_image(pid)
+    if image['path'] != str(Path(executable).resolve(strict=True)):
+        raise ValueError('RPC process executable differs from the prepared binary')
+    expected = os.stat(executable, follow_symlinks=False)
+    if (image['device'], image['inode']) != (expected.st_dev, expected.st_ino):
+        raise ValueError('RPC process executable inode changed')
+    live = {key: image[key] for key in ('device', 'inode', 'size', 'mtime_ns')}
+    if live != expected_stat or executable_stat(executable, deadline=deadline) != expected_stat:
+        raise ValueError('RPC process executable stat changed')
+    fd = _open_native_stream(executable)
+    try:
+        uuids = procid.image_uuids(fd)
+    finally:
+        os.close(fd)
+    # An image without LC_UUID (the agy binary has an all-zero one) is bound by path, vnode and stat only.
+    if uuids - {bytes(16)} and image['uuid'] not in uuids:
+        raise ValueError('RPC process image UUID differs from the prepared binary')
+    if not procid.is_live(pid, image['start']):
+        raise ValueError('RPC process identity changed')
+    return {'pid': pid, 'start_identity': image['start'], 'executable_stat': expected_stat}
+
+
+def verify_native_process(pid, executable, expected_stat, *, deadline=None):
+    """Bind a live native process to the actual native inode, stat and start identity (Linux /proc, macOS procid)."""
     if deadline is not None and time.monotonic() >= deadline:
         raise ValueError('RPC process proof deadline exceeded')
     if type(pid) is not int or pid <= 0:
         raise ValueError('invalid RPC process ID')
     if not agy.is_stat_identity(expected_stat):
         raise ValueError('RPC process executable stat is invalid')
+    if procid.darwin():
+        return verify_darwin_process(pid, executable, expected_stat, deadline)
     proc = Path('/proc') / str(pid)
     stat_data = (proc / 'stat').read_text()
     tail = stat_data.rsplit(') ', 1)

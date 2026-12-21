@@ -5,11 +5,11 @@ Linux: the intent clock is CLOCK_BOOTTIME in clock ticks and a process's start i
 where they were (placement.py, quota.py); this module holds the Linux clock expression only.
 
 macOS, arm64 only: the intent clock is mach_absolute_time() and a process's start identity is
-proc_pid_rusage(RUSAGE_INFO_V6).ri_proc_start_abstime, both mach ticks that stop while the
-machine sleeps. The start identity stays a decimal string, so `int(start) <= ticks` compares
-the same way on both platforms. Every native read sets errno to 0, decides failure from the
-return value and the exact byte count, and leaves this module only as ValueError: Gone for
-ESRCH, Denied for EPERM, plain ValueError for everything else.
+proc_pid_rusage(RUSAGE_INFO_V6).ri_proc_start_abstime, both in mach ticks. The start identity
+stays a decimal string, so `int(start) <= ticks` compares the same way on both platforms.
+Every native read sets errno to 0, decides failure from the return value and the exact byte
+count, and leaves this module only as ValueError: Gone for ESRCH, Denied for EPERM, plain
+ValueError for everything else.
 
 Measured on macOS 27.2.1 arm64 (2026-12-21); the macOS proof is weaker than Linux where noted:
 - The start is the fork time. exec keeps it and changes only ri_uuid, so a process forked
@@ -20,6 +20,8 @@ Measured on macOS 27.2.1 arm64 (2026-12-21); the macOS proof is weaker than Linu
 - Inside the Claude Code sandbox libproc and KERN_PROCARGS2 give EPERM for every process the
   sandbox did not start, while KERN_PROC_ALL and getsid() still answer. The inventory requires
   every same-uid ancestor to be readable, so it fails closed there.
+- KERN_PROCARGS2 of a reaped process gives EINVAL (EPERM inside the sandbox), never ESRCH, so
+  a failed argv read counts as vanished only after proc_pid_rusage gives ESRCH.
 - A deleted executable makes proc_pidpath fail with ENOENT while region 0 keeps the old path.
 - Region 0 is the main image: its path equals proc_pidpath and its vnode equals os.stat of
   that path (python, claude, a re-signed sleep). Its LC_UUID equals ri_uuid, except that the
@@ -567,21 +569,36 @@ def group_is_empty(group, session, allowed_pids=()):
                 sessions[pid] = None
         return sessions[pid]
 
+    def present(pid, entry):
+        """A group member from the snapshot still counts unless it has been reaped since."""
+        try:
+            _rusage(pid)
+        except Gone:
+            return False
+        except Denied:
+            if entry.uid == os.geteuid():
+                raise
+        return True
+
     occupied = []
     for pid, entry in snapshot.items():
         if pid == 0 or pid in allowed_pids:
             continue
-        if entry.pgid == group:
-            occupied.append(pid)
-            continue
-        current = session_of(pid)
-        if current == session and current is not False:
-            occupied.append(pid)
-        elif current is None:
-            # Session unknown: bound to the worker only through its parent's group or session.
-            parent = snapshot.get(entry.ppid)
-            if parent is not None and entry.ppid > 1 and (parent.pgid == group or session_of(entry.ppid) == session):
+        try:
+            if entry.pgid == group:
+                if present(pid, entry):
+                    occupied.append(pid)
+                continue
+            current = session_of(pid)
+            if current == session and current is not False:
                 occupied.append(pid)
+            elif current is None:
+                # Session unknown: bound to the worker only through its parent's group or session.
+                parent = snapshot.get(entry.ppid)
+                if parent is not None and entry.ppid > 1 and (parent.pgid == group or session_of(entry.ppid) == session):
+                    occupied.append(pid)
+        except ValueError as error:
+            raise ValueError('native process group inventory is incomplete: ' + str(error)) from error
     return not occupied
 
 

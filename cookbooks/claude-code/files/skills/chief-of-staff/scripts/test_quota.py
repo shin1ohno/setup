@@ -1368,10 +1368,16 @@ class StatusTransportTest(unittest.TestCase):
         self.addCleanup(child.terminate)
         time.sleep(.05)
         expected_stat = quota.executable_stat(executable)
-        proof = quota.verify_codex_rpc_process(child.pid, executable, expected_stat)
+        proof = quota.verify_native_process(child.pid, executable, expected_stat)
         self.assertEqual(proof['pid'], child.pid)
+        if quota.procid.darwin():
+            # The codex status RPC stays refused on macOS until codex is live-verified there.
+            with self.assertRaisesRegex(ValueError, 'refused on macOS'):
+                quota.verify_codex_rpc_process(child.pid, executable, expected_stat)
+        else:
+            self.assertEqual(quota.verify_codex_rpc_process(child.pid, executable, expected_stat), proof)
         with self.assertRaises(ValueError):
-            quota.verify_codex_rpc_process(os.getpid(), executable, {'device': 0, 'inode': 0, 'size': 0, 'mtime_ns': 0})
+            quota.verify_native_process(os.getpid(), executable, {'device': 0, 'inode': 0, 'size': 0, 'mtime_ns': 0})
         real_stat = os.stat
         def replaced(path, *args, **kwargs):
             info = real_stat(path, *args, **kwargs)

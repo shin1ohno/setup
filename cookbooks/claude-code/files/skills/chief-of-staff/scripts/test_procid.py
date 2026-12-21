@@ -303,6 +303,34 @@ class DarwinImageTest(unittest.TestCase):
         with open(os.path.realpath(sys.executable), 'rb') as handle:
             self.assertNotIn(image['uuid'], procid.image_uuids(handle.fileno()))
 
+    def test_native_process_proof_binds_region_vnode_and_image_uuid(self):
+        import quota
+        executable = self.native()
+        child = self.spawn([executable, '30'])
+        expected = quota.executable_stat(str(executable))
+        proof = quota.verify_native_process(child.pid, str(executable), expected)
+        self.assertEqual(proof, {'pid': child.pid, 'start_identity': procid.start_identity(child.pid),
+                                 'executable_stat': expected})
+        with patch.object(procid, 'image_uuids', return_value={b'X' * 16}):
+            with self.assertRaisesRegex(ValueError, 'image UUID differs'):
+                quota.verify_native_process(child.pid, str(executable), expected)
+        # An all-zero LC_UUID (the agy binary) binds nothing beyond path, vnode and stat.
+        with patch.object(procid, 'image_uuids', return_value={bytes(16)}):
+            self.assertEqual(quota.verify_native_process(child.pid, str(executable), expected), proof)
+        real = procid._region0
+        with patch.object(procid, '_region0', lambda pid: {**real(pid), 'path': '/usr/bin/true'}):
+            with self.assertRaisesRegex(ValueError, 'region 0 is not'):
+                quota.verify_native_process(child.pid, str(executable), expected)
+        with self.assertRaisesRegex(ValueError, 'stat changed'):
+            quota.verify_native_process(child.pid, str(executable), {**expected, 'size': expected['size'] + 1})
+        replacement = executable.with_name('replacement')
+        owned_native_copy(replacement)
+        os.replace(replacement, executable)
+        with self.assertRaisesRegex(ValueError, 'inode changed'):
+            quota.verify_native_process(child.pid, str(executable), quota.executable_stat(str(executable)))
+        with self.assertRaisesRegex(ValueError, 'refused on macOS'):
+            quota.verify_codex_rpc_process(child.pid, str(executable), expected)
+
     def test_deleted_binary_is_refused(self):
         executable = self.native()
         child = self.spawn([executable, '30'])
@@ -441,6 +469,24 @@ class DarwinInventoryTest(unittest.TestCase):
         self.assertIn(1, processes)
         self.assertGreater(counts['unreadable'], 0)
         self.assertEqual(counts['seen'], counts['stat_readable'])
+
+    def test_process_reaped_after_the_snapshot_counts_as_vanished(self):
+        child = self.spawn()
+        wait_for(lambda: image_is(child.pid, '/bin/sleep'), 'the exec')
+        real = procid._procargs
+
+        def reaped_first(pid):
+            if pid == child.pid:
+                child.kill()
+                child.wait()
+            return real(pid)
+        _, before = procid.attribution_inventory(os.getpid())
+        with patch.object(procid, '_procargs', reaped_first):
+            processes, counts = procid.attribution_inventory(os.getpid())
+        self.assertNotIn(child.pid, processes)
+        self.assertGreaterEqual(counts['vanished'], 1)
+        self.assertEqual(counts['seen'], counts['stat_readable'])
+        self.assertGreater(before['cmdline_readable'], 0)
 
     def test_unreadable_same_uid_process_refuses_the_scan(self):
         child = self.spawn()
