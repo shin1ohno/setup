@@ -251,6 +251,8 @@ case_fetch() { # a step that failed is 1, a body that is refused 2
 case_digest() { # v99 puts alpha in CT 202
   begin; run --sha "$c8" --inventory "$T/v99.json" alpha
   refused "--inventory with another digest" "is not the one"
+  run --sha "$c8" --inventory "$T/v99.json" stranger
+  refused "a key outside a body that is not the pinned one" "is not the one"
   check "no CT was entered with an id of that body" "" "$(grep '^pct' "$W/log")"
   mkdir "$W/ssm2"; cp "$T/ssm/99" "$W/ssm2/8"; ln -sfn "$W/ssm2" "$W/ssm"; run --sha "$c8" alpha
   refused "SSM answers with another digest" "is not the one"
@@ -452,10 +454,10 @@ hosts_json='"$REPO/cookbooks/auto-mitamae-orchestrator/files/hosts.json"'
   mutant converge "call aws with the PATH of pct exec (converge)" 'export PATH="$root/usr/local/sbin:$root/usr/local/bin:$PATH"' ':'
   mutant bootstrap_resume "always clone" '[[ -e "$setup" ]] || git clone' 'git clone'
   mutant bootstrap "do not stop after the first converge" $'NEXT\n  exit 10' $'NEXT\n  exit 0'
-  mutant ancestor "skip the ancestor check" 'git -C "$REPO" merge-base --is-ancestor "$sha" "$MAIN_REF" 2>/dev/null ||' 'true ||'
+  mutant ancestor "skip the ancestor check" 'git -C "$REPO" merge-base --is-ancestor "$sha" "$MAIN_REF_OUTSIDE_RUNNER_LOCK" 2>/dev/null ||' 'true ||'
   mutant ancestor_ct "skip the ancestor check on the machine" 'git merge-base --is-ancestor "$sha" origin/main ||' 'true ||'
-  mutant default_sha "fetch into the PVE host's origin/main" 'MAIN_REF=refs/fleet-apply/main' 'MAIN_REF=refs/remotes/origin/main'
-  mutant default_sha "take origin/main of the last fetch" 'sha=$(git -C "$REPO" rev-parse "$MAIN_REF")' 'sha=$(git -C "$REPO" rev-parse origin/main)'
+  mutant default_sha "fetch into the PVE host's origin/main" 'MAIN_REF_OUTSIDE_RUNNER_LOCK=refs/fleet-apply/main' 'MAIN_REF_OUTSIDE_RUNNER_LOCK=refs/remotes/origin/main'
+  mutant default_sha "take origin/main of the last fetch" 'sha=$(git -C "$REPO" rev-parse "$MAIN_REF_OUTSIDE_RUNNER_LOCK")' 'sha=$(git -C "$REPO" rev-parse origin/main)'
   mutant local_changes "carry local changes into the converge" '[[ -z "$(git status --porcelain --untracked-files=no)" ]] ||' 'true ||'
   mutant converge "keep the operator's AWS variables" 'unset "${!AWS_@}"' ':'
   mutant converge "keep the apply state" 'rm -f "$root/var/lib/auto-mitamae/apply-state"' ':'
@@ -468,7 +470,13 @@ hosts_json='"$REPO/cookbooks/auto-mitamae-orchestrator/files/hosts.json"'
   mutant fetch "exit 2 when SSM does not answer" 'fail "cannot read inventory' 'die "cannot read inventory'
   mutant fetch "exit 2 when the body does not decode" 'fail "inventory version $version does not decode"' 'die "inventory version $version does not decode"'
   mutant fetch "exit 2 when origin does not answer" 'fail "cannot fetch main' 'die "cannot fetch main'
-  mutant fetch "decompress without a limit" ' | head -c "$cap" > "$body"' ' > "$body"'
+  mutant fetch "decompress without a limit" ' | head -c "$oversize_probe_bytes" > "$body"' ' > "$body"'
+  mutant fetch "check the decode before the size" \
+    $'[[ "$(wc -c < "$body")" -le "$MAX_INVENTORY_BYTES" ]] || die "the inventory is larger than $MAX_INVENTORY_BYTES bytes"\n[[ "$decoded" -eq 0 ]] || fail "inventory version $version does not decode"' \
+    $'[[ "$decoded" -eq 0 ]] || fail "inventory version $version does not decode"\n[[ "$(wc -c < "$body")" -le "$MAX_INVENTORY_BYTES" ]] || die "the inventory is larger than $MAX_INVENTORY_BYTES bytes"'
+  mutant digest "read the machine before fleet-verify accepts the body" \
+    $'  "$REPO/bin/fleet-verify" --no-identity --sha "$sha" --inventory "$body" >/dev/null || die "the inventory is not the one $sha pins"\n  machine=$(jq -c --arg key "$key" \'.machines[$key] // empty\' "$body")\n  [[ -n "$machine" ]] || die "$key is not in the inventory"' \
+    $'  machine=$(jq -c --arg key "$key" \'.machines[$key] // empty\' "$body")\n  [[ -n "$machine" ]] || die "$key is not in the inventory"\n  "$REPO/bin/fleet-verify" --no-identity --sha "$sha" --inventory "$body" >/dev/null || die "the inventory is not the one $sha pins"'
   mutant inventory "do not name the envelope" '!= fleet-inventory ]]' '!= none ]]'
   mutant refusals "run anywhere" '&& [[ -d "$PVE_DIR" ]] ||' '||'
 }

@@ -16,6 +16,9 @@
 #                                    declined (gate reason user_skip) do NOT make
 #                                    the run incomplete; they are listed as skipped.
 #
+# It never runs mitamae under sudo: the cookbooks elevate per resource
+# (CLAUDE.md).
+#
 # Usage: bin/converge <entry.rb> [--dry-run] [--skip-doctor]
 #   entry.rb   darwin.rb | linux.rb | pve/lxc-<name>.rb
 #   --dry-run  passed to both mitamae runs; doctor still runs (read-only)
@@ -31,7 +34,7 @@ for a in "$@"; do
   case "$a" in
     --dry-run) dry="--dry-run" ;;
     --skip-doctor) skip_doctor=1 ;;
-    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *.rb) entry="$a" ;;
     *) echo "converge: unknown argument $a" >&2; exit 2 ;;
   esac

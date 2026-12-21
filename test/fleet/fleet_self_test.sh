@@ -23,6 +23,10 @@ cat > "$T/stub/hostname" <<'STUB'
 echo "$FAKE_HOSTNAME"
 STUB
 chmod +x "$T/stub/hostname"
+mkdir -p "$T/container-path"
+for tool in cat cut dirname git jq sha256sum tr wc; do
+  ln -s "$(PATH="/usr/bin:/bin:$PATH" command -v "$tool")" "$T/container-path/$tool"
+done
 
 # Two machines with one hostname; a machine without hostnames; not a body.
 jq '.machines["host-b"].hostnames += ["host-a"]' "$fixture" > "$T/duplicate.json"
@@ -43,8 +47,8 @@ suite() {
   w=$(mktemp -d "$T/tree.XXXXXX")
   : > "$empty"
   check() { if [[ "$2" == "$3" ]]; then echo "PASS $1"; else echo "FAIL $1: expected [$2] got [$3]"; failed=1; fi; }
-  self() { PATH="$T/stub:$PATH" FAKE_HOSTNAME="$1" "$w/bin/fleet-self" --inventory "$2" 2>/dev/null; echo "rc=$?"; }
-  verify() { PATH="$T/stub:$PATH" FAKE_HOSTNAME="${NAME:-host-a}" "$w/bin/fleet-verify" "$@" 2>/dev/null; echo "rc=$?"; }
+  self() { PATH="$T/stub:$T/container-path" FAKE_HOSTNAME="$1" "$w/bin/fleet-self" --inventory "$2" 2>/dev/null; echo "rc=$?"; }
+  verify() { PATH="$T/stub:$T/container-path" FAKE_HOSTNAME="${NAME:-host-a}" "$w/bin/fleet-verify" "$@" 2>/dev/null; echo "rc=$?"; }
 
   # A checkout one commit behind: HEAD pins version 7 (schema 3); the next
   # commit, fetched and not checked out, pins version 8 (schema 4).
@@ -108,8 +112,10 @@ mutant() { # name, file, old text, new text
   mutant "match the key instead of the hostnames" bin/fleet-self '(.value.hostnames? // []) | any(.[]; . == $name)' '.key == $name'
   mutant "match a part of a hostname" bin/fleet-self 'any(.[]; . == $name)' 'any(.[]; startswith($name))'
   mutant "keep the hostname's case" bin/fleet-self "tr '[:upper:]' '[:lower:]'" cat
-  mutant "--sha reads the checkout" bin/fleet-verify 'git -C "$repo" show "$sha:$1" 2>/dev/null' 'cat "$repo/$1"'
+  mutant "--sha reads the checkout" bin/fleet-verify 'git -C "$repo" show "$sha:$path" 2>/dev/null' 'cat "$repo/$path"'
   mutant "--no-identity skips the digest" bin/fleet-verify 'pinned_bytes "$inventory" || refuse inventory_mismatch' '[[ "$identity" -eq 0 ]] || pinned_bytes "$inventory" || refuse inventory_mismatch'
+  mutant "hash the body with CRuby" bin/fleet-verify 'sha256sum <"$1" | cut -d'"' '"' -f1' \
+    'ruby -rdigest -e '"'"'print Digest::SHA256.hexdigest($stdin.read)'"'"' <"$1"'
   mutant "--no-identity still asks fleet-self" bin/fleet-verify '--no-identity) identity=0;' '--no-identity) identity=1 machine=host-a;'
 }
 [[ "$status" -eq 0 ]] && echo "OK: all cases passed"

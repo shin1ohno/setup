@@ -13,11 +13,12 @@
 # Deliberately NOT `set -e`: every check must run to completion so the first
 # failure cannot hide the remaining ones. A truncated report is exactly the
 # failure mode this script exists to prevent.
-set -uo pipefail
+set +e -uo pipefail
 
 REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 FAILS=0
 WARNS=0
+FLEET_COMMON_READ_PARAMS=(/host-registry/devices /ssh-keys/orchestrator/public /monitoring/elastic/ca/cert)
 
 _fix() { printf '%s\n' "$1" | sed 's/^/     /'; }
 pass() { printf 'PASS %s\n' "$1"; }
@@ -29,19 +30,52 @@ usage() {
 usage: bin/doctor [--type darwin|lxc|pve-host|bare-linux]
 Read-only preflight: reports every missing external prerequisite of a mitamae
 apply as PASS/WARN/FAIL with the exact fix command. Exit 1 when any FAIL.
+It changes no state, locally or remotely, so it is always safe to run.
+  FAIL  the apply cannot converge until this is fixed
+  WARN  the apply converges; something next to it is degraded or skipped
+Every check runs, even after a FAIL, so one failure cannot hide the others.
+
+Checks, in this order:
+  aws        the CLI, the credentials, and one read (--with-decryption, as the
+             cookbooks read) of each parameter every fleet principal may read
+             (fleet-common-read in home-monitor):
+EOF
+  printf '               %s\n' "${FLEET_COMMON_READ_PARAMS[@]}"
+  cat <<'EOF'
+             Per-machine grants (/hydra, /memory) are not probed. A host
+             without the fleet profile of cookbooks/ssh-keys/files/aws-config.json
+             (its AWS access comes another way, such as a federated role) is
+             probed with AWS_PROFILE, else default: the chain its cookbooks read.
+  rerun      the sentinel the gate-report cookbook leaves when an apply skipped
+             gates only because a tool was still missing
+  hostname   darwin, bare-linux: `hostname -s` is in the FLEET table of
+             cookbooks/host-profile (a key, hostname_override or alias); an
+             unregistered host gets no profile label
+  gh         darwin, bare-linux, lxc: gh auth status
+  gpg        darwin, bare-linux: gpg can sign with user.signingkey the way git
+             calls it (a listed secret key may still be unusable)
+  tailscale  only where it is installed: connected
+  claude     lxc: the token files the memory-keeper and self-heal loops read,
+             where those loops are installed
+  network    egress to github.com and artifacts.elastic.co; LAN DNS
+             (es-0.home.local) on lxc, pve-host and bare-linux
 EOF
 }
 
 # `systemd-detect-virt -c` exits 1 (printing "none") on bare metal, hence the
 # `|| true`; the command-existence guard keeps a host without systemd from
 # being misread as a container by an empty substitution.
+systemd_reports_container() {
+  command -v systemd-detect-virt >/dev/null 2>&1 &&
+    [ "$(systemd-detect-virt -c 2>/dev/null)" != none ]
+}
+
 detect_host_type() {
   if [ "$(uname)" = Darwin ]; then
     echo darwin
   elif [ -d /etc/pve ]; then
     echo pve-host
-  elif command -v systemd-detect-virt >/dev/null 2>&1 &&
-    [ "$(systemd-detect-virt -c 2>/dev/null || true)" != none ]; then
+  elif systemd_reports_container; then
     echo lxc
   else
     echo bare-linux
@@ -51,6 +85,8 @@ detect_host_type() {
 has_type() { case " $* " in *" $HOST_TYPE "*) return 0 ;; *) return 1 ;; esac; }
 
 # 1. aws chain: binary -> credentials -> one representative read per grant.
+fleet_profile_configured() { aws configure list-profiles 2>/dev/null | grep -qxF -- "$1"; }
+
 check_aws() {
   if ! command -v aws >/dev/null 2>&1; then
     fail "aws CLI absent — every SSM-gated cookbook skips on this run" \
@@ -86,10 +122,10 @@ installed it, so a fresh machine always needs TWO applies of the same recipe."
   # exactly those hosts, so probe the chain the cookbooks will use instead:
   # AWS_PROFILE when set, else `default`. A profile that IS configured but
   # cannot authenticate still fails below.
-  if ! aws configure list-profiles 2>/dev/null | grep -qxF -- "$profile"; then
-    local ambient="${AWS_PROFILE:-default}"
-    pass "aws fleet profile '$profile' is not configured here; probing the ambient profile '$ambient' the cookbooks read"
-    profile="$ambient"
+  if ! fleet_profile_configured "$profile"; then
+    local ambient_profile="${AWS_PROFILE:-default}"
+    pass "aws fleet profile '$profile' is not configured here; probing the ambient profile '$ambient_profile' the cookbooks read"
+    profile="$ambient_profile"
   fi
 
   arn=$(aws sts get-caller-identity --profile "$profile" --region "$region" \
@@ -109,8 +145,7 @@ installed it, so a fresh machine always needs TWO applies of the same recipe."
   # and they are not probed here. --query keeps the value out of stdout; a
   # SecureString still needs kms:Decrypt, so probing with --with-decryption is
   # what the cookbooks themselves do.
-  for param in /host-registry/devices /ssh-keys/orchestrator/public \
-    /monitoring/elastic/ca/cert; do
+  for param in "${FLEET_COMMON_READ_PARAMS[@]}"; do
     if aws ssm get-parameter --name "$param" --with-decryption \
       --profile "$profile" --region "$region" \
       --query 'Parameter.Name' --output text >/dev/null 2>&1; then
@@ -138,6 +173,11 @@ check_rerun_sentinel() {
 # 3. Host identity: cookbooks/host-profile resolves node[:profile] by matching
 #    `hostname -s` against the in-repo FLEET table (key, hostname_override or
 #    alias). An unregistered host silently gets a nil label.
+fleet_table_names() {
+  sed -n '/^fleet = {/,/^}/p' "$1" | grep -oE '"[^"]+"' | tr -d '"' |
+    tr '[:upper:]' '[:lower:]' | grep -vxE 'hostname_override|aliases|ip'
+}
+
 check_hostname_registered() {
   local h hp
   h=$(hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')
@@ -146,9 +186,7 @@ check_hostname_registered() {
     warn "cookbooks/host-profile/default.rb not found — cannot verify '$h'"
     return
   fi
-  if sed -n '/^fleet = {/,/^}/p' "$hp" | grep -oE '"[^"]+"' | tr -d '"' |
-    tr '[:upper:]' '[:lower:]' | grep -vxE 'hostname_override|aliases|ip' |
-    grep -qx "$h"; then
+  if fleet_table_names "$hp" | grep -qx "$h"; then
     pass "hostname '$h' is registered in the host-profile FLEET table"
   else
     fail "hostname '$h' is not in the host-profile FLEET table" \
@@ -178,13 +216,15 @@ check_gh_auth() {
 # 5. gpg: probe SIGNING CAPABILITY in git's own invocation shape, not key
 #    presence — `gpg --list-secret-keys` succeeds for a key gpg cannot use.
 #    Mirrors the guard in cookbooks/git/default.rb.
+gpg_can_sign() { printf x | gpg --batch --yes -bsau "$1" -o /dev/null >/dev/null 2>&1; }
+
 check_gpg_signing() {
   local key sign
   key=$(git config --global --get user.signingkey 2>/dev/null)
   sign=$(git config --global --get commit.gpgsign 2>/dev/null)
   if [ -z "$key" ] || [ "$sign" = false ]; then
     pass "gpg signing not configured"
-  elif printf x | gpg --batch --yes -bsau "$key" -o /dev/null >/dev/null 2>&1; then
+  elif gpg_can_sign "$key"; then
     pass "gpg can sign with $key"
   else
     warn "commit.gpgsign=true but gpg cannot sign with $key — commits will fail" \

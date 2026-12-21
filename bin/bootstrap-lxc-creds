@@ -74,6 +74,10 @@ die() { echo "bootstrap-lxc-creds: $*" >&2; exit 64; }
 # (exit 70, <PROFILE> untouched) if its staging section is gone.
 read -r -d '' TARGET_WRITE_SCRIPT <<'TEOF' || true
 set -euo pipefail
+: "${PROFILE:?}" "${REGION:?}" "${LOGIN:?}" "${ROOT?}" "${ACTION:?}" "${RUN:?}"
+LEASE_TTL_SEC=900
+EXIT_BUSY=75
+EXIT_PROMOTE_REFUSED=70
 # pct exec runs with /sbin:/bin:/usr/sbin:/usr/bin; awscli v2 is in /usr/local/bin.
 export PATH="$ROOT/usr/local/sbin:$ROOT/usr/local/bin:$PATH"
 if [[ "$LOGIN" == root ]]; then home="$ROOT/root"; else home="$ROOT/home/$LOGIN"; fi
@@ -81,7 +85,7 @@ if [[ "$LOGIN" == root ]]; then home="$ROOT/root"; else home="$ROOT/home/$LOGIN"
 mkdir -p "$ROOT/var/lock"
 exec 9>"$ROOT/var/lock/aws-creds-bootstrap.lock"
 # Each rewrite is short; wait for another one rather than fail (the seed lease, not this lock, keeps runs apart).
-flock -w 30 9 || { echo "another bootstrap held the file lock for 30s" >&2; exit 75; }
+flock -w 30 9 || { echo "another bootstrap held the file lock for 30s" >&2; exit "$EXIT_BUSY"; }
 umask 077
 mkdir -p "$home/.aws"
 chmod 700 "$home/.aws"
@@ -107,39 +111,49 @@ rename_section() { # stdin -> stdout, with the <from> header line replaced by <t
   awk -v from="$1" -v to="$2" '$0 == from { print to; next } { print }'
 }
 cred="$home/.aws/credentials" conf="$home/.aws/config"
-case "$ACTION" in
-  stage)
-    owner=$(lease_owner)
-    if [[ -n "$owner" && "$owner" != "$RUN" ]]; then
-      age=$(( $(date +%s) - $(stat -c %Y "$lease") ))
-      if [ "$age" -lt 900 ]; then
-        echo "another seed of [$PROFILE] for $LOGIN holds the lease (run $owner, ${age}s old); nothing changed." >&2
-        echo "If no other seed is running (for example a run killed with SIGKILL), the lease is stale: it expires after 900s, or remove $lease." >&2
-        exit 75
-      fi
+take_lease_or_refuse() {
+  local owner age
+  owner=$(lease_owner)
+  if [[ -n "$owner" && "$owner" != "$RUN" ]]; then
+    age=$(( $(date +%s) - $(stat -c %Y "$lease") ))
+    if [ "$age" -lt "$LEASE_TTL_SEC" ]; then
+      echo "another seed of [$PROFILE] for $LOGIN holds the lease (run $owner, ${age}s old); nothing changed." >&2
+      echo "If no other seed is running (for example a run killed with SIGKILL), the lease is stale: it expires after ${LEASE_TTL_SEC}s, or remove $lease." >&2
+      exit "$EXIT_BUSY"
     fi
-    printf '%s\n' "$RUN" > "$lease"
-    # With the lease ours, any other run's staging section is a leftover of a run that did not finish: sweep it.
-    drop_stale_staging "$cred" "[$PROFILE" > "$cred.sweep" && cat "$cred.sweep" > "$cred" 2>/dev/null || true
-    drop_stale_staging "$conf" "[profile $PROFILE" > "$conf.sweep" && cat "$conf.sweep" > "$conf" 2>/dev/null || true
-    rm -f "$cred.sweep" "$conf.sweep"
-    IFS= read -r AKID
-    IFS= read -r SAK
-    [[ "$AKID" =~ ^[A-Z0-9]{16,128}$ ]] || { echo "access key id has an unexpected shape" >&2; exit 65; }
-    [[ -n "$SAK" && "$SAK" != *[[:space:]]* ]] || { echo "secret access key is empty or has whitespace" >&2; exit 65; }
-    { drop_section "$cred" "[$STAGE]"; printf '[%s]\naws_access_key_id = %s\naws_secret_access_key = %s\n' "$STAGE" "$AKID" "$SAK"; } > "$cred.new"
-    { drop_section "$conf" "[profile $STAGE]"; printf '[profile %s]\nregion = %s\n' "$STAGE" "$REGION"; } > "$conf.new" ;;
-  promote)
-    [[ "$(lease_owner)" == "$RUN" ]] || { echo "the seed lease is not this run's; [$PROFILE] untouched" >&2; exit 70; }
-    grep -qxF "[$STAGE]" "$cred" 2>/dev/null || { echo "staging section [$STAGE] is gone; [$PROFILE] untouched" >&2; exit 70; }
-    # The previous section is dropped only now, after the staged pair passed.
-    # A [profile default] header (what earlier versions wrote) is dropped too.
-    drop_section "$cred" "[$PROFILE]" | rename_section "[$STAGE]" "[$PROFILE]" > "$cred.new"
-    drop_section "$conf" "$(cfg_header "$PROFILE")" "[profile $PROFILE]" | rename_section "[profile $STAGE]" "$(cfg_header "$PROFILE")" > "$conf.new" ;;
-  discard)
-    drop_section "$cred" "[$STAGE]" > "$cred.new"
-    if [[ "$(lease_owner)" == "$RUN" ]]; then rm -f "$lease"; fi
-    drop_section "$conf" "[profile $STAGE]" > "$conf.new" ;;
+  fi
+  printf '%s\n' "$RUN" > "$lease"
+}
+stage_pair_from_stdin() {
+  take_lease_or_refuse
+  # With the lease ours, any other run's staging section is a leftover of a run that did not finish: sweep it.
+  drop_stale_staging "$cred" "[$PROFILE" > "$cred.sweep" && cat "$cred.sweep" > "$cred" 2>/dev/null || true
+  drop_stale_staging "$conf" "[profile $PROFILE" > "$conf.sweep" && cat "$conf.sweep" > "$conf" 2>/dev/null || true
+  rm -f "$cred.sweep" "$conf.sweep"
+  IFS= read -r AKID
+  IFS= read -r SAK
+  [[ "$AKID" =~ ^[A-Z0-9]{16,128}$ ]] || { echo "access key id has an unexpected shape" >&2; exit 65; }
+  [[ -n "$SAK" && "$SAK" != *[[:space:]]* ]] || { echo "secret access key is empty or has whitespace" >&2; exit 65; }
+  { drop_section "$cred" "[$STAGE]"; printf '[%s]\naws_access_key_id = %s\naws_secret_access_key = %s\n' "$STAGE" "$AKID" "$SAK"; } > "$cred.new"
+  { drop_section "$conf" "[profile $STAGE]"; printf '[profile %s]\nregion = %s\n' "$STAGE" "$REGION"; } > "$conf.new"
+}
+promote_staged_pair() {
+  [[ "$(lease_owner)" == "$RUN" ]] || { echo "the seed lease is not this run's; [$PROFILE] untouched" >&2; exit "$EXIT_PROMOTE_REFUSED"; }
+  grep -qxF "[$STAGE]" "$cred" 2>/dev/null || { echo "staging section [$STAGE] is gone; [$PROFILE] untouched" >&2; exit "$EXIT_PROMOTE_REFUSED"; }
+  # The previous section is dropped only now, after the staged pair passed.
+  # A [profile default] header (what earlier versions wrote) is dropped too.
+  drop_section "$cred" "[$PROFILE]" | rename_section "[$STAGE]" "[$PROFILE]" > "$cred.new"
+  drop_section "$conf" "$(cfg_header "$PROFILE")" "[profile $PROFILE]" | rename_section "[profile $STAGE]" "$(cfg_header "$PROFILE")" > "$conf.new"
+}
+discard_staged_pair() {
+  drop_section "$cred" "[$STAGE]" > "$cred.new"
+  if [[ "$(lease_owner)" == "$RUN" ]]; then rm -f "$lease"; fi
+  drop_section "$conf" "[profile $STAGE]" > "$conf.new"
+}
+case "$ACTION" in
+  stage) stage_pair_from_stdin ;;
+  promote) promote_staged_pair ;;
+  discard) discard_staged_pair ;;
   *) echo "bad ACTION" >&2; exit 64 ;;
 esac
 chmod 600 "$cred.new" "$conf.new"
@@ -156,6 +170,7 @@ TEOF
 # "<OK|DENIED|MISSING|ERROR> <name>" per name — never a value.
 read -r -d '' TARGET_CHECK_SCRIPT <<'TEOF' || true
 set -uo pipefail
+: "${PROFILE:?}" "${LOGIN:?}" "${ROOT?}" "${NAMES?}"
 export PATH="$ROOT/usr/local/sbin:$ROOT/usr/local/bin:$PATH"
 if [[ "$LOGIN" == root ]]; then as=(); export HOME="$ROOT/root"
 else as=(runuser -u "$LOGIN" -- env HOME="$ROOT/home/$LOGIN"); fi
@@ -232,10 +247,12 @@ where() { if (( pve_host_mode )); then echo "the PVE host"; else echo "CT $targe
 # Run a base64-encoded script on the target; this process's stdin is passed on.
 # shellcheck disable=SC2029  # the base64 script and the CT id expand here on purpose
 run_on_target() { # b64
+  local script_b64=$1
+  [[ "$script_b64" =~ ^[A-Za-z0-9+/=]+$ ]] || die "run_on_target takes a base64 script"
   if (( pve_host_mode )); then
-    ssh "root@${pve_host}" "bash -c 'eval \"\$(printf %s $1 | base64 -d)\"'"
+    ssh "root@${pve_host}" "bash -c 'eval \"\$(printf %s $script_b64 | base64 -d)\"'"
   else
-    ssh "root@${pve_host}" "pct exec ${target} -- bash -c 'eval \"\$(printf %s $1 | base64 -d)\"'"
+    ssh "root@${pve_host}" "pct exec ${target} -- bash -c 'eval \"\$(printf %s $script_b64 | base64 -d)\"'"
   fi
 }
 
@@ -264,9 +281,10 @@ fi
 # The scripts travel as base64 in argv (no secret; the alphabet is inert at
 # every shell layer); the key pair travels on stdin.
 q() { printf '%q' "$1"; }
-writer() { # action -> base64 of the writer script
+writer_b64() { # action -> base64 of the writer script
+  local action=$1
   printf 'PROFILE=%s\nREGION=%s\nLOGIN=%s\nROOT=%s\nACTION=%s\nRUN=%s\n%s\n' \
-    "$(q "$profile")" "$(q "$region")" "$(q "$login")" "$(q "$root_prefix")" "$1" "$run" "$TARGET_WRITE_SCRIPT" | base64 | tr -d '\n'
+    "$(q "$profile")" "$(q "$region")" "$(q "$login")" "$(q "$root_prefix")" "$action" "$run" "$TARGET_WRITE_SCRIPT" | base64 | tr -d '\n'
 }
 run=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 [[ "$run" =~ ^[0-9a-f]{8}$ ]] || die "could not make a run id"
@@ -274,19 +292,19 @@ stage="${profile}-seed-${run}"
 # From here on, any exit before a successful promote removes this run's
 # staging section and releases its lease (discard), so an interrupted run
 # neither blocks the next seed for 15 minutes nor leaves a stray section.
-settled=0
-cleanup() {
+staging_resolved=0
+discard_staging_unless_resolved() {
   local rc=$?
   trap - EXIT INT TERM
-  if (( ! settled )); then
-    run_on_target "$(writer discard)" < /dev/null > /dev/null 2>&1 || echo "WARN: could not discard [${stage}] on $(where)" >&2
+  if (( ! staging_resolved )); then
+    run_on_target "$(writer_b64 discard)" < /dev/null > /dev/null 2>&1 || echo "WARN: could not discard [${stage}] on $(where)" >&2
   fi
   exit "$rc"
 }
-trap cleanup EXIT
+trap discard_staging_unless_resolved EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-if ! printf '%s\n%s\n' "$akid" "$sak" | run_on_target "$(writer stage)"; then
+if ! printf '%s\n%s\n' "$akid" "$sak" | run_on_target "$(writer_b64 stage)"; then
   akid="" sak=""
   echo "staging failed on $(where); [${profile}] unchanged" >&2
   exit 75
@@ -294,27 +312,28 @@ fi
 akid="" sak=""
 echo "staged: [${stage}] for ${login} on $(where); [${profile}] not touched yet"
 
-b64=$(printf 'PROFILE=%s\nLOGIN=%s\nROOT=%s\nNAMES=%s\n%s\n' \
+check_b64=$(printf 'PROFILE=%s\nLOGIN=%s\nROOT=%s\nNAMES=%s\n%s\n' \
         "$(q "$stage")" "$(q "$login")" "$(q "$root_prefix")" "$(q "$names")" "$TARGET_CHECK_SCRIPT" | base64 | tr -d '\n')
-result=$(run_on_target "$b64" < /dev/null) || true
+result=$(run_on_target "$check_b64" < /dev/null) || true
 
 # fail <code> <message>: remove the staging profile, keep [profile] as it was
-fail() {
-  echo "$2" >&2
-  settled=1
-  if run_on_target "$(writer discard)" < /dev/null; then
+fail_and_discard() {
+  local code=$1 message=$2
+  echo "$message" >&2
+  staging_resolved=1
+  if run_on_target "$(writer_b64 discard)" < /dev/null; then
     echo "discarded the staged pair; [${profile}] on $(where) is unchanged" >&2
   else
     echo "WARN: could not remove [${stage}] on $(where); [${profile}] is unchanged" >&2
   fi
-  exit "$1"
+  exit "$code"
 }
 
 arn=$(sed -n 's/^ARN //p' <<<"$result" | head -1)
-[[ -n "$arn" ]] || fail 2 "not usable: sts get-caller-identity failed 3 times with the staged pair on $(where)"
+[[ -n "$arn" ]] || fail_and_discard 2 "not usable: sts get-caller-identity failed 3 times with the staged pair on $(where)"
 echo "identity: $arn"
 if [[ -n "$expect_arn" && "$arn" != *":${expect_arn}" ]]; then
-  fail 2 "ARN mismatch: expected *:${expect_arn}"
+  fail_and_discard 2 "ARN mismatch: expected *:${expect_arn}"
 fi
 
 if [[ ${#expect[@]} -gt 0 ]]; then
@@ -329,14 +348,14 @@ if [[ ${#expect[@]} -gt 0 ]]; then
       bad=1
     fi
   done
-  (( bad == 0 )) || fail 3 "read check failed"
+  (( bad == 0 )) || fail_and_discard 3 "read check failed"
 fi
 
-if ! run_on_target "$(writer promote)" < /dev/null; then
+if ! run_on_target "$(writer_b64 promote)" < /dev/null; then
   echo "promote refused on $(where): [${profile}] was not replaced; run again when no other seed of it is running" >&2
-  settled=1
-  run_on_target "$(writer discard)" < /dev/null || true
+  staging_resolved=1
+  run_on_target "$(writer_b64 discard)" < /dev/null || true
   exit 70
 fi
-settled=1
+staging_resolved=1
 echo "OK: [${profile}] on $(where) is ${arn##*:} (replaced only after the checks)${check_file:+, reads as listed in ${check_file}}"

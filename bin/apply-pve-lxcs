@@ -20,6 +20,11 @@
 # require_external_auth gates resolve the fleet profile instead of
 # [default].
 #
+# It refuses to run anywhere but the PVE host (no pct or no /etc/pve there):
+# elsewhere the row whose ct_id is null would converge the PVE host's role on
+# that machine. A label, SHA or path with characters outside its strict
+# pattern is refused (exit 2) before anything runs.
+#
 # Usage (on the PVE host):
 #   bin/apply-pve-lxcs [--sha <40-hex>] <label>...   # labels from hosts.json
 #   bin/apply-pve-lxcs [--sha <40-hex>] --all
@@ -91,7 +96,10 @@ fi
 
 # Only on the PVE host: elsewhere the null-ct_id row (pve-host) would converge
 # the hypervisor role locally on whatever machine this runs on.
-command -v pct >/dev/null 2>&1 && [[ -d "$PVE_DIR" ]] || die "run this on the PVE host (no pct or no $PVE_DIR here)"
+require_pve_host() {
+  command -v pct >/dev/null 2>&1 && [[ -d "$PVE_DIR" ]] || die "run this on the PVE host (no pct or no $PVE_DIR here)"
+}
+require_pve_host
 
 if [[ -z "$sha" ]]; then
   sha=$(git -C "$SOURCE_REPO" ls-remote origin refs/heads/main | awk 'NR == 1 {print $1}')
@@ -101,16 +109,19 @@ fi
 # The command run inside the target. Every interpolated value is validated
 # above or below against a strict pattern, so no quoting can be broken.
 remote_script() { # role
-  cat <<SCRIPT
+  local role=$1
+  printf '%s=%q\n' lock_file "$LOCK_FILE" lock_wait_sec "$LOCK_WAIT_SEC" state_file "$STATE_FILE" \
+    repo_path "$REPO_PATH" sha "$sha" role "$role"
+  cat <<'SCRIPT'
 set -euo pipefail
-exec 9>"$LOCK_FILE"
-flock -w $LOCK_WAIT_SEC 9 || { echo "apply-pve-lxcs: lock $LOCK_FILE busy for ${LOCK_WAIT_SEC}s" >&2; exit 75; }
-rm -f "$STATE_FILE"
-cd "$REPO_PATH"
+exec 9>"$lock_file"
+flock -w "$lock_wait_sec" 9 || { echo "apply-pve-lxcs: lock $lock_file busy for ${lock_wait_sec}s" >&2; exit 75; }
+rm -f "$state_file"
+cd "$repo_path"
 git fetch --quiet origin main
-git checkout --quiet --detach $sha
+git checkout --quiet --detach "$sha"
 export AWS_PROFILE=pve-bootstrap-ssm
-exec ./bin/mitamae local $1
+exec ./bin/mitamae local "$role"
 SCRIPT
 }
 
