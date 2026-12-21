@@ -951,6 +951,8 @@ jobs:
       run: |
         ruby bin/test-claude-distribution
         python3 bin/test-cloud-setup
+        python3 bin/test-register-mcp-prober
+        python3 bin/test-issue-apm-api-keys
         python3 bin/test-worker-profiles
         python3 bin/test-worker-profiles-recipe
         python3 bin/test-git-instruction-canary
