@@ -7,12 +7,14 @@ files, and it checks their shape once, here.
 
   site.json                  {"schema": 1, "legacy_session": "<session>", "repo_root": "<dir>",
                               "setup_checkout": "<dir>", "linear": {"team_keys": ["<KEY>", ...]}}
-      Every key is optional. An absent file means no site values: each caller keeps its generic behaviour
-      (no legacy session, no repository root, no team keys). A file that cannot be read, is not JSON, or holds
+      Every key is optional. repo_root and setup_checkout are absolute, or "~/..." for a path under the owner
+      home that the caller names (home_path). An absent file means no site values: no legacy session (an
+      unqualified controller id then belongs to no session), no repository root or setup checkout (the
+      placement checks that need one refuse), no team keys. A file that cannot be read, is not JSON, or holds
       an unknown key or a value of the wrong type raises SiteError: a broken site file never falls back to
       defaults silently.
 
-  work-hosts.local.json      {"schema": 1, "work_hosts": ["<short host name>", ...]}
+  work-hosts.json            {"schema": 1, "work_hosts": ["<short host name>", ...]}
       The work-boundary overlay. boundary_of_this_host() is "personal" only when the file exists, has this
       shape and does not list this host's short name; a missing, unreadable or broken file means "work", so
       a host whose overlay is lost keeps its data on the host (remote reads, the dual mirror and s3 blobs
@@ -28,9 +30,10 @@ from pathlib import Path
 SITE_DIR_ENV = "DESKSTACK_SITE_DIR"
 DEFAULT_SITE_DIR = "~/.config/deskstack"
 SITE_FILE = "site.json"
-OVERLAY_FILE = "work-hosts.local.json"
+OVERLAY_FILE = "work-hosts.json"
 SCHEMA = 1
 SITE_STRINGS = ("legacy_session", "repo_root", "setup_checkout")
+SITE_PATHS = ("repo_root", "setup_checkout")
 WORK = "work"
 PERSONAL = "personal"
 
@@ -78,6 +81,9 @@ def read_site(path=None):
     for name in SITE_STRINGS:
         if name in site and (not isinstance(site[name], str) or not site[name]):
             raise SiteError(f"site file {path}: {name} must be a non-empty string")
+    for name in SITE_PATHS:
+        if name in site and not (site[name].startswith("/") or site[name].startswith("~/")):
+            raise SiteError(f"site file {path}: {name} must be an absolute path or start with ~/")
     if "linear" in site:
         linear = site["linear"]
         keys = linear.get("team_keys") if isinstance(linear, dict) else None
@@ -92,6 +98,17 @@ def value(name, path=None):
     if name not in SITE_STRINGS:
         raise KeyError(name)
     return read_site(path).get(name)
+
+
+def home_path(name, home, path=None):
+    """repo_root or setup_checkout as a Path, "~/..." taken under home (the owner home the caller works for, not
+    necessarily this process's HOME); None when unset."""
+    if name not in SITE_PATHS:
+        raise KeyError(name)
+    raw = value(name, path)
+    if raw is None:
+        return None
+    return Path(home) / raw[2:] if raw.startswith("~/") else Path(raw)
 
 
 def team_keys(path=None):

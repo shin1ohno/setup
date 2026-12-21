@@ -33,7 +33,7 @@ Reuse this mapping in later sessions without asking again. On an explicit owner
 change, repeat `project-set`; it preserves answer history, actor and timestamp.
 The file is `linear-projects.json` under `COS_STATE_DIR` (default
 `~/.local/state/chief-of-staff`). Never ship defaults in the cookbook. In
-particular, the controller records the owner's `shin1ohno/setup` → `setup`
+particular, the controller records the owner's `<owner>/<repo>` → `<project>`
 choice after deployment, using actual team/project IDs.
 
 The key uses the local `origin` remote, or the first sorted remote if no origin
@@ -104,7 +104,7 @@ Never add the `agent` label: `linear-resolve` polls that label and would compete
 with the controller. Use English titles and the existing SH1 convention of
 `## Purpose`, acceptance/evidence sections and a final `+++ Agent notes`
 collapsible block. Put paths, identifiers and literal strings in backticks:
-Linear rewrites bare filenames, URLs and `git@github.com` into links and `__x__`
+Linear rewrites bare filenames, URLs and SSH remotes (`git@<host>:`) into links and `__x__`
 into bold. Fetch after saving and inspect the rendered/stored result.
 
 ## State changes and closure

@@ -45,6 +45,10 @@ from test_ledger_client import CONFIG, CREDS, FixedCredentials, Reply, http_erro
 DAY = 86400.0
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 def task_id(number):
     return f"{number:016x}"
 

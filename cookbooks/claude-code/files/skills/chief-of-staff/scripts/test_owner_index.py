@@ -43,6 +43,10 @@ INDEX = ".owner-index"
 OPENED = None   # the paths opened while it is a list
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 def audit(event, args):
     if OPENED is not None and event == "open" and isinstance(args[0], (str, os.PathLike)):
         OPENED.append(os.fspath(args[0]))

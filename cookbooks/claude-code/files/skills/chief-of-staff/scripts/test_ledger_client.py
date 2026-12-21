@@ -35,6 +35,10 @@ CONFIG = {"schema": 1, "boundary": "personal", "backend": "dual", "region": REGI
 CREDS = sigv4.Credentials("AKIDEXAMPLEKEY01", "secret-for-tests", "token-for-tests")
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 class Reply(io.BytesIO):
     def __enter__(self):
         return self
@@ -149,15 +153,28 @@ class ConfigTests(unittest.TestCase):
 
     def test_work_claude_is_a_work_host_like_the_cookbook_says(self):
         """SH1-678 N3 (review M4w N2): every work host of cos-ledger-client's binding is refused at run time
-        (work-claude's host name is its label), in this client and in the importer alike."""
+        (work-claude's host name is its label), in this client and in the importer alike. The cookbook writes
+        the overlay from binding.rb's WORK_LABELS and WORK_HOSTNAMES; the scripts read only that overlay."""
+        import cos_site
         import ledger_import
         binding = (HERE.parents[4] / "cos-ledger-client" / "binding.rb").read_text(encoding="utf-8")
-        hostnames = set(re.search(r"WORK_HOSTNAMES = %w\[([^\]]*)\]", binding).group(1).split())
-        self.assertEqual(hostnames, {"dgyk09tw31", "sh1-dev-instance-1"})
-        self.assertEqual(client.DENIED_HOSTS, hostnames | {"work-claude"})
-        self.assertEqual(ledger_import.DENIED_HOSTS, client.DENIED_HOSTS)
-        with self.assertRaises(model.Unavailable):
-            client.remote_config(CONFIG, "work-claude")
+        names = set()
+        for constant in ("WORK_LABELS", "WORK_HOSTNAMES"):
+            names |= set(re.search(constant + r" = %w\[([^\]]*)\]", binding).group(1).split())
+        self.assertTrue({"dgyk09tw31", "sh1-dev-instance-1", "work-claude"} <= names)
+        site_dir = Path(tempfile.mkdtemp(prefix="cos-site-"))
+        self.addCleanup(__import__("shutil").rmtree, site_dir)
+        (site_dir / cos_site.OVERLAY_FILE).write_text(json.dumps({"schema": 1, "work_hosts": sorted(names)}))
+        self.path.write_text(json.dumps(CONFIG))
+        with mock.patch.dict(os.environ, {cos_site.SITE_DIR_ENV: str(site_dir)}):
+            for host in sorted(names):
+                with self.subTest(host=host):
+                    with self.assertRaises(model.Unavailable):
+                        client.remote_config(CONFIG, host)
+                    with self.assertRaisesRegex(client.ConfigError, "work host"):
+                        client.read_config(self.path, host=host)
+                    with self.assertRaises(model.Unavailable):
+                        ledger_import.load_remote_config(self.path, hostname=host)
 
     def test_the_environment_names_the_config_file(self):
         self.path.write_text(json.dumps({**CONFIG, "backend": "dual"}))

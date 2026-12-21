@@ -81,7 +81,7 @@ class SplitTests(unittest.TestCase):
             (task / "task.json").write_text(json.dumps({
                 "id": "0123456789abcdef", "owner": "o", "topic": "t", "state": "cancelled", "attempts": [],
                 "history": [], "created_at": "2026-12-10T00:00:00+00:00", "report_pending": False}, indent=2) + "\n")
-            overlay = Path(directory) / ".config" / "deskstack" / "work-hosts.local.json"   # this host is personal
+            overlay = Path(directory) / ".config" / "deskstack" / "work-hosts.json"   # this host is personal
             overlay.parent.mkdir(parents=True)
             overlay.write_text(json.dumps({"schema": 1, "work_hosts": []}))
             done = subprocess.run(

@@ -33,6 +33,10 @@ LIVE = {"schema": 1, "boundary": "personal", "backend": "remote", "region": "ap-
         "roles": ROLES, "source_profile": "test", "session_name": "pro-dev"}
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 def new_task(task_id, owner=OWNER, **fields):
     return {"id": task_id, "owner": owner, "topic": "Topic é", "state": "queued", "attempts": [],
             "history": [{"at": "2026-12-20T00:00:00+00:00", "state": "queued", "note": "Task created", "evidence": []}],

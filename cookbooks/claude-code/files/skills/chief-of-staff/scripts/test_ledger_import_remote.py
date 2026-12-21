@@ -43,6 +43,10 @@ CALLERS = {
 ENDPOINT = os.environ.get("COS_LEDGER_DYNAMODB_ENDPOINT", "")
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 class Static:
     def __init__(self, credentials):
         self._credentials = credentials

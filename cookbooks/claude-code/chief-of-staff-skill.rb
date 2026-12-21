@@ -10,7 +10,7 @@ end
 
 # SITE FILES (plan-v2 3.1): the owner's values the chief-of-staff tree no longer carries, written before the
 # scripts so a converge never deploys scripts that look for them in vain. ~/.config/deskstack/ holds them:
-#   site.json        (0600) read by scripts/site.py only: the legacy controller session, the repository root,
+#   site.json        (0600) read by scripts/cos_site.py only: the legacy controller session, the repository root,
 #                    the setup checkout and the Linear team keys
 #   site.md          (0644) the owner's values the references point to
 #   skills-site.md   (0644) the owner and synced skill rows; skill_triggers.py reads it (--site-reference)
@@ -29,8 +29,8 @@ end
 deskstack_site = {
   "schema" => 1,
   "legacy_session" => "pro-dev",
-  "repo_root" => "#{node[:setup][:home]}/ManagedProjects",
-  "setup_checkout" => "#{node[:setup][:home]}/ManagedProjects/setup",
+  "repo_root" => "~/ManagedProjects",
+  "setup_checkout" => "~/ManagedProjects/setup",
   "linear" => { "team_keys" => %w[SH1] },
 }
 file "#{deskstack_site_dir}/site.json" do
@@ -122,7 +122,7 @@ end
 
 # evals/ (the `claude plugin eval` suite and its fixtures) is repo-only and
 # intentionally excluded from this deploy list.
-%w(SKILL.md agents/openai.yaml references/agy.md references/brief.md references/dispatch.md references/hc-route.md references/herdr1-route.md references/ledger.md references/linear.md references/procedures.md references/profiles.md references/remote.md references/report.md references/skills.md references/supervision-handoff.md scripts/agy.py scripts/aws_creds.py scripts/cosl scripts/board.rb scripts/brief.py scripts/inbox.py scripts/item_store.py scripts/lambda_handler.py scripts/ledger_client.py scripts/ledger_conservation.py scripts/ledger_core.py scripts/ledger_export.py scripts/ledger_import.py scripts/ledger_import_unknown.py scripts/ledger_model.py scripts/ledger_store.py scripts/ledger_store.rb scripts/placement.py scripts/pr_gate.py scripts/prune.py scripts/quota.py scripts/reconcile-scan.py scripts/remote_store.py scripts/m9_suites.py scripts/m9-suite-exemptions.json scripts/retire-worker.sh scripts/sigv4.py scripts/site.py scripts/skill_triggers.py scripts/sqlite_store.py scripts/takeover.py scripts/tasks_impl.py scripts/tasks.py scripts/watch.py).each do |file_name|
+%w(SKILL.md agents/openai.yaml references/agy.md references/brief.md references/dispatch.md references/hc-route.md references/herdr1-route.md references/ledger.md references/linear.md references/procedures.md references/profiles.md references/remote.md references/report.md references/skills.md references/supervision-handoff.md scripts/agy.py scripts/aws_creds.py scripts/cosl scripts/board.rb scripts/brief.py scripts/inbox.py scripts/item_store.py scripts/lambda_handler.py scripts/ledger_client.py scripts/ledger_conservation.py scripts/ledger_core.py scripts/ledger_export.py scripts/ledger_import.py scripts/ledger_import_unknown.py scripts/ledger_model.py scripts/ledger_store.py scripts/ledger_store.rb scripts/placement.py scripts/pr_gate.py scripts/prune.py scripts/quota.py scripts/reconcile-scan.py scripts/remote_store.py scripts/m9_suites.py scripts/m9-suite-exemptions.json scripts/retire-worker.sh scripts/sigv4.py scripts/cos_site.py scripts/skill_triggers.py scripts/sqlite_store.py scripts/takeover.py scripts/tasks_impl.py scripts/tasks.py scripts/watch.py).each do |file_name|
   remote_file "#{node[:setup][:home]}/.agents/skills/chief-of-staff/#{file_name}" do
     source "files/skills/chief-of-staff/#{file_name}"
     owner node[:setup][:user]

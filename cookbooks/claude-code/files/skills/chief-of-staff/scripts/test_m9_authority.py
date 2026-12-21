@@ -119,6 +119,10 @@ assert json.load(open(sys.argv[5]))["owner"] == owner
 '''
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 class Machine(Ledger):
     """One host. `remote()` switches its ledger to the service, which `service` may share with another host."""
 

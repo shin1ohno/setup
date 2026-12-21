@@ -44,6 +44,10 @@ ROLES = {name: f"arn:aws:iam::123456789012:role/cos-ledger-{name}" for name in (
 GUARDS = {}
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 def evidence_dir():
     value = os.environ.get("COS_LEDGER_EVIDENCE")
     if not value:

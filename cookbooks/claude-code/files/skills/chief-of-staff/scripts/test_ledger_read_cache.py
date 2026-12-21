@@ -331,10 +331,10 @@ class FileRecordTests(FileCase):
         reads = self.reads()
         _, opened = self.opened(lambda: reads.tasks(self.ids))
         self.assertEqual(opened, self.ids)   # the known ones to compare, the others to keep
-        self.assertEqual(reads.local, {name: self.tasks[name] for name in self.unknown})
+        self.assertEqual(reads.local_records, {name: self.tasks[name] for name in self.unknown})
         reads = self.reads()
         _, opened = self.opened(lambda: reads.tasks(self.ids))
-        self.assertEqual((opened, reads.local), ([], {name: self.tasks[name] for name in self.unknown}))
+        self.assertEqual((opened, reads.local_records), ([], {name: self.tasks[name] for name in self.unknown}))
 
     def test_an_edited_file_is_parsed_again(self):
         self.read()
@@ -343,7 +343,7 @@ class FileRecordTests(FileCase):
         (self.root / name / "task.json").write_text(json.dumps(edited))
         reads = self.reads()
         _, opened = self.opened(lambda: reads.tasks(self.ids))
-        self.assertEqual((opened, reads.local[name]), ([name], edited))
+        self.assertEqual((opened, reads.local_records[name]), ([name], edited))
         self.assertEqual(self.cached()[name]["local"]["task"], edited)
 
     def test_read_tasks_opens_no_task_file_once_the_cache_holds_them(self):

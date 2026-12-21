@@ -153,8 +153,8 @@ else
 end
 
 # WORK-HOST OVERLAY (plan-v2 3.2, decision 22): every host, skipped ones included, gets the list of work hosts
-# by short host name in ~/.config/deskstack/work-hosts.local.json (0644). The chief-of-staff scripts read it
-# through site.py: a host the file does not list counts as personal, and a missing or broken file makes the
+# by short host name in ~/.config/deskstack/work-hosts.json (0644). The chief-of-staff scripts read it
+# through cos_site.py: a host the file does not list counts as personal, and a missing or broken file makes the
 # host a work host (no remote reads, no dual mirror, no s3 blobs). The scripts carry no host names of their own.
 site_dir = "#{target_home}/.config/deskstack"
 directory "#{target_home}/.config" do
@@ -166,7 +166,7 @@ directory site_dir do
   group target_group
   mode "755"
 end
-file "#{site_dir}/work-hosts.local.json" do
+file "#{site_dir}/work-hosts.json" do
   content JSON.pretty_generate({ "schema" => 1, "work_hosts" => ::CosLedgerClientBinding.work_hosts }) + "\n"
   owner target_user
   group target_group

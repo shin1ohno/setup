@@ -219,7 +219,7 @@ def request_token(token):
 
 
 # ---------------------------------------------------------------------------------------------------------
-# SQLite (work-pro)
+# SQLite (work-boundary hosts)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (

@@ -121,7 +121,14 @@ class Service:
             with contextlib.suppress(OSError, ValueError, AttributeError):
                 owners.append(json.loads(path.read_bytes()).get("owner"))
         return next((found for found in map(self.core.model.controller_session, filter(None, owners))
-                     if found and not HOST.match(found)), "pro-dev")
+                     if found and not HOST.match(found)), self.legacy_session())
+
+    @staticmethod
+    def legacy_session():
+        """The legacy controller host's session (site.json legacy_session; "legacy" when the site names none, which
+        then owns no unqualified id in the service either)."""
+        import cos_site
+        return cos_site.value("legacy_session") or "legacy"
 
     def environment(self, root, argv=()):
         """The variables that select root's service, which is created on first use."""

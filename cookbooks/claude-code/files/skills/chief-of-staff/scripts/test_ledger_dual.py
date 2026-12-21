@@ -54,6 +54,10 @@ sys.exit(tasks.main(sys.argv[3:]))
 '''
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 def evidence_dir():
     value = os.environ.get("COS_LEDGER_EVIDENCE")
     if not value:
@@ -82,7 +86,7 @@ class Ledger:
         for path in (self.home / ".codex/config.toml", self.home / ".agents/codex-homes/dev/config.toml"):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(trust)
-        self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.home),
+        self.env = {"DESKSTACK_SITE_DIR": os.environ["DESKSTACK_SITE_DIR"], "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.home),
                     "COS_STATE_DIR": str(self.root), "COS_LEDGER_STATE": str(self.client_state),
                     "COS_CALLER_CONTEXT": fixture_caller(str(self.base), OWNER),
                     "COS_LEDGER_CONFIG": str(self.config), "PYTHONDONTWRITEBYTECODE": "1"}

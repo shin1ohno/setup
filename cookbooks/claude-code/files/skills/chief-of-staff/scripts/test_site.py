@@ -1,4 +1,4 @@
-"""Tests for site.py: site.json and the work-host overlay, and the service guard that reads the overlay.
+"""Tests for cos_site.py: site.json and the work-host overlay, and the service guard that reads the overlay.
 
 The three negative controls of plan-v2 step S1 are OverlayGuardTest's test_* methods named *_refused: with a
 missing overlay, a broken overlay, and a work client config on a host the overlay does not list, the personal
@@ -6,7 +6,6 @@ ledger service is refused before any credential is read. Each fails when its gua
 missing-file and invalid-JSON branches of site.read_overlay, and the boundary check of
 ledger_client.remote_config.
 """
-import importlib.util
 import json
 import os
 import shutil
@@ -18,13 +17,34 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-spec = importlib.util.spec_from_file_location("cos_site", HERE / "site.py")
-site = importlib.util.module_from_spec(spec)
-sys.modules["cos_site"] = site
-spec.loader.exec_module(site)
+import cos_site as site  # noqa: E402
 
 import ledger_client as client  # noqa: E402
 import ledger_model as model  # noqa: E402
+
+# The fixture site of the test modules that need a personal host, the legacy controller session and a repository
+# root (use_fixture_site): the work hosts the scripts named themselves before the overlay, the session the
+# fixtures' unqualified controller ids belong to, and the repository root the fixture homes create.
+FIXTURE_WORK_HOSTS = ("dgyk09tw31", "sh1-dev-instance-1", "work-claude")
+FIXTURE_SITE = {"schema": 1, "legacy_session": "pro-dev", "repo_root": "~/ManagedProjects",
+                "setup_checkout": "~/ManagedProjects/setup"}
+_fixture_dir = None
+
+
+def use_fixture_site():
+    """Point DESKSTACK_SITE_DIR (this process and the commands it starts) at the fixture site: an overlay that
+    lists FIXTURE_WORK_HOSTS, so this host counts as personal, and site.json FIXTURE_SITE. A test module calls
+    it once at import; a test that needs another site patches the variable itself."""
+    global _fixture_dir
+    if _fixture_dir is None:
+        import atexit
+        _fixture_dir = Path(tempfile.mkdtemp(prefix="cos-fixture-site-"))
+        atexit.register(shutil.rmtree, _fixture_dir, True)
+        (_fixture_dir / site.OVERLAY_FILE).write_text(
+            json.dumps({"schema": 1, "work_hosts": list(FIXTURE_WORK_HOSTS)}), encoding="utf-8")
+        (_fixture_dir / site.SITE_FILE).write_text(json.dumps(FIXTURE_SITE), encoding="utf-8")
+    os.environ[site.SITE_DIR_ENV] = str(_fixture_dir)
+    return _fixture_dir
 
 REGION = "eu-west-1"
 PERSONAL_CONFIG = {
@@ -92,7 +112,7 @@ class OverlayTest(SiteDirCase):
 
     def test_without_the_variable_the_overlay_is_under_the_home(self):
         with mock.patch.dict(os.environ, {site.SITE_DIR_ENV: ""}):
-            self.assertEqual(site.overlay_path(), Path("~/.config/deskstack/work-hosts.local.json").expanduser())
+            self.assertEqual(site.overlay_path(), Path("~/.config/deskstack/work-hosts.json").expanduser())
 
 
 class OverlayGuardTest(SiteDirCase):
@@ -151,10 +171,21 @@ class SiteJsonTest(SiteDirCase):
         with self.assertRaises(KeyError):
             site.value("unknown")
 
+    def test_path_values_resolve_under_the_owner_home_or_stay_absolute(self):
+        self.site_json({"schema": 1, "repo_root": "~/repos", "setup_checkout": "/srv/setup"})
+        self.assertEqual(site.home_path("repo_root", "/home/owner"), Path("/home/owner/repos"))
+        self.assertEqual(site.home_path("setup_checkout", "/home/owner"), Path("/srv/setup"))
+        self.site_json({"schema": 1})
+        self.assertIsNone(site.home_path("repo_root", "/home/owner"))
+        with self.assertRaises(KeyError):
+            site.home_path("legacy_session", "/home/owner")
+
     def test_broken_or_malformed_file_raises(self):
         cases = {"not json": "{", "not an object": "[]", "no schema": {"legacy_session": "a"},
                  "unknown key": {"schema": 1, "region": "x"}, "empty string": {"schema": 1, "repo_root": ""},
                  "not a string": {"schema": 1, "legacy_session": 3},
+                 "relative path": {"schema": 1, "repo_root": "repos"},
+                 "home of another user": {"schema": 1, "setup_checkout": "~other/setup"},
                  "team keys not a list": {"schema": 1, "linear": {"team_keys": "ABC"}},
                  "linear extra key": {"schema": 1, "linear": {"team_keys": [], "users": []}}}
         for name, value in cases.items():

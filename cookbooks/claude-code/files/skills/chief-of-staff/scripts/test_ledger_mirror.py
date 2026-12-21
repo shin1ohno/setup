@@ -35,6 +35,10 @@ WORKER_ARN = f"arn:aws:sts::{ACCOUNT}:assumed-role/cos-ledger-worker/w.{TASK}.1"
 SECRET = "ghp_" + "A1b2C3d4" * 4 + "Zz9Y"
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 def render(task):
     return model.render_task(task)
 

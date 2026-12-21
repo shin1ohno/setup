@@ -84,7 +84,6 @@ TASKS = Path(__file__).with_name("tasks.py")
 CALLER = Path(os.environ.get(
     "COS_CALLER_CONTEXT", "~/.agents/skills/herdr/caller-context.py")).expanduser()
 TERMINAL = {"accepted", "cancelled"}
-LEGACY_SESSION = "pro-dev"   # the session that owns unqualified ids (lambda_handler.LEGACY_CONTROLLER_SESSION)
 PACE = 0.5                   # seconds between two service handoffs: 2 per second (design 8.4, D9)
 FILES_AUTHORITATIVE = ("files", "dual")   # backends whose files ledger owns the tasks (M11 review N1)
 RELOGIN = "run `aws login` (or `aws login --remote` over ssh) on this host, then run takeover.py again"
@@ -356,7 +355,18 @@ def session_of(owner):
     except ValueError as error:
         raise Refused(f"{owner}: {error}") from None
     # The service's own rule (ledger_model.controller_session = lambda_handler.Caller.owns), not a local copy.
-    return _sibling("ledger_model").controller_session(owner) or LEGACY_SESSION
+    # The legacy host's session is a site value (site.json legacy_session, the service's CONTROLLER_LEGACY_SESSION).
+    session = _sibling("ledger_model").controller_session(owner)
+    if session is not None:
+        return session
+    try:
+        legacy = _sibling("cos_site").value("legacy_session")
+    except ValueError as error:   # cos_site.SiteError: a broken site file is never read as "no value"
+        raise Refused(str(error)) from None
+    if legacy is None:
+        raise Refused(f"{owner}: an unqualified owner id belongs to the legacy controller host, and site.json "
+                      f"names no legacy_session")
+    return legacy
 
 
 def open_service(client, config):

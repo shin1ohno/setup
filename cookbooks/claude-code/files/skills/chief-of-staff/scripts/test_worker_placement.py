@@ -23,6 +23,10 @@ REAL_HELPER_RESOLVER=tasks.placement._helper_resolver
 REAL_NATIVE=tasks.placement.native
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 def _owned_native():
     """A user-owned copy of `sleep` used as the native executable of fixture workers.
 

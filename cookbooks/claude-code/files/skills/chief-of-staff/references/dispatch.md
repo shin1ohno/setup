@@ -264,7 +264,7 @@ launch plans"):
   pushes; the controller opens and merges PRs. Implementation workers also add
   `--tools Bash,Read,Edit,Write,Skill,ToolSearch`, plus `,Agent` only when the
   brief grants in-process subagents. Keep `ToolSearch`: without it first-call
-  usage rose by about 72k on pro-dev. Never add `AskUserQuestion`: the Worker
+  usage rose by about 72k on the controller host. Never add `AskUserQuestion`: the Worker
   rules forbid question tools. Daily admin workers add neither.
 - Herdr Codex worker: `-- -m <model> -c model_reasoning_effort="<level>"
   -c check_for_update_on_startup=false`. This launch-only update setting keeps

@@ -144,7 +144,7 @@ WORKER_NAME_MAX = 32
 SLUG_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
 WORKER_NAME_RE = re.compile(r"^cos-[a-z][a-z0-9]*(?:-[a-z0-9]+)*-[0-9a-f]{8}-[1-9][0-9]?$")
 # A GitHub pull request page; nothing else is recorded in task.pr[].
-PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/"
+PR_URL = re.compile(re.escape("https://github.com/") + r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/"
                     r"([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,9})")
 PR_CLOSE_REASONS = ("deadline", "red", "head-changed", "dirty", "draft", "owner-window", "external")
 INBOX_BATCH = 20
@@ -284,14 +284,9 @@ def mirror_off_warning(root, why):
 
 
 def site_module():
-    """scripts/site.py, loaded by path (the name `site` is the standard library's start-up module)."""
-    module = sys.modules.get("cos_site")
-    if module is None:
-        spec = importlib.util.spec_from_file_location("cos_site", Path(__file__).resolve().with_name("site.py"))
-        module = importlib.util.module_from_spec(spec)
-        sys.modules["cos_site"] = module
-        spec.loader.exec_module(module)
-    return module
+    """scripts/cos_site.py: the work-host overlay and site.json."""
+    import cos_site
+    return cos_site
 
 
 def runnable_client_config():

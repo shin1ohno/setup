@@ -62,7 +62,7 @@ CONTROLLER_ROLE = "cos-ledger-controller"
 CONTROLLER_CALLER = re.compile(r"arn:aws:sts::[0-9]{12}:assumed-role/" + CONTROLLER_ROLE + r"/[A-Za-z0-9+=,.@_-]{2,64}")
 REQUEST_BYTES = 3 * 1024 * 1024     # below the function URL's 6 MB request limit and the 4 MB transaction limit
 # design 4.4: work hosts never reach AWS. Which hosts are work hosts is the host-local work-host overlay that
-# site.py reads; load_remote_config loads site.py only on the client (the Lambda bundle has no site.py).
+# cos_site.py reads; load_remote_config loads cos_site.py only on the client (the Lambda bundle has none).
 RETRIES = 3
 REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]")
 FUNCTION_URL_HOST = r"[a-z0-9]{32}\.lambda-url\.{region}\.on\.aws"
@@ -873,15 +873,12 @@ def _ledger_store():
 
 
 def _site():
-    """scripts/site.py, loaded by path (the name `site` is the standard library's start-up module)."""
-    module = sys.modules.get("cos_site")
-    if module is None:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("cos_site", Path(__file__).resolve().with_name("site.py"))
-        module = importlib.util.module_from_spec(spec)
-        sys.modules["cos_site"] = module
-        spec.loader.exec_module(module)
-    return module
+    """scripts/cos_site.py beside this file, imported only on the client side (the Lambda bundle has none)."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import cos_site
+    return cos_site
 
 
 def load_remote_config(path, hostname=None):
@@ -908,7 +905,8 @@ def load_remote_config(path, hostname=None):
         if not isinstance(config.get(field), str) or not config[field]:
             raise model.Unavailable("unconfigured", f"config has no {field}")
     # The session name is the fleet user's own name: the deployed controller trust allows
-    # RoleSessionName = ${aws:username} only (home-monitor cos-ledger.tf), so on pro-dev it is "pro-dev".
+    # RoleSessionName = ${aws:username} only (home-monitor cos-ledger.tf), so on the legacy host it is that host's
+    # user name.
     urls, roles = config.get("urls"), config.get("roles")
     if not isinstance(urls, dict) or not isinstance(roles, dict) or not isinstance(urls.get("control"), str) \
             or not isinstance(roles.get("controller"), str):
