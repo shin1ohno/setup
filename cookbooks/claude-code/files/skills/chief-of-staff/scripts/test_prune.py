@@ -1445,6 +1445,14 @@ class ParallelTreeRemovalTest(TreeRemovalTest):
     def trees_left(self, task_dir):
         return sorted(p.name for p in task_dir.iterdir() if re.fullmatch(r"t\d|\.pruning-.*", p.name))
 
+    def kept_records(self, task_dir):
+        """The task's records outside its trees. task.json is compared by its id and state: on a ledger
+        whose service is authoritative, prune.py rewrites the export before it removes a tree."""
+        found = {k: v for k, v in self.records(task_dir).items()
+                 if not re.match(r"t\d/", str(Path(k).relative_to(task_dir)))}
+        record = json.loads(found.pop(str(task_dir / "task.json")))
+        return found, record["id"], record["state"]
+
     def trees_task(self, task_id, count=8):
         task_dir = self.aged_task(task_id)
         for i in range(count):
@@ -1552,8 +1560,7 @@ class ParallelTreeRemovalTest(TreeRemovalTest):
 
     def test_a_killed_parallel_removal_is_finished_by_the_next_run_and_a_second_apply_changes_nothing(self):
         task_dir = self.trees_task(self.id)
-        records = {k: v for k, v in self.records(task_dir).items()
-                   if not re.match(r"t\d/", str(Path(k).relative_to(task_dir)))}
+        records = self.kept_records(task_dir)
         self.killed("real, gone = os.unlink, []\n"
                     "def unlink(path, *rest, **kwargs):\n"
                     "    real(path, *rest, **kwargs)\n"
@@ -1565,7 +1572,7 @@ class ParallelTreeRemovalTest(TreeRemovalTest):
         out = self.run_prune("--terminal", "--apply")
         self.assertEqual((out["trees_deleted"], out["errors"]), (len(left), 0), out)
         self.assertEqual(self.trees_left(task_dir), [])
-        self.assertEqual(self.records(task_dir), records)
+        self.assertEqual(self.kept_records(task_dir), records)
         before = self.snapshot()
         again = self.run_prune("--terminal", "--apply")
         self.assertEqual((again["trees"], again["trees_deleted"], again["errors"]), (0, 0, 0), again)
