@@ -1,104 +1,5 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
-#
-# Build the Claude Code / Codex instruction files from the layer sources.
-#
-# Source of truth: cookbooks/claude-code/files/instructions/{cos,dev,common,writing}.md.
-# Each layer file is a sequence of sections. A section starts with a marker line
-#
-#   <!-- section id=<slug> file=<legacy path> order=<NNNN> harness=<neutral|claude> lazy=<y|n> kit=<kit> -->
-#
-# followed by the section's exact bytes. `file` is relative to
-# cookbooks/claude-code/files/ and names the legacy file the section belongs to.
-# `kit` names the one kit of instructions/kits.json the section belongs to
-# (minimal-load design SH1-608): every section is in exactly one kit.
-# An optional first line `<!-- layer=<name>: source of truth. ... -->` labels the
-# file. Marker rules:
-#   - A line that starts with `<!-- section ` at column 0 always starts a new
-#     section and must be a well-formed marker, even inside a code fence, so a
-#     fence can never hide a section boundary. To quote a marker as an example,
-#     indent it inside a fence.
-#   - Outside a code fence, HTML comments are not allowed in instruction content:
-#     a line whose left-stripped form starts with `<!--` must be a well-formed
-#     section marker or the line-1 layer header. A line that looks like a damaged
-#     marker is an error too. The test is case-insensitive and runs on the NFKC
-#     form of the line, so the full-width `＜` and `！` an IME produces count as
-#     `<` and `!`. A line looks like a damaged marker when it has:
-#       * `section` or `layer=` right after a damaged opener such as `<!-`,
-#         `< !--` or `<!—`;
-#       * `section id=` anywhere (an opener deleted or mistyped as `<--`, `!--`,
-#         `<1--`, `&lt;!--`, ...);
-#       * three or more of the keys id= file= order= harness= lazy= kit=;
-#       * a `<` and a `!` followed by two of those keys;
-#       * a marker closer `-->` (or `—>`) at the end of the line, the tail left
-#         when the head of a marker is deleted (vim d0, insert-mode Ctrl-U, a
-#         mouse selection that ends mid-marker); or
-#       * nothing but marker punctuation with a `<`, or a dash before a `>`:
-#         `<`, `<!`, `<!-`, `<>`, `<!>`, `->`.
-#     This catches typos that would otherwise merge a section into the previous
-#     one, and so move it into another legacy file and harness. A bare `>`
-#     (blockquote) or `-` (list item) line is ordinary content.
-#   - Inside a code fence such lines are ordinary content.
-#   - Every code fence (``` or ~~~) must close in the section that opens it.
-#   - Every layer file must exist and hold at least one section, and
-#     instructions/ may hold no other *.md file: a layer that is not in LAYERS
-#     would reach no output.
-#
-# Outputs:
-#   (a) the legacy files (CLAUDE.md, AGENTS.md, docs/knowledge-persistence.md,
-#       rules/*.md): each one's sections concatenated in `order`. These are the
-#       files cookbooks/claude-code/default.rb deploys, unchanged.
-#   (b) per-layer views in instructions/generated/: <layer>.claude.md holds every
-#       section of the layer and <layer>.codex.md only the harness=neutral ones,
-#       both in layer-file order with the markers stripped.
-#   (c) instructions/generated/.manifest: one `<sha256>  <path>` line per output
-#       of (a) and (b), sorted by path, paths relative to the repo root
-#       (`sha256sum -c` format), then one
-#       `section <id> <layer> <file> <order> <harness> <lazy>` line per section,
-#       sorted by id. It records what the last build wrote and which sections it
-#       was made of, so a hand edit of an output can be told apart from a layer
-#       change, and a section that vanished can be told apart from a removal.
-#
-#   (d) the minimal-load outputs (SH1-608), from the sections' kit= and
-#       instructions/kits.json: generated/floor.claude.md and floor.codex.md
-#       (the floor kit's sections under a `# Worker floor` heading, then the
-#       kit index) and generated/kits/<kit>.claude.md and <kit>.codex.md for
-#       every other kit (its sections under `## Kit: <name>`, then the files the
-#       kit brings). .codex.md outputs hold harness=neutral sections only.
-#       Sections with file=none belong to no legacy file and no layer view:
-#       they reach only these outputs. The build fails when floor.codex.md
-#       lacks one of the SAFETY_SENTINELS headings, so the safety floor reaches
-#       Codex and agy as well as Claude.
-#
-# Section-loss guard: a section recorded in the manifest that no longer parses
-# is refused by the default run and reported by --check, whatever made it
-# vanish (a deleted, damaged or hidden marker merges the section into its
-# neighbour; a deleted section disappears). An intended removal is committed
-# with --force, which rewrites the manifest.
-#
-# Usage:
-#   bin/build-instructions          # write the outputs that changed and the
-#                                   # manifest, print view sizes. Refuses (exit 1,
-#                                   # writes nothing) when an output it would
-#                                   # overwrite differs from both the manifest and
-#                                   # the new content, i.e. was edited by hand.
-#                                   # Without a manifest (first run) there is no
-#                                   # such guard.
-#                                   # Also refuses when a section recorded in the
-#                                   # manifest no longer parses.
-#   bin/build-instructions --force  # the same, but overwrite hand edits and
-#                                   # accept removed sections
-#   bin/build-instructions --check  # write nothing; exit 1 if an output or the
-#                                   # manifest is missing or stale, a recorded
-#                                   # section is gone, generated/ holds a file
-#                                   # this script does not produce, or AGENTS.md
-#                                   # or a .codex.md view is 32768 bytes or more
-#
-# Exit codes: 0 success, 1 a check or validation failed (nothing written),
-# 2 usage error.
-#
-# Edit the layer files, never the generated files: CI runs --check.
-# Negative tests: bin/test-build-instructions.
 
 require "digest"
 require "fileutils"
@@ -114,8 +15,6 @@ USAGE = "usage: bin/build-instructions [--check | --force]"
 LAYERS = %w[cos dev common writing].freeze
 HARNESSES = %w[neutral claude].freeze
 LAZY_VALUES = %w[y n].freeze
-# Canonical legacy-file order; also the order sections are expected in within a
-# layer file (then by `order`).
 LEGACY_FILES = %w[
   CLAUDE.md
   AGENTS.md
@@ -127,15 +26,10 @@ LEGACY_FILES = %w[
   rules/planning.md
   rules/sub-agents.md
 ].freeze
-# Codex reads at most project_doc_max_bytes (default 32 KiB) of instructions and
-# drops the rest without a warning.
 CODEX_PROJECT_DOC_MAX_BYTES = 32_768
-# file=none: a section that only the floor and kit outputs carry.
 NO_LEGACY_FILE = "none"
 KITS_DIR = "#{GENERATED_DIR}/kits".freeze
-# Headings the neutral floor must carry (design G2): permissions, git, secrets.
 SAFETY_SENTINELS = ["## Safety floor: permissions", "## Safety floor: git", "## Safety floor: secrets"].freeze
-# Where the claude-code cookbook deploys the kit files (worker-profiles.rb).
 DEPLOYED_KITS = "~/.agents/kits"
 
 MARKER_KEYS = %w[id file order harness lazy kit].freeze
@@ -144,17 +38,9 @@ SECTION_CANDIDATE_RE = /\A\s*<!--\s*section\b/i
 SECTION_MARKER_RE = /\A<!-- section (.+) -->\n\z/
 LAYER_CANDIDATE_RE = /\A\s*<!--\s*layer\s*=/i
 HTML_COMMENT_RE = /\A\s*<!--/
-# `section` or `layer=` right after an opener with a missing, extra or look-alike
-# dash (en/em dash, minus sign, full-width hyphen) or stray spaces.
 DAMAGED_OPENER_RE = /<\s*![\s\-‐-―−－]*(?:section|layer\s*=)/i
-# The keyword and first key of a marker whose opener was deleted or mistyped.
 SECTION_ID_RE = /\bsection\s+id\s*=/i
-# A marker closer at the end of a line: `-->`, or `>` after a look-alike dash
-# (smart-dash autocorrect turns `--` into an en or em dash).
 DAMAGED_CLOSER_RE = /(?:-\s*-|[‐-―−])\s*>\s*\z/
-# A line of nothing but marker punctuation that holds a `<`, or a dash before a
-# `>`: what is left when most of a marker line was deleted (`<`, `<!`, `<!-`,
-# `<>`, `<!->`, `->`). A bare `>` (blockquote) or `-` (list item) does not match.
 MARKER_PUNCTUATION_RE = /\A[\s<!>\-‐-―−]+\z/
 MARKER_REMNANT_RE = /<|[\-‐-―−]\s*>/
 MARKER_KEY_RE = /(?<![A-Za-z0-9_])(id|file|order|harness|lazy|kit)\s*=/i
@@ -163,7 +49,6 @@ ORDER_RE = /\A\d{4}\z/
 MANIFEST_LINE_RE = /\A([0-9a-f]{64})  (.+)\n?\z/
 MANIFEST_SECTION_RE = /\Asection (\S+) (\S+) (\S+) (\d{4}) (\S+) (\S+)(?: (\S+))?\n?\z/
 AGENTS_MD = "#{FILES_DIR}/AGENTS.md".freeze
-# CommonMark fence line: a run of 3+ backticks or tildes, then the rest of the line.
 COMMONMARK_FENCE_RE = /\A[ \t]*(`{3,}|~{3,})(.*)\z/
 
 KITS_FILE = "#{LAYER_DIR}/kits.json".freeze
@@ -284,7 +169,6 @@ HELP = <<~HELP
   no sections refuses none; the next build records them.
 HELP
 
-# The kit table (instructions/kits.json): [kits, nil] or [{}, error message].
 def kits_and_load_error(root = REPO_ROOT)
   data = JSON.parse(File.read(File.join(root, KITS_FILE), encoding: "UTF-8"))
   kits = data.is_a?(Hash) ? data["kits"] : nil
@@ -322,7 +206,6 @@ def utf8(bytes)
   bytes.dup.force_encoding(Encoding::UTF_8).scrub
 end
 
-# String#inspect keeps a CR, a missing final newline and other invisible bytes visible.
 def quoted_bytes(line)
   utf8(line).inspect
 end
@@ -331,7 +214,6 @@ def sha256(bytes)
   Digest::SHA256.hexdigest(bytes)
 end
 
-# Returns marker attributes, or nil after recording why the marker is invalid.
 def marker_attributes_or_nil(line, where, errors, kit_names = KIT_NAMES)
   match = SECTION_MARKER_RE.match(line)
   unless match
@@ -379,18 +261,11 @@ def marker_key_count(text)
   text.scan(MARKER_KEY_RE).flatten.map(&:downcase).uniq.size
 end
 
-# A damaged opener before `section`/`layer=`, `section id=` anywhere, three or
-# more distinct marker keys, a `<` and a `!` followed by two of them, a marker
-# closer at the end of the line, or a line that is only an opener or closer
-# fragment. Tested on the NFKC form, which folds the full-width `＜` `！` `ｉｄ＝`
-# `－－＞` of an IME to ASCII. Only meaningful outside a code fence.
 def damaged_marker_outside_fence?(line)
   text = utf8(line)
   text = text.unicode_normalize(:nfkc) unless text.ascii_only?
   return true if text.match?(DAMAGED_OPENER_RE) || text.match?(SECTION_ID_RE)
   return true if marker_key_count(text) >= 3
-  # A line that starts with `<!--` is rejected as an HTML comment anyway, with
-  # a message that fits a comment better.
   unless line.match?(HTML_COMMENT_RE)
     return true if text.match?(DAMAGED_CLOSER_RE)
     return true if text.match?(MARKER_PUNCTUATION_RE) && text.match?(MARKER_REMNANT_RE)
@@ -410,8 +285,6 @@ def check_layer_header(line, layer, index, where, errors)
   end
 end
 
-# Returns the Fence a line opens, or nil. A backtick fence's info string may not
-# contain a backtick (CommonMark), so "```foo``` text" is inline code, not a fence.
 def fence_opened_by(line, where)
   match = COMMONMARK_FENCE_RE.match(line.chomp)
   return nil unless match
@@ -420,8 +293,6 @@ def fence_opened_by(line, where)
   Fence.new(match[1][0], match[1].size, where)
 end
 
-# A closing fence uses the opening character, is at least as long, and carries
-# nothing but whitespace after the run.
 def closes_fence?(line, fence)
   match = COMMONMARK_FENCE_RE.match(line.chomp)
   !match.nil? && match[1][0] == fence.char && match[1].size >= fence.length && match[2].strip.empty?
@@ -444,15 +315,14 @@ def parse_layer(layer, errors)
   end
 
   sections = []
-  current = BEFORE_FIRST_MARKER # Section, :invalid (body of a rejected marker), or nil (before the first marker)
-  open_fence = nil   # Fence open in the current body, or nil
+  current = BEFORE_FIRST_MARKER
+  open_fence = nil
   stray_reported = false
-  marker_lines_seen = 0 # marker lines, valid or rejected
+  marker_lines_seen = 0
   File.binread(path).lines.each_with_index do |line, index|
     where = "#{rel}:#{index + 1}"
     if line.match?(SECTION_START_RE)
       marker_lines_seen += 1
-      # A section boundary wherever it appears: fences never hide one.
       check_fence_closed(current, open_fence, "the next section marker at #{where}", errors)
       open_fence = nil
       attrs = marker_attributes_or_nil(line, where, errors)
@@ -467,14 +337,11 @@ def parse_layer(layer, errors)
     end
 
     if open_fence
-      # Inside a fence every line is content, marker-like or not.
       open_fence = nil if closes_fence?(line, open_fence)
     elsif line.match?(LAYER_CANDIDATE_RE)
       check_layer_header(line, layer, index, where, errors)
       next
     elsif line.match?(SECTION_CANDIDATE_RE)
-      # Starts like a section marker, but not with exactly `<!-- section ` at
-      # column 0: a typo, never content.
       marker_lines_seen += 1
       marker_attributes_or_nil(line, where, errors)
       current = REJECTED_MARKER_BODY
@@ -509,16 +376,12 @@ def parse_layer(layer, errors)
   end
   check_fence_closed(current, open_fence, "the end of the file", errors)
   if marker_lines_seen.zero?
-    # An empty or truncated layer file would silently drop its sections from
-    # the legacy files and empty both of its views.
     errors << "#{rel}: layer file has no sections (every layer file holds at least one " \
               "`<!-- section ... -->` marker; was it truncated? Restore it, e.g. with git restore)"
   end
   sections
 end
 
-# A *.md file in instructions/ that is not a layer file would reach no output.
-# Dotfiles (editor lock files such as .#dev.md) are not layer candidates.
 def check_unknown_layer_files(errors)
   dir = File.join(REPO_ROOT, LAYER_DIR)
   return unless File.directory?(dir)
@@ -562,8 +425,6 @@ def validate(sections, errors)
       errors << "legacy file #{file} has no sections in any layer file"
       next
     end
-    # A body without a final newline can only be the last bytes of a layer file;
-    # anywhere but the end of its legacy file it would fuse two lines.
     in_file[0...-1].each do |section|
       next if section.body.empty? || section.body.end_with?("\n")
 
@@ -586,8 +447,6 @@ def warn_noncanonical_order(sections)
   end
 end
 
-# Returns [outputs, sources]: output path => bytes, and output path => the
-# sections it is made of, in output order.
 def render(sections)
   bytes_by_output = {}
   sections_by_output = {}
@@ -619,7 +478,6 @@ def kit_files_text(spec)
   lines.empty? ? "" : "\n### Kit files\n\n#{lines.join("\n")}\n"
 end
 
-# The floor's last part: every kit, when it applies and where its file is.
 def kit_index_text(harness)
   lines = KITS.reject { |name, _| name == "floor" }.map do |name, spec|
     "- #{name}: #{spec['when']} (#{DEPLOYED_KITS}/#{name}.#{harness}.md)"
@@ -631,7 +489,6 @@ def kit_index_text(harness)
     "#{lines.join("\n")}\n"
 end
 
-# (d) generated/floor.*.md and generated/kits/<kit>.*.md, in layer-file order.
 def render_kits(sections, bytes_by_output, sections_by_output)
   by_kit = sections.group_by(&:kit)
   %w[claude codex].each do |harness|
@@ -677,10 +534,6 @@ def manifest_for(outputs, sections)
   (hashes + listed).join.b
 end
 
-# { hashes: path => sha256, sections: id => [layer, file, order] } as recorded
-# by the last build, or nil when there is no manifest. `sections` is nil for a
-# manifest that lists no sections, so the section-loss guard starts with the
-# next build instead of refusing every section.
 def read_manifest
   text = on_disk(MANIFEST)
   return nil unless text
@@ -697,8 +550,6 @@ def read_manifest
   Manifest.new(hashes, sections)
 end
 
-# True when the bytes on disk are not what the last build wrote. An output the
-# manifest does not list counts as edited by hand.
 def edited_by_hand?(rel, current, manifest)
   return false if manifest.nil?
 
@@ -706,10 +557,6 @@ def edited_by_hand?(rel, current, manifest)
   recorded.nil? || sha256(current) != recorded
 end
 
-# Messages for the sections the manifest records but the layer files no longer
-# hold. A deleted, damaged or hidden marker merges its section into the
-# previous one, so the section's id vanishes; no marker check can catch every
-# such edit, but the vanished id always shows.
 def vanished_sections(manifest, sections)
   return [] if manifest.nil?
 
@@ -737,8 +584,6 @@ def common_prefix_length(left, right)
   index
 end
 
-# The layer of the section that holds the first byte where the file on disk and
-# the new content part.
 def layer_owning_first_difference(rel, current, content, sources)
   offset = common_prefix_length(current, content)
   owner = nil

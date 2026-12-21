@@ -1,19 +1,5 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
-#
-# Tests for bin/build-instructions, mostly negative ones. Each case copies
-# bin/build-instructions and cookbooks/claude-code/files into a fresh temp dir,
-# breaks one thing there, runs the generator on the copy and asserts its exit
-# code and message. The repo itself is never written.
-#
-# Case 1 runs --check on an unmodified copy, so it fails when the repo's
-# generated files are stale. The other cases start from a copy rebuilt with
-# --force, so they test the generator, not the state of the working tree.
-#
-# Usage:
-#   bin/test-build-instructions   # one line per case; exit 1 if any case fails
-#
-# CRuby stdlib only (no gems); runs on the Ruby that runs this script.
 
 require "digest"
 require "fileutils"
@@ -41,7 +27,6 @@ def layer_rel(layer)
   "#{LAYER_DIR}/#{layer}.md"
 end
 
-# A scratch copy of the generator and its inputs.
 class Sandbox
   attr_reader :root
 
@@ -76,14 +61,12 @@ class Sandbox
     %w[cos dev common writing].flat_map { |layer| markers(layer) }
   end
 
-  # Yields the lines of a layer file as a mutable array and writes them back.
   def edit_layer(layer)
     content_lines = read(layer_rel(layer)).lines
     yield content_lines
     write(layer_rel(layer), content_lines.map(&:b).join)
   end
 
-  # Replaces the line of `marker` with the block's result.
   def edit_marker(marker)
     edit_layer(marker.layer) { |lines| lines[marker.index] = yield(lines[marker.index]) }
   end
@@ -100,7 +83,6 @@ class Sandbox
   end
 end
 
-# Collects assertion failures for one case.
 class Expect
   attr_reader :failures
 
@@ -142,8 +124,6 @@ class Expect
   end
 end
 
-# Runs the default mode and --check on a broken copy: both must exit 1, name
-# `rel:line_no:` and every needle, and leave every file as it was.
 def expect_rejected(box, expect, rel, line_no, needles = [])
   before = box.snapshot
   [[], ["--check"]].each do |args|
@@ -165,7 +145,6 @@ def unused_order(box, file)
   (1..9999).map { |number| format("%04d", number) }.reverse.find { |order| !used.include?(order) }
 end
 
-# Index of the first body line of `marker` that holds an ASCII letter.
 def first_body_line_index_with_letter(box, marker)
   lines = box.read(layer_rel(marker.layer)).lines
   next_marker = box.markers(marker.layer).find { |other| other.index > marker.index }
@@ -184,17 +163,12 @@ def hand_edit_message(rel, layer)
     "(#{LAYER_DIR}/#{layer}.md), or rerun with --force to discard the hand edit."
 end
 
-# Each case: [name, lambda(box, expect)]. The box is a fresh copy of the
-# rebuilt template.
 CASES = []
 
 def test_case(name, &block)
   CASES << [name, block]
 end
 
-# Replaces `from` (a String, or a Regexp with `to` able to use \1) in the
-# second marker of dev.md with `to` and expects both modes to reject that line
-# (with every needle in stderr).
 def damaged_marker_case(name, pattern, replacement, needles = [])
   test_case(name) do |box, expect|
     marker = box.markers("dev")[1]
@@ -206,8 +180,6 @@ def damaged_marker_case(name, pattern, replacement, needles = [])
 end
 
 DAMAGED = "damaged section or layer marker"
-# String#inspect escapes a non-ASCII character only when the locale is not
-# UTF-8, so the error shows either form.
 FULL_WIDTH_BANG_ANY_LOCALE = /\\uFF01|\u{FF01}/.freeze
 FULL_WIDTH_LT_ANY_LOCALE = /\\uFF1C|\u{FF1C}/.freeze
 
@@ -285,7 +257,6 @@ test_case("unknown harness value: rejected with file:line") do |box, expect|
   expect_rejected(box, expect, layer_rel("dev"), marker.index + 1, ['unknown harness "codex"'])
 end
 
-# Kit membership (SH1-608): every section belongs to exactly one kit of kits.json.
 test_case("section in no kit (kit= missing): rejected with file:line") do |box, expect|
   marker = box.markers("dev")[1]
   box.edit_marker(marker) { |line| line.sub(" kit=#{marker.kit} -->", " -->") }
@@ -310,8 +281,6 @@ test_case("section in a kit kits.json does not define: rejected with file:line")
   expect_rejected(box, expect, layer_rel("writing"), marker.index + 1, ['kit "no-such-kit" is not one kit'])
 end
 
-# The safety floor (design G1/G2): each sentinel heading must reach the neutral
-# floor, so Codex and agy workers get it as well as Claude ones.
 [["permissions", "kit=floor", "kit=review"], ["git", "kit=floor", "kit=git-pr"],
  ["secrets", "harness=neutral", "harness=claude"]].each do |topic, from, to|
   test_case("safety sentinel #{topic} missing from the floor (#{to}): rejected, nothing written") do |box, expect|
@@ -357,8 +326,6 @@ damaged_marker_case("damaged opener and keyword `<! sectoin`: rejected with file
 damaged_marker_case("indented marker outside a fence: rejected with file:line", "<!-- section ", "  <!-- section ")
 damaged_marker_case("marker in the middle of a line: rejected with file:line", "<!-- section ",
                     "see <!-- section ")
-# Openers without an ASCII `<` or `!`: each would merge the section into the
-# previous one (another legacy file and harness) if it were accepted.
 damaged_marker_case("damaged opener `<-- section` (! deleted): rejected with file:line", "<!-- section ",
                     "<-- section ", [DAMAGED])
 damaged_marker_case("damaged opener `!-- section` (< deleted): rejected with file:line", "<!-- section ",
@@ -375,8 +342,6 @@ damaged_marker_case("opener deleted (`section id=...`): rejected with file:line"
                     [DAMAGED])
 damaged_marker_case("opener and keyword deleted (`id=... file=...`): rejected with file:line", "<!-- section ", "",
                     [DAMAGED])
-# The tail of a marker whose head was deleted (vim d0, insert-mode Ctrl-U, a
-# mouse selection that ends mid-marker): at most two keys and no `<!--` left.
 damaged_marker_case("marker head deleted (`harness=... lazy=... -->`): rejected with file:line",
                     /\A.* (?=harness=)/, "", [DAMAGED, "ending in `-->`"])
 damaged_marker_case("marker head deleted but `<!` (`<!lazy=... -->`): rejected with file:line",
@@ -672,7 +637,6 @@ def report(number, name, failures)
   failures.empty?
 end
 
-# Check the shipped tree, independently of the generator's own freshness check.
 def shipped_tree_failures(root)
   files = File.join(root, FILES_DIR)
   script = File.read(File.join(root, SCRIPT), encoding: "UTF-8")

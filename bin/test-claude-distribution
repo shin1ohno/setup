@@ -1,7 +1,6 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Evaluate resource declarations; only the read-only policy generator may run.
 require "digest"
 require "fileutils"
 require "json"
@@ -54,8 +53,6 @@ class Graph
     raise ArgumentError, "unexpected graph command" unless argv == recipe_command_prefix + [mode] &&
       %w(--permission-policy --project-trust).include?(mode)
 
-    # Execute fixed argv, never the supplied shell text. Use only the fixture
-    # home and omit an ambient preamble override, just as the recipe does.
     output, status = Open3.capture2({"HOME" => @home, "CODEX_CONFIG_PREAMBLE" => nil},
                                    "bash", generator, mode)
     raise "permission generator failed" unless status.success?
@@ -101,9 +98,6 @@ Dir.mktmpdir("distribution-graph-") do |home|
   old = Graph.new(home)
   old.evaluate(File.read(File.join(COOKBOOK, "testdata/default-before-distribution-split.rb")),
                File.join(COOKBOOK, "default.rb"))
-  # The memory index warning hook and the CoS watcher, retirement and agy hooks
-  # (Stop hooks plus their shared status helper) and the merge-guard PreToolUse
-  # hook (SH1-710) are explicit post-split additions.
   post_split_hooks = %w[warn-memory-index-line.rb cos-watch-status.rb warn-cos-unarmed-watch.rb
                         warn-cos-retirement-due.rb agy-cos-hook.rb merge-guard.rb]
   post_split_hooks.each do |hook|
@@ -112,7 +106,6 @@ Dir.mktmpdir("distribution-graph-") do |home|
       "group" => ["fixture-group"], "mode" => ["755"], "action" => [:create],
     }]
   end
-  # SH1-608: guard.rb, the profile-floor agent's PreToolUse hook, joins the worker-floor list.
   post_split_worker_floor_guard = "#{home}/.claude/worker-floor/guard.rb"
   old.rows << ["remote_file", post_split_worker_floor_guard, {
     "source" => ["files/worker-floor/guard.rb"], "owner" => ["fixture-user"],
@@ -121,10 +114,6 @@ Dir.mktmpdir("distribution-graph-") do |home|
   current = Graph.new(home)
   current.evaluate(File.read(File.join(COOKBOOK, "default.rb")), File.join(COOKBOOK, "default.rb"))
 
-  # default.rb has included worker-profiles.rb since the pro-dev canary
-  # (docs/runbook/worker-instruction-profiles.md). Its resources are the only
-  # addition allowed on top of the pre-split fixture, and they are pinned here
-  # one by one so the include cannot smuggle anything else in.
   profiles_path = File.join(COOKBOOK, "worker-profiles.rb")
   profiles = Graph.new(home)
   profiles.evaluate(File.read(profiles_path), profiles_path)
@@ -135,7 +124,6 @@ Dir.mktmpdir("distribution-graph-") do |home|
     refused = true
   end
   raise "graph must refuse unrelated commands" unless refused
-  # The four retired skills need explicit post-split delete resources.
   post_split_retired_skill_dirs = %w[verify-cognee verify-data-integrity ingest-batch]
   post_split_retired_skill_dirs.each do |skill|
     old.rows << ["file", "#{home}/.claude/skills/#{skill}/SKILL.md", {"action" => [:delete]}]
@@ -143,8 +131,6 @@ Dir.mktmpdir("distribution-graph-") do |home|
   end
   post_split_retired_skill_file = "#{home}/.claude/skills/ingest-pdf.md"
   old.rows << ["file", post_split_retired_skill_file, {"action" => [:delete]}]
-  # Skills retired by the 2026-12 usage audit: the fixture no longer deploys
-  # them, and these deletes are the only resources allowed to name them.
   retired_by_usage_audit = %w[interview research-domains load-test web-crawl setup-release-plz]
   retired_by_usage_audit.each do |skill|
     claude = "#{home}/.claude/skills/#{skill}"
@@ -157,7 +143,6 @@ Dir.mktmpdir("distribution-graph-") do |home|
                  "only_if" => [%{test -z "$(ls -A #{shared} 2>/dev/null)"}]}]
   end
   old.rows << ["directory", "#{home}/.claude/skills/bootstrap-docs-hub", {"action" => [:delete]}]
-  # The retired Method measurement script (pstack purpose routing).
   retired_method_metrics_script = "#{home}/.agents/skills/chief-of-staff/scripts/method-metrics.py"
   old.rows << ["file", retired_method_metrics_script, {"action" => [:delete]}]
   expected_profile_resources = %w[.agents .agents/profiles .claude .claude/agents .agents/codex-homes]
@@ -174,9 +159,6 @@ Dir.mktmpdir("distribution-graph-") do |home|
       ["link", "#{codex_home}/auth.json"],
     ]
   end
-  # The minimal-load floor and kits (SH1-608): the floor views, one file per
-  # generated kit view, the profile-floor agent with its guard, and the Codex
-  # worker home whose AGENTS.md is the neutral floor.
   expected_profile_resources << ["directory", "#{home}/.agents/kits"]
   %w[claude codex].each do |harness|
     expected_profile_resources << ["file", "#{home}/.agents/profiles/floor.#{harness}.md"]
@@ -195,9 +177,6 @@ Dir.mktmpdir("distribution-graph-") do |home|
   %w[omitClaudeMd:\ true disallowedTools:\ Agent worker-floor/guard.rb #\ Worker\ floor].each do |needle|
     raise "profile-floor.md lacks #{needle}" unless floor_text.include?(needle)
   end
-  # The guard hook fails closed: Claude Code runs the command when a PreToolUse
-  # hook times out (default 600 s), cannot start or exits other than 0/2, unless
-  # the entry sets onFailure: block. Read the entry from the parsed front matter.
   front = floor_text[/\A---\n(.*?)\n---\n/m, 1] or raise "profile-floor.md has no front matter"
   pre_tool_use = Array(YAML.safe_load(front).dig("hooks", "PreToolUse"))
   guard_hooks = pre_tool_use.select { |group| group["matcher"] == "Bash" }.flat_map { |group| Array(group["hooks"]) }
@@ -219,9 +198,6 @@ Dir.mktmpdir("distribution-graph-") do |home|
   raise "auth.json must link to the shared ~/.codex/auth.json" unless
     auth_links.all? { |_, _, attributes| attributes["to"] == ["#{home}/.codex/auth.json"] }
 
-  # default.rb also includes agy-hooks.rb to deploy ~/.gemini/config/hooks.json
-  # (owner decision OQ8). Pin its exact resources here so the include cannot
-  # smuggle anything else in while claude-cloud stays distribution-only.
   agy_hooks_path = File.join(COOKBOOK, "agy-hooks.rb")
   agy_hooks = Graph.new(home)
   agy_hooks.evaluate(File.read(agy_hooks_path), agy_hooks_path)
@@ -236,8 +212,6 @@ Dir.mktmpdir("distribution-graph-") do |home|
         "#{expected_agy_hooks_resources.sort - actual_agy_hooks_resources.sort}" unless
     actual_agy_hooks_resources.sort == expected_agy_hooks_resources.sort
 
-  # Multiset check: the local graph is exactly every pre-split resource plus
-  # the worker-profile and agy-hooks resources, so nothing pre-existing was dropped or changed.
   pre_split_plus_includes = (old.rows + profiles.rows + agy_hooks.rows).map { |row| JSON.generate(row).gsub(home, "[HOME]") }
   raise "local resource graph changed" unless pre_split_plus_includes.sort == current.normalized
 
@@ -251,7 +225,6 @@ Dir.mktmpdir("distribution-graph-") do |home|
     raise "non-distribution resource: #{kind} #{name}" unless
       kind == "agents-skill-link" ||
       (%w[directory remote_file file].include?(kind) && name.start_with?("#{home}/.claude", "#{home}/.agents")) ||
-      # The skill's site files (chief-of-staff-skill.rb): ~/.config/deskstack and its parent, nothing else there.
       (kind == "directory" && chief_of_staff_site_dirs.include?(name)) ||
       (kind == "file" && File.dirname(name) == "#{home}/.config/deskstack")
     raise "hooks/settings leaked into cloud" if name.include?("/hooks") || name.end_with?("settings.json", "sources.yaml")
@@ -287,14 +260,8 @@ Dir.mktmpdir("distribution-graph-") do |home|
   puts "Cloud declares only instruction, skill and agent distribution."
 end
 
-# pstack (cookbooks/pstack): the vendored copy must match VENDOR.md byte for
-# byte, and the recipe must place exactly that list. Each check has a negative
-# control below that must report it, so removing a check fails this test.
 PSTACK_COOKBOOK = File.join(ROOT, "cookbooks/pstack")
 
-# The content each deployed version name stands for: a digest of the
-# manifest lines and of every file under files/cos. A version name never
-# changes content in place; a change at the same Commit raises the revision.
 PSTACK_CONTENT = {
   "a0ddd1a6e4d5-r1" => "36f94d4d78a1d58fe1ac36c82a9f4ac2fb7468cd372717d73bba6d87edddd873",
   "a0ddd1a6e4d5-r2" => "d0d242d52f73b7d0968aeae6971f5c6ff178885017d551a0612b4a41daa1ad0d",
@@ -337,12 +304,10 @@ def pstack_violations(cookbook, home)
   end
   listed = manifest.map(&:first).sort
   pinned = version && PSTACK_CONTENT[version]
-  # A new version name needs its digest pinned, or its content could change unseen.
   violations << "#{version} is not pinned in PSTACK_CONTENT" if version && !pinned
   violations << "#{version}: content changed without raising Adapter revision" if pinned &&
     pinned != pstack_content_digest(files_dir, vendor.split("\n").grep(/\A100644 blob /))
 
-  # C-09: the vendored tree is exactly the manifest, so an extra path fails.
   upstream = File.join(files_dir, "upstream")
   present = pstack_files_under(upstream)
   violations << "files/upstream differs from the VENDOR.md manifest: #{(present - listed) + (listed - present)}" unless present == listed
@@ -368,9 +333,6 @@ def pstack_violations(cookbook, home)
     violations << "cos/CONTROLLER.md is over 12288 bytes" if text.bytesize > 12_288
     violations << "cos/CONTROLLER.md names a launch tool list or an absolute home path" if
       text.include?("--tools") || text.match?(%r{/(?:home|Users|root)/|~\/})
-    # The overlay chief-of-staff's scripts/skill_triggers.py reads: one row per
-    # vendored skill directory and per playbook, each with a known class, and
-    # events exactly on the playbook and situational rows.
     section = text[/^## Skills\n(.*?)(?=^## |\z)/m, 1]
     if section.nil?
       violations << "cos/CONTROLLER.md has no ## Skills section"
@@ -410,9 +372,6 @@ def pstack_violations(cookbook, home)
   rows = graph.rows
   extra_kinds = rows.map(&:first).uniq - %w[directory remote_file file]
   violations << "recipe declares #{extra_kinds}" unless extra_kinds.empty?
-  # Every resource must run each time: a placed path carries exactly its
-  # pinned attributes with action :create, a delete carries only action
-  # :delete, and no resource has a guard or a notification.
   unguarded_attribute_keys = {"directory" => %w[action group mode owner],
                               "remote_file" => %w[action group mode owner source],
                               "file" => %w[action content group mode owner]}
@@ -435,9 +394,6 @@ def pstack_violations(cookbook, home)
   placed.each { |_, name, a| violations << "#{name}: not 644 with owner and group" unless owned.call(a, "644") }
   created = rows.select { |kind, _, a| kind == "directory" && a["action"] != [:delete] }
   created.each { |_, name, a| violations << "#{name}: not 755 with owner and group" unless owned.call(a, "755") }
-  # The recipe may create only the pstack root, the version directory and
-  # the parents of the files it places, write only CURRENT, and delete only
-  # a version directory that VENDOR.md retires.
   wanted_dirs = ["#{home}/.agents", "#{home}/.agents/pstack", dest]
   (manifest.map(&:first) + ["cos/WORKER.md"]).each do |path|
     parts = path.split("/")[0...-1]
@@ -453,7 +409,6 @@ def pstack_violations(cookbook, home)
     violations << "#{kind}[#{name}]: delete outside a retired version directory" unless
       kind == "directory" && gone != name && retired.include?(gone) && gone != version
   end
-  # Every retired version is deleted, so a Retired: line the recipe skips fails.
   deleted = rows.select { |kind, _, a| kind == "directory" && a["action"] == [:delete] }.map { |_, name, _| name }
   missing = retired.reject { |v| deleted.include?("#{home}/.agents/pstack/#{v}") }
   violations << "retired versions not deleted: #{missing}" unless missing.empty?
@@ -607,8 +562,6 @@ Dir.mktmpdir("pstack-graph-") do |tmp|
     raise "pstack negative control #{name} did not report its check: #{got.inspect}" unless
       Array(patterns).all? { |pattern| got.any? { |v| v =~ pattern } }
   end
-  # A valid retirement must pass: the retired directory is deleted and
-  # nothing else changes.
   copy = File.join(tmp, "positive-retired")
   FileUtils.cp_r(PSTACK_COOKBOOK, copy)
   pstack_edit(File.join(copy, "files/VENDOR.md")) { |t|
