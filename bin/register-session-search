@@ -1,43 +1,4 @@
 #!/usr/bin/env bash
-# bin/register-session-search — one-time operator setup for the session search
-# ccs clients' OAuth2 client_credentials clients in Hydra (personal boundary).
-#
-# Design: docs/design/claude-session-search.md §7.6. Each personal host gets its
-# own machine client, session-search-<host> (pro-dev, mini, neo), so a host can
-# only ever write its own sessions: the server maps the client id to a host label
-# through SESSION_SCOPE_POLICY (memory-v2.env), and memory-v2-proxy.service lists
-# the three ids in ALLOWED_CLIENT_IDS. Modelled on bin/register-memory-mirror:
-#   - the client is as narrow as Hydra allows: grant client_credentials only,
-#     audience ["memory"] only (the value in the proxy's MEMORY_AUDIENCES that
-#     ccs requests by default), no redirect_uris, no scope;
-#   - the secret never appears in a process argv on any hop: the Hydra
-#     registration payload travels over ssh stdin into curl `-d @-`, and the SSM
-#     write reads the value from stdin (--value file:///dev/stdin);
-#   - the secret is never printed.
-# Each secret is stored in SSM /memory/session-search-client-secret-<host>
-# (SecureString, aws/ssm key), where cookbooks/session-search reads it with the
-# fleet profile — the same fleet-readable placement as memory-mirror's secret.
-# The boundary HMAC key (/memory/session-redact-hmac-key) is NOT written here:
-# home-monitor terraform owns it.
-#
-# Usage:
-#   bin/register-session-search              # all three hosts
-#   bin/register-session-search mini neo     # a subset
-#
-# Environment overrides:
-#   PVE_HOST     default 192.168.1.10
-#   HYDRA_CTID   default 106
-#   AWS_PROFILE  default sh1admn
-#   AWS_REGION   default ap-northeast-1
-#
-# Idempotent, per host:
-#   - Registered and the SSM secret exists: metadata is verified, nothing else.
-#     The secret is NOT rotated (Hydra cannot return it).
-#   - Registered but the SSM secret is missing: fails loudly with the recovery
-#     command (delete the client, re-run) — the original secret is unrecoverable.
-#   - Not registered: a fresh secret is minted, registered and stored.
-#
-# Prerequisites: ssh root@PVE_HOST, jq, aws CLI with PutParameter on /memory/*.
 
 set -euo pipefail
 
@@ -104,7 +65,7 @@ for h in "${HOSTS[@]}"; do
   esac
 done
 
-hydra() { # hydra <command...> — run inside the Hydra CT, stdin closed
+hydra() {
   local command_in_ct="$*"
   ssh -n root@"$PVE_HOST" "pct exec $HYDRA_CTID -- $command_in_ct"
 }
@@ -114,8 +75,6 @@ delete_hint() {
     "$PVE_HOST" "$HYDRA_CTID" "$HYDRA_ADMIN" "$1"
 }
 
-# Checks the registered client against the contract; prints nothing from the
-# response except the non-secret fields when it does not match.
 verify_metadata() {
   local client_id="$1" meta
   meta=$(hydra curl -fsS "$HYDRA_ADMIN/admin/clients/$client_id") ||
@@ -141,8 +100,6 @@ ssm_present() {
   [[ "$found" == "$1" ]]
 }
 
-# 1. Preflight: the admin profile must work BEFORE a secret is minted, or the
-#    registration would succeed with nowhere to store the only copy.
 require_admin_profile_before_minting() {
   log "checking AWS profile $AWS_PROFILE..."
   aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null ||
@@ -176,7 +133,6 @@ register_one() {
   local client_id="session-search-$host"
   local ssm_param="/memory/session-search-client-secret-$host"
 
-  # 2. Re-run path.
   if hydra curl -fsS "$HYDRA_ADMIN/admin/clients/$client_id" 2>/dev/null | grep -q '"client_id"'; then
     log "$client_id already registered in Hydra."
     verify_metadata "$client_id"
@@ -187,24 +143,16 @@ register_one() {
     fail "$client_id is registered in Hydra but $ssm_param is missing. The original client_secret is unrecoverable from Hydra. Recovery: $(delete_hint "$client_id")  then re-run this script."
   fi
 
-  # 3. Fresh secret: 48 alphanumerics. The charset check also makes it safe to
-  #    embed in the JSON payload below without escaping.
   local secret
   secret=$(openssl rand -base64 64 | tr -d '/+=\n' | head -c 48)
   [[ "$secret" =~ $JSON_SAFE_SECRET_RE ]] || fail "openssl produced an unexpected secret shape (${#secret} chars)"
 
-  # 4. Register. printf is a bash builtin, so the payload (and the secret in it)
-  #    reaches ssh's stdin without appearing in any argv; pct exec forwards
-  #    stdin to curl, which reads the body with -d @-.
   log "registering $client_id (client_credentials, audience [memory])..."
   send_registration_on_stdin "$client_id" "$host" "$secret" ||
     fail "Hydra admin API rejected the registration of $client_id."
 
-  # 5. Verify what Hydra stored.
   verify_metadata "$client_id"
 
-  # 6. Store in SSM through the CLI's per-parameter file:// loader on stdin,
-  #    never as a literal --value (which would put it in aws's argv).
   log "writing $ssm_param (SecureString) to SSM..."
   if ! store_secret_from_stdin "$ssm_param" "$secret"; then
     fail "SSM write failed after registering $client_id; the secret is lost. Recovery: $(delete_hint "$client_id")  then re-run this script."

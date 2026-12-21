@@ -1,25 +1,4 @@
 #!/bin/bash
-# Issue per-service Elastic API keys for APM trace ingestion and store
-# the base64-encoded forms in SSM /monitoring/apm/api-keys/<svc>.
-#
-# Phase 3 of the standalone APM Server plan
-# (~/.claude/plans/scalable-noodling-pearl.md). The 4 home-fleet
-# services use these keys as `Authorization: ApiKey <encoded>` headers
-# on OTLP traffic to apm-server.home.local:8200.
-#
-# Per-service keys (vs a single shared secret_token) localize the
-# rotation blast radius — if one service's auth-proxy is compromised, only
-# its key needs invalidation; the other 3 keep running.
-#
-# Idempotency: this script is NOT idempotent. Re-running creates new
-# API keys with new IDs (Elastic does not deduplicate by name), leaving
-# the old ones live but orphaned. Manual cleanup via:
-#   curl -sk -u elastic:<pw> -X DELETE \
-#     https://es-0.home.local:9200/_security/api_key \
-#     -H 'Content-Type: application/json' \
-#     -d '{"ids":["<old-id>"]}'
-# Use `aws ssm get-parameters-by-path --path /monitoring/apm/api-keys/`
-# to list current SSM-recorded keys before re-running.
 
 set -euo pipefail
 
@@ -27,8 +6,6 @@ AWS_REGION="${AWS_REGION:-ap-northeast-1}"
 AWS_PROFILE="${AWS_PROFILE:-sh1admn}"
 ES_URL="${ES_URL:-https://es-0.home.local:9200}"
 
-# Services that will send OTLP — keep in sync with the 4 OTel-instrumented
-# services in Phases 4 and 5 of the plan.
 SERVICES=(
   weave-server
   edge-agent
@@ -36,16 +13,6 @@ SERVICES=(
   ai-memory-auth-proxy
 )
 
-# Role descriptor for APM ingestion: Elastic APM uses the
-# `application: apm` privilege model, NOT raw index privileges. The
-# magic privilege is `event:write` — without it apm-server's
-# `/intake/v2/events` returns 401 even when the key authenticates
-# successfully at the cluster level. Index-level privileges (auto_configure,
-# create_doc on traces-apm-*) are not what apm-server checks for intake.
-#
-# Reference: Elastic docs "Use API keys to authorize APM agent
-# communication" — the role_descriptor shape is exactly this single
-# application block.
 APM_EVENT_WRITE_ROLE_DESCRIPTOR=$(cat <<'JSON'
 {
   "apm_writer": {
@@ -94,8 +61,6 @@ if [[ $# -eq 1 && ( "$1" == -h || "$1" == --help ) ]]; then
   exit 0
 fi
 
-# Fetch the elastic superuser password from SSM (managed by home-monitor
-# Terraform random_password.es_role["elastic"]).
 fetch_ssm() {
     local param_path="$1"
     aws ssm get-parameter \
@@ -123,7 +88,6 @@ put_ssm() {
 echo "[issue-apm-api-keys] fetching elastic password from SSM"
 ELASTIC_PW=$(fetch_ssm "${ELASTIC_PASSWORD_PARAM}")
 
-# Issue + persist each key.
 issue_new_key_and_store_it() {
     local svc="$1" body resp id encoded tier
     echo "[issue-apm-api-keys] issuing key for ${svc}"

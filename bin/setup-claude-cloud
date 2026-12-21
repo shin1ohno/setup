@@ -1,5 +1,4 @@
 #!/bin/bash
-# Provision only a dedicated cloud environment, before its first agent session.
 set -euo pipefail
 
 destination="${SETUP_CLOUD_CHECKOUT:-${HOME}/ManagedProjects/setup}"

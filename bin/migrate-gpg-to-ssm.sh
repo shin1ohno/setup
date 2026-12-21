@@ -1,21 +1,4 @@
 #!/usr/bin/env bash
-#
-# migrate-gpg-to-ssm.sh
-#
-# One-shot migration: copy GPG backup secrets from AWS Secrets Manager
-# to AWS SSM Parameter Store, ready to be consumed by the new
-# gpg-master-backup cookbook (cookbooks/gpg-backup/default.rb).
-#
-# After running this script and verifying read access via the new
-# cookbook, delete the source secrets manually:
-#
-#   aws secretsmanager delete-secret \
-#     --secret-id <name> --recovery-window-in-days 7 \
-#     --profile sh1admn --region ap-northeast-1
-#
-# The 7-day recovery window is the safety net; it permanently disappears
-# 7 days after the call.
-#
 
 set -euo pipefail
 
@@ -124,7 +107,6 @@ main() {
             --region "${AWS_REGION}" \
             --output text >/dev/null
 
-        # Verify round-trip
         verify_round_trip "${ssm_path}" "${value}"
     done
 

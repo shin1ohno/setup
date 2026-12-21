@@ -1,27 +1,4 @@
 #!/usr/bin/env bash
-# Guardrail for the pinned shin1ohno/ai-memory (ADR 0013).
-#
-# 1. cookbooks/lxc-es-memory/files/ai-memory.pin is one 40-hex line.
-# 2. The SHA can be fetched anonymously and is an ancestor of ai-memory main,
-#    so an unmerged branch SHA cannot reach the fleet.
-# 3. The distribution units at the pin pass bin/check-memory-v2-manifest.
-# 4. setup-owned files mirrored in ai-memory (hooks, bin/register-memory-mirror)
-#    equal the pin by (mode, OID).
-# 5. The binary track's hermetic tests pass (working tree, not TREE-ISH):
-#    cookbooks/lxc-es-memory/test/test_ai_memory_bin.py.
-# 6. When cookbooks/lxc-es-memory/files/ai-memory-bin.pin holds a pin (it is empty
-#    until the first release, and then nothing below runs):
-#    a. the recipe compiles with it, so the format is valid and every name has a unit;
-#    b. its source_sha equals ai-memory.pin, which 2 proved is on ai-memory main;
-#    c. the names equal rust/MANIFEST at the pin, and each unit at the pin runs
-#       /opt/es-memory/bin/current/<name>;
-#    d. the release's SHA256SUMS lists exactly the pinned names and sha256s;
-#    e. each downloaded asset has the pinned sha256 and a provenance attestation
-#       from ai-memory's release.yml run at source_sha on main (gh attestation
-#       verify; needs GH_TOKEN). CT 119 checks only the sha256 (ADR 0013 Decision 3).
-#
-# Usage: bin/check-ai-memory-pin [TREE-ISH]     # default HEAD; exit 1 on any failure
-#        MEMORY_MCP_PYTHON=.venv/bin/python bin/check-ai-memory-pin
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TREE="${1:-HEAD}"
@@ -71,7 +48,6 @@ pin_body=$(git -C "$REPO" show "$TREE:$PIN_PATH") || { status=$?; usage >&2; exi
 printf '%s\n' "$pin_body" | grep -Eqx '[0-9a-f]{40}' || die "$PIN_PATH is not a 40-hex SHA"
 pin=$pin_body
 
-# Ignore the runner's git config, so a url rewrite cannot change the transport.
 ignore_runner_git_config() {
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0
 }
@@ -136,7 +112,6 @@ if [ -z "$(printf '%s' "$bin_body" | tr -d '[:space:]')" ]; then
   exit 0
 fi
 
-# a. Compile the recipe at TREE with its pins; it raises on any format error.
 check_recipe_compiles_with_bin_pin() {
   mkdir -p "$B/cookbooks/lxc-es-memory/files" "$B/cookbooks/ssh-keys/files"
   git -C "$REPO" show "$TREE:cookbooks/lxc-es-memory/default.rb" > "$B/cookbooks/lxc-es-memory/default.rb"
@@ -146,13 +121,11 @@ check_recipe_compiles_with_bin_pin() {
   ruby "$REPO/cookbooks/lxc-es-memory/test/render-recipe.rb" "$B/cookbooks/lxc-es-memory/default.rb" \
     "$B/cookbooks/lxc-es-memory/files" > "$B/render.jsonl" 2> "$B/render.err" \
     || { sed 's/^/      /' "$B/render.err" >&2; die "the recipe does not compile with $BIN_PIN_PATH"; }
-  # unit=name pairs, exactly as the recipe passes them to the restart guard.
   restart_guard_pairs=$(ruby -rjson -e 'STDIN.each_line { |l| r = JSON.parse(l); puts r["attrs"]["command"].split(" ").drop(4) if r["name"] == "restart units running a stale ai-memory binary" }' < "$B/render.jsonl")
   [ -n "$restart_guard_pairs" ] || die "the recipe declares no binary unit for an active $BIN_PIN_PATH"
   echo "PASS  the recipe compiles with $BIN_PIN_PATH"
 }
 
-# b. Same format the recipe enforces; the recipe has already raised on anything else.
 check_source_sha_after_recipe_validated_format() {
   src=$(printf '%s\n' "$bin_body" | grep -v '^[[:space:]]*$' | head -1 | sed -n 's/^[[:space:]]*source_sha=\([0-9a-f]\{40\}\)[[:space:]]*$/\1/p')
   [ "$src" = "$pin" ] || die "source_sha in $BIN_PIN_PATH ($src) is not ai-memory.pin ($pin)"
@@ -161,7 +134,6 @@ check_source_sha_after_recipe_validated_format() {
   echo "PASS  source_sha equals ai-memory.pin, which is on ai-memory main"
 }
 
-# c. The asset set is declared in ai-memory at the pin.
 check_pinned_names_are_declared_at_pin() {
   [ -f "$T/rust/MANIFEST" ] || die "rust/MANIFEST does not exist at the pin"
   sed 's/\r$//; s/^[[:space:]]*//; s/[[:space:]]*$//' "$T/rust/MANIFEST" | grep -vE '^(#|$)' | sort > "$B/manifest"
@@ -176,7 +148,6 @@ check_pinned_names_are_declared_at_pin() {
   echo "PASS  pinned names equal rust/MANIFEST, and their units run bin/current"
 }
 
-# d. and e. The release, read anonymously like CT 119 reads it, then provenance.
 check_release_sums_and_provenance() {
   url="https://github.com/shin1ohno/ai-memory/releases/download/bin-$pin"
   fetch_anonymously() { curl -q -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --max-time 300 "$1" -o "$2"; }

@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Print the path to a local checkout of shin1ohno/ai-memory at the SHA pinned
-# in cookbooks/lxc-es-memory/files/ai-memory.pin (cached under TMPDIR).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

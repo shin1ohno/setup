@@ -5,7 +5,6 @@ errors=0
 
 echo "=== Claude Code Configuration Lint ==="
 
-# 1. JSON syntax check
 check_settings_json_syntax() {
   local f
   for f in ~/.claude/settings.json ~/.claude/settings.local.json; do
@@ -20,7 +19,6 @@ check_settings_json_syntax() {
   done
 }
 
-# 2. Denylist completeness
 check_denylist_blocks_recursive_rm() {
   local pattern
   for pattern in "Bash(rm -rf:*)" "Bash(rm -r:*)"; do

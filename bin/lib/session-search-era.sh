@@ -1,6 +1,4 @@
 #!/bin/bash
-# Shared pin/manifest grammar and history classification (ADR 0015).
-# Caller supplies a config-isolated, fully fetched main repository.
 ss_fail() { echo "FAIL  session-search: $*" >&2; return 1; }
 ss_hex() {
   local value=$1 length=$2
