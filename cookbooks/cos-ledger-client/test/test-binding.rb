@@ -1,13 +1,16 @@
 # frozen_string_literal: true
 #
 # Which hosts get which cos-ledger-client binding (binding.rb, design 13 M4w/M6/M11), run on the module the
-# recipe evaluates, plus the mac_hosts pin in default.rb.
+# recipe evaluates, plus the mac_hosts and item_mirror_hosts pins in default.rb and which hosts get "items"
+# (binding.rb items_option, plan-v2 step S4).
 #
 #   ruby cookbooks/cos-ledger-client/test/test-binding.rb [<binding.rb> [<default.rb>]]
 #   ruby cookbooks/cos-ledger-client/test/test-binding.rb --mutations
 #
 # --mutations is the negative control: it removes each guard from a copy of binding.rb and requires this
-# suite to FAIL on the copy (a work label, an unlisted Mac and a Linux host must each be caught).
+# suite to FAIL on the copy (a work label, an unlisted Mac and a Linux host must each be caught, and so must a
+# work host, a missing or broken overlay and an overlay that lists the host for "items"). Temporary
+# directories are kept under $TMPDIR for inspection.
 require "rbconfig"
 require "tmpdir"
 
@@ -38,6 +41,21 @@ MUTATIONS = [
   ["an unknown blobs field is accepted", "unless unknown.empty?", "unless true"],
   ["any blobs store is accepted", "unless BLOB_STORES.include?(value[\"store\"])", "unless true"],
   ["a work host may render blobs store s3", "if kind == \"work\" && value[\"store\"] != \"local\"", "if false"],
+  # Step S4: the item mirror guards (items_option and overlay_work_hosts).
+  ["items without the overlay guard (a missing or broken overlay passes)", "return nil if work_hosts.nil?\n",
+   "work_hosts ||= []\n"],
+  ["items without the personal and dual guard",
+   "return nil unless binding[:kind] == \"personal\" && binding[:backend] == \"dual\"\n", "\n"],
+  ["items without the dual guard", "binding[:kind] == \"personal\" && binding[:backend] == \"dual\"",
+   "binding[:kind] == \"personal\""],
+  ["items without the owner's host list", "return nil unless enabled\n", "\n"],
+  ["items for a host the overlay lists", "short.any? { |name| work_hosts.include?(name) }", "false"],
+  ["items for a host the overlay lists in another case", "hosts.map(&:downcase)", "hosts"],
+  ["an overlay of any shape is accepted",
+   "overlay.is_a?(Hash) && overlay.keys.sort == %w[schema work_hosts] && overlay[\"schema\"] == 1",
+   "overlay.is_a?(Hash)"],
+  ["an overlay with non-string host names is accepted",
+   "hosts.is_a?(Array) && hosts.all? { |host| host.is_a?(String) && !host.empty? }", "hosts.is_a?(Array)"],
 ].freeze
 
 if ARGV.first == "--mutations"
@@ -45,7 +63,7 @@ if ARGV.first == "--mutations"
   failures = 0
   MUTATIONS.each do |name, from, to|
     abort "mutation #{name.inspect}: anchor not found exactly once" unless source.scan(from).size == 1
-    Dir.mktmpdir("cos-ledger-binding") do |tmp|
+    Dir.mktmpdir("cos-ledger-binding").then do |tmp|
       path = File.join(tmp, "binding.rb")
       File.write(path, source.sub(from) { to }, encoding: "UTF-8")
       out = IO.popen([RbConfig.ruby, __FILE__, path, File.join(DIR, "default.rb")], err: [:child, :out], &:read)
@@ -273,10 +291,11 @@ setter = text[/^set_backend = <<~PY\.strip\n(.*?)^PY$/m, 1]
 check("default.rb has the set_backend setter") { setter }
 if setter
   script = setter.gsub(/^  /, "")
-  Dir.mktmpdir("cos-ledger-setter") do |dir|
+  Dir.mktmpdir("cos-ledger-setter").then do |dir|
     path = File.join(dir, "config.json")
-    apply = lambda do |backend, value|
-      system("python3", "-I", "-c", script, path, backend, JSON.generate(value)) && JSON.parse(File.read(path))
+    apply = lambda do |backend, value, items = nil|
+      system("python3", "-I", "-c", script, path, backend, JSON.generate(value), JSON.generate(items)) &&
+        JSON.parse(File.read(path))
     end
     File.write(path, JSON.generate("backend" => "files", "boundary" => "personal", "urls" => { "control" => "c" }))
     set = apply.call("dual", "store" => "s3")
@@ -293,12 +312,83 @@ if setter
     check("the setter removes blobs for null") do
       apply.call("dual", nil) == { "backend" => "dual", "boundary" => "personal", "urls" => { "control" => "c" } }
     end
+    # ITEM MIRROR: the same write sets "items", and removes it for null (a host that no longer qualifies).
+    check("the setter sets items metadata with the backend and keeps every other field") do
+      apply.call("dual", nil, "metadata") ==
+        { "backend" => "dual", "boundary" => "personal", "items" => "metadata", "urls" => { "control" => "c" } }
+    end
+    with_items = stat.call.last
+    check("the setter leaves a config whose items already match untouched") do
+      apply.call("dual", nil, "metadata")["items"] == "metadata" && stat.call.last == with_items
+    end
+    check("the setter removes items for null, in the same write as the backend") do
+      apply.call("files", nil) == { "backend" => "files", "boundary" => "personal", "urls" => { "control" => "c" } }
+    end
   end
 end
-check("the recipe passes the decided blobs to the setter and to its not_if as one shell word") do
-  text.scan("\#{config_path} \#{backend} \#{blobs_json}\"\n").size == 2 &&
-    text.include?("(sys.argv[2], json.loads(sys.argv[3]))") &&
-    text.include?(%q(blobs_json = "'#{JSON.generate(blobs).gsub("'") { "'\\\\''" }}'"))
+check("the recipe passes the decided blobs and items to the setter and to its not_if as one shell word each") do
+  text.scan("\#{config_path} \#{backend} \#{blobs_json} \#{items_json}\"\n").size == 2 &&
+    text.include?("(sys.argv[2], json.loads(sys.argv[3]), json.loads(sys.argv[4])))") &&
+    text.include?(%q(blobs_json = "'#{JSON.generate(blobs).gsub("'") { "'\\\\''" }}'")) &&
+    text.include?(%q(items_json = items ? "'\"#{items}\"'" : "null"))
+end
+
+# ITEM MIRROR (plan-v2 4.6, decision 18, M1; step S4): binding.rb items_option, on synthetic overlays.
+EXPECTED_ITEM_MIRROR_HOSTS = %w[pro-dev].freeze
+item_assignments = text.scan(/^item_mirror_hosts = %w\[([^\]]*)\]$/)
+item_hosts = item_assignments.size == 1 ? item_assignments.first.first.split : nil
+puts "     item_mirror_hosts: #{item_hosts.inspect}"
+check("item_mirror_hosts is assigned once, as a %w[] literal, listing exactly #{EXPECTED_ITEM_MIRROR_HOSTS.inspect}") do
+  item_hosts == EXPECTED_ITEM_MIRROR_HOSTS
+end
+check("default.rb asks items_option with the binding, label and hostname, item_mirror_hosts and the overlay text") do
+  text.include?("items = ::CosLedgerClientBinding.items_option(\n  binding: ledger_binding, names: [label, hostname],\n" \
+                "  enabled: item_mirror_hosts.include?(ledger_binding[:mac] || hostname), overlay: overlay_text\n)") &&
+    text.include?("overlay_text = begin\n  File.read(\"\#{site_dir}/work-hosts.json\")\nrescue StandardError\n  nil\nend")
+end
+
+good_overlay = JSON.generate("schema" => 1, "work_hosts" => %w[work-pro sh1-cloud work-claude dgyk09tw31])
+dev = decide(label: nil, hostname: "pro-dev", darwin: false, mac_hosts: [])
+def items_for(binding, overlay, names: [nil, "pro-dev"], enabled: true)
+  CosLedgerClientBinding.items_option(binding: binding, names: names, enabled: enabled, overlay: overlay)
+end
+check("a personal dual host the owner enabled, with an overlay that does not list it, gets items metadata") do
+  dev[:kind] == "personal" && dev[:backend] == "dual" && items_for(dev, good_overlay) == "metadata"
+end
+# The three cases decision 18/20 names, each a negative control of the case above.
+check("a work host never gets items, even enabled, in dual_hosts, and with an overlay that does not list it") do
+  [["sh1-cloud", "sh1-dev-instance-1"], ["work-claude", "work-claude"], [nil, "dgyk09tw31"]].all? do |l, h|
+    work = decide(label: l, hostname: h, darwin: false, mac_hosts: [], dual_hosts: [h, l].compact)
+    work[:kind] == "work" && items_for(work, '{"schema": 1, "work_hosts": []}', names: [l, h]).nil? &&
+      items_for(work, good_overlay, names: [l, h]).nil?
+  end
+end
+check("a host without the overlay (nil text) gets no items") { items_for(dev, nil).nil? }
+{ "not JSON" => "{", "empty" => "", "a list" => "[]", "schema 2" => '{"schema": 2, "work_hosts": []}',
+  "no work_hosts" => '{"schema": 1}', "an extra key" => '{"schema": 1, "work_hosts": [], "x": 1}',
+  "work_hosts not a list" => '{"schema": 1, "work_hosts": "work-pro"}',
+  "an empty host name" => '{"schema": 1, "work_hosts": [""]}', "a non-string host" => '{"schema": 1, "work_hosts": [1]}',
+  "schema as a string" => '{"schema": "1", "work_hosts": []}' }.each do |what, overlay|
+  check("a broken overlay (#{what}) gives no items") { items_for(dev, overlay).nil? }
+end
+check("an overlay that lists the host (by hostname, by label, in another case or as an FQDN) gives no items") do
+  [[nil, "pro-dev", '["pro-dev"]'], ["pro-dev", "x", '["pro-dev"]'], [nil, "pro-dev", '["PRO-DEV"]'],
+   [nil, "pro-dev.example", '["pro-dev"]']].all? do |l, h, hosts|
+    items_for(dev, "{\"schema\": 1, \"work_hosts\": #{hosts}}", names: [l, h]).nil?
+  end
+end
+check("a host the owner did not enable gets no items") { items_for(dev, good_overlay, enabled: false).nil? }
+check("a personal files host gets no items (ledger_store refuses items without dual)") do
+  files = decide(label: nil, hostname: "pro", darwin: false, mac_hosts: [])
+  files[:backend] == "files" && items_for(files, good_overlay, names: [nil, "pro"]).nil?
+end
+check("a skipped host (air, an unlisted Mac) gets no items") do
+  [decide(label: "air", hostname: "air", darwin: false, mac_hosts: []),
+   decide(label: "neo", hostname: "neo", darwin: true, mac_hosts: [])].all? { |b| b[:kind] == "skip" && items_for(b, good_overlay).nil? }
+end
+check("a host with no name to check gets no items") { items_for(dev, good_overlay, names: [nil, ""]).nil? }
+check("an empty but well-formed overlay counts every host as personal (the scripts' reading)") do
+  items_for(dev, '{"schema": 1, "work_hosts": []}') == "metadata"
 end
 
 puts "#{$pass} passed, #{$fail} failed"

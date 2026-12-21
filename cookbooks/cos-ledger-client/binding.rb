@@ -45,6 +45,12 @@
 # returns what the converge does about the ledger root's new place (plan-v2 step S6; see the method). It reads
 # the two places, the only part of this file that looks at the host; test/test-ledger-root.rb runs it on real
 # directories.
+#
+#   CosLedgerClientBinding.items_option(binding:, names:, enabled:, overlay:)
+#
+# returns the "items" value (plan-v2 4.6, decision 18, M1; step S4) a personal config holds after the converge:
+# "metadata" or nil for none (see the method). overlay is the text of the host's work-host overlay as the
+# recipe read it, nil when there is none.
 module ::CosLedgerClientBinding
   EXCLUDED_LABELS = %w[air].freeze
   WORK_LABELS = %w[work-pro sh1-cloud work-claude].freeze
@@ -55,11 +61,51 @@ module ::CosLedgerClientBinding
   DEFAULT_WORK_BACKEND = "files" # SH1-678 N1: sqlite only when chosen explicitly
   BLOB_FIELDS = %w[store dir limit].freeze # ledger_store.BLOB_KEYS
   BLOB_STORES = %w[local s3].freeze
+  ITEM_MIRROR = "metadata" # ledger_store.ITEM_MIRROR_MODES: what a host may mirror of an item (M1)
 
   # Short host names the work-host overlay (~/.config/deskstack/work-hosts.json) lists: every work label
   # and work hostname. The chief-of-staff scripts take the work boundary from that file only (plan-v2 3.2).
   def self.work_hosts
     (WORK_LABELS + WORK_HOSTNAMES).uniq.sort
+  end
+
+  # The short host names a work-host overlay lists, lowercased, when its text has the shape the scripts accept
+  # (cos_site.read_overlay): a JSON object with exactly "schema" 1 and "work_hosts", a list of non-empty strings.
+  # nil for a missing overlay (text nil) or any other text: the scripts then count the host as a work host.
+  def self.overlay_work_hosts(text)
+    return nil unless text.is_a?(String)
+
+    overlay = begin
+      JSON.parse(text)
+    rescue StandardError
+      return nil
+    end
+    return nil unless overlay.is_a?(Hash) && overlay.keys.sort == %w[schema work_hosts] && overlay["schema"] == 1
+
+    hosts = overlay["work_hosts"]
+    return nil unless hosts.is_a?(Array) && hosts.all? { |host| host.is_a?(String) && !host.empty? }
+
+    hosts.map(&:downcase)
+  end
+
+  # plan-v2 4.6 (decision 18, M1), step S4: "metadata" only when every guard holds, else nil (no "items" key).
+  # 1. The binding is personal and its backend is "dual" (ledger_store.check_boundary refuses "items" on a work
+  #    config and without "dual", so a work host, a skipped host and a files host never get it).
+  # 2. The owner enabled the host (item_mirror_hosts in default.rb).
+  # 3. The host's work-host overlay is there and well formed (overlay_work_hosts), and lists none of the host's
+  #    names (label and short hostname): the same file the scripts read, so a host they count as work, or whose
+  #    overlay is missing or broken, gets no "items" either.
+  def self.items_option(binding:, names:, enabled:, overlay:)
+    return nil unless binding[:kind] == "personal" && binding[:backend] == "dual"
+    return nil unless enabled
+
+    work_hosts = overlay_work_hosts(overlay)
+    return nil if work_hosts.nil?
+
+    short = names.compact.map { |name| name.to_s.downcase.split(".").first.to_s }.reject(&:empty?)
+    return nil if short.empty? || short.any? { |name| work_hosts.include?(name) }
+
+    ITEM_MIRROR
   end
 
   def self.blobs_option(attribute:, existing:, kind:)

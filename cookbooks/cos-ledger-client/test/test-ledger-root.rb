@@ -38,82 +38,10 @@ rescue StandardError => e
   puts "FAIL #{name}: #{e.class}: #{e.message}"
 end
 
-module MItamae
-  class Log
-    attr_reader :lines
-
-    def initialize
-      @lines = []
-    end
-
-    %i[info warn error].each { |level| define_method(level) { |text| @lines << [level, text] } }
-  end
-
-  def self.logger
-    @logger ||= Log.new
-  end
-end
-
-class Resource
-  attr_reader :attributes
-
-  def initialize
-    @attributes = {}
-  end
-
-  def method_missing(name, *args, &block)
-    @attributes[name.to_s] = block ? "block" : (args.size == 1 ? args.first : args)
-  end
-
-  def respond_to_missing?(*)
-    true
-  end
-end
-
-# The recipe DSL the cookbook uses, recording each resource as [kind, name, attributes] in declaration order.
-class Recipe
-  attr_reader :rows, :node
-
-  def initialize(node)
-    @node = node
-    @rows = []
-  end
-
-  def evaluate(path)
-    instance_eval(File.read(path), path, 1)
-    nil
-  end
-
-  %i[directory file remote_file execute].each do |kind|
-    define_method(kind) do |name, &block|
-      resource = Resource.new
-      resource.instance_eval(&block) if block
-      @rows << [kind.to_s, name, resource.attributes]
-    end
-  end
-
-  def platform_value(darwin:, linux:)
-    linux
-  end
-
-  def run_command(command, error: true)
-    Struct.new(:stdout).new(command == "id -u" ? "1000\n" : "")
-  end
-
-  def require_external_auth(**)
-    yield
-  end
-
-  def file_has_all?(*)
-    false
-  end
-end
+require_relative "recipe-stand-in"
 
 def render(home, label:, hostname:, recipe: File.join(COOKBOOK, "default.rb"))
-  MItamae.logger.lines.clear
-  node = { profile: { label: label, hostname: hostname },
-           setup: { user: "fixture-user", group: "fixture-group", home: home, root: File.join(home, "setup-root") } }
-  Recipe.new(node).tap { |r| r.evaluate(recipe) }
+  StandIn.render(recipe, home, label: label, hostname: hostname)
 end
 
 def new_home(tag)
