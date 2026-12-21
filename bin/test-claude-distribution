@@ -48,10 +48,10 @@ class Graph
 
   def run_command(command)
     generator = File.join(ROOT, "cookbooks/codex-cli/files/generate_config.sh")
-    prefix = ["env", "-u", "CODEX_CONFIG_PREAMBLE", "HOME=#{@home}", "bash", generator]
+    recipe_command_prefix = ["env", "-u", "CODEX_CONFIG_PREAMBLE", "HOME=#{@home}", "bash", generator]
     argv = Shellwords.split(command)
     mode = argv.last
-    raise ArgumentError, "unexpected graph command" unless argv == prefix + [mode] &&
+    raise ArgumentError, "unexpected graph command" unless argv == recipe_command_prefix + [mode] &&
       %w(--permission-policy --project-trust).include?(mode)
 
     # Execute fixed argv, never the supplied shell text. Use only the fixture
@@ -104,15 +104,17 @@ Dir.mktmpdir("distribution-graph-") do |home|
   # The memory index warning hook and the CoS watcher, retirement and agy hooks
   # (Stop hooks plus their shared status helper) and the merge-guard PreToolUse
   # hook (SH1-710) are explicit post-split additions.
-  %w[warn-memory-index-line.rb cos-watch-status.rb warn-cos-unarmed-watch.rb warn-cos-retirement-due.rb
-     agy-cos-hook.rb merge-guard.rb].each do |hook|
+  post_split_hooks = %w[warn-memory-index-line.rb cos-watch-status.rb warn-cos-unarmed-watch.rb
+                        warn-cos-retirement-due.rb agy-cos-hook.rb merge-guard.rb]
+  post_split_hooks.each do |hook|
     old.rows << ["remote_file", "#{home}/.claude/hooks/#{hook}", {
       "source" => ["files/hooks/#{hook}"], "owner" => ["fixture-user"],
       "group" => ["fixture-group"], "mode" => ["755"], "action" => [:create],
     }]
   end
   # SH1-608: guard.rb, the profile-floor agent's PreToolUse hook, joins the worker-floor list.
-  old.rows << ["remote_file", "#{home}/.claude/worker-floor/guard.rb", {
+  post_split_worker_floor_guard = "#{home}/.claude/worker-floor/guard.rb"
+  old.rows << ["remote_file", post_split_worker_floor_guard, {
     "source" => ["files/worker-floor/guard.rb"], "owner" => ["fixture-user"],
     "group" => ["fixture-group"], "mode" => ["644"], "action" => [:create],
   }]
@@ -134,14 +136,17 @@ Dir.mktmpdir("distribution-graph-") do |home|
   end
   raise "graph must refuse unrelated commands" unless refused
   # The four retired skills need explicit post-split delete resources.
-  %w[verify-cognee verify-data-integrity ingest-batch].each do |skill|
+  post_split_retired_skill_dirs = %w[verify-cognee verify-data-integrity ingest-batch]
+  post_split_retired_skill_dirs.each do |skill|
     old.rows << ["file", "#{home}/.claude/skills/#{skill}/SKILL.md", {"action" => [:delete]}]
     old.rows << ["directory", "#{home}/.claude/skills/#{skill}", {"action" => [:delete]}]
   end
-  old.rows << ["file", "#{home}/.claude/skills/ingest-pdf.md", {"action" => [:delete]}]
+  post_split_retired_skill_file = "#{home}/.claude/skills/ingest-pdf.md"
+  old.rows << ["file", post_split_retired_skill_file, {"action" => [:delete]}]
   # Skills retired by the 2026-12 usage audit: the fixture no longer deploys
   # them, and these deletes are the only resources allowed to name them.
-  %w[interview research-domains load-test web-crawl setup-release-plz].each do |skill|
+  retired_by_usage_audit = %w[interview research-domains load-test web-crawl setup-release-plz]
+  retired_by_usage_audit.each do |skill|
     claude = "#{home}/.claude/skills/#{skill}"
     shared = "#{home}/.agents/skills/#{skill}"
     old.rows << ["file", "#{shared}/SKILL.md", {"action" => [:delete]}]
@@ -153,7 +158,8 @@ Dir.mktmpdir("distribution-graph-") do |home|
   end
   old.rows << ["directory", "#{home}/.claude/skills/bootstrap-docs-hub", {"action" => [:delete]}]
   # The retired Method measurement script (pstack purpose routing).
-  old.rows << ["file", "#{home}/.agents/skills/chief-of-staff/scripts/method-metrics.py", {"action" => [:delete]}]
+  retired_method_metrics_script = "#{home}/.agents/skills/chief-of-staff/scripts/method-metrics.py"
+  old.rows << ["file", retired_method_metrics_script, {"action" => [:delete]}]
   expected_profile_resources = %w[.agents .agents/profiles .claude .claude/agents .agents/codex-homes]
     .map { |dir| ["directory", "#{home}/#{dir}"] }
   %w[common dev cos writing].each do |profile|
@@ -197,8 +203,9 @@ Dir.mktmpdir("distribution-graph-") do |home|
   guard_hooks = pre_tool_use.select { |group| group["matcher"] == "Bash" }.flat_map { |group| Array(group["hooks"]) }
   guard_hooks = guard_hooks.select { |hook| hook["command"].to_s.include?("worker-floor/guard.rb") }
   raise "profile-floor.md must run worker-floor/guard.rb from exactly one Bash PreToolUse hook" unless guard_hooks.size == 1
+  guard_hook_fails_closed = guard_hooks[0]["onFailure"] == "block"
   raise "the profile-floor guard hook must set onFailure: block, got #{guard_hooks[0]["onFailure"].inspect}" unless
-    guard_hooks[0]["onFailure"] == "block"
+    guard_hook_fails_closed
   raise "the profile-floor guard hook must set a timeout of 1..60 s, got #{guard_hooks[0]["timeout"].inspect}" unless
     guard_hooks[0]["timeout"].is_a?(Integer) && guard_hooks[0]["timeout"].between?(1, 60)
   worker_agents = profiles.rows.find { |kind, name, _| kind == "file" && name == "#{worker_home}/AGENTS.md" }
@@ -231,20 +238,21 @@ Dir.mktmpdir("distribution-graph-") do |home|
 
   # Multiset check: the local graph is exactly every pre-split resource plus
   # the worker-profile and agy-hooks resources, so nothing pre-existing was dropped or changed.
-  expected = (old.rows + profiles.rows + agy_hooks.rows).map { |row| JSON.generate(row).gsub(home, "[HOME]") }.sort
-  raise "local resource graph changed" unless expected == current.normalized
+  pre_split_plus_includes = (old.rows + profiles.rows + agy_hooks.rows).map { |row| JSON.generate(row).gsub(home, "[HOME]") }
+  raise "local resource graph changed" unless pre_split_plus_includes.sort == current.normalized
 
   cloud = Graph.new(home)
   %w[instructions skills agents].each do |name|
     path = File.join(COOKBOOK, "#{name}.rb")
     cloud.evaluate(File.read(path), path)
   end
+  chief_of_staff_site_dirs = ["#{home}/.config", "#{home}/.config/deskstack"]
   cloud.rows.each do |kind, name, _attributes|
     raise "non-distribution resource: #{kind} #{name}" unless
       kind == "agents-skill-link" ||
       (%w[directory remote_file file].include?(kind) && name.start_with?("#{home}/.claude", "#{home}/.agents")) ||
       # The skill's site files (chief-of-staff-skill.rb): ~/.config/deskstack and its parent, nothing else there.
-      (kind == "directory" && ["#{home}/.config", "#{home}/.config/deskstack"].include?(name)) ||
+      (kind == "directory" && chief_of_staff_site_dirs.include?(name)) ||
       (kind == "file" && File.dirname(name) == "#{home}/.config/deskstack")
     raise "hooks/settings leaked into cloud" if name.include?("/hooks") || name.end_with?("settings.json", "sources.yaml")
   end
@@ -405,14 +413,15 @@ def pstack_violations(cookbook, home)
   # Every resource must run each time: a placed path carries exactly its
   # pinned attributes with action :create, a delete carries only action
   # :delete, and no resource has a guard or a notification.
-  pinned_keys = {"directory" => %w[action group mode owner], "remote_file" => %w[action group mode owner source],
-                 "file" => %w[action content group mode owner]}
+  unguarded_attribute_keys = {"directory" => %w[action group mode owner],
+                              "remote_file" => %w[action group mode owner source],
+                              "file" => %w[action content group mode owner]}
   rows.each do |kind, name, a|
-    next unless pinned_keys.key?(kind)
+    next unless unguarded_attribute_keys.key?(kind)
     runs = if a["action"] == [:delete]
       a.keys == ["action"]
     else
-      a["action"] == [:create] && a.keys.sort == pinned_keys[kind]
+      a["action"] == [:create] && a.keys.sort == unguarded_attribute_keys[kind]
     end
     violations << "#{kind}[#{name}]: attributes or action differ from the pinned set: #{a.keys.sort}" unless runs
   end

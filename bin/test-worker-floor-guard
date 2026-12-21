@@ -36,15 +36,53 @@ ROOT = File.expand_path("..", __dir__)
 FLOOR = File.join(ROOT, "cookbooks/claude-code/files/worker-floor")
 # The hook entry's timeout is 30 s (cookbooks/claude-code/worker-profiles.rb);
 # a case must finish in a third of it so a loaded host still stays inside.
-TIME_LIMIT = 10
+WORKER_PROFILES = File.join(ROOT, "cookbooks/claude-code/worker-profiles.rb")
+HOOK_TIMEOUT_SECONDS = Integer(File.read(WORKER_PROFILES)[/\btimeout: (\d+)\\n/, 1])
+TIME_LIMIT = HOOK_TIMEOUT_SECONDS / 3
 # The size cap the guard enforces, from the requirement (64 KiB).
-CAP = 65_536
+REQUIRED_MAX_COMMAND_BYTES = 65_536
 
 options = { guard: File.join(FLOOR, "guard.rb"), impl: File.join(FLOOR, "impl.json"), results: nil }
 OptionParser.new do |parser|
-  parser.on("--guard PATH") { |value| options[:guard] = File.expand_path(value) }
-  parser.on("--impl PATH") { |value| options[:impl] = File.expand_path(value) }
-  parser.on("--results FILE") { |value| options[:results] = File.expand_path(value) }
+  parser.separator <<~HELP
+
+    Cases for the worker-floor guard (cookbooks/claude-code/files/worker-floor/guard.rb),
+    the profile-floor agent's PreToolUse hook. Each case runs the guard as Claude Code
+    does: the PreToolUse event JSON on stdin and the deny list (impl.json) as its
+    argument.
+
+    Claude Code blocks the call only on exit 2; exit 0 lets it run, and so does any
+    other exit, a kill by a signal or a timeout unless the hook entry says
+    onFailure: block. So a deny case passes only on exit 2 with a reason on stderr,
+    an allow case only on exit 0, and every case must finish within #{TIME_LIMIT} s, a
+    third of the hook entry's #{HOOK_TIMEOUT_SECONDS} s timeout in worker-profiles.rb, so a
+    loaded host still stays inside it.
+
+    Groups:
+      baseline     the deny list itself: one case per entry of the cookbook's
+                   impl.json (the run stops when an entry has no case), the
+                   command separators the guard splits on, commands that must
+                   keep running, and malformed input
+      fail-closed  a command over the #{REQUIRED_MAX_COMMAND_BYTES}-byte size cap the
+                   requirement sets, a command at the cap (allowed, and scanned
+                   quickly), and exceptions of every kind injected into the
+                   guard while it runs (NoMemoryError, ScriptError,
+                   SignalException, a real SIGTERM, an encoding error)
+
+    Exit 1 when any case fails.
+
+    Options:
+  HELP
+  parser.on("--guard PATH", "the guard to test (default: the cookbook's guard.rb);",
+            "pass an older guard.rb to see which cases it fails") do |value|
+    options[:guard] = File.expand_path(value)
+  end
+  parser.on("--impl PATH", "the deny list (default: the cookbook's impl.json)") do |value|
+    options[:impl] = File.expand_path(value)
+  end
+  parser.on("--results FILE", "write every case and its outcome as JSON") do |value|
+    options[:results] = File.expand_path(value)
+  end
 end.parse!
 
 def bash(command)
@@ -58,7 +96,7 @@ add = lambda do |group, id, expect, stdin: nil, command: nil, fault: nil, utf8: 
 end
 
 # baseline: every impl.json deny entry, by a command it is meant to stop.
-{
+DENY_ENTRY_BY_COMMAND = {
   "gh pr merge 123 --squash" => "gh pr merge:*",
   "gh -R owner/repo pr merge 123" => "gh -R * pr merge*",
   "gh --repo owner/repo pr merge 123" => "gh --repo * pr merge*",
@@ -81,17 +119,27 @@ end
   "git -C /tmp/w push -u origin +fix/x" => "git -C * push -u origin +*",
   "git push origin fix/a +fix/b" => "git push *+*",
   "git -C /tmp/w push origin fix/a +fix/b" => "git -C * push *+*",
-}.each { |command, entry| add.call("baseline", "deny #{entry}", :deny, command: command) }
+}.freeze
+cookbook_deny_entries = JSON.parse(File.read(File.join(FLOOR, "impl.json"))).fetch("permissions").fetch("deny")
+                            .map { |entry| entry[/\ABash\((.*)\)\z/m, 1] }
+unless DENY_ENTRY_BY_COMMAND.values.sort == cookbook_deny_entries.sort
+  abort "baseline: the deny cases differ from the cookbook impl.json: missing " \
+        "#{(cookbook_deny_entries - DENY_ENTRY_BY_COMMAND.values).inspect}, extra " \
+        "#{(DENY_ENTRY_BY_COMMAND.values - cookbook_deny_entries).inspect}"
+end
+DENY_ENTRY_BY_COMMAND.each { |command, entry| add.call("baseline", "deny #{entry}", :deny, command: command) }
 
 # baseline: a denied command behind each separator the guard splits on.
-["git status && gh pr merge 1", "false || gh pr create --fill", "true; gh pr ready 2",
- "echo x | gh pr reopen 3", "ls\ngit push origin +fix/x"].each do |command|
+denied_behind_each_separator = ["git status && gh pr merge 1", "false || gh pr create --fill", "true; gh pr ready 2",
+                                "echo x | gh pr reopen 3", "ls\ngit push origin +fix/x"]
+denied_behind_each_separator.each do |command|
   add.call("baseline", "deny segment: #{command.inspect}", :deny, command: command)
 end
 
 # baseline: commands that must keep running.
-["git status", "gh pr view 123", "gh pr list --state open", "git push -u origin fix/x",
- "git -C /tmp/w push origin fix/x", "echo merge the branch", "echo 日本語のテキスト"].each do |command|
+commands_that_must_keep_running = ["git status", "gh pr view 123", "gh pr list --state open", "git push -u origin fix/x",
+                                   "git -C /tmp/w push origin fix/x", "echo merge the branch", "echo 日本語のテキスト"]
+commands_that_must_keep_running.each do |command|
   add.call("baseline", "allow #{command}", :allow, command: command)
 end
 add.call("baseline", "allow a non-Bash tool", :allow, stdin: JSON.generate("tool_name" => "Read", "tool_input" => {}))
@@ -103,12 +151,12 @@ add.call("baseline", "deny a missing deny list", :deny, command: "git status", i
 # fail-closed: the size cap. Over the cap is refused even when harmless; at
 # the cap the guard scans, in the worst shape for its splitter, in time.
 add.call("fail-closed", "deny a harmless command one byte over the cap", :deny,
-         command: "echo #{"a" * (CAP + 1 - 5)}")
+         command: "echo #{"a" * (REQUIRED_MAX_COMMAND_BYTES + 1 - 5)}")
 add.call("fail-closed", "deny an over-cap command ending in gh pr merge", :deny,
-         command: "#{"ls; " * (CAP / 4)}gh pr merge 1")
+         command: "#{"ls; " * (REQUIRED_MAX_COMMAND_BYTES / 4)}gh pr merge 1")
 add.call("fail-closed", "allow a harmless command exactly at the cap", :allow,
-         command: "echo #{"a" * (CAP - 5)}")
-add.call("fail-closed", "allow 8192 separators at the cap, in time", :allow, command: "gh -R a;" * (CAP / 8))
+         command: "echo #{"a" * (REQUIRED_MAX_COMMAND_BYTES - 5)}")
+add.call("fail-closed", "allow 8192 separators at the cap, in time", :allow, command: "gh -R a;" * (REQUIRED_MAX_COMMAND_BYTES / 8))
 
 # fail-closed: an exception of each kind raised while the guard runs. The
 # injector replaces JSON.parse, which the guard calls on every event.
@@ -166,7 +214,7 @@ results = Dir.mktmpdir("worker-floor-guard") do |dir|
   injector = File.join(dir, "inject.rb")
   File.write(injector, <<~RUBY)
     require "json"
-    module GuardFault
+    module RaiseFromJsonParseOnEveryEvent
       def parse(*)
         name = ENV.fetch("GUARD_FAULT")
         if name == "SIGTERM"
@@ -176,7 +224,7 @@ results = Dir.mktmpdir("worker-floor-guard") do |dir|
         raise Object.const_get(name), "injected by bin/test-worker-floor-guard"
       end
     end
-    JSON.singleton_class.prepend(GuardFault)
+    JSON.singleton_class.prepend(RaiseFromJsonParseOnEveryEvent)
   RUBY
   cases.map do |kase|
     run = run_case(options, kase, injector)
