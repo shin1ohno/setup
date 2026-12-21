@@ -128,7 +128,11 @@ def candidate_order(preferred, *, review_author=None):
 
 
 def agy_cell(work_type, *, stage=None, failed_check=False):
-    """Return the owner-selected agy cell without changing another harness."""
+    """Return the owner-selected agy cell without changing another harness.
+
+    A tuple of models is an ordered list of alternatives: the cell names the first one
+    until resolve_agy_cell binds it to the first one a saved catalog lists.
+    """
     cells = {
         'Implementation, well specified': 'gemini-4-hydrogen-medium',
         'Implementation, exacting': 'gemini-4-neon-xhigh',
@@ -156,7 +160,25 @@ def agy_cell(work_type, *, stage=None, failed_check=False):
         raise ValueError('failed-check flag must be boolean')
     if failed_check:
         model = 'gemini-4-hydrogen-high'
-    return {'model': model, 'effort': agy.VARIANTS[model], 'profile_isolated': False}
+    if not isinstance(model, tuple):
+        return {'model': model, 'effort': agy.VARIANTS[model], 'profile_isolated': False}
+    alternatives = [{'model': item, 'effort': agy.VARIANTS[item]} for item in model]
+    return {'model': alternatives[0]['model'], 'effort': alternatives[0]['effort'], 'profile_isolated': False,
+            'alternatives': alternatives}
+
+
+def resolve_agy_cell(cell, available):
+    """Bind an agy cell to its first row alternative in `available`, a set of (model, effort) pairs.
+
+    Row order decides; the catalog's own order never does. A cell without alternatives is its
+    own only alternative.
+    """
+    choices = cell.get('alternatives', [{'model': cell['model'], 'effort': cell['effort']}])
+    for index, choice in enumerate(choices):
+        if (choice['model'], choice['effort']) in available:
+            return {**cell, 'model': choice['model'], 'effort': choice['effort'], 'alternative_index': index}
+    raise ValueError('agy catalog lists none of the row alternatives: '
+                     + ', '.join(choice['model'] + '/' + choice['effort'] for choice in choices))
 
 
 def work_row(work_type, *, stage=None, review_author=None, failed_check=False, long_work=False, base_models=None):
@@ -2231,9 +2253,25 @@ def main(argv=None):
     selection = commands.add_parser('select', help='compute a non-authoritative selection proposal')
     selection.add_argument('--input', type=Path, required=True)
     selection.add_argument('--now', type=int, required=True)
+    resolution = commands.add_parser('agy-model', help='show the agy cell alternative the ledger accepts for a saved catalog')
+    resolution.add_argument('--work-type', required=True)
+    resolution.add_argument('--stage')
+    resolution.add_argument('--failed-check', action='store_true')
+    resolution.add_argument('--catalog', type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == 'inventory':
         result = {'agy': [{'model': model, 'effort': effort} for model, effort in agy.VARIANTS.items()]}
+    elif args.command == 'agy-model':
+        try:
+            digest = hashlib.sha256(agy.read_regular(args.catalog, limit=1024 * 1024)).hexdigest()
+            cell = agy_cell(args.work_type, stage=args.stage, failed_check=args.failed_check)
+            resolved = resolve_agy_cell(cell, agy.catalog_variants(args.catalog, digest))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        result = {'authority': 'proposal_only', 'model': resolved['model'], 'effort': resolved['effort'],
+                  'alternative_index': resolved['alternative_index'],
+                  'alternatives': cell.get('alternatives', [{'model': cell['model'], 'effort': cell['effort']}]),
+                  'catalog_sha256': digest}
     else:
         try:
             data = json.loads(agy.read_regular(args.input, limit=1024 * 1024))
