@@ -47,7 +47,7 @@
   and the last CloudTrail read by the monitoring principal is
   2026-12-10T06:42Z, but roles/observability-stack/role.json:95 (and
   roles/dev-workstation/role.json:55, roles/pve-hypervisor/role.json:70) still
-  list it under secrets.fleet. bin/doctor:112 and bin/fleet-plan:572 still read
+  list it under secrets.fleet. bin/doctor:7 and bin/fleet-plan:542 still read
   it as operator tooling.
 - **Why**: the role-declared reads feed the home-monitor access matrix and the
   seed check, so a stale declaration makes a re-seed check a name nothing needs.
@@ -301,7 +301,7 @@
   `scripts/timeouts.py` in every deploy list that `test_deploy_lists_agree`
   (`test_skill_layout.py:167-177`) keeps equal (the `%w(...)` list at
   `cookbooks/claude-code/chief-of-staff-skill.rb:13`, `expected_cos_files` at
-  `bin/test-claude-distribution:205-210` and the set added to `UPSTREAM_DEPLOY`
+  `bin/test-claude-distribution:193-198` and the set added to `UPSTREAM_DEPLOY`
   at `test_agy_dispatch.py:770`), so the deployed `tasks.py` and `watch.py` can
   import it, and have its `seconds(default=10)` return `COS_TEST_TIMEOUT` as a
   number when that variable is set and `default` otherwise, read at each call,
@@ -1954,7 +1954,7 @@ sh1-cloud.
   server answers `archive:"skipped"`. The code answers 503 `archive_unavailable` on every main-segment ingest
   (`sessions_app.py`, the `kind == "main"` branch).
 - **Why deferred**: the script half of the old "re-seed erases CT 119's session-archive profile" entry was fixed by
-  1c9b0e42 (#1338), which makes a bare `<CT>` call of `bin/bootstrap-lxc-creds` die (`bin/bootstrap-lxc-creds:203`);
+  1c9b0e42 (#1338), which makes a bare `<CT>` call of `bin/bootstrap-lxc-creds` die (`bin/bootstrap-lxc-creds:202`);
   phase 1 (SH1-500) is closed, so the comment is all that is left. A cookbook edit needs its own dry run.
 - **First step**: change the comment to "ingest answers 503" and run
   `COOKBOOK=lxc-es-memory ./bin/mitamae local test-cookbook.rb --dry-run`.
