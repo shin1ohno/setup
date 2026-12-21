@@ -668,6 +668,17 @@ jobs:
         # scraped needs the registry: ssm-validation runs fleet-plan check-scrape.
         ./bin/check-host-configs
 
+    - name: Comment-only diff verifier (no-comments pilot)
+      env:
+        EVENT: ${{ github.event_name }}
+        HEAD_REF: ${{ github.head_ref }}
+      run: |
+        bash --version | head -1
+        bash test/bin/check-comment-only-diff.sh
+        if [ "$EVENT" = pull_request ] && [[ "$HEAD_REF" == fix/no-comments-* ]]; then
+          ./bin/check-comment-only-diff --base 'HEAD^1'
+        fi
+
     - name: Fleet resolver v0 and file_sd render (SH1-487 T7-T10, T12, T14)
       run: |
         # lib/fleet, bin/fleet-plan and roles/*/role.json on synthetic data
