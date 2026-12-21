@@ -127,6 +127,13 @@ FleetTest.check("ssm-validation runs check-scrape and check-identity against the
   ["ruby bin/fleet-plan check-scrape --pinned", "ruby bin/fleet-plan check-identity --pinned"].all? { |c| runs.include?(c) } && !runs.include?("--ssm")
 end
 
+FleetTest.check("fleet-plan reads the repository's UTF-8 alert and config files whatever the caller's locale (LC_ALL=C)") do
+  out, err, st = Open3.capture3({ "LC_ALL" => "C", "LANG" => "C" }, RbConfig.ruby, "#{FleetTest::ROOT}/bin/fleet-plan",
+                                "targets", "node-metrics", "--inventory", "#{FleetTest::FIXTURES}/inventory-synthetic.json")
+  puts "     #{err.lines.first}" unless st.success?
+  st.success? && out.lines.grep(/:9100$/).any?
+end
+
 tool = "bin/fleet-plan"
 FleetTest.positive_controls(__FILE__, [
   ["compare nothing", tool, "machines[label] && machines[label][\"ip\"] == rows[label][\"ip\"]", "true"],
@@ -141,5 +148,6 @@ FleetTest.positive_controls(__FILE__, [
   ["refuse --push-set beside the registry", tool, "if opts[:push_set_given] && !opts[:registry] && !opts[:ssm]", "if opts[:push_set_given]"],
   ["let ssm-validation read the registry", ".github/workflows/ssm-validation.yml", "check-scrape --pinned", "check-scrape --ssm"],
   ["drop the check-identity step", ".github/workflows/ssm-validation.yml", "        ruby bin/fleet-plan check-identity --pinned\n", "        true\n"],
+  ["read the alert and config files in the caller's locale", tool, "Encoding.default_external = Encoding::UTF_8\n", ""],
 ])
 FleetTest.finish

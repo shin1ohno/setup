@@ -1,64 +1,9 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
-#
-# Fleet resolver front end, over the fleet inventory and the role files
-# (roles/*/role.json). Every command but diff takes the inventory from
-#   --pinned            the version fleet/pin.json (--pin FILE) names, from SSM (aws, 30 s
-#                       limit); refused unless its digest, byte length and schema equal the
-#                       pin's. The default when no source is given
-#   --inventory <file>  an envelope or a plain body; no network
-#
-# Scrape targets (Linear SH1-487), as the CT 111 render computes them from the push set:
-#   bin/fleet-plan where <service>                       providers of a service
-#   bin/fleet-plan targets <service> [--file-sd]         scrape targets (file_sd JSON with --file-sd)
-#   bin/fleet-plan check-scrape                          push-set hosts no scrape job covers; exit 1 if any
-#   --prometheus, --policy, --alerts-dir and --roles-dir default to this repo.
-#
-# Machines and roles (role split, plan section 5.1 C1):
-#   bin/fleet-plan table                                 managed machines: kind, state, ring,
-#                                                        converge mode, ip, roles in converge order
-#   bin/fleet-plan slice <key>                           the machine's slice as canonical JSON
-#                                                        (lib/fleet/slice.rb); null when planned
-#   bin/fleet-plan check-identity                        every `ip` of host-profile's fleet table (the
-#                                                        es-* nodes) equals the machine's ip in the
-#                                                        inventory; names only, exit 1 on a difference
-#   bin/fleet-plan check-mirror [--push-set F] [--entries-dir D]
-#                                                        the inventory against today's binding: the
-#                                                        push set equals the hosts.json rows (ip,
-#                                                        ct_id, canary), each entry recipe's explicit
-#                                                        roles, lxc_entry tags and inputs, and the
-#                                                        instance parameters it sets (or the role
-#                                                        defaults it does not override) equal the
-#                                                        machine's; for a shim (an entry that calls
-#                                                        fleet_legacy_entry), the roles and parameters
-#                                                        of the slice it passes; exit 1 on any difference
-#   bin/fleet-plan compare-shim [<key>...] [--push-set F] [--entries-dir D]
-#                                                        for each key, or for every machine that has a
-#                                                        hosts.json row: the slice from the inventory
-#                                                        against the slice its shim passes (roles with
-#                                                        their order, every parameter, derived ones
-#                                                        included, and the facts the shim gives). The
-#                                                        shim is evaluated under a stub
-#                                                        fleet_legacy_entry, with node[:profile] filled
-#                                                        from host-profile's table for the key, so a fact
-#                                                        it takes at run time is compared too. Prints
-#                                                        names only (check-mirror prints the values);
-#                                                        exit 1 on any difference. bin/fleet-pin runs it
-#                                                        before a pin, and it is the gate before a
-#                                                        machine's row is deleted (phase 5, G1)
-#   bin/fleet-plan diff --from <file> --to <file>        per machine: roles and parameters, hostnames,
-#                                                        ip, converge, state, ring; push set and canary.
-#                                                        --names: which fields change, without any value
-#
-# Until phase 6, table, where, targets and check-scrape also take the phase 2 sources:
-# --registry <file> or --ssm (/host-registry/devices), with --push-set <hosts.json>
-# (default: the orchestrator's). Nothing on the fleet reads those any more for scraping.
-# The ignored-entry count goes to stderr so stdout stays machine-readable.
 require "json"
 require "optparse"
 require "yaml"
 
-# The alert and config files carry UTF-8 comments; do not depend on the locale.
 Encoding.default_external = Encoding::UTF_8
 
 REPO = File.expand_path("..", __dir__)
@@ -68,10 +13,6 @@ require_relative "../lib/fleet/inventory"
 require_relative "../lib/fleet/slice"
 require_relative "../lib/fleet/converge"
 
-# Top-level cookbooks of an entry recipe -> the role that now holds them
-# (plan section 2.2). Cookbook names only; the binding itself is read from
-# the entry recipes and hosts.json. Dependencies an entry includes beside its
-# service cookbook map to nil (part of the role, not a role of their own).
 ENTRY_COOKBOOK_ROLES = {
   "lxc-monitoring" => "observability-stack", "auto-mitamae-orchestrator" => "fleet-orchestrator",
   "self-heal-observer" => "self-heal-observer", "lxc-elasticsearch" => "elasticsearch-node", "lxc-kibana" => "kibana",
@@ -83,6 +24,73 @@ ENTRY_COOKBOOK_ROLES = {
   "memory-mirror" => "memory-mirror-client", "mac-block-tracker" => "mac-block-tracker", "pve-host" => "pve-hypervisor",
   "awscli" => nil, "ssh-keys" => nil, "lxc-systemd-hardening-fix" => nil, "gate-report" => nil,
 }.freeze
+
+HELP = <<~TEXT
+  Fleet resolver front end, over the fleet inventory and the role files
+  (roles/*/role.json). Every command but diff takes the inventory from
+    --pinned            the version fleet/pin.json (--pin FILE) names, from SSM (aws,
+                        30 s limit); refused unless its digest, byte length and schema
+                        equal the pin's. The default when no source is given
+    --inventory <file>  an envelope or a plain body; no network
+
+  Scrape targets (Linear SH1-487), as the CT 111 render computes them from the push set:
+    where <service>                 providers of a service
+    targets <service> [--file-sd]   scrape targets (file_sd JSON with --file-sd)
+    check-scrape                    push-set hosts no scrape job covers; exit 1 if any
+    --prometheus, --policy, --alerts-dir and --roles-dir default to this repo.
+
+  Machines and roles (role split, plan section 5.1 C1):
+    table             managed machines: kind, state, ring, converge mode, ip, roles in
+                      converge order
+    slice <key>       the machine's slice as canonical JSON (lib/fleet/slice.rb); null
+                      when planned
+    check-identity    every `ip` of host-profile's fleet table (the es-* nodes) equals
+                      the machine's ip in the inventory; names only, exit 1 on a
+                      difference
+    check-mirror [--push-set F] [--entries-dir D]
+                      the inventory against today's binding; exit 1 on any difference:
+                      - the push set equals the hosts.json rows (ip, ct_id, canary);
+                      - each entry recipe's explicit roles, lxc_entry tags and inputs
+                        equal the machine's. The recipe is read statically: top-level
+                        lines only, comment lines and method bodies skipped. Its
+                        top-level cookbooks map to roles by ENTRY_COOKBOOK_ROLES (in
+                        this file); a dependency included beside the service cookbook
+                        maps to no role, and an unknown cookbook is reported, never
+                        guessed;
+                      - each instance parameter of the machine's roles whose node path
+                        is <hash>.<key> equals the entry's literal <hash>: { <key>: v }
+                        (a string, true, false or an integer); without one, the role
+                        default; without that, an optional parameter must be absent from
+                        the slice (the cookbook's own default applies on both paths) and
+                        a required one must equal the cookbook default the recipe falls
+                        back to (`node.dig(:<hash>, :<key>) || <literal>` in cookbooks/).
+                        A value or fallback that cannot be read is reported, not skipped;
+                      - for a shim (an entry that calls fleet_legacy_entry), the roles and
+                        parameters of the slice it passes.
+    compare-shim [<key>...] [--push-set F] [--entries-dir D]
+                      for each key, or for every machine that has a hosts.json row: the
+                      slice from the inventory against the slice its shim passes (roles
+                      with their order, every parameter, derived ones included, and the
+                      facts the shim gives; a fact the shim leaves out is not compared).
+                      The shim is evaluated, not parsed, under a stub fleet_legacy_entry
+                      that offers only what a shim may use, with node[:profile] filled
+                      from host-profile's table for the key (matched by hostname_override
+                      or key, and aliases), so a fact it takes at run time is compared
+                      too. Prints names only (check-mirror prints the values); exit 1 on
+                      any difference. bin/fleet-pin runs it before a pin, and it is the
+                      gate before a machine's row is deleted (phase 5, G1)
+    diff --from <file> --to <file>
+                      per machine: roles and parameters, hostnames, ip, converge, state,
+                      ring; push set and canary. --names: which fields change, without
+                      any value, and without the push set and canary lines, which would
+                      show converge and ring values
+
+  Until phase 6, table, where, targets and check-scrape also take the phase 2 sources:
+  --registry <file> or --ssm (/host-registry/devices), with --push-set <hosts.json>
+  (default: the orchestrator's); --push-set is refused beside an inventory, which
+  has its own push set. Nothing on the fleet reads those any more for scraping. The
+  ignored-entry count goes to stderr so stdout stays machine-readable.
+TEXT
 
 opts = {
   push_set: "#{REPO}/cookbooks/auto-mitamae-orchestrator/files/hosts.json",
@@ -115,6 +123,8 @@ parser = OptionParser.new do |o|
   o.on("--policy FILE") { |v| opts[:policy] = v }
   o.on("--alerts-dir DIR") { |v| opts[:alerts_dir] = v }
   o.on("--file-sd") { opts[:file_sd] = true }
+  o.separator ""
+  o.separator HELP
 end
 args = parser.parse(ARGV)
 cmd = args.shift
@@ -151,13 +161,9 @@ def role_order(idx, names)
   names.sort_by { |n| [idx[n] ? idx[n]["order"].to_i : 0, n] }
 end
 
-# Explicit roles, lxc_entry tags and elastic_agent_extra inputs of one entry
-# recipe, read statically (top-level lines only; comments and method bodies
-# are skipped). Unknown cookbooks are reported, never guessed.
 def entry_binding(path)
   roles = []
   unknown = []
-  # Comment lines go first: a comment inside the lxc_entry call may end in ")".
   text = File.read(path).lines.reject { |l| l =~ /\A\s*#/ }.join
   text.each_line do |line|
     line.scan(/\binclude_cookbook\s+"([^"]+)"/) do |m|
@@ -176,20 +182,9 @@ def entry_binding(path)
   { roles: roles, unknown: unknown, lxc_entry: !call.nil?, tags: tags, inputs: inputs }
 end
 
-# Instance parameters an entry recipe sets today, against the slice: for
-# every non-derived parameter of the machine's roles whose node path is
-# <hash>.<key>, the entry's literal `<hash>: { ... <key>: <literal> ... }`
-# (a string, true, false or an integer) when it has one, else the role
-# default. Without either, an optional parameter is expected to be absent
-# from the slice, so that the cookbook's own default applies on both paths
-# (lxc-base's apt_upgrades_mode); a required one is expected to equal the
-# cookbook default the recipe falls back to
-# (`node.dig(:<hash>, :<key>) || <literal>` in cookbooks/, the hardware
-# facts kept there until phase 7, such as the PVE host's data_mounts).
-# [{node path => [expected value, slice value]}, problems]
 def entry_params(text, idx, slice, cookbooks_dir)
   text = text.lines.reject { |l| l =~ /\A\s*#/ }.join
-  out = {}
+  want_and_have_by_node_path = {}
   unreadable = []
   slice["roles"].each do |r|
     ((idx[r["name"]] || {})["params"] || {}).each_value do |pd|
@@ -203,29 +198,21 @@ def entry_params(text, idx, slice, cookbooks_dir)
       end
       want = if lit then JSON.parse(lit)
              elsif pd.key?("default") then pd["default"]
-             elsif pd["required"] != true && !pd["derive"] then nil # expected to be absent
+             elsif pd["required"] != true && !pd["derive"] then nil
              else
                fallback = cookbook_default(cookbooks_dir, hash, key)
                if fallback.equal?(NO_DEFAULT)
-                 # Fail closed: a parameter with no entry literal and no role
-                 # default must have a readable cookbook fallback (unless it
-                 # is derived), or the comparison would silently skip it.
                  unreadable << "cannot read the cookbook fallback of #{pd["node"]} (node.dig(:#{hash}, :#{key}) || <literal> in cookbooks/)" unless pd["derive"]
                  next
                end
                fallback
              end
-      out[pd["node"]] = [want, slice["params"][pd["node"]]]
+      want_and_have_by_node_path[pd["node"]] = [want, slice["params"][pd["node"]]]
     end
   end
-  [out, unreadable]
+  [want_and_have_by_node_path, unreadable]
 end
 
-# The entry's literal for <hash>.<key>: [json literal or nil, problem or nil].
-# Each `<hash>: { ... }` is read with balanced braces. A scalar value (a
-# string, true, false or an integer) is returned; a key whose value is not a
-# scalar, or a key inside a hash the reader cannot take apart, is a problem
-# rather than a silent fallback to the role or cookbook default.
 def entry_literal(text, hash, key)
   pos = 0
   while (m = text.match(/\b#{Regexp.escape(hash)}:\s*\{/, pos))
@@ -256,10 +243,6 @@ end
 
 NO_DEFAULT = Object.new.freeze
 
-# The literal after `node.dig(:<hash>, :<key>) ||` in a cookbook recipe:
-# a string, integer, boolean, or a bracketed Ruby array/hash of those
-# (symbol keys, comments, trailing commas), parsed as JSON. NO_DEFAULT when
-# no recipe has one or it is not such a literal.
 def cookbook_default(dir, hash, key)
   Dir.glob("#{dir}/*/*.rb").sort.each do |f|
     text = File.read(f)
@@ -290,8 +273,6 @@ def cookbook_default(dir, hash, key)
   NO_DEFAULT
 end
 
-# Records the fleet_legacy_entry calls of a shim evaluated on it. It offers
-# only what a shim may use; any other recipe method raises NoMethodError.
 class ShimRecorder
   attr_reader :node, :calls
 
@@ -311,22 +292,17 @@ def shim?(path)
   File.foreach(path).any? { |l| l.start_with?("fleet_legacy_entry(") }
 end
 
-# The `fleet` table of cookbooks/host-profile.
 def host_profile_fleet(cookbooks_dir)
   table = File.read("#{cookbooks_dir}/host-profile/default.rb")[/^fleet = (\{\n.*?^\})$/m, 1]
   raise "no fleet table in cookbooks/host-profile/default.rb" unless table
   eval(table)
 end
 
-# node[:profile] as cookbooks/host-profile resolves it on a machine whose
-# `hostname -s` is the key: its `fleet` table, with the same match rule.
 def shim_profile(cookbooks_dir, key)
   label, spec = host_profile_fleet(cookbooks_dir).find { |k, e| [e["hostname_override"] || k, *e["aliases"]].any? { |c| c.downcase == key } }
   { label: label, hostname: key, ip: spec && spec["ip"] }
 end
 
-# [slice the shim passes to the engine, problem or nil]. The shim is
-# evaluated rather than parsed, because it may take a fact from node[:profile].
 def shim_slice(path, key, roles, cookbooks_dir)
   recorder = ShimRecorder.new(shim_profile(cookbooks_dir, key))
   recorder.instance_eval(File.read(path), path)
@@ -338,8 +314,6 @@ rescue StandardError => e
   [nil, "cannot read the shim: #{e.message.lines.first.to_s.chomp}"]
 end
 
-# [node path, inventory value, shim value] of every parameter on which the
-# slice a shim passes and the inventory's slice differ.
 def param_differences(passed, s)
   out = []
   (passed["params"].keys | s["params"].keys).sort.each do |node_path|
@@ -350,8 +324,6 @@ def param_differences(passed, s)
   out
 end
 
-# What differs between the two slices, by name. A shim gives only the facts
-# its roles derive a value from, so a fact it leaves out is not compared.
 def slice_differences(passed, s)
   out = []
   out << "roles" unless passed["roles"] == s["roles"]
@@ -361,7 +333,6 @@ def slice_differences(passed, s)
   out
 end
 
-# compare-shim for one hosts.json row: [differences, slice].
 def compare_shim(row, body, roles, opts)
   key = row["label"]
   path = "#{opts[:entries_dir]}/#{File.basename(row["role"].to_s)}"
@@ -389,7 +360,6 @@ when "slice", "check-identity", "check-mirror", "compare-shim"
   abort parser.banner if sources.size > 1 || opts[:registry] || opts[:ssm]
 when "table", *SCRAPE_COMMANDS
   abort parser.banner if sources.size > 1
-  # An inventory has its own push set; another one would be ignored.
   abort parser.banner if opts[:push_set_given] && !opts[:registry] && !opts[:ssm]
 else
   abort parser.banner
@@ -414,7 +384,7 @@ if cmd == "diff"
       changes += 1
     end
   end
-  if opts[:names] # the push set and the canaries would show converge and ring values
+  if opts[:names]
     puts "no changes" if changes.zero?
     exit 0
   end

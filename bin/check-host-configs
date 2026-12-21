@@ -1,40 +1,23 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
-#
-# Guardrail (ADR 0011): the hand-edited host tables in this repo must agree, or
-# disagree only where config/host-policy.json says so.
-#
-#   A. cookbooks/auto-mitamae-orchestrator/files/hosts.json  — fleet apply targets
-#   C. cookbooks/host-profile/default.rb FLEET `ip` entries  — offline identity
-#
-# FAIL conditions:
-#   4. a FLEET `ip` that differs from hosts.json for the same label
-#   5. a policy entry that no longer applies (stale policy)
-#
-# Rules 1-3 (every hosts.json host has a node-* scrape job with the right
-# target and host label) are retired (Linear SH1-487, phase 2): the node_exporter
-# targets are generated from the push set of the pinned inventory, so a generated
-# target cannot point at a retired host or carry the wrong label. What rule 1
-# guarded — a push-set host nothing scrapes — is now reported, with the reason,
-# by `bin/fleet-plan check-scrape --pinned` in the ssm-validation CI job and by the
-# CT 111 metric fleet_sd_unscraped with the alert FleetSdPushSetUnscraped. Both
-# honour config/host-policy.json unmonitored_by_node_exporter.
-#
-# Usage: bin/check-host-configs   # exit 1 on any FAIL
 require "json"
 REPO = File.expand_path("..", __dir__)
 Dir.chdir(REPO)
 
-policy   = JSON.parse(File.read("config/host-policy.json"))
-hosts    = JSON.parse(File.read("cookbooks/auto-mitamae-orchestrator/files/hosts.json"))
+FLEET_APPLY_TARGETS = "cookbooks/auto-mitamae-orchestrator/files/hosts.json"
+OFFLINE_IDENTITY_TABLE = "cookbooks/host-profile/default.rb"
+INTENTIONAL_DISAGREEMENTS = "config/host-policy.json"
+FLEET_IP_ENTRY = /^\s+"([\w-]+)" => \{[^}]*"ip" => "([\d.]+)"/
+
+policy   = JSON.parse(File.read(INTENTIONAL_DISAGREEMENTS))
+hosts    = JSON.parse(File.read(FLEET_APPLY_TARGETS))
 by_label = hosts.to_h { |h| [h["label"], h["host"]] }
 
-# C. FLEET ip entries
 fleet_ips = {}
-File.read("cookbooks/host-profile/default.rb").scan(/^\s+"([\w-]+)" => \{[^}]*"ip" => "([\d.]+)"/) { |l, ip| fleet_ips[l] = ip }
+File.read(OFFLINE_IDENTITY_TABLE).scan(FLEET_IP_ENTRY) { |l, ip| fleet_ips[l] = ip }
 
 fails = []
-unmon = policy.fetch("unmonitored_by_node_exporter", {})
+unmonitored_by_node_exporter = policy.fetch("unmonitored_by_node_exporter", {})
 apply_only = policy.fetch("apply_only", {})
 
 fleet_ips.each do |label, ip|
@@ -42,13 +25,13 @@ fleet_ips.each do |label, ip|
   fails << "4. host-profile FLEET #{label} ip=#{ip} but hosts.json says #{by_label[label]}" unless by_label[label] == ip
 end
 
-unmon.each_key { |l| fails << "5. stale policy unmonitored_by_node_exporter.#{l}: not in hosts.json" unless by_label.key?(l) }
+unmonitored_by_node_exporter.each_key { |l| fails << "5. stale policy unmonitored_by_node_exporter.#{l}: not in hosts.json" unless by_label.key?(l) }
 apply_only.each_key { |l| fails << "5. stale policy apply_only.#{l}: not in hosts.json" unless by_label.key?(l) }
 (policy.keys - %w[_comment unmonitored_by_node_exporter apply_only]).each do |k|
   fails << "5. unknown policy key #{k} (prometheus_only and prometheus_job_label_aliases went with rules 2 and 3)"
 end
 
-puts "host-config consistency: hosts.json=#{hosts.size} fleet-ips=#{fleet_ips.size} policy-exceptions=#{unmon.size + apply_only.size}"
+puts "host-config consistency: hosts.json=#{hosts.size} fleet-ips=#{fleet_ips.size} policy-exceptions=#{unmonitored_by_node_exporter.size + apply_only.size}"
 if fails.empty?
   puts "OK: hosts.json and host-profile FLEET agree (modulo config/host-policy.json)."
   exit 0
