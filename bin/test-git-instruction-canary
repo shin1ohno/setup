@@ -48,7 +48,7 @@ class CanaryTest(unittest.TestCase):
         self.assertIn((self.destination / 'git-operations.md').read_text(), first.stderr)
         second = self.hook('git push')
         self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertEqual(second.stdout, '')  # No permissionDecision=allow override.
+        self.assertEqual(second.stdout, '', 'a passed preflight must not print a permissionDecision=allow override')  # No permissionDecision=allow override.
 
     def test_session_and_document_revision_each_need_preflight(self):
         self.assertEqual(self.hook('git push').returncode, 2)

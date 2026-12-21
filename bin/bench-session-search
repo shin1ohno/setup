@@ -56,7 +56,13 @@ AI_MEMORY_DIR = os.environ.get("AI_MEMORY_DIR") or subprocess.check_output([os.p
 MCP = os.path.join(AI_MEMORY_DIR, "memory-mcp")
 INDICES = os.path.join(AI_MEMORY_DIR, "es-indices-v2")
 sys.path.insert(0, MCP)
-sys.dont_write_bytecode = True  # keep __pycache__ out of the MANIFEST unit
+
+
+def keep_pycache_out_of_the_memory_mcp_manifest_unit():
+    sys.dont_write_bytecode = True
+
+
+keep_pycache_out_of_the_memory_mcp_manifest_unit()  # keep __pycache__ out of the MANIFEST unit
 
 import sessions_search as ss  # noqa: E402
 
@@ -75,14 +81,28 @@ JA = ("検索 設定 障害 認証 再起動 監視 証明書 移行 削除 変�
       "更新 同期 差分 履歴 会話 要約 回答 質問 調査 報告 結論 前提 判断 方針 手順 例外 警告 "
       "通知 予定 会議 資料 顧客 売上 指標 施策 効果 比較 推定 実測 改善 対応 運用 構成 境界").split()
 WORDS = EN + JA
+ZIPF_EXPONENT = 0.9
 # Zipf-like weights so some terms are common and some rare, as in real text.
-WEIGHTS = [1.0 / (i + 1) ** 0.9 for i in range(len(WORDS))]
+ZIPF_WEIGHTS = [1.0 / (i + 1) ** ZIPF_EXPONENT for i in range(len(WORDS))]
 HOSTS = ["pro-dev", "mini", "neo"]
 QUERIES = ["worktree", "検索", "timeout 再起動", "kuromoji", "証明書 renew", "cookbook deploy",
            "障害 原因", "snapshot", "認証 proxy", "latency", "移行 計画", "highlight collapse",
            "ログ 分析", "embedding vector", "削除", "tailscale gateway", "仕様 実装", "mitamae",
            "失敗 修正", "archive generation"]
 assert len(QUERIES) == 20
+INTERACTIVE_SESSION_SHARE = 0.25
+TEXT_MESSAGE_SHARE = 0.10
+BULK_LOAD_REFRESH_INTERVAL = "-1"
+SERVING_REFRESH_INTERVAL = "1s"
+SERVICE_PORT = 9200
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+SYNTHETIC_SHAPE = (
+    "Synthetic shape (design spec section 3.1): %d%% of sessions are interactive (48 of 209 measured main "
+    "sessions), %d%% of message documents carry text (7,284 of 75,351 measured); the rest carry tool_text. "
+    "Term frequencies follow a Zipf-like curve (exponent %s). Indices load with refresh_interval %s and "
+    "return to %s afterwards. --es must be a loopback scratch node on a port other than the service port %d."
+    % (INTERACTIVE_SESSION_SHARE * 100, TEXT_MESSAGE_SHARE * 100, ZIPF_EXPONENT, BULK_LOAD_REFRESH_INTERVAL,
+       SERVING_REFRESH_INTERVAL, SERVICE_PORT))
 
 
 def es_call(base, method, path, body=None, ndjson=None, timeout=600):
@@ -106,7 +126,7 @@ def session_key(host, pdir, sid):
 
 
 def sentence(rng, n):
-    return " ".join(rng.choices(WORDS, WEIGHTS, k=n))
+    return " ".join(rng.choices(WORDS, ZIPF_WEIGHTS, k=n))
 
 
 def message_counts(rng, sessions, total):
@@ -124,7 +144,7 @@ def create_indices(base):
         with open(os.path.join(INDICES, f"{name}.json")) as fh:
             body = json.load(fh)
         body["settings"]["number_of_replicas"] = 0
-        body["settings"]["refresh_interval"] = "-1"  # bulk load; restored below
+        body["settings"]["refresh_interval"] = BULK_LOAD_REFRESH_INTERVAL  # bulk load; restored below
         st, resp = es_call(base, "PUT", f"/{name}", body)
         if st != 200:
             sys.exit(f"create {name}: {st} {resp}")
@@ -154,7 +174,7 @@ def load(base, n_sessions, n_messages, seed):
         pdir = "-home-dev-proj%d" % (si % 40)
         sk = session_key(host, pdir, sid)
         cwd = rng.choice(cwds)
-        interactive = rng.random() < 0.25  # 48 of 209 main sessions are interactive (§3.1)
+        interactive = rng.random() < INTERACTIVE_SESSION_SHARE  # 48 of 209 main sessions are interactive (§3.1)
         start = now - timedelta(days=rng.uniform(0, 365))
         end = start + timedelta(minutes=rng.uniform(1, 600))
         sess_lines.append(json.dumps({"index": {"_id": sk}}))
@@ -169,7 +189,7 @@ def load(base, n_sessions, n_messages, seed):
             "archive_complete": True, "archive_generation": 0, "redact_version": "r1",
             "parser_version": "p1"}, ensure_ascii=False))
         for mi in range(cnt):
-            has_text = rng.random() < 0.10  # 7,284 of 75,351 docs carry text (§3.1)
+            has_text = rng.random() < TEXT_MESSAGE_SHARE  # 7,284 of 75,351 docs carry text (§3.1)
             doc = {
                 "session_key": sk, "session_id": sid, "host": host, "cwd": cwd,
                 "interactive": interactive, "uuid": str(uuid.UUID(int=rng.getrandbits(128))),
@@ -196,7 +216,7 @@ def load(base, n_sessions, n_messages, seed):
     flush("memory-session-message", msg_lines)
     flush("memory-session", sess_lines)
     for name in ("memory-session", "memory-session-message"):
-        es_call(base, "PUT", f"/{name}/_settings", {"index": {"refresh_interval": "1s"}})
+        es_call(base, "PUT", f"/{name}/_settings", {"index": {"refresh_interval": SERVING_REFRESH_INTERVAL}})
         es_call(base, "POST", f"/{name}/_refresh")
         es_call(base, "POST", f"/{name}/_forcemerge?max_num_segments=1", timeout=3600)
     print(f"loaded {n_sessions} sessions, {loaded} messages in {time.time() - t0:.0f}s", flush=True)
@@ -205,6 +225,23 @@ def load(base, n_sessions, n_messages, seed):
 def pct(xs, p):
     xs = sorted(xs)
     return xs[min(len(xs) - 1, max(0, int(round(p / 100.0 * len(xs) + 0.5)) - 1))]
+
+
+def warm_up_without_recording(base):
+    for q in QUERIES:
+        es_call(base, "POST", "/memory-session-message/_search",
+                ss.lexical_body(ss.parse_request({"q": q})))
+
+
+def mget_wall_clock_ms(base, dkeys):
+    started = time.perf_counter()
+    es_call(base, "POST", "/memory-session/_mget?_source=" + ",".join(ss._MGET_SOURCE), ss.mget_body(dkeys))
+    return int((time.perf_counter() - started) * 1000)
+
+
+def refuse_unless_loopback_scratch_port(url):
+    if url.hostname not in LOOPBACK_HOSTS or url.port in (None, SERVICE_PORT):
+        sys.exit("refusing: --es must be a loopback scratch node on a port other than 9200")
 
 
 def bench(base, runs):
@@ -218,9 +255,7 @@ def bench(base, runs):
         return resp
 
     # warm-up: one pass not recorded
-    for q in QUERIES:
-        es_call(base, "POST", "/memory-session-message/_search",
-                ss.lexical_body(ss.parse_request({"q": q})))
+    warm_up_without_recording(base)
     hits_per_query = {}
     for _ in range(runs):
         for q in QUERIES:
@@ -241,11 +276,7 @@ def bench(base, runs):
                 timed("hit count (deep, 50 sessions)", "POST", "/memory-session-message/_search",
                       ss.hit_count_body(dreq, dkeys))
                 # mget has no `took`; time it on the wall clock instead
-                t = time.perf_counter()
-                st, _ = es_call(base, "POST", "/memory-session/_mget?_source="
-                                + ",".join(ss._MGET_SOURCE), ss.mget_body(dkeys))
-                results.setdefault("mget 50 sessions (wall ms)", []).append(
-                    int((time.perf_counter() - t) * 1000))
+                results.setdefault("mget 50 sessions (wall ms)", []).append(mget_wall_clock_ms(base, dkeys))
                 timed("preview highlight (1 session)", "POST", "/memory-session-message/_search",
                       ss.preview_match_body(dkeys[0], q))
         timed("empty query (50 most recent)", "POST", "/memory-session/_search",
@@ -263,8 +294,9 @@ def bench(base, runs):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--es", default="http://127.0.0.1:19200")
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], epilog=SYNTHETIC_SHAPE)
+    ap.add_argument("--es", default="http://127.0.0.1:19200",
+                    help="a loopback scratch Elasticsearch, never the service port %d" % SERVICE_PORT)
     ap.add_argument("--sessions", type=int, default=2300)
     ap.add_argument("--messages", type=int, default=830000)
     ap.add_argument("--runs", type=int, default=5)
@@ -273,8 +305,7 @@ def main():
     a = ap.parse_args()
     u = urllib.parse.urlparse(a.es)
     # Scratch only: loopback, and never the service port.
-    if u.hostname not in ("127.0.0.1", "localhost", "::1") or u.port in (None, 9200):
-        sys.exit("refusing: --es must be a loopback scratch node on a port other than 9200")
+    refuse_unless_loopback_scratch_port(u)
     st, info = es_call(a.es, "GET", "/")
     if st != 200 or info.get("cluster_name") != "bench-session-search":
         sys.exit(f"refusing: unexpected node at {a.es}: {st} {info.get('cluster_name')}")

@@ -10,7 +10,7 @@ import os
 
 ROOT = Path(__file__).resolve().parent.parent
 # Keep branch, merge, verification, signing and attribution policy always loaded.
-PROCEDURES = frozenset("body-file-stdin tmpdir-isolation gh-sandbox".split())
+ON_DEMAND_PROCEDURES = frozenset("body-file-stdin tmpdir-isolation gh-sandbox".split())
 MARKER = re.compile(r"^<!-- section id=(\S+) file=(\S+) order=\S+ harness=(\S+) lazy=\S+ kit=\S+ -->\n", re.M)
 
 
@@ -20,8 +20,8 @@ def split(source):
     for index, marker in enumerate(matches):
         end = matches[index + 1].start() if index + 1 < len(matches) else len(source)
         selected.append((marker.group(1), marker.group(2), marker.group(3), source[marker.end():end]))
-    removed = [row for row in selected if row[0].removeprefix("git-commit-") in PROCEDURES and row[1] == "rules/git-commit.md"]
-    if {row[0].removeprefix("git-commit-") for row in removed} != PROCEDURES:
+    removed = [row for row in selected if row[0].removeprefix("git-commit-") in ON_DEMAND_PROCEDURES and row[1] == "rules/git-commit.md"]
+    if {row[0].removeprefix("git-commit-") for row in removed} != ON_DEMAND_PROCEDURES:
         raise ValueError("source procedure inventory changed; review the split")
     return selected, removed
 
@@ -56,7 +56,11 @@ def prepare(destination):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Only the git-commit sections %s move to git-operations.md. Every other section, including "
+               "branch, merge, verification, signing and attribution policy, stays in the always-loaded "
+               "profile.md." % ", ".join(sorted(ON_DEMAND_PROCEDURES)))
     parser.add_argument("--directory", required=True, type=Path)
     args = parser.parse_args()
     try:

@@ -16,8 +16,22 @@ def git(*args):
     return subprocess.check_output(["git", "-C", str(ROOT), *args], text=True).strip()
 
 
+def commit_both_reviewed_files_or_restore(pinfile, rustfile, pin, manifest, title, old, original):
+    try:
+        pinfile.write_text(pin + "\n")
+        rustfile.write_text(manifest)
+        git("add", str(pinfile), str(rustfile))
+        git("commit", "-m", title)
+    except BaseException:
+        git("reset", "--", str(pinfile), str(rustfile))
+        pinfile.write_text(old + "\n"); rustfile.write_text(original)
+        raise
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="The pin file and the Rust manifest enter one commit; a failed commit restores both files.")
     parser.add_argument("sha", nargs="?")
     parser.add_argument("--hosts", help="comma-separated complete replacement host list")
     parser.add_argument("--engine-off", metavar="HOST")
@@ -75,15 +89,7 @@ def main():
         if pinfile.read_text().strip() != old or rustfile.read_text() != original:
             parser.error("origin/main advanced; rerun from the new clean review branch")
     # Both reviewed files enter one commit. Restore them on a failed commit.
-    try:
-        pinfile.write_text(pin + "\n")
-        rustfile.write_text(manifest)
-        git("add", str(pinfile), str(rustfile))
-        git("commit", "-m", title)
-    except BaseException:
-        git("reset", "--", str(pinfile), str(rustfile))
-        pinfile.write_text(old + "\n"); rustfile.write_text(original)
-        raise
+    commit_both_reviewed_files_or_restore(pinfile, rustfile, pin, manifest, title, old, original)
     print("Compare: https://github.com/shin1ohno/session-search/compare/" + old + "..." + pin)
     print("Commit: " + git("rev-parse", "HEAD"))
 
