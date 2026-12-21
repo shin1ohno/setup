@@ -140,6 +140,10 @@ end
 FleetTest.check("O4 a restore_tested in the future is refused") do
   refused(roles, names, "homebridge", "state.restore_tested is in the future") { |r| r["state"]["restore_tested"] = "2099-12-31" }
 end
+FleetTest.check("O4 a restore_tested one day ahead (the operator's JST date while CI runs in UTC) is accepted, two days ahead refused") do
+  ahead = ->(days) { C.validate_role("homebridge", JSON.parse(JSON.generate(roles["homebridge"])).tap { |r| r["state"]["restore_tested"] = (Date.today + days).iso8601 }, names) }
+  ahead.call(1).empty? && ahead.call(2).any? { |e| e.include?("state.restore_tested is in the future") }
+end
 FleetTest.check("O4 restore_tested takes a real date or null, nothing else") do
   with = ->(v) { JSON.parse(JSON.generate(roles["homebridge"])).tap { |r| r["state"]["restore_tested"] = v } }
   C.validate_role("homebridge", with.call("2026-12-20"), names).empty? && C.validate_role("homebridge", with.call(nil), names).empty? &&
@@ -279,7 +283,8 @@ FleetTest.positive_controls(__FILE__, [
   ["accept any restore_tested", fc, "unless s[\"restore_tested\"].nil? || date?(s[\"restore_tested\"])", "if false"],
   ["a stateful role that declares none", "roles/weave/role.json", /"state": \{.*?\n  \}/m, "\"state\": \"none\""],
   ["accept a backup that does not fit the location", fc, "unless bad.empty?", "if false"],
-  ["accept a restore_tested in the future", fc, "if date?(s[\"restore_tested\"]) && Date.parse(s[\"restore_tested\"]) > Date.today + 1", "if false"],
+  ["accept a restore_tested in the future", fc, "if date?(s[\"restore_tested\"]) && Date.parse(s[\"restore_tested\"]) > Date.today + OPERATOR_JST_DATE_SLACK_DAYS", "if false"],
+  ["give no day of slack to the operator's JST date", fc, "Date.today + OPERATOR_JST_DATE_SLACK_DAYS", "Date.today"],
   ["accept any backup", fc, "unless BACKUPS.include?(s[\"backup\"])", "if false"],
   ["export state", fc, "%w[platforms baseline trust cardinality movable provides needs].each", "%w[platforms baseline trust cardinality movable provides needs state].each"],
   ["drop the baseline-needs-movable rule", fc, "        errs << \"\#{where}: a baseline role must be movable: true\" unless r[\"movable\"] == true\n", ""],

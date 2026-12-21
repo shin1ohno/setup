@@ -25,16 +25,21 @@ require "json"
 REPO = File.expand_path("..", __dir__)
 Dir.chdir(REPO)
 
-policy   = JSON.parse(File.read("config/host-policy.json"))
-hosts    = JSON.parse(File.read("cookbooks/auto-mitamae-orchestrator/files/hosts.json"))
+FLEET_APPLY_TARGETS = "cookbooks/auto-mitamae-orchestrator/files/hosts.json"
+OFFLINE_IDENTITY_TABLE = "cookbooks/host-profile/default.rb"
+INTENTIONAL_DISAGREEMENTS = "config/host-policy.json"
+FLEET_IP_ENTRY = /^\s+"([\w-]+)" => \{[^}]*"ip" => "([\d.]+)"/
+
+policy   = JSON.parse(File.read(INTENTIONAL_DISAGREEMENTS))
+hosts    = JSON.parse(File.read(FLEET_APPLY_TARGETS))
 by_label = hosts.to_h { |h| [h["label"], h["host"]] }
 
 # C. FLEET ip entries
 fleet_ips = {}
-File.read("cookbooks/host-profile/default.rb").scan(/^\s+"([\w-]+)" => \{[^}]*"ip" => "([\d.]+)"/) { |l, ip| fleet_ips[l] = ip }
+File.read(OFFLINE_IDENTITY_TABLE).scan(FLEET_IP_ENTRY) { |l, ip| fleet_ips[l] = ip }
 
 fails = []
-unmon = policy.fetch("unmonitored_by_node_exporter", {})
+unmonitored_by_node_exporter = policy.fetch("unmonitored_by_node_exporter", {})
 apply_only = policy.fetch("apply_only", {})
 
 fleet_ips.each do |label, ip|
@@ -42,13 +47,13 @@ fleet_ips.each do |label, ip|
   fails << "4. host-profile FLEET #{label} ip=#{ip} but hosts.json says #{by_label[label]}" unless by_label[label] == ip
 end
 
-unmon.each_key { |l| fails << "5. stale policy unmonitored_by_node_exporter.#{l}: not in hosts.json" unless by_label.key?(l) }
+unmonitored_by_node_exporter.each_key { |l| fails << "5. stale policy unmonitored_by_node_exporter.#{l}: not in hosts.json" unless by_label.key?(l) }
 apply_only.each_key { |l| fails << "5. stale policy apply_only.#{l}: not in hosts.json" unless by_label.key?(l) }
 (policy.keys - %w[_comment unmonitored_by_node_exporter apply_only]).each do |k|
   fails << "5. unknown policy key #{k} (prometheus_only and prometheus_job_label_aliases went with rules 2 and 3)"
 end
 
-puts "host-config consistency: hosts.json=#{hosts.size} fleet-ips=#{fleet_ips.size} policy-exceptions=#{unmon.size + apply_only.size}"
+puts "host-config consistency: hosts.json=#{hosts.size} fleet-ips=#{fleet_ips.size} policy-exceptions=#{unmonitored_by_node_exporter.size + apply_only.size}"
 if fails.empty?
   puts "OK: hosts.json and host-profile FLEET agree (modulo config/host-policy.json)."
   exit 0

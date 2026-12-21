@@ -120,11 +120,65 @@ FleetTest.check("T4-11 the repository passes the audit with pve/ excluded, and n
   ok && !without && unreachable.include?("lxc-samba")
 end
 
+# Each case below adds one file to the synthetic tree; [ok, unreachable, output].
+def audit_with(files, *args, env: {})
+  Dir.mktmpdir("fleet-audit") do |dir|
+    tree(dir)
+    files.each { |rel, text| write(dir, rel, text) }
+    out, err, st = Open3.capture3(env, RbConfig.ruby, "#{FleetTest::ROOT}/#{AUDIT}", "--root", dir, *args)
+    [st.success?, out[/unreachable\s+: \d+ \(([^)]*)\)/, 1].to_s.split(", "), out + err]
+  end
+end
+FleetTest.check("audit reads recipes as UTF-8 whatever the caller's locale (LC_ALL=C)") do
+  ok, _, output = audit_with({ "cookbooks/cb-entry/default.rb" => "# 日本語のコメント\n" }, env: { "LC_ALL" => "C", "LANG" => "C" })
+  puts output.lines.first(3).map { |l| "     #{l}" }.join unless ok
+  ok
+end
+FleetTest.check("audit counts a per-OS split cookbook (darwin.rb and linux.rb, no default.rb) that nothing includes") do
+  ok, unreachable, = audit_with({ "cookbooks/cb-split/darwin.rb" => "\n", "cookbooks/cb-split/linux.rb" => "\n" })
+  !ok && unreachable == ["cb-split"]
+end
+FleetTest.check("audit: an include inside a def ... end body is not an edge") do
+  ok, unreachable, = audit_with({ "cookbooks/cb-helper/default.rb" => "\n",
+                                  "cookbooks/functions/default.rb" => "def helper\n  include_cookbook \"cb-helper\"\nend\n" })
+  !ok && unreachable == ["cb-helper"]
+end
+FleetTest.check("audit: a stale include (its target recipe does not exist) fails, though its cookbook name is reached") do
+  ok, unreachable, output = audit_with({ "cookbooks/cb-gone/linux.rb" => "\n", "cookbooks/cb-gone/darwin.rb" => "\n",
+                                         "roles/role-a/default.rb" => "include_cookbook \"cb-role\"\ninclude_cookbook \"cb-gone\"\n" })
+  !ok && unreachable.empty? && output.include?("roles/role-a/default.rb: include_cookbook \"cb-gone\" -> cookbooks/cb-gone/default.rb does not exist")
+end
+FleetTest.check("audit: a recipe that reads cookbooks/X/files or ../X/files keeps X reachable") do
+  ok, = audit_with({ "cookbooks/cb-store/default.rb" => "\n", "cookbooks/cb-sibling/default.rb" => "\n",
+                     "converge.rb" => "include_recipe \"cookbooks/cb-engine/default\"\nFile.read(\"cookbooks/cb-store/files/x\")\n",
+                     "cookbooks/cb-engine/default.rb" => "File.read(File.join(__dir__, \"../cb-sibling/files/y\"))\n" })
+  ok
+end
+FleetTest.check("audit: a stale include inside a CI test recipe heredoc fails") do
+  wf = "      run: |\n        cat > t.rb << 'EOF'\n        include_cookbook \"cb-gone\"\n        EOF\n"
+  ok, _, output = audit_with({ ".github/workflows/w.yml" => wf })
+  !ok && output.include?(".github/workflows/w.yml:3: include_cookbook \"cb-gone\" -> cookbooks/cb-gone/default.rb does not exist")
+end
+FleetTest.check("audit: a recipe heredoc in a form the CI-recipe scan does not read fails") do
+  wf = "      run: |\n        cat <<'EOF' > t.rb\n        include_cookbook \"cb-entry\"\n        EOF\n"
+  ok, _, output = audit_with({ ".github/workflows/w.yml" => wf })
+  !ok && output.include?(".github/workflows/w.yml:2: unsupported recipe heredoc form")
+end
+
 FleetTest.positive_controls(__FILE__, [
   ["drop the role roots", AUDIT, "(exclude_pve ? [] : Dir[\"pve/*.rb\"].sort) + ROLE_ROOTS)", "(exclude_pve ? [] : Dir[\"pve/*.rb\"].sort))"],
   ["treat every roles/*/default.rb as a root", AUDIT, "ROLE_ROOTS = Dir[\"roles/*/role.json\"].sort.map { |f| File.join(File.dirname(f), \"default.rb\") }",
    "ROLE_ROOTS = Dir[\"roles/*/default.rb\"].sort"],
   ["drop the converge.rb root", AUDIT, "\"claude-cloud.rb\", \"converge.rb\"]", "\"claude-cloud.rb\"]"],
   ["ignore --exclude-entries", AUDIT, "(exclude_pve ? [] : Dir[\"pve/*.rb\"].sort)", "Dir[\"pve/*.rb\"].sort"],
+  ["read recipes in the caller's locale", AUDIT, "Encoding.default_external = Encoding::UTF_8\n", ""],
+  ["count only cookbooks with a default.rb", AUDIT, ".select { |d| File.directory?(d) && !Dir[\"\#{d}/*.rb\"].empty? }",
+   ".select { |d| File.file?(\"\#{d}/default.rb\") }"],
+  ["follow includes inside method bodies", AUDIT, "next unless method_body_indents.empty?", "next if false"],
+  ["drop stale includes", AUDIT, "missing_targets << \"\#{include_as_written} -> \#{path} does not exist\" if", "nil if"],
+  ["ignore file-store references", AUDIT, "file_store_cookbooks(line).each { |cb| reached_cookbooks << cb }", "nil"],
+  ["skip CI test recipes", AUDIT, "ci_stale << \"\#{rel}:\#{ln}: include_cookbook", "nil && ci_stale << \"\#{rel}:\#{ln}: include_cookbook"],
+  ["skip a recipe heredoc in another form", AUDIT, "elsif raw =~ /<<.*\\.rb\\b|\\.rb\\b.*<</", "elsif false"],
+  ["read include_recipe paths without appending .rb", AUDIT, "path.end_with?(\".rb\") ? path : \"\#{path}.rb\"", "path"],
 ])
 FleetTest.finish

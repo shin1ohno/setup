@@ -84,6 +84,73 @@ ENTRY_COOKBOOK_ROLES = {
   "awscli" => nil, "ssh-keys" => nil, "lxc-systemd-hardening-fix" => nil, "gate-report" => nil,
 }.freeze
 
+HELP = <<~TEXT
+  Fleet resolver front end, over the fleet inventory and the role files
+  (roles/*/role.json). Every command but diff takes the inventory from
+    --pinned            the version fleet/pin.json (--pin FILE) names, from SSM (aws,
+                        30 s limit); refused unless its digest, byte length and schema
+                        equal the pin's. The default when no source is given
+    --inventory <file>  an envelope or a plain body; no network
+
+  Scrape targets (Linear SH1-487), as the CT 111 render computes them from the push set:
+    where <service>                 providers of a service
+    targets <service> [--file-sd]   scrape targets (file_sd JSON with --file-sd)
+    check-scrape                    push-set hosts no scrape job covers; exit 1 if any
+    --prometheus, --policy, --alerts-dir and --roles-dir default to this repo.
+
+  Machines and roles (role split, plan section 5.1 C1):
+    table             managed machines: kind, state, ring, converge mode, ip, roles in
+                      converge order
+    slice <key>       the machine's slice as canonical JSON (lib/fleet/slice.rb); null
+                      when planned
+    check-identity    every `ip` of host-profile's fleet table (the es-* nodes) equals
+                      the machine's ip in the inventory; names only, exit 1 on a
+                      difference
+    check-mirror [--push-set F] [--entries-dir D]
+                      the inventory against today's binding; exit 1 on any difference:
+                      - the push set equals the hosts.json rows (ip, ct_id, canary);
+                      - each entry recipe's explicit roles, lxc_entry tags and inputs
+                        equal the machine's. The recipe is read statically: top-level
+                        lines only, comment lines and method bodies skipped. Its
+                        top-level cookbooks map to roles by ENTRY_COOKBOOK_ROLES (in
+                        this file); a dependency included beside the service cookbook
+                        maps to no role, and an unknown cookbook is reported, never
+                        guessed;
+                      - each instance parameter of the machine's roles whose node path
+                        is <hash>.<key> equals the entry's literal <hash>: { <key>: v }
+                        (a string, true, false or an integer); without one, the role
+                        default; without that, an optional parameter must be absent from
+                        the slice (the cookbook's own default applies on both paths) and
+                        a required one must equal the cookbook default the recipe falls
+                        back to (`node.dig(:<hash>, :<key>) || <literal>` in cookbooks/).
+                        A value or fallback that cannot be read is reported, not skipped;
+                      - for a shim (an entry that calls fleet_legacy_entry), the roles and
+                        parameters of the slice it passes.
+    compare-shim [<key>...] [--push-set F] [--entries-dir D]
+                      for each key, or for every machine that has a hosts.json row: the
+                      slice from the inventory against the slice its shim passes (roles
+                      with their order, every parameter, derived ones included, and the
+                      facts the shim gives; a fact the shim leaves out is not compared).
+                      The shim is evaluated, not parsed, under a stub fleet_legacy_entry
+                      that offers only what a shim may use, with node[:profile] filled
+                      from host-profile's table for the key (matched by hostname_override
+                      or key, and aliases), so a fact it takes at run time is compared
+                      too. Prints names only (check-mirror prints the values); exit 1 on
+                      any difference. bin/fleet-pin runs it before a pin, and it is the
+                      gate before a machine's row is deleted (phase 5, G1)
+    diff --from <file> --to <file>
+                      per machine: roles and parameters, hostnames, ip, converge, state,
+                      ring; push set and canary. --names: which fields change, without
+                      any value, and without the push set and canary lines, which would
+                      show converge and ring values
+
+  Until phase 6, table, where, targets and check-scrape also take the phase 2 sources:
+  --registry <file> or --ssm (/host-registry/devices), with --push-set <hosts.json>
+  (default: the orchestrator's); --push-set is refused beside an inventory, which
+  has its own push set. Nothing on the fleet reads those any more for scraping. The
+  ignored-entry count goes to stderr so stdout stays machine-readable.
+TEXT
+
 opts = {
   push_set: "#{REPO}/cookbooks/auto-mitamae-orchestrator/files/hosts.json",
   roles_dir: "#{REPO}/roles",
@@ -115,6 +182,8 @@ parser = OptionParser.new do |o|
   o.on("--policy FILE") { |v| opts[:policy] = v }
   o.on("--alerts-dir DIR") { |v| opts[:alerts_dir] = v }
   o.on("--file-sd") { opts[:file_sd] = true }
+  o.separator ""
+  o.separator HELP
 end
 args = parser.parse(ARGV)
 cmd = args.shift
@@ -189,7 +258,7 @@ end
 # [{node path => [expected value, slice value]}, problems]
 def entry_params(text, idx, slice, cookbooks_dir)
   text = text.lines.reject { |l| l =~ /\A\s*#/ }.join
-  out = {}
+  want_and_have_by_node_path = {}
   unreadable = []
   slice["roles"].each do |r|
     ((idx[r["name"]] || {})["params"] || {}).each_value do |pd|
@@ -215,10 +284,10 @@ def entry_params(text, idx, slice, cookbooks_dir)
                end
                fallback
              end
-      out[pd["node"]] = [want, slice["params"][pd["node"]]]
+      want_and_have_by_node_path[pd["node"]] = [want, slice["params"][pd["node"]]]
     end
   end
-  [out, unreadable]
+  [want_and_have_by_node_path, unreadable]
 end
 
 # The entry's literal for <hash>.<key>: [json literal or nil, problem or nil].
