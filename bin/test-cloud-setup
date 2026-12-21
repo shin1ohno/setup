@@ -66,6 +66,16 @@ elif 'rev-parse' in args: print('fixture-commit')
         self.run_entry(ok=False)
         self.assertFalse((self.root / "actions").exists())
 
+    def test_option_revision_prints_usage_and_changes_nothing(self):
+        result = subprocess.run(["bash", str(SCRIPT), "--help"], env=self.env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("usage: bin/setup-claude-cloud [REVISION]", result.stderr)
+        self.assertIn("refuses a checkout whose origin is another repository", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(self.log.exists())
+        self.assertFalse((self.root / "actions").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

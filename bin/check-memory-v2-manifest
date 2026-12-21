@@ -1,60 +1,57 @@
 #!/usr/bin/env bash
-# Guardrail for the memory-v2 distribution units (ADR 0010).
-#
-# For each unit under cookbooks/lxc-es-memory/files/{memory-mcp,memory-keeper}:
-#   1. MANIFEST lists every runtime file in the directory (every *.py that is
-#      not a test_*.py, every prompts/*.md) — a new module that is committed
-#      but not listed is exactly the #895 merge_rules.py failure (keeper
-#      ModuleNotFoundError on every tick for 4 days).
-#   2. every MANIFEST entry exists.
-#   3. ARTIFACT INSTALL: copy ONLY the MANIFEST files into an empty directory —
-#      the same file set the cookbook deploys — and import every module from
-#      there with `python3 -I` (no user site, no PYTHONPATH, cwd inserted
-#      explicitly). The interpreter's own stdlib/site-packages remain, so the
-#      guarantee is "the source tree can no longer accidentally complete a
-#      missing file", not a fully sealed environment. memory-keeper is stdlib-only, so
-#      this runs with the system python3; memory-mcp needs its
-#      requirements-v2.txt wheels, which the caller provides via
-#      MEMORY_MCP_PYTHON (a venv python with those wheels installed) — when it
-#      is unset the mcp import step is SKIPPED and reported as such.
-#   4. the keeper's own unit tests run against the INSTALLED copy.
-#
-# Usage: bin/check-memory-v2-manifest [BASE]     # exit 1 on any failure
-#        BASE defaults to the pinned shin1ohno/ai-memory checkout
-#        MEMORY_MCP_PYTHON=.venv/bin/python bin/check-memory-v2-manifest
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BASE="$(cd "${1:-$("$REPO/bin/ai-memory-checkout")}" && pwd)"
+usage() {
+  cat <<'USAGE'
+usage: bin/check-memory-v2-manifest [BASE]
+       MEMORY_MCP_PYTHON=.venv/bin/python bin/check-memory-v2-manifest
+
+Guards the memory-v2 distribution units (ADR 0010) in the ai-memory tree BASE
+(default: the pinned checkout that bin/ai-memory-checkout prints). For each of
+memory-mcp and memory-keeper:
+ 1. every file in the unit directory is MANIFEST, a test, or listed in MANIFEST;
+    the cookbook deploys only listed files;
+ 2. every MANIFEST entry exists and has a shape the cookbook can deploy: a
+    top-level *.py, or prompts/*.md for memory-keeper only. A symlink entry
+    fails, because the copy would take its target from outside the unit;
+ 3. only the MANIFEST files, copied into an empty directory, import with
+    python3 -I and the install directory first on sys.path, as the units run.
+    memory-mcp needs MEMORY_MCP_PYTHON, a python with its requirements-v2.txt
+    wheels; without it that import is skipped. server.py reaches ES at import
+    time, so it is byte-compiled and only its third-party import lines run;
+ 4. memory-keeper's unit tests pass against the installed copy.
+Then session-search at the pin in SESSION_SEARCH_PIN_FILE must vendor
+session_redact.py and session_codex.py byte for byte equal to BASE's; a missing
+copy fails. A Rust-era pin's artifact must pass BASE's conformance corpora. The
+corpora and the checker come from BASE and this repository, never from code in
+the session-search pin. When all of that passed, BASE's static server suites run
+(CHECK_MEMORY_V2_SKIP_STATIC_SUITES=1 skips them and the keeper tests).
+Prints PASS, SKIP or FAIL per check; exit 1 when any check fails.
+USAGE
+}
+BASE="$(cd "${1:-$("$REPO/bin/ai-memory-checkout")}" && pwd)" || { status=$?; usage >&2; exit "$status"; }
 fail=0
 T=$(mktemp -d "${TMPDIR:-/tmp}/memory-v2-artifact.XXXXXX"); trap 'rm -rf "$T"' EXIT
 
-# Normalize the same way the cookbook's placement does (`manifest` in
-# cookbooks/lxc-es-memory/default.rb) — otherwise a
-# MANIFEST line the cookbook accepts (" scoring.py ", trailing CR) can
-# mismatch the checker's own file-exists / shape checks (review D5).
-manifest_entries() { grep -vE '^\s*(#|$)' "$BASE/$1/MANIFEST" | sed 's/\r$//; s/^[[:space:]]*//; s/[[:space:]]*$//'; }
+cookbook_manifest_entries() { grep -vE '^\s*(#|$)' "$BASE/$1/MANIFEST" | sed 's/\r$//; s/^[[:space:]]*//; s/[[:space:]]*$//'; }
+
+IMPORT_TIME_ES_BOOTSTRAP_MODULE=server
+DISCARD_PORT_ES_URL=http://127.0.0.1:9
+IMPORT_FROM_INSTALL_DIR_LIKE_A_UNIT='import importlib,os,sys; sys.path.insert(0, os.getcwd()); [importlib.import_module(m) for m in sys.argv[1:]]'
+
+export_import_time_env_placeholders() {
+  export VOYAGE_API_KEY="${VOYAGE_API_KEY:-artifact-check-placeholder}"
+  export ES_URL="${ES_URL:-$DISCARD_PORT_ES_URL}"
+  export ES_PASSWORD="${ES_PASSWORD:-artifact-check-placeholder}"
+}
 
 for unit in memory-mcp memory-keeper; do
   echo "== $unit"
   dir="$BASE/$unit"
-  # 1. EVERY file in the unit directory is either a listed runtime file, a
-  #    test (test_*.py, CI-only), or the MANIFEST itself. Any other file —
-  #    data, templates, nested modules, symlinks — FAILS: the cookbook does
-  #    not deploy it and this unit's shape does not allow it (review F3).
   while IFS= read -r f; do
     case "$f" in MANIFEST|test_*.py|conformance/session_redact_r*.jsonl|conformance/session_codex_v*.jsonl|conformance/gen_vectors.py) continue ;; esac
     grep -qxF "$f" "$dir/MANIFEST" || { echo "FAIL  $unit: $f exists but is not in MANIFEST (would not be deployed)"; fail=1; }
   done < <(cd "$dir" && find . -mindepth 1 \( -type f -o -type l \) | sed 's#^\./##' | sort)
-  # 2. every listed file exists AND has a shape the cookbook can deploy: a
-  #    top-level *.py for both units, plus prompts/*.md ONLY for memory-keeper
-  #    — its recipe creates keeper_dir/prompts before the MANIFEST loop;
-  #    memory-mcp's loop has no such directory resource, so a prompts/*.md
-  #    entry there would pass this check and then fail on the LXC with
-  #    `cp: No such file or directory` (review D1). A deeper path than either
-  #    shape would pass a copy-based check and fail the same way (review F2).
-  #    A symlink entry is also rejected here: `-f` follows the link and `cp`
-  #    copies the link's target content, so a symlink can smuggle in a file
-  #    outside the unit's own directory (review D3).
   while IFS= read -r f; do
     [[ -f "$dir/$f" ]] || { echo "FAIL  $unit: MANIFEST lists $f but it does not exist"; fail=1; }
     [[ -L "$dir/$f" ]] && { echo "FAIL  $unit: MANIFEST entry $f is a symlink — not a plain file the cookbook can deploy"; fail=1; }
@@ -63,39 +60,22 @@ for unit in memory-mcp memory-keeper; do
     [[ "$unit" == memory-keeper && "$f" =~ ^prompts/[A-Za-z0-9_-]+\.md$ ]] && shape_ok=1
     [[ $shape_ok -eq 1 ]] \
       || { echo "FAIL  $unit: MANIFEST entry $f is not a shape this unit's cookbook recipe creates a directory for (top-level .py; prompts/*.md only for memory-keeper)"; fail=1; }
-  done < <(manifest_entries "$unit")
-  # 3. artifact install into an empty dir
+  done < <(cookbook_manifest_entries "$unit")
   inst="$T/$unit"; mkdir -p "$inst"
   while IFS= read -r f; do
     mkdir -p "$inst/$(dirname "$f")"; cp "$dir/$f" "$inst/$f"
-  done < <(manifest_entries "$unit")
-  mods=$(manifest_entries "$unit" | grep -E '^[^/]+\.py$' | sed 's/\.py$//' | tr '\n' ' ')
-  # server.py runs `asyncio.run(be.ensure_indices())` at IMPORT time (ES
-  # bootstrap coupled to module load), so a hermetic import would try to reach
-  # ES. It is byte-compiled AND its third-party import lines (mcp / starlette /
-  # httpx / uvicorn) are executed against the real wheels — the mcp 2.x
-  # `mcp.server.fastmcp` removal that crash-looped the unit in 2026-08 is
-  # exactly an import-line failure (review F7). The four leaf modules import
-  # for real. Decoupling the bootstrap into the lifespan is the next step.
+  done < <(cookbook_manifest_entries "$unit")
+  mods=$(cookbook_manifest_entries "$unit" | grep -E '^[^/]+\.py$' | sed 's/\.py$//' | tr '\n' ' ')
   compile_only=""
-  if [[ "$unit" == memory-mcp ]]; then compile_only="server"; mods=$(tr ' ' '\n' <<<"$mods" | grep -vx server | tr '\n' ' '); fi
+  if [[ "$unit" == memory-mcp ]]; then compile_only="$IMPORT_TIME_ES_BOOTSTRAP_MODULE"; mods=$(tr ' ' '\n' <<<"$mods" | grep -vx "$IMPORT_TIME_ES_BOOTSTRAP_MODULE" | tr '\n' ' '); fi
   py=python3
   if [[ "$unit" == memory-mcp ]]; then
     if [[ -n "${MEMORY_MCP_PYTHON:-}" ]]; then py="$(cd "$(dirname "$MEMORY_MCP_PYTHON")" && pwd)/$(basename "$MEMORY_MCP_PYTHON")"; else
       echo "SKIP  $unit: import check needs requirements-v2.txt wheels — set MEMORY_MCP_PYTHON"; py=""; fi
   fi
-  # Import-time REQUIRED env (os.environ["..."] at module top level). The systemd
-  # units get these from the generated env file; the artifact check supplies
-  # placeholders — it proves the file set is complete and importable, it does
-  # not talk to ES or Voyage.
-  export VOYAGE_API_KEY="${VOYAGE_API_KEY:-artifact-check-placeholder}"
-  export ES_URL="${ES_URL:-http://127.0.0.1:9}"          # port 9 = discard; nothing connects at import
-  export ES_PASSWORD="${ES_PASSWORD:-artifact-check-placeholder}"
+  export_import_time_env_placeholders
   if [[ -n "$py" ]]; then
-    # -I isolates (no user site, no env) and drops cwd from sys.path; the units
-    # run as `python3 /opt/.../<module>.py`, which puts the install dir first on
-    # sys.path — insert cwd explicitly to match that and nothing else.
-    if (cd "$inst" && "$py" -I -c "import importlib,os,sys; sys.path.insert(0, os.getcwd()); [importlib.import_module(m) for m in sys.argv[1:]]" $mods 2>"$T/$unit.err") \
+    if (cd "$inst" && "$py" -I -c "$IMPORT_FROM_INSTALL_DIR_LIKE_A_UNIT" $mods 2>"$T/$unit.err") \
        && { [[ -z "$compile_only" ]] || (cd "$inst" && "$py" -I -m py_compile "$compile_only.py" 2>>"$T/$unit.err"); } \
        && { [[ -z "$compile_only" ]] || (cd "$inst" && grep -hE '^(from|import) (mcp|starlette|httpx|uvicorn)\b' "$compile_only.py" | "$py" -I - 2>>"$T/$unit.err"); }; then
       echo "PASS  $unit: installed artifact imports cleanly ($mods)${compile_only:+; $compile_only.py byte-compiles + its mcp/starlette import lines resolve against the wheels (import-time ES bootstrap keeps the module itself un-importable here, ADR 0010)}"
@@ -103,7 +83,6 @@ for unit in memory-mcp memory-keeper; do
       echo "FAIL  $unit: import from the installed artifact failed:"; sed 's/^/      /' "$T/$unit.err"; fail=1
     fi
   fi
-  # 4. unit tests against the installed copy
   if [[ "$unit" == memory-keeper && "${CHECK_MEMORY_V2_SKIP_STATIC_SUITES:-0}" != "1" ]]; then
     if (cd "$inst" && cp "$dir"/test_*.py . && python3 -I test_merge_rules.py >"$T/keeper-tests.log" 2>&1); then
       echo "PASS  $unit: test_merge_rules.py against the installed copy"
@@ -112,13 +91,6 @@ for unit in memory-mcp memory-keeper; do
     fi
   fi
 done
-# 5. The session redactor and the codex adapter have ONE source (memory-mcp/,
-#    design spec §6.2). shin1ohno/session-search vendors copies, deployed inside
-#    the ccs package (ADR 0014); at the pin they must be byte-identical to the
-#    server's, or the client masks with one ruleset while the server re-scans
-#    with another and every mismatch becomes a 422 (or worse, a secret the client
-#    no longer masks). Equal OIDs are equal bytes. A copy that is missing or
-#    cannot be fetched is a failure: nothing here passes vacuously.
 source "$REPO/bin/lib/session-search-era.sh"
 source "$REPO/bin/lib/session-search-artifact.sh"
 ss_pin_file="${SESSION_SEARCH_PIN_FILE:-$REPO/cookbooks/session-search/session-search.pin}"
@@ -151,12 +123,11 @@ else
   elif [[ "$ss_pin_era" == python ]]; then
     ss_python_tree "$ss_co" "$ss_pin" "$BASE/memory-mcp" || fail=1
   else
-    # BASE remains the caller-selected authoritative server tree. The checker
-    # is the setup policy, independent of executable code in the pin's tree.
+    authoritative_server="$BASE/memory-mcp"
     for suite in redact codex; do
       case "$suite" in redact) corpus=session_redact_r1.jsonl ;; codex) corpus=session_codex_v1.jsonl ;; esac
       expected=$(ss_git -C "$ss_co" rev-parse "$ss_pin:vendor/memory-mcp/conformance/$corpus" || true)
-      if [[ -z "$expected" || "$expected" != "$(ss_git hash-object --no-filters "$BASE/memory-mcp/conformance/$corpus")" ]]; then
+      if [[ -z "$expected" || "$expected" != "$(ss_git hash-object --no-filters "$authoritative_server/conformance/$corpus")" ]]; then
         echo "FAIL  $suite: pinned corpus differs from server"; fail=1
       fi
     done
@@ -169,15 +140,15 @@ else
     if ss_artifact "$ss_pin" "$ss_target" "$T/ccs"; then
       for suite in redact codex; do
         case "$suite" in redact) corpus=session_redact_r1.jsonl ;; codex) corpus=session_codex_v1.jsonl ;; esac
-        if ! "$T/ccs" _conformance "$suite" < "$BASE/memory-mcp/conformance/$corpus"; then
+        if ! "$T/ccs" _conformance "$suite" < "$authoritative_server/conformance/$corpus"; then
           echo "FAIL  $suite: artifact conformance failed"; fail=1
         fi
       done
-      if "$T/ccs" _conformance redact --emit < "$BASE/memory-mcp/conformance/session_redact_r1.jsonl" > "$T/emit.jsonl"; then
-        python3 -B -I "$REPO/bin/lib/session-search-conformance.py" --server "$BASE/memory-mcp" --emit "$T/emit.jsonl" || fail=1
+      if "$T/ccs" _conformance redact --emit < "$authoritative_server/conformance/session_redact_r1.jsonl" > "$T/emit.jsonl"; then
+        python3 -B -I "$REPO/bin/lib/session-search-conformance.py" --server "$authoritative_server" --emit "$T/emit.jsonl" || fail=1
       else echo 'FAIL  redact: artifact conformance emit failed'; fail=1; fi
       if "$T/ccs" _buildinfo > "$T/buildinfo.json"; then
-        python3 -B -I - "$BASE/memory-mcp" "$T/buildinfo.json" "$ss_pin" "$ss_target" <<'PY' || fail=1
+        python3 -B -I - "$authoritative_server" "$T/buildinfo.json" "$ss_pin" "$ss_target" <<'PY' || fail=1
 import importlib.util, json, pathlib, sys
 spec = importlib.util.spec_from_file_location("redactor", pathlib.Path(sys.argv[1]) / "session_redact.py")
 sr = importlib.util.module_from_spec(spec); spec.loader.exec_module(sr)
@@ -190,11 +161,7 @@ PY
     else fail=1; fi
   fi
 fi
-# A rejected distribution cannot pass; avoid re-running the full server
-# corpus after an earlier mandatory check has already failed.
 [[ $fail -eq 0 ]] || { echo 'FAIL: distribution checks failed above'; exit 1; }
-# S0 corpora are test artifacts, never MANIFEST runtime files. Older pinned
-# server trees predate them; a partial import must not silently skip a suite.
 if [[ "${CHECK_MEMORY_V2_SKIP_STATIC_SUITES:-0}" == "1" ]]; then
   echo "SKIP  session_redact/session_codex static server conformance suites"
 elif [[ -d "$BASE/memory-mcp/conformance" ]]; then
