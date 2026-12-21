@@ -988,6 +988,39 @@ jobs:
     - name: session-search deploy-pinned.sh hermetic test
       run: cookbooks/session-search/test/test-deploy-pinned.sh
 
+    - name: amdgpu-dpm script scenarios and udev rule verification
+      run: |
+        # cookbooks/amdgpu-dpm/files/amdgpu-dpm.sh against a fake sysfs tree
+        # (no card, card1=auto/card2=low, card1=low/card2=auto, i915 untouched,
+        # connector ignored, idempotence, invalid level rejected for apply and
+        # check), plus udevadm verify on the rendered 80-amdgpu-dpm.rules and
+        # mitamae dry-run validation of node[:amdgpu_dpm][:level].
+        set -euo pipefail
+        bash cookbooks/amdgpu-dpm/test/test-amdgpu-dpm.sh
+        tmp="$(mktemp -d)"
+        trap 'rm -r "$tmp"' EXIT
+        ruby -e '
+          out = ARGV[1]
+          node = { amdgpu_dpm: {}, setup: { root: "/tmp/s", user: "u", group: "g" } }
+          define_method(:node) { node }
+          def directory(*); end
+          def execute(*); end
+          define_method(:file) { |path, &blk|
+            c = Class.new { attr_reader :text; def owner(*); end; def group(*); end; def mode(*); end; def content(v); @text = v; end }.new
+            c.instance_eval(&blk)
+            File.write(out, c.text) if path.end_with?("80-amdgpu-dpm.rules")
+          }
+          eval(File.read(ARGV[0]), binding, ARGV[0])
+        ' cookbooks/amdgpu-dpm/default.rb "$tmp/80-amdgpu-dpm.rules"
+        udevadm verify "$tmp/80-amdgpu-dpm.rules"
+        COOKBOOK=amdgpu-dpm ./bin/mitamae local test-cookbook.rb --dry-run > /dev/null
+        printf '{"amdgpu_dpm":{"level":"medium"}}\n' > "$tmp/bad.json"
+        if COOKBOOK=amdgpu-dpm ./bin/mitamae local test-cookbook.rb --dry-run -j "$tmp/bad.json" > "$tmp/bad.out" 2>&1; then
+          echo "expected invalid node[:amdgpu_dpm][:level] to fail" >&2
+          exit 1
+        fi
+        grep -q "node\[:amdgpu_dpm\]\[:level\] must be auto, low or high" "$tmp/bad.out"
+
   apt-upgrades:
     # Split out of syntax-check, where this step took 164 s of 401 s, so the
     # two required jobs run in parallel. Same checkout, Ruby and step.

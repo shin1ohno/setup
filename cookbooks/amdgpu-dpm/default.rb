@@ -16,9 +16,10 @@
 # host without an amdgpu GPU gets an inert rule file and no sysfs write.
 #
 # `low` stays usable: the card still drives a console monitor for boot
-# trouble; it only stops raising its clocks. Override per host with
-# node[:amdgpu_dpm][:level] (auto | low | high); `auto` restores the kernel
-# default behaviour while keeping the rule in place.
+# trouble; it only stops raising its clocks. Overridable with `mitamae -j`
+# via node[:amdgpu_dpm][:level] (auto | low | high); inventory-based
+# per-host values need a parameter in roles/pve-hypervisor/role.json.
+# `auto` restores the kernel default behaviour while keeping the rule in place.
 #
 # Linux-only (udev, sysfs): cookbooks/amdgpu-dpm/platform.
 

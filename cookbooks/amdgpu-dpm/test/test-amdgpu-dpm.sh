@@ -41,5 +41,12 @@ bash "$script" check low || fail "check after apply"
 # Idempotent: a second apply prints nothing.
 [ -z "$(bash "$script" apply low)" ] || fail "second apply wrote"
 
+# First card matches, second card diverges: check must still fail.
+printf 'auto\n' > "$root/devices/0000:06:00.0/power_dpm_force_performance_level"
+bash "$script" check low && fail "check passed with card1=low card2=auto"
+
 bash "$script" apply medium 2>/dev/null && fail "accepted an unknown level"
+rc=0
+bash "$script" check medium 2>/dev/null || rc=$?
+[ "$rc" -eq 2 ] || fail "check medium exited $rc, expected 2"
 echo "amdgpu-dpm: all tests passed"
