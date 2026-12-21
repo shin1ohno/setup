@@ -4,8 +4,9 @@
 # one drop-in, /etc/ssh/sshd_config.d/10-setup-hardening.conf. lib/dropin.rb
 # renders it and gives each setting's reason; files/install-dropin.sh puts it
 # in place only once `sshd -t` accepts it alone and with the rest of the
-# configuration and `sshd -T` reports its values, puts the old file back
-# otherwise, and reloads sshd (open sessions stay).
+# configuration and `sshd -T` reports its values, and reloads sshd (open
+# sessions stay). When a check or the reload fails it puts the old file back,
+# so the guard below lets the next converge try again.
 #
 # Linux only (the platform marker). It changes nothing for Tailscale SSH, which
 # tailscaled serves itself to tailnet peers on a host with `tailscale set

@@ -12,10 +12,13 @@
 #      away, if there was none) and sshd is not reloaded.
 #   3. sshd reloads (try-reload-or-restart, which leaves a stopped sshd
 #      stopped). A reload keeps every open session; ssh.service's own
-#      ExecReload runs sshd -t first as well.
+#      ExecReload runs sshd -t first as well. If the reload fails, DEST goes
+#      back as in step 2: the running sshd still has the old settings, and a
+#      DEST that matched the staged file would make the converge's guard skip
+#      every later attempt, leaving password login on.
 # DEST is replaced by rename, so an sshd starting meanwhile reads the old file
 # or the new one, never a partial one. Exits non-zero, with the reason on
-# stderr, whenever it does not reach step 3.
+# stderr, whenever the reload has not succeeded.
 #
 # Runs as root. SSHD (default /usr/sbin/sshd), SSHD_CONFIG (default
 # /etc/ssh/sshd_config) and SSHD_HOSTKEY (a host key for every sshd call; the
@@ -86,5 +89,10 @@ fi
 
 unit=ssh.service
 systemctl cat "$unit" > /dev/null 2>&1 || unit=sshd.service
-systemctl try-reload-or-restart "$unit"
+if ! out=$(systemctl try-reload-or-restart "$unit" 2>&1); then
+  restore
+  printf 'install-dropin: reloading %s failed:\n%s\ninstall-dropin: %s put back as it was; the next converge tries again.\n' \
+    "$unit" "$out" "$dest" >&2
+  exit 1
+fi
 echo "install-dropin: $dest in place; $unit reloaded."

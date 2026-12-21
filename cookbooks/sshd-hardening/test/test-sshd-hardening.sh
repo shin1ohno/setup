@@ -11,8 +11,10 @@
 #      installs and reloads sshd when all is well; refuses a drop-in sshd
 #      rejects, an earlier broken drop-in and an earlier one that overrides
 #      it, each time leaving the old drop-in byte for byte (or none, if there
-#      was none) and not reloading; reloads sshd.service where ssh.service
-#      does not exist
+#      was none) and not reloading; when the reload itself fails, puts the
+#      old drop-in back (or removes the new one) and fails, so that the next
+#      converge tries again; reloads sshd.service where ssh.service does not
+#      exist
 #   4. an sshd running this configuration (unprivileged, on loopback) lets the
 #      login user in with a key and offers no method but publickey; without
 #      the drop-in it also offers password (negative control)
@@ -132,11 +134,13 @@ stubs=$work/stubs
 privsep=$work/privsep
 mkdir -p "$stubs" "$privsep"
 chmod 0755 "$privsep"
-# systemctl: logs its arguments; `cat ssh.service` fails when NO_SSH_UNIT is set.
+# systemctl: logs its arguments; `cat ssh.service` fails when NO_SSH_UNIT is
+# set, and a reload fails when FAIL_RELOAD is set.
 cat > "$stubs/systemctl" <<'STUB'
 #!/bin/sh
 printf '%s\n' "$*" >> "$SYSTEMCTL_LOG"
 [ "$*" = "cat ssh.service" ] && [ -n "${NO_SSH_UNIT:-}" ] && exit 1
+case $1 in try-reload-or-restart) [ -z "${FAIL_RELOAD:-}" ] || { echo "Job for $2 failed." >&2; exit 1; } ;; esac
 exit 0
 STUB
 chmod +x "$stubs/systemctl"
@@ -222,6 +226,22 @@ grep -q 'missing: passwordauthentication no' "$work/d3/overridden-new/stderr" &&
   pass "3: overridden, no old drop-in: stderr names the value sshd does not use" ||
   fail "3: overridden, no old drop-in: unexpected stderr: $(cat "$work/d3/overridden-new/stderr")"
 check "3: overridden, no old drop-in: no reload" 0 "$(reloads overridden-new)"
+
+fixture reload-fails
+printf '%s\n' "$old_dropin" > "$work/d3/reload-fails/d/10-setup-hardening.conf"
+install_case reload-fails FAIL_RELOAD=1
+check "3: the reload fails: exit status" 1 "$(cat "$work/d3/reload-fails/status")"
+check "3: the reload fails: it was tried once" 1 "$(reloads reload-fails)"
+check "3: the reload fails: the old drop-in is back, byte for byte" "$old_dropin" \
+  "$(cat "$work/d3/reload-fails/d/10-setup-hardening.conf")"
+grep -q 'reloading ssh.service failed' "$work/d3/reload-fails/stderr" &&
+  pass "3: the reload fails: stderr says so" ||
+  fail "3: the reload fails: unexpected stderr: $(cat "$work/d3/reload-fails/stderr")"
+
+fixture reload-fails-new
+install_case reload-fails-new FAIL_RELOAD=1
+check "3: the reload fails, no old drop-in: exit status" 1 "$(cat "$work/d3/reload-fails-new/status")"
+check "3: the reload fails, no old drop-in: none is left" "" "$(ls -A "$work/d3/reload-fails-new/d")"
 
 fixture sshd-unit
 install_case sshd-unit NO_SSH_UNIT=1
