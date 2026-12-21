@@ -32,9 +32,25 @@ shared_skills.each do |skill_name|
   end
 end
 
+# Plan-v2 step S5: the deskstack release also serves the retro skill and its session-retrospective agent
+# (deskstack-release.rb links them when this attribute is set).
+node.reverse_merge!(deskstack: { retro: true })
 include_recipe "chief-of-staff-skill.rb"
 
-%w(retro mcp-auth todo-reconcile todo-collect todo-approve linear-resolve).each do |skill_name|
+# The retro skill comes from deskstack: deskstack-release.rb links ~/.claude/skills/retro to the current
+# release. Its first link sets setup's old copy aside as ~/.claude/skills/retro.setup-<date>, and Claude Code
+# loads every directory under ~/.claude/skills that holds a SKILL.md, so that copy would be a second retro
+# skill. Once the link is in place, the copy's SKILL.md goes. A refused release leaves the old copy serving.
+claude_skills = "#{node[:setup][:home]}/.claude/skills"
+local_ruby_block "deskstack release: retire the retro copy it set aside" do
+  block do
+    if File.symlink?("#{claude_skills}/retro")
+      Dir.glob("#{claude_skills}/retro.setup-*/SKILL.md").each { |path| File.delete(path) }
+    end
+  end
+end
+
+%w(mcp-auth todo-reconcile todo-collect todo-approve linear-resolve).each do |skill_name|
   directory "#{node[:setup][:home]}/.claude/skills/#{skill_name}" do
     owner node[:setup][:user]
     group node[:setup][:group]
