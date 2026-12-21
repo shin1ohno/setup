@@ -8,7 +8,11 @@
 # Bind-mount (set up by Terraform):
 #   - /mnt/data/obsidian-vault (rw, optional — vault 実体が sdc にあるため)
 #
-# RAM 512 MiB / CPU 1. Runs as user (systemd --user timers).
+# Also holds mac-block-tracker (moved from pro-dev with pin version 6), the
+# only machine allowed to rewrite rtx-hnd's MAC block filters.
+#
+# RAM 512 MiB / CPU 1. s3-backup and obsidian-sync run as user (systemd --user
+# timers); mac-block-tracker is a system timer.
 #
 # A shim (role split phase 4): it names the machine's roles, and the engine
 # (lib/fleet/converge.rb) adds the baselines, the parameters and the order. What
@@ -24,7 +28,7 @@ include_recipe "../cookbooks/functions/default"
 
 fleet_legacy_entry(
   machine: "housekeeping",
-  roles: ["s3-backup", "obsidian-sync"],
+  roles: ["s3-backup", "obsidian-sync", "mac-block-tracker"],
   params: {
     # The unattended-upgrades canary (cookbooks/apt-upgrades, owner decision Q9 a):
     # auto here while every other machine is observe. Its first run is started by

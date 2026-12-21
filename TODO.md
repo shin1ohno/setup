@@ -790,9 +790,10 @@
 
 ## mac-block-tracker holds the router's shared admin password and trusts a spoofable psi (Medium)
 
-- **Failure class**: `cookbooks/mac-block-tracker` runs unattended on pro-dev
-  with an IAM key that reads `/rtx-routers/hnd/admin_password`, i.e. full
-  control of rtx-hnd, and it decides what to write from an AirPlay `psi` that
+- **Failure class**: `cookbooks/mac-block-tracker` runs unattended on
+  housekeeping (CT 103; on pro-dev until pin version 6) with an IAM key
+  that reads `/rtx-routers/hnd/admin_password`, i.e. full control of
+  rtx-hnd, and it decides what to write from an AirPlay `psi` that
   any LAN device can claim. The 2026-10-02 adversarial review's three blockers
   (router key left behind on the fallback path, password sent without waiting
   for `Password:`, TOFU host key) are fixed, and the write path now needs the
@@ -801,9 +802,11 @@
   changes its own MAC to a family member's private MAC and answers with ann's
   psi can still get that MAC blocked at night (mail on every move is the only
   signal); (2) the admin password is the router's single shared one, so the
-  key is as strong as full router control; (3) a unit-level failure before
-  the script runs (missing `aws.env`, ExecStart error) is not mailed, only
-  visible as a failed unit.
+  key is as strong as full router control. The former (3), a unit-level
+  failure before the script runs that nobody mailed, is covered by
+  `MacBlockTrackerStopped` in `cookbooks/lxc-monitoring/files/alerts/`, which
+  mails when housekeeping's last successful run is over 30 minutes old or has
+  no metric at all.
 - **Why**: found by the adversarial review of the tracker (items 3, 15, 20);
   out of scope for the first version, which the user wanted live before ann's
   next rotation (about 10-14).
@@ -811,8 +814,25 @@
   user with `administrator=2` (admin without the shared password) by reading
   `login user ?` / `user attribute ?` on the router; if it does, give the
   tracker its own user and key and drop `admin_password` from the IAM policy.
-  For (3), add `OnFailure=` pointing at a oneshot that publishes to
-  home-monitoring-alerts.
+
+## mac-block-tracker move, S4: remove the code that only the move needs, on or after 2026-12-28 (Low)
+
+- **What**: pin version 6 moved mac-block-tracker from pro-dev to housekeeping.
+  Two pieces exist only for the move: `MOVABLE_EARLY` in `lib/fleet/pin.rb`
+  (with its cases in `test/fleet/pin_test.rb` and the mentions in
+  `bin/fleet-pin`'s header), and `cookbooks/mac-block-tracker/uninstall.rb`
+  with the non-holder branch at the top of `default.rb` that includes it.
+- **Why wait**: if the tracker misbehaves on housekeeping during its first 7
+  days, the way back is a revert to pro-dev, which needs both pieces. Remove
+  them on or after 2026-12-28, 7 days after the pin.
+- **First step**: on 2026-12-28 confirm that housekeeping ran the tracker
+  without a lasting failure for the 7 days: no `MacBlockTrackerStopped` mail,
+  and `journalctl -u mac-block-tracker.service --since 2026-12-21` there shows
+  no run of three or more failures in a row. Also confirm on pro-dev that
+  `systemctl list-unit-files 'mac-block-tracker*'` lists nothing and
+  `getent passwd mac-block-tracker` is empty. Then, in one pull request, delete
+  `MOVABLE_EARLY` and its uses and tests, and `uninstall.rb` with its
+  include; the hostname guard stays as a plain `return` for non-holders.
 
 ## bin/converge's doctor gate, sentinel, and dry-run branch have known correctness gaps (Medium)
 
@@ -1572,7 +1592,13 @@ fd97:b085:767d::/64 dev vmbr1  proto ra       <- pre-existing SLAAC
   handling so only vmbr0 carries the /64 while vmbr1 keeps just the default
   route. Verify with `ip -6 route get` returning `src fd97:b085:767d::10`.
 
-## CT 103 (housekeeping) runs, but still has no working job (Medium)
+## CT 103 (housekeeping): its two sync jobs still do nothing (Medium)
+
+**Since pin version 6 (2026-12-21) the CT holds mac-block-tracker**, which
+rewrites rtx-hnd's MAC block filters and has no other machine. Deleting the CT
+is therefore no longer an option; what follows concerns only s3-backup and
+obsidian-sync. A sync that fills the disk would also stop the tracker from
+writing its state, so the bisync guard below matters for the tracker too.
 
 **Started 2026-08-26.** The blocker was `mp0` binding `/mnt/data/obsidian-vault`
 from the host while that directory did not exist, so `lxc.hook.pre-start`
@@ -1612,12 +1638,13 @@ configured -- that accident is the only thing standing in for a guard. Replace
 it with a deliberate one (`--resync` on first run, `--max-delete`) rather than
 just filling in `rclone config`.
 
-**First step**: decide whether this CT still has a job. If the vault now lives
-elsewhere, deleting the CT and both cookbooks is more honest than repairing a
-sync that was never wired up. If it should work, three things are missing and
-all three are needed: the `icloud:` remote (with the bisync guard above), a real
-`s3-backup` config (S3_BUCKET + GPG_RECIPIENT), and an `execute` in
-`cookbooks/s3-backup` that enables its timer the way the obsidian cookbook does.
+**First step**: decide whether the two sync jobs still have a purpose. If the
+vault now lives elsewhere, removing both roles from `pve/lxc-housekeeping.rb`
+and deleting their cookbooks is more honest than repairing a sync that was
+never wired up; the CT stays for mac-block-tracker. If they should work, three
+things are missing and all three are needed: the `icloud:` remote (with the
+bisync guard above), a real `s3-backup` config (S3_BUCKET + GPG_RECIPIENT),
+and an `execute` in `cookbooks/s3-backup` that enables its timer the way the obsidian cookbook does.
 Also reconcile `mp0` with `SOURCE_DIR` -- they currently disagree.
 
 ## wlx313 syslog depends on a DHCP lease that nothing reserves (Medium)
