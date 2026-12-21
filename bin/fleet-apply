@@ -80,14 +80,11 @@ done
 [[ -z "$inventory" || -f "$inventory" ]] || die "no inventory file $inventory"
 [[ "$mode" != bootstrap || "$dry_run" -eq 0 ]] || die "--bootstrap has no dry run: it starts with installing packages"
 
-# Elsewhere the PVE host's own roles would converge on whatever machine this is.
 require_pve_host() {
   command -v pct >/dev/null 2>&1 && [[ -d "$PVE_DIR" ]] || die "run this on the PVE host (no pct or no $PVE_DIR here)"
 }
 require_pve_host
 
-# A ref of its own: the runner fetches and reads origin/main in this checkout
-# under its lock, which this fetch does not take.
 git -C "$REPO" fetch --quiet --no-write-fetch-head --refmap= origin "+refs/heads/main:$MAIN_REF_OUTSIDE_RUNNER_LOCK" \
   || fail "cannot fetch main into $REPO"
 [[ -n "$sha" ]] || sha=$(git -C "$REPO" rev-parse "$MAIN_REF_OUTSIDE_RUNNER_LOCK")
@@ -97,7 +94,6 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/fleet-apply.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 body="$work/inventory.json"
 
-# One byte above the limit shows that a body is too large, without holding it all.
 oversize_probe_bytes=$((MAX_INVENTORY_BYTES + 1)) decoded=0
 if [[ -n "$inventory" ]]; then
   head -c "$oversize_probe_bytes" "$inventory" > "$body"
@@ -109,13 +105,11 @@ else
     || fail "cannot read inventory version $version from SSM (--inventory <file> takes a decoded copy)"
   jq -r '.body' "$work/envelope.json" | base64 -d | gzip -dc | head -c "$oversize_probe_bytes" > "$body" || decoded=$?
 fi
-# The size first: cutting a larger body short fails the pipeline too.
 [[ "$(wc -c < "$body")" -le "$MAX_INVENTORY_BYTES" ]] || die "the inventory is larger than $MAX_INVENTORY_BYTES bytes"
 [[ "$decoded" -eq 0 ]] || fail "inventory version $version does not decode"
 [[ "$(jq -r '.format? // empty' "$body" 2>/dev/null)" != fleet-inventory ]] \
   || die "$inventory is the envelope SSM stores; --inventory takes the decoded body"
 
-# Only from here on is the body trusted.
 read_verified_machine() {
   "$REPO/bin/fleet-verify" --no-identity --sha "$sha" --inventory "$body" >/dev/null || die "the inventory is not the one $sha pins"
   machine=$(jq -c --arg key "$key" '.machines[$key] // empty' "$body")
@@ -138,7 +132,6 @@ esac
 recipe=converge.rb
 [[ "$mode" != legacy ]] || recipe="$entry"
 
-# The script the machine runs: the values, quoted by printf, then fixed text.
 target_script() {
   printf '%s=%q\n' root "$TARGET_ROOT" key "$key" mode "$mode" dry_run "$dry_run" sha "$sha" recipe "$recipe" \
     lock_wait "$LOCK_WAIT_SEC" setup_url "$SETUP_URL" body_gz "$(gzip -9nc < "$body" | base64 -w0)"
