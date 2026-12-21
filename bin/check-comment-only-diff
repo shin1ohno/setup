@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+import argparse
+import ast
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tokenize
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+LEADING_BLOCK_PROTECTED = ("bin/lint-cookbooks",)
+
+DIRECTIVE_PATTERNS = tuple(
+    re.compile(p)
+    for p in (
+        r"#\s*shellcheck\s+(?:disable|enable|source|shell|external-sources)=",
+        r"#\s*noqa",
+        r"#\s*rubocop:(?:disable|enable|todo)",
+        r"#\s*type:\s*ignore",
+        r"#\s*(?:pragma:|pylint:|fmt:\s*(?:off|on|skip)|nosec)",
+    )
+)
+
+CODING_COOKIE = re.compile(rb"^[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+")
+
+SELF_PATH = r'(?:"\$0"|"\$\{BASH_SOURCE(?:\[0\])?\}"|\$\{BASH_SOURCE(?:\[0\])?\}|"\$BASH_SOURCE"|\$BASH_SOURCE\b)'
+SED_SELF_RANGE = re.compile(r"\bsed\s+-n\s+'([^'\n]*)p'\s+" + SELF_PATH)
+SED_RANGE_SYNTAX = re.compile(r"^\d+(?:,(?:\d+|\$|/[^/\n]*/))?$")
+SELF_READERS = {
+    "bash": (
+        re.compile(r"\b(?:cat|head|tail|awk|grep|sed|less|more)\b[^|;&\n]*" + SELF_PATH),
+        re.compile(r"<\s*" + SELF_PATH),
+    ),
+    "ruby": (
+        re.compile(r"\b(?:File|IO)\.(?:read|readlines|foreach|open|binread|new)\(?\s*(?:__FILE__|\$0|\$PROGRAM_NAME)"),
+        re.compile(r"\bDATA\."),
+    ),
+    "python": (
+        re.compile(r"\bopen\(\s*(?:__file__|sys\.argv\[0\])"),
+        re.compile(r"\bPath\(\s*__file__\s*\)(?:\.resolve\(\))?\.(?:read_text|read_bytes|open)"),
+        re.compile(r"\binspect\.getsource"),
+    ),
+}
+
+BASH_CANON = r"""
+((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 2))) || exit 4
+shopt -s extglob
+IFS= read -r -d '' body
+printf '%s' "$body" | "$BASH" --norc --noprofile -O extglob -n 2>/dev/null || exit 3
+eval "__canon__() {
+${body}
+}" 2>/dev/null || exit 3
+declare -f __canon__
+"""
+
+RUBY_ANALYZE = r"""
+require "ripper"
+require "prism"
+require "json"
+comment_events = %i[on_comment on_embdoc_beg on_embdoc on_embdoc_end]
+space_events = %i[on_sp on_ignored_sp on_nl on_ignored_nl]
+multiline_events = %i[on_tstring_content on_heredoc_end]
+out = ARGV.map do |path|
+  src = File.read(path, encoding: "UTF-8")
+  comments = []
+  code = {}
+  toks = []
+  ended = false
+  Ripper.lex(src).each do |(line, col), ev, tok|
+    ended = true if ev == :on___end__
+    if comment_events.include?(ev)
+      comments << [line, col, tok]
+    elsif !space_events.include?(ev)
+      toks << [line, ev.to_s, tok]
+      span = multiline_events.include?(ev) ? (line...(line + [tok.count("\n"), 1].max)).to_a : [line]
+      span.each { |l| code[l] = true }
+    end
+  end
+  res = Prism.parse(src)
+  {
+    "errors" => res.errors.map { |e| "line #{e.location.start_line}: #{e.message}" },
+    "toks" => toks,
+    "comments" => comments,
+    "code" => code.keys,
+    "ast" => res.value.inspect.gsub(/\(\d+,\d+\)-\(\d+,\d+\)/, ""),
+    "magic" => res.magic_comments.map { |m| [m.key, m.value, m.key_loc.start_line] },
+    "end" => ended,
+  }
+end
+print JSON.generate(out)
+"""
+
+
+class Failure(Exception):
+    def __init__(self, check, reason):
+        super().__init__(f"{check}: {reason}")
+        self.check = check
+        self.reason = reason
+
+
+@dataclass
+class Analysis:
+    lang: str
+    data: bytes
+    comment_only: set = field(default_factory=set)
+    trailing: dict = field(default_factory=dict)
+    content: set = field(default_factory=set)
+    comment_texts: list = field(default_factory=list)
+    docstring: int = 0
+    magic_lines: set = field(default_factory=set)
+    stream: list = field(default_factory=list)
+    ast: str = ""
+    magic: list = field(default_factory=list)
+    has_end: bool = False
+    canon: str = ""
+
+    @property
+    def text(self):
+        return self.data.decode("utf-8")
+
+    @property
+    def comment_lines(self):
+        return len(self.comment_only) + len(self.trailing)
+
+
+def tool(name):
+    found = shutil.which(name)
+    if not found:
+        raise Failure("tool", f"{name} not found on PATH")
+    return found
+
+
+def lines_of(data):
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines = lines[:-1]
+    return lines
+
+
+def language(data):
+    first = data.split(b"\n", 1)[0]
+    if not first.startswith(b"#!"):
+        return None
+    if b"python" in first:
+        return "python"
+    if b"ruby" in first:
+        return "ruby"
+    if b"bash" in first or first.endswith(b"/sh"):
+        return "bash"
+    return None
+
+
+def analyze_python(data):
+    a = Analysis("python", data)
+    skip_code = (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT,
+                 tokenize.DEDENT, tokenize.ENDMARKER, tokenize.ENCODING)
+    comments, code = {}, set()
+    try:
+        for t in tokenize.tokenize(io.BytesIO(data).readline):
+            if t.type == tokenize.COMMENT:
+                comments[t.start[0]] = (t.start[1], t.string)
+            elif t.type != tokenize.NL:
+                a.stream.append((t.start[0], tokenize.tok_name[t.type], t.string))
+            if t.type not in skip_code:
+                code.update(range(t.start[0], t.end[0] + 1))
+    except (tokenize.TokenError, SyntaxError) as e:
+        raise Failure("py-parse", f"tokenize failed: {e}")
+    if data.startswith(b"#!"):
+        comments.pop(1, None)
+    for line, (col, string) in comments.items():
+        if line in code:
+            a.trailing[line] = col
+        else:
+            a.comment_only.add(line)
+        a.comment_texts.append(string)
+    try:
+        tree = ast.parse(data)
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body:
+                first = node.body[0]
+                if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                    a.docstring += first.end_lineno - first.lineno + 1
+    a.magic_lines = cookie_lines(data)
+    return a
+
+
+def analyze_ruby_batch(datas):
+    ruby = tool("ruby")
+    with tempfile.TemporaryDirectory(prefix="check-comment-only-diff.") as tmp:
+        paths = []
+        for i, data in enumerate(datas):
+            p = Path(tmp) / f"{i}.rb"
+            p.write_bytes(data)
+            paths.append(str(p))
+        r = subprocess.run([ruby, "-e", RUBY_ANALYZE, *paths], capture_output=True)
+    if r.returncode != 0:
+        message = r.stderr.decode(errors="replace").strip().splitlines()
+        raise Failure("tool", f"ruby analysis failed: {message[-1] if message else r.returncode}")
+    results = []
+    for data, raw in zip(datas, json.loads(r.stdout)):
+        a = Analysis("ruby", data)
+        if raw["errors"]:
+            a.ast = None
+            a.stream = raw["errors"]
+            results.append(a)
+            continue
+        lines = lines_of(data)
+        code = set(raw["code"])
+        for line, col, tok in raw["comments"]:
+            if line == 1 and data.startswith(b"#!"):
+                continue
+            if line in code:
+                a.trailing[line] = len(lines[line - 1][:col].decode("utf-8"))
+            elif line not in a.comment_only:
+                a.comment_only.add(line)
+            a.comment_texts.append(tok)
+        a.stream = [tuple(t) for t in raw["toks"]]
+        a.ast = raw["ast"]
+        a.magic = [(k, v) for k, v, _ in raw["magic"]]
+        a.magic_lines = {line for _, _, line in raw["magic"]} | cookie_lines(data)
+        a.has_end = raw["end"]
+        results.append(a)
+    return results
+
+
+def cookie_lines(data):
+    return {i + 1 for i, line in enumerate(lines_of(data)[:2]) if CODING_COOKIE.match(line)}
+
+
+def bash_canon(bash, text):
+    r = subprocess.run([bash, "--norc", "--noprofile", "-c", BASH_CANON, "canon"],
+                       input=text.encode("utf-8"), capture_output=True, env={}, cwd=tempfile.gettempdir())
+    if r.returncode == 4:
+        raise Failure("tool", "bash 5.2 or later is required")
+    return r.returncode, r.stdout.decode("utf-8", errors="replace")
+
+
+def analyze_bash(data, pool):
+    bash = tool("bash")
+    a = Analysis("bash", data)
+    text = a.text
+    rc, base = bash_canon(bash, text)
+    if rc != 0:
+        raise Failure("sh-parse", "bash cannot parse the file")
+    a.canon = base
+    lines = text.split("\n")
+
+    def same(trial):
+        return bash_canon(bash, trial) == (0, base)
+
+    def classify(i):
+        line = lines[i]
+        if i == 0 and line.startswith("#!"):
+            return None
+        if re.match(r"^\s*#", line):
+            trial = "\n".join(lines[:i] + [""] + lines[i + 1:])
+            return ("comment", i + 1, 0) if same(trial) else ("content", i + 1, 0)
+        for m in re.finditer(r"(?<=\s)#", line):
+            trial = "\n".join(lines[:i] + [line[: m.start()].rstrip()] + lines[i + 1:])
+            if same(trial):
+                return ("trailing", i + 1, m.start())
+        return None
+
+    candidates = [i for i, line in enumerate(lines) if "#" in line]
+    for result in pool.map(classify, candidates):
+        if result is None:
+            continue
+        kind, line, col = result
+        if kind == "comment":
+            a.comment_only.add(line)
+            a.comment_texts.append(lines[line - 1].strip())
+        elif kind == "trailing":
+            a.trailing[line] = col
+            a.comment_texts.append(lines[line - 1][col:])
+        else:
+            a.content.add(line)
+    return a
+
+
+def analyze(lang, data, pool):
+    if lang == "python":
+        return analyze_python(data)
+    if lang == "ruby":
+        result = analyze_ruby_batch([data])[0]
+        if result.ast is None:
+            raise Failure("rb-parse", f"Prism errors: {result.stream[0]}")
+        return result
+    return analyze_bash(data, pool)
+
+
+def first_difference(before, after):
+    for i, (b, a) in enumerate(zip(before, after)):
+        if b != a:
+            return i
+    return min(len(before), len(after)) if len(before) != len(after) else None
+
+
+def describe_stream_difference(check, before, after):
+    i = first_difference([t[1:] for t in before], [t[1:] for t in after])
+    if i is None:
+        return
+    b = before[i] if i < len(before) else None
+    a = after[i] if i < len(after) else None
+    where_b = f"line {b[0]}" if b else "end of file"
+    where_a = f"line {a[0]}" if a else "end of file"
+    show_b = repr(b[1:]) if b else "nothing"
+    show_a = repr(a[1:]) if a else "nothing"
+    raise Failure(check, f"token {i + 1} differs: before {where_b} {show_b}, after {where_a} {show_a}")
+
+
+def compare_python(before, after):
+    describe_stream_difference("py-tokens", before.stream, after.stream)
+
+
+def compare_ruby(before, after):
+    describe_stream_difference("rb-tokens", before.stream, after.stream)
+    if before.ast != after.ast:
+        b, a = before.ast.splitlines(), after.ast.splitlines()
+        i = first_difference(b, a)
+        raise Failure("rb-tokens", f"Prism AST differs at AST line {i + 1}: before {b[i] if i < len(b) else ''!r}, after {a[i] if i < len(a) else ''!r}")
+
+
+def compare_bash(before, after):
+    if before.canon == after.canon:
+        return
+    b, a = before.canon.splitlines(), after.canon.splitlines()
+    i = first_difference(b, a)
+    raise Failure("sh-canon", f"bash's canonical form differs at canon line {i + 1} (both sides): before {b[i].strip() if i < len(b) else ''!r}, after {a[i].strip() if i < len(a) else ''!r}")
+
+
+COMPARE = {"python": compare_python, "ruby": compare_ruby, "bash": compare_bash}
+
+
+def check_shebang(before, after):
+    if before.startswith(b"#!") and before.split(b"\n", 1)[0] != after.split(b"\n", 1)[0]:
+        raise Failure("K1", "line 1 (shebang) changed")
+
+
+def check_magic(before, after):
+    b_lines, a_lines = lines_of(before.data), lines_of(after.data)
+    for line in sorted(cookie_lines(before.data)):
+        if line > len(a_lines) or b_lines[line - 1] != a_lines[line - 1]:
+            raise Failure("K2", f"coding line {line} changed")
+    if before.lang == "ruby" and before.magic != after.magic:
+        raise Failure("K2", f"magic comments changed: before {before.magic}, after {after.magic}")
+
+
+def self_read_ranges(text):
+    return [m.group(1) for m in SED_SELF_RANGE.finditer(text)]
+
+
+def unprovable_self_read(lang, text):
+    stripped = SED_SELF_RANGE.sub("", text)
+    for pattern in SELF_READERS.get(lang, ()):
+        m = pattern.search(stripped)
+        if m:
+            return m.group(0)
+    return None
+
+
+def sed_lines(rng, data, command):
+    sed = tool("sed")
+    r = subprocess.run([sed, "-n", f"{rng}{command}"], input=data, capture_output=True)
+    if r.returncode != 0:
+        raise Failure("K3", f"sed -n '{rng}{command}' failed")
+    return r.stdout
+
+
+def check_self_read(lang, before, after):
+    text = before.decode("utf-8")
+    for source in (text, after.decode("utf-8")):
+        found = unprovable_self_read(lang, source)
+        if found:
+            raise Failure("K3", f"the file reads its own text ({found!r}); a comment-only diff cannot be proved")
+    if lang != "bash":
+        return
+    for rng in self_read_ranges(text):
+        if not SED_RANGE_SYNTAX.match(rng):
+            raise Failure("K3", f"self-printed range {rng!r} is not a line range the verifier can evaluate")
+        b, a = sed_lines(rng, before, "p"), sed_lines(rng, after, "p")
+        if b != a:
+            bl, al = b.split(b"\n"), a.split(b"\n")
+            i = first_difference(bl, al)
+            start = int(rng.split(",")[0])
+            raise Failure("K3", f"self-printed header (sed -n '{rng}p') differs at line {start + i}: before {bl[i].decode() if i < len(bl) else ''!r}, after {al[i].decode() if i < len(al) else ''!r}")
+
+
+def leading_block(data):
+    block = []
+    for line in data.split(b"\n"):
+        if not line.startswith(b"#"):
+            break
+        block.append(line)
+    return block
+
+
+def check_protected(rel, before, after):
+    if rel not in LEADING_BLOCK_PROTECTED:
+        return
+    b, a = leading_block(before), leading_block(after)
+    if b != a:
+        i = first_difference(b, a)
+        raise Failure("K5", f"protected leading comment block of {rel} changed at line {i + 1}")
+
+
+def directives(texts):
+    return Counter(t.strip() for t in texts if any(p.search(t) for p in DIRECTIVE_PATTERNS))
+
+
+def check_directives(rel, before, after, allowed):
+    b, a = directives(before.comment_texts), directives(after.comment_texts)
+    for text, count in b.items():
+        if a[text] >= count:
+            continue
+        if any(path == rel and pattern.search(text) for path, pattern in allowed):
+            continue
+        raise Failure("K4", f"lint directive deleted without --allow-directive: {text!r}")
+
+
+def git(top, *args, check=True):
+    r = subprocess.run(["git", "-C", str(top), *args], capture_output=True)
+    if check and r.returncode != 0:
+        raise UsageError(f"git {' '.join(args)}: {r.stderr.decode(errors='replace').strip()}")
+    return r.stdout
+
+
+class UsageError(Exception):
+    pass
+
+
+def changed_files(top, base, paths):
+    raw = git(top, "diff", "--raw", "-z", "-M", "--no-abbrev", "--no-ext-diff", base, "--", *paths)
+    fields = raw.split(b"\0")
+    entries, i = [], 0
+    while i < len(fields) and fields[i]:
+        meta = fields[i].decode().lstrip(":").split()
+        old_mode, new_mode, old_sha, status = meta[0], meta[1], meta[2], meta[4]
+        if status[0] in "RC":
+            path = fields[i + 2].decode()
+            entries.append((path, status, old_mode, new_mode, old_sha, fields[i + 1].decode()))
+            i += 3
+        else:
+            path = fields[i + 1].decode()
+            entries.append((path, status, old_mode, new_mode, old_sha, None))
+            i += 2
+    return entries
+
+
+def verify_file(top, entry, allowed, pool):
+    path, status, old_mode, new_mode, old_sha, origin = entry
+    if status != "M":
+        label = {"A": "added", "D": "deleted", "R": f"renamed from {origin}", "C": f"copied from {origin}", "T": "type changed"}
+        raise Failure("status", f"file was {label.get(status[0], 'status ' + status)}; only modified files are allowed")
+    if old_mode != new_mode:
+        raise Failure("mode", f"mode change {old_mode} => {new_mode}")
+    before = git(top, "cat-file", "blob", old_sha)
+    after = (top / path).read_bytes()
+    try:
+        before.decode("utf-8")
+        after.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Failure("encoding", "not UTF-8 text")
+    lang = language(before)
+    if lang is None:
+        raise Failure("lang", "no recognized shebang (python, ruby or bash)")
+    check_shebang(before, after)
+    check_self_read(lang, before, after)
+    check_protected(path, before, after)
+    if lang == "ruby":
+        b, a = analyze_ruby_batch([before, after])
+        for side, result in (("before", b), ("after", a)):
+            if result.ast is None:
+                raise Failure("rb-parse", f"Prism errors {side}: {result.stream[0]}")
+        if b.has_end or a.has_end:
+            raise Failure("rb-end", "__END__ data section present; the verifier does not prove data sections")
+    else:
+        b, a = analyze(lang, before, pool), analyze(lang, after, pool)
+    check_magic(b, a)
+    check_directives(path, b, a, allowed)
+    COMPARE[lang](b, a)
+    return lang, b.comment_lines, a.comment_lines
+
+
+def run_verify(args, pool):
+    top = repo_top(Path.cwd())
+    if top is None:
+        raise UsageError("not inside a git repository")
+    if git(top, "rev-parse", "--verify", "--quiet", f"{args.base}^{{commit}}", check=False) == b"":
+        raise UsageError(f"--base {args.base} is not a commit")
+    paths = [os.path.relpath(Path(p).resolve(), top) for p in args.paths]
+    entries = changed_files(top, args.base, paths)
+    ok = fail = removed = 0
+    for entry in entries:
+        try:
+            lang, n_before, n_after = verify_file(top, entry, args.allowed, pool)
+        except Failure as f:
+            fail += 1
+            print(f"FAIL {entry[0]} {f.check}: {f.reason}")
+            continue
+        ok += 1
+        removed += n_before - n_after
+        print(f"OK {entry[0]} lang={lang} comment_lines before={n_before} after={n_after} removed={n_before - n_after}")
+    print(f"files={len(entries)} ok={ok} fail={fail} removed={removed}")
+    return 0 if fail == 0 else 1
+
+
+def repo_top(start):
+    r = subprocess.run(["git", "-C", str(start), "rev-parse", "--show-toplevel"], capture_output=True)
+    return Path(r.stdout.decode().strip()) if r.returncode == 0 else None
+
+
+def expand(paths):
+    files = []
+    for p in paths:
+        path = Path(p)
+        if path.is_dir():
+            top = repo_top(path)
+            if top is not None:
+                listed = git(top, "ls-files", "-z", "--", str(path.resolve())).split(b"\0")
+                files += [str(Path(os.path.relpath(top / f.decode(), Path.cwd()))) for f in listed if f]
+            else:
+                files += sorted(str(f) for f in path.rglob("*") if f.is_file())
+        else:
+            files.append(p)
+    return files
+
+
+def relative_to_top(path):
+    resolved = Path(path).resolve()
+    top = repo_top(resolved.parent)
+    base = top if top is not None else Path.cwd()
+    return os.path.relpath(resolved, base)
+
+
+def keep_lines(rel, a):
+    region = set()
+    text = a.text
+    if a.lang == "bash":
+        for rng in self_read_ranges(text):
+            if SED_RANGE_SYNTAX.match(rng):
+                numbers = sed_lines(rng, a.data, "=").split()
+                region.update(int(n) for n in numbers)
+    if rel in LEADING_BLOCK_PROTECTED:
+        region.update(range(1, len(leading_block(a.data)) + 1))
+    lines = text.split("\n")
+    comments = set(a.comment_only) | set(a.trailing)
+    always = set(a.magic_lines) & comments
+    for line in comments:
+        start = a.trailing.get(line, 0)
+        if any(p.search(lines[line - 1][start:]) for p in DIRECTIVE_PATTERNS):
+            always.add(line)
+    return (region & comments) - always, always
+
+
+def count_row(path, pool):
+    data = Path(path).read_bytes()
+    lang = language(data)
+    if lang is None:
+        return f"{path} lang=other", False
+    try:
+        a = analyze(lang, data, pool)
+    except Failure as f:
+        return f"{path} lang={lang} error={f.check}:{f.reason}", False
+    rel = relative_to_top(path)
+    lines = lines_of(data)
+    blank = sum(1 for line in lines if not line.strip())
+    shebang = 1 if data.startswith(b"#!") else 0
+    region, always = keep_lines(rel, a)
+    in_scope = a.comment_lines - len(region)
+    if unprovable_self_read(lang, a.text):
+        self_read = "closed"
+    elif lang == "bash" and self_read_ranges(a.text):
+        self_read = "sed"
+    else:
+        self_read = "none"
+
+    def csv(items):
+        return ",".join(str(i) for i in items) or "-"
+
+    fields = [
+        f"lang={lang}",
+        f"lines={len(lines)}",
+        f"code={len(lines) - blank - shebang - len(a.comment_only)}",
+        f"comment_only={len(a.comment_only)}",
+        f"trailing={len(a.trailing)}",
+        f"keep_region={len(region)}",
+        f"always_kept={len(always)}",
+        f"in_scope={in_scope}",
+        f"heredoc_hash={len(a.content)}",
+        f"docstring={a.docstring}",
+        f"self_read={self_read}",
+        f"comment_only_at={csv(sorted(a.comment_only))}",
+        f"trailing_at={csv(f'{line}:{col}' for line, col in sorted(a.trailing.items()))}",
+        f"keep_at={csv(sorted(region | always))}",
+    ]
+    return f"{path} " + " ".join(fields), True
+
+
+def run_count(args, pool):
+    files = expand(args.paths)
+    if not files:
+        raise UsageError("--count needs at least one PATH")
+    status = 0
+    for path in files:
+        row, good = count_row(path, pool)
+        print(row)
+        status = status if good else 1
+    return status
+
+
+def parse_allowed(values):
+    allowed = []
+    for value in values:
+        path, sep, pattern = value.partition(":")
+        if not sep or not path or not pattern:
+            raise UsageError(f"--allow-directive {value!r}: expected PATH:REGEX")
+        try:
+            allowed.append((path, re.compile(pattern)))
+        except re.error as e:
+            raise UsageError(f"--allow-directive {value!r}: {e}")
+    return allowed
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        prog="check-comment-only-diff",
+        description="Prove that the working tree differs from --base in comments only, "
+                    "by comparing python tokens, ruby tokens and AST, and bash's own canonical parse.",
+    )
+    parser.add_argument("--base", default="origin/main", help="revision to compare with (default: origin/main)")
+    parser.add_argument("--allow-directive", action="append", default=[], metavar="PATH:REGEX",
+                        help="allow deleting a lint directive in PATH whose text matches REGEX")
+    parser.add_argument("--count", action="store_true", help="print the per-file comment classification of PATHs")
+    parser.add_argument("paths", nargs="*", metavar="PATH")
+    args = parser.parse_args(argv)
+    try:
+        args.allowed = parse_allowed(args.allow_directive)
+        with ThreadPoolExecutor(max_workers=max(4, os.cpu_count() or 4)) as pool:
+            return run_count(args, pool) if args.count else run_verify(args, pool)
+    except UsageError as e:
+        print(f"check-comment-only-diff: {e}", file=sys.stderr)
+        return 2
+    except Failure as f:
+        print(f"check-comment-only-diff: {f}", file=sys.stderr)
+        return 1
+    except FileNotFoundError as e:
+        print(f"check-comment-only-diff: {e.filename} not found", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
