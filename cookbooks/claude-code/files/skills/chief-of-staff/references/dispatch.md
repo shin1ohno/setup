@@ -53,8 +53,11 @@ episodes follow the entire request/action lineage, including reruns.
 
 Leave permission/sandbox settings at the user's configured policy. Never add
 `--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`,
-or a trust bypass to make orchestration unattended. CLI options such as old
-Codex `--full-auto` / `-a` are version-dependent and may no longer exist.
+or a blanket trust bypass to make orchestration unattended. The only exception
+is `agy` on a verified CoS worktree (agy.md): `launch-command` trusts it for
+that session only; unverified directories receive no trust flag. CLI options
+such as old Codex `--full-auto` / `-a` are version-dependent and may no longer
+exist.
 
 ### Legacy provider changes
 

@@ -23,6 +23,10 @@ When modifying infrastructure, always evaluate whether the change triggers resou
 - **Never mix change frequencies**: a file that changes weekly (app config) must not share a content hash with a file that should change rarely (OS bootstrap). If they are hashed together, the fast-changing file forces recreation of the slow-changing resource
 - **When fixing a bug on a running instance**: determine whether the fix belongs in the base provisioning layer or the application deploy layer. Defaulting to the provisioning script because "it's already there" creates coupling that causes unnecessary recreation later
 
+## Role Placement on PVE
+
+Before adding a role, moving one, or giving a CT another role, read `docs/pve-role-placement.md` (decisions: ADR 0018). Every `role.json` needs `trust` (which roles may share a machine, P1) and `state` (what a rebuild does not bring back, O4); run `bin/fleet-catalog` after the edit. Only the roles of rule H1 run on the PVE host. Where admin keys and root-capable keys may be kept is recorded in home-monitor, not in this repository (S2, S3).
+
 ## Config File Merge Semantics
 
 Before syncing a managed config file (settings.json, YAML with list fields, etc.) where the deploy logic merges the cookbook source into an existing file, identify how each field is merged:

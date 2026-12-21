@@ -3,6 +3,7 @@
   "platforms": [
     "pve-host"
   ],
+  "trust": "control",
   "cardinality": "1",
   "movable": false,
   "order": 400,
@@ -14,5 +15,6 @@
         "cookbooks/unbound-watchdog/files/unbound-watchdog.sh:32-33"
       ]
     }
-  ]
+  ],
+  "state": "none"
 }

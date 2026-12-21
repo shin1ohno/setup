@@ -114,6 +114,12 @@ def load_before_lock(args, root):
     for name in optional:
         with contextlib.suppress(Exception):   # its use under the lock meets the error again
             load_module(name)
+    store = ledger_at(root)
+    if service_authoritative(store) and command not in {"journal", "project-set"}:   # list reads the service too
+        with contextlib.suppress(Exception):
+            for name in MIRROR_MODULES:
+                load_module(name)
+            store.remote   # noqa: B018 - opens the client, which sends nothing yet
 
 
 TRANSITIONS = {
@@ -166,6 +172,11 @@ def work_base():
     return Path(os.environ.get(
         "COS_WORK_ROOT", "~/.local/share/cos-work"
     )).expanduser().resolve()
+
+
+def service_authoritative(store):
+    """Whether the ledger service holds store's task records and task.json is their export (remote_store.py)."""
+    return getattr(store, "backend", None) == "remote"
 
 
 @contextlib.contextmanager
@@ -228,7 +239,7 @@ def read_task(root, task_id):
     return normalize_linear(ledger_at(root).read_task(task_id))
 
 
-COMMAND = {"name": None}   # the running tasks.py command; main() sets it, the dual write names its events by it
+COMMAND = {"name": None}   # the running tasks.py command; main() sets it, the events in the service name it
 _MIRRORS = {}
 
 
@@ -408,18 +419,21 @@ def remove_ledger_credentials(task, attempt):
 def settle_ledger_credentials(task):
     """save_task's step: remove the credential file of every work-mode attempt that has ended: receive
     (reviewing), accepted, retry, cancelled, or an ended_at. A live attempt keeps it. A failed removal is recorded
-    on the attempt as creds_error and tried again at the next save."""
+    on the attempt as creds_error and tried again at the next save. Returns whether it changed the task."""
     attempts = task.get("attempts") or []
+    changed = False
     for attempt in attempts:
         ledger = attempt.get("ledger")
         if not isinstance(ledger, dict) or ledger.get("creds_removed_at"):   # a malformed record never stops a save
             continue
         if attempt is attempts[-1] and not attempt.get("ended_at") and task.get("state") not in LEDGER_CREDS_ENDED:
             continue
+        changed = True
         try:
             remove_ledger_credentials(task, attempt)
         except Exception as error:  # noqa: BLE001 - OSError, Refused, ImportError: never stops the save
             ledger["creds_error"] = "%s: %s" % (type(error).__name__, " ".join(str(error).split()))
+    return changed
 
 
 def open_ledger_mode(task, attempt, args, *, issue=None):
@@ -438,12 +452,17 @@ def open_ledger_mode(task, attempt, args, *, issue=None):
     return issue_ledger_credentials(task, attempt, issue=issue)
 
 
-def save_task(root, task):
+def save_task(root, task, lease_holder=None):
     """Write task.json through the ledger seam; in dual mode, then mirror the write to the service.
     The files write is authoritative: the mirror never raises, prints or changes the result.
-    First, an ended work-mode attempt loses its ledger credential file (settle_ledger_credentials)."""
-    settle_ledger_credentials(task)
+    First, an ended work-mode attempt loses its ledger credential file (settle_ledger_credentials).
+    Where the service is authoritative, the write goes there first instead (save_to_service), under the owner's
+    lease, which lease_holder holds (by default the owner)."""
     store = ledger_at(root)
+    if service_authoritative(store):
+        save_to_service(store, task, lease_holder)
+        return
+    settle_ledger_credentials(task)
     mirror = dual_mirror(root)
     if mirror is None:
         store.save_task(task)
@@ -458,6 +477,29 @@ def save_task(root, task):
     except OSError:
         return
     mirror.task_saved(before, after, COMMAND["name"])
+
+
+def save_to_service(store, task, holder=None):
+    """Commit task to the ledger service, then export it to task.json (plan d6f96c738c684dad section 3). A refused or
+    unanswered commit raises and leaves task.json alone.
+
+    The credential file of an ended attempt goes after the commit: until then the service still has the attempt live,
+    and its worker may need the file. The result is saved as a second change. If that fails, the command has succeeded
+    all the same: the next save of the task finds the attempt unsettled and settles it."""
+    store.save_task(task, command=COMMAND["name"], holder=holder)
+    if settle_ledger_credentials(task):
+        with contextlib.suppress(OSError, ValueError):
+            store.save_task(task, command=COMMAND["name"], holder=holder)
+
+
+def grant_first_lease(root, controller):
+    """Before a handoff: the service gives a task only to a controller that holds a lease, and one that never had a
+    lease has nobody to take it from. A lease that exists is left alone. A controller of another host claims its own:
+    this host may not, and without one the handoff itself is refused."""
+    store = ledger_at(root)
+    if service_authoritative(store):
+        with contextlib.suppress(ValueError):
+            store.claim_lease(controller, 0)
 
 
 def event(task, note, evidence=None):
@@ -703,6 +745,9 @@ def parser(only=None):
             cmd.add_argument("--note", required=True, type=nonempty)
             if name == "handoff":
                 cmd.add_argument("--to", required=True, type=nonempty)
+                cmd.add_argument("--lease-holder", type=nonempty,
+                                 help="Who holds the service lease of --owner (default: --owner itself); takeover.py "
+                                      "sets it. Without effect while task.json is authoritative")
             else:
                 cmd.add_argument("--acceptance", action="append", required=True, type=nonempty)
                 cmd.add_argument("--end-attempt", action="store_true",
@@ -1053,14 +1098,14 @@ def record_merge(task, url, sha, deleted_branch, by):
 
 
 def list_prs(root, owner):
-    rows = []
-    for task in read_ledger_tasks(root):
+    rows, stale = [], {}
+    for task in read_ledger_tasks(root, stale=stale):
         if task["owner"] != owner or task["state"] in TERMINAL:
             continue
         for entry in task.get("pr", []):
             rows.append({"task_id": task["id"], "state": task["state"],
                          "linear_child": (task.get("linear") or {}).get("child"), **entry})
-    return {"prs": rows}
+    return {"prs": rows, **stale}
 
 
 def append_journal(root, text):
@@ -1755,7 +1800,14 @@ def worker_ledger_record(terminal):
         return None
     path = root / task_id / "task.json"
     try:
-        task = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+        store = ledger_at(root)
+    except ledger_store.ConfigError:
+        store = None   # a config that cannot be read hides no worker: the record is the file, as on files
+    try:
+        if service_authoritative(store):
+            task = store.read_task(task_id)
+        else:
+            task = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
     except (OSError, ValueError):
         return None
     return dict(root=root, task=task) if isinstance(task, dict) and task.get("id") == task_id else None
@@ -2173,12 +2225,23 @@ def ledger_tasks_naming(root, *texts):
     return tasks
 
 
-def read_ledger_tasks(root, owner=None):
+DISPLAY_SECONDS = 10.0   # what a list waits for an authoritative service before it shows the exports
+
+
+def read_ledger_tasks(root, owner=None, stale=None):
     """ledger_tasks for the read commands (list, prs, linear-audit): from the read function when the client
     config selects remote reads for this root (design 13, M7), else, and whenever it cannot answer, the files.
     With owner, tasks of other owners may be left out: the files answer when the owner index decides whose each
-    task is (FileStore.owner_tasks), else RemoteReads.only, and the index is repaired for the next read."""
+    task is (FileStore.owner_tasks), else RemoteReads.only, and the index is repaired for the next read.
+
+    An authoritative service answers alone. When it cannot, these are the exports, which must not decide anything:
+    stale, a dict that the command adds to its answer, then gets "stale" and "stale_reason"."""
     store = ledger_at(root)
+    if service_authoritative(store):
+        view = store.view(seconds=DISPLAY_SECONDS)
+        if view.stale:
+            stale.update(stale=True, stale_reason=view.reason)
+        return [normalize_linear(task) for task in view.tasks]
     reads = remote_reads(store) if owner is not None else None
     indexed = owner is not None and type(store) is ledger_store.FileStore
     tasks = store.owner_tasks(owner) if indexed else None
@@ -2248,7 +2311,8 @@ def attach_linear(root, task, child, parent):
 
 
 def linear_audit(root, owner):
-    tasks = read_ledger_tasks(root)
+    stale = {}
+    tasks = read_ledger_tasks(root, stale=stale)
     tracked = [t for t in tasks if t.get("linear")]
     owned = [t for t in tracked if t["owner"] == owner]
     lag = []
@@ -2269,7 +2333,7 @@ def linear_audit(root, owner):
             overdue.append({"parent": parent, "recorded": state,
                             "reason": "parent-open" if all_closed else "open-children",
                             "children": [t["id"] for t in children]})
-    return {"tasks": lag, "parents": overdue, "waivers": waiver_records(tasks, owner)}
+    return {"tasks": lag, "parents": overdue, "waivers": waiver_records(tasks, owner), **stale}
 
 
 def admit_route(task, args):
@@ -2405,19 +2469,21 @@ def read_lineage_index(root, origin):
 def append_lineage_index(root, origin, event_item, *, create=False, expected_head=None):
     if (not isinstance(event_item, dict) or not TASK_ID.fullmatch(str(event_item.get('task_id') or ''))
             or event_item.get('kind') not in {'member', 'reserve', 'allocation_intent', 'start_intent', 'start', 'helper_start',
-                                               'ambiguous_start', 'allocated_shell', 'pruned_task'}):
+                                               'ambiguous_start', 'allocated_shell', 'pruned_task',
+                                               'start_intent_released'}):
         raise ValueError('invalid lineage execution event')
     if event_item['kind'] == 'member' and not re.fullmatch(r'[a-f0-9]{64}', str(event_item.get('origin_receipt_sha256') or '')):
         raise ValueError('lineage member requires its origin receipt digest')
-    if event_item['kind'] in {'reserve', 'allocation_intent', 'start_intent', 'start', 'helper_start', 'ambiguous_start', 'allocated_shell'} and (
+    if event_item['kind'] in {'reserve', 'allocation_intent', 'start_intent', 'start', 'helper_start', 'ambiguous_start', 'allocated_shell',
+                              'start_intent_released'} and (
             type(event_item.get('attempt')) is not int or event_item['attempt'] < 1):
         raise ValueError('lineage execution event requires an attempt number')
-    if event_item['kind'] in {'allocation_intent', 'allocated_shell', 'start_intent'} and (
+    if event_item['kind'] in {'allocation_intent', 'allocated_shell', 'start_intent', 'start_intent_released'} and (
             not re.fullmatch(r'[a-f0-9]{16}', str(event_item.get('nonce') or ''))
             or not re.fullmatch(r'[a-f0-9]{32}', str(event_item.get('allocation_id') or ''))
             or (event_item['kind'] == 'allocated_shell'
                 and not re.fullmatch(r'[a-f0-9]{64}', str(event_item.get('proof_sha256') or '')))
-            or (event_item['kind'] == 'start_intent'
+            or (event_item['kind'] in {'start_intent', 'start_intent_released'}
                 and not re.fullmatch(r'[a-f0-9]{64}', str(event_item.get('intent_token_sha256') or '')))):
         raise ValueError('lineage allocation event identity is invalid')
     lineage_dir = ledger_at(root).lineage_dir()
@@ -2465,6 +2531,41 @@ def append_lineage_index(root, origin, event_item, *, create=False, expected_hea
     finally:
         os.close(directory_fd)
     return digest
+
+
+def unsaved_lines(root, origin):
+    """The (entry, head) pairs of origin's lineage index where one may belong to a save that never happened.
+
+    `new` and `attempt` write their line, then save the task. An authoritative service can refuse that save or not
+    answer it, and the line stays. The same command run again takes the line over: a second one would read as a lost
+    history (quota.lineage_execution) and stop every later quota decision of the request. Only the service can say
+    that something was never saved, so on files there are none."""
+    if not service_authoritative(ledger_at(root)) or not lineage_index_path(root, origin).exists():
+        return []
+    index = read_lineage_index(root, origin)
+    return list(zip(index['entries'], index['heads']))
+
+
+def unsaved_member(root, origin, saved):
+    """(entry, head) of the line of a `new` whose task was never saved, else None. saved: the ids of every task that
+    the service holds. A second line about the task, or a task.json, says that it was saved once and is lost; so does
+    a line about any other task that the service lacks."""
+    lines = unsaved_lines(root, origin)
+    missing = [(entry, head) for entry, head in lines if entry['task_id'] not in saved]
+    if len(missing) != 1 or missing[0][0]['kind'] != 'member' or ledger_at(root).has_task(missing[0][0]['task_id']):
+        return None
+    return missing[0]
+
+
+def unsaved_reserve(root, task, number):
+    """(entry, head) of the line of an `attempt` number that task, the service's record, does not have, else None. A
+    second line about the attempt says that it got further."""
+    lines = [(entry, head) for entry, head in unsaved_lines(root, task['origin'])
+             if entry['task_id'] == task['id'] and entry.get('attempt') == number]
+    if (len(lines) != 1 or lines[0][0]['kind'] != 'reserve'
+            or not re.fullmatch(r'[a-f0-9]{16}', str(lines[0][0].get('nonce') or ''))):
+        return None
+    return lines[0]
 
 
 def lineage_zero_execution(root, task, *, pending_allocation=None, pending_start=None, allow_started_attempt=None):
@@ -3236,7 +3337,8 @@ def run(args, root):
                 and (item.get('origin') or {}).get('action_id') == args.action_id]
         if any(item.get('origin', {}).get('source_sha256') != receipt['source_sha256'] for item in same):
             raise ValueError('lineage request source changed')
-        if same:
+        unsaved = unsaved_member(root, receipt, {item['id'] for item in candidates})
+        if same or unsaved:
             index = read_lineage_index(root, receipt)
             if any((item.get('lineage') or {}).get('index_head') not in index['heads'] for item in same):
                 raise ValueError('lineage execution index lost a predecessor checkpoint')
@@ -3293,6 +3395,14 @@ def run(args, root):
             inherited_spent = prior_snapshot['spent'] + sum(len(item.get('attempts', [])) for item in predecessors
                                                              if item['id'] not in known_ids)
         task_id = uuid.uuid4().hex[:16]
+        if unsaved:
+            # The creation goes on where it stopped: with its ID, its line and the receipt it froze then.
+            task_id = unsaved[0]['task_id']
+            origin_path = task_path(root, task_id).parent / 'owner-request.json'
+            origin = quota.owner_request(origin_path, args.owner, args.action_id)
+            if (origin['receipt_sha256'] != unsaved[0]['origin_receipt_sha256']
+                    or origin['receipt']['source_sha256'] != receipt['source_sha256']):
+                raise ValueError('lineage request source changed')
         task = {
             "id": task_id, "slug": slug, "owner": args.owner, "topic": args.topic,
             "cwd": str(cwd.resolve()), "scope": args.scope,
@@ -3332,26 +3442,30 @@ def run(args, root):
         frozen = agy.read_regular(origin_path, limit=1024 * 1024)
         if hashlib.sha256(frozen).hexdigest() != origin['receipt_sha256']:
             raise ValueError('owner-request receipt changed during creation')
-        fd = os.open(directory / 'owner-request.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'wb') as stream:
-            stream.write(frozen)
-            stream.flush()
-            os.fsync(stream.fileno())
-        task['lineage']['index_head'] = append_lineage_index(root, task['origin'],
-            {'kind': 'member', 'task_id': task_id, 'origin_receipt_sha256': origin['receipt_sha256']},
-            create=not same)
+        if unsaved:
+            task['lineage']['index_head'] = unsaved[1]
+        else:
+            fd = os.open(directory / 'owner-request.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(frozen)
+                stream.flush()
+                os.fsync(stream.fileno())
+            task['lineage']['index_head'] = append_lineage_index(root, task['origin'],
+                {'kind': 'member', 'task_id': task_id, 'origin_receipt_sha256': origin['receipt_sha256']},
+                create=not same)
         save_task(root, task)
         return {"task": task, "directory": str(directory)}
     if args.command == "list":
-        tasks = read_ledger_tasks(root, args.owner)
+        stale = {}
+        tasks = read_ledger_tasks(root, args.owner, stale)
         listed = [task for task in tasks if task["owner"] == args.owner
                   and (args.all or task["state"] not in TERMINAL or task.get("report_pending", True))]
         if args.brief:
             listed = [{field: task.get(field) for field in BRIEF_FIELDS} for task in listed]
-        return {"waivers": waiver_records(tasks, args.owner), "tasks": listed}
+        return {"waivers": waiver_records(tasks, args.owner), "tasks": listed, **stale}
 
     task = read_task(root, args.task_id)
-    result = {}
+    result, lease = {}, {}
     if ((getattr(args, 'kind', None) == 'agy')
             or (task.get('attempts') and task['attempts'][-1].get('kind') == 'agy')):
         require_agy_contract(task)
@@ -3485,8 +3599,10 @@ def run(args, root):
             agy.verify_frozen_plan(root, task, attempt, placement.owner_epoch(task))
             freeze_launch_request(task, attempt, args.prompt)
             log = task_path(root, task['id']).parent / ('agy-cli-%s.log' % attempt['number'])
+            trusted = placement.verified_cos_worktree(attempt['execution_context']['execution_cwd'])
+            attempt['trusted_worktree'] = trusted
             argv = agy.launch_argv(plan['argv'][0], attempt['model'], attempt['effort'], log,
-                                   args.prompt, attempt.get('resume_session'))
+                                   args.prompt, attempt.get('resume_session'), trusted_worktree=trusted)
             # Distinct spelling from the profile branch below, whose expression the placement runner mutates.
             env_unset = list(dict.fromkeys(list(plan['env_unset']) + sorted(placement.CONTROLLER_ENV)))
             env_set = {k: v for k, v in plan['env_set'].items() if k not in placement.CONTROLLER_ENV}
@@ -3523,16 +3639,18 @@ def run(args, root):
         if not args.owner:
             raise ValueError("mutation requires this task's verified controller owner")
         if args.command == "handoff":
+            lease = {"lease_holder": args.lease_holder} if args.lease_holder else {}
             if task.get('denied_operations') and task.get('attempts'):
                 audit = audit_attempt(root, task, task['attempts'][-1])
                 result['audit'] = audit
-                save_task(root, task)
+                save_task(root, task, **lease)
             old_owner = task["owner"]
             workspace = task.get('workspace_receipt')
             old_epoch = placement.owner_epoch(task)
             if workspace:
                 placement.verify_workspace_binding(root, task, Path.home())
                 workspace.setdefault('handoff_count', sum('handoff' in item for item in task.get('history', [])))
+            grant_first_lease(root, args.to)
             placement.transfer_supervision(root, task, args.to)
             task["owner"] = args.to
             event(task, "Owner handoff: " + args.note)
@@ -4517,9 +4635,13 @@ def run(args, root):
         if task.get('origin'):
             if not re.fullmatch(r'[a-f0-9]{64}', str(task.get('lineage', {}).get('index_head') or '')):
                 raise ValueError('lineage execution checkpoint is missing')
-            task['lineage']['index_head'] = append_lineage_index(root, task['origin'],
-                {'kind': 'reserve', 'task_id': task['id'], 'attempt': attempt['number'], 'nonce': attempt['nonce']},
-                expected_head=task.get('lineage', {}).get('index_head'))
+            unsaved = unsaved_reserve(root, task, attempt['number'])
+            if unsaved:   # its nonce was never given out: the command that made it failed
+                attempt['nonce'], task['lineage']['index_head'] = unsaved[0]['nonce'], unsaved[1]
+            else:
+                task['lineage']['index_head'] = append_lineage_index(root, task['origin'],
+                    {'kind': 'reserve', 'task_id': task['id'], 'attempt': attempt['number'], 'nonce': attempt['nonce']},
+                    expected_head=task.get('lineage', {}).get('index_head'))
         if derived_slug is not None:
             task["slug"] = derived_slug
         task["attempts"].append(attempt)
@@ -4986,7 +5108,7 @@ def run(args, root):
         task['budget_extension'] = {**decision, 'max_attempts': args.max_attempts}
         task["max_attempts"] = args.max_attempts
         event(task, "User budget extension: " + args.note)
-    save_task(root, task)
+    save_task(root, task, **lease)
     result["task"] = task
     return result
 

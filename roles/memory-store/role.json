@@ -3,6 +3,7 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "service",
   "cardinality": "1",
   "movable": false,
   "order": 100,
@@ -12,6 +13,15 @@
       "service": "es-http"
     }
   ],
+  "state": {
+    "location": [
+      "es:memory-*",
+      "s3:session-archive"
+    ],
+    "backup": "es-snapshot",
+    "restore": "Restore the memory-* indices from the newest Elasticsearch snapshot, then converge. The session archive is already in S3 and is not copied back.",
+    "restore_tested": null
+  },
   "secrets": {
     "fleet": [
       "/memory/voyage-api-key",

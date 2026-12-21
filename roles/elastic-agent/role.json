@@ -10,6 +10,7 @@
       "pve-host"
     ]
   },
+  "trust": "baseline",
   "cardinality": "n",
   "movable": true,
   "order": 300,
@@ -29,6 +30,7 @@
       ]
     }
   ],
+  "state": "none",
   "secrets": {
     "fleet": [
       "/monitoring/elastic/elastic-agent-password",

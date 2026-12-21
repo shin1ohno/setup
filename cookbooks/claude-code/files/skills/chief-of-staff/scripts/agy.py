@@ -117,7 +117,7 @@ def variant(model, effort):
     return model, effort
 
 
-def launch_argv(executable, model, effort, log_path, prompt, session=None):
+def launch_argv(executable, model, effort, log_path, prompt, session=None, *, trusted_worktree=None):
     variant(model, effort)
     if not isinstance(prompt, str) or not prompt or not Path(log_path).is_absolute():
         raise ValueError('agy launch requires a prompt and an absolute log path')
@@ -126,6 +126,10 @@ def launch_argv(executable, model, effort, log_path, prompt, session=None):
     argv = [str(executable)]
     if session is not None:
         argv.extend(['--conversation', session])
+    if trusted_worktree is not None:
+        if not isinstance(trusted_worktree, str) or not Path(trusted_worktree).is_absolute():
+            raise ValueError('agy trusted_worktree must be an absolute path')
+        argv.extend(['--settings', json.dumps({'trustedWorkspaces': [trusted_worktree]}, separators=(',', ':'))])
     argv.extend(['--model', model, '--effort', effort, '--log-file', str(log_path),
                  '--prompt-interactive', prompt])
     return argv

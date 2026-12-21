@@ -3,6 +3,7 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "service",
   "cardinality": "1",
   "movable": false,
   "order": 100,
@@ -18,5 +19,13 @@
     "agent_tags": [
       "privileged"
     ]
+  },
+  "state": {
+    "location": [
+      "/var/roon"
+    ],
+    "backup": "s3",
+    "restore": "Converge, stop roonserver, copy the directory back from S3, then start roonserver.",
+    "restore_tested": null
   }
 }

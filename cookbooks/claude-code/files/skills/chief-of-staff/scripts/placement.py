@@ -120,6 +120,27 @@ def codex_repository(cwd, owner_home, *, deadline=None):
             'common_dir': str(common), 'main_root': str(main), 'managed_root': str(managed)}
 
 
+def verified_cos_worktree(cwd, owner_home=None, work_root=None):
+    """Return cwd when it is a verified CoS worktree of a ManagedProjects repo, else None."""
+    if not isinstance(cwd, (str, Path)) or not str(cwd):
+        return None
+    try:
+        cwd_path = Path(cwd)
+        home = Path(owner_home) if owner_home is not None else Path(os.path.expanduser('~'))
+        base = (Path(work_root) if work_root is not None
+                else Path(os.environ.get('COS_WORK_ROOT', '~/.local/share/cos-work')).expanduser()).resolve(strict=True)
+        if not cwd_path.is_absolute() or cwd_path.resolve(strict=True) != cwd_path:
+            return None
+        if not cwd_path.is_relative_to(base) or cwd_path == base:
+            return None
+        facts = codex_repository(cwd_path, home)
+        if facts['root'] == facts['main_root'] or str(cwd_path) != facts['root']:
+            return None
+        return facts['root']
+    except (OSError, ValueError):
+        return None
+
+
 def codex_trust_evidence(cwd, owner_home, profile_config, *, deadline=None):
     """Compare source-owned main/profile trust without adding runtime grants."""
     facts = codex_repository(cwd, owner_home, deadline=deadline)
@@ -1291,7 +1312,7 @@ class HelperAuthorization:
         self.delegated, self.native_calls = delegated, 0
 
     def recheck(self):
-        task = json.loads(read_bytes(Path(self.root)/self.task_id/'task.json'))
+        task = ledger_task(self.root, self.task_id)
         attempt = task['attempts'][-1]
         if (task['owner'] != self.owner or owner_epoch(task) != self.epoch
                 or attempt['number'] != self.attempt or attempt['nonce'] != self.nonce):
@@ -1810,7 +1831,8 @@ class Hc:
         return dict(spaces=spaces, panes=panes, terminals=terminals, document=value)
 
     def run(self, group, member, cwd, recipe):
-        self.check_core()
+        try:self.check_core()
+        except ValueError as error:raise NativeRejected(str(error),pre_dispatch=True) from error
         labels = self.labels(group, member)
         member['labels'] = labels
         args = ['run', '--json', '--bg', '--name', member['agent_name'], '--cwd', cwd,
@@ -1824,9 +1846,7 @@ class Hc:
             command += [key+'='+value for key, value in recipe['env_set'].items()]
             args += ['--', *command, *recipe['argv']]
         try:self.before_mutation()
-        except ValueError as error:
-            if member['role']=='anchor':raise NativeRejected(str(error),pre_dispatch=True) from error
-            raise
+        except ValueError as error:raise NativeRejected(str(error),pre_dispatch=True) from error
         response = self.call(*args)
         return response
 
@@ -2372,8 +2392,13 @@ def launch_recipe(root, task, attempt, args, helper=False, authorization=None, s
             plan = attempt['default_launch_plan']
             turn = attempt.get('turn_launch_request') or {}
             log = task_dir / ('agy-cli-%s.log' % attempt['number'])
+            if started:
+                trusted = attempt.get('trusted_worktree')
+            else:
+                trusted = verified_cos_worktree((attempt.get('execution_context') or {}).get('execution_cwd') or task.get('cwd'))
             expected_argv = agy.launch_argv(plan['argv'][0], attempt['model'], attempt['effort'], log,
-                                            turn.get('prompt'), attempt.get('resume_session'))
+                                            turn.get('prompt'), attempt.get('resume_session'),
+                                            trusted_worktree=trusted)
             expected_env = {key: value for key, value in plan['env_set'].items() if key not in CONTROLLER_ENV}
             if hc:
                 expected_env['PATH'] = os.environ['PATH']
@@ -2479,6 +2504,16 @@ def validate_record(root, backend, record):
     return response
 
 
+def ledger_task(root, task_id):
+    """The task as the ledger has it now, for a check just before a step that cannot be undone: from the service where
+    that is authoritative (task.json is its export and may be behind), else from task.json."""
+    import tasks
+    store = tasks.ledger_at(root)
+    if tasks.service_authoritative(store):
+        return store.read_task(task_id)
+    return json.loads(read_bytes(Path(root) / task_id / 'task.json'))
+
+
 def _task_records(root):
     """The bytes of each file Path(root).glob('*/task.json') yields, read with fewer system calls.
 
@@ -2524,13 +2559,14 @@ def controller_spaces(root, backend, inventory, quick=False):
 
     quick (tasks.py retirable's prune check, run on every status) reads the same files through
     _task_records instead of read_bytes, and parses every one the same way, so the answer is the
-    same; only a record replaced while it is read is not refused.
+    same; only a record replaced while it is read is not refused. An authoritative service is asked instead.
     """
+    import tasks
     controllers = {backend.controller} if backend.controller else set()
     records = _task_records(root) if quick else (read_bytes(path) for path in Path(root).glob('*/task.json'))
+    store = tasks.ledger_at(root)
     host = owner_host()
-    for data in records:
-        task = json.loads(data)
+    for task in store.iter_tasks() if tasks.service_authoritative(store) else map(json.loads, records):
         owner = task.get('owner', '')
         if host is not None:   # M11: only this host's own controllers are local; another host's id is skipped
             try:
@@ -2858,11 +2894,13 @@ def release_unstarted_member(member):
 
 
 def settle_creating_member(root, args):
-    """Controller-confirmed exit for an auto-v1 hc worker left 'creating' before its start intent.
+    """Controller-confirmed exit for an auto-v1 hc worker left 'creating' before `hc run`.
 
-    On that route `hc run` follows the journaled start intent, so a member with a lineage
-    allocation intent and no start intent, receipt or native object was never created. Any
-    other member, and any sign of a creation, is refused and left unchanged.
+    On that route `hc run` follows the saved start intent, so a member with a lineage
+    allocation intent, no saved start intent, receipt or native object was never created, even
+    when the intent file and journal entry were written (unsaved_start_intent_only), or when a
+    release already voided the intent the records name (released_intent_receipts). Any other
+    member, and any sign of a creation, is refused and left unchanged.
     """
     import tasks
     backend = adapter(args.owner, args)
@@ -2884,22 +2922,30 @@ def settle_creating_member(root, args):
             or saved.get('allocation_id') != member['allocation_id']):
         raise ValueError('only an auto-v1 hc worker allocation can be settled')
     attempt = attempts[0]
-    entries = tasks.read_lineage_index(root, task['origin'])['entries']
+    index = tasks.read_lineage_index(root, task['origin'])
+    entries = index['entries']
     if len([e for e in entries if e.get('kind') == 'allocation_intent'
             and e.get('allocation_id') == member['allocation_id'] and e.get('task_id') == task['id']]) != 1:
         raise ValueError('only an auto-v1 hc worker allocation can be settled')
     directory_path = Path(root) / task['id'] / ('placement-' + str(attempt['number']))
-    files = [directory_path / (member['allocation_id'] + suffix) for suffix in _RESERVED_ABSENT_SUFFIXES]
+    files = [directory_path / (member['allocation_id'] + suffix) for suffix in _RESERVED_ABSENT_SUFFIXES if suffix != '.intent.json']
     # The fields written before `hc run`; every other one is evidence that the creation went further.
     planned = {'workspace_id', 'tab_id', 'doc_pane', 'labels', 'publication_state'}
+    released = released_intent_receipts(entries, task, attempt, member['allocation_id'])
+    native_start = attempt.get('native_start')
+    recorded = [record['hc_start_intent'].get('sha256') for record in (member, saved)
+                if record.get('hc_start_intent') is not None]
+    if all(sha in released for sha in recorded):
+        planned.add('hc_start_intent')
     if (any(item.exists() or item.is_symlink() for item in files)
             or any(record.get(field) is not None for record in (member, saved)
                    for field in _RESERVED_ABSENT_MEMBER_FIELDS if field not in planned)
             or any(record.get('publication_state') not in (None, 'not-started') for record in (member, saved))
-            or attempt.get('native_start') is not None or attempt.get('native_started') or attempt.get('start_unknown')
+            or (native_start is not None and (native_start.get('state') != 'intent'
+                or native_start.get('intent_receipt_sha256') not in released))
+            or attempt.get('native_started') or attempt.get('start_unknown')
             or any(attempt.get(field) for field in _RESERVED_ABSENT_RECORD_FIELDS)
-            or any(e.get('kind') in _LINEAGE_STARTED_KINDS and (e.get('allocation_id') == member['allocation_id']
-                   or (e.get('task_id') == task['id'] and e.get('attempt') == attempt['number'])) for e in entries)):
+            or not unsaved_start_intent_only(root, task, attempt, member, index)):
         raise ValueError('a native creation may have happened; never discard it')
     evidence = Path(args.evidence)
     if not evidence.is_absolute() or not evidence.is_relative_to(Path(root)):
@@ -2920,6 +2966,8 @@ def settle_creating_member(root, args):
         purpose='creating-member-settlement', owner=args.owner, target=backend.target,
         settled_at=datetime.now(timezone.utc).isoformat(), evidence=dict(path=str(evidence), sha256=digest),
         native_readback='no allocation terminal or tab')), exclusive=True)
+    # `saved` is the record that persists; the registry member is removed below.
+    void_start_intent(root, task, attempt, saved, 'unsaved_start_intent')
     group['members'].remove(member)
     release_unstarted_member(saved)
     tasks.save_task(root, task)
@@ -3261,6 +3309,69 @@ def hc_intent_record(root, task, attempt, member, token, ticks, at):
     return document
 
 
+def void_start_intent(root, task, attempt, member, proof):
+    """Durably record that a journaled start intent never reached `hc run`, and set its receipt aside.
+
+    Only for a caller that can prove it: worker-open before its native call, or group-settle.
+    The lineage release is written first, so an interruption never loses the proof.
+    """
+    import quota
+    import tasks
+    entries = quota.live_lineage_entries(tasks.read_lineage_index(root, task['origin'])['entries'])
+    for entry in entries:
+        if (entry.get('kind') == 'start_intent' and entry.get('task_id') == task['id']
+                and entry.get('allocation_id') == member['allocation_id']):
+            released = {key: entry.get(key) for key in quota._START_IDENTITY}
+            task['lineage']['index_head'] = tasks.append_lineage_index(root, task['origin'],
+                dict(released, kind='start_intent_released', proof=proof),
+                expected_head=task['lineage']['index_head'])
+    path = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / (member['allocation_id'] + '.intent.json')
+    if path.exists():
+        path.rename(path.with_name(member['allocation_id'] + '.released-' + secrets.token_hex(8) + '.json'))
+    member.pop('hc_start_intent', None)
+    attempt.pop('native_start', None)
+
+
+def released_intent_receipts(entries, task, attempt, allocation_id):
+    """Intent receipt hashes that a lineage release proves never reached `hc run`.
+
+    A release is written only before the native call, so it also voids a record still naming the
+    intent after an interrupted release or settlement.
+    """
+    return {entry.get('intent_receipt_sha256') for entry in entries
+            if entry.get('kind') == 'start_intent_released' and entry.get('allocation_id') == allocation_id
+            and entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
+            and entry.get('nonce') == attempt.get('nonce')}
+
+
+def unsaved_start_intent_only(root, task, attempt, member, index):
+    """True when the journal and files hold at most a released intent or one no saved record ever named.
+
+    worker-open saves the task and registry with the intent before it can reach `hc run`. So a task
+    checkpoint older than the journaled intent, with neither record naming it, proves no native call.
+    A leftover intent file without a live journal entry must be the one a release names.
+    """
+    import quota
+    entries = index['entries']
+    started = [entry for entry in quota.live_lineage_entries(entries) if entry.get('kind') in _LINEAGE_STARTED_KINDS
+               and (entry.get('allocation_id') == member['allocation_id']
+                    or (entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']))]
+    path = Path(root) / task['id'] / ('placement-' + str(attempt['number'])) / (member['allocation_id'] + '.intent.json')
+    if not started:
+        if not (path.exists() or path.is_symlink()):
+            return True
+        released = released_intent_receipts(entries, task, attempt, member['allocation_id'])
+        return hashlib.sha256(read_bytes(path)).hexdigest() in released
+    intent, head = started[0], (task.get('lineage') or {}).get('index_head')
+    if (len(started) != 1 or intent.get('kind') != 'start_intent' or intent.get('task_id') != task['id']
+            or intent.get('attempt') != attempt['number'] or intent.get('nonce') != attempt.get('nonce')
+            or intent.get('allocation_id') != member['allocation_id'] or head not in index['heads']
+            or index['heads'].index(head) >= entries.index(intent)
+            or path.is_symlink() or not path.exists()):
+        return False
+    return hashlib.sha256(read_bytes(path)).hexdigest() == intent.get('intent_receipt_sha256')
+
+
 def verify_pending_hc_start(root, task, attempt):
     """Check a just-created hc process before publishing its terminal."""
     from types import SimpleNamespace
@@ -3455,6 +3566,7 @@ def unstarted_hc_reservation(root, task, attempt):
     worker-open saves the reserved allocation and its lineage intent before it checks the group;
     when that check refuses, nothing native exists and the selection lease may be renewed.
     """
+    import quota
     import tasks
     member = attempt.get('placement') or {}
     target = member.get('target') or {}
@@ -3476,7 +3588,7 @@ def unstarted_hc_reservation(root, task, attempt):
         for generation in [group, *group.get('history', [])]:
             if any(item.get('allocation_id') == member['allocation_id'] for item in generation.get('members', [])):
                 return False
-    entries = tasks.read_lineage_index(root, task['origin'])['entries']
+    entries = quota.live_lineage_entries(tasks.read_lineage_index(root, task['origin'])['entries'])
     relevant = [entry for entry in entries if entry.get('allocation_id') == member['allocation_id']]
     return (len(relevant) == 1 and relevant[0].get('kind') == 'allocation_intent'
             and relevant[0].get('task_id') == task['id'] and relevant[0].get('attempt') == attempt['number']
@@ -3504,6 +3616,7 @@ def unstarted_reserved_placement(root, task, attempt, *, registry=None):
     If that group check refuses, nothing native was created and no group member exists, so
     supervision handoff may transfer task ownership without modifying worker-spaces.json.
     """
+    import quota
     import tasks
     member = attempt.get('placement')
     if not isinstance(member, dict):
@@ -3544,7 +3657,7 @@ def unstarted_reserved_placement(root, task, attempt, *, registry=None):
         if not isinstance(origin, dict):
             return False
         try:
-            entries = tasks.read_lineage_index(root, origin)['entries']
+            entries = quota.live_lineage_entries(tasks.read_lineage_index(root, origin)['entries'])
         except FileNotFoundError:
             return False
         if any(entry.get('task_id') == task['id'] and entry.get('attempt') == attempt['number']
@@ -3556,7 +3669,7 @@ def unstarted_reserved_placement(root, task, attempt, *, registry=None):
                 and relevant[0].get('nonce') == attempt.get('nonce'))
     if isinstance(task.get('origin'), dict):
         try:
-            entries = tasks.read_lineage_index(root, task['origin'])['entries']
+            entries = quota.live_lineage_entries(tasks.read_lineage_index(root, task['origin'])['entries'])
         except FileNotFoundError:
             return False
         if any(entry.get('kind') in _LINEAGE_STARTED_KINDS
@@ -3711,7 +3824,7 @@ def recover_hc_start(root, task):
     else:
         raise ValueError('recovery terminal is neither live nor an unpublished finished terminal')
     def recheck_ledger():
-        current = json.loads(read_bytes(Path(root) / task['id'] / 'task.json'))
+        current = ledger_task(root, task['id'])
         latest = (current.get('attempts') or [{}])[-1]
         if (current.get('owner') != task['owner'] or owner_epoch(current) != owner_epoch(task)
                 or latest.get('number') != attempt['number'] or latest.get('nonce') != attempt['nonce']
@@ -3797,7 +3910,7 @@ def recover_hc_start(root, task):
 def recheck_dispatch(root, original, attempt, args):
     """Re-read current ledger authority immediately before a native mutation."""
     import quota
-    current = json.loads(read_bytes(Path(root) / original['id'] / 'task.json'))
+    current = ledger_task(root, original['id'])
     if current.get('owner') != original.get('owner') or owner_epoch(current) != owner_epoch(original):
         raise ValueError('dispatch owner or epoch changed')
     attempts = current.get('attempts') or []
@@ -4029,6 +4142,20 @@ def open_allocation(root, task, args, save_task):
         args._pending_allocation = member['allocation_id']
     path = Path(root) / task['id'] / ('placement-'+str(attempt['number'])) / (member['allocation_id']+'.json')
     hc_token = None
+
+    def release():
+        # Only where `hc run` was never invoked: a member left 'creating' blocks the whole group.
+        if hc_token:
+            void_start_intent(root, task, attempt, member, 'before_native_call')
+        group['members'].remove(member)
+        release_unstarted_member(member)
+        if hasattr(args, '_pending_allocation'):
+            args._pending_allocation = None
+        if hasattr(args, '_pending_start'):
+            args._pending_start = None
+        save_task(root, task)
+        save_registry(root, registry)
+
     try:
         save_task(root, task)
         save_registry(root, registry)
@@ -4042,15 +4169,7 @@ def open_allocation(root, task, args, save_task):
             save_task(root, task)
             save_registry(root, registry)
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
-        # No native call has been made yet. Without a start intent the member must not stay 'creating',
-        # or it blocks every later allocation in this group. With one, keep it as it is.
-        if 'hc_start_intent' not in member:
-            group['members'].remove(member)
-            release_unstarted_member(member)
-            if hasattr(args, '_pending_allocation'):
-                args._pending_allocation = None
-            save_task(root, task)
-            save_registry(root, registry)
+        release()
         raise
     try:
         response = backend.create_member(group, member, allocation_cwd, recipe)
@@ -4133,7 +4252,11 @@ def open_allocation(root, task, args, save_task):
         save_registry(root, registry)
         return dict(placement=member, helper=record if helper else None, already_open=False,
                     process_created=isinstance(backend, Hc), env_unset=(recipe or {}).get('env_unset', []))
-    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        if (hc_token and isinstance(error, NativeRejected) and error.pre_dispatch
+                and 'creation_receipt' not in member):
+            release()
+            raise
         if hc_token and (attempt.get('native_start') or {}).get('state') != 'started':
             attempt['start_unknown'] = True
             attempt['native_start']['state'] = 'unknown'
@@ -5443,7 +5566,7 @@ def record_helper_observation(root,helper):
 
 
 def ledger_reconciled(root,member):
-    task=json.loads(read_bytes(Path(root)/member['task_id']/'task.json'))
+    task=ledger_task(root,member['task_id'])
     matches=[a for a in task['attempts'] if a['number']==member['attempt']]
     if len(matches)!=1: raise ValueError('displaced member has no unique ledger attempt')
     attempt=matches[0]

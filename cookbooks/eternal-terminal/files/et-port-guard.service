@@ -1,0 +1,21 @@
+[Unit]
+Description=Restrict etserver's TCP 2022 to loopback, the tailnet and the home LAN
+Documentation=file:/etc/et-port-guard.nft
+# nftables.service loads /etc/nftables.conf, which on Debian and Ubuntu starts
+# with `flush ruleset`. Load after it, and follow its restarts and reloads, so
+# its flush cannot leave etserver unrestricted.
+After=nftables.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+Before=et.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/et-port-guard.nft
+ExecReload=/usr/sbin/nft -f /etc/et-port-guard.nft
+# Removes this table only; `-` because nftables.service may have flushed it.
+ExecStop=-/usr/sbin/nft delete table inet et_port_guard
+
+[Install]
+WantedBy=multi-user.target

@@ -271,24 +271,32 @@ and `node_modules`; a name containing "cache" is never enough. Seven days after
 the task first became terminal (`--unsaved-after-days`), an unsaved checkout's
 diff, untracked list and a bundle of unpushed refs and stash go to
 `<task>/pruned/<path>/`, are checked (`git apply --check -R`, `git bundle
-verify`), and only then does it go.
+verify`), and only then does it go. A worktree of a bare repository in a task
+also saves that repository's branches, tags and stash. Not saved, by the owner's
+decision (2026-12-21): the contents of untracked files, and a bare repository
+that has no worktree.
 
 Worker trees (owner decision Q7): once the task has been terminal without a new
 history entry for `--trees-after-days` (7), each task subdirectory except
 records (`inbox`, `pruned`, `kept`, `transcripts`, `placement-*`, `plan*`,
-`controller*`) and each child of the work area goes, unless it holds a checkout
-that stays, lends git objects or changed within those days. First, each file in
-it a task.json, record (any suffix, record dirs too), state-root file or file so
-named cites (prune `Names`), and any other file of 1 MiB or less outside
-`.git`, `node_modules`, `target` (`--keep-small-bytes`), goes to
-`<task>/kept/<absolute path>` (`kept/manifest.json`, sha256); a failed copy
-keeps the tree. `--inventory`: frozen copy.
+`controller*`, `evidence`, `*-evidence`, `evidence-*`) and each child of the
+work area goes, unless it holds a checkout that stays, lends git objects, holds
+the repository of a worktree that still exists or changed within those days.
+Nothing in it is copied first, even when a record names it (owner decision,
+2026-12-20): put a file that must outlive the task directly in the task
+directory or in `evidence/`. Checkouts and caches inside an evidence directory
+stay too. Files directly in the task directory and the `kept/` of earlier
+versions stay. `--keep-small-bytes` is accepted and has no effect.
+`--inventory`: frozen copy.
 
 A change since inspection, a refused `git worktree remove`, a mount below, a
 symlink, an outside worktree or a checkout git cannot read keeps the path
 (`kept`, `trees_kept`); trees go via `.pruning-*`. `pruned-<UTC>.json` is
 written before and after; a busy task is skipped (a held `.prune.lock` reports
-`busy`). A second run changes nothing.
+`busy`). A second run changes nothing. A tree that a killed run left at
+`.pruning-*` is treated like any other tree, and stays while a repository
+borrows from the path it had. A checkout that a killed run half removed is not
+repaired.
 
 ## Writing an independent check
 

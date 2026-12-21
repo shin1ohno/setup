@@ -3,6 +3,7 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "sensitive",
   "cardinality": "1",
   "movable": true,
   "order": 130,
@@ -15,6 +16,7 @@
       ]
     }
   ],
+  "state": "none",
   "secrets": {
     "fleet": [
       "/mac-block-tracker/access-key-id",

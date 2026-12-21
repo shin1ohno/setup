@@ -3,10 +3,12 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "workspace",
   "cardinality": "n",
   "movable": false,
   "order": 120,
   "params": {},
+  "state": "none",
   "secrets": {
     "fleet": [
       "/cos-ledger/client-config"

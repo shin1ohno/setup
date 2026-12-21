@@ -2,10 +2,10 @@
 
 from datetime import datetime, timedelta, timezone
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -41,7 +41,8 @@ class PruneTest(unittest.TestCase):
         git(seed, "add", ".")
         git(seed, "commit", "-qm", "seed")
         git(seed, "push", "-q", "origin", "HEAD:main")
-        self.env = dict(GIT_ENV, COS_STATE_DIR=str(self.root))
+        # Never the host's own work root: prune walks it, which takes minutes on a busy host.
+        self.env = dict(GIT_ENV, COS_STATE_DIR=str(self.root), COS_WORK_ROOT=str(self.tmp / "work"))
 
     def task(self, task_id, state="accepted", ended_days_ago=1):
         task_dir = self.root / task_id
@@ -410,12 +411,11 @@ def age(path, days):
 
 
 class WorkerTreeTest(PruneTest):
-    """Worker trees of tasks terminal for seven days, and the files their records cite."""
+    """Worker trees of tasks terminal for seven days go, cited or not; records stay."""
 
     def setUp(self):
         super().setUp()
         self.work = self.tmp / "work"
-        self.env["COS_WORK_ROOT"] = str(self.work)
         self.id = "e" * 16
 
     def write(self, path, text):
@@ -423,49 +423,70 @@ class WorkerTreeTest(PruneTest):
         path.write_text(text)
         return path
 
-    def cited_fixture(self, ended_days_ago=8):
-        """A task whose records cite files in its worker trees in every supported form."""
+    def settle_blocks(self):
+        """Wait until what the test wrote has reached disk. On ZFS st_blocks of a new file
+        stays at 1 until its transaction group commits, a few seconds later, and the tree
+        fingerprint counts disk bytes, so a commit between prune's survey and its last look
+        reads as "changed since inspection". os.sync() does not wait for that commit here
+        (an LXC container on ZFS). A barrier does: an incompressible file written after the
+        fixture shows its full block count only once a commit that covers the fixture is done.
+        """
+        barrier = self.tmp / ".settle-blocks"
+        barrier.write_bytes(os.urandom(8192))
+        deadline = time.monotonic() + 60
+        while os.lstat(barrier).st_blocks * 512 < 8192 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        barrier.unlink()
+
+    def run_prune(self, *args, ok=True):
+        if "--apply" in args:
+            self.settle_blocks()
+        return super().run_prune(*args, ok=ok)
+
+    def module(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        import prune
+        return prune
+
+    def prune_in_process(self, task_dir, now=None):
+        prune = self.module()
+        self.settle_blocks()
+        task = json.loads((task_dir / "task.json").read_text())
+        args = type("Args", (), {"apply": True, "unsaved_after_days": 7, "trees_after_days": 7})()
+        return prune.guarded(task_dir, task, args, self.root, now or datetime.now(timezone.utc), {})
+
+    def aged_task(self, task_id=None, **kwargs):
+        return self.task(task_id or self.id, ended_days_ago=8, **kwargs)
+
+    def scratch_task(self, task_id=None):
+        """An aged task with one due tree, <task>/scratch."""
+        task_dir = self.aged_task(task_id)
+        self.write(task_dir / "scratch" / "sub" / "x.txt", "x\n")
+        age(task_dir / "scratch", 9)
+        return task_dir
+
+    def fixture(self, ended_days_ago=8):
+        """A task with trees in both areas whose files every kind of record names."""
         task_dir = self.task(self.id, ended_days_ago=ended_days_ago)
         work = self.work / self.id / "1"
         record = json.loads((task_dir / "task.json").read_text())
-        record["attempts"] = [{"number": 1, "execution_context": {"work_root": str(work)}}]
-        evidence = self.write(task_dir / "evidence" / "out.txt", "history evidence\n")
-        check = self.write(work / "checks" / "check.log", "check output\n")
-        record["history"][-1]["evidence"] = [str(evidence)]
-        record["attempts"][0]["checks"] = [{"id": "c1", "file": str(check)}]
-        (task_dir / "task.json").write_text(json.dumps(record))
-        report = self.write(task_dir / "scratch" / "report.md",
-                            "Ran it; see notes/run.log:12 and the table.\n")
-        log = self.write(task_dir / "scratch" / "notes" / "run.log", "transitively cited\n")
         data = self.write(task_dir / "tmp" / "data.csv", "a,b\n1,2\n")
-        answer = self.write(task_dir / "probe" / "answer.txt", "inbox cited\n")
-        artifact = self.write(work / "out" / "artifact.json", "{\"ok\": true}\n")
-        self.write(task_dir / "scratch" / "junk.bin", "uncited\n" * 100)
-        self.write(work / "scratch" / "junk.txt", "uncited\n")
-        (task_dir / "envelope-1.json").write_text(json.dumps(
-            {"artifacts": [str(report), str(artifact)], "criteria": [{"evidence": str(artifact)}]}))
+        report = self.write(task_dir / "scratch" / "report.md", "a small report\n")
+        artifact = self.write(work / "out" / "artifact.json", "{}\n")
+        record["attempts"] = [{"number": 1, "execution_context": {"work_root": str(work)},
+                               "checks": [{"id": "c1", "file": str(artifact)}]}]
+        record["history"][-1]["evidence"] = [str(data)]
+        (task_dir / "task.json").write_text(json.dumps(record))
+        (task_dir / "envelope-1.json").write_text(json.dumps({"artifacts": [str(report), str(artifact)]}))
         (task_dir / "report-1.md").write_text(f"Numbers from `{data}:2-3`.\n")
-        self.write(task_dir / "inbox" / "1-a.json", json.dumps({"text": f"answer in {answer}"}))
-        for tree in (task_dir / "scratch", task_dir / "tmp", task_dir / "probe",
-                     task_dir / "evidence", work):
+        self.write(task_dir / "inbox" / "1-a.json", json.dumps({"text": f"see {report}"}))
+        self.write(task_dir / "evidence" / "run.log", "evidence\n")
+        self.write(task_dir / "kept" / "manifest.json", "{\"files\": {}}\n")
+        self.write(task_dir / "kept" / "old" / "copy.txt", "kept by an earlier version\n")
+        self.write(task_dir / "pruned" / "repo" / "tracked.diff", "saved by an earlier run\n")
+        for tree in (task_dir / "scratch", task_dir / "tmp", work):
             age(tree, ended_days_ago + 1)
-        cited = {p: p.read_bytes() for p in (evidence, check, report, log, data, answer, artifact)}
-        return task_dir, cited
-
-    def assert_cited_survive(self, task_dir, cited):
-        """Every cited file is still in place, or kept with its size and sha256 in the manifest."""
-        manifest = task_dir / "kept" / "manifest.json"
-        files = json.loads(manifest.read_text())["files"] if manifest.exists() else {}
-        for path, content in cited.items():
-            if path.exists():
-                self.assertEqual(path.read_bytes(), content, path)
-                continue
-            entry = files.get(str(path))
-            self.assertIsNotNone(entry, f"cited file lost: {path}")
-            self.assertEqual(Path(entry["kept"]).read_bytes(), content, path)
-            self.assertTrue(Path(entry["kept"]).is_relative_to(task_dir / "kept"), entry)
-            self.assertEqual((entry["size"], entry["sha256"]),
-                             (len(content), hashlib.sha256(content).hexdigest()), path)
+        return task_dir
 
     def snapshot(self):
         found = {}
@@ -479,183 +500,83 @@ class WorkerTreeTest(PruneTest):
                     found[str(path)] = (st.st_size, st.st_mtime_ns)
         return found
 
-    def test_aged_trees_go_after_every_cited_file_is_kept(self):
-        task_dir, cited = self.cited_fixture()
-        # Without the small-file safeguard, so the kept set is exactly what records cite.
-        out = self.run_prune(self.id, "--apply", "--keep-small-bytes", "0")
-        self.assertEqual((out["trees_deleted"], out["errors"]), (5, 0), out)
-        for gone in ("scratch", "tmp", "probe", "evidence"):
-            self.assertFalse((task_dir / gone).exists(), gone)
+    def records(self, task_dir):
+        """Content of every file that must stay, the prune records aside."""
+        return {str(p): p.read_bytes() for p in task_dir.rglob("*") if p.is_file()
+                and p.relative_to(task_dir).parts[0] not in ("scratch", "tmp") and not p.name.startswith("pruned-")}
+
+    def test_aged_trees_go_though_records_cite_them_and_nothing_is_copied(self):
+        task_dir = self.fixture()
+        running = self.task("f" * 16, state="running", ended_days_ago=30)
+        self.write(running / "scratch" / "x.txt", f"see {task_dir / 'scratch' / 'report.md'}\n")
+        age(running / "scratch", 30)
+        records, other = self.records(task_dir), self.records(running)
+        out = self.run_prune("--terminal", "--apply")
+        self.assertEqual((out["trees_deleted"], out["errors"]), (3, 0), out)
+        self.assertFalse((task_dir / "scratch").exists() or (task_dir / "tmp").exists())
         self.assertFalse((self.work / self.id).exists(), "the emptied work area stays")
-        self.assert_cited_survive(task_dir, cited)
-        kept = json.loads((task_dir / "kept" / "manifest.json").read_text())["files"]
-        self.assertEqual(sorted(kept), sorted(str(p) for p in cited))
-        self.assertFalse(any("junk" in path for path in kept))
-        for record in ("task.json", "report-1.md", "envelope-1.json", "inbox/1-a.json"):
-            self.assertTrue((task_dir / record).is_file(), record)
+        self.assertEqual(self.records(task_dir), records)
+        self.assertEqual(self.records(running), other)
+        self.assertTrue((running / "scratch" / "x.txt").exists())
         self.assertEqual(len(list(task_dir.glob("pruned-*.json"))), 1)
 
-    def test_file_another_task_or_the_root_cites_is_kept(self):
-        task_dir = self.task(self.id, ended_days_ago=8)
-        by_review = self.write(task_dir / "build" / "result.txt", "cited by a review task\n")
-        by_root = self.write(task_dir / "build" / "measure.json", "{}\n")
-        nested = self.write(task_dir / "build" / "nested.txt", "cited from a root folder\n")
-        age(task_dir / "build", 9)
-        review = self.task("f" * 16, state="running")
-        (review / "review-1.md").write_text(f"The build printed `{by_review}:1`.\n")
-        # The same citation from a root file and a task record (owners None and a task ID).
-        (self.root / "design.md").write_text(f"Sizes from {by_root}; see `{by_review}:1`.\n")
-        self.write(self.root / "controller-notes" / "n.md", f"see {nested}\n")
-        out = self.run_prune(self.id, "--apply")
-        self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
-        self.assert_cited_survive(task_dir, {by_review: b"cited by a review task\n",
-                                             by_root: b"{}\n", nested: b"cited from a root folder\n"})
+    def test_keep_small_bytes_is_accepted_and_has_no_effect(self):
+        for n, option in enumerate(([], ["--keep-small-bytes", "0"], ["--keep-small-bytes", "1048576"])):
+            with self.subTest(option):
+                task_dir = self.scratch_task(f"{n:016x}")
+                out = self.run_prune(task_dir.name, "--apply", *option)
+                self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
+                self.assertFalse((task_dir / "scratch").exists() or (task_dir / "kept").exists())
 
-    def test_citations_with_trailing_text_and_through_another_tasks_tree_are_kept(self):
-        task_dir = self.task(self.id, ended_days_ago=8)
-        backtrace = self.write(task_dir / "build" / "recipe.rb", "raise\n")
-        wide = self.write(task_dir / "build" / "count.py", "print(1)\n")
-        deep = self.write(task_dir / "build" / "deep.txt", "named only by another task's tree\n")
-        joined = self.write(task_dir / "build" / "smoke.log", "smoke\n")
-        escaped = self.write(task_dir / "build" / "receipts.json", "{}\n")
-        age(task_dir / "build", 9)
-        (task_dir / "report-1.md").write_text(
-            f"Errno::ENOENT location={backtrace}:212:in `block'\n数え方: `count.py`（{wide}）。\n"
-            f"ログ: {backtrace}、{joined}、\n")
-        (task_dir / "probes.json").write_text(json.dumps({"out": json.dumps({"file": str(escaped)})}))
-        review = self.task("f" * 16, state="running")
-        self.write(review / "evidence" / "index.md", f"input: {deep}\n")
-        second = self.write(task_dir / "build" / "second.log", "named second in a joined list\n")
-        age(task_dir / "build", 9)
-        (review / "review-1.md").write_text(f"See {review / 'evidence' / 'index.md'}.\n"
-                                            f"ログ: {backtrace}、{second}、\n")
-        out = self.run_prune(self.id, "--apply")
-        self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
-        self.assert_cited_survive(task_dir, {backtrace: b"raise\n", wide: b"print(1)\n",
-                                             joined: b"smoke\n", escaped: b"{}\n",
-                                             second: b"named second in a joined list\n",
-                                             deep: b"named only by another task's tree\n"})
-
-    def test_long_word_runs_and_binary_records_stay_fast(self):
-        task_dir = self.task(self.id, ended_days_ago=8)
-        cited = self.write(task_dir / "build" / "out.txt", "kept\n")
-        age(task_dir / "build", 9)
-        (task_dir / "dump.log").write_text("A" * 150000 + f" {cited}" + "あ" * 50000 + "x\n"
-                                           + f"{cited}" + ":9" * 200000 + "\n")
-        (task_dir / "blob.txt").write_bytes(b"\0" + b"B" * 150000)
-        started = time.monotonic()
-        out = self.run_prune(self.id, "--apply")
-        self.assertLess(time.monotonic() - started, 30)
-        self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
-        self.assert_cited_survive(task_dir, {cited: b"kept\n"})
-
-    def test_failed_citation_index_keeps_every_tree_and_is_built_once(self):
-        sys.path.insert(0, str(SCRIPT.parent))
-        import prune
-        dirs = [self.task(t, ended_days_ago=8) for t in ("c" * 16, "d" * 16)]
-        for task_dir in dirs:
-            self.write(task_dir / "scratch" / "x.txt", "x\n")
-            age(task_dir / "scratch", 9)
-        calls = []
-
-        def broken(index):
-            calls.append(1)
-            raise ValueError("unreadable root")
-        original = prune.CrossCitations.build
-        prune.CrossCitations.build = broken
-        self.addCleanup(setattr, prune.CrossCitations, "build", original)
-        args = type("Args", (), {"apply": True, "unsaved_after_days": 7, "trees_after_days": 7})()
-        external = prune.CrossCitations(self.root, prune.Disk())
-        for task_dir in dirs:
-            task = json.loads((task_dir / "task.json").read_text())
-            result = prune.guarded(task_dir, task, args, self.root, datetime.now(timezone.utc), {},
-                                   prune.Disk(), external)
-            self.assertTrue(result["errors"], result)
-            self.assertTrue((task_dir / "scratch" / "x.txt").exists())
-        self.assertEqual(len(calls), 1)
-
-    def test_conservation_check_fails_when_a_cited_file_is_lost(self):
-        sys.path.insert(0, str(SCRIPT.parent))
-        import prune
-        task_dir, cited = self.cited_fixture()
-        original = prune.keep_cited
-        prune.keep_cited = lambda *args: set()  # a prune that forgets to keep cited files
-        self.addCleanup(setattr, prune, "keep_cited", original)
-        args = type("Args", (), {"apply": True, "unsaved_after_days": 7, "trees_after_days": 7})()
-        task = json.loads((task_dir / "task.json").read_text())
-        prune.prune_task(task_dir, task, args, self.root, datetime.now(timezone.utc), {})
-        self.assertFalse((task_dir / "scratch").exists(), "the negative control removed nothing")
-        with self.assertRaisesRegex(AssertionError, "cited file lost"):
-            self.assert_cited_survive(task_dir, cited)
+    def test_no_record_but_the_task_record_is_opened(self):
+        task_dir = self.fixture()
+        self.write(self.root / "design.md", f"see {task_dir / 'scratch' / 'report.md'}\n")
+        self.settle_blocks()
+        log = self.tmp / "opened.txt"
+        code = ("import sys\nsys.path.insert(0, sys.argv[1])\nimport prune\nout = open(sys.argv[2], 'a')\n"
+                "sys.addaudithook(lambda event, args: event == 'open' and print(args[0], file=out))\n"
+                "sys.argv = ['prune.py', '--terminal', '--apply']\nsys.exit(prune.main())\n")
+        result = subprocess.run([sys.executable, "-c", code, str(SCRIPT.parent), str(log)], env=self.env,
+                                text=True, capture_output=True, timeout=60)
+        self.assertEqual(json.loads(result.stdout)["trees_deleted"], 3, result.stderr)
+        opened = set(log.read_text().splitlines())
+        self.assertIn(str(task_dir / "task.json"), opened)
+        named = [task_dir / "report-1.md", task_dir / "envelope-1.json", task_dir / "inbox" / "1-a.json",
+                 task_dir / "evidence" / "run.log", self.root / "design.md", task_dir / "scratch" / "report.md"]
+        self.assertEqual([p for p in map(str, named) if p in opened], [])
 
     def test_dry_run_reports_reclaimable_bytes_and_changes_nothing(self):
-        task_dir, cited = self.cited_fixture()
+        self.fixture()
         before = self.snapshot()
         out = self.run_prune("--terminal")
-        self.assertEqual((out["trees"], out["cited_files"], out["trees_deleted"]), (5, 7, 0))
+        self.assertEqual((out["trees"], out["trees_deleted"]), (3, 0), out)
         self.assertGreater(out["tree_bytes"], 0)
         self.assertEqual(self.snapshot(), before)
 
+    def test_dry_run_counts_a_tree_whose_checkout_would_go_first(self):
+        task_dir = self.scratch_task()
+        repo = task_dir / "scratch" / "repo"
+        git(self.tmp, "clone", "-q", str(self.origin), str(repo))
+        age(task_dir / "scratch", 9)
+        git(repo, "status")  # writes the index for the new file times, so prune's own git does not
+        age(repo / ".git", 9)
+        dry = self.run_prune(self.id)
+        self.assertEqual((dry["repos"], dry["trees"], dry["trees_kept"]), (1, 1, {}), dry)
+        self.assertGreater(dry["tree_bytes_after_checkouts"], 0)
+        out = self.run_prune(self.id, "--apply")
+        self.assertEqual((out["deleted"], out["trees_deleted"], out["errors"]), (1, 1, 0), out)
+
     def test_second_run_is_a_no_op(self):
-        task_dir, cited = self.cited_fixture()
+        self.fixture()
         self.run_prune("--terminal", "--apply")
         before = self.snapshot()
         out = self.run_prune("--terminal", "--apply")
         self.assertEqual((out["deleted"], out["trees_deleted"], out["errors"], out["trees"]),
                          (0, 0, 0, 0), out)
         self.assertEqual(self.snapshot(), before)
-        self.assert_cited_survive(task_dir, cited)
-
-    def test_tree_changed_since_inspection_is_kept(self):
-        sys.path.insert(0, str(SCRIPT.parent))
-        import prune
-        task_dir, cited = self.cited_fixture()
-        original = prune.keep_cited
-        late = task_dir / "scratch" / "written-after-inspection.txt"
-
-        def keep_then_write(targets, *rest):
-            failed = original(targets, *rest)
-            if task_dir / "scratch" in targets:  # after the trees' survey, before removal
-                late.write_text("new work\n")
-            return failed
-
-        prune.keep_cited = keep_then_write
-        self.addCleanup(setattr, prune, "keep_cited", original)
-        args = type("Args", (), {"apply": True, "unsaved_after_days": 7, "trees_after_days": 7})()
-        task = json.loads((task_dir / "task.json").read_text())
-        result = prune.prune_task(task_dir, task, args, self.root, datetime.now(timezone.utc), {})
-        self.assertEqual(late.read_text(), "new work\n")
-        self.assertTrue((task_dir / "scratch" / "junk.bin").exists())
-        self.assertIn({"path": str(task_dir / "scratch"), "error": "changed since inspection"},
-                      result["errors"])
-        self.assert_cited_survive(task_dir, cited)
-
-    def test_copy_that_does_not_match_its_sha256_keeps_the_tree(self):
-        sys.path.insert(0, str(SCRIPT.parent))
-        import prune
-        task_dir, cited = self.cited_fixture()
-        original = prune.shutil.copyfile
-
-        def corrupt(src, dst, **kwargs):
-            result = original(src, dst, **kwargs)
-            if Path(src).name == "report.md":
-                Path(dst).write_text("bytes lost in the copy\n")
-            return result
-
-        prune.shutil.copyfile = corrupt
-        self.addCleanup(setattr, prune.shutil, "copyfile", original)
-        args = type("Args", (), {"apply": True, "unsaved_after_days": 7, "trees_after_days": 7})()
-        task = json.loads((task_dir / "task.json").read_text())
-        result = prune.prune_task(task_dir, task, args, self.root, datetime.now(timezone.utc), {})
-        report = task_dir / "scratch" / "report.md"
-        self.assertEqual(report.read_bytes(), cited[report])
-        self.assertTrue((task_dir / "scratch" / "junk.bin").exists())
-        self.assertTrue(any(e["path"] == str(task_dir / "scratch")
-                            and e["error"].startswith("keeping cited files") for e in result["errors"]))
-        self.assert_cited_survive(task_dir, cited)
 
     def test_recent_live_and_non_terminal_tasks_keep_their_trees(self):
-        recent, _ = self.cited_fixture(ended_days_ago=6)
+        recent = self.fixture(ended_days_ago=6)
         busy_id, running_id, active_id = "b" * 16, "c" * 16, "d" * 16
         busy = self.task(busy_id, ended_days_ago=8)
         busy_work = self.work / busy_id / "1"
@@ -683,7 +604,7 @@ class WorkerTreeTest(PruneTest):
             self.assertTrue(tree.exists(), tree)
 
     def test_recently_written_tree_stays(self):
-        task_dir, _ = self.cited_fixture()
+        task_dir = self.fixture()
         self.write(task_dir / "tmp" / "fresh.txt", "written today\n")
         out = self.run_prune(self.id, "--apply")
         self.assertEqual(out["trees_kept"], {"recent-change": 1})
@@ -693,7 +614,7 @@ class WorkerTreeTest(PruneTest):
         task_dir = self.task(self.id, ended_days_ago=8)
         records = [self.write(task_dir / name / "r.json", "{}\n") for name in
                    ("inbox", "placement-1", "placement-retired-1", "plan-agent-1", "plan-3",
-                    "transcripts", "controller-evidence", "pruned", "kept")]
+                    "transcripts", "controller-evidence", "pruned", "kept", "evidence", "macos-evidence-1", "evidence-2")]
         for record in records:
             age(record.parent, 20)
         out = self.run_prune(self.id, "--apply")
@@ -701,34 +622,179 @@ class WorkerTreeTest(PruneTest):
         for record in records:
             self.assertTrue(record.exists(), record)
 
-    def test_clean_checkout_goes_and_keeps_its_cited_file(self):
+    def test_cited_checkout_goes(self):
         task_dir = self.task(self.id)
         repo = self.clone(task_dir)
         (task_dir / "envelope-1.json").write_text(json.dumps({"artifacts": [str(repo / "a.txt")]}))
         out = self.run_prune(self.id, "--apply")
         self.assertEqual((out["deleted"], out["errors"]), (1, 0), out)
-        self.assertFalse(repo.exists())
-        self.assert_cited_survive(task_dir, {repo / "a.txt": b"one\n"})
+        self.assertFalse(repo.exists() or (task_dir / "kept").exists())
 
     def test_work_root_checkout_and_scratch_are_reclaimed(self):
-        task_dir, cited = self.cited_fixture()
+        self.fixture()
         work = self.work / self.id / "1"
-        clone = work / "repo"
-        git(self.tmp, "clone", "-q", str(self.origin), str(clone))
+        git(self.tmp, "clone", "-q", str(self.origin), str(work / "repo"))
         age(work, 9)
         out = self.run_prune(self.id, "--apply")
-        self.assertEqual((out["deleted"], out["trees_deleted"], out["errors"]), (1, 5, 0), out)
+        self.assertEqual((out["deleted"], out["trees_deleted"], out["errors"]), (1, 3, 0), out)
         self.assertFalse(work.exists())
-        self.assert_cited_survive(task_dir, cited)
+
+    def test_unsaved_work_in_a_due_tree_is_saved_before_the_tree_goes(self):
+        task_dir = self.scratch_task()
+        repo = task_dir / "scratch" / "repo"
+        git(self.tmp, "clone", "-q", str(self.origin), str(repo))
+        (repo / "a.txt").write_text("changed\n")
+        (repo / "new.txt").write_text("untracked\n")
+        age(task_dir / "scratch", 9)
+        stays = self.run_prune(self.id, "--apply", "--unsaved-after-days", "30")
+        self.assertEqual((stays["trees_deleted"], stays["trees_kept"]), (0, {"holds-checkout": 1}), stays)
+        self.assertEqual((repo / "a.txt").read_text(), "changed\n")
+        out = self.run_prune(self.id, "--apply")
+        self.assertEqual((out["deleted"], out["trees_deleted"], out["errors"]), (1, 1, 0), out)
+        saved = task_dir / "pruned" / "scratch" / "repo"
+        self.assertIn("+changed", (saved / "tracked.diff").read_text())
+        self.assertEqual((saved / "untracked.txt").read_text(), "new.txt\n")
+
+    def bare_with_worktree(self, bare, worktree):
+        """A bare clone that knows what was pushed, and a worktree of it on branch fix/x."""
+        git(self.tmp, "clone", "-q", "--bare", str(self.origin), str(bare))
+        git(bare, "fetch", "-q", str(self.origin), "+refs/heads/*:refs/remotes/origin/*")
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        git(bare, "worktree", "add", "-q", "-b", "fix/x", str(worktree))
+
+    def age_all(self, bare, worktree):
+        for tree in (bare.parent, worktree):
+            age(tree, 9)
+        git(worktree, "status")  # writes the index, kept in the bare repository, for the new file times
+        age(bare / "worktrees", 8)
+
+    def commit(self, repo, name):
+        (repo / name).write_text("only here\n")
+        git(repo, "add", name)
+        git(repo, "commit", "-qm", name)
+
+    def restored(self, bundle, ref, name):
+        """Content of name at ref, read from a fresh clone that fetched it from the bundle."""
+        with tempfile.TemporaryDirectory(dir=self.tmp) as fresh:
+            git(self.tmp, "clone", "-q", str(self.origin), fresh + "/c")
+            git(fresh + "/c", "fetch", "-q", str(bundle), ref)
+            return git(fresh + "/c", "show", "FETCH_HEAD:" + name)
+
+    def test_work_only_a_bare_repository_holds_is_saved_with_its_worktree(self):
+        # The bare repository is no checkout: it goes with its tree, so its worktree saves for it.
+        def on_the_branch(worktree):
+            self.commit(worktree, "new.txt")
+
+        def on_another_branch(worktree):
+            git(worktree, "switch", "-q", "-c", "other")
+            self.commit(worktree, "new.txt")
+            git(worktree, "switch", "-q", "fix/x")
+
+        def stashed(worktree):
+            (worktree / "a.txt").write_text("only here\n")
+            git(worktree, "stash")
+
+        def tagged(worktree):
+            git(worktree, "switch", "-q", "--detach")
+            self.commit(worktree, "new.txt")
+            git(worktree, "tag", "keep-me")
+            git(worktree, "switch", "-q", "fix/x")
+        branch = (on_the_branch, "refs/heads/fix/x", "new.txt")
+        for n, ((make, ref, name), where) in enumerate((
+                (branch, "task"), ((on_another_branch, "refs/heads/other", "new.txt"), "task"),
+                ((stashed, "refs/stash", "a.txt"), "task"), ((tagged, "refs/tags/keep-me", "new.txt"), "task"),
+                (branch, "work area under an earlier base"), (branch, "other task"),
+                (branch, "other task's work area"))):
+            with self.subTest(make.__name__, bare_repository_in=where):
+                task_dir, elsewhere = self.aged_task(f"{n:016x}"), where.startswith("other")
+                holder = self.aged_task(f"f{n:015x}") if elsewhere else task_dir
+                tree = holder / "scratch"
+                if "work area" in where:
+                    base = self.work if elsewhere else self.tmp / "earlier"
+                    tree = base / holder.name / "1"
+                    record = json.loads((holder / "task.json").read_text())
+                    record["attempts"] = [{"number": 1, "execution_context": {"work_root": str(tree)}}]
+                    (holder / "task.json").write_text(json.dumps(record))
+                bare, worktree = tree / "repo.git", task_dir / "out" / "wt"
+                bare.parent.mkdir(parents=True)
+                self.bare_with_worktree(bare, worktree)
+                make(worktree)
+                self.age_all(bare, worktree)
+                runs = [self.run_prune("--terminal", "--apply") for _ in range(1 + elsewhere)]
+                # Another task may come first; its bare repository then waits for the worktree to go.
+                self.assertEqual([sum(r[k] for r in runs) for k in ("deleted", "trees_deleted", "errors")],
+                                 [1, 2, 0], runs)
+                self.assertFalse(bare.exists() or worktree.exists())
+                bundle = task_dir / "pruned" / "out" / "wt" / "unpushed.bundle"
+                self.assertTrue(bundle.exists(), "unpushed work went without being saved")
+                self.assertEqual(self.restored(bundle, ref, name), "only here\n")
+
+    def test_worktree_of_a_bare_repository_with_nothing_unsaved_goes_unsaved(self):
+        task_dir = self.aged_task()
+        (task_dir / "scratch").mkdir()
+        self.bare_with_worktree(task_dir / "scratch" / "repo.git", task_dir / "out" / "wt")
+        self.age_all(task_dir / "scratch" / "repo.git", task_dir / "out" / "wt")
+        dry = self.run_prune(self.id)
+        self.assertEqual((dry["repos"], dry["save"], dry["trees"]), (1, 0, 2), dry)
+        out = self.run_prune(self.id, "--apply")
+        self.assertEqual((out["deleted"], out["trees_deleted"], out["errors"]), (1, 2, 0), out)
+        self.assertFalse((task_dir / "pruned").exists())
+
+    def test_bare_repository_whose_worktree_is_already_gone_goes(self):
+        task_dir = self.aged_task()
+        (task_dir / "scratch").mkdir()
+        bare, worktree = task_dir / "scratch" / "repo.git", self.tmp / "elsewhere"
+        self.bare_with_worktree(bare, worktree)
+        self.age_all(bare, worktree)
+        worktree.rename(self.tmp / "renamed")  # git still lists it until `git worktree prune`
+        out = self.run_prune(self.id, "--apply")
+        self.assertEqual((out["trees_deleted"], out["trees_kept"], out["errors"]), (1, {}, 0), out)
+
+    def test_worktree_of_a_checkout_leaves_its_branches_to_the_checkout(self):
+        task_dir = self.task(self.id)
+        main = self.clone(task_dir)
+        git(main, "worktree", "add", "-q", "--detach", str(task_dir / "attempt-1" / "wt"))
+        self.commit(main, "new.txt")
+        out = self.run_prune(self.id, "--apply")
+        self.assertEqual(out["kept"], {"unsaved-recent": 1, "shares-kept-repo": 1}, out)
+
+    def test_bare_repository_stays_while_a_worktree_of_it_does(self):
+        for n, outside in enumerate((False, True)):
+            with self.subTest(outside=outside):
+                task_dir = self.aged_task(f"{n:016x}")
+                bare = task_dir / "scratch" / "repo.git"
+                worktree = self.tmp / "elsewhere" if outside else task_dir / "out" / "wt"
+                bare.parent.mkdir()
+                self.bare_with_worktree(bare, worktree)
+                self.commit(worktree, "new.txt")
+                git(bare, "worktree", "lock", str(worktree))  # git refuses to remove it
+                self.age_all(bare, worktree)
+                for option in ((), ("--apply",)):
+                    out = self.run_prune(task_dir.name, *option, ok=outside or not option)
+                    self.assertEqual(out["trees_kept"].get("has-worktrees"), 1 if outside or option else None, out)
+                self.assertEqual(git(worktree, "show", "HEAD:new.txt"), "only here\n")
+
+    def test_checkouts_and_caches_in_an_evidence_directory_stay(self):
+        task_dir = self.aged_task()
+        kept = []
+        for name in ("evidence", "macos-evidence-1"):
+            repo = task_dir / name / "repro"
+            git(self.tmp, "clone", "-q", str(self.origin), str(repo))
+            kept += [self.write(repo / "result.txt", "untracked evidence\n"),
+                     self.write(task_dir / name / "node_modules" / "x.js", "x\n")]
+            cache = self.write(task_dir / name / "cache" / "CACHEDIR.TAG", "")
+            cache.write_bytes(self.module().CACHEDIR_SIGNATURE)
+            kept.append(cache)
+            age(task_dir / name, 9)
+        out = self.run_prune(self.id, "--apply")
+        self.assertEqual((out["deleted"], out["trees_deleted"], out["kept"], out["errors"]), (0, 0, {}, 0), out)
+        self.assertEqual([p for p in kept if not p.exists()], [])
 
     def test_frozen_inventory_dry_run(self):
-        live = Path("/nonexistent-live-ledger")
-        task_dir = self.task(self.id, ended_days_ago=8)
-        (task_dir / "envelope-1.json").write_text(json.dumps(
-            {"artifacts": [str(live / self.id / "scratch" / "r.md")]}))
+        self.aged_task()
         inventory = self.tmp / "inventory"
         inventory.mkdir()
-        (inventory / "source-root").write_text(str(live) + "\n")
+        (inventory / "source-root").write_text("/nonexistent-live-ledger\n")
         old = (datetime.now(timezone.utc) - timedelta(days=9)).timestamp()
         (inventory / (self.id + ".tsv")).write_text(
             f"d\t4096\t8\t{old}\tscratch\n"
@@ -737,174 +803,72 @@ class WorkerTreeTest(PruneTest):
             f"d\t4096\t8\t{old}\tclone\n"
             f"d\t4096\t8\t{old}\tclone/.git\n")
         out = self.run_prune("--terminal", "--inventory", str(inventory), "--verbose")
-        self.assertEqual((out["trees"], out["tree_bytes"], out["cited_files"]), (1, 16 * 512, 1), out)
+        self.assertEqual((out["trees"], out["tree_bytes"]), (1, 16 * 512), out)
         self.assertEqual(out["trees_kept"], {"holds-checkout": 1})
-        self.assertEqual(list(out["results"][0]["cited"]), [str(live / self.id / "scratch" / "r.md")])
+        self.assertEqual({t["path"] for t in out["results"][0]["trees"]},
+                         {f"/nonexistent-live-ledger/{self.id}/{name}" for name in ("scratch", "clone")})
         refused = subprocess.run([sys.executable, str(SCRIPT), "--terminal", "--apply", "--inventory",
                                   str(inventory)], env=self.env, capture_output=True, text=True)
         self.assertEqual(refused.returncode, 2)
 
+    def test_kept_files_are_not_walked_for_checkouts(self):
+        if os.geteuid() == 0:
+            self.skipTest("root opens every directory")
+        task_dir = self.task(self.id)
+        repo = self.clone(task_dir)
+        beside = self.write(task_dir / "kept-out" / "node_modules" / "x.js", "x\n")
+        closed = task_dir / "kept" / "closed"
+        closed.mkdir(parents=True)
+        closed.chmod(0o000)
+        self.addCleanup(closed.chmod, 0o700)
+        out = self.run_prune(self.id, "--apply")
+        self.assertEqual((out["deleted"], out["errors"]), (2, 0), out)
+        self.assertFalse(repo.exists() or beside.exists())
+
+    def test_a_borrower_under_either_root_protects_its_source(self):
+        for home, away in ((self.root, self.work), (self.work, self.root)):
+            with self.subTest(str(home)):
+                self.id = ("a" if home == self.root else "b") * 16
+                task_dir = self.task(self.id)
+                source = self.clone(task_dir, "source")
+                borrower = away / ("9" * 16) / "1" / f"borrower-{self.id[0]}"
+                borrower.parent.mkdir(parents=True, exist_ok=True)
+                git(self.tmp, "clone", "-q", "--shared", str(source), str(borrower))
+                out = self.run_prune(self.id, "--apply")
+                self.assertEqual(out["kept"], {"alternates-source": 1}, out)
+                self.assertTrue(source.exists())
+                if home == self.root:
+                    borrower.rename(self.tmp / "away")  # gone: the same source may now go
+                    self.assertEqual(self.run_prune(self.id, "--apply")["deleted"], 1)
+
 
 ERRNO_ENOSPC = 28
-BIG = 1024 * 1024 + 1  # one byte over the safeguard, so only a citation can keep the file
 
 
-class ReviewFindingsTest(WorkerTreeTest):
-    """Citation forms and failure paths from the review of PR #1435 (B1-B5, N1-N3).
+class TreeRemovalTest(WorkerTreeTest):
+    """What remove_trees refuses, and what it leaves on disk when it is refused or killed."""
 
-    Each cited file is over 1 MiB, so the small-file safeguard cannot keep it: it
-    survives only if prune reads the citation. Run with the default options.
-    """
+    ASIDE = ".pruning-20261220T000000Z-scratch"
 
-    def run_prune(self, *args, ok=True):
-        self.settle_blocks()
-        return super().run_prune(*args, ok=ok)
+    def decisions(self, result):
+        return [t["decision"] for t in result["trees"]]
 
-    def settle_blocks(self):
-        """Wait until what the test wrote has reached disk. On ZFS st_blocks of a new file
-        stays at 1 until its transaction group commits, a few seconds later, and the tree
-        fingerprint counts disk bytes, so a commit between prune's survey and its last look
-        reads as "changed since inspection". os.sync() does not wait for that commit here
-        (an LXC container on ZFS). A barrier does: an incompressible file written after the
-        fixture shows its full block count only once a commit that covers the fixture is done.
-        """
-        barrier = self.tmp / ".settle-blocks"
-        barrier.write_bytes(os.urandom(8192))
-        deadline = time.monotonic() + 60
-        while os.lstat(barrier).st_blocks * 512 < 8192 and time.monotonic() < deadline:
-            time.sleep(0.1)
-        barrier.unlink()
+    def before_rename(self, action):
+        """Patch: action(tree) runs after the tree's survey, just before it is renamed aside."""
+        prune, original, done = self.module(), os.rename, []
 
-    def big(self, path, tag):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(tag.encode() + b"\n" + b"x" * BIG)
-        return path
+        def rename(src, dst, **kwargs):
+            if not done:
+                done.append(src)
+                action(Path(src))
+            return original(src, dst, **kwargs)
+        return mock.patch.object(prune.os, "rename", rename)
 
-    def aged_task(self, task_id=None, **kwargs):
-        return self.task(task_id or self.id, ended_days_ago=8, **kwargs)
-
-    def survive(self, task_dir, *paths):
-        self.assert_cited_survive(task_dir, {p: p.read_bytes() for p in paths})
-
-    def module(self):
-        sys.path.insert(0, str(SCRIPT.parent))
-        import prune
-        return prune
-
-    def args(self):
-        return type("Args", (), {"apply": True, "unsaved_after_days": 7, "trees_after_days": 7})()
-
-    def test_b1_relative_paths_joined_by_full_width_punctuation(self):
-        task_dir = self.aged_task()
-        first = self.big(task_dir / "evidence" / "hub_hit.txt", "first")
-        second = self.big(task_dir / "evidence" / "docs_features.txt", "second")
-        third = self.big(task_dir / "logs" / "clippy.log", "third")
-        age(task_dir / "evidence", 9)
-        age(task_dir / "logs", 9)
-        (task_dir / "plan-1.md").write_text(
-            "根拠（evidence/hub_hit.txt、evidence/docs_features.txt の 1 行目）。"
-            "ログは logs/clippy.log。\n")
-        cited = {p: p.read_bytes() for p in (first, second, third)}
-        out = self.run_prune(self.id, "--apply")
-        self.assertEqual((out["trees_deleted"], out["errors"]), (2, 0), out)
-        self.assert_cited_survive(task_dir, cited)
-
-    def test_b1_paths_joined_by_a_json_unicode_escape(self):
-        task_dir = self.aged_task()
-        first = self.big(task_dir / "build" / "a.json", "a")
-        second = self.big(task_dir / "build" / "b.json", "b")
-        third = self.big(task_dir / "build" / "c.txt", "c")
-        age(task_dir / "build", 9)
-        # json.dumps escapes the full-width comma as \u3001 (ensure_ascii is the default).
-        (task_dir / "envelope-1.json").write_text(json.dumps(
-            {"summary": f"結果は {first}、{second} です", "notes": "build/a.json、build/c.txt"}))
-        self.assertIn("\\u3001/", (task_dir / "envelope-1.json").read_text())
-        cited = {p: p.read_bytes() for p in (first, second, third)}
-        out = self.run_prune(self.id, "--apply")
-        self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
-        self.assert_cited_survive(task_dir, cited)
-
-    def test_b2_bare_names_in_a_cited_in_tree_file_resolve_next_to_it(self):
-        task_dir = self.aged_task()
-        index = self.write(task_dir / "evidence" / "attempt-2" / "index.md",
-                           "実行番号と試行は `ci-attempt.json` にあります。\n"
-                           "- [ログ](cargo-clippy.log)\n- rereview.md と sdk-pr-13.json\n")
-        names = [self.big(index.parent / n, n) for n in
-                 ("ci-attempt.json", "cargo-clippy.log", "rereview.md", "sdk-pr-13.json")]
-        age(task_dir / "evidence", 9)
-        (task_dir / "report-1.md").write_text(f"Evidence index: {index}\n")
-        cited = {p: p.read_bytes() for p in [index, *names]}
-        out = self.run_prune(self.id, "--apply")
-        self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
-        self.assert_cited_survive(task_dir, cited)
-
-    def test_b3_definitions_and_variables_name_files(self):
-        task_dir = self.aged_task()
-        work = self.work / self.id / "1"
-        record = json.loads((task_dir / "task.json").read_text())
-        record["attempts"] = [{"number": 1, "execution_context": {"work_root": str(work)}}]
-        (task_dir / "task.json").write_text(json.dumps(record))
-        abbreviated = self.big(task_dir / "checks" / "test_prune.txt", "T/")
-        braced = self.big(task_dir / "checks" / "braced.txt", "${T}/")
-        state = self.big(task_dir / "checks" / "state.txt", "$COS_STATE_DIR/")
-        home = self.big(task_dir / "checks" / "home.txt", "$HOME/")
-        worker = self.big(work / "out" / "x4.txt", "$COS_WORK_DIR/")
-        age(task_dir / "checks", 9)
-        age(work, 9)
-        home_form = "$HOME/" + str(home.relative_to(self.tmp))
-        (task_dir / "report.md").write_text(
-            f"Paths are relative to T unless absolute. T = {task_dir}.\n"
-            "- tests: T/checks/test_prune.txt\n- ${T}/checks/braced.txt\n"
-            f"- $COS_STATE_DIR/{self.id}/checks/state.txt\n- {home_form}\n")
-        (task_dir / "envelope-1.json").write_text(json.dumps({"summary": "and $COS_WORK_DIR/out/x4.txt"}))
-        self.env["HOME"] = str(self.tmp)  # only prune's own process; $HOME/... then names home
-        cited = {p: p.read_bytes() for p in (abbreviated, braced, state, home, worker)}
-        out = self.run_prune(self.id, "--apply")
-        self.assertEqual((out["trees_deleted"], out["errors"]), (2, 0), out)
-        self.assert_cited_survive(task_dir, cited)
-
-    def test_b4_other_tasks_name_work_root_files_and_relative_chains(self):
-        task_dir = self.aged_task()
-        work = self.work / self.id / "1"
-        record = json.loads((task_dir / "task.json").read_text())
-        record["attempts"] = [{"number": 1, "execution_context": {"work_root": str(work)}}]
-        (task_dir / "task.json").write_text(json.dumps(record))
-        by_brief = self.big(work / "out" / "x1.txt", "x1")
-        by_root = self.big(work / "out" / "x3.txt", "x3")
-        by_chain = self.big(task_dir / "checks" / "lxc-housekeeping.txt", "chain")
-        age(work, 9)
-        age(task_dir / "checks", 9)
-        later = self.task("b" * 16, state="running")
-        (later / "brief-1.md").write_text(f"Existing work / previous attempt: {by_brief}\n")
-        (self.root / "overnight-notes.md").write_text(f"see {by_root}\n")
-        attribution = self.task("c" * 16, state="running")
-        self.write(attribution / "attrib" / "transcript-evidence.txt", f"ran {by_chain}\n")
-        (attribution / "attribution-report.md").write_text("Evidence: attrib/transcript-evidence.txt\n")
-        cited = {p: p.read_bytes() for p in (by_brief, by_root, by_chain)}
-        out = self.run_prune(self.id, "--apply")
-        self.assertEqual((out["trees_deleted"], out["errors"]), (2, 0), out)
-        self.assert_cited_survive(task_dir, cited)
-
-    def test_b5_records_read_whatever_their_suffix_size_or_directory(self):
-        task_dir = self.aged_task()
-        files = {name: self.big(task_dir / "scratch" / f"{name}.txt", name) for name in
-                 ("plan_dir", "controller_dir", "jsonl", "large_log", "nul", "markdown",
-                  "root_nested", "root_worktree")}
-        age(task_dir / "scratch", 9)
-        self.write(task_dir / "plan-agent-1" / "review-envelope.json",
-                   json.dumps({"artifacts": [str(files["plan_dir"])]}))
-        self.write(task_dir / "controller-checks" / "check-1.txt", f"evidence {files['controller_dir']}\n")
-        (task_dir / "events.jsonl").write_text(json.dumps({"artifact": str(files["jsonl"])}) + "\n")
-        (task_dir / "big.log").write_text("filler line\n" * 800000 + f"final {files['large_log']}\n")
-        self.assertGreater((task_dir / "big.log").stat().st_size, 8 * 1024 * 1024)
-        (task_dir / "notes.txt").write_bytes(b"\0header\n" + f"see {files['nul']}\n".encode())
-        (task_dir / "report.markdown").write_text(f"see {files['markdown']}\n")
-        self.write(self.root / "designs" / "x" / "design.md", f"evidence {files['root_nested']}\n")
-        self.write(self.root / "worktrees" / ("b" * 16) / "REPORT.md", f"evidence {files['root_worktree']}\n")
-        cited = {p: p.read_bytes() for p in files.values()}
-        out = self.run_prune(self.id, "--apply")
-        self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
-        self.assert_cited_survive(task_dir, cited)
+    def hold(self, directory):
+        """A live process working in directory."""
+        holder = subprocess.Popen(["sleep", "60"], cwd=directory)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
 
     def test_n1_intent_is_on_disk_before_a_tree_goes(self):
         prune = self.module()
@@ -920,8 +884,7 @@ class ReviewFindingsTest(WorkerTreeTest):
 
         prune.shutil.rmtree = watched
         self.addCleanup(setattr, prune.shutil, "rmtree", original)
-        task = json.loads((task_dir / "task.json").read_text())
-        result = prune.guarded(task_dir, task, self.args(), self.root, datetime.now(timezone.utc), {})
+        result = self.prune_in_process(task_dir)
         self.assertEqual(result["trees_deleted"], [str(task_dir / "scratch")], result)
         self.assertEqual(len(seen), 1)
         self.assertEqual(len(seen[0]), 1, "no prune record existed when the tree was removed")
@@ -950,33 +913,12 @@ class ReviewFindingsTest(WorkerTreeTest):
         Path.write_text = write_text
         self.addCleanup(setattr, prune.shutil, "rmtree", original_rmtree)
         self.addCleanup(setattr, Path, "write_text", original_write)
-        task = json.loads((task_dir / "task.json").read_text())
-        result = prune.guarded(task_dir, task, self.args(), self.root, datetime.now(timezone.utc), {})
+        result = self.prune_in_process(task_dir)
         Path.write_text = original_write
         self.assertFalse((task_dir / "scratch").exists())
         self.assertEqual(result["trees_deleted"], [str(task_dir / "scratch")], result)
         self.assertTrue(result["errors"], result)
         self.assertEqual(list(task_dir.glob(".*.tmp")), [])
-
-    def test_n2_failed_copy_leaves_no_partial_file(self):
-        prune = self.module()
-        task_dir = self.aged_task()
-        cited = self.write(task_dir / "scratch" / "bad.txt", "copy fails\n")
-        (task_dir / "envelope-1.json").write_text(json.dumps({"artifacts": [str(cited)]}))
-        age(task_dir / "scratch", 9)
-        original = prune.shutil.copyfile
-
-        def full_disk(src, dst, *rest, **kwargs):
-            with open(dst, "wb") as handle:
-                handle.write(b"co")
-            raise OSError(ERRNO_ENOSPC, "No space left on device")
-
-        prune.shutil.copyfile = full_disk
-        self.addCleanup(setattr, prune.shutil, "copyfile", original)
-        task = json.loads((task_dir / "task.json").read_text())
-        prune.guarded(task_dir, task, self.args(), self.root, datetime.now(timezone.utc), {})
-        self.assertEqual(cited.read_text(), "copy fails\n")
-        self.assertEqual([p for p in (task_dir / "kept").rglob("*") if p.name.endswith(".tmp")], [])
 
     def test_n3_a_write_by_path_after_the_last_survey_is_not_removed(self):
         prune = self.module()
@@ -994,107 +936,219 @@ class ReviewFindingsTest(WorkerTreeTest):
 
         prune.shutil.rmtree = writer_first
         self.addCleanup(setattr, prune.shutil, "rmtree", original)
-        task = json.loads((task_dir / "task.json").read_text())
-        prune.guarded(task_dir, task, self.args(), self.root, datetime.now(timezone.utc), {})
+        self.prune_in_process(task_dir)
+        self.assertTrue(late.exists(), "a write by path went with the tree")
         self.assertEqual(late.read_text(), "written after the last survey\n")
         self.assertEqual(list(task_dir.glob(".pruning-*")), [])
 
-    def test_small_files_in_a_tree_are_kept_without_a_citation(self):
-        task_dir = self.aged_task()
-        small = self.write(task_dir / "scratch" / "deep" / "notes.md", "uncited but small\n")
-        edge = task_dir / "scratch" / "edge.bin"
-        edge.write_bytes(b"e" * (1024 * 1024))
-        large = self.big(task_dir / "scratch" / "large.bin", "uncited and large")
-        # (A tree holding .git is a checkout and stays; node_modules goes first as a cache.)
-        internals = [self.write(task_dir / "scratch" / d / "f.txt", "regenerable\n")
-                     for d in ("node_modules", "target", "sub/target")]
-        age(task_dir / "scratch", 9)
-        dry = self.run_prune(self.id)
-        self.assertEqual((dry["small_files"], dry["small_bytes"]),
-                         (2, len(small.read_bytes()) + 1024 * 1024), dry)
-        out = self.run_prune(self.id, "--apply")
-        self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
-        self.assert_cited_survive(task_dir, {small: b"uncited but small\n", edge: b"e" * (1024 * 1024)})
-        kept = json.loads((task_dir / "kept" / "manifest.json").read_text())["files"]
-        self.assertNotIn(str(large), kept)
-        for path in internals:
-            self.assertNotIn(str(path), kept)
-        self.assertTrue(kept[str(small)]["cited_by"].startswith("small-file safeguard"))
+    def test_tree_changed_since_its_survey_is_put_back(self):
+        task_dir = self.scratch_task()
+        with self.before_rename(lambda tree: (tree / "late.txt").write_text("new work\n")):
+            result = self.prune_in_process(task_dir)
+        self.assertEqual(self.decisions(result), ["changed-since-inspection"], result)
+        self.assertTrue(result["errors"])
+        self.assertTrue((task_dir / "scratch" / "late.txt").exists(), "not put back")
+        self.assertEqual((task_dir / "scratch" / "late.txt").read_text(), "new work\n")
+        self.assertTrue((task_dir / "scratch" / "sub" / "x.txt").exists())
 
-    def test_small_file_safeguard_can_be_turned_off(self):
-        task_dir = self.aged_task()
-        small = self.write(task_dir / "scratch" / "notes.md", "uncited\n")
-        age(task_dir / "scratch", 9)
-        out = self.run_prune(self.id, "--apply", "--keep-small-bytes", "0")
-        self.assertEqual((out["trees_deleted"], out["small_files"]), (1, 0), out)
-        self.assertFalse(small.exists())
-        self.assertFalse((task_dir / "kept" / "manifest.json").exists())
+    def test_tree_that_became_unreadable_or_a_link_is_put_back(self):
+        if os.geteuid() == 0:
+            self.skipTest("root opens every directory")
+        away = self.tmp / "away"
 
-    def test_absolute_path_after_many_joins_in_one_token_is_kept(self):
-        # Re-review B1: a relative path in a Japanese sentence runs to the next space as one
-        # token, and every `あa` adds a split point before an ASCII word. The cap on those
-        # split points must not drop the absolute path that follows them.
-        task_dir = self.aged_task()
-        cited = {}
-        for joins in (10, 40):
-            big = self.big(task_dir / "scratch" / f"big-{joins}.bin", f"after {joins} joins")
-            (task_dir / f"report-{joins}.md").write_text(
-                "see evidence/a.txt" + "あa" * joins + "は" + str(big) + " です\n")
-            cited[big] = big.read_bytes()
-        age(task_dir / "scratch", 9)
-        out = self.run_prune(self.id, "--apply")
-        self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
-        self.assert_cited_survive(task_dir, cited)
+        def unreadable(tree):
+            (tree / "sub").chmod(0o000)
+            self.addCleanup((tree / "sub").chmod, 0o700)
 
-    def run_logging_reads(self, *args):
-        """prune.py's CLI in a child process that logs each file Disk.text reads."""
+        def linked(tree):
+            subprocess.run(["mv", str(tree), str(away)], check=True)
+            tree.symlink_to(away)
+        for n, change in enumerate((unreadable, linked)):
+            with self.subTest(change.__name__):
+                task_dir = self.scratch_task(f"{n:016x}")
+                with self.before_rename(change):
+                    result = self.prune_in_process(task_dir)
+                self.assertEqual(self.decisions(result), ["changed-since-inspection"], result)
+                self.assertTrue((task_dir / "scratch").exists())
+        self.assertEqual((away / "sub" / "x.txt").read_text(), "x\n")
+
+    def test_tree_a_process_works_in_stays(self):
+        held = self.scratch_task()
+        self.hold(held / "scratch" / "sub")
+        self.assertEqual(self.decisions(self.prune_in_process(held)), ["in-use"])
+        entered = self.scratch_task("a" * 16)
+        with self.before_rename(lambda tree: self.hold(tree / "sub")):
+            result = self.prune_in_process(entered)
+        self.assertEqual(self.decisions(result), ["changed-since-inspection"], result)
+        for task_dir in (held, entered):
+            self.assertEqual((task_dir / "scratch" / "sub" / "x.txt").read_text(), "x\n")
+
+    def test_checkouts_stay_when_a_process_works_there_or_the_list_is_unreadable(self):
+        prune = self.module()
+        held, unknown = self.aged_task(), self.aged_task("a" * 16)
+        repos = [self.clone(held), self.clone(unknown)]
+        self.hold(repos[0])  # it came after main() looked for busy tasks
+        results = [self.prune_in_process(held)]
+        with mock.patch.object(prune, "live_cwds", return_value=None):
+            results.append(self.prune_in_process(unknown))
+        for repo, result in zip(repos, results):
+            self.assertEqual(result["deleted"], [])
+            self.assertIn("in use at removal time", [e["error"] for e in result["errors"]])
+            self.assertTrue((repo / "a.txt").exists())
+
+    def test_a_tree_stays_when_its_checkout_could_not_be_removed(self):
+        task_dir = self.scratch_task()
+        repo = task_dir / "scratch" / "repo"
+        git(self.tmp, "clone", "-q", str(self.origin), str(repo))
+        age(task_dir / "scratch", 9)
+        with mock.patch.object(self.module(), "remove", lambda *args: "refused"):
+            result = self.prune_in_process(task_dir)
+        self.assertEqual((result["deleted"], self.decisions(result)), ([], ["holds-checkout"]), result)
+        self.assertTrue((repo / "a.txt").exists())
+
+    def test_trees_stay_when_the_process_list_cannot_be_read(self):
+        prune = self.module()
+        for n, (answers, decision) in enumerate((([set(), None, None], "in-use"),
+                                                 ([set(), set(), None], "changed-since-inspection"))):
+            with self.subTest(decision):
+                task_dir = self.scratch_task(f"{n:016x}")
+                with mock.patch.object(prune, "live_cwds", side_effect=answers):
+                    result = self.prune_in_process(task_dir)
+                self.assertEqual(self.decisions(result), [decision], result)
+                self.assertTrue((task_dir / "scratch" / "sub" / "x.txt").exists())
+
+    def test_unreadable_tree_stays(self):
+        if os.geteuid() == 0:
+            self.skipTest("root opens every directory")
+        prune = self.module()
+        task_dir = self.scratch_task()
+        closed = task_dir / "scratch" / "sub"
+        closed.chmod(0o000)
+        self.addCleanup(closed.chmod, 0o700)
+        with mock.patch.object(prune, "scan", lambda *args: ([], [])):  # find fails on it first
+            result = self.prune_in_process(task_dir)
+        self.assertEqual(self.decisions(result), ["walk-error"], result)
+        self.assertTrue(closed.exists())
+
+    def test_a_tree_with_a_mount_below_is_refused_before_and_after_the_rename(self):
+        prune = self.module()
+        original = prune.Disk.entries
+        for n, (when, decision) in enumerate((("scratch", "refused-by-path-guard"),
+                                              (".pruning-", "changed-since-inspection"))):
+            with self.subTest(when):
+                task_dir = self.scratch_task(f"{n:016x}")
+
+                def mounted(disk, tree, when=when):
+                    device = os.lstat(tree).st_dev + (tree.name.startswith(when))
+                    return [(*r[:5], device) if r[1] == "d" else r for r in original(disk, tree)]
+                # The fingerprint must not be what notices: only the device gate may.
+                real = prune.tree_survey
+                with mock.patch.object(prune.Disk, "entries", mounted), mock.patch.object(
+                        prune, "tree_survey", lambda *a: dict(real(*a), fingerprint="same")):
+                    result = self.prune_in_process(task_dir)
+                self.assertEqual(self.decisions(result), [decision], result)
+                self.assertEqual((task_dir / "scratch" / "sub" / "x.txt").read_text(), "x\n")
+
+    def test_a_tree_that_is_itself_a_mount_is_refused(self):
+        prune = self.module()
+        task_dir = self.scratch_task()
+        entries, lstat = prune.Disk.entries, os.lstat
+
+        def other_device(path, **kwargs):
+            st = lstat(path, **kwargs)
+            if str(path).endswith("scratch"):
+                return os.stat_result((*st[:2], st.st_dev + 1, *st[3:]))
+            return st
+        with mock.patch.object(prune.os, "lstat", other_device), mock.patch.object(
+                prune.Disk, "entries", lambda disk, tree: [(*r[:5], r[5] + 1) for r in entries(disk, tree)]):
+            result = self.prune_in_process(task_dir)
+        self.assertEqual(self.decisions(result), ["refused-by-path-guard"], result)
+        self.assertTrue((task_dir / "scratch" / "sub" / "x.txt").exists())
+
+    def killed(self, patch):
+        """Run the CLI in a child that applies patch (source text) first; it must die by SIGKILL."""
         self.settle_blocks()
-        log = self.tmp / f"reads-{time.monotonic_ns()}.txt"
-        code = ("import sys\nsys.path.insert(0, sys.argv[1])\nimport prune\n"
-                "text, log = prune.Disk.text, sys.argv[2]\n"
-                "def logged(self, path, *rest):\n"
-                "    with open(log, 'a') as out:\n"
-                "        out.write(str(path) + '\\n')\n"
-                "    return text(self, path, *rest)\n"
-                "prune.Disk.text = logged\n"
-                "sys.argv = ['prune.py'] + sys.argv[3:]\n"
-                "sys.exit(prune.main())\n")
-        result = subprocess.run([sys.executable, "-c", code, str(SCRIPT.parent), str(log), *args],
-                                env=self.env, text=True, capture_output=True, timeout=60)
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        reads = log.read_text().splitlines() if log.exists() else []
-        return json.loads(result.stdout), reads
+        code = ("import os, signal, sys\nsys.path.insert(0, sys.argv[1])\nimport prune\n"
+                "def die():\n    os.kill(os.getpid(), signal.SIGKILL)\n" + patch +
+                "\nsys.argv = ['prune.py', '--terminal', '--apply']\nsys.exit(prune.main())\n")
+        result = subprocess.run([sys.executable, "-c", code, str(SCRIPT.parent)], env=self.env,
+                                text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr + result.stdout)
 
-    def test_closure_prune_without_a_due_tree_reads_no_other_task(self):
-        # Re-review N3: `prune.py <task-id> --apply` at closure drops checkouts and caches; it
-        # must not read the whole ledger (other tasks' records and trees, the state root).
-        task_dir = self.task(self.id)
-        modules = self.write(task_dir / "web" / "node_modules" / "x.js", "x\n")
-        self.write(task_dir / "scratch" / "notes.md", "a tree, not due yet\n")
-        for i in range(5):
-            other = self.task(f"{i:016x}")
-            self.write(other / "out" / "note.txt", "another task's tree\n")
-            (other / "report-1.md").write_text(f"see {other / 'out' / 'note.txt'}\n")
-        self.write(self.root / "designs" / "x" / "design.md", "a state-root design\n")
-        out, reads = self.run_logging_reads(self.id, "--apply")
-        self.assertEqual((out["deleted"], out["trees_deleted"], out["errors"]), (1, 0, 0), out)
-        self.assertFalse(modules.parent.exists())
-        self.assertTrue((task_dir / "scratch" / "notes.md").exists())
-        self.assertTrue(reads, "the task's own records are read")
-        self.assertEqual([r for r in reads if not Path(r).is_relative_to(task_dir)], [])
+    def test_a_killed_removal_is_finished_by_the_next_run(self):
+        kills = {"renamed, nothing removed": "prune.shutil.rmtree = lambda *args, **kwargs: die()\n",
+                 "partly removed": ("real, gone = os.unlink, []\n"
+                                    "def unlink(path, *rest, **kwargs):\n"
+                                    "    real(path, *rest, **kwargs)\n"
+                                    "    gone.append(path)\n"
+                                    "    if len(gone) == 3: die()\n"
+                                    "os.unlink = unlink\n")}
+        for n, (name, patch) in enumerate(kills.items()):
+            with self.subTest(name):
+                task_dir = self.aged_task(f"{n:016x}")
+                for i in range(6):
+                    self.write(task_dir / "scratch" / f"d{i}" / "note.txt", f"{i}\n")
+                age(task_dir / "scratch", 9)
+                records = self.records(task_dir)
+                self.killed(patch)
+                aside = list(task_dir.glob(".pruning-*-scratch"))
+                self.assertEqual(len(aside), 1, "the kill came before the tree was renamed aside")
+                self.assertEqual(len(list(aside[0].rglob("note.txt"))), 6 if n == 0 else 3)
+                out = self.run_prune("--terminal", "--apply")
+                self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
+                self.assertEqual([p.name for p in task_dir.iterdir() if "scratch" in p.name], [])
+                self.assertEqual(self.records(task_dir), records)
+                before = self.snapshot()
+                again = self.run_prune("--terminal", "--apply")
+                self.assertEqual((again["trees"], again["trees_deleted"], again["errors"]), (0, 0, 0), again)
+                self.assertEqual(self.snapshot(), before)
 
-        # A task whose tree is due still reads the other tasks: their citation keeps the file.
-        aged = self.aged_task("c" * 16)
-        cited = self.big(aged / "scratch" / "result.bin", "cited by another task")
-        content = cited.read_bytes()
-        junk = self.big(aged / "scratch" / "junk.bin", "uncited")
-        age(aged / "scratch", 9)
-        (self.root / ("0" * 16) / "review-1.md").write_text(f"The result is in `{cited}`.\n")
-        out, reads = self.run_logging_reads("c" * 16, "--apply")
-        self.assertEqual((out["trees_deleted"], out["errors"]), (1, 0), out)
-        self.assertFalse(junk.exists())
-        self.assertTrue(any(r.startswith(str(self.root / ("0" * 16))) for r in reads), reads)
-        self.assert_cited_survive(aged, {cited: content})
+    def test_a_tree_left_aside_keeps_every_protection(self):
+        def changed(tree):
+            (tree / "late.txt").write_text("written through an open directory\n")
+
+        def checkout(tree):
+            git(self.tmp, "clone", "-q", str(self.origin), str(tree / "repo"))
+            (tree / "repo" / "a.txt").write_text("unsaved\n")
+            age(tree, 9)
+        for n, (change, reason) in enumerate(((changed, "recent-change"), (checkout, "holds-checkout"))):
+            with self.subTest(reason):
+                task_dir = self.scratch_task(f"{n:016x}")
+                aside = (task_dir / "scratch").rename(task_dir / self.ASIDE)
+                change(aside)
+                out = self.run_prune(task_dir.name, "--apply", "--unsaved-after-days", "30")
+                self.assertEqual((out["trees_deleted"], out["trees_kept"]), (0, {reason: 1}), out)
+                self.assertTrue((aside / "sub" / "x.txt").exists())
+        held = self.scratch_task("a" * 16)
+        aside = (held / "scratch").rename(held / self.ASIDE)
+        self.hold(aside)
+        self.assertEqual(self.run_prune("a" * 16, "--apply")["skipped"], {"busy": 1})
+        self.assertTrue((aside / "sub" / "x.txt").exists())
+
+    def test_a_tree_left_aside_stays_while_a_repository_borrows_from_it(self):
+        other = self.task("f" * 16, state="running")
+        cases = ((["--bare"], self.ASIDE, "before"), (["--bare"], self.ASIDE, "after"),
+                 (["--bare"], ".pruning-20261221T000000Z-" + self.ASIDE, "before"), ([], self.ASIDE, "before"))
+        for n, (kind, left_as, cloned) in enumerate(cases):
+            with self.subTest(kind=kind, left_as=left_as, cloned=cloned):
+                task_dir = self.scratch_task(f"{n:016x}")
+                tree, aside = task_dir / "scratch", task_dir / left_as
+                git(self.tmp, "clone", "-q", *kind, str(self.origin), str(tree / "lib"))
+                age(tree, 9)
+                if cloned == "after":
+                    tree.rename(aside)
+                borrower = other / "attempt-1" / f"borrower{n}"
+                borrower.parent.mkdir(exist_ok=True)
+                git(self.tmp, "clone", "-q", "--shared",
+                    str((tree if cloned == "before" else aside) / "lib"), str(borrower))
+                if cloned == "before":
+                    tree.rename(aside)
+                out = self.run_prune(task_dir.name, "--apply")
+                self.assertEqual((out["deleted"], out["trees_deleted"]), (0, 0), out)
+                self.assertEqual(out["trees_kept"], {"lends-objects": 1}, out)
+                if cloned == "before":
+                    aside.rename(tree)
+                git(borrower, "fsck")  # raises when an object is missing
 
 
 class BorrowScanTest(PruneTest):
@@ -1257,10 +1311,10 @@ for _name in dir(PruneTest):
         setattr(BorrowScanTest, _name, None)
 
 
-# ReviewFindingsTest reuses WorkerTreeTest's fixtures, not its tests.
+# TreeRemovalTest reuses WorkerTreeTest's fixtures, not its tests.
 for _name in dir(WorkerTreeTest):
-    if _name.startswith("test_") and _name not in ReviewFindingsTest.__dict__:
-        setattr(ReviewFindingsTest, _name, None)
+    if _name.startswith("test_") and _name not in TreeRemovalTest.__dict__:
+        setattr(TreeRemovalTest, _name, None)
 
 
 if __name__ == "__main__":

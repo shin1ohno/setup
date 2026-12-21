@@ -3,6 +3,7 @@
   "platforms": [
     "lxc"
   ],
+  "trust": "batch",
   "cardinality": "1",
   "movable": false,
   "order": 101,
@@ -11,5 +12,13 @@
     "mounts": [
       "/data/obsidian-vault"
     ]
+  },
+  "state": {
+    "location": [
+      "/data/obsidian-vault"
+    ],
+    "backup": "s3",
+    "restore": "Copy the vault back from S3, converge, then create the rclone remote by hand.",
+    "restore_tested": null
   }
 }
