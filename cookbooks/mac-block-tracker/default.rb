@@ -11,38 +11,49 @@
 # home-monitoring-alerts. home-monitor (mac-block-tracker.tf) declares the
 # slot, the filters and the IAM user this job runs as.
 #
-# pro-dev ONLY (hostname-guarded): it reaches the LAN for mDNS and the router.
+# housekeeping ONLY (hostname-guarded): one machine may rewrite the router, and
+# the script's lock is a file on that machine, so a second holder would write
+# unseen by the first. Any other machine that runs this recipe loses what an
+# earlier converge installed (uninstall.rb).
 #
 # Credential: the mac-block-tracker IAM user can read the router's admin
-# password, so its key is NOT made readable to pve-bootstrap-ssm (which every
-# LXC holds). It is fetched once with the operator's sh1admn profile, the same
-# way /linear-probe/* is, into /etc/mac-block-tracker/aws.env (root:group
-# 0640). On the unattended auto-mitamae path sh1admn is absent, the gate skips
-# with a warning, and the file already in place is left alone.
+# password. housekeeping's own fleet user (profile pve-bootstrap-ssm) may read
+# this user's key pair and the psi, three names and no other machine's user, so
+# the unattended converge delivers a new value by itself: /etc/mac-block-tracker/
+# aws.env and psi.env, 0640 root:mac-block-tracker. Reading them is the normal
+# case there. When SSM cannot be read, the files stay as they are and the gate
+# records auth_unavailable (MitamaeGateNeedsAttention); the tracker may then run
+# with a key that no longer exists.
 #
-# The psi is delivered the same way, into /etc/mac-block-tracker/psi.env. It is
-# a lasting identifier of a family member's device and this repository is
-# public, so its value must stay out of code, tests and commit messages. After
-# the value in SSM changes, one operator apply of this cookbook picks it up.
+# The psi is a lasting identifier of a family member's device and this
+# repository is public, so its value must stay out of code, tests and commit
+# messages.
 
 detected_hostname = run_command("hostname -s", error: false).stdout.strip
-unless detected_hostname == "pro-dev"
-  MItamae.logger.warn(
-    "mac-block-tracker: host '#{detected_hostname}' is not pro-dev — skipping.",
-  )
+# Without a name the holder cannot be told from the others, and the other
+# branch deletes.
+raise "mac-block-tracker: hostname -s printed nothing" if detected_hostname.empty?
+unless detected_hostname == "housekeeping"
+  include_recipe "uninstall"
   return
 end
 
+# Puts /usr/local/bin on the PATH at compile time: this role (order 130)
+# compiles before elastic-agent (300), which does it for later roles, and
+# without it the gates below would skip as tool_missing.
+include_cookbook "awscli::linux"
+
+# The profile and region every fleet machine reads SSM with (cookbooks/ssh-keys).
+ssh_keys_config = JSON.parse(File.read(File.join(File.dirname(__FILE__), "..", "ssh-keys", "files", "aws-config.json")))
+aws_profile = ssh_keys_config["aws_profile"]
+aws_region  = ssh_keys_config["aws_region"]
+
 tracker_user = "mac-block-tracker"
-aws_profile  = "sh1admn"
-aws_region   = "ap-northeast-1"
 libexec_dir  = "/usr/local/libexec/mac-block-tracker"
 etc_dir      = "/etc/mac-block-tracker"
 env_path     = "#{etc_dir}/aws.env"
 psi_path     = "#{etc_dir}/psi.env"
-uuid_re      = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-psi_read     = "aws ssm get-parameter --name /mac-block-tracker/psi --with-decryption " \
-               "--query Parameter.Value --output text --profile #{aws_profile} --region #{aws_region}"
+textfile_dir = "/var/lib/node_exporter/textfile"
 staging_dir  = "#{node[:setup][:root]}/mac-block-tracker"
 
 install_package "dnsutils" do
@@ -64,7 +75,7 @@ directory staging_dir do
   mode "755"
 end
 
-# #{etc_dir} is 0751: other users may traverse it but not list it, so the
+# #{etc_dir} is 0751: other users may traverse it but not list it, so an
 # operator-user apply can `diff` the 0644 known_hosts inside (the install
 # guard below) while aws.env and psi.env stay 0640 root:#{tracker_user}. 0750
 # made that guard fail as non-root and re-install on every operator apply.
@@ -79,69 +90,80 @@ execute "set #{etc_dir} mode 0751" do
   not_if "test \"$(stat -c %a #{etc_dir})\" = 751"
 end
 
-# --- tracked identifier ---------------------------------------------------------
+# --- values from SSM ------------------------------------------------------------
 
-# psi.env is written before the script is installed, so a script that needs
-# TRACKER_PSI never runs on an operator apply without it.
-#
-# Skip when the file is complete and SSM does not hold another value. A failed
-# SSM read also skips: the unattended path has no grant on this parameter, and
-# it must leave the file as it is. It warns, because an operator whose
-# credentials have expired would otherwise take the old value for the new one.
-# printf is a shell builtin, so the value never appears in a process argument.
-psi_env_current = lambda do
-  ssm_unreadable = 3
-  status = run_command(
-    "sudo -n grep -Eqix 'TRACKER_PSI=#{uuid_re}' #{psi_path} || exit 1; " \
-    "PSI=$(#{psi_read} 2>/dev/null) || exit #{ssm_unreadable}; " \
-    "printf 'TRACKER_PSI=%s\\n' \"$PSI\" | sudo -n cmp -s - #{psi_path}",
-    error: false,
-  ).exit_status
-  if status == ssm_unreadable
-    MItamae.logger.warn(
-      "mac-block-tracker: cannot read /mac-block-tracker/psi from SSM; #{psi_path} is left unchanged. " \
-      "If the value in SSM has changed, sign in to #{aws_profile} and apply again.",
-    )
+# Writes an EnvironmentFile from SSM and keeps it equal to SSM. fields is
+# [[variable, parameter below /mac-block-tracker/, ERE the value must match], ...].
+# Values go through shell variables and printf, a builtin, so they never appear
+# in a process argument or in the log.
+deliver_env = lambda do |path, fields|
+  params = fields.map { |_, param, _| "/mac-block-tracker/#{param}" }
+  render = fields.zip(params).map do |(var, _, _), param|
+    "V=$(aws ssm get-parameter --name #{param} --with-decryption --query Parameter.Value --output text " \
+      "--profile #{aws_profile} --region #{aws_region}) && printf '#{var}=%s\\n' \"$V\""
+  end.join(" && ")
+  valid = fields.map { |var, _, re| "grep -Eqx '#{var}=#{re}' \"$tmp\"" }.join(" && ")
+
+  # Satisfied only by a file that equals SSM. An SSM that cannot be read is not
+  # "satisfied": the gate's own check then fails too, the file stays, and the
+  # gate records auth_unavailable.
+  current = lambda do
+    run_command("sudo -n test -s #{path} && { #{render}; } 2>/dev/null | sudo -n cmp -s - #{path}", error: false).exit_status == 0
   end
-  [0, ssm_unreadable].include?(status)
-end
 
-require_external_auth(
-  tool_name: "AWS SSM access for /mac-block-tracker/psi (profile=#{aws_profile}, region=#{aws_region})",
-  check_command: "aws ssm get-parameter --name /mac-block-tracker/psi --with-decryption " \
-                 "--query Parameter.Name --output text --profile #{aws_profile} --region #{aws_region} >/dev/null 2>&1",
-  instructions: "The #{aws_profile} profile must be able to read /mac-block-tracker/psi " \
-                "(SecureString, the AirPlay psi of the tracked Mac). Then press Enter to retry.",
-  skip_if: psi_env_current,
-) do
-  # No `user`, for the same reason as aws.env below.
-  execute "generate #{psi_path}" do
-    command <<~SH
-      set -e
-      umask 077
-      tmp=$(mktemp)
-      trap 'rm -f "$tmp"' EXIT
-      PSI=$(#{psi_read})
-      printf 'TRACKER_PSI=%s\\n' "$PSI" >"$tmp"
-      grep -Eqix 'TRACKER_PSI=#{uuid_re}' "$tmp" && test "$(wc -l <"$tmp")" = 1 || { echo "/mac-block-tracker/psi is not a UUID" >&2; exit 1; }
-      sudo install -m 0640 -o root -g #{tracker_user} "$tmp" #{psi_path}
-    SH
+  require_external_auth(
+    tool_name: "AWS SSM access for #{params.join(" and ")} (profile=#{aws_profile}, region=#{aws_region})",
+    check_command: "for p in #{params.join(" ")}; do aws ssm get-parameter --name \"$p\" --with-decryption " \
+                   "--query Parameter.Name --output text --profile #{aws_profile} --region #{aws_region} >/dev/null 2>&1 || exit; done",
+    instructions: "The #{aws_profile} profile of this machine must be able to read #{params.join(" and ")} " \
+                  "(home-monitor fleet-principals.tf). #{path} is left unchanged. Then press Enter to retry.",
+    skip_if: current,
+  ) do
+    # No `user`: mitamae would wrap it in `sudo -H -u`, whose env_reset drops the
+    # AWS config resolution.
+    execute "generate #{path}" do
+      command <<~SH
+        set -e
+        umask 077
+        tmp=$(mktemp)
+        trap 'rm -f "$tmp"' EXIT
+        { #{render}; } >"$tmp" || { echo "cannot read #{params.join(" and ")}" >&2; exit 1; }
+        { #{valid} && test "$(wc -l <"$tmp")" = #{fields.size}; } || { echo "#{params.join(" and ")}: unexpected form" >&2; exit 1; }
+        sudo install -m 0640 -o root -g #{tracker_user} "$tmp" #{path}
+      SH
+    end
   end
 end
+
+# Before the script, so that a script that needs a new variable never runs
+# without it.
+deliver_env.call(psi_path, [["TRACKER_PSI", "psi", "[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"]])
+deliver_env.call(env_path, [["AWS_ACCESS_KEY_ID", "access-key-id", "[A-Z0-9]+"],
+                            ["AWS_SECRET_ACCESS_KEY", "secret-access-key", "[A-Za-z0-9/+=]+"]])
 
 # --- script ---------------------------------------------------------------------
 
-script_staged = "#{staging_dir}/mac-block-tracker.sh"
-remote_file script_staged do
-  source "files/mac-block-tracker.sh"
-  owner node[:setup][:user]
-  group node[:setup][:group]
-  mode "755"
+# success-metric.sh runs after each successful pass (ExecStartPost) and records
+# its time for the stopped-tracker alert (cookbooks/lxc-monitoring).
+%w[mac-block-tracker.sh success-metric.sh].each do |name|
+  staged = "#{staging_dir}/#{name}"
+  remote_file staged do
+    source "files/#{name}"
+    owner node[:setup][:user]
+    group node[:setup][:group]
+    mode "755"
+  end
+
+  execute "install #{name}" do
+    command "sudo install -m 0755 -o root -g root #{staged} #{libexec_dir}/#{name}"
+    not_if "diff -q #{staged} #{libexec_dir}/#{name} 2>/dev/null"
+  end
 end
 
-execute "install mac-block-tracker.sh" do
-  command "sudo install -m 0755 -o root -g root #{script_staged} #{libexec_dir}/mac-block-tracker.sh"
-  not_if "diff -q #{script_staged} #{libexec_dir}/mac-block-tracker.sh 2>/dev/null"
+# lxc-core creates it too, but at order 200, after the timer below has started.
+execute "create #{textfile_dir} for mac-block-tracker" do
+  command "sudo install -d -m 0755 -o root -g root #{textfile_dir}"
+  not_if "test -d #{textfile_dir}"
 end
 
 # --- router host key ------------------------------------------------------------
@@ -163,46 +185,6 @@ end
 execute "install #{etc_dir}/known_hosts" do
   command "sudo install -m 0644 -o root -g root #{known_hosts_staged} #{etc_dir}/known_hosts"
   not_if "diff -q #{known_hosts_staged} #{etc_dir}/known_hosts 2>/dev/null"
-end
-
-# --- credential -----------------------------------------------------------------
-
-# Content-aware skip: both keys present. The file is 0640 root:#{tracker_user},
-# so an operator-user apply cannot read it; `sudo -n` succeeds for root (the
-# auto-mitamae path) and for an operator with a warm sudo timestamp, and a
-# failed check only means the generator re-fetches the same values.
-env_keys_present = lambda do
-  run_command(
-    "sudo -n grep -q '^AWS_ACCESS_KEY_ID=.' #{env_path} && " \
-    "sudo -n grep -q '^AWS_SECRET_ACCESS_KEY=.' #{env_path}",
-    error: false,
-  ).exit_status == 0
-end
-
-require_external_auth(
-  tool_name: "AWS SSM access for /mac-block-tracker/* (profile=#{aws_profile}, region=#{aws_region})",
-  check_command: "aws ssm get-parameter --name /mac-block-tracker/secret-access-key --with-decryption " \
-                 "--query Parameter.Name --output text --profile #{aws_profile} --region #{aws_region} >/dev/null 2>&1",
-  instructions: "The #{aws_profile} profile must be able to read /mac-block-tracker/access-key-id and " \
-                "/mac-block-tracker/secret-access-key (created by home-monitor mac-block-tracker.tf). " \
-                "Then press Enter to retry.",
-  skip_if: env_keys_present,
-) do
-  # No `user`: mitamae would wrap it in `sudo -H -u`, whose env_reset drops the
-  # operator's AWS config resolution. The values never appear on a command line.
-  execute "generate #{env_path}" do
-    command <<~SH
-      set -e
-      umask 077
-      tmp=$(mktemp)
-      trap 'rm -f "$tmp"' EXIT
-      AKID=$(aws ssm get-parameter --name /mac-block-tracker/access-key-id --with-decryption --query Parameter.Value --output text --profile #{aws_profile} --region #{aws_region})
-      SAK=$(aws ssm get-parameter --name /mac-block-tracker/secret-access-key --with-decryption --query Parameter.Value --output text --profile #{aws_profile} --region #{aws_region})
-      test -n "$AKID" && test -n "$SAK"
-      printf 'AWS_ACCESS_KEY_ID=%s\\nAWS_SECRET_ACCESS_KEY=%s\\n' "$AKID" "$SAK" >"$tmp"
-      sudo install -m 0640 -o root -g #{tracker_user} "$tmp" #{env_path}
-    SH
-  end
 end
 
 # --- systemd --------------------------------------------------------------------

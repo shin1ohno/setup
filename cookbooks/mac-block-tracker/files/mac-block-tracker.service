@@ -24,6 +24,8 @@ StateDirectoryMode=0700
 RuntimeDirectory=mac-block-tracker
 RuntimeDirectoryMode=0700
 ExecStart=/usr/local/libexec/mac-block-tracker/mac-block-tracker.sh
+# Root ('+'), and only after a run that succeeded.
+ExecStartPost=+/usr/local/libexec/mac-block-tracker/success-metric.sh
 TimeoutStartSec=300
 # Namespace hardening (ProtectSystem / PrivateTmp / DynamicUser …) is left
 # out on purpose: it fails with status=226/NAMESPACE in privileged PVE LXCs
