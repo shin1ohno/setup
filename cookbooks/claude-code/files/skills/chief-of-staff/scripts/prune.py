@@ -11,7 +11,8 @@ subdirectories other than its records, and its work root outside the ledger)
 go too, whether or not a record names a file in them: a finished task's output
 is not copied anywhere (owner decision, 2026-12-20). Task records, evidence
 directories, pruned/ and the kept/ of earlier versions always stay. Anything
-git cannot answer for is kept. Dry-run unless --apply.
+git cannot answer for is kept, with its repository; a .git that holds no git data
+makes no checkout and goes with its tree. Dry-run unless --apply.
 
 --blobs (ledger step M10) sweeps the local blob store instead: a blob that no task
 record names (ledger_store.task_blob_shas: check and envelope sha256s, receive blob
@@ -36,6 +37,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ledger_store  # noqa: E402
@@ -60,17 +62,27 @@ ASIDE = re.compile(r"(?:\.pruning-\d{8}T\d{6}Z-)+(.+)", re.DOTALL)
 TREES_AFTER_DAYS = 7  # owner decision Q7: worker trees go seven days after the task ends
 
 
-def git(repo, *args, out=None):
-    """Return stdout as text ("" when streamed to out), or None when git fails."""
+def git_result(repo, *args, out=None):
+    """(stdout as text, "" when streamed to out, or None when git fails; the first line of
+    what git said on failure, else None)."""
     try:
         proc = subprocess.run(["git", "-c", "core.quotePath=false", "-C", str(repo), *args],
                               env=GIT_ENV, timeout=600,
                               stdout=out or subprocess.PIPE, stderr=subprocess.PIPE)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    except subprocess.TimeoutExpired:
+        return None, "git %s: timed out" % (args[0] if args else "")
+    except OSError as error:
+        return None, "git %s: %s" % (args[0] if args else "", error)
     if proc.returncode:
-        return None
-    return "" if out else proc.stdout.decode("utf-8", "replace")
+        said = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        return None, (said[0].strip()[:500] if said else
+                      "git %s: exit %d" % (args[0] if args else "", proc.returncode))
+    return "" if out else proc.stdout.decode("utf-8", "replace"), None
+
+
+def git(repo, *args, out=None):
+    """Return stdout as text ("" when streamed to out), or None when git fails."""
+    return git_result(repo, *args, out=out)[0]
 
 
 def inside(child, parent):
@@ -290,14 +302,80 @@ def scan(area, task_dir):
     return repos, caches
 
 
-def fingerprint(repo):
-    """Digest of everything removal would lose; it must not change before removal."""
-    head = git(repo, "rev-parse", "--verify", "-q", "HEAD")
+def present(path):
+    """False only when path is missing (ENOENT, ENOTDIR). Any other error, such as a
+    directory above it that cannot be searched, is raised: unreachable is not gone (review G1)."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def holds_git_data(path):
+    """True when anything is below path (objects, refs) other than empty directories.
+    Raises OSError when it or a directory below it cannot be read."""
+    def unreadable(error):
+        raise error
+    if not present(path):
+        return False
+    for _current, _dirs, files in os.walk(path, onerror=unreadable):
+        if files:
+            return True
+    return False
+
+
+def repository_of(repo):
+    """What a checkout's .git names when git itself cannot read it: (repository, data).
+
+    repository is the git directory the checkout's work belongs to, or None when the .git
+    names none; data is False only for a .git that holds no git data at all:
+    a gitdir file whose target is missing, a dangling symlink, or a directory with no
+    objects, no refs and no pointer to another repository. Such a .git is no checkout:
+    its directory is a plain one, which goes with its tree. Anything else stays git's to
+    answer, and git could not. A target that exists but cannot be reached is not missing,
+    and a gitdir names a repository only where its commondir leads to one.
+    """
+    dot = repo / ".git"
+    try:
+        target = Path(os.path.realpath(dot)) if dot.is_symlink() else dot
+        if not present(target):
+            return None, False  # a symlink whose target is missing
+        if target.is_file():
+            with target.open("rb") as handle:
+                first = handle.read(4096).decode("utf-8", "replace").splitlines()
+            if not first or not first[0].startswith("gitdir:"):
+                return None, True
+            gitdir = (repo / first[0][len("gitdir:"):].strip())
+            if not present(gitdir):
+                return None, False  # its repository, or this worktree's place in it, is gone
+            gitdir = Path(os.path.realpath(gitdir))
+            common = gitdir / "commondir"
+            if common.is_file():
+                gitdir = Path(os.path.realpath(gitdir / common.read_text().strip()))
+            # A worktree's admin directory without commondir, or a commondir that leads to no
+            # repository, names none: then every checkout of the task stays (review G2).
+            return (gitdir, True) if (gitdir / "objects").is_dir() else (None, True)
+        if not target.is_dir():
+            return None, True
+        if (any(holds_git_data(target / name) for name in ("objects", "refs", "reftable"))
+                or any((target / name).exists() for name in ("packed-refs", "commondir"))):
+            return Path(os.path.realpath(target)), True
+        return None, False
+    except OSError:
+        return None, True
+
+
+def fingerprint(repo, run=None):
+    """Digest of everything removal would lose; it must not change before removal.
+    run stands in for git (inspect passes one that remembers what git said)."""
+    run = run or git
+    head = run(repo, "rev-parse", "--verify", "-q", "HEAD")
     diffs = [[*DIFF, "HEAD"]] if head else [[*DIFF, "--cached"], DIFF]
-    parts = [git(repo, "status", "--porcelain", "--untracked-files=normal"), head or "unborn",
-             git(repo, "for-each-ref", "--format=%(objectname) %(refname)"),
-             *(git(repo, *d) for d in diffs),
-             git(repo, "ls-files", "--others", "--exclude-standard")]
+    parts = [run(repo, "status", "--porcelain", "--untracked-files=normal"), head or "unborn",
+             run(repo, "for-each-ref", "--format=%(objectname) %(refname)"),
+             *(run(repo, *d) for d in diffs),
+             run(repo, "ls-files", "--others", "--exclude-standard")]
     if None in parts:
         return None
     digest = hashlib.sha256("\0".join(parts).encode())
@@ -311,9 +389,24 @@ def fingerprint(repo):
 
 
 def inspect(repo, task_dir, borrowed, areas):
+    """What removing one checkout would lose and what stops it. "error" holds the first
+    line git wrote for a git-error; "plain" marks a .git that holds no git data, so that
+    the directory is no checkout; "repository" is where its .git points when git cannot
+    say, so that settle keeps what shares it."""
     info = {"linked": False, "common": None, "head": None, "blocker": None, "unsaved": [],
-            "bare": False, "fingerprint": None}
-    dirs = git(repo, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+            "bare": False, "fingerprint": None, "error": None, "plain": False, "repository": None}
+
+    def run(*args):
+        text, error = git_result(*args)
+        if text is None:
+            info["error"] = error
+        return text
+    dirs = run(repo, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+    if dirs is None:
+        info["repository"], data = repository_of(repo)
+        if not data:
+            info["plain"] = True
+            return info
     if dirs is not None and len(dirs.splitlines()) == 2:
         git_dir, common = (str(Path(p).resolve()) for p in dirs.splitlines())
         info["common"] = common
@@ -336,7 +429,7 @@ def inspect(repo, task_dir, borrowed, areas):
     if lender:
         info["blocker"] = lender
         return info
-    status = git(repo, "status", "--porcelain", "--untracked-files=normal")
+    status = run(repo, "status", "--porcelain", "--untracked-files=normal")
     if status is None:
         info["blocker"] = "git-error"
         return info
@@ -345,12 +438,12 @@ def inspect(repo, task_dir, borrowed, areas):
         info["unsaved"].append("dirty")
     if any(line.startswith("??") for line in lines):
         info["unsaved"].append("untracked")
-    head = git(repo, "rev-parse", "--verify", "-q", "HEAD")
+    head = run(repo, "rev-parse", "--verify", "-q", "HEAD")
     if head:
         info["head"] = head.strip()
     else:
-        branch = git(repo, "symbolic-ref", "-q", "HEAD")
-        exists = branch and git(repo, "for-each-ref", "--count=1", branch.strip())
+        branch = run(repo, "symbolic-ref", "-q", "HEAD")
+        exists = branch and run(repo, "for-each-ref", "--count=1", branch.strip())
         if not branch or exists is None or exists.strip():
             info["blocker"] = "git-error"
             return info
@@ -358,11 +451,11 @@ def inspect(repo, task_dir, borrowed, areas):
     tip = ["HEAD"] if info["head"] else []
     if info["linked"] and not info["bare"]:
         # Branches and the stash live in the common repository, which this removal keeps.
-        unpushed = git(repo, "rev-list", "-n1", *tip, "--not", "--remotes", "--branches")
+        unpushed = run(repo, "rev-list", "-n1", *tip, "--not", "--remotes", "--branches")
     else:
-        stash = git(repo, "for-each-ref", "--count=1", "refs/stash")
-        worktrees = git(repo, "worktree", "list", "--porcelain")
-        unpushed = git(repo, "rev-list", "-n1", "--branches", *(["--tags"] if info["bare"] else []), *tip,
+        stash = run(repo, "for-each-ref", "--count=1", "refs/stash")
+        worktrees = run(repo, "worktree", "list", "--porcelain")
+        unpushed = run(repo, "rev-list", "-n1", "--branches", *(["--tags"] if info["bare"] else []), *tip,
                        "--not", "--remotes")
         if stash is None or worktrees is None:
             info["blocker"] = "git-error"
@@ -381,22 +474,32 @@ def inspect(repo, task_dir, borrowed, areas):
         return info
     if unpushed.strip():
         info["unsaved"].append("unpushed")
-    info["fingerprint"] = fingerprint(repo)
+    info["fingerprint"] = fingerprint(repo, run)
     if info["fingerprint"] is None:
         info["blocker"] = "git-error"
     return info
 
 
+def shares(kept, other):
+    """True when a kept checkout's repository is the other checkout's, or may be: a kept
+    checkout whose .git cannot be read names no repository, and any checkout of the task
+    may hold the commits only it points at (review F1)."""
+    repository = kept["common"] or kept["repository"]
+    return repository is None or str(repository) == str(other["common"])
+
+
 def settle(info, decision):
-    """Keep a checkout when one nested in it, around it, or sharing its repository is kept."""
+    """Keep a checkout when one nested in it, around it, or sharing its repository is kept.
+
+    A kept checkout git cannot read shares the repository its .git names; one whose .git
+    names none shares nothing, so it keeps only what is nested in it or around it."""
     changed = True
     while changed:
         changed = False
         kept = [r for r, d in decision.items() if d not in REMOVABLE]
         for repo, d in decision.items():
             if d in REMOVABLE and any(
-                    k != repo and (inside(k, repo) or inside(repo, k) or info[k]["common"] is None
-                                   or info[k]["common"] == info[repo]["common"])
+                    k != repo and (inside(k, repo) or inside(repo, k) or shares(info[k], info[repo]))
                     for k in kept):
                 decision[repo] = "shares-kept-repo"
                 changed = True
@@ -671,11 +774,12 @@ def has_worktrees(survey, gone):
     return False
 
 
-def plan_trees(task_dir, areas, disk, borrowed, now, args, gone):
+def plan_trees(task_dir, areas, disk, borrowed, now, args, gone, plain=frozenset()):
     """Worker trees of an aged task and what to do with each.
 
     gone: checkouts and caches this run removes first; a tree whose every
     checkout lies in one of them is reclaimable once they are gone.
+    plain: directories whose .git holds no git data; they hold no checkout.
     """
     window = getattr(args, "trees_after_days", TREES_AFTER_DAYS) * DAY * 1e9
     trees = {}
@@ -692,6 +796,7 @@ def plan_trees(task_dir, areas, disk, borrowed, now, args, gone):
                 trees[tree] = {"decision": "walk-error", "bytes": 0, "files": 0, "area": area}
                 continue
             survey["area"] = area
+            survey["git"] = [rel for rel in survey["git"] if tree / rel not in plain]
             if any(inside(disk.live(b), disk.live(tree)) for b in borrowed):
                 survey["decision"] = "lends-objects"
             elif survey["git"] and (disk.frozen or not all(
@@ -707,54 +812,128 @@ def plan_trees(task_dir, areas, disk, borrowed, now, args, gone):
     return trees
 
 
-def remove_trees(trees, task_dir, root, disk, result, now, record):
+def rmtree(path):
+    """shutil.rmtree, except that a directory below path that lacks the owner's write
+    permission (mode 0500 or 0555, as tools leave them) gets u+w and one more try."""
+    def retry(function, name, error):
+        error = error if isinstance(error, BaseException) else error[1]  # onerror passes exc_info
+        parent = os.path.dirname(name)
+        # Never path's own parent: the area stays as it is.
+        if (function not in (os.unlink, os.rmdir) or not isinstance(error, PermissionError)
+                or not inside(parent, path)):
+            raise error
+        # The mode goes on the directory that was opened, never on what a link put in its
+        # place names, and a FIFO put there is not waited on (review F5). A link swapped in
+        # above it is not caught. A parent that has u+w already gets it again: a no-op.
+        try:
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            raise error from None
+        try:
+            os.fchmod(fd, stat.S_IMODE(os.fstat(fd).st_mode) | stat.S_IWUSR)
+        finally:
+            os.close(fd)
+        function(name)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=retry)
+    else:
+        shutil.rmtree(path, onerror=retry)
+
+
+def aside_paths(chosen, now):
+    """Where each tree is renamed before it goes: .pruning-<UTC>-<name it had before any
+    run renamed it>, so that a tree whose removal fails again and again does not gather
+    one prefix per run. Two trees that would meet at one name keep the full name: a tree
+    not renamed before takes its name first, so a leftover of an earlier run cannot take
+    the only name it has (review F3)."""
+    stamp, paths = now.strftime("%Y%m%dT%H%M%SZ"), {}
+    for tree in sorted(chosen, key=lambda t: bool(ASIDE.fullmatch(t.name))):
+        earlier = ASIDE.fullmatch(tree.name)
+        for name in (earlier[1] if earlier else tree.name, tree.name):
+            aside = tree.with_name((".pruning-%s-%s" % (stamp, name))[:255])
+            if aside not in paths.values():
+                paths[tree] = aside
+                break
+    return paths
+
+
+# Trees of one task removed at once. On this host's ZFS, 4 removed a 200k-file tree 1.66-1.79 times as fast
+# as 1 in each of three interleaved runs; 8 ranged from 1.00 to 2.72 times and used a third more CPU
+# (measurement 2026-12-21, chief-of-staff task 6f81b053aa274e91, rmtree-measurement-1.md).
+TREE_WORKERS = 4
+# Trees removed at once in the whole run: tasks run up to 8 at once, each with TREE_WORKERS, and
+# the measurement went no higher than 8 removals at once (review F6). Single checkouts that
+# go before the trees (remove()) are outside this cap.
+REMOVALS = threading.BoundedSemaphore(8)
+
+
+def remove_trees(trees, task_dir, root, disk, result, now, record, workers=None):
     """Remove each tree that has not changed since its survey: renamed aside first, so a
     writer that reaches it by path after the last survey writes to a new directory
-    instead of into what is removed (review N3)."""
+    instead of into what is removed (review N3). Up to `workers` trees go at once; the
+    outcome of each is written to result in the order the trees were chosen."""
     chosen = [t for t, s in trees.items() if s["decision"] == "delete"]
     if chosen:
         # The intent goes on disk before the first tree does (review N1).
         record("removing-trees", planned=[str(t) for t in chosen])
     cwds = live_cwds()
-    for tree in chosen:
+    asides = aside_paths(chosen, now)
+
+    def one(tree):
+        """(decision, error) for a tree that stays, or (None, None) once it is gone."""
         survey = trees[tree]
         if cwds is None or any(inside(c, tree) for c in cwds):
-            survey["decision"] = "in-use"
-            result["errors"].append({"path": str(tree), "error": "in use at removal time"})
-            continue
+            return "in-use", "in use at removal time"
         if not survey["one_device"] or not removable(tree, root, task_dir, survey["area"], tree=True):
-            survey["decision"] = "refused-by-path-guard"
-            result["errors"].append({"path": str(tree), "error": "refused by path guard"})
-            continue
-        aside = tree.with_name((".pruning-%s-%s" % (now.strftime("%Y%m%dT%H%M%SZ"), tree.name))[:255])
-        try:
-            os.rename(tree, aside)  # refused when aside exists and holds anything
-        except OSError as error:
-            survey["decision"] = "remove-failed"
-            result["errors"].append({"path": str(tree), "error": "rename aside: %s" % error})
-            continue
-        again = tree_survey(disk, aside)
-        now_cwds = live_cwds()
-        if (again is None or again["fingerprint"] != survey["fingerprint"]
-                or not again["one_device"] or now_cwds is None
-                or any(inside(c, aside) for c in now_cwds)
-                or not removable(aside, root, task_dir, survey["area"], tree=True)):
-            survey["decision"] = "changed-since-inspection"
-            error = "changed since inspection"
+            return "refused-by-path-guard", "refused by path guard"
+        aside = asides.get(tree)
+        if aside is None:
+            return "remove-failed", "rename aside: no free name"
+        # The cap is taken before the rename, so that the last look below is the one rmtree
+        # acts on, however long the wait for the cap was (review G3).
+        with REMOVALS:
             try:
-                os.rename(aside, tree)  # put it back; refused if the path was made anew
-            except OSError as rename_error:
-                error += "; left at %s: %s" % (aside, rename_error)
-            result["errors"].append({"path": str(tree), "error": error})
-            continue
+                os.rename(tree, aside)  # refused when aside exists and holds anything
+            except OSError as error:
+                return "remove-failed", "rename aside: %s" % error
+            again = tree_survey(disk, aside)
+            now_cwds = live_cwds()
+            if (again is None or again["fingerprint"] != survey["fingerprint"]
+                    or not again["one_device"] or now_cwds is None
+                    or any(inside(c, aside) for c in now_cwds)
+                    or not removable(aside, root, task_dir, survey["area"], tree=True)):
+                error = "changed since inspection"
+                try:
+                    os.rename(aside, tree)  # put it back; refused if the path was made anew
+                except OSError as rename_error:
+                    error += "; left at %s: %s" % (aside, rename_error)
+                return "changed-since-inspection", error
+            try:
+                rmtree(aside)
+            except OSError as error:
+                return "remove-failed", "%s (partly removed at %s)" % (error, aside)
+        return None, None
+
+    def guarded_one(tree):
         try:
-            shutil.rmtree(aside)
-        except OSError as error:
-            survey["decision"] = "remove-failed"
-            result["errors"].append({"path": str(tree), "error": "%s (partly removed at %s)" % (error, aside)})
-            continue
-        result["trees_deleted"].append(str(tree))
-        result["reclaimed_bytes"] += survey["bytes"]
+            return one(tree)
+        except Exception as error:  # noqa: BLE001 - the other trees' outcomes must still be recorded
+            aside = asides.get(tree)
+            where = " (left at %s)" % aside if aside is not None and os.path.lexists(aside) else ""
+            return "remove-failed", repr(error) + where  # the next run finds it by that name (review F7)
+    workers = workers or TREE_WORKERS
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            outcomes = list(pool.map(guarded_one, chosen))
+    else:
+        outcomes = [guarded_one(tree) for tree in chosen]
+    for tree, (decision, error) in zip(chosen, outcomes):
+        if decision:
+            trees[tree]["decision"] = decision
+            result["errors"].append({"path": str(tree), "error": error})
+        else:
+            result["trees_deleted"].append(str(tree))
+            result["reclaimed_bytes"] += trees[tree]["bytes"]
     for area in {s["area"] for s in trees.values()} - {task_dir}:
         try:
             area.rmdir()  # only when empty
@@ -784,6 +963,9 @@ def prune_task(task_dir, task, args, root, now, borrowed, disk=None):
     # A cache holding objects another repository borrows stays with them.
     caches = [c for c in caches if not any(inside(b, c) for b in borrowed)]
     info = {r: inspect(r, task_dir, borrowed, areas) for r in repos}
+    # A .git with no git data makes no checkout: its directory goes with its tree.
+    plain = {r for r, i in info.items() if i["plain"]}
+    info = {r: i for r, i in info.items() if r not in plain}
     since = terminal_at(task)
     aged = since is not None and (now - since).total_seconds() >= args.unsaved_after_days * DAY
     quiet = quiet_since(task)
@@ -831,7 +1013,7 @@ def prune_task(task_dir, task, args, root, now, borrowed, disk=None):
         if trees_aged:
             # With --apply, surveyed once the checkouts and caches are gone.
             trees = plan_trees(task_dir, areas, disk, borrowed, now, args,
-                               [] if args.apply else top + drop_caches)
+                               [] if args.apply else top + drop_caches, plain)
             if args.apply:
                 remove_trees(trees, task_dir, root, disk, result, now,
                              lambda status, **extra: (fill(result, top, drop_caches, decision, info,
@@ -854,7 +1036,8 @@ def fill(result, top, drop_caches, decision, info, trees, disk):
     result["repos"] = [str(r) for r in top]
     result["save"] = sorted(str(r) for r, d in decision.items() if d == "save")
     result["caches"] = [str(c) for c in drop_caches]
-    result["kept"] = [{"path": str(r), "reason": d, "unsaved": info[r]["unsaved"]}
+    result["kept"] = [dict({"path": str(r), "reason": d, "unsaved": info[r]["unsaved"]},
+                           **({"error": info[r]["error"]} if d == "git-error" else {}))
                       for r, d in sorted(decision.items()) if d not in REMOVABLE]
     going = [t for t, s in trees.items() if s["decision"].startswith("delete")]
     result["trees"] = [{"path": str(disk.live(t)), "decision": s["decision"], "bytes": s["bytes"],
