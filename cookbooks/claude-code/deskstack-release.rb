@@ -352,8 +352,10 @@ def smoke(release, site_dir, ruby, timeout):
             "--owner-request-ref", receipt, "--action-id", "smoke-1", "--workspace-mode", "no_repository",
             "--linear-waiver", "smoke test"], env, timeout, "tasks.py new")
         try:
-            task_id = json.loads(created.splitlines()[0])["id"]
-        except (ValueError, KeyError, IndexError, TypeError):
+            task_id = json.loads(created)["task"]["id"]  # tasks.py new prints {"task": {"id": ...}, ...}
+        except (ValueError, KeyError, TypeError):
+            raise Refused("smoke test tasks.py new printed no task id")
+        if not isinstance(task_id, str) or not task_id:
             raise Refused("smoke test tasks.py new printed no task id")
         shown = run_step(tasks + ["show", task_id, "--owner", owner], env, timeout, "tasks.py show")
         listed = run_step(tasks + ["list", "--owner", owner], env, timeout, "tasks.py list")

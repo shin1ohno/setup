@@ -46,7 +46,7 @@ if args == ["--help"]:
 if args[0] == "new":
     assert os.path.isfile(args[args.index("--owner-request-ref") + 1])
     open(record, "w").write(json.dumps({"id": "0123456789abcdef", "owner": args[args.index("--owner") + 1]}))
-    print(json.dumps({"id": "0123456789abcdef"})); sys.exit(0)
+    print(json.dumps({"task": {"id": "0123456789abcdef"}})); sys.exit(0)
 task = json.load(open(record))
 if args[0] == "show":
     print(json.dumps(task)); sys.exit(0)
