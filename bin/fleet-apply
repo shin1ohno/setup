@@ -40,6 +40,11 @@
 # 3 the dry run skipped an auth gate; 10 bootstrapped, credentials are next;
 # 75 the runner's lock stayed busy.
 #
+# It refuses to run anywhere but the PVE host (no pct or no /etc/pve there):
+# elsewhere the PVE host's own roles would converge on that machine. It fetches
+# main into refs/fleet-apply/main, never into origin/main: the runner reads
+# origin/main in this checkout under its lock, which this tool does not take.
+#
 # Test hooks (test/bin/fleet-apply.sh): FLEET_APPLY_TARGET_ROOT, a directory
 # prefixed to every path on the machine, FLEET_APPLY_PVE_DIR,
 # FLEET_APPLY_LOCK_WAIT_SEC and FLEET_APPLY_SETUP_URL.
@@ -51,7 +56,7 @@ TARGET_ROOT="${FLEET_APPLY_TARGET_ROOT:-}"
 PVE_DIR="${FLEET_APPLY_PVE_DIR:-/etc/pve}"
 LOCK_WAIT_SEC="${FLEET_APPLY_LOCK_WAIT_SEC:-900}"
 SETUP_URL="${FLEET_APPLY_SETUP_URL:-https://github.com/shin1ohno/setup.git}"
-MAIN_REF=refs/fleet-apply/main
+MAIN_REF_OUTSIDE_RUNNER_LOCK=refs/fleet-apply/main
 MAX_INVENTORY_BYTES=65536
 
 usage() { sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
@@ -75,42 +80,42 @@ done
 [[ -z "$inventory" || -f "$inventory" ]] || die "no inventory file $inventory"
 [[ "$mode" != bootstrap || "$dry_run" -eq 0 ]] || die "--bootstrap has no dry run: it starts with installing packages"
 
-# Elsewhere the PVE host's own roles would converge on whatever machine this is.
-command -v pct >/dev/null 2>&1 && [[ -d "$PVE_DIR" ]] || die "run this on the PVE host (no pct or no $PVE_DIR here)"
+require_pve_host() {
+  command -v pct >/dev/null 2>&1 && [[ -d "$PVE_DIR" ]] || die "run this on the PVE host (no pct or no $PVE_DIR here)"
+}
+require_pve_host
 
-# A ref of its own: the runner fetches and reads origin/main in this checkout
-# under its lock, which this fetch does not take.
-git -C "$REPO" fetch --quiet --no-write-fetch-head --refmap= origin "+refs/heads/main:$MAIN_REF" \
+git -C "$REPO" fetch --quiet --no-write-fetch-head --refmap= origin "+refs/heads/main:$MAIN_REF_OUTSIDE_RUNNER_LOCK" \
   || fail "cannot fetch main into $REPO"
-[[ -n "$sha" ]] || sha=$(git -C "$REPO" rev-parse "$MAIN_REF")
-git -C "$REPO" merge-base --is-ancestor "$sha" "$MAIN_REF" 2>/dev/null || die "$sha is not on origin/main"
+[[ -n "$sha" ]] || sha=$(git -C "$REPO" rev-parse "$MAIN_REF_OUTSIDE_RUNNER_LOCK")
+git -C "$REPO" merge-base --is-ancestor "$sha" "$MAIN_REF_OUTSIDE_RUNNER_LOCK" 2>/dev/null || die "$sha is not on origin/main"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/fleet-apply.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 body="$work/inventory.json"
 
-# One byte above the limit shows that a body is too large, without holding it all.
-cap=$((MAX_INVENTORY_BYTES + 1)) decoded=0
+oversize_probe_bytes=$((MAX_INVENTORY_BYTES + 1)) decoded=0
 if [[ -n "$inventory" ]]; then
-  head -c "$cap" "$inventory" > "$body"
+  head -c "$oversize_probe_bytes" "$inventory" > "$body"
 else
   version=$(git -C "$REPO" show "$sha:fleet/pin.json" | jq -r '.inventory.version') || die "no readable fleet/pin.json at $sha"
   [[ "$version" =~ ^[1-9][0-9]{0,8}$ ]] || die "fleet/pin.json at $sha names no inventory version"
   timeout 30 aws ssm get-parameter --name "/host-registry/inventory:$version" --query Parameter.Value --output text \
       --profile pve-bootstrap-ssm --region ap-northeast-1 > "$work/envelope.json" \
     || fail "cannot read inventory version $version from SSM (--inventory <file> takes a decoded copy)"
-  jq -r '.body' "$work/envelope.json" | base64 -d | gzip -dc | head -c "$cap" > "$body" || decoded=$?
+  jq -r '.body' "$work/envelope.json" | base64 -d | gzip -dc | head -c "$oversize_probe_bytes" > "$body" || decoded=$?
 fi
-# The size first: cutting a larger body short fails the pipeline too.
 [[ "$(wc -c < "$body")" -le "$MAX_INVENTORY_BYTES" ]] || die "the inventory is larger than $MAX_INVENTORY_BYTES bytes"
 [[ "$decoded" -eq 0 ]] || fail "inventory version $version does not decode"
 [[ "$(jq -r '.format? // empty' "$body" 2>/dev/null)" != fleet-inventory ]] \
   || die "$inventory is the envelope SSM stores; --inventory takes the decoded body"
-"$REPO/bin/fleet-verify" --no-identity --sha "$sha" --inventory "$body" >/dev/null || die "the inventory is not the one $sha pins"
 
-# Only from here on is the body trusted.
-machine=$(jq -c --arg key "$key" '.machines[$key] // empty' "$body")
-[[ -n "$machine" ]] || die "$key is not in the inventory"
+read_verified_machine() {
+  "$REPO/bin/fleet-verify" --no-identity --sha "$sha" --inventory "$body" >/dev/null || die "the inventory is not the one $sha pins"
+  machine=$(jq -c --arg key "$key" '.machines[$key] // empty' "$body")
+  [[ -n "$machine" ]] || die "$key is not in the inventory"
+}
+read_verified_machine
 # Not a tab: read merges whitespace separators, and an empty field would vanish.
 IFS='|' read -r managed state kind ct_id < <(jq -r '[.managed, .state, .kind, .ct_id] | map(. // "-" | tostring) | join("|")' <<<"$machine")
 [[ "$managed" == true ]] || die "$key is not a managed machine"
@@ -127,7 +132,6 @@ esac
 recipe=converge.rb
 [[ "$mode" != legacy ]] || recipe="$entry"
 
-# The script the machine runs: the values, quoted by printf, then fixed text.
 target_script() {
   printf '%s=%q\n' root "$TARGET_ROOT" key "$key" mode "$mode" dry_run "$dry_run" sha "$sha" recipe "$recipe" \
     lock_wait "$LOCK_WAIT_SEC" setup_url "$SETUP_URL" body_gz "$(gzip -9nc < "$body" | base64 -w0)"

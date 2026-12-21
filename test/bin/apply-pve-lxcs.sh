@@ -145,6 +145,15 @@ run_tool --sha "$SHA" alpha
 assert_eq "duplicate label refused" 2 "$(rc)"
 cp "$T/hosts.json.bak" "$T/hosts.json"
 
+echo "== a value with shell metacharacters is refused before anything runs"
+run_tool --sha "$SHA;touch $T/pwned" alpha
+assert_eq "a SHA with a command in it: exit 2" 2 "$(rc)"
+assert_eq "a SHA with a command in it: nothing ran" 0 "$(grep -cE '^(pct|mitamae|git checkout)' "$LOG")"
+APPLY_PVE_LXCS_LOCK_FILE="$T/lock;touch $T/pwned" run_tool --sha "$SHA" alpha
+assert_eq "a lock path with a command in it: exit 2" 2 "$(rc)"
+assert_eq "a lock path with a command in it: nothing ran" 0 "$(grep -cE '^(pct|mitamae|git checkout)' "$LOG")"
+assert_eq "no injected command ran" no "$([[ -e "$T/pwned" ]] && echo yes || echo no)"
+
 echo "== the runner's lock is honoured"
 (
   exec 9>"$T/auto-mitamae.lock"; flock -n 9

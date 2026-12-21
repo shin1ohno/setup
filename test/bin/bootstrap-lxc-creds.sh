@@ -42,8 +42,9 @@ cat > "$T/bin/ssh" <<'STUB'
 #!/bin/bash
 # ssh stand-in: log argv, then run the remote command locally.
 printf 'ssh' >> "$FAKE_LOG"; printf ' %q' "$@" >> "$FAKE_LOG"; echo >> "$FAKE_LOG"
-args=("$@"); [[ "${args[0]}" == -n ]] && { args=("${args[@]:1}"); exec </dev/null; }
-exec bash -c "${args[1]}"
+args=("$@"); [[ "${args[0]}" == -n ]] && { args=("${args[@]:1}"); exec </dev/null; exec bash -c "${args[1]}"; }
+bash -c "${args[1]}" | tee -a "$FAKE_DIR/target-stdout"
+exit "${PIPESTATUS[0]}"
 STUB
 cat > "$T/bin/pct" <<'STUB'
 #!/bin/bash
@@ -105,9 +106,10 @@ reset_fs() {
   rm -f "$T/stopped" "$T/sts-fail" "$T/sts-sleep" "$T/sts-started"
   cp "$T/fs/root/.aws/config" "$T/config.before"
 }
-run() { : > "$FAKE_LOG"; printf '%s\n%s\n' "$AKID" "$SAK" | PATH="$T/bin:$PATH" bash "$TOOL" "$@" > "$T/out" 2>&1; echo $? > "$T/rc"; }
+run() { : > "$FAKE_LOG"; : > "$T/target-stdout"; printf '%s\n%s\n' "$AKID" "$SAK" | PATH="$T/bin:$PATH" bash "$TOOL" "$@" > "$T/out" 2>&1; echo $? > "$T/rc"; }
 rc() { cat "$T/rc"; }
 section() { awk -v h="$2" '/^\[/{on=($0==h)} on' "$1"; }
+argv_decoded() { grep -oE '[A-Za-z0-9+/]{40,}={0,2}' "$FAKE_LOG" | while read -r b; do base64 -d <<<"$b" 2>/dev/null; echo; done; }
 
 echo "== refusals"
 reset_fs
@@ -142,6 +144,13 @@ assert_lacks "the access key id is in no argv" "$AKID" "$FAKE_LOG"
 assert_lacks "the secret is in no argv" "$SAK" "$FAKE_LOG"
 assert_lacks "the secret is never printed" "$SAK" "$T/out"
 assert_lacks "no parameter value is printed" "$SECRET_VALUE" "$T/out"
+argv_decoded > "$T/argv-decoded"
+assert_has "the base64 scripts in argv decode (positive control)" "ACTION=stage" "$T/argv-decoded"
+assert_lacks "the access key id is in no argv, not even base64-encoded" "$AKID" "$T/argv-decoded"
+assert_lacks "the secret is in no argv, not even base64-encoded" "$SAK" "$T/argv-decoded"
+assert_has "the target's check prints the ARN" "ARN $FAKE_ARN" "$T/target-stdout"
+assert_eq "the target's check prints ARN or STS_FAIL, then one status and name per line, never a value" "" \
+  "$(grep -vE '^(ARN [^ ]+|STS_FAIL|(OK|DENIED|MISSING|ERROR) /[^ ]+)$' "$T/target-stdout")"
 
 assert_eq "no staging profile left after a good seed" 0 "$(grep -cE -- '-seed-[0-9a-f]{8}\]' "$T/fs/root/.aws/credentials" "$T/fs/root/.aws/config" | awk -F: '{s+=$2} END{print s}')"
 
@@ -179,6 +188,7 @@ reset_fs; touch "$T/sts-fail"
 run --profile pve-bootstrap-ssm --stdin --expect-arn user/fleet/pro-dev 104
 assert_eq "unusable profile exits 2" 2 "$(rc)"
 assert_eq "sts tried 3 times" 3 "$(grep -c 'aws sts get-caller-identity' "$FAKE_LOG")"
+assert_eq "the target's check prints STS_FAIL alone" STS_FAIL "$(cat "$T/target-stdout")"
 assert_eq "config is byte-identical after the failed seed" "$(cat "$T/config.before")" "$(cat "$T/fs/root/.aws/config")"
 assert_eq "sts failure: the previous pair is still in place" 1 "$(grep -c "$OLD_SAK" "$T/fs/root/.aws/credentials")"
 assert_eq "sts failure: no staging profile left" 0 "$(grep -cE -- '-seed-[0-9a-f]{8}\]' "$T/fs/root/.aws/credentials")"
