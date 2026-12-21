@@ -1,4 +1,4 @@
-from test_quota import legacy_new_args, skills_gate_off
+from test_quota import legacy_new_args, owned_native_copy, skills_gate_off
 """Observe allocation commands, native identities and the receiving topology."""
 import contextlib
 import copy
@@ -28,13 +28,14 @@ def _owned_native():
 
     Native identity checks require an executable owned by the execution user; a
     CI interpreter is root-owned, so the interpreter itself cannot stand in.
+    The directory is resolved so a symlinked temp root (/var -> /private/var) does
+    not trip the O_NOFOLLOW path walks.
     """
     import atexit
     import shutil as _shutil
-    directory = Path(tempfile.mkdtemp(prefix='native-'))
+    directory = Path(tempfile.mkdtemp(prefix='native-')).resolve()
     target = directory / 'native-sleep'
-    _shutil.copy2(_shutil.which('sleep'), target)
-    target.chmod(0o700)
+    owned_native_copy(target)
     atexit.register(_shutil.rmtree, directory, True)
     return target.resolve()
 
@@ -2960,7 +2961,7 @@ class PlacementTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         skills_gate_off(self)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.home = self.root / 'home'
         self.home.mkdir(mode=0o700)
         self.managed = self.home / 'ManagedProjects'

@@ -180,6 +180,18 @@ def waive_skills_gate(args):
     return (*args, '--skills-waiver', 'synthetic fixture: no brief') if gated else tuple(args)
 
 
+def owned_native_copy(target):
+    """Copy `sleep` to target as a user-owned native executable that can run on this host.
+
+    `copy`, not `copy2`: macOS refuses to copy the SIP flags of /bin/sleep (EPERM). On macOS
+    the kernel kills a copied platform binary (SIGKILL at exec), so the copy is re-signed ad hoc.
+    """
+    shutil.copy(shutil.which('sleep'), target)
+    os.chmod(target, 0o700)
+    if sys.platform == 'darwin':
+        subprocess.run(['codesign', '--force', '--sign', '-', str(target)], check=True, capture_output=True)
+
+
 def skills_gate_off(case):
     """The same for a suite that calls tasks.run in process: for this test its tasks predate the gate.
     Not a mock patch, because test_worker_placement calls patch.stopall in the middle of a test."""
@@ -1347,11 +1359,10 @@ class StatusTransportTest(unittest.TestCase):
     def test_live_rpc_process_verifier_checks_own_executable_without_model_cli(self):
         # A user-owned copy of `sleep` stands in for the native binary (CI interpreters are root-owned).
         import shutil
-        directory = Path(tempfile.mkdtemp())
+        directory = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, directory, True)
         executable = str(directory / 'native-sleep')
-        shutil.copy2(shutil.which('sleep'), executable)
-        os.chmod(executable, 0o700)
+        owned_native_copy(executable)
         child = subprocess.Popen([executable, '60'])
         self.addCleanup(child.wait)
         self.addCleanup(child.terminate)

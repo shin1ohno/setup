@@ -12,6 +12,7 @@ from pathlib import Path
 import agy
 import placement
 import tasks
+from test_quota import owned_native_copy
 
 
 class AgyDispatchTest(unittest.TestCase):
@@ -109,11 +110,10 @@ class AgyDispatchTest(unittest.TestCase):
     def test_live_process_proof_brackets_exact_native_argv(self):
         # A user-owned copy of `sleep` is the native process (CI interpreters are root-owned).
         import shutil
-        directory = Path(tempfile.mkdtemp())
+        directory = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, directory, True)
         executable = str(directory / 'native-sleep')
-        shutil.copy2(shutil.which('sleep'), executable)
-        os.chmod(executable, 0o700)
+        owned_native_copy(executable)
         child = subprocess.Popen([executable, '60'])
         self.addCleanup(child.wait)
         self.addCleanup(child.terminate)
@@ -160,7 +160,7 @@ class AgyDispatchTest(unittest.TestCase):
         """Build a hermetic user-owned mise layout mirroring aqua agy and npm codex installs."""
         import shutil
         import time
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, root, True)
         home = root / 'home'
         installs = home / '.local/share/mise/installs'
@@ -181,13 +181,11 @@ class AgyDispatchTest(unittest.TestCase):
                           codex_bin_dir, codex_entry_dir):
             directory.mkdir(parents=True, exist_ok=True)
             directory.chmod(0o700)
-        sleep_bin = shutil.which('sleep')
         # Keep the `native-sleep` basename: Ubuntu 26.04 ships uutils multicall sleep.
         executable = ver_dir / 'native-sleep'
         other_exe = other_dir / 'native-sleep'
         for dst in (executable, other_exe):
-            shutil.copy2(sleep_bin, dst)
-            dst.chmod(0o700)
+            owned_native_copy(dst)
         ver_agy = ver_dir / 'agy'
         ver_agy.symlink_to('native-sleep')
         other_agy = other_dir / 'agy'
