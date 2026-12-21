@@ -41,8 +41,40 @@ CLIENT_ID="monitoring-prober"
 SSM_ID_PARAM="/monitoring/mcp-prober-client-id"
 SSM_SECRET_PARAM="/monitoring/mcp-prober-client-secret"
 
+SECRET_LENGTH=48
+MIN_SECRET_LENGTH=32
+
 log() { printf '[register-mcp-prober] %s\n' "$*" >&2; }
 fail() { log "ERROR: $*"; exit 1; }
+
+usage() {
+  cat <<USAGE
+usage: bin/register-mcp-prober
+
+One-time operator setup: registers the OAuth2 client_credentials client
+$CLIENT_ID (audience memory and roon-mcp, scope mcp.read) in Hydra on CT
+$HYDRA_CTID and stores its id and secret in SSM ($SSM_ID_PARAM,
+$SSM_SECRET_PARAM). It runs on an operator machine with the admin AWS profile,
+because only that profile may originate the credential: the Hydra LXC's
+principal (pve-bootstrap-ssm) cannot write SSM.
+Rerun: when $CLIENT_ID is registered and both SSM parameters exist, it changes
+nothing and exits 0. The secret is never rotated, because Hydra cannot return
+it. When the client is registered but SSM lacks a parameter, it fails with the
+recovery command: delete the client in Hydra, then run this again.
+Afterwards the next converge of monitoring (CT 111) reads the credentials from
+SSM and starts mcp-probe.timer.
+Environment: PVE_HOST=$PVE_HOST HYDRA_CTID=$HYDRA_CTID AWS_PROFILE=$AWS_PROFILE AWS_REGION=$AWS_REGION
+USAGE
+}
+
+if [[ $# -eq 1 && ( "$1" == -h || "$1" == --help ) ]]; then
+  usage
+  exit 0
+fi
+
+client_registered() {
+  ssh -n root@"$PVE_HOST" "pct exec $HYDRA_CTID -- curl -fsS http://127.0.0.1:4445/admin/clients/$CLIENT_ID" 2>/dev/null | grep -q '"client_id"'
+}
 
 # 1. Verify Hydra is reachable on CT_106.
 log "checking Hydra admin API on CT $HYDRA_CTID..."
@@ -52,7 +84,7 @@ fi
 log "Hydra admin API ready."
 
 # 2. Check whether the client is already registered.
-if ssh -n root@"$PVE_HOST" "pct exec $HYDRA_CTID -- curl -fsS http://127.0.0.1:4445/admin/clients/$CLIENT_ID" 2>/dev/null | grep -q '"client_id"'; then
+if client_registered; then
   log "$CLIENT_ID already registered in Hydra."
   ssm_id=$(aws ssm get-parameter --name "$SSM_ID_PARAM" --query Parameter.Value --output text \
     --profile "$AWS_PROFILE" --region "$AWS_REGION" 2>/dev/null || true)
@@ -66,8 +98,8 @@ if ssh -n root@"$PVE_HOST" "pct exec $HYDRA_CTID -- curl -fsS http://127.0.0.1:4
 fi
 
 # 3. Generate a fresh secret (48 chars after stripping non-alphanum).
-SECRET=$(openssl rand -base64 64 | tr -d '/+=' | head -c 48)
-[[ ${#SECRET} -ge 32 ]] || fail "openssl produced a too-short secret: ${#SECRET} chars"
+SECRET=$(openssl rand -base64 64 | tr -d '/+=' | head -c "$SECRET_LENGTH")
+[[ ${#SECRET} -ge $MIN_SECRET_LENGTH ]] || fail "openssl produced a too-short secret: ${#SECRET} chars"
 
 # 4. Register the client via Hydra admin API.
 log "registering $CLIENT_ID with audience [memory, roon-mcp]..."
@@ -88,11 +120,12 @@ JSON
 # Pass payload via base64 to avoid shell-quoting trap when nesting JSON
 # inside `pct exec -- bash -c "..."`. CLAUDE.md shell.md "Multi-hop
 # Shell Injection" rule.
-b64=$(printf '%s' "$register_payload" | base64 -w0)
-ssh -n root@"$PVE_HOST" "pct exec $HYDRA_CTID -- bash -c 'echo $b64 | base64 -d | curl -fsS -X POST http://127.0.0.1:4445/admin/clients -H \"Content-Type: application/json\" -d @-'" >/dev/null
+payload_b64=$(printf '%s' "$register_payload" | base64 -w0)
+[[ "$payload_b64" =~ ^[A-Za-z0-9+/=]+$ ]] || fail "the registration payload did not encode to base64"
+ssh -n root@"$PVE_HOST" "pct exec $HYDRA_CTID -- bash -c 'echo $payload_b64 | base64 -d | curl -fsS -X POST http://127.0.0.1:4445/admin/clients -H \"Content-Type: application/json\" -d @-'" >/dev/null
 
 # 5. Verify registration succeeded.
-if ! ssh -n root@"$PVE_HOST" "pct exec $HYDRA_CTID -- curl -fsS http://127.0.0.1:4445/admin/clients/$CLIENT_ID" 2>/dev/null | grep -q '"client_id"'; then
+if ! client_registered; then
   fail "Hydra admin API rejected the registration."
 fi
 log "Hydra registration OK."

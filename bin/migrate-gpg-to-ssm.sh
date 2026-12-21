@@ -22,6 +22,7 @@ set -euo pipefail
 AWS_PROFILE="${AWS_PROFILE:-sh1admn}"
 AWS_REGION="${AWS_REGION:-ap-northeast-1}"
 SSM_PREFIX="/gpg"
+SOURCE_RECOVERY_WINDOW_DAYS=7
 
 SECRETS=(
     "gpg-master-key/BF70703A832AF6C9"
@@ -40,7 +41,47 @@ require_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
 }
 
+usage() {
+    cat <<USAGE
+usage: bin/migrate-gpg-to-ssm.sh
+
+One-shot migration: copies the GPG backup secrets (${SECRETS[*]})
+from AWS Secrets Manager to SSM Parameter Store as SecureStrings under
+${SSM_PREFIX}/<name>, where the gpg-master-backup cookbook
+(cookbooks/gpg-backup/default.rb) reads them. Each value is read back from SSM
+and compared; a source secret that does not exist is skipped.
+It never deletes a source secret. Once gpg-master-backup list / restore works on
+a host with the cookbook applied, delete each source with
+--recovery-window-in-days ${SOURCE_RECOVERY_WINDOW_DAYS}: the recovery window is the
+safety net, and the secret is gone for good when it ends. A run ends by printing
+those delete commands.
+Environment: AWS_PROFILE=${AWS_PROFILE} AWS_REGION=${AWS_REGION}
+USAGE
+}
+
+verify_round_trip() {
+    local ssm_path="$1" value="$2" roundtrip
+    roundtrip=$(aws ssm get-parameter \
+        --name "${ssm_path}" \
+        --with-decryption \
+        --query 'Parameter.Value' \
+        --output text \
+        --profile "${AWS_PROFILE}" \
+        --region "${AWS_REGION}")
+
+    if [[ "${roundtrip}" == "${value}" ]]; then
+        log_info "Round-trip OK: ${ssm_path}"
+    else
+        die "Round-trip MISMATCH for ${ssm_path} — source ${#value} bytes vs target ${#roundtrip} bytes"
+    fi
+}
+
 main() {
+    if [[ $# -eq 1 && ( "$1" == -h || "$1" == --help ) ]]; then
+        usage
+        exit 0
+    fi
+
     require_cmd aws
 
     log_info "Verifying AWS credentials (profile=${AWS_PROFILE}, region=${AWS_REGION})"
@@ -84,20 +125,7 @@ main() {
             --output text >/dev/null
 
         # Verify round-trip
-        local roundtrip
-        roundtrip=$(aws ssm get-parameter \
-            --name "${ssm_path}" \
-            --with-decryption \
-            --query 'Parameter.Value' \
-            --output text \
-            --profile "${AWS_PROFILE}" \
-            --region "${AWS_REGION}")
-
-        if [[ "${roundtrip}" == "${value}" ]]; then
-            log_info "Round-trip OK: ${ssm_path}"
-        else
-            die "Round-trip MISMATCH for ${ssm_path} — source ${#value} bytes vs target ${#roundtrip} bytes"
-        fi
+        verify_round_trip "${ssm_path}" "${value}"
     done
 
     log_info ""
@@ -105,12 +133,12 @@ main() {
     log_info ""
     log_info "Next steps:"
     log_info "  1. Test gpg-master-backup list / restore on a host with the new cookbook applied."
-    log_info "  2. Once verified, delete source secrets with --recovery-window-in-days 7:"
+    log_info "  2. Once verified, delete source secrets with --recovery-window-in-days ${SOURCE_RECOVERY_WINDOW_DAYS}:"
     log_info ""
     for secret_name in "${SECRETS[@]}"; do
         log_info "       aws secretsmanager delete-secret \\"
         log_info "         --secret-id '${secret_name}' \\"
-        log_info "         --recovery-window-in-days 7 \\"
+        log_info "         --recovery-window-in-days ${SOURCE_RECOVERY_WINDOW_DAYS} \\"
         log_info "         --profile '${AWS_PROFILE}' --region '${AWS_REGION}'"
     done
 }

@@ -6,9 +6,22 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PIN_FILE="${1:-$REPO/cookbooks/lxc-es-memory/files/ai-memory.pin}"
 
-pin=$(tr -d '[:space:]' < "$PIN_FILE")
+usage() {
+  cat <<'USAGE'
+usage: bin/ai-memory-checkout [PIN_FILE]
+
+Prints the path of a local checkout of shin1ohno/ai-memory at the SHA in
+PIN_FILE (default: cookbooks/lxc-es-memory/files/ai-memory.pin). Checkouts are
+cached per SHA under $AI_MEMORY_CACHE_DIR (default $TMPDIR/ai-memory-pin-cache)
+and reused by later calls. Exit 1 when PIN_FILE cannot be read or does not hold
+one 40-hex SHA.
+USAGE
+}
+
+pin=$(tr -d '[:space:]' < "$PIN_FILE") || { usage >&2; exit 1; }
 if ! printf '%s\n' "$pin" | grep -Eqx '[0-9a-f]{40}'; then
   echo "FAIL  $PIN_FILE is not a 40-hex SHA" >&2
+  usage >&2
   exit 1
 fi
 

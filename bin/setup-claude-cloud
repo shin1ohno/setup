@@ -6,11 +6,24 @@ destination="${SETUP_CLOUD_CHECKOUT:-${HOME}/ManagedProjects/setup}"
 revision="${1:-main}"
 remote="https://github.com/shin1ohno/setup"
 
+usage() {
+  cat <<USAGE
+usage: bin/setup-claude-cloud [REVISION]
+
+Provisions a dedicated Claude cloud environment, once, before its first agent
+session. It clones $remote into \$SETUP_CLOUD_CHECKOUT
+(default ~/ManagedProjects/setup) when that path is absent, checks out REVISION
+(default main) detached, runs bin/setup there and applies claude-cloud.rb with
+mitamae. It refuses a checkout whose origin is another repository or that has
+local changes. Exit 1 on a refusal or a missing tool.
+USAGE
+}
+
 for tool in git bash curl tar openssl; do
   command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 1; }
 done
 case "$destination" in /*) ;; *) echo "Checkout must be an absolute path" >&2; exit 1 ;; esac
-case "$revision" in -*) echo "Revision must not be an option" >&2; exit 1 ;; esac
+case "$revision" in -*) echo "Revision must not be an option" >&2; usage >&2; exit 1 ;; esac
 
 if [ ! -e "$destination" ]; then
   mkdir -p "$(dirname "$destination")"

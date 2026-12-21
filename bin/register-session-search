@@ -49,8 +49,45 @@ AWS_REGION="${AWS_REGION:-ap-northeast-1}"
 ALL_HOSTS=(pro-dev mini neo)
 HYDRA_ADMIN="http://127.0.0.1:4445"
 
+JSON_SAFE_SECRET_RE='^[A-Za-z0-9]{48}$'
+NON_SECRET_CLIENT_FIELDS='{client_id, grant_types, redirect_uris, audience, token_endpoint_auth_method}'
+
 log() { printf '[register-session-search] %s\n' "$*" >&2; }
 fail() { log "ERROR: $*"; exit 1; }
+
+usage() {
+  cat <<USAGE
+usage: bin/register-session-search [HOST...]     (default: ${ALL_HOSTS[*]})
+
+One-time operator setup for the session search ccs clients, personal boundary
+(docs/design/claude-session-search.md section 7.6). Each HOST gets its own Hydra
+client_credentials client session-search-<host>, so a host can only write its
+own sessions: the server maps the client id to a host label through
+SESSION_SCOPE_POLICY (memory-v2.env), and memory-v2-proxy.service lists the ids
+in ALLOWED_CLIENT_IDS. The client is as narrow as Hydra allows: grant
+client_credentials, audience ["memory"] (the proxy's MEMORY_AUDIENCES value that
+ccs requests by default), no redirect_uris, no scope.
+The secret is never printed and never in a process argv: the registration
+travels over ssh stdin into curl -d @-, and the SSM write reads it from stdin.
+It is stored in SSM /memory/session-search-client-secret-<host> (SecureString,
+aws/ssm key), where cookbooks/session-search reads it with the fleet profile.
+The boundary HMAC key /memory/session-redact-hmac-key is not written here:
+home-monitor Terraform owns it.
+Rerun, per host: registered and the SSM secret present, the metadata is
+verified and nothing changes; the secret is not rotated, because Hydra cannot
+return it. Registered without the SSM secret, it fails with the recovery
+command (delete the client, run this again). Not registered, a fresh secret is
+minted, registered and stored.
+Requires ssh root@PVE_HOST, jq, and an aws CLI profile allowed to PutParameter
+on /memory/*. The profile is checked before any secret is minted.
+Environment: PVE_HOST=$PVE_HOST HYDRA_CTID=$HYDRA_CTID AWS_PROFILE=$AWS_PROFILE AWS_REGION=$AWS_REGION
+USAGE
+}
+
+if [[ $# -eq 1 && ( "$1" == -h || "$1" == --help ) ]]; then
+  usage
+  exit 0
+fi
 
 command -v jq >/dev/null 2>&1 || fail "jq is required"
 command -v aws >/dev/null 2>&1 || fail "aws CLI is required"
@@ -68,7 +105,8 @@ for h in "${HOSTS[@]}"; do
 done
 
 hydra() { # hydra <command...> — run inside the Hydra CT, stdin closed
-  ssh -n root@"$PVE_HOST" "pct exec $HYDRA_CTID -- $*"
+  local command_in_ct="$*"
+  ssh -n root@"$PVE_HOST" "pct exec $HYDRA_CTID -- $command_in_ct"
 }
 
 delete_hint() {
@@ -90,7 +128,7 @@ verify_metadata() {
       and .token_endpoint_auth_method == "client_secret_basic"
     ' >/dev/null <<<"$meta"; then
     log "registered metadata of $client_id does not match the contract:"
-    jq '{client_id, grant_types, redirect_uris, audience, token_endpoint_auth_method}' <<<"$meta" >&2
+    jq "$NON_SECRET_CLIENT_FIELDS" <<<"$meta" >&2
     fail "fix or delete the client: $(delete_hint "$client_id")"
   fi
   log "$client_id: Hydra metadata OK (client_credentials, audience [memory], no redirect_uris, client_secret_basic)."
@@ -105,14 +143,33 @@ ssm_present() {
 
 # 1. Preflight: the admin profile must work BEFORE a secret is minted, or the
 #    registration would succeed with nowhere to store the only copy.
-log "checking AWS profile $AWS_PROFILE..."
-aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null ||
-  fail "AWS profile $AWS_PROFILE is not usable (aws login / aws configure first)."
+require_admin_profile_before_minting() {
+  log "checking AWS profile $AWS_PROFILE..."
+  aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null ||
+    fail "AWS profile $AWS_PROFILE is not usable (aws login / aws configure first)."
+}
+require_admin_profile_before_minting
 
 log "checking Hydra admin API on CT $HYDRA_CTID..."
 hydra curl -fsS "$HYDRA_ADMIN/health/ready" >/dev/null 2>&1 ||
   fail "Hydra admin API at $HYDRA_ADMIN/health/ready (inside CT $HYDRA_CTID) is not ready."
 log "Hydra admin API ready."
+
+send_registration_on_stdin() {
+  local client_id="$1" host="$2" secret="$3"
+  printf '{"client_id":"%s","client_name":"Session Search (%s)","client_secret":"%s","grant_types":["client_credentials"],"response_types":[],"audience":["memory"],"token_endpoint_auth_method":"client_secret_basic"}' \
+    "$client_id" "$host" "$secret" |
+    ssh root@"$PVE_HOST" "pct exec $HYDRA_CTID -- curl -fsS -X POST $HYDRA_ADMIN/admin/clients -H 'Content-Type: application/json' -d @-" \
+      >/dev/null
+}
+
+store_secret_from_stdin() {
+  local ssm_param="$1" secret="$2"
+  printf '%s' "$secret" |
+    aws ssm put-parameter --name "$ssm_param" --type SecureString --overwrite \
+      --value file:///dev/stdin \
+      --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null
+}
 
 register_one() {
   local host="$1"
@@ -134,16 +191,14 @@ register_one() {
   #    embed in the JSON payload below without escaping.
   local secret
   secret=$(openssl rand -base64 64 | tr -d '/+=\n' | head -c 48)
-  [[ "$secret" =~ ^[A-Za-z0-9]{48}$ ]] || fail "openssl produced an unexpected secret shape (${#secret} chars)"
+  [[ "$secret" =~ $JSON_SAFE_SECRET_RE ]] || fail "openssl produced an unexpected secret shape (${#secret} chars)"
 
   # 4. Register. printf is a bash builtin, so the payload (and the secret in it)
   #    reaches ssh's stdin without appearing in any argv; pct exec forwards
   #    stdin to curl, which reads the body with -d @-.
   log "registering $client_id (client_credentials, audience [memory])..."
-  printf '{"client_id":"%s","client_name":"Session Search (%s)","client_secret":"%s","grant_types":["client_credentials"],"response_types":[],"audience":["memory"],"token_endpoint_auth_method":"client_secret_basic"}' \
-    "$client_id" "$host" "$secret" |
-    ssh root@"$PVE_HOST" "pct exec $HYDRA_CTID -- curl -fsS -X POST $HYDRA_ADMIN/admin/clients -H 'Content-Type: application/json' -d @-" \
-      >/dev/null || fail "Hydra admin API rejected the registration of $client_id."
+  send_registration_on_stdin "$client_id" "$host" "$secret" ||
+    fail "Hydra admin API rejected the registration of $client_id."
 
   # 5. Verify what Hydra stored.
   verify_metadata "$client_id"
@@ -151,10 +206,7 @@ register_one() {
   # 6. Store in SSM through the CLI's per-parameter file:// loader on stdin,
   #    never as a literal --value (which would put it in aws's argv).
   log "writing $ssm_param (SecureString) to SSM..."
-  if ! printf '%s' "$secret" |
-      aws ssm put-parameter --name "$ssm_param" --type SecureString --overwrite \
-        --value file:///dev/stdin \
-        --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null; then
+  if ! store_secret_from_stdin "$ssm_param" "$secret"; then
     fail "SSM write failed after registering $client_id; the secret is lost. Recovery: $(delete_hint "$client_id")  then re-run this script."
   fi
   secret=""

@@ -46,7 +46,7 @@ SERVICES=(
 # Reference: Elastic docs "Use API keys to authorize APM agent
 # communication" — the role_descriptor shape is exactly this single
 # application block.
-ROLE_DESCRIPTOR=$(cat <<'JSON'
+APM_EVENT_WRITE_ROLE_DESCRIPTOR=$(cat <<'JSON'
 {
   "apm_writer": {
     "applications": [
@@ -60,6 +60,39 @@ ROLE_DESCRIPTOR=$(cat <<'JSON'
 }
 JSON
 )
+
+SSM_API_KEY_PREFIX=/monitoring/apm/api-keys
+ELASTIC_PASSWORD_PARAM=/monitoring/elastic/elastic-password
+
+usage() {
+  cat <<USAGE
+usage: bin/issue-apm-api-keys.sh
+
+Issues one Elastic API key per OTel-instrumented service (${SERVICES[*]})
+and stores its base64 "encoded" form as a SecureString in SSM
+${SSM_API_KEY_PREFIX}/<service>. Each service sends it as
+"Authorization: ApiKey <encoded>" on OTLP traffic to apm-server.home.local:8200.
+One key per service means a leaked key is invalidated without touching the others.
+The key's only privilege is event:write on the "apm" application: apm-server
+checks that application privilege for intake, not index privileges.
+
+Not idempotent: Elastic does not deduplicate keys by name, so every run issues
+new keys and leaves the previous ones valid but no longer recorded. Before a
+rerun, list the recorded keys:
+  aws ssm get-parameters-by-path --path ${SSM_API_KEY_PREFIX}/
+After it, invalidate each old key:
+  curl -sk -u elastic:<pw> -X DELETE ${ES_URL}/_security/api_key -H 'Content-Type: application/json' -d '{"ids":["<old-id>"]}'
+
+The elastic password is read from SSM ${ELASTIC_PASSWORD_PARAM}
+(home-monitor Terraform random_password.es_role["elastic"]).
+Environment: AWS_PROFILE=${AWS_PROFILE} AWS_REGION=${AWS_REGION} ES_URL=${ES_URL}
+USAGE
+}
+
+if [[ $# -eq 1 && ( "$1" == -h || "$1" == --help ) ]]; then
+  usage
+  exit 0
+fi
 
 # Fetch the elastic superuser password from SSM (managed by home-monitor
 # Terraform random_password.es_role["elastic"]).
@@ -88,15 +121,16 @@ put_ssm() {
 }
 
 echo "[issue-apm-api-keys] fetching elastic password from SSM"
-ELASTIC_PW=$(fetch_ssm "/monitoring/elastic/elastic-password")
+ELASTIC_PW=$(fetch_ssm "${ELASTIC_PASSWORD_PARAM}")
 
 # Issue + persist each key.
-for svc in "${SERVICES[@]}"; do
+issue_new_key_and_store_it() {
+    local svc="$1" body resp id encoded tier
     echo "[issue-apm-api-keys] issuing key for ${svc}"
 
     body=$(jq -nc \
         --arg name "apm-${svc}" \
-        --argjson rd "${ROLE_DESCRIPTOR}" \
+        --argjson rd "${APM_EVENT_WRITE_ROLE_DESCRIPTOR}" \
         '{name: $name, role_descriptors: $rd}')
 
     resp=$(curl -fsSk -u "elastic:${ELASTIC_PW}" \
@@ -114,15 +148,19 @@ for svc in "${SERVICES[@]}"; do
     fi
 
     echo "[issue-apm-api-keys]   id=${id}"
-    tier=$(put_ssm "/monitoring/apm/api-keys/${svc}" "${encoded}")
-    echo "[issue-apm-api-keys]   SSM put at /monitoring/apm/api-keys/${svc} (tier=${tier})"
+    tier=$(put_ssm "${SSM_API_KEY_PREFIX}/${svc}" "${encoded}")
+    echo "[issue-apm-api-keys]   SSM put at ${SSM_API_KEY_PREFIX}/${svc} (tier=${tier})"
+}
+
+for svc in "${SERVICES[@]}"; do
+    issue_new_key_and_store_it "${svc}"
 done
 
 echo "[issue-apm-api-keys] all 5 keys issued + persisted"
 echo "[issue-apm-api-keys] verify:"
 echo "  for svc in ${SERVICES[*]}; do"
 echo "    aws ssm get-parameter --region ${AWS_REGION} --profile ${AWS_PROFILE} \\"
-echo "      --name \"/monitoring/apm/api-keys/\${svc}\" --with-decryption \\"
+echo "      --name \"${SSM_API_KEY_PREFIX}/\${svc}\" --with-decryption \\"
 echo "      --query 'Parameter.Value' --output text | head -c 32"
 echo "    echo \" <- \${svc}\""
 echo "  done"
