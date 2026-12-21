@@ -25,7 +25,58 @@ from pathlib import Path
 
 BIN = Path(__file__).resolve().parent
 KITS = "core-controller:controller,memory:controller,delegation:controller,ja-writing:controller"
-DEFAULT_STATE = "~/.local/state/chief-of-staff/controller"
+# The default --state-dir is <ledger root>/controller. The ledger's place from plan-v2 step S6 on, its place
+# before (a link to the new one after the move), and the host client config that may name the root.
+LEDGER_ROOT = "~/.local/state/deskstack/ledger"
+LEGACY_ROOT = "~/.local/state/chief-of-staff"
+CLIENT_CONFIG = "~/.config/cos-ledger/config.json"
+
+
+class RootError(Exception):
+    """No ledger root this launcher may write under."""
+
+
+def client_ledger_root(environ):
+    """The host client config's "ledger_root" ($COS_LEDGER_CONFIG, else CLIENT_CONFIG); None when unset or absent."""
+    path = Path(environ.get("COS_LEDGER_CONFIG") or CLIENT_CONFIG).expanduser()
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        raise RootError("the client config %s cannot be read: %s" % (path, error.__class__.__name__)) from None
+    if not isinstance(config, dict):
+        raise RootError("the client config %s is not a JSON object" % path)
+    named = config.get("ledger_root") or None
+    if named is not None and not isinstance(named, str):
+        raise RootError("the client config %s: \"ledger_root\" is not a path string" % path)
+    return named
+
+
+def ledger_root(environ):
+    """(root, named): the ledger root in the order of deskstack's ledger_store.default_root (plan-v2 4.4), and
+    whether the host client config names a "ledger_root". $COS_STATE_DIR, else the client config's "ledger_root",
+    else LEDGER_ROOT when it is there, else LEGACY_ROOT when it is there, else LEDGER_ROOT. RootError when the two
+    places are two different directories, or one is neither a directory nor a link to one: every ledger command
+    refuses such a host."""
+    places = [Path(LEDGER_ROOT).expanduser(), Path(LEGACY_ROOT).expanduser()]
+    found = [place for place in places if os.path.lexists(place)]
+    if not all(place.is_dir() for place in found) or len({place.resolve() for place in found}) > 1:
+        raise RootError("%s and %s are not one ledger (ledger_move.py --check shows the state)"
+                        % (LEDGER_ROOT, LEGACY_ROOT))
+    named = client_ledger_root(environ)
+    if environ.get("COS_STATE_DIR"):
+        return Path(environ["COS_STATE_DIR"]).expanduser(), named is not None
+    return Path(named or (found[0] if found else places[0])).expanduser(), named is not None
+
+
+def default_state_dir(environ=os.environ):
+    """<ledger root>/controller. While the client config names a "ledger_root", a missing root is never created
+    (deskstack ledger_store's rule: a process holding a path from before a move must not start an empty ledger)."""
+    root, named = ledger_root(environ)
+    if named and not root.is_dir():
+        raise RootError("the ledger root %s does not exist, and the client config names a ledger_root" % root)
+    return root / "controller"
 
 
 def worker_profile():
@@ -38,10 +89,16 @@ def worker_profile():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--state-dir", default=DEFAULT_STATE)
+    parser.add_argument("--state-dir", help="where the composed file goes (default: <ledger root>/controller)")
     parser.add_argument("--dry-run", action="store_true", help="print the launch; start nothing")
     parser.add_argument("claude_args", nargs="*", help="extra claude options, after --")
     args = parser.parse_args(argv)
+    if args.state_dir is None:
+        try:
+            args.state_dir = str(default_state_dir())
+        except RootError as error:
+            print("cos-controller: %s" % error, file=sys.stderr)
+            return 1
     profile = worker_profile()
     kits = profile.load_kits()
     chosen = profile.select_kits(kits, extra=profile.pairs(KITS), controller=True)
