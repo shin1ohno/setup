@@ -26,6 +26,11 @@ import sys
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def skill_scripts():
+    """The chief-of-staff scripts: COS_SKILL_DIR, else the deployed skill (deskstack's release since S3)."""
+    return Path(os.environ.get("COS_SKILL_DIR") or Path.home() / ".agents/skills/chief-of-staff") / "scripts"
 SOURCES = ROOT / "cookbooks/claude-code/files/instructions/generated"
 KITS_JSON = ROOT / "cookbooks/claude-code/files/instructions/kits.json"
 FLOOR_SOURCES = ROOT / "cookbooks/claude-code/files/worker-floor"
@@ -81,9 +86,9 @@ def render(sources, harness, profile):
 
 
 def skill_placement():
-    """placement.py of this checkout, loaded by path. It imports procid at its top and the scripts directory is not
-    on sys.path, so procid.py is loaded first, under the name that import looks up."""
-    scripts = ROOT / "cookbooks/claude-code/files/skills/chief-of-staff/scripts"
+    """placement.py of the chief-of-staff skill, loaded by path. It imports procid at its top and the scripts directory
+    is not on sys.path, so procid.py is loaded first, under the name that import looks up."""
+    scripts = skill_scripts()
     if "procid" not in sys.modules:
         spec = importlib.util.spec_from_file_location("procid", scripts / "procid.py")
         sys.modules["procid"] = importlib.util.module_from_spec(spec)
@@ -95,7 +100,7 @@ def skill_placement():
 
 
 def catalog_supports(path, model, effort):
-    evidence_path = ROOT / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/agy.py'
+    evidence_path = skill_scripts() / 'agy.py'
     spec = importlib.util.spec_from_file_location('cos_catalog_evidence', evidence_path)
     evidence = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(evidence)
@@ -257,7 +262,7 @@ def prepare_agy(args):
         raise ValueError('agy requires a new private directory and canonical existing cwd')
     if not args.reason.strip():
         raise ValueError('agy native-default reason must not be blank')
-    path = ROOT / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/agy.py'
+    path = skill_scripts() / 'agy.py'
     spec = importlib.util.spec_from_file_location('cos_agy_evidence', path)
     agy = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(agy)

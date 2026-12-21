@@ -41,10 +41,22 @@ def _owned_native():
 
 NATIVE = _owned_native()
 
+# The skill comes from deskstack (plan-v2 S3): COS_SKILL_DIR names its tree (CI checks out deskstack main), else
+# the deployed skill. bin/worker-profile reads the same variable, and the commands below inherit it.
+SKILL = Path(os.environ.get('COS_SKILL_DIR') or Path.home() / '.agents/skills/chief-of-staff').resolve()
+if not (SKILL / 'scripts/tasks.py').is_file():
+    sys.exit(f'no chief-of-staff skill at {SKILL}: set COS_SKILL_DIR to <deskstack>/skills/chief-of-staff')
+os.environ['COS_SKILL_DIR'] = str(SKILL)
+SCRIPTS = SKILL / 'scripts'
+
 # A converged host has the skill's site files (chief-of-staff-skill.rb); placement reads the repository root
 # and the setup checkout from them. Point this process and its commands at the fixture site.
-sys.path.insert(0, str(BIN.parent / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts'))
-from test_site import use_fixture_site  # noqa: E402
+sys.path.insert(0, str(SCRIPTS))
+from test_site import FIXTURE_SITE, use_fixture_site  # noqa: E402
+# The fixture site (the skill's test_site.py) names the repository root and the setup checkout; the placement
+# fixtures below follow it rather than one owner's layout.
+REPO_ROOT = FIXTURE_SITE['repo_root'].removeprefix('~/')
+SETUP_CHECKOUT = FIXTURE_SITE['setup_checkout'].removeprefix('~/')
 use_fixture_site()
 
 
@@ -54,7 +66,7 @@ class ProfileTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.home = self.root / 'home'
-        self.repo = self.home / 'ManagedProjects' / 'repo'
+        self.repo = self.home / REPO_ROOT / 'repo'
         self.repo.mkdir(parents=True)
         subprocess.run(['git', 'init', '-q', str(self.repo)], check=True)
         subprocess.run(['git', '-C', str(self.repo), '-c', 'user.name=Fixture', '-c',
@@ -393,7 +405,7 @@ puts JSON.generate(capture.configs)
         self.assertIn('stat changed', result.stderr)
         self.assertFalse(changed.exists())
         # The frozen launch recheck also requires the knob; a plan without it is not agy's default.
-        agy = runpy.run_path(str(BIN.parent / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts/agy.py'))
+        agy = runpy.run_path(str(SCRIPTS / 'agy.py'))
         task = {'id': '0123456789abcdef', 'cwd': str(self.root), 'origin': {'receipt_sha256': 'b' * 64}}
         stripped = dict(plan, env_set={}, task_id=task['id'], owner_epoch='a' * 64, origin_receipt_sha256='b' * 64)
         attempt = {'route': 'herdr1', 'profile': 'dev', 'model': 'gemini-4-hydrogen-medium', 'effort': 'medium',
@@ -489,12 +501,12 @@ puts JSON.generate(capture.configs)
         self.assertFalse((self.root / 'wrong-native').exists())
 
     def test_claude_plan_revalidates_scope_and_deployed_profile(self):
-        scripts = BIN.parent / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts'
+        scripts = SCRIPTS
         sys.path.insert(0, str(scripts))
         self.addCleanup(lambda: sys.path.remove(str(scripts)))
         import placement
         import tasks
-        setup = self.home / 'ManagedProjects/setup'
+        setup = self.home / SETUP_CHECKOUT
         setup.mkdir()
         subprocess.run(['git', 'init', '-q', str(setup)], check=True)
         # The worker floor: deployed, and its setup source for verify_floor_options.
@@ -554,7 +566,7 @@ puts JSON.generate(capture.configs)
             self.assertFalse(placement.verify_claude_plan(state, task, plan))
 
     def test_codex_quota_plan_revalidates_task_install_and_registered_inputs(self):
-        scripts = BIN.parent / 'cookbooks/claude-code/files/skills/chief-of-staff/scripts'
+        scripts = SCRIPTS
         sys.path.insert(0, str(scripts))
         self.addCleanup(lambda: sys.path.remove(str(scripts)))
         import tasks
@@ -564,7 +576,7 @@ puts JSON.generate(capture.configs)
         from test_worker_placement import NativeWorld
         world = NativeWorld('herdr1')
         owner = world.owner
-        setup = self.home / 'ManagedProjects/setup'
+        setup = self.home / SETUP_CHECKOUT
         setup.mkdir()
         subprocess.run(['git', 'init', '-q', str(setup)], check=True)
         # The worker floor: deployed, and its setup source for verify_floor_options.
@@ -864,7 +876,7 @@ puts JSON.generate(capture.configs)
         profile_config = homes / 'dev/config.toml'
         subdir = self.repo / 'nested'
         subdir.mkdir()
-        extra = self.home / 'ManagedProjects' / 'other'
+        extra = self.home / REPO_ROOT / 'other'
         extra.mkdir()
         def table(path, level='trusted'):
             return '[projects.%s]\ntrust_level = "%s"\n' % (json.dumps(str(path)), level)
@@ -919,7 +931,7 @@ puts JSON.generate(capture.configs)
         result = prepare('outside-managed', outsider)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / 'outside-managed').exists())
-        clone = self.home / 'ManagedProjects' / 'new-clone'
+        clone = self.home / REPO_ROOT / 'new-clone'
         subprocess.run(['git', 'init', '-q', str(clone)], check=True)
         result = prepare('not-converged', clone)
         self.assertNotEqual(result.returncode, 0)
@@ -1027,7 +1039,7 @@ puts JSON.generate(capture.configs)
         self.assertFalse((self.root / "stale-floor").exists())
 
     def test_attempt_refuses_a_claude_terminal_plan_without_the_floor(self):
-        scripts = BIN.parent / "cookbooks/claude-code/files/skills/chief-of-staff/scripts"
+        scripts = SCRIPTS
         sys.path.insert(0, str(scripts))
         self.addCleanup(lambda: sys.path.remove(str(scripts)))
         import tasks
@@ -1212,7 +1224,7 @@ puts JSON.generate(capture.configs)
         self.assertEqual(json.loads(second.stdout)["file"], launch["file"])
         self.assertEqual(len(list(state.iterdir())), 1)
         # The skill names the same switch, so a normal start reports a full load.
-        skill = (BIN.parent / "cookbooks/claude-code/files/skills/chief-of-staff/SKILL.md").read_text()
+        skill = (SKILL / "SKILL.md").read_text()
         self.assertIn("`CLAUDE_CODE_DISABLE_CLAUDE_MDS` is 1 (`bin/cos-controller`), say once: full load.",
                       " ".join(skill.split()).replace("Unless ", ""))
 

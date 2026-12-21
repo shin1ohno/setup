@@ -77,11 +77,13 @@ class Graph
     @rows << ["platform-cookbook", name, {}]
   end
 
-  def agents_skill_link(name)
-    @rows << ["agents-skill-link", name, {}]
+  def agents_skill_link(name, &block)
+    resource = Resource.new(self)
+    resource.instance_eval(&block) if block
+    @rows << ["agents-skill-link", name, resource.attributes]
   end
 
-  %i[directory file remote_file execute link].each do |kind|
+  %i[directory file remote_file execute link local_ruby_block].each do |kind|
     define_method(kind) do |name, &block|
       resource = Resource.new(self)
       resource.instance_eval(&block)
@@ -221,40 +223,38 @@ Dir.mktmpdir("distribution-graph-") do |home|
     cloud.evaluate(File.read(path), path)
   end
   chief_of_staff_site_dirs = ["#{home}/.config", "#{home}/.config/deskstack"]
+  # The chief-of-staff release (deskstack-release.rb): its state directory, the program, the one execute
+  # that runs it, the warning that reads its outcome back, and the ~/.claude/skills link. bin/test-cos-
+  # distribution checks what that execute does; here only its name and place are allowed.
+  deskstack_state = "#{home}/.local/share/deskstack"
+  release_resource = lambda do |kind, name|
+    (kind == "directory" && ["#{home}/.local", "#{home}/.local/share", deskstack_state, "#{deskstack_state}/bin"].include?(name)) ||
+      (kind == "file" && name == "#{deskstack_state}/bin/deskstack-release") ||
+      (kind == "execute" && name == "deskstack release") ||
+      (kind == "local_ruby_block" && name == "deskstack release: warn when the current release was kept") ||
+      (kind == "link" && name == "#{home}/.claude/skills/chief-of-staff")
+  end
   cloud.rows.each do |kind, name, _attributes|
     raise "non-distribution resource: #{kind} #{name}" unless
       kind == "agents-skill-link" ||
       (%w[directory remote_file file].include?(kind) && name.start_with?("#{home}/.claude", "#{home}/.agents")) ||
       (kind == "directory" && chief_of_staff_site_dirs.include?(name)) ||
-      (kind == "file" && File.dirname(name) == "#{home}/.config/deskstack")
+      (kind == "file" && File.dirname(name) == "#{home}/.config/deskstack") ||
+      release_resource.call(kind, name)
     raise "hooks/settings leaked into cloud" if name.include?("/hooks") || name.end_with?("settings.json", "sources.yaml")
   end
   raise "cloud missed agent definitions" unless cloud.rows.any? { |_, name, _| name.include?("/.claude/agents/") }
-  raise "cloud missed shared skill" unless cloud.rows.any? { |_, name, _| name.include?("chief-of-staff/SKILL.md") }
   [current, cloud].each do |graph|
-    expected_cos_files = %w[SKILL.md agents/openai.yaml references/agy.md references/brief.md references/dispatch.md
-      references/hc-route.md references/herdr1-route.md references/ledger.md references/linear.md
-      references/procedures.md references/profiles.md references/remote.md references/report.md
-      references/skills.md references/supervision-handoff.md scripts/agy.py scripts/board.rb scripts/brief.py scripts/inbox.py scripts/placement.py scripts/pr_gate.py
-      scripts/prune.py scripts/quota.py scripts/reconcile-scan.py scripts/retire-worker.sh scripts/skill_triggers.py scripts/takeover.py scripts/tasks_impl.py scripts/tasks.py
-      scripts/watch.py scripts/item_store.py scripts/lambda_handler.py scripts/ledger_client.py scripts/ledger_conservation.py scripts/ledger_core.py scripts/ledger_export.py
-      scripts/ledger_import.py scripts/ledger_import_unknown.py scripts/ledger_model.py scripts/ledger_store.py scripts/ledger_store.rb scripts/sigv4.py scripts/aws_creds.py scripts/cosl
-      scripts/sqlite_store.py scripts/remote_store.py scripts/m9_suites.py scripts/m9-suite-exemptions.json scripts/cos_site.py scripts/procid.py]
-    cos_files = graph.rows.select { |kind, name, _|
-      kind == "remote_file" && name.start_with?("#{home}/.agents/skills/chief-of-staff/")
-    }
-    expected_cos_paths = expected_cos_files.map { |file| "#{home}/.agents/skills/chief-of-staff/#{file}" }.sort
-    raise "chief-of-staff exact distribution allowlist changed" unless cos_files.map { |_, name, _| name }.sort == expected_cos_paths
-    cos_files.each do |_, name, attributes|
-      relative = name.delete_prefix("#{home}/.agents/skills/")
-      raise "chief-of-staff source/mode changed" unless attributes["source"] == ["files/skills/#{relative}"] && attributes["mode"] == ["644"]
-    end
-    %w[references/linear.md references/supervision-handoff.md scripts/takeover.py].each do |file|
-      raise "chief-of-staff #{file} missing" unless graph.rows.any? { |kind, name, attributes|
-        kind == "remote_file" && name.end_with?("chief-of-staff/#{file}") &&
-          attributes["source"] == ["files/skills/chief-of-staff/#{file}"]
-      }
-    end
+    raise "the chief-of-staff release is not run" unless graph.rows.count { |kind, name, _|
+      kind == "execute" && name == "deskstack release" } == 1
+    # skills.rb still deletes the retired method-metrics.py by its old path; a delete places nothing.
+    leftovers = graph.rows.select { |kind, name, attributes|
+      %w[remote_file file].include?(kind) && name.start_with?("#{home}/.agents/skills/chief-of-staff/") &&
+        attributes["action"] != [:delete] }
+    raise "setup still places chief-of-staff files: #{leftovers.map { |row| row[1] }}" unless leftovers.empty?
+    link = graph.rows.find { |kind, name, _| kind == "agents-skill-link" && name == "chief-of-staff" }
+    raise "agents_skill_link chief-of-staff must stay out of the release link" unless
+      link && link[2]["gate"] == ["test ! -L #{home}/.agents/skills/chief-of-staff"]
   end
   puts "Local resource declarations match the pre-split fixture (including every hook) plus the #{profiles.rows.size} worker-profile resources and explicit additions."
   puts "Cloud declares only instruction, skill and agent distribution."

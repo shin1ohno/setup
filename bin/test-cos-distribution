@@ -1,0 +1,421 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# The chief-of-staff distribution contract after setup plan-v2 step S3: the skill comes from deskstack's main
+# branch through cookbooks/claude-code/deskstack-release.rb, and setup keeps no copy of it.
+#
+# 1. The recipes' resources, evaluated through a stand-in DSL for a Linux node (rbenv), a cloud node (no
+#    rbenv), a held node and the revert branch: one execute runs the program with the production arguments,
+#    the program file is the recipe's heredoc byte for byte, nothing is placed under
+#    ~/.agents/skills/chief-of-staff, and agents_skill_link stays out of the release link.
+# 2. The deployed set: the program, run with the arguments the recipe composes, deploys a real deskstack tree
+#    (DESKSTACK_CHECKOUT, CI checks out deskstack main) into a temporary HOME. The files the skill link
+#    serves must equal the DEPLOY list, byte for byte with `git show` of that commit. The real smoke test and
+#    the real post-switch conservation check run. The setup copy set aside by the first converge comes back
+#    with the revert branch's restore command. Until deskstack main carries skills/chief-of-staff/DEPLOY, the
+#    proposal (PROPOSED_DEPLOY) is committed on top of the checkout in a temporary repository (never pushed).
+#
+# Run: DESKSTACK_CHECKOUT=<deskstack clone> bin/test-cos-distribution
+require "digest"
+require "fileutils"
+require "json"
+require "open3"
+require "shellwords"
+require "tmpdir"
+
+ROOT = File.expand_path("..", __dir__)
+COOKBOOK = File.join(ROOT, "cookbooks/claude-code")
+SKILL_RECIPE = File.join(COOKBOOK, "chief-of-staff-skill.rb")
+RELEASE_RECIPE = File.join(COOKBOOK, "deskstack-release.rb")
+COS = "skills/chief-of-staff"
+REQUIRED = %w[check cos-ledger-tests cos-ledger-conformance cos-placement-mutations].freeze
+
+# The proposed skills/chief-of-staff/DEPLOY, used while deskstack main has none: the 50 runtime files setup
+# deployed before S3 (the %w list of chief-of-staff-skill.rb at origin/main 3c98e2cd, controller decision on
+# question Q2). evals/ and scripts/test_* stay in the repository.
+PROPOSED_DEPLOY = %w[
+  SKILL.md agents/openai.yaml references/agy.md references/brief.md references/dispatch.md references/hc-route.md
+  references/herdr1-route.md references/ledger.md references/linear.md references/procedures.md
+  references/profiles.md references/remote.md references/report.md references/skills.md
+  references/supervision-handoff.md scripts/agy.py scripts/aws_creds.py scripts/cosl scripts/board.rb
+  scripts/brief.py scripts/inbox.py scripts/item_store.py scripts/lambda_handler.py scripts/ledger_client.py
+  scripts/ledger_conservation.py scripts/ledger_core.py scripts/ledger_export.py scripts/ledger_import.py
+  scripts/ledger_import_unknown.py scripts/ledger_model.py scripts/ledger_store.py scripts/ledger_store.rb
+  scripts/placement.py scripts/pr_gate.py scripts/prune.py scripts/quota.py scripts/reconcile-scan.py
+  scripts/remote_store.py scripts/m9_suites.py scripts/m9-suite-exemptions.json scripts/retire-worker.sh
+  scripts/sigv4.py scripts/cos_site.py scripts/skill_triggers.py scripts/sqlite_store.py scripts/takeover.py
+  scripts/tasks_impl.py scripts/tasks.py scripts/watch.py scripts/procid.py
+].map { |path| "#{COS}/#{path}" }.freeze
+
+
+$failures = []
+
+def check(name)
+  yield
+  puts "ok   #{name}"
+rescue StandardError => e
+  $failures << name
+  puts "FAIL #{name}: #{e.message}"
+end
+
+def expect(condition, message)
+  raise message unless condition
+end
+
+class Resource
+  attr_reader :attributes
+
+  def initialize(context)
+    @context = context
+    @attributes = {}
+  end
+
+  def node
+    @context.node
+  end
+
+  def method_missing(name, *args, &block)
+    @attributes[name.to_s] = block ? "block" : args
+  end
+
+  def respond_to_missing?(*)
+    true
+  end
+end
+
+class Graph
+  attr_reader :rows, :node
+
+  def initialize(node)
+    @node = node
+    @rows = []
+  end
+
+  def evaluate(path)
+    previous = @path
+    @path = path
+    instance_eval(File.read(path), path, 1)
+  ensure
+    @path = previous
+  end
+
+  def include_recipe(path)
+    evaluate(File.expand_path(path, File.dirname(@path)))
+  end
+
+  def agents_skill_link(name, &block)
+    resource = Resource.new(self)
+    resource.instance_eval(&block) if block
+    @rows << ["agents-skill-link", name, resource.attributes]
+  end
+
+  %i[directory file remote_file execute link local_ruby_block].each do |kind|
+    define_method(kind) do |name, &block|
+      resource = Resource.new(self)
+      resource.instance_eval(&block) if block
+      @rows << [kind.to_s, name, resource.attributes]
+    end
+  end
+
+  def find(kind, name)
+    @rows.select { |k, n, _| k == kind && n == name }
+  end
+end
+
+def graph(home, extra = {})
+  node = { setup: { home: home, user: "fixture-user", group: "fixture-group" } }.merge(extra)
+  Graph.new(node).tap { |g| g.evaluate(SKILL_RECIPE) }
+end
+
+# The argv after the program path of an execute command, and the program path.
+def program_argv(command)
+  prefix = 'py=$(command -v /opt/homebrew/bin/python3 || command -v python3) && exec "$py" '
+  raise "the command does not start with the python prefix: #{command}" unless command.start_with?(prefix)
+
+  words = Shellwords.split(command.delete_prefix(prefix))
+  [words.first, words.drop(1)]
+end
+
+def options(argv)
+  pairs = Hash.new { |hash, key| hash[key] = [] }
+  argv.drop(1).each_slice(2) { |flag, value| pairs[flag] << value }
+  pairs
+end
+
+def heredoc
+  text = File.read(RELEASE_RECIPE)
+  opening = "deskstack_program_text = <<'PY'\n"
+  start = text.index(opening) + opening.length
+  text[start..text.index("\nPY\n", start)]
+end
+
+home = "/fixture-home"
+check("the recipe runs the release program with the production arguments (Linux node with rbenv)") do
+  g = graph(home, rbenv: { root: "#{home}/.rbenv" })
+  executes = g.find("execute", "deskstack release")
+  expect(executes.size == 1, "#{executes.size} release executes")
+  expect(executes[0][2]["user"] == ["fixture-user"], "the release runs as #{executes[0][2]['user']}")
+  path, argv = program_argv(executes[0][2]["command"][0])
+  expect(path == "#{home}/.local/share/deskstack/bin/deskstack-release", "program path #{path}")
+  expect(argv[0] == "deploy", "subcommand #{argv[0]}")
+  o = options(argv)
+  want = {
+    "--home" => [home], "--state" => ["#{home}/.local/share/deskstack"],
+    "--repo-url" => ["https://github.com/shin1ohno/deskstack"],
+    "--checks-url" => ["https://api.github.com/repos/shin1ohno/deskstack/commits/{sha}/check-runs?per_page=100"],
+    "--require" => REQUIRED, "--hold-file" => ["#{home}/.config/deskstack/hold"], "--node-hold" => [""],
+    "--ledger-root" => ["#{home}/.local/state/chief-of-staff"], "--site-dir" => ["#{home}/.config/deskstack"],
+    "--ruby" => ["#{home}/.rbenv/shims/ruby"], "--deploy-list" => ["#{COS}/DEPLOY"],
+    "--link" => [".agents/skills/chief-of-staff=#{COS}"],
+  }
+  expect(o == want, "arguments differ: #{(o.to_a - want.to_a).inspect} / #{(want.to_a - o.to_a).inspect}")
+  expect(g.find("execute", "gem install webrick (rbenv global, chief-of-staff board)").size == 1,
+         "the board's webrick install is gone")
+  program = g.find("file", path)
+  expect(program.size == 1 && program[0][2]["content"] == [heredoc] && program[0][2]["mode"] == ["755"],
+         "the program file is not the recipe's heredoc with mode 755")
+  expect(heredoc.start_with?("#!/usr/bin/env python3\n") && heredoc.end_with?("sys.exit(main())\n"),
+         "the heredoc boundaries moved")
+  warnings = g.rows.select { |kind, _, _| kind == "local_ruby_block" }
+  expect(warnings.size == 1, "#{warnings.size} warning blocks")
+end
+
+check("nothing is placed under ~/.agents/skills/chief-of-staff and agents_skill_link stays out of the link") do
+  g = graph(home, rbenv: { root: "#{home}/.rbenv" })
+  placed = g.rows.select { |kind, name, _| %w[remote_file file directory].include?(kind) &&
+                                            name.start_with?("#{home}/.agents/skills/chief-of-staff") }
+  expect(placed.empty?, "placed: #{placed.map { |row| row[1] }}")
+  link = g.find("agents-skill-link", "chief-of-staff")
+  expect(link.size == 1 && link[0][2]["gate"] == ["test ! -L #{home}/.agents/skills/chief-of-staff"],
+         "agents_skill_link is not gated on the release link: #{link.inspect}")
+  claude = g.find("link", "#{home}/.claude/skills/chief-of-staff")
+  expect(claude.size == 1 && claude[0][2]["to"] == ["#{home}/.agents/skills/chief-of-staff"],
+         "the ~/.claude/skills link is missing")
+  recipe = File.read(SKILL_RECIPE)
+  %w[hooks/ settings.json auth.json credential permission codex-homes .gemini].each do |word|
+    expect(!recipe.include?(word), "chief-of-staff-skill.rb names #{word}")
+  end
+  kinds = g.rows.map(&:first).uniq.sort
+  expect(kinds == %w[agents-skill-link directory execute file link local_ruby_block], "resource kinds #{kinds}")
+end
+
+check("the cloud node (no rbenv) runs the release without ruby and installs no gem") do
+  g = graph(home)
+  _, argv = program_argv(g.find("execute", "deskstack release")[0][2]["command"][0])
+  expect(options(argv)["--ruby"] == [""], "cloud --ruby #{options(argv)['--ruby']}")
+  expect(g.rows.none? { |kind, name, _| kind == "execute" && name.include?("webrick") }, "cloud installs webrick")
+end
+
+check("node[:deskstack][:hold] reaches the program") do
+  sha = "a" * 40
+  g = graph(home, deskstack: { hold: sha })
+  _, argv = program_argv(g.find("execute", "deskstack release")[0][2]["command"][0])
+  expect(options(argv)["--node-hold"] == [sha], "node hold #{options(argv)['--node-hold']}")
+end
+
+check("node[:deskstack][:retro] adds the retro and agent links and the retro DEPLOY list (step S5)") do
+  retro = [".claude/skills/retro=skills/retro",
+           ".claude/agents/session-retrospective.md=agents/session-retrospective.md"]
+  on = options(program_argv(graph(home, deskstack: { retro: true }).find("execute", "deskstack release")[0][2]["command"][0])[1])
+  expect(on["--link"] == [".agents/skills/chief-of-staff=#{COS}", *retro], "retro links #{on['--link']}")
+  expect(on["--deploy-list"] == ["#{COS}/DEPLOY", "skills/retro/DEPLOY"], "retro lists #{on['--deploy-list']}")
+  off = options(program_argv(graph(home).find("execute", "deskstack release")[0][2]["command"][0])[1])
+  expect(off["--link"] == [".agents/skills/chief-of-staff=#{COS}"], "default links #{off['--link']}")
+end
+
+check("the revert branch (node[:deskstack][:release] = false) restores and never deploys") do
+  g = graph(home, deskstack: { release: false })
+  expect(g.find("execute", "deskstack release").empty?, "the revert branch still deploys")
+  restore = g.find("execute", "deskstack release: restore the setup copies (revert branch)")
+  expect(restore.size == 1, "#{restore.size} restore executes")
+  _, argv = program_argv(restore[0][2]["command"][0])
+  expect(argv == ["restore", "--home", home, "--state", "#{home}/.local/share/deskstack",
+                  "--link", ".agents/skills/chief-of-staff=#{COS}"], "restore argv #{argv}")
+end
+
+def run!(*argv, env: {}, chdir: nil)
+  out, err, status = Open3.capture3(env, *argv, **(chdir ? { chdir: chdir } : {}))
+  raise "#{argv.first(3).join(' ')} exited #{status.exitstatus}: #{err.lines.last(3).join}" unless status.success?
+
+  out
+end
+
+GIT_ENV = { "GIT_CONFIG_GLOBAL" => File::NULL, "GIT_CONFIG_NOSYSTEM" => "1", "GIT_AUTHOR_NAME" => "fixture",
+            "GIT_AUTHOR_EMAIL" => "fixture@sample.example", "GIT_COMMITTER_NAME" => "fixture",
+            "GIT_COMMITTER_EMAIL" => "fixture@sample.example" }.freeze
+
+def git(dir, *args)
+  run!("git", "-C", dir, *args, env: GIT_ENV).strip
+end
+
+def tree_files(dir)
+  Dir.glob("**/*", File::FNM_DOTMATCH, base: dir).select { |path| File.file?(File.join(dir, path)) }.sort
+end
+
+
+checkout = ENV["DESKSTACK_CHECKOUT"] || (ENV["COS_SKILL_DIR"] && File.expand_path("../..", ENV["COS_SKILL_DIR"]))
+check("the deployed set equals the DEPLOY list of a real deskstack tree, byte for byte") do
+  expect(checkout && File.directory?(File.join(checkout.to_s, COS)), "set DESKSTACK_CHECKOUT to a deskstack clone")
+  Dir.mktmpdir("cos-distribution-") do |tmp|
+    origin = File.join(tmp, "origin.git")
+    work = File.join(tmp, "work")
+    run!("git", "clone", "--quiet", "--no-hardlinks", checkout, work, env: GIT_ENV)
+    deploy_file = File.join(work, COS, "DEPLOY")
+    proposal = !File.exist?(deploy_file)
+    if proposal
+      File.write(deploy_file, "#{PROPOSED_DEPLOY.join("\n")}\n")
+      git(work, "add", "#{COS}/DEPLOY")
+      git(work, "commit", "--quiet", "-m", "proposed DEPLOY (test only, never pushed)")
+    end
+    sha = git(work, "rev-parse", "HEAD")
+    run!("git", "init", "--quiet", "--bare", origin, env: GIT_ENV)
+    git(work, "push", "--quiet", origin, "HEAD:refs/heads/main")
+    listed = File.read(deploy_file).lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
+
+    checks = File.join(tmp, "checks")
+    FileUtils.mkdir_p(checks)
+    runs = REQUIRED.each_with_index.map do |name, index|
+      { "id" => index + 1, "name" => name, "status" => "completed", "conclusion" => "success",
+        "app" => { "slug" => "github-actions" } }
+    end
+    File.write(File.join(checks, "#{sha}.json"), JSON.generate("total_count" => runs.size, "check_runs" => runs))
+
+    fixture_home = File.join(tmp, "home")
+    FileUtils.mkdir_p(fixture_home, mode: 0o700)
+    g = graph(fixture_home, rbenv: { root: "#{fixture_home}/.rbenv" })
+    program, argv = program_argv(g.find("execute", "deskstack release")[0][2]["command"][0])
+    FileUtils.mkdir_p(File.dirname(program))
+    File.write(program, g.find("file", program)[0][2]["content"][0])
+    replace = { "--repo-url" => "file://#{origin}", "--checks-url" => "file://#{checks}/{sha}.json",
+                "--ruby" => RbConfig.ruby, "--site-dir" => "" }
+    argv = argv.each_with_index.map { |word, index| index.positive? && replace.key?(argv[index - 1]) ? replace[argv[index - 1]] : word }
+
+    # The setup copy the first converge sets aside, and a live ledger with one task for the post-switch check.
+    setup_copy = File.join(fixture_home, ".agents/skills/chief-of-staff")
+    FileUtils.mkdir_p(File.join(setup_copy, "scripts"))
+    File.write(File.join(setup_copy, "scripts/marker"), "setup copy\n")
+    ledger = File.join(fixture_home, ".local/state/chief-of-staff")
+    evidence = File.join(ledger, "controller-evidence")
+    FileUtils.mkdir_p(evidence, mode: 0o700)
+    [fixture_home, "#{fixture_home}/.local", "#{fixture_home}/.local/state", ledger].each { |d| File.chmod(0o700, d) }
+    brief = File.join(evidence, "brief.md")
+    File.write(brief, "distribution test\n")
+    receipt = File.join(evidence, "request.json")
+    File.write(receipt, JSON.generate("schema" => "owner-request-v1", "controller_owner" => "dist:0",
+                                      "action_id" => "a-1", "request_key" => "dist", "source_path" => brief,
+                                      "source_sha256" => Digest::SHA256.file(brief).hexdigest,
+                                      "source_kind" => "controller-brief", "source_locator" => "whole-file"))
+    task_env = { "HOME" => fixture_home, "COS_STATE_DIR" => ledger, "PYTHONDONTWRITEBYTECODE" => "1" }
+    run!("python3", "-B", File.join(work, COS, "scripts/tasks.py"), "new", "--owner", "dist:0", "--topic", "dist",
+         "--cwd", tmp, "--scope", "dist", "--acceptance", "dist", "--quota-policy", "legacy", "--legacy-reason",
+         "test", "--owner-request-ref", receipt, "--action-id", "a-1", "--workspace-mode", "no_repository",
+         "--linear-waiver", "test", env: task_env)
+
+    status = JSON.parse(run!("python3", program, *argv, env: { "HOME" => fixture_home }).lines.last)
+    expect(status["outcome"] == "deployed", "outcome #{status['outcome']}: #{status['reason']}")
+    expect(status["post_check"] == "passed", "post-switch check #{status['post_check']}")
+    state = File.join(fixture_home, ".local/share/deskstack")
+    expect(File.readlink(setup_copy) == File.join(state, "current", COS), "the skill link is #{File.readlink(setup_copy)}")
+    expect(File.readlink(File.join(state, "current")) == "releases/#{sha}", "current is not #{sha}")
+    served = tree_files(File.join(state, "releases", sha)).sort
+    expect(served == listed.sort, "served files differ from DEPLOY: #{(served - listed).first(5)} / " \
+           "#{(listed - served).first(5)}")
+    listed.each do |path|
+      blob = run!("git", "-C", work, "show", "#{sha}:#{path}", env: GIT_ENV)
+      expect(Digest::SHA256.file(File.join(state, "current", path)).hexdigest == Digest::SHA256.hexdigest(blob),
+             "#{path} differs from git show #{sha[0, 12]}")
+    end
+    log = File.read(File.join(state, "deployed.jsonl")).lines.map { |line| JSON.parse(line) }
+    expect(log.map { |r| [r["sha"], r["previous"], r["event"]] } == [[sha, nil, "deploy"]], "deployed.jsonl #{log}")
+    aside = Dir.glob("#{setup_copy}.setup-*")
+    expect(aside.size == 1 && File.read(File.join(aside[0], "scripts/marker")) == "setup copy\n",
+           "the setup copy was not set aside: #{aside}")
+    puts "     #{listed.size} files of #{sha[0, 12]}#{proposal ? ' (proposed DEPLOY)' : ''}; post-switch check passed"
+
+    # Rollback on one host (plan-v2 S3 live check, rehearsed here): a newer main deploys, the hold file
+    # brings the previous release back, and removing the hold file returns to main.
+    deploy = -> { JSON.parse(run!("python3", program, *argv, env: { "HOME" => fixture_home }).lines.last) }
+    reference = File.join(work, COS, "references/brief.md")
+    File.write(reference, "#{File.read(reference)}\n")
+    git(work, "commit", "--quiet", "-am", "a newer main (test only)")
+    newer = git(work, "rev-parse", "HEAD")
+    git(work, "push", "--quiet", origin, "HEAD:refs/heads/main")
+    File.write(File.join(checks, "#{newer}.json"), JSON.generate("total_count" => runs.size, "check_runs" => runs))
+    current_sha = -> { File.basename(File.readlink(File.join(state, "current"))) }
+    expect(deploy.call["outcome"] == "deployed" && current_sha.call == newer, "the newer main did not deploy")
+    hold = File.join(fixture_home, ".config/deskstack/hold")
+    FileUtils.mkdir_p(File.dirname(hold))
+    File.write(hold, "#{sha}\n")
+    held = deploy.call
+    expect(held["outcome"] == "held" && current_sha.call == sha, "the hold file did not bring #{sha[0, 12]} back: #{held}")
+    expect(File.read(File.join(setup_copy, "references/brief.md")) == File.read(File.join(work, COS, "references/brief.md")).chomp("\n"),
+           "the link does not serve the held release")
+    File.delete(hold)
+    expect(deploy.call["outcome"] == "deployed" && current_sha.call == newer, "removing the hold did not return to main")
+    events = File.read(File.join(state, "deployed.jsonl")).lines.map { |line| JSON.parse(line)["event"] }
+    expect(events == %w[deploy deploy hold deploy], "deployed.jsonl events #{events}")
+    puts "     rollback: hold #{sha[0, 12]} brought it back, removing the hold returned to #{newer[0, 12]}"
+
+    restore = graph(fixture_home, deskstack: { release: false })
+    _, restore_argv = program_argv(restore.find("execute", "deskstack release: restore the setup copies (revert branch)")[0][2]["command"][0])
+    run!("python3", program, *restore_argv, env: { "HOME" => fixture_home })
+    expect(!File.symlink?(setup_copy) && File.read(File.join(setup_copy, "scripts/marker")) == "setup copy\n",
+           "the revert branch did not bring the setup copy back")
+  ensure
+    Dir.glob("#{tmp}/**/*", File::FNM_DOTMATCH).each { |p| File.chmod(0o755, p) if File.directory?(p) && !File.symlink?(p) }
+  end
+end
+
+check("every reference the deployed documents link to is deployed") do
+  expect(checkout && File.directory?(File.join(checkout.to_s, COS)), "set DESKSTACK_CHECKOUT to a deskstack clone")
+  skill = File.join(checkout, COS)
+  deploy_file = File.join(skill, "DEPLOY")
+  listed = if File.exist?(deploy_file)
+    File.read(deploy_file).lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
+  else
+    PROPOSED_DEPLOY
+  end
+  relative = listed.map { |path| path.delete_prefix("#{COS}/") }
+  docs = relative.select { |path| path == "SKILL.md" || path.start_with?("references/") }
+  docs.each do |doc|
+    File.read(File.join(skill, doc)).scan(%r{references/[A-Za-z0-9._-]+\.md}).uniq.each do |ref|
+      expect(relative.include?(ref), "#{doc} links #{ref}, which DEPLOY does not list")
+    end
+  end
+  on_disk = Dir.glob("references/*.md", base: skill).sort
+  expect(relative.select { |path| path.start_with?("references/") }.sort == on_disk,
+         "deployed references differ from references/*.md")
+end
+
+# A deployed script that imports a sibling module the list leaves out fails on every host
+# (procid.py, imported by placement.py and quota.py, is one).
+check("every sibling module a deployed script imports is deployed") do
+  expect(checkout && File.directory?(File.join(checkout.to_s, COS)), "set DESKSTACK_CHECKOUT to a deskstack clone")
+  skill = File.join(checkout, COS)
+  deploy_file = File.join(skill, "DEPLOY")
+  listed = if File.exist?(deploy_file)
+    File.read(deploy_file).lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
+  else
+    PROPOSED_DEPLOY
+  end
+  relative = listed.map { |path| path.delete_prefix("#{COS}/") }
+  siblings = Dir.glob("scripts/*.py", base: skill).map { |path| File.basename(path, ".py") }
+  relative.select { |path| path.start_with?("scripts/") && path.end_with?(".py") }.each do |script|
+    next unless File.file?(File.join(skill, script)) # a listed file the tree lacks fails the deploy check above
+
+    File.read(File.join(skill, script)).scan(/^\s*(?:from\s+(\w+)\s+import|import\s+([\w, ]+))/).each do |from, names|
+      (from ? [from] : names.split(",").map { |name| name.strip.split.first }).each do |name|
+        next unless siblings.include?(name)
+
+        expect(relative.include?("scripts/#{name}.py"), "#{script} imports #{name}, which DEPLOY does not list")
+      end
+    end
+  end
+end
+
+if $failures.empty?
+  puts "test-cos-distribution: all checks passed"
+else
+  warn "test-cos-distribution: #{$failures.size} failed: #{$failures.join('; ')}"
+  exit 1
+end

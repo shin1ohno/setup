@@ -493,7 +493,8 @@ after=$(wc -c < "$EF" | tr -d ' ')
 check "agy event log stops at 256 KiB while state still updates" $? "before=$before after=$after"
 
 # --- ledger step M8: the outbox (COS_LEDGER_MODE=work only) -----------------
-SCRIPTS="$HERE/../skills/chief-of-staff/scripts"
+# The chief-of-staff skill comes from deskstack (setup plan-v2 S3); COS_SKILL_DIR names its tree.
+SCRIPTS="${COS_SKILL_DIR:?set COS_SKILL_DIR to <deskstack>/skills/chief-of-staff}/scripts"
 outbox_of() { printf '%s/worker/%s.%s/outbox' "$1" "$TASK" "${2:-$ATTEMPT}"; }
 entries() { # entries <outbox> [label] ; queued entry files
   find "$1" -maxdepth 1 -type f -name "*-${2:-*}-*.json" 2>/dev/null | wc -l | tr -d ' '
@@ -570,6 +571,13 @@ check "spawn_drain falls back to /usr/bin/python3 (Linux) and spawns nothing wit
 
 # End to end: the spawned cosl drain sends the queued facts to the work function
 # through the in-process handler (remote-inproc), and the read function shows them.
+# The hook finds cosl at ../skills/chief-of-staff/scripts/cosl beside its own directory, as on a host
+# (~/.claude/hooks and ~/.claude/skills/chief-of-staff). The skill comes from deskstack (setup plan-v2 S3),
+# so this case runs a copy of the hook from that layout, with the skill linked from COS_SKILL_DIR.
+mkdir -p "$D/layout/hooks" "$D/layout/skills"
+cp "$HOOK" "$D/layout/hooks/cos-worker-state.rb"
+ln -s "${SCRIPTS%/scripts}" "$D/layout/skills/chief-of-staff"
+REPO_HOOK=$HOOK; HOOK="$D/layout/hooks/cos-worker-state.rb"
 new_case; L="$D/e2e$CASE"; mkdir -m 700 "$L"
 CONFIG=$(PYTHONPATH= /usr/bin/python3 -I "$SCRIPTS/test_worker_ledger.py" --fixture "$L" "$TASK" 1 "$STATE")
 SF="$STATE/$TASK/state-1.json"; OB=$(outbox_of "$L/state" 1)
@@ -583,6 +591,7 @@ FACTS=$(/usr/bin/python3 -I "$SCRIPTS/test_worker_ledger.py" --facts "$CONFIG" "
 check "work mode end to end: the spawned drain delivers HOOK state and the event to the read function" $? \
   "facts=$FACTS outbox=$(ls "$OB" 2>&1) status=$(cat "$L/state/worker/$TASK.1/status.json" 2>&1)"
 quiet; check "end to end: the hook stays silent and exits 0" $? "out=$HOOK_OUT"
+HOOK=$REPO_HOOK
 
 printf '\npassed=%s failed=%s\n' "$pass" "$fail"
 [ "$fail" = 0 ]

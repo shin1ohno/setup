@@ -601,7 +601,6 @@ if File.file?(cc_default)
     %r{(\A|/)test_[^/]+\.rb\z} => "unit tests live beside their source",
     %r{(\A|/)test_[^/]+\.py\z} => "unit tests of the python3 helper (todo_queue.py)",
     %r{(\A|/)__pycache__/} => "bytecode a local unittest run leaves behind",
-    %r{\Achief-of-staff/evals/} => "`claude plugin eval` suite and fixtures, run by hand",
   }
   skills_root = "cookbooks/claude-code/files/skills"
   if File.directory?(skills_root)
