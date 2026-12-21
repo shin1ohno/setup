@@ -61,9 +61,8 @@ IMPORT_ACTOR = "import"
 CONTROLLER_ROLE = "cos-ledger-controller"
 CONTROLLER_CALLER = re.compile(r"arn:aws:sts::[0-9]{12}:assumed-role/" + CONTROLLER_ROLE + r"/[A-Za-z0-9+=,.@_-]{2,64}")
 REQUEST_BYTES = 3 * 1024 * 1024     # below the function URL's 6 MB request limit and the 4 MB transaction limit
-# design 4.4: work hosts never reach AWS: work-pro (dgyk09tw31), sh1-cloud (sh1-dev-instance-1), work-claude.
-# The same set as ledger_client.DENIED_HOSTS (this file is vendored into the Lambda bundle without it).
-DENIED_HOSTS = frozenset({"dgyk09tw31", "sh1-dev-instance-1", "work-claude"})
+# design 4.4: work hosts never reach AWS. Which hosts are work hosts is the host-local work-host overlay that
+# site.py reads; load_remote_config loads site.py only on the client (the Lambda bundle has no site.py).
 RETRIES = 3
 REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]")
 FUNCTION_URL_HOST = r"[a-z0-9]{32}\.lambda-url\.{region}\.on\.aws"
@@ -873,6 +872,18 @@ def _ledger_store():
     return ledger_store
 
 
+def _site():
+    """scripts/site.py, loaded by path (the name `site` is the standard library's start-up module)."""
+    module = sys.modules.get("cos_site")
+    if module is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("cos_site", Path(__file__).resolve().with_name("site.py"))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["cos_site"] = module
+        spec.loader.exec_module(module)
+    return module
+
+
 def load_remote_config(path, hostname=None):
     """The cos-ledger-client config (design 4.4), checked to fail closed: a work boundary or a work host
     never reaches AWS, and the config passes the same boundary guard as ledger_store.open() and
@@ -884,8 +895,10 @@ def load_remote_config(path, hostname=None):
     if not isinstance(config, dict) or config.get("boundary") != "personal":
         raise model.Unavailable("unconfigured", "remote import needs boundary personal")
     host = (hostname if hostname is not None else socket.gethostname().split(".")[0]).lower()
-    if host in DENIED_HOSTS:
-        raise model.Unavailable("unconfigured", f"host {host} never reaches the personal ledger")
+    site = _site()
+    if site.boundary_of_this_host(host) != site.PERSONAL:
+        raise model.Unavailable("unconfigured", f"host {host} never reaches the personal ledger "
+                                f"({site.overlay_problem() or 'the work-host overlay lists it'})")
     store = _ledger_store()
     try:
         store.check_boundary(config, path)

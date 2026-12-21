@@ -81,9 +81,9 @@ TIMEOUT = 2.0                 # design 12: 2 s connect timeout; here it bounds t
 BREAKER_SECONDS = 60          # design 12: 60 s circuit breaker
 BUSY_PARK = 5                 # an entry the kernel answers busy this many times is parked
 PROCESS_BUDGET = 2.0          # a command is never slowed by more than this, however many writes it makes
-# design 4.4: the work hosts by short host name: work-pro (dgyk09tw31), sh1-cloud (sh1-dev-instance-1) and
-# work-claude (its host name is its label); cos-ledger-client binding.rb WORK_LABELS/WORK_HOSTNAMES name the same.
-DENIED_HOSTS = frozenset({"dgyk09tw31", "sh1-dev-instance-1", "work-claude"})
+# design 4.4: the work hosts are named by the host-local work-host overlay that site.py reads
+# (~/.config/deskstack/work-hosts.local.json); a missing, unreadable or broken overlay makes every host a work
+# host for the service (remote_config), and a host the overlay lists may hold only a work config (check_boundary).
 REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]")
 FUNCTION_URL_HOST = r"[a-z0-9]{32}\.lambda-url\.{region}\.on\.aws"
 ROLE_ARN = r"arn:aws:iam::[0-9]{12}:role/cos-ledger-{name}"
@@ -147,14 +147,15 @@ def read_config(path=None, *, host=None):
 def check_boundary(config, path, host=None):
     """The work boundary guard, shared with ledger_store.open() (ledger_store.check_boundary: an unknown
     boundary, boundary "work" with a non-local backend or any personal AWS field), then the host's own
-    boundary: a work host (DENIED_HOSTS) may only use boundary "work", whatever the file says (review M4w N3)."""
+    boundary: a host the work-host overlay lists may only use boundary "work", whatever the file says (review
+    M4w N3)."""
     import ledger_store
     try:
         ledger_store.check_boundary(config, path)
     except ledger_store.ConfigError as error:
         raise ConfigError(str(error)) from None
     host = host if host is not None else hostname()
-    if host in DENIED_HOSTS and config.get("boundary") != "work":
+    if config.get("boundary") != "work" and site_module().listed_work_host(host):
         raise ConfigError(f"ledger client config {path}: {host} is a work host, so its boundary must be \"work\", "
                           f"not {json.dumps(config.get('boundary'))}")
     return config
@@ -162,6 +163,19 @@ def check_boundary(config, path, host=None):
 
 def hostname():
     return os.uname().nodename.split(".")[0].lower()
+
+
+def site_module():
+    """scripts/site.py (the work-host overlay and site.json), loaded by path: the name `site` is the standard
+    library's start-up module, so a plain import would return that one."""
+    module = sys.modules.get("cos_site")
+    if module is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("cos_site", Path(__file__).resolve().with_name("site.py"))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["cos_site"] = module
+        spec.loader.exec_module(module)
+    return module
 
 
 def remote_config(config, host=None):
@@ -172,8 +186,10 @@ def remote_config(config, host=None):
 
     if config.get("boundary") != "personal":
         refuse("the ledger service needs boundary personal")
-    if (host if host is not None else hostname()) in DENIED_HOSTS:
-        refuse("a work host never reaches the personal ledger")
+    site = site_module()
+    if site.boundary_of_this_host(host if host is not None else hostname()) != site.PERSONAL:
+        refuse("a work host never reaches the personal ledger (%s)"
+               % (site.overlay_problem() or "the work-host overlay lists this host"))
     for name in ("region", "source_profile", "session_name"):
         if not isinstance(config.get(name), str) or not config[name]:
             refuse(f"config has no {name}")

@@ -789,12 +789,15 @@ class DeploymentContractTest(unittest.TestCase):
         self.assertEqual(len(lists), 1, 'exactly one deployed remote_file allow-list')
         deployed = lists[0]
         self.assertEqual(len(deployed), len(set(deployed)))
-        self.assertEqual(set(deployed), UPSTREAM_DEPLOY | {'scripts/brief.py', 'scripts/quota.py', 'scripts/agy.py', 'scripts/watch.py', 'scripts/retire-worker.sh', 'scripts/reconcile-scan.py', 'scripts/pr_gate.py', 'scripts/skill_triggers.py', 'scripts/item_store.py', 'scripts/lambda_handler.py', 'scripts/ledger_client.py', 'scripts/ledger_conservation.py', 'scripts/ledger_core.py', 'scripts/ledger_export.py', 'scripts/ledger_import.py', 'scripts/ledger_import_unknown.py', 'scripts/ledger_model.py', 'scripts/ledger_store.py', 'scripts/ledger_store.rb', 'scripts/sigv4.py', 'scripts/aws_creds.py', 'scripts/cosl', 'scripts/sqlite_store.py', 'scripts/remote_store.py', 'scripts/m9_suites.py', 'scripts/m9-suite-exemptions.json', 'scripts/tasks_impl.py'})
+        self.assertEqual(set(deployed), UPSTREAM_DEPLOY | {'scripts/brief.py', 'scripts/quota.py', 'scripts/agy.py', 'scripts/watch.py', 'scripts/retire-worker.sh', 'scripts/reconcile-scan.py', 'scripts/pr_gate.py', 'scripts/skill_triggers.py', 'scripts/item_store.py', 'scripts/lambda_handler.py', 'scripts/ledger_client.py', 'scripts/ledger_conservation.py', 'scripts/ledger_core.py', 'scripts/ledger_export.py', 'scripts/ledger_import.py', 'scripts/ledger_import_unknown.py', 'scripts/ledger_model.py', 'scripts/ledger_store.py', 'scripts/ledger_store.rb', 'scripts/sigv4.py', 'scripts/aws_creds.py', 'scripts/cosl', 'scripts/sqlite_store.py', 'scripts/remote_store.py', 'scripts/m9_suites.py', 'scripts/m9-suite-exemptions.json', 'scripts/tasks_impl.py', 'scripts/site.py'})
         self.assertFalse([name for name in deployed if name.startswith(('evals/', 'scripts/test_'))])
         self.assertEqual(recipe.count('remote_file '), 1)
         self.assertIn('mode "644"', recipe.split('remote_file ', 1)[1].split('end', 1)[0])
-        resources = __import__('re').findall(r'^ {0,2}([a-z_]+) "', recipe, __import__('re').M)
-        self.assertEqual(sorted(set(resources)), ['agents_skill_link', 'directory', 'execute', 'remote_file'])
+        resources = [name for name in __import__('re').findall(r'^ {0,2}([a-z_]+) "', recipe, __import__('re').M)
+                     if name != 'mode']   # the site resources' own attributes sit at two spaces
+        # file: the site files of ~/.config/deskstack (site.json, site.md, skills-site.md; plan-v2 3.1)
+        self.assertEqual(sorted(set(resources)), ['agents_skill_link', 'directory', 'execute', 'file', 'remote_file'])
+        self.assertEqual(resources.count('file'), 3)
         self.assertEqual(resources.count('execute'), 1)
         self.assertEqual(recipe.count('agents_skill_link "chief-of-staff"'), 1)
         for word in ('hooks/', 'settings.json', 'auth.json', 'credential', 'permission', 'codex-homes', '.gemini'):

@@ -263,13 +263,35 @@ def dual_mirror(root):
         if config.get("backend") == "dual":
             ledger_root = Path(config.get("ledger_root") or ledger_store.DEFAULT_ROOT).expanduser().resolve()
             if ledger_root == Path(root).resolve():
-                mirror = client.Mirror(config)
+                site = client.site_module()
+                if site.boundary_of_this_host() == site.PERSONAL:
+                    mirror = client.Mirror(config)
+                else:
+                    mirror_off_warning(root, site.overlay_problem() or "the work-host overlay lists this host")
         _MIRRORS[key] = mirror
     return _MIRRORS[key]
 
 
-# The same set as ledger_client.DENIED_HOSTS; test_tasks_entry.py keeps the two equal.
-WORK_HOSTS = frozenset({"dgyk09tw31", "sh1-dev-instance-1", "work-claude"})
+def mirror_off_warning(root, why):
+    """One stderr line and one journal line: the dual mirror is off because this host counts as a work host
+    (work-host overlay missing, unreadable or broken); the command keeps running on the files."""
+    text = "ledger mirror off: " + why
+    print("tasks.py: warning: " + text, file=sys.stderr)
+    try:
+        append_journal(root, text[:JOURNAL_LIMIT - 12])
+    except (OSError, ValueError) as error:
+        print("tasks.py: warning: journal not written: %s" % type(error).__name__, file=sys.stderr)
+
+
+def site_module():
+    """scripts/site.py, loaded by path (the name `site` is the standard library's start-up module)."""
+    module = sys.modules.get("cos_site")
+    if module is None:
+        spec = importlib.util.spec_from_file_location("cos_site", Path(__file__).resolve().with_name("site.py"))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["cos_site"] = module
+        spec.loader.exec_module(module)
+    return module
 
 
 def runnable_client_config():
@@ -278,7 +300,7 @@ def runnable_client_config():
     config = ledger_store.read_client_config()
     if config is None:
         return True
-    if config.get("boundary") != "work" and os.uname().nodename.split(".")[0].lower() in WORK_HOSTS:
+    if config.get("boundary") != "work" and site_module().listed_work_host():
         return False
     backend, reads = config.get("backend", "files"), config.get("reads", "files")
     return backend == "dual" and reads in ("files", "remote") or backend == reads == "files"
@@ -2177,7 +2199,7 @@ def save_records(root, name, records):
 
 def issue_identifier(value):
     if not isinstance(value, str) or not ledger_store.LINEAR_ID.fullmatch(value):
-        raise ValueError("Linear identifier must be a team key and positive issue number (SH1-173)")
+        raise ValueError("Linear identifier must be a team key and positive issue number (ABC-123)")
     return value.upper()
 
 

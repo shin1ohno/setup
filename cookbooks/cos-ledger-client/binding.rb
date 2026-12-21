@@ -50,6 +50,12 @@ module ::CosLedgerClientBinding
   BLOB_FIELDS = %w[store dir limit].freeze # ledger_store.BLOB_KEYS
   BLOB_STORES = %w[local s3].freeze
 
+  # Short host names the work-host overlay (~/.config/deskstack/work-hosts.local.json) lists: every work label
+  # and work hostname. The chief-of-staff scripts take the work boundary from that file only (plan-v2 3.2).
+  def self.work_hosts
+    (WORK_LABELS + WORK_HOSTNAMES).uniq.sort
+  end
+
   def self.blobs_option(attribute:, existing:, kind:)
     return nil if attribute == false
     return (existing.is_a?(Hash) ? existing : nil) if attribute.nil?
