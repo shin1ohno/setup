@@ -37,6 +37,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ledger_store  # noqa: E402
@@ -467,9 +468,11 @@ def inspect(repo, task_dir, borrowed, areas):
 
 
 def shares(kept, other):
-    """True when a kept checkout's repository is the other checkout's."""
+    """True when a kept checkout's repository is the other checkout's, or may be: a kept
+    checkout whose .git cannot be read names no repository, and any checkout of the task
+    may hold the commits only it points at (review F1)."""
     repository = kept["common"] or kept["repository"]
-    return repository is not None and str(repository) == str(other["common"])
+    return repository is None or str(repository) == str(other["common"])
 
 
 def settle(info, decision):
@@ -806,10 +809,17 @@ def rmtree(path):
         if (function not in (os.unlink, os.rmdir) or not isinstance(error, PermissionError)
                 or not inside(parent, path)):
             raise error
-        mode = os.lstat(parent).st_mode
-        if not stat.S_ISDIR(mode) or mode & stat.S_IWUSR:
-            raise error
-        os.chmod(parent, stat.S_IMODE(mode) | stat.S_IWUSR)
+        # The mode goes on the directory that was opened, never on what a link put in its
+        # place names, and a FIFO put there is not waited on (review F5). A link swapped in
+        # above it is not caught. A parent that has u+w already gets it again: a no-op.
+        try:
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            raise error from None
+        try:
+            os.fchmod(fd, stat.S_IMODE(os.fstat(fd).st_mode) | stat.S_IWUSR)
+        finally:
+            os.close(fd)
         function(name)
     if sys.version_info >= (3, 12):
         shutil.rmtree(path, onexc=retry)
@@ -820,9 +830,11 @@ def rmtree(path):
 def aside_paths(chosen, now):
     """Where each tree is renamed before it goes: .pruning-<UTC>-<name it had before any
     run renamed it>, so that a tree whose removal fails again and again does not gather
-    one prefix per run. Two trees that would meet at one name keep the full name."""
+    one prefix per run. Two trees that would meet at one name keep the full name: a tree
+    not renamed before takes its name first, so a leftover of an earlier run cannot take
+    the only name it has (review F3)."""
     stamp, paths = now.strftime("%Y%m%dT%H%M%SZ"), {}
-    for tree in chosen:
+    for tree in sorted(chosen, key=lambda t: bool(ASIDE.fullmatch(t.name))):
         earlier = ASIDE.fullmatch(tree.name)
         for name in (earlier[1] if earlier else tree.name, tree.name):
             aside = tree.with_name((".pruning-%s-%s" % (stamp, name))[:255])
@@ -836,6 +848,9 @@ def aside_paths(chosen, now):
 # as 1 in each of three interleaved runs; 8 ranged from 1.00 to 2.72 times and used a third more CPU
 # (measurement 2026-12-21, chief-of-staff task 6f81b053aa274e91, rmtree-measurement-1.md).
 TREE_WORKERS = 4
+# Trees removed at once in the whole run: tasks run up to 8 at once, each with TREE_WORKERS, and
+# the measurement went no higher than 8 removals at once (review F6).
+REMOVALS = threading.BoundedSemaphore(8)
 
 
 def remove_trees(trees, task_dir, root, disk, result, now, record, workers=None):
@@ -877,7 +892,8 @@ def remove_trees(trees, task_dir, root, disk, result, now, record, workers=None)
                 error += "; left at %s: %s" % (aside, rename_error)
             return "changed-since-inspection", error
         try:
-            rmtree(aside)
+            with REMOVALS:
+                rmtree(aside)
         except OSError as error:
             return "remove-failed", "%s (partly removed at %s)" % (error, aside)
         return None, None
@@ -886,7 +902,9 @@ def remove_trees(trees, task_dir, root, disk, result, now, record, workers=None)
         try:
             return one(tree)
         except Exception as error:  # noqa: BLE001 - the other trees' outcomes must still be recorded
-            return "remove-failed", repr(error)
+            aside = asides.get(tree)
+            where = " (left at %s)" % aside if aside is not None and os.path.lexists(aside) else ""
+            return "remove-failed", repr(error) + where  # the next run finds it by that name (review F7)
     workers = workers or TREE_WORKERS
     if workers > 1:
         with ThreadPoolExecutor(max_workers=workers) as pool:

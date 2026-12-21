@@ -1,6 +1,7 @@
 """Exercise prune.py against real git checkouts in a throwaway state directory."""
 
 from datetime import datetime, timedelta, timezone
+import errno
 import fcntl
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1351,10 +1353,24 @@ class GitDataTest(WorkerTreeTest):
             shutil.rmtree(dot / "refs")
 
         def refs_only(dot):
-            (dot / "HEAD").unlink()
+            for name in ("HEAD", "packed-refs"):
+                (dot / name).unlink(missing_ok=True)
             shutil.rmtree(dot / "objects")
             (dot / "refs" / "heads" / "kept").write_text("0" * 40 + "\n")
-        for n, damage in enumerate((objects_only, refs_only)):
+
+        def packed_refs_only(dot):
+            (dot / "HEAD").unlink()
+            shutil.rmtree(dot / "objects")
+            shutil.rmtree(dot / "refs")
+            (dot / "packed-refs").write_text("0" * 40 + " refs/heads/kept\n")
+
+        def pointer_only(dot):
+            (dot / "HEAD").unlink()
+            (dot / "packed-refs").unlink(missing_ok=True)
+            shutil.rmtree(dot / "objects")
+            shutil.rmtree(dot / "refs")
+            (dot / "commondir").write_text("../../elsewhere/.git\n")
+        for n, damage in enumerate((objects_only, refs_only, packed_refs_only, pointer_only)):
             with self.subTest(damage.__name__):
                 task_dir = self.aged_task(f"{n:016x}")
                 repo = task_dir / "scratch" / "repo"
@@ -1365,6 +1381,63 @@ class GitDataTest(WorkerTreeTest):
                 self.assertEqual((out["kept"], out["trees_kept"], out["trees_deleted"]),
                                  ({"git-error": 1}, {"holds-checkout": 1}, 0), out)
                 self.assertTrue((repo / "a.txt").exists())
+
+    def test_a_git_that_cannot_be_read_stays_a_checkout_with_its_tree(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads any file")
+
+        def unreadable_file(dot):
+            dot.write_text(f"gitdir: {self.tmp / 'gone'}\n")
+            dot.chmod(0)
+            self.addCleanup(dot.chmod, 0o600)
+
+        def not_a_gitdir_file(dot):
+            dot.write_text("these are notes, not a pointer to a repository\n")
+
+        def socket(dot):
+            subprocess.run([sys.executable, "-c", "import socket; socket.socket(socket.AF_UNIX).bind('.git')"],
+                           cwd=dot.parent, check=True)
+
+        def unreadable_objects(dot):
+            closed = dot / "objects" / "ab"
+            self.write(closed / ("c" * 38), "a loose object\n")
+            closed.chmod(0)
+            self.addCleanup(closed.chmod, 0o700)
+        for n, make in enumerate((unreadable_file, not_a_gitdir_file, socket, unreadable_objects)):
+            with self.subTest(make.__name__):
+                task_dir = self.aged_task(f"{n:016x}")
+                copy = task_dir / "scratch" / "copy"
+                self.write(copy / "f.txt", "edited by hand\n")
+                make(copy / ".git")
+                age(task_dir / "scratch", 9)
+                out = self.run_prune(task_dir.name, "--apply")
+                self.assertEqual((out["kept"], out["trees_deleted"]), ({"git-error": 1}, 0), out)
+                self.assertEqual((copy / "f.txt").read_text(), "edited by hand\n")
+
+    def test_an_unreadable_linked_worktree_keeps_the_checkout_that_holds_its_commits(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads any file")
+
+        def admin_head_gone(main, linked):
+            (main / ".git" / "worktrees" / linked.name / "HEAD").unlink()  # its repository is still named
+
+        def unreadable_git_file(main, linked):
+            (linked / ".git").chmod(0)  # no repository can be named
+            self.addCleanup((linked / ".git").chmod, 0o644)
+        for n, damage in enumerate((admin_head_gone, unreadable_git_file)):
+            with self.subTest(damage.__name__):
+                task_dir = self.task(f"{n:016x}")
+                main = self.clone(task_dir, "main")  # clean and pushed: it goes unless something keeps it
+                linked = task_dir / "attempt-2" / "linked"
+                git(main, "worktree", "add", "-q", "--detach", str(linked))
+                (linked / "a.txt").write_text("only here\n")
+                git(linked, "commit", "-qam", "only on a detached HEAD")
+                commit = git(linked, "rev-parse", "HEAD").strip()
+                damage(main, linked)
+                out = self.run_prune(task_dir.name, "--apply", "--verbose")
+                kept = {Path(k["path"]).name: k["reason"] for k in out["results"][0]["kept"]}
+                self.assertEqual(kept, {"linked": "git-error", "main": "shares-kept-repo"}, out)
+                git(main, "cat-file", "-e", commit)
 
     def test_an_unreadable_checkout_keeps_itself_and_its_repository_and_says_why(self):
         task_dir = self.task(self.id)
@@ -1426,7 +1499,7 @@ class WritePermissionTest(TreeRemovalTest):
         prune = self.module()
         task_dir = self.closed_tree()
         first, tries = datetime.now(timezone.utc), []
-        with mock.patch.object(prune.os, "chmod", lambda *args, **kwargs: tries.append(args)):
+        with mock.patch.object(prune.os, "fchmod", lambda *args, **kwargs: tries.append(args)):
             for n in range(3):
                 now = first + timedelta(seconds=n)
                 result = self.prune_in_process(task_dir, now=now)
@@ -1437,6 +1510,139 @@ class WritePermissionTest(TreeRemovalTest):
         result = self.prune_in_process(task_dir, now=first + timedelta(seconds=3))
         self.assertEqual((len(result["trees_deleted"]), result["errors"]), (1, []), result)
         self.assertEqual(self.leftovers(task_dir), [])
+
+    def test_the_directory_that_holds_the_tree_keeps_its_mode(self):
+        if os.geteuid() == 0:
+            self.skipTest("root removes from any directory")
+        prune = self.module()
+        area = self.tmp / "area"
+        self.write(area / "tree" / "x.txt", "x\n")
+        area.chmod(0o500)
+        self.addCleanup(area.chmod, 0o700)
+        with self.assertRaises(PermissionError):
+            prune.rmtree(area / "tree")
+        self.assertEqual(stat.S_IMODE(area.stat().st_mode), 0o500)
+
+    def test_a_directory_swapped_for_a_link_does_not_lend_the_link_target_its_permission(self):
+        if os.geteuid() == 0:
+            self.skipTest("root removes from any directory")
+        prune, real_open = self.module(), os.open
+        for when in ("before", "after"):
+            with self.subTest(f"swapped {when} it is opened"):
+                base = self.tmp / f"swap-{when}"
+                closed, outside = base / "tree" / "closed", base / "outside"
+                self.write(closed / "x.txt", "x\n")
+                self.write(outside / "y.txt", "not the tree's\n")
+                for directory in (closed, outside):
+                    directory.chmod(0o500)
+                moved = closed.with_name("moved")
+                self.addCleanup(lambda d=(moved, outside): [x.chmod(0o700) for x in d if x.exists()])
+
+                def swap():
+                    closed.rename(moved)
+                    closed.symlink_to(outside)
+
+                def opened(path, flags, *args, **kwargs):
+                    if str(path) == str(closed) and not moved.exists():
+                        if when == "before":
+                            swap()
+                            return real_open(path, flags, *args, **kwargs)
+                        fd = real_open(path, flags, *args, **kwargs)
+                        swap()
+                        return fd
+                    return real_open(path, flags, *args, **kwargs)
+                with mock.patch.object(prune.os, "open", opened), self.assertRaises(OSError):
+                    prune.rmtree(base / "tree")
+                self.assertTrue(moved.exists(), "the swap did not happen")
+                self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o500)
+                self.assertEqual((outside / "y.txt").read_text(), "not the tree's\n")
+
+    def test_only_a_refused_unlink_or_rmdir_opens_a_directory(self):
+        if os.geteuid() == 0:
+            self.skipTest("root removes from any directory")
+        prune, real_unlink = self.module(), os.unlink
+
+        def broken_disk(path, *args, **kwargs):
+            if os.path.basename(path) == "x.txt":
+                raise OSError(errno.EIO, "Input/output error")
+            return real_unlink(path, *args, **kwargs)
+        for case in ("an I/O error", "an unreadable directory"):
+            with self.subTest(case):
+                closed = self.tmp / case.replace(" ", "-") / "tree" / "closed"
+                self.write(closed / ("x.txt" if case == "an I/O error" else "unreadable/y.txt"), "x\n")
+                if case == "an unreadable directory":
+                    (closed / "unreadable").chmod(0)
+                closed.chmod(0o500)
+                self.addCleanup(lambda c=closed: [d.chmod(0o700) for d in (c, c / "unreadable") if d.exists()])
+                with mock.patch.object(prune.os, "unlink", broken_disk), self.assertRaises(OSError):
+                    prune.rmtree(closed.parent)
+                self.assertEqual(stat.S_IMODE(closed.stat().st_mode), 0o500)
+
+    def test_a_fifo_swapped_in_for_a_directory_is_not_waited_on(self):
+        if os.geteuid() == 0:
+            self.skipTest("root removes from any directory")
+        prune, real_open = self.module(), os.open
+        closed = self.tmp / "fifo" / "tree" / "closed"
+        self.write(closed / "x.txt", "x\n")
+        closed.chmod(0o500)
+        moved = closed.with_name("moved")
+        self.addCleanup(lambda: moved.chmod(0o700))
+        waited = []
+
+        def release():
+            try:  # succeeds only while a reader waits on the FIFO
+                os.close(real_open(closed, os.O_WRONLY | os.O_NONBLOCK))
+                waited.append(True)
+            except OSError:
+                pass
+
+        def opened(path, flags, *args, **kwargs):
+            if str(path) == str(closed) and not moved.exists():
+                closed.rename(moved)
+                os.mkfifo(closed)
+                timer = threading.Timer(3, release)
+                timer.start()
+                self.addCleanup(timer.cancel)
+            return real_open(path, flags, *args, **kwargs)
+        with mock.patch.object(prune.os, "open", opened), self.assertRaises(OSError):
+            prune.rmtree(closed.parent)
+        time.sleep(3.5)
+        self.assertEqual(waited, [], "the retry waited on the FIFO")
+
+    def test_a_tree_and_an_earlier_runs_leftover_of_it_both_go(self):
+        prune = self.module()
+        for workers in (1, prune.TREE_WORKERS):
+            with self.subTest(workers=workers):
+                task_dir = self.aged_task(f"{workers:016x}")
+                for name in ("scratch", self.ASIDE):
+                    self.write(task_dir / name / "x.txt", "x\n")
+                    age(task_dir / name, 9)
+                with mock.patch.object(prune, "TREE_WORKERS", workers):
+                    result = self.prune_in_process(task_dir)
+                self.assertEqual((sorted(result["trees_deleted"]), result["errors"]),
+                                 (sorted(str(task_dir / n) for n in ("scratch", self.ASIDE)), []), result)
+                self.assertEqual(self.leftovers(task_dir), [])
+
+    def test_a_leftover_that_keeps_failing_does_not_hold_back_the_tree(self):
+        prune = self.module()
+        real = prune.rmtree
+        task_dir = self.aged_task()
+        self.write(task_dir / "scratch" / "x.txt", "x\n")
+        self.write(task_dir / self.ASIDE / "stuck.txt", "x\n")
+        for name in ("scratch", self.ASIDE):
+            age(task_dir / name, 9)
+
+        def stuck(path):
+            if (path / "stuck.txt").exists():
+                raise PermissionError("stuck")
+            return real(path)
+        with mock.patch.object(prune, "rmtree", stuck), mock.patch.object(prune, "TREE_WORKERS", 1):
+            result = self.prune_in_process(task_dir)
+        self.assertEqual(result["trees_deleted"], [str(task_dir / "scratch")], result)
+        self.assertEqual([e["path"] for e in result["errors"]], [str(task_dir / self.ASIDE)], result)
+        left = self.leftovers(task_dir)
+        self.assertEqual(len(left), 1, left)
+        self.assertTrue((task_dir / left[0] / "stuck.txt").exists())
 
 
 class ParallelTreeRemovalTest(TreeRemovalTest):
@@ -1508,11 +1714,54 @@ class ParallelTreeRemovalTest(TreeRemovalTest):
             if path.name.endswith("-t1"):
                 raise RuntimeError("unexpected")
             return real(path)
+        now = datetime.now(timezone.utc)
         with mock.patch.object(prune, "rmtree", fails_once):
-            result = self.prune_in_process(task_dir)
+            result = self.prune_in_process(task_dir, now=now)
         self.assertEqual(result["trees_deleted"], [str(task_dir / t) for t in ("t0", "t2", "t3")], result)
         self.assertEqual(self.decisions(result), ["delete", "remove-failed", "delete", "delete"], result)
-        self.assertEqual([e["path"] for e in result["errors"]], [str(task_dir / "t1")], result)
+        aside = task_dir / (".pruning-%s-t1" % now.strftime("%Y%m%dT%H%M%SZ"))
+        self.assertEqual(result["errors"], [{"path": str(task_dir / "t1"),
+                                             "error": "RuntimeError('unexpected') (left at %s)" % aside}])
+        self.assertEqual(self.trees_left(task_dir), [aside.name])
+        result = self.prune_in_process(task_dir)
+        self.assertEqual((result["trees_deleted"], result["errors"]), ([str(aside)], []), result)
+        self.assertEqual(self.trees_left(task_dir), [])
+
+    def test_no_more_than_eight_trees_go_at_once_in_a_run(self):
+        prune = self.module()
+        self.assertEqual(prune.TREE_WORKERS, 4)
+        tasks = [self.trees_task(f"{n:016x}", count=4) for n in range(3)]  # 12 trees could go at once
+        changed = threading.Condition()
+        inside_now, peak, real = [0], [0], prune.rmtree
+
+        def counted(path):
+            with changed:
+                inside_now[0] += 1
+                peak[0] = max(peak[0], inside_now[0])
+                changed.notify_all()
+                # Each removal waits for all 12 to run at once; only an unbounded run gets there.
+                changed.wait_for(lambda: inside_now[0] >= 12, timeout=5)
+            try:
+                return real(path)
+            finally:
+                with changed:
+                    inside_now[0] -= 1
+        self.settle_blocks()
+        args = type("Args", (), {"apply": True, "unsaved_after_days": 7, "trees_after_days": 7})()
+        now, results = datetime.now(timezone.utc), {}
+
+        def one(task_dir):
+            task = json.loads((task_dir / "task.json").read_text())
+            results[task_dir] = prune.guarded(task_dir, task, args, self.root, now, {})
+        with mock.patch.object(prune, "rmtree", counted):
+            threads = [threading.Thread(target=one, args=(t,)) for t in tasks]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+        self.assertEqual(sorted(len(r["trees_deleted"]) for r in results.values()), [4, 4, 4], results)
+        self.assertLessEqual(peak[0], 8)
+        self.assertGreater(peak[0], 4, "trees of different tasks never went at once")
 
     def mixed_task(self, task_id):
         """Trees that go, one whose checkout is saved first, and trees that stay: in use, recent, not removable."""
@@ -1548,7 +1797,7 @@ class ParallelTreeRemovalTest(TreeRemovalTest):
         for task_dir, workers in ((one, 1), (many, max(prune.TREE_WORKERS, 4))):
             # A process enters t2 once the checkouts are gone; closed stays closed.
             looks = iter([set()])
-            with mock.patch.object(prune.os, "chmod", lambda *args, **kwargs: None), mock.patch.object(
+            with mock.patch.object(prune.os, "fchmod", lambda *args, **kwargs: None), mock.patch.object(
                     prune, "live_cwds", lambda: next(looks, {task_dir / "t2" / "d1"})):
                 outcomes.append(self.outcome(task_dir, self.apply_with(task_dir, workers, now)))
         self.assertEqual(outcomes[0], outcomes[1])
