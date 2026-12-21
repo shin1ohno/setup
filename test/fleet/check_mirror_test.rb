@@ -357,7 +357,7 @@ FleetTest.positive_controls(__FILE__, [
   ["compare lists of objects by uuid only", "bin/fleet-plan", "unless want_v == have_v",
    "unless (want_v.is_a?(Array) ? want_v.map { |x| x[\"uuid\"] } : want_v) == (have_v.is_a?(Array) ? have_v.map { |x| x[\"uuid\"] } : have_v)"],
   ["compare only parameters the entry sets (no role-default fallback)", "bin/fleet-plan", "elsif pd.key?(\"default\") then pd[\"default\"]\n", ""],
-  ["read a cookbook fallback for an optional parameter too", "bin/fleet-plan", "             elsif pd[\"required\"] != true && !pd[\"derive\"] then nil # expected to be absent\n", ""],
+  ["read a cookbook fallback for an optional parameter too", "bin/fleet-plan", "             elsif pd[\"required\"] != true && !pd[\"derive\"] then nil", ""],
   ["expect a required parameter to be absent too", "bin/fleet-plan", "elsif pd[\"required\"] != true && !pd[\"derive\"] then nil", "elsif !pd[\"derive\"] then nil"],
   ["keep comment lines in the entry recipe", "bin/fleet-plan", "text = File.read(path).lines.reject { |l| l =~ /\\A\\s*#/ }.join", "text = File.read(path)"],
 ])

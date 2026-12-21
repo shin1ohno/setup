@@ -1,69 +1,58 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
-#
-# Guardrail (Phase 0 of docs/refactoring/plan.md): fail when a cookbook under
-# cookbooks/ is unreachable from any apply entry point via the include graph.
-#
-# Entry roots:  darwin.rb, linux.rb, test-cookbook.rb, claude-cloud.rb, pve/*.rb,
-#               converge.rb, and every roles/<name>/default.rb whose directory
-#               has a role.json (an assignable role, role split phase 4):
-#               converge.rb and the pve/ shims include roles by name at run
-#               time, which a static walk cannot follow, so each assignable
-#               role body is a root of its own. A roles/ directory without
-#               role.json (a bundle such as roles/core) is not a root; it is
-#               reached only through a literal include_role.
-# Graph edges:  include_role "X"            -> roles/X/default.rb
-#               include_cookbook "X"        -> cookbooks/X/default.rb
-#               include_platform_cookbook "X" -> cookbooks/X/{darwin,linux}.rb
-#                                              (BOTH must exist — a half-split
-#                                               cookbook fails the audit)
-#               include_recipe "[../]cookbooks/X/..."  -> cookbook X
-#               include_recipe "bare"       -> <same-dir>/bare.rb (intra-cookbook,
-#                                              NOT a new cookbook node; e.g.
-#                                              homebrew -> "environment")
-#               lxc_entry(...)              -> include_role "lxc-core"
-#                                              + include_cookbook "elastic-agent::linux"
-#                                              (see cookbooks/functions/default.rb
-#                                               #lxc_entry)
-#
-# A cookbook in ALLOWLIST is permitted to be unreachable (Phase 1 deletes the
-# dead cookbooks and empties this list). Any OTHER unreachable cookbook fails CI.
-#
-# FAIL conditions:
-#   1. a cookbook is unreachable and not allowlisted
-#   2. include_platform_cookbook "X" with only one of the two per-OS recipes
-#   3. a per-OS recipe (cookbooks/*/{darwin,linux}.rb) that no caller includes
-#   4. a STALE INCLUDE — an include whose target recipe file does not exist
-#   5. a STALE INCLUDE inside a CI TEST RECIPE — the heredoc recipes that
-#      .github/workflows/*.yml write with `cat > <name>.rb << 'EOF'` for the
-#      workflow_dispatch real-install levels. They are not entry roots (they
-#      exist only inside the YAML) so conditions 1-4 never saw them, and the
-#      normal PR dry-run never executes them either; 13 references to
-#      cookbooks whose default.rb became darwin.rb + linux.rb survived there
-#      for a month. Same resolution rules as 4; the recipes contribute no
-#      reachability (a cookbook only a CI recipe includes is still dead in
-#      production).
-#
-# Condition 4 exists because reachability is keyed on the cookbook NAME: an
-# `include_cookbook "mcp"` left behind after mcp/default.rb became darwin.rb +
-# linux.rb still marks the mcp cookbook reached, so conditions 1-3 all pass while
-# every apply that walks that line dies on mitamae's "Cookbook mcp is not found
-# at cookbooks/mcp/default.rb". Before this check, the first thing to notice was
-# the CI dry-run (#817).
-#
-# Usage:  bin/audit-cookbook-reachability   # exit 1 on any FAIL condition
-#         [--root DIR]               audit another tree (tests use synthetic trees)
-#         [--exclude-entries pve]    leave pve/*.rb out of the roots (rehearses
-#                                    phase 6, which deletes the entry recipes)
-#
-# This is a static approximation: variable / node-driven includes
-# (e.g. test-cookbook.rb's `include_cookbook ENV["COOKBOOK"]`) cannot be
-# resolved and contribute no edges. If a real cookbook is reachable only via
-# such a dynamic include, add it to ALLOWLIST with a comment.
 
 require "set"
 
-# Recipes carry UTF-8 comments; do not depend on the caller's locale.
+USAGE = <<~TEXT
+  usage: bin/audit-cookbook-reachability [--root DIR] [--exclude-entries pve]
+
+  Fails (exit 1) when a cookbook under cookbooks/ is unreachable from every apply
+  entry point through the include graph; exit 0 when the audit passes.
+    --root DIR             audit another tree (tests use synthetic trees)
+    --exclude-entries pve  leave pve/*.rb out of the roots (rehearses phase 6,
+                           which deletes the entry recipes)
+
+  A cookbook is a directory under cookbooks/ with at least one top-level *.rb; a
+  per-OS split cookbook has darwin.rb and linux.rb and no default.rb.
+
+  Roots: darwin.rb, linux.rb, test-cookbook.rb, claude-cloud.rb, converge.rb,
+  pve/*.rb, and every roles/<name>/default.rb beside a role.json (an assignable
+  role). converge.rb and the pve/ shims include roles by name at run time, which
+  a static walk cannot follow, so each assignable role body is a root. A roles/
+  directory without role.json (a bundle such as roles/core) is reached only
+  through a literal include_role.
+
+  Edges, from string literals only (a variable include such as test-cookbook.rb's
+  include_cookbook of ENV["COOKBOOK"] adds none):
+    include_role "X"                      roles/X/default.rb
+    include_cookbook "X" / "X::r"         cookbooks/X/default.rb / cookbooks/X/r.rb
+    include_platform_cookbook "X"         cookbooks/X/darwin.rb and cookbooks/X/linux.rb
+    include_recipe "[../]cookbooks/X/..." that file, and cookbook X
+    include_recipe "bare"                 bare.rb beside the including file
+    lxc_entry(...)                        roles/lxc-core, cookbooks/elastic-agent/linux.rb
+                                          and cookbooks/gate-report: what lxc_entry in
+                                          cookbooks/functions/default.rb includes
+    cookbooks/X/files or ../X/files       a recipe that reads X's files by path keeps
+                                          X reachable (a file-store cookbook)
+  A line inside a def ... end body adds no edge: it runs only when the method is
+  called. mitamae appends .rb to an include_recipe path that lacks it.
+
+  FAIL conditions:
+    1. a cookbook is unreachable and not in ALLOWLIST
+    2. include_platform_cookbook "X" while one of the two per-OS recipes is missing
+    3. a per-OS recipe (cookbooks/*/{darwin,linux}.rb) that no caller includes
+    4. a stale include: an include whose target recipe file does not exist.
+       mitamae fails on it at compile time, and conditions 1-3 pass it, because
+       reachability is keyed on the cookbook name.
+    5. a stale include inside a CI test recipe: a .github/workflows/*.yml heredoc
+       written as cat > <name>.rb << 'EOF', resolved from the repository root,
+       where mitamae runs it. These recipes run only on workflow_dispatch
+       real-install levels and add no reachability. A recipe heredoc in any other
+       form fails until this scanner reads that form or the step is rewritten.
+  ALLOWLIST, in this file, is empty. Add a cookbook only when it is used but not
+  include-reachable, with the reason.
+TEXT
+
 Encoding.default_external = Encoding::UTF_8
 
 root_arg = nil
@@ -76,20 +65,14 @@ until args.empty?
   when "--exclude-entries"
     abort "usage: --exclude-entries pve" unless args.shift == "pve"
     exclude_pve = true
-  else abort "usage: bin/audit-cookbook-reachability [--root DIR] [--exclude-entries pve]"
+  else abort USAGE
   end
 end
 REPO_ROOT = File.expand_path(root_arg || File.expand_path("..", __dir__))
 Dir.chdir(REPO_ROOT)
 
-# Cookbooks intentionally allowed to be unreachable. Empty as of Phase 1 (all
-# dead/dormant cookbooks deleted in PR 1-1 + 1-2). Add an entry ONLY for a
-# cookbook that is genuinely used but not include-reachable (e.g. a file-store
-# read by path), with a justifying comment — file-store refs are already
-# auto-detected below, so a manual entry should be rare.
 ALLOWLIST = %w[].freeze
 
-# lxc_entry(...) expands to these (functions/default.rb#lxc_entry).
 LXC_ENTRY_ROLE      = "lxc-core"
 LXC_ENTRY_COOKBOOK  = "elastic-agent"
 LXC_ENTRY_TAIL      = "gate-report"
@@ -98,10 +81,6 @@ ROLE_ROOTS = Dir["roles/*/role.json"].sort.map { |f| File.join(File.dirname(f), 
 ENTRY_FILES = (["darwin.rb", "linux.rb", "test-cookbook.rb", "claude-cloud.rb", "converge.rb"] +
                (exclude_pve ? [] : Dir["pve/*.rb"].sort) + ROLE_ROOTS).select { |f| File.file?(f) }
 
-# A cookbook is a directory under cookbooks/ with at least one top-level
-# recipe (*.rb). Per-OS split cookbooks (stream B) ship {darwin,linux}.rb
-# with NO default.rb — the old default.rb-based definition would silently
-# drop them from the audit universe.
 all_cookbooks = Dir["cookbooks/*"]
                 .select { |d| File.directory?(d) && !Dir["#{d}/*.rb"].empty? }
                 .map { |p| p.split("/")[1] }.to_set
@@ -112,25 +91,19 @@ queue             = []
 half_split        = []
 missing_targets   = []
 
-# `origin` is the "<file>: <include as written>" description of the edge being
-# followed. When it is given and the target file does not exist, the edge is a
-# STALE INCLUDE: mitamae raises "Cookbook X is not found at ..." at compile
-# time, but nothing static caught it before this check existed — reached_cookbooks
-# is keyed on the cookbook NAME, so an include pointing at a recipe file deleted
-# by a per-OS split still marked its cookbook reachable and the audit passed.
-# (Proven by #817, whose stale `include_cookbook "mcp"` cleared audit + lint and
-# failed first in the CI dry-run.)
-#
-# origin is nil for edges whose target is guaranteed by construction — the entry
-# files, which ENTRY_FILES already filtered through File.file?.
-def enqueue(path, queue, visited_files, missing_targets = nil, origin = nil)
+def repo_relative(path)
+  path.sub("#{REPO_ROOT}/", "")
+end
+
+def recipe_file(path)
+  path.end_with?(".rb") ? path : "#{path}.rb"
+end
+
+def enqueue(path, queue, visited_files, missing_targets: nil, include_as_written: nil)
   return unless path
-  # Normalize to a REPO_ROOT-relative path so BFS bookkeeping (and the per-OS
-  # orphan check at the end) compares one canonical form regardless of how
-  # the include was written (absolute expand_path vs relative join).
-  path = path.sub("#{REPO_ROOT}/", "")
+  path = repo_relative(path)
   unless File.file?(path)
-    missing_targets << "#{origin} -> #{path} does not exist" if origin && missing_targets
+    missing_targets << "#{include_as_written} -> #{path} does not exist" if include_as_written && missing_targets
     return
   end
   return if visited_files.include?(path)
@@ -140,54 +113,56 @@ end
 
 ENTRY_FILES.each { |f| enqueue(f, queue, visited_files) }
 
+COMMENT_LINE = /\A\s*#/
+
+def include_recipe_path(target, including_dir)
+  if target.start_with?("../")
+    File.expand_path(target, including_dir)
+  elsif target.include?("/")
+    File.join(REPO_ROOT, target)
+  else
+    File.join(including_dir, target)
+  end
+end
+
+def file_store_cookbooks(line)
+  line.scan(%r{\bcookbooks/([a-z0-9_-]+)/files}).flatten + line.scan(%r{\.\./([a-z0-9_-]+)/files}).flatten
+end
+
 until queue.empty?
   file = queue.shift
   dir  = File.dirname(file)
-  # Skip the BODY of every method definition, not just the `def` line: a
-  # helper like `def lxc_entry` (functions/default.rb) contains literal
-  # include_role/include_cookbook calls that are NOT real top-level edges —
-  # they fire only when the method is CALLED. Real lxc_entry() call sites are
-  # picked up by the `lxc_entry\s*\(` branch below. Without this, every entry
-  # recipe (all include functions/default.rb) force-marks lxc-core +
-  # elastic-agent reachable even if no recipe actually calls lxc_entry.
-  def_stack = []
+  method_body_indents = []
   File.foreach(file) do |raw|
     indent = raw[/\A */].length
     if raw =~ /\A\s*def\b/
-      def_stack.push(indent)
+      method_body_indents.push(indent)
       next
     end
-    if raw =~ /\A\s*end\b/ && !def_stack.empty? && indent == def_stack.last
-      def_stack.pop
+    if raw =~ /\A\s*end\b/ && !method_body_indents.empty? && indent == method_body_indents.last
+      method_body_indents.pop
       next
     end
-    next unless def_stack.empty? # inside a method body — not a real include
-    next if raw =~ /\A\s*#/      # skip comment-only lines
+    next unless method_body_indents.empty?
+    next if raw =~ COMMENT_LINE
     line = raw
 
-    # Only STRING-LITERAL includes are resolvable statically. The one dynamic
-    # include in the repo — test-cookbook.rb's `include_cookbook cookbook_name`
-    # (COOKBOOK env var) — has no quote and never matches, so it is excluded
-    # from the stale-target check for free rather than by name.
     line.scan(/\binclude_cookbook\s+"([^"]+)"/) do |m|
       cb = m[0].split("::").first
       reached_cookbooks << cb
       parts = m[0].split("::")
       parts << "default" if parts.length == 1
       enqueue(File.join("cookbooks", *parts) + ".rb", queue, visited_files,
-              missing_targets, "#{file}: include_cookbook \"#{m[0]}\"")
+              missing_targets: missing_targets, include_as_written: "#{file}: include_cookbook \"#{m[0]}\"")
     end
 
     line.scan(/\binclude_role\s+"([^"]+)"/) do |m|
       parts = m[0].split("::")
       parts << "default" if parts.length == 1
       enqueue(File.join("roles", *parts) + ".rb", queue, visited_files,
-              missing_targets, "#{file}: include_role \"#{m[0]}\"")
+              missing_targets: missing_targets, include_as_written: "#{file}: include_role \"#{m[0]}\"")
     end
 
-    # include_platform_cookbook "X" dispatches to cookbooks/X/<os>.rb at apply
-    # time; statically, BOTH per-OS recipes must exist — one missing means a
-    # half-split cookbook that raises on one platform's apply.
     line.scan(/\binclude_platform_cookbook\s+"([^"]+)"/) do |m|
       cb = m[0].split("::").first
       reached_cookbooks << cb
@@ -206,71 +181,35 @@ until queue.empty?
       if target =~ %r{(?:\.\./)?cookbooks/([^/]+)/}
         reached_cookbooks << Regexp.last_match(1)
       end
-      # Resolve to an actual file for transitive parsing.
-      path =
-        if target.start_with?("../")
-          File.expand_path(target, dir)
-        elsif target.include?("/")
-          File.join(REPO_ROOT, target)
-        else
-          File.join(dir, target) # bare intra-cookbook recipe
-        end
-      path += ".rb" unless path.end_with?(".rb")
+      path = recipe_file(include_recipe_path(target, dir))
       enqueue(path, queue, visited_files,
-              missing_targets, "#{file}: include_recipe \"#{target}\"")
+              missing_targets: missing_targets, include_as_written: "#{file}: include_recipe \"#{target}\"")
     end
 
     if line =~ /\blxc_entry\s*\(/
       reached_cookbooks << LXC_ENTRY_COOKBOOK
       reached_cookbooks << LXC_ENTRY_TAIL
-      # elastic-agent is a per-OS split cookbook; lxc_entry includes its LINUX
-      # recipe statically (every LXC is linux). Enqueue the same file the helper
-      # does, or elastic-agent/linux.rb reads as an orphan.
-      # These three are real edges too: if lxc_entry's targets move or split,
-      # every LXC apply breaks, so a missing one is reported like any other.
       enqueue(File.join("cookbooks", LXC_ENTRY_COOKBOOK, "linux.rb"), queue, visited_files,
-              missing_targets, "#{file}: lxc_entry(...)")
+              missing_targets: missing_targets, include_as_written: "#{file}: lxc_entry(...)")
       enqueue(File.join("cookbooks", LXC_ENTRY_TAIL, "default.rb"), queue, visited_files,
-              missing_targets, "#{file}: lxc_entry(...)")
+              missing_targets: missing_targets, include_as_written: "#{file}: lxc_entry(...)")
       enqueue(File.join("roles", LXC_ENTRY_ROLE, "default.rb"), queue, visited_files,
-              missing_targets, "#{file}: lxc_entry(...)")
+              missing_targets: missing_targets, include_as_written: "#{file}: lxc_entry(...)")
     end
 
-    # File-store cookbooks: a recipe that reads cookbooks/<name>/files/... by
-    # path (File.read / File.expand_path) keeps that cookbook alive without an
-    # include_cookbook edge. e.g. pve/lxc-consent.rb reads
-    # cookbooks/consent-app/files/ directly (consent-app is a static source
-    # store, intentionally not include'd — see cookbooks/consent-app/default.rb).
-    line.scan(%r{\bcookbooks/([a-z0-9_-]+)/files}) do |m|
-      reached_cookbooks << m[0]
-    end
-    # Sibling-cookbook file-store ref from inside a cookbook: a recipe in
-    # cookbooks/<a> reads cookbooks/<b>/files via a relative "../<b>/files"
-    # path (File.dirname(__FILE__) is the cookbook dir). e.g. cookbooks/
-    # lxc-consent reads ../consent-app/files. Only matches a sibling-cookbook
-    # name, so it can mark a live cookbook reachable but never hides a dead one.
-    line.scan(%r{\.\./([a-z0-9_-]+)/files}) do |m|
-      reached_cookbooks << m[0]
-    end
+    file_store_cookbooks(line).each { |cb| reached_cookbooks << cb }
   end
 end
 
-# Condition 5: CI test recipes embedded in workflow YAML heredocs. mitamae runs
-# them from the repo root, so include_recipe paths resolve against REPO_ROOT.
 ci_stale = []
 Dir["#{REPO_ROOT}/.github/workflows/*.{yml,yaml}"].sort.each do |wf|
-  rel = wf.sub("#{REPO_ROOT}/", "")
+  rel = repo_relative(wf)
   delim = nil
   File.foreach(wf).with_index(1) do |raw, ln|
     if delim.nil?
       if raw =~ /cat\s*>\s*\S+\.rb\s*<<-?\s*'?(\w+)'?\s*$/
         delim = Regexp.last_match(1)
       elsif raw =~ /<<.*\.rb\b|\.rb\b.*<</
-        # A recipe written by a heredoc in a form this scanner does not parse
-        # (`cat <<'EOF' > x.rb`, `tee x.rb <<'EOF'`, quoted "EOF", trailing
-        # comment). Silently skipping it would recreate the blind spot, so it
-        # is a FAIL until the scanner learns the form or the step is rewritten
-        # to the canonical `cat > <name>.rb << 'EOF'`.
         ci_stale << "#{rel}:#{ln}: unsupported recipe heredoc form for the CI-recipe scan: #{raw.strip[0, 80]}"
       end
       next
@@ -279,7 +218,7 @@ Dir["#{REPO_ROOT}/.github/workflows/*.{yml,yaml}"].sort.each do |wf|
       delim = nil
       next
     end
-    next if raw =~ /\A\s*#/
+    next if raw =~ COMMENT_LINE
     raw.scan(/\binclude_cookbook\s+"([^"]+)"/) do |m|
       parts = m[0].split("::")
       parts << "default" if parts.length == 1
@@ -299,8 +238,7 @@ Dir["#{REPO_ROOT}/.github/workflows/*.{yml,yaml}"].sort.each do |wf|
       ci_stale << "#{rel}:#{ln}: include_role \"#{m[0]}\" -> #{f} does not exist" unless File.file?(f)
     end
     raw.scan(/\binclude_recipe\s+"([^"]+)"/) do |m|
-      # Same rule as the root walk: mitamae appends .rb when it is absent.
-      f = m[0].end_with?(".rb") ? m[0] : "#{m[0]}.rb"
+      f = recipe_file(m[0])
       ci_stale << "#{rel}:#{ln}: include_recipe \"#{m[0]}\" -> #{f} does not exist" unless File.file?(f)
     end
   end
@@ -310,11 +248,8 @@ ci_stale = ci_stale.uniq
 unreachable      = (all_cookbooks - reached_cookbooks).sort
 unexpected       = unreachable - ALLOWLIST
 stale_allowlist  = ALLOWLIST.select { |c| reached_cookbooks.include?(c) }
-missing_targets  = missing_targets.uniq.sort # one edge can be walked from several entries
+missing_targets  = missing_targets.uniq.sort
 
-# Per-OS recipes that no caller ever includes (e.g. zsh::darwin referenced but
-# linux.rb orphaned after a partial migration). visited_files holds normalized
-# repo-relative paths, so a plain set-difference is sound.
 per_os_orphans = Dir["cookbooks/*/{darwin,linux}.rb"].reject { |p| visited_files.include?(p) }.sort
 
 puts "cookbook reachability audit"
