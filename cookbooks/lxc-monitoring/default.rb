@@ -417,6 +417,16 @@ remote_file "#{deploy_dir}/alerts/apt-upgrades.yml" do
   notifies :run, "execute[restart monitoring]"
 end
 
+# mac-block-tracker has stopped (cookbooks/mac-block-tracker): its last success
+# is old or was never recorded. Mailed through the Alertmanager email allowlist.
+remote_file "#{deploy_dir}/alerts/mac-block-tracker.yml" do
+  source "files/alerts/mac-block-tracker.yml"
+  owner user
+  group group
+  mode "0644"
+  notifies :run, "execute[restart monitoring]"
+end
+
 # Heartbeat for the Alertmanager -> SNS path; see files/alerts/alert-path.yml.
 remote_file "#{deploy_dir}/alerts/alert-path.yml" do
   source "files/alerts/alert-path.yml"
