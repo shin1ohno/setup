@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Run bin/register-mcp-prober with fake ssh, aws and openssl executables only."""
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).with_name("register-mcp-prober")
+CLIENT_ID = "monitoring-prober"
+SECRET_PARAM = "/monitoring/mcp-prober-client-secret"
+ID_PARAM = "/monitoring/mcp-prober-client-id"
+JSON_SAFE_SECRET = re.compile(r"[A-Za-z0-9]{48}")
+BASE64_TOKEN = re.compile(r"[A-Za-z0-9+/]{24,}={0,2}")
+
+FAKE_SSH = r'''#!/usr/bin/env python3
+import base64, json, os, re, sys
+from pathlib import Path
+args = sys.argv[1:]
+stdin = "" if "-n" in args else sys.stdin.read()
+with open(os.environ["FIXTURE_LOG"], "a") as f:
+    f.write(json.dumps({"tool": "ssh", "argv": args, "stdin": stdin}) + "\n")
+cmd = args[-1]
+client = Path(os.environ["FIXTURE_STATE"]) / "hydra-client.json"
+if "/health/ready" in cmd:
+    sys.exit(int(os.environ.get("FIXTURE_HYDRA_READY_RC", "0")))
+if "POST" in cmd and "/admin/clients" in cmd:
+    m = re.search(r"echo (\S+) \| base64 -d", cmd)
+    payload = base64.b64decode(m.group(1)).decode() if m else stdin
+    try:
+        registered = json.loads(payload)
+    except ValueError:
+        print("curl: (22) The requested URL returned error: 400", file=sys.stderr)
+        sys.exit(22)
+    client.write_text(json.dumps(registered))
+    print(json.dumps(registered))
+    sys.exit(0)
+if "/admin/clients/" in cmd:
+    if client.exists():
+        print(json.dumps({"client_id": json.loads(client.read_text())["client_id"]}))
+        sys.exit(0)
+    sys.exit(22)
+sys.exit(99)
+'''
+
+FAKE_AWS = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+def opt(name):
+    return args[args.index(name) + 1] if name in args else None
+stdin = sys.stdin.read() if opt("--value") == "file:///dev/stdin" else ""
+with open(os.environ["FIXTURE_LOG"], "a") as f:
+    f.write(json.dumps({"tool": "aws", "argv": args, "stdin": stdin}) + "\n")
+if os.environ.get("FIXTURE_AWS_BROKEN"):
+    print("Unable to locate credentials.", file=sys.stderr)
+    sys.exit(255)
+ssm = Path(os.environ["FIXTURE_STATE"]) / "ssm"
+ssm.mkdir(exist_ok=True)
+def slot(name):
+    return ssm / name.strip("/").replace("/", "__")
+if args[:2] == ["sts", "get-caller-identity"]:
+    print('{"Account": "000000000000"}')
+    sys.exit(0)
+if args[:2] == ["ssm", "put-parameter"]:
+    if os.environ.get("FIXTURE_SSM_PUT_FAIL"):
+        print("An error occurred (AccessDeniedException)", file=sys.stderr)
+        sys.exit(254)
+    value = stdin if opt("--value") == "file:///dev/stdin" else opt("--value")
+    slot(opt("--name")).write_text(value)
+    sys.exit(0)
+if args[:2] == ["ssm", "get-parameter"]:
+    if slot(opt("--name")).exists():
+        print(slot(opt("--name")).read_text())
+        sys.exit(0)
+    sys.exit(254)
+if args[:2] == ["ssm", "describe-parameters"]:
+    name = opt("--parameter-filters").split("Values=", 1)[1]
+    print(name if slot(name).exists() else "")
+    sys.exit(0)
+sys.exit(99)
+'''
+
+FAKE_OPENSSL = r'''#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["FIXTURE_LOG"], "a") as f:
+    f.write(json.dumps({"tool": "openssl", "argv": sys.argv[1:], "stdin": ""}) + "\n")
+sys.stdout.write(os.environ["FIXTURE_OPENSSL_OUTPUT"])
+'''
+
+
+def decode_or_empty(token):
+    try:
+        return base64.b64decode(token + "=" * (-len(token) % 4)).decode(errors="replace")
+    except ValueError:
+        return ""
+
+
+def wrapped_base64(raw):
+    text = base64.b64encode(raw).decode()
+    return "".join(text[i:i + 64] + "\n" for i in range(0, len(text), 64))
+
+
+class RegisterMcpProberTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.fakebin = self.root / "tools"
+        self.fakebin.mkdir()
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.log = self.root / "calls.jsonl"
+        for name, body in [("ssh", FAKE_SSH), ("aws", FAKE_AWS), ("openssl", FAKE_OPENSSL)]:
+            tool = self.fakebin / name
+            tool.write_text(body)
+            tool.chmod(0o755)
+        self.env = dict(os.environ, FIXTURE_LOG=str(self.log), FIXTURE_STATE=str(self.state),
+                        FIXTURE_OPENSSL_OUTPUT=wrapped_base64(bytes(range(64))),
+                        PVE_HOST="pve.fixture.invalid", AWS_PROFILE="fixture-admin",
+                        PATH=str(self.fakebin) + os.pathsep + os.environ["PATH"])
+        keep = os.environ.get("STUB_LOG_KEEP_DIR")
+        if keep:
+            self.addCleanup(self.keep_log, Path(keep))
+
+    def keep_log(self, keep):
+        keep.mkdir(parents=True, exist_ok=True)
+        target = keep / (self.id().rsplit(".", 1)[-1] + ".jsonl")
+        if self.log.exists():
+            shutil.copyfile(self.log, target)
+        else:
+            target.write_text("")
+
+    def run_tool(self, *args, rc=0):
+        result = subprocess.run(["bash", str(SCRIPT), *args], env=self.env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, rc, result.stderr)
+        return result
+
+    def calls(self, tool=None):
+        if not self.log.exists():
+            return []
+        rows = [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [r for r in rows if tool is None or r["tool"] == tool]
+
+    def registrations(self):
+        return [c for c in self.calls("ssh") if "POST" in c["argv"][-1]]
+
+    def ssm_puts(self):
+        return [c for c in self.calls("aws") if c["argv"][:2] == ["ssm", "put-parameter"]]
+
+    def hydra_client(self):
+        return json.loads((self.state / "hydra-client.json").read_text())
+
+    def ssm_value(self, name):
+        return (self.state / "ssm" / name.strip("/").replace("/", "__")).read_text()
+
+    def seed_registered_client(self):
+        (self.state / "hydra-client.json").write_text(json.dumps({"client_id": CLIENT_ID}))
+
+    def seed_ssm(self):
+        (self.state / "ssm").mkdir(exist_ok=True)
+        (self.state / "ssm" / ID_PARAM.strip("/").replace("/", "__")).write_text(CLIENT_ID)
+        (self.state / "ssm" / SECRET_PARAM.strip("/").replace("/", "__")).write_text("x" * 48)
+
+    def test_help_prints_usage_and_calls_nothing(self):
+        for flag in ["-h", "--help"]:
+            result = self.run_tool(flag)
+            self.assertTrue(result.stdout.startswith("usage: bin/register-mcp-prober\n"))
+        self.assertEqual(self.calls(), [])
+
+    def test_fresh_registration_stores_the_registered_secret(self):
+        self.run_tool()
+        client = self.hydra_client()
+        self.assertEqual(client["client_id"], CLIENT_ID)
+        self.assertEqual(client["audience"], ["memory", "roon-mcp"])
+        self.assertEqual(client["grant_types"], ["client_credentials"])
+        self.assertEqual(self.ssm_value(SECRET_PARAM), client["client_secret"])
+        self.assertEqual(self.ssm_value(ID_PARAM), CLIENT_ID)
+
+    def test_rerun_with_client_and_ssm_present_changes_nothing(self):
+        self.seed_registered_client()
+        self.seed_ssm()
+        self.run_tool()
+        self.assertEqual(self.registrations(), [])
+        self.assertEqual(self.ssm_puts(), [])
+        self.assertEqual(self.calls("openssl"), [])
+
+    def test_registered_without_ssm_fails_with_the_recovery_command(self):
+        self.seed_registered_client()
+        result = self.run_tool(rc=1)
+        self.assertIn(f"-X DELETE http://127.0.0.1:4445/admin/clients/{CLIENT_ID}", result.stderr)
+        self.assertEqual(self.registrations(), [])
+        self.assertEqual(self.ssm_puts(), [])
+
+    def test_m2_secret_drops_the_newline_openssl_wraps_at(self):
+        first_line = ("A+" * 20) + ("B" * 24)
+        self.env["FIXTURE_OPENSSL_OUTPUT"] = first_line + "\n" + "C" * 24 + "==\n"
+        self.run_tool()
+        secret = self.hydra_client()["client_secret"]
+        self.assertRegex(secret, r"\A[A-Za-z0-9]{48}\Z")
+        self.assertEqual(self.ssm_value(SECRET_PARAM), secret)
+
+    def test_m3_secret_never_reaches_an_argv_or_the_output(self):
+        result = self.run_tool()
+        secret = self.hydra_client()["client_secret"]
+        self.assertTrue(JSON_SAFE_SECRET.fullmatch(secret))
+        for call in self.calls():
+            for arg in call["argv"]:
+                self.assertNotIn(secret, arg, call)
+                for token in BASE64_TOKEN.findall(arg):
+                    self.assertNotIn(secret, decode_or_empty(token), call)
+        self.assertNotIn(secret, result.stdout + result.stderr)
+        self.assertEqual(len(self.registrations()), 1)
+        self.assertIn(secret, self.registrations()[0]["stdin"])
+
+    def test_m4_unusable_profile_stops_before_a_secret_is_minted(self):
+        self.env["FIXTURE_AWS_BROKEN"] = "1"
+        result = self.run_tool(rc=1)
+        self.assertIn("AWS profile fixture-admin is not usable", result.stderr)
+        self.assertEqual(self.calls("openssl"), [])
+        self.assertEqual(self.calls("ssh"), [])
+        self.assertFalse((self.state / "hydra-client.json").exists())
+
+    def test_m4_ssm_write_failure_after_registration_names_the_recovery(self):
+        self.env["FIXTURE_SSM_PUT_FAIL"] = "1"
+        result = self.run_tool(rc=1)
+        self.assertIn("the secret is lost", result.stderr)
+        self.assertIn(f"-X DELETE http://127.0.0.1:4445/admin/clients/{CLIENT_ID}", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
