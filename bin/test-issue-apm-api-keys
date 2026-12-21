@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Run bin/issue-apm-api-keys.sh with fake aws and curl executables only."""
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).with_name("issue-apm-api-keys.sh")
+SERVICES = ["weave-server", "edge-agent", "roon-mcp", "ai-memory-auth-proxy"]
+ELASTIC_PW = "Fixture#Elastic pw:$1!"
+PASSWORD_PARAM = "/monitoring/elastic/elastic-password"
+KEY_PREFIX = "/monitoring/apm/api-keys"
+BASE64_TOKEN = re.compile(r"[A-Za-z0-9+/]{16,}={0,2}")
+
+FAKE_AWS = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+def opt(name):
+    return args[args.index(name) + 1] if name in args else None
+stdin = sys.stdin.read() if opt("--value") == "file:///dev/stdin" else ""
+with open(os.environ["FIXTURE_LOG"], "a") as f:
+    f.write(json.dumps({"tool": "aws", "argv": args, "stdin": stdin}) + "\n")
+if os.environ.get("FIXTURE_AWS_BROKEN"):
+    print("Unable to locate credentials.", file=sys.stderr)
+    sys.exit(255)
+ssm = Path(os.environ["FIXTURE_STATE"]) / "ssm"
+ssm.mkdir(exist_ok=True)
+if args[:2] == ["sts", "get-caller-identity"]:
+    print('{"Account": "000000000000"}')
+    sys.exit(0)
+if args[:2] == ["ssm", "get-parameter"] and opt("--name") == os.environ["FIXTURE_PASSWORD_PARAM"]:
+    print(os.environ["FIXTURE_ELASTIC_PW"])
+    sys.exit(0)
+if args[:2] == ["ssm", "put-parameter"]:
+    if os.environ.get("FIXTURE_SSM_PUT_FAIL"):
+        print("An error occurred (AccessDeniedException)", file=sys.stderr)
+        sys.exit(254)
+    value = stdin if opt("--value") == "file:///dev/stdin" else opt("--value")
+    (ssm / opt("--name").strip("/").replace("/", "__")).write_text(value)
+    print("Standard")
+    sys.exit(0)
+sys.exit(99)
+'''
+
+FAKE_CURL = r'''#!/usr/bin/env python3
+import base64, json, os, sys
+args = sys.argv[1:]
+stdin = sys.stdin.read() if "@-" in args else ""
+with open(os.environ["FIXTURE_LOG"], "a") as f:
+    f.write(json.dumps({"tool": "curl", "argv": args, "stdin": stdin}) + "\n")
+auth = args[args.index("-u") + 1] if "-u" in args else None
+for i, arg in enumerate(args):
+    if arg == "-H":
+        lines = stdin.splitlines() if args[i + 1] == "@-" else [args[i + 1]]
+        for line in lines:
+            if line.lower().startswith("authorization: basic "):
+                auth = base64.b64decode(line.split(" ", 2)[2]).decode()
+if auth != "elastic:" + os.environ["FIXTURE_ELASTIC_PW"]:
+    print("curl: (22) The requested URL returned error: 401", file=sys.stderr)
+    sys.exit(22)
+name = json.loads(args[args.index("-d") + 1])["name"]
+key_id = "id-" + name
+encoded = base64.b64encode(f"{key_id}:secret-of-{name}".encode()).decode()
+print(json.dumps({"id": key_id, "name": name, "api_key": "secret-of-" + name, "encoded": encoded}))
+'''
+
+
+def decode_or_empty(token):
+    try:
+        return base64.b64decode(token + "=" * (-len(token) % 4)).decode(errors="replace")
+    except ValueError:
+        return ""
+
+
+def encoded_key(service):
+    return base64.b64encode(f"id-apm-{service}:secret-of-apm-{service}".encode()).decode()
+
+
+class IssueApmApiKeysTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.fakebin = self.root / "tools"
+        self.fakebin.mkdir()
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.log = self.root / "calls.jsonl"
+        for name, body in [("aws", FAKE_AWS), ("curl", FAKE_CURL)]:
+            tool = self.fakebin / name
+            tool.write_text(body)
+            tool.chmod(0o755)
+        self.env = dict(os.environ, FIXTURE_LOG=str(self.log), FIXTURE_STATE=str(self.state),
+                        FIXTURE_ELASTIC_PW=ELASTIC_PW, FIXTURE_PASSWORD_PARAM=PASSWORD_PARAM,
+                        AWS_PROFILE="fixture-admin", ES_URL="https://es.fixture.invalid:9200",
+                        PATH=str(self.fakebin) + os.pathsep + os.environ["PATH"])
+        keep = os.environ.get("STUB_LOG_KEEP_DIR")
+        if keep:
+            self.addCleanup(self.keep_log, Path(keep))
+
+    def keep_log(self, keep):
+        keep.mkdir(parents=True, exist_ok=True)
+        target = keep / (self.id().rsplit(".", 1)[-1] + ".jsonl")
+        if self.log.exists():
+            shutil.copyfile(self.log, target)
+        else:
+            target.write_text("")
+
+    def run_tool(self, *args, rc=0):
+        result = subprocess.run(["bash", str(SCRIPT), *args], env=self.env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+        return result
+
+    def calls(self, tool=None):
+        if not self.log.exists():
+            return []
+        rows = [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [r for r in rows if tool is None or r["tool"] == tool]
+
+    def stored(self, service):
+        return (self.state / "ssm" / f"{KEY_PREFIX}/{service}".strip("/").replace("/", "__")).read_text()
+
+    def test_help_prints_usage_and_calls_nothing(self):
+        for flag in ["-h", "--help"]:
+            result = self.run_tool(flag)
+            self.assertTrue(result.stdout.startswith("usage: bin/issue-apm-api-keys.sh\n"))
+        self.assertEqual(self.calls(), [])
+
+    def test_each_service_gets_its_own_event_write_key_in_ssm(self):
+        self.run_tool()
+        bodies = [json.loads(c["argv"][c["argv"].index("-d") + 1]) for c in self.calls("curl")]
+        self.assertEqual([b["name"] for b in bodies], [f"apm-{s}" for s in SERVICES])
+        for body in bodies:
+            self.assertEqual(body["role_descriptors"]["apm_writer"]["applications"][0]["privileges"],
+                             ["event:write"])
+        for service in SERVICES:
+            self.assertEqual(self.stored(service), encoded_key(service))
+
+    def test_the_issued_keys_are_not_printed(self):
+        result = self.run_tool()
+        for service in SERVICES:
+            self.assertNotIn(encoded_key(service), result.stdout + result.stderr)
+        self.assertNotIn(ELASTIC_PW, result.stdout + result.stderr)
+
+    def test_m1_summary_counts_the_keys_it_issued(self):
+        result = self.run_tool()
+        self.assertIn(f"[issue-apm-api-keys] all {len(SERVICES)} keys issued + persisted\n", result.stdout)
+        self.assertEqual(len(self.calls("curl")), len(SERVICES))
+
+    def test_m3_no_secret_reaches_an_argv(self):
+        self.run_tool()
+        secrets = [ELASTIC_PW] + [encoded_key(s) for s in SERVICES]
+        for call in self.calls():
+            for arg in call["argv"]:
+                for secret in secrets:
+                    self.assertNotIn(secret, arg, call)
+                    for token in BASE64_TOKEN.findall(arg):
+                        self.assertNotIn(secret, decode_or_empty(token), call)
+        self.assertEqual(sorted(c["stdin"] for c in self.calls("aws") if c["stdin"]),
+                         sorted(encoded_key(s) for s in SERVICES))
+
+    def test_m4_unusable_profile_stops_before_the_password_is_read(self):
+        self.env["FIXTURE_AWS_BROKEN"] = "1"
+        result = self.run_tool(rc=1)
+        self.assertIn("AWS profile fixture-admin is not usable", result.stderr)
+        self.assertEqual([c["argv"][:2] for c in self.calls("aws")], [["sts", "get-caller-identity"]])
+        self.assertEqual(self.calls("curl"), [])
+
+    def test_m4_store_failure_names_the_valid_key_to_invalidate(self):
+        self.env["FIXTURE_SSM_PUT_FAIL"] = "1"
+        result = self.run_tool(rc=1)
+        self.assertEqual(len(self.calls("curl")), 1)
+        self.assertIn("key id-apm-weave-server is valid but recorded nowhere", result.stderr)
+        self.assertIn("-X DELETE https://es.fixture.invalid:9200/_security/api_key", result.stderr)
+        self.assertIn('{"ids":["id-apm-weave-server"]}', result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

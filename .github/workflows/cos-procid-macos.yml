@@ -26,6 +26,10 @@ jobs:
     env:
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
     - name: Check out deskstack main (the chief-of-staff skill, plan-v2 S3)
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -33,6 +37,22 @@ jobs:
         ref: main
         path: deskstack-main
         persist-credentials: false
+
+    # test_mutate_quota_agy.py treats the fifth parent of its scripts directory as the setup checkout. It
+    # copies setup files (hooks, recipes, bin tools) from there into each mutant's private tree. When the
+    # script runs from deskstack-main, that parent is /Users/runner/work and the copy fails with
+    # FileNotFoundError. So this step moves deskstack main's skill to the path setup used before S3.
+    # deskstack's cos workflow places the skill in a setup checkout the same way. The step moves the tree
+    # and does not link it, because the script resolves symlinks in its own path. If setup holds the tree
+    # again, mv would nest the new tree inside it, so the step fails instead.
+    - name: Put deskstack main's skill where setup kept it
+      run: |
+        skill=cookbooks/claude-code/files/skills/chief-of-staff
+        if [ -e "$skill" ]; then
+          echo "$skill exists in this checkout; this job runs deskstack main's copy" >&2
+          exit 1
+        fi
+        mv deskstack-main/skills/chief-of-staff "$skill"
 
     # TMPDIR is resolved because the fixtures walk real paths and /var is a symlink to /private/var.
     # The summary must be exactly "OK (skipped=1)": the one skip is the Linux kernel check, so a darwin
@@ -44,7 +64,7 @@ jobs:
         python3 --version
         TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)
         export TMPDIR
-        scripts=deskstack-main/skills/chief-of-staff/scripts
+        scripts=cookbooks/claude-code/files/skills/chief-of-staff/scripts
         log="$TMPDIR/procid.log"
         env PYTHONPATH="$scripts" python3 -m unittest -v test_procid 2>&1 | tee "$log"
         if ! grep -qE '^Ran [1-9][0-9]* tests? in ' "$log" || ! grep -qx 'OK (skipped=1)' "$log"; then

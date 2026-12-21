@@ -353,6 +353,57 @@ sleep 0.5
 [ -L "$DMARK" ] && [ "$(digest_runs)" = 0 ]; rc=$?
 check "symlinked digest marker: no digest" $rc
 
+# Ledger root without COS_STATE_DIR (plan-v2 4.4, step S6): the HOME layouts of
+# the ledger move. The digest marker must appear in the task directory of the
+# ledger deskstack's ledger_store finds, and nowhere else. A hook pinned to
+# ~/.local/state/chief-of-staff fails "new only" and "named"; one that skips the
+# client config fails "named"; one that skips the two-place check starts a
+# digest in "two ledgers" or "dangling".
+LCASE=0
+layout() { # layout <name> -> fresh HOME $LHOME; $LTASK is the task directory the hook must use ("" for none)
+  LCASE=$((LCASE+1)); LHOME="$D/lhome$LCASE"; local st="$LHOME/.local/state"
+  mkdir -p "$st"
+  case "$1" in
+    legacy)   mkdir -p "$st/chief-of-staff/$TASK"; LTASK="$st/chief-of-staff/$TASK" ;;
+    aliased)  mkdir -p "$st/chief-of-staff/$TASK" "$st/deskstack"; ln -s ../chief-of-staff "$st/deskstack/ledger"
+              LTASK="$st/chief-of-staff/$TASK" ;;
+    moved)    mkdir -p "$st/deskstack/ledger/$TASK"; ln -s deskstack/ledger "$st/chief-of-staff"
+              LTASK="$st/deskstack/ledger/$TASK" ;;
+    new-only) mkdir -p "$st/deskstack/ledger/$TASK"; LTASK="$st/deskstack/ledger/$TASK" ;;
+    named)    mkdir -p "$st/chief-of-staff/$TASK" "$LHOME/elsewhere/$TASK" "$LHOME/.config/cos-ledger"
+              printf '{"schema": 1, "ledger_root": "%s"}\n' "$LHOME/elsewhere" > "$LHOME/.config/cos-ledger/config.json"
+              LTASK="$LHOME/elsewhere/$TASK" ;;
+    two)      mkdir -p "$st/chief-of-staff/$TASK" "$st/deskstack/ledger/$TASK"; LTASK="" ;;
+    dangling) mkdir -p "$st/chief-of-staff/$TASK" "$st/deskstack"; ln -s ../nowhere "$st/deskstack/ledger"; LTASK="" ;;
+    bad-conf) mkdir -p "$st/chief-of-staff/$TASK" "$LHOME/.config/cos-ledger"
+              printf '{"ledger_root": ' > "$LHOME/.config/cos-ledger/config.json"; LTASK="" ;;
+  esac
+}
+marked_in() { # marked_in <home> ; every digest marker under it, one path per line
+  find "$1" -name "digest-started-$ATTEMPT" -type f 2>/dev/null | sort
+}
+for name in legacy aliased moved new-only named; do
+  new_case; layout "$name"
+  hook "HOME=$LHOME" "COS_WORKER_TASK_ID=$TASK" "COS_WORKER_ATTEMPT=$ATTEMPT"
+  wait_for "$LTASK/digest-started-$ATTEMPT" written
+  [ "$HOOK_RC" = 0 ] && [ -z "$HOOK_OUT" ] && [ "$(marked_in "$LHOME")" = "$LTASK/digest-started-$ATTEMPT" ] \
+    && [ -f "$LTASK/digest-$ATTEMPT.json" ]
+  check "no COS_STATE_DIR, layout $name: the digest lands in the located ledger only" $? \
+    "rc=$HOOK_RC out=$HOOK_OUT marked=$(marked_in "$LHOME")"
+done
+for name in two dangling bad-conf; do
+  new_case; layout "$name"
+  hook "HOME=$LHOME" "COS_WORKER_TASK_ID=$TASK" "COS_WORKER_ATTEMPT=$ATTEMPT"
+  [ "$HOOK_RC" = 0 ] && [ -z "$HOOK_OUT" ] && [ -z "$(marked_in "$LHOME")" ] && [ ! -e "$LOG.claude.count" ]
+  check "no COS_STATE_DIR, layout $name: refused, no digest" $? "rc=$HOOK_RC marked=$(marked_in "$LHOME")"
+done
+new_case; layout aliased
+hook "HOME=$LHOME" "COS_WORKER_TASK_ID=$TASK" "COS_WORKER_ATTEMPT=$ATTEMPT" \
+  "COS_STATE_DIR=$LHOME/.local/state/chief-of-staff"
+wait_for "$LTASK/digest-started-$ATTEMPT" written
+[ "$(marked_in "$LHOME")" = "$LTASK/digest-started-$ATTEMPT" ]
+check "COS_STATE_DIR naming the old place is still accepted" $? "marked=$(marked_in "$LHOME")"
+
 new_case
 DMARK="$STATE/$TASK/digest-started-$ATTEMPT"
 started=$SECONDS
