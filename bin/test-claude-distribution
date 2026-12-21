@@ -11,12 +11,15 @@ require "yaml"
 
 ROOT = File.expand_path("..", __dir__)
 COOKBOOK = File.join(ROOT, "cookbooks/claude-code")
+RELEASE_WARNING = "deskstack release: warn when the current release was kept"
+RETIRE_RETRO_COPY = "deskstack release: retire the retro copy it set aside"
 
 class Resource
-  attr_reader :attributes
+  attr_reader :attributes, :procs
   def initialize(context)
     @context = context
     @attributes = {}
+    @procs = {}
   end
 
   def node
@@ -24,6 +27,7 @@ class Resource
   end
 
   def method_missing(name, *args, &block)
+    @procs[name.to_s] = block if block
     @attributes[name.to_s] = block ? "guard-block" : args
   end
 
@@ -33,12 +37,24 @@ class Resource
 end
 
 class Graph
-  attr_reader :rows
+  attr_reader :rows, :procs
   def initialize(home)
     @home = home
     @rows = []
+    @procs = {}
     @node = {setup: {home: home, root: "#{home}/.setup_shin1ohno",
                      user: "fixture-user", group: "fixture-group"}}
+    # mitamae's node.reverse_merge!: values the node already has win, at every level.
+    def @node.reverse_merge!(defaults, into = self)
+      defaults.each do |key, value|
+        if value.is_a?(Hash) && into[key].is_a?(Hash)
+          reverse_merge!(value, into[key])
+        elsif !into.key?(key)
+          into[key] = value
+        end
+      end
+      self
+    end
   end
 
   def node
@@ -88,6 +104,7 @@ class Graph
       resource = Resource.new(self)
       resource.instance_eval(&block)
       @rows << [kind.to_s, name, resource.attributes]
+      @procs[[kind.to_s, name]] = resource.procs
     end
   end
 
@@ -98,6 +115,9 @@ end
 
 Dir.mktmpdir("distribution-graph-") do |home|
   old = Graph.new(home)
+  # Plan-v2 step S5: skills.rb turns on the release's retro links before it includes chief-of-staff-skill.rb,
+  # which the pre-split fixture includes as it is today.
+  old.node.reverse_merge!(deskstack: {retro: true})
   old.evaluate(File.read(File.join(COOKBOOK, "testdata/default-before-distribution-split.rb")),
                File.join(COOKBOOK, "default.rb"))
   post_split_hooks = %w[warn-memory-index-line.rb cos-watch-status.rb warn-cos-unarmed-watch.rb
@@ -145,6 +165,17 @@ Dir.mktmpdir("distribution-graph-") do |home|
                  "only_if" => [%{test -z "$(ls -A #{shared} 2>/dev/null)"}]}]
   end
   old.rows << ["directory", "#{home}/.claude/skills/bootstrap-docs-hub", {"action" => [:delete]}]
+  # Plan-v2 step S5: the retro skill and the session-retrospective agent come from the deskstack release, so
+  # setup no longer places them. skills.rb adds the block that retires the copy the release sets aside.
+  moved_to_release = [
+    ["directory", "#{home}/.claude/skills/retro"],
+    ["remote_file", "#{home}/.claude/skills/retro/SKILL.md"],
+    ["remote_file", "#{home}/.claude/agents/session-retrospective.md"],
+  ]
+  raise "the pre-split fixture lost a retro row" unless
+    moved_to_release.all? { |kind, name| old.rows.any? { |k, n, _| k == kind && n == name } }
+  old.rows.reject! { |kind, name, _| moved_to_release.include?([kind, name]) }
+  old.rows << ["local_ruby_block", RETIRE_RETRO_COPY, {"block" => "guard-block"}]
   retired_method_metrics_script = "#{home}/.agents/skills/chief-of-staff/scripts/method-metrics.py"
   old.rows << ["file", retired_method_metrics_script, {"action" => [:delete]}]
   expected_profile_resources = %w[.agents .agents/profiles .claude .claude/agents .agents/codex-homes]
@@ -231,7 +262,7 @@ Dir.mktmpdir("distribution-graph-") do |home|
     (kind == "directory" && ["#{home}/.local", "#{home}/.local/share", deskstack_state, "#{deskstack_state}/bin"].include?(name)) ||
       (kind == "file" && name == "#{deskstack_state}/bin/deskstack-release") ||
       (kind == "execute" && name == "deskstack release") ||
-      (kind == "local_ruby_block" && name == "deskstack release: warn when the current release was kept") ||
+      (kind == "local_ruby_block" && [RELEASE_WARNING, RETIRE_RETRO_COPY].include?(name)) ||
       (kind == "link" && name == "#{home}/.claude/skills/chief-of-staff")
   end
   cloud.rows.each do |kind, name, _attributes|
@@ -255,9 +286,164 @@ Dir.mktmpdir("distribution-graph-") do |home|
     link = graph.rows.find { |kind, name, _| kind == "agents-skill-link" && name == "chief-of-staff" }
     raise "agents_skill_link chief-of-staff must stay out of the release link" unless
       link && link[2]["gate"] == ["test ! -L #{home}/.agents/skills/chief-of-staff"]
+    release_at = graph.rows.index { |kind, name, _| kind == "execute" && name == "deskstack release" }
+    retire_at = graph.rows.index { |kind, name, _| kind == "local_ruby_block" && name == RETIRE_RETRO_COPY }
+    raise "the retro copy must be retired after the release links retro" unless retire_at && retire_at > release_at
+    placed = graph.rows.select { |kind, name, attributes|
+      %w[remote_file file directory].include?(kind) && attributes["action"] != [:delete] &&
+        (name.start_with?("#{home}/.claude/skills/retro") || name == "#{home}/.claude/agents/session-retrospective.md") }
+    raise "setup still places retro or its agent: #{placed.map { |row| row[1] }}" unless placed.empty?
   end
   puts "Local resource declarations match the pre-split fixture (including every hook) plus the #{profiles.rows.size} worker-profile resources and explicit additions."
   puts "Cloud declares only instruction, skill and agent distribution."
+end
+
+# Plan-v2 step S5: a simulated converge of agents.rb and skills.rb in a temporary HOME. The release program runs
+# with the arguments the recipes compose, against a one-commit copy of a real deskstack tree's HEAD
+# (DESKSTACK_CHECKOUT, or the clone around COS_SKILL_DIR as in CI), and then the recipes' retire block runs.
+# ~/.claude/skills/retro/SKILL.md and ~/.claude/agents/session-retrospective.md must be links that resolve into
+# the current release and match the tree's HEAD byte for byte, and no set-aside copy may be a second retro skill.
+RETRO_LINKS = {
+  ".claude/skills/retro" => "skills/retro",
+  ".claude/agents/session-retrospective.md" => "agents/session-retrospective.md",
+}.freeze
+RETRO_FILES = {
+  ".claude/skills/retro/SKILL.md" => "skills/retro/SKILL.md",
+  ".claude/agents/session-retrospective.md" => "agents/session-retrospective.md",
+}.freeze
+GIT_ENV = {"GIT_CONFIG_GLOBAL" => File::NULL, "GIT_CONFIG_NOSYSTEM" => "1", "GIT_AUTHOR_NAME" => "fixture",
+           "GIT_AUTHOR_EMAIL" => "fixture@sample.example", "GIT_COMMITTER_NAME" => "fixture",
+           "GIT_COMMITTER_EMAIL" => "fixture@sample.example"}.freeze
+
+def run!(env, *argv, stdin_data: nil)
+  out, err, status = Open3.capture3(env, *argv, stdin_data: stdin_data, binmode: true)
+  raise "#{argv.first(3).join(' ')} exited #{status.exitstatus}: #{err.lines.last(3).join}" unless status.success?
+
+  out
+end
+
+# The problems of a converged HOME: what a host with this release would get wrong about retro and its agent.
+def retro_problems(home, checkout)
+  current = File.join(home, ".local/share/deskstack/current")
+  return ["no release is current"] unless File.symlink?(current)
+
+  release = File.realpath(current)
+  problems = RETRO_LINKS.filter_map do |dest, target|
+    path = File.join(home, dest)
+    "#{dest} is not a link to #{target} of the current release" unless
+      File.symlink?(path) && File.readlink(path) == File.join(current, target)
+  end
+  RETRO_FILES.each do |dest, source|
+    path = File.join(home, dest)
+    next problems << "#{dest} is missing" unless File.file?(path)
+
+    problems << "#{dest} resolves outside the current release" unless File.realpath(path) == File.join(release, source)
+    blob = run!(GIT_ENV, "git", "-C", checkout, "show", "HEAD:#{source}")
+    problems << "#{dest} differs from #{source} at deskstack HEAD" unless
+      Digest::SHA256.file(path).hexdigest == Digest::SHA256.hexdigest(blob)
+  end
+  copies = Dir.glob(File.join(home, ".claude/skills/retro.setup-*/SKILL.md"))
+  problems << "a set-aside copy is a second retro skill: #{copies.map { |p| File.basename(File.dirname(p)) }}" unless copies.empty?
+  problems
+end
+
+# One converge of agents.rb and skills.rb (default.rb's order) into home. retro_deploy replaces
+# skills/retro/DEPLOY in the copied tree. Returns the program's status and the graph.
+def retro_converge(checkout, tmp, home, retro_deploy: nil)
+  work = File.join(tmp, "work")
+  origin = File.join(tmp, "origin.git")
+  FileUtils.mkdir_p(work)
+  # A copy of HEAD's tree, not a clone: CI's deskstack checkout is shallow and cannot be pushed.
+  archive = run!(GIT_ENV, "git", "-C", checkout, "archive", "--format=tar", "HEAD")
+  run!({}, "tar", "-x", "-C", work, stdin_data: archive)
+  File.write(File.join(work, "skills/retro/DEPLOY"), retro_deploy) if retro_deploy
+  run!(GIT_ENV, "git", "-C", work, "init", "--quiet")
+  run!(GIT_ENV, "git", "-C", work, "add", "-A")
+  run!(GIT_ENV, "git", "-C", work, "commit", "--quiet", "--no-gpg-sign", "-m", "deskstack HEAD (test only)")
+  run!(GIT_ENV, "git", "init", "--quiet", "--bare", origin)
+  run!(GIT_ENV, "git", "-C", work, "push", "--quiet", origin, "HEAD:refs/heads/main")
+  sha = run!(GIT_ENV, "git", "-C", work, "rev-parse", "HEAD").strip
+
+  graph = Graph.new(home)
+  %w[agents skills].each do |name|
+    path = File.join(COOKBOOK, "#{name}.rb")
+    graph.evaluate(File.read(path), path)
+  end
+  executes = graph.rows.select { |kind, name, _| kind == "execute" && name == "deskstack release" }
+  raise "#{executes.size} release executes" unless executes.size == 1
+
+  prefix = 'py=$(command -v /opt/homebrew/bin/python3 || command -v python3) && exec "$py" '
+  command = executes[0][2]["command"][0]
+  raise "the release command does not start with the python prefix" unless command.start_with?(prefix)
+
+  program, *argv = Shellwords.split(command.delete_prefix(prefix))
+  FileUtils.mkdir_p(File.dirname(program))
+  File.write(program, graph.rows.find { |kind, name, _| kind == "file" && name == program }[2]["content"][0])
+  checks = File.join(tmp, "checks")
+  FileUtils.mkdir_p(checks)
+  required = argv.each_cons(2).select { |flag, _| flag == "--require" }.map(&:last)
+  runs = required.each_with_index.map { |name, index|
+    {"id" => index + 1, "name" => name, "status" => "completed", "conclusion" => "success",
+     "app" => {"slug" => "github-actions"}} }
+  File.write(File.join(checks, "#{sha}.json"), JSON.generate("total_count" => runs.size, "check_runs" => runs))
+  replace = {"--repo-url" => "file://#{origin}", "--checks-url" => "file://#{checks}/{sha}.json",
+             "--ruby" => RbConfig.ruby, "--site-dir" => ""}
+  argv = argv.each_with_index.map { |word, i| i.positive? && replace.key?(argv[i - 1]) ? replace[argv[i - 1]] : word }
+  status = JSON.parse(run!({"HOME" => home}, "python3", program, *argv).lines.last)
+  [status, graph, sha]
+end
+
+def setup_copies(home)
+  {".claude/skills/retro/SKILL.md" => "setup copy of the retro skill\n",
+   ".claude/agents/session-retrospective.md" => "setup copy of the agent\n"}.each do |path, text|
+    FileUtils.mkdir_p(File.dirname(File.join(home, path)))
+    File.write(File.join(home, path), text)
+  end
+end
+
+checkout = ENV["DESKSTACK_CHECKOUT"] || (ENV["COS_SKILL_DIR"] && File.expand_path("../..", ENV["COS_SKILL_DIR"]))
+raise "set DESKSTACK_CHECKOUT (or COS_SKILL_DIR) to a deskstack clone" unless
+  checkout && File.file?(File.join(checkout, "skills/retro/SKILL.md"))
+
+Dir.mktmpdir("retro-release-") do |tmp|
+  home = File.join(tmp, "home")
+  FileUtils.mkdir_p(home, mode: 0o700)
+  setup_copies(home)
+  status, graph, sha = retro_converge(checkout, File.join(tmp, "tree"), home)
+  raise "the release was not deployed: #{status['outcome']}: #{status['reason']}" unless status["outcome"] == "deployed"
+  before = retro_problems(home, checkout)
+  raise "negative control: the set-aside copy was not reported before the retire block ran: #{before}" unless
+    before.size == 1 && before[0].start_with?("a set-aside copy is a second retro skill")
+  graph.procs[["local_ruby_block", RETIRE_RETRO_COPY]]["block"].call
+  problems = retro_problems(home, checkout)
+  raise "retro after the simulated converge: #{problems.join('; ')}" unless problems.empty?
+  aside = Dir.glob(File.join(home, ".claude/agents/session-retrospective.md.setup-*"))
+  raise "the agent's setup copy was not set aside: #{aside}" unless
+    aside.size == 1 && File.read(aside[0]) == "setup copy of the agent\n"
+  # A second converge changes nothing and keeps retro served.
+  graph.procs[["local_ruby_block", RETIRE_RETRO_COPY]]["block"].call
+  raise "retro after a second retire" unless retro_problems(home, checkout).empty?
+  puts "retro: both paths serve release #{sha[0, 12]}, equal to deskstack HEAD; no second retro skill."
+
+  # Negative control: a served file that no longer matches deskstack HEAD.
+  served = File.realpath(File.join(home, ".claude/skills/retro/SKILL.md"))
+  File.chmod(0o644, served)
+  File.write(served, "stale\n", mode: "a")
+  stale = retro_problems(home, checkout)
+  raise "negative control: a stale served SKILL.md was not reported: #{stale}" unless
+    stale == [".claude/skills/retro/SKILL.md differs from skills/retro/SKILL.md at deskstack HEAD"]
+
+  # Negative control: a tree whose skills/retro/DEPLOY leaves the agent out serves no agent.
+  home = File.join(tmp, "home-missing-agent")
+  FileUtils.mkdir_p(home, mode: 0o700)
+  status, = retro_converge(checkout, File.join(tmp, "tree-missing-agent"), home, retro_deploy: "skills/retro/SKILL.md\n")
+  missing = retro_problems(home, checkout)
+  raise "negative control: an agent the release lacks was not reported: #{status['outcome']} #{missing}" unless
+    status["outcome"] == "kept" && missing.include?(".claude/agents/session-retrospective.md is missing")
+  puts "retro: negative controls (a set-aside copy before the retire block, a stale served file, " \
+       "a DEPLOY without the agent) are reported."
+ensure
+  Dir.glob("#{tmp}/**/*", File::FNM_DOTMATCH).each { |p| File.chmod(0o755, p) if File.directory?(p) && !File.symlink?(p) }
 end
 
 PSTACK_COOKBOOK = File.join(ROOT, "cookbooks/pstack")
