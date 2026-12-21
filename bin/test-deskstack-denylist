@@ -8,6 +8,10 @@
 #   fixtures       the exact literals each source yields, the plain form check_privacy.py reads, the
 #                  private --output file, and exit 1 with nothing on stdout whenever a source yields
 #                  nothing or cannot be read
+#   scans          which lines the written list makes a finding, by check_privacy.py's matching rule,
+#                  for the public skill names and the values of three characters or fewer. With a
+#                  deskstack checkout (DESKSTACK_CHECKOUT, or deskstack-main beside bin/ as in CI) the
+#                  same lines also go through deskstack's own tools/check_privacy.py.
 #
 # Usage: ruby bin/test-deskstack-denylist
 
@@ -58,6 +62,44 @@ REPOSITORIES = { "repositories" => [
   { "name" => "other", "uri" => "git@github.com:someone-else/other.git" },
   { "name" => "setup", "uri" => "git@github.com:sample-co/setup.git" },
 ] }.freeze
+
+# The terminal program the Chief of Staff skill drives and the skills its references and tests name.
+# deskstack carries that skill, so these names are public and must not be literals.
+DOCUMENTED_NAMES = %w[herdr herdr-core linear-resolve security-review session-search].freeze
+
+# A site.json whose Linear team key has three letters, as the owner's has.
+SHORT_SITE = SITE.merge("linear" => { "team_keys" => %w[SMP] }).freeze
+# Lines where a mark touches the three-letter key on the right, on the left, or on both sides.
+SHORT_FOUND = {
+  "issue key at the line start" => "SMP-12 codex review",
+  "issue key after a space" => "see SMP-12 for the plan",
+  "regex alternative" => 'r"review\b|SMP-\d+\s+"',
+  "quoted in JSON" => '"team_keys": ["SMP"]',
+  "mark on the left only" => "team_key=SMP",
+  "other letter case" => "smp-7",
+  "Japanese bracket on the left only" => "課題は（SMP 12）です",
+}.freeze
+# Lines that hold the key's letters only inside a word. "_" is a word character.
+SHORT_NOT_FOUND = {
+  "inside a hash placeholder" => "group cos-workers-<hasmp12> name",
+  "start of a word" => "SMP12 is a model name",
+  "middle of a word" => "aSMPb",
+  "inside an identifier" => "SAMPLE_SMP_ID",
+}.freeze
+
+# deskstack's own checker, when a deskstack checkout is at hand. CI checks deskstack main out beside bin/.
+CHECK_PRIVACY = File.join(ENV.fetch("DESKSTACK_CHECKOUT", File.join(ROOT, "deskstack-main")), "tools/check_privacy.py")
+
+# check_privacy.py's deny-list rule (denylist() and scan_text() in tools/check_privacy.py): each line of
+# the list, stripped, is a literal unless it is empty or starts with "#", and a text line is a finding
+# when it holds a literal, letter case ignored.
+def privacy_literals(list)
+  list.lines.map(&:strip).reject { |literal| literal.empty? || literal.start_with?("#") }
+end
+
+def finds?(list, line)
+  privacy_literals(list).any? { |literal| line.downcase.include?(literal.downcase) }
+end
 
 # A chief-of-staff-skill.rb in the real recipe's shape, with mitamae resources and site.json from a Hash.
 def recipe(site: SITE, site_md: SITE_MD, skills_site: SKILLS_SITE, site_json: nil)
@@ -233,5 +275,87 @@ class DenylistTest < Minitest::Test
   def test_refuses_when_no_repository_is_setup
     repositories = { "repositories" => [REPOSITORIES["repositories"].first] }
     with_fixture(repositories: repositories) { |root| assert_refused(root, "source github-login yields no literal") }
+  end
+
+  def skills_site_of(names)
+    "| Skill | Class | Events | Desc | Note |\n|---|---|---|---|---|\n" +
+      names.map { |name| "| #{name} | owner | - | 0123456789ab | - |\n" }.join
+  end
+
+  def test_names_the_chief_of_staff_skill_uses_are_not_literals
+    with_fixture(recipe_text: recipe(skills_site: skills_site_of(DOCUMENTED_NAMES + %w[sample-owner-skill]))) do |root|
+      out, err, code = run_bin("--root", root, "--kinds")
+      assert_equal 0, code, err
+      assert_equal %w[sample-owner-skill], by_kind(out)["skill"]
+      plain, = run_bin("--root", root)
+      DOCUMENTED_NAMES.each { |name| refute finds?(plain, "drives the #{name} terminal"), name }
+      assert finds?(plain, "the sample-owner-skill skill")
+    end
+  end
+
+  def test_a_short_value_is_found_where_a_mark_touches_it
+    with_fixture(recipe_text: recipe(site: SHORT_SITE)) do |root|
+      list, err, code = run_bin("--root", root)
+      assert_equal 0, code, err
+      SHORT_FOUND.each { |name, line| assert finds?(list, line), name }
+    end
+  end
+
+  def test_a_short_value_inside_a_word_is_not_found
+    with_fixture(recipe_text: recipe(site: SHORT_SITE)) do |root|
+      list, err, code = run_bin("--root", root)
+      assert_equal 0, code, err
+      SHORT_NOT_FOUND.each { |name, line| refute finds?(list, line), name }
+    end
+  end
+
+  def test_a_longer_value_is_still_found_inside_a_word
+    with_fixture do |root|
+      list, = run_bin("--root", root)
+      assert finds?(list, "xSMPLx")
+      assert finds?(list, "prefix-sample-session2")
+    end
+  end
+
+  # check_privacy.py drops a literal that starts with "#" and strips spaces, and the CI job fails when the
+  # literal count it reports differs from the list's line count.
+  def test_check_privacy_reads_every_line_as_written
+    with_fixture(recipe_text: recipe(site: SHORT_SITE)) do |root|
+      list, = run_bin("--root", root)
+      assert_equal list.lines.map(&:chomp), privacy_literals(list)
+    end
+  end
+
+  # The rule above, checked against deskstack's own checker on the same lines.
+  def test_deskstack_check_privacy_agrees
+    skip "no deskstack checkout at #{CHECK_PRIVACY}; set DESKSTACK_CHECKOUT" unless File.file?(CHECK_PRIVACY)
+
+    skills = skills_site_of(DOCUMENTED_NAMES + %w[sample-owner-skill])
+    with_fixture(recipe_text: recipe(site: SHORT_SITE, skills_site: skills)) do |root|
+      list, = run_bin("--root", root)
+      expected = SHORT_FOUND.values.to_h { |line| [line, true] }
+                            .merge(SHORT_NOT_FOUND.values.to_h { |line| [line, false] })
+                            .merge(DOCUMENTED_NAMES.to_h { |name| ["drives the #{name} terminal", false] })
+                            .merge("the sample-owner-skill skill" => true)
+      assert_equal expected, check_privacy_verdicts(list, expected.keys)
+    end
+  end
+
+  # {line => finding?} from deskstack's check_privacy.py, each line in its own file under --root.
+  def check_privacy_verdicts(list, lines)
+    Dir.mktmpdir("deskstack-denylist-scan-") do |dir|
+      list_path = File.join(dir, "denylist.txt")
+      File.write(list_path, list)
+      tree = File.join(dir, "tree")
+      Dir.mkdir(tree)
+      lines.each_with_index { |line, i| File.write(File.join(tree, "#{i}.txt"), "#{line}\n") }
+      out, err, status = Open3.capture3({ "DESKSTACK_PRIVATE_DENYLIST" => list_path },
+                                        "python3", CHECK_PRIVACY, "--root", tree)
+      assert_includes [0, 1], status.exitstatus, err
+      assert_match(/; denylist terms: #{list.lines.length}$/, err)
+      assert(out.lines.all? { |finding| finding.include?(": denylist term #") }, out)
+      hits = out.lines.map { |finding| finding[/\A(\d+)\.txt:/, 1].to_i }
+      lines.each_with_index.to_h { |line, i| [line, hits.include?(i)] }
+    end
   end
 end
