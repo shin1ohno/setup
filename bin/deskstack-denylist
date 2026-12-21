@@ -116,6 +116,11 @@ module DeskstackDenylist
     end
 
     def agents_skill_link(_name); end
+
+    # The release recipe the skill recipe includes (deskstack-release.rb) renders no site file.
+    def include_recipe(_path); end
+
+    def local_ruby_block(_name); end
   end
 
   module_function
