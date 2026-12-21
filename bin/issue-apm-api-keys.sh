@@ -61,6 +61,19 @@ if [[ $# -eq 1 && ( "$1" == -h || "$1" == --help ) ]]; then
   exit 0
 fi
 
+for tool in aws curl jq; do
+    command -v "${tool}" >/dev/null 2>&1 || { echo "[issue-apm-api-keys] ERROR: ${tool} is required" >&2; exit 1; }
+done
+
+require_admin_profile_before_minting() {
+    echo "[issue-apm-api-keys] checking AWS profile ${AWS_PROFILE}"
+    aws sts get-caller-identity --profile "${AWS_PROFILE}" --region "${AWS_REGION}" >/dev/null || {
+        echo "[issue-apm-api-keys] ERROR: AWS profile ${AWS_PROFILE} is not usable (aws login / aws configure first)." >&2
+        exit 1
+    }
+}
+require_admin_profile_before_minting
+
 fetch_ssm() {
     local param_path="$1"
     aws ssm get-parameter \
@@ -72,13 +85,13 @@ fetch_ssm() {
         --region "${AWS_REGION}"
 }
 
-put_ssm() {
+store_secret_from_stdin() {
     local param_path="$1"
     local value="$2"
-    aws ssm put-parameter \
+    printf '%s' "${value}" | aws ssm put-parameter \
         --name "${param_path}" \
         --type SecureString \
-        --value "${value}" \
+        --value file:///dev/stdin \
         --overwrite \
         --profile "${AWS_PROFILE}" \
         --region "${AWS_REGION}" \
@@ -87,6 +100,10 @@ put_ssm() {
 
 echo "[issue-apm-api-keys] fetching elastic password from SSM"
 ELASTIC_PW=$(fetch_ssm "${ELASTIC_PASSWORD_PARAM}")
+
+elastic_basic_auth_header_on_stdin() {
+    printf 'Authorization: Basic %s\n' "$(printf 'elastic:%s' "${ELASTIC_PW}" | base64 | tr -d '\n')"
+}
 
 issue_new_key_and_store_it() {
     local svc="$1" body resp id encoded tier
@@ -97,7 +114,7 @@ issue_new_key_and_store_it() {
         --argjson rd "${APM_EVENT_WRITE_ROLE_DESCRIPTOR}" \
         '{name: $name, role_descriptors: $rd}')
 
-    resp=$(curl -fsSk -u "elastic:${ELASTIC_PW}" \
+    resp=$(elastic_basic_auth_header_on_stdin | curl -fsSk -H @- \
         -X POST "${ES_URL}/_security/api_key" \
         -H 'Content-Type: application/json' \
         -d "${body}")
@@ -112,7 +129,11 @@ issue_new_key_and_store_it() {
     fi
 
     echo "[issue-apm-api-keys]   id=${id}"
-    tier=$(put_ssm "${SSM_API_KEY_PREFIX}/${svc}" "${encoded}")
+    if ! tier=$(store_secret_from_stdin "${SSM_API_KEY_PREFIX}/${svc}" "${encoded}"); then
+        echo "[issue-apm-api-keys] FAILED to store the key for ${svc}; key ${id} is valid but recorded nowhere. Invalidate it:" >&2
+        echo "  curl -sk -u elastic:<pw> -X DELETE ${ES_URL}/_security/api_key -H 'Content-Type: application/json' -d '{\"ids\":[\"${id}\"]}'" >&2
+        exit 1
+    fi
     echo "[issue-apm-api-keys]   SSM put at ${SSM_API_KEY_PREFIX}/${svc} (tier=${tier})"
 }
 
@@ -120,7 +141,7 @@ for svc in "${SERVICES[@]}"; do
     issue_new_key_and_store_it "${svc}"
 done
 
-echo "[issue-apm-api-keys] all 5 keys issued + persisted"
+echo "[issue-apm-api-keys] all ${#SERVICES[@]} keys issued + persisted"
 echo "[issue-apm-api-keys] verify:"
 echo "  for svc in ${SERVICES[*]}; do"
 echo "    aws ssm get-parameter --region ${AWS_REGION} --profile ${AWS_PROFILE} \\"
