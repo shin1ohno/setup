@@ -687,9 +687,25 @@ jobs:
       run: |
         bash --version | head -1
         bash test/bin/check-comment-only-diff.sh
-        if [ "$EVENT" = pull_request ] && [[ "$HEAD_REF" == fix/no-comments-* ]]; then
-          ./bin/check-comment-only-diff --base 'HEAD^1'
-        fi
+        [ "$EVENT" = pull_request ] || exit 0
+        case "$HEAD_REF" in
+          fix/no-comments-*)
+            ./bin/check-comment-only-diff --base 'HEAD^1'
+            ;;
+          refactor/no-comments-*)
+            # The PR replaces code first and deletes comments in its last
+            # commit, so only that commit is proven: the PR head (HEAD^2 of
+            # the merge checkout) against its parent, in a worktree of the
+            # head so that main's newer commits stay out of the diff.
+            pr_head=$(git rev-parse --verify 'HEAD^2^{commit}') || { echo "HEAD is not GitHub's merge commit"; exit 1; }
+            git fetch --no-tags --depth=2 origin "$pr_head"
+            git worktree add --detach "$RUNNER_TEMP/pr-head" "$pr_head"
+            status=0
+            (cd "$RUNNER_TEMP/pr-head" && "$GITHUB_WORKSPACE/bin/check-comment-only-diff" --base 'HEAD^1') || status=$?
+            git worktree remove --force "$RUNNER_TEMP/pr-head"
+            exit "$status"
+            ;;
+        esac
 
     - name: Fleet resolver v0 and file_sd render (SH1-487 T7-T10, T12, T14)
       run: |
