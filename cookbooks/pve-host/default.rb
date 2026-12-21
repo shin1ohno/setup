@@ -415,3 +415,11 @@ tun_ctids.each do |vmid|
     action :nothing
   end
 end
+
+# ------------------------------------------------------------------------
+# GPU power: pin idle amdgpu GPUs to the lowest DPM level
+# ------------------------------------------------------------------------
+# A headless hypervisor's GPUs only drive a console for boot trouble, yet
+# under the kernel's `auto` level they clock up and add heat. The cookbook
+# acts on amdgpu cards only, so it is inert on a PVE host without one.
+include_cookbook "amdgpu-dpm"
