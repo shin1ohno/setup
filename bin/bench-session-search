@@ -62,7 +62,7 @@ def keep_pycache_out_of_the_memory_mcp_manifest_unit():
     sys.dont_write_bytecode = True
 
 
-keep_pycache_out_of_the_memory_mcp_manifest_unit()  # keep __pycache__ out of the MANIFEST unit
+keep_pycache_out_of_the_memory_mcp_manifest_unit()
 
 import sessions_search as ss  # noqa: E402
 
@@ -82,7 +82,6 @@ JA = ("検索 設定 障害 認証 再起動 監視 証明書 移行 削除 変�
       "通知 予定 会議 資料 顧客 売上 指標 施策 効果 比較 推定 実測 改善 対応 運用 構成 境界").split()
 WORDS = EN + JA
 ZIPF_EXPONENT = 0.9
-# Zipf-like weights so some terms are common and some rare, as in real text.
 ZIPF_WEIGHTS = [1.0 / (i + 1) ** ZIPF_EXPONENT for i in range(len(WORDS))]
 HOSTS = ["pro-dev", "mini", "neo"]
 QUERIES = ["worktree", "検索", "timeout 再起動", "kuromoji", "証明書 renew", "cookbook deploy",
@@ -144,7 +143,7 @@ def create_indices(base):
         with open(os.path.join(INDICES, f"{name}.json")) as fh:
             body = json.load(fh)
         body["settings"]["number_of_replicas"] = 0
-        body["settings"]["refresh_interval"] = BULK_LOAD_REFRESH_INTERVAL  # bulk load; restored below
+        body["settings"]["refresh_interval"] = BULK_LOAD_REFRESH_INTERVAL
         st, resp = es_call(base, "PUT", f"/{name}", body)
         if st != 200:
             sys.exit(f"create {name}: {st} {resp}")
@@ -174,7 +173,7 @@ def load(base, n_sessions, n_messages, seed):
         pdir = "-home-dev-proj%d" % (si % 40)
         sk = session_key(host, pdir, sid)
         cwd = rng.choice(cwds)
-        interactive = rng.random() < INTERACTIVE_SESSION_SHARE  # 48 of 209 main sessions are interactive (§3.1)
+        interactive = rng.random() < INTERACTIVE_SESSION_SHARE
         start = now - timedelta(days=rng.uniform(0, 365))
         end = start + timedelta(minutes=rng.uniform(1, 600))
         sess_lines.append(json.dumps({"index": {"_id": sk}}))
@@ -189,7 +188,7 @@ def load(base, n_sessions, n_messages, seed):
             "archive_complete": True, "archive_generation": 0, "redact_version": "r1",
             "parser_version": "p1"}, ensure_ascii=False))
         for mi in range(cnt):
-            has_text = rng.random() < TEXT_MESSAGE_SHARE  # 7,284 of 75,351 docs carry text (§3.1)
+            has_text = rng.random() < TEXT_MESSAGE_SHARE
             doc = {
                 "session_key": sk, "session_id": sid, "host": host, "cwd": cwd,
                 "interactive": interactive, "uuid": str(uuid.UUID(int=rng.getrandbits(128))),
@@ -254,7 +253,6 @@ def bench(base, runs):
         results.setdefault(label, []).append(int(resp.get("took", 0)))
         return resp
 
-    # warm-up: one pass not recorded
     warm_up_without_recording(base)
     hits_per_query = {}
     for _ in range(runs):
@@ -275,7 +273,6 @@ def bench(base, runs):
             if dkeys:
                 timed("hit count (deep, 50 sessions)", "POST", "/memory-session-message/_search",
                       ss.hit_count_body(dreq, dkeys))
-                # mget has no `took`; time it on the wall clock instead
                 results.setdefault("mget 50 sessions (wall ms)", []).append(mget_wall_clock_ms(base, dkeys))
                 timed("preview highlight (1 session)", "POST", "/memory-session-message/_search",
                       ss.preview_match_body(dkeys[0], q))
@@ -304,7 +301,6 @@ def main():
     ap.add_argument("--skip-load", action="store_true")
     a = ap.parse_args()
     u = urllib.parse.urlparse(a.es)
-    # Scratch only: loopback, and never the service port.
     refuse_unless_loopback_scratch_port(u)
     st, info = es_call(a.es, "GET", "/")
     if st != 200 or info.get("cluster_name") != "bench-session-search":

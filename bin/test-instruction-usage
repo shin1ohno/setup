@@ -105,8 +105,6 @@ class BySourceTest(unittest.TestCase):
                       dict(role="user", content="Read your brief at /x/brief-1.md")],
             usage=dict(input_tokens=5, cache_creation_input_tokens=1000, cache_read_input_tokens=2000))
         rows, result = self.rows(lines)
-        # Expected values follow the design's ratios, not the code: base 0.306,
-        # profiles 0.416, the user CLAUDE.md /context reading 4193/10048.
         self.assertEqual(rows["Base system prompt (Claude Code)"], round(1000 * self.DESIGN_BASE_RATIO))
         self.assertEqual(rows["Agent definition body / appended profile"], round(1000 * self.DESIGN_PROFILE_RATIO))
         self.assertEqual(rows["~/.claude/CLAUDE.md"], round(len("Contents of /home/u/.claude/CLAUDE.md (user):\n" + "c" * 1999 + "\n") * self.CONTEXT_READING_USER_CLAUDE_MD_RATIO))
@@ -116,7 +114,6 @@ class BySourceTest(unittest.TestCase):
         self.assertGreater(rows["MCP tool schemas (inline)"], 0)
         self.assertEqual(rows["Prompt / brief pointer"], round(len("Read your brief at /x/brief-1.md") * 0.416))
         self.assertEqual(rows["Agent listing"], 0)
-        # The exact total is the first call only (the second usage is ignored).
         self.assertEqual(result["exact_first_call_total"], self.FIRST_CALL_TOTAL,
                          "the second assistant usage in the transcript must be ignored")
         self.assertEqual(result["residual"], self.FIRST_CALL_TOTAL - sum(rows.values()))

@@ -23,7 +23,6 @@ REPO = Path(__file__).resolve().parent.parent
 
 
 def evaluate_cookbook_recording_files_and_profiles(root):
-    # Evaluate the real cookbook, recording only file/profile resources.
     capture_only_dsl = r'''
 require 'json'
 class Resource
@@ -86,10 +85,8 @@ def migration_test(root):
                '. "$1"; printf "%s:%s" "$CURRENT" "${STALE:-absent}"',
                '_', str(profile)]
     assert subprocess.check_output(command, env=env, text=True) == '1:1'
-    # Make both files older than the cache, then remove only the stale entry.
     age_before_the_cache(current, stale)
     stale.unlink()
-    # Model a directory-entry change after an otherwise unchanged bundle.
     change_directory_entry_after_unchanged_bundle(profile_dir)
     assert subprocess.check_output(command, env=env, text=True) == '1:absent'
     assert 'STALE=1' not in bundle.read_text()
@@ -174,8 +171,6 @@ bindkey '^Xr' redisplay
     finally:
         os.kill(pid, signal.SIGKILL)
         close_master_so_a_macos_pty_child_can_exit(fd)
-        # Close the master before reaping: a macOS PTY child may otherwise
-        # remain in exit while its terminal output cannot drain.
         reap_within(pid, 3)
 
 

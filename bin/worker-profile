@@ -37,22 +37,14 @@ FLOOR_SOURCES = ROOT / "cookbooks/claude-code/files/worker-floor"
 FLOOR_TOOLS = "Bash,Read,Edit,Write,Skill,ToolSearch"
 TERMINAL_ROUTES = ("hc", "herdr1")
 WORKER_PROFILES_RECIPE = "claude-code::worker-profiles"
-# Deployed by cookbooks/claude-code/worker-profiles.rb.
 CLAUDE_PROFILES = Path.home() / ".agents/profiles"
 CODEX_HOMES = Path.home() / ".agents/codex-homes"
 PROFILES = ("common", "dev", "cos", "writing")
 CAP = 32768
 MODELS_CACHE_READ_LIMIT = 4 * 1024 * 1024
-# Launch routes a plan can be prepared for (profiles.md "Profile launch per route").
 ROUTES = ("hc", "agent", "herdr1")
-# Harness/route pairs the pro-dev canary observed with only the profile's layers,
-# login, model and effort (2026-11-08/09, docs/runbook/worker-instruction-profiles.md).
-# Every other pair stays not launch-ready until a canary observes it.
 PROFILE_CANARIED = {("claude", "hc"), ("claude", "agent"), ("codex", "hc"),
             ("claude", "herdr1"), ("codex", "herdr1")}
-# Harness/route pairs a kit canary (bin/kit-canary, design S7) observed with the
-# floor and the chosen kits present and an unchosen kit absent. A composed plan
-# for any other pair is not launch-ready. Add a pair only with its canary log.
 KIT_CANARIED = set()
 
 
@@ -106,8 +98,6 @@ def catalog_supports(path, model, effort):
     spec = importlib.util.spec_from_file_location('cos_catalog_evidence', evidence_path)
     evidence = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(evidence)
-    # 4 MiB: a real ~/.codex/models_cache.json passed 1 MiB. The plan records
-    # the sha256 of exactly these bytes, which placement checks again.
     raw = evidence.read_regular(path, limit=MODELS_CACHE_READ_LIMIT)
     catalog = json.loads(raw)
     for item in catalog["models"]:
@@ -280,8 +270,6 @@ def prepare_agy(args):
     evidence = agy.catalog(args.catalog, args.model, args.effort)
     kit_plan, kit_text = {}, None
     if composed_request(args):
-        # agy has no per-launch rules option: ~/.gemini/AGENTS.md is the floor
-        # (antigravity-cli), and the kits are pulled from kits.md.
         kits = load_kits(args.kits_table)
         chosen = select_kits(kits, args.events, args.task_kind, args.scope, pairs(args.kits))
         kit_text = compose(args.sources, 'codex', chosen, kits, with_floor=floor_in_kit_file('agy', args.route))
@@ -314,9 +302,6 @@ def prepare(args):
         kits = load_kits(args.kits_table)
         chosen = select_kits(kits, args.events, args.task_kind, args.scope, pairs(args.kits))
         terminal = floor_in_kit_file(args.harness, args.route)
-        # Claude on a terminal route pushes floor + kits in one append file; the
-        # Agent route (profile-floor carries the floor) and Codex (the worker
-        # home's AGENTS.md is the floor) get the kits only.
         data = compose(args.sources, args.harness, chosen, kits, with_floor=terminal)
     else:
         data = render(args.sources, args.harness, args.profile)
@@ -337,9 +322,6 @@ def prepare(args):
     env_unset = ["CLAUDE_CODE_EFFORT_LEVEL"]
     extra = {}
     if args.harness == "codex":
-        # The fixed per-profile home: AGENTS.md is the profile, auth.json links
-        # to the shared file store. Only AGENTS.md is read; nothing is written
-        # and auth.json is never opened.
         worker_home = args.codex_homes / ("worker" if composed else args.profile)
         if not worker_home.is_absolute() or worker_home.is_symlink() or not worker_home.is_dir():
             raise ValueError(f"Codex home is not deployed at {worker_home}; apply {WORKER_PROFILES_RECIPE}")
@@ -359,7 +341,6 @@ def prepare(args):
                 "-c", "model_reasoning_effort=" + toml_string(args.effort),
                 "-c", "project_doc_max_bytes=0"]
         if composed:
-            # The kits reach the developer message (codex debug prompt-input, design section 6).
             argv += ["-c", "developer_instructions=" + toml_string(data.decode("utf-8"))]
             extra.update(kit_fields(chosen, kits, data, "push", None))
         extra["codex_home"] = str(worker_home)
@@ -368,8 +349,6 @@ def prepare(args):
                      native_executable_stat=installed['native_executable_stat'], installed_codex=installed,
                      catalog_path=str(args.catalog), catalog_sha256=catalog_digest)
     elif composed and args.route == "agent":
-        # The Agent tool takes no argv: the worker is the profile-floor agent and
-        # pulls kits.md, which the trigger index names (skill_triggers.py line --kits).
         profile = directory / "kits.md"
         extra.update(kit_fields(chosen, kits, data, "pull", str(profile)), subagent_type="profile-floor")
         argv = ["claude", "--model", args.model, "--effort", args.effort]
@@ -382,8 +361,6 @@ def prepare(args):
             if not profile.is_absolute():
                 raise ValueError("Claude profile path must be absolute")
             deployed(profile, data, "Claude profile")
-        # Drops memory files, rules and their imports (SH1-69); the profile is
-        # appended so the built-in system prompt stays.
         env_set["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] = "1"
         config_home = Path(os.environ.get('CLAUDE_CONFIG_DIR') or (Path.home() / '.claude'))
         if not config_home.is_absolute() or os.path.normpath(str(config_home)) != str(config_home):
@@ -393,9 +370,6 @@ def prepare(args):
         argv = ["claude", "--model", args.model, "--effort", args.effort,
                 "--append-system-prompt-file", str(profile), '--session-id', extra['native_session_id']]
         if args.route in TERMINAL_ROUTES:
-            # S1: a terminal worker always runs under the worker floor. `--tools`
-            # is variadic, so the suffix goes after the prompt: tasks.py attempt
-            # makes it the attempt's launch suffix and refuses a plan without it.
             tools = FLOOR_TOOLS + (",Agent" if composed and "delegation" in dict(chosen) else "")
             extra["worker_floor"] = worker_floor(args.floor, tools)
     ready, note = kit_readiness(args.harness, args.route) if composed else readiness(args.harness, args.route)
@@ -487,7 +461,6 @@ def main():
                           kits_sha=hashlib.sha256(data).hexdigest())
         elif args.command == "render":
             data = render(args.sources, args.harness, args.profile)
-            # Exclusive creation prevents overwriting the controller's profile.
             write_new_file_never_overwrite(args.output, data)
             result = dict(file=str(args.output), bytes=len(data))
         else:

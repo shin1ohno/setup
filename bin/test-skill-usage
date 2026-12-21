@@ -95,7 +95,7 @@ class SkillUsageTest(unittest.TestCase):
     def test_sessions_count_once_and_kinds_are_recorded(self):
         rows, _ = self.run_tool()
         used = rows["shared-used"]
-        self.assertEqual(used["sessions"], 2, "one Claude session and one Codex rollout")  # one Claude session, one Codex rollout
+        self.assertEqual(used["sessions"], 2, "one Claude session and one Codex rollout")
         self.assertEqual(used["last_used"], "2026-11-30")
         self.assertEqual(used["kinds"], "codex-read,tool")
         self.assertEqual(rows["plug:pcmd"]["kinds"], "slash")

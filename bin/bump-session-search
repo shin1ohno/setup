@@ -88,7 +88,6 @@ def main():
         git("checkout", "-b", "chore/session-search-" + (args.engine_off or pin[:12]), "origin/main")
         if pinfile.read_text().strip() != old or rustfile.read_text() != original:
             parser.error("origin/main advanced; rerun from the new clean review branch")
-    # Both reviewed files enter one commit. Restore them on a failed commit.
     commit_both_reviewed_files_or_restore(pinfile, rustfile, pin, manifest, title, old, original)
     print("Compare: https://github.com/shin1ohno/session-search/compare/" + old + "..." + pin)
     print("Commit: " + git("rev-parse", "HEAD"))

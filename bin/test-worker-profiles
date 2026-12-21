@@ -49,8 +49,6 @@ if not (SKILL / 'scripts/tasks.py').is_file():
 os.environ['COS_SKILL_DIR'] = str(SKILL)
 SCRIPTS = SKILL / 'scripts'
 
-# A converged host has the skill's site files (chief-of-staff-skill.rb); placement reads the repository root
-# and the setup checkout from them. Point this process and its commands at the fixture site.
 sys.path.insert(0, str(SCRIPTS))
 from test_site import FIXTURE_SITE, use_fixture_site  # noqa: E402
 # The fixture site (the skill's test_site.py) names the repository root and the setup checkout; the placement
@@ -104,8 +102,6 @@ class ProfileTest(unittest.TestCase):
             ["ruby", "-rrbconfig", "-e", "puts RbConfig.ruby"], text=True).strip()
 
     def test_recipe_config_inherits_real_generated_permission_values(self):
-        # Evaluate the real recipe with a capture-only resource DSL. Its real
-        # policy generator runs; no resource is applied and no real home is read.
         capture_only_recipe_evaluator = self.root / "capture.rb"
         capture_only_recipe_evaluator.write_text('''require "json"
 require "ostruct"
@@ -142,8 +138,6 @@ puts JSON.generate(capture.configs)
 ''')
         recipe = BIN.parent / "cookbooks/claude-code/worker-profiles.rb"
         generator = BIN.parent / "cookbooks/codex-cli/files/generate_config.sh"
-        # Resolve outside the private HOME so a version-manager shim does not
-        # mistake this fixture for a new, untrusted user configuration.
         ruby = self.ruby_resolved_outside_the_fixture_home()
         home = self.root / "home"
         (home / ".codex").mkdir(parents=True, exist_ok=True)
@@ -165,7 +159,7 @@ puts JSON.generate(capture.configs)
             self.assertEqual(set(expected), {"approval_policy", "sandbox_mode"})
             configs = json.loads(subprocess.check_output(
                 [ruby, str(capture_only_recipe_evaluator), str(home), str(recipe)], env=env, text=True))
-            self.assertEqual(len(configs), 5, "four profile homes and the worker home")  # four profile homes and the worker home
+            self.assertEqual(len(configs), 5, "four profile homes and the worker home")
             for config in configs.values():
                 actual = tomllib.loads(config)
                 for key in ("approval_policy", "sandbox_mode"):
@@ -322,8 +316,6 @@ puts JSON.generate(capture.configs)
                                          '--catalog', str(catalog), '--effort', 'low').returncode, 0)
         self.assertFalse(invalid.exists())
 
-    # cookbooks/codex-cli/files/generate_config.sh output at f7fe2ec for the ordinary HOME,
-    # preamble and MCP-stub fixture below, with the HOME path replaced by {HOME}.
     F7FE2EC_MAIN_CONFIG = 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n\nmodel = "fixture-model"\n[model_providers.fixture]\nname = "Fixture"\n\n[skills]\nmax_context_tokens = 8000\n\n[projects."{HOME}"]\ntrust_level = "trusted"\n\n[projects."{HOME}/ManagedProjects/alpha"]\ntrust_level = "trusted"\n\n[projects."{HOME}/ManagedProjects/beta"]\ntrust_level = "trusted"\n\n[mcp_servers.fixture]\ncommand = "/usr/bin/true"\nargs = ["--stub"]\n\n'
 
     def test_full_main_config_output_keeps_current_fixture_bytes(self):
@@ -344,7 +336,6 @@ puts JSON.generate(capture.configs)
                          "generate_config.sh must keep its f7fe2ec output for this HOME, preamble and MCP stub")
         project_only = subprocess.check_output(['bash', str(generator), '--project-trust'], env=env, text=True, timeout=60)
         self.assertEqual(set(tomllib.loads(project_only)['projects']), set(tomllib.loads(output.read_text())['projects']))
-        # Awkward directory names keep valid TOML and the intended set.
         awkward = home / 'ManagedProjects' / 'quote" slash\\ tab\t'
         awkward.mkdir()
         subprocess.run(['bash', str(generator), str(servers), str(output)], env=env, check=True,
@@ -412,7 +403,6 @@ puts JSON.generate(capture.configs)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('stat changed', result.stderr)
         self.assertFalse(changed.exists())
-        # The frozen launch recheck also requires the knob; a plan without it is not agy's default.
         agy = runpy.run_path(str(SCRIPTS / 'agy.py'))
         task = {'id': '0123456789abcdef', 'cwd': str(self.root), 'origin': {'receipt_sha256': 'b' * 64}}
         stripped = dict(plan, env_set={}, task_id=task['id'], owner_epoch='a' * 64, origin_receipt_sha256='b' * 64)
@@ -454,7 +444,6 @@ puts JSON.generate(capture.configs)
             self.assertIn(name, plan["env_unset"])
         self.assertFalse(plan["launch_ready"])
         self.assertIsNone(plan["observed_model"])
-        # The plan neither creates a per-task home nor touches credentials.
         self.assertEqual(sorted(path.name for path in destination.iterdir()), ["launch-plan.json"],
                          "the plan creates no per-task home")
         self.assertEqual(sorted(path.name for path in home.iterdir()), ["AGENTS.md", "config.toml"],
@@ -465,7 +454,6 @@ puts JSON.generate(capture.configs)
         self.assertEqual(manifest["plan_file"], str(destination / "launch-plan.json"))
 
     def test_codex_catalog_over_one_mib_is_accepted_and_over_four_mib_refused(self):
-        # TC18 (b): a real ~/.codex/models_cache.json passes 1 MiB; the bound is 4 MiB.
         _, homes = self.deploy_fixture()
         def padded(name, size):
             document = {"models": [{"slug": "m", "supported_reasoning_levels": [{"effort": "medium"}]}],
@@ -521,7 +509,6 @@ puts JSON.generate(capture.configs)
         setup = self.home / SETUP_CHECKOUT
         setup.mkdir()
         subprocess.run(['git', 'init', '-q', str(setup)], check=True)
-        # The worker floor: deployed, and its setup source for verify_floor_options.
         self.install_worker_floor_and_its_setup_source(setup)
         sources = setup / 'cookbooks/claude-code/files/instructions/generated'
         sources.mkdir(parents=True)
@@ -591,7 +578,6 @@ puts JSON.generate(capture.configs)
         setup = self.home / SETUP_CHECKOUT
         setup.mkdir()
         subprocess.run(['git', 'init', '-q', str(setup)], check=True)
-        # The worker floor: deployed, and its setup source for verify_floor_options.
         self.install_worker_floor_and_its_setup_source(setup)
         sources = setup / 'cookbooks/claude-code/files/instructions/generated'
         sources.mkdir(parents=True)
@@ -774,7 +760,6 @@ puts JSON.generate(capture.configs)
                              '--model', 'sonnet', '--effort', 'medium', '--append-system-prompt-file',
                              str(profiles / 'dev.claude.md'), '--session-id',
                              json.loads(claude_file.read_text())['native_session_id'], 'fixture task',
-                             # S1: the plan's worker floor follows the prompt as the launch suffix.
                              *worker_floor_launch_suffix_after_the_prompt]
             def native(argv, **kwargs):
                 args = argv[3:] if argv and argv[0] == 'herdr' else []
@@ -991,7 +976,6 @@ puts JSON.generate(capture.configs)
     def test_launch_ready_only_for_canaried_harness_route_pairs(self):
         self.deploy_fixture()
         catalog = self.codex_catalog("m")
-        # The 2026-11-08/09 pro-dev canaries passed these five pairs.
         ready_after_the_2026_11_08_09_pro_dev_canaries = {("claude", "hc"): True, ("claude", "agent"): True, ("claude", "herdr1"): True,
                     ("codex", "hc"): True, ("codex", "agent"): False, ("codex", "herdr1"): True,
                     ("claude", None): False, ("codex", None): False}
@@ -1025,7 +1009,6 @@ puts JSON.generate(capture.configs)
         self.assertIn("differs", result.stderr)
         self.assertFalse((self.root / "c2").exists())
 
-    # --- S1 (SH1-608): the worker floor on every Claude terminal plan ----------
 
     def test_claude_terminal_plans_carry_the_deployed_worker_floor(self):
         self.deploy_fixture()
@@ -1043,7 +1026,6 @@ puts JSON.generate(capture.configs)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 plan = json.loads((destination / "launch-plan.json").read_text())
                 self.assertEqual(plan.get("worker_floor"), expected)
-                # --tools is variadic: the floor never sits in argv before the prompt.
                 self.assertNotIn("--tools", plan["argv"],
                                  "--tools is variadic, so the floor must not sit in argv before the prompt")
         (floor / "impl.json").write_text("{}")
@@ -1066,13 +1048,11 @@ puts JSON.generate(capture.configs)
             tasks.terminal_floor_options({"worker_floor": floor}, "claude", "hc", ["--settings", "/h/docs.json"])
         self.assertEqual(tasks.terminal_floor_options({"worker_floor": floor}, "claude", "hc", []), floor)
         self.assertEqual(tasks.terminal_floor_options({"worker_floor": floor}, "claude", "hc", floor), floor)
-        # Not a terminal Claude launch: options pass through unchanged.
         self.assertEqual(tasks.terminal_floor_options({}, "claude", "agent", []), [],
                          "not a terminal Claude launch: options pass through unchanged")
         self.assertEqual(tasks.terminal_floor_options({}, "codex", "hc", []), [],
                          "not a terminal Claude launch: options pass through unchanged")
 
-    # --- S5 (SH1-608): composed floor + kits per harness ----------------------
 
     def composed(self, harness, destination, cwd, model, *extra):
         argv = [sys.executable, str(BIN / "worker-profile"), "prepare", "--harness", harness,
@@ -1086,7 +1066,6 @@ puts JSON.generate(capture.configs)
         kits = PROFILE["load_kits"]()
         select = PROFILE["select_kits"]
         design_section_5_row = "design section 5 row, from the inputs a brief declares"
-        # Design section 5 rows, from the same inputs a brief declares.
         self.assertEqual([k for k, _ in select(kits, ["before-commit"], "build", ["scripts/tasks.py"])],
                          ["floor", "git-pr", "lang-python"], design_section_5_row)
         self.assertEqual([k for k, _ in select(kits, ["review-diff"], "review", [])], ["floor", "review"],
@@ -1128,7 +1107,6 @@ puts JSON.generate(capture.configs)
         self.assertEqual(plan["env_set"], {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"})
         self.assertEqual(plan["worker_floor"][-1], "Bash,Read,Edit,Write,Skill,ToolSearch,Agent")
         self.assertEqual({k["kit"] for k in plan["at_trigger"]}, {"git-pr", "lang-python"})
-        # Not canaried yet: composed plans wait for KIT_CANARIED.
         self.assertFalse(plan["launch_ready"], "composed plans wait for KIT_CANARIED")
         self.assertIn("KIT_CANARIED", plan["note"])
 
@@ -1156,7 +1134,6 @@ puts JSON.generate(capture.configs)
         self.assertEqual(plan["subagent_type"], "profile-floor")
         self.assertEqual((plan["kit_delivery"], plan["kit_file"]), ("pull", str(pulled)))
         self.assertIn("## Kit: review", pulled.read_text())
-        # profile-floor carries the floor; kits.md does not repeat it.
         self.assertNotIn("# Worker floor", pulled.read_text(), "profile-floor carries the floor; kits.md must not repeat it")
         self.assertNotIn("worker_floor", plan)
         self.assertNotIn("--append-system-prompt-file", plan["argv"])
@@ -1241,7 +1218,6 @@ puts JSON.generate(capture.configs)
         second = subprocess.run(argv, text=True, capture_output=True, timeout=30)
         self.assertEqual(json.loads(second.stdout)["file"], launch["file"])
         self.assertEqual(len(list(state.iterdir())), 1)
-        # The skill names the same switch, so a normal start reports a full load.
         skill = (SKILL / "SKILL.md").read_text()
         self.assertIn("`CLAUDE_CODE_DISABLE_CLAUDE_MDS` is 1 (`bin/cos-controller`), say once: full load.",
                       " ".join(skill.split()).replace("Unless ", ""),

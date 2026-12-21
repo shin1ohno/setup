@@ -80,7 +80,6 @@ class StaticRouteTest(unittest.TestCase):
                                           "--unchosen", "review"], text=True, capture_output=True, timeout=60)
                     self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                     self.assertTrue(json.loads(run.stdout)["passed"])
-                    # Negative control: a chosen kit named as unchosen must fail the same run.
                     chosen_kit_named_unchosen = subprocess.run(
                         [sys.executable, str(BIN / "kit-canary"), "--route", route, "--work",
                          str(Path(tmp) / (route + "-bad")), "--kits", "git-pr:t",

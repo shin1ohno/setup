@@ -36,7 +36,6 @@ def frontmatter(path):
         if line.strip() == "---":
             break
         if continues_previous_value(line):
-            # Continuation of a block scalar (description: >) or a wrapped plain value.
             if continued_key:
                 fields[continued_key] = (fields[continued_key] + " " + line.strip()).strip()
             continue
@@ -73,10 +72,8 @@ def collect_inventory(home, projects):
         for entry, skill_md in skill_dirs(root):
             real = skill_md.resolve()
             fields = frontmatter(skill_md)
-            # Claude lists and invokes a skill by its directory name, not its frontmatter name.
             invocation_name = entry.name
             if real in first_name_by_real_skill_md:
-                # ~/.claude/skills/<n> -> ~/.agents/skills/<n>: one shared skill.
                 inventory[first_name_by_real_skill_md[real]]["source"] = "shared"
                 continue
             source = "shared" if label == "claude" and str(real).startswith(str(home / ".agents/skills")) else label

@@ -46,9 +46,6 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 ENTRY = "claude-container.rb"
 
-# The apt packages of the work-claude image (the work overlay's Containerfile,
-# which this public repo cannot read in CI). Keep in sync with that file;
-# `--containerfile` checks a copy of it.
 IMAGE_PACKAGES = frozenset("""
     ca-certificates curl git gh openssh-client python3 jq ripgrep xz-utils less procps
     git-lfs gnupg ruby ruby-webrick iproute2 socat tmux unzip ncurses-term
@@ -63,8 +60,6 @@ BLOCK = re.compile(r'^(\s*)(execute|package|file|remote_file|template|directory|
 
 RootOnlySudo = namedtuple("RootOnlySudo", "file line_fragment root_guard")
 ROOT_GUARD_LINES_ABOVE = 6
-# (file, fragment of the line, guard expected within the 6 lines above it):
-# these sudo only when the apply runs as root, which work-claude's never does.
 ALLOW_R2 = [
     RootOnlySudo("cookbooks/session-search/common.rb",
      'deployment_ok = %(if [ "$(id -u)" = 0 ]; then sudo -H -u #{target_user} --', 'if [ "$(id -u)" = 0 ]'),
@@ -237,7 +232,6 @@ def run(root, containerfile):
 
 
 Mutation = namedtuple("Mutation", "ident file old new expected_fail_lines")
-# plan TC11 mutations: (id, file, old, new, the FAIL lines it must produce)
 MUTATIONS = [
     Mutation("m1-image-git-lfs", "bin/test-claude-container-reach", "\n    git-lfs gnupg", "\n    gnupg",
      {"R1": 1}),

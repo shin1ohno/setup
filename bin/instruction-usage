@@ -55,7 +55,6 @@ def first_usage(lines, harness):
     raise ValueError("no first-call usage found; byte counts are not token measurements")
 
 
-# --- per-source split of the first Claude request ----------------------------
 
 CONTENTS = re.compile(r"^Contents of (\S+) \(([^)]*)\):", re.M)
 CTX_HEADERS = [
@@ -67,10 +66,7 @@ CTX_HEADERS = [
     ("ctx:mcp_instructions", re.compile(r"^# MCP Server Instructions", re.M)),
     ("ctx:skill_listing", re.compile(r"^The following skills are available for use with the Skill tool", re.M)),
 ]
-# A worker profile, floor or kit file starts with one of these lines; text before
-# it in its system block (and every other system block) is the Claude Code base.
 PROFILE_FIRST_LINES = ("## Shared instructions (Claude Code + Codex + Antigravity CLI)", "# Worker floor")
-# Per-file token/char readings from /context (2026-12-03); other instruction files use MD.
 CONTEXT_READING_DATE = "2026-12-03"
 PER_FILE_CONTEXT_RATIO = {"instr:user_CLAUDE.md": 4193 / 10048, "instr:AGENTS.md": 6964 / 14635,
               "instr:docs/knowledge-persistence.md": 1864 / 4541, "instr:rules/sub-agents.md": 3833 / 10491,
