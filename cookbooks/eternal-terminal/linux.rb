@@ -377,6 +377,53 @@ execute "restore #{guard_unit}" do
          "{ [ \"$(id -u)\" -ne 0 ] || /usr/sbin/nft list table inet et_port_guard >/dev/null 2>&1; }"
 end
 
+# ---------------------------------------------------------------------------
+# etserver's settings: /etc/et.cfg and a drop-in for the package's et.service
+#
+# files/et.cfg replaces the package's /etc/et.cfg (the upgrade above keeps it:
+# confold). Against the package's copy it sets telemetry = false, so etserver
+# sends no errors or crash reports upstream, and logdirectory = /var/log/et
+# instead of the shared /tmp, where each log names every client id that
+# connected. files/et.service.d/50-setup.conf turns telemetry off a second
+# time (ET_NO_TELEMETRY), caps etserver's tasks, memory and open files, and
+# keeps /var/log/et root-only and pruned; its comments give the reasons.
+#
+# One execute installs both files and restarts etserver, so a change of either
+# takes effect with a single restart, and an unchanged pair restarts nothing.
+# try-restart leaves a stopped etserver stopped. Like the upgrade's restart, it
+# drops every live et connection on the host.
+et_cfg_staging = "#{wd_files_dir}/et.cfg"
+et_dropin_dir = "/etc/systemd/system/et.service.d"
+et_dropin = "#{et_dropin_dir}/50-setup.conf"
+et_dropin_staging = "#{wd_files_dir}/et.service.d-50-setup.conf"
+
+remote_file et_cfg_staging do
+  source "files/et.cfg"
+  owner node[:setup][:user]
+  group node[:setup][:group]
+  mode "0644"
+end
+
+remote_file et_dropin_staging do
+  source "files/et.service.d/50-setup.conf"
+  owner node[:setup][:user]
+  group node[:setup][:group]
+  mode "0644"
+end
+
+# Only where the package installed et.service; a host without it gets no
+# /etc/et.cfg that a later package install would have to reconcile.
+execute "install etserver settings and restart etserver" do
+  command "sudo install -m 0644 -o root -g root #{et_cfg_staging} /etc/et.cfg && " \
+          "sudo install -d -m 0755 -o root -g root #{et_dropin_dir} && " \
+          "sudo install -m 0644 -o root -g root #{et_dropin_staging} #{et_dropin} && " \
+          "sudo systemctl daemon-reload && " \
+          "sudo systemctl try-restart et.service"
+  only_if "systemctl cat et.service >/dev/null 2>&1"
+  not_if "diff -q #{et_cfg_staging} /etc/et.cfg >/dev/null 2>&1 && " \
+         "diff -q #{et_dropin_staging} #{et_dropin} >/dev/null 2>&1"
+end
+
 # Delete the prior documentation-only profile entry. Pure comments still
 # take ~1-3ms to parse on every shell start; `man et` and the cookbook
 # itself are the documentation channels. (Twin of the same resource at the

@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 #
 # dev-workstation: an LXC developer workstation (cookbooks/lxc-dev-workstation)
-# plus two guards for its network: tailnet-routes and ipv6-defrtr-guard.
+# plus two guards for its network: tailnet-routes and ipv6-defrtr-guard, and
+# key-only sshd (cookbooks/sshd-hardening).
 # role.json holds the defaults and the values derived from the machine key
 # (node[:lxc_dev], node[:codex_cli], node[:herdr_core]). The engine sets them
 # before this file compiles, because codex-cli and herdr-core read theirs at
@@ -14,6 +15,10 @@
 key = node[:lxc_dev][:hostname]
 
 include_cookbook "lxc-dev-workstation"
+
+# Public keys only, root and the login user only, and tighter limits on
+# connections still authenticating, for the workstation's sshd.
+include_cookbook "sshd-hardening"
 
 # Drop the LAN's own subnet from tailscale0 and its table 52, so a reply to an
 # inbound LAN ssh connection leaves over eth0.

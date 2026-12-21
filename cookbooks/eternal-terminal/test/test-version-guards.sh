@@ -5,6 +5,11 @@
 # node[:eternal_terminal][:port_guard][:allowed_sources]: the default stages the
 # default sets, a node JSON that sets one site changes the staged file and keeps
 # the other sites, and a bad prefix stops the converge before any resource runs.
+# For etserver's settings (files/et.cfg and files/et.service.d/50-setup.conf):
+# linux.rb stages each setting line and installs the pair only where et.service
+# exists, and a copy of either file with one setting line removed, bound over
+# the real file, fails the check for that line (test-server-settings.sh checks
+# what the files do).
 #
 # Runs the real mitamae binary in --dry-run against the real recipes, once per
 # scenario, and checks which upgrade resources would run. Each run happens in a
@@ -24,7 +29,8 @@
 #   brew                   `brew tap` prints FAKE_BREW_TAPS
 #   sudo                   runs the command as the caller (in the namespace the
 #                          real sudo cannot run, and nothing here is applied)
-#   systemctl              `is-active` succeeds
+#   systemctl              `is-active` succeeds; `cat et.service` succeeds
+#                          unless FAKE_NO_ET_UNIT is set (the package's unit)
 #   sysctl                 `-n hw.ncpu` (host-profile reads it on darwin)
 #
 # dpkg --compare-versions itself is the real one, so the apt rows need dpkg on
@@ -129,6 +135,7 @@ STUB
 cat > "$stubs/systemctl" <<'STUB'
 #!/bin/sh
 [ "$1" = is-active ] && exit 0
+[ "$*" = "cat et.service" ] && [ -z "${FAKE_NO_ET_UNIT:-}" ] && exit 0
 exit 1
 STUB
 
@@ -150,6 +157,8 @@ fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
 # converge NAME DISTRO COOKBOOK [VAR=VALUE ...]: dry-run one scenario into
 # $work/out/NAME.log and return mitamae's exit status. DISTRO picks the
 # fixture os-release; $work/node.NAME.json, if present, is the node JSON.
+# BIND=SRC:DST among the VAR=VALUE pairs bind-mounts SRC over DST in the
+# namespace (a mutant of a repository file).
 converge() {
   local name=$1 distro=$2 cookbook=$3
   shift 3
@@ -159,7 +168,9 @@ converge() {
   if [ -f "$work/node.$name.json" ]; then node_json=(-j "$work/node.$name.json"); fi
   env -i PATH="$stubs:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     HOME="$home" USER="$(id -un)" LANG=C.UTF-8 COOKBOOK="$cookbook" "$@" \
-    unshare -r -m /bin/sh -c 'mount --bind "$1" /etc/os-release && cd "$2" && shift 2 && exec "$@"' \
+    unshare -r -m /bin/sh -c 'mount --bind "$1" /etc/os-release &&
+      { [ -z "${BIND:-}" ] || mount --bind "${BIND%%:*}" "${BIND#*:}"; } &&
+      cd "$2" && shift 2 && exec "$@"' \
     sh "$work/os-release.$distro" "$repo" "$MITAMAE" local test-cookbook.rb --dry-run "${node_json[@]}" \
     > "$work/out/$name.log" 2>&1
 }
@@ -184,20 +195,24 @@ run_fails() {
   fi
 }
 
-# stages NAME TEXT / does_not_stage NAME TEXT: whether the dry-run diff of the
-# staged et-port-guard.nft adds the line TEXT.
+# stages NAME TEXT / does_not_stage NAME TEXT: whether the dry-run diff of a
+# staged file (et-port-guard.nft, et.cfg, the et.service drop-in) adds a line
+# that contains TEXT.
+staged() {
+  grep -F -- "+$2" "$work/out/$1.log" | grep -qv -- '+++'
+}
 stages() {
-  if grep -F -- "+$2" "$work/out/$1.log" | grep -qv -- '+++'; then
-    pass "$1: the staged rules add: $2"
+  if staged "$1" "$2"; then
+    pass "$1: the staged file adds: $2"
   else
-    fail "$1: the staged rules should add: $2 (log: $work/out/$1.log)"
+    fail "$1: the staged file should add: $2 (log: $work/out/$1.log)"
   fi
 }
 does_not_stage() {
-  if grep -F -- "+$2" "$work/out/$1.log" | grep -qv -- '+++'; then
-    fail "$1: the staged rules should not add: $2 (log: $work/out/$1.log)"
+  if staged "$1" "$2"; then
+    fail "$1: the staged file should not add: $2 (log: $work/out/$1.log)"
   else
-    pass "$1: the staged rules do not add: $2"
+    pass "$1: the staged file does not add: $2"
   fi
 }
 
@@ -331,6 +346,48 @@ run_fails guard-bad-prefix debian $L FAKE_DEB_INSTALLED=7.1.1-trixie1 FAKE_DEB_C
     pass "guard-bad-prefix: no resource runs"
   fi
 }
+
+# --- etserver's settings ---------------------------------------------------------
+SETTINGS='execute[install etserver settings and restart etserver]'
+CFG=cookbooks/eternal-terminal/files/et.cfg
+DROPIN=cookbooks/eternal-terminal/files/et.service.d/50-setup.conf
+# FILE|LINE: a line the staged copy of FILE must add. The values come from the
+# requirement (telemetry off, logs in a root-only /var/log/et pruned after 14
+# days, ceilings on the unit), not from the files.
+settings=(
+  "$CFG|telemetry = false"
+  "$CFG|logdirectory = /var/log/et"
+  "$DROPIN|Environment=ET_NO_TELEMETRY=1"
+  "$DROPIN|TasksMax=64"
+  "$DROPIN|MemoryMax=4G"
+  "$DROPIN|LimitNOFILE=1024"
+  "$DROPIN|ExecStartPre=-/bin/sh -c 'install -d -m 0700 -o root -g root /var/log/et && find /tmp -maxdepth 1 -type f -user root -name \"etserver-*.log\" -exec mv -t /var/log/et {} + && find /var/log/et -maxdepth 1 -type f -name \"etserver-*.log\" -mmin +20160 -delete'"
+)
+run et-settings debian $L FAKE_DEB_INSTALLED=7.1.1-trixie1 FAKE_DEB_CANDIDATE=7.1.1-trixie1 && {
+  would_run et-settings "$SETTINGS"
+  for s in "${settings[@]}"; do stages et-settings "${s#*|}"; done
+}
+# No et.service (et is not installed): neither file is placed, nothing restarts.
+run et-settings-no-unit debian $L FAKE_NO_ET_UNIT=1 FAKE_DEB_INSTALLED= FAKE_DEB_CANDIDATE=7.1.1-trixie1 &&
+  would_not_run et-settings-no-unit "$SETTINGS"
+# Mutants: FILE without LINE, bound over the real FILE, must fail LINE's check.
+i=0
+for s in "${settings[@]}"; do
+  i=$((i + 1))
+  file=${s%%|*} line=${s#*|} name=et-settings-mutant-$i
+  grep -vxF -- "$line" "$repo/$file" > "$work/mutant.$i"
+  if cmp -s "$work/mutant.$i" "$repo/$file"; then
+    fail "$name: $file has no line: $line"
+    continue
+  fi
+  run "$name" debian $L BIND="$work/mutant.$i:$repo/$file" \
+    FAKE_DEB_INSTALLED=7.1.1-trixie1 FAKE_DEB_CANDIDATE=7.1.1-trixie1 || continue
+  if staged "$name" "$line"; then
+    fail "$name: the check still passes with this line removed from $file: $line"
+  else
+    pass "$name: removing this line from $file fails its check: $line"
+  fi
+done
 
 # --- pacman --------------------------------------------------------------------
 run pac-7.0.0-sync-7.1.1 arch $L FAKE_PAC_OWNER=eternal-terminal FAKE_PAC_INSTALLED=7.0.0-1 FAKE_PAC_SYNC=7.1.1-1 && {
