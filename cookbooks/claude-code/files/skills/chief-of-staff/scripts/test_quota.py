@@ -22,6 +22,10 @@ import tasks
 import quota
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 class CodexFrozenSessionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -56,7 +56,7 @@ CLAIM_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")   # a lease request_id
 CLAIMS_KEPT = 32                                # replaced claims a lease remembers, to refuse their resends
 FACT_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 ISSUE = re.compile(r"[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*")
-PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/"
+PR_URL = re.compile(re.escape("https://github.com/") + r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/"
                     r"([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,9})")
 MERGE_SHA = re.compile(r"[0-9a-f]{40}")
 PR_CLOSE_REASONS = ("deadline", "red", "head-changed", "dirty", "draft", "owner-window", "external")

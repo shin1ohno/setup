@@ -288,7 +288,7 @@ owner answer.
 ## E. Handing to another host (`--via-service`, M11)
 
 `takeover.py --via-service` moves tasks through the ledger service instead of
-this host's files, so a controller on another host (pro-dev, a listed Mac) can
+this host's files, so a controller on another host (the legacy controller host, a listed Mac) can
 receive them without ssh. It is off unless the ledger client config has
 `"cross_host": true`, and it follows these rules:
 

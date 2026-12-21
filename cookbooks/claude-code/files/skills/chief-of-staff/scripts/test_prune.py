@@ -1,14 +1,19 @@
 """Exercise prune.py against real git checkouts in a throwaway state directory."""
 
 from datetime import datetime, timedelta, timezone
+import errno
 import fcntl
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -983,6 +988,34 @@ class TreeRemovalTest(WorkerTreeTest):
         for task_dir in (held, entered):
             self.assertEqual((task_dir / "scratch" / "sub" / "x.txt").read_text(), "x\n")
 
+    def test_a_process_that_enters_a_tree_while_its_removal_waits_for_the_cap_keeps_it(self):
+        """review G3: the last look comes after the wait for the run's cap of eight."""
+        prune = self.module()
+        task_dir = self.scratch_task()
+        waiting, go = threading.Event(), threading.Event()
+
+        class Cap:
+            """The run's cap, full until the test lets the removal through."""
+            def __enter__(self):
+                waiting.set()
+                go.wait(30)
+
+            def __exit__(self, *exc):
+                return False
+        results = []
+        with mock.patch.object(prune, "REMOVALS", Cap()):
+            worker = threading.Thread(target=lambda: results.append(self.prune_in_process(task_dir)))
+            worker.start()
+            self.assertTrue(waiting.wait(30), "the removal never waited for the cap")
+            # Whatever name the tree has while it waits, a process starts working in it.
+            where = [p for p in task_dir.iterdir() if p.name == "scratch" or p.name.startswith(".pruning-")]
+            self.assertEqual(len(where), 1, where)
+            self.hold(where[0] / "sub")
+            go.set()
+            worker.join(60)
+        self.assertEqual(self.decisions(results[0]), ["changed-since-inspection"], results)
+        self.assertEqual((task_dir / "scratch" / "sub" / "x.txt").read_text(), "x\n")
+
     def test_checkouts_stay_when_a_process_works_there_or_the_list_is_unreadable(self):
         prune = self.module()
         held, unknown = self.aged_task(), self.aged_task("a" * 16)
@@ -1306,15 +1339,613 @@ class BorrowScanTest(PruneTest):
         self.assertEqual(self.borrowed().get(self.objects(source)), "promisor-source")
 
 
+class GitDataTest(WorkerTreeTest):
+    """A .git that holds no git data makes no checkout; one that git cannot read keeps itself
+    and its repository, and says why."""
+
+    def plain_shapes(self):
+        gone = self.tmp / "gone" / ".git"
+
+        def gitdir_file(directory):
+            (directory / ".git").write_text(f"gitdir: {gone / 'worktrees' / 'copy'}\n")
+
+        def dangling_symlink(directory):
+            (directory / ".git").symlink_to(gone)
+
+        def empty_directory(directory):
+            for empty in ("objects/info", "objects/pack", "refs/heads", "refs/tags"):
+                (directory / ".git" / empty).mkdir(parents=True)
+            (directory / ".git" / "config").write_text("[core]\n\tbare = false\n")
+        return {"gitdir file to nowhere": gitdir_file, "dangling symlink": dangling_symlink,
+                "directory without objects or refs": empty_directory}
+
+    def test_a_git_without_git_data_is_no_checkout_and_goes_with_its_tree(self):
+        for n, (shape, make) in enumerate(self.plain_shapes().items()):
+            with self.subTest(shape):
+                task_dir = self.aged_task(f"{n:016x}")
+                copy = task_dir / "scratch" / "copy"
+                self.write(copy / "f.txt", "copied without its repository\n")
+                make(copy)
+                age(task_dir / "scratch", 9)
+                dry = self.run_prune(task_dir.name)
+                self.assertEqual((dry["kept"], dry["repos"], dry["trees"], dry["trees_kept"]),
+                                 ({}, 0, 1, {}), dry)
+                out = self.run_prune(task_dir.name, "--apply")
+                self.assertEqual((out["kept"], out["trees_deleted"], out["errors"]), ({}, 1, 0), out)
+                self.assertFalse(os.path.lexists(task_dir / "scratch"))
+
+    def test_a_git_without_head_but_with_objects_or_refs_stays(self):
+        def objects_only(dot):
+            for name in ("HEAD", "packed-refs"):
+                (dot / name).unlink(missing_ok=True)
+            shutil.rmtree(dot / "refs")
+
+        def refs_only(dot):
+            for name in ("HEAD", "packed-refs"):
+                (dot / name).unlink(missing_ok=True)
+            shutil.rmtree(dot / "objects")
+            (dot / "refs" / "heads" / "kept").write_text("0" * 40 + "\n")
+
+        def packed_refs_only(dot):
+            (dot / "HEAD").unlink()
+            shutil.rmtree(dot / "objects")
+            shutil.rmtree(dot / "refs")
+            (dot / "packed-refs").write_text("0" * 40 + " refs/heads/kept\n")
+
+        def pointer_only(dot):
+            (dot / "HEAD").unlink()
+            (dot / "packed-refs").unlink(missing_ok=True)
+            shutil.rmtree(dot / "objects")
+            shutil.rmtree(dot / "refs")
+            (dot / "commondir").write_text("../../elsewhere/.git\n")
+        for n, damage in enumerate((objects_only, refs_only, packed_refs_only, pointer_only)):
+            with self.subTest(damage.__name__):
+                task_dir = self.aged_task(f"{n:016x}")
+                repo = task_dir / "scratch" / "repo"
+                git(self.tmp, "clone", "-q", str(self.origin), str(repo))
+                damage(repo / ".git")
+                age(task_dir / "scratch", 9)
+                out = self.run_prune(task_dir.name, "--apply")
+                self.assertEqual((out["kept"], out["trees_kept"], out["trees_deleted"]),
+                                 ({"git-error": 1}, {"holds-checkout": 1}, 0), out)
+                self.assertTrue((repo / "a.txt").exists())
+
+    def test_a_git_that_cannot_be_read_stays_a_checkout_with_its_tree(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads any file")
+
+        def unreadable_file(dot):
+            dot.write_text(f"gitdir: {self.tmp / 'gone'}\n")
+            dot.chmod(0)
+            self.addCleanup(dot.chmod, 0o600)
+
+        def not_a_gitdir_file(dot):
+            dot.write_text("these are notes, not a pointer to a repository\n")
+
+        def socket(dot):
+            subprocess.run([sys.executable, "-c", "import socket; socket.socket(socket.AF_UNIX).bind('.git')"],
+                           cwd=dot.parent, check=True)
+
+        def unreadable_objects(dot):
+            closed = dot / "objects" / "ab"
+            self.write(closed / ("c" * 38), "a loose object\n")
+            closed.chmod(0)
+            self.addCleanup(closed.chmod, 0o700)
+        for n, make in enumerate((unreadable_file, not_a_gitdir_file, socket, unreadable_objects)):
+            with self.subTest(make.__name__):
+                task_dir = self.aged_task(f"{n:016x}")
+                copy = task_dir / "scratch" / "copy"
+                self.write(copy / "f.txt", "edited by hand\n")
+                make(copy / ".git")
+                age(task_dir / "scratch", 9)
+                out = self.run_prune(task_dir.name, "--apply")
+                self.assertEqual((out["kept"], out["trees_deleted"]), ({"git-error": 1}, 0), out)
+                self.assertEqual((copy / "f.txt").read_text(), "edited by hand\n")
+
+    def test_an_unreadable_linked_worktree_keeps_the_checkout_that_holds_its_commits(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads any file")
+
+        def admin_head_gone(main, linked):
+            (main / ".git" / "worktrees" / linked.name / "HEAD").unlink()  # its repository is still named
+
+        def unreadable_git_file(main, linked):
+            (linked / ".git").chmod(0)  # no repository can be named
+            self.addCleanup((linked / ".git").chmod, 0o644)
+
+        def admin_commondir_gone(main, linked):
+            # Its .git names the admin directory, which is no repository (review G2, probe p2).
+            (main / ".git" / "worktrees" / linked.name / "commondir").unlink()
+
+        def admin_commondir_names_nowhere(main, linked):
+            # review G2, probe p2b
+            (main / ".git" / "worktrees" / linked.name / "commondir").write_text("../../../nowhere\n")
+        for n, damage in enumerate((admin_head_gone, unreadable_git_file, admin_commondir_gone,
+                                    admin_commondir_names_nowhere)):
+            with self.subTest(damage.__name__):
+                task_dir = self.task(f"{n:016x}")
+                main = self.clone(task_dir, "main")  # clean and pushed: it goes unless something keeps it
+                linked = task_dir / "attempt-2" / "linked"
+                git(main, "worktree", "add", "-q", "--detach", str(linked))
+                (linked / "a.txt").write_text("only here\n")
+                git(linked, "commit", "-qam", "only on a detached HEAD")
+                commit = git(linked, "rev-parse", "HEAD").strip()
+                damage(main, linked)
+                out = self.run_prune(task_dir.name, "--apply", "--verbose")
+                kept = {Path(k["path"]).name: k["reason"] for k in out["results"][0]["kept"]}
+                self.assertEqual(kept, {"linked": "git-error", "main": "shares-kept-repo"}, out)
+                git(main, "cat-file", "-e", commit)
+
+    def test_a_checkout_whose_repository_cannot_be_reached_keeps_its_edits_and_the_tasks_checkouts(self):
+        """A target that exists but cannot be reached is not gone (review G1, probes p1 and p1b)."""
+        if os.geteuid() == 0:
+            self.skipTest("root searches any directory")
+
+        def worktree_of(repo, place):
+            git(repo, "worktree", "add", "-q", "--detach", str(place))
+
+        def git_symlink_to(repo, place):
+            place.mkdir(parents=True)
+            (place / ".git").symlink_to(repo / ".git")
+            (place / "a.txt").write_text("one\n")
+        for n, make in enumerate((worktree_of, git_symlink_to)):
+            with self.subTest(make.__name__):
+                locked = self.tmp / f"outside-{n}" / "locked"  # neither the state root nor the work base
+                repo = locked / "repo"
+                git(self.tmp, "clone", "-q", str(self.origin), str(repo))
+                task_dir = self.aged_task(f"{n:016x}")
+                copy = task_dir / "scratch" / "copy"
+                copy.parent.mkdir()
+                make(repo, copy)
+                (copy / "a.txt").write_text("one\nan edit only this checkout holds\n")
+                other = task_dir / "other" / "clone"  # clean and pushed, in a tree of its own
+                git(self.tmp, "clone", "-q", str(self.origin), str(other))
+                age(task_dir / "scratch", 9)
+                age(task_dir / "other", 9)
+                locked.chmod(0)  # an I/O error or a mount gone away reads the same
+                self.addCleanup(locked.chmod, 0o755)
+                out = self.run_prune(task_dir.name, "--apply", "--verbose")
+                locked.chmod(0o755)
+                result = out["results"][0]
+                kept = {Path(k["path"]).name: k["reason"] for k in result["kept"]}
+                self.assertEqual(kept, {"copy": "git-error", "clone": "shares-kept-repo"}, out)
+                self.assertEqual((result["deleted"], out["trees_deleted"]), ([], 0), out)
+                self.assertEqual((copy / "a.txt").read_text(), "one\nan edit only this checkout holds\n")
+                self.assertTrue((other / "a.txt").exists())
+
+    def test_a_named_repository_frees_the_checkouts_that_do_not_share_it(self):
+        """The other direction of review G2: a .git that leads to a repository names it, with or
+        without commondir, so a clean checkout of another repository still goes."""
+        if os.geteuid() == 0:
+            self.skipTest("root reads any file")
+
+        def separate_git_dir(task_dir):
+            # An admin directory without commondir that is itself the repository.
+            store = self.tmp / f"store-{task_dir.name}" / "x.git"
+            co = task_dir / "attempt-1" / "co"
+            store.parent.mkdir()
+            co.parent.mkdir()
+            git(self.tmp, "clone", "-q", "--separate-git-dir", str(store), str(self.origin), str(co))
+            (store / "HEAD").unlink()
+            return {"co": "git-error"}
+
+        def worktree_admin_head_gone(task_dir):
+            # An admin directory whose commondir leads to the repository.
+            main = self.clone(task_dir, "main")
+            linked = task_dir / "attempt-2" / "linked"
+            git(main, "worktree", "add", "-q", "--detach", str(linked))
+            (main / ".git" / "worktrees" / "linked" / "HEAD").unlink()
+            return {"linked": "git-error", "main": "shares-kept-repo"}
+        for n, make in enumerate((separate_git_dir, worktree_admin_head_gone)):
+            with self.subTest(make.__name__):
+                task_dir = self.task(f"{n:016x}")
+                expected = make(task_dir)
+                other = self.clone(task_dir, "other")
+                out = self.run_prune(task_dir.name, "--apply", "--verbose")
+                result = out["results"][0]
+                kept = {Path(k["path"]).name: k["reason"] for k in result["kept"]}
+                self.assertEqual((kept, result["deleted"]), (expected, [str(other)]), out)
+                self.assertFalse(other.exists())
+
+    def test_an_unreadable_checkout_keeps_itself_and_its_repository_and_says_why(self):
+        task_dir = self.task(self.id)
+        broken, clean, index, corrupt = (self.clone(task_dir, name) for name in ("broken", "clean", "index", "corrupt"))
+        linked = task_dir / "attempt-1" / "linked"
+        git(broken, "worktree", "add", "-q", "-b", "side", str(linked))
+        (broken / ".git" / "HEAD").unlink()  # git can no longer read broken; linked still reads
+        (index / ".git" / "index").write_bytes(b"garbage")
+        tree = git(corrupt, "rev-parse", "HEAD^{tree}").strip()
+        loose = corrupt / ".git" / "objects" / tree[:2] / tree[2:]
+        loose.rename(loose.with_name("moved"))  # a hard link to origin's copy: replace it, do not write into it
+        loose.write_bytes(b"garbage")  # git says three lines; the first is kept
+        out = self.run_prune(self.id, "--apply", "--verbose")
+        result = out["results"][0]
+        kept = {Path(k["path"]).name: k for k in result["kept"]}
+        self.assertEqual({name: k["reason"] for name, k in kept.items()},
+                         {"broken": "git-error", "index": "git-error", "corrupt": "git-error",
+                          "linked": "shares-kept-repo"}, out)
+        self.assertEqual(kept["broken"]["error"],
+                         "fatal: not a git repository (or any of the parent directories): .git")
+        self.assertEqual(kept["index"]["error"], "fatal: .git/index: index file smaller than expected")
+        self.assertTrue(kept["corrupt"]["error"].startswith("error: inflate: "), kept["corrupt"])
+        self.assertNotIn("error", kept["linked"])
+        self.assertEqual((result["deleted"], result["errors"]), ([str(clean)], []), out)
+        self.assertFalse(clean.exists())
+        for repo in (broken, linked, index, corrupt):
+            self.assertEqual((repo / "a.txt").read_text(), "one\n")
+
+
+class WritePermissionTest(TreeRemovalTest):
+    """A tree holding a directory without the owner's write permission still goes."""
+
+    def closed_tree(self, modes=(0o500,)):
+        if os.geteuid() == 0:
+            self.skipTest("root removes from any directory")
+        task_dir = self.aged_task()
+        closed = []
+        for n, mode in enumerate(modes):
+            directory = task_dir / "scratch" / f"closed{n}"
+            self.write(directory / "deep" / "x.txt", "x\n")
+            closed += [(directory / "deep", mode), (directory, mode)]
+        age(task_dir / "scratch", 9)
+        for directory, mode in closed:
+            directory.chmod(mode)
+        self.addCleanup(lambda: [d.chmod(0o700) for p in task_dir.iterdir() if "scratch" in p.name
+                                 for d in [p, *p.rglob("*")] if d.is_dir() and not d.is_symlink()])
+        return task_dir
+
+    def leftovers(self, task_dir):
+        return sorted(p.name for p in task_dir.iterdir() if "scratch" in p.name)
+
+    def test_a_directory_without_write_permission_is_opened_and_the_tree_goes(self):
+        task_dir = self.closed_tree((0o500, 0o555))
+        result = self.prune_in_process(task_dir)
+        self.assertEqual((result["trees_deleted"], result["errors"]), ([str(task_dir / "scratch")], []), result)
+        self.assertEqual(self.leftovers(task_dir), [])
+
+    def test_a_failed_removal_is_tried_once_per_run_and_its_name_does_not_grow(self):
+        prune = self.module()
+        task_dir = self.closed_tree()
+        first, tries = datetime.now(timezone.utc), []
+        with mock.patch.object(prune.os, "fchmod", lambda *args, **kwargs: tries.append(args)):
+            for n in range(3):
+                now = first + timedelta(seconds=n)
+                result = self.prune_in_process(task_dir, now=now)
+                self.assertEqual(self.decisions(result), ["remove-failed"], result)
+                self.assertEqual(self.leftovers(task_dir),
+                                 [".pruning-%s-scratch" % now.strftime("%Y%m%dT%H%M%SZ")])
+                self.assertEqual(len(tries), n + 1, "the permission was not tried exactly once")
+        result = self.prune_in_process(task_dir, now=first + timedelta(seconds=3))
+        self.assertEqual((len(result["trees_deleted"]), result["errors"]), (1, []), result)
+        self.assertEqual(self.leftovers(task_dir), [])
+
+    def test_the_directory_that_holds_the_tree_keeps_its_mode(self):
+        if os.geteuid() == 0:
+            self.skipTest("root removes from any directory")
+        prune = self.module()
+        area = self.tmp / "area"
+        self.write(area / "tree" / "x.txt", "x\n")
+        area.chmod(0o500)
+        self.addCleanup(area.chmod, 0o700)
+        with self.assertRaises(PermissionError):
+            prune.rmtree(area / "tree")
+        self.assertEqual(stat.S_IMODE(area.stat().st_mode), 0o500)
+
+    def test_a_directory_swapped_for_a_link_does_not_lend_the_link_target_its_permission(self):
+        if os.geteuid() == 0:
+            self.skipTest("root removes from any directory")
+        prune, real_open = self.module(), os.open
+        for when in ("before", "after"):
+            with self.subTest(f"swapped {when} it is opened"):
+                base = self.tmp / f"swap-{when}"
+                closed, outside = base / "tree" / "closed", base / "outside"
+                self.write(closed / "x.txt", "x\n")
+                self.write(outside / "y.txt", "not the tree's\n")
+                for directory in (closed, outside):
+                    directory.chmod(0o500)
+                moved = closed.with_name("moved")
+                self.addCleanup(lambda d=(moved, outside): [x.chmod(0o700) for x in d if x.exists()])
+
+                def swap():
+                    closed.rename(moved)
+                    closed.symlink_to(outside)
+
+                def opened(path, flags, *args, **kwargs):
+                    if str(path) == str(closed) and not moved.exists():
+                        if when == "before":
+                            swap()
+                            return real_open(path, flags, *args, **kwargs)
+                        fd = real_open(path, flags, *args, **kwargs)
+                        swap()
+                        return fd
+                    return real_open(path, flags, *args, **kwargs)
+                with mock.patch.object(prune.os, "open", opened), self.assertRaises(OSError):
+                    prune.rmtree(base / "tree")
+                self.assertTrue(moved.exists(), "the swap did not happen")
+                self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o500)
+                self.assertEqual((outside / "y.txt").read_text(), "not the tree's\n")
+
+    def test_only_a_refused_unlink_or_rmdir_opens_a_directory(self):
+        if os.geteuid() == 0:
+            self.skipTest("root removes from any directory")
+        prune, real_unlink = self.module(), os.unlink
+
+        def broken_disk(path, *args, **kwargs):
+            if os.path.basename(path) == "x.txt":
+                raise OSError(errno.EIO, "Input/output error")
+            return real_unlink(path, *args, **kwargs)
+        for case in ("an I/O error", "an unreadable directory"):
+            with self.subTest(case):
+                closed = self.tmp / case.replace(" ", "-") / "tree" / "closed"
+                self.write(closed / ("x.txt" if case == "an I/O error" else "unreadable/y.txt"), "x\n")
+                if case == "an unreadable directory":
+                    (closed / "unreadable").chmod(0)
+                closed.chmod(0o500)
+                self.addCleanup(lambda c=closed: [d.chmod(0o700) for d in (c, c / "unreadable") if d.exists()])
+                with mock.patch.object(prune.os, "unlink", broken_disk), self.assertRaises(OSError):
+                    prune.rmtree(closed.parent)
+                self.assertEqual(stat.S_IMODE(closed.stat().st_mode), 0o500)
+
+    def test_a_fifo_swapped_in_for_a_directory_is_not_waited_on(self):
+        if os.geteuid() == 0:
+            self.skipTest("root removes from any directory")
+        prune, real_open = self.module(), os.open
+        closed = self.tmp / "fifo" / "tree" / "closed"
+        self.write(closed / "x.txt", "x\n")
+        closed.chmod(0o500)
+        moved = closed.with_name("moved")
+        self.addCleanup(lambda: moved.chmod(0o700))
+        waited = []
+
+        def release():
+            try:  # succeeds only while a reader waits on the FIFO
+                os.close(real_open(closed, os.O_WRONLY | os.O_NONBLOCK))
+                waited.append(True)
+            except OSError:
+                pass
+
+        def opened(path, flags, *args, **kwargs):
+            if str(path) == str(closed) and not moved.exists():
+                closed.rename(moved)
+                os.mkfifo(closed)
+                timer = threading.Timer(3, release)
+                timer.start()
+                self.addCleanup(timer.cancel)
+            return real_open(path, flags, *args, **kwargs)
+        with mock.patch.object(prune.os, "open", opened), self.assertRaises(OSError):
+            prune.rmtree(closed.parent)
+        time.sleep(3.5)
+        self.assertEqual(waited, [], "the retry waited on the FIFO")
+
+    def test_a_tree_and_an_earlier_runs_leftover_of_it_both_go(self):
+        prune = self.module()
+        for workers in (1, prune.TREE_WORKERS):
+            with self.subTest(workers=workers):
+                task_dir = self.aged_task(f"{workers:016x}")
+                for name in ("scratch", self.ASIDE):
+                    self.write(task_dir / name / "x.txt", "x\n")
+                    age(task_dir / name, 9)
+                with mock.patch.object(prune, "TREE_WORKERS", workers):
+                    result = self.prune_in_process(task_dir)
+                self.assertEqual((sorted(result["trees_deleted"]), result["errors"]),
+                                 (sorted(str(task_dir / n) for n in ("scratch", self.ASIDE)), []), result)
+                self.assertEqual(self.leftovers(task_dir), [])
+
+    def test_a_leftover_that_keeps_failing_does_not_hold_back_the_tree(self):
+        prune = self.module()
+        real = prune.rmtree
+        task_dir = self.aged_task()
+        self.write(task_dir / "scratch" / "x.txt", "x\n")
+        self.write(task_dir / self.ASIDE / "stuck.txt", "x\n")
+        for name in ("scratch", self.ASIDE):
+            age(task_dir / name, 9)
+
+        def stuck(path):
+            if (path / "stuck.txt").exists():
+                raise PermissionError("stuck")
+            return real(path)
+        with mock.patch.object(prune, "rmtree", stuck), mock.patch.object(prune, "TREE_WORKERS", 1):
+            result = self.prune_in_process(task_dir)
+        self.assertEqual(result["trees_deleted"], [str(task_dir / "scratch")], result)
+        self.assertEqual([e["path"] for e in result["errors"]], [str(task_dir / self.ASIDE)], result)
+        left = self.leftovers(task_dir)
+        self.assertEqual(len(left), 1, left)
+        self.assertTrue((task_dir / left[0] / "stuck.txt").exists())
+
+
+class ParallelTreeRemovalTest(TreeRemovalTest):
+    """The trees of one task go several at once, with the outcome one at a time would give."""
+
+    def trees_left(self, task_dir):
+        return sorted(p.name for p in task_dir.iterdir() if re.fullmatch(r"t\d|\.pruning-.*", p.name))
+
+    def kept_records(self, task_dir):
+        """The task's records outside its trees. task.json is compared by its id and state: on a ledger
+        whose service is authoritative, prune.py rewrites the export before it removes a tree."""
+        found = {k: v for k, v in self.records(task_dir).items()
+                 if not re.match(r"t\d/", str(Path(k).relative_to(task_dir)))}
+        record = json.loads(found.pop(str(task_dir / "task.json")))
+        return found, record["id"], record["state"]
+
+    def trees_task(self, task_id, count=8):
+        task_dir = self.aged_task(task_id)
+        for i in range(count):
+            for j in range(3):
+                self.write(task_dir / f"t{i}" / f"d{j}" / "f.txt", f"{i}.{j}\n")
+            age(task_dir / f"t{i}", 9)
+        return task_dir
+
+    def apply_with(self, task_dir, workers, now):
+        prune = self.module()
+        self.settle_blocks()
+        task = json.loads((task_dir / "task.json").read_text())
+        args = type("Args", (), {"apply": True, "unsaved_after_days": 7, "trees_after_days": 7})()
+        with mock.patch.object(prune, "TREE_WORKERS", workers):
+            return prune.guarded(task_dir, task, args, self.root, now, prune.borrowed_object_dirs(self.root))
+
+    def test_the_trees_of_one_task_go_together(self):
+        prune = self.module()
+        workers = prune.TREE_WORKERS
+        self.assertGreater(workers, 1)
+        task_dir = self.trees_task(self.id)
+        gate, lock = threading.Barrier(workers, timeout=30), threading.Lock()
+        calls, inside_now, peak, real = [0], [0], [0], prune.rmtree
+
+        def counted(path):
+            with lock:
+                calls[0] += 1
+                first = calls[0] <= workers
+                inside_now[0] += 1
+                peak[0] = max(peak[0], inside_now[0])
+            try:
+                if first:
+                    try:
+                        gate.wait()  # the first `workers` removals wait until all of them run
+                    except threading.BrokenBarrierError:
+                        pass
+                return real(path)
+            finally:
+                with lock:
+                    inside_now[0] -= 1
+        with mock.patch.object(prune, "rmtree", counted):
+            result = self.apply_with(task_dir, workers, datetime.now(timezone.utc))
+        self.assertEqual((len(result["trees_deleted"]), result["errors"]), (8, []), result)
+        self.assertEqual(peak[0], workers)
+        self.assertEqual(self.trees_left(task_dir), [])
+
+    def test_an_unexpected_error_in_one_tree_leaves_the_others_reported(self):
+        prune = self.module()
+        task_dir = self.trees_task(self.id, count=4)
+        real = prune.rmtree
+
+        def fails_once(path):
+            if path.name.endswith("-t1"):
+                raise RuntimeError("unexpected")
+            return real(path)
+        now = datetime.now(timezone.utc)
+        with mock.patch.object(prune, "rmtree", fails_once):
+            result = self.prune_in_process(task_dir, now=now)
+        self.assertEqual(result["trees_deleted"], [str(task_dir / t) for t in ("t0", "t2", "t3")], result)
+        self.assertEqual(self.decisions(result), ["delete", "remove-failed", "delete", "delete"], result)
+        aside = task_dir / (".pruning-%s-t1" % now.strftime("%Y%m%dT%H%M%SZ"))
+        self.assertEqual(result["errors"], [{"path": str(task_dir / "t1"),
+                                             "error": "RuntimeError('unexpected') (left at %s)" % aside}])
+        self.assertEqual(self.trees_left(task_dir), [aside.name])
+        result = self.prune_in_process(task_dir)
+        self.assertEqual((result["trees_deleted"], result["errors"]), ([str(aside)], []), result)
+        self.assertEqual(self.trees_left(task_dir), [])
+
+    def test_no_more_than_eight_trees_go_at_once_in_a_run(self):
+        prune = self.module()
+        self.assertEqual(prune.TREE_WORKERS, 4)
+        tasks = [self.trees_task(f"{n:016x}", count=4) for n in range(3)]  # 12 trees could go at once
+        changed = threading.Condition()
+        inside_now, peak, real = [0], [0], prune.rmtree
+
+        def counted(path):
+            with changed:
+                inside_now[0] += 1
+                peak[0] = max(peak[0], inside_now[0])
+                changed.notify_all()
+                # Each removal waits for all 12 to run at once; only an unbounded run gets there.
+                changed.wait_for(lambda: inside_now[0] >= 12, timeout=5)
+            try:
+                return real(path)
+            finally:
+                with changed:
+                    inside_now[0] -= 1
+        self.settle_blocks()
+        args = type("Args", (), {"apply": True, "unsaved_after_days": 7, "trees_after_days": 7})()
+        now, results = datetime.now(timezone.utc), {}
+
+        def one(task_dir):
+            task = json.loads((task_dir / "task.json").read_text())
+            results[task_dir] = prune.guarded(task_dir, task, args, self.root, now, {})
+        with mock.patch.object(prune, "rmtree", counted):
+            threads = [threading.Thread(target=one, args=(t,)) for t in tasks]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+        self.assertEqual(sorted(len(r["trees_deleted"]) for r in results.values()), [4, 4, 4], results)
+        self.assertLessEqual(peak[0], 8)
+        self.assertGreater(peak[0], 4, "trees of different tasks never went at once")
+
+    def mixed_task(self, task_id):
+        """Trees that go, one whose checkout is saved first, and trees that stay: in use, recent, not removable."""
+        task_dir = self.trees_task(task_id, count=6)
+        self.write(task_dir / "fresh" / "new.txt", "written today\n")
+        self.write(task_dir / "closed" / "deep" / "x.txt", "x\n")
+        age(task_dir / "closed", 9)
+        (task_dir / "closed" / "deep").chmod(0o500)
+        self.addCleanup(lambda: [d.chmod(0o700) for d in task_dir.glob("*closed/deep")])
+        repo = task_dir / "t5" / "repo"
+        git(self.tmp, "clone", "-q", str(self.origin), str(repo))
+        (repo / "a.txt").write_text("unsaved\n")  # saved, then removed with its tree
+        age(task_dir / "t5", 9)
+        return task_dir
+
+    def outcome(self, task_dir, result):
+        """The result and what is left on disk, with the task's own path taken out."""
+        def plain(value):
+            return json.loads(json.dumps(value).replace(str(task_dir), "<task>"))
+        kept = {k: result[k] for k in ("trees", "trees_deleted", "kept", "deleted", "errors", "saved",
+                                       "reclaimed_bytes")}
+        left = sorted(str(p.relative_to(task_dir)) for p in task_dir.rglob("*")
+                      if not p.name.startswith("pruned-") and "pruned" not in p.relative_to(task_dir).parts[:1])
+        return plain(kept), left
+
+    def test_decisions_match_the_one_at_a_time_removal(self):
+        if os.geteuid() == 0:
+            self.skipTest("root removes from any directory")
+        prune = self.module()
+        now = datetime.now(timezone.utc)
+        one, many = self.mixed_task("a" * 16), self.mixed_task("b" * 16)
+        outcomes = []
+        for task_dir, workers in ((one, 1), (many, max(prune.TREE_WORKERS, 4))):
+            # A process enters t2 once the checkouts are gone; closed stays closed.
+            looks = iter([set()])
+            with mock.patch.object(prune.os, "fchmod", lambda *args, **kwargs: None), mock.patch.object(
+                    prune, "live_cwds", lambda: next(looks, {task_dir / "t2" / "d1"})):
+                outcomes.append(self.outcome(task_dir, self.apply_with(task_dir, workers, now)))
+        self.assertEqual(outcomes[0], outcomes[1])
+        decisions = {Path(t["path"]).name: t["decision"] for t in outcomes[1][0]["trees"]}
+        self.assertEqual(decisions, {"t0": "delete", "t1": "delete", "t2": "in-use", "t3": "delete",
+                                     "t4": "delete", "t5": "delete", "fresh": "recent-change",
+                                     "closed": "remove-failed"}, outcomes[1])
+        self.assertEqual(outcomes[1][0]["deleted"], ["<task>/t5/repo"])
+
+    def test_a_killed_parallel_removal_is_finished_by_the_next_run_and_a_second_apply_changes_nothing(self):
+        task_dir = self.trees_task(self.id)
+        records = self.kept_records(task_dir)
+        self.killed("real, gone = os.unlink, []\n"
+                    "def unlink(path, *rest, **kwargs):\n"
+                    "    real(path, *rest, **kwargs)\n"
+                    "    gone.append(path)\n"
+                    "    if len(gone) == 7: die()\n"
+                    "os.unlink = unlink\n")
+        left = self.trees_left(task_dir)
+        self.assertGreaterEqual(len([n for n in left if n.startswith(".pruning-")]), 1, left)
+        out = self.run_prune("--terminal", "--apply")
+        self.assertEqual((out["trees_deleted"], out["errors"]), (len(left), 0), out)
+        self.assertEqual(self.trees_left(task_dir), [])
+        self.assertEqual(self.kept_records(task_dir), records)
+        before = self.snapshot()
+        again = self.run_prune("--terminal", "--apply")
+        self.assertEqual((again["trees"], again["trees_deleted"], again["errors"]), (0, 0, 0), again)
+        self.assertEqual(self.snapshot(), before)
+
+
 for _name in dir(PruneTest):
     if _name.startswith("test_") and _name not in BorrowScanTest.__dict__:
         setattr(BorrowScanTest, _name, None)
 
 
-# TreeRemovalTest reuses WorkerTreeTest's fixtures, not its tests.
-for _name in dir(WorkerTreeTest):
-    if _name.startswith("test_") and _name not in TreeRemovalTest.__dict__:
-        setattr(TreeRemovalTest, _name, None)
+# These classes reuse their parents' fixtures, not their tests.
+for _child in (TreeRemovalTest, GitDataTest, WritePermissionTest, ParallelTreeRemovalTest):
+    for _name in dir(_child.__mro__[1]):
+        if _name.startswith("test_") and _name not in _child.__dict__:
+            setattr(_child, _name, None)
 
 
 if __name__ == "__main__":

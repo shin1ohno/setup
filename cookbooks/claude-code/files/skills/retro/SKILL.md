@@ -37,7 +37,7 @@ Include these metrics in the agent prompt as structured data.
 
 Fetch prior retrospectives from the session's memory MCP (whichever memory connector this host registers):
 
-1. Primary: `recall(query: "retro-proposal", top_k: 30)` — every proposal note opens with the literal marker line `retro-proposal <retro-key>` (Step 2), so lexical recall retrieves them. Secondary: `browse(filters: {tags: ["retro-proposal"]})` where tag persistence works — do NOT rely on tags alone (verified 2026-08-17 on memory-work: `remember`'s tags are silently dropped and tag filters match nothing)
+1. Primary: `recall(query: "retro-proposal", top_k: 30)` — every proposal note opens with the literal marker line `retro-proposal <retro-key>` (Step 2), so lexical recall retrieves them. Secondary: `browse(filters: {tags: ["retro-proposal"]})` where tag persistence works — do NOT rely on tags alone (verified 2026-08-17 on the work memory store named in site.md: `remember`'s tags are silently dropped and tag filters match nothing)
 2. Include the results (with each note's adoption `Status`) in the agent prompt so the dedup guard can exclude adopted proposals and avoid re-proposing rejected ones
 
 If the memory connector is unavailable (auth expired, not registered), write "past retro records unavailable" into the agent prompt and continue — do not block the retrospective.
@@ -69,7 +69,7 @@ When the agent returns, save the complete retrospective to the session's memory 
 1. Build the retro-key: `retro-<YYYYMMDD>-<project dirname>-<first 8 chars of the session UUID>` (no UUID available → use `<HHMM>`)
 2. Session hub note — `remember(type='episode', tags: ["retro", "<retro-key>"])`, content opening with the marker line `retro-hub <retro-key>`: date, project, host, session metrics, Section A (Patterns to Reinforce) in full, and the title list of all proposals
 3. One note per proposal — `remember(type='knowledge', tags: ["retro", "<retro-key>", "retro-proposal"])`, content opening with the marker line `retro-proposal <retro-key>`: the proposal verbatim (Type / Target file / Pattern observed / Proposed change / Priority) and `Status: proposed`
-4. The retro-key marker line in the content is the durable link between the notes — tags are best-effort metadata only (some memory-v2 deployments drop them; see Step 0). Do not trust the id `remember` returns for later edits either: it can be a parent id that `get`/`revise` cannot resolve (observed on memory-work) — Step 6 re-resolves operable ids
+4. The retro-key marker line in the content is the durable link between the notes — tags are best-effort metadata only (some memory-v2 deployments drop them; see Step 0). Do not trust the id `remember` returns for later edits either: it can be a parent id that `get`/`revise` cannot resolve (observed on the work memory store) — Step 6 re-resolves operable ids
 5. Echo a one-line receipt: `retro persisted: <N> proposals + hub → <retro-key>`
 
 If the memory write fails (connector auth expired, server down), still present the findings and state the failed persistence explicitly so the save can be re-run after re-auth — never silently drop the retro.

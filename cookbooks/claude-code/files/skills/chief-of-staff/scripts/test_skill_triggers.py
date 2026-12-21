@@ -6,6 +6,7 @@ is deployed on the host. Skills generated at apply time (gws, herdr,
 herdr-core) and the Claude app's synced skills have no repo source; in the
 fixture they are absent, as on a host without them.
 """
+import atexit
 import hashlib
 import importlib.util
 import json
@@ -91,6 +92,29 @@ def build_fixture(base):
     return root, home
 
 
+_SITE = {}
+
+
+def site_reference():
+    """The owner and synced rows, as chief-of-staff-skill.rb renders them into ~/.config/deskstack/skills-site.md:
+    one file per test process (instances that skip setUp, as MutationTest builds them, use it too)."""
+    if "path" not in _SITE:
+        base = tempfile.mkdtemp(prefix="skills-site-")
+        atexit.register(shutil.rmtree, base, True)
+        _SITE["path"] = write_site_reference(base)
+    return _SITE["path"]
+
+
+def write_site_reference(base):
+    recipe = (COOKBOOKS / "claude-code" / "chief-of-staff-skill.rb").read_text(encoding="utf-8")
+    body = re.search(r'skills-site\.md" do\n  content <<~\'MD\'\n(.*?)\n  MD\n', recipe, re.S).group(1)
+    lines = body.split("\n")
+    indent = min(len(line) - len(line.lstrip(" ")) for line in lines if line.strip())
+    path = Path(base) / "skills-site.md"
+    path.write_text("\n".join(line[indent:] for line in lines) + "\n", encoding="utf-8")
+    return path
+
+
 def run(*args):
     return subprocess.run([sys.executable, str(SCRIPT)] + list(args), capture_output=True, text=True)
 
@@ -112,13 +136,16 @@ class Base(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="skill-triggers-"))
         self.addCleanup(shutil.rmtree, self.tmp)
         self.root, self.home = build_fixture(self.tmp)
+        self.site = site_reference()
         self.ov = self.overlay()
 
     def overlay(self, module=st):
-        return module.Overlay(str(self.root), str(self.home), str(REFERENCES / "skills.md"))
+        return module.Overlay(str(self.root), str(self.home), str(REFERENCES / "skills.md"),
+                              site_reference=str(site_reference()))
 
     def args(self):
-        return ["--pstack-root", str(self.root), "--home", str(self.home), "--reference", str(REFERENCES / "skills.md")]
+        return ["--pstack-root", str(self.root), "--home", str(self.home), "--reference", str(REFERENCES / "skills.md"),
+                "--site-reference", str(site_reference())]
 
     def task(self, name, kind=None, owner_words=None):
         task_dir = self.tmp / "state" / name
@@ -292,6 +319,30 @@ class LineTest(Base):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("events=before-done,bug-fix,measured-number ", result.stdout)
         self.assertIn("edited a generated YAML file", result.stderr)
+
+
+class SiteReferenceTest(Base):
+    def test_line_works_without_the_site_reference(self):
+        """Without skills-site.md the overlay has no owner or synced rows, and `line` still names the pstack
+        skills an event fires."""
+        missing = self.tmp / "no-such-skills-site.md"
+        args = ["--pstack-root", str(self.root), "--home", str(self.home), "--reference",
+                str(REFERENCES / "skills.md"), "--site-reference", str(missing)]
+        result = run("line", "--task-dir", str(self.task("no-site", kind="feature")), "--attempt", "1",
+                     "--events", "feature,before-done", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.startswith("Skills: "), result.stdout)
+        bare = st.Overlay(str(self.root), str(self.home), str(REFERENCES / "skills.md"), site_reference=str(missing))
+        self.assertEqual({row["source"] for row in bare.rows.values()}, {"pstack"})
+        self.assertEqual({row["source"] for row in self.ov.rows.values()}, {"pstack", "owner", "synced"})
+        owner_only = [name for name, row in self.ov.rows.items() if row["source"] == "owner"]
+        self.assertTrue(owner_only)
+        self.assertNotIn(owner_only[0], result.stdout.split("index=")[0])
+
+    def test_the_generic_reference_holds_no_owner_rows(self):
+        text = (REFERENCES / "skills.md").read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"(?m)^## Owner skills$")
+        self.assertNotRegex(text, r"(?m)^## Synced skills$")
 
 
 class OverlayTest(Base):

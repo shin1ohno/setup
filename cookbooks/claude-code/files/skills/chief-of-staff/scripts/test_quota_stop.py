@@ -21,6 +21,10 @@ import test_worker_placement
 CLAUDE_REMAINDER = 'authorize_claude_remainder'
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 class QuotaStopTest(test_worker_placement.PlacementTest):
 
     def worker_floor(self):

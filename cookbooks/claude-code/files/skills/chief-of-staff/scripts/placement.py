@@ -68,6 +68,19 @@ def validate_install_tree(installs_root, executable):
     return binary
 
 
+def site_path(name, home):
+    """site.json's repo_root or setup_checkout for the owner home (cos_site.home_path). ValueError when the site
+    names none or its file is broken (cos_site.SiteError), so every check that needs it fails closed."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.append(here)
+    import cos_site
+    found = cos_site.home_path(name, home)
+    if found is None:
+        raise ValueError(f'site.json names no {name}')
+    return found
+
+
 def codex_repository(cwd, owner_home, *, deadline=None):
     """Validate the selected local repository and any worktree backlinks."""
     cwd, owner_home = Path(cwd), Path(owner_home)
@@ -95,11 +108,11 @@ def codex_repository(cwd, owner_home, *, deadline=None):
         raise ValueError('Codex cwd is outside its reported worktree')
     gitdir = Path(git('rev-parse', '--path-format=absolute', '--git-dir')).resolve(strict=True)
     common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve(strict=True)
-    managed = (owner_home / 'ManagedProjects').resolve(strict=True)
+    managed = site_path('repo_root', owner_home).resolve(strict=True)
     main = common.parent
     if (common.name != '.git' or not common.is_dir() or main.parent != managed
             or (main / '.git').is_symlink() or (main / '.git').resolve(strict=True) != common):
-        raise ValueError('Codex repository main checkout is not under ManagedProjects')
+        raise ValueError('Codex repository main checkout is not under the repository root')
     if root != main:
         marker = root / '.git'
         if marker.is_symlink() or not marker.is_file():
@@ -123,7 +136,7 @@ def codex_repository(cwd, owner_home, *, deadline=None):
 
 
 def verified_cos_worktree(cwd, owner_home=None, work_root=None):
-    """Return cwd when it is a verified CoS worktree of a ManagedProjects repo, else None."""
+    """Return cwd when it is a verified CoS worktree of a repository under the site's repo_root, else None."""
     if not isinstance(cwd, (str, Path)) or not str(cwd):
         return None
     try:
@@ -481,7 +494,7 @@ def verify_floor_options(root, task, options):
         raise ValueError('deployed Claude worker floor is unavailable') from error
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
         raise ValueError('deployed Claude worker floor must be a private regular file')
-    source = home / 'ManagedProjects' / 'setup' / 'cookbooks/claude-code/files/worker-floor' / name
+    source = site_path('setup_checkout', home) / 'cookbooks/claude-code/files/worker-floor' / name
     if hashlib.sha256(read_bytes(deployed, limit=DOC_LIMIT)).digest() != hashlib.sha256(
             read_bytes(source, limit=DOC_LIMIT)).digest():
         raise ValueError('deployed Claude worker floor differs from its setup source')
@@ -591,7 +604,7 @@ def verify_quota_plan(root, task, plan, plan_sha256, *, deadline=None):
     source = Path(plan.get('source_root') or '')
     source_facts = codex_repository(source, home, deadline=deadline)
     expected_source = Path(source_facts['root']) / 'cookbooks/claude-code/files/instructions/generated'
-    if (source != expected_source or source_facts['main_root'] != str(home / 'ManagedProjects/setup')):
+    if (source != expected_source or source_facts['main_root'] != str(site_path('setup_checkout', home))):
         return False
     layers = ['common'] if profile == 'common' else ['common', profile]
     rendered = b'\n'.join(read_bytes(source / (layer + '.codex.md'), limit=32768) for layer in layers)
@@ -663,7 +676,7 @@ def verify_claude_plan(root, task, plan):
     source = Path(plan.get('source_root') or '')
     source_facts = codex_repository(source, home)
     expected_source = Path(source_facts['root']) / 'cookbooks/claude-code/files/instructions/generated'
-    if source != expected_source or source_facts['main_root'] != str(home / 'ManagedProjects/setup'):
+    if source != expected_source or source_facts['main_root'] != str(site_path('setup_checkout', home)):
         return False
     layers = ['common'] if profile == 'common' else ['common', profile]
     rendered = b'\n'.join(read_bytes(source / (layer + '.claude.md')) for layer in layers)
@@ -879,9 +892,9 @@ def native(argv, env=None, raw=False, timeout=10):
 # ledger as `mac.<name>/<local id>`: the local id is what the caller-context helper resolves (`hc:<ns>#<t>`,
 # `<socket>#<pane>`), so two hosts never share an owner id, a fresh-worker pane sentinel (U#PANE#<endpoint>)
 # or a lease key. `mac.<name>#<pane>` (no local endpoint) is accepted as a qualified id too; it is what the
-# control function's QUALIFIED_ENDPOINT also accepts. Without owner_host (pro-dev, every host today) ids stay
-# unqualified and nothing below changes them. Unqualified ids belong to the legacy controller host (pro-dev),
-# as lambda_handler.Caller.owns rules.
+# control function's QUALIFIED_ENDPOINT also accepts. Without owner_host (the legacy controller host) ids stay
+# unqualified and nothing below changes them. Unqualified ids belong to the legacy controller host (site.json
+# legacy_session), as lambda_handler.Caller.owns rules.
 OWNER_HOST = re.compile(r'mac\.[a-z][a-z0-9-]{0,30}')
 LEDGER_CONFIG_ENV = 'COS_LEDGER_CONFIG'
 LEDGER_CONFIG = '~/.config/cos-ledger/config.json'

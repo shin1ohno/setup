@@ -4,8 +4,10 @@ Every skill fires when its own trigger holds, any number per task, at the
 start or mid-task. The controller declares the events that hold; the helper
 `scripts/skill_triggers.py` turns them into the brief's one `Skills:` line and
 a per-attempt trigger index. Two overlays classify every skill: the pstack
-rows in `cos/CONTROLLER.md` of the deployed pstack version, and the events,
-owner and synced rows below. Each row has a class (`playbook`, `situational`,
+rows in `cos/CONTROLLER.md` of the deployed pstack version, and the events
+below plus the owner and synced rows of the host's site reference
+(`~/.config/deskstack/skills-site.md`, `--site-reference`; its `## Owner skills`
+and `## Synced skills` tables have the same columns; without it there are none). Each row has a class (`playbook`, `situational`,
 `owner`, `never`), its events, and Desc, the first 12 hex digits of SHA-256
 over its whitespace-collapsed description; the CoS tests recompute Desc from
 the checkout, so a changed description fails CI until its row is re-read.
@@ -188,56 +190,3 @@ in `cos/WORKER.md` "Record") before its final report.
 | pdf-file | start | a PDF is an input or output |
 | pptx-file | start | a PowerPoint (.pptx) file is an input or output |
 | xlsx-file | start | a spreadsheet (.xlsx, .csv as a sheet) is the primary input or output |
-
-## Owner skills
-
-| Skill | Class | Events | Desc | Note |
-|---|---|---|---|---|
-| check-services | situational | systemd-health | c901e66be4a9 | - |
-| chief-of-staff | never | - | e6c05a3268d4 | controller only; every brief says do not activate chief-of-staff |
-| feature-parity | situational | spec-compare | 1cb7980dc348 | - |
-| gws-events | owner | - | fd742d2bb299 | acts on the owner's Google account; briefs forbid third-party messages unless authorized |
-| gws-gmail | owner | - | 1351545d5807 | acts on the owner's Google account |
-| gws-gmail-reply | owner | - | 53b443e18927 | sends replies from the owner's account |
-| gws-gmail-watch | owner | - | 946b822f0970 | streams the owner's mail |
-| gws-shared | owner | - | d7bdebe6346a | auth and flag reference for the other gws skills; read with them |
-| gws-tasks | owner | - | f6941238767d | acts on the owner's Google Tasks |
-| herdr | owner | - | 17951e6f7f11 | - |
-| herdr-core | situational | hc-terminal | ecc585d5c12c | - |
-| linear-resolve | never | - | 6c0dc01e4803 | polling loop that opens PRs and comments on Linear; the worker floor denies gh pr create |
-| mcp-auth | never | - | 223818f45cd8 | re-authentication needs the owner's browser; workers report blocked |
-| morning-triage | owner | - | 08bda6feaec4 | owner phrases trigger it; orchestrator over all of the owner's PRs and issues |
-| network-log-audit | situational | home-network | 9315e48b240a | - |
-| notion | owner | - | 8f3b1b825b8b | writes to the owner's Notion; Claude Code only (SKILL.md:9) |
-| pr-ci-medic | owner | - | 61cf6375cd8f | loop over all of the owner's PRs; a brief names one target |
-| research | situational | web-research | 54338b29e21c | - |
-| retro | owner | - | 9ed5e38cb738 | reviews a session on the owner's request |
-| security-review | situational | trust-boundary | 99012032bc93 | - |
-| self-heal-create | owner | - | 8d4ff3a13d23 | sync loop the runner owns; mutates GitHub issues |
-| self-heal-resolve | never | - | 5c418a3e5cfc | merges PRs and applies; Worker rules forbid merging |
-| session-search | situational | prior-session | ef147e836d54 | - |
-| todo-approve | never | - | 3493e203e588 | needs AskUserQuestion, which workers never call |
-| todo-collect | owner | - | e75b250e31b9 | daily loop writing memory stores |
-| todo-reconcile | owner | - | 88a745f9f05c | weekly TODO inventory loop |
-| verify | situational | before-commit | 0de950815fc1 | - |
-| verify-mise-backend | situational | mise-tool | 3b832b025315 | - |
-| writing | situational | prose-for-owner | b8516527e05e | - |
-
-## Synced skills
-
-| Skill | Class | Events | Desc | Note |
-|---|---|---|---|---|
-| built-in-browser | never | - | b9eee8289b95 | drives the desktop app's browser pane; workers run without one |
-| chrome-browser | never | - | dd1d2d5bc2f0 | drives the owner's Chrome through the extension; external actions in the owner's browser |
-| computer-use | never | - | f3a5e39b7cb2 | controls the owner's desktop apps; no brief grants it |
-| deep-research | situational | web-research | 0b09c139b2c0 | - |
-| docs | never | - | aa08ade3d962 | creates and publishes Claude Docs; workers do not publish |
-| docx | situational | docx-file | fa06848eb3e3 | - |
-| google-workspace | never | - | bc34252bfcad | connector calls on the owner's Drive; workers have no connector grant |
-| import-memory | owner | - | 901023d53646 | imports a memory export when the owner asks |
-| morning | owner | - | 209bb075ea52 | renders the owner's morning brief artifact |
-| my-writing-style | situational | ghostwrite-for-owner | b9e839b06c79 | - |
-| pdf | situational | pdf-file | d1906e2fc005 | - |
-| pptx | situational | pptx-file | 897e8328dbb8 | - |
-| skill-creator | owner | - | dc3522ad3e3e | its loop shows eval results to the user and rewrites from the user's feedback (SKILL.md:17-18); 38455 bytes |
-| xlsx | situational | xlsx-file | 911696c397e3 | - |

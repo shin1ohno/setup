@@ -41,6 +41,10 @@ ROLES = {name: f"arn:aws:iam::123456789012:role/cos-ledger-{name}" for name in (
 SECRET_KEY = "worker-secret-for-tests-9f3c"
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 def load_cosl():
     loader = SourceFileLoader("cosl_under_test", str(COSL))
     spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -81,7 +85,7 @@ class WorkerLedgerCase(unittest.TestCase):
                        "transport": "inproc", "inproc_store": str(self.base / "ledger.sqlite3"),
                        "inproc_fail": str(self.fail_file)}
         self.config_path.write_text(json.dumps(self.config))
-        self.env = {client.CONFIG_ENV: str(self.config_path), client.STATE_ENV: str(self.state),
+        self.env = {"DESKSTACK_SITE_DIR": os.environ["DESKSTACK_SITE_DIR"], client.CONFIG_ENV: str(self.config_path), client.STATE_ENV: str(self.state),
                     "COS_STATE_DIR": str(self.tasks_root), "COS_LEDGER_MODE": "work"}
         patcher = mock.patch.dict(os.environ, self.env)
         patcher.start()

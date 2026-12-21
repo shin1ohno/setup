@@ -62,7 +62,7 @@ helper printed only `OSError` and "Authorization was not completed.":
   copy it by dragging: a wrapped URL copied that way gained a space, and Hydra
   refused the scope.
 - A command the owner pastes follows "User-run block self-containment" in
-  `~/ManagedProjects/setup/.claude/rules/shell.md`, with no `\` continuation,
+  `<setup checkout>/.claude/rules/shell.md` (site.md), with no `\` continuation,
   and stays within 72 characters per line. That limit is tighter than the
   roughly 100 in shell.md because the chat view the owner copies from wraps
   long lines, and the copy keeps those breaks. A longer step goes in a heredoc

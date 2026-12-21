@@ -81,9 +81,9 @@ TIMEOUT = 2.0                 # design 12: 2 s connect timeout; here it bounds t
 BREAKER_SECONDS = 60          # design 12: 60 s circuit breaker
 BUSY_PARK = 5                 # an entry the kernel answers busy this many times is parked
 PROCESS_BUDGET = 2.0          # a command is never slowed by more than this, however many writes it makes
-# design 4.4: the work hosts by short host name: work-pro (dgyk09tw31), sh1-cloud (sh1-dev-instance-1) and
-# work-claude (its host name is its label); cos-ledger-client binding.rb WORK_LABELS/WORK_HOSTNAMES name the same.
-DENIED_HOSTS = frozenset({"dgyk09tw31", "sh1-dev-instance-1", "work-claude"})
+# design 4.4: the work hosts are named by the host-local work-host overlay that cos_site.py reads
+# (~/.config/deskstack/work-hosts.json); a missing, unreadable or broken overlay makes every host a work
+# host for the service (remote_config), and a host the overlay lists may hold only a work config (check_boundary).
 REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]")
 FUNCTION_URL_HOST = r"[a-z0-9]{32}\.lambda-url\.{region}\.on\.aws"
 ROLE_ARN = r"arn:aws:iam::[0-9]{12}:role/cos-ledger-{name}"
@@ -147,14 +147,15 @@ def read_config(path=None, *, host=None):
 def check_boundary(config, path, host=None):
     """The work boundary guard, shared with ledger_store.open() (ledger_store.check_boundary: an unknown
     boundary, boundary "work" with a non-local backend or any personal AWS field), then the host's own
-    boundary: a work host (DENIED_HOSTS) may only use boundary "work", whatever the file says (review M4w N3)."""
+    boundary: a host the work-host overlay lists may only use boundary "work", whatever the file says (review
+    M4w N3)."""
     import ledger_store
     try:
         ledger_store.check_boundary(config, path)
     except ledger_store.ConfigError as error:
         raise ConfigError(str(error)) from None
     host = host if host is not None else hostname()
-    if host in DENIED_HOSTS and config.get("boundary") != "work":
+    if config.get("boundary") != "work" and site_module().listed_work_host(host):
         raise ConfigError(f"ledger client config {path}: {host} is a work host, so its boundary must be \"work\", "
                           f"not {json.dumps(config.get('boundary'))}")
     return config
@@ -162,6 +163,12 @@ def check_boundary(config, path, host=None):
 
 def hostname():
     return os.uname().nodename.split(".")[0].lower()
+
+
+def site_module():
+    """scripts/cos_site.py: the work-host overlay and site.json."""
+    import cos_site
+    return cos_site
 
 
 def remote_config(config, host=None):
@@ -172,8 +179,10 @@ def remote_config(config, host=None):
 
     if config.get("boundary") != "personal":
         refuse("the ledger service needs boundary personal")
-    if (host if host is not None else hostname()) in DENIED_HOSTS:
-        refuse("a work host never reaches the personal ledger")
+    site = site_module()
+    if site.boundary_of_this_host(host if host is not None else hostname()) != site.PERSONAL:
+        refuse("a work host never reaches the personal ledger (%s)"
+               % (site.overlay_problem() or "the work-host overlay lists this host"))
     for name in ("region", "source_profile", "session_name"):
         if not isinstance(config.get(name), str) or not config[name]:
             refuse(f"config has no {name}")
@@ -395,10 +404,10 @@ def open_remote(config, *, opener=None, host=None, session=role_session):
     return RemoteLedger(config, session(config), opener=opener)
 
 
-# A refresh of the session (the AWS CLI, then AssumeRole) took 1.4-4.6 s on pro-dev, more than a whole read may
-# take. So a read only uses the cached session, and `ledger_client.py refresh` renews it in a process of its own,
-# which a read starts when the session has less than REFRESH_AHEAD left. <state>/refresh.json (a Breaker) keeps
-# the last start or failure and spaces the attempts BREAKER_SECONDS apart.
+# A refresh of the session (the AWS CLI, then AssumeRole) took 1.4-4.6 s on the controller host, more than a
+# whole read may take. So a read only uses the cached session, and `ledger_client.py refresh` renews it in a
+# process of its own, which a read starts when the session has less than REFRESH_AHEAD left.
+# <state>/refresh.json (a Breaker) keeps the last start or failure and spaces the attempts BREAKER_SECONDS apart.
 
 REFRESH_AHEAD = 900.0         # RoleSession calls a session stale 300 s before its end: 600 s to renew it unnoticed
 REFRESH_SECONDS = 30.0        # the bound of the CLI call and of the STS request in a refresh outside the read path
@@ -472,7 +481,7 @@ INPROC_CALLER = None   # a test may pin the caller ARN here; None: the ARN of th
 
 def inproc_caller(config):
     """The caller ARN the function URL's IAM layer would pass for this config: aws_creds.RoleSession assumes the
-    controller role with RoleSessionName = session_name, so pro-dev calls as .../pro-dev and a Mac as
+    controller role with RoleSessionName = session_name, so the legacy host calls as .../<its user name> and a Mac as
     .../mac.<name> (M11). Read per request, so a test that patches INPROC_CALLER still pins it."""
     if INPROC_CALLER is not None:
         return INPROC_CALLER
@@ -516,6 +525,7 @@ def open_inproc(config):
     credentials = sigv4.Credentials("AKIDINPROCTEST01", "inproc-test-secret", "inproc-test-token")
     functions = {url: name for name, url in config["urls"].items()}
     fail = Path(config["inproc_fail"]) if config.get("inproc_fail") else None
+    legacy = site_module().value("legacy_session")   # the deployed function's CONTROLLER_LEGACY_SESSION
 
     def opener(request, timeout=None):
         if fail is not None and fail.exists():
@@ -538,7 +548,7 @@ def open_inproc(config):
                                     "authorizer": {"iam": {"userArn": inproc_caller(config),
                                                            "accountId": INPROC_ACCOUNT}}}}
         answer = lambda_handler.handle(event, role=functions[request.full_url], store=store, log=lambda _line: None,
-                                       account=INPROC_ACCOUNT)
+                                       account=INPROC_ACCOUNT, legacy_session=legacy)
         if answer["statusCode"] != 200:
             raise urllib.error.HTTPError(request.full_url, answer["statusCode"], "error", {},
                                          io.BytesIO(answer["body"].encode("utf-8")))
@@ -555,7 +565,7 @@ def open_inproc(config):
 # x-amz-checksum-sha256, which S3 checks [W21]).
 
 BLOB_TIMEOUT = 30.0           # one transfer to or from S3; the service calls keep their 2 s bound
-INPROC_S3 = "https://inproc-s3.invalid/"
+INPROC_S3 = "https://inproc-s3.example/"
 
 
 def blob_object_key(sha256):
@@ -1127,14 +1137,15 @@ class Mirror:
 # files, so every answer equals the files' answer.
 # A task that is not answered within READ_CALL_TIMEOUT, by a service that did answer this read before, is slow,
 # and no sign of an outage: the service projects a task from all its events, so a task with a long history always
-# takes longer (125 events: 520 ms; it stopped every remote read of 2026-12-15 on pro-dev, 60 s at a time). Its
-# file answers, no breaker trips, and the cache keeps that for SLOW_TTL, so the next reads do not wait for it.
+# takes longer (125 events: 520 ms; it stopped every remote read of 2026-12-15 on the controller host, 60 s at a
+# time). Its file answers, no breaker trips, and the cache keeps that for SLOW_TTL, so the next reads do not wait
+# for it.
 # `reads warm` gives such a task WARM_CALL_TIMEOUT; once cached it is served like any other until it changes.
 # That the service does not know a task is cached too, or each read would ask for every such task again (285 of
-# them on pro-dev, SH1-712). The feed drops the entry when the mirror registers the task. ledger_import registers
-# tasks without a feed item, so an entry older than UNKNOWN_TTL is asked again: one per read, since entries written
-# together also expire together, and the file answers for the others meanwhile. The same goes for a slow task, and
-# neither is asked again by a read that has less than READ_CALL_TIMEOUT left.
+# them on the controller host, SH1-712). The feed drops the entry when the mirror registers the task.
+# ledger_import registers tasks without a feed item, so an entry older than UNKNOWN_TTL is asked again: one per
+# read, since entries written together also expire together, and the file answers for the others meanwhile.
+# The same goes for a slow task, and neither is asked again by a read that has less than READ_CALL_TIMEOUT left.
 # `reads warm` fills the cache in one go: it asks again for what a slow or failed request left out, until
 # everything is cached, its time is over or WARM_GIVE_UP requests in a row have failed.
 # The cache directory is a plain 0700 directory checked with lstat: a link or other file there makes the
@@ -1417,7 +1428,8 @@ class RemoteReads:
         self.root = ledger_root(config)
         self.calls = 0
         self.missing, self.diverged, self.slow = [], [], []
-        self.local = {}   # task id -> its task.json's record, for missing tasks whose file the cache holds parsed
+        # task id -> its task.json's record, for missing tasks whose file the cache holds parsed
+        self.local_records = {}
         self.stats = {}   # task id -> the lstat of its task.json that found it (ledger_store.task_dir_stats)
         self.last = None
         self.owner = None    # see only()
@@ -1430,7 +1442,7 @@ class RemoteReads:
     # --- the reads --------------------------------------------------------------------------------------
 
     def tasks(self, ids, command=None, stats=None, scan=None):
-        """{id: task} for every id the service knows (the others are in self.missing, and in self.local when the
+        """{id: task} for every id the service knows (the others are in self.missing, and in self.local_records when the
         cache holds their file's record); raises ReadFallback. stats: {id: os.lstat of its task.json} from the
         scan that found the ids, so they are not lstat-ed twice. scan: instead of ids and stats, a function that
         returns such stats (ledger_store.task_dir_stats), called while the feed's request is answered; the ids
@@ -1519,7 +1531,7 @@ class RemoteReads:
     def _read(self, command, work, filling=False):
         started = self.clock()
         deadline = started + self.budget
-        self.calls, self.missing, self.diverged, self.slow, self.local = 0, [], [], [], {}
+        self.calls, self.missing, self.diverged, self.slow, self.local_records = 0, [], [], [], {}
         self.failures, self.answered = 0, False   # requests since the last answer; whether there was any
         self.asking = None
         self.patience = WARM_CALL_TIMEOUT if filling else self.call_timeout
@@ -1822,7 +1834,7 @@ class RemoteReads:
                 local[task_id] = entry["local"]["task"]
             else:
                 answer[task_id] = entry["task"]
-        self.missing, self.local = missing, local
+        self.missing, self.local_records = missing, local
         return answer
 
     def _catch_up(self, deadline):
@@ -1888,13 +1900,14 @@ class RemoteReads:
     def _file_answers(self, task_id, entry, current):
         """task_id is answered by its file: keep entry (an "unknown task" or slow answer), and with it the file's
         parsed record and fingerprint, so the next reads parse it from the cache file instead of opening the task
-        file (285 such tasks on pro-dev took 122 ms). The record is served (self.local) only while the file keeps
-        that fingerprint, as a cached service record is; a file that cannot be read here is left to the caller."""
+        file (285 such tasks on the controller host took 122 ms). The record is served (self.local_records)
+        only while the file keeps that fingerprint, as a cached service record is; a file that cannot be read here is
+        left to the caller."""
         self.missing.append(task_id)
         local = entry.get("local")
         if (isinstance(local, dict) and isinstance(local.get("task"), dict) and local.get("file") is not None
                 and local.get("file") == current):
-            self.local[task_id] = local["task"]
+            self.local_records[task_id] = local["task"]
             return
         found = read_plain(self.root / task_id / "task.json")
         try:
@@ -1903,7 +1916,7 @@ class RemoteReads:
             task = None
         kept = {key: value for key, value in entry.items() if key != "local"}
         if isinstance(task, dict):
-            self.local[task_id] = task
+            self.local_records[task_id] = task
             kept["local"] = {"task": task, "file": found[1]}
         if kept != self.store.entry(task_id):   # a new answer, or the file's record changed
             self._put(task_id, kept)

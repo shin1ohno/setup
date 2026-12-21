@@ -16,6 +16,10 @@ import uuid
 SCRIPT = Path(__file__).with_name("tasks.py")
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 class TasksTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

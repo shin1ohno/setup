@@ -23,6 +23,10 @@ from test_remote_store import A, B, C, Host, OTHER, OWNER, RemoteCase, Wire, los
 D = "d" * 16
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 def ids(tasks):
     return [task["id"] for task in tasks]
 

@@ -63,8 +63,8 @@ the controller's tab. These cases stop:
 
 Before each fresh launch, select the harness, profile, model, effort and reason,
 take the derived route, then prepare a plan with `bin/worker-profile` from a setup
-checkout whose `main` matches the applied claude-code cookbook (on pro-dev
-`~/ManagedProjects/setup`). Pass those selected values, the task cwd, a new
+checkout whose `main` matches the applied claude-code cookbook (the setup
+checkout site.md names). Pass those selected values, the task cwd, a new
 unique directory under the task directory, and that route:
 `hc` for an hc terminal, `agent` for the Agent tool,
 `herdr1` for a Herdr 1 pane. Every flag except `--catalog` is required; without
@@ -98,7 +98,7 @@ launch exactly as described in herdr1-route.md ("Launch example") and dispatch.m
 attempt", including the worker-floor settings and the `--tools` allowlist for
 implementation workers, and do not call the worker profile-isolated. `launch_ready`
 is true for claude×hc, claude×agent and codex×hc (2026-11-08), and claude×herdr1
-and codex×herdr1 (2026-11-09 pro-dev canary). Codex on the Agent tool remains
+and codex×herdr1 (2026-11-09 canary on the controller host). Codex on the Agent tool remains
 unsupported. Prepare and validate the plan before reserving the attempt, then
 pass the same selected values and `--plan <absolute-plan-file>` to `attempt`
 only when launching from it. Check the returned attempt against the plan before

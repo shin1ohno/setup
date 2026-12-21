@@ -50,6 +50,10 @@ os.execv(sys.executable, [sys.executable, os.environ["REAL_TASKS"], *sys.argv[1:
 """
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 class HandoffSummaryTest(unittest.TestCase):
     def test_handoff_preserves_quota_and_policy_history_with_watches(self):
         episode = {'state': 'post_start_owner_pending', 'generation': 2,
@@ -742,7 +746,7 @@ class CrossHostServiceTest(unittest.TestCase):
         (fakebin / "hc").write_text(OWNER_HC)
         (fakebin / "hc").chmod(0o755)
         self.hc_log = self.base / "hc.log"
-        self.hc_env = {"PATH": f"{fakebin}{os.pathsep}{os.environ.get('PATH', '')}", "HC_LOG": str(self.hc_log),
+        self.hc_env = {"DESKSTACK_SITE_DIR": os.environ["DESKSTACK_SITE_DIR"], "PATH": f"{fakebin}{os.pathsep}{os.environ.get('PATH', '')}", "HC_LOG": str(self.hc_log),
                        "FAKE_OWNER_STATE": "live"}
         self.service = self.base / "service.sqlite3"
         self.hosts = {}
@@ -774,7 +778,7 @@ class CrossHostServiceTest(unittest.TestCase):
         h = self.hosts[host]
         if config:
             (h["home"] / "config.json").write_text(json.dumps({**h["config"], **config}))
-        env = {"HOME": str(h["home"]), "COS_LEDGER_CONFIG": str(h["home"] / "config.json"),
+        env = {"DESKSTACK_SITE_DIR": os.environ["DESKSTACK_SITE_DIR"], "HOME": str(h["home"]), "COS_LEDGER_CONFIG": str(h["home"] / "config.json"),
                "COS_CALLER_CONTEXT": str(h["caller"]), "COS_STATE_DIR": str(h["home"] / "state"),
                "COS_LEDGER_STATE": str(h["home"] / "ledger-state"), **self.hc_env}
         # takeover.CALLER is read from COS_CALLER_CONTEXT at import time; in process it is patched directly.
@@ -1061,7 +1065,7 @@ class CredentialsExpiredTest(unittest.TestCase):
             "Your session has expired. Please reauthenticate using aws login.' >&2\n"
             "exit 255\n")
         (fakebin / "aws").chmod(0o755)
-        self.env = {"HOME": str(base), "COS_LEDGER_CONFIG": str(base / "config.json"),
+        self.env = {"DESKSTACK_SITE_DIR": os.environ["DESKSTACK_SITE_DIR"], "HOME": str(base), "COS_LEDGER_CONFIG": str(base / "config.json"),
                     "COS_CALLER_CONTEXT": str(base / "caller.py"), "COS_STATE_DIR": str(base / "state"),
                     "COS_LEDGER_STATE": str(self.state), "PATH": f"{fakebin}:{os.environ['PATH']}"}
         self.connects = []

@@ -42,6 +42,10 @@ PR_RE = re.compile(r"^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/pull/[0-
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 def mark(field):
     return f"{HOSTILE}#{field}"
 
@@ -1422,6 +1426,7 @@ class DeployTest(unittest.TestCase):
     @unittest.skipUnless(RUBY, "ruby is not on PATH")
     def test_webrick_install_follows_the_rbenv_node(self):
         stub = r"""
+        require "json"   # the site files of ~/.config/deskstack are JSON (plan-v2 3.1)
         Res = Struct.new(:attrs) do
           def method_missing(name, *args) = (attrs[name] = args.first)
           def respond_to_missing?(*) = true
@@ -1431,7 +1436,7 @@ class DeployTest(unittest.TestCase):
           def initialize(node) = (@node = node; @rows = [])
           def node = @node
           def agents_skill_link(*) = nil
-          %i[directory remote_file execute].each do |kind|
+          %i[directory remote_file execute file].each do |kind|
             define_method(kind) { |name, &block| r = Res.new({}); r.instance_eval(&block); @rows << [kind, name, r.attrs] }
           end
         end

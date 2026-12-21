@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The SQLite backend behind the ledger seam (design 5898e407e00a4d22 sections 4.3-4.5 and 14, step M4w).
 
-A work-boundary host (work-pro) keeps its ledger in one local SQLite file and never reaches the personal
+A work-boundary host keeps its ledger in one local SQLite file and never reaches the personal
 AWS service. `ledger_store.open()` returns a SqliteStore when the client config
 (~/.config/cos-ledger/config.json, rendered by the cos-ledger-client cookbook) reads
 

@@ -31,14 +31,16 @@ The operations of the M9 contract (a service that is authoritative for the task 
 
 The caller must be a role session of this function's own AWS account (taken from the invoked function ARN in
 the Lambda context, or requestContext.accountId). A controller session acts only as the controllers its
-session name owns (design 9.1-9.2: pro-dev's session name is its fleet user name, a Mac's is mac.<host>). A
+session name owns (design 9.1-9.2: the legacy host's session name is its fleet user name, a Mac's is
+mac.<host>). A
 controller id `<endpoint>#<pane>` is host-qualified when its endpoint is `<session>` or `<session>/...`
 (M11's host-qualified owner ids); it then belongs to that session only. An unqualified id (today's
 `hc:<name>#<pane>` or `/socket/path#<pane>`) belongs to the legacy controller host, CONTROLLER_LEGACY_SESSION
-(default pro-dev). So the lease controller, the inbox_ack controller and a command's actor must be the
-caller's; a body naming another controller is 403. The import route writes items of any controller, so it
-serves only the importer's sessions: IMPORT_SESSIONS (comma-separated), default CONTROLLER_LEGACY_SESSION, which
-is the importer's pro-dev session (ledger_import.py); any other controller session gets 403 on import.
+(no default: the deployment sets it; unset, an unqualified id belongs to no session). So the lease controller,
+the inbox_ack controller and a command's actor must be the caller's; a body naming another controller is 403.
+The import route writes items of any controller, so it serves only the importer's sessions: IMPORT_SESSIONS
+(comma-separated), default CONTROLLER_LEGACY_SESSION, which is the importer's session on the legacy host
+(ledger_import.py); any other controller session, and every session when neither is set, gets 403 on import.
 
 Request body: a JSON object {"op": <operation>, "v": 1, ...arguments}; "v" may be omitted. The import route
 keeps the contract of ledger_import.RemoteSink: {"type": "import", "items": [...], "guard": {...}} with no
@@ -79,7 +81,7 @@ FUNCTION_ROLES = ("control", "work", "read")
 CALLER = re.compile(r"arn:aws:sts::([0-9]{12}):assumed-role/cos-ledger-(controller|worker|reader)/"
                     r"([A-Za-z0-9+=,.@_-]{2,64})")
 QUALIFIED_ENDPOINT = re.compile(r"([A-Za-z0-9+=,.@_-]{2,64})(?:/.*)?", re.S)   # <session> or <session>/...
-LEGACY_CONTROLLER_SESSION = "pro-dev"
+LEGACY_CONTROLLER_SESSION = None          # the deployment names it (CONTROLLER_LEGACY_SESSION)
 REQUEST_LIMIT = 256 * 1024                 # a command payload is at most 64 KiB (ledger_model.EVENT_PAYLOAD_LIMIT)
 IMPORT_REQUEST_LIMIT = 4 * 1024 * 1024     # ledger_import.REQUEST_BYTES is 3 MiB of items plus the envelope
 MAX_DEPTH = 32
@@ -175,7 +177,7 @@ class Caller:
         qualified = QUALIFIED_ENDPOINT.fullmatch(endpoint)
         if qualified:
             return qualified.group(1) == self.session
-        return self.session == self.legacy_session
+        return self.legacy_session is not None and self.session == self.legacy_session
 
 
 def _own(caller, controller):
@@ -335,7 +337,8 @@ def runtime_store(environ, remaining=None):
     if not (table and region and access and secret):
         return None
     credentials = sigv4.Credentials(access, secret, environ.get("AWS_SESSION_TOKEN"))
-    return DynamoItemStore(table, endpoint=f"https://dynamodb.{region}.amazonaws.com", region=region,
+    host = f"dynamodb.{region}.amazonaws.com"
+    return DynamoItemStore(table, endpoint=f"https://{host}", region=region,
                            credentials=credentials, timeout=CALL_TIMEOUT, remaining=remaining,
                            reserve=DEADLINE_RESERVE)
 
@@ -461,8 +464,8 @@ def handle(event, *, role, store, ledger_factory=LocalLedger, log=print, clock=t
            legacy_session=LEGACY_CONTROLLER_SESSION, import_sessions=None):
     """One function URL event -> the function URL response. store is None when the runtime is unconfigured;
     account is the function's own AWS account (None: unconfigured); import_sessions defaults to
-    (legacy_session,)."""
-    import_sessions = frozenset(import_sessions or (legacy_session,))
+    (legacy_session,), and to no session when legacy_session is None."""
+    import_sessions = frozenset(import_sessions or ((legacy_session,) if legacy_session else ()))
     started = clock()
     context = event.get("requestContext") or {}
     caller = ((context.get("authorizer") or {}).get("iam") or {}).get("userArn") or ""
@@ -523,4 +526,4 @@ def lambda_handler(event, context, *, environ=None, store=None):
     legacy = environ.get("CONTROLLER_LEGACY_SESSION") or LEGACY_CONTROLLER_SESSION
     imports = [name.strip() for name in (environ.get("IMPORT_SESSIONS") or "").split(",") if name.strip()]
     return handle(event, role=role, store=store, account=own_account(event, context), legacy_session=legacy,
-                  import_sessions=imports or (legacy,))
+                  import_sessions=imports or None)

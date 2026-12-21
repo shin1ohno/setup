@@ -1,7 +1,7 @@
 # Herdr 2 (`hc`) route
 
 Load when the controller runs in a Herdr 2 (`hc` / `herdr-core`) terminal.
-Everything below was observed on pro-dev on 2026-11-07. Check the
+Everything below was observed on the controller host on 2026-11-07. Check the
 installed `hc --help` and the `herdr-core` skill before relying on any flag.
 
 For `agy` controllers and `agy` workers on local `hc` (start constraints,

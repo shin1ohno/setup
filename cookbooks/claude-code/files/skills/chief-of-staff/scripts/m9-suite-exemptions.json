@@ -9,11 +9,11 @@
   },
   {
     "test": "test_envelopes.EnvelopeTest.test_handoff_changes_owner_and_preserves_transfer",
-    "reason": "The test hands a task from a controller of the host pro-dev to the id \"new-owner\", which reads as a controller of another host. The service refuses that in a save; a move to another host goes through takeover.py --via-service."
+    "reason": "The test hands a task from a controller of the legacy host to the id \"new-owner\", which reads as a controller of another host. The service refuses that in a save; a move to another host goes through takeover.py --via-service."
   },
   {
     "test": "test_envelopes.EnvelopeTest.test_legacy_pre_route_records_support_new_mutations",
-    "reason": "The test hands a task from a controller of the host pro-dev to the id \"new-owner\", which reads as a controller of another host. The service refuses that in a save; a move to another host goes through takeover.py --via-service."
+    "reason": "The test hands a task from a controller of the legacy host to the id \"new-owner\", which reads as a controller of another host. The service refuses that in a save; a move to another host goes through takeover.py --via-service."
   },
   {
     "test": "test_ledger_partial_reads.LineageTests.test_a_member_cut_anywhere_is_an_error_and_never_left_out",

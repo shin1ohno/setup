@@ -31,6 +31,10 @@ DAY = 86400
 NOW = time.time()
 
 
+from test_site import use_fixture_site  # noqa: E402  (personal host, legacy session, repository root)
+use_fixture_site()
+
+
 def task_doc(task_id, state, report_pending, *, pane=None, extra=None, history=2):
     entries = [{"at": "2026-12-01T00:00:00+00:00", "state": "queued", "note": "Task created", "evidence": []}]
     entries += [{"at": f"2026-12-01T00:0{index}:00+00:00", "state": state, "note": f"step {index}", "evidence": []}
