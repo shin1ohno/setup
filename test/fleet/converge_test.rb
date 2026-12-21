@@ -344,6 +344,7 @@ FleetTest.check("dev-workstation builds its resource names and notify targets fr
   tree do |dir|
     FileUtils.cp_r("#{ROOT}/roles/dev-workstation", "#{dir}/roles/dev-workstation")
     write(dir, "cookbooks/lxc-dev-workstation/default.rb", "# stub\n")
+    write(dir, "cookbooks/sshd-hardening/default.rb", "# stub\n")
     write(dir, "pve/lxc-host-x.rb", "include_recipe \"../cookbooks/functions/default\"\n" \
                                     "fleet_legacy_entry(machine: \"host-x\", roles: [\"dev-workstation\"], baselines: false)\n")
     ok, log, dump = dry_run(dir, "pve/lxc-host-x.rb")
