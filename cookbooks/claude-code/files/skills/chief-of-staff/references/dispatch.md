@@ -143,12 +143,12 @@ availability: validate the installed catalog on every host (`claude --help`,
 | --- | --- | --- | --- | --- |
 | CoS itself | Claude | opus / high | none | none (not used) |
 | Implementation, well specified | agy | sonnet / medium | gpt-6.1-sol / high | gemini-4-hydrogen-medium / medium |
-| Implementation, ambiguous, multi-file or migration | agy | opus / high (xhigh over 30 min) | plan stage gpt-6.1-sol / xhigh, then build stage gpt-6.1-terra / medium; a fix after a failed check or review gpt-6.1-terra / high | plan gemini-4-neon-xhigh / xhigh; build gemini-4-hydrogen-medium / medium; failed-check fix gemini-4-hydrogen-high / high |
-| Implementation, exacting | agy | opus / high (xhigh over 30 min) | gpt-6.1-sol / max | gemini-4-neon-xhigh / xhigh |
+| Implementation, ambiguous, multi-file or migration | agy | opus / high (xhigh over 30 min) | plan stage gpt-6.1-sol / xhigh, then build stage gpt-6.1-terra / medium; a fix after a failed check or review gpt-6.1-terra / high | plan gemini-4-neon-xhigh / xhigh, else gemini-4-neon-high / high, else gemini-4-hydrogen-high / high; build gemini-4-hydrogen-medium / medium; failed-check fix gemini-4-hydrogen-high / high |
+| Implementation, exacting | agy | opus / high (xhigh over 30 min) | gpt-6.1-sol / max | gemini-4-neon-xhigh / xhigh, else gemini-4-neon-high / high, else gemini-4-hydrogen-high / high |
 | Small edits, extraction | either | haiku / medium | gpt-6-luna / low, raise up to high | gemini-4-hydrogen-medium / medium |
-| Review, security | the harness the author did not use | opus / high | gpt-6.1-sol / high | gemini-4-neon-high / high |
-| Research, many sources | agy | readers haiku / medium; synthesis opus / high | none | readers gemini-4-hydrogen-medium / medium; synthesis gemini-4-neon-high / high |
-| Documents, PRDs | agy | opus / high | none | gemini-4-neon-high / high |
+| Review, security | the harness the author did not use | opus / high | gpt-6.1-sol / high | gemini-4-neon-high / high, else gemini-4-hydrogen-high / high |
+| Research, many sources | agy | readers haiku / medium; synthesis opus / high | none | readers gemini-4-hydrogen-medium / medium; synthesis gemini-4-neon-high / high, else gemini-4-hydrogen-high / high |
+| Documents, PRDs | agy | opus / high | none | gemini-4-neon-high / high, else gemini-4-hydrogen-high / high |
 | Operations, infrastructure changes | either | opus / high | gpt-6.1-sol / high | gemini-4-hydrogen-high / high |
 | Daily admin (mail, calendar) | agy | haiku / medium | none | gemini-4-hydrogen-medium / medium |
 | Checkable output (tests, verifier) | either | the row's model at low; re-run failures at high | same | gemini-4-hydrogen-low / low; failed check gemini-4-hydrogen-high / high |
@@ -156,7 +156,9 @@ availability: validate the installed catalog on every host (`claude --help`,
 For a worker fix after a failed check or review, agy uses
 `gemini-4-hydrogen-high` / `high` regardless of the ordinary row. agy is not
 used for CoS itself. Its supported models are exactly the five IDs in this
-table; its default profile is not isolated.
+table; its default profile is not isolated. In a cell that reads `X, else Y`,
+the ledger accepts only the earliest model of that cell that the attempt's
+saved native catalog lists; `quota.py agy-model` prints that model.
 
 Daily-admin work that needs the claude.ai mail or calendar connectors stays on
 `legacy` dispatch. `auto-v1` counts a required tool only as `mcp:<server>`

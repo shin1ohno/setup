@@ -133,20 +133,22 @@ def agy_cell(work_type, *, stage=None, failed_check=False):
     A tuple of models is an ordered list of alternatives: the cell names the first one
     until resolve_agy_cell binds it to the first one a saved catalog lists.
     """
+    xhigh = ('gemini-4-neon-xhigh', 'gemini-4-neon-high', 'gemini-4-hydrogen-high')
+    high = ('gemini-4-neon-high', 'gemini-4-hydrogen-high')
     cells = {
         'Implementation, well specified': 'gemini-4-hydrogen-medium',
-        'Implementation, exacting': 'gemini-4-neon-xhigh',
+        'Implementation, exacting': xhigh,
         'Small edits, extraction': 'gemini-4-hydrogen-medium',
-        'Review, security': 'gemini-4-neon-high',
-        'Documents, PRDs': 'gemini-4-neon-high',
+        'Review, security': high,
+        'Documents, PRDs': high,
         'Operations, infrastructure changes': 'gemini-4-hydrogen-high',
         'Daily admin (mail, calendar)': 'gemini-4-hydrogen-medium',
         'Checkable output (tests, verifier)': 'gemini-4-hydrogen-low',
     }
     stages = {
-        'Implementation, ambiguous, multi-file or migration': {'plan': 'gemini-4-neon-xhigh', 'build': 'gemini-4-hydrogen-medium',
+        'Implementation, ambiguous, multi-file or migration': {'plan': xhigh, 'build': 'gemini-4-hydrogen-medium',
                                                                 'failed-check fix': 'gemini-4-hydrogen-high'},
-        'Research, many sources': {'readers': 'gemini-4-hydrogen-medium', 'synthesis': 'gemini-4-neon-high'},
+        'Research, many sources': {'readers': 'gemini-4-hydrogen-medium', 'synthesis': high},
     }
     if work_type in stages:
         if stage not in stages[work_type]:

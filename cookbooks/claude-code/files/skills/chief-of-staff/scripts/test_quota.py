@@ -468,30 +468,51 @@ class NativeQuotaTest(unittest.TestCase):
         self.assertEqual(proposal['outcome']['selected'], 'claude')
         self.assertEqual(proposal['expires_at'], 110)
         self.assertFalse(quota.proposal_still_matches(proposal, context, candidates, negative, 110))
+    AGY_ROWS = [
+        ('Implementation, well specified', None, 'gemini-4-hydrogen-medium'),
+        ('Implementation, ambiguous, multi-file or migration', 'plan',
+         ('gemini-4-neon-xhigh', 'gemini-4-neon-high', 'gemini-4-hydrogen-high')),
+        ('Implementation, ambiguous, multi-file or migration', 'build', 'gemini-4-hydrogen-medium'),
+        ('Implementation, ambiguous, multi-file or migration', 'failed-check fix', 'gemini-4-hydrogen-high'),
+        ('Implementation, exacting', None, ('gemini-4-neon-xhigh', 'gemini-4-neon-high', 'gemini-4-hydrogen-high')),
+        ('Small edits, extraction', None, 'gemini-4-hydrogen-medium'),
+        ('Review, security', None, ('gemini-4-neon-high', 'gemini-4-hydrogen-high')),
+        ('Research, many sources', 'readers', 'gemini-4-hydrogen-medium'),
+        ('Research, many sources', 'synthesis', ('gemini-4-neon-high', 'gemini-4-hydrogen-high')),
+        ('Documents, PRDs', None, ('gemini-4-neon-high', 'gemini-4-hydrogen-high')),
+        ('Operations, infrastructure changes', None, 'gemini-4-hydrogen-high'),
+        ('Daily admin (mail, calendar)', None, 'gemini-4-hydrogen-medium'),
+        ('Checkable output (tests, verifier)', None, 'gemini-4-hydrogen-low'),
+    ]
+
     def test_agy_cells_and_universal_failed_check_override(self):
-        expected = [
-            ('Implementation, well specified', None, 'gemini-4-hydrogen-medium'),
-            ('Implementation, ambiguous, multi-file or migration', 'plan', 'gemini-4-neon-xhigh'),
-            ('Implementation, ambiguous, multi-file or migration', 'build', 'gemini-4-hydrogen-medium'),
-            ('Implementation, ambiguous, multi-file or migration', 'failed-check fix', 'gemini-4-hydrogen-high'),
-            ('Implementation, exacting', None, 'gemini-4-neon-xhigh'),
-            ('Small edits, extraction', None, 'gemini-4-hydrogen-medium'),
-            ('Review, security', None, 'gemini-4-neon-high'),
-            ('Research, many sources', 'readers', 'gemini-4-hydrogen-medium'),
-            ('Research, many sources', 'synthesis', 'gemini-4-neon-high'),
-            ('Documents, PRDs', None, 'gemini-4-neon-high'),
-            ('Operations, infrastructure changes', None, 'gemini-4-hydrogen-high'),
-            ('Daily admin (mail, calendar)', None, 'gemini-4-hydrogen-medium'),
-            ('Checkable output (tests, verifier)', None, 'gemini-4-hydrogen-low'),
-        ]
-        for work, stage, model in expected:
+        for work, stage, model in self.AGY_ROWS:
+            first = model[0] if isinstance(model, tuple) else model
             cell = quota.agy_cell(work, stage=stage)
-            self.assertEqual(cell, {'model': model, 'effort': quota.agy.VARIANTS[model], 'profile_isolated': False})
-            self.assertEqual(quota.agy_cell(work, stage=stage, failed_check=True)['model'], 'gemini-4-hydrogen-high')
+            self.assertEqual((cell['model'], cell['effort']), (first, quota.agy.VARIANTS[first]))
+            self.assertEqual(quota.agy_cell(work, stage=stage, failed_check=True),
+                             {'model': 'gemini-4-hydrogen-high', 'effort': 'high', 'profile_isolated': False})
         for work, stage in [('CoS itself', None), ('Implementation, well specified', 'plan'),
                             ('Research, many sources', None)]:
             with self.assertRaises(ValueError):
                 quota.agy_cell(work, stage=stage, failed_check=True)
+
+    def test_agy_alternatives_shape_and_single_rows_unchanged(self):
+        for work, stage, model in self.AGY_ROWS:
+            with self.subTest(work=work, stage=stage):
+                cell = quota.agy_cell(work, stage=stage)
+                if not isinstance(model, tuple):
+                    # Same bytes as before alternatives existed, so these rows keep their context hashes.
+                    self.assertEqual(cell, {'model': model, 'effort': quota.agy.VARIANTS[model], 'profile_isolated': False})
+                    continue
+                alternatives = [{'model': item, 'effort': quota.agy.VARIANTS[item]} for item in model]
+                self.assertEqual(cell, {'model': model[0], 'effort': quota.agy.VARIANTS[model[0]],
+                                        'profile_isolated': False, 'alternatives': alternatives})
+                # Every row with an alternative ends at the strongest approved hydrogen pair; helium never appears.
+                self.assertEqual(alternatives[-1], {'model': 'gemini-4-hydrogen-high', 'effort': 'high'})
+                self.assertTrue(all(item in quota.agy.VARIANTS for item in model))
+                row = quota.work_row(work, stage=stage, review_author='codex' if work == 'Review, security' else None)
+                self.assertEqual(row['cells']['agy'], cell)
 
     def test_resolve_agy_cell_takes_first_catalog_alternative(self):
         alternatives = [{'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}, {'model': 'gemini-4-neon-high', 'effort': 'high'},
@@ -929,6 +950,28 @@ class QuotaProposalCliTest(unittest.TestCase):
                 'alternatives': [{'model': 'gemini-4-hydrogen-high', 'effort': 'high'}], 'catalog_sha256': digest})
             failed = self.run_cli('agy-model', '--work-type', 'Small edits, extraction', '--failed-check', '--catalog', hydrogen)
             self.assertEqual(json.loads(failed.stdout)['model'], 'gemini-4-hydrogen-high', failed.stderr)
+            documents = self.run_cli('agy-model', '--work-type', 'Documents, PRDs', '--catalog', hydrogen)
+            self.assertEqual(documents.returncode, 0, documents.stderr)
+            self.assertEqual(json.loads(documents.stdout), {
+                'authority': 'proposal_only', 'model': 'gemini-4-hydrogen-high', 'effort': 'high', 'alternative_index': 1,
+                'alternatives': [{'model': 'gemini-4-neon-high', 'effort': 'high'},
+                                 {'model': 'gemini-4-hydrogen-high', 'effort': 'high'}], 'catalog_sha256': digest})
+            for work, stage, model, index in (('Documents, PRDs', None, 'gemini-4-neon-high', 0),
+                                              ('Implementation, exacting', None, 'gemini-4-neon-xhigh', 0),
+                                              ('Implementation, ambiguous, multi-file or migration', 'plan',
+                                               'gemini-4-neon-xhigh', 0)):
+                stage_args = ['--stage', stage] if stage else []
+                result = self.run_cli('agy-model', '--work-type', work, *stage_args, '--catalog', neon)
+                with self.subTest(work=work):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((json.loads(result.stdout)['model'], json.loads(result.stdout)['alternative_index']),
+                                     (model, index))
+            only_high = directory / 'neon-high.json'
+            write_agy_catalog(only_high, executable, ['gemini-4-neon-high', 'gemini-4-hydrogen-high'])
+            exacting = json.loads(self.run_cli('agy-model', '--work-type', 'Implementation, exacting',
+                                               '--catalog', only_high).stdout)
+            self.assertEqual((exacting['model'], exacting['effort'], exacting['alternative_index']),
+                             ('gemini-4-neon-high', 'high', 1))
             refused = self.run_cli('agy-model', '--work-type', 'Operations, infrastructure changes', '--catalog', neon)
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn('agy catalog lists none of the row alternatives: gemini-4-hydrogen-high/high', refused.stderr)
@@ -1897,72 +1940,72 @@ class NewTaskOriginTest(unittest.TestCase):
         path.write_text(json.dumps(plan))
         return path
 
-    def agy_selection_document(self, task, plan, work_type='Documents, PRDs'):
+    def agy_selection_document(self, task, plan, work_type='Documents, PRDs', stage=None):
         return {'schema': 'quota-selection-request-v1', 'task_id': task['id'],
                 'owner_epoch': tasks.placement.owner_epoch(task), 'origin_receipt_sha256': task['origin']['receipt_sha256'],
-                'work_type': work_type, 'stage': None, 'review_author': None, 'failed_check': False,
+                'work_type': work_type, 'stage': stage,
+                'review_author': 'codex' if work_type == 'Review, security' else None, 'failed_check': False,
                 'long_work': False, 'base_models': None, 'profile': 'dev', 'route': 'herdr1',
                 'allowed_harnesses': ['agy'], 'required_tools': [],
                 'plans': {'agy': {'path': str(plan), 'sha256': hashlib.sha256(plan.read_bytes()).hexdigest()}}}
 
-    def documents_alternatives(self):
-        """Give the Documents row the agy alternatives [neon-high, hydrogen-high] for the mechanism tests."""
-        original = quota.agy_cell
-        def cell(work_type, *, stage=None, failed_check=False):
-            result = original(work_type, stage=stage, failed_check=failed_check)
-            if work_type != 'Documents, PRDs' or failed_check:
-                return result
-            return dict(result, alternatives=[{'model': 'gemini-4-neon-high', 'effort': 'high'},
-                                              {'model': 'gemini-4-hydrogen-high', 'effort': 'high'}])
-        return patch.object(quota, 'agy_cell', side_effect=cell)
-
     def test_selection_accepts_catalog_alternative_and_refuses_skipping_preferred(self):
         task, directory, executable = self.agy_alternative_fixture()
         at = int(tasks.datetime.now(tasks.timezone.utc).timestamp())
-        def select(model, catalog, work_type='Documents, PRDs'):
+        def select(model, catalog, work_type='Documents, PRDs', stage=None):
             plan = self.agy_plan_file(task, executable, model, directory / ('catalog-' + catalog + '.json')
                                       if isinstance(catalog, str) else catalog)
-            return tasks.selection_inputs(self.root, task, self.agy_selection_document(task, plan, work_type), at)
-        with self.documents_alternatives():
-            for model, catalog, index in (('gemini-4-hydrogen-high', 'hydrogen', 1), ('gemini-4-neon-high', 'both', 0)):
-                with self.subTest(accepted=model, catalog=catalog):
-                    try:
-                        selected = select(model, catalog)
-                    except ValueError as error:
-                        self.fail('the first alternative its catalog lists was refused: ' + str(error))
-                    cell = selected['context']['row']['cells']['agy']
-                    self.assertEqual((cell['model'], cell['effort'], cell.get('alternative_index')), (model, 'high', index))
-                    self.assertEqual(cell.get('alternatives'), [{'model': 'gemini-4-neon-high', 'effort': 'high'},
-                                                            {'model': 'gemini-4-hydrogen-high', 'effort': 'high'}])
-                    self.assertEqual(selected['decision']['outcome']['selected'], 'agy')
-                    self.assertEqual(selected['decision']['context_sha256'], hashlib.sha256(json.dumps(
-                        selected['context'], sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest())
-            refused = (
-                ('skips a listed preferred model', 'gemini-4-hydrogen-high', 'both',
-                 r'agy plan model gemini-4-hydrogen-high/high is not the first row alternative in its saved catalog '
-                 r'\(expected gemini-4-neon-high/high\)'),
-                ('model outside the alternatives', 'gemini-4-hydrogen-medium', 'hydrogen',
-                 r'gemini-4-hydrogen-medium/medium is not the first row alternative .*\(expected gemini-4-hydrogen-high/high\)'),
-                ('catalog lists no alternative', 'gemini-4-hydrogen-medium', 'neither',
-                 r'agy catalog lists none of the row alternatives: gemini-4-neon-high/high, gemini-4-hydrogen-high/high'),
-                ('model missing from its catalog', 'gemini-4-neon-high', 'hydrogen',
-                 'agy model or label is not in the saved native catalog'))
-            for case, model, catalog, message in refused:
-                with self.subTest(refused=case), self.assertRaisesRegex(ValueError, message):
-                    select(model, catalog)
-            # The plan's catalog is confined to the task before any alternative is resolved from it.
-            outside = self.root / 'outside-catalog.json'
-            write_agy_catalog(outside, executable, ['gemini-4-neon-high'])
-            with patch.object(tasks.agy, 'catalog_variants', side_effect=ValueError('catalog read before confinement')), \
-                    self.assertRaisesRegex(ValueError, 'agy catalog must be inside this task directory'):
-                select('gemini-4-neon-high', outside)
-            # A row without alternatives keeps the exact cell work_row returns, so its context hash is unchanged.
-            try:
-                single = select('gemini-4-hydrogen-high', 'hydrogen', 'Operations, infrastructure changes')
-            except ValueError as error:
-                self.fail('a single-model agy row was refused: ' + str(error))
-            self.assertEqual(single['context']['row']['cells']['agy'],
-                             {'model': 'gemini-4-hydrogen-high', 'effort': 'high', 'profile_isolated': False})
+            return tasks.selection_inputs(self.root, task, self.agy_selection_document(task, plan, work_type, stage), at)
+        high = [{'model': 'gemini-4-neon-high', 'effort': 'high'}, {'model': 'gemini-4-hydrogen-high', 'effort': 'high'}]
+        xhigh = [{'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}] + high
+        accepted = (('Documents, PRDs', None, 'gemini-4-hydrogen-high', 'hydrogen', 1, high),
+                    ('Documents, PRDs', None, 'gemini-4-neon-high', 'both', 0, high),
+                    ('Review, security', None, 'gemini-4-hydrogen-high', 'hydrogen', 1, high),
+                    ('Research, many sources', 'synthesis', 'gemini-4-hydrogen-high', 'hydrogen', 1, high),
+                    ('Implementation, exacting', None, 'gemini-4-hydrogen-high', 'hydrogen', 2, xhigh),
+                    ('Implementation, ambiguous, multi-file or migration', 'plan', 'gemini-4-neon-xhigh', 'both', 0, xhigh))
+        for work, stage, model, catalog, index, alternatives in accepted:
+            with self.subTest(accepted=work, model=model, catalog=catalog):
+                try:
+                    selected = select(model, catalog, work, stage)
+                except ValueError as error:
+                    self.fail('the first alternative its catalog lists was refused: ' + str(error))
+                cell = selected['context']['row']['cells']['agy']
+                self.assertEqual((cell['model'], cell['effort'], cell.get('alternative_index')),
+                                 (model, quota.agy.VARIANTS[model], index))
+                self.assertEqual(cell.get('alternatives'), alternatives)
+                self.assertEqual(selected['decision']['outcome']['selected'], 'agy')
+                self.assertEqual(selected['decision']['context_sha256'], hashlib.sha256(json.dumps(
+                    selected['context'], sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest())
+        refused = (
+            ('skips a listed preferred model', 'gemini-4-hydrogen-high', 'both',
+             r'agy plan model gemini-4-hydrogen-high/high is not the first row alternative in its saved catalog '
+             r'\(expected gemini-4-neon-high/high\)'),
+            ('model outside the alternatives', 'gemini-4-hydrogen-medium', 'hydrogen',
+             r'gemini-4-hydrogen-medium/medium is not the first row alternative .*\(expected gemini-4-hydrogen-high/high\)'),
+            ('catalog lists no alternative', 'gemini-4-hydrogen-medium', 'neither',
+             r'agy catalog lists none of the row alternatives: gemini-4-neon-high/high, gemini-4-hydrogen-high/high'),
+            ('model missing from its catalog', 'gemini-4-neon-high', 'hydrogen',
+             'agy model or label is not in the saved native catalog'))
+        for case, model, catalog, message in refused:
+            with self.subTest(refused=case), self.assertRaisesRegex(ValueError, message):
+                select(model, catalog)
+        with self.subTest(refused='exacting skips neon-high'), self.assertRaisesRegex(
+                ValueError, r'\(expected gemini-4-neon-xhigh/xhigh\)'):
+            select('gemini-4-neon-high', 'both', 'Implementation, exacting')
+        # The plan's catalog is confined to the task before any alternative is resolved from it.
+        outside = self.root / 'outside-catalog.json'
+        write_agy_catalog(outside, executable, ['gemini-4-neon-high'])
+        with patch.object(tasks.agy, 'catalog_variants', side_effect=ValueError('catalog read before confinement')), \
+                self.assertRaisesRegex(ValueError, 'agy catalog must be inside this task directory'):
+            select('gemini-4-neon-high', outside)
+        # A row without alternatives keeps the exact cell work_row returns, so its context hash is unchanged.
+        try:
+            single = select('gemini-4-hydrogen-high', 'hydrogen', 'Operations, infrastructure changes')
+        except ValueError as error:
+            self.fail('a single-model agy row was refused: ' + str(error))
+        self.assertEqual(single['context']['row']['cells']['agy'],
+                         {'model': 'gemini-4-hydrogen-high', 'effort': 'high', 'profile_isolated': False})
 
     def test_attempt_and_dispatch_bind_the_resolved_agy_alternative(self):
         """Sites 2 and 3 compare against the recomputed context, which holds the resolved alternative."""
@@ -1974,32 +2017,31 @@ class NewTaskOriginTest(unittest.TestCase):
             return tasks.run(tasks.parser().parse_args(['attempt', task['id'], '--owner', 'controller', '--kind', 'agy',
                 '--model', model, '--effort', 'high', '--profile', 'dev', '--route', 'herdr1',
                 '--default-plan', str(plan), '--reason', 'fixture']), self.root)
-        with self.documents_alternatives():
-            try:
-                registered = tasks.run(tasks.parser().parse_args(['quota', task['id'], '--owner', 'controller',
-                    '--selection-file', str(request), '--selection-sha256',
-                    hashlib.sha256(request.read_bytes()).hexdigest()]), self.root)
-            except ValueError as error:
-                self.fail('the hydrogen alternative selection was not registered: ' + str(error))
-            cell = registered['selection']['context']['row']['cells']['agy']
-            self.assertEqual((cell['model'], cell.get('alternative_index')), ('gemini-4-hydrogen-high', 1))
-            with self.assertRaisesRegex(ValueError, 'attempt differs from its registered quota selection'):
-                reserve('gemini-4-neon-high')
-            self.assertEqual(tasks.read_task(self.root, task['id'])['attempts'], [])
-            try:
-                reserve('gemini-4-hydrogen-high')
-            except ValueError as error:
-                self.fail('the resolved alternative was refused at reservation: ' + str(error))
-            saved = tasks.read_task(self.root, task['id'])
-            try:
-                self.assertIs(tasks.placement.verify_auto_dispatch(self.root, saved, saved['attempts'][-1],
-                                                                   types.SimpleNamespace()), True)
-            except ValueError as error:
-                self.fail('the reserved alternative failed dispatch verification: ' + str(error))
-            forged = json.loads(json.dumps(saved))
-            forged['attempts'][-1]['model'] = 'gemini-4-neon-high'
-            with self.assertRaisesRegex(ValueError, 'reserved worker differs from registered selection'):
-                tasks.placement.verify_auto_dispatch(self.root, forged, forged['attempts'][-1], types.SimpleNamespace())
+        try:
+            registered = tasks.run(tasks.parser().parse_args(['quota', task['id'], '--owner', 'controller',
+                '--selection-file', str(request), '--selection-sha256',
+                hashlib.sha256(request.read_bytes()).hexdigest()]), self.root)
+        except ValueError as error:
+            self.fail('the hydrogen alternative selection was not registered: ' + str(error))
+        cell = registered['selection']['context']['row']['cells']['agy']
+        self.assertEqual((cell['model'], cell.get('alternative_index')), ('gemini-4-hydrogen-high', 1))
+        with self.assertRaisesRegex(ValueError, 'attempt differs from its registered quota selection'):
+            reserve('gemini-4-neon-high')
+        self.assertEqual(tasks.read_task(self.root, task['id'])['attempts'], [])
+        try:
+            reserve('gemini-4-hydrogen-high')
+        except ValueError as error:
+            self.fail('the resolved alternative was refused at reservation: ' + str(error))
+        saved = tasks.read_task(self.root, task['id'])
+        try:
+            self.assertIs(tasks.placement.verify_auto_dispatch(self.root, saved, saved['attempts'][-1],
+                                                               types.SimpleNamespace()), True)
+        except ValueError as error:
+            self.fail('the reserved alternative failed dispatch verification: ' + str(error))
+        forged = json.loads(json.dumps(saved))
+        forged['attempts'][-1]['model'] = 'gemini-4-neon-high'
+        with self.assertRaisesRegex(ValueError, 'reserved worker differs from registered selection'):
+            tasks.placement.verify_auto_dispatch(self.root, forged, forged['attempts'][-1], types.SimpleNamespace())
 
     def test_preferred_exhausted_selects_available_alternate_without_owner(self):
         task, receipt, prepared, executable = self.registered_exhausted_codex()

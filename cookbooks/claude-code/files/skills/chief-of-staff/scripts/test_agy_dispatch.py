@@ -746,16 +746,17 @@ F7FE2EC_ROWS = """\
 | Daily admin (mail, calendar) | agy | haiku / medium | none |
 | Checkable output (tests, verifier) | either | the row's model at low; re-run failures at high | same |
 """
-# Plan d2ee6e7745c449f4 section 2 expanded agy column (owner decision 2026-11-30).
+# Plan d2ee6e7745c449f4 section 2 expanded agy column (owner decision 2026-11-30), with the
+# hydrogen alternatives on the neon cells (owner decision 2026-12-21).
 OWNER_AGY = {
     'CoS itself': 'none (not used)',
     'Implementation, well specified': 'gemini-4-hydrogen-medium / medium',
-    'Implementation, ambiguous, multi-file or migration': 'plan gemini-4-neon-xhigh / xhigh; build gemini-4-hydrogen-medium / medium; failed-check fix gemini-4-hydrogen-high / high',
-    'Implementation, exacting': 'gemini-4-neon-xhigh / xhigh',
+    'Implementation, ambiguous, multi-file or migration': 'plan gemini-4-neon-xhigh / xhigh, else gemini-4-neon-high / high, else gemini-4-hydrogen-high / high; build gemini-4-hydrogen-medium / medium; failed-check fix gemini-4-hydrogen-high / high',
+    'Implementation, exacting': 'gemini-4-neon-xhigh / xhigh, else gemini-4-neon-high / high, else gemini-4-hydrogen-high / high',
     'Small edits, extraction': 'gemini-4-hydrogen-medium / medium',
-    'Review, security': 'gemini-4-neon-high / high',
-    'Research, many sources': 'readers gemini-4-hydrogen-medium / medium; synthesis gemini-4-neon-high / high',
-    'Documents, PRDs': 'gemini-4-neon-high / high',
+    'Review, security': 'gemini-4-neon-high / high, else gemini-4-hydrogen-high / high',
+    'Research, many sources': 'readers gemini-4-hydrogen-medium / medium; synthesis gemini-4-neon-high / high, else gemini-4-hydrogen-high / high',
+    'Documents, PRDs': 'gemini-4-neon-high / high, else gemini-4-hydrogen-high / high',
     'Operations, infrastructure changes': 'gemini-4-hydrogen-high / high',
     'Daily admin (mail, calendar)': 'gemini-4-hydrogen-medium / medium',
     'Checkable output (tests, verifier)': 'gemini-4-hydrogen-low / low; failed check gemini-4-hydrogen-high / high',
@@ -859,7 +860,11 @@ class DeploymentContractTest(unittest.TestCase):
                       'Research, many sources': ['readers', 'synthesis']}.get(row[0], [None])
             for stage in stages:
                 cell = quota.agy_cell(row[0], stage=stage)
-                self.assertIn(cell['model'] + ' / ' + cell['effort'], row[4])
+                # The cell's whole ordered alternatives list is one `;` segment of the table cell.
+                listed = ', else '.join(item['model'] + ' / ' + item['effort']
+                                        for item in cell.get('alternatives', [cell]))
+                segments = row[4].split('; ')
+                self.assertIn((stage + ' ' if stage else '') + listed, segments if stage else segments[:1])
                 fixed = quota.agy_cell(row[0], stage=stage, failed_check=True)
                 self.assertEqual((fixed['model'], fixed['effort']), ('gemini-4-hydrogen-high', 'high'))
                 if row[0] == 'Checkable output (tests, verifier)':
