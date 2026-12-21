@@ -782,13 +782,36 @@ def step_block(workflow, name):
 class DeploymentContractTest(unittest.TestCase):
     """D01-D03: deployed modules, CI mutation step and dispatch cells come from the actual files."""
 
+    def test_every_sibling_module_a_deployed_script_imports_is_deployed(self):
+        import ast
+        recipe = (COOKBOOK / 'chief-of-staff-skill.rb').read_text()
+        deployed = __import__('re').findall(r'%w\(([^)]*)\)\.each do \|file_name\|', recipe)[0].split()
+        siblings = {path.stem for path in SCRIPTS.glob('*.py')}
+        self.assertIn('procid', siblings)
+        missing, checked = set(), 0
+        for name in deployed:
+            if not name.endswith('.py'):
+                continue
+            checked += 1
+            for node in ast.walk(ast.parse((SKILL / name).read_text(), name)):
+                if isinstance(node, ast.Import):
+                    modules = [alias.name.split('.')[0] for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    modules = [node.module.split('.')[0]]
+                else:
+                    continue
+                missing.update('scripts/%s.py imported by %s' % (module, name) for module in modules
+                               if module in siblings and 'scripts/%s.py' % module not in deployed)
+        self.assertGreater(checked, 20)
+        self.assertEqual(sorted(missing), [])
+
     def test_new_quota_modules_are_deployed_without_policy_resources(self):
         recipe = (COOKBOOK / 'chief-of-staff-skill.rb').read_text()
         lists = [match.split() for match in __import__('re').findall(r'%w\(([^)]*)\)\.each do \|file_name\|', recipe)]
         self.assertEqual(len(lists), 1, 'exactly one deployed remote_file allow-list')
         deployed = lists[0]
         self.assertEqual(len(deployed), len(set(deployed)))
-        self.assertEqual(set(deployed), UPSTREAM_DEPLOY | {'scripts/brief.py', 'scripts/quota.py', 'scripts/agy.py', 'scripts/watch.py', 'scripts/retire-worker.sh', 'scripts/reconcile-scan.py', 'scripts/pr_gate.py', 'scripts/skill_triggers.py', 'scripts/item_store.py', 'scripts/lambda_handler.py', 'scripts/ledger_client.py', 'scripts/ledger_conservation.py', 'scripts/ledger_core.py', 'scripts/ledger_export.py', 'scripts/ledger_import.py', 'scripts/ledger_import_unknown.py', 'scripts/ledger_model.py', 'scripts/ledger_store.py', 'scripts/ledger_store.rb', 'scripts/sigv4.py', 'scripts/aws_creds.py', 'scripts/cosl', 'scripts/sqlite_store.py', 'scripts/remote_store.py', 'scripts/m9_suites.py', 'scripts/m9-suite-exemptions.json', 'scripts/tasks_impl.py'})
+        self.assertEqual(set(deployed), UPSTREAM_DEPLOY | {'scripts/brief.py', 'scripts/quota.py', 'scripts/agy.py', 'scripts/watch.py', 'scripts/retire-worker.sh', 'scripts/reconcile-scan.py', 'scripts/pr_gate.py', 'scripts/skill_triggers.py', 'scripts/item_store.py', 'scripts/lambda_handler.py', 'scripts/ledger_client.py', 'scripts/ledger_conservation.py', 'scripts/ledger_core.py', 'scripts/ledger_export.py', 'scripts/ledger_import.py', 'scripts/ledger_import_unknown.py', 'scripts/ledger_model.py', 'scripts/ledger_store.py', 'scripts/ledger_store.rb', 'scripts/sigv4.py', 'scripts/aws_creds.py', 'scripts/cosl', 'scripts/sqlite_store.py', 'scripts/remote_store.py', 'scripts/m9_suites.py', 'scripts/m9-suite-exemptions.json', 'scripts/tasks_impl.py', 'scripts/procid.py'})
         self.assertFalse([name for name in deployed if name.startswith(('evals/', 'scripts/test_'))])
         self.assertEqual(recipe.count('remote_file '), 1)
         self.assertIn('mode "644"', recipe.split('remote_file ', 1)[1].split('end', 1)[0])

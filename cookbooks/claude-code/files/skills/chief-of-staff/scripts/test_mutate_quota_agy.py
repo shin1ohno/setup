@@ -717,6 +717,13 @@ MUTATIONS = [
     ('claude_scan_checkout_cwd', 'quota.py', 'if ((not child and not claude_cwd_inside_checkout(native_cwd, cwd))', 'if ((not child and False)', 'test_quota.ClaudeCheckoutCwdTest.test_cwd_outside_the_frozen_checkout_is_refused'),
     ('claude_quota_checkout_cwd', 'quota.py', 'or (not child_id and not claude_cwd_inside_checkout(native_cwd, cwd))', 'or (not child_id and native_cwd != cwd)', 'test_quota.ClaudeCheckoutCwdTest.test_frozen_cwd_and_its_subdirectories_are_accepted'),
 ]
+if sys.platform == 'darwin':
+    # The macOS clock pair: intent and start identity must both be mach ticks. These read
+    # real processes on macOS only, so the Linux run keeps exactly the rows above.
+    MUTATIONS += [
+        ('darwin_intent_clock_unit', 'procid.py', '        return _mach_ticks()\n', '        return time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)\n', 'test_procid.DarwinClockTest.test_process_started_after_intent_is_ok'),
+        ('darwin_start_identity_unit', 'procid.py', '        return str(_rusage(pid).start)\n', '        return str(_rusage(pid).start * 125 // 3)\n', 'test_procid.DarwinClockTest.test_process_started_before_intent_is_preexisting'),
+    ]
 
 
 REPO = SOURCE.parents[5]
