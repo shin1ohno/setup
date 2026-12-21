@@ -27,6 +27,13 @@ module CosWatchStatus
   FEED_CAP_BYTES = 64 * 1024
   SCRIPT = "~/.agents/skills/chief-of-staff/scripts/watch.py"
   COMMAND = "python3 #{SCRIPT} run --owner".freeze
+  # The ledger's place from plan-v2 step S6 on, and its place before (a link to the new one after the move).
+  LEDGER_ROOT = "~/.local/state/deskstack/ledger"
+  LEGACY_ROOT = "~/.local/state/chief-of-staff"
+  CLIENT_CONFIG = "~/.config/cos-ledger/config.json"
+  CONFIG_CAP_BYTES = 64 * 1024
+
+  class RootUnknown < StandardError; end
 
   module_function
 
@@ -36,9 +43,40 @@ module CosWatchStatus
     env["HC_TERMINAL_ID"].to_s != "" || env.keys.any? { |k| k.start_with?("HERDR_") }
   end
 
+  # The ledger root: $COS_STATE_DIR, else ledger_root. RootUnknown when ledger_root is nil; every caller rescues
+  # StandardError and stays silent, as watch.py's status refuses the same host.
   def state_dir(env = ENV)
     root = env["COS_STATE_DIR"].to_s
-    root.empty? ? File.expand_path("~/.local/state/chief-of-staff") : File.expand_path(root)
+    return File.expand_path(root) unless root.empty?
+
+    ledger_root(env) || raise(RootUnknown, "no ledger root: two different directories, or an unreadable client config")
+  end
+
+  # The ledger root no COS_STATE_DIR names, in the order of deskstack's ledger_store.default_root (plan-v2 4.4):
+  # the client config's "ledger_root", else LEDGER_ROOT when it is there, else LEGACY_ROOT when it is there, else
+  # LEDGER_ROOT. A link counts as the directory it leads to. nil when the two places are two different
+  # directories, when one is neither a directory nor a link to one, or when the client config cannot be read.
+  # The same function is in cos-worker-state.rb and cos-worker-stop-notify.rb; their tests run the same layouts.
+  def ledger_root(env = ENV)
+    places = [LEDGER_ROOT, LEGACY_ROOT].map { |name| File.expand_path(name) }
+    found = places.select { |place| File.symlink?(place) || File.exist?(place) }
+    return nil unless found.all? { |place| File.directory?(place) }
+    return nil if found.map { |place| File.realpath(place) }.uniq.size > 1
+
+    config_path = env["COS_LEDGER_CONFIG"].to_s
+    config_path = File.expand_path(config_path.empty? ? CLIENT_CONFIG : config_path)
+    named = nil
+    if File.exist?(config_path)
+      config = JSON.parse(File.binread(config_path, CONFIG_CAP_BYTES).to_s.force_encoding("UTF-8"))
+      return nil unless config.is_a?(Hash)
+
+      named = config["ledger_root"]
+      named = nil if [nil, false, "", 0, [], {}].include?(named)
+      return nil unless named.nil? || named.is_a?(String)
+    end
+    File.expand_path(named || found.first || places.first)
+  rescue SystemCallError, JSON::ParserError
+    nil
   end
 
   def now

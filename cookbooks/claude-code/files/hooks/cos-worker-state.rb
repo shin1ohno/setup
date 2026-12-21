@@ -98,8 +98,48 @@ module CosWorkerState
   # cosl needs Python 3.10+; on a Mac /usr/bin/python3 is the Command Line Tools
   # 3.9 (or an install dialog), so Homebrew's comes first (cosl exits 3 on 3.9).
   LEDGER_PYTHONS = %w[/opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3].freeze
+  # The ledger's place from plan-v2 step S6 on, and its place before (a link to the new one after the move).
+  LEDGER_ROOT = "~/.local/state/deskstack/ledger"
+  LEGACY_ROOT = "~/.local/state/chief-of-staff"
+  CLIENT_CONFIG = "~/.config/cos-ledger/config.json"
+  CONFIG_CAP_BYTES = 64 * 1024
 
   module_function
+
+  # The ledger root this worker's task directory is in: $COS_STATE_DIR (absolute only), else ledger_root; nil
+  # when neither gives an absolute path.
+  def state_root(env = ENV)
+    root = env["COS_STATE_DIR"].to_s
+    root = ledger_root(env).to_s if root.empty?
+    root.start_with?("/") ? root : nil
+  end
+
+  # The ledger root no COS_STATE_DIR names, in the order of deskstack's ledger_store.default_root (plan-v2 4.4):
+  # the client config's "ledger_root", else LEDGER_ROOT when it is there, else LEGACY_ROOT when it is there, else
+  # LEDGER_ROOT. A link counts as the directory it leads to. nil when the two places are two different
+  # directories, when one is neither a directory nor a link to one, or when the client config cannot be read.
+  # The same function is in cos-watch-status.rb and cos-worker-stop-notify.rb; their tests run the same layouts.
+  def ledger_root(env = ENV)
+    places = [LEDGER_ROOT, LEGACY_ROOT].map { |name| File.expand_path(name) }
+    found = places.select { |place| File.symlink?(place) || File.exist?(place) }
+    return nil unless found.all? { |place| File.directory?(place) }
+    return nil if found.map { |place| File.realpath(place) }.uniq.size > 1
+
+    config_path = env["COS_LEDGER_CONFIG"].to_s
+    config_path = File.expand_path(config_path.empty? ? CLIENT_CONFIG : config_path)
+    named = nil
+    if File.exist?(config_path)
+      config = JSON.parse(File.binread(config_path, CONFIG_CAP_BYTES).to_s.force_encoding("UTF-8"))
+      return nil unless config.is_a?(Hash)
+
+      named = config["ledger_root"]
+      named = nil if [nil, false, "", 0, [], {}].include?(named)
+      return nil unless named.nil? || named.is_a?(String)
+    end
+    File.expand_path(named || found.first || places.first)
+  rescue SystemCallError, JSON::ParserError
+    nil
+  end
 
   def ledger_work?(env = ENV)
     env["COS_LEDGER_MODE"].to_s == "work"
@@ -528,9 +568,8 @@ module CosWorkerState
     task, attempt = env.values_at("COS_WORKER_TASK_ID", "COS_WORKER_ATTEMPT")
     return unless TASK_ID_RE.match?(task.to_s) && ATTEMPT_RE.match?(attempt.to_s)
 
-    root = env["COS_STATE_DIR"].to_s
-    root = File.expand_path("~/.local/state/chief-of-staff") if root.empty?
-    return unless root.start_with?("/")
+    root = state_root(env)
+    return if root.nil?
 
     task_dir = File.join(root, task)
     return unless real_directory?(task_dir)
@@ -605,9 +644,8 @@ module CosWorkerState
     harness, event_hint = parse_cli(argv)
     task, attempt = ENV.values_at("COS_WORKER_TASK_ID", "COS_WORKER_ATTEMPT")
     if TASK_ID_RE.match?(task.to_s) && ATTEMPT_RE.match?(attempt.to_s)
-      root = ENV["COS_STATE_DIR"].to_s
-      root = File.expand_path("~/.local/state/chief-of-staff") if root.empty?
-      if root.start_with?("/") && real_directory?(File.join(root, task))
+      root = state_root(ENV)
+      if root && real_directory?(File.join(root, task))
         payload = JSON.parse($stdin.read(INPUT_CAP_BYTES).to_s)
         record(payload, harness: harness, event_hint: event_hint)
       end
