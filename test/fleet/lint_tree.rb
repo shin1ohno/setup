@@ -10,14 +10,14 @@ module LintTree
 
   # Findings of one check on a tree that holds only `files` ({path => text}):
   # ["path:line", ...], sorted. The other checks miss their files there.
-  def self.synthetic(check, files)
-    messages(check, files).map { |m| m[/\A[^:]+:\d+/] }.sort
+  def self.synthetic(check, files, env = {})
+    messages(check, files, env).map { |m| m[/\A[^:]+:\d+/] }.sort
   end
 
-  def self.messages(check, files)
+  def self.messages(check, files, env = {})
     Dir.mktmpdir("fleet-lint") do |dir|
       FleetTest.write_files(dir, { "config/host-leak-baseline.json" => "{\"leaks\": []}\n" }.merge(files).compact)
-      run(dir)[0].lines.map(&:strip).select { |l| l.end_with?("(check #{check})") }
+      run(dir, env: env)[0].lines.map(&:strip).select { |l| l.end_with?("(check #{check})") }
     end
   end
 
@@ -66,10 +66,10 @@ module LintTree
     end
   end
 
-  def self.run(dir, *args)
+  def self.run(dir, *args, env: {})
     FileUtils.mkdir_p("#{dir}/bin")
     FileUtils.cp("#{FleetTest::ROOT}/bin/lint-cookbooks", "#{dir}/bin/lint-cookbooks")
-    out, status = Open3.capture2e(RbConfig.ruby, "#{dir}/bin/lint-cookbooks", *args)
+    out, status = Open3.capture2e(env, RbConfig.ruby, "#{dir}/bin/lint-cookbooks", *args)
     raise "the linter crashed:\n#{out}" unless out.include?("recipes scanned") || out.start_with?("lint-cookbooks: ")
     [out, status.success?]
   end

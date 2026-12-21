@@ -140,7 +140,7 @@ require "ripper"
 require "set"
 require "strscan"
 
-Encoding.default_external = Encoding::UTF_8 # recipes are UTF-8 under LC_ALL=C too
+Encoding.default_external = Encoding::UTF_8
 
 abort "usage: bin/lint-cookbooks [--base REV]" unless ARGV.empty? || (ARGV.length == 2 && ARGV[0] == "--base")
 BASE_REV = ARGV[1]
@@ -148,54 +148,31 @@ BASE_REV = ARGV[1]
 REPO_ROOT = File.expand_path("..", __dir__)
 Dir.chdir(REPO_ROOT)
 
-# --- allowlists ------------------------------------------------------------
-
-# Check 1: top-level File.exist? that is intentionally compile-time safe.
 ALLOW1 = {
-  # Reads a user-managed local override, not a resource side effect.
-  "roles/manage/default.rb" => [14],
-  # Fail-fast diagnostic: `exit 1` if brew is installed (prefix dir exists) but
-  # not on PATH, using the prior-run profile.d fragment as the "PATH already
-  # wired" signal. NOT the resource-declaration footgun — it aborts loudly, it
-  # does not silently skip resources based on a file a converge step creates
-  # this run.
-  "cookbooks/homebrew/default.rb" => [3],
+  "roles/manage/default.rb" => { 14 => "reads a user-managed local override, not a resource side effect" },
+  "cookbooks/homebrew/default.rb" => {
+    3 => "fail-fast diagnostic: exits 1 when brew is installed (its prefix exists) but not on PATH, " \
+         "judged by the profile.d fragment of the previous run; it aborts loudly and skips no " \
+         "resource because of a file this converge creates",
+  },
 }.freeze
 
-# Check 3: cookbooks whose bare/STS auth gate is correct by design.
-#   mcp/darwin.rb runs where `aws login`'s DEFAULT profile is the right
-#   credential — adding --profile would break Mac MCP auth (case B, D5).
-#   mcp/linux.rb and codex-cli carry NO gate since the 2026-08 gap decision:
-#   their renders resolve zero SSM parameters (the only ssm: server in
-#   servers.yml is darwin-pinned, and codex skips all pinned servers), so the
-#   old bare gates only made fleet LXCs silently skip work they could do.
-ALLOW3 = %w[
-  cookbooks/mcp/darwin.rb
-].to_set
+ALLOW3 = {
+  "cookbooks/mcp/darwin.rb" => "runs where the default profile of `aws login` is the right credential; " \
+                               "a --profile would break Mac MCP auth",
+}.freeze
 
-# Check 5: cookbooks whose FULLY-BARE auth gate (no --profile/AWS_PROFILE) is
-# intentional. The one accepted shape is a fleet+darwin shared cookbook that
-# relies on TTY auto-discovery on darwin AND on AWS_PROFILE preset by the fleet
-# entry point (cookbooks/auto-mitamae-target/files/mitamae-runner.sh exports
-# AWS_PROFILE=pve-bootstrap-ssm before invoking mitamae). Both branches converge
-# on a working profile without per-cookbook --profile pinning. The profile
-# travels only in the process environment, so every aws call of such a cookbook
-# must run without `execute ... user`: mitamae wraps that in `sudo -H -u`, whose
-# env_reset drops AWS_PROFILE.
-#   - ssh-keys: every host (compile-time run_command fetches).
-#   - memory-mirror: pro-dev (fleet, root auto-mitamae) + personal Macs
-#     (generator `execute` with no `user`).
-# (The darwin-only local-mcp stack that used to be listed here moved to the
-# private work-overlay overlay in #585.)
-# Everything NOT listed here (and not in ALLOW3, which is skipped wholesale)
-# must pin an explicit --profile. mcp/codex-cli are already covered by ALLOW3.
-BARE_OK = %w[
-  cookbooks/ssh-keys/default.rb
-  cookbooks/memory-mirror/default.rb
-  cookbooks/session-search/common.rb
-].to_set
-
-# --- file discovery --------------------------------------------------------
+BARE_OK_SHAPE = "shared by the fleet and darwin: darwin finds the profile by TTY auto-discovery, and the " \
+                "fleet runner exports AWS_PROFILE=pve-bootstrap-ssm before mitamae " \
+                "(cookbooks/auto-mitamae-target/files/mitamae-runner.sh); every aws call runs without " \
+                "`execute ... user`, whose `sudo -H -u` env_reset would drop AWS_PROFILE"
+BARE_OK = {
+  "cookbooks/ssh-keys/default.rb" => "every host; #{BARE_OK_SHAPE}; the fetches are compile-time run_command calls",
+  "cookbooks/memory-mirror/default.rb" => "pro-dev (fleet, root auto-mitamae) and personal Macs; #{BARE_OK_SHAPE}; " \
+                                          "the generator `execute` has no `user`",
+  "cookbooks/session-search/common.rb" => "pro-dev and personal Macs, as memory-mirror; #{BARE_OK_SHAPE}; " \
+                                          "the generator `execute` has no `user`",
+}.freeze
 
 recipe_files =
   (Dir["cookbooks/**/*.rb"] + Dir["roles/**/*.rb"] + Dir["pve/*.rb"] +
@@ -205,62 +182,76 @@ recipe_files =
   .sort
   .uniq
 
-violations = [] # FAIL tier — exit 1
-warnings   = [] # WARN tier — reported separately, exit code unaffected
+violations = []
+warnings   = []
 
 def add(bucket, file, lineno, msg)
   bucket << "#{file}:#{lineno}: #{msg}"
 end
 
-# --- check 1: top-level File.exist? ----------------------------------------
+CONDITION_CONTINUES = /(?:&&|\|\||\\|\band\b|\bor\b)\z/
 
-# Flag File.exist? inside a top-level `if`/`unless` CONDITION, including
-# multi-line conditions (e.g. `if a && \n  b && \n  File.exist?(...)`). Code
-# inside a `def` body is exempt (runs at call time, not compile time).
-#
-# KNOWN LIMITATION: only a `def` body is exempt, so an `if File.exist?(...)`
-# inside an only_if / not_if / skip_if Proc is flagged even though a Proc body
-# also runs at converge, not compile, time. Write the predicate into a local and
-# test the local (see cookbooks/zsh/default.rb's .bash_profile guard) rather
-# than allowlisting a line number here — ALLOW1 entries go stale on the next
-# insertion above them.
-CONT = /(?:&&|\|\||\\|\band\b|\bor\b)\z/ # line continues the condition
-
-recipe_files.each do |file|
-  lines = File.readlines(file).map { |l| l.chomp }
-  def_stack = [] # indentation columns of open `def`s
+def top_level_file_exist_conditions(lines)
+  line_number_and_keyword = []
+  open_def_columns = []
   i = 0
   while i < lines.length
     raw = lines[i]
     indent = raw[/\A */].length
     if raw =~ /\A\s*def\b/
-      def_stack.push(indent); i += 1; next
+      open_def_columns.push(indent); i += 1; next
     end
-    if raw =~ /\A\s*end\b/ && !def_stack.empty? && indent == def_stack.last
-      def_stack.pop; i += 1; next
+    if raw =~ /\A\s*end\b/ && !open_def_columns.empty? && indent == open_def_columns.last
+      open_def_columns.pop; i += 1; next
     end
-    if def_stack.empty? && raw =~ /\A\s*(if|unless)\b/
-      kw = Regexp.last_match(1)
-      cond = [raw]
+    if open_def_columns.empty? && raw =~ /\A\s*(if|unless)\b/
+      keyword = Regexp.last_match(1)
+      condition = [raw]
       j = i
-      while lines[j] && lines[j].rstrip =~ CONT
+      while lines[j] && lines[j].rstrip =~ CONDITION_CONTINUES
         j += 1
-        cond << lines[j] if lines[j]
+        condition << lines[j] if lines[j]
       end
-      if cond.join("\n") =~ /File\.exist/ && !(ALLOW1[file]&.include?(i + 1))
-        add(violations, file, i + 1,
-            "top-level `#{kw} ... File.exist?` runs at compile time (pre-converge " \
-            "state). Use a resource-level only_if/not_if, or allowlist in " \
-            "bin/lint-cookbooks ALLOW1 with justification.")
-      end
+      line_number_and_keyword << [i + 1, keyword] if condition.join("\n") =~ /File\.exist/
       i = j + 1
       next
     end
     i += 1
   end
+  line_number_and_keyword
 end
 
-# --- check 2: Integer owner/group ------------------------------------------
+recipe_files.each do |file|
+  top_level_file_exist_conditions(File.readlines(file).map { |l| l.chomp }).each do |lineno, keyword|
+    next if ALLOW1[file]&.key?(lineno)
+
+    add(violations, file, lineno,
+        "top-level `#{keyword} ... File.exist?` runs at compile time (pre-converge " \
+        "state). Use a resource-level only_if/not_if, or allowlist in " \
+        "bin/lint-cookbooks ALLOW1 with justification.")
+  end
+end
+
+TOP_LEVEL_FILE_EXIST_SELF_TEST = [
+  { shape: "a condition continued over several lines",
+    lines: ["if a &&", "  File.exist?(\"/x\")", "  package \"p\"", "end"], flagged: [1] },
+  { shape: "a def body, which runs at call time",
+    lines: ["def helper", "  if File.exist?(\"/x\")", "  end", "end"], flagged: [] },
+  { shape: "known limitation: an only_if/not_if/skip_if Proc body runs at converge but is flagged; " \
+           "test a local instead of allowlisting the line, because ALLOW1 line numbers go stale",
+    lines: ["only_if -> {", "  if File.exist?(\"/x\")", "  end", "}"], flagged: [2] },
+  { shape: "the predicate in a local, tested by the condition",
+    lines: ["present = File.exist?(\"/x\")", "if present", "end"], flagged: [] },
+].freeze
+
+TOP_LEVEL_FILE_EXIST_SELF_TEST.each do |c|
+  got = top_level_file_exist_conditions(c[:lines]).map(&:first)
+  next if got == c[:flagged]
+
+  add(violations, "bin/lint-cookbooks", 1,
+      "check 1 self-test: #{c[:shape]}: flagged lines #{got.inspect}, expected " \
+      "#{c[:flagged].inspect} — top_level_file_exist_conditions regressed")
+end
 
 recipe_files.each do |file|
   File.foreach(file).with_index(1) do |raw, lineno|
@@ -272,165 +263,170 @@ recipe_files.each do |file|
   end
 end
 
-# --- check 3: check_command profile MISMATCH -------------------------------
-#
-# Scope limits (sound on this repo, documented so a future change is reviewed):
-#  - per-file profile union: assumes one cookbook gates a single profile. A
-#    cookbook legitimately using two distinct named profiles would need this
-#    relaxed (none does today).
-#  - a bare aws op is only counted when the file has NO profile token anywhere
-#    in its op region (otherwise bare-looking calls are assumed to inherit a
-#    file-level AWS_PROFILE=).
-#  - STS-only gates and non-line-start `check_command:` keywords are not
-#    compared (none exist outside the ALLOW3 darwin cookbooks).
-
-# Classify a command string by the AWS profile it uses.
-def profile_of(cmd)
-  return :sts if cmd =~ /\baws\s+sts\b/
-  if cmd =~ /--profile\s+(\S+)/ || cmd =~ /AWS_PROFILE=(\S+)/
+def aws_profile_of(command)
+  return :sts if command =~ /\baws\s+sts\b/
+  if command =~ /--profile\s+(\S+)/ || command =~ /AWS_PROFILE=(\S+)/
     return Regexp.last_match(1).gsub(/['"]/, "").sub(/[,)]+\z/, "")
   end
   :bare
 end
 
-# Join a logical (possibly backslash-continued) statement starting at `lines[i]`
-# and return [joined_text, next_index].
-def join_continuation(lines, i)
-  buf = []
-  j = i
+def join_continuation(lines, first_index)
+  statement = []
+  last_index = first_index
   loop do
-    line = lines[j]
-    buf << line
+    line = lines[last_index]
+    statement << line
     break unless line.rstrip.end_with?("\\")
-    j += 1
-    break if j >= lines.length
+    last_index += 1
+    break if last_index >= lines.length
   end
-  [buf.join("\n"), j]
+  [statement.join("\n"), last_index]
 end
 
-# Concatenate all double-quoted segments in a blob (Ruby adjacent-string concat).
-def quoted_concat(blob)
+def concat_double_quoted(blob)
   blob.scan(/"((?:[^"\\]|\\.)*)"/).map { |m| m[0] }.join
 end
 
-# Resolve a scalar `var = "..."` (with continuation / concat) from file lines.
-def resolve_var(var, lines)
+def string_assigned_to(var, lines)
   lines.each_with_index do |line, i|
     next unless line =~ /\A\s*#{Regexp.escape(var)}\s*=\s*/
-    blob, = join_continuation(lines, i)
-    blob = blob.sub(/\A\s*#{Regexp.escape(var)}\s*=\s*/, "")
-    return quoted_concat(blob)
+    statement, = join_continuation(lines, i)
+    return concat_double_quoted(statement.sub(/\A\s*#{Regexp.escape(var)}\s*=\s*/, ""))
   end
   nil
 end
 
-recipe_files.each do |file|
-  next if ALLOW3.include?(file)
-  text  = File.read(file)
-  next unless text.include?("require_external_auth")
-  lines = text.lines.map(&:chomp)
+BARE_IDENTIFIER = /\A([a-z_]\w*)\s*,?\s*\z/
 
-  arg_line_idx = Set.new # 0-based line indices inside a require_external_auth(...) arg list
+def check_command_text(value_source, lines)
+  if value_source =~ BARE_IDENTIFIER
+    string_assigned_to(Regexp.last_match(1), lines) || ""
+  else
+    concat_double_quoted(value_source)
+  end
+end
+
+def matching_close_index(lines, open_index, open = "(", close = ")")
+  depth = 0
+  started = false
+  j = open_index
+  while j < lines.length
+    lines[j].each_char do |c|
+      if c == open
+        depth += 1; started = true
+      elsif c == close
+        depth -= 1
+      end
+    end
+    break if started && depth <= 0
+    j += 1
+  end
+  j
+end
+
+def gate_profile_mismatch(lines)
+  gate_arg_line_indices = Set.new
   gate_profiles = Set.new
 
   i = 0
   while i < lines.length
     line = lines[i]
     if line !~ /\A\s*#/ && line =~ /\brequire_external_auth\s*\(/
-      # Walk paren depth from this line to the matching close.
-      depth = 0
-      started = false
-      j = i
-      check_lines = []
-      while j < lines.length
-        l = lines[j]
-        arg_line_idx << j
-        check_lines << l
-        l.each_char do |c|
-          if c == "("
-            depth += 1; started = true
-          elsif c == ")"
-            depth -= 1
-          end
-        end
-        break if started && depth <= 0
-        j += 1
+      close = matching_close_index(lines, i)
+      gate_arg_line_indices.merge(i..close)
+      gate_lines = lines[i..close]
+      check_command_index = gate_lines.index { |l| l =~ /\A\s*check_command:/ }
+      if check_command_index
+        value_source, = join_continuation(gate_lines, check_command_index)
+        command = check_command_text(value_source.sub(/\A\s*check_command:\s*/, ""), lines)
+        gate_profiles << aws_profile_of(command) unless command.empty?
       end
-      # Extract check_command value from the captured arg lines.
-      ci = check_lines.index { |l| l =~ /\A\s*check_command:/ }
-      if ci
-        blob, = join_continuation(check_lines, ci)
-        blob = blob.sub(/\A\s*check_command:\s*/, "")
-        cmd =
-          if blob =~ /\A([a-z_]\w*)\s*,?\s*\z/ # bare identifier -> variable
-            resolve_var(Regexp.last_match(1), lines) || ""
-          else
-            quoted_concat(blob)
-          end
-        gate_profiles << profile_of(cmd) unless cmd.empty?
-      end
-      i = j + 1
+      i = close + 1
       next
     end
     i += 1
   end
 
-  next if gate_profiles.empty?
+  return if gate_profiles.empty?
 
-  # Operation profiles: scan everything OUTSIDE the gate arg-lists for the aws
-  # profiles the cookbook actually uses (--profile / AWS_PROFILE=), and whether
-  # any bare `aws ssm|sts` op exists.
-  op_profiles = Set.new
-  op_has_bare = false
+  operation_profiles = Set.new
   lines.each_with_index do |line, idx|
-    next if arg_line_idx.include?(idx)
+    next if gate_arg_line_indices.include?(idx)
     next if line =~ /\A\s*#/
-    line.scan(/--profile\s+(\S+)/) { |m| op_profiles << m[0].gsub(/['"]/, "").sub(/[,)]+\z/, "") }
-    line.scan(/AWS_PROFILE=(\S+)/)  { |m| op_profiles << m[0].gsub(/['"]/, "").sub(/[,)]+\z/, "") }
+    line.scan(/--profile\s+(\S+)/) { |m| operation_profiles << m[0].gsub(/['"]/, "").sub(/[,)]+\z/, "") }
+    line.scan(/AWS_PROFILE=(\S+)/)  { |m| operation_profiles << m[0].gsub(/['"]/, "").sub(/[,)]+\z/, "") }
   end
-  # bare op = an aws ssm/sts invocation in op-region with no profile anywhere in
-  # the file's op-region (if the file sets AWS_PROFILE= somewhere, bare-looking
-  # aws calls are assumed to inherit it).
-  if op_profiles.empty?
-    lines.each_with_index do |line, idx|
-      next if arg_line_idx.include?(idx)
-      next if line =~ /\A\s*#/
-      if line =~ /\baws\s+(?:ssm|sts)\b/
-        op_has_bare = true
-        break
-      end
+  bare_operation_in_profileless_file =
+    operation_profiles.empty? &&
+    lines.each_with_index.any? do |line, idx|
+      !gate_arg_line_indices.include?(idx) && line !~ /\A\s*#/ && line =~ /\baws\s+(?:ssm|sts)\b/
     end
-  end
 
-  # Reduce the gate to a single representative profile.
-  concrete = gate_profiles.reject { |p| p == :sts }
-  next if concrete.empty? # STS-only gate (allowlisted styles) — nothing to compare
+  gate_profiles_without_sts = gate_profiles.reject { |p| p == :sts }
+  return if gate_profiles_without_sts.empty?
 
-  if concrete == [:bare]
-    unless op_profiles.empty?
-      add(violations, file, 1,
-          "auth gate uses a BARE check_command but the cookbook's aws operations " \
-          "use profile(s) #{op_profiles.to_a.inspect}. Gate and operations must " \
-          "use the same profile (~/ManagedProjects/setup/.claude/rules/ruby.md auth-check gate rule).")
-    end
+  if gate_profiles_without_sts == [:bare]
+    return if operation_profiles.empty?
+
+    "auth gate uses a BARE check_command but the cookbook's aws operations " \
+      "use profile(s) #{operation_profiles.to_a.inspect}. Gate and operations must " \
+      "use the same profile (~/ManagedProjects/setup/.claude/rules/ruby.md auth-check gate rule)."
   else
-    gp = concrete.reject { |p| p == :bare }
-    extra = op_profiles - gp.to_set
+    gp = gate_profiles_without_sts.reject { |p| p == :bare }
+    extra = operation_profiles - gp.to_set
     if !extra.empty?
-      add(violations, file, 1,
-          "auth gate uses profile(s) #{gp.inspect} but aws operations also use " \
-          "#{extra.to_a.inspect}. Make check_command and the gated aws calls use " \
-          "the same --profile/AWS_PROFILE.")
-    elsif op_has_bare
-      add(violations, file, 1,
-          "auth gate uses profile(s) #{gp.inspect} but the cookbook has BARE aws " \
-          "operations (no --profile/AWS_PROFILE). Add the same profile to every " \
-          "aws ssm/sts call in the gated block.")
+      "auth gate uses profile(s) #{gp.inspect} but aws operations also use " \
+        "#{extra.to_a.inspect}. Make check_command and the gated aws calls use " \
+        "the same --profile/AWS_PROFILE."
+    elsif bare_operation_in_profileless_file
+      "auth gate uses profile(s) #{gp.inspect} but the cookbook has BARE aws " \
+        "operations (no --profile/AWS_PROFILE). Add the same profile to every " \
+        "aws ssm/sts call in the gated block."
     end
   end
 end
 
-# --- check 4: notify-driven compose up -d without --force-recreate ---------
+recipe_files.each do |file|
+  next if ALLOW3.include?(file)
+  text  = File.read(file)
+  next unless text.include?("require_external_auth")
+
+  message = gate_profile_mismatch(text.lines.map(&:chomp))
+  add(violations, file, 1, message) if message
+end
+
+GATE_PROFILE_SELF_TEST = [
+  { shape: "one profile per cookbook: operations that also use a second named profile",
+    lines: ["require_external_auth(", "  check_command: \"aws ssm get-parameter --profile a\",", ")",
+            "x = \"aws ssm get-parameter --profile a\"", "y = \"aws ssm get-parameter --profile b\""],
+    reported: true },
+  { shape: "a bare aws call in a file that names the gate's profile elsewhere is assumed to inherit it",
+    lines: ["require_external_auth(", "  check_command: \"aws ssm get-parameter --profile a\",", ")",
+            "ENV_LINE = \"AWS_PROFILE=a\"", "x = \"aws ssm get-parameter\""],
+    reported: false },
+  { shape: "a bare aws call in a file that names no profile outside the gate",
+    lines: ["require_external_auth(", "  check_command: \"aws ssm get-parameter --profile a\",", ")",
+            "x = \"aws ssm get-parameter\""],
+    reported: true },
+  { shape: "an STS-only gate is not compared",
+    lines: ["require_external_auth(", "  check_command: \"aws sts get-caller-identity\",", ")",
+            "x = \"aws ssm get-parameter --profile b\""],
+    reported: false },
+  { shape: "a check_command: that does not start its line is not compared",
+    lines: ["require_external_auth(tool_name: \"t\", check_command: \"aws ssm get-parameter --profile a\")",
+            "x = \"aws ssm get-parameter --profile b\""],
+    reported: false },
+].freeze
+
+GATE_PROFILE_SELF_TEST.each do |c|
+  reported = !gate_profile_mismatch(c[:lines]).nil?
+  next if reported == c[:reported]
+
+  add(violations, "bin/lint-cookbooks", 1,
+      "check 3 self-test: #{c[:shape]}: #{reported ? 'reported' : 'not reported'}, expected " \
+      "#{c[:reported] ? 'a report' : 'none'} — gate_profile_mismatch regressed")
+end
 
 recipe_files.each do |file|
   lines = File.readlines(file)
@@ -464,92 +460,126 @@ recipe_files.each do |file|
   end
 end
 
-# --- check 5: fully-bare auth gate (require_external_auth OR deploy_with_ssm_env) ---
-#
-# A gate whose check_command carries NO profile (no --profile / no AWS_PROFILE=)
-# relies on require_external_auth's profile auto-discovery, which is TTY-only. On
-# the unattended NON-TTY fleet auto-discovery never runs, so a bare gate falls
-# through to a non-deterministic ambient profile — the cognee/memory/hydra silent
-# .env-skip class. Fleet cookbooks must pin an explicit --profile; darwin
-# auto-discovery cookbooks are listed in BARE_OK (mcp/codex-cli via ALLOW3).
-# Covers BOTH gate forms: `require_external_auth(check_command: "...")` and the
-# `deploy_with_ssm_env "..." do; check_command "..."; end` DSL setter.
+def first_bare_gate_line(lines)
+  lines.each_with_index do |l, idx|
+    next if l =~ /\A\s*#/
+    next unless l =~ /\A\s*check_command[:\s]/
+    value_source, = join_continuation(lines, idx)
+    command = check_command_text(value_source.sub(/\A\s*check_command:?\s*/, ""), lines)
+    next if command.empty?
+    return idx + 1 if aws_profile_of(command) == :bare
+  end
+  nil
+end
 
 recipe_files.each do |file|
   next if ALLOW3.include?(file) || BARE_OK.include?(file)
   text = File.read(file)
   next unless text.include?("require_external_auth") || text.include?("deploy_with_ssm_env")
-  lines = text.lines.map(&:chomp)
-  flagged = false
-  lines.each_with_index do |l, idx|
-    break if flagged
-    next if l =~ /\A\s*#/
-    next unless l =~ /\A\s*check_command[:\s]/
-    blob, = join_continuation(lines, idx)
-    blob = blob.sub(/\A\s*check_command:?\s*/, "")
-    cmd =
-      if blob =~ /\A([a-z_]\w*)\s*,?\s*\z/ # bare identifier -> variable
-        resolve_var(Regexp.last_match(1), lines) || ""
-      else
-        quoted_concat(blob)
-      end
-    next if cmd.empty?
-    next unless profile_of(cmd) == :bare
-    add(violations, file, idx + 1,
-        "fully-BARE auth gate check_command (no --profile/AWS_PROFILE). " \
-        "require_external_auth profile auto-discovery is TTY-only, so a bare gate " \
-        "is non-deterministic on the unattended (non-TTY) fleet — it falls through " \
-        "to whatever ambient profile exists (the cognee/memory/hydra silent " \
-        ".env-skip class). Pin an explicit --profile (fleet cookbook), or add this " \
-        "file to bin/lint-cookbooks BARE_OK if it is a darwin-only auto-discovery " \
-        "cookbook.")
-    flagged = true
-  end
+  lineno = first_bare_gate_line(text.lines.map(&:chomp))
+  next unless lineno
+
+  add(violations, file, lineno,
+      "fully-BARE auth gate check_command (no --profile/AWS_PROFILE). " \
+      "require_external_auth profile auto-discovery is TTY-only, so a bare gate " \
+      "is non-deterministic on the unattended (non-TTY) fleet — it falls through " \
+      "to whatever ambient profile exists (the cognee/memory/hydra silent " \
+      ".env-skip class). Pin an explicit --profile (fleet cookbook), or add this " \
+      "file to bin/lint-cookbooks BARE_OK if it is a darwin-only auto-discovery " \
+      "cookbook.")
 end
 
-# --- check 6: claude-code deploy-list drift --------------------------------
-#
-# cookbooks/claude-code/default.rb deploys rules/docs/workflows/agents via
-# EXPLICIT %w(...) lists, not Dir.glob. A file dropped into files/<dir>/ is
-# NOT deployed until its name is added to the matching list — the silent
-# orphan class (debugging-detail.md / mcp-deployment.md / release-plz.md sat
-# undeployed for weeks, breaking the "load on demand via Read" pointers in
-# debugging.md / infrastructure.md). This check flags any file present on
-# disk under files/{rules,docs,workflows,agents}/ but absent from the
-# corresponding deploy array.
+BARE_GATE_SELF_TEST = [
+  { shape: "the require_external_auth(check_command: ...) keyword form",
+    lines: ["require_external_auth(", "  check_command: \"aws ssm get-parameter --name /x\",", ")"], line: 2 },
+  { shape: "the deploy_with_ssm_env ... do; check_command ...; end DSL setter form",
+    lines: ["deploy_with_ssm_env \"x\" do", "  check_command \"aws ssm get-parameter --name /x\"", "end"], line: 2 },
+  { shape: "a gate that pins --profile",
+    lines: ["require_external_auth(", "  check_command: \"aws ssm get-parameter --profile p --name /x\",", ")"], line: nil },
+  { shape: "only the first bare gate of a file is reported",
+    lines: ["require_external_auth(", "  check_command: \"aws ssm get-parameter --name /x\",", ")",
+            "require_external_auth(", "  check_command: \"aws ssm get-parameter --name /y\",", ")"], line: 2 },
+].freeze
+
+BARE_GATE_SELF_TEST.each do |c|
+  got = first_bare_gate_line(c[:lines])
+  next if got == c[:line]
+
+  add(violations, "bin/lint-cookbooks", 1,
+      "check 5 self-test: #{c[:shape]}: reported line #{got.inspect}, expected " \
+      "#{c[:line].inspect} — first_bare_gate_line regressed")
+end
+
 cc_default = "cookbooks/claude-code/default.rb"
-if File.file?(cc_default)
-  cc_src = File.read(cc_default)
-  # Follow the distribution subrecipes recursively, including skill helpers.
-  # Restrict edges to literal sibling filenames; never evaluate recipe Ruby.
-  visited = Set.new([cc_default])
-  pending = [cc_default]
+LITERAL_SIBLING_INCLUDE_RECIPE = /^include_recipe "([a-z0-9_-]+\.rb)"$/
+
+def recipe_tree_sources(entry)
+  visited = Set.new([entry])
+  pending = [entry]
   sources = []
   until pending.empty?
     path = pending.shift
     source = File.read(path)
     sources << source
-    source.scan(/^include_recipe "([a-z0-9_-]+\.rb)"$/).flatten.each do |name|
+    source.scan(LITERAL_SIBLING_INCLUDE_RECIPE).flatten.each do |name|
       child = File.join(File.dirname(path), name)
       next if visited.include?(child)
       visited << child
       pending << child
     end
   end
-  cc_src = sources.join("\n")
-  cc_skill_src = cc_src
-  # Tie each %w(...) list DIRECTLY to the files/<dir>/ it sources, by matching
-  # the fixed 3-line block shape (%w line, remote_file line, source line). This
-  # avoids a greedy match grabbing an earlier unrelated %w (e.g. the hooks list).
-  # Flat per-file deploy dirs only; skills/ is directory-based + templated.
-  wanted = %w[rules docs workflows agents worker-floor].to_set
+  sources
+end
+
+FLAT_DEPLOY_DIRS = %w[rules docs workflows agents worker-floor].to_set
+PERCENT_W_LIST_THEN_REMOTE_FILE_THEN_SOURCE =
+  /%w\(([^)]*)\)\.each do \|file_name\|\s*\n\s*remote_file[^\n]*\n\s*source "files\/([\w-]+)\/\#\{file_name\}"/
+
+def flat_deploy_lists(src)
   deployed = Hash.new { |h, k| h[k] = [] }
-  cc_src.scan(
-    /%w\(([^)]*)\)\.each do \|file_name\|\s*\n\s*remote_file[^\n]*\n\s*source "files\/([\w-]+)\/\#\{file_name\}"/,
-  ) do |names, dir|
-    deployed[dir] = names.split if wanted.include?(dir)
+  src.scan(PERCENT_W_LIST_THEN_REMOTE_FILE_THEN_SOURCE) do |names, dir|
+    deployed[dir] = names.split if FLAT_DEPLOY_DIRS.include?(dir)
   end
-  wanted.each do |dir|
+  deployed
+end
+
+FLAT_DEPLOY_SELF_TEST_SOURCE = <<~'RB'
+  %w(hook.sh).each do |hook|
+    remote_file "h" do
+      source "files/hooks/#{hook}"
+    end
+  end
+  %w(a.md b.md).each do |file_name|
+    remote_file "x" do
+      source "files/rules/#{file_name}"
+    end
+  end
+RB
+unless flat_deploy_lists(FLAT_DEPLOY_SELF_TEST_SOURCE) == { "rules" => %w[a.md b.md] }
+  add(violations, "bin/lint-cookbooks", 1,
+      "check 6 self-test: an earlier unrelated %w list was attributed to files/rules/ — " \
+      "PERCENT_W_LIST_THEN_REMOTE_FILE_THEN_SOURCE / flat_deploy_lists regressed")
+end
+
+SKILL_NAME_LISTS = /shared_skills = %w\(([^)]*)\)|%w\(([^)]*)\)\.each do \|skill_name\|/
+SKILL_FILE_LISTS = /%w\(([^)]*)\)\.each do \|file_name\|\s*\n\s*remote_file[^\n]*\n\s*source "files\/skills\/([^"]*)\/\#\{file_name\}"/
+SKILL_SINGLE_FILE_SOURCE = /source "files\/skills\/([^"\#]+)"/
+
+def shipped_skill_files(src)
+  shipped = Set.new
+  src.scan(SKILL_NAME_LISTS) do |shared, only|
+    (shared || only).split.each { |s| shipped << "#{s}/SKILL.md" }
+  end
+  src.scan(SKILL_FILE_LISTS) { |names, prefix| names.split.each { |n| shipped << "#{prefix}/#{n}" } }
+  src.scan(SKILL_SINGLE_FILE_SOURCE) { |(path)| shipped << path }
+  shipped
+end
+
+if File.file?(cc_default)
+  cc_src = recipe_tree_sources(cc_default).join("\n")
+  cc_skill_src = cc_src
+  deployed = flat_deploy_lists(cc_src)
+  FLAT_DEPLOY_DIRS.each do |dir|
     listed = deployed[dir]
     disk = Dir["cookbooks/claude-code/files/#{dir}/*"]
              .select { |p| File.file?(p) }
@@ -566,38 +596,16 @@ if File.file?(cc_default)
     end
   end
 
-  # skills/ is directory-based rather than flat, so the loop above cannot cover
-  # it: the skill-name loop ships exactly <name>/SKILL.md, and every other asset
-  # needs its own remote_file. That makes it the SAME silent-orphan class —
-  # todo-collect/remind_sync.rb was referenced by its own SKILL.md Step 6 and
-  # never deployed, so the Reminders sync failed on every host. Walk the tree
-  # and match each file against every `source "files/skills/..."` in the recipe.
-  #
-  # Exempt: test-only trees that deliberately stay repo-side. Keep in sync with
-  # the "intentionally excluded" comments in claude-code/skills.rb and
-  # claude-code/chief-of-staff-skill.rb.
-  skills_exempt = [
-    %r{\Awriting/references/fixtures/}, # Japanese AI-slop corpus, test data
-    %r{(\A|/)test_[^/]+\.rb\z},         # unit tests live beside their source
-    %r{(\A|/)test_[^/]+\.py\z},         # same, for the python3 helper (todo_queue.py)
-    %r{(\A|/)__pycache__/},             # bytecode a local unittest run leaves behind
-    %r{\Achief-of-staff/evals/},        # `claude plugin eval` suite + fixtures, run by hand
-  ]
+  skills_exempt = {
+    %r{\Awriting/references/fixtures/} => "Japanese AI-slop corpus, test data",
+    %r{(\A|/)test_[^/]+\.rb\z} => "unit tests live beside their source",
+    %r{(\A|/)test_[^/]+\.py\z} => "unit tests of the python3 helper (todo_queue.py)",
+    %r{(\A|/)__pycache__/} => "bytecode a local unittest run leaves behind",
+    %r{\Achief-of-staff/evals/} => "`claude plugin eval` suite and fixtures, run by hand",
+  }
   skills_root = "cookbooks/claude-code/files/skills"
   if File.directory?(skills_root)
-    shipped = Set.new
-    # (a) the per-skill loops deploy one SKILL.md per named skill: the shared
-    # list (`shared_skills = %w(...)`, deployed under ~/.agents/skills) and the
-    # Claude-only `%w(...).each do |skill_name|` list (under ~/.claude/skills)
-    cc_skill_src.scan(/shared_skills = %w\(([^)]*)\)|%w\(([^)]*)\)\.each do \|skill_name\|/) do |shared, only|
-      (shared || only).split.each { |s| shipped << "#{s}/SKILL.md" }
-    end
-    # (b) %w() lists whose source is files/skills/<prefix>/#{file_name}
-    cc_skill_src.scan(
-      /%w\(([^)]*)\)\.each do \|file_name\|\s*\n\s*remote_file[^\n]*\n\s*source "files\/skills\/([^"]*)\/\#\{file_name\}"/,
-    ) { |names, prefix| names.split.each { |n| shipped << "#{prefix}/#{n}" } }
-    # (c) single-file remote_file blocks (literal path, no interpolation)
-    cc_skill_src.scan(/source "files\/skills\/([^"\#]+)"/) { |(path)| shipped << path }
+    shipped = shipped_skill_files(cc_skill_src)
 
     Dir.glob("#{skills_root}/**/*")
        .select { |p| File.file?(p) }
@@ -605,7 +613,7 @@ if File.file?(cc_default)
        .sort
        .each do |rel|
       next if shipped.include?(rel)
-      next if skills_exempt.any? { |re| rel.match?(re) }
+      next if skills_exempt.any? { |pattern, _reason| rel.match?(pattern) }
 
       idx = cc_src.index('source "files/skills/') || 0
       lineno = cc_src[0...idx].count("\n") + 1
@@ -620,23 +628,8 @@ if File.file?(cc_default)
   end
 end
 
-# --- check 7: `owner` without `group` --------------------------------------
-#
-# A file/directory resource that sets `owner` and leaves `group` nil makes
-# mitamae chown to the group it reads off the existing path. On a host whose
-# login user is NSS-virtual (GCE OS Login's libnss_oslogin, sssd, LDAP/NIS) that
-# lookup yields nothing, so the resource runs the literal
-# `chown <user>:UNKNOWN` and fails -- and with no ignore_failure that aborts the
-# rest of the run. node[:setup][:group] is correct on every platform (staff on
-# darwin, `id -gn` elsewhere), so naming it is a no-op where the inference was
-# already working.
-#
-# Deliberately tests the JOINED resource body, not `group` at a specific
-# indentation: #788 inserted 30 of its 33 `group` lines at column 0, so an
-# indent-strict child filter reports 30 false positives across edge-agent,
-# macos-hub, obsidian_file_sync, lxc-roon-mcp, gpg-backup and pm2.
-recipe_files.each do |file|
-  lines = File.readlines(file)
+def owner_without_group_resources(lines)
+  line_number_and_resource = []
   i = 0
   while i < lines.length
     line = lines[i]
@@ -651,62 +644,65 @@ recipe_files.each do |file|
         break if lines[j] =~ /\A {#{indent}}end\b/ || lines[j] =~ /\A\t*end\b/ && lines[j][/\A */].length == indent
         j += 1
       end
-      body = block.join
-      if body =~ /^\s*owner\s+\S/ && body !~ /^\s*group\s+\S/
-        add(violations, file, start + 1,
-            "`#{resource}` sets `owner` with no `group` — mitamae then chowns to " \
-            "the group it reads off the path, which is unreadable for an " \
-            "NSS-virtual login user (GCE OS Login), so it emits the literal " \
-            "`chown <user>:UNKNOWN` and the resource fails. Add " \
-            "`group node[:setup][:group]`.")
+      joined_body = block.join
+      if joined_body =~ /^\s*owner\s+\S/ && joined_body !~ /^\s*group\s+\S/
+        line_number_and_resource << [start + 1, resource]
       end
       i = j + 1
       next
     end
     i += 1
   end
+  line_number_and_resource
 end
 
-# --- check 8: mruby-absent CRuby methods in recipe Ruby --------------------
-#
-# mitamae runs mruby. `ruby -c` and the syntax-check job run CRuby, which has
-# all of these, so the gap only surfaces at converge — and the dry-run jobs
-# catch it ONLY where they actually execute the line, which is why
-# Regexp.last_match(1) shipped behind require_external_auth's non-TTY return
-# (~/ManagedProjects/setup/.claude/rules/ruby.md "mruby API constraints").
-#
-# `dig` is intentionally absent from this set: recipe Ruby has ~35 legitimate
-# `node.dig(...)` calls that converge fine on mitamae's node object.
+recipe_files.each do |file|
+  owner_without_group_resources(File.readlines(file)).each do |lineno, resource|
+    add(violations, file, lineno,
+        "`#{resource}` sets `owner` with no `group` — mitamae then chowns to " \
+        "the group it reads off the path, which is unreadable for an " \
+        "NSS-virtual login user (GCE OS Login), so it emits the literal " \
+        "`chown <user>:UNKNOWN` and the resource fails. Add " \
+        "`group node[:setup][:group]`.")
+  end
+end
+
+OWNER_WITHOUT_GROUP_SELF_TEST = [
+  { shape: "an owner with no group",
+    lines: ["directory \"/d\" do\n", "  owner \"u\"\n", "end\n"], flagged: [1] },
+  { shape: "a group at column 0 inside the block, as #788 inserted 30 of its 33 group lines",
+    lines: ["  file \"/f\" do\n", "    owner \"u\"\n", "group \"g\"\n", "  end\n"], flagged: [] },
+].freeze
+
+OWNER_WITHOUT_GROUP_SELF_TEST.each do |c|
+  got = owner_without_group_resources(c[:lines]).map(&:first)
+  next if got == c[:flagged]
+
+  add(violations, "bin/lint-cookbooks", 1,
+      "check 7 self-test: #{c[:shape]}: flagged lines #{got.inspect}, expected " \
+      "#{c[:flagged].inspect} — owner_without_group_resources regressed")
+end
+
 MRUBY_ABSENT = [
-  [/\bFile\.(mtime|stat|size|birthtime|ctime|atime|readlines)\b/, "File.%s is CRuby-only (mruby's File is a strict subset) — express time/age/size logic as a shell guard string instead"],
-  [/\bRegexp\.last_match\s*\(/, "Regexp.last_match takes NO arguments on mruby — the arity form raises ArgumentError at converge; read the capture through $1 / $2"],
-  [/\.zero\?/, "Integer#zero? is absent on mruby — write `== 0` (this codebase's existing idiom)"],
-  [/\.filter_map\b/, "Enumerable#filter_map is CRuby-only — use .map { }.compact"],
-  [/\.each_with_object\b/, "Enumerable#each_with_object is CRuby-only — use .each with an explicit accumulator"],
+  [/\bFile\.(mtime|stat|size|birthtime|ctime|atime|readlines)\b/, ->(method) { "File.#{method} is CRuby-only (mruby's File is a strict subset) — express time/age/size logic as a shell guard string instead" }],
+  [/\bRegexp\.last_match\s*\(/, ->(_) { "Regexp.last_match takes NO arguments on mruby — the arity form raises ArgumentError at converge; read the capture through $1 / $2" }],
+  [/\.zero\?/, ->(_) { "Integer#zero? is absent on mruby — write `== 0` (this codebase's existing idiom)" }],
+  [/\.filter_map\b/, ->(_) { "Enumerable#filter_map is CRuby-only — use .map { }.compact" }],
+  [/\.each_with_object\b/, ->(_) { "Enumerable#each_with_object is CRuby-only — use .each with an explicit accumulator" }],
 ].freeze
 
 recipe_files.each do |file|
   File.foreach(file).with_index(1) do |raw, lineno|
     next if raw =~ /\A\s*#/
-    MRUBY_ABSENT.each do |pattern, message|
+    MRUBY_ABSENT.each do |pattern, message_naming|
       next unless raw =~ pattern
-      # sub, not `%`: rules/ruby.md bans building strings with Ruby's `%` where
-      # the template may carry its own percent signs.
-      detail = message.sub("%s", Regexp.last_match(1).to_s)
+      detail = message_naming.call(Regexp.last_match(1).to_s)
       add(violations, file, lineno,
           "#{detail}. Recipe Ruby runs on mruby; `ruby -c` and syntax-check " \
           "cannot see this, and a dry-run only catches it if it EXECUTES the line.")
     end
   end
 end
-
-# --- shared: the FLEET identity table --------------------------------------
-#
-# cookbooks/host-profile/default.rb's `fleet` hash is the offline mirror of the
-# identity subset of the canonical registry (home-monitor contracts/devices.json
-# -> SSM /host-registry/devices), and checks 9 + 10 both key off it. Parsed by
-# brace depth rather than by a terminator line, because entries carry inline
-# `{ ... }` values and a reformat must not silently truncate the table.
 
 HOST_PROFILE     = "cookbooks/host-profile/default.rb"
 HOSTS_JSON       = "cookbooks/auto-mitamae-orchestrator/files/hosts.json"
@@ -715,7 +711,10 @@ EDGE_AGENT_FILES = "cookbooks/edge-agent/files"
 def parse_fleet(path)
   return {} unless File.file?(path)
 
-  lines = File.readlines(path).map(&:chomp)
+  parse_fleet_lines(File.readlines(path).map(&:chomp))
+end
+
+def parse_fleet_lines(lines)
   start = lines.index { |l| l =~ /\A\s*fleet\s*=\s*\{/ }
   return {} unless start
 
@@ -735,17 +734,25 @@ def parse_fleet(path)
   entries
 end
 
-FLEET = parse_fleet(HOST_PROFILE)
-
-# edge-agent targets the bare-metal / laptop fleet only. sh1-cloud is guarded
-# out of linux.rb, and the ES LXCs ship their logs through lxc_entry's
-# elastic-agent tags instead. work-claude is a container inside work-pro and
-# carries no edge-agent of its own.
-def edge_agent_exempt?(label)
-  label == "sh1-cloud" || label == "work-claude" || label =~ /\Aes-\d\z/
+FLEET_TABLE_SELF_TEST = ["fleet = {", "  \"a\" => {", "    ip: \"x\",", "  },", "  \"b\" => { ip: \"y\" },", "}",
+                         "\"after\" => 1"].freeze
+unless parse_fleet_lines(FLEET_TABLE_SELF_TEST).keys == %w[a b]
+  add(violations, "bin/lint-cookbooks", 1,
+      "FLEET table self-test: an entry whose inline `{ ... }` value closes on its own line must not end " \
+      "the table, and the table must end at its own closing brace — parse_fleet_lines regressed")
 end
 
-# --- check 9: FLEET <-> edge-agent config consistency -----------------------
+FLEET = parse_fleet(HOST_PROFILE)
+
+EDGE_AGENT_EXEMPT = {
+  "sh1-cloud" => "guarded out of linux.rb",
+  "work-claude" => "a container inside work-pro, with no edge-agent of its own",
+  /\Aes-\d\z/ => "the ES LXCs ship their logs through the elastic-agent tags of lxc_entry",
+}.freeze
+
+def edge_agent_exempt?(label)
+  EDGE_AGENT_EXEMPT.any? { |label_or_pattern, _reason| label_or_pattern === label }
+end
 
 if FLEET.empty?
   add(violations, HOST_PROFILE, 1,
@@ -774,10 +781,6 @@ else
         "the FLEET entry, or delete the config.")
   end
 end
-
-# --- check 10: every hosts.json role is a recipe of this repo [WARN] --------
-#
-# A role path pointing at a deleted recipe fails only at push time.
 
 if !File.file?(HOSTS_JSON)
   add(warnings, HOSTS_JSON, 1,
@@ -811,22 +814,12 @@ else
   end
 end
 
-# --- check 11: `case node[:platform]` without else [WARN] ------------------
-#
-# A platform case with no else arm returns nil on an unrecognised platform, so
-# the recipe converges "successfully" with an unset path or package name instead
-# of failing where the gap is visible.
-
-# Block openers, anchored at the start of an expression (optionally after
-# `x = ` / `key: `) so postfix modifiers (`package "x" if darwin`) and `elsif`
-# are not counted.
 BLOCK_OPENER = /\A\s*(?:[@$]?[A-Za-z_]\w*[?!]?\s*[:=]\s*)?(if|unless|case|while|until|begin|for|def|class|module)\b/
 DO_BLOCK     = /\bdo\b(\s*\|[^|]*\|)?\s*(#.*)?\z/
 BLOCK_END    = /\A\s*end\b/
+LOOPS_WHOSE_DO_OPENS_NO_BLOCK = %w[while until for].freeze
 
-# Heredoc bodies carry foreign syntax — an add_profile block's shell `if ... fi`
-# would open a block the walk never closes — so mask them before walking.
-def heredoc_lines(lines)
+def heredoc_line_indices(lines)
   masked = Set.new
   terminator = nil
   lines.each_with_index do |line, idx|
@@ -847,8 +840,7 @@ def block_delta(line)
   keyword = line[BLOCK_OPENER, 1]
   if keyword
     delta += 1
-    # `while x do` / `for x in y do` open ONE block, not two.
-    delta += 1 if line =~ DO_BLOCK && !%w[while until for].include?(keyword)
+    delta += 1 if line =~ DO_BLOCK && !LOOPS_WHOSE_DO_OPENS_NO_BLOCK.include?(keyword)
   elsif line =~ DO_BLOCK
     delta += 1
   end
@@ -856,30 +848,53 @@ def block_delta(line)
   delta
 end
 
+BLOCK_DELTA_SELF_TEST = {
+  "package \"x\" if darwin" => 0,
+  "elsif x" => 0,
+  "path = if x" => 1,
+  "key: case y" => 1,
+  "while x do" => 1,
+  "for a in b do" => 1,
+  "list.each do |e|" => 1,
+  "end" => -1,
+}.freeze
+BLOCK_DELTA_SELF_TEST.each do |line, want|
+  got = block_delta(line)
+  next if got == want
+
+  add(violations, "bin/lint-cookbooks", 1,
+      "check 11 self-test: block_delta(#{line.inspect}) is #{got}, expected #{want} — " \
+      "BLOCK_OPENER / DO_BLOCK / block_delta regressed")
+end
+unless heredoc_line_indices(["x = <<~SH", "  if [ a ]; then", "  fi", "SH", "y"]) == Set[1, 2, 3]
+  add(violations, "bin/lint-cookbooks", 1,
+      "check 11 self-test: a shell `if ... fi` inside a heredoc must be masked — heredoc_line_indices regressed")
+end
+
 recipe_files.each do |file|
   lines  = File.readlines(file).map(&:chomp)
-  masked = heredoc_lines(lines)
+  masked = heredoc_line_indices(lines)
 
   lines.each_with_index do |line, idx|
     next if masked.include?(idx) || line =~ /\A\s*#/
     next unless line =~ /\bcase\s+node\[:platform\]/
 
-    depth = 1 # the `case` itself
+    open_blocks = 1
     has_else = false
     j = idx + 1
-    while j < lines.length && depth > 0
+    while j < lines.length && open_blocks > 0
       l = lines[j]
       unless masked.include?(j) || l =~ /\A\s*#/
-        has_else = true if depth == 1 && l =~ /\A\s*else\b/
-        depth += block_delta(l)
+        has_else = true if open_blocks == 1 && l =~ /\A\s*else\b/
+        open_blocks += block_delta(l)
       end
       j += 1
     end
 
-    if depth > 0
+    if open_blocks > 0
       add(warnings, file, idx + 1,
           "bin/lint-cookbooks could not balance this `case node[:platform]` to " \
-          "its `end` (hit EOF at depth #{depth}), so the else-arm check was " \
+          "its `end` (hit EOF at depth #{open_blocks}), so the else-arm check was " \
           "inconclusive here. Fix block_delta rather than trusting the silence.")
       next
     end
@@ -891,16 +906,10 @@ recipe_files.each do |file|
   end
 end
 
-# --- check 12: node[:platform] inside cookbooks/ (hard invariant) -----------
-
-# The two files that legitimately own platform dispatch. The 2026-08 stream-B
-# migration (PRs #807-#825) emptied the original 82-file PLATFORM_PENDING
-# burn-down list, so the ratchet is now a hard ban: any non-comment
-# node[:platform] reference in any other cookbook file fails immediately.
-PLATFORM_ALLOW = %w[
-  cookbooks/functions/default.rb
-  cookbooks/host-profile/default.rb
-].freeze
+PLATFORM_ALLOW = {
+  "cookbooks/functions/default.rb" => "owns platform dispatch: install_package and platform_value",
+  "cookbooks/host-profile/default.rb" => "owns the platform facts",
+}.freeze
 
 recipe_files.each do |file|
   next unless file.start_with?("cookbooks/")
@@ -917,38 +926,13 @@ recipe_files.each do |file|
   end
 end
 
-# --- check 13: existence-only auth-gate skip_if (ratchet) ------------------
-#
-# A `skip_if:` that only asks "does the file exist?" makes the gate permanently
-# skip on every host that already converged — so a NEW key added to the
-# generator, or a half-written/error-text artifact, never triggers a re-fetch
-# (~/ManagedProjects/setup/.claude/rules/ruby.md "SSM-sourced .env generator: file-existence skip_if
-# drops new KEY=VALUE lines silently"). The predicate must inspect CONTENT.
-#
-# Content-aware forms accepted (any one clears the lambda):
-#   file_has_all?  — the mruby-safe helper in cookbooks/functions
-#   File.read      — hand-rolled include? check
-#   run_command / system — content probe delegated to a shell (`grep -q ...`),
-#                    the right form when the file is root-only-readable and
-#                    mitamae runs as a non-root user
-#
-# NEGATED existence (`!File.exist?(script)`) is exempt: that is a "prerequisite
-# not deployed yet" precondition, not a "work already done" claim.
-#
-# Scope: only `require_external_auth(...)` argument regions — deploy_with_ssm_env
-# callers never write skip_if (the helper supplies a content-aware one from
-# :expected_keys, which is why migrating to it also clears this check).
 SKIPIF_PENDING = %w[
 ].to_set
 
 CONTENT_AWARE = /file_has_all\?|File\.read|run_command|\bsystem\(/
 
-recipe_files.each do |file|
-  text = File.read(file)
-  next unless text.include?("require_external_auth")
-  lines = text.lines.map(&:chomp)
-
-  hits = []
+def existence_only_skip_if_lines(lines)
+  line_numbers = []
   i = 0
   while i < lines.length
     line = lines[i]
@@ -957,57 +941,29 @@ recipe_files.each do |file|
       next
     end
 
-    # Walk paren depth to the matching close (same approach as check 3).
-    depth = 0
-    started = false
-    j = i
-    region = []
+    close = matching_close_index(lines, i)
+    region = lines[i..close]
     region_start = i
-    while j < lines.length
-      l = lines[j]
-      region << l
-      l.each_char do |c|
-        if c == "("
-          depth += 1; started = true
-        elsif c == ")"
-          depth -= 1
-        end
-      end
-      break if started && depth <= 0
-      j += 1
-    end
 
-    # Capture the skip_if lambda body by brace depth (handles `-> { ... }`,
-    # `lambda { ... }`, single-line and multi-line).
     si = region.index { |l| l =~ /\A\s*skip_if:/ }
     if si
-      bdepth = 0
-      bstarted = false
-      k = si
-      body = []
-      while k < region.length
-        l = region[k]
-        body << l
-        l.each_char do |c|
-          if c == "{"
-            bdepth += 1; bstarted = true
-          elsif c == "}"
-            bdepth -= 1
-          end
-        end
-        break if bstarted && bdepth <= 0
-        k += 1
-      end
-      blob = body.join("\n")
-      # Drop negated existence tests before asking whether any remain.
-      positive = blob.gsub(/!\s*File\.exist\?/, "")
-      if positive =~ /File\.exist\?/ && blob !~ CONTENT_AWARE
-        hits << region_start + si + 1
+      lambda_text = region[si..matching_close_index(region, si, "{", "}")].join("\n")
+      without_negated_existence = lambda_text.gsub(/!\s*File\.exist\?/, "")
+      if without_negated_existence =~ /File\.exist\?/ && lambda_text !~ CONTENT_AWARE
+        line_numbers << region_start + si + 1
       end
     end
 
-    i = j + 1
+    i = close + 1
   end
+  line_numbers
+end
+
+recipe_files.each do |file|
+  text = File.read(file)
+  next unless text.include?("require_external_auth")
+
+  hits = existence_only_skip_if_lines(text.lines.map(&:chomp))
 
   if SKIPIF_PENDING.include?(file)
     if hits.empty?
@@ -1028,22 +984,35 @@ recipe_files.each do |file|
   end
 end
 
-# --- check 14: deliberately-duplicated shared artifacts must stay identical --
+SKIP_IF_SELF_TEST = [
+  { shape: "a one-line `-> { File.exist? }`", skip_if: ["  skip_if: -> { File.exist?(p) },"], flagged: true },
+  { shape: "a multi-line `lambda { File.exist? }`", skip_if: ["  skip_if: lambda {", "    File.exist?(p)", "  },"], flagged: true },
+  { shape: "a negated existence test is a precondition", skip_if: ["  skip_if: -> { !File.exist?(p) },"], flagged: false },
+  { shape: "an existence test with a content read",
+    skip_if: ["  skip_if: -> { File.exist?(p) && File.read(p).include?(\"K=\") },"], flagged: false },
+  { shape: "an existence test with a run_command content probe",
+    skip_if: ["  skip_if: -> { File.exist?(p) && run_command(\"grep -q K= \#{p}\", error: false).exit_status == 0 },"],
+    flagged: false },
+].freeze
 
-# Zed's create_worktree hook has to exist on whichever machine the worktree is
-# created on, so the client cookbook (darwin) and the remote-server cookbook
-# (linux) each ship a copy. `remote_file`'s `source` resolves inside the calling
-# cookbook, so there is no way to reference one file from both — the duplication
-# is the accepted cost of keeping the two cookbooks separate. What is NOT
-# acceptable is the copies drifting: a fix applied to one side would silently
-# leave the other broken, and nothing else in the repo compares them.
-#
-# Add a pair here whenever a new artifact is duplicated for the same reason.
+SKIP_IF_SELF_TEST.each do |c|
+  lines = ["require_external_auth(", "  tool_name: \"t\",", *c[:skip_if], ")"]
+  flagged = existence_only_skip_if_lines(lines) == [3]
+  next if flagged == c[:flagged]
+
+  add(violations, "bin/lint-cookbooks", 1,
+      "check 13 self-test: #{c[:shape]}: #{flagged ? 'flagged' : 'not flagged'}, expected " \
+      "#{c[:flagged] ? 'flagged' : 'not flagged'} — existence_only_skip_if_lines regressed")
+end
+
+ZED_WORKTREE_HOOK_COPY = "Zed's create_worktree hook runs on whichever machine creates the worktree, so the darwin " \
+                         "client cookbook and the linux remote-server cookbook each ship it; remote_file's source " \
+                         "resolves inside the calling cookbook"
 DUPLICATE_PAIRS = [
   ["cookbooks/dot-config-zed/files/provision-worktree.sh",
-   "cookbooks/zed-remote-server/files/provision-worktree.sh"],
+   "cookbooks/zed-remote-server/files/provision-worktree.sh", ZED_WORKTREE_HOOK_COPY],
   ["cookbooks/dot-config-zed/templates/tasks.json.erb",
-   "cookbooks/zed-remote-server/templates/tasks.json.erb"],
+   "cookbooks/zed-remote-server/templates/tasks.json.erb", ZED_WORKTREE_HOOK_COPY],
 ].freeze
 
 DUPLICATE_PAIRS.each do |left, right|
@@ -1063,42 +1032,6 @@ DUPLICATE_PAIRS.each do |left, right|
       "(check 14)")
 end
 
-# --- check 15: secret-shaped placement without `sensitive true` (ratchet) --
-#
-# mitamae 1.14's File executor (inherited by remote_file and template) runs
-# `diff -u <live> <staged>` whenever the content changes and logs every line at
-# INFO — the new content as `+` lines and the live content being replaced as
-# `-` lines, so even a placement whose NEW content is harmless can print an old
-# secret. `sensitive true` swaps the diff for "diff exists, but not displaying
-# sensitive content". The fleet is converged unattended by auto-mitamae
-# (mitamae-runner.sh), whose output is kept in a log, so an unmarked secret
-# placement writes the secret there on its first apply and on every rotation.
-#
-# FAIL tier, as a ratchet: the sweep that introduced this check left zero
-# unmarked hits, the fix is one attribute line, and a miss is a credential in a
-# log file on every fleet host. A false positive costs one SENSITIVE_EXEMPT
-# entry with its reason; stale entries fail too, so the list cannot rot.
-#
-# Secret-shaped = any of:
-#   path    — the resolved resource name matches SECRET_PATH (a committed
-#             `source "files/..."` remote_file is exempt from this signal:
-#             its content is the git blob, so the diff reveals nothing new)
-#   source  — `source` is not a committed files/ or templates/ asset, i.e. the
-#             file is produced at converge time. Every such copy in this repo
-#             places an SSM --with-decryption generator's output (the
-#             deploy_with_ssm_env helper and the explicit .env quartets).
-#   content — the `content` / `variables` expression names a secret-bearing
-#             identifier (e.g. `content private_key_content`), or reads its
-#             value at compile time (FETCH_EXPR: an SSM fetch, `ENV[...]`,
-#             `run_command` output, a backtick). A local the expression reads
-#             is resolved one level, so `body = run_command("aws ssm ...
-#             --with-decryption").stdout` then `content body` is caught however
-#             the variable is named. Quoted strings and heredoc bodies are
-#             otherwise ignored: those are static repo text.
-# Skipped: `action :delete` and a `file` with no `content` — neither diffs.
-# CONTENT_SELF_TEST pins the content signal against the shapes that once
-# slipped past it (a renamed or inlined fetch), so a regex edit that drops
-# one fails here instead of passing silently.
 SECRET_PATH = %r{
   \.env\b | tokens?\.json\b | credentials?\b | secret | passw(?:or)?d |
   \bid_(?:rsa|dsa|ecdsa|ed25519)\b | private | \.key\b | \.pem\b |
@@ -1106,21 +1039,17 @@ SECRET_PATH = %r{
   \.netrc\b | \.pgpass\b | api[_-]?key
 }ix
 SECRET_NAME = /private|secret|token|passw|credential|api_?key/i
-# Matched against an expression with its quoted strings removed, so each
-# alternative is code, not text: an SSM helper or `ssm` local, the ENV hash, a
-# compile-time command (run_command, backticks, %x). The two aws flags only
-# survive the strip inside backticks / %x, which quoting does not cover.
 FETCH_EXPR = /ssm|--with-decryption|get-parameters?\b|\bENV\s*(?:\[|\.fetch\b)|\brun_command\b|`|%x[(\[{]/i
 
-# file => [resource-name expression exactly as written]. Each entry names a
-# placement that trips a signal above but holds no secret.
 SENSITIVE_EXEMPT = {
-  # compose .env carrying only UID=1000/GID=1000 for `user: "${UID}:${GID}"`;
-  # the APM ApiKey lives in apm.env, which an execute writes (no file diff).
-  "cookbooks/lxc-roon-mcp/default.rb" => ['"#{deploy_dir}/.env"'],
-  # observer.env holds endpoints and the SSM parameter NAME of the elastic
-  # password (fetched at run time), no credential value; mode 0644.
-  "cookbooks/self-heal-observer/default.rb" => ["ENV_FILE"],
+  "cookbooks/lxc-roon-mcp/default.rb" => {
+    '"#{deploy_dir}/.env"' => "compose .env with only UID=1000/GID=1000 for `user: \"${UID}:${GID}\"`; " \
+                              "the APM ApiKey lives in apm.env, which an execute writes (no file diff)",
+  },
+  "cookbooks/self-heal-observer/default.rb" => {
+    "ENV_FILE" => "observer.env holds endpoints and the SSM parameter NAME of the elastic password " \
+                  "(fetched at run time), no credential value; mode 0644",
+  },
 }.freeze
 
 RESOURCE_HEAD = /\A(\s*)(file|remote_file|template)\s+(.+?)\s+do\s*(?:\|[^|]*\|)?\s*(?:#.*)?\z/
@@ -1130,26 +1059,21 @@ def strip_quoted(expr)
   expr.gsub(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/, "")
 end
 
-# Why a `content` / `variables` line is secret-shaped ([] when it is not). The
-# expression itself is checked, then — one level deep — every local it reads
-# that is assigned in the same file: the `ident = ...` line with its
-# backslash continuation, plus the deeper-indented lines under it (a
-# `begin ... end` or `if` right-hand side). Heredoc bodies stay excluded.
-def content_reasons(line, lines, masked = Set.new)
-  expr = strip_quoted(line.sub(/\A\s*(?:content|variables)\b/, ""))
+def content_reasons(content_line, file_lines, heredoc_indices = Set.new)
+  expr = strip_quoted(content_line.sub(/\A\s*(?:content|variables)\b/, ""))
   reasons = []
-  reasons << "`#{line.strip}` names a secret" if expr =~ SECRET_NAME
-  reasons << "`#{line.strip}` reads its value at compile time" if expr =~ FETCH_EXPR
+  reasons << "`#{content_line.strip}` names a secret" if expr =~ SECRET_NAME
+  reasons << "`#{content_line.strip}` reads its value at compile time" if expr =~ FETCH_EXPR
   expr.scan(/\b[a-z_]\w*/).uniq.each do |ident|
     assign = /\A(\s*)#{Regexp.escape(ident)}\s*=(?![=~>])/
-    lines.each_with_index do |l, i|
-      next if masked.include?(i) || l !~ assign
+    file_lines.each_with_index do |l, i|
+      next if heredoc_indices.include?(i) || l !~ assign
 
-      base = Regexp.last_match(1).length
-      rhs, last = join_continuation(lines, i)
+      assignment_indent = Regexp.last_match(1).length
+      rhs, last = join_continuation(file_lines, i)
       k = last + 1
-      while k < lines.length && (lines[k].strip.empty? || lines[k][/\A */].length > base)
-        rhs += "\n#{lines[k]}" unless masked.include?(k)
+      while k < file_lines.length && (file_lines[k].strip.empty? || file_lines[k][/\A */].length > assignment_indent)
+        rhs += "\n#{file_lines[k]}" unless heredoc_indices.include?(k)
         k += 1
       end
       rhs = strip_quoted(rhs.sub(assign, ""))
@@ -1163,30 +1087,30 @@ def content_reasons(line, lines, masked = Set.new)
   reasons
 end
 
-# [content line, the file's other lines, expect a hit?]. Positives are the
-# shapes a name-only check missed; negatives keep the fetch signal from
-# swallowing static or merely derived content.
+ContentCase = Struct.new(:content_line, :other_file_lines, :secret_shaped)
 CONTENT_SELF_TEST = [
-  ['  content fetch_ssm.call("/ssh-keys/probe/private")', [], true],
-  ['  content ENV["PROBE_API_TOKEN"]', [], true],
-  ["  content body",
-   ['body = run_command("aws ssm get-parameter --name /p/x --with-decryption").stdout'],
-   true],
-  ["  content cfg",
-   ["cfg =", "  begin", '    run_command("aws ssm get-parameter --name /p/x").stdout', "  end"],
-   true],
-  ["  content `aws ssm get-parameter --name /p/x --with-decryption`", [], true],
-  ["  content private_key_content", [], true],
-  ['  content "PATH=/usr/local/bin:/usr/bin\n"', [], false],
-  ['  content JSON.pretty_generate(merged) + "\n"', ["merged = existing.merge(managed)"], false],
-  ["  content cron_content", ["cron_content = <<~CRON"], false],
+  ContentCase.new('  content fetch_ssm.call("/ssh-keys/probe/private")', [], true),
+  ContentCase.new('  content ENV["PROBE_API_TOKEN"]', [], true),
+  ContentCase.new("  content body",
+                  ['body = run_command("aws ssm get-parameter --name /p/x --with-decryption").stdout'],
+                  true),
+  ContentCase.new("  content cfg",
+                  ["cfg =", "  begin", '    run_command("aws ssm get-parameter --name /p/x").stdout', "  end"],
+                  true),
+  ContentCase.new("  content body", ["body = \"prefix\" \\", "ENV[\"X\"]"], true),
+  ContentCase.new("  content `aws ssm get-parameter --name /p/x --with-decryption`", [], true),
+  ContentCase.new("  content private_key_content", [], true),
+  ContentCase.new('  content "PATH=/usr/local/bin:/usr/bin\n"', [], false),
+  ContentCase.new('  content "ssm and get-parameter are only words in this string"', [], false),
+  ContentCase.new('  content JSON.pretty_generate(merged) + "\n"', ["merged = existing.merge(managed)"], false),
+  ContentCase.new("  content cron_content", ["cron_content = <<~CRON"], false),
 ].freeze
 
 exempt_used = Hash.new { |h, k| h[k] = Set.new }
 
 recipe_files.each do |file|
   lines  = File.readlines(file).map(&:chomp)
-  masked = heredoc_lines(lines)
+  masked = heredoc_line_indices(lines)
 
   lines.each_with_index do |line, idx|
     next if masked.include?(idx) || line =~ /\A\s*#/
@@ -1217,15 +1141,16 @@ recipe_files.each do |file|
     repo_sourced = source_line && source_line =~ REPO_SOURCE
     path_text =
       if expr =~ /\A[A-Za-z_]\w*\z/
-        resolve_var(expr, lines) || expr
+        string_assigned_to(expr, lines) || expr
       elsif expr.start_with?('"')
-        quoted_concat(expr)
+        concat_double_quoted(expr)
       else
         expr
       end
 
     reasons = []
-    if path_text =~ SECRET_PATH && !(kind == "remote_file" && repo_sourced)
+    committed_remote_file = kind == "remote_file" && repo_sourced
+    if path_text =~ SECRET_PATH && !committed_remote_file
       reasons << "path `#{path_text}` looks like a credential"
     end
     if source_line && !repo_sourced
@@ -1236,7 +1161,7 @@ recipe_files.each do |file|
     end
     next if reasons.empty?
 
-    if SENSITIVE_EXEMPT.fetch(file, []).include?(expr)
+    if SENSITIVE_EXEMPT.fetch(file, {}).key?(expr)
       exempt_used[file] << expr
       next
     end
@@ -1251,8 +1176,8 @@ recipe_files.each do |file|
   end
 end
 
-SENSITIVE_EXEMPT.each do |file, exprs|
-  exprs.each do |expr|
+SENSITIVE_EXEMPT.each do |file, reason_by_expr|
+  reason_by_expr.each_key do |expr|
     next if exempt_used[file].include?(expr)
 
     add(violations, file, 1,
@@ -1262,34 +1187,17 @@ SENSITIVE_EXEMPT.each do |file, exprs|
   end
 end
 
-CONTENT_SELF_TEST.each do |line, context, expect_hit|
-  hit = !content_reasons(line, context).empty?
-  next if hit == expect_hit
+CONTENT_SELF_TEST.each do |c|
+  hit = !content_reasons(c.content_line, c.other_file_lines).empty?
+  next if hit == c.secret_shaped
 
   add(violations, "bin/lint-cookbooks", 1,
-      "check 15 self-test: `#{line.strip}` #{hit ? 'was' : 'was not'} " \
-      "flagged as secret-shaped, expected #{expect_hit ? 'a hit' : 'no hit'} " \
+      "check 15 self-test: `#{c.content_line.strip}` #{hit ? 'was' : 'was not'} " \
+      "flagged as secret-shaped, expected #{c.secret_shaped ? 'a hit' : 'no hit'} " \
       "— the content signal (SECRET_NAME / FETCH_EXPR / content_reasons) " \
       "regressed")
 end
 
-# --- check 16: Beat keystore CLI run as root (strict perms) -----------------
-#
-# A Beat-family binary (apm-server, filebeat, metricbeat, ...) refuses a
-# keystore that the calling uid does not own: run as root against a keystore
-# owned by the runtime user it exits 1 with "must be owned by the user
-# identifier (uid=0) or root". lxc-apm-server chowns its keystore to
-# apm-server:apm-server 0600 because the service needs that, so from the
-# second converge on every root `apm-server keystore list/add` failed: the
-# auth gate's skip_if never matched and `keystore add` aborted every real
-# apply (task 0c9310a6bf1b48b0). Every such call must run as the owning user
-# through `runuser -u <beat> -- <beat> keystore`, on the same line.
-# elasticsearch-keystore is a different tool (root may use it) and is out of
-# scope.
-# A call is the binary followed by a keystore subcommand, or a string that
-# ends in "<beat> keystore" and is assigned to a local (the command prefix a
-# recipe interpolates). Resource names such as "chown apm-server keystore"
-# match neither.
 BEAT_NAMES = "apm-server|filebeat|metricbeat|heartbeat|auditbeat|packetbeat"
 BEAT_KEYSTORE = /\b(#{BEAT_NAMES})\s+keystore\s+(?:create|add|list|remove)\b|=\s*"(?:[^"]*\s)?(#{BEAT_NAMES})\s+keystore"/
 
@@ -1313,7 +1221,7 @@ recipe_files.each do |file|
   end
 end
 
-[
+BEAT_KEYSTORE_SELF_TEST = [
   [%(  command "apm-server keystore create --force"), true],
   [%(  system("apm-server keystore list | grep -q X")), true],
   [%(  command "runuser -u root -- apm-server keystore list"), true],
@@ -1325,7 +1233,9 @@ end
   [%(  notifies :run, "execute[chown apm-server keystore]"), false],
   [%(  command "\#{apm_keystore} add APM_SERVER_PASSWORD --stdin --force"), false],
   [%(  command "elasticsearch-keystore list"), false],
-].each do |line, expect_hit|
+].freeze
+
+BEAT_KEYSTORE_SELF_TEST.each do |line, expect_hit|
   next if beat_keystore_as_root?(line) == expect_hit
 
   add(violations, "bin/lint-cookbooks", 1,
@@ -1334,18 +1244,10 @@ end
       "BEAT_KEYSTORE / beat_keystore_as_root? regressed")
 end
 
-# --- check 17: host literal in role code (ratchet) --------------------------
-#
-# Everything starts as scanned text. mask_* blanks the comments and the exempt
-# names in place, so a construct they do not know stays scanned.
-
 LEAK_BASELINE = "config/host-leak-baseline.json"
 
-# Device keys that name one machine. The other keys (weave, samba, roon, ...)
-# are also service names, so denying them would fail correct role code.
 HOST_KEYS = %w[es-0 es-1 es-2 pro-dev pro pve-host mini neo work-pro nrt sh1-cloud].freeze
 
-# The OS hostnames (hostname_override, aliases) of host-profile's FLEET table.
 OS_HOSTNAMES =
   if File.file?(HOST_PROFILE)
     File.readlines(HOST_PROFILE).grep_v(/\A\s*#/).join
@@ -1355,8 +1257,6 @@ OS_HOSTNAMES =
     []
   end
 
-# A key may be part of a longer name (/tailscale/pro-dev-auth-key). `pro` is not
-# a hit inside pro-router, which is a key of its own and a service name.
 HOST_LITERAL = /
   (?<![A-Za-z0-9])(?!pro-router(?![A-Za-z0-9]))
   (?:#{HOST_KEYS.sort_by { |k| -k.length }.map { |k| Regexp.escape(k) }.join("|")})(?![A-Za-z0-9])
@@ -1372,11 +1272,8 @@ HOST_LITERAL = /
   | \bpct\s+[a-z]+\s+[1-9]\d{2}\b
 /x
 
-# The one device key that is also a kind.
 KIND_NAMES = %w[pve-host].freeze
 
-# JSON fields that hold a kind, as paths; "*" is any key or list position, and
-# the last element of a :key path is the key itself.
 KIND_FIELDS = {
   %r{\Aroles/[^/]+/role\.json\z} => [[:value, "platforms", "*"], [:value, "baseline", "kind", "*"]],
   %r{\Aroles/catalog\.json\z} => [[:value, "roles", "*", "platforms", "*"], [:value, "roles", "*", "baseline", "kind", "*"]],
@@ -1384,7 +1281,6 @@ KIND_FIELDS = {
 }.freeze
 CONSUMES_LINES = [:value, "consumes", "*", "lines", "*"].freeze
 
-# Generated files: a hit there is fixed in its source, never baselined.
 GENERATED = %w[roles/catalog.json fleet/pinned-roles.json fleet/pin.json].freeze
 
 INCLUDE_DIRS = { "include_cookbook" => "cookbooks", "include_platform_cookbook" => "cookbooks", "include_role" => "roles" }.freeze
@@ -1393,8 +1289,6 @@ def blank(bytes, offset, length)
   bytes[offset, length] = " " * length
 end
 
-# Comments, and the cookbook or role name in the literal argument of an include
-# whose target exists; a ::recipe part stays scanned.
 def mask_ruby(src)
   out = src.b
   starts = [0]
@@ -1413,24 +1307,24 @@ def mask_ruby(src)
   out
 end
 
-# Yields [:key or :value, *path], the byte offset and the raw text of every
-# string of a valid JSON document.
 def each_json_string(src)
   scanner = StringScanner.new(src.b)
-  path = [] # one element per open container: the current key, or "*" in a list
+  container_path = []
   in_key = false
   until scanner.eos?
     if scanner.skip(/"((?:[^"\\]|\\.)*)"/n)
       text = scanner[1].dup.force_encoding("UTF-8")
-      path[-1] = text if in_key
-      yield [in_key ? :key : :value, *path], scanner.pos - scanner.matched_size + 1, text
+      container_path[-1] = text if in_key
+      key_or_value = in_key ? :key : :value
+      text_byte_offset = scanner.pos - scanner.matched_size + 1
+      yield [key_or_value, *container_path], text_byte_offset, text
     else
       case scanner.getch
-      when "{" then path.push(nil) && in_key = true
-      when "[" then path.push("*") && in_key = false
-      when "}", "]" then path.pop && in_key = false
+      when "{" then container_path.push(nil) && in_key = true
+      when "[" then container_path.push("*") && in_key = false
+      when "}", "]" then container_path.pop && in_key = false
       when ":" then in_key = false
-      when "," then in_key = path.last != "*"
+      when "," then in_key = container_path.last != "*"
       end
     end
   end
@@ -1440,7 +1334,6 @@ def field?(path, pattern)
   path.length == pattern.length && path.zip(pattern).all? { |a, b| b == "*" || a == b }
 end
 
-# Kind names in kind fields, and the cookbook name in a consumes[].lines path.
 def mask_json(file, src)
   out = src.b
   begin
@@ -1460,9 +1353,8 @@ def mask_json(file, src)
   out
 end
 
-# [line number, line, denied literals] of every line with a host literal.
 def host_leaks(file)
-  src = File.read(file).scrub # a binary asset must not stop the scan
+  src = File.read(file).scrub
   masked =
     case File.extname(file)
     when ".rb" then mask_ruby(src)
@@ -1475,23 +1367,21 @@ def host_leaks(file)
   end
 end
 
-# {[file, line text] => count} of a baseline's text.
 def read_leak_baseline(json, bucket)
   groups = JSON.parse(json).fetch("leaks")
-  groups.each_with_object(Hash.new(0)) do |g, allowed|
+  groups.each_with_object(Hash.new(0)) do |g, count_by_file_and_text|
     ok = g["lines"].is_a?(Hash) && !g["lines"].empty? && g["lines"].values.all? { |n| n.is_a?(Integer) && n.positive? } &&
          %w[file removed_by reason].all? { |k| g[k].is_a?(String) && !g[k].strip.empty? }
     add(bucket, LEAK_BASELINE, 1, "the group of #{g["file"].inspect} needs file, removed_by, reason and lines {text: count >= 1} (check 17)") unless ok
     add(bucket, LEAK_BASELINE, 1, "#{g["file"]} is generated: fix its source instead of listing it (check 17)") if GENERATED.include?(g["file"])
-    g["lines"].each { |text, n| allowed[[g["file"], text]] += n } if ok
+    g["lines"].each { |text, n| count_by_file_and_text[[g["file"], text]] += n } if ok
   end
 rescue JSON::ParserError, KeyError => e
   add(bucket, LEAK_BASELINE, 1, "cannot read the baseline: #{e.message.lines.first.strip} (check 17)")
   {}
 end
 
-# The baseline's text at a revision; nil when the revision has no such file.
-def leak_baseline_at(rev)
+def leak_baseline_text_at(rev)
   listed, status = Open3.capture2e("git", "ls-tree", "--name-only", "#{rev}^{commit}", "--", LEAK_BASELINE)
   abort "lint-cookbooks: cannot read --base #{rev}: #{listed.strip}" unless status.success?
   return if listed.empty?
@@ -1502,7 +1392,7 @@ def leak_baseline_at(rev)
 end
 
 leak_files = Dir.glob(["roles/**/*", "lib/fleet/**/*", "fleet/**/*", "converge.rb"], File::FNM_DOTMATCH).select { |f| File.file?(f) }.sort
-leaks = leak_files.flat_map { |f| host_leaks(f).map { |leak| [f, *leak] } }.group_by { |f, _, text, _| [f, text] }
+leaks = leak_files.flat_map { |f| host_leaks(f).map { |lineno, text, literals| [f, lineno, text, literals] } }.group_by { |f, _, text, _| [f, text] }
 baseline_text = File.file?(LEAK_BASELINE) ? File.read(LEAK_BASELINE) : ""
 allowed_leaks = read_leak_baseline(baseline_text, violations)
 baseline_line = ->(text) { (baseline_text.lines.index { |l| l.include?(JSON.generate(text)) } || 0) + 1 }
@@ -1529,7 +1419,7 @@ allowed_leaks.each do |(file, text), allowed|
       "Lower the count or delete the entry: the baseline only shrinks (check 17)")
 end
 
-if BASE_REV && (base_text = leak_baseline_at(BASE_REV))
+if BASE_REV && (base_text = leak_baseline_text_at(BASE_REV))
   base_leaks = read_leak_baseline(base_text, violations)
   allowed_leaks.each do |key, allowed|
     before = base_leaks.fetch(key, 0)
@@ -1541,13 +1431,8 @@ if BASE_REV && (base_text = leak_baseline_at(BASE_REV))
   end
 end
 
-# --- check 18: roles partition the cookbooks --------------------------------
-
-# A method on one line: `def x; 1; end`, or the endless `def x = 1`.
 ONE_LINE_DEF = /\A\s*def\b[^#]*\bend\s*(?:#|$)|\A\s*def\s+[\w.]+[?!]?(?:\s*\(.*\)\s*|\s+)=(?![=~>])/
 
-# [line number, name] of every top-level literal include; comments and method
-# bodies are skipped.
 def top_level_includes(path, methods)
   defs = []
   File.readlines(path).each_with_index.flat_map do |raw, i|
@@ -1596,10 +1481,8 @@ Dir["roles/*/default.rb"].sort.each do |body|
   end
 end
 
-# --- report ----------------------------------------------------------------
-
 puts "cookbook lint (#{recipe_files.size} recipes scanned)"
-$stdout.flush # findings go to stderr; keep the two streams readable when merged
+$stdout.flush
 
 unless warnings.empty?
   warn ""
