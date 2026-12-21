@@ -35,13 +35,14 @@ SOURCES = ROOT / "cookbooks/claude-code/files/instructions/generated"
 KITS_JSON = ROOT / "cookbooks/claude-code/files/instructions/kits.json"
 FLOOR_SOURCES = ROOT / "cookbooks/claude-code/files/worker-floor"
 FLOOR_TOOLS = "Bash,Read,Edit,Write,Skill,ToolSearch"
+VARIADIC_TOOLS_FLAG_WOULD_SWALLOW_A_LATER_PROMPT = "--tools"
 TERMINAL_ROUTES = ("hc", "herdr1")
 WORKER_PROFILES_RECIPE = "claude-code::worker-profiles"
 CLAUDE_PROFILES = Path.home() / ".agents/profiles"
 CODEX_HOMES = Path.home() / ".agents/codex-homes"
 PROFILES = ("common", "dev", "cos", "writing")
 CAP = 32768
-MODELS_CACHE_READ_LIMIT = 4 * 1024 * 1024
+MODELS_CACHE_READ_LIMIT_ABOVE_THE_1MIB_REAL_FILE_PLACEMENT_REHASHES = 4 * 1024 * 1024
 ROUTES = ("hc", "agent", "herdr1")
 PROFILE_CANARIED = {("claude", "hc"), ("claude", "agent"), ("codex", "hc"),
             ("claude", "herdr1"), ("codex", "herdr1")}
@@ -98,7 +99,7 @@ def catalog_supports(path, model, effort):
     spec = importlib.util.spec_from_file_location('cos_catalog_evidence', evidence_path)
     evidence = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(evidence)
-    raw = evidence.read_regular(path, limit=MODELS_CACHE_READ_LIMIT)
+    raw = evidence.read_regular(path, limit=MODELS_CACHE_READ_LIMIT_ABOVE_THE_1MIB_REAL_FILE_PLACEMENT_REHASHES)
     catalog = json.loads(raw)
     for item in catalog["models"]:
         if item["slug"] == model:
@@ -151,8 +152,8 @@ def worker_floor(name, tools):
         raise ValueError("worker floor must be impl or docs")
     deployed_floor = Path.home() / ".claude" / "worker-floor" / f"{name}.json"
     deployed(deployed_floor, (FLOOR_SOURCES / f"{name}.json").read_bytes(), "Claude worker floor")
-    suffix = ["--settings", str(deployed_floor)]
-    return suffix + (["--tools", tools] if name == "impl" else [])
+    launch_suffix_after_the_prompt = ["--settings", str(deployed_floor)]
+    return launch_suffix_after_the_prompt + ([VARIADIC_TOOLS_FLAG_WOULD_SWALLOW_A_LATER_PROMPT, tools] if name == "impl" else [])
 
 
 def load_kits(path=KITS_JSON):

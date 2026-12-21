@@ -215,9 +215,9 @@ Dir.mktmpdir("distribution-graph-") do |home|
   guard_hooks = pre_tool_use.select { |group| group["matcher"] == "Bash" }.flat_map { |group| Array(group["hooks"]) }
   guard_hooks = guard_hooks.select { |hook| hook["command"].to_s.include?("worker-floor/guard.rb") }
   raise "profile-floor.md must run worker-floor/guard.rb from exactly one Bash PreToolUse hook" unless guard_hooks.size == 1
-  guard_hook_fails_closed = guard_hooks[0]["onFailure"] == "block"
+  guard_failure_or_600s_default_timeout_blocks_the_command_not_runs_it = guard_hooks[0]["onFailure"] == "block"
   raise "the profile-floor guard hook must set onFailure: block, got #{guard_hooks[0]["onFailure"].inspect}" unless
-    guard_hook_fails_closed
+    guard_failure_or_600s_default_timeout_blocks_the_command_not_runs_it
   raise "the profile-floor guard hook must set a timeout of 1..60 s, got #{guard_hooks[0]["timeout"].inspect}" unless
     guard_hooks[0]["timeout"].is_a?(Integer) && guard_hooks[0]["timeout"].between?(1, 60)
   worker_agents = profiles.rows.find { |kind, name, _| kind == "file" && name == "#{worker_home}/AGENTS.md" }

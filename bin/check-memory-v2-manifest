@@ -16,6 +16,10 @@ memory-mcp and memory-keeper:
     fails, because the copy would take its target from outside the unit;
  3. only the MANIFEST files, copied into an empty directory, import with
     python3 -I and the install directory first on sys.path, as the units run.
+    Importing from the source tree instead would supply files the cookbook
+    does not deploy, so a file missing from MANIFEST would pass (merge_rules.py
+    once was missing, and memory-keeper failed with ModuleNotFoundError for 4
+    days).
     memory-mcp needs MEMORY_MCP_PYTHON, a python with its requirements-v2.txt
     wheels; without it that import is skipped. server.py reaches ES at import
     time, so it is byte-compiled and only its third-party import lines run;
@@ -26,6 +30,9 @@ copy fails. A Rust-era pin's artifact must pass BASE's conformance corpora. The
 corpora and the checker come from BASE and this repository, never from code in
 the session-search pin. When all of that passed, BASE's static server suites run
 (CHECK_MEMORY_V2_SKIP_STATIC_SUITES=1 skips them and the keeper tests).
+The vendored copies must be byte-identical because the client masks with its
+rule set and the server re-scans with its own: any divergence becomes a 422,
+or a secret the client no longer masks.
 Prints PASS, SKIP or FAIL per check; exit 1 when any check fails.
 USAGE
 }

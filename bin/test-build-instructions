@@ -180,8 +180,8 @@ def damaged_marker_case(name, pattern, replacement, needles = [])
 end
 
 DAMAGED = "damaged section or layer marker"
-FULL_WIDTH_BANG_ANY_LOCALE = /\\uFF01|\u{FF01}/.freeze
-FULL_WIDTH_LT_ANY_LOCALE = /\\uFF1C|\u{FF1C}/.freeze
+FULL_WIDTH_BANG_RAW_OR_NON_UTF8_LOCALE_INSPECT_ESCAPE = /\\uFF01|\u{FF01}/.freeze
+FULL_WIDTH_LT_RAW_OR_NON_UTF8_LOCALE_INSPECT_ESCAPE = /\\uFF1C|\u{FF1C}/.freeze
 
 test_case("clean copy: default run writes nothing") do |box, expect|
   before = box.snapshot
@@ -331,9 +331,9 @@ damaged_marker_case("damaged opener `<-- section` (! deleted): rejected with fil
 damaged_marker_case("damaged opener `!-- section` (< deleted): rejected with file:line", "<!-- section ",
                     "!-- section ", [DAMAGED])
 damaged_marker_case("damaged opener `<！-- section` (full-width !): rejected with file:line", "<!-- section ",
-                    "<！-- section ", [DAMAGED, FULL_WIDTH_BANG_ANY_LOCALE])
+                    "<！-- section ", [DAMAGED, FULL_WIDTH_BANG_RAW_OR_NON_UTF8_LOCALE_INSPECT_ESCAPE])
 damaged_marker_case("damaged opener `＜!-- section` (full-width <): rejected with file:line", "<!-- section ",
-                    "＜!-- section ", [DAMAGED, FULL_WIDTH_LT_ANY_LOCALE])
+                    "＜!-- section ", [DAMAGED, FULL_WIDTH_LT_RAW_OR_NON_UTF8_LOCALE_INSPECT_ESCAPE])
 damaged_marker_case("damaged opener `<1-- section` (missed Shift): rejected with file:line", "<!-- section ",
                     "<1-- section ", [DAMAGED])
 damaged_marker_case("damaged opener `&lt;!-- section` (HTML entity): rejected with file:line", "<!-- section ",
@@ -703,11 +703,11 @@ def main
     before = unmodified_copy.snapshot
     expect.exit_code(unmodified_copy.run("--check"), 0, "--check")
     expect.truth(unmodified_copy.snapshot == before, "--check changed files on disk")
-    results << report(1, "unmodified copy of the repo: --check passes", expect.failures)
+    results << report(1, "unmodified copy of the repo: --check passes, so the committed generated outputs are not stale", expect.failures)
 
-    rebuild = Sandbox.new(template).run("--force")
-    unless rebuild[0].zero?
-      puts "FAIL    cannot rebuild the template copy (exit #{rebuild[0].inspect}): #{rebuild[2]}"
+    rebuild_so_only_case_1_sees_stale_outputs = Sandbox.new(template).run("--force")
+    unless rebuild_so_only_case_1_sees_stale_outputs[0].zero?
+      puts "FAIL    cannot rebuild the template copy (exit #{rebuild_so_only_case_1_sees_stale_outputs[0].inspect}): #{rebuild_so_only_case_1_sees_stale_outputs[2]}"
       return 1
     end
 

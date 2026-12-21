@@ -33,6 +33,9 @@ it. When the client is registered but SSM lacks a parameter, it fails with the
 recovery command: delete the client in Hydra, then run this again.
 Afterwards the next converge of monitoring (CT 111) reads the credentials from
 SSM and starts mcp-probe.timer.
+The registration payload, which holds the secret, goes on stdin through ssh
+and pct exec to curl -d @-: in argv the secret would show in the process list,
+and nested ssh/pct quoting would break the JSON.
 Environment: PVE_HOST=$PVE_HOST HYDRA_CTID=$HYDRA_CTID AWS_PROFILE=$AWS_PROFILE AWS_REGION=$AWS_REGION
 USAGE
 }
