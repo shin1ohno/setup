@@ -284,30 +284,31 @@ work area goes, unless it holds a checkout that stays, lends git objects, holds
 the repository of a worktree that still exists or changed within those days.
 Nothing in it is copied first, even when a record names it (owner decision,
 2026-12-20): put a file that must outlive the task directly in the task
-directory or in `evidence/`. Checkouts and caches inside an evidence directory
-stay too. Files directly in the task directory and the `kept/` of earlier
-versions stay. `--keep-small-bytes` is accepted and has no effect.
-`--inventory`: frozen copy.
+directory or in `evidence/`. Checkouts and caches inside an evidence directory,
+files directly in the task directory and the `kept/` of earlier versions stay.
+`--keep-small-bytes` is accepted and has no effect.
+`--inventory`: frozen copy; its dry run reports kept a tree whose `.git` holds
+no git data, which `--apply` removes.
 
 A change since inspection, a refused `git worktree remove`, a mount below, a
-symlink, an outside worktree or a checkout git cannot read keeps the path
-(`kept`, `trees_kept`). A checkout git cannot read (`git-error`, with the
-first line git wrote in `error`) keeps itself, checkouts nested in it or
-around it, and those of the repository its `.git` names; if that `.git`
-names no repository (unreadable, no `gitdir:` file), the task's checkouts
-all stay. A `.git` with no git data (a `gitdir:` file whose target is gone,
-a dangling symlink, a directory with no objects, refs, `packed-refs` or
+symlink or an outside worktree keeps the path (`kept`, `trees_kept`). A
+checkout git cannot read (`git-error`, git's first line in `error`) keeps
+itself, checkouts nested in or around it, and those of the repository its
+`.git` names; if it names none (unreadable or unreachable, not `gitdir:`, or
+its `commondir` missing or leading to no `objects`), the task's checkouts all
+stay. A `.git` with no git data (a `gitdir:` file or symlink whose target is
+missing: ENOENT, ENOTDIR; a directory with no objects, refs, `packed-refs` or
 `commondir`) is no checkout: it goes with its tree, edits included (owner
-decision, 2026-12-20). Trees go via `.pruning-<UTC>-<name>`, four of a task
-at once (`TREE_WORKERS`, measured on ZFS 2026-12-21), eight at once per run; a
-directory below one that lacks u+w gets it (no link followed) for one more
-try. `pruned-<UTC>.json` is
-written before and after; a busy task is skipped (a held `.prune.lock` reports
-`busy`). A second run changes nothing. A tree that a killed or failed run left
-at `.pruning-*` is treated like any other tree, renamed again under its first
-name (its source tree, if also going, takes that name first; errors say where
-a tree was left), and stays while a repository borrows from the path it had. A checkout
-that a killed run half removed is not repaired.
+decision, 2026-12-20). Trees go via `.pruning-<UTC>-<name>`, four of a task at
+once (`TREE_WORKERS`, measured on ZFS 2026-12-21), eight per run, taken before
+the rename and last look (checkouts go outside this cap); a directory below one
+that lacks u+w gets it (no link followed for the last path part) for one more
+try. `pruned-<UTC>.json` is written before and after; a task with a held
+`.prune.lock` is skipped as `busy`. A second run changes nothing. A tree a
+killed or failed run left at `.pruning-*` is handled like any other, renamed
+under its first name (taken first by its source tree, if also going; errors
+say where a tree was left) and kept while a repository borrows from its old
+path. A half-removed checkout is not repaired.
 
 ## Writing an independent check
 

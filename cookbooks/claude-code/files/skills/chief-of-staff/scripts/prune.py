@@ -302,12 +302,22 @@ def scan(area, task_dir):
     return repos, caches
 
 
+def present(path):
+    """False only when path is missing (ENOENT, ENOTDIR). Any other error, such as a
+    directory above it that cannot be searched, is raised: unreachable is not gone (review G1)."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def holds_git_data(path):
     """True when anything is below path (objects, refs) other than empty directories.
-    Raises OSError when a directory below it cannot be read."""
+    Raises OSError when it or a directory below it cannot be read."""
     def unreadable(error):
         raise error
-    if not os.path.lexists(path):
+    if not present(path):
         return False
     for _current, _dirs, files in os.walk(path, onerror=unreadable):
         if files:
@@ -323,26 +333,29 @@ def repository_of(repo):
     a gitdir file whose target is missing, a dangling symlink, or a directory with no
     objects, no refs and no pointer to another repository. Such a .git is no checkout:
     its directory is a plain one, which goes with its tree. Anything else stays git's to
-    answer, and git could not.
+    answer, and git could not. A target that exists but cannot be reached is not missing,
+    and a gitdir names a repository only where its commondir leads to one.
     """
     dot = repo / ".git"
     try:
         target = Path(os.path.realpath(dot)) if dot.is_symlink() else dot
-        if not os.path.lexists(target):
-            return None, False  # a symlink whose target is gone
+        if not present(target):
+            return None, False  # a symlink whose target is missing
         if target.is_file():
             with target.open("rb") as handle:
                 first = handle.read(4096).decode("utf-8", "replace").splitlines()
             if not first or not first[0].startswith("gitdir:"):
                 return None, True
             gitdir = (repo / first[0][len("gitdir:"):].strip())
-            if not os.path.lexists(gitdir):
+            if not present(gitdir):
                 return None, False  # its repository, or this worktree's place in it, is gone
             gitdir = Path(os.path.realpath(gitdir))
             common = gitdir / "commondir"
             if common.is_file():
-                return Path(os.path.realpath(gitdir / common.read_text().strip())), True
-            return gitdir, True
+                gitdir = Path(os.path.realpath(gitdir / common.read_text().strip()))
+            # A worktree's admin directory without commondir, or a commondir that leads to no
+            # repository, names none: then every checkout of the task stays (review G2).
+            return (gitdir, True) if (gitdir / "objects").is_dir() else (None, True)
         if not target.is_dir():
             return None, True
         if (any(holds_git_data(target / name) for name in ("objects", "refs", "reftable"))
@@ -849,7 +862,8 @@ def aside_paths(chosen, now):
 # (measurement 2026-12-21, chief-of-staff task 6f81b053aa274e91, rmtree-measurement-1.md).
 TREE_WORKERS = 4
 # Trees removed at once in the whole run: tasks run up to 8 at once, each with TREE_WORKERS, and
-# the measurement went no higher than 8 removals at once (review F6).
+# the measurement went no higher than 8 removals at once (review F6). Single checkouts that
+# go before the trees (remove()) are outside this cap.
 REMOVALS = threading.BoundedSemaphore(8)
 
 
@@ -875,27 +889,29 @@ def remove_trees(trees, task_dir, root, disk, result, now, record, workers=None)
         aside = asides.get(tree)
         if aside is None:
             return "remove-failed", "rename aside: no free name"
-        try:
-            os.rename(tree, aside)  # refused when aside exists and holds anything
-        except OSError as error:
-            return "remove-failed", "rename aside: %s" % error
-        again = tree_survey(disk, aside)
-        now_cwds = live_cwds()
-        if (again is None or again["fingerprint"] != survey["fingerprint"]
-                or not again["one_device"] or now_cwds is None
-                or any(inside(c, aside) for c in now_cwds)
-                or not removable(aside, root, task_dir, survey["area"], tree=True)):
-            error = "changed since inspection"
+        # The cap is taken before the rename, so that the last look below is the one rmtree
+        # acts on, however long the wait for the cap was (review G3).
+        with REMOVALS:
             try:
-                os.rename(aside, tree)  # put it back; refused if the path was made anew
-            except OSError as rename_error:
-                error += "; left at %s: %s" % (aside, rename_error)
-            return "changed-since-inspection", error
-        try:
-            with REMOVALS:
+                os.rename(tree, aside)  # refused when aside exists and holds anything
+            except OSError as error:
+                return "remove-failed", "rename aside: %s" % error
+            again = tree_survey(disk, aside)
+            now_cwds = live_cwds()
+            if (again is None or again["fingerprint"] != survey["fingerprint"]
+                    or not again["one_device"] or now_cwds is None
+                    or any(inside(c, aside) for c in now_cwds)
+                    or not removable(aside, root, task_dir, survey["area"], tree=True)):
+                error = "changed since inspection"
+                try:
+                    os.rename(aside, tree)  # put it back; refused if the path was made anew
+                except OSError as rename_error:
+                    error += "; left at %s: %s" % (aside, rename_error)
+                return "changed-since-inspection", error
+            try:
                 rmtree(aside)
-        except OSError as error:
-            return "remove-failed", "%s (partly removed at %s)" % (error, aside)
+            except OSError as error:
+                return "remove-failed", "%s (partly removed at %s)" % (error, aside)
         return None, None
 
     def guarded_one(tree):

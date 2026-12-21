@@ -988,6 +988,34 @@ class TreeRemovalTest(WorkerTreeTest):
         for task_dir in (held, entered):
             self.assertEqual((task_dir / "scratch" / "sub" / "x.txt").read_text(), "x\n")
 
+    def test_a_process_that_enters_a_tree_while_its_removal_waits_for_the_cap_keeps_it(self):
+        """review G3: the last look comes after the wait for the run's cap of eight."""
+        prune = self.module()
+        task_dir = self.scratch_task()
+        waiting, go = threading.Event(), threading.Event()
+
+        class Cap:
+            """The run's cap, full until the test lets the removal through."""
+            def __enter__(self):
+                waiting.set()
+                go.wait(30)
+
+            def __exit__(self, *exc):
+                return False
+        results = []
+        with mock.patch.object(prune, "REMOVALS", Cap()):
+            worker = threading.Thread(target=lambda: results.append(self.prune_in_process(task_dir)))
+            worker.start()
+            self.assertTrue(waiting.wait(30), "the removal never waited for the cap")
+            # Whatever name the tree has while it waits, a process starts working in it.
+            where = [p for p in task_dir.iterdir() if p.name == "scratch" or p.name.startswith(".pruning-")]
+            self.assertEqual(len(where), 1, where)
+            self.hold(where[0] / "sub")
+            go.set()
+            worker.join(60)
+        self.assertEqual(self.decisions(results[0]), ["changed-since-inspection"], results)
+        self.assertEqual((task_dir / "scratch" / "sub" / "x.txt").read_text(), "x\n")
+
     def test_checkouts_stay_when_a_process_works_there_or_the_list_is_unreadable(self):
         prune = self.module()
         held, unknown = self.aged_task(), self.aged_task("a" * 16)
@@ -1424,7 +1452,16 @@ class GitDataTest(WorkerTreeTest):
         def unreadable_git_file(main, linked):
             (linked / ".git").chmod(0)  # no repository can be named
             self.addCleanup((linked / ".git").chmod, 0o644)
-        for n, damage in enumerate((admin_head_gone, unreadable_git_file)):
+
+        def admin_commondir_gone(main, linked):
+            # Its .git names the admin directory, which is no repository (review G2, probe p2).
+            (main / ".git" / "worktrees" / linked.name / "commondir").unlink()
+
+        def admin_commondir_names_nowhere(main, linked):
+            # review G2, probe p2b
+            (main / ".git" / "worktrees" / linked.name / "commondir").write_text("../../../nowhere\n")
+        for n, damage in enumerate((admin_head_gone, unreadable_git_file, admin_commondir_gone,
+                                    admin_commondir_names_nowhere)):
             with self.subTest(damage.__name__):
                 task_dir = self.task(f"{n:016x}")
                 main = self.clone(task_dir, "main")  # clean and pushed: it goes unless something keeps it
@@ -1438,6 +1475,77 @@ class GitDataTest(WorkerTreeTest):
                 kept = {Path(k["path"]).name: k["reason"] for k in out["results"][0]["kept"]}
                 self.assertEqual(kept, {"linked": "git-error", "main": "shares-kept-repo"}, out)
                 git(main, "cat-file", "-e", commit)
+
+    def test_a_checkout_whose_repository_cannot_be_reached_keeps_its_edits_and_the_tasks_checkouts(self):
+        """A target that exists but cannot be reached is not gone (review G1, probes p1 and p1b)."""
+        if os.geteuid() == 0:
+            self.skipTest("root searches any directory")
+
+        def worktree_of(repo, place):
+            git(repo, "worktree", "add", "-q", "--detach", str(place))
+
+        def git_symlink_to(repo, place):
+            place.mkdir(parents=True)
+            (place / ".git").symlink_to(repo / ".git")
+            (place / "a.txt").write_text("one\n")
+        for n, make in enumerate((worktree_of, git_symlink_to)):
+            with self.subTest(make.__name__):
+                locked = self.tmp / f"outside-{n}" / "locked"  # neither the state root nor the work base
+                repo = locked / "repo"
+                git(self.tmp, "clone", "-q", str(self.origin), str(repo))
+                task_dir = self.aged_task(f"{n:016x}")
+                copy = task_dir / "scratch" / "copy"
+                copy.parent.mkdir()
+                make(repo, copy)
+                (copy / "a.txt").write_text("one\nan edit only this checkout holds\n")
+                other = task_dir / "other" / "clone"  # clean and pushed, in a tree of its own
+                git(self.tmp, "clone", "-q", str(self.origin), str(other))
+                age(task_dir / "scratch", 9)
+                age(task_dir / "other", 9)
+                locked.chmod(0)  # an I/O error or a mount gone away reads the same
+                self.addCleanup(locked.chmod, 0o755)
+                out = self.run_prune(task_dir.name, "--apply", "--verbose")
+                locked.chmod(0o755)
+                result = out["results"][0]
+                kept = {Path(k["path"]).name: k["reason"] for k in result["kept"]}
+                self.assertEqual(kept, {"copy": "git-error", "clone": "shares-kept-repo"}, out)
+                self.assertEqual((result["deleted"], out["trees_deleted"]), ([], 0), out)
+                self.assertEqual((copy / "a.txt").read_text(), "one\nan edit only this checkout holds\n")
+                self.assertTrue((other / "a.txt").exists())
+
+    def test_a_named_repository_frees_the_checkouts_that_do_not_share_it(self):
+        """The other direction of review G2: a .git that leads to a repository names it, with or
+        without commondir, so a clean checkout of another repository still goes."""
+        if os.geteuid() == 0:
+            self.skipTest("root reads any file")
+
+        def separate_git_dir(task_dir):
+            # An admin directory without commondir that is itself the repository.
+            store = self.tmp / f"store-{task_dir.name}" / "x.git"
+            co = task_dir / "attempt-1" / "co"
+            store.parent.mkdir()
+            co.parent.mkdir()
+            git(self.tmp, "clone", "-q", "--separate-git-dir", str(store), str(self.origin), str(co))
+            (store / "HEAD").unlink()
+            return {"co": "git-error"}
+
+        def worktree_admin_head_gone(task_dir):
+            # An admin directory whose commondir leads to the repository.
+            main = self.clone(task_dir, "main")
+            linked = task_dir / "attempt-2" / "linked"
+            git(main, "worktree", "add", "-q", "--detach", str(linked))
+            (main / ".git" / "worktrees" / "linked" / "HEAD").unlink()
+            return {"linked": "git-error", "main": "shares-kept-repo"}
+        for n, make in enumerate((separate_git_dir, worktree_admin_head_gone)):
+            with self.subTest(make.__name__):
+                task_dir = self.task(f"{n:016x}")
+                expected = make(task_dir)
+                other = self.clone(task_dir, "other")
+                out = self.run_prune(task_dir.name, "--apply", "--verbose")
+                result = out["results"][0]
+                kept = {Path(k["path"]).name: k["reason"] for k in result["kept"]}
+                self.assertEqual((kept, result["deleted"]), (expected, [str(other)]), out)
+                self.assertFalse(other.exists())
 
     def test_an_unreadable_checkout_keeps_itself_and_its_repository_and_says_why(self):
         task_dir = self.task(self.id)
