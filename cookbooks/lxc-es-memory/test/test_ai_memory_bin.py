@@ -74,9 +74,12 @@ def recipe_tests(work):
     text = json.dumps(missing)
     check(all(word not in text for word in ("ai-memory-bin.sh", "ai-memory binaries", NAME)),
           "an inactive pin declares no binary resource and stages no binary unit")
-    # The real file in the tree is the inactive form.
+    # The real file in the tree is pinned to ai-memory-noop and matches the active render exactly.
     rc, real, _ = render(COOKBOOK / "files")
-    check(rc == 0 and real == missing, "files/ai-memory-bin.pin in the tree is inactive")
+    tree_bin_pin = (COOKBOOK / "files/ai-memory-bin.pin").read_text().strip().splitlines()
+    tree_sha = tree_bin_pin[1].split()[1] if len(tree_bin_pin) >= 2 else ""
+    rc_exp, expected_tree, _ = render(files("source_sha=%s\n%s %s\n" % (PIN, NAME, tree_sha)))
+    check(rc == 0 and rc_exp == 0 and real == expected_tree, "files/ai-memory-bin.pin in the tree matches the active W2 pin")
 
     sha = "a" * 64
     rc, active, err = render(files("source_sha=%s\n%s %s\n" % (PIN, NAME, sha)))
@@ -103,7 +106,7 @@ def recipe_tests(work):
     check("%s=%s" % (UNIT, NAME) in restart["command"] and " stale " in restart["only_if"],
           "the restart is guarded by the stale check, not by a notify")
     others = [r for r in active if r["name"] not in (
-        "/opt/es-memory/ai-memory-bin.sh", "stage ai-memory binaries", "activate ai-memory binaries",
+        "/opt/es-memory/ai-memory-bin.sh", "stage ai-memory binaries", "activate ai-memory binaries", "create ai-memory-noop system user",
         UNIT, "restart units running a stale ai-memory binary")]
     base = [r for r in missing]
     for r in (others, base):
