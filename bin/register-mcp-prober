@@ -11,8 +11,8 @@ CLIENT_ID="monitoring-prober"
 SSM_ID_PARAM="/monitoring/mcp-prober-client-id"
 SSM_SECRET_PARAM="/monitoring/mcp-prober-client-secret"
 
-SECRET_LENGTH=48
-MIN_SECRET_LENGTH=32
+HYDRA_ADMIN="http://127.0.0.1:4445"
+JSON_SAFE_SECRET_RE='^[A-Za-z0-9]{48}$'
 
 log() { printf '[register-mcp-prober] %s\n' "$*" >&2; }
 fail() { log "ERROR: $*"; exit 1; }
@@ -42,6 +42,35 @@ if [[ $# -eq 1 && ( "$1" == -h || "$1" == --help ) ]]; then
   exit 0
 fi
 
+command -v aws >/dev/null 2>&1 || fail "aws CLI is required"
+
+require_admin_profile_before_minting() {
+  log "checking AWS profile $AWS_PROFILE..."
+  aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null ||
+    fail "AWS profile $AWS_PROFILE is not usable (aws login / aws configure first)."
+}
+require_admin_profile_before_minting
+
+delete_hint() {
+  printf 'ssh root@%s pct exec %s -- curl -fsS -X DELETE %s/admin/clients/%s' \
+    "$PVE_HOST" "$HYDRA_CTID" "$HYDRA_ADMIN" "$CLIENT_ID"
+}
+
+send_registration_on_stdin() {
+  local payload="$1"
+  printf '%s' "$payload" |
+    ssh root@"$PVE_HOST" "pct exec $HYDRA_CTID -- curl -fsS -X POST $HYDRA_ADMIN/admin/clients -H 'Content-Type: application/json' -d @-" \
+      >/dev/null
+}
+
+store_secret_from_stdin() {
+  local ssm_param="$1" secret="$2"
+  printf '%s' "$secret" |
+    aws ssm put-parameter --name "$ssm_param" --type SecureString --overwrite \
+      --value file:///dev/stdin \
+      --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null
+}
+
 client_registered() {
   ssh -n root@"$PVE_HOST" "pct exec $HYDRA_CTID -- curl -fsS http://127.0.0.1:4445/admin/clients/$CLIENT_ID" 2>/dev/null | grep -q '"client_id"'
 }
@@ -65,8 +94,8 @@ if client_registered; then
   fail "Client registered in Hydra but SSM is missing $SSM_ID_PARAM / $SSM_SECRET_PARAM. The original client_secret is unrecoverable from Hydra. Manual recovery: ssh root@$PVE_HOST pct exec $HYDRA_CTID -- curl -fsS -X DELETE http://127.0.0.1:4445/admin/clients/$CLIENT_ID  then re-run this script."
 fi
 
-SECRET=$(openssl rand -base64 64 | tr -d '/+=' | head -c "$SECRET_LENGTH")
-[[ ${#SECRET} -ge $MIN_SECRET_LENGTH ]] || fail "openssl produced a too-short secret: ${#SECRET} chars"
+SECRET=$(openssl rand -base64 64 | tr -d '/+=\n' | head -c 48)
+[[ "$SECRET" =~ $JSON_SAFE_SECRET_RE ]] || fail "openssl produced an unexpected secret shape (${#SECRET} chars)"
 
 log "registering $CLIENT_ID with audience [memory, roon-mcp]..."
 register_payload=$(cat <<JSON
@@ -83,9 +112,9 @@ register_payload=$(cat <<JSON
 JSON
 )
 
-payload_b64=$(printf '%s' "$register_payload" | base64 -w0)
-[[ "$payload_b64" =~ ^[A-Za-z0-9+/=]+$ ]] || fail "the registration payload did not encode to base64"
-ssh -n root@"$PVE_HOST" "pct exec $HYDRA_CTID -- bash -c 'echo $payload_b64 | base64 -d | curl -fsS -X POST http://127.0.0.1:4445/admin/clients -H \"Content-Type: application/json\" -d @-'" >/dev/null
+send_registration_on_stdin "$register_payload" ||
+  fail "Hydra admin API rejected the registration of $CLIENT_ID."
+register_payload=""
 
 if ! client_registered; then
   fail "Hydra admin API rejected the registration."
@@ -93,11 +122,12 @@ fi
 log "Hydra registration OK."
 
 log "writing $SSM_ID_PARAM (String) and $SSM_SECRET_PARAM (SecureString) to SSM..."
+if ! store_secret_from_stdin "$SSM_SECRET_PARAM" "$SECRET"; then
+  fail "SSM write failed after registering $CLIENT_ID; the secret is lost. Recovery: $(delete_hint)  then re-run this script."
+fi
+SECRET=""
 aws ssm put-parameter --name "$SSM_ID_PARAM" --type String \
   --value "$CLIENT_ID" --overwrite \
-  --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null
-aws ssm put-parameter --name "$SSM_SECRET_PARAM" --type SecureString \
-  --value "$SECRET" --overwrite \
   --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null
 
 log "done. Next step: converge CT 111 from the PVE host to pick up the new credentials:"
