@@ -1,0 +1,238 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Write the deny list of the owner's values for deskstack's privacy check (plan-v2 step S2).
+#
+# deskstack is public and setup is not. deskstack's tools/check_privacy.py finds generic leaks (e-mail
+# addresses, home paths, private hosts, URLs) by pattern, and the owner's own values only through the
+# literals it reads from DESKSTACK_PRIVATE_DENYLIST, each matched as a case-insensitive substring of a
+# line. This script writes those literals, one per line, from five sources in this repository:
+#
+#   site-json     every string value of the site.json that cookbooks/claude-code/chief-of-staff-skill.rb
+#                 renders
+#   work-host     the work labels and work hostnames of cookbooks/cos-ledger-client/binding.rb, the
+#                 same list the work-host overlay carries
+#   skill         the skill names in the skills-site.md the same recipe renders, except PUBLIC_SKILLS
+#   memory-store  the quoted store names on the memory line of the site.md the same recipe renders, and
+#                 the stores that cookbooks/claude-code/files/todo/sources.yaml writes to
+#   github-login  the owner's GitHub login, the owner of this repository in
+#                 roles/manage/files/repositories.json, written as LOGIN_FORM
+#
+# The recipe is evaluated with stand-in resources, as bin/test-claude-distribution does, so the list
+# holds what a converge writes. Nothing is converged and no command runs.
+#
+# The list must never enter deskstack or a log. It goes to --output, created with mode 0600, or to
+# stdout. stderr gets one count per source and never a value. An error names the source, not its
+# content. A source that yields no literal is an error and exits 1. Such a source has moved, and an
+# empty list would let every scan pass.
+#
+# Usage: bin/deskstack-denylist [--root SETUP_CHECKOUT] [--output FILE] [--kinds]
+#   --root    the setup checkout to read (default: the one holding this script)
+#   --output  write the list to FILE instead of stdout
+#   --kinds   prefix each line with its source and a tab. Use it in tests only, because
+#             check_privacy.py would read the prefix as part of the literal.
+
+require "json"
+require "optparse"
+require "yaml"
+
+module DeskstackDenylist
+  KINDS = %w[site-json work-host skill memory-store github-login].freeze
+  RECIPE = "cookbooks/claude-code/chief-of-staff-skill.rb"
+  BINDING = "cookbooks/cos-ledger-client/binding.rb"
+  TODO_SOURCES = "cookbooks/claude-code/files/todo/sources.yaml"
+  REPOSITORIES = "roles/manage/files/repositories.json"
+  STAND_IN_HOME = "/stand-in-home"
+  SITE_DIR = "#{STAND_IN_HOME}/.config/deskstack"
+
+  # Skill names that deskstack's own text uses. A literal for one of them would fail every scan and says
+  # nothing about the owner. They are the skills plan-v2 moves into deskstack (chief-of-staff, retro) and
+  # names that are ordinary words or names of public skills.
+  PUBLIC_SKILLS = %w[
+    chief-of-staff retro
+    docs docx morning notion pdf pptx research verify writing xlsx
+  ].freeze
+
+  # deskstack is published under the owner's account, so its LICENSE, README and plugin manifests carry
+  # the bare login. The list holds the login as the start of a github.com URL path instead.
+  # check_privacy.py lets github.com URLs pass, so this literal is the only check of their paths
+  # (plan-v2 3.3). URLs on other GitHub hosts and git@github.com: remotes remain findings of its URL and
+  # e-mail patterns.
+  LOGIN_FORM = "github.com/%s"
+
+  class SourceError < StandardError; end
+
+  # Stand-in for a mitamae resource. It records the settings its block makes.
+  class Resource
+    attr_reader :settings
+
+    def initialize(graph)
+      @graph = graph
+      @settings = {}
+    end
+
+    def node
+      @graph.node
+    end
+
+    def method_missing(name, *args, &block)
+      @settings[name] = block ? :block : args.first
+    end
+
+    def respond_to_missing?(*)
+      true
+    end
+  end
+
+  # Stand-in for the recipe context. It keeps the content of every file resource and runs nothing.
+  class Graph
+    attr_reader :node, :files
+
+    def initialize
+      @node = { setup: { home: STAND_IN_HOME, user: "stand-in", group: "stand-in" } }
+      @files = {}
+    end
+
+    %i[directory remote_file execute link template].each do |kind|
+      define_method(kind) { |_name, *_args, &block| Resource.new(self).instance_eval(&block) if block }
+    end
+
+    def file(name, *_args, &block)
+      resource = Resource.new(self)
+      resource.instance_eval(&block) if block
+      @files[name] = resource.settings[:content]
+    end
+
+    def agents_skill_link(_name); end
+  end
+
+  module_function
+
+  # Runs the block and turns any failure into a SourceError that names the source and the error class
+  # only. A parser's message can quote the input.
+  def reading(source)
+    yield
+  rescue SourceError
+    raise
+  rescue StandardError, ScriptError => e
+    raise SourceError, "cannot read #{source} (#{e.class})"
+  end
+
+  def rendered_site_files(root)
+    graph = reading(RECIPE) do
+      path = File.join(root, RECIPE)
+      Graph.new.tap { |g| g.instance_eval(File.read(path), path, 1) }
+    end
+    %w[site.json site.md skills-site.md].to_h do |name|
+      content = graph.files["#{SITE_DIR}/#{name}"]
+      raise SourceError, "#{RECIPE} renders no #{name}" unless content.is_a?(String)
+
+      [name, content]
+    end
+  end
+
+  def string_values(value)
+    case value
+    when String then [value]
+    when Hash then value.values.flat_map { |v| string_values(v) }
+    when Array then value.flat_map { |v| string_values(v) }
+    else []
+    end
+  end
+
+  def site_json_values(site_json)
+    string_values(reading("the site.json #{RECIPE} renders") { JSON.parse(site_json) })
+  end
+
+  def work_hosts(root)
+    reading(BINDING) do
+      load File.join(root, BINDING)
+      ::CosLedgerClientBinding.work_hosts
+    end
+  end
+
+  def skill_names(skills_site)
+    skills_site.lines.filter_map { |line| line[/\A\|\s*([a-z0-9][a-z0-9-]*)\s*\|/, 1] } - PUBLIC_SKILLS
+  end
+
+  def memory_stores(site_md, root)
+    line = site_md.lines.find { |l| l.start_with?("- Memory stores") } || ""
+    todo_stores = reading(TODO_SOURCES) do
+      todo = YAML.safe_load(File.read(File.join(root, TODO_SOURCES))) || {}
+      Array(todo["sources"]).filter_map { |source| source["sink"] } +
+        Array(todo.dig("mirror", "stores")).filter_map { |store| store["name"] }
+    end
+    line.scan(/`([^`]+)`/).flatten + todo_stores
+  end
+
+  def github_login(root)
+    login = reading(REPOSITORIES) do
+      repositories = JSON.parse(File.read(File.join(root, REPOSITORIES)))["repositories"]
+      setup = Array(repositories).find { |repository| repository["name"] == "setup" }
+      setup && setup["uri"].to_s[%r{github\.com[:/]([A-Za-z0-9-]+)/}, 1]
+    end
+    login ? [format(LOGIN_FORM, login)] : []
+  end
+
+  # {kind => [literal, ...]}, each list de-duplicated and sorted. Raises SourceError when a list is empty.
+  def collect(root)
+    site = rendered_site_files(root)
+    {
+      "site-json" => site_json_values(site["site.json"]),
+      "work-host" => work_hosts(root),
+      "skill" => skill_names(site["skills-site.md"]),
+      "memory-store" => memory_stores(site["site.md"], root),
+      "github-login" => github_login(root),
+    }.to_h do |kind, values|
+      kept = values.map { |v| v.to_s.strip }.reject(&:empty?).uniq.sort
+      raise SourceError, "source #{kind} yields no literal" if kept.empty?
+
+      [kind, kept]
+    end
+  end
+
+  # One line per literal, in KINDS order. A literal that two sources share, in any letter case, is
+  # written once.
+  def render(terms, kinds:)
+    seen = {}
+    KINDS.flat_map do |kind|
+      terms.fetch(kind).filter_map do |term|
+        next if seen[term.downcase]
+
+        seen[term.downcase] = true
+        kinds ? "#{kind}\t#{term}\n" : "#{term}\n"
+      end
+    end.join
+  end
+
+  def write(text, output)
+    return $stdout.write(text) unless output
+
+    File.open(output, File::WRONLY | File::CREAT | File::TRUNC, 0o600) do |out|
+      out.chmod(0o600)
+      out.write(text)
+    end
+  end
+
+  def main(argv)
+    options = { root: File.expand_path("..", __dir__), output: nil, kinds: false }
+    OptionParser.new do |parser|
+      parser.on("--root DIR") { |dir| options[:root] = dir }
+      parser.on("--output FILE") { |file| options[:output] = file }
+      parser.on("--kinds") { options[:kinds] = true }
+    end.parse!(argv)
+    raise OptionParser::InvalidArgument, "unexpected argument" unless argv.empty?
+
+    terms = collect(options[:root])
+    text = render(terms, kinds: options[:kinds])
+    write(text, options[:output])
+    counts = KINDS.map { |kind| "#{kind}=#{terms[kind].length}" }.join(" ")
+    warn "deskstack-denylist: #{text.lines.length} literal(s); #{counts}"
+    0
+  rescue SourceError, OptionParser::ParseError, SystemCallError => e
+    warn "deskstack-denylist: #{e.message}"
+    1
+  end
+end
+
+exit DeskstackDenylist.main(ARGV.dup) if $PROGRAM_NAME == __FILE__

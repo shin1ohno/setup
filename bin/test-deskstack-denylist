@@ -1,0 +1,237 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Tests for bin/deskstack-denylist (plan-v2 step S2), run as CI runs it: the script in a child process,
+# on this checkout and on fixture checkouts that hold Sample Co. values in the five sources.
+#
+#   real checkout  every one of the five sources yields a literal, and stderr carries counts only
+#   fixtures       the exact literals each source yields, the plain form check_privacy.py reads, the
+#                  private --output file, and exit 1 with nothing on stdout whenever a source yields
+#                  nothing or cannot be read
+#
+# Usage: ruby bin/test-deskstack-denylist
+
+require "fileutils"
+require "json"
+require "minitest/autorun"
+require "open3"
+require "rbconfig"
+require "tmpdir"
+
+ROOT = File.expand_path("..", __dir__)
+BIN = File.join(ROOT, "bin/deskstack-denylist")
+KINDS = %w[site-json work-host skill memory-store github-login].freeze
+
+SITE = { "schema" => 1, "legacy_session" => "sample-session", "repo_root" => "~/SampleProjects",
+         "linear" => { "team_keys" => %w[SMPL] } }.freeze
+SITE_MD = "# Site values\n\n- Memory stores the retro skill writes to: `sample-work-store` on work hosts\n"
+SKILLS_SITE = <<~MD
+  ## Owner skills
+
+  | Skill | Class | Events | Desc | Note |
+  |---|---|---|---|---|
+  | sample-owner-skill | owner | - | 0123456789ab | - |
+  | chief-of-staff | never | - | 0123456789ab | moves to deskstack |
+  | docs | never | - | 0123456789ab | an ordinary word |
+MD
+BINDING = <<~RUBY
+  module ::CosLedgerClientBinding
+    EXCLUDED_LABELS = %w[sample-excluded].freeze
+    WORK_LABELS = %w[sample-work-laptop].freeze
+    WORK_HOSTNAMES = %w[sample-corp-host].freeze
+    BLOB_STORES = %w[local s3].freeze
+
+    def self.work_hosts
+      (WORK_LABELS + WORK_HOSTNAMES).uniq.sort
+    end
+  end
+RUBY
+TODO_SOURCES = <<~YAML
+  sources:
+    - { name: sample-source, class: explicit, adapter: google-tasks, query: "", sink: sample-personal-store, enabled: true }
+  mirror:
+    list: "Claude"
+    stores:
+      - { name: sample-personal-store, policy: full }
+YAML
+REPOSITORIES = { "repositories" => [
+  { "name" => "other", "uri" => "git@github.com:someone-else/other.git" },
+  { "name" => "setup", "uri" => "git@github.com:sample-co/setup.git" },
+] }.freeze
+
+# A chief-of-staff-skill.rb in the real recipe's shape, with mitamae resources and site.json from a Hash.
+def recipe(site: SITE, site_md: SITE_MD, skills_site: SKILLS_SITE, site_json: nil)
+  json = site_json ? site_json.inspect : "JSON.pretty_generate(#{site.inspect}) + \"\\n\""
+  <<~RUBY
+    # frozen_string_literal: true
+
+    site_dir = "\#{node[:setup][:home]}/.config/deskstack"
+    directory site_dir do
+      owner node[:setup][:user]
+      group node[:setup][:group]
+      mode "755"
+    end
+    file "\#{site_dir}/site.json" do
+      content #{json}
+      mode "600"
+    end
+    file "\#{site_dir}/site.md" do
+      content #{site_md.inspect}
+      mode "644"
+    end
+    #{skills_site ? "file \"\#{site_dir}/skills-site.md\" do\n  content #{skills_site.inspect}\nend" : ''}
+    remote_file "\#{node[:setup][:home]}/.agents/skills/chief-of-staff/SKILL.md" do
+      source "files/skills/chief-of-staff/SKILL.md"
+    end
+    agents_skill_link "chief-of-staff"
+    if node[:rbenv]
+      execute "never runs" do
+        command "false"
+      end
+    end
+  RUBY
+end
+
+class DenylistTest < Minitest::Test
+  def run_bin(*args)
+    out, err, status = Open3.capture3(RbConfig.ruby, BIN, *args)
+    [out, err, status.exitstatus]
+  end
+
+  # A checkout that holds the five sources. Each keyword replaces the text of one file, and nil leaves the
+  # file out.
+  def with_fixture(recipe_text: recipe, binding: BINDING, todo: TODO_SOURCES, repositories: REPOSITORIES)
+    Dir.mktmpdir("deskstack-denylist-") do |root|
+      {
+        "cookbooks/claude-code/chief-of-staff-skill.rb" => recipe_text,
+        "cookbooks/cos-ledger-client/binding.rb" => binding,
+        "cookbooks/claude-code/files/todo/sources.yaml" => todo,
+        "roles/manage/files/repositories.json" => repositories && JSON.generate(repositories),
+      }.each do |path, text|
+        next if text.nil?
+
+        FileUtils.mkdir_p(File.dirname(File.join(root, path)))
+        File.write(File.join(root, path), text)
+      end
+      yield root
+    end
+  end
+
+  def by_kind(out)
+    out.lines.map { |line| line.chomp.split("\t", 2) }.group_by(&:first).transform_values { |pairs| pairs.map(&:last) }
+  end
+
+  def assert_refused(root, message)
+    out, err, code = run_bin("--root", root)
+    assert_equal 1, code, err
+    assert_empty out
+    assert_includes err, message
+  end
+
+  def test_real_checkout_yields_every_kind_and_logs_counts_only
+    out, err, code = run_bin("--kinds")
+    assert_equal 0, code, err
+    kinds = by_kind(out)
+    assert_equal KINDS, kinds.keys
+    KINDS.each { |kind| refute_empty kinds[kind], kind }
+    assert_match(/\Adeskstack-denylist: \d+ literal\(s\); site-json=\d+ work-host=\d+ skill=\d+ memory-store=\d+ github-login=1\n\z/, err)
+    kinds.values.flatten.each { |literal| refute_includes err, literal }
+  end
+
+  def test_real_checkout_carries_the_work_host_overlay_list
+    load File.join(ROOT, "cookbooks/cos-ledger-client/binding.rb")
+    out, _err, code = run_bin("--kinds")
+    assert_equal 0, code
+    expected = ::CosLedgerClientBinding.work_hosts
+    refute_empty expected
+    assert_equal expected.sort, by_kind(out)["work-host"].sort
+  end
+
+  def test_each_source_yields_its_literals
+    with_fixture do |root|
+      out, err, code = run_bin("--root", root, "--kinds")
+      assert_equal 0, code, err
+      assert_equal({
+        "site-json" => ["SMPL", "sample-session", "~/SampleProjects"],
+        "work-host" => %w[sample-corp-host sample-work-laptop],
+        "skill" => %w[sample-owner-skill],
+        "memory-store" => %w[sample-personal-store sample-work-store],
+        "github-login" => %w[github.com/sample-co],
+      }, by_kind(out))
+      assert_equal "deskstack-denylist: 9 literal(s); site-json=3 work-host=2 skill=1 memory-store=2 github-login=1\n", err
+    end
+  end
+
+  def test_plain_output_is_one_literal_per_line
+    with_fixture do |root|
+      plain, _err, code = run_bin("--root", root)
+      assert_equal 0, code
+      kinds, = run_bin("--root", root, "--kinds")
+      assert_equal kinds.lines.map { |line| line.split("\t", 2).last }, plain.lines
+      refute_includes plain, "\t"
+    end
+  end
+
+  def test_a_literal_two_sources_share_is_written_once
+    site = SITE.merge("legacy_session" => "Sample-Corp-Host")
+    with_fixture(recipe_text: recipe(site: site)) do |root|
+      out, _err, code = run_bin("--root", root)
+      assert_equal 0, code
+      assert_equal 1, out.lines.count { |line| line.chomp.casecmp?("sample-corp-host") }
+    end
+  end
+
+  def test_output_file_is_owner_only_and_stdout_stays_empty
+    with_fixture do |root|
+      expected, = run_bin("--root", root)
+      path = File.join(root, "denylist.txt")
+      File.write(path, "stale\n")
+      File.chmod(0o644, path)
+      out, _err, code = run_bin("--root", root, "--output", path)
+      assert_equal 0, code
+      assert_empty out
+      assert_equal expected, File.read(path)
+      assert_equal 0o600, File.stat(path).mode & 0o777
+    end
+  end
+
+  def test_refuses_when_the_recipe_renders_no_skills_site
+    with_fixture(recipe_text: recipe(skills_site: nil)) { |root| assert_refused(root, "renders no skills-site.md") }
+  end
+
+  def test_refuses_when_site_json_holds_no_string
+    with_fixture(recipe_text: recipe(site: { "schema" => 1 })) { |root| assert_refused(root, "source site-json yields no literal") }
+  end
+
+  def test_refuses_unreadable_site_json_without_quoting_it
+    with_fixture(recipe_text: recipe(site_json: "{\"legacy_session\": sample-unquoted-value")) do |root|
+      assert_refused(root, "cannot read the site.json")
+      _out, err, = run_bin("--root", root)
+      refute_includes err, "sample-unquoted-value"
+    end
+  end
+
+  def test_refuses_when_binding_is_missing
+    with_fixture(binding: nil) { |root| assert_refused(root, "cannot read cookbooks/cos-ledger-client/binding.rb") }
+  end
+
+  def test_refuses_when_every_skill_is_public
+    skills = "| Skill | Class |\n|---|---|\n| chief-of-staff | never |\n| docs | never |\n"
+    with_fixture(recipe_text: recipe(skills_site: skills)) { |root| assert_refused(root, "source skill yields no literal") }
+  end
+
+  def test_refuses_when_no_memory_store_is_named
+    with_fixture(recipe_text: recipe(site_md: "- Memory stores: none\n"), todo: "sources: []\n") do |root|
+      assert_refused(root, "source memory-store yields no literal")
+    end
+  end
+
+  def test_refuses_a_malformed_todo_sources
+    with_fixture(todo: "- sample-list-item\n") { |root| assert_refused(root, "cannot read cookbooks/claude-code/files/todo/sources.yaml") }
+  end
+
+  def test_refuses_when_no_repository_is_setup
+    repositories = { "repositories" => [REPOSITORIES["repositories"].first] }
+    with_fixture(repositories: repositories) { |root| assert_refused(root, "source github-login yields no literal") }
+  end
+end
