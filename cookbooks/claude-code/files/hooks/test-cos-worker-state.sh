@@ -122,6 +122,60 @@ CASE=$((CASE+1)); STATE="$D/state$CASE"; mkdir -p "$STATE" "$D/elsewhere$CASE"; 
 fire "$PR_BASH"
 [ "$(files_in "$D/elsewhere$CASE")" = 0 ] && quiet; check "symlinked task directory: nothing written" $?
 
+# --- ledger root without COS_STATE_DIR (plan-v2 4.4, step S6) -----------------
+
+# The HOME layouts of the ledger move. The state file must land in the task
+# directory of the ledger deskstack's ledger_store finds, and nowhere else. A
+# hook pinned to ~/.local/state/chief-of-staff fails "new only" and "named"; one
+# that skips the client config fails "named"; one that skips the two-place check
+# writes in "two ledgers" or "dangling".
+LCASE=0
+layout() { # layout <name> -> fresh HOME $LHOME; $LTASK is the task directory the hook must use ("" for none)
+  LCASE=$((LCASE+1)); LHOME="$D/lhome$LCASE"; local st="$LHOME/.local/state"
+  mkdir -p "$st"
+  case "$1" in
+    legacy)   mkdir -p "$st/chief-of-staff/$TASK"; LTASK="$st/chief-of-staff/$TASK" ;;
+    aliased)  mkdir -p "$st/chief-of-staff/$TASK" "$st/deskstack"; ln -s ../chief-of-staff "$st/deskstack/ledger"
+              LTASK="$st/chief-of-staff/$TASK" ;;
+    moved)    mkdir -p "$st/deskstack/ledger/$TASK"; ln -s deskstack/ledger "$st/chief-of-staff"
+              LTASK="$st/deskstack/ledger/$TASK" ;;
+    new-only) mkdir -p "$st/deskstack/ledger/$TASK"; LTASK="$st/deskstack/ledger/$TASK" ;;
+    named)    mkdir -p "$st/chief-of-staff/$TASK" "$LHOME/elsewhere/$TASK" "$LHOME/.config/cos-ledger"
+              printf '{"schema": 1, "ledger_root": "%s"}\n' "$LHOME/elsewhere" > "$LHOME/.config/cos-ledger/config.json"
+              LTASK="$LHOME/elsewhere/$TASK" ;;
+    two)      mkdir -p "$st/chief-of-staff/$TASK" "$st/deskstack/ledger/$TASK"; LTASK="" ;;
+    dangling) mkdir -p "$st/chief-of-staff/$TASK" "$st/deskstack"; ln -s ../nowhere "$st/deskstack/ledger"; LTASK="" ;;
+    bad-conf) mkdir -p "$st/chief-of-staff/$TASK" "$LHOME/.config/cos-ledger"
+              printf '{"ledger_root": ' > "$LHOME/.config/cos-ledger/config.json"; LTASK="" ;;
+  esac
+}
+written_in() { # written_in <home> ; every state-<n>.json under it, one path per line
+  find "$1" -name "state-$ATTEMPT.json" -type f 2>/dev/null | sort
+}
+
+for name in legacy aliased moved new-only named; do
+  layout "$name"
+  hook "$PR_BASH" "HOME=$LHOME" "COS_WORKER_TASK_ID=$TASK" "COS_WORKER_ATTEMPT=$ATTEMPT"
+  [ "$(written_in "$LHOME")" = "$LTASK/state-$ATTEMPT.json" ] \
+    && [ "$(jget "$LTASK/state-$ATTEMPT.json" 'd["status"]')" = blocked ] && quiet
+  check "no COS_STATE_DIR, layout $name: the state lands in the located ledger only" $? "written=$(written_in "$LHOME")"
+done
+for name in two dangling bad-conf; do
+  layout "$name"
+  hook "$PR_BASH" "HOME=$LHOME" "COS_WORKER_TASK_ID=$TASK" "COS_WORKER_ATTEMPT=$ATTEMPT"
+  [ -z "$(written_in "$LHOME")" ] && quiet; check "no COS_STATE_DIR, layout $name: refused, nothing written" $? \
+    "written=$(written_in "$LHOME") out=$HOOK_OUT"
+done
+layout aliased
+hook "$PR_BASH" "HOME=$LHOME" "COS_WORKER_TASK_ID=$TASK" "COS_WORKER_ATTEMPT=$ATTEMPT" \
+  "COS_STATE_DIR=$LHOME/.local/state/chief-of-staff"
+[ "$(written_in "$LHOME")" = "$LTASK/state-$ATTEMPT.json" ] && quiet
+check "COS_STATE_DIR naming the old place is still accepted" $? "written=$(written_in "$LHOME")"
+layout new-only; mkdir -p "$D/given$LCASE/$TASK"
+hook "$PR_BASH" "HOME=$LHOME" "COS_WORKER_TASK_ID=$TASK" "COS_WORKER_ATTEMPT=$ATTEMPT" "COS_STATE_DIR=$D/given$LCASE"
+[ -f "$D/given$LCASE/$TASK/state-$ATTEMPT.json" ] && [ -z "$(written_in "$LHOME")" ] && quiet
+check "COS_STATE_DIR wins over the located ledger" $? "written=$(written_in "$LHOME")"
+
 # --- dialogs ------------------------------------------------------------------
 
 new_case

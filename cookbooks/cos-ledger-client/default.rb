@@ -23,7 +23,8 @@
 #   explicitly (binding.rb). Linux work hosts get the work config with backend "files" by default.
 #
 #   Before converging with work_backend "sqlite" (design 4.5 steps 1-4, on the host itself): quiesce, freeze a copy
-#   of ~/.local/state/chief-of-staff, `ledger_import.py --from <frozen copy> --to sqlite:<path>`, and run
+#   of the ledger root (~/.local/state/deskstack/ledger, see LEDGER ROOT below),
+#   `ledger_import.py --from <frozen copy> --to sqlite:<path>`, and run
 #   C1-C10 (ledger_conservation.py) and `sqlite_store.py doctor` (C13) against it.
 #
 #   ROLLBACK (design 4.5, M4w row):
@@ -135,7 +136,8 @@ work_backend = ledger_binding[:backend] if work # binding.rb: "files" unless nod
 backend = ledger_binding[:backend]
 session_name = ledger_binding[:session_name]
 
-if run_command("id -u", error: false).stdout.strip == "0"
+converge_as_root = run_command("id -u", error: false).stdout.strip == "0"
+if converge_as_root
   target_user = client_user
   target_home = run_command("sh -c 'printf %s ~#{client_user}'", error: false).stdout.strip
   target_group = run_command("id -gn #{client_user}", error: false).stdout.strip
@@ -191,6 +193,55 @@ end
 blobs = ::CosLedgerClientBinding.blobs_option(attribute: node.dig(:cos_ledger_client, :blobs),
                                               existing: existing_blobs, kind: ledger_binding[:kind])
 
+# LEDGER ROOT (plan-v2 4.4 L1, step S6, decision 17; both boundaries). The ledger's new place is
+# ~/.local/state/deskstack/ledger. This converge does the first half of the move: the new place becomes a relative
+# link to the old directory (../chief-of-staff), and the client config names it as "ledger_root". Every path then
+# leads to the same directory and no record moves. The second half, the rename (ledger_move.py --apply), is a step
+# per host the owner runs: docs/runbook/ledger-move.md. The hooks and bin/cos-controller find the same root.
+# The config names the new place only when it is that ledger after this converge (binding.rb
+# ledger_root_plan): while a config names a "ledger_root" the stores refuse to create a missing root, so a host
+# never holds a "ledger_root" that leads nowhere. The link step runs before any config resource and fails the
+# converge if the place changed after the plan was made, so no config resource runs then. Two ledgers, or a
+# state ledger_move.py has no step for, are refused: nothing is linked, the converge logs an error, and an
+# existing "ledger_root" is kept (removing it would let a store start an empty ledger). No ledger at either place
+# makes nothing. Rollback before the rename: revert, converge, then drop the link and "ledger_root" by hand, or
+# keep them (the scripts read the link as the same ledger).
+ledger_place = "#{target_home}/.local/state/deskstack/ledger"
+legacy_place = "#{target_home}/.local/state/chief-of-staff"
+ledger_plan = ::CosLedgerClientBinding.ledger_root_plan(new: ledger_place, old: legacy_place)
+if ledger_plan[:action] == "refuse"
+  MItamae.logger.error("cos-ledger-client: the ledger root is not linked and ledger_root is not written: " \
+                       "#{ledger_plan[:reason]} (ledger_move.py --check shows the state; docs/runbook/ledger-move.md)")
+end
+existing_ledger_root = begin
+  JSON.parse(File.read(config_path))["ledger_root"]
+rescue StandardError
+  nil
+end
+ledger_root = ledger_plan[:ledger_root] ? ledger_place : existing_ledger_root
+
+if ledger_plan[:action] == "link"
+  directory File.dirname(ledger_place) do
+    owner target_user
+    group target_group
+    mode "700"
+  end
+
+  # Fails, and so stops the converge before the config, when the places changed since the plan: the old
+  # directory is gone, or anything is at the new place (os.symlink never replaces).
+  link_ledger = <<~PY.strip
+    import os, sys
+    new, old = sys.argv[1], sys.argv[2]
+    if os.path.islink(old) or not os.path.isdir(old):
+        sys.exit("cos-ledger-client: %s is no longer a directory; nothing linked" % old)
+    os.symlink("../chief-of-staff", new)
+  PY
+  execute "link the ledger root #{ledger_place} to its directory" do
+    command "python3 -I -c '#{link_ledger}' #{ledger_place} #{legacy_place}"
+    user target_user if converge_as_root
+  end
+end
+
 if work
   directory "#{target_home}/.config" do
     owner target_user
@@ -213,6 +264,7 @@ if work
   work_config = { "backend" => work_backend, "boundary" => "work",
                   "path" => "~/.local/state/cos-ledger/ledger.sqlite3", "schema" => 1 }
   work_config["blobs"] = blobs if blobs
+  work_config["ledger_root"] = ledger_root if ledger_root
   file config_path do
     content JSON.pretty_generate(work_config) + "\n"
     owner target_user
@@ -339,6 +391,34 @@ execute "set cos-ledger client backend #{backend}" do
   not_if "python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); " \
          "sys.exit((c.get(\"backend\"), c.get(\"blobs\")) != (sys.argv[2], json.loads(sys.argv[3])))' " \
          "#{config_path} #{backend} #{blobs_json}"
+end
+
+# LEDGER ROOT: the config names the new place, in place and atomically (0600 kept), when the plan says it is the
+# ledger after this converge. The link step above ran first; only_if checks again that the place leads to a
+# directory, so a config never names a root that is not there. A refused or empty plan declares nothing here, so
+# an existing "ledger_root" stays.
+if ledger_plan[:ledger_root]
+  set_ledger_root = <<~PY.strip
+    import json, os, sys, tempfile
+    path, root = sys.argv[1], sys.argv[2]
+    config = json.load(open(path))
+    if config.get("ledger_root") == root:
+        sys.exit(0)
+    config["ledger_root"] = root
+    fd, tmp = tempfile.mkstemp(prefix=".config-", dir=os.path.dirname(path))
+    with os.fdopen(fd, "w") as out:
+        os.fchmod(out.fileno(), 0o600)
+        json.dump(config, out, indent=2, sort_keys=True)
+        print(file=out)
+    os.replace(tmp, path)
+  PY
+  execute "set cos-ledger client ledger_root" do
+    command "python3 -I -c '#{set_ledger_root}' #{config_path} #{ledger_place}"
+    user target_user unless ledger_binding[:mac] # a Mac applies as the workstation user itself
+    only_if "test -f #{config_path} && test -d #{ledger_place}"
+    not_if "python3 -I -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get(\"ledger_root\") != sys.argv[2])' " \
+           "#{config_path} #{ledger_place}"
+  end
 end
 
 # The import timer is systemd and runs only on personal Linux hosts; a Mac stops here.

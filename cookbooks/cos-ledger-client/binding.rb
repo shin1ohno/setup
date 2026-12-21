@@ -39,6 +39,12 @@
 #                     are checked by ledger_store.blob_settings at run time, which fails closed
 #   attribute Hash    the attribute, stringified: fields store/dir/limit only, store "local" or "s3", and on
 #                     the work boundary "local" only (s3 sends data to the personal account, design 9.7)
+#
+#   CosLedgerClientBinding.ledger_root_plan(new:, old:)
+#
+# returns what the converge does about the ledger root's new place (plan-v2 step S6; see the method). It reads
+# the two places, the only part of this file that looks at the host; test/test-ledger-root.rb runs it on real
+# directories.
 module ::CosLedgerClientBinding
   EXCLUDED_LABELS = %w[air].freeze
   WORK_LABELS = %w[work-pro sh1-cloud work-claude].freeze
@@ -71,6 +77,44 @@ module ::CosLedgerClientBinding
     raise "cos-ledger-client: a work host may only use blobs store \"local\"" if kind == "work" && value["store"] != "local"
 
     value
+  end
+
+  # plan-v2 4.4 L1 (step S6, decision 17): what the converge does about the ledger root, from what is at the
+  # ledger's new place (new, ~/.local/state/deskstack/ledger) and its old place (old, ~/.local/state/chief-of-staff)
+  # now. Reads the two places and nothing else.
+  #   {action: "link", ledger_root: true}   new becomes a relative link to the old directory, then the config
+  #                                         names new as its "ledger_root"
+  #   {action: "none", ledger_root: true}   already one ledger: new links to old (aliased), old links to new
+  #                                         (moved), or new is the directory and old is absent
+  #   {action: "none", ledger_root: false}  no ledger at either place: nothing is made (the scripts start one at
+  #                                         new on their first write)
+  #   {action: "refuse", ledger_root: false, reason:}  two ledgers, or a state ledger_move.py has no step for:
+  #                                         nothing is made and no "ledger_root" is written
+  def self.ledger_root_plan(new:, old:)
+    kinds = [place_kind(new), place_kind(old)]
+    case kinds
+    when %w[absent dir] then { action: "link", ledger_root: true }
+    when %w[absent absent] then { action: "none", ledger_root: false }
+    when %w[dir absent] then { action: "none", ledger_root: true }
+    when %w[link dir], %w[dir link]
+      link, target = kinds.first == "link" ? [new, old] : [old, new]
+      return { action: "none", ledger_root: true } if File.realpath(link) == File.realpath(target)
+
+      { action: "refuse", ledger_root: false, reason: "#{link} is a link that does not lead to #{target}" }
+    when %w[dir dir]
+      { action: "refuse", ledger_root: false, reason: "two ledgers: #{new} and #{old} are both directories" }
+    else
+      { action: "refuse", ledger_root: false, reason: "#{new} is #{kinds.first} and #{old} is #{kinds.last}" }
+    end
+  end
+
+  # "absent", "dir" (a directory), "link" (a link that leads to a directory) or "other" (anything else, a link
+  # that leads nowhere included).
+  def self.place_kind(path)
+    return "absent" unless File.symlink?(path) || File.exist?(path)
+    return "other" unless File.directory?(path)
+
+    File.symlink?(path) ? "link" : "dir"
   end
 
   def self.decide(label:, hostname:, darwin:, boundary:, dual_hosts:, mac_hosts:, work_backend: nil)
