@@ -52,7 +52,7 @@ python3 evals/instruction-ablation/test_ablation.py
 ```bash
 evals/instruction-ablation/ablation plan pilot --yes --max-sessions 3 \
   --work <work-dir> --setup-sha <commit> \
-  --model claude-sonnet-5-5 --effort medium \
+  --model claude-sonnet-5-6 --effort medium \
   --token-from ~/.claude/.credentials.json
 ```
 
