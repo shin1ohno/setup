@@ -6,7 +6,7 @@
 
 - **A 級** — preference 1 ファイル貼り付けで日々の Cowork 体験が一気に変わる（10 分）
 - **B 級** — Skill を 3 つだけ先に入れる（writing / interview / research）。文書・要件・調査が即標準化（30 分）
-- **C 級** — 残り 6 スキル（retro / research-domains / feature-parity / security-review / verify-cognee / ingest-to-cognee）（60 分）
+- **C 級** — 残り 5 スキル（research-domains / feature-parity / security-review / verify-cognee / ingest-to-cognee）（60 分）
 - **D 級** — Project memory への分散配備。プロジェクト別なので 1 リポジトリずつ（適宜）
 
 ---
@@ -81,20 +81,19 @@ cp -r ~/ManagedProjects/setup/cookbooks/claude-code/cowork-migration/03-skills/r
 
 ## ステップ 3: 残り Skills（C 級・60 分）
 
-残り 6 スキルを順次導入。導入順は依存関係順:
+残り 5 スキルを順次導入。導入順は依存関係順:
 
-1. `retro` — 単独で動く
-2. `research-domains` — `research` に依存
-3. `feature-parity` — workspace folder に対象 repo がある時のみ有効
-4. `security-review` — git repo がある時のみ有効
-5. `verify-cognee` — Cognee MCP 必須
-6. `ingest-to-cognee` — Cognee MCP + Cowork 内蔵 `pdf` skill に依存
+1. `research-domains` — `research` に依存
+2. `feature-parity` — workspace folder に対象 repo がある時のみ有効
+3. `security-review` — git repo がある時のみ有効
+4. `verify-cognee` — Cognee MCP 必須
+5. `ingest-to-cognee` — Cognee MCP + Cowork 内蔵 `pdf` skill に依存
 
-`build-skills.sh` で zip 化してから Customize → Skills でアップロード（引数なしで全 9 スキルをまとめてビルドしても可）:
+`build-skills.sh` で zip 化してから Customize → Skills でアップロード（引数なしで全スキルをまとめてビルドしても可）:
 
 ```bash
 cd ~/ManagedProjects/setup/cookbooks/claude-code/cowork-migration
-./build-skills.sh retro research-domains feature-parity security-review verify-cognee ingest-to-cognee
+./build-skills.sh research-domains feature-parity security-review verify-cognee ingest-to-cognee
 ls -la zips-ready/*.zip
 ```
 
@@ -103,14 +102,14 @@ ls -la zips-ready/*.zip
 Claude Code にも同期したい場合:
 
 ```bash
-for skill in retro research-domains feature-parity security-review verify-cognee ingest-to-cognee; do
+for skill in research-domains feature-parity security-review verify-cognee ingest-to-cognee; do
   cp -r ~/ManagedProjects/setup/cookbooks/claude-code/cowork-migration/03-skills/$skill ~/.claude/skills/
 done
 ```
 
 ### 3.1 description フィールドの最終チェック
 
-Anthropic best practices いわく「description が skill 発火の鍵」。各 SKILL.md の `description` がユーザー発話のトリガー語（「retro」「audit」「ingest」「security review」など）を含んでいることを確認。本ドラフトでは含めて書いているが、ユーザーの実際の発話パターンに合わせて追加トリガーを足してよい。
+Anthropic best practices いわく「description が skill 発火の鍵」。各 SKILL.md の `description` がユーザー発話のトリガー語（「audit」「ingest」「security review」など）を含んでいることを確認。本ドラフトでは含めて書いているが、ユーザーの実際の発話パターンに合わせて追加トリガーを足してよい。
 
 ### 3.2 動作確認
 
@@ -118,7 +117,6 @@ Anthropic best practices いわく「description が skill 発火の鍵」。各
 
 | Skill | トリガー例 |
 |---|---|
-| retro | 「振り返りしましょう」 |
 | research-domains | 「四半期の best practices リサーチをして」 |
 | feature-parity | 「reference repo と比較して何が足りないか教えて」 |
 | security-review | 「最近の差分の security review をして」 |
@@ -209,6 +207,6 @@ Anthropic best practices の「Claude A / Claude B」方式を実践:
 
 - [ ] User preferences 貼り付け済み・新セッションで反映確認
 - [ ] writing / interview / research の 3 skill が発火することを確認
-- [ ] 残り 6 skill のうち少なくとも 3 つが発火することを確認
+- [ ] 残り 5 skill のうち少なくとも 3 つが発火することを確認
 - [ ] Project memory を 1 プロジェクト以上で配備
 - [ ] Cowork 組み込みスキルとの重複が無いか確認
