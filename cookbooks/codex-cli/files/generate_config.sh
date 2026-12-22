@@ -2,6 +2,9 @@
 # Generate codex config.toml from servers.yml
 # Usage: generate_config.sh <servers.yml> <output.toml>
 #
+# $MCP_HOST_LABEL (optional) is the host label matched against a server's
+# agent_cli_excluded_hosts.
+#
 # If ~/.codex/config-preamble.toml exists (or $CODEX_CONFIG_PREAMBLE points at a
 # file), its contents are prepended to the output — see PREAMBLE_FILE below.
 
@@ -176,6 +179,10 @@ fetch_ssm() {
     platforms=$(echo "$server" | jq -r '.platforms // empty')
     if [ -n "$platforms" ]; then
       # Skip platform-specific servers for now
+      continue
+    fi
+
+    if echo "$server" | jq -e --arg host "${MCP_HOST_LABEL:-}" '(.agent_cli_excluded_hosts // []) | index($host)' > /dev/null; then
       continue
     fi
 
