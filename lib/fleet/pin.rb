@@ -356,12 +356,15 @@ module ::Fleet
     end
 
     # A movable: false role keeps its holders: other roles still reach them by
-    # address or name until phase 7.
+    # address or name until phase 7. A cardinality "n" role that no machine held
+    # may get its first holders: nothing can reach a holder that did not exist.
+    # A cardinality "1" role may not, because others look up its one holder.
     def self.holder_problems(old_body, new_body, roles)
       idx = Resolver.role_index(roles)
       idx.keys.sort.select { |n| idx[n]["movable"] == false }.filter_map do |n|
         was = holder_keys(old_body, idx, n)
         now = holder_keys(new_body, idx, n)
+        next if was.empty? && idx[n]["cardinality"] == "n"
         "role #{n} is movable: false but its holders change (+#{(now - was).join(",")} -#{(was - now).join(",")})" unless was == now
       end
     end

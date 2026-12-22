@@ -506,6 +506,21 @@ FleetTest.check("T4-10 refuses a holder change of a movable: false role") do
     end
   end
 end
+FleetTest.check("T4-10 a cardinality n role gets its first holder, and then no second one") do
+  seat("pinned") do |s|
+    machines = Seat.machines
+    machines["host-l"]["roles"] << { "role" => "cos-ledger-client" }
+    s.bind(machines)
+    s.publish(8, machines)
+    result, changed = repin(s, 8)
+    next false unless passed(result, "wrote") && changed
+    s.commit(s.setup, "pin 8")
+    machines["host-g"]["roles"] << { "role" => "cos-ledger-client" }
+    s.bind(machines)
+    s.publish(9, machines)
+    keeps_pin(s, "role cos-ledger-client is movable: false but its holders change (+host-g -)", 9)
+  end
+end
 FleetTest.check("T4-10 refuses the loss of dev-workstation on a canary without --allow-seat-change") do
   seat("pinned") do |s|
     machines = Seat.machines
@@ -1337,6 +1352,9 @@ FleetTest.positive_controls(__FILE__, [
   ["when compare-shim itself fails", "take a failed compare-shim as equal", TOOL, "different.empty? ? [\"compare-shim failed: \#{err.lines.last.to_s.strip}\"] : different", "different"],
   ["refuses a holder change of a movable", "skip the holder rule", TOOL, "    problems += Fleet::Pin.holder_problems(previous[\"body\"], decoded[\"body\"], roles)\n", ""],
   ["refuses a holder change of a movable", "refuse only lost holders", LIB, "-\#{(was - now).join(\",\")})\" unless was == now", "-\#{(was - now).join(\",\")})\" unless (was - now).empty?"],
+  ["refuses a holder change of a movable", "let any unheld role get a holder", LIB, "next if was.empty? && idx[n][\"cardinality\"] == \"n\"", "next if was.empty?"],
+  ["gets its first holder, and then no second one", "refuse the first holder", LIB, "        next if was.empty? && idx[n][\"cardinality\"] == \"n\"\n", ""],
+  ["gets its first holder, and then no second one", "let a cardinality n role change its holders", LIB, "next if was.empty? && idx[n][\"cardinality\"] == \"n\"", "next if idx[n][\"cardinality\"] == \"n\""],
   ["refuses the loss of dev-workstation", "skip the seat rule", TOOL, "unless opts[:allow_seat_change]\n  end", "if false\n  end"],
   ["refuses the loss of dev-workstation", "ignore --allow-seat-change", TOOL, "unless opts[:allow_seat_change]\n  end", "\n  end"],
   ["a new schema needs no answer", "ask the orchestrator without a current pin", TOOL, "  if current\n    previous = fetch(opts, current", "  require_none(orchestrator_problems(body, roles, body[\"schema\"]))\n  if current\n    previous = fetch(opts, current"],
