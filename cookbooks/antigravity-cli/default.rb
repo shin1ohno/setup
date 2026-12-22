@@ -111,7 +111,7 @@ execute "generate and deploy antigravity mcp_config.json" do
       set -euo pipefail
       umask 077
       export PATH="#{home}/.local/share/mise/shims:$PATH"
-      bash #{generator_script} #{mcp_yaml_path} #{mcp_config_path} #{managed_names_path} #{temp_path}
+      MCP_HOST_LABEL=#{node.dig(:profile, :label)} bash #{generator_script} #{mcp_yaml_path} #{mcp_config_path} #{managed_names_path} #{temp_path}
       if ! cmp -s #{temp_path} #{mcp_config_path}; then
         install -m 600 #{temp_path} #{mcp_config_path}
       fi

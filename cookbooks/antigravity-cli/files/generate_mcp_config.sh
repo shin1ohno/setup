@@ -10,6 +10,9 @@
 # previous run managed but servers.yml no longer lists is dropped. The names this
 # run managed are written to <output.json>.managed-names for the caller to keep.
 #
+# A server whose agent_cli_excluded_hosts lists $MCP_HOST_LABEL is left out and
+# removed from the existing file, even when the managed-names file is missing.
+#
 # agy speaks stdio and Streamable HTTP (serverUrl) only; legacy SSE is not
 # supported, so:
 #   type http, transport http -> {serverUrl}
@@ -40,10 +43,17 @@ yaml_to_json() {
   fi
 }
 
-managed=$(yaml_to_json "$YAML_FILE" | jq --arg home "$HOME" '
+servers=$(yaml_to_json "$YAML_FILE")
+
+excluded=$(jq -c --arg host "${MCP_HOST_LABEL:-}" '
+  [(.mcp_servers // {}) | to_entries[] | select((.value.agent_cli_excluded_hosts // []) | index($host)) | .key]
+' <<< "$servers")
+
+managed=$(jq --arg home "$HOME" --argjson excluded "$excluded" '
   def expand: if type == "string" then gsub("\\$\\{HOME\\}"; $home) else . end;
   (.mcp_servers // {})
   | with_entries(select(.value.platforms == null))
+  | with_entries(select(.key as $k | $excluded | index($k) | not))
   | with_entries(
       .key as $name
       | if ([.value | .. | objects | select(has("ssm"))] | length) > 0 then
@@ -62,7 +72,7 @@ managed=$(yaml_to_json "$YAML_FILE" | jq --arg home "$HOME" '
             + (if ((.args // []) | length) > 0 then {args: (.args | map(expand))} else {} end)
             + (if ((.env // {}) | length) > 0 then {env: (.env | map_values(expand))} else {} end)
           end))
-')
+' <<< "$servers")
 
 existing='{}'
 if [ -f "$EXISTING_FILE" ]; then
@@ -79,6 +89,8 @@ previous='[]'
 if [ -f "$MANAGED_NAMES_FILE" ] && jq -e 'type == "array" and all(type == "string")' "$MANAGED_NAMES_FILE" > /dev/null 2>&1; then
   previous=$(cat "$MANAGED_NAMES_FILE")
 fi
+
+previous=$(jq -c --argjson excluded "$excluded" '. + $excluded' <<< "$previous")
 
 jq -n --argjson existing "$existing" --argjson managed "$managed" --argjson previous "$previous" '
   (if ($existing.mcpServers | type) == "object" then $existing.mcpServers else {} end) as $current

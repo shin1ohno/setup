@@ -149,8 +149,6 @@ Apple Reminders を open memory todo の surface（mirror）として同期す�
 
 ## ループ化
 
-**work ソースは sh1-cloud で無人実行**: `todo-collect.timer`（毎日 07:23 JST、work-repo overlay の `work-claude-todo` cookbook が配置）。Slack connector が headless から呼べることは 2026-08-17 に実測済み（claude 2.1.233 で `slack_search_public("is:saved")` が 2 連続でヒット）— 以前の「headless では connector が使えない」制約は無効。無人 run は 2 点だけ挙動が変わる: inferred を書き込まず `candidates.jsonl` に残す（承認者不在 — 処置は `/todo-approve` か承認面で）、到達できないソース（gws 401 / remind CLI 不在 / ai-memory 未登録）を `unswept` + 理由で明記する。runner は run log の RUN_TS、queue の meta.run、enum 契約、`remember` 呼び出し数（新規 + disposition）を検査する。
-
-**personal ソースは対話実行のまま**: Reminders mirror（Step 6）と ai-memory sink は air の remind CLI と個人 store に依存するので、その日最初の対話セッション冒頭で起動（`/morning-triage` と対で回すのが自然）。無人 run が積んだ候補は `/todo-approve` で処置する。
+**work ソースも personal ソースも手動実行**: timer や headless runner では回らない（以前の無人 runner は削除済みの sh1-cloud にあった）。その日最初の対話セッション冒頭で起動（`/morning-triage` と対で回すのが自然）。Reminders mirror（Step 6）と ai-memory sink は remind CLI と個人 store がある個人ホストで実行する。`candidates.jsonl` の候補は `/todo-approve` で処置する。本 skill の runner に関する記述（`ledger.md` の index 行、実行後の検査）は、手動実行では行われない。
 
 `/todo-reconcile`（週 1 の出口 = 棚卸し）とは独立 — collect は「入口」。

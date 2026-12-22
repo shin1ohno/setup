@@ -98,6 +98,4 @@ list モードはここで整形出力（store 別 → テーマ別、期日つ�
 
 ## ループ化
 
-**sh1-cloud で週次 LIVE 無人実行**: `todo-reconcile.timer`（月曜 08:13 JST、work-repo overlay の `work-claude-todo` cookbook が配置）。無人 run の書込境界は 2 点で通常の LIVE と異なる: (a) forget は 1 run 上限つき（既定 15 件）で機械的証拠のあるものだけ、(b) TODO.md はループ専有の worktree 内で commit までを skill が行い、**push と `gh pr create` は runner shell 側**が実行する（merge は誰もしない。runner は待ち PR の一覧を `prs.json` に書き、index 行も runner が書く）。ai-memory はこのホストに未登録なので個人 store は毎回「未列挙」。
-
-対話セッションからの手動起動（dry-run / list モード）はこれまでどおり。`/todo-collect`（毎日、外部ソースからの capture 収集）とは独立のループ — collect が「入口」、`/todo-approve` が「承認」、reconcile が「出口」。
+**週 1 回の手動実行**: timer や headless runner では回らない（以前の無人 runner は削除済みの sh1-cloud にあった）。対話セッションから起動する（dry-run / list モードも同じ）。TODO.md の変更は、そのセッションが「Step 4 — 適用」の手順（ブランチ → commit → PR）で出す。`ledger.md` の index 行と `prs.json` は runner が書いていたので、手動実行では更新されない。`/todo-collect`（毎日、外部ソースからの capture 収集）とは独立のループ — collect が「入口」、`/todo-approve` が「承認」、reconcile が「出口」。

@@ -156,6 +156,32 @@ assert_eq "S7 exit 0" 0 "$rc"
 assert_eq "S7 obsidian-mcp-tools absent" 'false' "$(q '.mcpServers | has("obsidian-mcp-tools")')"
 assert_eq "S7 no ssm reference in output" 0 "$(jq '[.. | objects | select(has("ssm"))] | length' "$OUT")"
 
+echo "== S8 agent_cli_excluded_hosts leaves the server out on that host only"
+EXCL_YAML="$T/excluded.yml"
+cat > "$EXCL_YAML" <<'EOF'
+mcp_servers:
+  personal:
+    type: http
+    transport: http
+    url: "https://example.test/personal/mcp"
+    agent_cli_excluded_hosts: [work-host]
+  shared:
+    type: http
+    transport: http
+    url: "https://example.test/shared/mcp"
+EOF
+printf '{"mcpServers": {"personal": {"serverUrl": "https://example.test/personal/mcp"}, "user-added": {"serverUrl": "https://user.test/mcp"}}}\n' > "$EXISTING"
+rc=$(MCP_HOST_LABEL=work-host run "$EXCL_YAML" "$EXISTING" "$NO_FILE")
+assert_eq "S8 exit 0" 0 "$rc"
+assert_eq "S8 excluded server removed without a names file, others kept" '["shared","user-added"]' "$(q '.mcpServers|keys')"
+assert_eq "S8 excluded server not recorded as managed" '["shared"]' "$(jq -c . "$OUT.managed-names" 2>/dev/null)"
+rc=$(MCP_HOST_LABEL=other-host run "$EXCL_YAML" "$NO_FILE" "$NO_FILE")
+assert_eq "S8 other host keeps it" '["personal","shared"]' "$(q '.mcpServers|keys')"
+rc=$(run "$HERE/../../mcp/files/servers.yml" "$NO_FILE" "$NO_FILE")
+assert_eq "S8 real servers.yml without a label keeps ai-memory" 'true' "$(q '.mcpServers | has("ai-memory")')"
+rc=$(MCP_HOST_LABEL=work-pro run "$HERE/../../mcp/files/servers.yml" "$NO_FILE" "$NO_FILE")
+assert_eq "S8 real servers.yml on work-pro drops ai-memory" 'false' "$(q '.mcpServers | has("ai-memory")')"
+
 echo "== C1 positive control: with the platform skip removed, a pinned server is written"
 PINNED_YAML="$T/pinned.yml"
 cat > "$PINNED_YAML" <<'EOF'

@@ -84,7 +84,7 @@ execute "generate and deploy codex config.toml" do
       set -euo pipefail
       umask 077
       export PATH="#{node[:setup][:home]}/.local/share/mise/shims:$PATH"
-      bash #{generator_script} #{mcp_yaml_path} #{temp_path}
+      MCP_HOST_LABEL=#{node.dig(:profile, :label)} bash #{generator_script} #{mcp_yaml_path} #{temp_path}
       install -m 600 #{temp_path} #{output_path}
       rm -f #{temp_path}
     '

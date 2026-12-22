@@ -48,6 +48,43 @@ policy_script = "'#{policy_generator.gsub("'", "'\"'\"'")}'"
 permission_policy = run_command("env -u CODEX_CONFIG_PREAMBLE HOME=#{policy_home} bash #{policy_script} --permission-policy").stdout
 project_trust = run_command("env -u CODEX_CONFIG_PREAMBLE HOME=#{policy_home} bash #{policy_script} --project-trust").stdout
 
+# A worker home does not read ~/.codex/config.toml, so a preamble that selects a
+# model provider (a work-host gateway) has to be carried over: the root
+# model_provider line and that provider's tables, nothing else from the preamble.
+# Read in Ruby, not through run_command: the tables can hold a bearer token and
+# run_command output reaches the debug log.
+preamble_path = "#{node[:setup][:home]}/.codex/config-preamble.toml"
+provider_root = ""
+provider_tables = ""
+preamble_present = File.exist?(preamble_path)
+if preamble_present
+  provider_id = nil
+  in_root = true
+  in_provider = false
+  File.read(preamble_path).each_line do |line|
+    line = "#{line.chomp}\n"
+    if line =~ /\A\s*\[/
+      in_root = false
+      header = line.match(/\A\s*\[\s*model_providers\s*\.\s*["']?([A-Za-z0-9_-]+)["']?\s*[.\]]/)
+      in_provider = !provider_id.nil? && !header.nil? && header[1] == provider_id
+    elsif in_root
+      selected = line.match(/\A\s*model_provider\s*=\s*["']([^"']+)["']/)
+      if selected
+        provider_id = selected[1]
+        provider_root += line
+      elsif line =~ /\A\s*model_providers\./
+        provider_root += line
+      end
+    end
+    provider_tables += line if in_provider
+  end
+end
+# mitamae prints a changed file's diff; keep it out of the log when either the
+# new or the deployed config carries provider settings.
+provider_secret = lambda do |path|
+  !(provider_root + provider_tables).empty? || (File.exist?(path) && File.read(path).include?("model_providers"))
+end
+
 directory codex_homes do
   owner node[:setup][:user]
   group node[:setup][:group]
@@ -91,10 +128,11 @@ profiles.each do |profile|
   file "#{home}/config.toml" do
     # Workers must not wait for an interactive update choice. The owner's
     # normal Codex home retains its own update policy.
-    content "check_for_update_on_startup = false\nproject_doc_max_bytes = 0\ncli_auth_credentials_store = \"file\"\n#{permission_policy}#{project_trust}"
+    content "check_for_update_on_startup = false\nproject_doc_max_bytes = 0\ncli_auth_credentials_store = \"file\"\n#{permission_policy}#{provider_root}#{project_trust}#{provider_tables}"
     owner node[:setup][:user]
     group node[:setup][:group]
     mode "600"
+    sensitive true if provider_secret.call("#{home}/config.toml")
   end
 
   # No force: without -f, ln -s does not replace an existing auth.json.
@@ -161,10 +199,11 @@ file "#{worker_home}/AGENTS.md" do
 end
 
 file "#{worker_home}/config.toml" do
-  content "check_for_update_on_startup = false\nproject_doc_max_bytes = 0\ncli_auth_credentials_store = \"file\"\n#{permission_policy}#{project_trust}"
+  content "check_for_update_on_startup = false\nproject_doc_max_bytes = 0\ncli_auth_credentials_store = \"file\"\n#{permission_policy}#{provider_root}#{project_trust}#{provider_tables}"
   owner node[:setup][:user]
   group node[:setup][:group]
   mode "600"
+  sensitive true if provider_secret.call("#{worker_home}/config.toml")
 end
 
 link "#{worker_home}/auth.json" do
