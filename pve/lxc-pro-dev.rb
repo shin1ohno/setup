@@ -33,7 +33,7 @@ include_recipe "../cookbooks/functions/default"
 
 fleet_legacy_entry(
   machine: "pro-dev",
-  roles: ["dev-workstation", "self-heal-loops", "memory-mirror-client"],
+  roles: ["dev-workstation", "self-heal-loops", "memory-mirror-client", "cos-ledger-client"],
   params: {
     # journald cap (cookbooks/lxc-mask-unsupported-units): this CT wrote up to
     # 31.6 MB/day of journal before #365 masked it, so the 128M default would
