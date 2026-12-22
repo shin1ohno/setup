@@ -50,7 +50,8 @@ HELP = <<~TEXT
         commit that changes only the lock hides nothing;
      6. scripts/render-inventory.sh renders exactly the same bytes from it;
      7. every managed machine resolves with the roles of this tree, no
-        movable: false role changes its holders, no machine with a hosts.json row
+        movable: false role changes its holders (a cardinality "n" role that no
+        machine held may get its first one), no machine with a hosts.json row
         changes its slice (bin/fleet-plan compare-shim), and no canary loses
         dev-workstation (--allow-seat-change accepts that one). The holder and
         seat rules compare with the pin before it; the first pin has none;
