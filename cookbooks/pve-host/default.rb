@@ -423,3 +423,10 @@ end
 # under the kernel's `auto` level they clock up and add heat. The cookbook
 # acts on amdgpu cards only, so it is inert on a PVE host without one.
 include_cookbook "amdgpu-dpm"
+
+# ------------------------------------------------------------------------
+# Power: boot again by itself after a mains outage
+# ------------------------------------------------------------------------
+# The host stayed off after the outages of 2026-11-09 and 2026-12-20 until
+# somebody started it (#1536). The cookbook acts on a C600/X79 chipset only.
+include_cookbook "ac-loss-power-on"
