@@ -1,6 +1,6 @@
 {
  "format": "fleet-pinned-roles",
- "inventory_sha256": "d456b9d6930f34e4da8dbcefdb58f36d2fb66adfeae4dc243cfc1f0d002dfc19",
+ "inventory_sha256": "50897dc7da857f10531566e292badbbd68465141789d120632a2b44f6addee42",
  "machines_by_kind": {
   "lxc": {
    "active": 18,
@@ -24,6 +24,13 @@
    }
   },
   "consent-app": {
+   "lxc": {
+    "active": 1,
+    "draining": 0,
+    "params": {}
+   }
+  },
+  "cos-ledger-client": {
    "lxc": {
     "active": 1,
     "draining": 0,
