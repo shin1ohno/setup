@@ -30,7 +30,7 @@
 | `skills/writing/templates/rfc.md` | **Bundle** | writing skill の template | `03-skills/writing/templates/` に同梱 |
 | `skills/interview/SKILL.md` | **Skill** ✅ | 要件定義インタビューは Cowork でも有効。AskUserQuestion を多用する設計が Cowork の対話モードと合致 | `03-skills/interview/SKILL.md` |
 | `skills/research/SKILL.md` | **Skill** ✅ | Cognee MCP は Cowork でも利用可（deferred tools にあり）。Mem0 は接続次第。Cowork 用に Mem0 frontmatter を optional 化 | `03-skills/research/SKILL.md` |
-| `skills/retro/SKILL.md` | **Skill** ✅（要改訂） | セッション振り返りは Cowork でも有用。ただし Claude Code の hook/CLAUDE.md/agents への落とし込みは preferences/Notion 等への提案へ書き換える | `03-skills/retro/SKILL.md` |
+| `skills/retro/SKILL.md` | **Skill** ✅（要改訂） | セッション振り返りは Cowork でも有用。ただし Claude Code の hook/CLAUDE.md/agents への落とし込みは preferences/Notion 等への提案へ書き換える | 削除済み |
 | `skills/research-domains/SKILL.md` | **Skill** ✅（簡略化） | 横断リサーチは価値あり。`domain-researcher` agent への依存を解き、本体に統合 | `03-skills/research-domains/SKILL.md` |
 | `skills/feature-parity/SKILL.md` | **Skill** ✅ | コードベース比較は workspace folder 上の repo に対して有効 | `03-skills/feature-parity/SKILL.md` |
 | `skills/security-review/SKILL.md` | **Skill** ✅ | git diff があれば動く。Cowork でも repo を扱える | `03-skills/security-review/SKILL.md` |

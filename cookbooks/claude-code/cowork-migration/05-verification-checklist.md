@@ -81,7 +81,6 @@
 | `cowork-migration/03-skills/writing/templates/rfc.md` | ✅ |
 | `cowork-migration/03-skills/interview/SKILL.md` | ✅ |
 | `cowork-migration/03-skills/research/SKILL.md` | ✅ |
-| `cowork-migration/03-skills/retro/SKILL.md` | ✅ |
 | `cowork-migration/03-skills/research-domains/SKILL.md` | ✅ |
 | `cowork-migration/03-skills/feature-parity/SKILL.md` | ✅ |
 | `cowork-migration/03-skills/security-review/SKILL.md` | ✅ |
