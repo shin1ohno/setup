@@ -12,8 +12,9 @@
 #    (DESKSTACK_CHECKOUT, CI checks out deskstack main) into a temporary HOME. The files the skill link
 #    serves must equal the DEPLOY list, byte for byte with `git show` of that commit. The real smoke test and
 #    the real post-switch conservation check run. The setup copy set aside by the first converge comes back
-#    with the revert branch's restore command. Until deskstack main carries skills/chief-of-staff/DEPLOY, the
-#    proposal (PROPOSED_DEPLOY) is committed on top of the checkout in a temporary repository (never pushed).
+#    with the revert branch's restore command.
+# The list is deskstack's skills/chief-of-staff/DEPLOY. setup keeps no copy of it, and a tree without it
+# fails every check that reads it.
 #
 # Run: DESKSTACK_CHECKOUT=<deskstack clone> bin/test-cos-distribution
 require "digest"
@@ -29,24 +30,6 @@ SKILL_RECIPE = File.join(COOKBOOK, "chief-of-staff-skill.rb")
 RELEASE_RECIPE = File.join(COOKBOOK, "deskstack-release.rb")
 COS = "skills/chief-of-staff"
 REQUIRED = %w[check cos-ledger-tests cos-ledger-conformance cos-placement-mutations].freeze
-
-# The proposed skills/chief-of-staff/DEPLOY, used while deskstack main has none: the 50 runtime files setup
-# deployed before S3 (the %w list of chief-of-staff-skill.rb at origin/main 3c98e2cd, controller decision on
-# question Q2). evals/ and scripts/test_* stay in the repository.
-PROPOSED_DEPLOY = %w[
-  SKILL.md agents/openai.yaml references/agy.md references/brief.md references/dispatch.md references/hc-route.md
-  references/herdr1-route.md references/ledger.md references/linear.md references/procedures.md
-  references/profiles.md references/remote.md references/report.md references/skills.md
-  references/supervision-handoff.md scripts/agy.py scripts/aws_creds.py scripts/cosl scripts/board.rb
-  scripts/brief.py scripts/inbox.py scripts/item_store.py scripts/lambda_handler.py scripts/ledger_client.py
-  scripts/ledger_conservation.py scripts/ledger_core.py scripts/ledger_export.py scripts/ledger_import.py
-  scripts/ledger_import_unknown.py scripts/ledger_model.py scripts/ledger_store.py scripts/ledger_store.rb
-  scripts/placement.py scripts/pr_gate.py scripts/prune.py scripts/quota.py scripts/reconcile-scan.py
-  scripts/remote_store.py scripts/m9_suites.py scripts/m9-suite-exemptions.json scripts/retire-worker.sh
-  scripts/sigv4.py scripts/cos_site.py scripts/skill_triggers.py scripts/sqlite_store.py scripts/takeover.py
-  scripts/tasks_impl.py scripts/tasks.py scripts/watch.py scripts/procid.py
-].map { |path| "#{COS}/#{path}" }.freeze
-
 
 $failures = []
 
@@ -252,6 +235,12 @@ def tree_files(dir)
   Dir.glob("**/*", File::FNM_DOTMATCH, base: dir).select { |path| File.file?(File.join(dir, path)) }.sort
 end
 
+# The files the release serves, as listed in the DEPLOY file of the skill directory `skill`.
+def deploy_list(skill)
+  deploy_file = File.join(skill, "DEPLOY")
+  expect(File.file?(deploy_file), "#{COS}/DEPLOY is missing from #{File.expand_path('../..', skill)}")
+  File.read(deploy_file).lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
+end
 
 checkout = ENV["DESKSTACK_CHECKOUT"] || (ENV["COS_SKILL_DIR"] && File.expand_path("../..", ENV["COS_SKILL_DIR"]))
 check("the deployed set equals the DEPLOY list of a real deskstack tree, byte for byte") do
@@ -260,17 +249,10 @@ check("the deployed set equals the DEPLOY list of a real deskstack tree, byte fo
     origin = File.join(tmp, "origin.git")
     work = File.join(tmp, "work")
     run!("git", "clone", "--quiet", "--no-hardlinks", checkout, work, env: GIT_ENV)
-    deploy_file = File.join(work, COS, "DEPLOY")
-    proposal = !File.exist?(deploy_file)
-    if proposal
-      File.write(deploy_file, "#{PROPOSED_DEPLOY.join("\n")}\n")
-      git(work, "add", "#{COS}/DEPLOY")
-      git(work, "commit", "--quiet", "-m", "proposed DEPLOY (test only, never pushed)")
-    end
+    listed = deploy_list(File.join(work, COS))
     sha = git(work, "rev-parse", "HEAD")
     run!("git", "init", "--quiet", "--bare", origin, env: GIT_ENV)
     git(work, "push", "--quiet", origin, "HEAD:refs/heads/main")
-    listed = File.read(deploy_file).lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
 
     checks = File.join(tmp, "checks")
     FileUtils.mkdir_p(checks)
@@ -330,7 +312,7 @@ check("the deployed set equals the DEPLOY list of a real deskstack tree, byte fo
     aside = Dir.glob("#{setup_copy}.setup-*")
     expect(aside.size == 1 && File.read(File.join(aside[0], "scripts/marker")) == "setup copy\n",
            "the setup copy was not set aside: #{aside}")
-    puts "     #{listed.size} files of #{sha[0, 12]}#{proposal ? ' (proposed DEPLOY)' : ''}; post-switch check passed"
+    puts "     #{listed.size} files of #{sha[0, 12]}; post-switch check passed"
 
     # Rollback on one host (plan-v2 S3 live check, rehearsed here): a newer main deploys, the hold file
     # brings the previous release back, and removing the hold file returns to main.
@@ -369,13 +351,7 @@ end
 check("every reference the deployed documents link to is deployed") do
   expect(checkout && File.directory?(File.join(checkout.to_s, COS)), "set DESKSTACK_CHECKOUT to a deskstack clone")
   skill = File.join(checkout, COS)
-  deploy_file = File.join(skill, "DEPLOY")
-  listed = if File.exist?(deploy_file)
-    File.read(deploy_file).lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
-  else
-    PROPOSED_DEPLOY
-  end
-  relative = listed.map { |path| path.delete_prefix("#{COS}/") }
+  relative = deploy_list(skill).map { |path| path.delete_prefix("#{COS}/") }
   docs = relative.select { |path| path == "SKILL.md" || path.start_with?("references/") }
   docs.each do |doc|
     File.read(File.join(skill, doc)).scan(%r{references/[A-Za-z0-9._-]+\.md}).uniq.each do |ref|
@@ -392,13 +368,7 @@ end
 check("every sibling module a deployed script imports is deployed") do
   expect(checkout && File.directory?(File.join(checkout.to_s, COS)), "set DESKSTACK_CHECKOUT to a deskstack clone")
   skill = File.join(checkout, COS)
-  deploy_file = File.join(skill, "DEPLOY")
-  listed = if File.exist?(deploy_file)
-    File.read(deploy_file).lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
-  else
-    PROPOSED_DEPLOY
-  end
-  relative = listed.map { |path| path.delete_prefix("#{COS}/") }
+  relative = deploy_list(skill).map { |path| path.delete_prefix("#{COS}/") }
   siblings = Dir.glob("scripts/*.py", base: skill).map { |path| File.basename(path, ".py") }
   relative.select { |path| path.start_with?("scripts/") && path.end_with?(".py") }.each do |script|
     next unless File.file?(File.join(skill, script)) # a listed file the tree lacks fails the deploy check above
