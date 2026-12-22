@@ -26,7 +26,12 @@ mv_tool=~/.agents/skills/chief-of-staff/scripts/ledger_move.py
 ## Confirm the first half
 
 The second half needs the converge of this setup change and a deskstack release
-that has `ledger_move.py` (deskstack main `845e65f` or later).
+whose `skills/chief-of-staff/DEPLOY` lists `ledger_move.py`. That is deskstack
+main at or after PR 22, "deploy: ship ledger_move.py and check DEPLOY against
+the tree". Releases from `845e65f` up to that PR have the file in the tree but
+do not deploy it. On the host, the release is new enough when
+`~/.agents/skills/chief-of-staff/scripts/ledger_move.py` exists. Step 3 checks
+it.
 
 1. Check the alias. The output must be `../chief-of-staff`.
 
