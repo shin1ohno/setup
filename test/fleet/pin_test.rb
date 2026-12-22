@@ -506,19 +506,50 @@ FleetTest.check("T4-10 refuses a holder change of a movable: false role") do
     end
   end
 end
-FleetTest.check("T4-10 a cardinality n role gets its first holder, and then no second one") do
+# Owner decision 2026-12-22: the first assignment of a role, and nothing else,
+# is an accepted holder change of a movable: false role. Holders before, holders
+# after, accepted.
+FIRST_HOLDER = {
+  "first holder" => [[], %w[host-l], true],
+  "no change" => [%w[host-l], %w[host-l], true],
+  "two first holders at once" => [[], %w[host-g host-l], false],
+  "a second holder" => [%w[host-l], %w[host-g host-l], false],
+  "a third holder" => [%w[host-g host-l], %w[host-g host-k host-l], false],
+  "a swap" => [%w[host-l], %w[host-g], false],
+  "a removal" => [%w[host-l], [], false],
+  "a removal of one of two" => [%w[host-g host-l], %w[host-l], false],
+}.freeze
+def held_by(role, keys)
+  machines = Seat.machines
+  keys.each { |k| machines[k]["roles"] << { "role" => role } }
+  { "machines" => machines }
+end
+FIRST_HOLDER.each do |what, (was, now, accepted)|
+  FleetTest.check("T4-10 holder rule, cardinality n: #{what} is #{accepted ? "accepted" : "refused"}") do
+    problems = Fleet::Pin.holder_problems(held_by("cos-ledger-client", was), held_by("cos-ledger-client", now), FleetTest.roles)
+    want = accepted ? [] : ["role cos-ledger-client is movable: false but its holders change (+#{(now - was).join(",")} -#{(was - now).join(",")})"]
+    problems == want || show(problems.join("\n"))
+  end
+end
+FleetTest.check("T4-10 holder rule, cardinality 1: a first holder is refused") do
+  problems = Fleet::Pin.holder_problems(held_by("kibana", []), held_by("kibana", %w[host-l]), FleetTest.roles)
+  problems == ["role kibana is movable: false but its holders change (+host-l -)"] || show(problems.join("\n"))
+end
+FleetTest.check("T4-10 the tool pins a first holder, then refuses a second one, a swap and a removal") do
   seat("pinned") do |s|
-    machines = Seat.machines
-    machines["host-l"]["roles"] << { "role" => "cos-ledger-client" }
-    s.bind(machines)
-    s.publish(8, machines)
+    publish = lambda do |version, keys|
+      machines = held_by("cos-ledger-client", keys)["machines"]
+      s.bind(machines)
+      s.publish(version, machines)
+    end
+    publish.call(8, %w[host-l])
     result, changed = repin(s, 8)
     next false unless passed(result, "wrote") && changed
     s.commit(s.setup, "pin 8")
-    machines["host-g"]["roles"] << { "role" => "cos-ledger-client" }
-    s.bind(machines)
-    s.publish(9, machines)
-    keeps_pin(s, "role cos-ledger-client is movable: false but its holders change (+host-g -)", 9)
+    [%w[host-g host-l], %w[host-g], []].each.with_index(9).all? do |keys, version|
+      publish.call(version, keys)
+      keeps_pin(s, "role cos-ledger-client is movable: false but its holders change", version)
+    end
   end
 end
 FleetTest.check("T4-10 refuses the loss of dev-workstation on a canary without --allow-seat-change") do
@@ -1352,9 +1383,10 @@ FleetTest.positive_controls(__FILE__, [
   ["when compare-shim itself fails", "take a failed compare-shim as equal", TOOL, "different.empty? ? [\"compare-shim failed: \#{err.lines.last.to_s.strip}\"] : different", "different"],
   ["refuses a holder change of a movable", "skip the holder rule", TOOL, "    problems += Fleet::Pin.holder_problems(previous[\"body\"], decoded[\"body\"], roles)\n", ""],
   ["refuses a holder change of a movable", "refuse only lost holders", LIB, "-\#{(was - now).join(\",\")})\" unless was == now", "-\#{(was - now).join(\",\")})\" unless (was - now).empty?"],
-  ["refuses a holder change of a movable", "let any unheld role get a holder", LIB, "next if was.empty? && idx[n][\"cardinality\"] == \"n\"", "next if was.empty?"],
-  ["gets its first holder, and then no second one", "refuse the first holder", LIB, "        next if was.empty? && idx[n][\"cardinality\"] == \"n\"\n", ""],
-  ["gets its first holder, and then no second one", "let a cardinality n role change its holders", LIB, "next if was.empty? && idx[n][\"cardinality\"] == \"n\"", "next if idx[n][\"cardinality\"] == \"n\""],
+  ["cardinality 1: a first holder", "let any unheld role get a holder", LIB, "next if was.empty? && now.size == 1 && idx[n][\"cardinality\"] == \"n\"", "next if was.empty? && now.size == 1"],
+  ["first holder is accepted", "refuse the first holder", LIB, "        next if was.empty? && now.size == 1 && idx[n][\"cardinality\"] == \"n\"\n", ""],
+  ["two first holders at once", "let several first holders in", LIB, "next if was.empty? && now.size == 1 && idx[n][\"cardinality\"] == \"n\"", "next if was.empty? && idx[n][\"cardinality\"] == \"n\""],
+  ["a swap is refused", "let a held role move to one machine", LIB, "next if was.empty? && now.size == 1 && idx[n][\"cardinality\"] == \"n\"", "next if now.size == 1 && idx[n][\"cardinality\"] == \"n\""],
   ["refuses the loss of dev-workstation", "skip the seat rule", TOOL, "unless opts[:allow_seat_change]\n  end", "if false\n  end"],
   ["refuses the loss of dev-workstation", "ignore --allow-seat-change", TOOL, "unless opts[:allow_seat_change]\n  end", "\n  end"],
   ["a new schema needs no answer", "ask the orchestrator without a current pin", TOOL, "  if current\n    previous = fetch(opts, current", "  require_none(orchestrator_problems(body, roles, body[\"schema\"]))\n  if current\n    previous = fetch(opts, current"],
