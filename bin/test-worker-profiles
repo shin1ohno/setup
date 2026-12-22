@@ -127,9 +127,14 @@ class Capture
     def resource.content(value); @content = value; end
     def resource.owner(*); end
     def resource.group(*); end
-    def resource.mode(*); end
+    def resource.mode(value); @mode = value; end
+    def resource.sensitive(value); @sensitive = value; end
     resource.instance_eval(&block)
-    @configs[path] = resource.instance_variable_get(:@content) if path.end_with?("/config.toml")
+    return unless path.end_with?("/config.toml")
+    @configs[path] = resource.instance_variable_get(:@content)
+    abort "#{path} mode is not 600" unless resource.instance_variable_get(:@mode) == "600"
+    secret = @configs[path].include?("model_providers")
+    abort "#{path} sensitive does not match its content" unless !!resource.instance_variable_get(:@sensitive) == secret
   end
 end
 capture = Capture.new(ARGV[0])
@@ -167,6 +172,34 @@ puts JSON.generate(capture.configs)
                 self.assertIs(actual["check_for_update_on_startup"], False)
                 self.assertEqual(actual["project_doc_max_bytes"], 0)
                 self.assertEqual(actual["cli_auth_credentials_store"], "file")
+                self.assertNotIn("model_provider", actual)
+                self.assertNotIn("model_providers", actual)
+
+        (home / ".codex/config-preamble.toml").write_text(
+            '''model_provider = "gateway" # selected
+model = "fixture-model"
+[model_providers.other]
+http_headers = { Authorization = "Bearer unused-fixture" }
+[model_providers.gateway]
+name = "Gateway"
+base_url = "https://gateway.test/v1"
+http_headers = { Authorization = "Bearer fixture" }
+[model_providers.gateway.query_params]
+version = "1"
+[mcp_servers.extra]
+command = "extra"
+''')
+        configs = json.loads(subprocess.check_output(
+            [ruby, str(capture_only_recipe_evaluator), str(home), str(recipe)], env=env, text=True))
+        self.assertEqual(len(configs), 5)
+        for config in configs.values():
+            actual = tomllib.loads(config)
+            self.assertEqual(actual["model_provider"], "gateway")
+            self.assertEqual(actual["model_providers"], {"gateway": {
+                "name": "Gateway", "base_url": "https://gateway.test/v1",
+                "http_headers": {"Authorization": "Bearer fixture"}, "query_params": {"version": "1"}}})
+            self.assertNotIn("model", actual)
+            self.assertNotIn("mcp_servers", actual)
 
     def test_byte_guard_checks_exact_artifact_including_multibyte_text(self):
         file = self.root / "AGENTS.md"
