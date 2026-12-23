@@ -136,18 +136,18 @@ end
 
 tool = "bin/fleet-plan"
 FleetTest.positive_controls(__FILE__, [
-  ["compare nothing", tool, "machines[label] && machines[label][\"ip\"] == rows[label][\"ip\"]", "true"],
-  ["accept a node the inventory lacks", tool, "machines[label] && machines[label][\"ip\"] == rows[label][\"ip\"]",
+  ["another address of es-0", "compare nothing", tool, "machines[label] && machines[label][\"ip\"] == rows[label][\"ip\"]", "true"],
+  ["a node the inventory lacks", "accept a node the inventory lacks", tool, "machines[label] && machines[label][\"ip\"] == rows[label][\"ip\"]",
    "machines[label].nil? || machines[label][\"ip\"] == rows[label][\"ip\"]"],
-  ["print a difference and exit 0", tool, "in cookbooks/host-profile differ from the inventory\"\n      exit 1\n",
+  ["another address of es-0", "print a difference and exit 0", tool, "in cookbooks/host-profile differ from the inventory\"\n      exit 1\n",
    "in cookbooks/host-profile differ from the inventory\"\n"],
-  ["accept a table without an ip", tool, "with the last one\" if rows.empty?", "with the last one\" if false"],
-  ["no default source", tool, "opts[:pinned] = true if sources.empty?", "abort parser.banner if sources.empty?"],
-  ["accept two sources", tool, "when \"table\", *SCRAPE_COMMANDS\n  abort parser.banner if sources.size > 1\n", "when \"table\", *SCRAPE_COMMANDS\n"],
-  ["ignore --push-set beside an inventory", tool, "  abort parser.banner if opts[:push_set_given] && !opts[:registry] && !opts[:ssm]\n", ""],
-  ["refuse --push-set beside the registry", tool, "if opts[:push_set_given] && !opts[:registry] && !opts[:ssm]", "if opts[:push_set_given]"],
-  ["let ssm-validation read the registry", ".github/workflows/ssm-validation.yml", "check-scrape --pinned", "check-scrape --ssm"],
-  ["drop the check-identity step", ".github/workflows/ssm-validation.yml", "        ruby bin/fleet-plan check-identity --pinned\n", "        true\n"],
-  ["read the alert and config files in the caller's locale", tool, "Encoding.default_external = Encoding::UTF_8\n", ""],
-])
+  ["a table without any ip is refused", "accept a table without an ip", tool, "with the last one\" if rows.empty?", "with the last one\" if false"],
+  ["without a source, targets reads", "no default source", tool, "opts[:pinned] = true if sources.empty?", "abort parser.banner if sources.empty?"],
+  ["two sources are a usage error", "accept two sources", tool, "when \"table\", *SCRAPE_COMMANDS\n  abort parser.banner if sources.size > 1\n", "when \"table\", *SCRAPE_COMMANDS\n"],
+  ["--push-set beside an inventory", "ignore --push-set beside an inventory", tool, "  abort parser.banner if opts[:push_set_given] && !opts[:registry] && !opts[:ssm]\n", ""],
+  ["--push-set still goes with", "refuse --push-set beside the registry", tool, "if opts[:push_set_given] && !opts[:registry] && !opts[:ssm]", "if opts[:push_set_given]"],
+  ["ssm-validation runs check-scrape", "let ssm-validation read the registry", ".github/workflows/ssm-validation.yml", "check-scrape --pinned", "check-scrape --ssm"],
+  ["ssm-validation runs check-scrape", "drop the check-identity step", ".github/workflows/ssm-validation.yml", "        ruby bin/fleet-plan check-identity --pinned\n", "        true\n"],
+  ["whatever the caller's locale", "read the alert and config files in the caller's locale", tool, "Encoding.default_external = Encoding::UTF_8\n", ""],
+], focus: true)
 FleetTest.finish

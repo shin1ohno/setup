@@ -52,6 +52,7 @@ RTX_USER_PARAM="${RTX_USER_PARAM:-/rtx-routers/hnd/sftp/username}"
 RTX_ADMIN_PARAM="${RTX_ADMIN_PARAM:-/rtx-routers/hnd/admin_password}"
 RTX_SAVED_CONFIG="${RTX_SAVED_CONFIG:-/system/config0}"
 RTX_STEP_TIMEOUT="${RTX_STEP_TIMEOUT:-20}"
+RTX_READ_WAIT="${RTX_READ_WAIT:-0.5}" # how long one read waits for more output; the tests shorten it
 RTX_SAVE_TIMEOUT="${RTX_SAVE_TIMEOUT:-60}"
 KNOWN_HOSTS="${KNOWN_HOSTS:-/etc/mac-block-tracker/known_hosts}"
 SCAN_PREFIX="${SCAN_PREFIX:-192.168.1}"
@@ -269,7 +270,7 @@ rtx_expect() {
   while ((SECONDS - start < limit)); do
     [[ -n "${RTX[0]:-}" ]] || return 1
     chunk="" rc=0
-    IFS= read -r -t 0.5 -N 4096 -u "${RTX[0]}" chunk || rc=$?
+    IFS= read -r -t "$RTX_READ_WAIT" -N 4096 -u "${RTX[0]}" chunk || rc=$?
     RTX_LAST+=${chunk//$'\r'/}
     [[ "$RTX_LAST" =~ $re ]] && return 0
     ((rc == 0 || rc > 128)) || return 1 # EOF: the session ended

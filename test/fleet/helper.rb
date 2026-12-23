@@ -27,7 +27,7 @@ module FleetTest
               cookbooks/lxc-monitoring cookbooks/functions cookbooks/host-profile cookbooks/gate-report
               cookbooks/apt-upgrades cookbooks/auto-mitamae-orchestrator/files/hosts.json
               config/host-policy.json cookbooks/ssh-keys/files/aws-config.json .github/workflows/test-setup.yml
-              .github/workflows/ssm-validation.yml
+              .github/workflows/ssm-validation.yml .github/workflows/supply-chain.yml
               cookbooks/claude-code/files/skills/self-heal-resolve/SKILL.md
               docs/pve-role-placement.md].freeze
   @failed = []

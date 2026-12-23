@@ -74,7 +74,7 @@ A workflow written by a generator is fixed at the generator and regenerated, nev
 ## lint
 ## Lint in CI: zizmor + actionlint
 
-Copy setup's `.github/workflows/supply-chain.yml`: `push` and `pull_request` with no path filter and no `if:`, zizmor with an exact `version:` (raised by hand; Dependabot does not bump it) and `online-audits: true`, and actionlint by digest. Its comments give the reason for each input.
+Copy the zizmor and actionlint steps of setup's `.github/workflows/supply-chain.yml` (its Ruby steps are setup's own): `push` and `pull_request` with no path filter and no `if:`, zizmor with an exact `version:` (raised by hand; Dependabot does not bump it) and `online-audits: true`, and actionlint by digest. Its comments give the reason for each input.
 
 - Negative control before relying on the job: push an unpinned `uses:` on a scratch branch and confirm the job fails.
 - Run both locally before pushing: `mise x aqua:zizmorcore/zizmor -- zizmor .github/workflows` and `mise x aqua:rhysd/actionlint -- actionlint`.

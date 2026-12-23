@@ -13,7 +13,7 @@ N=0
 new_ws() { N=$((N+1)); WS="$D/ws$N"; mkdir "$WS"; }
 
 python3 - "$DOC" "$D" <<'WATCH'
-import json, os, pathlib, re, shutil, subprocess, sys, threading, time
+import concurrent.futures, itertools, json, os, pathlib, re, shutil, subprocess, sys, threading, time
 source, directory = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 bin_dir = directory/'watch-bin'; bin_dir.mkdir()
 fake = r"""#!/usr/bin/env python3
@@ -54,12 +54,10 @@ for route, path in [('herdr1',source), ('hc',source.with_name('hc-route.md'))]:
     # Only the outer time and idle sampling clock are accelerated in fixtures.
     blocks[route]=block.replace('SECONDS+600','SECONDS+3').replace('SECONDS+30','SECONDS+1')
 failures=[]
-sequence=0
+sequence=itertools.count(1)
 message='1-1732345678901234567-0123456789abcdef.json'
 def run(route, status='idle', initial=None, arrival=None, expect='timeout', reuse=None):
-    global sequence
-    sequence+=1
-    root=reuse or directory/('watch-'+str(sequence)); root.mkdir(exist_ok=True)
+    root=reuse or directory/('watch-'+str(next(sequence))); root.mkdir(exist_ok=True)
     (root/'status').write_text(status)
     script=root/'loop.sh'
     script.write_text(blocks[route].replace('SECONDS+3','SECONDS+5') if expect=='idle' else blocks[route])
@@ -94,6 +92,14 @@ def junk(root):
     (root/'inbox').mkdir(); (root/'inbox'/'notes.json').write_text('{}')
     (root/'inbox'/'2-3-0123456789abcdef.json').symlink_to(root/'status')
     os.mkfifo(root/'inbox'/'3-4-0123456789abcdef.json')
+def rearm(route):
+    root=run(route,initial=inbox,expect='inbox')
+    (root/'inbox'/'read').mkdir(); (root/'inbox'/message).rename(root/'inbox'/'read'/message)
+    run(route,status='working',expect='timeout',reuse=root)
+    run(route,arrival=envelope,expect='envelope',reuse=root)
+# Each case waits in a directory of its own, so four run at a time.
+pool=concurrent.futures.ThreadPoolExecutor(4)
+started=[]
 for route in blocks:
     cases=[('present envelope',dict(initial=envelope,expect='envelope')),
            ('idle envelope arrival',dict(arrival=envelope,expect='envelope')),
@@ -107,19 +113,13 @@ for route in blocks:
            ('junk/fifo/symlink',dict(status='working',initial=junk)),
            ('envelope priority',dict(initial=lambda root:(inbox(root),envelope(root)),expect='envelope'))]
     if route=='hc': cases.append(('reported error',dict(status='error',expect='error')))
-    for label, kwargs in cases:
-        try:
-            run(route, **kwargs); print('ok  ',route,label)
-        except AssertionError as error:
-            failures.append((route,label,str(error))); print('FAIL',route,label,str(error))
+    started+=[(route,label,pool.submit(run,route,**kwargs)) for label, kwargs in cases]
+    started.append((route,'ack and rearm',pool.submit(rearm,route)))
+for route, label, case in started:
     try:
-        root=run(route,initial=inbox,expect='inbox')
-        (root/'inbox'/'read').mkdir(); (root/'inbox'/message).rename(root/'inbox'/'read'/message)
-        run(route,status='working',expect='timeout',reuse=root)
-        run(route,arrival=envelope,expect='envelope',reuse=root)
-        print('ok  ',route,'ack and rearm')
+        case.result(); print('ok  ',route,label)
     except AssertionError as error:
-        failures.append((route,'rearm',str(error))); print('FAIL',route,'rearm',str(error))
+        failures.append((route,label,str(error))); print('FAIL',route,label,str(error))
 assert not failures, failures
 WATCH
 check "both file-aware watch receivers" $?
@@ -228,10 +228,10 @@ new_ws; echo timeout > "$WS/start-err"; touch "$WS/named"; printf '%s\n' working
 start "$D/start.sh" "another start error is not retried" 0 working 0
 [ "$(starts)" = 1 ]; check "only agent_pane_busy is retried" $? "starts=$(starts)"
 
-sed 's/agent_pane_busy/never_matches/' "$D/start.sh" > "$D/start-mut.sh"
-new_ws; echo 1 > "$WS/busy"; : > "$WS/waits"
-[ "$(WS=$WS s=t worker=cx pane=w1:pB kind=codex model=m effort=low launch_prompt=go TMPDIR=$WS PATH="$D/cbin:$PATH" timeout 20 bash "$D/start-mut.sh" >/dev/null 2>&1; echo $?)" != 0 ]
-check "without the busy retry the start fails" $?
+# The same receiver answers as in "agent_pane_busy once" above, which starts.
+sed 's/agent_pane_busy/never_matches/' "$D/start-short.sh" > "$D/start-mut.sh"
+new_ws; echo 1 > "$WS/busy"; printf '%s\n' working > "$WS/waits"
+start "$D/start-mut.sh" "without the busy retry the start fails" 1 - 3
 
 # --- agy watch and the scan-before-quota failure path (plan W01/W06) -----------
 # The Python tests extract the same document's blocks and run them against fakes.
