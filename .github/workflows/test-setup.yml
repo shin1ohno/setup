@@ -644,6 +644,16 @@ jobs:
         # hostname stand-in. Ends with positive controls.
         bash test/fleet/fleet_self_test.sh
 
+    - name: ac-loss-power-on script scenarios
+      run: |
+        # cookbooks/ac-loss-power-on/files/ac-loss-power-on.sh against a fake
+        # sysfs tree and setpci: only bit 0 changes, idempotence, rollback, a
+        # write that does not stick, unreadable config space and any device but
+        # the C600/X79 LPC bridge refused; then the recipe in a dry run.
+        set -euo pipefail
+        bash cookbooks/ac-loss-power-on/test/test-ac-loss-power-on.sh
+        COOKBOOK=ac-loss-power-on ./bin/mitamae local test-cookbook.rb --dry-run > /dev/null
+
     - name: amdgpu-dpm script scenarios and udev rule verification
       run: |
         # cookbooks/amdgpu-dpm/files/amdgpu-dpm.sh against a fake sysfs tree
