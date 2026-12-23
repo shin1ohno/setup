@@ -3,6 +3,7 @@ from pathlib import Path
 import importlib.util
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import unittest
@@ -60,8 +61,14 @@ class PolicyTest(unittest.TestCase):
         skill = (cos_skill / 'SKILL.md').read_text()
         for text in ('Do not investigate the task repository,', 'or implement the task before a worker receives the brief.', 'start\na fresh agent', 'never reuse a previous worker', 'Controller review after delivery remains allowed'):
             self.assertIn(text, skill)
-        ledger = (cos_skill / 'references/ledger.md').read_text()
-        self.assertIn('Unless the user requests a new agent or separate pane', ledger)
+        ledger = ' '.join((cos_skill / 'references/ledger.md').read_text().split())
+        fresh = 'When the user explicitly requests a new agent or separate pane, create the task with `new --fresh-worker`'
+        reuse = 'for a correction to the same settled worker, pass `--reuse-agent`'
+        self.assertIn(fresh, ledger)
+        self.assertIn(reuse, ledger)
+        self.assertLess(ledger.index(fresh), ledger.index(reuse), 'reuse is the case left after an explicit request')
+        self.assertRegex(ledger, '(Otherwise|Unless the user requests a new agent or separate pane), ' + re.escape(reuse))
+
     def test_local_reference_is_deployed(self):
         recipe = (root / 'cookbooks/herdr/agent-skill.rb').read_text()
         self.assertIn('remote_file "#{skill_dir}/local-reference.md"', recipe)
