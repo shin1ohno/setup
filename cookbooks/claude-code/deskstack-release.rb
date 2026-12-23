@@ -18,7 +18,8 @@
 # Workers read pstack by path in ~/.agents/pstack, not in the release: `current` can switch while a worker
 # runs, and old releases are pruned, but a brief names one pstack version for its whole attempt. A version
 # directory never changes and goes only when the tree's VENDOR.md says `Retired: <version>`. The pstack DEPLOY
-# list is optional, so a hold on a commit from before deskstack vendored pstack still deploys.
+# list is optional, so a hold on a commit from before deskstack vendored pstack still deploys. A release that
+# this program built before it knew pstack gets the missing files added in place.
 #
 # node[:deskstack][:hold] pins every host that converges with it. node[:deskstack][:release] = false is
 # the revert branch: the recipe removes the links and renames the newest <dest>.setup-<date> back, so the
@@ -252,6 +253,14 @@ def remove_tree(top):
     shutil.rmtree(top)
 
 
+def write_synced(path, data):
+    """Create path with data on disk, so the rename that publishes it never exposes a short file."""
+    with open(path, "xb") as out:
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+
+
 def build(state, sha, paths):
     """Extract exactly the listed files of sha into releases/<sha>.tmp and return that directory."""
     staging = state.release(sha) + ".tmp"
@@ -269,8 +278,7 @@ def build(state, sha, paths):
             seen.add(name)
             target = os.path.join(staging, name)
             os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target, "xb") as out:
-                out.write(tar.extractfile(member).read())
+            write_synced(target, tar.extractfile(member).read())
     missing = wanted - seen
     if missing:
         raise Refused(f"DEPLOY lists files that {sha[:12]} lacks: {sorted(missing)[:5]}")
@@ -278,11 +286,17 @@ def build(state, sha, paths):
     return staging
 
 
+def pstack_paths(state, sha, pstack):
+    """The files of the optional pstack DEPLOY list of sha; none when the commit has no such list."""
+    listing = f"{pstack}/DEPLOY"
+    return deploy_paths(state, sha, [listing]) if git(state, "ls-tree", sha, "--", listing) else []
+
+
 def prepare(state, sha, args):
     """Plan 5.1 steps 3.3 and 3.4: build the release of sha and smoke-test it before it can be current."""
     paths = deploy_paths(state, sha, args.deploy_list)
-    if args.pstack and git(state, "ls-tree", sha, "--", f"{args.pstack}/DEPLOY"):
-        paths += deploy_paths(state, sha, [f"{args.pstack}/DEPLOY"])
+    if args.pstack:
+        paths += pstack_paths(state, sha, args.pstack)
     staging = build(state, sha, paths)
     smoke(staging, args.site_dir, args.ruby, args.step_timeout)
     os.rename(staging, state.release(sha))
@@ -505,15 +519,15 @@ def place_pstack(home, source):
     os.makedirs(root, exist_ok=True)
     if os.path.lexists(target):
         if os.path.islink(target) or not os.path.isdir(target) or read_files(target) != documents:
-            raise Refused(f"{target} exists with other content; it and CURRENT stay")
+            raise Refused(f"{target} exists with other content; it and CURRENT stay. To recover, move that "
+                          "directory out of ~/.agents/pstack and converge again")
     else:
         staging = target + ".tmp"
         remove_tree(staging)
         for path, data in documents.items():
             copy = os.path.join(staging, path)
             os.makedirs(os.path.dirname(copy), exist_ok=True)
-            with open(copy, "xb") as out:
-                out.write(data)
+            write_synced(copy, data)
         if read_files(staging) != documents:
             raise Refused(f"the copy of {version} differs from the release")
         os.rename(staging, target)
@@ -523,8 +537,8 @@ def place_pstack(home, source):
     except FileNotFoundError:
         serving = None
     if serving != f"{version}\n".encode():
-        with open(current + ".tmp", "w") as handle:
-            handle.write(f"{version}\n")
+        remove_tree(current + ".tmp")
+        write_synced(current + ".tmp", f"{version}\n".encode())
         os.replace(current + ".tmp", current)
     for name in os.listdir(root):
         if name in retired or (name.endswith(".tmp") and PSTACK_VERSION.match(name[:-len(".tmp")])):
@@ -532,18 +546,48 @@ def place_pstack(home, source):
     return version
 
 
+def complete_release(state, sha, pstack):
+    """Whether the release of sha holds pstack. Files that its commit lists and it lacks are added first.
+
+    The release may be live, so its other files are never touched: the tree is built beside it and appears
+    in it by one rename. A run that died around the rename leaves directories writable; they are closed here.
+    """
+    release = state.release(sha)
+    source = os.path.join(release, pstack)
+    if not os.path.isdir(source):
+        paths = pstack_paths(state, sha, pstack)
+        if not paths:
+            return False
+        staging = build(state, sha, paths)
+        built = os.path.join(staging, pstack)
+        os.chmod(release, 0o755)
+        os.makedirs(os.path.dirname(source), exist_ok=True)
+        for directory in (os.path.dirname(source), os.path.dirname(built), built):
+            os.chmod(directory, 0o755)  # a rename to another parent writes to both parents and the directory
+        os.rename(built, source)
+        remove_tree(staging)
+    for directory in (source, os.path.dirname(source), release):
+        if os.stat(directory).st_mode & 0o222:
+            os.chmod(directory, 0o555)
+    return True
+
+
 def serve_pstack(state, sha, pstack, status):
     """Place the pstack of the current release. A refusal keeps the placed version and warns."""
-    source = os.path.join(state.release(sha), pstack)
-    if not os.path.isdir(source):
-        status["pstack"] = f"release {sha[:12]} has none; the placed version stays"
-        return
+    problems = []
     try:
-        status["pstack"] = place_pstack(state.home, source)
+        if complete_release(state, sha, pstack):
+            status["pstack"] = place_pstack(state.home, os.path.join(state.release(sha), pstack))
+        else:
+            status["pstack"] = f"commit {sha[:12]} has none; the placed version stays"
     except (Refused, OSError) as error:
         status["pstack"] = "refused"
-        reasons = [status["reason"]] if status.get("reason") else []
-        status["reason"] = "; ".join(reasons + [f"pstack: {error}"])
+        problems.append(f"pstack: {error}")
+    current = os.path.join(state.home, ".agents", "pstack", "CURRENT")
+    if not os.path.isfile(current):
+        problems.append(f"{current} is missing, so workers on this host have no pstack")
+    if problems:
+        status["reason"] = "; ".join(([status["reason"]] if status.get("reason") else []) + problems)
         if status["outcome"] not in KEPT:
             status["outcome"] = "kept"
 
