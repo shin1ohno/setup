@@ -585,6 +585,19 @@ class PstackTest(Case):
         self.assertEqual(self.f.pstack_files(7), {**docs, **PSTACK_COS})
         self.assertEqual(sorted(p.name for p in self.f.pstack.iterdir()), [pstack_version(7), "CURRENT"])
 
+    def test_a_half_copied_version_goes_when_main_has_moved_on(self):
+        self.f.commit(pstack_tree(6), "r6")
+        self.f.run(crash_at=self.f.pstack / pstack_version(6))
+        self.assertNotEqual(list(self.f.pstack.iterdir()), [])
+        self.deploy_pstack(7, "r7")
+        self.assertEqual(sorted(p.name for p in self.f.pstack.iterdir()), [pstack_version(7), "CURRENT"])
+
+    def test_a_damaged_current_is_written_again(self):
+        self.deploy_pstack(6, "r6")
+        (self.f.pstack / "CURRENT").write_bytes(b"\xff\xfe")
+        self.assertEqual(self.f.run()["outcome"], "unchanged")
+        self.assertEqual(self.f.pstack_current(), pstack_version(6) + "\n")
+
     def test_a_hold_on_a_sha_without_vendor_keeps_the_placed_version(self):
         before = self.f.commit(message="before pstack was vendored")
         self.deploy_pstack(6, "r6")
