@@ -178,7 +178,9 @@ rs=$(sed -n 's/^apt_unattended_running_seconds //p' /var/lib/node_exporter/textf
 [ "$rs" = 0 ] && ok "L1 running_seconds 0 with only the helper alive" || ng "L1 running_seconds '$rs' with only the helper alive"
 
 # --- (iii) / C2 / B9: a converge-like apt-get holds dpkg; a run started then is lock.
-mkdeb a fx-conv 1 'sleep 25'; index
+# fx-conv's postinst holds dpkg until this test touches /tmp/conv-release; the
+# 600 s exit is only a hang guard.
+mkdeb a fx-conv 1 'i=0; while [ ! -e /tmp/conv-release ] && [ $i -lt 3000 ]; do i=$((i + 1)); sleep 0.2; done'; index
 apt-get install -y -qq fx-conv >/tmp/conv.log 2>&1 &
 conv=$!
 for _ in $(seq 1 60); do pgrep -x dpkg >/dev/null && break; sleep 0.5; done
@@ -191,6 +193,8 @@ grep -qE '^exit=[1-9]' /var/lib/apt-upgrades/install.last && [ $((t1 - t0)) -lt 
   || { ng "C2/B9 lock run: $((t1 - t0)) s"; cat /var/lib/apt-upgrades/install.last; }
 r=$(result); [ "$r" = lock ] && ok "B9 (iii) classified lock" || ng "B9 (iii) classified '$r'"
 save iii
+pgrep -x dpkg >/dev/null && ok "C2 fixture: the converge still held dpkg when the run had ended" || ng "C2 fixture: the converge let go of dpkg too early"
+touch /tmp/conv-release
 wait "$conv"; rc=$?
 [ "$rc" = 0 ] && ok "fixture: the converge-like install finished" || ng "fixture: converge-like install exit $rc"
 
