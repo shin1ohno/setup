@@ -18,7 +18,7 @@ PROFILE = "pve-bootstrap-ssm"
 ORCHESTRATOR_ROLE = "fleet-orchestrator"
 ORCHESTRATOR_MAX_AGE = 15 * 60
 SELF_HEAL_BRANCH = "fix/self-heal-"
-GUARD_FILES = %w[bin/fleet-pin lib/fleet/pin.rb .github/workflows/test-setup.yml .github/workflows/ssm-validation.yml].freeze
+GUARD_FILES = %w[bin/fleet-pin lib/fleet/pin.rb .github/workflows/test-setup.yml .github/workflows/ssm-validation.yml .github/workflows/supply-chain.yml].freeze
 
 USAGE = "usage: bin/fleet-pin --version N [--home-monitor DIR] [--allow-seat-change]\n" \
         "       bin/fleet-pin verify --offline [--base REV]\n" \

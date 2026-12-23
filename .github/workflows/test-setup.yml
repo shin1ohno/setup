@@ -573,10 +573,115 @@ jobs:
         test -f darwin.rb && echo "✓ darwin.rb found"
         test -f linux.rb && echo "✓ linux.rb found"
 
-  syntax-check:
+  # The role catalogue and the resolver. The first step fetches bin/mitamae for the others.
+  fleet-catalogue:
     runs-on: ubuntu-latest
     if: github.event_name != 'schedule'
-    timeout-minutes: 50
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@78c62f2208e480ce3d5ae4dfd9b9e181acf48b63 # v1.344.0
+      with:
+        ruby-version: '4.0'
+
+    - name: Fleet resolver v0 and file_sd render (SH1-487 T7-T10, T12, T14)
+      run: |
+        # lib/fleet, bin/fleet-plan and roles/*/role.json on synthetic data
+        # only (test/fleet/fixtures). T8 runs the render under mitamae's mruby,
+        # the runtime CT 111 uses, so ./bin/setup fetches the pinned binary.
+        # Each suite ends with positive controls: every listed mutant of the
+        # library, the glue or a fixture must make a case fail.
+        mkdir -p "$HOME/tmp"
+        ./bin/setup
+        ruby test/fleet/resolver_test.rb
+        ruby test/fleet/sd_render_test.rb
+        ruby test/fleet/render_under_mitamae_test.rb
+
+    - name: Role catalogue, slice and audit roots (role split phase 4, T4-1 to T4-3, T4-5, T4-6, T4-11, T4-14)
+      run: |
+        # roles/*/role.json, the generated roles/catalog.json that home-monitor
+        # locks by digest, lib/fleet/{inventory,slice}.rb, bin/fleet-plan's
+        # inventory subcommands and the reachability audit's role roots, on
+        # synthetic data (test/fleet/fixtures/inventory-synthetic.json and
+        # trees built in temporary directories); tags_test reads the pve/
+        # entry recipes of this tree. Each suite ends with positive controls.
+        # The parity suite (T4-6) and converge_test (the engine, converge.rb
+        # and a shim on synthetic roles) use the mitamae binary the previous
+        # step fetched with ./bin/setup.
+        # verdict_test, which supply-chain runs too, checks that both jobs run it.
+        ruby test/fleet/verdict_test.rb
+        ruby bin/fleet-catalog --check
+        ruby test/fleet/role_schema_test.rb
+        ruby test/fleet/partition_test.rb
+        ruby test/fleet/host_free_test.rb
+        ruby test/fleet/slice_test.rb
+        ruby test/fleet/tags_test.rb
+        ruby test/fleet/slice_parity_test.rb
+        ruby test/fleet/converge_test.rb
+        ruby test/fleet/check_mirror_test.rb
+        ruby test/fleet/audit_test.rb
+        ruby test/fleet/apt_upgrades_params_test.rb
+
+    - name: Declared differences of role-equivalence (role split phase 5, owner decisions 2026-12-10)
+      run: |
+        # test/fleet/expected-content-changes.json and equivalence.sh compare's
+        # use of it, on synthetic dumps: a declared (a) copy count, (d) content
+        # digest or (e) guard change passes; a changed value, a wrong count, an
+        # extra difference, a stale declaration and a malformed file each fail
+        # for their own reason. Ends with positive controls.
+        ruby test/fleet/expected_changes_test.rb
+
+    - name: Machine identity and body verification (role split phase 5, T5-8)
+      run: |
+        # bin/fleet-self (which inventory machine is this host) and the modes of
+        # bin/fleet-verify the runner does not use, on synthetic data with a
+        # hostname stand-in. Ends with positive controls.
+        bash test/fleet/fleet_self_test.sh
+
+    - name: amdgpu-dpm script scenarios and udev rule verification
+      run: |
+        # cookbooks/amdgpu-dpm/files/amdgpu-dpm.sh against a fake sysfs tree
+        # (no card, card1=auto/card2=low, card1=low/card2=auto, i915 untouched,
+        # connector ignored, idempotence, invalid level rejected for apply and
+        # check), plus udevadm verify on the rendered 80-amdgpu-dpm.rules and
+        # mitamae dry-run validation of node[:amdgpu_dpm][:level].
+        set -euo pipefail
+        bash cookbooks/amdgpu-dpm/test/test-amdgpu-dpm.sh
+        tmp="$(mktemp -d)"
+        trap 'rm -r "$tmp"' EXIT
+        ruby -e '
+          out = ARGV[1]
+          node = { amdgpu_dpm: {}, setup: { root: "/tmp/s", user: "u", group: "g" } }
+          define_method(:node) { node }
+          def directory(*); end
+          def execute(*); end
+          define_method(:file) { |path, &blk|
+            c = Class.new { attr_reader :text; def owner(*); end; def group(*); end; def mode(*); end; def content(v); @text = v; end }.new
+            c.instance_eval(&blk)
+            File.write(out, c.text) if path.end_with?("80-amdgpu-dpm.rules")
+          }
+          eval(File.read(ARGV[0]), binding, ARGV[0])
+        ' cookbooks/amdgpu-dpm/default.rb "$tmp/80-amdgpu-dpm.rules"
+        udevadm verify "$tmp/80-amdgpu-dpm.rules"
+        COOKBOOK=amdgpu-dpm ./bin/mitamae local test-cookbook.rb --dry-run > /dev/null
+        printf '{"amdgpu_dpm":{"level":"medium"}}\n' > "$tmp/bad.json"
+        if COOKBOOK=amdgpu-dpm ./bin/mitamae local test-cookbook.rb --dry-run -j "$tmp/bad.json" > "$tmp/bad.out" 2>&1; then
+          echo "expected invalid node[:amdgpu_dpm][:level] to fail" >&2
+          exit 1
+        fi
+        grep -q "node\[:amdgpu_dpm\]\[:level\] must be auto, low or high" "$tmp/bad.out"
+
+  # The pin of the inventory: its tool, its rules for a pull request, and the shims.
+  fleet-pin:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -585,17 +690,150 @@ jobs:
         persist-credentials: false
         fetch-depth: 2 # the pin steps compare the merge commit with its first parent
 
-    - name: Check out deskstack main (the chief-of-staff skill, plan-v2 S3)
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@78c62f2208e480ce3d5ae4dfd9b9e181acf48b63 # v1.344.0
       with:
-        repository: ${{ github.repository_owner }}/deskstack
-        ref: main
-        path: deskstack-main
+        ruby-version: '4.0'
+
+    - name: Pin and shim comparison suites (role split phase 4, T4-9, T4-10, T4-12, T5-6)
+      run: |
+        # bin/fleet-pin in synthetic setup and home-monitor clones, with
+        # stand-ins for aws, curl, hostname and terraform, and bin/fleet-plan
+        # compare-shim on synthetic shims and this tree's Elasticsearch shims.
+        # pin_test also runs the step below, and guard-branch of supply-chain.yml,
+        # on fixture pull requests.
+        # Both suites end with positive controls.
+        ruby test/fleet/pin_test.rb
+        ruby test/fleet/compare_shim_test.rb
+        # The es-* addresses of host-profile against an inventory, and
+        # fleet-plan's default source, the pin (role split phase 5).
+        ruby test/fleet/check_identity_test.rb
+
+    - name: Role files fit the pinned inventory (fleet-pin verify --offline)
+      env:
+        EVENT: ${{ github.event_name }}
+      run: |
+        # fleet/pin.json and fleet/pinned-roles.json: their shape and digests,
+        # and every role.json of this tree against the pinned holders. A pull
+        # request run checks out the merge commit, whose first parent is the
+        # base branch: the rules for a changed pin compare with it. A push or
+        # manual run has no base, so those rules are skipped there.
+        base=()
+        if [ "$EVENT" = pull_request ]; then
+          git rev-parse --verify --quiet 'HEAD^2^{commit}' > /dev/null || { echo "HEAD is not GitHub's merge commit"; exit 1; }
+          base=(--base 'HEAD^1')
+        fi
+        ruby bin/fleet-pin verify --offline "${base[@]}"
+
+  # The tools that converge a machine, and the recipes that hand them credentials.
+  apply-scenarios:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
         persist-credentials: false
 
-    # Out of the workspace, so no scan of this repository reads deskstack's files.
-    - name: Move deskstack out of the workspace
-      run: mv deskstack-main "$RUNNER_TEMP/deskstack-main"
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@78c62f2208e480ce3d5ae4dfd9b9e181acf48b63 # v1.344.0
+      with:
+        ruby-version: '4.0'
+
+    - name: auto-mitamae per-SHA apply-state scenarios (ADR 0009; role split phase 5, T5-1, T5-2)
+      run: |
+        # Runs the PRODUCTION runner + orchestrator unmodified in a tmpdir with
+        # a local git origin, a mitamae stand-in and an ssh stand-in. Covers
+        # the handoff's 4 acceptance scenarios (A ok → B fail → B retried;
+        # same-SHA reconcile failure retried; canary hold on
+        # unreachable/lock/mismatch/unverified; verified same-SHA throttled),
+        # and the converge and probe-stdin commands: what the runner accepts
+        # from stdin, and every refusal before mitamae.
+        bash cookbooks/auto-mitamae-target/test/run-state-scenarios.sh
+
+    - name: apply-pve-lxcs recovery tool scenarios (role split T8a)
+      run: |
+        # Runs the PRODUCTION bin/apply-pve-lxcs with pct / git stand-ins:
+        # pct exec per CT (local for the PVE host row), a detached checkout
+        # of the given SHA (never git pull), AWS_PROFILE=pve-bootstrap-ssm for
+        # mitamae, refusals, per-host failure, the runner's lock.
+        bash test/bin/apply-pve-lxcs.sh
+
+    - name: fleet-apply scenarios (role split phase 5, T5-7)
+      run: |
+        # Runs the PRODUCTION bin/fleet-apply, bin/fleet-verify and
+        # bin/fleet-self with real git on a local origin and stand-ins for
+        # pct, aws, apt-get, hostname and mitamae: which body and CT id it
+        # trusts, the checks before mitamae, dry runs, --legacy, and
+        # --bootstrap on a CT without git, jq or aws. Ends with positive
+        # controls.
+        bash test/bin/fleet-apply.sh
+
+    - name: memory proxy allow-list generator scenarios (SSM to EnvironmentFile)
+      run: |
+        # Runs the PRODUCTION generator unmodified with an aws stand-in: the
+        # union with the unit's own list (the operator is never locked out),
+        # newline / quote / charset injection rejected with the previous file
+        # kept, aws failure, limits, idempotence, plus a positive control (a
+        # mutant without the validation must write the injected line).
+        bash cookbooks/lxc-es-memory/test/test-generate-proxy-allowed-subs.sh
+
+    - name: mcp AWS identity reaches the steps that run as the setup user
+      run: |
+        # darwin.rb rendered through a stub DSL with a sudo stand-in that
+        # applies env_reset and an aws stand-in that records the identity it
+        # sees (no AWS call): the gate, generate_config.sh and the Claude Code
+        # register see the same AWS_PROFILE / AWS_REGION / AWS_CONFIG_FILE /
+        # AWS_SHARED_CREDENTIALS_FILE; the default-profile path is unchanged;
+        # a hostile profile name stays data; environment-only static keys stop
+        # at the gate instead of aborting the generator. Negative run: the
+        # pre-fix recipes (verbatim from origin/main) must abort on the same
+        # scenarios.
+        bash cookbooks/mcp/test/test-aws-env-through-sudo.sh
+
+    - name: ssh-keys authorized_keys skips only three non-key shapes
+      env:
+        # The test compares the recipe with the pre-guard recipe at a pinned
+        # main commit; it fetches that commit into this shallow checkout, and
+        # not finding it must fail here instead of skipping.
+        REQUIRE_BASE_RECIPE: "1"
+      run: |
+        # Evaluates the PRODUCTION ssh-keys recipe and the pre-guard main recipe
+        # through a stub DSL with an in-memory SSM registry, on the earlier
+        # fixtures and every case of the three PR #1231 review rounds: only a
+        # value starting with "placeholder", a value with more than one line
+        # (one trailing LF/CRLF allowed) or one whose first field is not
+        # ssh-*/ecdsa-*/sk-* is skipped, with exactly one warning naming the
+        # SSM path; every other value is written byte-for-byte as main writes
+        # it, with the same commands run; both authorized_keys files are
+        # sensitive. Positive controls: six mutants (guard removed, each check
+        # removed, sensitive removed, value unstripped) must fail.
+        ruby cookbooks/ssh-keys/test/test-public-key-validation.rb
+
+    - name: ssh-keys authorized_keys trusts only operator-seat keys
+      run: |
+        # Evaluates the PRODUCTION ssh-keys recipe through a stub DSL with an
+        # in-memory registry: only entries with ssh.user + ssh.key_file, or
+        # client_only ones, reach the managed section; every other entry's key
+        # is neither fetched nor written. Positive controls: four mutants
+        # (filter removed, client_only clause removed, user or key_file check
+        # dropped) must fail.
+        ruby cookbooks/ssh-keys/test/test-operator-seats.rb
+
+  # Syntax, lint, generated files and the stand-alone tools.
+  generators:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        fetch-depth: 2 # the lint and comment-only steps compare the merge commit with its first parent
 
     - name: Set up Ruby
       uses: ruby/setup-ruby@78c62f2208e480ce3d5ae4dfd9b9e181acf48b63 # v1.344.0
@@ -707,125 +945,6 @@ jobs:
             ;;
         esac
 
-    - name: Fleet resolver v0 and file_sd render (SH1-487 T7-T10, T12, T14)
-      run: |
-        # lib/fleet, bin/fleet-plan and roles/*/role.json on synthetic data
-        # only (test/fleet/fixtures). T8 runs the render under mitamae's mruby,
-        # the runtime CT 111 uses, so ./bin/setup fetches the pinned binary.
-        # Each suite ends with positive controls: every listed mutant of the
-        # library, the glue or a fixture must make a case fail.
-        mkdir -p "$HOME/tmp"
-        ./bin/setup
-        ruby test/fleet/resolver_test.rb
-        ruby test/fleet/sd_render_test.rb
-        ruby test/fleet/render_under_mitamae_test.rb
-
-    - name: Role catalogue, slice and audit roots (role split phase 4, T4-1 to T4-3, T4-5, T4-6, T4-11, T4-14)
-      run: |
-        # roles/*/role.json, the generated roles/catalog.json that home-monitor
-        # locks by digest, lib/fleet/{inventory,slice}.rb, bin/fleet-plan's
-        # inventory subcommands and the reachability audit's role roots, on
-        # synthetic data (test/fleet/fixtures/inventory-synthetic.json and
-        # trees built in temporary directories); tags_test reads the pve/
-        # entry recipes of this tree. Each suite ends with positive controls.
-        # The parity suite (T4-6) and converge_test (the engine, converge.rb
-        # and a shim on synthetic roles) use the mitamae binary the previous
-        # step fetched with ./bin/setup.
-        ruby bin/fleet-catalog --check
-        ruby test/fleet/role_schema_test.rb
-        ruby test/fleet/partition_test.rb
-        ruby test/fleet/host_free_test.rb
-        ruby test/fleet/slice_test.rb
-        ruby test/fleet/tags_test.rb
-        ruby test/fleet/slice_parity_test.rb
-        ruby test/fleet/converge_test.rb
-        ruby test/fleet/check_mirror_test.rb
-        ruby test/fleet/audit_test.rb
-        ruby test/fleet/apt_upgrades_params_test.rb
-
-    - name: Pin and shim comparison suites (role split phase 4, T4-9, T4-10, T4-12, T5-6)
-      run: |
-        # bin/fleet-pin in synthetic setup and home-monitor clones, with
-        # stand-ins for aws, curl, hostname and terraform, and bin/fleet-plan
-        # compare-shim on synthetic shims and this tree's Elasticsearch shims.
-        # pin_test also runs the two steps below on fixture pull requests.
-        # Both suites end with positive controls.
-        ruby test/fleet/pin_test.rb
-        ruby test/fleet/compare_shim_test.rb
-        # The es-* addresses of host-profile against an inventory, and
-        # fleet-plan's default source, the pin (role split phase 5).
-        ruby test/fleet/check_identity_test.rb
-
-    - name: Declared differences of role-equivalence (role split phase 5, owner decisions 2026-12-10)
-      run: |
-        # test/fleet/expected-content-changes.json and equivalence.sh compare's
-        # use of it, on synthetic dumps: a declared (a) copy count, (d) content
-        # digest or (e) guard change passes; a changed value, a wrong count, an
-        # extra difference, a stale declaration and a malformed file each fail
-        # for their own reason. Ends with positive controls.
-        ruby test/fleet/expected_changes_test.rb
-
-    - name: Role files fit the pinned inventory (fleet-pin verify --offline)
-      env:
-        EVENT: ${{ github.event_name }}
-      run: |
-        # fleet/pin.json and fleet/pinned-roles.json: their shape and digests,
-        # and every role.json of this tree against the pinned holders. A pull
-        # request run checks out the merge commit, whose first parent is the
-        # base branch: the rules for a changed pin compare with it. A push or
-        # manual run has no base, so those rules are skipped there.
-        base=()
-        if [ "$EVENT" = pull_request ]; then
-          git rev-parse --verify --quiet 'HEAD^2^{commit}' > /dev/null || { echo "HEAD is not GitHub's merge commit"; exit 1; }
-          base=(--base 'HEAD^1')
-        fi
-        ruby bin/fleet-pin verify --offline "${base[@]}"
-
-    - name: Self-heal branches leave the pin and the role files alone (fleet-pin guard-branch)
-      if: github.event_name == 'pull_request'
-      env:
-        HEAD_REF: ${{ github.head_ref }}
-      run: |
-        # Boundary 9 of the self-heal-resolve skill and the files of this check
-        # (the tool, its library, this workflow), for fix/self-heal-* only.
-        ruby bin/fleet-pin guard-branch --branch "$HEAD_REF" --base 'HEAD^1'
-
-    - name: Machine identity and body verification (role split phase 5, T5-8)
-      run: |
-        # bin/fleet-self (which inventory machine is this host) and the modes of
-        # bin/fleet-verify the runner does not use, on synthetic data with a
-        # hostname stand-in. Ends with positive controls.
-        bash test/fleet/fleet_self_test.sh
-
-    - name: auto-mitamae per-SHA apply-state scenarios (ADR 0009; role split phase 5, T5-1, T5-2)
-      run: |
-        # Runs the PRODUCTION runner + orchestrator unmodified in a tmpdir with
-        # a local git origin, a mitamae stand-in and an ssh stand-in. Covers
-        # the handoff's 4 acceptance scenarios (A ok → B fail → B retried;
-        # same-SHA reconcile failure retried; canary hold on
-        # unreachable/lock/mismatch/unverified; verified same-SHA throttled),
-        # and the converge and probe-stdin commands: what the runner accepts
-        # from stdin, and every refusal before mitamae.
-        bash cookbooks/auto-mitamae-target/test/run-state-scenarios.sh
-
-    - name: apply-pve-lxcs recovery tool scenarios (role split T8a)
-      run: |
-        # Runs the PRODUCTION bin/apply-pve-lxcs with pct / git stand-ins:
-        # pct exec per CT (local for the PVE host row), a detached checkout
-        # of the given SHA (never git pull), AWS_PROFILE=pve-bootstrap-ssm for
-        # mitamae, refusals, per-host failure, the runner's lock.
-        bash test/bin/apply-pve-lxcs.sh
-
-    - name: fleet-apply scenarios (role split phase 5, T5-7)
-      run: |
-        # Runs the PRODUCTION bin/fleet-apply, bin/fleet-verify and
-        # bin/fleet-self with real git on a local origin and stand-ins for
-        # pct, aws, apt-get, hostname and mitamae: which body and CT id it
-        # trusts, the checks before mitamae, dry runs, --legacy, and
-        # --bootstrap on a CT without git, jq or aws. Ends with positive
-        # controls.
-        bash test/bin/fleet-apply.sh
-
     - name: bootstrap-lxc-creds seed scenarios (role split T4)
       run: |
         # Runs the PRODUCTION bin/bootstrap-lxc-creds with ssh / pct / aws /
@@ -862,15 +981,6 @@ jobs:
         # a moved main, exit 6 when unrecorded, the lock).
         bash cookbooks/self-heal-loops/files/self-heal-infra-apply.sh --self-test
 
-    - name: memory proxy allow-list generator scenarios (SSM to EnvironmentFile)
-      run: |
-        # Runs the PRODUCTION generator unmodified with an aws stand-in: the
-        # union with the unit's own list (the operator is never locked out),
-        # newline / quote / charset injection rejected with the previous file
-        # kept, aws failure, limits, idempotence, plus a positive control (a
-        # mutant without the validation must write the injected line).
-        bash cookbooks/lxc-es-memory/test/test-generate-proxy-allowed-subs.sh
-
     - name: codex remote-control guard and recipe scenarios
       run: |
         # The guard script against a fake /proc (cgroup eviction, watchdog,
@@ -891,47 +1001,47 @@ jobs:
         # must keep a removed server.
         bash cookbooks/antigravity-cli/test/test-generate-mcp-config.sh
 
-    - name: mcp AWS identity reaches the steps that run as the setup user
+    - name: Validate JSON files
       run: |
-        # darwin.rb rendered through a stub DSL with a sudo stand-in that
-        # applies env_reset and an aws stand-in that records the identity it
-        # sees (no AWS call): the gate, generate_config.sh and the Claude Code
-        # register see the same AWS_PROFILE / AWS_REGION / AWS_CONFIG_FILE /
-        # AWS_SHARED_CREDENTIALS_FILE; the default-profile path is unchanged;
-        # a hostile profile name stays data; environment-only static keys stop
-        # at the gate instead of aborting the generator. Negative run: the
-        # pre-fix recipes (verbatim from origin/main) must abort on the same
-        # scenarios.
-        bash cookbooks/mcp/test/test-aws-env-through-sudo.sh
+        # Check if any JSON files exist and validate them
+        if find . -name "*.json" -type f | head -1 | grep -q .; then
+          echo "Validating JSON files..."
+          find . -name "*.json" -exec python3 -m json.tool {} \; > /dev/null
+        else
+          echo "No JSON files found to validate"
+        fi
 
-    - name: ssh-keys authorized_keys skips only three non-key shapes
-      env:
-        # The test compares the recipe with the pre-guard recipe at a pinned
-        # main commit; it fetches that commit into this shallow checkout, and
-        # not finding it must fail here instead of skipping.
-        REQUIRE_BASE_RECIPE: "1"
-      run: |
-        # Evaluates the PRODUCTION ssh-keys recipe and the pre-guard main recipe
-        # through a stub DSL with an in-memory SSM registry, on the earlier
-        # fixtures and every case of the three PR #1231 review rounds: only a
-        # value starting with "placeholder", a value with more than one line
-        # (one trailing LF/CRLF allowed) or one whose first field is not
-        # ssh-*/ecdsa-*/sk-* is skipped, with exactly one warning naming the
-        # SSM path; every other value is written byte-for-byte as main writes
-        # it, with the same commands run; both authorized_keys files are
-        # sensitive. Positive controls: six mutants (guard removed, each check
-        # removed, sensitive removed, value unstripped) must fail.
-        ruby cookbooks/ssh-keys/test/test-public-key-validation.rb
+    - name: session-search deploy-pinned.sh hermetic test
+      run: cookbooks/session-search/test/test-deploy-pinned.sh
 
-    - name: ssh-keys authorized_keys trusts only operator-seat keys
-      run: |
-        # Evaluates the PRODUCTION ssh-keys recipe through a stub DSL with an
-        # in-memory registry: only entries with ssh.user + ssh.key_file, or
-        # client_only ones, reach the managed section; every other entry's key
-        # is neither fetched nor written. Positive controls: four mutants
-        # (filter removed, client_only clause removed, user or key_file check
-        # dropped) must fail.
-        ruby cookbooks/ssh-keys/test/test-operator-seats.rb
+  # The steps that need container images, packages, deskstack or the GitHub API.
+  network-docker:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Check out deskstack main (the chief-of-staff skill, plan-v2 S3)
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ${{ github.repository_owner }}/deskstack
+        ref: main
+        path: deskstack-main
+        persist-credentials: false
+
+    # Out of the workspace, so no scan of this repository reads deskstack's files.
+    - name: Move deskstack out of the workspace
+      run: mv deskstack-main "$RUNNER_TEMP/deskstack-main"
+
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@78c62f2208e480ce3d5ae4dfd9b9e181acf48b63 # v1.344.0
+      with:
+        ruby-version: '4.0'
 
     - name: hr shell function regression suite
       run: |
@@ -988,56 +1098,34 @@ jobs:
         bash cookbooks/lxc-monitoring/test/test-render-alertmanager.sh
         bash cookbooks/lxc-monitoring/test/test-fleet-sd.sh
 
-    - name: Validate JSON files
-      run: |
-        # Check if any JSON files exist and validate them
-        if find . -name "*.json" -type f | head -1 | grep -q .; then
-          echo "Validating JSON files..."
-          find . -name "*.json" -exec python3 -m json.tool {} \; > /dev/null
-        else
-          echo "No JSON files found to validate"
-        fi
-
     - name: pinned session-search — format and ancestry of main (ADR 0014)
       env:
         GH_TOKEN: ${{ github.token }}
       run: cookbooks/session-search/test/check-pin.sh
 
-    - name: session-search deploy-pinned.sh hermetic test
-      run: cookbooks/session-search/test/test-deploy-pinned.sh
-
-    - name: amdgpu-dpm script scenarios and udev rule verification
+  # The required check: green only when every job in needs, except role-equivalence, succeeded.
+  # role-equivalence is not required; its result is printed, so that nobody merges without seeing it.
+  syntax-check:
+    runs-on: ubuntu-latest
+    if: always() && github.event_name != 'schedule'
+    needs:
+    - fleet-catalogue
+    - fleet-pin
+    - apply-scenarios
+    - generators
+    - network-docker
+    - hooks-regression
+    - hooks-commit-guard
+    - role-equivalence
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+    - name: Every shard succeeded
+      env:
+        NEEDS: ${{ toJSON(needs) }}
       run: |
-        # cookbooks/amdgpu-dpm/files/amdgpu-dpm.sh against a fake sysfs tree
-        # (no card, card1=auto/card2=low, card1=low/card2=auto, i915 untouched,
-        # connector ignored, idempotence, invalid level rejected for apply and
-        # check), plus udevadm verify on the rendered 80-amdgpu-dpm.rules and
-        # mitamae dry-run validation of node[:amdgpu_dpm][:level].
-        set -euo pipefail
-        bash cookbooks/amdgpu-dpm/test/test-amdgpu-dpm.sh
-        tmp="$(mktemp -d)"
-        trap 'rm -r "$tmp"' EXIT
-        ruby -e '
-          out = ARGV[1]
-          node = { amdgpu_dpm: {}, setup: { root: "/tmp/s", user: "u", group: "g" } }
-          define_method(:node) { node }
-          def directory(*); end
-          def execute(*); end
-          define_method(:file) { |path, &blk|
-            c = Class.new { attr_reader :text; def owner(*); end; def group(*); end; def mode(*); end; def content(v); @text = v; end }.new
-            c.instance_eval(&blk)
-            File.write(out, c.text) if path.end_with?("80-amdgpu-dpm.rules")
-          }
-          eval(File.read(ARGV[0]), binding, ARGV[0])
-        ' cookbooks/amdgpu-dpm/default.rb "$tmp/80-amdgpu-dpm.rules"
-        udevadm verify "$tmp/80-amdgpu-dpm.rules"
-        COOKBOOK=amdgpu-dpm ./bin/mitamae local test-cookbook.rb --dry-run > /dev/null
-        printf '{"amdgpu_dpm":{"level":"medium"}}\n' > "$tmp/bad.json"
-        if COOKBOOK=amdgpu-dpm ./bin/mitamae local test-cookbook.rb --dry-run -j "$tmp/bad.json" > "$tmp/bad.out" 2>&1; then
-          echo "expected invalid node[:amdgpu_dpm][:level] to fail" >&2
-          exit 1
-        fi
-        grep -q "node\[:amdgpu_dpm\]\[:level\] must be auto, low or high" "$tmp/bad.out"
+        jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+        jq -e 'del(.["role-equivalence"]) | length == 7 and all(.[]; .result == "success")' <<<"$NEEDS"
 
   apt-upgrades:
     # Split out of syntax-check, where this step took 164 s of 401 s, so the
@@ -1067,7 +1155,7 @@ jobs:
         # B15, L1), the drop-ins under systemd 257 as PID 1 (T3, T11, B13,
         # C1, L3), the result classifier on the real records those runs left
         # (T7) and the dpkg lock wait (T9). T8 (promtool, amtool routes) runs
-        # in syntax-check's "Monitoring alert rules and Alertmanager render"
+        # in network-docker's "Monitoring alert rules and Alertmanager render"
         # step. Mutants: the build task's work/mutation-run.txt.
         set -euo pipefail
         ./bin/setup
