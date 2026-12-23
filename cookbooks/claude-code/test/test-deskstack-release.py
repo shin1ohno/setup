@@ -139,6 +139,7 @@ class Fixture:
         self.hold = self.home / ".config/deskstack/hold"
         self.ledger = self.home / ".local/state/chief-of-staff"
         self.pstack = self.home / ".agents/pstack"
+        self.places_pstack = False
         self.checks = base / "checks"
         self.checks.mkdir()
         self.origin = base / "origin.git"
@@ -198,7 +199,8 @@ class Fixture:
                 args += ["--require", name]
             for listing in lists:
                 args += ["--deploy-list", listing]
-            args += ["--pstack", PSTACK]
+            if self.places_pstack:
+                args += ["--pstack", PSTACK]
             args += list(extra)
         path = self.base / "deskstack-release"
         path.write_text(program or self.program)
@@ -524,6 +526,26 @@ class PostSwitchCheckTest(Case):
 class PstackTest(Case):
     """~/.agents/pstack/<version>/ and CURRENT, which workers and skill_triggers.py read by path."""
 
+    def setUp(self):
+        super().setUp()
+        self.f.places_pstack = True
+
+    def deploy_without_pstack(self, revision):
+        """A release of a commit with the tree, built as the program did before it knew pstack."""
+        sha = self.f.commit(pstack_tree(revision), f"r{revision}")
+        self.f.places_pstack = False
+        self.assertEqual(self.f.run()["outcome"], "deployed")
+        self.f.places_pstack = True
+        release = self.f.state / "releases" / sha
+        self.assertFalse((release / PSTACK).exists())
+        return sha, release
+
+    def assert_completed_in_place(self, release, inode):
+        self.assertEqual(release.stat().st_ino, inode)
+        self.assertEqual((release / PSTACK / "cos/WORKER.md").read_text(), PSTACK_COS["cos/WORKER.md"])
+        for path in [release, *release.rglob("*")]:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o555 if path.is_dir() else 0o444, path)
+
     def deploy_pstack(self, revision, message, **tree):
         sha = self.f.commit(pstack_tree(revision, **tree), message)
         status = self.f.run()
@@ -558,7 +580,7 @@ class PstackTest(Case):
         self.assertEqual(edited.read_text(), "edited here\n")
         self.assertEqual(self.f.pstack_current(), pstack_version(6) + "\n")
         self.assertEqual(self.f.pstack_files(6), PSTACK_PLACED)
-        edited.write_text(PSTACK_DOCS["skills/tdd/SKILL.md"])
+        (self.f.pstack / pstack_version(7)).rename(self.f.home / "moved-away")
         self.assertEqual(self.f.run()["outcome"], "unchanged")
         self.assertEqual(self.f.pstack_current(), pstack_version(7) + "\n")
 
@@ -607,6 +629,35 @@ class PstackTest(Case):
         self.assertEqual((status["outcome"], self.f.current()), ("held", before), status)
         self.assertEqual(self.f.pstack_current(), pstack_version(6) + "\n")
         self.assertEqual(self.f.pstack_files(6), PSTACK_PLACED)
+
+    def test_a_hold_back_to_a_release_built_without_pstack_adds_it(self):
+        a, release = self.deploy_without_pstack(6)
+        inode = release.stat().st_ino
+        self.deploy_pstack(7, "r7")
+        self.f.hold.parent.mkdir(parents=True, exist_ok=True)
+        self.f.hold.write_text(a + "\n")
+        status = self.f.run()
+        self.assertEqual((status["outcome"], self.f.current()), ("held", a), status)
+        self.assertEqual(self.f.pstack_current(), pstack_version(6) + "\n")
+        self.assertEqual(self.f.pstack_files(6), PSTACK_PLACED)
+        self.assert_completed_in_place(release, inode)
+
+    def test_an_unchanged_main_completes_a_release_built_without_pstack(self):
+        sha, release = self.deploy_without_pstack(6)
+        inode = release.stat().st_ino
+        self.f.run(crash_at=release / PSTACK)
+        self.assertEqual((self.f.current(), self.f.pstack_current()), (sha, None))
+        self.assertEqual((self.f.skill() / "SKILL.md").read_text(), SKILL_FILES[f"{COS}/SKILL.md"])
+        self.assertEqual(self.f.run()["outcome"], "unchanged")
+        self.assertEqual(self.f.pstack_current(), pstack_version(6) + "\n")
+        self.assert_completed_in_place(release, inode)
+        self.assertEqual([p.name for p in release.parent.iterdir()], [sha])
+
+    def test_a_host_left_without_any_current_is_a_warning(self):
+        sha = self.f.commit(message="before pstack was vendored")
+        self.assert_refused(self.f.run(), "CURRENT")
+        self.assertEqual(self.f.current(), sha)
+        self.assertTrue(self.f.skill().is_symlink())
 
     def test_rollback_writes_the_older_current(self):
         a = self.deploy_pstack(6, "r6")
