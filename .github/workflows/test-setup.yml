@@ -1077,10 +1077,13 @@ jobs:
         bash cookbooks/apt-upgrades/test/test-check-homebridge.sh
         bash cookbooks/lxc-monitoring/test/test-alert-deploy.sh
         bash cookbooks/apt-upgrades/test/test-entries.sh --out "$out/dumps"
-        bash cookbooks/apt-upgrades/test/test-uu-origins.sh --dumps "$out/dumps" --fixtures "$out/fixtures"
-        bash cookbooks/apt-upgrades/test/test-units.sh --dumps "$out/dumps" --fixtures "$out/fixtures"
+        # Each runs in containers of its own and only reads the dumps.
+        ./bin/run-parallel <<SUITES
+        uu-origins: bash cookbooks/apt-upgrades/test/test-uu-origins.sh --dumps "$out/dumps" --fixtures "$out/fixtures"
+        units: bash cookbooks/apt-upgrades/test/test-units.sh --dumps "$out/dumps" --fixtures "$out/fixtures"
+        dpkg-lock: bash cookbooks/apt-upgrades/test/test-dpkg-lock.sh --dumps "$out/dumps"
+        SUITES
         bash cookbooks/apt-upgrades/test/test-metrics.sh --fixtures "$out/fixtures"
-        bash cookbooks/apt-upgrades/test/test-dpkg-lock.sh --dumps "$out/dumps"
 
   # Plan-v2 step S3: the chief-of-staff skill and its suites (ledger, conformance, placement and quota/agy
   # mutations) live in deskstack, whose cos workflow runs them. setup keeps the distribution: the release
