@@ -1,0 +1,34 @@
+#!/bin/bash
+# bin/run-parallel must fail when any of its commands fails: CI trusts its exit code for many suites.
+set -uo pipefail
+run="$(cd "$(dirname "$0")" && pwd)/run-parallel"
+failed=0
+
+# expect <name> <exit code> <text the output must have> <input>
+expect() {
+  local out rc
+  out=$(printf '%s' "$4" | "$run" 2>&1); rc=$?
+  if [[ $rc -eq $2 && $out == *"$3"* ]]; then
+    echo "PASS $1"
+  else
+    echo "FAIL $1: exit $rc (want $2), output: $out"
+    failed=1
+  fi
+}
+
+expect "all pass" 0 "all 2 passed" $'a: true\nb: echo hi\n'
+expect "the first fails and the last passes" 1 "failed: a" $'a: exit 3\nb: true\n'
+expect "the last fails, without a newline at the end" 1 "failed: b" $'a: true\nb: false'
+expect "a failure inside a pipeline" 1 "failed: a" $'a: false | cat\n'
+expect "a failure before the last command of a line" 1 "failed: a" $'a: false; true\n'
+expect "the output of a failing command is shown" 1 "why it failed" $'a: echo "why it failed" >&2; exit 1\n'
+expect "no commands" 2 "no commands" $'\n  \n'
+expect "a line without a label" 2 "not a 'label: command' line" $'a: true\nbash x.sh\n'
+
+started=$SECONDS
+expect "commands run at the same time" 0 "all 3 passed" $'a: sleep 2\nb: sleep 2\nc: sleep 2\n'
+if (( SECONDS - started >= 5 )); then
+  echo "FAIL three sleeps of 2 s took $((SECONDS - started)) s"
+  failed=1
+fi
+exit "$failed"
