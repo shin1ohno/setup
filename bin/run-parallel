@@ -1,0 +1,45 @@
+#!/bin/bash
+# Run every `label: command` line of standard input at the same time, print each command's output
+# under its label once it ends, and exit 1 unless all of them exited 0. CI uses it for test suites
+# that mostly wait. The logs stay in a directory under TMPDIR.
+set -uo pipefail
+
+labels=() commands=() pids=()
+while IFS= read -r line || [[ -n $line ]]; do
+  [[ $line =~ ^[[:space:]]*$ ]] && continue
+  if [[ ! $line =~ ^[[:space:]]*([A-Za-z0-9_-]+):\ (.+)$ ]]; then
+    echo "run-parallel: not a 'label: command' line: $line" >&2
+    exit 2
+  fi
+  labels+=("${BASH_REMATCH[1]}")
+  commands+=("${BASH_REMATCH[2]}")
+done
+if [[ ${#labels[@]} -eq 0 ]]; then
+  echo "run-parallel: no commands on standard input" >&2
+  exit 2
+fi
+
+logs=$(mktemp -d) || exit 2
+for i in "${!labels[@]}"; do
+  (
+    start=$SECONDS
+    bash -e -o pipefail -c "${commands[$i]}" < /dev/null
+    rc=$?
+    echo "run-parallel: ${labels[$i]} exit $rc after $((SECONDS - start)) s"
+    exit "$rc"
+  ) > "$logs/$i" 2>&1 &
+  pids+=($!)
+done
+
+# One wait per PID: `wait p1 p2` returns only the status of the last one.
+failed=()
+for i in "${!labels[@]}"; do
+  wait "${pids[$i]}" || failed+=("${labels[$i]}")
+  echo "===== ${labels[$i]} ====="
+  cat "$logs/$i"
+done
+if [[ ${#failed[@]} -gt 0 ]]; then
+  echo "run-parallel: failed: ${failed[*]}" >&2
+  exit 1
+fi
+echo "run-parallel: all ${#labels[@]} passed"
