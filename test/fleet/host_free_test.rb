@@ -315,12 +315,12 @@ FleetTest.check("base: a revision that does not exist stops the linter") do
   LintTree.two_commits(ONE, {}, rev: "nope").start_with?("lint-cookbooks: cannot read --base nope")
 end
 
-# The step of syntax-check that runs the linter, in a repository whose HEAD is a
+# The step of job generators that runs the linter, in a repository whose HEAD is a
 # merge commit or not; the tools are stand-ins and the linter prints its
 # arguments. [output, success?]
 WORKFLOW = ".github/workflows/test-setup.yml"
 def guardrail_step(event, merge:)
-  steps = YAML.load_file("#{FleetTest::ROOT}/#{WORKFLOW}")["jobs"]["syntax-check"]["steps"].select { |s| s["run"].to_s.include?("./bin/lint-cookbooks") }
+  steps = YAML.load_file("#{FleetTest::ROOT}/#{WORKFLOW}")["jobs"]["generators"]["steps"].select { |s| s["run"].to_s.include?("./bin/lint-cookbooks") }
   raise "#{steps.size} steps run the linter" unless steps.size == 1 && steps[0]["env"] == { "EVENT" => "${{ github.event_name }}" }
   Dir.mktmpdir("fleet-lint") do |dir|
     %w[audit-cookbook-reachability lint-cookbooks check-host-configs].each do |tool|

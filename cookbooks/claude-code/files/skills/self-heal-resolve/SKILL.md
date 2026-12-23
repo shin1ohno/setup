@@ -65,6 +65,7 @@ Addy Osmani「無人ループは無人でミスするループ」への答え＝
    - `lib/fleet/pin.rb`
    - `.github/workflows/test-setup.yml`
    - `.github/workflows/ssm-validation.yml`
+   - `.github/workflows/supply-chain.yml`
 
    MANIFEST は CT 119 に配るファイルの一覧で、pin と組で ai-memory の配布の境界を決める（ADR 0013 S3 (iii)）。
    pin を上げる merge は、そのまま CT 119 への ai-memory の deploy になる（ADR 0013 S3）。根本原因が pin に
@@ -73,10 +74,10 @@ Addy Osmani「無人ループは無人でミスするループ」への答え＝
    `fleet/` の 2 ファイルは、どのマシンがどのロールとパラメータを持つか（SSM の inventory の版）を決める。
    owner が端末で `bin/fleet-pin` を実行したときだけ変わり、手で書かない。`role.json` と `catalog.json` は
    その inventory を検査する規則なので、check を green にするために緩めない。根本原因がここにあるときは、
-   直すべきロールと値を診断 comment に書いて停止する。最後の 4 つ（`bin/fleet-pin` から `ssm-validation.yml` まで）は
+   直すべきロールと値を診断 comment に書いて停止する。最後の 5 つ（`bin/fleet-pin` から `supply-chain.yml` まで）は
    この検査そのもののファイルで、変えれば検査を外せてしまう。根本原因がここにあるときは、直すべき箇所を診断 comment に
-   書いて停止する。`fix/self-heal-*` の PR が `fleet/pin.json` 以下の 8 つのどれかを変えると、`bin/fleet-pin guard-branch` が
-   拒否し、必須 check の `syntax-check` が落ちる。
+   書いて停止する。`fix/self-heal-*` の PR が `fleet/pin.json` 以下の 9 つのどれかを変えると、`bin/fleet-pin guard-branch` が
+   拒否し、必須 check の `supply-chain` が落ちる。
    merge の直前に `gh pr diff <pr> --repo shin1ohno/setup --name-only` を読み、上のパスが 1 つでもあれば
    merge せず needs-human を付けて停止する（Step 0 の dup-guard と Step 4）。
 
@@ -90,7 +91,7 @@ Addy Osmani「無人ループは無人でミスするループ」への答え＝
 | **B. cookbook 設定修正** | 誤った閾値 / stale な process 名で es-query rule が誤発火 → cookbook/alert rule を修正 | ✅ 自律（merge→auto-mitamae） |
 | **C'. known-safe kick（allowlist）** | `self-heal-probe.sh` が `wedge-suspect`（target refused, ssh open）= listener 無しと判定した既知サービスを、allowlist の recovery_command で kick（etserver wedge #567 の `launchctl kickstart -k` 等） | ✅ 限定自律（**PR 無し**、`self-heal-remediate.sh <host> <service>` 経由のみ、後述） |
 | **C. transient restart** | OOM 等で一時 crash、再起動で復旧かつ flap でない既知サービス | ⚠️ 限定自律（`pct exec systemctl restart`、前後 comment + 機能 verify、flap_count を見て 2 回目以降は B/needs-human） |
-| **D. 新規設計 / 破壊的 / auth / infra / 原因不明 / 複数候補** | 新コンポーネント追加、IAM、データ移行、home-monitor TF、ai-memory の pin と MANIFEST（`ai-memory.pin`・`ai-memory-bin.pin`・2 つの `MANIFEST`、境界 9。PR も作らない）、fleet の pin とロール定義（`fleet/pin.json`・`fleet/pinned-roles.json`・`roles/*/role.json`・`roles/catalog.json`、境界 9。PR も作らない）、その検査のファイル（`bin/fleet-pin`・`lib/fleet/pin.rb`・`.github/workflows/test-setup.yml`・`.github/workflows/ssm-validation.yml`、境界 9。`guard-branch` が拒否する。PR も作らない）、原因が割れる | ❌ needs-human（PR/診断を残す） |
+| **D. 新規設計 / 破壊的 / auth / infra / 原因不明 / 複数候補** | 新コンポーネント追加、IAM、データ移行、home-monitor TF、ai-memory の pin と MANIFEST（`ai-memory.pin`・`ai-memory-bin.pin`・2 つの `MANIFEST`、境界 9。PR も作らない）、fleet の pin とロール定義（`fleet/pin.json`・`fleet/pinned-roles.json`・`roles/*/role.json`・`roles/catalog.json`、境界 9。PR も作らない）、その検査のファイル（`bin/fleet-pin`・`lib/fleet/pin.rb`・`.github/workflows/test-setup.yml`・`.github/workflows/ssm-validation.yml`・`.github/workflows/supply-chain.yml`、境界 9。`guard-branch` が拒否する。PR も作らない）、原因が割れる | ❌ needs-human（PR/診断を残す） |
 
 **判定に迷ったら D**（needs-human）。長期間（数週間）`active` の alert は transient ではない —
 C で雑に restart せず、まず「本当に落ちているか／alert 自体が stale か」を観測で切り分ける。
@@ -397,7 +398,8 @@ if printf '%s\n' "$files" | grep -Ex \
      -e bin/fleet-pin \
      -e lib/fleet/pin.rb \
      -e .github/workflows/test-setup.yml \
-     -e .github/workflows/ssm-validation.yml; then
+     -e .github/workflows/ssm-validation.yml \
+     -e .github/workflows/supply-chain.yml; then
   gh issue edit <n> --repo shin1ohno/setup --add-label self-heal-needs-human   # 理由を bot マーカー付き comment に残して STOP
 else
   gh pr merge <pr> --repo shin1ohno/setup --squash --delete-branch

@@ -2010,3 +2010,32 @@ sh1-cloud.
   `cd X && git ...` invocation to pre-commit-test.rb (or a sibling PreToolUse hook) with a
   test in its regression suite; otherwise reword dev.md:272 to say the hook resolves `cd`
   but sessions still use `git -C`.
+
+## Two steps of job generators cannot fail (Medium)
+
+- **Failure class**: a check that reports success whatever it finds. In `.github/workflows/test-setup.yml`,
+  `find . -name "*.rb" -exec ruby -c {} \;` and the `python3 -m json.tool` step for `*.json` end with the
+  status of `find`, which is 0 when the command it runs fails. A syntax error only turns the required check red
+  when another step loads the file.
+- **Why deferred**: the split of `syntax-check` moved the steps unchanged; making them fail can turn main red
+  for files nobody has checked.
+- **First step**: run both with `-exec ... {} +` (ruby -c takes several files; json.tool takes one, so use
+  `jq empty`) on main, fix or exclude what fails, then change the steps and add a broken fixture as the
+  negative control.
+
+## macOS jobs that a pull request does not need (Low)
+
+- **What**: `.github/workflows/cos-procid-macos.yml` checks out deskstack and tests its files, and `test-macos`
+  of `test-setup.yml` runs on every pull request. Both wait for a hosted macOS runner, which the account shares with yebisu; neither is required.
+- **Why deferred**: found in the CI study of 2026-12-24; its plan covers only the Linux jobs.
+- **First step**: move `cos-procid-macos` to deskstack's `cos.yml`, and list the paths that `test-macos` reads
+  to decide when a pull request can skip it.
+
+## home-monitor's runbook describes syntax-check as one job (Low)
+
+- **What**: `docs/runbooks/setup-main-guard.md` in home-monitor says that the required jobs have no skip gate.
+  `syntax-check` is now a verdict on other jobs and has `if: always()`; without it a failing job would skip the
+  verdict, and GitHub counts that as passed.
+- **Why deferred**: home-monitor is a repository of its own and the ruleset does not change.
+- **First step**: add that sentence to the paragraph on the required jobs, with a link to
+  `test/fleet/verdict_test.rb`.
