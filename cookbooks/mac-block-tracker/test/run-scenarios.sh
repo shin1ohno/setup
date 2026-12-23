@@ -373,7 +373,7 @@ run() { # env assignments...
   env PATH="$BIN:$PATH" T="$T" FIX="$FIX" AWSCLI_ON_PATH=1 TRACKER_PSI="$PSI_ANN" ROUTER_PW="$PW" \
     SCAN_PREFIX=192.168.1 SCAN_RANGES="60-70" SCAN_PARALLEL=4 \
     STATE_DIR="$T/state" RUNTIME_DIRECTORY="$T/run" TMPDIR="$T/tmp" KNOWN_HOSTS="$T/known_hosts" \
-    RTX_STEP_TIMEOUT=5 RTX_SAVE_TIMEOUT=5 \
+    RTX_STEP_TIMEOUT=5 RTX_SAVE_TIMEOUT=5 RTX_READ_WAIT="${READ_WAIT-0.05}" \
     "$@" bash "$SCRIPT" >"$T/out" 2>&1
   rc=$?
 }
@@ -445,7 +445,7 @@ assert_no_file "no ssh" "$T/ssh-calls.log"
 assert_eq "slot unchanged" "$OLD" "$(slot)"
 
 echo "== 5. Rotation: second sighting rewrites, saves, verifies and mails"
-run
+READ_WAIT="" run # the script's own default wait, as on the host
 assert_eq "exit 0" 0 "$rc"
 assert_eq "saved config has the new MAC" "ethernet filter 17 reject-log $NEW *" "$(saved_17)"
 assert_eq "slot holds the new MAC" "$NEW" "$(slot)"
