@@ -11,8 +11,13 @@ that is not a success, a DEPLOY list the tree does not satisfy, a failing smoke 
 alone. MutantTest removes each guard from the program text and requires the same control to deploy, so
 every guard is shown to be the thing that stops it.
 
+PstackTest covers the pstack documents that the program copies from the current release into
+~/.agents/pstack/<version>/. A crash there is a real process exit at the rename that would publish a path
+(CRASH), so what a reader finds after it is what the file system holds.
+
 Run: python3 cookbooks/claude-code/test/test-deskstack-release.py
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -76,6 +81,46 @@ SKILL_FILES = {
 DEPLOYED = sorted(name for name in SKILL_FILES if name.startswith(COS) and "/test_" not in name)
 SKILL_FILES[f"{COS}/DEPLOY"] = "# runtime files\n" + "".join(f"{name}\n" for name in DEPLOYED)
 
+PSTACK = "vendor/pstack"
+PSTACK_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+PSTACK_DOCS = {"LICENSE": "MIT\n", "skills/tdd/SKILL.md": "tdd\n", "skills/why/SKILL.md": "why\n"}
+PSTACK_COS = {"cos/CONTROLLER.md": "controller\n", "cos/WORKER.md": "worker\n"}
+PSTACK_PLACED = {**PSTACK_DOCS, **PSTACK_COS}
+
+
+def pstack_version(revision):
+    return f"0123456789ab-r{revision}"
+
+
+def pstack_tree(revision, docs=PSTACK_DOCS, retired=()):
+    """The repository files of one pstack version, in the layout and VENDOR.md format of deskstack's tree."""
+    blobs = "".join("100644 blob {} {:7}\tpstack/{}\n".format(
+        hashlib.sha1(b"blob %d\0" % len(body.encode()) + body.encode()).hexdigest(), len(body.encode()), path)
+        for path, body in sorted(docs.items()))
+    vendor = (f"# pstack: vendored copy\n\nCommit: {PSTACK_COMMIT}\nCommit date: 2026-12-05T00:36:25Z\n"
+              f"Adapter revision: r{revision}\nVersion directory: {pstack_version(revision)}\n"
+              + "".join(f"Retired: {version}\n" for version in retired) + f"\n```text\n{blobs}```\n")
+    files = {f"{PSTACK}/VENDOR.md": vendor}
+    files.update({f"{PSTACK}/{path}": body for path, body in PSTACK_COS.items()})
+    files.update({f"{PSTACK}/upstream/{path}": body for path, body in docs.items()})
+    files[f"{PSTACK}/DEPLOY"] = "".join(f"{name}\n" for name in sorted(files))
+    return files
+
+
+# Runs the program and ends the process, as a crash would, at the rename that would publish the path argv[1].
+CRASH = '''import os, runpy, sys
+at, program = sys.argv[1:3]
+def crashing(real):
+    def rename(source, dest, **options):
+        if os.fspath(dest) == at:
+            os._exit(70)
+        return real(source, dest, **options)
+    return rename
+os.rename, os.replace = crashing(os.rename), crashing(os.replace)
+sys.argv = sys.argv[2:]
+runpy.run_path(program, run_name="__main__")
+'''
+
 
 def git(cwd, *args):
     env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="fixture",
@@ -93,6 +138,7 @@ class Fixture:
         self.state = self.home / ".local/share/deskstack"
         self.hold = self.home / ".config/deskstack/hold"
         self.ledger = self.home / ".local/state/chief-of-staff"
+        self.pstack = self.home / ".agents/pstack"
         self.checks = base / "checks"
         self.checks.mkdir()
         self.origin = base / "origin.git"
@@ -137,7 +183,7 @@ class Fixture:
         (self.checks / f"{sha}.json").write_text(json.dumps({"total_count": len(runs), "check_runs": runs}))
 
     def run(self, *extra, command="deploy", program=None, links=(LINK,), lists=(f"{COS}/DEPLOY",),
-            ledger=True, repo_url=None):
+            ledger=True, repo_url=None, crash_at=None):
         if ledger:
             self.ledger.mkdir(parents=True, exist_ok=True)
         args = [command, "--home", str(self.home), "--state", str(self.state)]
@@ -152,11 +198,21 @@ class Fixture:
                 args += ["--require", name]
             for listing in lists:
                 args += ["--deploy-list", listing]
+            args += ["--pstack", PSTACK]
             args += list(extra)
         path = self.base / "deskstack-release"
         path.write_text(program or self.program)
-        done = subprocess.run([sys.executable, str(path), *args], capture_output=True, text=True,
+        argv = [str(path), *args]
+        if crash_at:
+            crash = self.base / "crash.py"
+            crash.write_text(CRASH)
+            argv = [str(crash), str(crash_at), *argv]
+        done = subprocess.run([sys.executable, *argv], capture_output=True, text=True,
                               env=dict(os.environ, HOME=str(self.home)), timeout=300)
+        if crash_at:
+            if done.returncode != 70:
+                raise AssertionError(f"no crash at {crash_at}: exit {done.returncode}: {done.stderr}")
+            return None
         if done.returncode != 0:
             raise AssertionError(f"exit {done.returncode}: {done.stderr}")
         return json.loads(done.stdout.strip().splitlines()[-1])
@@ -173,6 +229,15 @@ class Fixture:
 
     def skill(self):
         return self.home / LINK[0]
+
+    def pstack_current(self):
+        """What a reader of ~/.agents/pstack/CURRENT gets, or None without the file."""
+        path = self.pstack / "CURRENT"
+        return path.read_text() if path.exists() else None
+
+    def pstack_files(self, revision):
+        top = self.pstack / pstack_version(revision)
+        return {str(p.relative_to(top)): p.read_text() for p in top.rglob("*") if p.is_file()}
 
 
 class Case(unittest.TestCase):
@@ -454,6 +519,128 @@ class PostSwitchCheckTest(Case):
         self.f.commit({f"{COS}/scripts/ledger_conservation.py": CONSERVATION.format(code=1)}, "A")
         status = self.f.run(ledger=False)
         self.assertEqual((status["outcome"], status["post_check"]), ("deployed", "skipped"))
+
+
+class PstackTest(Case):
+    """~/.agents/pstack/<version>/ and CURRENT, which workers and skill_triggers.py read by path."""
+
+    def deploy_pstack(self, revision, message, **tree):
+        sha = self.f.commit(pstack_tree(revision, **tree), message)
+        status = self.f.run()
+        self.assertEqual((status["outcome"], self.f.current()), ("deployed", sha), status)
+        return sha
+
+    def assert_refused(self, status, reason):
+        self.assertEqual(status["outcome"], "kept", status)
+        self.assertIn(reason, status["reason"])
+
+    def test_pstack_is_copied_and_current_is_written_last(self):
+        self.f.commit(pstack_tree(6), "r6")
+        self.f.run(crash_at=self.f.pstack / "CURRENT")
+        self.assertEqual(self.f.pstack_files(6), PSTACK_PLACED)
+        self.assertIsNone(self.f.pstack_current())
+        self.assertEqual(self.f.run()["outcome"], "unchanged")
+        self.assertEqual(self.f.pstack_current(), pstack_version(6) + "\n")
+        self.assertEqual(self.f.pstack_files(6), PSTACK_PLACED)
+        self.assertEqual(sorted(p.name for p in self.f.pstack.iterdir()), [pstack_version(6), "CURRENT"])
+        for path in [self.f.pstack, *self.f.pstack.rglob("*")]:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o755 if path.is_dir() else 0o644, path)
+
+    def test_an_existing_version_with_other_bytes_is_refused_and_kept(self):
+        self.deploy_pstack(6, "r6")
+        edited = self.f.pstack / pstack_version(7) / "skills/tdd/SKILL.md"
+        for name, body in {**PSTACK_PLACED, "skills/tdd/SKILL.md": "edited here\n"}.items():
+            path = self.f.pstack / pstack_version(7) / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body)
+        self.f.commit(pstack_tree(7, retired=[pstack_version(6)]), "r7")
+        self.assert_refused(self.f.run(), pstack_version(7))
+        self.assertEqual(edited.read_text(), "edited here\n")
+        self.assertEqual(self.f.pstack_current(), pstack_version(6) + "\n")
+        self.assertEqual(self.f.pstack_files(6), PSTACK_PLACED)
+        edited.write_text(PSTACK_DOCS["skills/tdd/SKILL.md"])
+        self.assertEqual(self.f.run()["outcome"], "unchanged")
+        self.assertEqual(self.f.pstack_current(), pstack_version(7) + "\n")
+
+    def test_a_missing_or_added_file_in_an_existing_version_is_refused(self):
+        self.deploy_pstack(6, "r6")
+        extra = self.f.pstack / pstack_version(6) / "skills/tdd/NOTES.md"
+        extra.write_text("x\n")
+        self.assert_refused(self.f.run(), pstack_version(6))
+        extra.unlink()
+        self.assertEqual(self.f.run()["outcome"], "unchanged")
+        (self.f.pstack / pstack_version(6) / "LICENSE").unlink()
+        self.assert_refused(self.f.run(), pstack_version(6))
+
+    def test_a_crash_before_current_leaves_the_old_version_serving(self):
+        self.deploy_pstack(6, "r6")
+        docs = {**PSTACK_DOCS, "skills/tdd/SKILL.md": "tdd r7\n"}
+        self.f.commit(pstack_tree(7, docs=docs, retired=[pstack_version(6)]), "r7")
+        for at in (pstack_version(7), "CURRENT"):
+            self.f.run(crash_at=self.f.pstack / at)
+            self.assertEqual(self.f.pstack_current(), pstack_version(6) + "\n", at)
+            self.assertEqual(self.f.pstack_files(6), PSTACK_PLACED, at)
+        self.f.run()
+        self.assertEqual(self.f.pstack_current(), pstack_version(7) + "\n")
+        self.assertEqual(self.f.pstack_files(7), {**docs, **PSTACK_COS})
+        self.assertEqual(sorted(p.name for p in self.f.pstack.iterdir()), [pstack_version(7), "CURRENT"])
+
+    def test_a_hold_on_a_sha_without_vendor_keeps_the_placed_version(self):
+        before = self.f.commit(message="before pstack was vendored")
+        self.deploy_pstack(6, "r6")
+        self.f.hold.parent.mkdir(parents=True, exist_ok=True)
+        self.f.hold.write_text(before + "\n")
+        status = self.f.run()
+        self.assertEqual((status["outcome"], self.f.current()), ("held", before), status)
+        self.assertEqual(self.f.pstack_current(), pstack_version(6) + "\n")
+        self.assertEqual(self.f.pstack_files(6), PSTACK_PLACED)
+
+    def test_rollback_writes_the_older_current(self):
+        a = self.deploy_pstack(6, "r6")
+        self.deploy_pstack(7, "r7")
+        self.assertEqual(self.f.pstack_current(), pstack_version(7) + "\n")
+        self.f.hold.parent.mkdir(parents=True, exist_ok=True)
+        self.f.hold.write_text(a + "\n")
+        self.assertEqual(self.f.run()["outcome"], "held")
+        self.assertEqual(self.f.pstack_current(), pstack_version(6) + "\n")
+        self.assertEqual(self.f.pstack_files(7), PSTACK_PLACED)
+
+    def test_a_release_that_fails_its_post_switch_check_never_becomes_current(self):
+        self.deploy_pstack(6, "r6")
+        self.f.commit({**pstack_tree(7), f"{COS}/scripts/ledger_conservation.py": CONSERVATION.format(code=1)}, "r7")
+        self.assertEqual(self.f.run()["outcome"], "rolled_back")
+        self.assertEqual(self.f.pstack_current(), pstack_version(6) + "\n")
+
+    def test_only_a_retired_version_is_removed(self):
+        self.deploy_pstack(5, "r5")
+        self.deploy_pstack(6, "r6")
+        self.assertEqual(self.f.pstack_files(5), PSTACK_PLACED)
+        self.deploy_pstack(7, "r7", retired=[pstack_version(5)])
+        self.assertEqual(sorted(p.name for p in self.f.pstack.iterdir()),
+                         [pstack_version(6), pstack_version(7), "CURRENT"])
+
+    def test_a_tree_that_contradicts_its_vendor_md_is_refused(self):
+        self.deploy_pstack(6, "r6")
+        good = pstack_tree(7)
+        vendor = good[f"{PSTACK}/VENDOR.md"]
+        document = f"{PSTACK}/upstream/skills/tdd/SKILL.md"
+        unlisted = f"{PSTACK}/upstream/skills/more/SKILL.md"
+        cases = {
+            "other bytes than its blob": {document: "TDD\n"},
+            "a file no blob line lists": {unlisted: "x\n",
+                                          f"{PSTACK}/DEPLOY": good[f"{PSTACK}/DEPLOY"] + unlisted + "\n"},
+            "no commit": {f"{PSTACK}/VENDOR.md": vendor.replace("Commit: ", "Commit is ")},
+            "a malformed Retired line": {f"{PSTACK}/VENDOR.md": vendor + "Retired: ../../.ssh\n"},
+            "its own version retired": {f"{PSTACK}/VENDOR.md": vendor + f"Retired: {pstack_version(7)}\n"},
+        }
+        for name, changes in cases.items():
+            with self.subTest(name):
+                self.f.commit({**good, **changes}, name)
+                self.assert_refused(self.f.run(), "pstack")
+                self.assertEqual(self.f.pstack_current(), pstack_version(6) + "\n")
+                self.assertFalse((self.f.pstack / pstack_version(7)).exists())
+        self.deploy_pstack(7, "r7")
+        self.assertEqual(self.f.pstack_current(), pstack_version(7) + "\n")
 
 
 class RevertBranchTest(Case):
