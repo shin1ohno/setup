@@ -2030,3 +2030,12 @@ sh1-cloud.
 - **Why deferred**: found in the CI study of 2026-12-24; its plan covers only the Linux jobs.
 - **First step**: move `cos-procid-macos` to deskstack's `cos.yml`, and list the paths that `test-macos` reads
   to decide when a pull request can skip it.
+
+## home-monitor's runbook describes syntax-check as one job (Low)
+
+- **What**: `docs/runbooks/setup-main-guard.md` in home-monitor says that the required jobs have no skip gate.
+  `syntax-check` is now a verdict on other jobs and has `if: always()`; without it a failing job would skip the
+  verdict, and GitHub counts that as passed.
+- **Why deferred**: home-monitor is a repository of its own and the ruleset does not change.
+- **First step**: add that sentence to the paragraph on the required jobs, with a link to
+  `test/fleet/verdict_test.rb`.
