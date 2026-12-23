@@ -12,6 +12,14 @@
 #   ~/.local/share/deskstack/deployed.jsonl  one line per switch: sha, time, previous sha, event
 #   ~/.local/share/deskstack/status.json     the last run's outcome, read by the warning below
 #   ~/.config/deskstack/hold                 a 40-hex sha pins this host (write it to roll back)
+#   ~/.agents/pstack/<version>/              pstack documents of the current release (files 0644)
+#   ~/.agents/pstack/CURRENT                 the version directory that new briefs name
+#
+# Workers read pstack by path in ~/.agents/pstack, not in the release: `current` can switch while a worker
+# runs, and old releases are pruned, but a brief names one pstack version for its whole attempt. A version
+# directory never changes and goes only when the tree's VENDOR.md says `Retired: <version>`. The pstack DEPLOY
+# list is optional, so a hold on a commit from before deskstack vendored pstack still deploys. A release that
+# this program built before it knew pstack gets the missing files added in place.
 #
 # node[:deskstack][:hold] pins every host that converges with it. node[:deskstack][:release] = false is
 # the revert branch: the recipe removes the links and renames the newest <dest>.setup-<date> back, so the
@@ -44,6 +52,7 @@ deskstack_program_text = <<'PY'
 
 deploy   fetch refs/heads/main, choose the target (hold file, node hold, main), gate it, build the
          release, switch `current`, check the live ledger with the new code, link, prune
+         and copy the release's pstack documents to ~/.agents/pstack/<version>
 restore  the revert branch: remove the links into the state directory, rename <dest>.setup-* back
 status   print the last run's status.json
 
@@ -70,6 +79,8 @@ import urllib.request
 SHA = re.compile(r"\A[0-9a-f]{40}\Z")
 RELPATH = re.compile(r"\A[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\Z")  # "." and ".." are refused apart
 SETUP_COPY = re.compile(r"\.setup-([0-9]{8})(?:-([0-9]+))?\Z")
+PSTACK_BLOB = re.compile(r"\A100644 blob ([0-9a-f]{40}) +([0-9]+)\tpstack/([A-Za-z0-9._/-]+)\Z")
+PSTACK_VERSION = re.compile(r"\A[0-9a-f]{12}-r[0-9]+\Z")
 KEPT = ("kept", "rolled_back", "refused")
 
 
@@ -242,6 +253,14 @@ def remove_tree(top):
     shutil.rmtree(top)
 
 
+def write_synced(path, data):
+    """Create path with data on disk, so the rename that publishes it never exposes a short file."""
+    with open(path, "xb") as out:
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+
+
 def build(state, sha, paths):
     """Extract exactly the listed files of sha into releases/<sha>.tmp and return that directory."""
     staging = state.release(sha) + ".tmp"
@@ -259,8 +278,7 @@ def build(state, sha, paths):
             seen.add(name)
             target = os.path.join(staging, name)
             os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target, "xb") as out:
-                out.write(tar.extractfile(member).read())
+            write_synced(target, tar.extractfile(member).read())
     missing = wanted - seen
     if missing:
         raise Refused(f"DEPLOY lists files that {sha[:12]} lacks: {sorted(missing)[:5]}")
@@ -268,9 +286,18 @@ def build(state, sha, paths):
     return staging
 
 
+def pstack_paths(state, sha, pstack):
+    """The files of the optional pstack DEPLOY list of sha; none when the commit has no such list."""
+    listing = f"{pstack}/DEPLOY"
+    return deploy_paths(state, sha, [listing]) if git(state, "ls-tree", sha, "--", listing) else []
+
+
 def prepare(state, sha, args):
     """Plan 5.1 steps 3.3 and 3.4: build the release of sha and smoke-test it before it can be current."""
-    staging = build(state, sha, deploy_paths(state, sha, args.deploy_list))
+    paths = deploy_paths(state, sha, args.deploy_list)
+    if args.pstack:
+        paths += pstack_paths(state, sha, args.pstack)
+    staging = build(state, sha, paths)
     smoke(staging, args.site_dir, args.ruby, args.step_timeout)
     os.rename(staging, state.release(sha))
 
@@ -432,6 +459,139 @@ def link(state, links, today, notes):
         os.replace(temporary, dest)
 
 
+def read_files(top):
+    """relative path -> bytes of every file under top. A link or a special file refuses."""
+    files = {}
+    for directory, directories, names in os.walk(top):
+        for name in directories + names:
+            path = os.path.join(directory, name)
+            if os.path.islink(path) or not (os.path.isdir(path) or os.path.isfile(path)):
+                raise Refused(f"{path} is not a regular file or directory")
+        for name in names:
+            path = os.path.join(directory, name)
+            with open(path, "rb") as handle:
+                files[os.path.relpath(path, top)] = handle.read()
+    return files
+
+
+def pstack_documents(source):
+    """(version, retired versions, path -> bytes to place) of a vendored tree that matches its VENDOR.md."""
+    tree = read_files(source)
+    vendor = tree.get("VENDOR.md", b"").decode("utf-8", "replace")
+    commits = re.findall(r"^Commit: ([0-9a-f]{40})$", vendor, re.MULTILINE)
+    revisions = re.findall(r"^Adapter revision: (r[0-9]+)$", vendor, re.MULTILINE)
+    if len(commits) != 1 or len(revisions) != 1:
+        raise Refused("VENDOR.md does not name one Commit and one Adapter revision")
+    version = f"{commits[0][:12]}-{revisions[0]}"
+    retired, blobs = [], {}
+    for line in vendor.split("\n"):
+        if line.startswith("Retired:"):
+            name = line[len("Retired: "):]
+            if not PSTACK_VERSION.match(name) or name == version:
+                raise Refused(f"VENDOR.md cannot retire {name!r}")
+            retired.append(name)
+        elif line.startswith("100644 blob "):
+            blob = PSTACK_BLOB.match(line)
+            if not blob:
+                raise Refused(f"VENDOR.md has a malformed blob line: {line!r}")
+            blobs[blob.group(3)] = (blob.group(1), int(blob.group(2)))
+    upstream = {path[len("upstream/"):]: data for path, data in tree.items() if path.startswith("upstream/")}
+    found = {path: (hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest(), len(data))
+             for path, data in upstream.items()}
+    if not blobs or found != blobs:
+        wrong = sorted(path for path in found.keys() | blobs.keys() if found.get(path) != blobs.get(path))
+        raise Refused(f"the files of {version} differ from VENDOR.md: {wrong[:5]}")
+    adapter = {path: data for path, data in tree.items() if path.startswith("cos/")}
+    if not {"cos/CONTROLLER.md", "cos/WORKER.md"} <= adapter.keys():
+        raise Refused(f"{version} lacks cos/CONTROLLER.md or cos/WORKER.md")
+    return version, retired, {**upstream, **adapter}
+
+
+def place_pstack(home, source):
+    """Copy the documents to ~/.agents/pstack/<version>, then name the version in CURRENT.
+
+    Each path appears by rename, so a reader never sees half a version and a crash leaves CURRENT on a
+    complete one. A version already there with other content refuses before anything changes.
+    """
+    version, retired, documents = pstack_documents(source)
+    root = os.path.join(home, ".agents", "pstack")
+    target, current = os.path.join(root, version), os.path.join(root, "CURRENT")
+    os.makedirs(root, exist_ok=True)
+    if os.path.lexists(target):
+        if os.path.islink(target) or not os.path.isdir(target) or read_files(target) != documents:
+            raise Refused(f"{target} exists with other content; it and CURRENT stay. To recover, move that "
+                          "directory out of ~/.agents/pstack and converge again")
+    else:
+        staging = target + ".tmp"
+        remove_tree(staging)
+        for path, data in documents.items():
+            copy = os.path.join(staging, path)
+            os.makedirs(os.path.dirname(copy), exist_ok=True)
+            write_synced(copy, data)
+        if read_files(staging) != documents:
+            raise Refused(f"the copy of {version} differs from the release")
+        os.rename(staging, target)
+    try:
+        with open(current, "rb") as handle:
+            serving = handle.read()
+    except FileNotFoundError:
+        serving = None
+    if serving != f"{version}\n".encode():
+        remove_tree(current + ".tmp")
+        write_synced(current + ".tmp", f"{version}\n".encode())
+        os.replace(current + ".tmp", current)
+    for name in os.listdir(root):
+        if name in retired or (name.endswith(".tmp") and PSTACK_VERSION.match(name[:-len(".tmp")])):
+            remove_tree(os.path.join(root, name))
+    return version
+
+
+def complete_release(state, sha, pstack):
+    """Whether the release of sha holds pstack. Files that its commit lists and it lacks are added first.
+
+    The release may be live, so its other files are never touched: the tree is built beside it and appears
+    in it by one rename. A run that died around the rename leaves directories writable; they are closed here.
+    """
+    release = state.release(sha)
+    source = os.path.join(release, pstack)
+    if not os.path.isdir(source):
+        paths = pstack_paths(state, sha, pstack)
+        if not paths:
+            return False
+        staging = build(state, sha, paths)
+        built = os.path.join(staging, pstack)
+        os.chmod(release, 0o755)
+        os.makedirs(os.path.dirname(source), exist_ok=True)
+        for directory in (os.path.dirname(source), os.path.dirname(built), built):
+            os.chmod(directory, 0o755)  # a rename to another parent writes to both parents and the directory
+        os.rename(built, source)
+        remove_tree(staging)
+    for directory in (source, os.path.dirname(source), release):
+        if os.stat(directory).st_mode & 0o222:
+            os.chmod(directory, 0o555)
+    return True
+
+
+def serve_pstack(state, sha, pstack, status):
+    """Place the pstack of the current release. A refusal keeps the placed version and warns."""
+    problems = []
+    try:
+        if complete_release(state, sha, pstack):
+            status["pstack"] = place_pstack(state.home, os.path.join(state.release(sha), pstack))
+        else:
+            status["pstack"] = f"commit {sha[:12]} has none; the placed version stays"
+    except (Refused, OSError) as error:
+        status["pstack"] = "refused"
+        problems.append(f"pstack: {error}")
+    current = os.path.join(state.home, ".agents", "pstack", "CURRENT")
+    if not os.path.isfile(current):
+        problems.append(f"{current} is missing, so workers on this host have no pstack")
+    if problems:
+        status["reason"] = "; ".join(([status["reason"]] if status.get("reason") else []) + problems)
+        if status["outcome"] not in KEPT:
+            status["outcome"] = "kept"
+
+
 def prune(state, keep, protect):
     if not os.path.isdir(state.releases):
         return []
@@ -536,6 +696,8 @@ def run_deploy(args):
                 link(state, args.link, datetime.date.today().strftime("%Y%m%d"), notes)
             except Refused as error:
                 status.update(outcome="kept", reason=str(error))
+            if args.pstack:
+                serve_pstack(state, current, args.pstack, status)
             held = read_hold_quietly(args.hold_file, args.node_hold)
             status["pruned"] = prune(state, args.keep, {current, held})
         status["notes"] = notes
@@ -615,6 +777,8 @@ def main(argv=None):
         command.add_argument("--checks-url", required=True, help="a URL template with {sha}")
         command.add_argument("--require", action="append", required=True, help="a required check run name")
         command.add_argument("--deploy-list", action="append", required=True)
+        command.add_argument("--pstack", default="",
+                             help="the pstack directory of the tree; its DEPLOY list is optional")
         command.add_argument("--hold-file", required=True)
         command.add_argument("--node-hold", default="")
         command.add_argument("--ledger-root", required=True)
@@ -695,6 +859,7 @@ else
     "--ledger-root", "#{deskstack_home}/.local/state/chief-of-staff",
     "--site-dir", "#{deskstack_home}/.config/deskstack",
     "--ruby", deskstack_ruby,
+    "--pstack", "vendor/pstack",
   ] + deskstack_deploy_lists.flat_map { |list| ["--deploy-list", list] }
   execute "deskstack release" do
     command "#{deskstack_python} #{deskstack_program} #{deskstack_args.map { |arg| arg.empty? ? "''" : arg.shellescape }.join(' ')} " \

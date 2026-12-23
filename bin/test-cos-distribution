@@ -11,10 +11,10 @@
 # 2. The deployed set: the program, run with the arguments the recipe composes, deploys a real deskstack tree
 #    (DESKSTACK_CHECKOUT, CI checks out deskstack main) into a temporary HOME. The files the skill link
 #    serves must equal the DEPLOY list, byte for byte with `git show` of that commit. The real smoke test and
-#    the real post-switch conservation check run. The setup copy set aside by the first converge comes back
-#    with the revert branch's restore command.
-# The list is deskstack's skills/chief-of-staff/DEPLOY. setup keeps no copy of it, and a tree without it
-# fails every check that reads it.
+#    the real post-switch conservation check run. ~/.agents/pstack must hold the vendored pstack documents.
+#    The setup copy set aside by the first converge comes back with the revert branch's restore command.
+# The lists are deskstack's skills/chief-of-staff/DEPLOY and vendor/pstack/DEPLOY. setup keeps no copy of
+# them, and a tree without them fails every check that reads them.
 #
 # Run: DESKSTACK_CHECKOUT=<deskstack clone> bin/test-cos-distribution
 require "digest"
@@ -29,6 +29,7 @@ COOKBOOK = File.join(ROOT, "cookbooks/claude-code")
 SKILL_RECIPE = File.join(COOKBOOK, "chief-of-staff-skill.rb")
 RELEASE_RECIPE = File.join(COOKBOOK, "deskstack-release.rb")
 COS = "skills/chief-of-staff"
+PSTACK = "vendor/pstack"
 REQUIRED = %w[check cos-ledger-tests cos-ledger-conformance cos-placement-mutations].freeze
 
 $failures = []
@@ -149,7 +150,7 @@ check("the recipe runs the release program with the production arguments (Linux 
     "--require" => REQUIRED, "--hold-file" => ["#{home}/.config/deskstack/hold"], "--node-hold" => [""],
     "--ledger-root" => ["#{home}/.local/state/chief-of-staff"], "--site-dir" => ["#{home}/.config/deskstack"],
     "--ruby" => ["#{home}/.rbenv/shims/ruby"], "--deploy-list" => ["#{COS}/DEPLOY"],
-    "--link" => [".agents/skills/chief-of-staff=#{COS}"],
+    "--link" => [".agents/skills/chief-of-staff=#{COS}"], "--pstack" => [PSTACK],
   }
   expect(o == want, "arguments differ: #{(o.to_a - want.to_a).inspect} / #{(want.to_a - o.to_a).inspect}")
   expect(g.find("execute", "gem install webrick (rbenv global, chief-of-staff board)").size == 1,
@@ -235,10 +236,10 @@ def tree_files(dir)
   Dir.glob("**/*", File::FNM_DOTMATCH, base: dir).select { |path| File.file?(File.join(dir, path)) }.sort
 end
 
-# The files the release serves, as listed in the DEPLOY file of the skill directory `skill`.
-def deploy_list(skill)
-  deploy_file = File.join(skill, "DEPLOY")
-  expect(File.file?(deploy_file), "#{COS}/DEPLOY is missing from #{File.expand_path('../..', skill)}")
+# The files the release serves, as listed in the DEPLOY file of `directory` (two levels below the tree's root).
+def deploy_list(directory)
+  deploy_file = File.join(directory, "DEPLOY")
+  expect(File.file?(deploy_file), "#{deploy_file} is missing")
   File.read(deploy_file).lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
 end
 
@@ -249,7 +250,7 @@ check("the deployed set equals the DEPLOY list of a real deskstack tree, byte fo
     origin = File.join(tmp, "origin.git")
     work = File.join(tmp, "work")
     run!("git", "clone", "--quiet", "--no-hardlinks", checkout, work, env: GIT_ENV)
-    listed = deploy_list(File.join(work, COS))
+    listed = deploy_list(File.join(work, COS)) + deploy_list(File.join(work, PSTACK))
     sha = git(work, "rev-parse", "HEAD")
     run!("git", "init", "--quiet", "--bare", origin, env: GIT_ENV)
     git(work, "push", "--quiet", origin, "HEAD:refs/heads/main")
@@ -307,6 +308,21 @@ check("the deployed set equals the DEPLOY list of a real deskstack tree, byte fo
       expect(Digest::SHA256.file(File.join(state, "current", path)).hexdigest == Digest::SHA256.hexdigest(blob),
              "#{path} differs from git show #{sha[0, 12]}")
     end
+    vendored = File.join(work, PSTACK)
+    version = File.read(File.join(vendored, "VENDOR.md"))[/^Version directory: (\S+)$/, 1]
+    pstack = File.join(fixture_home, ".agents/pstack")
+    expect(tree_files(pstack).reject { |path| path.start_with?("#{version}/") } == ["CURRENT"] &&
+           File.read(File.join(pstack, "CURRENT")) == "#{version}\n", "~/.agents/pstack is not #{version} and CURRENT")
+    documents = tree_files(File.join(vendored, "upstream")).to_h { |path| [path, "upstream/#{path}"] }
+    documents.merge!(tree_files(File.join(vendored, "cos")).to_h { |path| ["cos/#{path}", "cos/#{path}"] })
+    placed = tree_files(File.join(pstack, version))
+    expect(placed == documents.keys.sort, "placed pstack files differ: #{(placed - documents.keys).first(5)} / " \
+           "#{(documents.keys - placed).first(5)}")
+    documents.each do |path, source|
+      expect(File.binread(File.join(pstack, version, path)) == File.binread(File.join(vendored, source)),
+             "pstack #{path} differs from #{PSTACK}/#{source}")
+    end
+    puts "     pstack #{version}: #{placed.size} files placed"
     log = File.read(File.join(state, "deployed.jsonl")).lines.map { |line| JSON.parse(line) }
     expect(log.map { |r| [r["sha"], r["previous"], r["event"]] } == [[sha, nil, "deploy"]], "deployed.jsonl #{log}")
     aside = Dir.glob("#{setup_copy}.setup-*")
