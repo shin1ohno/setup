@@ -18,7 +18,7 @@ NEEDS = VERDICT["needs"].freeze
 REQUIRED = (NEEDS - ["role-equivalence"]).freeze
 # A job outside the verdict is listed here, so a new job is either in it or left out on
 # purpose. apt-upgrades is a required check itself; the others are not required.
-OUTSIDE = %w[test-macos test-linux apt-upgrades cos-distribution deskstack-privacy session-search-linux memory-session-suites error-simulation].freeze
+OUTSIDE = %w[test-macos test-linux apt-upgrades cos-distribution deskstack-privacy session-search-linux memory-session-suites error-simulation converge-real].freeze
 
 def verdict(changed = {}, without: [])
   needs = (NEEDS - without).to_h { |job| [job, { "result" => changed.fetch(job, "success"), "outputs" => {} }] }

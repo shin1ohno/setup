@@ -2037,3 +2037,9 @@ sh1-cloud.
 - **First step**: replace the key from the AWS CLI install guide before
   2027-06-01; on macOS, require `pkgutil --check-signature` to name Amazon's
   team id before `installer -pkg`. Close when both are in place.
+
+## obsidian-vault has no restore test and is not in the machine backup (Low)
+
+- **What**: `roles/obsidian-sync/role.json` declares `/data/obsidian-vault`, which held 4.0K on 2026-12-24.
+- **Why**: the owner left it out of the S3 backup on 2026-12-24.
+- **First step**: check whether obsidian-sync still writes there; if it does not, drop the state entry from the role.

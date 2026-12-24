@@ -1512,6 +1512,31 @@ jobs:
         ./bin/mitamae version
         echo "Mitamae version check completed"
 
+  # Advisory, not a required check: converges service roles for real, twice.
+  converge-real:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Negative control (a missing package must fail the harness)
+      run: |
+        printf 'package "no-such-package-converge-real"\n' > pve/lxc-negative-control.rb
+        if test/fleet/converge-real.sh pve/lxc-negative-control.rb > negative.log 2>&1; then
+          cat negative.log
+          exit 1
+        fi
+        grep -q 'first converge' negative.log
+        rm pve/lxc-negative-control.rb negative.log
+
+    - name: Converge twice
+      run: test/fleet/converge-real.sh pve/lxc-samba.rb pve/lxc-dns-resolver.rb
+
   # =============================================================================
   # SSM host registry validation
   # =============================================================================
