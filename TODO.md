@@ -2042,7 +2042,7 @@ sh1-cloud.
 
 ## AWS CLI signing key expires 2027-07-01, and the macOS pkg is not verified (Low)
 
-- **Failure class**: `cookbooks/awscli/files/aws-cli-team.gpg` expires; a fresh
+- **Failure class**: `cookbooks/awscli/files/aws-cli-team.asc` expires; a fresh
   Linux install then depends on AWS signing with a key this repo does not hold.
   `cookbooks/awscli/darwin.rb` installs AWSCLIV2.pkg without checking who
   signed it.

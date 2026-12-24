@@ -12,6 +12,7 @@ include_recipe "common"
 
 archive_path = "#{node[:setup][:root]}/awscli/awscliv2.zip"
 signature_path = "#{archive_path}.sig"
+key_path = "#{node[:setup][:root]}/awscli/aws-cli-team.asc"
 keyring_path = "#{node[:setup][:root]}/awscli/aws-cli-team.gpg"
 installed = "test -d /usr/local/aws-cli/v2/current"
 
@@ -26,12 +27,15 @@ end
 
 # AWS CLI Team key, fingerprint FB5D B77F D5C1 18B8 0511 ADA8 A631 0ACC 4672
 # 475C, from the AWS CLI install guide. It expires 2027-07-01.
-remote_file keyring_path do
-  source "files/aws-cli-team.gpg"
+remote_file key_path do
+  source "files/aws-cli-team.asc"
   owner node[:setup][:user]
   group node[:setup][:group]
   mode "644"
 end
+
+# gpgv reads only a binary keyring: strip the armor headers and checksum.
+dearmor = "sed -n '/^$/,/^=/{/^=/!p}' #{key_path.shellescape} | base64 -d > #{keyring_path.shellescape}"
 
 verify = lambda do |zip, sig|
   "gpgv --keyring #{keyring_path.shellescape} #{sig.shellescape} #{zip.shellescape}"
@@ -43,6 +47,7 @@ end
 execute "download awscli v2 installer" do
   command <<~SH.strip
     set -eu
+    #{dearmor}
     curl --silent --fail --show-error \\
       https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip \\
       -o #{archive_path.shellescape}.part

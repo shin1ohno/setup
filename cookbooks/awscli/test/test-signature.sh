@@ -9,12 +9,13 @@ curl -fsS "$url" -o "$work/awscli.zip"
 curl -fsS "$url.sig" -o "$work/awscli.zip.sig"
 cp "$work/awscli.zip" "$work/tampered.zip"
 printf X | dd of="$work/tampered.zip" bs=1 seek=1000 conv=notrunc status=none
+sed -n '/^$/,/^=/{/^=/!p}' "$here/files/aws-cli-team.asc" | base64 -d >"$work/keyring.gpg"
 chmod 0644 "$work"/*
-docker run --rm -v "$work:/d:ro" -v "$here/files:/k:ro" debian:13 sh -c '
+docker run --rm -v "$work:/d:ro" debian:13 sh -c '
   apt-get update -qq && apt-get install -qq -y gpgv >/dev/null || exit 2
-  gpgv --keyring /k/aws-cli-team.gpg /d/awscli.zip.sig /d/awscli.zip || { echo "FAIL genuine archive rejected"; exit 1; }
+  gpgv --keyring /d/keyring.gpg /d/awscli.zip.sig /d/awscli.zip || { echo "FAIL genuine archive rejected"; exit 1; }
   echo "ok   genuine archive verifies"
-  if gpgv --keyring /k/aws-cli-team.gpg /d/awscli.zip.sig /d/tampered.zip 2>/dev/null; then
+  if gpgv --keyring /d/keyring.gpg /d/awscli.zip.sig /d/tampered.zip 2>/dev/null; then
     echo "FAIL tampered archive accepted"; exit 1
   fi
   echo "ok   tampered archive is rejected"
