@@ -6,7 +6,11 @@ script=$(cd "$(dirname "$0")/.." && pwd)/files/restic-backup.sh
 tmp=$(mktemp -d)
 mkdir -p "$tmp/bin" "$tmp/src" "$tmp/textfile"
 echo data >"$tmp/src/file"
-mkdir -p "$tmp/ledger/task/clone/.git" "$tmp/ledger/task/bare.git" "$tmp/ledger/task/records"
+mkdir -p "$tmp/ledger/task/clone/.git" "$tmp/ledger/task/bare.git" "$tmp/ledger/task/records" "$tmp/ledger/task/[a]*/.git"
+# A directory name that would inject the line "$tmp/src" into the patterns.
+mkdir -p "$tmp/ledger/task/x
+$tmp/src
+y/.git"
 
 cat >"$tmp/bin/aws" <<'STUB'
 #!/bin/sh
@@ -46,6 +50,8 @@ run || fail "a good run failed"
 for kept_out in clone bare.git; do
   grep -qx "$tmp/ledger/task/$kept_out" "$tmp/log.excluded" || fail "$kept_out is not left out"
 done
+! grep -qxF "$tmp/src" "$tmp/log.excluded" || fail "a directory name injected a pattern"
+grep -qxF "$tmp/ledger/task/\[a\]\*" "$tmp/log.excluded" || fail "pattern characters are not escaped"
 ! grep -qE '/(task|records)$' "$tmp/log.excluded" || fail "ledger records are left out"
 first=$(stamp)
 [ "$(status)" = 0 ] && [ "$first" -gt 0 ] && grep -qx forget "$tmp/log" || fail "a good run is not recorded"

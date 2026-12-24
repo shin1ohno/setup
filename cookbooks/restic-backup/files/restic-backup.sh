@@ -58,11 +58,18 @@ esac
 
 # Git clones that workers leave under the ledger are rebuilt from their remotes;
 # the records beside them are kept (owner, 2026-12-24).
+# Anyone who can write under the root names these directories, and each name
+# becomes a restic pattern: a name with a newline or outer whitespace is not
+# listed (so it is backed up), and pattern characters are escaped.
+nl='
+'
 clones=$(mktemp)
 for root in ${CLONE_ROOTS:-/home/*/.local/state/deskstack/ledger}; do
   [ -d "$root" ] || continue
-  find "$root" -mindepth 2 \( -name .git -prune -printf '%h\n' \) -o \( -type d -name '*.git' -prune -print \)
-done | sed 's/\$/$$/g' >"$clones"
+  LC_ALL=C find "$root" -mindepth 1 \( -name "*$nl*" -o -name '*[[:space:]]' \) -prune \
+    -o \( -name .git -path "$root/*/*" -prune -printf '%h\n' \) \
+    -o \( -type d -name '*.git' -prune -print \)
+done | LC_ALL=C sed -e 's/[][*?\\]/\\&/g' -e 's/\$/$$/g' >"$clones"
 
 restic unlock
 # shellcheck disable=SC2086
