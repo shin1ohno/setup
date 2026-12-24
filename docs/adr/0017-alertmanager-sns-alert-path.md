@@ -15,7 +15,7 @@
 ## Decision
 
 - **経路**: Prometheus の標準の通知の仕組みである Alertmanager を CT 111 に置き、AWS SNS の既存の topic `alerts`（所有者のメール）に送る。ES は通らない。
-- **送る警報**: alertname の allowlist（`alertmanager/alertmanager.yml.tmpl`）にあり、`notify="email"` を持つものだけを送る。ES の red、unreachable、health absent、disk の high watermark、index の block、rpool の 93%、`/mnt/data` の 95%。ほかは null の receiver に送る。
+- **送る警報**: alertname の allowlist（`alertmanager/alertmanager.yml.tmpl`）にあり、`notify="email"` を持つものだけを送る。ES の red、unreachable、health absent、disk の high watermark、index の block、rpool の 93%、`/mnt/data` の 95%。2026-12-24 に、通知先のなかった critical の警報を足した: LAN の DNS resolver と forward path、MCP の認証・initialize・e2e・外部の入口、auto-mitamae の停止・canary の失敗・metric の欠落、node_exporter の停止、PVE の CPU・pve-exporter・host の node_exporter。同日、`PveHostMemoryAllocCritical` は warning に下げた（割り当ての合計は予算の数字で、30 日のほぼ全期間鳴っていた）。正本は allowlist。ほかは null の receiver に送る。
 - **内容**: 件名は状態と alertname だけ、本文も alertname と件数だけにする。label、annotation、URL は家の外に出さない。
 - **鍵**: home-monitor の IAM user `alertmanager` は、2 つの topic への `sns:Publish` だけを、長期の鍵からの呼び出しに限って持つ（`aws:TokenIssueTime` が null）。鍵は管理者だけが読める SSM に置き、管理者が CT 111 の `/root/.aws/credentials` に profile `[alertmanager]` として 1 回だけ置く（`bin/bootstrap-lxc-creds --profile alertmanager --stdin 111`）。
 - **CT 111 の上の file**: `render-alertmanager.sh` が、container 用の file を owner 65534、mode 0400 で作る。account id は STS から取るので、repo にも SSM にも topic の ARN を置かない。

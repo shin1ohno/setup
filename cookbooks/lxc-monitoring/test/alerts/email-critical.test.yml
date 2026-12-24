@@ -1,0 +1,294 @@
+# promtool tests for the rules that began emailing together (ADR 0017), and for
+# PveHostMemoryAllocCritical, which is a warning and does not email.
+# Synthetic series only.
+rule_files:
+- ../../files/alerts/unbound.yml
+- ../../files/alerts/mcp.yml
+- ../../files/alerts/auto-mitamae.yml
+- ../../files/alerts/pve-host.yml
+evaluation_interval: 1m
+tests:
+# UnboundResolverDown
+- interval: 1m
+  input_series:
+  - series: 'unbound_watchdog_up{target="192.0.2.10:53"}'
+    values: '0x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="UnboundResolverDown",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples:
+    - labels: 'ALERTS{alertname="UnboundResolverDown",alertstate="firing",component="dns",notify="email",severity="critical",target="192.0.2.10:53"}'
+      value: 1
+# UnboundResolverDown
+- interval: 1m
+  input_series:
+  - series: 'unbound_watchdog_up{target="192.0.2.10:53"}'
+    values: '1x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="UnboundResolverDown",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples: []
+# UnboundForwardPathDown
+- interval: 1m
+  input_series:
+  - series: 'unbound_watchdog_forward_path_up{target="192.0.2.10:53"}'
+    values: '0x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="UnboundForwardPathDown",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples:
+    - labels: 'ALERTS{alertname="UnboundForwardPathDown",alertstate="firing",component="dns",notify="email",severity="critical",target="192.0.2.10:53"}'
+      value: 1
+# UnboundForwardPathDown
+- interval: 1m
+  input_series:
+  - series: 'unbound_watchdog_forward_path_up{target="192.0.2.10:53"}'
+    values: '1x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="UnboundForwardPathDown",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples: []
+# McpAuthFailing
+- interval: 1m
+  input_series:
+  - series: 'mcp_probe_phase_success{server="s",phase="auth"}'
+    values: '0x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="McpAuthFailing",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples:
+    - labels: 'ALERTS{alertname="McpAuthFailing",alertstate="firing",component="mcp",notify="email",phase="auth",server="s",severity="critical"}'
+      value: 1
+# McpAuthFailing
+- interval: 1m
+  input_series:
+  - series: 'mcp_probe_phase_success{server="s",phase="auth"}'
+    values: '1x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="McpAuthFailing",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples: []
+# McpInitializeFailing
+- interval: 1m
+  input_series:
+  - series: 'mcp_probe_phase_success{server="s",phase="initialize"}'
+    values: '0x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="McpInitializeFailing",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples:
+    - labels: 'ALERTS{alertname="McpInitializeFailing",alertstate="firing",component="mcp",notify="email",phase="initialize",server="s",severity="critical"}'
+      value: 1
+# McpInitializeFailing
+- interval: 1m
+  input_series:
+  - series: 'mcp_probe_phase_success{server="s",phase="initialize"}'
+    values: '1x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="McpInitializeFailing",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples: []
+# McpUnusable
+- interval: 1m
+  input_series:
+  - series: 'mcp_probe_e2e_success{server="s"}'
+    values: '0x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="McpUnusable",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples:
+    - labels: 'ALERTS{alertname="McpUnusable",alertstate="firing",component="mcp",notify="email",server="s",severity="critical"}'
+      value: 1
+# McpUnusable
+- interval: 1m
+  input_series:
+  - series: 'mcp_probe_e2e_success{server="s"}'
+    values: '1x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="McpUnusable",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples: []
+# McpExternalEdgeUnreachable
+- interval: 1m
+  input_series:
+  - series: 'probe_success{job="mcp-blackbox-external",instance="https://edge.invalid"}'
+    values: '0x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="McpExternalEdgeUnreachable",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples:
+    - labels: 'ALERTS{alertname="McpExternalEdgeUnreachable",alertstate="firing",component="mcp-edge",instance="https://edge.invalid",job="mcp-blackbox-external",notify="email",severity="critical"}'
+      value: 1
+# McpExternalEdgeUnreachable
+- interval: 1m
+  input_series:
+  - series: 'probe_success{job="mcp-blackbox-external",instance="https://edge.invalid"}'
+    values: '1x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="McpExternalEdgeUnreachable",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples: []
+# AutoMitamaeOrchestratorStuck
+- interval: 1m
+  input_series:
+  - series: 'auto_mitamae_last_apply_timestamp_seconds{host="h"}'
+    values: '0x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="AutoMitamaeOrchestratorStuck",alertstate="firing"}'
+    eval_time: 25m
+    exp_samples:
+    - labels: 'ALERTS{alertname="AutoMitamaeOrchestratorStuck",alertstate="firing",component="auto-mitamae",notify="email",severity="critical"}'
+      value: 1
+# AutoMitamaeOrchestratorStuck
+- interval: 1m
+  input_series:
+  - series: 'auto_mitamae_last_apply_timestamp_seconds{host="h"}'
+    values: '0+60x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="AutoMitamaeOrchestratorStuck",alertstate="firing"}'
+    eval_time: 25m
+    exp_samples: []
+# AutoMitamaeCanaryFailing
+- interval: 1m
+  input_series:
+  - series: 'auto_mitamae_canary_last_status{result="mitamae_fail"}'
+    values: '1x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples:
+    - labels: 'ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",notify="email",result="mitamae_fail",severity="critical"}'
+      value: 1
+# AutoMitamaeCanaryFailing
+- interval: 1m
+  input_series:
+  - series: 'auto_mitamae_canary_last_status{result="mitamae_fail"}'
+    values: '0x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples: []
+# NodeExporterDown
+- interval: 1m
+  input_series:
+  - series: 'up{job="node-h",instance="192.0.2.11:9100"}'
+    values: '0x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="NodeExporterDown",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples:
+    - labels: 'ALERTS{alertname="NodeExporterDown",alertstate="firing",component="auto-mitamae",instance="192.0.2.11:9100",job="node-h",notify="email",severity="critical"}'
+      value: 1
+# NodeExporterDown
+- interval: 1m
+  input_series:
+  - series: 'up{job="node-h",instance="192.0.2.11:9100"}'
+    values: '1x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="NodeExporterDown",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples: []
+# AutoMitamaeMetricMissing
+- interval: 1m
+  input_series:
+  - series: 'unrelated_metric'
+    values: '1x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="AutoMitamaeMetricMissing",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples:
+    - labels: 'ALERTS{alertname="AutoMitamaeMetricMissing",alertstate="firing",component="auto-mitamae",notify="email",severity="critical"}'
+      value: 1
+# AutoMitamaeMetricMissing
+- interval: 1m
+  input_series:
+  - series: 'auto_mitamae_last_apply_timestamp_seconds{host="h"}'
+    values: '0+60x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="AutoMitamaeMetricMissing",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples: []
+# PveHostCpuUsageCritical
+- interval: 1m
+  input_series:
+  - series: 'pve_cpu_usage_ratio{id="node/pro"}'
+    values: '0.95x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="PveHostCpuUsageCritical",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples:
+    - labels: 'ALERTS{alertname="PveHostCpuUsageCritical",alertstate="firing",component="pve-capacity",id="node/pro",notify="email",severity="critical"}'
+      value: 1
+# PveHostCpuUsageCritical
+- interval: 1m
+  input_series:
+  - series: 'pve_cpu_usage_ratio{id="node/pro"}'
+    values: '0.5x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="PveHostCpuUsageCritical",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples: []
+# PveExporterDown
+- interval: 1m
+  input_series:
+  - series: 'up{job="pve",instance="192.0.2.12:9221"}'
+    values: '0x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="PveExporterDown",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples:
+    - labels: 'ALERTS{alertname="PveExporterDown",alertstate="firing",component="pve-capacity",instance="192.0.2.12:9221",job="pve",notify="email",severity="critical"}'
+      value: 1
+# PveExporterDown
+- interval: 1m
+  input_series:
+  - series: 'up{job="pve",instance="192.0.2.12:9221"}'
+    values: '1x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="PveExporterDown",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples: []
+# PveHostNodeExporterDown
+- interval: 1m
+  input_series:
+  - series: 'up{job="node",instance="192.168.1.10:9100"}'
+    values: '0x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="PveHostNodeExporterDown",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples:
+    - labels: 'ALERTS{alertname="PveHostNodeExporterDown",alertstate="firing",component="pve-capacity",instance="192.168.1.10:9100",job="node",notify="email",severity="critical"}'
+      value: 1
+# PveHostNodeExporterDown
+- interval: 1m
+  input_series:
+  - series: 'up{job="node",instance="192.168.1.10:9100"}'
+    values: '1x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="PveHostNodeExporterDown",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples: []
+# PveHostMemoryAllocCritical
+- interval: 1m
+  input_series:
+  - series: 'pve_memory_size_bytes{id="node/pro"}'
+    values: '100x30'
+  - series: 'pve_memory_size_bytes{id="lxc/1"}'
+    values: '96x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="PveHostMemoryAllocCritical",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples:
+    - labels: 'ALERTS{alertname="PveHostMemoryAllocCritical",alertstate="firing",component="pve-capacity",severity="warning"}'
+      value: 1
+# PveHostMemoryAllocCritical
+- interval: 1m
+  input_series:
+  - series: 'pve_memory_size_bytes{id="node/pro"}'
+    values: '100x30'
+  - series: 'pve_memory_size_bytes{id="lxc/1"}'
+    values: '50x30'
+  promql_expr_test:
+  - expr: 'ALERTS{alertname="PveHostMemoryAllocCritical",alertstate="firing"}'
+    eval_time: 20m
+    exp_samples: []

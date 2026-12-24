@@ -113,11 +113,14 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     FleetPinUnusable FleetInventoryUnavailable FleetInventoryDigestMismatch FleetInventorySchemaUnsupported FleetIdentityMismatch \
     AptUnattendedUpgradeFailed AptUnattendedUpgradeStuck AptUnattendedUpgradeNotRun AptDpkgBroken \
     AptSecurityUpdatesPendingOld AptListsStale AptUpgradeMetricsStale AptUpgradesKillSwitchOn \
-    AptPveSecurityPendingOld AptManualUpdatesPendingOld MacBlockTrackerStopped; do
+    AptPveSecurityPendingOld AptManualUpdatesPendingOld MacBlockTrackerStopped \
+    UnboundResolverDown UnboundForwardPathDown McpAuthFailing McpInitializeFailing McpUnusable \
+    McpExternalEdgeUnreachable AutoMitamaeOrchestratorStuck AutoMitamaeCanaryFailing NodeExporterDown \
+    AutoMitamaeMetricMissing PveHostCpuUsageCritical PveExporterDown PveHostNodeExporterDown; do
     route "$chk" email alertname=$a notify=email severity=critical && ok "route $a -> email" || { ng "route $a -> email"; cat "$T/route"; }
     route "$chk" null alertname=$a severity=critical && ok "route $a without notify -> null" || { ng "route $a without notify -> null"; cat "$T/route"; }
   done
-  route "$chk" null alertname=NodeExporterDown notify=email severity=critical && ok "route unlisted alert -> null" || ng "route unlisted alert -> null"
+  route "$chk" null alertname=NotOnTheAllowlist notify=email severity=critical && ok "route unlisted alert -> null" || ng "route unlisted alert -> null"
   route "$chk" heartbeat alertname=AlertPathHeartbeat severity=none && ok "route heartbeat" || ng "route heartbeat"
   # Positive control: the allowlist without FleetSdRenderFailed must fail the
   # email case, or the cases above cannot see the regex.
