@@ -220,6 +220,16 @@
           "required": false,
           "type": "string"
         },
+        "backup_fresh": {
+          "default": [],
+          "required": false,
+          "type": "string-list"
+        },
+        "backup_sources": {
+          "default": [],
+          "required": false,
+          "type": "string-list"
+        },
         "journald_enabled": {
           "default": true,
           "required": false,

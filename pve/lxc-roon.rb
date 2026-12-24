@@ -14,4 +14,14 @@
 
 include_recipe "../cookbooks/functions/default"
 
-fleet_legacy_entry(machine: "roon", roles: ["roon-server"])
+fleet_legacy_entry(
+  machine: "roon",
+  roles: ["roon-server"],
+  # Roon writes its own database backup there; the live /var/roon is not copied.
+  params: {
+    "lxc-base" => {
+      backup_sources: ["/mnt/Media/RoonServerBackups"],
+      backup_fresh: ["/mnt/Media/RoonServerBackups"],
+    },
+  },
+)

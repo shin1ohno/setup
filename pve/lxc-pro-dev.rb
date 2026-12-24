@@ -38,6 +38,10 @@ fleet_legacy_entry(
     # journald cap (cookbooks/lxc-mask-unsupported-units): this CT wrote up to
     # 31.6 MB/day of journal before #365 masked it, so the 128M default would
     # keep about 4 days. 512M keeps about 16 days and is 0.6% of its free space.
-    "lxc-base" => { journald_system_max_use: "512M" },
+    "lxc-base" => {
+      journald_system_max_use: "512M",
+      backup_sources: ["/home", "/mnt/data/workspace"],
+      backup_fresh: ["/home"],
+    },
   },
 )

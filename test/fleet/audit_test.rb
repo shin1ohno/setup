@@ -87,7 +87,7 @@ ROLE_ONLY = %w[
   amdgpu-dpm apt-upgrades auto-mitamae-orchestrator auto-mitamae-target consent-app lan-vpc-route lxc-apm-server lxc-consent
   lxc-dev-workstation lxc-elasticsearch lxc-es-memory lxc-homebridge lxc-hydra lxc-kibana lxc-mask-unsupported-units
   lxc-monitoring lxc-pro-router lxc-roon lxc-roon-mcp lxc-samba lxc-shared-user lxc-systemd-hardening-fix lxc-weave
-  mac-block-tracker mcp-probe node-exporter pve-host self-heal-loops self-heal-observer sshd-hardening timezone
+  mac-block-tracker mcp-probe node-exporter pve-host restic-backup self-heal-loops self-heal-observer sshd-hardening timezone
   unbound unbound-watchdog
 ].freeze
 FleetTest.check("T4-11 without the role roots, the cookbooks only converted entries used are unreachable in the repository") do

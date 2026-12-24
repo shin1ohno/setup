@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up this machine to its S3 restic repository
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/restic-backup
+Nice=10
+IOSchedulingClass=idle

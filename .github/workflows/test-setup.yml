@@ -1046,6 +1046,9 @@ jobs:
       with:
         ruby-version: '4.0'
 
+    - name: restic backup job
+      run: bash cookbooks/restic-backup/test/test-restic-backup.sh
+
     - name: hr shell function regression suite
       run: |
         # cookbooks/herdr/files/hr.sh is the `hr` session launcher deployed to
