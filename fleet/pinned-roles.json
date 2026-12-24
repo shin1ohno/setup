@@ -1,6 +1,6 @@
 {
  "format": "fleet-pinned-roles",
- "inventory_sha256": "50897dc7da857f10531566e292badbbd68465141789d120632a2b44f6addee42",
+ "inventory_sha256": "5366622f515c9ddaf611da805521bba9b6e5bb6ac312921aaa73e3a3ae363c84",
  "machines_by_kind": {
   "lxc": {
    "active": 18,
@@ -122,12 +122,20 @@
   },
   "lxc-base": {
    "lxc": {
-    "active": 3,
+    "active": 4,
     "draining": 0,
     "params": {
      "apt_upgrades_mode": {
       "holders": 1,
       "type": "string"
+     },
+     "backup_fresh": {
+      "holders": 2,
+      "type": "string-list"
+     },
+     "backup_sources": {
+      "holders": 2,
+      "type": "string-list"
      },
      "journald_enabled": {
       "holders": 1,
