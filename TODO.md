@@ -2026,3 +2026,14 @@ sh1-cloud.
 - **Why deferred**: home-monitor is a repository of its own and the ruleset does not change.
 - **First step**: add that sentence to the paragraph on the required jobs, with a link to
   `test/fleet/verdict_test.rb`.
+
+## AWS CLI signing key expires 2027-07-01, and the macOS pkg is not verified (Low)
+
+- **Failure class**: `cookbooks/awscli/files/aws-cli-team.asc` expires; a fresh
+  Linux install then depends on AWS signing with a key this repo does not hold.
+  `cookbooks/awscli/darwin.rb` installs AWSCLIV2.pkg without checking who
+  signed it.
+- **Why**: the Linux signature check was added first.
+- **First step**: replace the key from the AWS CLI install guide before
+  2027-06-01; on macOS, require `pkgutil --check-signature` to name Amazon's
+  team id before `installer -pkg`. Close when both are in place.

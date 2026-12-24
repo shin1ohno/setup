@@ -11,38 +11,63 @@
 include_recipe "common"
 
 archive_path = "#{node[:setup][:root]}/awscli/awscliv2.zip"
+signature_path = "#{archive_path}.sig"
+key_path = "#{node[:setup][:root]}/awscli/aws-cli-team.asc"
+keyring_path = "#{node[:setup][:root]}/awscli/aws-cli-team.gpg"
+installed = "test -d /usr/local/aws-cli/v2/current"
 
 install_package "unzip" do
   ubuntu "unzip"
 end
 
-# Download to a .part file and only publish it once unzip agrees the archive
-# is complete. A bare `-o archive_path` guarded on File.exist? leaves a
-# truncated zip behind when the transfer dies mid-flight, and the guard then
-# treats that corpse as done forever: every later apply skips the download
-# and hands the partial file to the unzip below, which fails, which aborts
-# the whole run. Observed on CT 120 (homebridge) — a 46 MB fragment of the
-# 73 MB zip, re-failing on every converge until it was replaced by hand.
-# The integrity check is the guard, so a poisoned cache self-heals.
+# Debian 13 no longer pulls gpgv in through apt.
+install_package "gpgv" do
+  ubuntu "gpgv"
+end
+
+# AWS CLI Team key, fingerprint FB5D B77F D5C1 18B8 0511 ADA8 A631 0ACC 4672
+# 475C, from the AWS CLI install guide. It expires 2027-07-01.
+remote_file key_path do
+  source "files/aws-cli-team.asc"
+  owner node[:setup][:user]
+  group node[:setup][:group]
+  mode "644"
+end
+
+# gpgv reads only a binary keyring: strip the armor headers and checksum.
+dearmor = "sed -n '/^$/,/^=/{/^=/!p}' #{key_path.shellescape} | base64 -d > #{keyring_path.shellescape}"
+
+verify = lambda do |zip, sig|
+  "gpgv --keyring #{keyring_path.shellescape} #{sig.shellescape} #{zip.shellescape}"
+end
+
+# Publish the archive only after its PGP signature checks out, so a truncated
+# or altered download never reaches unzip. A machine that already has the CLI
+# downloads nothing.
 execute "download awscli v2 installer" do
   command <<~SH.strip
     set -eu
+    #{dearmor}
     curl --silent --fail --show-error \\
       https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip \\
       -o #{archive_path.shellescape}.part
-    unzip -t #{archive_path.shellescape}.part >/dev/null
+    curl --silent --fail --show-error \\
+      https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip.sig \\
+      -o #{signature_path.shellescape}
+    #{verify.call("#{archive_path}.part", signature_path)}
     mv #{archive_path.shellescape}.part #{archive_path.shellescape}
   SH
-  not_if "unzip -t #{archive_path.shellescape} >/dev/null 2>&1"
+  not_if "#{installed} || #{verify.call(archive_path, signature_path)} 2>/dev/null"
 end
 
-execute "unzip #{archive_path.shellescape} -d #{node[:setup][:root]}/awscli" do
-  not_if { File.exist?("#{node[:setup][:root]}/awscli/aws") }
+# -o: an extraction left by an earlier, unverified archive is overwritten.
+execute "unzip -qo #{archive_path.shellescape} -d #{node[:setup][:root]}/awscli" do
+  not_if installed
 end
 
 execute "sudo -p 'Enter your password to install awscli: ' #{node[:setup][:root]}/awscli/aws/install" do
   # Direct filesystem check — `which aws` was failing under mitamae's
   # specinfra wrapper PATH and re-firing the installer, which then
   # errored with "Found preexisting AWS CLI installation".
-  not_if "test -d /usr/local/aws-cli/v2/current"
+  not_if installed
 end
