@@ -6,6 +6,7 @@ script=$(cd "$(dirname "$0")/.." && pwd)/files/restic-backup.sh
 tmp=$(mktemp -d)
 mkdir -p "$tmp/bin" "$tmp/src" "$tmp/textfile"
 echo data >"$tmp/src/file"
+mkdir -p "$tmp/ledger/task/clone/.git" "$tmp/ledger/task/bare.git" "$tmp/ledger/task/records"
 
 cat >"$tmp/bin/aws" <<'STUB'
 #!/bin/sh
@@ -17,6 +18,13 @@ STUB
 cat >"$tmp/bin/restic" <<'STUB'
 #!/bin/sh
 echo "$1" >>"$STUB_LOG"
+if [ "$1" = backup ]; then
+  prev=
+  for a; do
+    [ "$prev" != --exclude-file ] || [ ! -f "$a" ] || cat "$a" >>"$STUB_LOG.excluded"
+    prev=$a
+  done
+fi
 [ "$1" != backup ] || exit "${STUB_BACKUP_RC:-0}"
 STUB
 chmod +x "$tmp/bin/aws" "$tmp/bin/restic"
@@ -33,7 +41,12 @@ stamp() { sed -n 's/^restic_backup_last_success_timestamp_seconds{[^}]*} //p' "$
 status() { sed -n 's/^restic_backup_last_exit_status{[^}]*} //p' "$tmp/textfile/restic-backup.prom"; }
 fail() { echo "FAIL: $*"; cat "$tmp/out"; exit 1; }
 
+export CLONE_ROOTS="$tmp/ledger"
 run || fail "a good run failed"
+for kept_out in clone bare.git; do
+  grep -qx "$tmp/ledger/task/$kept_out" "$tmp/log.excluded" || fail "$kept_out is not left out"
+done
+! grep -qE '/(task|records)$' "$tmp/log.excluded" || fail "ledger records are left out"
 first=$(stamp)
 [ "$(status)" = 0 ] && [ "$first" -gt 0 ] && grep -qx forget "$tmp/log" || fail "a good run is not recorded"
 

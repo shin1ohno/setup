@@ -35,6 +35,8 @@ tfplan
 /home/*/.local/share/mise
 /home/*/.local/share/pnpm
 /home/*/.local/share/Trash
+# Workers' checkouts.
+/home/*/.local/share/cos-work
 node_modules
 target
 .venv
