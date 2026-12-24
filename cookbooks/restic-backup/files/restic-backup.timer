@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily restic backup
+
+[Timer]
+# After Roon writes its own backup, around 02:00.
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

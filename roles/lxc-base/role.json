@@ -37,6 +37,23 @@
       "required": false,
       "default": "32M"
     },
+    "backup_machine": {
+      "type": "string",
+      "node": "restic_backup.machine",
+      "derive": "key"
+    },
+    "backup_sources": {
+      "type": "string-list",
+      "node": "restic_backup.sources",
+      "required": false,
+      "default": []
+    },
+    "backup_fresh": {
+      "type": "string-list",
+      "node": "restic_backup.fresh",
+      "required": false,
+      "default": []
+    },
     "apt_upgrades_mode": {
       "type": "string",
       "node": "apt_upgrades.mode",

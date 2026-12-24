@@ -371,6 +371,15 @@ remote_file "#{deploy_dir}/alerts/memory.yml" do
   notifies :run, "execute[restart monitoring]"
 end
 
+# Daily restic backups (cookbooks/restic-backup).
+remote_file "#{deploy_dir}/alerts/restic-backup.yml" do
+  source "files/alerts/restic-backup.yml"
+  owner user
+  group group
+  mode "0644"
+  notifies :run, "execute[restart monitoring]"
+end
+
 # mitamae require_external_auth gate visibility. Fed by the
 # mitamae_gate_* textfile gauges cookbooks/gate-report writes at the end of
 # every apply on each fleet host. A skipped gate makes its cookbook a silent

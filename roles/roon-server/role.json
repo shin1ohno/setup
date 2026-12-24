@@ -25,7 +25,7 @@
       "/var/roon"
     ],
     "backup": "s3",
-    "restore": "Converge, stop roonserver, copy the directory back from S3, then start roonserver.",
+    "restore": "Converge, restore the restic snapshot of /mnt/Media/RoonServerBackups (home-monitor docs/runbooks/machine-backup-restore.md), then restore that backup from the Roon app.",
     "restore_tested": null
   }
 }

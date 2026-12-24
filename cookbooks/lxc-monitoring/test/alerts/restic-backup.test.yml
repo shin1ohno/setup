@@ -1,0 +1,44 @@
+rule_files:
+  - ../../files/alerts/restic-backup.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'restic_backup_last_exit_status{machine="pro-dev"}'
+        values: '1x60'
+      - series: 'restic_backup_last_exit_status{machine="roon"}'
+        values: '0x3600'
+      - series: 'restic_backup_last_success_timestamp_seconds{machine="pro-dev"}'
+        values: '0x3600'
+      - series: 'restic_backup_last_success_timestamp_seconds{machine="roon"}'
+        values: '0+60x3600'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: MachineBackupFailed
+        exp_alerts:
+          - exp_labels: {machine: pro-dev, severity: critical, notify: email, component: restic-backup}
+            exp_annotations:
+              summary: "pro-dev: the last backup failed"
+              description: "Read journalctl -u restic-backup on the machine."
+      - eval_time: 50h
+        alertname: MachineBackupStale
+        exp_alerts:
+          - exp_labels: {machine: pro-dev, severity: critical, notify: email, component: restic-backup}
+            exp_annotations:
+              summary: "pro-dev: no successful backup for two days"
+              description: "Check systemctl list-timers restic-backup.timer and the journal on the machine."
+      - eval_time: 50h
+        alertname: MachineBackupMetricMissing
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'restic_backup_last_success_timestamp_seconds{machine="pro-dev"}'
+        values: '0+60x3600'
+    alert_rule_test:
+      - eval_time: 49h
+        alertname: MachineBackupMetricMissing
+        exp_alerts:
+          - exp_labels: {machine: roon, severity: critical, notify: email, component: restic-backup}
+            exp_annotations:
+              summary: "roon: no backup metric"
+              description: "The job never ran or node_exporter does not serve its textfile."

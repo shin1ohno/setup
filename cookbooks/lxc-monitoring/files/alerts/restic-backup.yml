@@ -1,0 +1,42 @@
+# Daily backups (cookbooks/restic-backup). Input: restic-backup.prom, which the
+# job writes on every exit. Delivery: notify: email plus the alertname
+# allowlist of alertmanager/alertmanager.yml.tmpl.
+groups:
+  - name: restic-backup
+    rules:
+      - alert: MachineBackupFailed
+        expr: max by (machine) (restic_backup_last_exit_status) != 0
+        for: 15m
+        labels:
+          severity: critical
+          notify: email
+          component: restic-backup
+        annotations:
+          summary: "{{ $labels.machine }}: the last backup failed"
+          description: "Read journalctl -u restic-backup on the machine."
+
+      # Two daily runs missed. 0 means the job has never succeeded.
+      - alert: MachineBackupStale
+        expr: time() - max by (machine) (restic_backup_last_success_timestamp_seconds) > 2 * 86400
+        for: 1h
+        labels:
+          severity: critical
+          notify: email
+          component: restic-backup
+        annotations:
+          summary: "{{ $labels.machine }}: no successful backup for two days"
+          description: "Check systemctl list-timers restic-backup.timer and the journal on the machine."
+
+      # One term per machine: a machine that stops reporting is silent otherwise.
+      - alert: MachineBackupMetricMissing
+        expr: >
+          absent(restic_backup_last_success_timestamp_seconds{machine="pro-dev"})
+          or absent(restic_backup_last_success_timestamp_seconds{machine="roon"})
+        for: 2d
+        labels:
+          severity: critical
+          notify: email
+          component: restic-backup
+        annotations:
+          summary: "{{ $labels.machine }}: no backup metric"
+          description: "The job never ran or node_exporter does not serve its textfile."

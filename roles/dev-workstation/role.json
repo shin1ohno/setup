@@ -55,7 +55,7 @@
       "/mnt/data/workspace"
     ],
     "backup": "s3",
-    "restore": "Converge the rebuilt machine, then copy the directories back from S3 before anyone signs in. The copy leaves out private keys and credential files (.ssh, .aws, .gnupg, .config); the operator places those again.",
+    "restore": "Converge the rebuilt machine, then restore the restic snapshot into a staging directory and move the files over before anyone signs in (home-monitor docs/runbooks/machine-backup-restore.md). Private keys and credential files are not in the backup; the operator places those again.",
     "restore_tested": null
   },
   "secrets": {
