@@ -104,23 +104,23 @@ tests:
   - eval_time: 11m
     expr: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing"}
     exp_samples:
-    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="mitamae_fail"}
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",notify="email",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="mitamae_fail"}
       value: 1
-    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="git_fetch_fail"}
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",notify="email",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="git_fetch_fail"}
       value: 1
-    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="invalid_command"}
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",notify="email",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="invalid_command"}
       value: 1
-    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="pin_missing"}
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",notify="email",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="pin_missing"}
       value: 1
-    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_mismatch"}
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",notify="email",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_mismatch"}
       value: 1
-    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_missing"}
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",notify="email",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_missing"}
       value: 1
-    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_unsupported"}
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",notify="email",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_unsupported"}
       value: 1
-    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_invalid"}
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",notify="email",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="inventory_invalid"}
       value: 1
-    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="identity_mismatch"}
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",notify="email",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="identity_mismatch"}
       value: 1
-    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="legacy_row_present"}
+    - labels: ALERTS{alertname="AutoMitamaeCanaryFailing",alertstate="firing",component="auto-mitamae",notify="email",severity="critical",job="node-monitoring",instance="198.51.100.11:9100",result="legacy_row_present"}
       value: 1

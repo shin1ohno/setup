@@ -27,6 +27,7 @@ tests:
         host: host-a
         instance: 198.51.100.11:9100
         severity: critical
+        notify: email
         component: auto-mitamae
       exp_annotations:
         summary: node-exporter down on node-host-a (198.51.100.11:9100)

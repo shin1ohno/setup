@@ -20,7 +20,7 @@
     ],
     "backup": "es-snapshot",
     "restore": "Restore the memory-* indices from the newest Elasticsearch snapshot, then converge. The session archive is already in S3 and is not copied back.",
-    "restore_tested": null
+    "restore_tested": "2026-12-24"
   },
   "secrets": {
     "fleet": [

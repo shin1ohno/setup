@@ -11,6 +11,7 @@ groups:
         for: 2m
         labels:
           severity: critical
+          notify: email
           component: dns
         annotations:
           summary: "LAN DNS resolver (CT 118 / {{ $labels.target }}) is down"
@@ -36,6 +37,7 @@ groups:
         for: 5m
         labels:
           severity: critical
+          notify: email
           component: dns
         annotations:
           summary: "LAN DNS forward path (CT 118 / {{ $labels.target }}) is down"

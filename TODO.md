@@ -544,26 +544,13 @@
   body) before merging the setup PR. Close when both have landed and
   check-mirror reports OK.
 
-## McpAuthFailing and McpInitializeFailing can never fire: their metrics are not emitted (Medium)
+## mcp-fleet-health "External edges OK" stat is green only at 4 of 3 targets (Low)
 
-- **Failure class**: `cookbooks/lxc-monitoring/files/alerts/mcp.yml` selects
-  `mcp_probe_auth_success` and `mcp_probe_initialize_success`, but the prober
-  (`cookbooks/mcp-probe/files/probe.py` `write_textfile`) writes only
-  `mcp_probe_phase_success`, `mcp_probe_phase_latency_seconds`,
-  `mcp_probe_e2e_success` and `mcp_probe_last_run_timestamp_seconds`. On CT 111
-  Prometheus has no `mcp_probe_auth_success` series at
-  2026-11-28T13:10:00Z, and `ALERTS{alertname="McpAuthFailing"}` has 0 series
-  for the 2026-11-28 22:02-22:15 JST WAN outage, while `McpUnusable` fired.
-  The per-phase rules are dead; only the e2e rule works.
-- **Why**: found while moving the Hydra probe to `/health/ready` (PR for
-  `mcp-blackbox-hydra-ready`); out of that PR's scope.
-- **First step**: rewrite both rules as
-  `mcp_probe_phase_success{phase="auth"} == 0` and
-  `mcp_probe_phase_success{phase="initialize"} == 0` (the label values
-  probe.py:342 and :357 write), with a `promtool test rules` case each. Close when both
-  rules are loaded on CT 111 and `promtool test rules` shows each one firing.
-  Also fix the "External edges OK" stat in `mcp-fleet-health.json`, whose green
-  threshold is 4 for 3 targets.
+- **Failure class**: the stat in `mcp-fleet-health.json` has a green threshold of
+  4 for 3 targets, so it never shows green.
+- **Why**: left over from the McpAuthFailing / McpInitializeFailing rewrite.
+- **First step**: set the threshold to the number of targets. Close when the
+  stat is green with every edge reachable.
 
 ## Memory proxy allow-list has no freshness signal; an old list can stay in force (Medium)
 
@@ -2039,6 +2026,17 @@ sh1-cloud.
 - **Why deferred**: home-monitor is a repository of its own and the ruleset does not change.
 - **First step**: add that sentence to the paragraph on the required jobs, with a link to
   `test/fleet/verdict_test.rb`.
+
+## AWS CLI signing key expires 2027-07-01, and the macOS pkg is not verified (Low)
+
+- **Failure class**: `cookbooks/awscli/files/aws-cli-team.asc` expires; a fresh
+  Linux install then depends on AWS signing with a key this repo does not hold.
+  `cookbooks/awscli/darwin.rb` installs AWSCLIV2.pkg without checking who
+  signed it.
+- **Why**: the Linux signature check was added first.
+- **First step**: replace the key from the AWS CLI install guide before
+  2027-06-01; on macOS, require `pkgutil --check-signature` to name Amazon's
+  team id before `installer -pkg`. Close when both are in place.
 
 ## obsidian-vault has no restore test and is not in the machine backup (Low)
 
