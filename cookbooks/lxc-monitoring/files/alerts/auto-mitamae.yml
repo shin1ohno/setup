@@ -44,6 +44,7 @@ groups:
         for: 5m
         labels:
           severity: critical
+          notify: email
           component: auto-mitamae
         annotations:
           summary: "Orchestrator appears stuck: no host applied in 15m+"
@@ -132,6 +133,7 @@ groups:
         for: 10m
         labels:
           severity: critical
+          notify: email
           component: auto-mitamae
         annotations:
           summary: "Canary apply failing 10m+ ({{ $labels.result }}) — fleet rollout blocked"
@@ -201,6 +203,7 @@ groups:
         for: 5m
         labels:
           severity: critical
+          notify: email
           component: auto-mitamae
         annotations:
           summary: "node-exporter down on {{ $labels.job }} ({{ $labels.instance }})"
@@ -220,6 +223,7 @@ groups:
         for: 10m
         labels:
           severity: critical
+          notify: email
           component: auto-mitamae
         annotations:
           summary: "auto_mitamae_last_apply_timestamp_seconds has no series in Prometheus"

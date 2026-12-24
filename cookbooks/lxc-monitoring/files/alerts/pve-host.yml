@@ -41,7 +41,8 @@ groups:
           ) > 0.95
         for: 5m
         labels:
-          severity: critical
+          # Allocation is a budget figure; real pressure has its own rules.
+          severity: warning
           component: pve-capacity
         annotations:
           summary: "PVE host LXC memory allocation > 95% of host total"
@@ -109,6 +110,7 @@ groups:
         for: 5m
         labels:
           severity: critical
+          notify: email
           component: pve-capacity
         annotations:
           summary: "PVE host real CPU usage > 90% sustained 15m"
@@ -275,6 +277,7 @@ groups:
         for: 5m
         labels:
           severity: critical
+          notify: email
           component: pve-capacity
         annotations:
           summary: "pve-exporter down — PVE host metrics blind"
@@ -288,6 +291,7 @@ groups:
         for: 5m
         labels:
           severity: critical
+          notify: email
           component: pve-capacity
         annotations:
           summary: "PVE host node_exporter down — filesystem visibility lost"

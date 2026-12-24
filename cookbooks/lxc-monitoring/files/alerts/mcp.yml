@@ -3,10 +3,11 @@ groups:
     interval: 30s
     rules:
       - alert: McpAuthFailing
-        expr: mcp_probe_auth_success == 0
+        expr: mcp_probe_phase_success{phase="auth"} == 0
         for: 3m
         labels:
           severity: critical
+          notify: email
           component: mcp
         annotations:
           summary: "MCP auth (Hydra client_credentials) failing for {{ $labels.server }}"
@@ -17,10 +18,11 @@ groups:
             Runbook: ssh root@192.168.1.10 'pct exec 106 -- curl -fsS http://localhost:4445/admin/clients/monitoring-prober'
 
       - alert: McpInitializeFailing
-        expr: mcp_probe_initialize_success == 0
+        expr: mcp_probe_phase_success{phase="initialize"} == 0
         for: 3m
         labels:
           severity: critical
+          notify: email
           component: mcp
         annotations:
           summary: "MCP initialize handshake failing for {{ $labels.server }}"
@@ -34,6 +36,7 @@ groups:
         for: 5m
         labels:
           severity: critical
+          notify: email
           component: mcp
         annotations:
           summary: "MCP server {{ $labels.server }} is unusable end-to-end"
@@ -47,6 +50,7 @@ groups:
         for: 3m
         labels:
           severity: critical
+          notify: email
           component: mcp-edge
         annotations:
           summary: "External MCP edge {{ $labels.instance }} unreachable"
