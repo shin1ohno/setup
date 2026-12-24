@@ -1,0 +1,9 @@
+# Resources converge-real.sh accepts as changing on the second run: an execute
+# with no guard is reported as executed each time even when its own command
+# does nothing. One resource per line, as mitamae prints it.
+execute[append orchestrator forced-command authorized_keys entry]
+execute[append break-glass authorized_keys entry]
+execute[mitamae gate report]
+execute[write mitamae-gates.prom]
+execute[render unbound home-monitor.conf from SSM home.local records]
+execute[validate staged home-monitor.conf before install]
