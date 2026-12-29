@@ -13,3 +13,13 @@ Herdr 1 panes and Herdr 2 terminals are separate.
 
 Herdr UI starts the core on demand. **`hc server stop` parks kept terminals;
 never stop a core you did not start.**
+
+**Any `hc` command starts a missing core**, `hc server status` included, and
+terminals inherit the core's environment. Do not let launchd's or cron's bare
+environment run the first one.
+
+**On macOS a core can outlive a logout.** XPC and user lookups then fail inside
+it (`No user exists for uid <n>`). Before handing out a command the core runs,
+such as `hc machine add`, check `hc exec -- launchctl managername`; a stale core
+prints `Could not get manager name.` `hc server restart` keeps the programs
+running; ask before restarting a core you did not start.

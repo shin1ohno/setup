@@ -65,3 +65,7 @@ Detail: see `~/.claude/docs/shell-detail.md#zsh-bang-history-expansion`.
 ## User-run block self-containment — cwd 非依存 + pre-emit scan 拡張
 
 ユーザー端末で実行させる block / `!` は cwd に依存させません。(1) パスは絶対か同ブロック内 `cd /abs && …`（cargo は `--manifest-path`、git は `git -C`）。(2) emit 前に、相対パスの指す先と `</parameter>` 等のタグ断片混入を確認します。(3) 混入を検出したら同 turn で clean に再 emit し、2 件目以降は /compact を提案します（CLAUDE.md「Malformed tool call recovery」と同扱い）。(4) `&&` 4 段以上は番号付きか `! bash /abs/script.sh` に分け、対話プロンプトは 1 段ずつ、黙って失敗しうる段の後に期待値付き checkpoint を置きます。(5) ユーザーが自分の端末に貼る行は 1 行約 100 文字までにし、`\` 継続の複数行は使いません。長いパスは `F=/abs/path` の行に分けます。長い URL はドラッグでコピーさせず、クリックで開いてもらいます。貼り付けで割れたらしい報告には、貼られた文字列で割れ目を確かめてから出し直します。Detail: see `~/.claude/docs/shell-detail.md#user-run-block-self-containment`.
+
+## launchd starts a script with a bare environment
+
+Where PATH is set in `.zshrc`, `zsh -lc` does not load it (`zsh -lic` does). Run a LaunchAgent's command once under `env -i HOME="$HOME"` before shipping it.
