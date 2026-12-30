@@ -117,7 +117,7 @@ Dir.mktmpdir("distribution-graph-") do |home|
   old = Graph.new(home)
   # Plan-v2 step S5: skills.rb turns on the release's retro links before it includes chief-of-staff-skill.rb,
   # which the pre-split fixture includes as it is today.
-  old.node.reverse_merge!(deskstack: {retro: true})
+  old.node.reverse_merge!(deskstack: {retro: true, secretary: true})
   old.evaluate(File.read(File.join(COOKBOOK, "testdata/default-before-distribution-split.rb")),
                File.join(COOKBOOK, "default.rb"))
   post_split_hooks = %w[warn-memory-index-line.rb cos-watch-status.rb warn-cos-unarmed-watch.rb
@@ -259,8 +259,8 @@ Dir.mktmpdir("distribution-graph-") do |home|
   # distribution checks what that execute does; here only its name and place are allowed.
   deskstack_state = "#{home}/.local/share/deskstack"
   release_resource = lambda do |kind, name|
-    (kind == "directory" && ["#{home}/.local", "#{home}/.local/share", deskstack_state, "#{deskstack_state}/bin"].include?(name)) ||
-      (kind == "file" && name == "#{deskstack_state}/bin/deskstack-release") ||
+    (kind == "directory" && ["#{home}/.local", "#{home}/.local/bin", "#{home}/.local/share", deskstack_state, "#{deskstack_state}/bin"].include?(name)) ||
+      (kind == "file" && ["#{deskstack_state}/bin/deskstack-release", "#{home}/.local/bin/deskstack"].include?(name)) ||
       (kind == "execute" && name == "deskstack release") ||
       (kind == "local_ruby_block" && [RELEASE_WARNING, RETIRE_RETRO_COPY].include?(name)) ||
       (kind == "link" && name == "#{home}/.claude/skills/chief-of-staff")

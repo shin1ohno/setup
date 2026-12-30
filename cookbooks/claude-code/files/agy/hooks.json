@@ -37,5 +37,33 @@
         ]
       }
     ]
+  },
+  "deskstack": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "h=\"$HOME/.local/share/deskstack/current/hooks/session_hook.py\"; [ -f \"$h\" ] || { printf '{}\\n'; exit 0; }; py=$(command -v /opt/homebrew/bin/python3 || command -v python3); exec \"$py\" -B \"$h\"",
+        "timeout": 30
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "h=\"$HOME/.local/share/deskstack/current/hooks/session_hook.py\"; [ -f \"$h\" ] || { printf '{}\\n'; exit 0; }; py=$(command -v /opt/homebrew/bin/python3 || command -v python3); exec \"$py\" -B \"$h\"",
+        "timeout": 30
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "h=\"$HOME/.local/share/deskstack/current/hooks/session_hook.py\"; [ -f \"$h\" ] || { printf '{}\\n'; exit 0; }; py=$(command -v /opt/homebrew/bin/python3 || command -v python3); exec \"$py\" -B \"$h\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
   }
 }
