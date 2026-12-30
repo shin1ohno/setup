@@ -688,6 +688,28 @@ def shipped_tree_failures(root)
   failures.uniq
 end
 
+test_case("agents-tool-mapping is a floor section and stays out of core-controller kits") do |box, expect|
+  marker = box.markers("common").find { |candidate| candidate.id == "agents-tool-mapping" }
+  expect.truth(!marker.nil?, "agents-tool-mapping marker is missing")
+  if marker
+    expect.truth(marker.kit == "floor", "agents-tool-mapping marker kit is #{marker.kit.inspect}, not floor")
+  end
+
+  rebuilt = box.run
+  expect.exit_code(rebuilt, 0, "floor placement rebuild")
+  %w[floor.codex.md floor.claude.md].each do |file|
+    output = box.read(File.join(FILES_DIR, "instructions", "generated", file))
+    expect.truth(output.include?("## Tool mapping"), "#{file} lacks agents-tool-mapping body")
+    expect.truth(output.include?("ask_question"), "#{file} lacks ask_question")
+  end
+  %w[core-controller.codex.md core-controller.claude.md].each do |file|
+    output = box.read(File.join(FILES_DIR, "instructions", "generated", "kits", file))
+    expect.truth(!output.include?("## Tool mapping"), "#{file} includes agents-tool-mapping body")
+    expect.truth(!output.include?("ask_question"), "#{file} includes ask_question")
+  end
+  expect.exit_code(box.run("--check"), 0, "floor placement --check")
+end
+
 def main
   shipped_failures = shipped_tree_failures(REPO_ROOT)
   return 1 unless report(0, "shipped tree gates", shipped_failures)

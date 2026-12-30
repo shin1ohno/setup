@@ -8,6 +8,15 @@
       }
     ]
   },
+  "agy-ask-question-guard": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/usr/bin/env -u RUBYOPT -u RUBYLIB -u RUBYPATH ~/.claude/hooks/ruby-shim --disable-gems ~/.claude/hooks/agy-ask-question-guard.rb",
+        "timeout": 5
+      }
+    ]
+  },
   "cos-worker-state": {
     "Stop": [
       {

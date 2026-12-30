@@ -121,7 +121,7 @@ Dir.mktmpdir("distribution-graph-") do |home|
   old.evaluate(File.read(File.join(COOKBOOK, "testdata/default-before-distribution-split.rb")),
                File.join(COOKBOOK, "default.rb"))
   post_split_hooks = %w[warn-memory-index-line.rb cos-watch-status.rb warn-cos-unarmed-watch.rb
-                        warn-cos-retirement-due.rb agy-cos-hook.rb merge-guard.rb]
+                        warn-cos-retirement-due.rb agy-cos-hook.rb agy-ask-question-guard.rb merge-guard.rb]
   post_split_hooks.each do |hook|
     old.rows << ["remote_file", "#{home}/.claude/hooks/#{hook}", {
       "source" => ["files/hooks/#{hook}"], "owner" => ["fixture-user"],
