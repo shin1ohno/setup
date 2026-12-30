@@ -7,14 +7,14 @@ c74167cc7181162119b3fd1e0f062b391db767755865378c494ba9c17d368364  cookbooks/clau
 e3b1a557d23efb7177933ec9bcf84c5fe33e96b649b2f70c1bf9ba1c81526953  cookbooks/claude-code/files/instructions/generated/cos.codex.md
 36728ae724bbefdb1edaf48e3e6fd4ca61fa3ae961b18f4482ceb0009adeb05d  cookbooks/claude-code/files/instructions/generated/dev.claude.md
 f95ef13e14903e43f05b4fe02c45f79a244d08f677ad8ae2c0ea491581795687  cookbooks/claude-code/files/instructions/generated/dev.codex.md
-2e5195ab8081b097a0aca8a824a58df0172086cb5807383d6375cea95c20478a  cookbooks/claude-code/files/instructions/generated/floor.claude.md
-ee9731cabc6af4a7b36b83195bd2fc7652606accf5af8687bde9a6f2860f5598  cookbooks/claude-code/files/instructions/generated/floor.codex.md
+f747d38d71c19b4b39932fa3145faedd6cb7a4260643e7034de9355953a26bfb  cookbooks/claude-code/files/instructions/generated/floor.claude.md
+b05876580c81bc16d3b41e08286c5cbade7557a259fa638351a3ba6bc4e87b90  cookbooks/claude-code/files/instructions/generated/floor.codex.md
 9ae5d10b5322f6f68abaa69eadbf5285e170fff513c72e8b2719035c3ae68a0f  cookbooks/claude-code/files/instructions/generated/kits/analysis.claude.md
 9ae5d10b5322f6f68abaa69eadbf5285e170fff513c72e8b2719035c3ae68a0f  cookbooks/claude-code/files/instructions/generated/kits/analysis.codex.md
 2a3863918c513e08cc4dfebf9573c3f7174a947c22c48a507a5adc99089803f4  cookbooks/claude-code/files/instructions/generated/kits/cookbook.claude.md
 2a3863918c513e08cc4dfebf9573c3f7174a947c22c48a507a5adc99089803f4  cookbooks/claude-code/files/instructions/generated/kits/cookbook.codex.md
-b020464b9ddf083b9935ac4a092e663239a556ae151490ed9b24de9416947e3d  cookbooks/claude-code/files/instructions/generated/kits/core-controller.claude.md
-1f6a0e5e4c4d14d8088553a5384e7679ee63ff81da701576cc59ce7cbd21e81f  cookbooks/claude-code/files/instructions/generated/kits/core-controller.codex.md
+6c1bd6305a416cf1cd2e14e52eebdcb477e53dfa1f695c180dad5fcc4979e717  cookbooks/claude-code/files/instructions/generated/kits/core-controller.claude.md
+b20183e2bbbaf92c2fe67781da8efa1f7df5a5809c3e336031dd0de6a7900328  cookbooks/claude-code/files/instructions/generated/kits/core-controller.codex.md
 769b8a289cba97f71c3ead40fc2e0fe4cdcb8cd02e903d516685007e50561f8c  cookbooks/claude-code/files/instructions/generated/kits/debug.claude.md
 374f03d9cc91e7ca628d17422cbf6ac4b24df7a21cd020874c297c27040d34a1  cookbooks/claude-code/files/instructions/generated/kits/debug.codex.md
 e3d59d110d6cef1b01b7f110e223b72d6df38067c864dbaa5060d146659a0df4  cookbooks/claude-code/files/instructions/generated/kits/delegation.claude.md
@@ -86,7 +86,7 @@ section agents-probe-new-cli-side-effects dev AGENTS.md 0290 neutral n lang-pyth
 section agents-probe-structured-response-fields common AGENTS.md 0300 neutral n floor
 section agents-probe-trigger-timing common AGENTS.md 0280 neutral n floor
 section agents-probe-verify-before-ask common AGENTS.md 0250 neutral n floor
-section agents-tool-mapping common AGENTS.md 0020 neutral n core-controller
+section agents-tool-mapping common AGENTS.md 0020 neutral n floor
 section agents-writing writing AGENTS.md 0350 neutral n ja-writing
 section ask-user-question-core cos rules/ask-user-question.md 0010 claude n core-controller
 section ask-user-question-pause-and-labels cos rules/ask-user-question.md 0030 claude n core-controller
