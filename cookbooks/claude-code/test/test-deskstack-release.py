@@ -406,6 +406,15 @@ class DeployTest(Case):
         self.assertEqual(restored["outcome"], "restored")
         self.assertFalse(sec_link.exists() or sec_link.is_symlink())
 
+    def test_a_broken_deskstack_cli_is_refused_by_smoke_test(self):
+        a = self.deployed_a()
+        broken_files = {
+            "bin/deskstack": "import sys\nsys.exit(2)\n",
+            "skills/secretary/DEPLOY": "bin/deskstack\n",
+        }
+        self.f.commit(broken_files, "broken cli")
+        self.assert_kept(self.f.run("--optional-deploy-list", "skills/secretary/DEPLOY"), a, "bin/deskstack --help")
+
 
 class HoldTest(Case):
     def test_a_hold_file_switches_back_without_reading_check_runs(self):
