@@ -143,6 +143,8 @@ Detail: see `~/.claude/docs/debugging-detail.md#frame-the-failure-class`.
 
 After AskUserQuestion picks a remediation, run the cheapest probe proving its precondition **before** the destructive/expensive step (snapshot, commit, backup, tag, role exists; credential is not a shared rotating token; device identified by a per-device identifier). Absent → do not run it; return with feasible options.
 
+A command that a resident process runs for you (daemon, agent, server): before handing it to the owner, run one read-only operation through that same process, and investigate any session or identity error it shows.
+
 Detail: see `~/.claude/docs/debugging-detail.md#verify-remediation-feasible`.
 
 ## Chain verify command with the fix in the same `!` block
