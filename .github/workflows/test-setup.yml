@@ -822,6 +822,17 @@ jobs:
         # dropped) must fail.
         ruby cookbooks/ssh-keys/test/test-operator-seats.rb
 
+    - name: ssh-keys SSH config emits bare home.local aliases only for active managed hosts
+      run: |
+        # Evaluates the PRODUCTION ssh-keys recipe through a stub DSL and
+        # checks the rendered config.d/ssh-keys with real `ssh -F ... -G`:
+        # managed hosts present in /host-registry/home-local-records get bare
+        # Host aliases pointing to <host>.home.local with AddressFamily inet,
+        # while unmanaged/retired entries (e.g. pro -> roon LXC) and hosts
+        # absent from home.local stay `<host>.*` only. Positive controls:
+        # three mutants must fail.
+        ruby cookbooks/ssh-keys/test/test-ssh-config.rb
+
   # Syntax, lint, generated files and the stand-alone tools.
   generators:
     runs-on: ubuntu-latest

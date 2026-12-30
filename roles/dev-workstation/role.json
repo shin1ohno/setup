@@ -63,6 +63,7 @@
       "<own ssm_prefix>/private",
       "/ssh-keys/devices/<seat>/public",
       "/host-registry/devices",
+      "/host-registry/home-local-records",
       "/host-registry/outputs/ssm-paths",
       "/memory/session-search-client-secret-<key>",
       "/memory/session-redact-hmac-key"
