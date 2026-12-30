@@ -154,6 +154,7 @@ echo "== S7 the real servers.yml renders and leaves out the darwin-pinned server
 rc=$(run "$HERE/../../mcp/files/servers.yml" "$NO_FILE" "$NO_FILE")
 assert_eq "S7 exit 0" 0 "$rc"
 assert_eq "S7 obsidian-mcp-tools absent" 'false' "$(q '.mcpServers | has("obsidian-mcp-tools")')"
+assert_eq "S7 linear renders as Streamable HTTP serverUrl" '{"serverUrl":"https://mcp.linear.app/mcp"}' "$(q '.mcpServers.linear')"
 assert_eq "S7 no ssm reference in output" 0 "$(jq '[.. | objects | select(has("ssm"))] | length' "$OUT")"
 
 echo "== S8 agent_cli_excluded_hosts leaves the server out on that host only"

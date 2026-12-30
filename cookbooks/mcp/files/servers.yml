@@ -100,3 +100,12 @@ mcp_servers:
     type: http
     transport: http
     url: "https://knowledge-mcp.global.api.aws"
+
+  # Linear official remote MCP (Streamable HTTP, OAuth 2.1 DCR). Claude Code
+  # and Claude Desktop already receive Linear as a claude.ai account connector,
+  # so skip user-scope Claude Code registration and Desktop bridging.
+  linear:
+    type: http
+    transport: http
+    url: "https://mcp.linear.app/mcp"
+    account_connector: true
