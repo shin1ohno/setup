@@ -330,7 +330,7 @@ check "work mode: no environment value reaches the outbox" $?
 import json, sys
 doc = json.load(open(sys.argv[1]))
 prefix = "/usr/bin/env -u RUBYOPT -u RUBYLIB -u RUBYPATH ~/.claude/hooks/ruby-shim --disable-gems ~/.claude/hooks/agy-cos-hook.rb"
-assert set(doc) == {"cos-controller-watch", "cos-worker-state"}, doc.keys()
+assert set(doc) == {"cos-controller-watch", "cos-worker-state", "agy-ask-question-guard"}, doc.keys()
 ctrl_stop = doc["cos-controller-watch"]["Stop"]
 assert isinstance(ctrl_stop, list) and len(ctrl_stop) == 1
 assert ctrl_stop[0]["command"] == prefix + " --event stop --role controller"

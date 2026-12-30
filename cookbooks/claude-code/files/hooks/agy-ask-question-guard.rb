@@ -44,8 +44,9 @@ def explicit_choice_prompt?(text)
   tail = trailing_text(text)
   return false if tail.empty?
 
-  tail.match?(/(?:方針|進め方|選択肢|選んで|選択).{0,30}(?:方針を選んでください|選んでください|選択してください|進め方について確認します|確認します)/) ||
-    tail.match?(/(?:方針|進め方|対策|方法|どちら).{0,30}確認します/)
+  last_lines = tail.lines.map(&:strip).reject(&:empty?).last(2).join("\n")
+  last_lines.match?(/(?:方針|進め方|選択肢|選んで|選択).{0,30}(?:方針を選んでください|選んでください|選択してください|進め方について確認します|確認します)/) ||
+    last_lines.match?(/(?:方針|進め方|対策|方法|どちら).{0,30}確認します/)
 end
 
 def prose_menu?(text)

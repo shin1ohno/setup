@@ -44,6 +44,8 @@ run_case japanese_prompt $'恒久修正と現在の `mini` の扱いについて
 expect_continue "observed 方針を選んでください pattern continues"
 run_case observed_check $'対策の進め方について確認します。\n\n（現時点でオーナー側に実行していただくコマンドはありません。）'
 expect_continue "observed 進め方について確認します pattern continues"
+run_case earlier_paragraph_prompt $'方針について確認します。\n\n補足です。\n\n修正を適用し、完了しました。'
+expect_silent "earlier paragraph choice prompt with normal completion stays silent"
 run_case tool_call "どちらで進めますか。" '[{"name":"ask_question","args":{}}]'
 expect_silent "ask_question call stays silent"
 run_case ordinary "説明です。設定はこの値です。"
