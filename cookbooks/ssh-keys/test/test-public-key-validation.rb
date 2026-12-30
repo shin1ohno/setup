@@ -519,7 +519,11 @@ def solo_case(r, head, base, src, device, value, shape)
             "#{label}: kept, byte-for-byte as main" + shown(h[:content], b[:content]))
     r.check(h[:warnings] == b[:warnings], "#{label}: same warnings as main" + shown(h[:warnings], b[:warnings]))
   end
-  r.check(h[:commands] == b_with[:commands], "#{label}: runs exactly the commands main runs")
+  # Optional home-local-records lookup for SSH config aliases is unrelated to
+  # public-key validation; exclude that single SSM read when asserting no extra
+  # commands (ssh-keygen, mktemp, etc.) were introduced.
+  head_cmds = h[:commands].reject { |c| c.include?("/host-registry/home-local-records") }
+  r.check(head_cmds == b_with[:commands], "#{label}: runs exactly the commands main runs")
 end
 
 # A scenario with several devices / an existing file: HEAD vs BASE without the

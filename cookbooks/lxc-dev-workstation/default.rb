@@ -85,6 +85,13 @@ include_cookbook "ssh-keys"
 # agents this workstation runs; linux.rb includes it on bare metal.
 include_cookbook "bwrap-userns"
 
+# Keep SSH on OpenSSH (authorized_keys) so MagicDNS connections do not hit
+# Tailscale SSH check prompts when clients (e.g. yebisu) use public-key auth.
+execute "disable Tailscale SSH on #{lxc_hostname}" do
+  command "sudo tailscale set --ssh=false"
+  only_if "tailscale debug prefs 2>/dev/null | grep -q '\"RunSSH\": true'"
+end
+
 local_ruby_block "log lxc-dev-workstation tailscale up hint" do
   block do
     state = `tailscale status --json 2>/dev/null`
@@ -95,8 +102,7 @@ local_ruby_block "log lxc-dev-workstation tailscale up hint" do
             --auth-key=$(aws ssm get-parameter --name #{tailscale_ssm_key} --with-decryption --query Parameter.Value --output text) \\
             --advertise-tags=#{tailscale_tag} \\
             --hostname=#{lxc_hostname} \\
-            --accept-routes \\
-            --ssh
+            --accept-routes
       MSG
     end
   end

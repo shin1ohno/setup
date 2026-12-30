@@ -385,16 +385,69 @@ directory "#{ssh_dir}/config.d" do
   mode "0700"
 end
 
+# Canonical home.local A-record map (published by home-monitor Terraform).
+# Used to add bare-name aliases (`Host pro-dev` -> `HostName pro-dev.home.local`)
+# for managed devices that own a home.local entry, so `ssh <host>` reaches the
+# same LAN address both on the home LAN (unbound) and over Tailscale (Split DNS
+# + subnet router) without hitting Tailscale MagicDNS. Missing/unreadable SSM
+# degrades cleanly to the `<device>.*` stanzas only.
+home_local_records = begin
+  res = run_command(
+    "aws ssm get-parameter" \
+    " --name '/host-registry/home-local-records'" \
+    " --query 'Parameter.Value'" \
+    " --output text" \
+    " --region '#{aws_region}'",
+    error: false
+  )
+  if res.exit_status == 0 && !res.stdout.strip.empty?
+    parsed = JSON.parse(res.stdout.strip)
+    parsed.is_a?(Hash) ? parsed : {}
+  else
+    MItamae.logger.info("ssh-keys: /host-registry/home-local-records unavailable; skipping bare home.local aliases")
+    {}
+  end
+rescue JSON::ParserError
+  MItamae.logger.info("ssh-keys: /host-registry/home-local-records invalid JSON; skipping bare home.local aliases")
+  {}
+end
+
+ip_owners = {}
+devices.each { |dk, d| ip_owners[d["ip"]] = dk if d["ip"] }
+
+# A device gets a bare `Host <k>` -> `<k>.home.local` alias only when its
+# home.local A record exists, matches dev["ip"] (if declared), and does not
+# point at an IP owned by a different device in /host-registry/devices (e.g.
+# `pro.home.local` now points at the `roon` LXC at 192.168.1.20).
+home_local_owned = ->(k, dev) {
+  ips = home_local_records[k]
+  return false unless ips.is_a?(Array) && !ips.empty?
+  return false if dev["ip"] && !ips.include?(dev["ip"])
+
+  ips.all? { |ip| ip_owners[ip].nil? || ip_owners[ip] == k }
+}
+
 config_entries = []
 devices.each do |k, dev|
   next if k == current_device_key
   next if dev["client_only"]
   next unless dev["ssh"] && dev["ssh"]["user"]  # need a login user to render Host stanza
 
-  # Match `<device>.<anything>` — covers FQDN / mDNS / Tailscale MagicDNS
-  # forms (neo.local, neo.tailnet.ts.net, etc.) without requiring a
-  # HostName redirect.
-  config_entries << "Host #{k}.*"
+  # AddressFamily inet avoids unrouted home ULA AAAA records over Tailscale.
+  if home_local_owned.call(k, dev)
+    config_entries << "Host #{k}"
+    config_entries << "    HostName #{k}.home.local"
+    config_entries << ""
+    config_entries << "Host #{k} #{k}.home.local"
+    config_entries << "    AddressFamily inet"
+    config_entries << ""
+    config_entries << "Host #{k} #{k}.*"
+  else
+    # Match `<device>.<anything>` — covers FQDN / mDNS / Tailscale MagicDNS
+    # forms (neo.local, neo.tailnet.ts.net, etc.) without requiring a
+    # HostName redirect.
+    config_entries << "Host #{k}.*"
+  end
   config_entries << "    User #{dev['ssh']['user']}"
   config_entries << "    IdentityFile #{ssh_dir}/#{current_device['ssh']['key_file']}"
   config_entries << "    IdentitiesOnly yes"

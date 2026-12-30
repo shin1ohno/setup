@@ -79,6 +79,7 @@
     "fleet": [
       "<own ssm_prefix>/private",
       "/host-registry/devices",
+      "/host-registry/home-local-records",
       "/ssh-keys/devices/<seat>/public",
       "/ssh-keys/orchestrator/public",
       "/ssh-keys/break-glass/public"
