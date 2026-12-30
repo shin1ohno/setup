@@ -36,7 +36,9 @@ deskstack_state = "#{deskstack_home}/.local/share/deskstack"
 deskstack_program = "#{deskstack_state}/bin/deskstack-release"
 # The links the release serves, as home-relative destination => release-relative target.
 deskstack_links = { ".agents/skills/chief-of-staff" => "skills/chief-of-staff" }
+deskstack_optional_links = {}
 deskstack_deploy_lists = %w[skills/chief-of-staff/DEPLOY]
+deskstack_optional_deploy_lists = []
 # Retro and its agent (plan-v2 5.1 step 6) come from the same release once skills.rb and agents.rb stop
 # placing setup's copies (step S5). Until then node[:deskstack][:retro] stays unset: linking while those
 # recipes still write the files would make them write through the link into the read-only release.
@@ -44,6 +46,16 @@ if deskstack_settings[:retro]
   deskstack_links[".claude/skills/retro"] = "skills/retro"
   deskstack_links[".claude/agents/session-retrospective.md"] = "agents/session-retrospective.md"
   deskstack_deploy_lists << "skills/retro/DEPLOY"
+end
+# Secretary skill, 10 work-type skills, CLI and agy session hook (optional so older commits and holds still deploy).
+if deskstack_settings[:secretary]
+  %w[
+    secretary b1-goal-ops b2-request-letter b3-decision-notice meeting-prep
+    p1-decider p2-guardrails p3-numbers p4-reversibility post-meeting structure
+  ].each do |name|
+    deskstack_optional_links[".agents/skills/#{name}"] = "skills/#{name}"
+  end
+  deskstack_optional_deploy_lists << "skills/secretary/DEPLOY"
 end
 
 deskstack_program_text = <<'PY'
@@ -292,11 +304,21 @@ def pstack_paths(state, sha, pstack):
     return deploy_paths(state, sha, [listing]) if git(state, "ls-tree", sha, "--", listing) else []
 
 
+def optional_deploy_paths(state, sha, lists):
+    """The files of optional DEPLOY lists that exist at sha; lists absent at sha are skipped."""
+    present = [listing for listing in lists if git(state, "ls-tree", sha, "--", listing)]
+    return deploy_paths(state, sha, present) if present else []
+
+
 def prepare(state, sha, args):
     """Plan 5.1 steps 3.3 and 3.4: build the release of sha and smoke-test it before it can be current."""
     paths = deploy_paths(state, sha, args.deploy_list)
+    if args.optional_deploy_list:
+        paths += optional_deploy_paths(state, sha, args.optional_deploy_list)
     if args.pstack:
         paths += pstack_paths(state, sha, args.pstack)
+    if len(paths) != len(set(paths)):
+        raise Refused("DEPLOY lists overlap across required and optional manifests")
     staging = build(state, sha, paths)
     smoke(staging, args.site_dir, args.ruby, args.step_timeout)
     os.rename(staging, state.release(sha))
@@ -389,6 +411,11 @@ def smoke(release, site_dir, ruby, timeout):
         listed = run_step(tasks + ["list", "--owner", owner], env, timeout, "tasks.py list")
         if task_id not in shown or task_id not in listed:
             raise Refused("smoke test: show or list does not name the new task")
+        cli = os.path.join(release, "bin", "deskstack")
+        if os.path.isfile(cli):
+            cli_env = {**env, "DESKSTACK_HOME": os.path.join(home, ".local", "state", "deskstack")}
+            run_step(python + [cli, "--help"], cli_env, timeout, "bin/deskstack --help")
+            run_step(python + [cli, "contracts", "check"], cli_env, timeout, "bin/deskstack contracts check")
     finally:
         remove_tree(scratch)
 
@@ -439,12 +466,16 @@ def set_aside(dest, today):
     return candidate
 
 
-def link(state, links, today, notes):
-    for dest_rel, target_rel in links:
+def link(state, links, today, notes, optional_links=()):
+    pairs = [(dest_rel, target_rel, True) for dest_rel, target_rel in links]
+    pairs += [(dest_rel, target_rel, False) for dest_rel, target_rel in optional_links]
+    for dest_rel, target_rel, required in pairs:
         dest = os.path.join(state.home, dest_rel)
         target = os.path.join(state.current, target_rel)
         if not os.path.exists(target):
-            raise Refused(f"the release has no {target_rel}; {dest_rel} is left as it is")
+            if required:
+                raise Refused(f"the release has no {target_rel}; {dest_rel} is left as it is")
+            continue
         if os.path.islink(dest):
             if os.readlink(dest) == target:
                 continue
@@ -694,7 +725,7 @@ def run_deploy(args):
         status["current"] = current
         if current:
             try:
-                link(state, args.link, datetime.date.today().strftime("%Y%m%d"), notes)
+                link(state, args.link, datetime.date.today().strftime("%Y%m%d"), notes, args.optional_link)
             except Refused as error:
                 status.update(outcome="kept", reason=str(error))
             if args.pstack:
@@ -716,7 +747,7 @@ def read_hold_quietly(path, node_hold):
 def run_restore(args):
     state = State(args.home, args.state)
     restored = []
-    for dest_rel, _ in args.link:
+    for dest_rel, _ in list(args.link) + list(args.optional_link):
         dest = os.path.join(state.home, dest_rel)
         if os.path.islink(dest) and os.readlink(dest).startswith(state.root + os.sep):
             os.unlink(dest)
@@ -772,12 +803,14 @@ def main(argv=None):
         if name == "status":
             continue
         command.add_argument("--link", type=link_pair, action="append", required=True)
+        command.add_argument("--optional-link", type=link_pair, action="append", default=[])
         if name == "restore":
             continue
         command.add_argument("--repo-url", required=True)
         command.add_argument("--checks-url", required=True, help="a URL template with {sha}")
         command.add_argument("--require", action="append", required=True, help="a required check run name")
         command.add_argument("--deploy-list", action="append", required=True)
+        command.add_argument("--optional-deploy-list", action="append", default=[])
         command.add_argument("--pstack", default="",
                              help="the pstack directory of the tree; its DEPLOY list is optional")
         command.add_argument("--hold-file", required=True)
@@ -838,7 +871,35 @@ end
 
 # Homebrew's python3 first on a Mac (the skill needs 3.10+; /usr/bin/python3 there is 3.9).
 deskstack_python = 'py=$(command -v /opt/homebrew/bin/python3 || command -v python3) && exec "$py"'
-deskstack_link_args = deskstack_links.map { |dest, target| "--link #{dest}=#{target}" }.join(" ")
+deskstack_link_args = (
+  deskstack_links.map { |dest, target| "--link #{dest}=#{target}" } +
+  deskstack_optional_links.map { |dest, target| "--optional-link #{dest}=#{target}" }
+).join(" ")
+
+if deskstack_settings[:secretary]
+  directory "#{deskstack_home}/.local/bin" do
+    owner node[:setup][:user]
+    group node[:setup][:group]
+    mode "755"
+  end
+
+  file "#{deskstack_home}/.local/bin/deskstack" do
+    content <<~'SH'
+      #!/bin/sh
+      set -eu
+      target="$HOME/.local/share/deskstack/current/bin/deskstack"
+      if [ ! -f "$target" ]; then
+        echo "deskstack: no deployed release with bin/deskstack at $target" >&2
+        exit 1
+      fi
+      py=$(command -v /opt/homebrew/bin/python3 || command -v python3)
+      exec "$py" -B "$target" "$@"
+    SH
+    owner node[:setup][:user]
+    group node[:setup][:group]
+    mode "755"
+  end
+end
 
 if deskstack_settings[:release] == false
   execute "deskstack release: restore the setup copies (revert branch)" do
@@ -861,7 +922,8 @@ else
     "--site-dir", "#{deskstack_home}/.config/deskstack",
     "--ruby", deskstack_ruby,
     "--pstack", "vendor/pstack",
-  ] + deskstack_deploy_lists.flat_map { |list| ["--deploy-list", list] }
+  ] + deskstack_deploy_lists.flat_map { |list| ["--deploy-list", list] } \
+    + deskstack_optional_deploy_lists.flat_map { |list| ["--optional-deploy-list", list] }
   execute "deskstack release" do
     command "#{deskstack_python} #{deskstack_program} #{deskstack_args.map { |arg| arg.empty? ? "''" : arg.shellescape }.join(' ')} " \
             "#{deskstack_link_args}"

@@ -330,7 +330,7 @@ check "work mode: no environment value reaches the outbox" $?
 import json, sys
 doc = json.load(open(sys.argv[1]))
 prefix = "/usr/bin/env -u RUBYOPT -u RUBYLIB -u RUBYPATH ~/.claude/hooks/ruby-shim --disable-gems ~/.claude/hooks/agy-cos-hook.rb"
-assert set(doc) == {"cos-controller-watch", "cos-worker-state", "agy-ask-question-guard"}, doc.keys()
+assert set(doc) == {"cos-controller-watch", "cos-worker-state", "agy-ask-question-guard", "deskstack"}, doc.keys()
 ctrl_stop = doc["cos-controller-watch"]["Stop"]
 assert isinstance(ctrl_stop, list) and len(ctrl_stop) == 1
 assert ctrl_stop[0]["command"] == prefix + " --event stop --role controller"
@@ -343,8 +343,18 @@ assert isinstance(w_post, list) and len(w_post) == 1
 assert w_post[0]["matcher"] == "run_command"
 assert len(w_post[0]["hooks"]) == 1
 assert w_post[0]["hooks"][0]["command"] == prefix + " --event post-tool-use --role worker"
+ds = doc["deskstack"]
+assert set(ds) == {"SessionStart", "PreInvocation", "PreToolUse"}, ds.keys()
+assert ds["PreToolUse"][0]["matcher"] == "call_mcp_tool"
 ' "$AGY_HOOKS_JSON"
-check "files/agy/hooks.json registers controller Stop and worker Stop/PostToolUse" $?
+check "files/agy/hooks.json registers controller Stop, worker Stop/PostToolUse, and deskstack hooks" $?
+
+# deskstack hook command returns {} and exits 0 when no release hook is present.
+DS_CMD=$("$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["deskstack"]["SessionStart"][0]["command"])' "$AGY_HOOKS_JSON")
+new_case
+OUT=$(printf '{"hookEventName":"SessionStart","conversationId":"c1"}' | env -i PATH="$D/bin:/usr/bin:/bin" HOME="$HOME_DIR" /bin/sh -c "$DS_CMD" 2>"$D/err")
+RC=$?; ERR=$(cat "$D/err")
+expect_silent "deskstack hook command: silent {} when session_hook.py is absent"
 
 grep -E '^%w\(.*\bagy-cos-hook\.rb\b.*\)\.each do \|file_name\|' "$COOKBOOK/default.rb" | grep -q 'pre-commit-test.rb'
 check "agy-cos-hook.rb is deployed by default.rb hook list" $?

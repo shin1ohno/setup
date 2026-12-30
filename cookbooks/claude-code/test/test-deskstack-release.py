@@ -205,7 +205,7 @@ class Fixture:
                 args += ["--deploy-list", listing]
             if self.places_pstack:
                 args += ["--pstack", PSTACK]
-            args += list(extra)
+        args += list(extra)
         path = self.base / "deskstack-release"
         path.write_text(program or self.program)
         argv = [str(path), *args]
@@ -377,6 +377,34 @@ class DeployTest(Case):
         sha = self.f.commit(message="A")
         status = self.f.run(env_overrides={"TMPDIR": str(link_tmp)})
         self.assertEqual((status["outcome"], self.f.current()), ("deployed", sha), status)
+
+    def test_optional_deploy_list_and_links_deploy_when_present_and_skip_when_absent(self):
+        opt_args = (
+            "--optional-deploy-list", "skills/secretary/DEPLOY",
+            "--optional-link", ".agents/skills/secretary=skills/secretary",
+        )
+        # Commit without skills/secretary/DEPLOY still deploys and skips optional links.
+        a = self.f.commit(message="without secretary")
+        status_a = self.f.run(*opt_args)
+        self.assertEqual((status_a["outcome"], self.f.current()), ("deployed", a), status_a)
+        sec_link = self.f.home / ".agents/skills/secretary"
+        self.assertFalse(sec_link.exists())
+        # Commit with skills/secretary/DEPLOY extracts it, runs bin/deskstack smoke, and creates optional link.
+        cli = 'import sys\nsys.exit(0 if sys.argv[1:] in (["--help"], ["contracts", "check"]) else 9)\n'
+        sec_files = {
+            "skills/secretary/SKILL.md": "---\nname: secretary\n---\nfixture\n",
+            "bin/deskstack": cli,
+            "skills/secretary/DEPLOY": "bin/deskstack\nskills/secretary/SKILL.md\n",
+        }
+        b = self.f.commit(sec_files, "with secretary")
+        status_b = self.f.run(*opt_args)
+        self.assertEqual((status_b["outcome"], self.f.current()), ("deployed", b), status_b)
+        self.assertTrue(sec_link.is_symlink())
+        self.assertEqual((sec_link / "SKILL.md").read_text(), sec_files["skills/secretary/SKILL.md"])
+        # Restore removes the optional link as well.
+        restored = self.f.run("--optional-link", ".agents/skills/secretary=skills/secretary", command="restore")
+        self.assertEqual(restored["outcome"], "restored")
+        self.assertFalse(sec_link.exists() or sec_link.is_symlink())
 
 
 class HoldTest(Case):

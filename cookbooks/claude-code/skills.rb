@@ -32,9 +32,9 @@ shared_skills.each do |skill_name|
   end
 end
 
-# Plan-v2 step S5: the deskstack release also serves the retro skill and its session-retrospective agent
-# (deskstack-release.rb links them when this attribute is set).
-node.reverse_merge!(deskstack: { retro: true })
+# Plan-v2 step S5 + agy deskstack integration: the deskstack release also serves the retro skill,
+# session-retrospective agent, secretary + work-type skills, CLI, and agy session hook.
+node.reverse_merge!(deskstack: { retro: true, secretary: true })
 include_recipe "chief-of-staff-skill.rb"
 
 # The retro skill comes from deskstack: deskstack-release.rb links ~/.claude/skills/retro to the current
