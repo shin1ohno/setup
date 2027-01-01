@@ -34,6 +34,8 @@ def main():
             return run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "-C", origin, *args]).strip()
         git("init", "-qb", "main")
         with tarfile.open(HERE / "fixtures/python-era.tar.gz") as archive: archive.extractall(origin, filter="data")
+        # The fixture is older than the server's modules may be.
+        for name in ("session_redact.py", "session_codex.py"): shutil.copy(server / name, origin / "vendor/memory-mcp" / name)
         git("add", "-A"); git("commit", "-qm", "fixture: original Python tree")
         initial = git("rev-parse", "HEAD")
         def set_pin():

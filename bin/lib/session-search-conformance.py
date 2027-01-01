@@ -23,9 +23,10 @@ def module(name, path):
     return obj
 
 
-def load(server, corpus):
+def load(server, corpus=None):
     runner = module("ccs_vectors", server / "conformance/gen_vectors.py")
     sr = module("ccs_oracle", server / "session_redact.py")
+    corpus = corpus or server / ("conformance/session_redact_%s.jsonl" % sr.RULESET_VERSION)
     raw = corpus.read_bytes()
     head, body = raw.split(b"\n", 1)
     header = json.loads(head)
@@ -114,7 +115,7 @@ def main():
     parser.add_argument("--corpus", type=Path)
     parser.add_argument("--emit", type=Path, required=True)
     args = parser.parse_args()
-    runner, sr, header, vectors = load(args.server, args.corpus or args.server / "conformance/session_redact_r1.jsonl")
+    runner, sr, header, vectors = load(args.server, args.corpus)
     with args.emit.open() as stream:
         check_rows(runner, sr, header, vectors, (json.loads(line) for line in stream))
 

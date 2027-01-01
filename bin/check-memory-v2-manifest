@@ -131,8 +131,12 @@ else
     ss_python_tree "$ss_co" "$ss_pin" "$BASE/memory-mcp" || fail=1
   else
     authoritative_server="$BASE/memory-mcp"
+    # The corpus of the ruleset the server masks with. The client ships the same module, so
+    # its binary has to pass this one; an older ruleset's corpus is the server's own matter.
+    ruleset=$(sed -n 's/^RULESET_VERSION: str = "\(r[0-9][0-9]*\)"$/\1/p' "$authoritative_server/session_redact.py")
+    redact_corpus="session_redact_$ruleset.jsonl"
     for suite in redact codex; do
-      case "$suite" in redact) corpus=session_redact_r1.jsonl ;; codex) corpus=session_codex_v1.jsonl ;; esac
+      case "$suite" in redact) corpus=$redact_corpus ;; codex) corpus=session_codex_v1.jsonl ;; esac
       expected=$(ss_git -C "$ss_co" rev-parse "$ss_pin:vendor/memory-mcp/conformance/$corpus" || true)
       if [[ -z "$expected" || "$expected" != "$(ss_git hash-object --no-filters "$authoritative_server/conformance/$corpus")" ]]; then
         echo "FAIL  $suite: pinned corpus differs from server"; fail=1
@@ -146,12 +150,12 @@ else
     esac
     if ss_artifact "$ss_pin" "$ss_target" "$T/ccs"; then
       for suite in redact codex; do
-        case "$suite" in redact) corpus=session_redact_r1.jsonl ;; codex) corpus=session_codex_v1.jsonl ;; esac
+        case "$suite" in redact) corpus=$redact_corpus ;; codex) corpus=session_codex_v1.jsonl ;; esac
         if ! "$T/ccs" _conformance "$suite" < "$authoritative_server/conformance/$corpus"; then
           echo "FAIL  $suite: artifact conformance failed"; fail=1
         fi
       done
-      if "$T/ccs" _conformance redact --emit < "$authoritative_server/conformance/session_redact_r1.jsonl" > "$T/emit.jsonl"; then
+      if "$T/ccs" _conformance redact --emit < "$authoritative_server/conformance/$redact_corpus" > "$T/emit.jsonl"; then
         python3 -B -I "$REPO/bin/lib/session-search-conformance.py" --server "$authoritative_server" --emit "$T/emit.jsonl" || fail=1
       else echo 'FAIL  redact: artifact conformance emit failed'; fail=1; fi
       if "$T/ccs" _buildinfo > "$T/buildinfo.json"; then

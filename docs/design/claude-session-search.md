@@ -181,7 +181,7 @@ release artifacts require the conformance and output cross-check gates.
 - **Responsibility**: replace secrets inside every JSON string value of every record. That includes `attachment`, `toolUseResult` and tool inputs, because the archive keeps whole records. The JSON structure is never altered. The walk is iterative (an explicit stack), so deeply nested input cannot raise `RecursionError`.
 - **Input**: a parsed record (dict), an HMAC key, and the ruleset version.
 - **Output**: the masked record and per-kind counts.
-- **Rules (ruleset `r1`)**:
+- **Rules (ruleset `r2`)**. `\b` in the table is the ASCII word boundary or Python's Unicode one, whichever is there, so a token directly beside Japanese text (`トークンはghp_…`) is masked. Ruleset `r1` had the Unicode one only and missed it; the server still accepts a client that declares `r1`, scans it with `r1`, and C8 re-masks the session later:
 
   | Kind | Pattern (summary) |
   |---|---|
@@ -540,7 +540,7 @@ Scopes are `sessions:ingest`, `sessions:read` and `sessions:purge`. Hydra's `sco
 | 5 | JSONL rewritten or truncated | Inode and size check bumps `generation`, and the server replaces the archive generation; ids are deterministic, so stale message docs are overwritten or purged per generation. |
 | 6 | Hook does not fire (kill, crash, headless with hooks off, host asleep) | Sweep timer on every host. The hook is only an optimisation for latency. |
 | 7 | Hook and sweep race on the same file | `flock`, plus deterministic doc ids and archive keys. A duplicate send is a no-op. |
-| 8 | A secret slips past ruleset `r1` | Server-side re-scan rejects anything the current ruleset detects. `redact_version` is stored on every doc, and when the ruleset changes C8 re-masks the archive and ES in place. `ccs purge` is the manual path. |
+| 8 | A secret slips past the ruleset | Server-side re-scan rejects anything the current ruleset detects. `redact_version` is stored on every doc, and when the ruleset changes C8 re-masks the archive and ES in place. `ccs purge` is the manual path. |
 | 9 | HMAC key missing on a host | Fail closed: no ingest, the cursor is held, and `ccs status` shows the reason. |
 | 10 | Embedding provider down or slow | Ingest never waits on it. Docs are stored with `embedding_status=pending` and C8 backfills them; search returns `degraded:"bm25-only"`. |
 | 11 | Index missing or mapping drift | `ensure_indices` at server start (403-tolerant, as today), `_meta.schema` checked on start, `dynamic: strict` so that drift fails loudly. |

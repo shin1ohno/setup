@@ -9,7 +9,8 @@ tree and checks its OID before making synthetic history. Regenerate with:
 git -C /path/to/session-search archive --format=tar 527735d | gzip -n > python-era.tar.gz
 ```
 
-No vendored source is edited. Later fixture commits add only a Cargo marker
+No vendored source is edited: after that check the two vendored modules are
+replaced by the server's own, because the gates require them to be equal. Later fixture commits add only a Cargo marker
 and copies of the real S0 corpus; fake release binaries are test executables,
 never production artifacts. `test_rollback.py` exercises the real deployment,
 recipe, manifest and pin-check entrypoints against that history.
