@@ -9,7 +9,7 @@ repo = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location("crosscheck", repo / "bin/lib/session-search-conformance.py")
 gate = importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
 server = Path(os.environ["SESSION_SEARCH_SERVER"]) if os.environ.get("SESSION_SEARCH_SERVER") else Path(subprocess.check_output([str(repo / "bin/ai-memory-checkout")], text=True).strip()) / "memory-mcp"
-runner, sr, header, vectors = gate.load(server, server / "conformance/session_redact_r1.jsonl")
+runner, sr, header, vectors = gate.load(server)
 passes = [v for v in vectors if v["id"].split("/", 1)[0] == "pass-limit" and v["op"] == "redact_text"]
 outputs = [(v, gate.reference(runner, sr, header, v)) for v in passes]
 positive = next((v, out) for v, out in outputs if gate.detection(sr, v["op"], out, out)[0])

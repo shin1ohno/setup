@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -86,7 +87,10 @@ def main():
             archive.extractall(origin, filter="data")
         git("add", "-A")
         assert git("write-tree") == "f4a278a13411d08dc50843d3cdb9f3385d722ed1"
-        git("commit", "-qm", "fixture: exact Python-era tree")
+        # Every check wants the pin's copies to equal the server's, which may have moved on.
+        for name in ("session_redact.py", "session_codex.py"):
+            shutil.copy(Path(env["SESSION_SEARCH_SERVER"]) / name, origin / "vendor/memory-mcp" / name)
+        git("add", "-A"); git("commit", "-qm", "fixture: Python-era tree with the server's modules")
         old = git("rev-parse", "HEAD")
         (origin / "fixture-note").write_text("second Python pin\n")
         git("add", "-A"); git("commit", "-qm", "fixture: Python revision")
@@ -189,7 +193,8 @@ esac
             # and the vector checksum; all other gates have valid inputs.
             for suite in ("redact", "codex"):
                 if selection not in ("guards", "corpus-" + suite): continue
-                corpus = origin / "vendor/memory-mcp/conformance" / ("session_redact_r1.jsonl" if suite == "redact" else "session_codex_v1.jsonl")
+                ruleset = re.search(r'^RULESET_VERSION: str = "(r\d+)"$', (Path(env["SESSION_SEARCH_SERVER"]) / "session_redact.py").read_text(), re.M)[1]
+                corpus = origin / "vendor/memory-mcp/conformance" / ("session_redact_%s.jsonl" % ruleset if suite == "redact" else "session_codex_v1.jsonl")
                 original = corpus.read_bytes(); corpus.write_bytes(b" " + original)
                 git("add", "-A"); git("commit", "-qm", "fixture: different corpus bytes")
                 mismatch = git("rev-parse", "HEAD"); make_release(mismatch); manifest(mismatch)
