@@ -1,5 +1,18 @@
 # TODO
 
+## the ghcup installer runs on every pro-dev converge and can stop the fleet rollout (Medium)
+
+- **Failure class**: a guard that never holds makes every converge depend on a
+  third-party server. `cookbooks/haskell/ghcup.rb` guards the installer with
+  `not_if "which ghcup"`, but the converge's PATH has no `~/.ghcup/bin`, where
+  the installer puts ghcup, so it runs again each time.
+- **Why**: pro-dev is the canary. On 2027-01-02 12:00 JST `cabal update` got a
+  403 from a Hackage mirror, the canary ended `mitamae_fail` and the rollout of
+  3ae2da5b stopped for the whole fleet; the retry at 12:05 passed.
+- **First step**: extend the guard to `which ghcup || test -x
+  "$HOME/.ghcup/bin/ghcup"`, then converge pro-dev twice and read in
+  /tmp/auto-mitamae.log that the second run skips the installer.
+
 ## pr_gate.py merges without guards (b) and (d), outside the merge-guard hook (Medium)
 
 - **Failure class**: a merge path that the receiving guard cannot see.
