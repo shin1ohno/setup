@@ -16,4 +16,21 @@
 
 include_recipe "../cookbooks/functions/default"
 
-fleet_legacy_entry(machine: "homebridge", roles: ["homebridge"])
+fleet_legacy_entry(
+  machine: "homebridge",
+  roles: ["homebridge"],
+  params: {
+    "lxc-base" => {
+      # Named one by one: the rest of the storage path holds the UI's credentials
+      # (auth.json, .uix-secrets, backups/) and the installed plugins.
+      backup_sources: [
+        "/var/lib/homebridge/persist",
+        "/var/lib/homebridge/accessories",
+        "/var/lib/homebridge/matter",
+        "/var/lib/homebridge/config.json",
+        "/var/lib/homebridge/echonet-lite-plus-devices.json",
+      ],
+      backup_nonempty: ["/var/lib/homebridge/persist"],
+    },
+  },
+)

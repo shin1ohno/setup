@@ -32,8 +32,18 @@ case "$arn" in
   *) echo "restic-backup: $arn is not fleet/$MACHINE" >&2; exit 1 ;;
 esac
 
-for dir in $SOURCES; do
-  [ -d "$dir" ] || { echo "restic-backup: $dir is missing" >&2; exit 1; }
+# A source is a directory or a non-empty file. restic stores a symlink as a link,
+# so a linked source would look like a good backup that holds nothing.
+for src in $SOURCES; do
+  while [ "${src%/}" != "$src" ]; do src=${src%/}; done
+  [ ! -L "$src" ] || { echo "restic-backup: $src is a symlink" >&2; exit 1; }
+  [ -d "$src" ] || { [ -f "$src" ] && [ -s "$src" ]; } ||
+    { echo "restic-backup: $src is missing or empty" >&2; exit 1; }
+done
+# For sources that rarely change, where FRESH would fail a healthy machine.
+for dir in ${NONEMPTY:-}; do
+  [ -n "$(find "$dir" -type f -print -quit)" ] ||
+    { echo "restic-backup: no file under $dir" >&2; exit 1; }
 done
 # An unmounted or abandoned source looks like a small or old one.
 for dir in $FRESH; do
