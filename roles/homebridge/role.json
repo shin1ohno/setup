@@ -22,7 +22,7 @@
       "/var/lib/homebridge"
     ],
     "backup": "s3",
-    "restore": "Converge, stop homebridge, copy the directory back from S3 with its owner and modes, then start homebridge.",
-    "restore_tested": null
+    "restore": "Converge, stop homebridge, copy the saved files back from S3 over the converged directory with its owner and modes, then start homebridge (home-monitor docs/runbooks/machine-backup-restore.md). The copy leaves out the UI's credentials: create the UI users again.",
+    "restore_tested": "2027-01-02"
   }
 }
