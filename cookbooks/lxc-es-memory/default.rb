@@ -757,6 +757,60 @@ end
 # reads. Runs app-v2/sessions_maint.py (deployed by the MANIFEST loop above)
 # from the shared venv with the server's own env file. Same service + timer +
 # ensure-active shape as memory-keeper-health above.
+#
+# The re-mask needs the boundary HMAC key that the clients mask with
+# (/memory/session-redact-hmac-key, design spec §6.2): with another key the same
+# token would get another tag. The job reads it from the file that
+# SESSION_REDACT_KEY_FILE names. Optional: until this machine's principal may read
+# the parameter the gate skips with a WARN, the job skips the re-mask, counts it as
+# an error and does everything else.
+#   skip_if the file is there -- the key does not change; to fetch a new one, delete
+#   the file and converge. Written under umask 077 with printf (a builtin, so the
+#   value is in no argv) and without a newline, as on the clients; placed by rename.
+session_redact_param   = "/memory/session-redact-hmac-key"
+session_redact_key     = "#{base_dir}/session-redact.key"
+session_maint_dropdir  = "/etc/systemd/system/memory-session-maint.service.d"
+
+require_external_auth(
+  tool_name: "AWS CLI (profile=#{aws_profile}, region=#{aws_region}) for #{session_redact_param} (session re-mask, optional)",
+  check_command: "aws ssm get-parameter --name #{session_redact_param} --with-decryption " \
+                 "--query Parameter.Name --output text " \
+                 "--profile #{aws_profile} --region #{aws_region} " \
+                 "> /dev/null 2>&1",
+  instructions: "Allow this machine's principal to read #{session_redact_param}, then press Enter, " \
+                "or press s to continue without re-masking stored sessions.",
+  skip_if: -> { run_command("test -s #{session_redact_key}", error: false).exit_status == 0 },
+) do
+  execute "fetch session redact key" do
+    command <<~SH
+      set -e
+      umask 077
+      HKEY=$(aws ssm get-parameter --name #{session_redact_param} --with-decryption --query Parameter.Value --output text --profile #{aws_profile} --region #{aws_region})
+      test -n "$HKEY"
+      printf '%s' "$HKEY" > #{session_redact_key}.tmp
+      mv #{session_redact_key}.tmp #{session_redact_key}
+    SH
+    not_if "test -s #{session_redact_key}"
+  end
+end
+
+# No restart: the job is a oneshot that its timer starts.
+execute "daemon-reload for the session redact key" do
+  command "sudo systemctl daemon-reload"
+  action :nothing
+end
+
+# A drop-in, because memory-v2.env comes from a human-only path in ai-memory (its
+# directory is created with the embedding-v4 drop-ins above). Without
+# the key file the job says "SESSION_REDACT_KEY_FILE is unusable", as without the line.
+file "#{session_maint_dropdir}/70-redact-key.conf" do
+  content "[Service]\nEnvironment=SESSION_REDACT_KEY_FILE=#{session_redact_key}\n"
+  owner "root"
+  group "root"
+  mode "644"
+  notifies :run, "execute[daemon-reload for the session redact key]", :immediately
+end
+
 session_maint_svc_staged = "#{units_staging}/memory-session-maint.service"
 systemd_unit "memory-session-maint.service" do
   staging_path session_maint_svc_staged
