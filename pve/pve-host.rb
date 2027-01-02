@@ -50,6 +50,10 @@ fleet_legacy_entry(
           options: "defaults,nofail,x-systemd.device-timeout=10s",
         },
       ],
+      # /etc/pve/lxc is a symlink to this directory. /etc/pve/priv (keys and
+      # token secrets) stays out.
+      backup_sources: ["/etc/pve/nodes/pro/lxc", "/etc/pve/storage.cfg", "/etc/pve/user.cfg"],
+      backup_nonempty: ["/etc/pve/nodes/pro/lxc"],
     },
     # Tagged apart from the LXC fleet, so that Kibana isolates the hypervisor.
     "elastic-agent" => { tags: ["pve-host", "hypervisor"] },

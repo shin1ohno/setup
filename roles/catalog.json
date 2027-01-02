@@ -225,6 +225,11 @@
           "required": false,
           "type": "string-list"
         },
+        "backup_nonempty": {
+          "default": [],
+          "required": false,
+          "type": "string-list"
+        },
         "backup_sources": {
           "default": [],
           "required": false,
@@ -347,6 +352,21 @@
           "default": false,
           "required": false,
           "type": "bool"
+        },
+        "backup_fresh": {
+          "default": [],
+          "required": false,
+          "type": "string-list"
+        },
+        "backup_nonempty": {
+          "default": [],
+          "required": false,
+          "type": "string-list"
+        },
+        "backup_sources": {
+          "default": [],
+          "required": false,
+          "type": "string-list"
         },
         "data_mounts": {
           "hardware": true,

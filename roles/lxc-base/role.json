@@ -54,6 +54,12 @@
       "required": false,
       "default": []
     },
+    "backup_nonempty": {
+      "type": "string-list",
+      "node": "restic_backup.nonempty",
+      "required": false,
+      "default": []
+    },
     "apt_upgrades_mode": {
       "type": "string",
       "node": "apt_upgrades.mode",
