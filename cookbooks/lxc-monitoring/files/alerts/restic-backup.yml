@@ -32,6 +32,8 @@ groups:
         expr: >
           absent(restic_backup_last_success_timestamp_seconds{machine="pro-dev"})
           or absent(restic_backup_last_success_timestamp_seconds{machine="roon"})
+          or absent(restic_backup_last_success_timestamp_seconds{machine="homebridge"})
+          or absent(restic_backup_last_success_timestamp_seconds{machine="pve-host"})
         for: 2d
         labels:
           severity: critical

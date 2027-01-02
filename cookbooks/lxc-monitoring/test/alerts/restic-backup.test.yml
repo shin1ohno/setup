@@ -12,6 +12,10 @@ tests:
         values: '0x3600'
       - series: 'restic_backup_last_success_timestamp_seconds{machine="roon"}'
         values: '0+60x3600'
+      - series: 'restic_backup_last_success_timestamp_seconds{machine="homebridge"}'
+        values: '0+60x3600'
+      - series: 'restic_backup_last_success_timestamp_seconds{machine="pve-host"}'
+        values: '0+60x3600'
     alert_rule_test:
       - eval_time: 30m
         alertname: MachineBackupFailed
@@ -34,6 +38,10 @@ tests:
     input_series:
       - series: 'restic_backup_last_success_timestamp_seconds{machine="pro-dev"}'
         values: '0+60x3600'
+      - series: 'restic_backup_last_success_timestamp_seconds{machine="homebridge"}'
+        values: '0+60x3600'
+      - series: 'restic_backup_last_success_timestamp_seconds{machine="pve-host"}'
+        values: '0+60x3600'
     alert_rule_test:
       - eval_time: 49h
         alertname: MachineBackupMetricMissing
@@ -41,4 +49,25 @@ tests:
           - exp_labels: {machine: roon, severity: critical, notify: email, component: restic-backup}
             exp_annotations:
               summary: "roon: no backup metric"
+              description: "The job never ran or node_exporter does not serve its textfile."
+  - interval: 1m
+    input_series:
+      - series: 'restic_backup_last_success_timestamp_seconds{machine="pro-dev"}'
+        values: '0+60x3600'
+      - series: 'restic_backup_last_success_timestamp_seconds{machine="roon"}'
+        values: '0+60x3600'
+    alert_rule_test:
+      - eval_time: 47h
+        alertname: MachineBackupMetricMissing
+        exp_alerts: []
+      - eval_time: 49h
+        alertname: MachineBackupMetricMissing
+        exp_alerts:
+          - exp_labels: {machine: homebridge, severity: critical, notify: email, component: restic-backup}
+            exp_annotations:
+              summary: "homebridge: no backup metric"
+              description: "The job never ran or node_exporter does not serve its textfile."
+          - exp_labels: {machine: pve-host, severity: critical, notify: email, component: restic-backup}
+            exp_annotations:
+              summary: "pve-host: no backup metric"
               description: "The job never ran or node_exporter does not serve its textfile."
