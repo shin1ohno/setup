@@ -800,14 +800,8 @@ execute "daemon-reload for the session redact key" do
   action :nothing
 end
 
-directory session_maint_dropdir do
-  owner "root"
-  group "root"
-  mode "755"
-  action :create
-end
-
-# A drop-in, because memory-v2.env comes from a human-only path in ai-memory. Without
+# A drop-in, because memory-v2.env comes from a human-only path in ai-memory (its
+# directory is created with the embedding-v4 drop-ins above). Without
 # the key file the job says "SESSION_REDACT_KEY_FILE is unusable", as without the line.
 file "#{session_maint_dropdir}/70-redact-key.conf" do
   content "[Service]\nEnvironment=SESSION_REDACT_KEY_FILE=#{session_redact_key}\n"
