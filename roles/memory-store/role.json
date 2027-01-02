@@ -26,6 +26,7 @@
     "fleet": [
       "/memory/voyage-api-key",
       "/memory/proxy-allowed-subs",
+      "/memory/session-redact-hmac-key",
       "/monitoring/elastic/elastic-password"
     ],
     "own_user": [

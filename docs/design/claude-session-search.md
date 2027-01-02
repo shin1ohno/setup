@@ -513,6 +513,7 @@ Exit codes: 0 for success or a cancelled picker, 2 for a usage error, 3 when the
 
 - `~/.config/session-search/config.json`: `{endpoint, host_label, auth:{type:"tailnet"|"client_credentials", token_url?, client_id?, secret_file?}, hmac_key_file}`. It is rendered by the boundary-owning cookbook and is mode 0600.
 - `~/.config/session-search/hmac.key`: mode 0600. Work keeps it in Secret Manager (`sh1-es-memory-session-redact-key`); personal keeps it in SSM (`/memory/session-redact-hmac-key`). The personal path is readable by the whole `pve-bootstrap-ssm` fleet. That is acceptable now that low-entropy kinds carry no tag (decision E): the key only links occurrences of high-entropy tokens.
+- `/opt/es-memory/session-redact.key` on the personal server: mode 0600, the same key, which the C8 job needs to re-mask stored sessions with the clients' tags (`SESSION_REDACT_KEY_FILE`, a drop-in of `memory-session-maint.service`). `cookbooks/lxc-es-memory` fetches it once; until the machine's principal may read the parameter the re-mask is skipped.
 - Personal per-host Hydra client secrets are distributed the same way the `memory-mirror` client secret is today.
 - `~/.claude/session-search/state.json`: `{version:1, files:{<path>:{dev, inode, size, offset, generation, session_key, last_ok}}}`, written atomically (temp file, then rename).
 - `~/.claude/session-search/{lock,breaker.json}` and `~/.claude/session-search.log`.
