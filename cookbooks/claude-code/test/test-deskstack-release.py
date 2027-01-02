@@ -42,14 +42,18 @@ def program_text():
 
 
 # The fixture skill: stand-ins for the scripts the smoke test and the post-switch check run.
-TASKS = '''import json, os, sys
+TASKS = '''import json, os, pathlib, sys
 state = os.environ["COS_STATE_DIR"]
 record = os.path.join(state, "smoke-task.json")
 args = sys.argv[1:]
 if args == ["--help"]:
     print("usage: tasks.py"); sys.exit(0)
 if args[0] == "new":
-    assert os.path.isfile(args[args.index("--owner-request-ref") + 1])
+    receipt = pathlib.Path(args[args.index("--owner-request-ref") + 1])
+    if not receipt.is_absolute() or not receipt.is_relative_to(pathlib.Path(state).resolve()):
+        print(json.dumps({"error": "owner-request receipt must be inside controller evidence root"}), file=sys.stderr)
+        sys.exit(1)
+    assert receipt.is_file()
     open(record, "w").write(json.dumps({"id": "0123456789abcdef", "owner": args[args.index("--owner") + 1]}))
     print(json.dumps({"task": {"id": "0123456789abcdef"}})); sys.exit(0)
 task = json.load(open(record))
@@ -184,7 +188,7 @@ class Fixture:
         (self.checks / f"{sha}.json").write_text(json.dumps({"total_count": len(runs), "check_runs": runs}))
 
     def run(self, *extra, command="deploy", program=None, links=(LINK,), lists=(f"{COS}/DEPLOY",),
-            ledger=True, repo_url=None, crash_at=None):
+            ledger=True, repo_url=None, crash_at=None, env_overrides=None):
         if ledger:
             self.ledger.mkdir(parents=True, exist_ok=True)
         args = [command, "--home", str(self.home), "--state", str(self.state)]
@@ -209,8 +213,11 @@ class Fixture:
             crash = self.base / "crash.py"
             crash.write_text(CRASH)
             argv = [str(crash), str(crash_at), *argv]
+        env = dict(os.environ, HOME=str(self.home))
+        if env_overrides:
+            env.update(env_overrides)
         done = subprocess.run([sys.executable, *argv], capture_output=True, text=True,
-                              env=dict(os.environ, HOME=str(self.home)), timeout=300)
+                              env=env, timeout=300)
         if crash_at:
             if done.returncode != 70:
                 raise AssertionError(f"no crash at {crash_at}: exit {done.returncode}: {done.stderr}")
@@ -269,7 +276,7 @@ class Case(unittest.TestCase):
         self.assertEqual(status["outcome"], "kept", status)
         self.assertIn(reason, status["reason"])
         self.assertEqual(self.f.current(), current)
-        self.assertEqual(os.path.realpath(self.f.skill()), str(self.f.state / "releases" / current / COS))
+        self.assertEqual(os.path.realpath(self.f.skill()), os.path.realpath(self.f.state / "releases" / current / COS))
 
 
 class DeployTest(Case):
@@ -361,6 +368,15 @@ class DeployTest(Case):
         (stale / "half").write_text("x")
         self.deployed_a()
         self.assertFalse(stale.exists())
+
+    def test_smoke_test_resolves_symlinked_tmpdir(self):
+        real_tmp = self.f.base / "real-tmp"
+        real_tmp.mkdir()
+        link_tmp = self.f.base / "link-tmp"
+        os.symlink(str(real_tmp), str(link_tmp))
+        sha = self.f.commit(message="A")
+        status = self.f.run(env_overrides={"TMPDIR": str(link_tmp)})
+        self.assertEqual((status["outcome"], self.f.current()), ("deployed", sha), status)
 
 
 class HoldTest(Case):

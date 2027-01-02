@@ -341,7 +341,8 @@ def smoke(release, site_dir, ruby, timeout):
                         compile(source.read(), path, "exec")
                 except (SyntaxError, ValueError) as error:
                     raise Refused(f"smoke test: {os.path.relpath(path, release)} does not compile: {error}")
-    scratch = tempfile.mkdtemp(prefix="deskstack-smoke-")
+    # Resolve symlinks (macOS /var -> /private/var) so receipt paths match tasks.py's resolved COS_STATE_DIR.
+    scratch = os.path.realpath(tempfile.mkdtemp(prefix="deskstack-smoke-"))
     try:
         home = os.path.join(scratch, "home")
         state_dir = os.path.join(home, ".local", "state", "chief-of-staff")
@@ -397,7 +398,7 @@ def post_check(release, ledger_root, timeout):
     scripts = os.path.join(release, "skills", "chief-of-staff", "scripts")
     if not os.path.isdir(ledger_root) or not os.path.isfile(os.path.join(scripts, "ledger_conservation.py")):
         return "skipped"
-    scratch = tempfile.mkdtemp(prefix="deskstack-check-")
+    scratch = os.path.realpath(tempfile.mkdtemp(prefix="deskstack-check-"))
     try:
         home = os.path.join(scratch, "home")
         os.mkdir(home, 0o700)
